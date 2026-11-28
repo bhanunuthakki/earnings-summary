@@ -1,11 +1,12 @@
 @echo off
-REM Daily 05:35 - populate macro_series (timeout-bounded Yahoo candidates;
-REM direct FMP macro calls disabled pending shared recovery admission) and recompute
-REM portfolio macro_sensitivities, the substrate of the next-dollar panel's
-REM macro tilt factor (directives/next_dollar_model.md). The local compute runs
-REM only after every requested series is fresh or explicitly cached-degraded;
-REM partial/failed acquisition preserves its warning/failure exit code. Output:
-REM .tmp/cron_logs/fetch_macro_series_<TS>.log.
+REM Daily 05:35 - populate macro_series (timeout-bounded FRED public CSV and
+REM Yahoo candidates; direct FMP macro calls disabled pending shared recovery
+REM admission), recompute full-book macro_sensitivities, and refresh the dated
+REM holding/ETF valuation multiples snapshot (data/index_valuations.json) on
+REM the same market-data-refresh lane. Local sensitivity compute runs only
+REM after every requested macro series is fresh or explicitly cached-degraded;
+REM valuation refresh preserves last-good entries and does not mask macro exit
+REM codes. Output: .tmp/cron_logs/fetch_macro_series_<TS>.log.
 
 setlocal
 set PYTHONUTF8=1
@@ -29,16 +30,21 @@ REM of being overwritten by a later successful compute exit code.
 if "%FETCH_RC%"=="0" goto compute
 if "%FETCH_RC%"=="2" goto compute
 set "RC=%FETCH_RC%"
-goto done
+goto valuations
 
 :compute
-call "%PROJECT_ROOT%\cron\run_python.bat" "compute-macro-sensitivities" "portfolio-db" execution\compute_macro_sensitivities.py --portfolio >> "%LOG_FILE%" 2>&1
+call "%PROJECT_ROOT%\cron\run_python.bat" "compute-macro-sensitivities" "portfolio-db" execution\compute_macro_sensitivities.py --full-book >> "%LOG_FILE%" 2>&1
 set "COMPUTE_RC=%ERRORLEVEL%"
 if not "%COMPUTE_RC%"=="0" (
   set "RC=%COMPUTE_RC%"
 ) else (
   set "RC=%FETCH_RC%"
 )
+
+:valuations
+call "%PROJECT_ROOT%\cron\run_python.bat" "fetch-index-valuations" "market-data-refresh" execution\fetch_index_valuations.py >> "%LOG_FILE%" 2>&1
+set "VAL_RC=%ERRORLEVEL%"
+if "%RC%"=="0" set "RC=%VAL_RC%"
 
 :done
 
