@@ -3389,3 +3389,15 @@ Disposition: **additive opt-in flag on existing offline compaction CLI; no new s
 `expected_document_obligation_bindings`, and `expected_document_lifecycle_revisions` chains
 while preserving all primary filings, IR documents, captured/extracted/quarantined/failed
 rows, and external FK references. Dry-run remains the default.
+
+## Wave 4 guarded legacy match audit-blob compaction flag (2026-11-28)
+
+Disposition: **additive opt-in flag on existing offline compaction CLI; no new schedule or UI action**.
+Migration `0081_compact_legacy_match_blobs_and_drop_dead_tables` retires two verified-empty,
+unreferenced tables (`investor_calibration`, `research_snapshot_admission_receipts`) and adds
+`compacted_at` to `legacy_fact_evidence_match_revisions`. `execution/compact_evidence_and_coverage.py`
+adds `--compact-legacy-match-blobs` (implemented in `src/provenance/evidence_compaction.py`) to
+clear redundant audit JSON payloads (`candidate_manifest_json`, `fact_payload_json`,
+`original_locator_json`) on accepted match revisions under the existing single-writer `JobLock`
+and append-only trigger maintenance transaction while preserving `relocated_locator_json`,
+`matched_entry_sha256`, all SHA-256 digests, and `integrity_audit` parity. Dry-run remains the default.
