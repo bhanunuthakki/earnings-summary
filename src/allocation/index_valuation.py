@@ -486,6 +486,106 @@ def refresh_index_valuations(
     return snapshot
 
 
+def _read_etf_profile_metrics(
+    conn: sqlite3.Connection,
+    ticker: str,
+) -> tuple[float | None, float | None, str | None, str] | None:
+    """Read `(pe_ratio, distribution_yield, as_of, source)` for an ETF.
+
+    Prefers `get_etf_profile` so typed validation runs on current rows, and
+    falls back to a narrow scalar read when legacy `field_evidence_json`
+    payloads fail strict `EtfProfile` Pydantic validation.
+    """
+    try:
+        prof = get_etf_profile(conn, ticker)
+        if prof is None:
+            return None
+        if prof.pe_ratio is None and prof.distribution_yield is None:
+            return None
+        return (
+            prof.pe_ratio,
+            prof.distribution_yield,
+            prof.characteristics_as_of.isoformat()
+            if prof.characteristics_as_of
+            else prof.profile_fetched_at.date().isoformat(),
+            prof.characteristics_source or prof.source,
+        )
+    except ValueError:
+        pass
+
+    row = conn.execute(
+        """
+        SELECT
+            pe_ratio,
+            distribution_yield,
+            characteristics_as_of,
+            profile_fetched_at,
+            characteristics_source,
+            source
+        FROM etf_profile
+        WHERE ticker = ?
+        LIMIT 1
+        """,
+        (ticker.upper(),),
+    ).fetchone()
+    if row is None:
+        return None
+    raw_pe = row["pe_ratio"]
+    raw_yield = row["distribution_yield"]
+    pe_ratio = (
+        float(raw_pe) if isinstance(raw_pe, int | float) and not isinstance(raw_pe, bool) else None
+    )
+    dist_yield = (
+        float(raw_yield)
+        if isinstance(raw_yield, int | float) and not isinstance(raw_yield, bool)
+        else None
+    )
+    if pe_ratio is None and dist_yield is None:
+        return None
+    raw_as_of = row["characteristics_as_of"]
+    raw_fetched = row["profile_fetched_at"]
+    as_of: str | None = None
+    if isinstance(raw_as_of, str) and raw_as_of.strip():
+        as_of = raw_as_of.strip()[:10]
+    elif isinstance(raw_fetched, str) and len(raw_fetched.strip()) >= 10:
+        as_of = raw_fetched.strip()[:10]
+    raw_char_source = row["characteristics_source"]
+    raw_source = row["source"]
+    source = (
+        raw_char_source
+        if isinstance(raw_char_source, str) and raw_char_source.strip()
+        else raw_source
+        if isinstance(raw_source, str) and raw_source.strip()
+        else "etf_profile"
+    )
+    return (pe_ratio, dist_yield, as_of, source)
+
+
+def _load_etf_profile_metrics_map(
+    db_path: Path | None,
+    ordered_tickers: list[str],
+) -> dict[str, tuple[float | None, float | None, str | None, str]]:
+    """Best-effort read-only lookup of ETF valuation metrics from `etf_profile`."""
+    etf_profiles: dict[str, tuple[float | None, float | None, str | None, str]] = {}
+    if db_path is None or not db_path.is_file():
+        return etf_profiles
+    try:
+        conn = connect_sqlite(db_path, role=SQLiteConnectionRole.READ_ONLY)
+        try:
+            for t in ordered_tickers:
+                try:
+                    metrics = _read_etf_profile_metrics(conn, t)
+                except (sqlite3.Error, ValueError):
+                    continue
+                if metrics is not None:
+                    etf_profiles[t] = metrics
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        pass
+    return etf_profiles
+
+
 def build_valuation_comparison(
     repo_root: Path,
     db_path: Path | None,
@@ -518,28 +618,7 @@ def build_valuation_comparison(
         dict.fromkeys([t for t, _, _ in DEFAULT_BENCHMARK_SLEEVES] + sorted(entries))
     )
 
-    etf_profiles: dict[str, tuple[float | None, float | None, str | None, str]] = {}
-    if db_path is not None and db_path.is_file():
-        try:
-            conn = connect_sqlite(db_path, role=SQLiteConnectionRole.READ_ONLY)
-            try:
-                for t in ordered_tickers:
-                    prof = get_etf_profile(conn, t)
-                    if prof is not None and (
-                        prof.pe_ratio is not None or prof.distribution_yield is not None
-                    ):
-                        etf_profiles[t] = (
-                            prof.pe_ratio,
-                            prof.distribution_yield,
-                            prof.characteristics_as_of.isoformat()
-                            if prof.characteristics_as_of
-                            else prof.profile_fetched_at.date().isoformat(),
-                            prof.characteristics_source or prof.source,
-                        )
-            finally:
-                conn.close()
-        except sqlite3.Error:
-            pass
+    etf_profiles = _load_etf_profile_metrics_map(db_path, ordered_tickers)
 
     rows: list[ValuationComparisonRow] = []
     cash_nominal_yield: float | None = None
