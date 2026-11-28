@@ -582,6 +582,8 @@ _DEEP_DIVE_SKIP_NAME_TOKENS: tuple[str, ...] = (
     "checkpoint",
     "gap-fixing",
     "activation-status",
+    "root_notes",
+    "context",
 )
 
 
@@ -595,7 +597,9 @@ def _is_deep_dive_report_path(rel_path: Path) -> bool:
     parts_lower = [part.lower() for part in parts]
     if any(top.lower().startswith(prefix) for prefix in _DEEP_DIVE_SKIP_TOP_DIRS):
         return False
-    if any("backfill" in part or "superseded" in part for part in parts_lower):
+    if any(
+        "backfill" in part or "superseded" in part or "workstreams" in part for part in parts_lower
+    ):
         return False
     stem_lower = rel_path.stem.lower()
     return not any(tok in stem_lower for tok in _DEEP_DIVE_SKIP_NAME_TOKENS)

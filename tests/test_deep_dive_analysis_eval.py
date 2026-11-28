@@ -49,8 +49,18 @@ def test_load_deep_dive_analysis_corpus_filters_non_report_files(tmp_path: Path)
     dup_path = research_dir / "MELI" / "duplicate-copy.md"
     dup_path.write_text(rddt_body, encoding="utf-8")
     os.utime(dup_path, (1_700_000_000, 1_700_000_000))
-    # Must be excluded: backfill, allocation, handoff/readme/short.
+    # Must be excluded: backfill, allocation, workstreams, root_notes/context, handoff/readme/short.
     (research_dir / "MELI" / "backfill-validation-2026-10-22" / "summary.md").write_text(
+        rddt_body, encoding="utf-8"
+    )
+    (research_dir / "RBRK" / "2026-10-21-workstreams" / "portfolio").mkdir(parents=True)
+    (research_dir / "RBRK" / "2026-10-21-workstreams" / "root_notes.md").write_text(
+        rddt_body, encoding="utf-8"
+    )
+    (research_dir / "RBRK" / "2026-10-21-workstreams" / "context.md").write_text(
+        rddt_body, encoding="utf-8"
+    )
+    (research_dir / "RBRK" / "2026-10-21-workstreams" / "portfolio" / "brief.md").write_text(
         rddt_body, encoding="utf-8"
     )
     (research_dir / "allocation-2026-10-15" / "plan.md").write_text(rddt_body, encoding="utf-8")
