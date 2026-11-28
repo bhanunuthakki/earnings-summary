@@ -12,6 +12,7 @@ from filings.footnote_drivers import (
     MAX_ROWS_PER_FILING,
     FootnoteDriverRow,
     extract_footnote_drivers_from_text,
+    load_cached_item_8_text,
     persist_footnote_drivers,
     slice_high_signal_notes,
     verify_source_excerpt,
@@ -180,3 +181,41 @@ def test_cli_extract_for_ticker_does_not_fetch_without_flag(
     )
     assert outcome["status"] == "missing_retained_text"
     assert outcome["n"] == 0
+
+
+def test_load_cached_item_8_text_supports_accession_filenames_and_mixed_ciks(
+    tmp_path: Path,
+) -> None:
+    sec_dir = tmp_path / "data" / "sec_text"
+    sec_dir.mkdir(parents=True)
+    # Earlier filing uses higher CIK prefix (0001562762 vs 0001099590); fiscal year must win.
+    older = sec_dir / "MELI_10k_000156276222000049.txt"
+    older.write_text(
+        "For the fiscal year ended December 31, 2021\nItem 8. Financial Statements\nNote 1 Old 2021 note.",
+        encoding="utf-8",
+    )
+    newer = sec_dir / "MELI_10k_000109959026000006.txt"
+    newer.write_text(
+        "For the fiscal year ended December 31, 2025\nItem 8. Financial Statements\nNote 1 Fresh 2025 note.",
+        encoding="utf-8",
+    )
+    # Accession without cover date falls back to (2000 + yy) - 1.
+    fallback = sec_dir / "META_10k_000162828026003942.txt"
+    fallback.write_text(
+        "Item 8. Financial Statements\nNote 9 Unrecognized SBC $28.5B.", encoding="utf-8"
+    )
+
+    latest = load_cached_item_8_text(repo_root=tmp_path, ticker="MELI")
+    assert latest is not None
+    assert latest[0] == 2025
+    assert "Fresh 2025 note" in latest[1]
+
+    by_year = load_cached_item_8_text(repo_root=tmp_path, ticker="MELI", fiscal_year=2021)
+    assert by_year is not None
+    assert by_year[0] == 2021
+    assert "Old 2021 note" in by_year[1]
+
+    meta_fallback = load_cached_item_8_text(repo_root=tmp_path, ticker="META")
+    assert meta_fallback is not None
+    assert meta_fallback[0] == 2025
+    assert "Unrecognized SBC" in meta_fallback[1]
