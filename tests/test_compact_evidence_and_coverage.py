@@ -2025,3 +2025,313 @@ def test_step_b_prunes_only_uncaptured_sec_attachments_and_preserves_captured_an
             f.code for f in audit_connection(conn, AuditOptions(deep_sqlite_checks=False)).findings
         }
         assert audit_after <= audit_before
+
+
+def test_step_c_compacts_accepted_legacy_match_blobs_and_preserves_audit_parity(
+    tmp_path: Path,
+    migrated_db: Callable[..., Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """--compact-legacy-match-blobs clears unused audit JSON blobs while keeping hashes & audit green."""
+    from provenance.integrity_audit import (
+        AuditOptions,
+        audit_connection,
+        fact_match_json_mismatches,
+    )
+
+    state_root = tmp_path / "state_w4"
+    db_path = migrated_db(state_root / "data" / "portfolio.db")
+
+    # Verify 0082 retired the two dead zero-reference tables.
+    with sqlite3.connect(db_path) as conn:
+        existing = {
+            str(r[0])
+            for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        assert "investor_calibration" not in existing
+        assert "research_snapshot_admission_receipts" not in existing
+
+    with connect_sqlite(db_path, role=SQLiteConnectionRole.WRITER) as conn:
+        conn.execute(
+            "INSERT INTO tracked_companies (ticker, name, list_type) VALUES "
+            "('PORT1', 'Portfolio Co', 'portfolio')"
+        )
+        blob_sha = _sha("companyfacts-blob-w4")
+        conn.execute(
+            "INSERT INTO evidence_content_blobs (sha256, byte_size, media_type, storage_uri, recorded_at) "
+            "VALUES (?, 20, 'application/json', 'file:///cf.json', ?)",
+            (blob_sha, STAMP.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO evidence_source_observations ("
+            "observation_id, idempotency_key, source_kind, source_url, blob_sha256, "
+            "observed_at, retrieved_at, retrieval_config_sha256, collector_code_version"
+            ") VALUES ('obs-cf-w4', 'obs-cf-w4', 'sec_companyfacts', "
+            "'https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json', ?, ?, ?, ?, 'test.v1')",
+            (blob_sha, STAMP.isoformat(), STAMP.isoformat(), "a" * 64),
+        )
+        conn.execute(
+            "INSERT INTO issuer_entities (issuer_id, idempotency_key, entity_kind, created_at) "
+            "VALUES ('iss-port', 'iss-port', 'operating_company', ?)",
+            (STAMP.isoformat(),),
+        )
+        conn.execute(
+            "INSERT INTO documents ("
+            "id, ticker, source_type, doc_type, file_path, sha256, fetched_at, fetch_status, raw_bytes_size"
+            ") VALUES (101, 'PORT1', 'sec', 'sec_companyfacts', '/synthetic/cf-w4.json', ?, ?, 'ok', 20)",
+            (blob_sha, STAMP.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO evidence_document_versions ("
+            "document_version_id, document_key, version_sequence, observation_id, blob_sha256, "
+            "issuer_id, ticker, document_type, form_type, language, legacy_document_id, recorded_at"
+            ") VALUES ('doc-cf-w4', 'doc-cf-w4', 1, 'obs-cf-w4', ?, 'iss-port', 'PORT1', "
+            "'sec_companyfacts', 'companyfacts', 'en', 101, ?)",
+            (blob_sha, STAMP.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO evidence_extraction_runs ("
+            "extraction_run_id, idempotency_key, document_version_id, input_sha256, "
+            "extractor_name, extractor_config_sha256, extractor_code_version, output_sha256, "
+            "started_at, completed_at, outcome"
+            ") VALUES ('run-cf-w4', 'run-cf-w4', 'doc-cf-w4', ?, 'sec_xbrl', ?, 'v1', ?, ?, ?, 'succeeded')",
+            (blob_sha, "1" * 64, "2" * 64, STAMP.isoformat(), STAMP.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO evidence_nodes ("
+            "node_id, evidence_key, revision, extraction_run_id, node_kind, text, "
+            "locator_json, locator_sha256, recorded_at"
+            ") VALUES ('node-cf-w4', 'node-cf-w4', 1, 'run-cf-w4', 'document', 'cf root', "
+            "'{}', ?, ?)",
+            (_sha("{}"), STAMP.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO legacy_document_evidence_binding_revisions ("
+            "binding_revision_id, idempotency_key, legacy_document_id, revision, "
+            "document_version_id, evidence_node_id, scope_locator_json, scope_locator_sha256, "
+            "scope_content_sha256, effective_at, knowledge_at, recorded_at"
+            ") VALUES ('lbind-w4', 'lbind-w4', 101, 1, 'doc-cf-w4', 'node-cf-w4', '{}', ?, ?, ?, ?, ?)",
+            (_sha("{}"), blob_sha, STAMP.isoformat(), STAMP.isoformat(), STAMP.isoformat()),
+        )
+        conn.execute(
+            "INSERT INTO financial_facts ("
+            "id, ticker, period_end, fiscal_period_type, line_item, value, unit, currency, "
+            "source_doc_id, extracted_by"
+            ") VALUES "
+            "(1, 'PORT1', '2026-06-30', 'Q2', 'revenue', 100.5, 'USD', 'USD', 101, 'sec_xbrl'),"
+            "(2, 'PORT1', '2026-06-30', 'Q2', 'net_income', 20.5, 'USD', 'USD', 101, 'sec_xbrl')"
+        )
+        relocated = {
+            "accession_number": "0000000001-26-000001",
+            "concept": "Revenues",
+            "entry_index": 0,
+            "json_path": "facts.us-gaap.Revenues.units.USD[0]",
+            "namespace": "us-gaap",
+            "unit": "USD",
+        }
+        relocated_json = json.dumps(relocated, sort_keys=True, separators=(",", ":"))
+        orig_loc_json = json.dumps(
+            {"kind": "legacy_locator", "v": 1}, sort_keys=True, separators=(",", ":")
+        )
+        entry_sha = _sha("matched-entry-w4")
+        cand_manifest = json.dumps(
+            {
+                "schema_version": "companyfacts_candidate_manifest.v1",
+                "candidates": [
+                    {"entry_sha256": entry_sha, "relocated_locator": relocated},
+                    {"entry_sha256": _sha("rejected-cand"), "relocated_locator": relocated},
+                ],
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        empty_manifest = json.dumps(
+            {"schema_version": "companyfacts_candidate_manifest.v1", "candidates": []},
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        payload_acc = json.dumps(
+            {
+                "schema_version": "financial_fact_payload.v1",
+                "fact_table": "financial_facts",
+                "fact_row_id": 1,
+                "ticker": "PORT1",
+                "period_end": "2026-06-30",
+                "fiscal_period_type": "Q2",
+                "line_item": "revenue",
+                "value": "100.5",
+                "unit": "USD",
+                "currency": "USD",
+                "source_doc_id": 101,
+                "extracted_by": "sec_xbrl",
+                "locator": None,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        payload_term = json.dumps(
+            {
+                "schema_version": "financial_fact_payload.v1",
+                "fact_table": "financial_facts",
+                "fact_row_id": 2,
+                "ticker": "PORT1",
+                "period_end": "2026-06-30",
+                "fiscal_period_type": "Q2",
+                "line_item": "net_income",
+                "value": "20.5",
+                "unit": "USD",
+                "currency": "USD",
+                "source_doc_id": 101,
+                "extracted_by": "sec_xbrl",
+                "locator": None,
+            },
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+        conn.execute(
+            "INSERT INTO legacy_fact_evidence_match_revisions ("
+            "match_revision_id, idempotency_key, fact_table, fact_row_id, issuer_id, revision, "
+            "fact_payload_json, fact_payload_fingerprint_sha256, original_locator_json, "
+            "original_locator_sha256, relocated_locator_json, relocated_locator_sha256, "
+            "legacy_binding_revision_id, legacy_binding_revision, binding_scope_content_sha256, "
+            "evidence_node_id, matched_entry_sha256, candidate_manifest_json, "
+            "candidate_manifest_sha256, candidate_count, matched_candidate_count, "
+            "issuer_check, context_check, unit_check, sign_check, fiscal_period_check, "
+            "value_check, matcher_name, matcher_version, matcher_config_sha256, outcome, "
+            "reason_code, reason_details_json, effective_at, knowledge_at, recorded_at, "
+            "supersedes_match_revision_id"
+            ") VALUES "
+            "('m-acc', 'm-acc', 'financial_facts', 1, 'iss-port', 1, ?, ?, ?, ?, ?, ?, "
+            "'lbind-w4', 1, ?, 'node-cf-w4', ?, ?, ?, 2, 1, "
+            "'pass', 'pass', 'pass', 'pass', 'pass', 'pass', 'm', 'v1', ?, 'accepted', "
+            "'matched', '{}', ?, ?, ?, NULL), "
+            "('m-term', 'm-term', 'financial_facts', 2, 'iss-port', 1, ?, ?, NULL, NULL, NULL, NULL, "
+            "'lbind-w4', 1, ?, 'node-cf-w4', NULL, ?, ?, 0, 0, "
+            "'fail', 'not_evaluated', 'not_evaluated', 'not_evaluated', 'not_evaluated', 'not_evaluated', "
+            "'m', 'v1', ?, 'terminal', 'no_match', '{}', ?, ?, ?, NULL)",
+            (
+                payload_acc,
+                _sha(payload_acc),
+                orig_loc_json,
+                _sha(orig_loc_json),
+                relocated_json,
+                _sha(relocated_json),
+                blob_sha,
+                entry_sha,
+                cand_manifest,
+                _sha(cand_manifest),
+                "2" * 64,
+                STAMP.isoformat(),
+                STAMP.isoformat(),
+                STAMP.isoformat(),
+                payload_term,
+                _sha(payload_term),
+                blob_sha,
+                empty_manifest,
+                _sha(empty_manifest),
+                "2" * 64,
+                STAMP.isoformat(),
+                STAMP.isoformat(),
+                STAMP.isoformat(),
+            ),
+        )
+        conn.commit()
+
+    with sqlite3.connect(db_path) as conn:
+        audit_before = {
+            f.code for f in audit_connection(conn, AuditOptions(deep_sqlite_checks=False)).findings
+        }
+
+    # Dry-run measures only the accepted row and does not mutate.
+    rc = compactor.main(
+        [
+            "--db-path",
+            str(db_path),
+            "--state-root",
+            str(state_root),
+            "--dry-run",
+            "--compact-legacy-match-blobs",
+        ]
+    )
+    assert rc == 0
+    dry = json.loads(capsys.readouterr().out)["step_c_compact_legacy_match_blobs"]
+    assert dry["enabled"] is True
+    assert dry["eligible_rows"] == 1
+    assert dry["compacted_rows"] == 0
+    assert dry["estimated_payload_bytes"] == (
+        len(payload_acc.encode()) + len(cand_manifest.encode()) + len(orig_loc_json.encode())
+    )
+
+    # Apply clears unused audit blobs on accepted row only and runs VACUUM cleanly.
+    rc = compactor.main(
+        [
+            "--db-path",
+            str(db_path),
+            "--state-root",
+            str(state_root),
+            "--apply",
+            "--compact-legacy-match-blobs",
+            "--vacuum",
+        ]
+    )
+    assert rc == 0
+    applied = json.loads(capsys.readouterr().out)["step_c_compact_legacy_match_blobs"]
+    assert applied["compacted_rows"] == 1
+
+    with sqlite3.connect(db_path) as conn:
+        acc_row = conn.execute(
+            "SELECT fact_payload_json, fact_payload_fingerprint_sha256, "
+            "original_locator_json, original_locator_sha256, "
+            "relocated_locator_json, relocated_locator_sha256, "
+            "candidate_manifest_json, candidate_manifest_sha256, "
+            "matched_entry_sha256, compacted_at "
+            "FROM legacy_fact_evidence_match_revisions WHERE match_revision_id = 'm-acc'"
+        ).fetchone()
+        assert acc_row is not None
+        assert acc_row[0] is None
+        assert acc_row[1] == _sha(payload_acc)
+        assert acc_row[2] is None
+        assert acc_row[3] == _sha(orig_loc_json)
+        assert acc_row[4] == relocated_json
+        assert acc_row[5] == _sha(relocated_json)
+        assert acc_row[6] is None
+        assert acc_row[7] == _sha(cand_manifest)
+        assert acc_row[8] == entry_sha
+        assert acc_row[9] is not None
+
+        # Terminal row untouched.
+        term_row = conn.execute(
+            "SELECT fact_payload_json, candidate_manifest_json, compacted_at "
+            "FROM legacy_fact_evidence_match_revisions WHERE match_revision_id = 'm-term'"
+        ).fetchone()
+        assert term_row == (payload_term, empty_manifest, None)
+
+        # Append-only update trigger was restored verbatim.
+        with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+            conn.execute(
+                "UPDATE legacy_fact_evidence_match_revisions "
+                "SET reason_code = 'tampered' WHERE match_revision_id = 'm-acc'"
+            )
+
+        # Integrity audit digest & canonical checks pass with zero mismatches!
+        assert fact_match_json_mismatches(conn, sample_limit=5) == (0, (), 0, ())
+        audit_after = {
+            f.code for f in audit_connection(conn, AuditOptions(deep_sqlite_checks=False)).findings
+        }
+        assert audit_after <= audit_before
+
+    # Second apply is idempotent.
+    rc = compactor.main(
+        [
+            "--db-path",
+            str(db_path),
+            "--state-root",
+            str(state_root),
+            "--apply",
+            "--compact-legacy-match-blobs",
+        ]
+    )
+    assert rc == 0
+    second = json.loads(capsys.readouterr().out)["step_c_compact_legacy_match_blobs"]
+    assert second["eligible_rows"] == 0
+    assert second["compacted_rows"] == 0
