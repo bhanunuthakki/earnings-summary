@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -23,6 +24,16 @@ from allocation.index_valuation import (  # noqa: E402
 from portfolio_weights import read_materialized_weights  # noqa: E402
 
 
+def default_state_root() -> Path:
+    """Resolve the product-state root from ``EARNINGS_SUMMARY_DB_PATH`` when set."""
+    env_db = os.environ.get("EARNINGS_SUMMARY_DB_PATH", "").strip()
+    if env_db:
+        db_path = Path(env_db).resolve()
+        if db_path.parent.name.lower() == "data":
+            return db_path.parent.parent
+    return PROJECT_ROOT
+
+
 def _default_tickers(repo_root: Path) -> tuple[str, ...]:
     base = [ticker for ticker, _, _ in DEFAULT_BENCHMARK_SLEEVES]
     held = [
@@ -35,11 +46,11 @@ def _default_tickers(repo_root: Path) -> tuple[str, ...]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--repo-root", type=Path, default=PROJECT_ROOT)
+    parser.add_argument("--repo-root", type=Path, default=None)
     parser.add_argument("--tickers", nargs="*", default=None)
     args = parser.parse_args(argv)
 
-    repo_root = args.repo_root.resolve()
+    repo_root = args.repo_root.resolve() if args.repo_root is not None else default_state_root()
     tickers = tuple(args.tickers) if args.tickers is not None else _default_tickers(repo_root)
     snapshot = refresh_index_valuations(repo_root, tickers)
     if snapshot is None:
