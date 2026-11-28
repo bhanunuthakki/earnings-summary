@@ -16,9 +16,9 @@ from html import escape
 from pathlib import Path
 from typing import cast
 
-from pipeline.analysis_styles import ANALYSIS_STYLE
 from synthesis.insights import InsightRow
 from synthesis.tenets import list_tenets
+from ui.app_styles import ANALYSIS_STYLE
 from ui.prose import render_prose
 
 _ON = frozenset({"1", "true", "yes", "on"})

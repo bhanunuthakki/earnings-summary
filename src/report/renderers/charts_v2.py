@@ -347,7 +347,7 @@ def multi_line_chart(
             dash = ' stroke-dasharray="6 4"' if s.dashed else ""
             parts.append(
                 f'<path d="{path}" fill="none" stroke="currentColor" '
-                f'stroke-width="var(--bw-thin)"{dash} class="cv2-line" style="color:{color}"/>'
+                f'stroke-width="1px"{dash} class="cv2-line" style="color:{color}"/>'
             )
         for point_index, (x, y, value_index) in enumerate(pts):
             parts.append(
@@ -554,7 +554,7 @@ def segmented_kpi_chart(
             dash = ' stroke-dasharray="6 4"' if seg.is_transformed else ""
             parts.append(
                 f'<path d="{path}" fill="none" stroke="currentColor" '
-                f'stroke-width="var(--bw-thin)"{dash} class="cv2-line" '
+                f'stroke-width="1px"{dash} class="cv2-line" '
                 f'data-segment-index="{seg.segment_index}" '
                 f'data-segment-transformed="{"true" if seg.is_transformed else "false"}" '
                 f'style="color:{color}"/>'
@@ -738,7 +738,7 @@ def stacked_area(
         path += " Z"
         parts.append(
             f'<path d="{path}" fill="currentColor" fill-opacity="0.85" '
-            f'stroke="var(--surface)" stroke-width="var(--bw-thin)" '
+            f'stroke="var(--surface)" stroke-width="1px" '
             f'class="cv2-band" style="color:{color}"/>'
         )
 
@@ -843,7 +843,7 @@ def stacked_area_100pct(
         path += " Z"
         parts.append(
             f'<path d="{path}" fill="currentColor" fill-opacity="0.85" '
-            f'stroke="var(--surface)" stroke-width="var(--bw-thin)" '
+            f'stroke="var(--surface)" stroke-width="1px" '
             f'class="cv2-band" style="color:{color}"/>'
         )
 

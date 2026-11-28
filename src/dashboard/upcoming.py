@@ -22,10 +22,10 @@ from datetime import date, timedelta
 from io import StringIO
 from pathlib import Path
 
-from dashboard._styles import UPCOMING_CSS
 from expected_earnings import upcoming_by_ticker
 from identity import DEFAULT_USER_ID
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import UPCOMING_CSS
 from user_state.notes import AnalystNoteRow, list_notes
 
 __all__ = ["UPCOMING_CSS", "render_upcoming_strip", "upcoming_earnings"]

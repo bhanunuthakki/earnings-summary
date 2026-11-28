@@ -16,8 +16,8 @@ from datetime import date
 from html import escape
 from pathlib import Path
 
-from pipeline.portfolio_styles import decisions_css
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import decisions_css
 from ui.prose import prose_headline, render_prose
 
 _ACTION_LABELS = {

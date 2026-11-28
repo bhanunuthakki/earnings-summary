@@ -41,7 +41,6 @@ apply. Source retirement and actual canonical data deletion are separate states.
     "execution",
     "instruction_tests",
     "micro_thesis",
-    "mockups",
     "scripts",
     "src",
     "templates",
@@ -111,10 +110,6 @@ is open. Retire superseded candidate payload through the existing cleanup owner
 once necessary failure or recovery evidence is retained. The reader never creates
 this directory, a database, or a source copy. Hermetic tests use the same subtree
 inside an explicit disposable state root.
-
-The design artifact inventory in `docs/architecture/design_artifact_lifecycle.md`
-distinguishes the active runtime master, tested references and retained alternatives.
-A `mockups/` path does not imply disposable code.
 
 Externalized leaf `table_cell` evidence archives live under the configured state
 root at `data/derived_evidence/<sha2>/<run_sha>.jsonl.gz`, tracked by

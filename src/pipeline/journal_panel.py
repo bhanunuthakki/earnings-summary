@@ -46,7 +46,7 @@ from journal_links import (
     pending_reconciliation,
     targets_for_notes,
 )
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.prose import prose_headline, render_prose
 from user_state.notes import NOTE_KINDS, AnalystNoteRow, list_notes
 

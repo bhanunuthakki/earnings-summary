@@ -71,10 +71,10 @@ from integrations.portfolio_tracker_client import (
     fetch_live_portfolio,
     fetch_portfolio_analytics,
 )
-from pipeline.portfolio_styles import decisions_css
 from pipeline.research_cockpit import latest_dcf_runs, latest_dcf_scenarios
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import decisions_css
 from ui.controls import pill_tone_class, thesis_status_tone, ticker_label
 from ui.panel import panel_section
 from ui.prose import render_prose

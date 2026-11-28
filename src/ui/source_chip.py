@@ -390,31 +390,29 @@ def source_chip_html(src: CellSource, *, link_only: bool = False) -> str:
     )
 
 
-# Verbatim copy of the .src-* block in workspace_styles.py for surfaces that
-# don't load the workspace stylesheet. Keep the two in sync when the chip
-# anatomy changes (they share the markup above, so drift breaks both alike).
+# Single canonical CSS definition for per-number provenance chips and popovers,
+# composed by both workspace_styles.py and dashboard/explore surfaces.
 SOURCE_CHIP_CSS = """
 .src-pop { display: inline-block; position: relative; vertical-align: baseline; }
 .src-pop > summary { list-style: none; cursor: pointer; }
 .src-pop > summary::-webkit-details-marker { display: none; }
 .src-chip {
-  display: inline-block; font-size: var(--fs-caption); font-weight: 600;
-  letter-spacing: 0.04em; line-height: 1.4; padding: 0 3px;
-  border: 1px solid var(--border-2, var(--border)); border-radius: var(--radius);
+  display: inline-block; font-family: var(--mono); font-size: var(--fs-caption); font-weight: 600;
+  letter-spacing: 0.04em; line-height: 1.4; padding: 0 var(--sp-1);
+  border: 1px solid var(--border-2, var(--border)); border-radius: var(--radius-sm);
   color: var(--muted); background: transparent;
   opacity: 0.65; user-select: none;
 }
 .src-chip:hover, .src-chip:focus-visible, .src-pop:focus-within .src-chip, .src-pop[open] .src-chip { opacity: 1; }
 .src-sec-official { color: var(--ok); border-color: var(--ok); }
-.src-fmp-normalized { color: var(--muted); border-color: var(--border-2); }
+.src-fmp-normalized { color: var(--accent); border-color: var(--accent); }
 .src-llm-extracted { color: var(--warn); border-color: var(--warn); }
 .src-yfinance-fallback, .src-s1-provisional { color: var(--muted); }
-/* Scored confidence below LOW_CONFIDENCE_THRESHOLD: the subtle cell
-   affordance — warn-tinted dashed border, overriding the tier color. */
+/* Scored confidence below LOW_CONFIDENCE_THRESHOLD: warn-tinted dashed border. */
 .src-chip.src-lowconf { color: var(--warn); border-color: var(--warn); border-style: dashed; }
 .src-pop-body {
-  position: absolute; z-index: 40; top: calc(100% + 4px); left: 0;
-  min-width: 220px; max-width: 340px; padding: 8px 10px;
+  position: absolute; z-index: 40; top: calc(100% + var(--sp-1)); left: 0;
+  min-width: 220px; max-width: 340px; padding: var(--sp-2) var(--sp-2);
   background: var(--surface); border: 1px solid var(--border-2, var(--border));
   border-radius: var(--radius); box-shadow: var(--shadow-pop);
   font-size: var(--fs-caption); text-align: left; white-space: normal;
@@ -425,12 +423,11 @@ SOURCE_CHIP_CSS = """
 .src-pop-locator-raw summary { cursor: pointer; }
 .src-pop-row a { color: var(--accent); }
 .src-pop:hover > .src-pop-body, .src-pop:focus-within > .src-pop-body { display: block; }
-.src-pop-actions { display: flex; align-items: center; gap: 8px; margin-top: 4px; padding-top: 4px; border-top: 1px solid var(--hairline, var(--border)); }
+.src-pop-actions { display: flex; align-items: center; gap: var(--sp-2); margin-top: var(--sp-1); padding-top: var(--sp-1); border-top: 1px solid var(--hairline, var(--border)); }
 .src-pop-action { font-weight: 600; text-decoration: none; }
 .src-pop-action:hover, .src-pop-action:focus-visible { text-decoration: underline; }
-/* S2 PR3: unresolved validation issues + derived-from input rows. */
 .src-pop-warn { color: var(--warn); }
-.src-pop-input { display: flex; align-items: center; gap: 5px; }
+.src-pop-input { display: flex; align-items: center; gap: var(--sp-1); }
 .src-pop-input .src-chip { opacity: 1; }
 .src-pop-input a.src-chip { text-decoration: none; }
 """

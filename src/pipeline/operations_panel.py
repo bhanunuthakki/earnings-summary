@@ -26,9 +26,9 @@ from operations.models import (
     ServiceRow,
     ServiceState,
 )
-from pipeline.operations_styles import OPERATIONS_STYLE
 from pipeline.provenance_panel import PROVENANCE_SECTIONS
 from runtime.portfolio_tracker import health_is_healthy
+from ui.app_styles import OPERATIONS_STYLE
 
 Tone = Literal["ok", "warn", "bad"]
 _BAD_JOB_STATUSES = frozenset({"failed", "blocked_schema_drift"})

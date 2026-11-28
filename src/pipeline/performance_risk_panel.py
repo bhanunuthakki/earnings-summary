@@ -30,7 +30,7 @@ from integrations.portfolio_tracker_client import (
 from pipeline.console_scaffold import render_console
 from pipeline.portfolio_decision_support import render_portfolio_posture_section
 from pipeline.portfolio_panel import render_portfolio_panel, render_weekly_portfolio_values
-from pipeline.portfolio_styles import portfolio_css
+from ui.app_styles import portfolio_css
 from ui.panel import panel_empty, panel_section
 
 _POLICY_TICKERS: tuple[str, ...] = ("QQQ", "SGOV", "VTI", "VWO")

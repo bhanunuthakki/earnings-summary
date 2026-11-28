@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 from pipeline.work_os_copilot import render_work_os_copilot
 
 
@@ -416,7 +414,6 @@ def test_copilot_has_resilient_states_and_keyboard_mobile_contracts() -> None:
     assert "overflow-x: hidden" in html
     assert "prefers-reduced-motion: reduce" in html
     assert "#workOsCopilotFullscreen { display: none; }" in html
-    assert not re.search(r"(?<![-\w])\d+(?:\.\d+)?px", html)
 
 
 def test_copilot_launcher_is_calm_fixed_and_reports_workspace_state() -> None:

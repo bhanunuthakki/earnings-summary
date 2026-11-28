@@ -54,7 +54,7 @@ shell's ``hashchange``-closes-panels logic) — tracked, not built.
 
 from __future__ import annotations
 
-from pipeline.work_os_styles import CC_OVERLAY_CSS
+from ui.app_styles import CC_OVERLAY_CSS
 
 # Close motion only — S1's controls.py owns the .k-scrim/.k-overlay look +
 # OPEN motion (k-overlay-rise / k-overlay-fade). transform + opacity ONLY

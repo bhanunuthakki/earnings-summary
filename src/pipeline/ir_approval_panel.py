@@ -13,9 +13,9 @@ from pydantic import BaseModel, ConfigDict, ValidationError, field_validator, mo
 from models.documents import DocType
 from pipeline.approved_ir_catalog import CatalogDisposition
 from pipeline.ir_approval_store import DecisionAction
-from pipeline.operations_styles import IR_APPROVAL_STYLE
 from pipeline.source_policy import issuer_policy
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import IR_APPROVAL_STYLE
 from ui.controls import ticker_label
 
 

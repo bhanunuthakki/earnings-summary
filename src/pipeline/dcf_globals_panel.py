@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import cast
 
 from dcf import global_assumptions as ga
-from pipeline.operations_styles import DCF_GLOBALS_STYLE
+from ui.app_styles import DCF_GLOBALS_STYLE
 from ui.panel import panel_section
 
 # Field → (human label, "= X%" example). Order is the render order.

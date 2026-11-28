@@ -46,7 +46,6 @@ from alerts import (
     list_queued_actions_for_alerts,
     recent_alert_identities,
 )
-from dashboard._styles import INBOX_CSS
 from dashboard.inbox_rank import (
     ADVISOR_MEMO_TITLE,
     CATEGORY_LABELS,
@@ -61,6 +60,7 @@ from dashboard.inbox_rank import (
 from identity import DEFAULT_USER_ID
 from schema_compat import SchemaRevisionMismatch
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import INBOX_CSS
 from ui.prose import prose_card_text
 from ui.time import stamp_html
 from user_state.ledger import list_recent_entries

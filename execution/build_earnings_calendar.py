@@ -366,7 +366,7 @@ body {{ margin: 0; background: var(--bg); color: var(--fg); font-family: var(--s
 .calendar-kind.portfolio {{ color: var(--accent); border-color: var(--accent); }}
 .calendar-kind.evaluation {{ color: var(--mark); border-color: var(--mark); }}
 td.date {{ white-space: nowrap; font-variant-numeric: tabular-nums; }}
-td.date strong {{ display: inline-block; min-width: var(--ticker-width); font-family: var(--mono); }}
+td.date strong {{ display: inline-block; min-width: 34px; font-family: var(--mono); }}
 .delta {{ color: var(--muted); font-size: var(--fs-caption); margin-left: var(--sp-1); }}
 td.when {{ font-family: var(--mono); font-size: var(--fs-caption); color: var(--muted); }}
 a {{ color: var(--accent); text-decoration: none; }}

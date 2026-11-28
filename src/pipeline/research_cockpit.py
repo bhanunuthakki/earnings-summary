@@ -61,7 +61,6 @@ from compute.thesis_evaluator import (
     kpi_input_projection_sql,
     kpi_input_reference,
 )
-from dashboard._styles import COCKPIT_CSS
 from dcf.latest import LatestDcfRow, latest_dcf_rows
 from expected_earnings import upcoming_by_ticker
 from pipeline.cockpit_file_inputs import (
@@ -84,6 +83,7 @@ from provenance.overrides import KPI as OVERRIDE_KPI
 from provenance.overrides import active_scalar_override_key_set
 from report.renderers.numfmt import fmt_date, fmt_pct, fmt_pp, fmt_reltime
 from ui import living_grid as lg
+from ui.app_styles import COCKPIT_CSS
 from ui.controls import pill_tone_class, thesis_status_tone, ticker_label
 
 # Thesis-verdict sort rank: worst = highest so a numeric (descending-first) sort

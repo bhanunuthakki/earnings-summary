@@ -6,7 +6,7 @@ session and streaming APIs.  Backend support for richer session/research
 context is additive: current servers safely ignore those planned fields.
 """
 
-from pipeline.work_os_styles import WORK_OS_COPILOT_CSS as WORK_OS_COPILOT_CSS_MASTER
+from ui.app_styles import WORK_OS_COPILOT_CSS as WORK_OS_COPILOT_CSS_MASTER
 from ui.controls import icon_svg
 
 WORK_OS_COPILOT_CSS = WORK_OS_COPILOT_CSS_MASTER

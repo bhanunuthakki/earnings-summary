@@ -57,12 +57,13 @@ Identification, acquisition, parsing, storage, resolution, and surfacing of comp
 ## Interface
 
 - Profile: dense-desktop
+- Skill: [counterread-design](src/ui/skills/counterread-design/SKILL.md)
 - Contract: directives/design_language.md
-- Executable authority: src/ui/tokens.py, src/ui/controls.py, src/ui/source_chip.py, src/report/renderers/workspace_styles.py
-- Render: `python execution/sqlite_bootstrap.py execution/comments_server.py --port 7421`, then exercise the affected primary task and its supported widths
-- Gate: report-renderer changes require `python -m pytest tests/test_workspace_golden.py` (comparison mode) plus visual diff review. The project is mostly headless; no design-conformance CI gate exists.
+- Executable authority: src/ui/tokens.py, src/ui/controls.py, src/ui/app_styles.py, src/ui/source_chip.py, src/report/renderers/workspace_styles.py
+- Render: `python execution/sqlite_bootstrap.py execution/comments_server.py --port 7421`, then exercise the affected primary task at desktop and narrow widths
+- Gate: report-renderer changes require `python -m pytest tests/test_workspace_golden.py` (comparison mode) plus diff review. No separate design-conformance CI gate exists.
 
-UI work uses the shared `frontend-quality` procedure. Registered controls and family recipes are the default. An authorized redesign may evolve the design language through its token and family-master owners, with evidence for the changed user task; do not bypass that owner with local visual CSS, open-ended style APIs, or runtime style mutations. Golden regeneration (`GOLDEN_REGEN=1`) is an intentional expectation update, never the checking gate: review the changed expectations, then rerun comparison mode. Preserve the protected behavior when updating an obsolete expectation. `source_chip.py` and `workspace_styles.py` are existing surface-specific authorities whose shared semantics must remain aligned even where geometry differs. Material frontend work requires before/after browser evidence for the affected task and an explicit note for any unverified state.
+Load `src/ui/skills/counterread-design/SKILL.md` (alongside `frontend-quality`) for any task that creates or modifies rendered HTML, CSS, panels, or report layouts. Compose the shared tokens and `.k-*` primitives without shadowing them; keep layout CSS local to each surface rather than adding one-off dimensions to `src/ui/tokens.py`. Golden regeneration (`GOLDEN_REGEN=1`) is an intentional expectation update, never the checking gate: review the changed expectations, then rerun comparison mode. Material frontend changes require browser verification of the affected task and an explicit note for any unverified state.
 
 ## Tests and merge gates
 
