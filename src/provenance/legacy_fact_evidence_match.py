@@ -228,7 +228,7 @@ class LegacyFactEvidenceMatchRevision(BaseModel):
     fact_row_id: int = Field(gt=0)
     issuer_id: str = Field(min_length=1, max_length=128)
     revision: int = Field(gt=0)
-    fact_payload: FactPayloadV1
+    fact_payload: FactPayloadV1 | None = None
     fact_payload_fingerprint_sha256: str | None = None
     original_locator: OriginalFactLocator | None = None
     original_locator_sha256: str | None = None
@@ -239,7 +239,7 @@ class LegacyFactEvidenceMatchRevision(BaseModel):
     binding_scope_content_sha256: str
     evidence_node_id: str = Field(min_length=1, max_length=128)
     matched_entry_sha256: str | None = None
-    candidate_manifest: CompanyFactsCandidateManifestV1
+    candidate_manifest: CompanyFactsCandidateManifestV1 | None = None
     candidate_manifest_sha256: str | None = None
     candidate_count: int | None = Field(default=None, ge=0)
     matched_candidate_count: int = Field(ge=0)
@@ -263,6 +263,7 @@ class LegacyFactEvidenceMatchRevision(BaseModel):
         min_length=1,
         max_length=128,
     )
+    compacted_at: datetime | None = None
 
     _fact_sha = field_validator("fact_payload_fingerprint_sha256")(_optional_sha256)
     _original_sha = field_validator("original_locator_sha256")(_optional_sha256)
@@ -274,36 +275,53 @@ class LegacyFactEvidenceMatchRevision(BaseModel):
 
     @model_validator(mode="after")
     def _validate_revision(self) -> Self:
-        self._set_or_check_digest(
-            "fact_payload_fingerprint_sha256",
-            self.fact_payload.canonical_sha256,
-        )
-        self._validate_optional_locator(
-            "original_locator_sha256",
-            self.original_locator,
-        )
-        payload_locator = self.fact_payload.locator
-        if (None if payload_locator is None else payload_locator.canonical_json) != (
-            None if self.original_locator is None else self.original_locator.canonical_json
-        ):
-            raise ValueError("original locator must exactly match the fact payload locator")
+        is_compacted = self.compacted_at is not None
+        if is_compacted and self.outcome != "accepted":
+            raise ValueError("only accepted legacy fact match revisions may be compacted")
+        if self.fact_payload is None:
+            if not is_compacted or self.fact_payload_fingerprint_sha256 is None:
+                raise ValueError("fact_payload is required on uncompacted match revisions")
+        else:
+            self._set_or_check_digest(
+                "fact_payload_fingerprint_sha256",
+                self.fact_payload.canonical_sha256,
+            )
+            payload_locator = self.fact_payload.locator
+            if not (is_compacted and self.original_locator is None) and (
+                None if payload_locator is None else payload_locator.canonical_json
+            ) != (None if self.original_locator is None else self.original_locator.canonical_json):
+                raise ValueError("original locator must exactly match the fact payload locator")
+        if not (is_compacted and self.original_locator is None):
+            self._validate_optional_locator(
+                "original_locator_sha256",
+                self.original_locator,
+            )
         self._validate_optional_locator(
             "relocated_locator_sha256",
             self.relocated_locator,
         )
-        self._set_or_check_digest(
-            "candidate_manifest_sha256",
-            self.candidate_manifest.canonical_sha256,
-        )
-        expected_candidate_count = len(self.candidate_manifest.candidates)
-        if self.candidate_count is None:
-            object.__setattr__(
-                self,
-                "candidate_count",
-                expected_candidate_count,
+        if self.candidate_manifest is None:
+            if (
+                not is_compacted
+                or self.candidate_manifest_sha256 is None
+                or self.candidate_count is None
+            ):
+                raise ValueError("candidate_manifest is required on uncompacted match revisions")
+            expected_candidate_count = self.candidate_count
+        else:
+            self._set_or_check_digest(
+                "candidate_manifest_sha256",
+                self.candidate_manifest.canonical_sha256,
             )
-        elif self.candidate_count != expected_candidate_count:
-            raise ValueError("candidate_count must equal the typed candidate manifest")
+            expected_candidate_count = len(self.candidate_manifest.candidates)
+            if self.candidate_count is None:
+                object.__setattr__(
+                    self,
+                    "candidate_count",
+                    expected_candidate_count,
+                )
+            elif self.candidate_count != expected_candidate_count:
+                raise ValueError("candidate_count must equal the typed candidate manifest")
         if self.matched_candidate_count > expected_candidate_count:
             raise ValueError("matched_candidate_count exceeds candidate_count")
         if (self.revision == 1) != (self.supersedes_match_revision_id is None):
@@ -324,15 +342,20 @@ class LegacyFactEvidenceMatchRevision(BaseModel):
         )
         unique_candidate = expected_candidate_count > 0 and self.matched_candidate_count == 1
         candidate_matches = (
-            self.matched_entry_sha256,
-            (None if self.relocated_locator is None else self.relocated_locator.canonical_json),
-        ) in {
-            (
-                candidate.entry_sha256,
-                candidate.relocated_locator.canonical_json,
+            True
+            if self.candidate_manifest is None
+            else (
+                self.matched_entry_sha256,
+                (None if self.relocated_locator is None else self.relocated_locator.canonical_json),
             )
-            for candidate in self.candidate_manifest.candidates
-        }
+            in {
+                (
+                    candidate.entry_sha256,
+                    candidate.relocated_locator.canonical_json,
+                )
+                for candidate in self.candidate_manifest.candidates
+            }
+        )
         if self.outcome == "accepted" and not (
             all_pass and complete_match and unique_candidate and candidate_matches
         ):
@@ -468,6 +491,12 @@ class LegacyFactEvidenceMatchLedger:
         record: LegacyFactEvidenceMatchRevision,
     ) -> PersistResult:
         validated = LegacyFactEvidenceMatchRevision.model_validate(record.model_dump())
+        if (
+            validated.compacted_at is not None
+            or validated.fact_payload is None
+            or validated.candidate_manifest is None
+        ):
+            raise ValueError("cannot persist a compacted legacy fact match revision")
         current_payload = self._read_fact_payload(
             validated.fact_table,
             validated.fact_row_id,
@@ -498,6 +527,12 @@ class LegacyFactEvidenceMatchLedger:
     def _values(
         record: LegacyFactEvidenceMatchRevision,
     ) -> tuple[object, ...]:
+        if (
+            record.compacted_at is not None
+            or record.fact_payload is None
+            or record.candidate_manifest is None
+        ):
+            raise ValueError("cannot persist a compacted legacy fact match revision")
         return (
             record.match_revision_id,
             record.idempotency_key,

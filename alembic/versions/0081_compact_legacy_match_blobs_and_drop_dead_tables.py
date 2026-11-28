@@ -293,7 +293,7 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    raise NotImplementedError(
-        "0081_compact_legacy_match_blobs_and_drop_dead_tables retires empty tables and "
-        "adds compaction support; restore a pre-migration snapshot to roll back."
+    raise RuntimeError(
+        "0081_compact_legacy_match_blobs_and_drop_dead_tables is irreversible once "
+        "dead tables are retired. Restore a reviewed predecessor database snapshot."
     )
