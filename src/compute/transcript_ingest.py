@@ -235,11 +235,15 @@ def _normalize_speaker(name: str) -> str:
     return normalized
 
 
-# Per-ticker whitelist of valid speakers. Tickers whose transcripts mention
-# product names ("Wix Payments", "AI Mode", "YouTube Music") in capital-word
-# form get false-positive speaker matches; restricting to the actual on-call
-# executives cuts the noise. "Operator" is always allowed (distinct regex).
-# Tickers absent from this map: no filter; all detected names accepted.
+# Per-ticker whitelist of valid bare speaker headers (no structured title/firm
+# metadata). Tickers whose legacy transcripts mention product names
+# ("Wix Payments", "AI Mode", "YouTube Music") on their own line in capital-word
+# form get false-positive speaker matches; restricting bare metadata-free
+# headers to the known on-call executives cuts the noise. Validated structured
+# `Name, Title` / `Name, Analyst, Firm` headers bypass this whitelist so CFOs,
+# new executives, and sell-side analysts always segment cleanly. "Operator" is
+# always allowed (distinct regex). Tickers absent from this map: no filter; all
+# detected names accepted.
 _KNOWN_SPEAKERS: dict[str, frozenset[str]] = {
     "WIX": frozenset(
         {
@@ -253,7 +257,7 @@ _KNOWN_SPEAKERS: dict[str, frozenset[str]] = {
     "GOOG": frozenset(
         {
             "Sundar Pichai",
-            "Anant Ashkenazi",
+            "Anat Ashkenazi",
             "Philipp Schindler",
             "Ruth Porat",
             "Jim Friedland",
@@ -263,7 +267,7 @@ _KNOWN_SPEAKERS: dict[str, frozenset[str]] = {
 
 
 def known_speakers_for(ticker: str) -> frozenset[str] | None:
-    """Return the whitelist of valid speakers for ticker, or None if unrestricted."""
+    """Return the bare-header speaker whitelist for ticker, or None if unrestricted."""
     return _KNOWN_SPEAKERS.get(ticker.upper())
 
 
@@ -288,9 +292,12 @@ def segment_by_speaker(
 ) -> list[SpeakerTurn]:
     """Split text into speaker turns; falls back to one anonymous turn if no speakers detected.
 
-    If `known_speakers` is provided, regex matches whose normalized name is not
-    in the set are dropped (their text merges into the prior turn). "Operator"
-    is always retained regardless of the whitelist.
+    If `known_speakers` is provided, bare metadata-free speaker headers whose
+    normalized name is not in the set are dropped (their text merges into the
+    prior turn). Headers with validated structured title/firm metadata (e.g.,
+    `Name, Title` or `Name, Analyst, Firm`) bypass `known_speakers` because
+    product names do not carry speaker metadata. "Operator" is always retained
+    regardless of the whitelist.
     """
     matches: list[_SpeakerMatch] = []
     for m in _OPERATOR_RE.finditer(text):
@@ -303,13 +310,19 @@ def segment_by_speaker(
             )
         )
     for m in _SPEAKER_RE.finditer(text):
-        if not _valid_speaker_meta(m.group("meta")):
+        meta = m.group("meta")
+        if not _valid_speaker_meta(meta):
             continue
         ns = m.start("name")
         if any(sm.name_start == ns for sm in matches):
             continue
+        has_structured_meta = bool((meta or "").strip())
         candidate = _normalize_speaker(m.group("name"))
-        if known_speakers is not None and candidate not in known_speakers:
+        if (
+            not has_structured_meta
+            and known_speakers is not None
+            and candidate not in known_speakers
+        ):
             continue
         matches.append(
             _SpeakerMatch(
