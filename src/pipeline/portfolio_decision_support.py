@@ -15,9 +15,9 @@ import portfolio_risk_snapshot_store as risk_store
 import wealth_context_store
 from allocation.concentration import classify_zone
 from owner_profile.store import list_facts
-from pipeline.portfolio_styles import allocation_css
 from portfolio_weights import read_materialized_weights, read_materialized_weights_as_of
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import allocation_css
 from ui.controls import ticker_label
 from ui.time import stamp_html
 

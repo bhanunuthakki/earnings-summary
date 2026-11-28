@@ -19,7 +19,7 @@ if TYPE_CHECKING:
     from synthesis.reconcile import ReconcileItem
 
 from identity import DEFAULT_USER_ID
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.controls import ticker_label
 from ui.panel import panel_section
 from ui.prose import render_prose

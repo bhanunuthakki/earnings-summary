@@ -23,17 +23,17 @@ from db_paths import configured_db_path
 from pipeline.analysis_log import AnalysisLog, build_analysis_log
 from pipeline.artifact_inventory import Artifact, build_artifact_inventory
 from pipeline.freshness import freshness_verdict
-from pipeline.work_os_styles import (
+from pipeline.you_said import render_you_said_strip_for_path
+from provenance.selection import selected_transcripts_relation
+from report.renderers.numfmt import fmt_reltime
+from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import (
     TCC_COMBO_STYLE,
     TCC_DISCLOSURE_STYLE,
     TCC_DRAWER_STYLE,
     TCC_QUICK_NOTE_STYLE,
     TCC_YOU_SAID_STYLE,
 )
-from pipeline.you_said import render_you_said_strip_for_path
-from provenance.selection import selected_transcripts_relation
-from report.renderers.numfmt import fmt_reltime
-from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui.controls import pill_tone_class, thesis_status_tone
 from ui.prose import render_prose
 from ui.time import stamp_html

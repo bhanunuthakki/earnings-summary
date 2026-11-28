@@ -15,7 +15,6 @@ from models.companies import ListType
 from pipeline.fmp_operations_view import FmpOperationalDetails, read_fmp_operational_details
 from pipeline.fmp_recovery import ContainmentReason, ExecutionMode, OutcomeCode
 from pipeline.ir_approval_panel import read_ir_approval_review, render_ir_approval_panel
-from pipeline.operations_styles import OPERATIONS_STYLE
 from pipeline.sec_operations_view import (
     SecCoverageSummaryView,
     read_sec_coverage_state,
@@ -33,6 +32,7 @@ from pipeline.source_policy import (
     mode_for_role,
 )
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import OPERATIONS_STYLE
 
 Tone = Literal["ok", "warn", "bad"]
 

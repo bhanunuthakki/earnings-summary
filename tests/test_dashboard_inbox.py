@@ -14,14 +14,15 @@ import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import pytest
 from alembic.config import Config
 
 from alerts import apply_action, dismiss_alert, fire_alert, get_action, queue_action
-from dashboard._styles import INBOX_CSS
 from dashboard.inbox import INBOX_JS, InboxItem, collect_inbox, render_inbox_stream
 from identity import DEFAULT_USER_ID
+from ui.app_styles import INBOX_CSS
 from user_state.ledger import append_entry
 from user_state.notes import create_note
 
@@ -533,15 +534,19 @@ def test_plain_note_gets_a_dismiss_chip_but_ledger_does_not(db_path: Path) -> No
 
 
 def test_quick_actions_use_ordinary_post_forms() -> None:
-    from dashboard.inbox import _btn_approve, _btn_dismiss_alert, _btn_dismiss_note
+    import dashboard.inbox as inbox_mod
 
-    dis_alert = _btn_dismiss_alert(7)
+    btn_approve = cast(Callable[[int], str], getattr(inbox_mod, "_btn_approve"))
+    btn_dismiss_alert = cast(Callable[[int], str], getattr(inbox_mod, "_btn_dismiss_alert"))
+    btn_dismiss_note = cast(Callable[[int], str], getattr(inbox_mod, "_btn_dismiss_note"))
+
+    dis_alert = btn_dismiss_alert(7)
     assert '<form method="post" action="/approve"' in dis_alert
     assert 'name="alert_id" value="7"' in dis_alert
     assert 'name="dismiss" value="1"' in dis_alert
-    dis_note = _btn_dismiss_note(9)
+    dis_note = btn_dismiss_note(9)
     assert '<form method="post" action="/api/notes/9/archive"' in dis_note
-    approve = _btn_approve(5)
+    approve = btn_approve(5)
     assert '<form method="post" action="/approve"' in approve
     assert 'name="action_id" value="5"' in approve
     for html in (dis_alert, dis_note, approve):

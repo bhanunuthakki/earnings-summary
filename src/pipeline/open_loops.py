@@ -6,7 +6,7 @@ import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
 
-from pipeline.analysis_styles import ANALYSIS_STYLE
+from ui.app_styles import ANALYSIS_STYLE
 from user_state._db import open_read_conn
 
 # Doorways are PANEL hashes — the shell router treats unknown hashes as panel

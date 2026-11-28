@@ -24,7 +24,7 @@ from pathlib import Path
 from attribution import PositionAttribution, build_position_attribution
 from identity import DEFAULT_USER_ID
 from integrations.portfolio_tracker_client import PositionAlphaRow, fetch_portfolio_analytics
-from pipeline.analysis_styles import ANALYSIS_STYLE
+from ui.app_styles import ANALYSIS_STYLE
 from ui.panel import panel_section
 
 

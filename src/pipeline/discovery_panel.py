@@ -38,7 +38,7 @@ from discovery.scoring import score_evidence_line
 from discovery.sources import SourceRow, list_sources
 from discovery.store import CANDIDATE_STATUSES, CandidateRow, list_candidates
 from identity import DEFAULT_USER_ID
-from pipeline.operations_styles import DISCOVERY_STYLE as _PANEL_STYLE
+from ui.app_styles import DISCOVERY_STYLE as _PANEL_STYLE
 from ui.controls import panel_toolbar, ticker_label
 
 _STATUS_FILTERS: tuple[str, ...] = ("live", *CANDIDATE_STATUSES)

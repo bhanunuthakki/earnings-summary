@@ -1,108 +1,18 @@
-"""Shared control kit — the one way to draw inputs, buttons, chips, tickers.
+"""Shared control kit — canonical styles and helpers for Counterread UI primitives.
 
-Why this exists (UI polish v3, 2026-06-11): the surfaces grew ~10 independent
-``select``/``input`` stylings (every one keeping the native OS dropdown look),
-six button treatments (solid accent / accent-soft / outline / ghost / link /
-unstyled), a chip zoo spanning five corner radii and four font sizes, and
-"ticker + company name" rendered as one undifferentiated string in pickers,
-headers, and palette rows. This module is the component layer over
-:mod:`ui.tokens`: tokens own the values, this owns the controls.
+``controls_css(default)`` composes directly after :func:`ui.tokens.palette_css`:
 
-Composition contract — ``controls_css(default)`` rides immediately after
-:func:`ui.tokens.palette_css` in every page-level ``<style>``:
-
-* element BASELINE for form controls (select/input/textarea), plus the
-  program-wide Searchable Single-Select. ``controls_js()`` retains each
-  single ``<select>`` as the hidden typed/form-value carrier and draws one
-  app-owned trigger + listbox over it. Surfaces add layout only and never
-  skin a dropdown or expose an OS-native popup.
-* ``.k-btn`` + ``.k-btn-primary`` / ``.k-btn-quiet`` / ``.k-btn-danger`` —
-  the WHOLE button hierarchy. One solid-accent primary per view, quiet for
-  everything else, danger only for destructive actions.
-* ``.k-chip`` (+ tone modifiers, + ``.k-chip-btn`` for clickable filters, +
-  ``.k-chip-tab`` for a section-nav/pane-switcher chip whose ``.is-on`` state
-  is a 2px accent underline instead of a border recolor) — the one badge/chip
-  shape: radius-full, caption type, uppercase.
-* ``.k-tick`` — the canonical ticker label: mono ticker + regular-weight
-  muted company name, ellipsis-truncated with the full name in ``title``.
-  Use :func:`ticker_label`; never concatenate ``f"{ticker} · {name}"`` again.
-* ``.k-menu`` — the shared popover-list surface (combobox results, palette
-  rows): one elevation (``--shadow-pop``), one hover treatment.
-* ``.k-label`` — the uppercase field/section caption.
-* ``.k-pill`` (+ ``-ok/-warn/-bad/-accent``) — the one FILLED status/score
-  badge: a soft ``color-mix`` status fill + token ink. THE replacement for the
-  per-panel raw-hex pill systems (``.ev-score-*``, ``.badge.b-*``, the
-  calib/cockpit/memo tone pairs); never freehand a bg/fg hex pair again.
-  (``.k-chip`` is the *outline* tag/filter chip; ``.k-pill`` is the *filled*
-  status pill — a neutral pill is just ``.k-pill`` with no tone modifier, so the
-  old ``.p-pill`` was folded in.)
-* ``.k-card`` (+ ``-dense`` / ``-stack``) and ``.k-card-title`` /
-  ``.k-card-row-title`` / ``.k-card-meta`` — the one responsive card geometry
-  and ordinary content hierarchy. Metric cards keep the separate ``stat-*``
-  roles; cards never set a fixed height.
-* ``.k-well`` (+ ``-ok/-warn/-bad/-accent``) — the soft-filled BLOCK sibling of
-  ``.k-pill`` for KPI cards / callouts / tone rows: same ``color-mix`` family,
-  box radius.
-* ``.k-drawer`` — the slide-drawer geometry modifier for ``.k-overlay``;
-  compose both classes so the overlay substrate keeps owning dismissal and the
-  drawer adds the sanctioned drawer radius/elevation.
-* ``.k-grid-shell`` / ``.k-grid-single`` / ``.k-grid-split-rail`` /
-  ``.k-grid-matrix`` plus the existing ``.card-grid-*`` family — the five
-  registered horizontal grid archetypes. Surfaces add placement and gaps only.
-* ``.k-dot`` (+ ``-ok/-warn/-bad/-muted``) — the one filled circular STATUS dot
-  (freshness ticks, cron run-marks, system-status marks). Fill is
-  ``currentColor``, so a tone modifier only sets ``color``; the master owns its
-  diameter and a surface adds layout only. THE replacement for the four
-  duplicated dot-tone systems (``.dot-*`` / ``.fdot-*`` / ``.ch-dot-*`` /
-  ``.cc-system-dot-*``).
-* ``.k-num-pos`` / ``.k-num-neg`` — the one green/red NUMBER-text tone (P&L
-  cells, deltas, alpha) → ``--ok`` / ``--bad``. THE dashboard/pipeline home for
-  the positive/negative numeric color that surfaces duplicated as ``td.pos`` /
-  ``.sk-val.pos`` etc. Status green/red only; the report's ``.pos``
-  accent-wayfinding (``--accent``/``--muted``) is a separate, LOCAL concern and
-  deliberately stays out of the kit.
-* ``.k-empty`` + :func:`k_empty` — the ONE empty/degraded-state primitive
-  (design_language D4, surface_density_jit_redesign.md): a muted narrative
-  line plus the optional doorway chip that fills it. Replaces the seven
-  bespoke empty-state classes (``.cc-empty`` / ``.dj-empty`` / ``.diet-empty``
-  / ``.dq-empty`` / ``.jr-empty`` / ``.ask-dock-empty`` / ad hoc ``.muted``
-  paragraphs) each surface reinvented on its own. The caller translates any
-  engineering diagnostic into owner vocabulary BEFORE calling this — the
-  primitive draws the line, it doesn't write it (see
-  ``positioning_panel``'s ``pos-degraded`` block for the "receipt" pattern:
-  owner-language line up front, raw diagnostic one click away in a details
-  peek).
-* ``.k-scrim`` + ``.k-overlay`` — the one transient-surface primitive (Law 3):
-  a neutral scrim + an elevated, radiused, motion-on-open panel. ``CCOverlay``
-  (S4) wires dismissal (close + Esc + scrim click-out + focus trap) on top; kit
-  owns the look + open motion.
-* ``.k-toolbar`` + :func:`panel_toolbar` — the ONE operating band a panel gets
-  (design_language §6.1): title left, filters + actions on the same flex row.
-  :func:`panel_section_title` emits (or, when the nav owns the title, suppresses)
-  the panel's ``<h2>`` so an in-shell single-sub-tab panel never re-prints its
-  section name. ``panel_toolbar(sticky=True)`` adds ``.k-toolbar-sticky``
-  (owner directive 2026-08-02): pins the band below the shell topbar
-  (``var(--header-height)``) with a background + hairline, for section-nav /
-  chip-tab bands only — ``.k-chip-tabs-sticky`` is the same treatment for a
-  bare chip row with no toolbar wrapper (the Health console's pane switcher).
-* ``.prose`` (+ its ``h3``-``h6`` / ``p`` / ``ul`` / ``li`` / ``strong`` /
-  ``em`` / ``code`` / ``hr`` / ``table`` descendants) — the shared container for
-  :func:`ui.prose.render_prose` output (design_language §9): ONE token-only
-  treatment for every stored analyst/LLM body / note / memo. Headings start at
-  ``<h3>`` (the panel owns the ``<h2>`` above); a surface adds only the
-  wrapper's padding/width and never re-skins the rendered children.
-* ``.k-prov*`` + :func:`prov_row` / :func:`prov_drawer` / :func:`prov_case` /
-  :func:`prov_severity_tick` / :func:`prov_action` — the ONE render boundary for
-  any data-quality row (design_language §10; Law "provenance is actionable"):
-  a severity tick + relative stamp + drill-down + ≥1 inline action. Severity
-  tone resolves through the LIVE :class:`models.validation.Severity` enum
-  (:func:`prov_severity_tone`), so the report Sources tab, the System Validation
-  panel and the freshness peek can't drift into the shipped bug where a ``halt``
-  rendered muted grey. ``test_provenance_severity_contract`` guards the map.
+* Form-control baseline + searchable single-select runtime (``controls_js()``).
+* Buttons: ``.k-btn`` + ``.k-btn-primary`` / ``.k-btn-quiet`` / ``.k-btn-danger`` / ``.k-btn-sm``.
+* Status & tags: ``.k-pill`` (filled status), ``.k-chip`` (outline tag/filter/tab), ``.k-dot``,
+  ``.k-num-pos`` / ``.k-num-neg``, ``.k-label``.
+* Containers & layout: ``.k-card``, ``.k-well``, ``.k-toolbar``, ``.k-overlay`` / ``.k-scrim``,
+  ``.k-menu``, ``.prose``, document layout (``.k-doc*``), and provenance rows (``.k-prov*``).
+* Helpers: :func:`ticker_label`, :func:`k_empty`, :func:`panel_toolbar`,
+  :func:`panel_section_title`, :func:`icon_svg`, :func:`fact_anchor_attrs`, and ``prov_*``.
 
 Like ``palette_css``, the output contains literal CSS braces: surfaces that
-splice it into ``str.format`` templates must brace-double it the same way
-they already do for the palette block.
+splice it into ``str.format`` templates must brace-double it first.
 """
 
 from __future__ import annotations
@@ -205,7 +115,7 @@ _CONTROLS_BODY = """
 /* ---- Work OS application chrome: one sidebar, nav item, and icon family ---- */
 .k-sidebar {
   width: var(--sidebar-width); background: var(--surface);
-  border-right: var(--bw-thin) solid var(--border);
+  border-right: 1px solid var(--border);
 }
 .k-icon { width: var(--icon-size); height: var(--icon-size); flex: none; }
 .k-icon-btn {
@@ -311,7 +221,7 @@ input, textarea, select, [contenteditable] { caret-color: var(--accent); }
   display: inline-flex; align-items: center; gap: 6px;
   font: inherit; font-size: var(--fs-body); font-weight: 600; line-height: 1.3;
   border-radius: var(--radius); padding: 6px 14px; cursor: pointer;
-  border: var(--bw-thin) solid transparent; background: transparent; color: var(--fg);
+  border: 1px solid transparent; background: transparent; color: var(--fg);
   white-space: nowrap;
   transition: color var(--transition), border-color var(--transition),
     background var(--transition);
@@ -338,7 +248,7 @@ input, textarea, select, [contenteditable] { caret-color: var(--accent); }
   font-size: var(--fs-caption); font-weight: 600; line-height: 1.5;
   text-transform: uppercase; letter-spacing: 0.05em;
   border-radius: var(--radius-full); padding: 1px 8px;
-  border: var(--bw-thin) solid var(--border); color: var(--muted); background: transparent;
+  border: 1px solid var(--border); color: var(--muted); background: transparent;
   white-space: nowrap;
 }
 .k-chip-ok   { color: var(--ok);   border-color: color-mix(in srgb, var(--ok) 45%, transparent); }
@@ -375,8 +285,8 @@ button.k-chip.is-on, .k-chip-btn.is-on { color: var(--accent); border-color: var
 a.k-tick-sym:hover { color: var(--accent); }
 .k-tick-name { font-family: var(--sans); font-weight: 400; font-size: var(--fs-caption);
   color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
-  max-width: var(--ticker-name-width); }
-.k-tick-wide .k-tick-name { max-width: var(--ticker-name-wide-width); }
+  max-width: 20ch; }
+.k-tick-wide .k-tick-name { max-width: 36ch; }
 
 /* ---- shared popover list (combobox results, palette rows) ---- */
 .k-menu { margin: 0; padding: 4px 0; list-style: none;
@@ -396,7 +306,7 @@ a.k-tick-sym:hover { color: var(--accent); }
 .k-select-shell > .k-select-trigger {
   inline-size: 100%; min-inline-size: 0; min-block-size: var(--icon-button-size);
   display: inline-flex; align-items: center; justify-content: space-between; gap: var(--sp-3);
-  border: var(--bw-thin) solid var(--border); border-radius: var(--radius);
+  border: 1px solid var(--border); border-radius: var(--radius);
   padding: 6px 28px 6px 10px; color: var(--fg); background-color: transparent;
   background-image: var(--k-chevron); background-repeat: no-repeat;
   background-position: right 9px center; background-size: 14px;
@@ -411,10 +321,10 @@ a.k-tick-sym:hover { color: var(--accent); }
 .k-select-trigger-label { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .k-select-shell > .k-select-menu {
   position: absolute; z-index: var(--z-popover); inset-block-start: calc(100% + var(--sp-1));
-  inset-inline-start: 0; min-inline-size: max(100%, var(--grid-card-sm));
-  max-inline-size: min(var(--grid-card-lg), calc(100vw - var(--sp-6)));
+  inset-inline-start: 0; min-inline-size: max(100%, 240px);
+  max-inline-size: min(340px, calc(100vw - var(--sp-6)));
   max-block-size: min(320px, 48vh); overflow-y: auto; margin: 0; padding: var(--sp-1);
-  list-style: none; background: var(--surface); border: var(--bw-thin) solid var(--border-2);
+  list-style: none; background: var(--surface); border: 1px solid var(--border-2);
   border-radius: var(--radius); box-shadow: var(--shadow-pop);
 }
 .k-select-menu[hidden] { display: none !important; }
@@ -505,7 +415,7 @@ a.k-tick-sym:hover { color: var(--accent); }
    class colors a bg circle here and — where a surface still needs a neutral or
    bespoke shade — takes any local `color`. Diameter comes from the one
    master-owned dot token; surfaces add layout only. ---- */
-.k-dot { display: inline-block; width: var(--dot-size); height: var(--dot-size);
+.k-dot { display: inline-block; width: 6px; height: 6px;
   border-radius: var(--radius-full); background: currentColor; vertical-align: middle; }
 .k-dot-ok    { color: var(--ok); }
 .k-dot-warn  { color: var(--warn); }
@@ -536,9 +446,9 @@ a.k-tick-sym:hover { color: var(--accent); }
 .k-scrim { position: fixed; inset: 0; background: var(--scrim);
   z-index: 40; animation: k-overlay-fade var(--transition); }
 .k-overlay { position: fixed; z-index: 41; background: var(--surface);
-  border: var(--bw-thin) solid var(--border); border-radius: var(--radius);
+  border: 1px solid var(--border); border-radius: var(--radius);
   box-shadow: var(--shadow-pop); animation: k-overlay-rise var(--transition); }
-.k-overlay.k-drawer { border-radius: var(--radius-drawer); box-shadow: var(--shadow-drawer); }
+.k-overlay.k-drawer { border-radius: var(--radius); box-shadow: var(--shadow-drawer); }
 .k-scrim[hidden], .k-overlay[hidden] { display: none; }
 @keyframes k-overlay-fade { from { opacity: 0; } to { opacity: 1; } }
 @keyframes k-overlay-rise { from { transform: translateY(6px); opacity: 0; }
@@ -639,7 +549,7 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
    prose in every annotated section. Prose is capped independently so a
    full-bleed section does not run to a 100ch line. */
 .k-doc {
-  max-width: calc(var(--reading-measure) + var(--note-rail-width) + var(--sp-5)); }
+  max-width: calc(var(--reading-measure) + 13.5rem + var(--sp-5)); }
 .k-doc .prose { max-width: var(--reading-measure); }
 /* A document that inherits its host's width. The workspace report owns its own
    page width (--pad-x) and spans wide financial tables, so it takes the
@@ -647,7 +557,7 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
    without the outer clamp. Everything else about .k-doc still applies. */
 .k-doc-fluid { max-width: none; }
 .k-doc-row { display: grid;
-  grid-template-columns: minmax(0, 1fr) var(--note-rail-width);
+  grid-template-columns: minmax(0, 1fr) 13.5rem;
   gap: 0 var(--sp-5); align-items: start; }
 
 /* Masthead: identity + stamps over one rule, with the mark as a short accent
@@ -753,8 +663,8 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 /* ---- card surface + compact content roles: one geometry, no fixed height ---- */
 .k-card {
   min-width: 0; padding: var(--sp-3); overflow: hidden; user-select: text;
-  background: var(--surface); border: var(--bw-thin) solid var(--border);
-  border-radius: var(--radius-card); box-shadow: var(--shadow-card);
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); box-shadow: var(--shadow-card);
 }
 .k-card-dense { padding: var(--sp-2) var(--sp-3); }
 .k-card-stack { display: flex; flex-direction: column; gap: var(--sp-3); }
@@ -770,19 +680,19 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 .k-card-row-title { margin: 0; font-size: var(--fs-body); font-weight: 600; color: var(--fg); }
 .k-card-meta { margin: 0; font-size: var(--fs-caption); color: var(--muted); }
 .k-stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.k-stat-cell { min-width: 0; padding: var(--sp-3); border-inline-start: var(--bw-thin) solid var(--hairline); }
+.k-stat-cell { min-width: 0; padding: var(--sp-3); border-inline-start: 1px solid var(--hairline); }
 .k-stat-cell:first-child { border-inline-start: 0; }
 .k-section-head { display: flex; align-items: baseline; justify-content: space-between;
   gap: var(--sp-3); min-width: 0; }
 .k-section-title { margin: 0; font-size: var(--fs-title); font-weight: 600; color: var(--fg); }
 .k-section-meta { margin: 0; font-size: var(--fs-caption); color: var(--muted); }
 .k-table-shell { min-width: 0; overflow: hidden; background: var(--surface);
-  border: var(--bw-thin) solid var(--border); border-radius: var(--radius-card);
+  border: 1px solid var(--border); border-radius: var(--radius);
   box-shadow: var(--shadow-card); }
 @media (max-width: 47.5rem) {
   .k-stat-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .k-stat-cell:nth-child(odd) { border-inline-start: 0; }
-  .k-stat-cell:nth-child(n + 3) { border-block-start: var(--bw-thin) solid var(--hairline); }
+  .k-stat-cell:nth-child(n + 3) { border-block-start: 1px solid var(--hairline); }
   .k-card-head, .k-section-head { align-items: stretch; flex-direction: column; }
 }
 /* ---- Work OS Card Animations & Zero-Layout-Pop Dismissal ---- */
@@ -790,12 +700,12 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
   transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms ease;
 }
 .k-card-interactive:hover {
-  transform: translateY(var(--lift-md));
+  transform: translateY(-2px);
   box-shadow: var(--shadow-card-hover);
   border-color: var(--border-2);
 }
 .card-dismissing {
-  transform: scale(0.97) translateY(var(--lift-md)) !important;
+  transform: scale(0.97) translateY(-2px) !important;
   opacity: 0 !important;
   max-height: 0 !important;
   padding-top: 0 !important;
@@ -807,41 +717,39 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 
 /* ---- Card Grid Layouts ---- */
 .k-grid-shell, .k-grid-single { display: grid; grid-template-columns: minmax(0, 1fr); }
-.k-grid-split-rail { display: grid; grid-template-columns: minmax(0, 1fr) var(--rail-sm); }
-.k-grid-split-rail-lg { display: grid; grid-template-columns: minmax(0, 1fr) var(--rail-lg); }
+.k-grid-split-rail { display: grid; grid-template-columns: minmax(0, 1fr) 360px; }
+.k-grid-split-rail-lg { display: grid; grid-template-columns: minmax(0, 1fr) 400px; }
 .k-grid-matrix { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.card-grid-action { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--grid-card-lg), 1fr)); gap: var(--sp-4); }
-.card-grid-stat { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--grid-card-sm), 1fr)); gap: var(--sp-4); }
-.card-grid-risk { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--grid-card-md), 1fr)); gap: var(--sp-4); }
+.card-grid-action { display: grid; grid-template-columns: repeat(auto-fit, minmax(340px, 1fr)); gap: var(--sp-4); }
+.card-grid-stat { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: var(--sp-4); }
+.card-grid-risk { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--sp-4); }
 
 /* ---- Performance & Stat Numbers ---- */
 .stat-heading { font-size: var(--fs-caption); color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
-.stat-number { font-family: var(--mono); font-size: var(--fs-stat); font-weight: 600; margin-top: var(--sp-1); font-feature-settings: 'tnum', 'zero'; }
+.stat-number { font-family: var(--mono); font-size: var(--fs-display); font-weight: 600; margin-top: var(--sp-1); font-feature-settings: 'tnum', 'zero'; }
 .stat-subtext { font-size: var(--fs-caption); color: var(--muted); margin-top: var(--sp-1); }
 
 /* ---- Time Horizon Picker ---- */
-.picker-container { display: flex; gap: var(--sp-1); background: var(--paper); padding: var(--sp-1); border-radius: var(--radius); border: var(--bw-thin) solid var(--border); }
+.picker-container { display: flex; gap: var(--sp-1); background: var(--paper); padding: var(--sp-1); border-radius: var(--radius); border: 1px solid var(--border); }
 .picker-btn { padding: var(--sp-1) var(--sp-2); font-size: var(--fs-caption); }
 
 /* ---- Relative Performance Bar Comparator ---- */
-.perf-bar-track { background: var(--paper); height: var(--bar-track-height); border-radius: var(--radius-full); overflow: hidden; display: flex; margin-top: var(--sp-2); }
+.perf-bar-track { background: var(--paper); height: 8px; border-radius: var(--radius-full); overflow: hidden; display: flex; margin-top: var(--sp-2); }
 .perf-bar-fill { height: 100%; border-radius: var(--radius-full); transition: width 400ms cubic-bezier(0.16, 1, 0.3, 1); }
 
 /* ---- Provenance & Drill Handles ---- */
-.drill-handle { border-bottom: var(--bw-thin) dotted var(--accent); color: var(--fg); cursor: pointer; padding: 0 var(--sp-half); border-radius: var(--radius-sm); transition: color var(--transition), background-color var(--transition); }
+.drill-handle { border-bottom: 1px dotted var(--accent); color: var(--fg); cursor: pointer; padding: 0 var(--sp-half); border-radius: var(--radius-sm); transition: color var(--transition), background-color var(--transition); }
 .drill-handle:hover { color: var(--accent); border-bottom-style: solid; background-color: var(--accent-soft); }
-.src-chip { font-family: var(--mono); font-size: var(--fs-nano); padding: var(--sp-1) var(--sp-1); border-radius: var(--radius-md); background-color: var(--paper); color: var(--muted); border: var(--bw-thin) solid var(--border); text-decoration: none; cursor: pointer; transition: color var(--transition), border-color var(--transition); }
-.src-chip:hover { color: var(--accent); border-color: var(--accent); }
 
 /* ---- Generation 3 Work OS Primitives ---- */
-.k-desk-hero { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3); background: var(--surface); border: var(--bw-thin) solid var(--border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
-.k-say-do-timeline { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); background: var(--surface); border: var(--bw-thin) solid var(--border); border-radius: var(--radius-card); }
-.k-say-do-item { display: grid; grid-template-columns: auto 1fr auto; align-items: baseline; gap: var(--sp-3); padding: var(--sp-2) 0; border-bottom: var(--bw-thin) solid var(--hairline); }
+.k-desk-hero { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); flex-wrap: wrap; padding: var(--sp-3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-card); }
+.k-say-do-timeline { display: flex; flex-direction: column; gap: var(--sp-2); padding: var(--sp-3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
+.k-say-do-item { display: grid; grid-template-columns: auto 1fr auto; align-items: baseline; gap: var(--sp-3); padding: var(--sp-2) 0; border-bottom: 1px solid var(--hairline); }
 .k-say-do-item:last-child { border-bottom: none; }
-.k-matrix-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--grid-card-md), 1fr)); gap: var(--sp-3); }
-.k-action-card { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-3); background: var(--surface); border: var(--bw-thin) solid var(--border); border-radius: var(--radius-card); box-shadow: var(--shadow-card); }
+.k-matrix-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--sp-3); }
+.k-action-card { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-3); padding: var(--sp-3); background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); box-shadow: var(--shadow-card); }
 .desk-stats-strip { display: flex; align-items: center; gap: var(--sp-4); flex-wrap: wrap; }
-.desk-tabs-bar { display: flex; gap: var(--sp-2); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-1); margin: var(--sp-2) 0; }
+.desk-tabs-bar { display: flex; gap: var(--sp-2); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-1); margin: var(--sp-2) 0; }
 """
 
 
@@ -856,17 +764,17 @@ def controls_css(default: str = "paper") -> str:
     if default == "dark":
         head = (
             ":root { color-scheme: dark; "
-            "--k-chevron: " + _CHEVRON_DARK + " /* @kind other */; "
-            "--k-check: " + _CHECK_DARK + " /* @kind other */; }\n"
+            "--k-chevron: " + _CHEVRON_DARK + "; "
+            "--k-check: " + _CHECK_DARK + "; }\n"
         )
     elif default == "paper":
         head = (
             ":root { color-scheme: light; "
-            "--k-chevron: " + _CHEVRON_LIGHT + " /* @kind other */; "
-            "--k-check: " + _CHECK_LIGHT + " /* @kind other */; }\n"
+            "--k-chevron: " + _CHEVRON_LIGHT + "; "
+            "--k-check: " + _CHECK_LIGHT + "; }\n"
             ':root[data-theme="dark"] { color-scheme: dark; '
-            "--k-chevron: " + _CHEVRON_DARK + " /* @kind other */; "
-            "--k-check: " + _CHECK_DARK + " /* @kind other */; }\n"
+            "--k-chevron: " + _CHEVRON_DARK + "; "
+            "--k-check: " + _CHECK_DARK + "; }\n"
         )
     else:
         raise ValueError(f"default must be 'paper' or 'dark', got {default!r}")

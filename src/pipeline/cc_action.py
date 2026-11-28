@@ -38,7 +38,7 @@ unconditionally.
 
 from __future__ import annotations
 
-from pipeline.work_os_styles import CC_ACTION_CSS
+from ui.app_styles import CC_ACTION_CSS
 
 # Beat 1 (.cc-act-leave) is transform+opacity over the standard token; beat 2
 # (.cc-act-collapse) transitions the JS-pinned inline height (auto→0 doesn't

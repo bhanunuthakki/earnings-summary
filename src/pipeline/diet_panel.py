@@ -40,7 +40,6 @@ from urllib.parse import urlsplit
 
 from calendar_clock import calendar_today
 from expected_earnings import last_reported_by_ticker, upcoming_by_ticker
-from pipeline.research_panel_styles import DIET_PANEL_STYLE
 from signals.store import (
     SIGNAL_CONSENSUS_RATING,
     SIGNAL_GENERAL_NEWS,
@@ -50,6 +49,7 @@ from signals.store import (
 )
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import DIET_PANEL_STYLE
 from ui.controls import ticker_label
 from ui.panel import panel_section
 

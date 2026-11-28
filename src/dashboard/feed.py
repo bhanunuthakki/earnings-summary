@@ -22,7 +22,6 @@ from io import StringIO
 from pathlib import Path
 from urllib.parse import quote_plus
 
-from dashboard._styles import CSS
 from dashboard.inbox import (
     INBOX_JS,
     InboxItem,
@@ -33,6 +32,7 @@ from dashboard.inbox import (
 from identity import DEFAULT_USER_ID
 from pipeline.cc_action import CC_ACTION_CSS, CC_ACTION_JS
 from schema_compat import SchemaRevisionMismatch
+from ui.app_styles import DASHBOARD_CSS as CSS
 from ui.time import stamp_html
 from ui.tokens import FAVICON_LINK
 

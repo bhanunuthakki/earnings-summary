@@ -54,7 +54,7 @@ back to the newest historical receipt when backups are stale.
 field populated by `cron/backup_db.py`, which also logs a stderr warning when the tripwire fires.
 Missing, corrupt, symlinked, or legacy receipts without `source_size_bytes` never crash rendering
 and never mask absolute size alarms. Evidence: `tests/test_cron_health_panel.py`,
-`tests/test_backup_retention.py`, `tests/test_operations_style_master.py`.
+`tests/test_backup_retention.py`.
 
 ## KPI semantic-review scheduler retirement — November 24, 2026
 
@@ -910,7 +910,7 @@ At minimum, record one Pull Request disposition and run the relevant set. The Pu
 - `tests/test_operations_snapshot.py` for bounded read-only evidence, freshness, and fail-closed states;
 - `tests/test_operations_panel.py` for surface dispositions, attention, sanitization, actions, accessibility, and responsive structure;
 - `tests/test_comments_server_operations.py` and `tests/test_work_os_shell.py` for route/cache/loader behavior;
-- the full `tests/test_ui_controls.py` for any rendered frontend change;
+- `tests/test_ui_controls.py` and `tests/test_ui_tokens.py` when shared kit helpers or tokens change;
 - browser acceptance for a visible or interactive change: primary navigation, each affected state, 375px and desktop layouts, keyboard/focus behavior, network completion, and a clean console.
 
 A tested `no surface change` disposition must state which canonical owner and visible contract remain unchanged. Static configuration, a green subprocess, or a successful historical row is not current-health evidence.

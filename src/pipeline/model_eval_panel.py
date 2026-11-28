@@ -44,9 +44,9 @@ from typing import cast
 
 from llm.eval_scopes import EVAL_SCOPES
 from llm.model_ladder import estimated_call_usd, model_rank
-from pipeline.operations_styles import MODEL_EVAL_STYLE as _PANEL_CSS
 from runtime.deterministic import table_exists as _has_table
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import MODEL_EVAL_STYLE as _PANEL_CSS
 from ui.panel import panel_section
 
 # The eval-machinery scopes — traffic these tables account for that is NOT real

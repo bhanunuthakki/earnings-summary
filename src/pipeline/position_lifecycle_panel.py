@@ -21,8 +21,8 @@ from html import escape
 from pathlib import Path
 from typing import cast
 
-from pipeline.portfolio_styles import lifecycle_css
 from position_lifecycle import OUTCOME_VOCAB, PositionEntry, list_entries
+from ui.app_styles import lifecycle_css
 from ui.panel import panel_section
 
 _PANEL_STYLE = lifecycle_css()

@@ -27,12 +27,9 @@ structural pass. ``panel_empty`` centralizes the legacy shape so a future
 sanctioned migration to ``k_empty`` (a reviewed golden update) happens in one
 place instead of forty.
 
-Design-language ownership. This module emits markup only — no CSS. It is
-the shell's visual vocabulary lives in the family style masters
-(``pipeline/operations_styles.py``, ``pipeline/research_panel_styles.py``,
-``pipeline/portfolio_styles.py``, ``pipeline/analysis_styles.py``) and the
-shell's ``.panel`` rules. A shell visual change belongs in those masters, not
-in a per-panel edit.
+Design-language ownership. This module emits markup only — no CSS. Shared
+application and panel styles live in ``src/ui/app_styles.py`` alongside the
+shared tokens (``src/ui/tokens.py``) and control kit (``src/ui/controls.py``).
 """
 
 from __future__ import annotations

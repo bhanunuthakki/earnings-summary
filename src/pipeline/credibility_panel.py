@@ -23,8 +23,8 @@ from calibration_guard import confidence_note
 from credibility.calibration import ReliabilityTable, build_reliability_table
 from credibility.priors import MeasuredPriors, build_measured_priors
 from pipeline.confidence import TIER_BASE, UNKNOWN_TIER_BASE
-from pipeline.operations_styles import CREDIBILITY_STYLE as _PANEL_STYLE
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import CREDIBILITY_STYLE as _PANEL_STYLE
 from ui.panel import panel_empty, panel_section
 
 

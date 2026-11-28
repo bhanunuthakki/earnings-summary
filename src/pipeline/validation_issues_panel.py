@@ -20,9 +20,9 @@ from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
 
-from pipeline.operations_styles import VALIDATION_STYLE as _PANEL_STYLE
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import VALIDATION_STYLE as _PANEL_STYLE
 from ui.controls import prov_row, prov_severity_tick
 from ui.panel import panel_empty, panel_section
 

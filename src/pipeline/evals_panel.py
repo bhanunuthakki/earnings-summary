@@ -40,10 +40,10 @@ from evals.run_registry import (
 )
 from evals.run_registry import PANEL_PURPOSES as RUNNABLE_PURPOSES
 from llm.calibration import VersionSummary, summarize_by_prompt_version
-from pipeline.operations_styles import EVALS_STYLE as _PANEL_CSS
 from runtime.deterministic import table_exists as _has_table
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import EVALS_STYLE as _PANEL_CSS
 from ui.controls import prov_case, prov_drawer
 from ui.panel import panel_section
 

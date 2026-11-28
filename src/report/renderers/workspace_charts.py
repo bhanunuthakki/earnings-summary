@@ -21,8 +21,8 @@ CHARTS_V2_CSS = """
 .cv2-chart { display: block; max-inline-size: 100%; height: auto; font-family: var(--sans); }
 .cv2-title { font-size: var(--fs-title); font-weight: 600; fill: var(--fg); }
 .cv2-axis { font-size: var(--fs-caption); fill: var(--muted); font-family: var(--mono); }
-.cv2-grid { stroke: var(--border); stroke-width: var(--bw-thin); }
-.cv2-grid-zero { stroke: var(--muted); stroke-width: var(--bw-thin); stroke-dasharray: 2 2; }
+.cv2-grid { stroke: var(--border); stroke-width: 1px; }
+.cv2-grid-zero { stroke: var(--muted); stroke-width: 1px; stroke-dasharray: 2 2; }
 .cv2-bar-label { font-size: var(--fs-caption); fill: var(--fg); font-family: var(--mono); font-weight: 500; }
 .cv2-line-end { font-size: var(--fs-caption); font-weight: 600; font-family: var(--mono); fill: currentColor; }
 .cv2-legend { font-size: var(--fs-caption); fill: var(--fg); font-family: var(--sans); }
@@ -39,10 +39,10 @@ CHARTS_V2_CSS = """
    is a <td> (cv2-matrix-cell / -cagr-cell); the row label + column headers are
    <th>, which inherit the page's sans. */
 .cv2-matrix td { font-family: var(--mono); }
-.cv2-matrix th, .cv2-matrix td { padding: var(--sp-1) var(--sp-2); border: var(--bw-thin) solid var(--border); text-align: right; white-space: nowrap; }
+.cv2-matrix th, .cv2-matrix td { padding: var(--sp-1) var(--sp-2); border: 1px solid var(--border); text-align: right; white-space: nowrap; }
 .cv2-matrix-label { text-align: left !important; font-weight: 600; color: var(--fg); background: var(--paper); position: sticky; inset-inline-start: 0; }
 .cv2-matrix-q, .cv2-matrix-cagr { font-weight: 600; color: var(--fg); background: var(--paper); }
-.cv2-matrix-cagr, .cv2-matrix-cagr-cell { border-left: var(--bw-thick) solid var(--fg) !important; }
+.cv2-matrix-cagr, .cv2-matrix-cagr-cell { border-left: 2px solid var(--fg) !important; }
 .cv2-matrix-noisy { color: var(--muted) !important; font-style: italic; background: var(--paper) !important; }
 .cv2-matrix-footnote { font-size: var(--fs-caption); color: var(--muted); margin-top: var(--sp-1); font-style: italic; }
 .cv2-matrix-def-mark { cursor: help; opacity: 0.6; }

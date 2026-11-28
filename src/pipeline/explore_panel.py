@@ -15,10 +15,10 @@ from typing import Literal, cast
 
 from identity import DEFAULT_USER_ID
 from pipeline.explore_panel_runtime import EXPLORE_PANEL_JS
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
 from report.models import CellSource
 from report.renderers.charts_v2 import fmt_compact, fmt_pct
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.cite_marks import CITE_MARKS_SNIPPET
 from ui.source_chip import source_chip_html
 from user_state.saved_views import SavedViewRow, list_views

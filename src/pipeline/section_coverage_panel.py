@@ -37,9 +37,9 @@ from industry_classifier import (
     SECTION_STRATEGIC_TARGETS,
     suppressed_sections_for_ticker,
 )
-from pipeline.operations_styles import SECTION_COVERAGE_STYLE as _PANEL_STYLE
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import SECTION_COVERAGE_STYLE as _PANEL_STYLE
 from ui.panel import panel_section
 
 # Column order of the matrix: (key, short label). Sidecar-fed sections first,

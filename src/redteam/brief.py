@@ -19,9 +19,9 @@ from __future__ import annotations
 
 from html import escape
 
-from pipeline.analysis_styles import ANALYSIS_STYLE
 from redteam.gate import MonthStatus
 from redteam.models import RedTeamItemRow
+from ui.app_styles import ANALYSIS_STYLE
 from ui.controls import panel_toolbar, read_request_js, ticker_label
 from ui.prose import render_prose
 

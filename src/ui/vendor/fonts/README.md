@@ -1,7 +1,7 @@
 # Self-hosted webfonts (vendored)
 
 These are the Google Fonts the Work OS shell (the prototype
-`mockups/harvey_sidebar_flow.html`, rendered at `/` by
+`templates/work_os_shell.html`, rendered at `/` by
 `src/pipeline/work_os_shell.py`) previously hot-linked. They are vendored here
 so the shell's first paint never depends on an external DNS/TLS origin, and so
 offline rendering is exact rather than a fallback approximation.
@@ -54,7 +54,7 @@ redistribution are vendored beside the binaries:
 
 ## How they are referenced and served
 
-- `mockups/harvey_sidebar_flow.html` declares the 39 `@font-face` rules in a
+- `templates/work_os_shell.html` declares the 39 `@font-face` rules in a
   `<style id="work-os-fonts">` block whose `src` URLs are the relative path
   `../src/ui/vendor/fonts/<file>`. Relative form keeps the raw prototype
   renderable straight from disk (`file://`) and, served at `/`, resolves to

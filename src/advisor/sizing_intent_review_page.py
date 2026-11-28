@@ -19,8 +19,8 @@ from advisor.sizing_intent_review import (
     SizingIntentReviewEntry,
     load_sizing_intent_review,
 )
-from pipeline.portfolio_styles import sizing_intent_review_css
 from pipeline.work_os_route_contract import DESTINATION_SURFACE_IDS
+from ui.app_styles import sizing_intent_review_css
 from ui.controls import controls_css, controls_js
 from ui.tokens import FAVICON_LINK, palette_css
 
