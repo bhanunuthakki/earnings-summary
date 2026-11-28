@@ -1111,7 +1111,7 @@ def _run_step_c_compact_legacy_match_blobs(
     if "compacted_at" not in cols:
         raise RuntimeError(
             "legacy_fact_evidence_match_revisions lacks compacted_at column; "
-            "run alembic upgrade head (0081+) first"
+            "run alembic upgrade head (0082+) first"
         )
 
     rows = conn.execute(

@@ -1,7 +1,7 @@
 """Allow compaction of accepted legacy match audit blobs and drop 2 unused empty tables.
 
-Revision ID: 0081_compact_legacy_match_blobs_and_drop_dead_tables
-Revises: 0080_retire_unused_ask_audit_search_fact_archive_population_tables
+Revision ID: 0082_compact_legacy_match_blobs_and_drop_dead_tables
+Revises: 0081_expand_rate_sensitivity_series
 Create Date: 2026-11-28
 
 1. Drops two verified-empty tables with zero remaining runtime or test
@@ -24,8 +24,8 @@ from sqlalchemy.engine import Connection
 
 from alembic import op
 
-revision = "0081_compact_legacy_match_blobs_and_drop_dead_tables"
-down_revision = "0080_retire_unused_ask_audit_search_fact_archive_population_tables"
+revision = "0082_compact_legacy_match_blobs_and_drop_dead_tables"
+down_revision = "0081_expand_rate_sensitivity_series"
 branch_labels = None
 depends_on = None
 
@@ -294,6 +294,6 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     raise RuntimeError(
-        "0081_compact_legacy_match_blobs_and_drop_dead_tables is irreversible once "
+        "0082_compact_legacy_match_blobs_and_drop_dead_tables is irreversible once "
         "dead tables are retired. Restore a reviewed predecessor database snapshot."
     )

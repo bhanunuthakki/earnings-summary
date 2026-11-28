@@ -3393,7 +3393,7 @@ rows, and external FK references. Dry-run remains the default.
 ## Wave 4 guarded legacy match audit-blob compaction flag (2026-11-28)
 
 Disposition: **additive opt-in flag on existing offline compaction CLI; no new schedule or UI action**.
-Migration `0081_compact_legacy_match_blobs_and_drop_dead_tables` retires two verified-empty,
+Migration `0082_compact_legacy_match_blobs_and_drop_dead_tables` retires two verified-empty,
 unreferenced tables (`investor_calibration`, `research_snapshot_admission_receipts`) and adds
 `compacted_at` to `legacy_fact_evidence_match_revisions`. `execution/compact_evidence_and_coverage.py`
 adds `--compact-legacy-match-blobs` (implemented in `src/provenance/evidence_compaction.py`) to

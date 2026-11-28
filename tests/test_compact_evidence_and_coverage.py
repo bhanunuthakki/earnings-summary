@@ -2042,7 +2042,7 @@ def test_step_c_compacts_accepted_legacy_match_blobs_and_preserves_audit_parity(
     state_root = tmp_path / "state_w4"
     db_path = migrated_db(state_root / "data" / "portfolio.db")
 
-    # Verify 0081 retired the two dead zero-reference tables.
+    # Verify 0082 retired the two dead zero-reference tables.
     with sqlite3.connect(db_path) as conn:
         existing = {
             str(r[0])
