@@ -53,7 +53,7 @@ copy, which silently misfiles values when a drop+add keeps the column count.
 
 Two planes are NOT archived and NOT reversible by restore: the 0225
 resolution-plane cascade deletes (fact_observation_revisions /
-legacy_fact_evidence_match_revisions / fact_selection_decisions), and the
+legacy_fact_evidence_match_revisions), and the
 pre-delete `supersedes_id = NULL` rewrite on SURVIVING facts (the sidecar
 holds the doomed rows' originals, not the survivors'). Restore is therefore
 governed by the fail-closed audit in `src/provenance/gc_recovery.py`

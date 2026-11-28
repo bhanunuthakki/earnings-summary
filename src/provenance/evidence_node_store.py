@@ -55,16 +55,9 @@ EVIDENCE_NODE_FK_QUERIES: dict[tuple[str, str], str] = {
         "SELECT DISTINCT evidence_node_id FROM fact_observations_v2 "
         "WHERE evidence_node_id IS NOT NULL"
     ),
-    ("fact_selection_decisions", "evidence_node_id"): (
-        "SELECT DISTINCT evidence_node_id FROM fact_selection_decisions "
-        "WHERE evidence_node_id IS NOT NULL"
-    ),
     ("filing_xbrl_raw_fact_commitments", "evidence_node_id"): (
         "SELECT DISTINCT evidence_node_id FROM filing_xbrl_raw_fact_commitments "
         "WHERE evidence_node_id IS NOT NULL"
-    ),
-    ("image_ocr_results", "node_id"): (
-        "SELECT DISTINCT node_id FROM image_ocr_results WHERE node_id IS NOT NULL"
     ),
     ("latest_governed_narrative_entries", "evidence_node_id"): (
         "SELECT DISTINCT evidence_node_id FROM latest_governed_narrative_entries "

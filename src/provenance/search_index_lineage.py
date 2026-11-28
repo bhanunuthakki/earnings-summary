@@ -103,24 +103,6 @@ def manifest_chunk_commitment(conn: sqlite3.Connection, *, manifest_id: str) -> 
     return len(rows), _digest_rows(rows)
 
 
-def vector_artifact_commitment(conn: sqlite3.Connection, *, index_run_id: str) -> tuple[int, str]:
-    """Commit to every successful embedding artifact and its immutable metadata."""
-
-    rows = conn.execute(
-        "SELECT chunk_id, purpose, provider, model, dimensions, vector_sha256, "
-        "storage_uri, input_sha256, request_config_sha256, runtime_artifact_sha256 "
-        "FROM search_embedding_artifacts "
-        "WHERE index_run_id = ? AND outcome = 'succeeded' ORDER BY chunk_id",
-        (index_run_id,),
-    ).fetchall()
-    bound = [row[-1] is not None for row in rows]
-    if any(bound) and not all(bound):
-        raise RuntimeError("vector artifact set mixes runtime-bound and legacy rows")
-    if rows and not any(bound):
-        rows = [row[:-1] for row in rows]
-    return len(rows), _digest_rows(rows)
-
-
 def lexical_projection_commitment(conn: sqlite3.Connection, *, manifest_id: str) -> tuple[int, str]:
     """Commit to the exact persisted FTS rows, including indexed text."""
 
@@ -213,38 +195,15 @@ def verify_ledger_projection_seal(conn: sqlite3.Connection, seal: SearchProjecti
     if (chunk_count, chunk_digest) != (seal.chunk_count, seal.chunk_set_sha256):
         raise RuntimeError("projection seal chunk commitment no longer matches manifest")
     if seal.index_kind == "vector":
-        artifact_count, artifact_digest = vector_artifact_commitment(
-            conn, index_run_id=seal.index_run_id
-        )
-        if (artifact_count, artifact_digest) != (
-            seal.chunk_count,
-            seal.artifact_set_sha256,
-        ):
-            raise RuntimeError("projection seal artifact commitment no longer matches ledger")
-        included = conn.execute(
-            "SELECT COUNT(*) FROM search_index_memberships "
-            "WHERE index_run_id = ? AND membership_status = 'included'",
-            (seal.index_run_id,),
-        ).fetchone()
-        if included is None or int(included[0]) != seal.chunk_count:
-            raise RuntimeError("projection seal membership coverage is incomplete")
-        runtime_rows = conn.execute(
-            "SELECT DISTINCT runtime_artifact_sha256 FROM search_embedding_artifacts "
-            "WHERE index_run_id = ? AND outcome = 'succeeded'",
-            (seal.index_run_id,),
-        ).fetchall()
-        runtime_digests = {None if row[0] is None else str(row[0]) for row in runtime_rows}
-        if runtime_digests != {seal.runtime_artifact_sha256}:
-            raise RuntimeError("projection seal runtime artifact differs from vector rows")
-    else:
-        lexical_count, lexical_digest = lexical_projection_commitment(
-            conn, manifest_id=seal.manifest_id
-        )
-        if (lexical_count, lexical_digest) != (
-            seal.chunk_count,
-            seal.projection_records_sha256,
-        ):
-            raise RuntimeError("lexical projection seal no longer matches FTS rows")
+        raise RuntimeError("vector index projections are retired")
+    lexical_count, lexical_digest = lexical_projection_commitment(
+        conn, manifest_id=seal.manifest_id
+    )
+    if (lexical_count, lexical_digest) != (
+        seal.chunk_count,
+        seal.projection_records_sha256,
+    ):
+        raise RuntimeError("lexical projection seal no longer matches FTS rows")
 
 
 def sealed_index_lineage(

@@ -25,46 +25,6 @@ class _BusyLock:
         return None
 
 
-def test_vector_apply_returns_retryable_exit_before_opening_locked_database(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    import execution.build_evidence_vector_index as command
-
-    monkeypatch.setattr(command, "JobLock", _BusyLock)
-    result = command.main(
-        [
-            "--db",
-            str(tmp_path / "absent.db"),
-            "--manifest-id",
-            "manifest",
-            "--index-run-id",
-            "run",
-            "--index-key",
-            "key",
-            "--revision",
-            "1",
-            "--model",
-            "model",
-            "--dimensions",
-            "2",
-            "--runtime-artifact",
-            str(tmp_path / "runtime-artifact.json"),
-            "--runtime-root",
-            str(tmp_path / "runtime"),
-            "--index-root",
-            str(tmp_path / "index"),
-            "--apply",
-        ]
-    )
-    assert result == 75
-    assert "portfolio-db" in _BusyLock.write_sets
-    assert any(item.startswith("sqlite:") for item in _BusyLock.write_sets)
-    assert any(item.startswith("vector-index:") for item in _BusyLock.write_sets)
-    assert any(item.startswith("vector-checkpoint:") for item in _BusyLock.write_sets)
-    assert not (tmp_path / "absent.db").exists()
-
-
 def test_corpus_apply_returns_retryable_exit_before_opening_locked_database(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

@@ -75,7 +75,6 @@ from provenance.source_fact_stream import (
 from provenance.source_inventory_seal import InventoryComponent, component_digest
 from runtime.deterministic import canonical_json
 from search.canonical_fact_projection import verify_canonical_projection_generation
-from search.embedding_promotion import EmbeddingPromotion
 
 
 class Severity(StrEnum):
@@ -319,7 +318,6 @@ _REPLICA_TABLES = (
     "evidence_blob_location_observations",
     "evidence_document_observation_links",
 )
-_FACT_SELECTION_TABLES = ("fact_selection_decisions",)
 _SOURCE_COVERAGE_TABLES = (
     "source_inventory_snapshots",
     "expected_documents",
@@ -332,7 +330,6 @@ _SOURCE_INVENTORY_SEAL_TABLES = (
 )
 
 
-_EMBEDDING_PROMOTION_TABLES = ("search_embedding_model_promotions",)
 _EXPECTATION_LIFECYCLE_TABLES = ("expected_document_lifecycle_revisions",)
 _FACT_RESOLUTION_CUTOVER_TABLES = (
     "fact_observation_revisions",
@@ -382,7 +379,6 @@ _SEARCH_TABLES = (
     "search_corpus_document_memberships",
     "search_corpus_manifest_seals",
     "search_chunks",
-    "search_embedding_artifacts",
     "search_index_runs",
     "search_index_memberships",
 )
@@ -537,17 +533,6 @@ _CUTOVER_GATE_TABLES: dict[str, tuple[str, ...]] = {
         "research_snapshot_members",
         "research_snapshot_seals",
     ),
-    "embedding_runtime_promotions": ("search_embedding_model_promotions",),
-    "embedding_runtime_artifacts": (
-        "search_embedding_model_promotions",
-        "search_embedding_artifacts",
-    ),
-    "embedding_runtime_projection_seals": (
-        "search_embedding_model_promotions",
-        "search_embedding_artifacts",
-        "search_projection_seals",
-        "search_index_runs",
-    ),
 }
 _JSON_OBJECT_ADAPTER: TypeAdapter[dict[str, JsonValue]] = TypeAdapter(dict[str, JsonValue])
 _JSON_OBJECT_LIST_ADAPTER: TypeAdapter[list[dict[str, JsonValue]]] = TypeAdapter(
@@ -589,7 +574,6 @@ def audit_connection(conn: sqlite3.Connection, options: AuditOptions) -> Integri
     _audit_fact_match_proofs(conn, tables, findings, options)
     _audit_fact_plane_v2(conn, tables, findings, options)
     _audit_filing_xbrl_processor_closure(conn, tables, findings, options)
-    _audit_fact_selection(conn, tables, findings, options)
     _audit_issuer_registry(conn, tables, findings, options)
     _audit_reporting_identity(conn, tables, findings, options)
     _audit_evidence_subject_bindings(conn, tables, findings, options)
@@ -597,7 +581,6 @@ def audit_connection(conn: sqlite3.Connection, options: AuditOptions) -> Integri
     _audit_source_inventory_seals(conn, tables, findings, options)
     _audit_expectation_lifecycle(conn, tables, findings, options)
     _audit_search_corpus(conn, tables, findings, options)
-    _audit_embedding_promotion(conn, tables, findings, options)
     if options.verify_bytes:
         _audit_blob_bytes(conn, tables, findings, options)
     findings.sort(key=lambda item: (item.severity.value, item.code))
@@ -1640,91 +1623,6 @@ def audit_cutover_readiness(
             params=params,
             verifier=lambda row: verify_research_snapshot(conn, str(row["research_snapshot_id"])),
         )
-        _run_cutover_gate(
-            conn,
-            tables,
-            findings,
-            coverage,
-            options,
-            candidate_commitments=candidate_commitments,
-            spec=CutoverGateQuerySpec(
-                gate="embedding_runtime_promotions",
-                selection_policy_id="embedding-promotions.operational.O-approved.v1",
-                key_column="promotion_id",
-                query=(
-                    "SELECT promotion_id,idempotency_key,purpose,revision,provider,model,"
-                    "dimensions,golden_sha256,evaluation_artifact_sha256,"
-                    "evaluation_metrics_json,runtime_artifact_json,"
-                    "runtime_artifact_sha256,approved_by,approved_at,"
-                    "supersedes_promotion_id FROM search_embedding_model_promotions "
-                    "WHERE julianday(approved_at)<=julianday(:observed_through) "
-                    "AND julianday(:knowledge_cutoff)<=julianday(:observed_through) "
-                    "ORDER BY promotion_id"
-                ),
-            ),
-            params=params,
-            verifier=lambda row: EmbeddingPromotion.model_validate(dict(row)),
-        )
-        _run_cutover_gate(
-            conn,
-            tables,
-            findings,
-            coverage,
-            options,
-            candidate_commitments=candidate_commitments,
-            spec=CutoverGateQuerySpec(
-                gate="embedding_runtime_artifacts",
-                selection_policy_id="embedding-artifacts.K-manifest.O-completed.v1",
-                key_column="embedding_artifact_id",
-                query=(
-                    "SELECT artifact.embedding_artifact_id,artifact.index_run_id,"
-                    "artifact.provider,artifact.model,artifact.dimensions,"
-                    "artifact.runtime_artifact_sha256 "
-                    "FROM search_embedding_artifacts artifact "
-                    "JOIN search_index_runs run ON run.index_run_id=artifact.index_run_id "
-                    "JOIN search_corpus_manifests manifest "
-                    "ON manifest.manifest_id=run.manifest_id "
-                    "WHERE artifact.outcome='succeeded' "
-                    "AND julianday(manifest.knowledge_cutoff)<=julianday(:knowledge_cutoff) "
-                    "AND julianday(artifact.completed_at)<=julianday(:observed_through) "
-                    "ORDER BY artifact.embedding_artifact_id"
-                ),
-            ),
-            params=params,
-            verifier=lambda row: _verify_embedding_artifact_binding(
-                conn, row, cutoff_at=options.cutoff_at
-            ),
-        )
-        _run_cutover_gate(
-            conn,
-            tables,
-            findings,
-            coverage,
-            options,
-            candidate_commitments=candidate_commitments,
-            spec=CutoverGateQuerySpec(
-                gate="embedding_runtime_projection_seals",
-                selection_policy_id="embedding-projections.K-manifest.O-sealed.v1",
-                key_column="projection_seal_id",
-                query=(
-                    "SELECT seal.projection_seal_id,seal.index_run_id "
-                    "FROM search_projection_seals seal "
-                    "JOIN search_index_runs run ON run.index_run_id=seal.index_run_id "
-                    "JOIN search_corpus_manifests manifest "
-                    "ON manifest.manifest_id=run.manifest_id "
-                    "WHERE seal.index_kind='vector' "
-                    "AND julianday(manifest.knowledge_cutoff)<=julianday(:knowledge_cutoff) "
-                    "AND julianday(seal.sealed_at)<=julianday(:observed_through) "
-                    "ORDER BY seal.projection_seal_id"
-                ),
-            ),
-            params=params,
-            verifier=lambda row: _verify_embedding_projection_binding(
-                conn,
-                index_run_id=str(row["index_run_id"]),
-                cutoff_at=options.cutoff_at,
-            ),
-        )
     finally:
         conn.row_factory = original_row_factory
 
@@ -1982,84 +1880,6 @@ def _verify_filing_disposition_commitments(
     ):
         raise ValueError("filing-XBRL disposition final seal mismatch")
     return seal, records
-
-
-def _promotion_for_runtime_coordinate(
-    conn: sqlite3.Connection,
-    *,
-    provider: str,
-    model: str,
-    dimensions: int,
-    runtime_artifact_sha256: str,
-    cutoff_at: datetime,
-) -> EmbeddingPromotion:
-    row = conn.execute(
-        "SELECT promotion_id,idempotency_key,purpose,revision,provider,model,"
-        "dimensions,golden_sha256,evaluation_artifact_sha256,"
-        "evaluation_metrics_json,runtime_artifact_json,runtime_artifact_sha256,"
-        "approved_by,approved_at,supersedes_promotion_id "
-        "FROM search_embedding_model_promotions "
-        "WHERE provider=? AND model=? AND dimensions=? "
-        "AND runtime_artifact_sha256=? "
-        "AND julianday(approved_at)<=julianday(?) "
-        "ORDER BY approved_at DESC,promotion_id DESC LIMIT 1",
-        (
-            provider,
-            model,
-            dimensions,
-            runtime_artifact_sha256,
-            _canonical_datetime(cutoff_at),
-        ),
-    ).fetchone()
-    if row is None:
-        raise ValueError("runtime artifact is not bound to a cutoff-eligible promotion")
-    return EmbeddingPromotion.model_validate(dict(row))
-
-
-def _verify_embedding_artifact_binding(
-    conn: sqlite3.Connection,
-    row: sqlite3.Row,
-    *,
-    cutoff_at: datetime,
-) -> None:
-    runtime_sha = row["runtime_artifact_sha256"]
-    if runtime_sha is None:
-        raise ValueError("successful embedding artifact lacks runtime binding")
-    _promotion_for_runtime_coordinate(
-        conn,
-        provider=str(row["provider"]),
-        model=str(row["model"]),
-        dimensions=int(row["dimensions"]),
-        runtime_artifact_sha256=str(runtime_sha),
-        cutoff_at=cutoff_at,
-    )
-
-
-def _verify_embedding_projection_binding(
-    conn: sqlite3.Connection,
-    *,
-    index_run_id: str,
-    cutoff_at: datetime,
-) -> None:
-    seal = load_projection_seal(conn, index_run_id=index_run_id)
-    if (
-        seal is None
-        or seal.index_kind != "vector"
-        or seal.provider is None
-        or seal.model is None
-        or seal.dimensions is None
-        or seal.runtime_artifact_sha256 is None
-    ):
-        raise ValueError("vector projection seal lacks an exact runtime coordinate")
-    verify_ledger_projection_seal(conn, seal)
-    _promotion_for_runtime_coordinate(
-        conn,
-        provider=seal.provider,
-        model=seal.model,
-        dimensions=seal.dimensions,
-        runtime_artifact_sha256=seal.runtime_artifact_sha256,
-        cutoff_at=cutoff_at,
-    )
 
 
 def _table_names(conn: sqlite3.Connection) -> set[str]:
@@ -3801,51 +3621,6 @@ def _audit_evidence_replica_links(
     )
 
 
-def _audit_fact_selection(
-    conn: sqlite3.Connection,
-    tables: set[str],
-    findings: list[IntegrityFinding],
-    options: AuditOptions,
-) -> None:
-    if "fact_selection_decisions" not in tables:
-        return
-    _audit_append_only_triggers(conn, findings, options, _FACT_SELECTION_TABLES, "FACT_SELECTION")
-    if "kpi_facts" in tables:
-        _query_finding(
-            conn,
-            findings,
-            options,
-            code="FACT_SELECTION_TARGET_MISSING",
-            severity=Severity.BLOCKER,
-            remediation=RemediationClass.MANUAL,
-            query=(
-                "SELECT decision.decision_id FROM fact_selection_decisions AS decision "
-                "LEFT JOIN kpi_facts AS fact ON fact.id = decision.target_row_id "
-                "WHERE decision.target_table = 'kpi_facts' AND fact.id IS NULL "
-                "ORDER BY decision.decision_id"
-            ),
-        )
-    _query_finding(
-        conn,
-        findings,
-        options,
-        code="FACT_SELECTION_REVISION_CHAIN_BROKEN",
-        severity=Severity.BLOCKER,
-        remediation=RemediationClass.MANUAL,
-        query=(
-            "SELECT decision.decision_id FROM fact_selection_decisions AS decision "
-            "LEFT JOIN fact_selection_decisions AS prior "
-            "ON prior.decision_id = decision.supersedes_decision_id "
-            "AND prior.target_table = decision.target_table "
-            "AND prior.target_row_id = decision.target_row_id "
-            "AND prior.revision = decision.revision - 1 "
-            "WHERE (decision.revision = 1 AND decision.supersedes_decision_id IS NOT NULL) "
-            "OR (decision.revision > 1 AND prior.decision_id IS NULL) "
-            "ORDER BY decision.decision_id"
-        ),
-    )
-
-
 def _audit_source_coverage(
     conn: sqlite3.Connection,
     tables: set[str],
@@ -4172,76 +3947,6 @@ def _audit_expectation_lifecycle(
             "AND lifecycle.supersedes_lifecycle_id IS NOT NULL) "
             "OR (lifecycle.revision > 1 AND prior.lifecycle_id IS NULL) "
             "ORDER BY lifecycle.lifecycle_id"
-        ),
-    )
-
-
-def _audit_embedding_promotion(
-    conn: sqlite3.Connection,
-    tables: set[str],
-    findings: list[IntegrityFinding],
-    options: AuditOptions,
-) -> None:
-    if "search_embedding_model_promotions" not in tables:
-        return
-    _audit_append_only_triggers(
-        conn,
-        findings,
-        options,
-        _EMBEDDING_PROMOTION_TABLES,
-        "EMBEDDING_PROMOTION",
-    )
-    count = int(
-        conn.execute(
-            "SELECT COUNT(*) FROM v_search_embedding_model_promotion_current "
-            "WHERE purpose = 'evidence_vector_retrieval'"
-        ).fetchone()[0]
-    )
-    if count == 0:
-        _add(
-            findings,
-            code="EMBEDDING_MODEL_NOT_PROMOTED",
-            severity=Severity.BLOCKER,
-            remediation=RemediationClass.MANUAL,
-            count=1,
-            query_context="current evidence-vector embedding promotion",
-            samples=("evidence_vector_retrieval",),
-        )
-        return
-    if "search_projection_seals" not in tables:
-        _add(
-            findings,
-            code="SEARCH_PROJECTION_SEAL_SCHEMA_ABSENT",
-            severity=Severity.BLOCKER,
-            remediation=RemediationClass.HARD_STOP,
-            count=1,
-            query_context="promoted vector retrieval requires sealed physical projections",
-            samples=("search_projection_seals",),
-        )
-        return
-    _query_finding(
-        conn,
-        findings,
-        options,
-        code="COMPLETE_CORPUS_VECTOR_INDEX_MISSING",
-        severity=Severity.BLOCKER,
-        remediation=RemediationClass.BACKFILL,
-        query=(
-            "SELECT manifest.manifest_id FROM search_corpus_manifests AS manifest "
-            "JOIN search_corpus_manifest_seals AS seal "
-            "ON seal.manifest_id = manifest.manifest_id "
-            "JOIN v_search_embedding_model_promotion_current AS promotion "
-            "ON promotion.purpose = 'evidence_vector_retrieval' "
-            "WHERE seal.completion_status = 'complete' AND NOT EXISTS "
-            "(SELECT 1 FROM v_search_index_successful AS run "
-            "JOIN search_projection_seals AS projection "
-            "ON projection.index_run_id = run.index_run_id "
-            "WHERE run.manifest_id = manifest.manifest_id "
-            "AND run.index_kind = 'vector' "
-            "AND projection.provider = promotion.provider "
-            "AND projection.model = promotion.model "
-            "AND projection.dimensions = promotion.dimensions) "
-            "ORDER BY manifest.manifest_id"
         ),
     )
 
@@ -4986,27 +4691,6 @@ def _audit_search_corpus(
             "WHERE run.outcome = 'succeeded' AND run.index_kind = 'vector' "
             "AND (membership.chunk_id IS NULL OR membership.membership_status <> 'included') "
             "ORDER BY run.index_run_id, chunk.chunk_id"
-        ),
-    )
-    _query_finding(
-        conn,
-        findings,
-        options,
-        code="SEARCH_VECTOR_ARTIFACT_GAP",
-        severity=Severity.BLOCKER,
-        remediation=RemediationClass.REINGEST,
-        query=(
-            "SELECT run.index_run_id, membership.chunk_id "
-            "FROM search_index_runs AS run "
-            "JOIN search_index_memberships AS membership "
-            "ON membership.index_run_id = run.index_run_id "
-            "LEFT JOIN search_embedding_artifacts AS artifact "
-            "ON artifact.index_run_id = run.index_run_id "
-            "AND artifact.chunk_id = membership.chunk_id AND artifact.outcome = 'succeeded' "
-            "WHERE run.index_kind = 'vector' AND run.outcome = 'succeeded' "
-            "AND membership.membership_status = 'included' "
-            "AND artifact.embedding_artifact_id IS NULL "
-            "ORDER BY run.index_run_id, membership.chunk_id"
         ),
     )
 

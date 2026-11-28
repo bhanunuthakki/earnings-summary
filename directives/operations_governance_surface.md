@@ -3411,3 +3411,20 @@ for NASDAQ/NYSE tickers as the first discovery source before falling back to per
 crawling (`discover_inventory_hybrid`). Manifest notes record explicit
 `discovered:google_finance_quartr:<url>` provenance; `--skip-google-finance` and
 `--include-ir-site` preserve direct issuer IR site discovery and Excel supplement fallback.
+
+## Wave 5 dead embedding, image-OCR, and fact-selection retirement (2026-11-28)
+
+Disposition: **retired unused offline CLIs and 10 verified-empty tables; no active cockpit, report, DCF, Ask, or scheduled surface changed**.
+Migration `0083_retire_embedding_image_ocr_and_fact_selection` drops 10 verified-empty tables
+(39 triggers including 2 vector-only cross-triggers on `search_projection_seals`) and 2 views
+(`v_search_embedding_model_promotion_current`, `v_fact_selection_current`) across three unused
+subsystems: local vector/embedding promotion (`search_embedding_*`), image OCR extraction
+governance (`image_ocr_*`), and retired fact selection / orphan attention repair
+(`fact_selection_decisions`, `current_fact_selection`, `operations_attention_repair_references`).
+Four retired offline CLIs (`build_evidence_vector_index.py`, `evaluate_embedding_models.py`,
+`promote_embedding_model.py`, `backfill_image_ocr_evidence.py`) and 8 backing modules
+(`src/search/local_vector.py`, `embedding_promotion.py`, `embedding_eval.py`,
+`embedding_runtime_artifact.py`, `embedding_runtime_registration.py`,
+`src/provenance/image_ocr_extraction.py`, `legacy_canonical_parity.py`, `scope_identity.py`)
+are removed. Lexical FTS5 search, PDF OCR governance, research snapshots (lexical-only mode),
+and all active cockpit/report/Ask/DCF/cron paths remain unchanged.

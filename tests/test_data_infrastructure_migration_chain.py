@@ -39,7 +39,6 @@ RETAINED_TABLES = {
     "operations_attention_findings",
     "operations_attention_lifecycle_events",
     "operations_attention_action_receipts",
-    "operations_attention_repair_references",
     "position_sizing_intent_withdrawals",
     "position_sizing_intent_supersessions",
     "investment_profile_label_reviews",

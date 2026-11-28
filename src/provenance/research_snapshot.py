@@ -50,7 +50,6 @@ ProcessingLane = Literal[
     "pdf_text",
     "pdf_ocr",
     "pdf_table",
-    "image_ocr",
     "pptx_slides",
     "pptx_charts",
     "pptx_tables",
@@ -73,7 +72,6 @@ _LANES: tuple[ProcessingLane, ...] = (
     "pdf_text",
     "pdf_ocr",
     "pdf_table",
-    "image_ocr",
     "pptx_slides",
     "pptx_charts",
     "pptx_tables",
@@ -557,8 +555,6 @@ def _applicable_lanes(state: _DocumentState) -> set[ProcessingLane]:
         lanes.add("html_native_hierarchy")
     if media == "application/pdf":
         lanes.update(("pdf_text", "pdf_ocr", "pdf_table"))
-    if media in {"image/jpeg", "image/png", "image/tiff"}:
-        lanes.add("image_ocr")
     if "presentationml" in media or media.endswith("powerpoint"):
         lanes.update(("pptx_slides", "pptx_charts", "pptx_tables"))
     if "spreadsheetml" in media or media.endswith("excel"):
@@ -2137,48 +2133,8 @@ class _DefaultResearchReferenceVerifier:
         promotion_id: str,
         cutoff_at: datetime,
     ) -> VerifiedResearchReference:
-        _require_columns(
-            conn,
-            "search_embedding_model_promotions",
-            {
-                "promotion_id",
-                "provider",
-                "model",
-                "dimensions",
-                "approved_at",
-                "knowledge_at",
-                "recorded_at",
-            },
-        )
-        row = conn.execute(
-            "SELECT * FROM search_embedding_model_promotions "
-            "WHERE promotion_id=? "
-            "AND datetime(knowledge_at)<=datetime(?) "
-            "AND datetime(recorded_at)<=datetime(?)",
-            (promotion_id, _db_time(cutoff_at), _db_time(cutoff_at)),
-        ).fetchone()
-        if row is None:
-            raise ValueError("embedding promotion is absent at cutoff")
-        columns = [
-            str(item[1])
-            for item in conn.execute("PRAGMA table_info(search_embedding_model_promotions)")
-        ]
-        payload = {column: row[index] for index, column in enumerate(columns)}
-        knowledge_at = _parse_time(payload["knowledge_at"])
-        recorded_at = _parse_time(payload["recorded_at"])
-        return VerifiedResearchReference(
-            requested_lane=requested_lane,
-            reference_table="search_embedding_model_promotions",
-            reference_id=promotion_id,
-            commitment_sha256=_digest(payload),
-            knowledge_at=knowledge_at,
-            recorded_at=recorded_at,
-            attributes={
-                "dimensions": int(payload["dimensions"]),
-                "model": str(payload["model"]),
-                "provider": str(payload["provider"]),
-            },
-        )
+        del conn, requested_lane, promotion_id, cutoff_at
+        raise ValueError("embedding promotion is retired")
 
 
 def _assert_disjoint(
