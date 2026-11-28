@@ -12,7 +12,7 @@ they work inlined or injected (the shell re-executes scripts on injection).
 
 from __future__ import annotations
 
-from dashboard._styles import ACTIONS_CSS
+from ui.app_styles import ACTIONS_CSS
 
 
 def render_actions_panel() -> str:

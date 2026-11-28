@@ -32,8 +32,8 @@ from pipeline.work_os_research import (
     render_fact_playground_shell,
 )
 from pipeline.work_os_route_contract import DESTINATION_SURFACE_IDS
-from pipeline.work_os_styles import WORK_OS_CSS
 from report.renderers.workspace_dcf import JS as DCF_JS
+from ui.app_styles import WORK_OS_CSS
 from ui.cite_marks import CITE_MARKS_SNIPPET
 from ui.controls import controls_css, controls_js, icon_svg
 from ui.living_grid import head_assets as living_grid_head_assets
@@ -140,7 +140,7 @@ _LEGACY_HASHES: dict[str, str] = {
 }
 
 
-_PROTOTYPE_PATH = Path(__file__).resolve().parents[2] / "mockups" / "harvey_sidebar_flow.html"
+_PROTOTYPE_PATH = Path(__file__).resolve().parents[2] / "templates" / "work_os_shell.html"
 
 
 def _render_full_page_detail_host() -> str:

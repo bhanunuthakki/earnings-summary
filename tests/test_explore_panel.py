@@ -22,11 +22,11 @@ from pipeline.explore_panel import (
     render_ranked_workbench,
     render_saved_views_list,
 )
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
 from report.models import CellSource
 from tests.ask_stream_support import fold_sse_response
 from tests.test_report_canonical_financials import seed_table
 from tests.test_source_fact_repository import seed_foundation
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.source_chip import viewer_href
 from viewspec.workbench import (
     RankedMetricCandidate,

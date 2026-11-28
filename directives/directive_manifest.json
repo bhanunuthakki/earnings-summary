@@ -98,16 +98,9 @@
         "holdings_json_schema.md"
       ]
     },
-    "design_conformance_audit.md": {
-      "class": "runbook",
-      "summary": "Semantic design-conformance audit procedure.",
-      "governed_by": [
-        "design_language.md"
-      ]
-    },
     "design_language.md": {
       "class": "canonical",
-      "summary": "Visual system and page-continuity contract.",
+      "summary": "Visual design system contract and design-skill routing.",
       "authority_domains": [
         "visual_design"
       ]

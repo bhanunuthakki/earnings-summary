@@ -89,14 +89,14 @@ def test_compose_risk_page_renders_style_in_both_branches() -> None:
     assert "Style factor loadings" in html_down and "+0.42" in html_down
 
 
-def test_synthesis_insights_use_registry_large_card_track(tmp_path: Path) -> None:
+def test_synthesis_insights_use_responsive_large_card_track(tmp_path: Path) -> None:
     html = compose_synthesis_page(
         tmp_path / "missing.db",
         LivePortfolio(available=False, api_url="http://x", error="offline"),
         "",
     )
     compact = " ".join(html.split())
-    assert "grid-template-columns:repeat(auto-fit,minmax(var(--grid-card-lg),1fr))" in compact
+    assert "grid-template-columns:repeat(auto-fit,minmax(340px,1fr))" in compact
 
 
 def test_risk_artifacts_use_explicit_root_separate_from_database(

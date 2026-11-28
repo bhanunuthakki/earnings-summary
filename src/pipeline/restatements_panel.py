@@ -16,9 +16,9 @@ from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
 
-from pipeline.operations_styles import RESTATEMENTS_STYLE as _PANEL_STYLE
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import RESTATEMENTS_STYLE as _PANEL_STYLE
 from ui.panel import panel_empty, panel_section
 
 _LIMIT = 50

@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from html import escape
 from pathlib import Path
 
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
 from sources.registry import (
     CacheEffectivenessOverview,
     SourceCallSummary,
@@ -27,6 +26,7 @@ from sources.registry import (
 )
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.panel import panel_section
 
 _PANEL_STYLE = RESEARCH_PANEL_STYLE

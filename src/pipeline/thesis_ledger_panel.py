@@ -20,8 +20,8 @@ from collections.abc import Mapping
 from html import escape
 from pathlib import Path
 
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
 from ui import living_grid as lg
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.panel import panel_empty, panel_section
 from ui.prose import render_prose
 from user_state.ledger import ThesisLedgerEntryRow, list_recent_entries

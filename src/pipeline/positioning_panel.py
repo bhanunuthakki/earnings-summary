@@ -12,10 +12,10 @@ from pathlib import Path
 from typing import cast
 
 from candidate_fit_cache import read_materialized_fit_meta
-from pipeline.portfolio_styles import positioning_css
 from positioning.profile import SLEEVE_KEYS, PositioningProfile, SectorTarget
 from positioning.store import PositioningIntentRow, latest_intent
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import positioning_css
 from ui.panel import panel_section
 
 _PANEL_STYLE = positioning_css()

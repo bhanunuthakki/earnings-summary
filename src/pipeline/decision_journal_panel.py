@@ -15,8 +15,8 @@ import sqlite3
 from html import escape
 from pathlib import Path
 
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.controls import panel_toolbar, ticker_label
 
 _PANEL_STYLE = RESEARCH_PANEL_STYLE

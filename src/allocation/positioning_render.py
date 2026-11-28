@@ -15,7 +15,7 @@ Implements the 4-Act Investment Committee Memo + Visual Bars layout:
   by default; never assumes $0 tax on missing basis) & Bench Competition
 
 Uses canonical dark Work OS tokens (``ui.tokens``, ``ui.controls``, and
-``pipeline.portfolio_styles.positioning_report_css``). Never prints raw USD
+``ui.app_styles.positioning_report_css``). Never prints raw USD
 account balances, NAV totals, or brokerage account names in the HTML UI.
 """
 
@@ -39,7 +39,7 @@ from allocation.positioning_report import (
     StressScenarioSummaryRow,
     TaxFrictionRow,
 )
-from pipeline.portfolio_styles import positioning_report_css
+from ui.app_styles import positioning_report_css
 from ui.controls import controls_css, prov_drawer
 from ui.tokens import FAVICON_LINK, palette_css
 

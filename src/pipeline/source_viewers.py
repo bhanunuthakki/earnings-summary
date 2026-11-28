@@ -37,13 +37,13 @@ from html import escape
 from pathlib import Path
 from typing import cast
 
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
 from provenance.evidence_node_store import (
     EvidenceArchiveError,
     ExternalArchiveReceipt,
     load_document_version_external_archives,
 )
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.controls import controls_css
 from ui.tokens import FAVICON_LINK, palette_css
 

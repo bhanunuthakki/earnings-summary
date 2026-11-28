@@ -68,7 +68,6 @@ from pipeline.earnings_view_data import (
     news_events_since,
 )
 from pipeline.research_cockpit import latest_dcf_runs, next_earnings, profile_quote
-from pipeline.research_panel_styles import RESEARCH_PANEL_STYLE
 from pipeline.source_viewers import (
     STATEMENT_JSON_DOC_TYPES,
     load_document,
@@ -84,6 +83,7 @@ from report.renderers.numfmt import fmt_date, fmt_pct, fmt_reltime
 from sources.canonical_financial_series import FinancialConsumerPoint
 from sources.report_financials import FinancialEvidenceReference, FinancialTableCell
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.controls import pill_tone_class, thesis_status_tone, ticker_label
 from ui.prose import render_prose
 from ui.time import stamp_html

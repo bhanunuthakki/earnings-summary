@@ -47,10 +47,10 @@ def probe_down(monkeypatch: pytest.MonkeyPatch) -> None:
 # --------------------------------------------------------------------------- #
 
 
-def test_console_grid_uses_registry_large_card_track(tmp_path: Path, probe_down: None) -> None:
+def test_console_grid_uses_responsive_large_card_track(tmp_path: Path, probe_down: None) -> None:
     html = render_portfolio_record_panel(tmp_path / "missing.db")
     compact = " ".join(html.split())
-    assert "grid-template-columns:repeat(auto-fit,minmax(var(--grid-card-lg),1fr))" in compact
+    assert "grid-template-columns:repeat(auto-fit,minmax(340px,1fr))" in compact
 
 
 # --------------------------------------------------------------------------- #

@@ -18,8 +18,8 @@ from html import escape
 from pathlib import Path
 
 from ir_fetch_status import IrCoverageRow, briefed_roster, coverage_rows
-from pipeline.operations_styles import IR_STYLE as _PANEL_STYLE
 from ui import living_grid as lg
+from ui.app_styles import IR_STYLE as _PANEL_STYLE
 from ui.panel import panel_empty, panel_section
 
 

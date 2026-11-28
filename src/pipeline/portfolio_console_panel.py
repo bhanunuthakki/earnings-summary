@@ -7,7 +7,7 @@ from pathlib import Path
 from dcf.input_evidence import SourceReadContext
 from identity import DEFAULT_USER_ID
 from pipeline.console_scaffold import ConsoleSection, render_console
-from pipeline.portfolio_styles import console_css
+from ui.app_styles import console_css
 from ui.panel import panel_empty
 
 _CONSOLE_CSS = console_css()

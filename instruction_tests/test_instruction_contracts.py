@@ -210,13 +210,14 @@ def test_instruction_tooling_resolves_only_an_explicit_or_project_python() -> No
 def test_frontend_continuity_has_one_project_owner_and_browser_proof() -> None:
     agents = _read("AGENTS.md")
     design = _read("directives/design_language.md")
+    skill = _read("src/ui/skills/counterread-design/SKILL.md")
 
-    assert "nearest shipped sibling" in design
-    assert "new visual family" in design
-    assert "browser" in agents.lower()
+    assert "src/ui/skills/counterread-design/SKILL.md" in agents
     assert "src/ui/tokens.py" in agents
-    assert "four visible roles" in design
-    assert "Decorative left rails" in design
+    assert "browser" in agents.lower()
+    assert "src/ui/skills/counterread-design/SKILL.md" in design
+    assert "src/ui/tokens.py" in skill
+    assert "browser" in skill.lower()
 
 
 def test_draft_and_history_are_non_governing_but_lineage_is_retained() -> None:
@@ -260,15 +261,6 @@ def test_project_rulebook_names_external_db_authority_and_investment_grade_gate(
     )
     assert "Every consumer" in agents and "provenance-aware fact resolver" in agents
     assert "a Mac checkout-local `data/portfolio.db` is an invalid artifact" in folder_contract
-
-
-def test_design_audit_is_a_runbook_and_never_creates_its_own_schedule() -> None:
-    entries = _entries()
-    audit = _read("directives/design_conformance_audit.md")
-
-    assert entries["design_conformance_audit.md"]["class"] == "runbook"
-    assert "already registered monthly schedule" in audit
-    assert "never creates, changes, or implies a schedule" in audit
 
 
 def test_llm_documents_have_non_overlapping_live_owners() -> None:

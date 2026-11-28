@@ -56,7 +56,7 @@ VIEWSPEC_CSS = (
   border-top-style: dashed; background: color-mix(in srgb, var(--accent) 5%, transparent); }
 .vx-forecast-tag { display: inline-flex; margin-left: 6px; padding: 1px 5px;
   border: 1px dashed var(--muted); border-radius: var(--radius-full); color: var(--muted);
-  font-size: var(--fs-micro); font-weight: 600; }
+  font-size: var(--fs-caption); font-weight: 600; }
 .vx-matrix td.vx-nm { color: var(--muted); cursor: help; }
 .vx-unit { color: var(--muted); font-weight: 400; }
 .vx-chart { margin-top: var(--sp-3); }

@@ -79,7 +79,6 @@ from pipeline.performance_notice import (
     performance_calculation_notice,
     performance_reason_list,
 )
-from pipeline.portfolio_styles import portfolio_css
 from portfolio_correlation import (
     CLUSTER_CORR,
     CorrelationRead,
@@ -138,6 +137,7 @@ from risk_reward import RiskRewardGap, RiskRewardGapRow, build_risk_reward_gap
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from thesis_collision import CachedReport, read_cached_report
 from ui import living_grid as lg
+from ui.app_styles import portfolio_css
 from ui.controls import chip_tone_class, k_empty, read_request_js, thesis_status_tone, ticker_label
 from ui.panel import panel_empty, panel_section
 from ui.time import stamp_html
@@ -350,7 +350,7 @@ _SECTION_LABELS: dict[str, str] = {
 }
 
 # Chart/legend series: label, legend color, closed CSS class, value extractor.
-# SVG presentation stays in portfolio_styles.py; the class is the only visual
+# SVG presentation lives in ui/app_styles.py; the class is the only visual
 # choice that crosses this renderer boundary.
 _CHART_SPECS: tuple[tuple[str, str, str, Callable[[PerformancePoint], float | None]], ...] = (
     ("Portfolio", "var(--fg)", "pf-series-portfolio", lambda p: p.portfolio_return_pct),

@@ -33,8 +33,8 @@ from html import escape
 from pathlib import Path
 
 from identity import DEFAULT_USER_ID
-from pipeline.operations_styles import TRIAGE_STYLE as _PANEL_STYLE
 from ui import living_grid as lg
+from ui.app_styles import TRIAGE_STYLE as _PANEL_STYLE
 from ui.controls import panel_toolbar, read_request_js, ticker_label
 from user_state.notes import ROUTABLE_INTENTS, AnalystNoteRow, list_triage_notes
 

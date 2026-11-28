@@ -363,115 +363,13 @@
     }
   </style>
   <style>
+    /* Shell-local tokens only; shared palette, typography, spacing, and .k-*
+       kit primitives are injected from src/ui/tokens.py + src/ui/controls.py. */
     :root {
-      /* Streamlined Harmonized Typography Tokens */
-      --fs-display: 20px;      /* The view's one dominant title or hero value */
-      --fs-title: 15px;        /* Section titles, card headings */
-      --fs-body: 13px;         /* Standard body, prose, table rows, button labels */
-      --fs-caption: 11px;      /* Subtext, metadata, table headers, chips, badges */
-      --fs-hero: var(--fs-display);
-      --fs-stat: var(--fs-display);
-      --fs-header-title: var(--fs-title);
-      --fs-serif-body: var(--fs-body);
-      --fs-mono-sm: var(--fs-caption);
-      --fs-micro: var(--fs-caption);
-      --fs-nano: var(--fs-caption);
-
-      /* Layout & Dimension Tokens */
-      --sidebar-width: 240px;
-      --sidebar-collapsed-width: 72px;
-      --main-max-width: 1240px;
-      --drawer-width: 540px;
-      --header-height: 48px;
-      --nav-item-height: 32px;
-      --icon-size: 16px;
-      --icon-button-size: 32px;
-      --mobile-control-font-size: 16px;
-      --touch-target-size: 44px;
-      --toast-offset-bottom: 28px;
-      --toast-offset-right: 28px;
-      --dot-size: 6px;
-      --ticker-width: 34px;
-      --bar-track-height: 8px;
+      --sidebar-bg: #0e0f12;
+      --glass-drawer: var(--glass-bg);
       --grid-cell-min: 130px;
       --terminal-max-height: 220px;
-
-      --grid-card-lg: 340px;
-      --grid-card-md: 280px;
-      --grid-card-sm: 240px;
-
-      /* Spacing Tokens */
-      --sp-half: 2px;
-      --sp-1: 4px;
-      --sp-2: 8px;
-      --sp-3: 12px;
-      --sp-4: 16px;
-      --sp-5: 24px;
-      --sp-6: 32px;
-
-      /* Border Width Tokens */
-      --bw-thin: 1px;
-      --bw-thick: 2px;
-
-      /* Motion & Elevate Tokens */
-      --lift-sm: -1px;
-      --lift-md: -2px;
-      --toast-hide-y: 100px;
-
-      /* Blur Tokens */
-      --blur-sm: 6px;
-      --blur-md: 16px;
-      --blur-lg: 24px;
-
-      /* Radius Tokens */
-      --radius-sm: 2px;
-      --radius-md: 3px;
-      --radius: 8px;
-      --radius-card: 10px;
-      --radius-drawer: 14px;
-      --radius-full: 999px;
-
-      /* Font Family Tokens */
-      --sans: 'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
-      --serif: var(--sans);
-      --mono: 'JetBrains Mono', monospace;
-
-      /* Palette Tokens */
-      --bg: #090a0c;
-      --sidebar-bg: #0e0f12;
-      --surface: #121316;
-      --paper: #18191d;
-      --glass-bg: rgba(18, 19, 22, 0.75);
-      --glass-drawer: var(--glass-bg);
-      --scrim: rgba(0, 0, 0, 0.65);
-
-      --border: #22242a;
-      --border-2: #31343e;
-      --hairline: #18191d;
-
-      --fg: #f4f3ef;
-      --fg-soft: #c5c2b8;
-      --muted: #7c7e87;
-
-      --ok: #4ade80;
-      --warn: #f5c66a;
-      --bad: #f08a8a;
-      --accent: #8aa8ff;
-      --accent-contrast: #090a0c;
-      --accent-soft: #181f38;
-      --mark: #b08d5f;
-      --series-qqq: #5b8def;
-
-      --transition: 150ms ease;
-      --transition-fluid: 250ms cubic-bezier(0.16, 1, 0.3, 1);
-
-      /* Shadow Tokens */
-      --shadow-btn-primary: 0 2px 10px rgba(138, 168, 255, 0.22);
-      --shadow-btn-primary-hover: 0 4px 16px rgba(138, 168, 255, 0.38);
-      --shadow-pop: 0 16px 48px -8px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.06);
-      --shadow-card: 0 4px 20px -2px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05);
-      --shadow-card-hover: 0 12px 28px -6px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.1);
-      --shadow-drawer: -16px 0 48px rgba(0, 0, 0, 0.75);
     }
 
     * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -489,60 +387,15 @@
       overflow: hidden;
     }
 
-    /* CONTROL KIT */
-    .k-btn {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: var(--sp-2);
-      font-family: var(--sans);
-      font-size: var(--fs-body);
-      font-weight: 500;
-      letter-spacing: -0.015em;
-      padding: var(--sp-2) var(--sp-3);
-      border-radius: var(--radius);
-      border: var(--bw-thin) solid transparent;
-      cursor: pointer;
-      transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease, border-color 150ms ease, box-shadow 150ms ease, color 150ms ease;
-      text-decoration: none;
-      white-space: nowrap;
-      user-select: none;
-    }
-    .k-btn:hover { transform: translateY(var(--lift-sm)); }
-    .k-btn:active { transform: translateY(0) scale(0.98); }
-
-    .k-btn-primary {
-      background-color: var(--accent);
-      color: var(--accent-contrast);
-      border-color: var(--accent);
-      box-shadow: var(--shadow-btn-primary);
-    }
-    .k-btn-primary:hover {
-      box-shadow: var(--shadow-btn-primary-hover);
-      filter: brightness(1.08);
-    }
-
-    .k-btn-quiet {
-      background-color: transparent;
-      color: var(--fg-soft);
-      border-color: var(--border);
-    }
-    .k-btn-quiet:hover {
-      color: var(--fg);
-      border-color: var(--border-2);
-      background-color: var(--paper);
-    }
-
-    .k-btn-sm { font-size: var(--fs-caption); padding: var(--sp-1) var(--sp-2); }
-
-    /* Scalable Select Control */
+    /* Shell-specific helpers not defined in src/ui/controls.py */
     .k-select {
       appearance: none;
       background-color: var(--paper);
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%237c7e87' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-image: var(--k-chevron);
       background-repeat: no-repeat;
       background-position: right var(--sp-3) center;
-      border: var(--bw-thin) solid var(--border);
+      background-size: 14px;
+      border: 1px solid var(--border);
       border-radius: var(--radius);
       color: var(--fg);
       font-family: var(--sans);
@@ -554,103 +407,13 @@
       transition: border-color var(--transition), box-shadow var(--transition);
     }
     .k-select:hover { border-color: var(--border-2); }
-    .k-select:focus { border-color: var(--accent); box-shadow: 0 0 0 var(--bw-thin) var(--accent); }
+    .k-select:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
 
-    /* Quiet Status Dots */
-    .k-dot {
-      width: var(--dot-size);
-      height: var(--dot-size);
-      border-radius: var(--radius-full);
-      display: inline-block;
-      flex-shrink: 0;
-    }
-    .k-dot-ok { background-color: var(--ok); }
-    .k-dot-warn { background-color: var(--warn); }
-    .k-dot-bad { background-color: var(--bad); }
-
-    .k-pill {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--sp-1);
-      font-family: var(--sans);
-      font-size: var(--fs-caption);
-      font-weight: 600;
-      padding: var(--sp-1) var(--sp-2);
-      border-radius: var(--radius-full);
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-    }
-    .k-pill-ok {
-      background-color: color-mix(in srgb, var(--ok) 12%, transparent);
-      color: var(--ok);
-      border: var(--bw-thin) solid color-mix(in srgb, var(--ok) 28%, transparent);
-    }
-    .k-pill-warn {
-      background-color: color-mix(in srgb, var(--warn) 12%, transparent);
-      color: var(--warn);
-      border: var(--bw-thin) solid color-mix(in srgb, var(--warn) 28%, transparent);
-    }
-    .k-pill-bad {
-      background-color: color-mix(in srgb, var(--bad) 12%, transparent);
-      color: var(--bad);
-      border: var(--bw-thin) solid color-mix(in srgb, var(--bad) 28%, transparent);
-    }
-
-    .k-chip {
-      display: inline-flex;
-      align-items: center;
-      gap: var(--sp-1);
-      font-family: var(--sans);
-      font-size: var(--fs-caption);
-      font-weight: 500;
-      letter-spacing: 0.02em;
-      padding: var(--sp-1) var(--sp-2);
-      border-radius: var(--radius-full);
-      background-color: var(--paper);
-      color: var(--fg-soft);
-      border: var(--bw-thin) solid var(--border);
-      cursor: pointer;
-      transition: transform 150ms cubic-bezier(0.16, 1, 0.3, 1), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
-    }
-    .k-chip:hover {
-      transform: translateY(var(--lift-sm));
-      border-color: var(--border-2);
-      color: var(--fg);
-    }
     .k-chip.is-active {
       background-color: var(--accent-soft);
       color: var(--accent);
       border-color: var(--accent);
     }
-    .k-chip-mono { font-family: var(--mono); }
-
-    .drill-handle {
-      border-bottom: var(--bw-thin) dotted var(--accent);
-      color: var(--fg);
-      cursor: pointer;
-      padding: 0 var(--sp-half);
-      border-radius: var(--radius-sm);
-      transition: color var(--transition), background-color var(--transition);
-    }
-    .drill-handle:hover {
-      color: var(--accent);
-      border-bottom-style: solid;
-      background-color: var(--accent-soft);
-    }
-
-    .src-chip {
-      font-family: var(--mono);
-      font-size: var(--fs-caption);
-      padding: var(--sp-1) var(--sp-1);
-      border-radius: var(--radius-md);
-      background-color: var(--paper);
-      color: var(--muted);
-      border: var(--bw-thin) solid var(--border);
-      text-decoration: none;
-      cursor: pointer;
-      transition: color var(--transition), border-color var(--transition);
-    }
-    .src-chip:hover { color: var(--accent); border-color: var(--accent); }
 
     .k-ticker { display: inline-flex; align-items: baseline; gap: var(--sp-2); }
     .k-ticker-symbol {
@@ -668,18 +431,9 @@
       color: var(--muted);
     }
 
-    /* Abstracted Utility Classes for Zero Raw Pixel Leaks */
     .t-mono, .num, .matrix-table td.num, .matrix-table th.num {
       font-family: var(--mono);
       font-feature-settings: 'tnum', 'zero';
-    }
-    .k-num-pos { color: var(--ok); }
-
-    .k-well {
-      padding: var(--sp-3);
-      background-color: var(--paper);
-      border: var(--bw-thin) solid var(--border);
-      border-radius: var(--radius);
     }
     .k-well-compact {
       padding: var(--sp-2) var(--sp-3);
@@ -687,23 +441,10 @@
       border-radius: var(--radius);
     }
     .k-ticker-width {
-      width: var(--ticker-width);
+      width: 34px;
       display: inline-block;
       font-size: var(--fs-caption);
     }
-    .picker-container {
-      display: flex;
-      gap: var(--sp-1);
-      background-color: var(--paper);
-      padding: var(--sp-1);
-      border-radius: var(--radius);
-      border: var(--bw-thin) solid var(--border);
-    }
-    .picker-btn {
-      padding: var(--sp-1) var(--sp-2);
-      font-size: var(--fs-caption);
-    }
-    .stat-heading,
     .k-card-title.stat-heading {
       font-size: var(--fs-caption);
       color: var(--muted);
@@ -711,15 +452,7 @@
       text-transform: uppercase;
       letter-spacing: 0.05em;
     }
-    .stat-subtext {
-      font-size: var(--fs-caption);
-      color: var(--muted);
-      margin-top: var(--sp-1);
-    }
 
-    .card-grid-action { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--grid-card-lg), 1fr)); gap: var(--sp-3); }
-    .card-grid-stat { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--grid-card-sm), 1fr)); gap: var(--sp-4); }
-    .card-grid-risk { display: grid; grid-template-columns: repeat(auto-fit, minmax(var(--grid-card-md), 1fr)); gap: var(--sp-4); }
     #screen-cockpit [style*="display: flex"][style*="justify-content: space-between"] {
       flex-wrap: wrap;
       gap: var(--sp-2);
@@ -729,7 +462,7 @@
       #screen-performance .card-grid-stat,
       #screen-allocation .card-grid-stat {
         inline-size: 100%;
-        max-inline-size: calc(var(--grid-card-sm) + var(--grid-card-sm) + var(--sp-4));
+        max-inline-size: calc(240px + 240px + var(--sp-4));
       }
       #screen-performance [style*="display: flex"][style*="justify-content: space-between"],
       #screen-allocation [style*="display: flex"][style*="justify-content: space-between"] {
@@ -738,14 +471,12 @@
       }
     }
 
-    .stat-number { font-family: var(--mono); font-size: var(--fs-display); font-weight: 600; margin-top: var(--sp-1); }
-
     /* LAYOUT SHELL WITH COLLAPSIBLE SIDEBAR */
     .app-sidebar {
       width: var(--sidebar-width);
       min-width: var(--sidebar-width);
       background-color: var(--sidebar-bg);
-      border-right: var(--bw-thin) solid var(--border);
+      border-right: 1px solid var(--border);
       display: flex;
       flex-direction: column;
       justify-content: space-between;
@@ -787,7 +518,7 @@
       justify-content: space-between;
       gap: var(--sp-2);
       padding: 0 var(--sp-1) var(--sp-3) var(--sp-1);
-      border-bottom: var(--bw-thin) solid var(--hairline);
+      border-bottom: 1px solid var(--hairline);
       margin-bottom: var(--sp-3);
     }
     .sidebar-home {
@@ -815,7 +546,7 @@
       align-items: center;
       justify-content: space-between;
       background: var(--paper);
-      border: var(--bw-thin) solid var(--border);
+      border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: var(--sp-2) var(--sp-3);
       color: var(--muted);
@@ -850,7 +581,7 @@
       margin-bottom: var(--sp-1);
     }
     .nav-item:hover { background-color: var(--paper); color: var(--fg); }
-    .nav-item.is-active { background-color: var(--paper); color: var(--fg); font-weight: 600; box-shadow: inset 0 0 0 var(--bw-thin) var(--border); }
+    .nav-item.is-active { background-color: var(--paper); color: var(--fg); font-weight: 600; box-shadow: inset 0 0 0 1px var(--border); }
     .nav-svg-icon { opacity: 0.85; flex-shrink: 0; }
 
     /* COLLAPSED SIDEBAR HOVER TOOLTIP FLOATING LABELS */
@@ -879,7 +610,7 @@
       font-family: var(--sans);
       font-weight: 500;
       white-space: nowrap;
-      border: var(--bw-thin) solid var(--border-2);
+      border: 1px solid var(--border-2);
       box-shadow: var(--shadow-card);
       pointer-events: none;
       opacity: 0;
@@ -902,7 +633,7 @@
 
     .app-header {
       height: var(--header-height);
-      border-bottom: var(--bw-thin) solid var(--border);
+      border-bottom: 1px solid var(--border);
       display: flex;
       align-items: center;
       justify-content: space-between;
@@ -938,34 +669,9 @@
     .dashboard-2col { display: grid; grid-template-columns: 2.2fr 1fr; gap: var(--sp-5); }
     @media (max-width: 1024px) { .dashboard-2col { grid-template-columns: 1fr; } }
 
-    /* UNIFORM CLEAN CARD STYLING (ZERO ASYMMETRIC LEFT BORDER ESCAPES) */
-    .k-card {
-      background: var(--surface);
-      border: var(--bw-thin) solid var(--border);
-      border-radius: var(--radius-card);
-      padding: var(--sp-3) var(--sp-4);
-      box-shadow: var(--shadow-card);
-      transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms ease, opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), max-height 280ms cubic-bezier(0.16, 1, 0.3, 1) 60ms, margin 280ms cubic-bezier(0.16, 1, 0.3, 1) 60ms, padding 280ms cubic-bezier(0.16, 1, 0.3, 1) 60ms;
-      overflow: hidden;
-      user-select: text;
-    }
-    .k-card-interactive:hover {
-      transform: translateY(var(--lift-md));
-      box-shadow: var(--shadow-card-hover);
-      border-color: var(--border-2);
-    }
+    /* Cockpit card dismissal transition (preserved above controls.py base .k-card) */
     #screen-cockpit .k-card-interactive {
       transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms ease, opacity 220ms cubic-bezier(0.16, 1, 0.3, 1), max-height 280ms cubic-bezier(0.16, 1, 0.3, 1) 60ms, margin 280ms cubic-bezier(0.16, 1, 0.3, 1) 60ms, padding 280ms cubic-bezier(0.16, 1, 0.3, 1) 60ms;
-    }
-    .card-dismissing {
-      transform: scale(0.97) translateY(var(--lift-md)) !important;
-      opacity: 0 !important;
-      max-height: 0 !important;
-      padding-top: 0 !important;
-      padding-bottom: 0 !important;
-      margin-top: 0 !important;
-      margin-bottom: 0 !important;
-      border-color: transparent !important;
     }
 
     /* Dense Compressed Action Item Card */
@@ -982,8 +688,8 @@
       border-collapse: separate;
       border-spacing: 0;
       background-color: var(--surface);
-      border: var(--bw-thin) solid var(--border);
-      border-radius: var(--radius-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
       overflow: hidden;
       box-shadow: var(--shadow-card);
       user-select: text;
@@ -997,7 +703,7 @@
       text-transform: uppercase;
       padding: var(--sp-3) var(--sp-4);
       text-align: left;
-      border-bottom: var(--bw-thin) solid var(--border);
+      border-bottom: 1px solid var(--border);
       background-color: var(--paper);
     }
     .matrix-table th.num, .matrix-table td.num {
@@ -1005,24 +711,24 @@
     }
     .matrix-table td {
       padding: var(--sp-3) var(--sp-4);
-      border-bottom: var(--bw-thin) solid var(--hairline);
+      border-bottom: 1px solid var(--hairline);
       font-size: var(--fs-body);
     }
     .matrix-table tr:last-child td { border-bottom: none; }
     .matrix-table tr:hover td { background-color: color-mix(in srgb, var(--paper) 50%, transparent); }
 
     .toast-notice {
-      position: fixed; bottom: var(--toast-offset-bottom); right: var(--toast-offset-right);
+      position: fixed; bottom: 28px; right: 28px;
       background: var(--glass-drawer);
-      backdrop-filter: blur(var(--blur-md));
-      -webkit-backdrop-filter: blur(var(--blur-md));
-      border: var(--bw-thin) solid var(--accent);
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
+      border: 1px solid var(--accent);
       color: var(--fg);
       padding: var(--sp-3) var(--sp-5);
-      border-radius: var(--radius-card);
+      border-radius: var(--radius);
       box-shadow: var(--shadow-pop);
       display: flex; align-items: center; gap: var(--sp-2); z-index: 300;
-      transform: translateY(var(--toast-hide-y)); opacity: 0;
+      transform: translateY(100px); opacity: 0;
       transition: transform 250ms cubic-bezier(0.16, 1, 0.3, 1), opacity 250ms ease;
     }
     .toast-notice.is-show { transform: translateY(0); opacity: 1; }
@@ -1031,8 +737,8 @@
     .drawer-scrim {
       position: fixed; top: 0; left: 0; right: 0; bottom: 0;
       background: var(--scrim);
-      backdrop-filter: blur(var(--blur-sm));
-      -webkit-backdrop-filter: blur(var(--blur-sm));
+      backdrop-filter: blur(6px);
+      -webkit-backdrop-filter: blur(6px);
       z-index: 240;
       opacity: 0;
       pointer-events: none;
@@ -1043,9 +749,9 @@
     .drill-drawer {
       position: fixed; top: 0; right: 0; bottom: 0; width: var(--drawer-width);
       background: var(--glass-drawer);
-      backdrop-filter: blur(var(--blur-lg));
-      -webkit-backdrop-filter: blur(var(--blur-lg));
-      border-left: var(--bw-thin) solid var(--border-2);
+      backdrop-filter: blur(24px);
+      -webkit-backdrop-filter: blur(24px);
+      border-left: 1px solid var(--border-2);
       box-shadow: var(--shadow-drawer);
       z-index: 250;
       transform: translateX(100%);
@@ -1053,8 +759,8 @@
       padding: var(--sp-5);
       display: flex; flex-direction: column; gap: var(--sp-4);
       overflow-y: auto;
-      border-top-left-radius: var(--radius-drawer);
-      border-bottom-left-radius: var(--radius-drawer);
+      border-top-left-radius: var(--radius);
+      border-bottom-left-radius: var(--radius);
       user-select: text;
     }
     .drill-drawer.is-open { transform: translateX(0); }
@@ -1063,8 +769,8 @@
     .modal-scrim {
       position: fixed; top: 0; left: 0; right: 0; bottom: 0;
       background: var(--scrim);
-      backdrop-filter: blur(var(--blur-md));
-      -webkit-backdrop-filter: blur(var(--blur-md));
+      backdrop-filter: blur(16px);
+      -webkit-backdrop-filter: blur(16px);
       z-index: 290;
       opacity: 0;
       pointer-events: none;
@@ -1075,11 +781,11 @@
     .modal-container {
       position: fixed; top: 50%; left: 50%;
       transform: translate(-50%, -50%) scale(0.95);
-      width: var(--grid-card-lg);
+      width: 340px;
       max-width: 90vw;
       background: var(--surface);
-      border: var(--bw-thin) solid var(--border-2);
-      border-radius: var(--radius-drawer);
+      border: 1px solid var(--border-2);
+      border-radius: var(--radius);
       box-shadow: var(--shadow-pop);
       z-index: 300;
       opacity: 0;
@@ -1104,21 +810,6 @@
       user-select: text;
     }
 
-    /* PERFORMANCE BAR COMPARISON VISUALIZER */
-    .perf-bar-track {
-      background: var(--paper);
-      height: var(--bar-track-height);
-      border-radius: var(--radius-full);
-      overflow: hidden;
-      display: flex;
-      margin-top: var(--sp-2);
-    }
-    .perf-bar-fill {
-      height: 100%;
-      border-radius: var(--radius-full);
-      transition: width 400ms cubic-bezier(0.16, 1, 0.3, 1);
-    }
-
     /* HEATMAP GRID & TERMINAL LOGS */
     .heatmap-grid {
       display: grid;
@@ -1127,7 +818,7 @@
     }
     .heatmap-cell {
       background: var(--paper);
-      border: var(--bw-thin) solid var(--border);
+      border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: var(--sp-2);
       display: flex;
@@ -1140,7 +831,7 @@
 
     .terminal-block {
       background: var(--bg);
-      border: var(--bw-thin) solid var(--border);
+      border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: var(--sp-3);
       font-family: var(--mono);
@@ -1167,8 +858,8 @@
       gap: var(--sp-1);
       background-color: var(--paper);
       padding: var(--sp-1);
-      border-radius: var(--radius-card);
-      border: var(--bw-thin) solid var(--border);
+      border-radius: var(--radius);
+      border: 1px solid var(--border);
       flex-wrap: wrap;
     }
     .brief-tab-btn {
@@ -1180,7 +871,7 @@
       font-weight: 500;
       color: var(--fg-soft);
       border-radius: var(--radius);
-      border: var(--bw-thin) solid transparent;
+      border: 1px solid transparent;
       background: transparent;
       cursor: pointer;
       transition: background-color var(--transition), color var(--transition), border-color var(--transition);
@@ -1329,7 +1020,7 @@
 
   <!-- CONTEXTUAL DRILL-THROUGH SLIDE-OVER DRAWER -->
   <aside class="drill-drawer" id="drillDrawer" role="dialog" aria-modal="true" aria-hidden="true" aria-labelledby="drawerTitle" hidden>
-    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-3);">
+    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: var(--sp-3);">
       <div>
         <div style="font-weight: 600; font-size: var(--fs-title);" id="drawerTitle">Financials & DCF Sensitivity</div>
         <div style="font-size: var(--fs-caption); color: var(--muted);" id="drawerSubtitle">Contextual drill-through drawer</div>
@@ -1349,7 +1040,7 @@
 
   <!-- PROVENANCE PEEK DRAWER -->
   <aside class="drill-drawer" id="peekDrawer" role="dialog" aria-modal="true" aria-hidden="true" aria-label="Source citation" hidden style="z-index: 280;">
-    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-3);">
+    <div style="display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border); padding-bottom: var(--sp-3);">
       <div style="font-weight: 600; font-size: var(--fs-title);">Raw SEC Filing Citation</div>
       <button id="workOsPeekOpenFullPage" class="k-btn k-btn-quiet k-btn-sm" type="button" hidden>Open full page</button><button id="peekDrawerClose" class="k-btn k-btn-quiet k-btn-sm" onclick="closePeekDrawer()">×</button>
     </div>
@@ -1715,7 +1406,7 @@
                 <th class="num">Q4 25</th>
                 <th class="num">Q1 26</th>
                 <th class="num">Q2 26</th>
-                <th class="num" style="border-left: var(--bw-thin) solid var(--border);">FY24</th>
+                <th class="num" style="border-left: 1px solid var(--border);">FY24</th>
                 <th class="num">FY25</th>
                 <th class="num">FY26E</th>
                 <th class="num">YoY Growth</th>
@@ -1733,7 +1424,7 @@
                   <td class="num t-mono">${f.q4_25}</td>
                   <td class="num t-mono">${f.q1_26}</td>
                   <td class="num k-num-pos t-mono" style="font-weight: 600;">${f.q2_26}</td>
-                  <td class="num t-mono" style="border-left: var(--bw-thin) solid var(--border); color: var(--fg-soft);">${f.fy24}</td>
+                  <td class="num t-mono" style="border-left: 1px solid var(--border); color: var(--fg-soft);">${f.fy24}</td>
                   <td class="num t-mono" style="color: var(--fg-soft);">${f.fy25}</td>
                   <td class="num t-mono" style="color: var(--accent); font-weight: 600;">${f.fy26e}</td>
                   <td class="num k-num-pos t-mono" style="font-weight: 600;">${f.yoy}</td>
@@ -1806,7 +1497,7 @@
         <!-- PANE 1: OVERVIEW & MOAT -->
         <div class="brief-pane is-active" id="brief-pane-overview">
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               1. Executive Summary & Structural Competitive Moat
             </div>
             <div class="prose-block" style="display: flex; flex-direction: column; gap: var(--sp-3);">
@@ -1827,7 +1518,7 @@
           <!-- THESIS KPI LEDGER TABLE -->
           ${data.kpiLedger ? `
             <div class="k-card">
-              <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+              <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
                 Thesis Key Performance Indicator (KPI) Ledger
               </div>
               <table class="matrix-table t-mono">
@@ -1858,7 +1549,7 @@
           ` : ''}
 
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               Core Investment Thesis & Moat Pillars
             </div>
             <div style="display: grid; grid-template-columns: 1fr 1fr; gap: var(--sp-4);">
@@ -1879,7 +1570,7 @@
         <!-- PANE 2: QUARTER & GUIDANCE -->
         <div class="brief-pane" id="brief-pane-quarter">
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               Management Say/Do Commitment Verification Ledger
             </div>
             <p style="font-size: var(--fs-caption); color: var(--muted); margin-bottom: var(--sp-3);">
@@ -1910,7 +1601,7 @@
           </div>
 
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               Q2 Earnings Call Roster & Analyst Q&A Highlights
             </div>
             <div style="display: flex; flex-direction: column; gap: var(--sp-3);">
@@ -1931,7 +1622,7 @@
         <!-- PANE 3: FINANCIALS & DCF -->
         <div class="brief-pane" id="brief-pane-financials">
           <div class="k-card">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               <div>
                 <div style="font-weight: 600; font-size: var(--fs-title);">Multi-Quarter & Multi-Year Financial Statements</div>
                 <div style="font-size: var(--fs-caption); color: var(--muted);">Exhaustive SEC 10-Q financial fact matrix & multi-year historical totals</div>
@@ -1950,7 +1641,7 @@
           <!-- PRIMARY & SECONDARY SEGMENT REVENUE MIX -->
           ${data.segments ? `
             <div class="k-card">
-              <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+              <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
                 Primary Segment & Geographic Mix Breakdown
               </div>
               <table class="matrix-table t-mono">
@@ -1978,7 +1669,7 @@
 
           <!-- EMBEDDED DCF MODEL SLIDERS INSIDE BRIEF CANVAS -->
           <div class="k-card">
-            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               <div>
                 <div style="font-weight: 600; font-size: var(--fs-title);">Embedded DCF Valuation Model & Scenario Priors</div>
                 <div style="font-size: var(--fs-caption); color: var(--muted);">Live intrinsic value calculation with dynamic WACC & growth rate levers</div>
@@ -2011,7 +1702,7 @@
         <!-- PANE 4: THESIS & RISK -->
         <div class="brief-pane" id="brief-pane-risk">
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               Disconfirming Thesis Contracts & Falsifier Risk Limits
             </div>
             <div style="display: flex; flex-direction: column; gap: var(--sp-2);">
@@ -2028,7 +1719,7 @@
           </div>
 
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               Bear Case Failure Modes & Macro Vulnerability Stress Test
             </div>
             <table class="matrix-table t-mono">
@@ -2047,7 +1738,7 @@
         <!-- PANE 5: VALUATION & COMPS -->
         <div class="brief-pane" id="brief-pane-valuation">
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               Peer Group Valuation & Operating Multiples Benchmark
             </div>
             <table class="matrix-table t-mono">
@@ -2088,7 +1779,7 @@
         <!-- PANE 6: SOURCES & CITATIONS -->
         <div class="brief-pane" id="brief-pane-sources">
           <div class="k-card">
-            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: var(--bw-thin) solid var(--border); padding-bottom: var(--sp-2);">
+            <div style="font-weight: 600; font-size: var(--fs-title); margin-bottom: var(--sp-3); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-2);">
               Raw Filing Citation Index & Document Provenance
             </div>
             <table class="matrix-table t-mono">

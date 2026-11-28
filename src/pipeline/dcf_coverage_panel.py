@@ -36,10 +36,10 @@ from html import escape
 from pathlib import Path
 from typing import cast
 
-from pipeline.operations_styles import DCF_STYLE as _PANEL_STYLE
 from pipeline.queries import ANALYZED_LIST_TYPE_VALUES, BRIEFED_LIST_TYPE_VALUES
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui import living_grid as lg
+from ui.app_styles import DCF_STYLE as _PANEL_STYLE
 from ui.panel import panel_empty, panel_section
 
 FRESH_DAYS = 7  # refreshed within a week = fresh

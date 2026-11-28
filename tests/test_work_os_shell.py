@@ -19,7 +19,7 @@ from pipeline.work_os_shell import (
     render_work_os_shell,
     render_work_os_shell_result,
 )
-from pipeline.work_os_styles import WORK_OS_CSS
+from ui.app_styles import WORK_OS_CSS
 
 
 def _screen_fragment(html: str, screen_id: str) -> str:
@@ -648,7 +648,7 @@ def test_work_os_search_and_command_k_open_the_one_copilot_workspace() -> None:
 def test_work_os_copilot_is_not_a_top_right_header_action() -> None:
     html = render_work_os_shell()
     prototype = (
-        Path(__file__).resolve().parents[1] / "mockups" / "harvey_sidebar_flow.html"
+        Path(__file__).resolve().parents[1] / "templates" / "work_os_shell.html"
     ).read_text(encoding="utf-8")
     assert "Ask Copilot" not in prototype
     assert 'onclick="openWorkOsCopilot()"' not in prototype
@@ -772,10 +772,10 @@ def test_l2_l3_shell_composes_semantic_mounts_and_canonical_split_rails() -> Non
     assert WORK_OS_CSS in html
     assert (
         "#screen-workspace .research-grid.k-grid-split-rail-lg { "
-        "grid-template-columns: minmax(0, 1fr) var(--rail-lg); }"
+        "grid-template-columns: minmax(0, 1fr) 400px; }"
     ) in WORK_OS_CSS
-    assert "grid-template-columns: minmax(0, 1fr) var(--rail-sm);" in html
-    assert "grid-template-columns: minmax(0, 1fr) var(--rail-lg);" in html
+    assert "grid-template-columns: minmax(0, 1fr) 360px;" in html
+    assert "grid-template-columns: minmax(0, 1fr) 400px;" in html
 
 
 def test_brief_library_facets_refresh_from_exact_server_counts_and_can_clear() -> None:
@@ -876,7 +876,7 @@ def test_legacy_search_ask_drawer_and_non_durable_runtime_are_removed() -> None:
 
 def test_prototype_template_has_no_dead_copilot_runtime_to_strip() -> None:
     prototype = (
-        Path(__file__).resolve().parents[1] / "mockups" / "harvey_sidebar_flow.html"
+        Path(__file__).resolve().parents[1] / "templates" / "work_os_shell.html"
     ).read_text(encoding="utf-8")
 
     assert "openDrillDrawer('ask-copilot')" not in prototype
@@ -1201,13 +1201,12 @@ def test_design_directive_routes_product_behavior_to_owned_contracts() -> None:
     directive = (
         Path(__file__).resolve().parents[1] / "directives" / "design_language.md"
     ).read_text(encoding="utf-8")
-    assert "navigation and destination hierarchy: `directives/navigation_ia.md`" in directive
+    assert "`directives/interaction_contract.md`" in directive
     assert "`directives/interaction_paradigm_2026_06.md`" in directive
     assert "comments and chat: `directives/report_comments_and_chat.md`" in directive
+    assert "provenance behavior: `directives/data_provenance.md`" in directive
     assert "operational controls: `directives/operations_governance_surface.md`" in directive
-    assert "Those contracts may specify behavior, data, and state" in directive
-    assert "do not authorize a" in directive
-    assert "new visual recipe" in directive
+    assert "stay separate from visual styling" in directive
 
 
 def test_company_desk_renders_governed_valuation_provenance() -> None:
@@ -1767,7 +1766,7 @@ def test_shell_render_memo_follows_a_changed_prototype(
     clear_work_os_shell_render_cache()
     stamped = datetime(2026, 8, 7, tzinfo=UTC)
     prototype = (
-        Path(__file__).resolve().parents[1] / "mockups" / "harvey_sidebar_flow.html"
+        Path(__file__).resolve().parents[1] / "templates" / "work_os_shell.html"
     ).read_text(encoding="utf-8")
     try:
         before = render_work_os_shell(generated_at=stamped)

@@ -106,8 +106,8 @@ def test_panel_renders_default_and_intent_states(tmp_path: Path) -> None:
     assert "/api/positioning/coach" not in html
     assert "/api/positioning/propose" not in html
     assert 'class="pos-hist"' not in html
-    assert "grid-template-columns:repeat(auto-fit,minmax(var(--grid-card-lg),1fr))" in html
-    assert "repeat(2, minmax(var(--grid-card-lg), 1fr))" not in html
+    assert "grid-template-columns:repeat(auto-fit,minmax(340px,1fr))" in html
+    assert "repeat(2, minmax(340px, 1fr))" not in html
     # With a saved intent → versioned card + narrative + dimensions.
     db = _intent_db(tmp_path)
     card = render_active_target_card(db, tmp_path)
