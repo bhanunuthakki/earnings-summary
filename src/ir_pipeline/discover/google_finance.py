@@ -25,11 +25,13 @@ without a browser.
 
 from __future__ import annotations
 
+import importlib
 import re
 import urllib.parse
 from collections.abc import Callable
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from typing import cast
+from typing import Protocol, cast
 
 from ir_pipeline._net import (
     PLAYWRIGHT_NETWORK_LOCKDOWN_ARG,
@@ -125,15 +127,49 @@ def _classify_google_finance_link(
     return None
 
 
+class _PlaywrightPage(Protocol):
+    def goto(self, url: str, *, wait_until: str, timeout: int) -> object: ...
+
+    def wait_for_selector(self, selector: str, *, state: str, timeout: int) -> object: ...
+
+    def evaluate(self, expression: str) -> object: ...
+
+
+class _PlaywrightContext(Protocol):
+    def new_page(self) -> _PlaywrightPage: ...
+
+
+class _PlaywrightBrowser(Protocol):
+    def new_context(self, *, user_agent: str, service_workers: str) -> _PlaywrightContext: ...
+
+    def close(self) -> None: ...
+
+
+class _ChromiumRuntime(Protocol):
+    def launch(self, *, headless: bool, args: list[str]) -> _PlaywrightBrowser: ...
+
+
+class _PlaywrightRuntime(Protocol):
+    chromium: _ChromiumRuntime
+
+
+class _SyncPlaywrightFactory(Protocol):
+    def __call__(self) -> AbstractContextManager[_PlaywrightRuntime]: ...
+
+
 def _playwright_fetch_rows(url: str, timeout_ms: int) -> list[GoogleFinanceQuarterRow]:
     """Render Google Finance Beta's Earnings tab headlessly and read Previous reports rows."""
     ensure_safe_public_url(url)
     try:
-        from playwright.sync_api import sync_playwright
+        module = importlib.import_module("playwright.sync_api")
     except ImportError as exc:
         raise RuntimeError(
             "playwright is required for Google Finance IR discovery; install optional extra 'ir'"
         ) from exc
+    factory_value = getattr(module, "sync_playwright", None)
+    if not callable(factory_value):
+        raise RuntimeError("playwright sync_playwright runtime is unavailable")
+    sync_playwright = cast(_SyncPlaywrightFactory, factory_value)
 
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
@@ -146,10 +182,11 @@ def _playwright_fetch_rows(url: str, timeout_ms: int) -> list[GoogleFinanceQuart
                     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
                     "AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0.0.0 Safari/537.36"
-                )
+                ),
+                service_workers="block",
             )
+            install_public_only_playwright_routing(context, timeout_s=max(1.0, timeout_ms / 1000.0))
             page = context.new_page()
-            install_public_only_playwright_routing(page, timeout_s=max(1.0, timeout_ms / 1000.0))
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:
                 page.wait_for_selector(
