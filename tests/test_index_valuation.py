@@ -180,3 +180,49 @@ def test_holding_multiples_extract_peg_ps_ev_fcf_and_promote_non_pe(
     assert bm.duration_15_25x_pct == pytest.approx(45.0)  # NOW 20% + SPY 25%
     assert bm.cash_zero_dur_pct == pytest.approx(10.0)
     assert bm.pe_compression_5x_nav_hit_pct is not None and bm.pe_compression_5x_nav_hit_pct < 0.0
+
+
+def test_build_valuation_comparison_tolerates_legacy_etf_profile_field_evidence(
+    tmp_path: Path, migrated_db: Callable[..., Path]
+) -> None:
+    import sqlite3
+
+    db_path = migrated_db(tmp_path / "legacy_etf.db")
+    conn = sqlite3.connect(db_path)
+    try:
+        conn.execute(
+            """
+            INSERT INTO etf_profile (
+                ticker, name, distribution_yield, pe_ratio,
+                characteristics_as_of, characteristics_source,
+                source, profile_fetched_at, field_evidence_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                "AVDV",
+                "Avantis International Small Cap Value ETF",
+                3.1,
+                12.4,
+                "2026-11-20",
+                "issuer_factsheet",
+                "issuer",
+                "2026-11-20T12:00:00+00:00",
+                json.dumps(
+                    {
+                        "benchmarks": {"SPY": {"pe": 24.2}},
+                        "relative_discounts": {"pe_vs_spy": -0.49},
+                    }
+                ),
+            ),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    comp = build_valuation_comparison(tmp_path, db_path, {"AVDV": 0.15, "SPY": 0.85})
+    by_t = {r.ticker: r for r in comp.passive_sleeves}
+    assert "AVDV" in by_t
+    assert by_t["AVDV"].pe_ratio == pytest.approx(12.4)
+    assert by_t["AVDV"].distribution_yield_pct == pytest.approx(3.1)
+    assert by_t["AVDV"].source == "issuer_factsheet"
+    assert by_t["AVDV"].as_of == "2026-11-20"

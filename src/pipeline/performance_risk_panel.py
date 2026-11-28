@@ -7,6 +7,7 @@ and degradation behavior cannot drift between surfaces.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from decimal import Decimal
 from html import escape
@@ -33,6 +34,7 @@ from pipeline.portfolio_panel import render_portfolio_panel, render_weekly_portf
 from pipeline.portfolio_styles import portfolio_css
 from ui.panel import panel_empty, panel_section
 
+_LOG = logging.getLogger(__name__)
 _POLICY_TICKERS: tuple[str, ...] = ("QQQ", "SGOV", "VTI", "VWO")
 
 _TABS: tuple[tuple[str, str, str], ...] = (
@@ -514,6 +516,7 @@ def _render_positioning_section(
         )
         return render_positioning_fragment_html(report)
     except Exception:
+        _LOG.exception("Portfolio positioning report failed")
         return panel_empty(
             "Portfolio positioning report unavailable.",
             title="Portfolio Positioning &amp; Risk",
