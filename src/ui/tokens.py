@@ -1,12 +1,16 @@
-"""Design tokens — the single source of color, type, spacing, radii, and branding.
+"""Design tokens — Editorial Ledger (Warm Institutional Paper + Warm Charcoal Ink).
 
-Surfaces compose their ``<style>`` from :func:`palette_css` and keep layout
-dimensions local instead of registering one-off pixels here.
+Single source of color, typography, spacing, radii, and branding. Surfaces
+compose their ``<style>`` from :func:`palette_css` and keep layout dimensions
+local instead of registering one-off pixels here.
 
-Canonical semantic palette convention: **green = good / red = bad / amber =
-watch** everywhere; ``--accent`` is reserved for interactive elements (links,
-active tabs, focus, selection); ``--mark`` is reserved for editorial document
-furniture (section labels, masthead rules, footnote markers).
+Semantic conventions:
+- **Green / amber / red** (``--ok`` / ``--warn`` / ``--bad``): financial
+  direction or data/thesis status only.
+- **Cobalt** (``--accent``): interactive controls, active navigation, links,
+  selection, and focus only.
+- **Bronze** (``--mark`` / ``--mark-soft``): editorial document furniture
+  (section labels, masthead accent rule, footnote markers, margin keylines).
 """
 
 from __future__ import annotations
@@ -15,86 +19,90 @@ from __future__ import annotations
 # Palettes. Keys become CSS custom properties: "bg" -> --bg.
 # ---------------------------------------------------------------------------
 
+# Light ("paper") — default Editorial Ledger reading & decision surface.
 PALETTE_LIGHT: dict[str, str] = {
-    "bg": "#fafaf7",
+    "bg": "#f6f4ee",
     "surface": "#ffffff",
-    "paper": "#f4f3ef",
-    "fg": "#0d0d0c",
-    "fg-soft": "#2d2a23",
-    "muted": "#6f6b60",
-    "border": "#e4e3dd",
-    "border-2": "#d1cfc7",
-    "hairline": "#ecebe5",
+    "paper": "#efece4",
+    "sidebar-bg": "#f1efe8",
+    "fg": "#141311",
+    "fg-soft": "#3d3a33",
+    "muted": "#635e54",
+    "border": "#dfdcd2",
+    "border-2": "#c9c4b6",
+    "hairline": "#ece9e0",
     "accent": "#1d4ed8",
-    "accent-soft": "#eef2ff",
+    "accent-soft": "#eaf0ff",
     "accent-contrast": "#ffffff",
     "ok": "#15803d",
-    "warn": "#b97c00",
+    "warn": "#a16207",
     "bad": "#b91c1c",
-    "mark": "#8a5a28",
-    "mark-soft": "#c8ad8a",
+    "mark": "#7c5129",
+    "mark-soft": "#cbb396",
     "series-spy": "#de8f05",
     "series-qqq": "#5b8def",
     "series-policy": "#949494",
-    "seg-1": "#0d0d0c",
+    "seg-1": "#141311",
     "seg-2": "#443f34",
     "seg-3": "#7d7869",
     "seg-4": "#b5b0a4",
     "seg-5": "#dcdcd7",
-    "shadow-pop": "0 12px 32px rgba(15, 15, 20, 0.18)",
-    "scrim": "rgba(0, 0, 0, 0.5)",
-    "glass-bg": "rgba(255, 255, 255, 0.75)",
-    "glass-border": "rgba(0, 0, 0, 0.06)",
+    "shadow-pop": "0 10px 28px rgba(20, 19, 17, 0.14)",
+    "scrim": "rgba(20, 19, 17, 0.42)",
+    "glass-bg": "rgba(255, 255, 255, 0.94)",
+    "glass-border": "rgba(20, 19, 17, 0.08)",
 }
 
 PALETTE_WHITE_OVERRIDES: dict[str, str] = {
     "bg": "#ffffff",
-    "paper": "#fafaf7",
+    "paper": "#f6f4ee",
     "hairline": "#efeeea",
 }
 
+# Dark ("ink") — warm charcoal counterpart for evening review.
 PALETTE_DARK: dict[str, str] = {
-    "bg": "#090a0c",
-    "surface": "#121316",
-    "paper": "#18191d",
-    "fg": "#f4f3ef",
-    "fg-soft": "#c5c2b8",
-    "muted": "#7c7e87",
-    "border": "#22242a",
-    "border-2": "#31343e",
-    "hairline": "#18191d",
-    "accent": "#8aa8ff",
-    "accent-soft": "#181f38",
-    "accent-contrast": "#090a0c",
+    "bg": "#121210",
+    "surface": "#191815",
+    "paper": "#22201c",
+    "sidebar-bg": "#151412",
+    "fg": "#f2efe8",
+    "fg-soft": "#cbc6ba",
+    "muted": "#8e897d",
+    "border": "#2b2924",
+    "border-2": "#3d3a33",
+    "hairline": "#23211d",
+    "accent": "#7ba4ff",
+    "accent-soft": "#1c263b",
+    "accent-contrast": "#121210",
     "ok": "#4ade80",
-    "warn": "#f5c66a",
-    "bad": "#f08a8a",
-    "mark": "#b08d5f",
-    "mark-soft": "#705737",
+    "warn": "#fbbf24",
+    "bad": "#f87171",
+    "mark": "#c49a6c",
+    "mark-soft": "#6c553c",
     "series-spy": "#de8f05",
     "series-qqq": "#5b8def",
     "series-policy": "#949494",
-    "seg-1": "#f4f3ef",
+    "seg-1": "#f2efe8",
     "seg-2": "#b5b0a4",
     "seg-3": "#7d7869",
     "seg-4": "#443f34",
     "seg-5": "#262219",
-    "shadow-pop": "0 16px 48px -8px rgba(0, 0, 0, 0.7)",
-    "scrim": "rgba(0, 0, 0, 0.65)",
-    "glass-bg": "rgba(18, 19, 22, 0.75)",
-    "glass-border": "rgba(255, 255, 255, 0.05)",
+    "shadow-pop": "0 14px 36px rgba(0, 0, 0, 0.55)",
+    "scrim": "rgba(0, 0, 0, 0.62)",
+    "glass-bg": "rgba(25, 24, 21, 0.94)",
+    "glass-border": "rgba(255, 255, 255, 0.06)",
 }
 
 FONT_TOKENS: dict[str, str] = {
     "sans": "'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif",
-    "serif": "'Source Serif 4', 'Source Serif Pro', Georgia, serif",
+    "serif": "'Source Serif 4', 'Iowan Old Style', Georgia, serif",
     "mono": "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
 }
 
 TYPE_SCALE: dict[str, str] = {
-    "fs-display": "20px",
-    "fs-title": "15px",
-    "fs-body": "13px",
+    "fs-display": "24px",
+    "fs-title": "16px",
+    "fs-body": "13.5px",
     "fs-caption": "11px",
 }
 
@@ -108,7 +116,7 @@ SPACING_SCALE: dict[str, str] = {
     "sp-6": "32px",
 }
 
-# Shared shell, geometry, motion, and elevation tokens (3 radii only).
+# Shared shell, geometry, motion, and elevation tokens (3 radii, flat cards).
 CHROME_TOKENS: dict[str, str] = {
     "sidebar-width": "240px",
     "sidebar-collapsed-width": "72px",
@@ -125,13 +133,13 @@ CHROME_TOKENS: dict[str, str] = {
     "z-drawer": "90",
     "z-modal": "300",
     "radius-sm": "4px",
-    "radius": "8px",
+    "radius": "6px",
     "radius-full": "999px",
     "transition": "150ms ease",
-    "transition-fluid": "250ms cubic-bezier(0.16, 1, 0.3, 1)",
-    "shadow-card": "0 4px 20px -2px rgba(0, 0, 0, 0.45), 0 0 0 1px rgba(255, 255, 255, 0.05)",
-    "shadow-card-hover": "0 12px 28px -6px rgba(0, 0, 0, 0.55), 0 0 0 1px rgba(255, 255, 255, 0.1)",
-    "shadow-drawer": "-16px 0 48px rgba(0, 0, 0, 0.75)",
+    "transition-fluid": "220ms cubic-bezier(0.16, 1, 0.3, 1)",
+    "shadow-card": "none",
+    "shadow-card-hover": "none",
+    "shadow-drawer": "-12px 0 32px rgba(20, 19, 17, 0.18)",
 }
 
 _SCALE_TOKENS: dict[str, str] = {
@@ -158,9 +166,9 @@ def _vars(palette: dict[str, str], indent: str = "  ") -> str:
 def palette_css(default: str = "paper") -> str:
     """Emit the shared palette and scale tokens as CSS custom-property blocks.
 
-    ``default="paper"`` emits light ``:root`` plus ``[data-theme="white"]`` and
-    ``[data-theme="dark"]`` overrides. ``default="dark"`` emits a dark-only
-    ``:root`` for single-theme surfaces.
+    ``default="paper"`` emits Editorial Ledger light paper ``:root`` plus
+    ``[data-theme="white"]`` and ``[data-theme="dark"]`` overrides.
+    ``default="dark"`` emits a warm-charcoal dark-only ``:root``.
     """
     if default == "dark":
         return ":root {\n" + _vars({**PALETTE_DARK, **FONT_TOKENS, **_SCALE_TOKENS}) + "\n}\n"
@@ -187,11 +195,11 @@ def palette_css(default: str = "paper") -> str:
 
 _FAVICON_SVG = (
     "<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'>"
-    "<rect width='32' height='32' rx='7' fill='%23090a0c'/>"
-    "<polyline points='12 7 7 7 7 25 12 25' stroke='%23f4f3ef' stroke-width='2.4' "
+    "<rect width='32' height='32' rx='6' fill='%23121210'/>"
+    "<polyline points='12 7 7 7 7 25 12 25' stroke='%23f2efe8' stroke-width='2.4' "
     "fill='none' stroke-linecap='round' stroke-linejoin='round'/>"
-    "<circle cx='16' cy='16' r='2.2' fill='%23f4f3ef'/>"
-    "<polyline points='20 7 25 7 25 25 20 25' stroke='%23f4f3ef' stroke-width='2.4' "
+    "<circle cx='16' cy='16' r='2.2' fill='%23c49a6c'/>"
+    "<polyline points='20 7 25 7 25 25 20 25' stroke='%23f2efe8' stroke-width='2.4' "
     "fill='none' stroke-linecap='round' stroke-linejoin='round'/>"
     "</svg>"
 )

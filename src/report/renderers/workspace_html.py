@@ -184,7 +184,7 @@ from report.renderers.workspace_sections.valuation import _TIMES, _valuation_tab
 from report.renderers.workspace_styles import CHAT_CSS, COMMENTS_CSS, CSS, DCF_CSS
 from report.sections.p3_data import PeerCompRow
 from report.workspace_models import WorkspaceDelivery
-from ui.controls import controls_css, controls_js, icon_svg, k_empty
+from ui.controls import controls_js, icon_svg, k_empty
 from ui.living_grid import head_assets as _living_grid_head_assets
 from ui.source_chip import SOURCE_CHIP_JS
 from ui.tokens import FAVICON_LINK
@@ -461,9 +461,10 @@ def render_standalone_report(
 
 def _document(spec: ReportSpec, body: str) -> str:
     title = f"{spec.ticker} · {spec.snapshot.company_name or 'Research'} · workspace"
-    # Hardcoded dark + compact — no theme switcher, no chrome.
+    # Editorial Ledger paper-first default; workspace_styles.CSS already composes
+    # palette_css("paper") + controls_css("paper") including dark overrides.
     return f"""<!doctype html>
-<html lang="en" data-theme="dark" data-density="compact">
+<html lang="en" data-density="compact">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -471,9 +472,8 @@ def _document(spec: ReportSpec, body: str) -> str:
 {FAVICON_LINK}
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500;600&family=Source+Serif+4:ital,wght@0,400;0,600;1,400&display=swap" rel="stylesheet">
 <style>{CSS}</style>
-<style>{controls_css("dark")}</style>
 <style>{CHARTS_V2_CSS}</style>
 <style>{COMMENTS_CSS}</style>
 <style>{CHAT_CSS}</style>

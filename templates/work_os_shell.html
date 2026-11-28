@@ -363,11 +363,9 @@
     }
   </style>
   <style>
-    /* Shell-local tokens only; shared palette, typography, spacing, and .k-*
-       kit primitives are injected from src/ui/tokens.py + src/ui/controls.py. */
+    /* Shell-local tokens only; shared Editorial Ledger palette, typography,
+       spacing, and .k-* kit primitives are injected from src/ui/tokens.py + src/ui/controls.py. */
     :root {
-      --sidebar-bg: #0e0f12;
-      --glass-drawer: var(--glass-bg);
       --grid-cell-min: 130px;
       --terminal-max-height: 220px;
     }
@@ -574,15 +572,34 @@
       color: var(--fg-soft);
       font-size: var(--fs-body);
       font-weight: 500;
-      border-radius: var(--radius);
+      border-radius: var(--radius-sm);
+      border-color: transparent;
+      background: transparent;
       cursor: pointer;
       text-decoration: none;
       transition: background-color var(--transition), color var(--transition);
       margin-bottom: var(--sp-1);
     }
-    .nav-item:hover { background-color: var(--paper); color: var(--fg); }
-    .nav-item.is-active { background-color: var(--paper); color: var(--fg); font-weight: 600; box-shadow: inset 0 0 0 1px var(--border); }
+    .nav-item:hover { background-color: var(--paper); border-color: transparent; color: var(--fg); }
+    .nav-item.is-active { background-color: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
     .nav-svg-icon { opacity: 0.85; flex-shrink: 0; }
+    .sidebar-footer {
+      padding-top: var(--sp-3);
+      border-top: 1px solid var(--hairline);
+      display: flex;
+      flex-direction: column;
+      gap: var(--sp-1);
+    }
+    .sidebar-theme-btn {
+      width: 100%;
+      justify-content: flex-start;
+      border-color: transparent;
+      background: transparent;
+      color: var(--muted);
+      font-weight: 500;
+    }
+    .sidebar-theme-btn:hover { color: var(--fg); background: var(--paper); border-color: transparent; }
+    .app-sidebar.is-collapsed .sidebar-theme-btn { justify-content: center; padding: var(--sp-2); }
 
     /* COLLAPSED SIDEBAR HOVER TOOLTIP FLOATING LABELS */
     .app-sidebar.is-collapsed .nav-item {
@@ -719,17 +736,16 @@
 
     .toast-notice {
       position: fixed; bottom: 28px; right: 28px;
-      background: var(--glass-drawer);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
-      border: 1px solid var(--accent);
+      background: var(--surface);
+      border: 1px solid var(--border-2);
+      border-left: 3px solid var(--accent);
       color: var(--fg);
       padding: var(--sp-3) var(--sp-5);
       border-radius: var(--radius);
       box-shadow: var(--shadow-pop);
       display: flex; align-items: center; gap: var(--sp-2); z-index: 300;
       transform: translateY(100px); opacity: 0;
-      transition: transform 250ms cubic-bezier(0.16, 1, 0.3, 1), opacity 250ms ease;
+      transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1), opacity 220ms ease;
     }
     .toast-notice.is-show { transform: translateY(0); opacity: 1; }
 
@@ -737,25 +753,21 @@
     .drawer-scrim {
       position: fixed; top: 0; left: 0; right: 0; bottom: 0;
       background: var(--scrim);
-      backdrop-filter: blur(6px);
-      -webkit-backdrop-filter: blur(6px);
       z-index: 240;
       opacity: 0;
       pointer-events: none;
-      transition: opacity 280ms cubic-bezier(0.16, 1, 0.3, 1);
+      transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
     }
     .drawer-scrim.is-open { opacity: 1; pointer-events: auto; }
 
     .drill-drawer {
       position: fixed; top: 0; right: 0; bottom: 0; width: var(--drawer-width);
-      background: var(--glass-drawer);
-      backdrop-filter: blur(24px);
-      -webkit-backdrop-filter: blur(24px);
+      background: var(--surface);
       border-left: 1px solid var(--border-2);
       box-shadow: var(--shadow-drawer);
       z-index: 250;
       transform: translateX(100%);
-      transition: transform 280ms cubic-bezier(0.16, 1, 0.3, 1);
+      transition: transform 220ms cubic-bezier(0.16, 1, 0.3, 1);
       padding: var(--sp-5);
       display: flex; flex-direction: column; gap: var(--sp-4);
       overflow-y: auto;
@@ -769,12 +781,10 @@
     .modal-scrim {
       position: fixed; top: 0; left: 0; right: 0; bottom: 0;
       background: var(--scrim);
-      backdrop-filter: blur(16px);
-      -webkit-backdrop-filter: blur(16px);
       z-index: 290;
       opacity: 0;
       pointer-events: none;
-      transition: opacity 250ms cubic-bezier(0.16, 1, 0.3, 1);
+      transition: opacity 220ms cubic-bezier(0.16, 1, 0.3, 1);
     }
     .modal-scrim.is-open { opacity: 1; pointer-events: auto; }
 
@@ -960,7 +970,36 @@
         <span class="nav-text">Operations</span>
       </button>
     </div>
+    <div class="sidebar-footer">
+      <button type="button" class="k-btn k-btn-quiet k-btn-sm sidebar-theme-btn" id="workOsThemeToggle" onclick="toggleWorkOsTheme()" aria-pressed="false" title="Switch Paper / Ink theme" aria-label="Switch Paper and Ink theme">
+        <svg class="nav-svg-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+        <span class="nav-text" id="workOsThemeLabel">Dark Ink</span>
+      </button>
+    </div>
   </aside>
+  <script>
+    (function () {
+      function applyTheme(mode) {
+        var root = document.documentElement;
+        var dark = mode === 'dark';
+        if (dark) root.setAttribute('data-theme', 'dark');
+        else root.removeAttribute('data-theme');
+        var btn = document.getElementById('workOsThemeToggle');
+        var lbl = document.getElementById('workOsThemeLabel');
+        if (btn) btn.setAttribute('aria-pressed', dark ? 'true' : 'false');
+        if (lbl) lbl.textContent = dark ? 'Light Paper' : 'Dark Ink';
+      }
+      window.toggleWorkOsTheme = function () {
+        var next = document.documentElement.getAttribute('data-theme') === 'dark' ? 'paper' : 'dark';
+        try { window.localStorage.setItem('counterread:theme', next); } catch (e) {}
+        applyTheme(next);
+      };
+      try {
+        var saved = window.localStorage.getItem('counterread:theme');
+        if (saved === 'dark') applyTheme('dark');
+      } catch (e) {}
+    })();
+  </script>
 
   <!-- ==========================================================================
        MAIN WORKSPACE CANVAS

@@ -5,7 +5,7 @@ description: Visual design workflow and consistency guide for Counterread UI wor
 
 # Counterread Design Skill
 
-Keep Counterread calm, legible, and visually consistent across every screen and offline brief. Prioritize real visual alignment—typography, box edges, borders, accents, and colors—over mechanical style bureaucracy.
+Visual identity: **Editorial Ledger** — warm institutional paper (`#f6f4ee` light default) with a warm charcoal ink dark mode (`#121210`), crisp `1px` hairline frames, flat surfaces (zero glassmorphism, zero card drop shadows or hover bounce), cobalt interactive accents, and muted bronze editorial section marks. Keep Counterread calm, legible, and visually consistent across every screen and offline brief. Prioritize real visual alignment—typography, box edges, borders, accents, and colors—over mechanical style bureaucracy.
 
 ## Single source of truth
 
@@ -37,8 +37,8 @@ Never re-define or shadow `.k-*` classes or `:root` palette tokens inside a page
 
 3. **Boxes, edges, and grid alignment.**
    - Sibling cards, tables, and stacked sections should share the same outer column rails so left and right edges line up cleanly.
-   - Use one consistent border treatment (`1px solid var(--border)`) and shared radii (`--radius`, `--radius-card`, `--radius-full`)—do not invent ad-hoc corner radii or nested box-inside-box clutter without a real semantic boundary.
-   - Research documents (`k-doc`) favor rules and whitespace over dashboard cards.
+   - Use flat hairline planes (`1px solid var(--border)`, zero card drop shadows, zero `backdrop-filter` glassmorphism) and the 3 shared radii (`--radius-sm: 4px` for controls/chips, `--radius: 6px` for cards/tables/drawers, `--radius-full: 999px` for pills/dots).
+   - Research documents (`k-doc`) favor `2px` bronze masthead keylines, rules, and whitespace over dashboard cards.
 
 4. **Reuse shared controls instead of inventing lookalikes.**
    - Buttons: `.k-btn` (`-primary`, `-quiet`, `-danger`, `-sm`). One primary action per view.
