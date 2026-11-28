@@ -109,6 +109,15 @@ def build_parser() -> argparse.ArgumentParser:
         help="Prune non-accepted, unreferenced legacy_fact_evidence_match_revisions rows",
     )
     parser.add_argument(
+        "--compact-legacy-match-blobs",
+        action="store_true",
+        help=(
+            "Compact redundant audit JSON blobs (candidate_manifest_json, fact_payload_json, "
+            "original_locator_json) on accepted legacy_fact_evidence_match_revisions rows while "
+            "preserving relocated_locator_json and all SHA-256 digests"
+        ),
+    )
+    parser.add_argument(
         "--vacuum",
         action="store_true",
         help="Verify foreign keys and integrity, then run VACUUM + ANALYZE (with --apply)",
@@ -143,6 +152,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             prune_uncaptured_sec_attachments=bool(args.prune_uncaptured_sec_attachments),
             prune_inactive_filing_sections=bool(args.prune_inactive_filing_sections),
             prune_unreferenced_legacy_matches=bool(args.prune_unreferenced_legacy_matches),
+            compact_legacy_match_blobs=bool(args.compact_legacy_match_blobs),
             vacuum=bool(args.vacuum),
             lock_timeout_s=float(args.lock_timeout_s),
         )

@@ -36,6 +36,7 @@ _FULLTEXT_EXTRACTOR_NAME = "fulltext-evidence-backfill"
 
 _EVIDENCE_NODE_TRIGGER = "trg_evidence_nodes_append_only_delete"
 _LEGACY_MATCH_TRIGGER = "trg_legacy_fact_evidence_match_revisions_append_only_delete"
+_LEGACY_MATCH_UPDATE_TRIGGER = "trg_legacy_fact_evidence_match_revisions_append_only"
 _COVERAGE_TRIGGERS: tuple[tuple[str, str], ...] = (
     ("source_coverage_assessments", "trg_source_coverage_assessments_append_only_delete"),
     (
@@ -97,6 +98,9 @@ _DROP_TRIGGER_SQL: dict[str, str] = {
     _EVIDENCE_NODE_TRIGGER: ("DROP TRIGGER IF EXISTS trg_evidence_nodes_append_only_delete"),
     _LEGACY_MATCH_TRIGGER: (
         "DROP TRIGGER IF EXISTS trg_legacy_fact_evidence_match_revisions_append_only_delete"
+    ),
+    _LEGACY_MATCH_UPDATE_TRIGGER: (
+        "DROP TRIGGER IF EXISTS trg_legacy_fact_evidence_match_revisions_append_only"
     ),
     "trg_source_coverage_assessments_append_only_delete": (
         "DROP TRIGGER IF EXISTS trg_source_coverage_assessments_append_only_delete"
@@ -184,6 +188,7 @@ class CompactionOptions:
     prune_uncaptured_sec_attachments: bool = False
     prune_inactive_filing_sections: bool = False
     prune_unreferenced_legacy_matches: bool = False
+    compact_legacy_match_blobs: bool = False
     vacuum: bool = False
     lock_timeout_s: float = DEFAULT_LOCK_TIMEOUT_S
 
@@ -1031,8 +1036,9 @@ def _select_prunable_legacy_matches(
     bytes_by_id: dict[str, int] = {}
     for row in conn.execute(
         "SELECT match_revision_id, supersedes_match_revision_id, outcome, "
-        "(length(CAST(fact_payload_json AS BLOB)) + length(CAST(candidate_manifest_json AS BLOB)) "
-        "+ length(CAST(reason_details_json AS BLOB))) AS approx_bytes "
+        "(COALESCE(length(CAST(fact_payload_json AS BLOB)), 0) "
+        "+ COALESCE(length(CAST(candidate_manifest_json AS BLOB)), 0) "
+        "+ COALESCE(length(CAST(reason_details_json AS BLOB)), 0)) AS approx_bytes "
         "FROM legacy_fact_evidence_match_revisions ORDER BY match_revision_id"
     ).fetchall():
         mid = str(row[0])
@@ -1084,6 +1090,77 @@ def _run_step_c_legacy_matches(
     _check_table_foreign_keys(conn, "legacy_fact_evidence_match_revisions")
     result["deleted_rows"] = deleted
     log_event("compact_legacy_matches_pruned", deleted_rows=deleted)
+    return result
+
+
+def _run_step_c_compact_legacy_match_blobs(
+    conn: sqlite3.Connection, options: CompactionOptions, log_event: EventLogger
+) -> dict[str, object]:
+    if not options.compact_legacy_match_blobs:
+        return {"enabled": False}
+
+    tables = _existing_tables(conn)
+    if "legacy_fact_evidence_match_revisions" not in tables:
+        return {
+            "enabled": True,
+            "eligible_rows": 0,
+            "estimated_payload_bytes": 0,
+            "compacted_rows": 0,
+        }
+    cols = _existing_columns(conn, "legacy_fact_evidence_match_revisions")
+    if "compacted_at" not in cols:
+        raise RuntimeError(
+            "legacy_fact_evidence_match_revisions lacks compacted_at column; "
+            "run alembic upgrade head (0082+) first"
+        )
+
+    rows = conn.execute(
+        "SELECT match_revision_id, "
+        "(COALESCE(length(CAST(fact_payload_json AS BLOB)), 0) "
+        "+ COALESCE(length(CAST(candidate_manifest_json AS BLOB)), 0) "
+        "+ COALESCE(length(CAST(original_locator_json AS BLOB)), 0)) AS approx_bytes "
+        "FROM legacy_fact_evidence_match_revisions "
+        "WHERE outcome = 'accepted' AND compacted_at IS NULL "
+        "AND (fact_payload_json IS NOT NULL "
+        "OR candidate_manifest_json IS NOT NULL "
+        "OR original_locator_json IS NOT NULL) "
+        "ORDER BY match_revision_id"
+    ).fetchall()
+    target_ids = [str(row[0]) for row in rows]
+    estimated_bytes = sum(int(row[1] or 0) for row in rows)
+    result: dict[str, object] = {
+        "enabled": True,
+        "eligible_rows": len(target_ids),
+        "estimated_payload_bytes": estimated_bytes,
+        "compacted_rows": 0,
+    }
+    if not options.apply or not target_ids:
+        return result
+
+    compacted_at = datetime.now(UTC).isoformat()
+    compacted_rows = 0
+    with _maintenance_transaction(conn, (_LEGACY_MATCH_UPDATE_TRIGGER,), defer_fk_checks=False):
+        for chunk in _chunked_str(target_ids, options.batch_size):
+            placeholders = ",".join("?" for _ in chunk)
+            cur = conn.execute(
+                "UPDATE legacy_fact_evidence_match_revisions "
+                "SET fact_payload_json = NULL, "
+                "candidate_manifest_json = NULL, "
+                "original_locator_json = NULL, "
+                "compacted_at = ? "
+                f"WHERE match_revision_id IN ({placeholders}) "  # nosec B608
+                "AND outcome = 'accepted' AND compacted_at IS NULL",
+                (compacted_at, *chunk),
+            )
+            compacted_rows += int(cur.rowcount)
+
+    _check_table_foreign_keys(conn, "legacy_fact_evidence_match_revisions")
+    result["compacted_rows"] = compacted_rows
+    log_event(
+        "compact_legacy_match_blobs_completed",
+        compacted_rows=compacted_rows,
+        estimated_payload_bytes=estimated_bytes,
+    )
     return result
 
 
@@ -1171,6 +1248,7 @@ def run_compaction(
             )
             step_b_sections = _run_step_b_filing_sections(conn, options, log_event)
             step_c = _run_step_c_legacy_matches(conn, options, log_event)
+            step_c_blobs = _run_step_c_compact_legacy_match_blobs(conn, options, log_event)
             step_d = _run_step_d_vacuum(
                 conn, options, db_bytes_before=db_bytes_before, log_event=log_event
             )
@@ -1188,6 +1266,7 @@ def run_compaction(
         "step_b_uncaptured_sec_attachments": step_b_sec_attachments,
         "step_b_filing_sections": step_b_sections,
         "step_c_legacy_matches": step_c,
+        "step_c_compact_legacy_match_blobs": step_c_blobs,
         "step_d_vacuum": step_d,
     }
 

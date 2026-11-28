@@ -4775,14 +4775,26 @@ def fact_match_json_mismatches(
     *,
     sample_limit: int,
 ) -> tuple[int, tuple[str, ...], int, tuple[str, ...]]:
-    """Recompute every JSON-backed 0235 digest and canonical representation."""
+    """Recompute every JSON-backed 0235 digest and canonical representation.
 
+    Rows compacted via ``compact_evidence_and_coverage.py --compact-legacy-match-blobs``
+    (``compacted_at IS NOT NULL`` on ``outcome = 'accepted'``) intentionally clear
+    ``fact_payload_json``, ``candidate_manifest_json``, and ``original_locator_json``
+    while retaining their 64-hex SHA-256 digests and ``relocated_locator_json``.
+    """
+    match_cols = {
+        str(col[1])
+        for col in conn.execute(
+            "PRAGMA table_info(legacy_fact_evidence_match_revisions)"
+        ).fetchall()
+    }
+    compacted_select = "compacted_at" if "compacted_at" in match_cols else "NULL"
     rows = conn.execute(
         "SELECT match_revision_id, fact_payload_json, "
         "fact_payload_fingerprint_sha256, original_locator_json, "
         "original_locator_sha256, relocated_locator_json, "
         "relocated_locator_sha256, candidate_manifest_json, "
-        "candidate_manifest_sha256 "
+        f"candidate_manifest_sha256, {compacted_select} "  # nosec B608
         "FROM legacy_fact_evidence_match_revisions "
         "ORDER BY match_revision_id"
     )
@@ -4790,9 +4802,11 @@ def fact_match_json_mismatches(
     canonical_count = 0
     digest_samples: list[str] = []
     canonical_samples: list[str] = []
+    compactable_fields = frozenset({"fact_payload", "original_locator", "candidate_manifest"})
     while batch := rows.fetchmany(8192):
         for row in batch:
             revision_id = str(row[0])
+            is_compacted = row[9] is not None
             fields = (
                 ("fact_payload", row[1], row[2]),
                 ("original_locator", row[3], row[4]),
@@ -4801,8 +4815,17 @@ def fact_match_json_mismatches(
             )
             row_digest_bad = False
             row_canonical_bad = False
-            for _, raw_value, expected_value in fields:
+            for field_name, raw_value, expected_value in fields:
                 if raw_value is None and expected_value is None:
+                    continue
+                if (
+                    is_compacted
+                    and field_name in compactable_fields
+                    and raw_value is None
+                    and isinstance(expected_value, str)
+                    and len(expected_value) == 64
+                    and all(ch in "0123456789abcdef" for ch in expected_value)
+                ):
                     continue
                 if raw_value is None or expected_value is None:
                     row_digest_bad = True
