@@ -145,8 +145,8 @@ select, textarea, input[type="text"], input[type="search"], input[type="number"]
 input[type="date"], input[type="email"], input[type="url"], input[type="password"],
 input:not([type]) {
   font: inherit; font-size: var(--fs-body); color: var(--fg);
-  background-color: var(--paper); border: 1px solid var(--border);
-  border-radius: var(--radius); padding: 6px 10px;
+  background-color: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius-sm); padding: 6px 10px;
   transition: border-color var(--transition), box-shadow var(--transition);
 }
 select:not([multiple]) {
@@ -220,20 +220,18 @@ input, textarea, select, [contenteditable] { caret-color: var(--accent); }
 .k-btn {
   display: inline-flex; align-items: center; gap: 6px;
   font: inherit; font-size: var(--fs-body); font-weight: 600; line-height: 1.3;
-  border-radius: var(--radius); padding: 6px 14px; cursor: pointer;
+  border-radius: var(--radius-sm); padding: 6px 12px; cursor: pointer;
   border: 1px solid transparent; background: transparent; color: var(--fg);
   white-space: nowrap;
   transition: color var(--transition), border-color var(--transition),
     background var(--transition);
 }
-.k-btn-primary { background: var(--accent); color: var(--accent-contrast); }
-/* hover deepens the accent toward the ink (color-mix), not a filter — so the
-   transition stays a plain background tween and never touches the whole box. */
-.k-btn-primary:hover { background: color-mix(in srgb, var(--accent) 88%, var(--fg)); }
-.k-btn-quiet { border-color: var(--border); color: var(--muted); }
-.k-btn-quiet:hover { color: var(--fg); border-color: var(--border-2); }
+.k-btn-primary { background: var(--accent); border-color: var(--accent); color: var(--accent-contrast); }
+.k-btn-primary:hover { background: color-mix(in srgb, var(--accent) 88%, var(--fg)); border-color: color-mix(in srgb, var(--accent) 88%, var(--fg)); }
+.k-btn-quiet { background: var(--surface); border-color: var(--border); color: var(--fg-soft); }
+.k-btn-quiet:hover { color: var(--fg); border-color: var(--border-2); background: var(--paper); }
 .k-btn-danger { border-color: transparent; color: var(--bad); }
-.k-btn-danger:hover { border-color: var(--bad); }
+.k-btn-danger:hover { border-color: var(--bad); background: color-mix(in srgb, var(--bad) 8%, transparent); }
 .k-btn[disabled] { opacity: 0.5; cursor: default; pointer-events: none; }
 /* pressed/in-flight state — CCAction.busy() sets aria-busy. Slightly less dim
    than [disabled] so "working" reads apart from "unavailable". */
@@ -345,8 +343,8 @@ a.k-tick-sym:hover { color: var(--accent); }
    same caption in the editorial ochre, for a research document's section
    labels. A tone modifier, not a new class — same shape, same weight. ---- */
 .k-label { font-size: var(--fs-caption); font-weight: 600; color: var(--muted);
-  text-transform: uppercase; letter-spacing: 0.06em; }
-.k-label-mark { color: var(--mark); letter-spacing: 0.16em; }
+  text-transform: uppercase; letter-spacing: 0.07em; }
+.k-label-mark { color: var(--mark); letter-spacing: 0.12em; }
 
 /* ---- mobile platform floors: prevent iOS focus zoom and preserve touch reach ---- */
 @media (max-width: 768px) {
@@ -383,15 +381,15 @@ a.k-tick-sym:hover { color: var(--accent); }
    pairs): a status pill never freehands a background/foreground hex pair. ---- */
 .k-pill {
   display: inline-flex; align-items: center; gap: 4px;
-  padding: 1px 9px; border-radius: var(--radius-full);
-  font-size: var(--fs-caption); font-weight: 600; line-height: 1.5;
-  white-space: nowrap; font-variant-numeric: tabular-nums;
+  padding: 2px 8px; border-radius: var(--radius-full);
+  font-size: var(--fs-caption); font-weight: 600; line-height: 1.45;
+  letter-spacing: 0.02em; white-space: nowrap; font-variant-numeric: tabular-nums;
   background: var(--paper); color: var(--fg-soft);
 }
-.k-pill-ok     { background: color-mix(in srgb, var(--ok) 16%, transparent);     color: var(--ok); }
-.k-pill-warn   { background: color-mix(in srgb, var(--warn) 16%, transparent);   color: var(--warn); }
-.k-pill-bad    { background: color-mix(in srgb, var(--bad) 16%, transparent);    color: var(--bad); }
-.k-pill-accent { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+.k-pill-ok     { background: color-mix(in srgb, var(--ok) 11%, transparent);     color: var(--ok); }
+.k-pill-warn   { background: color-mix(in srgb, var(--warn) 12%, transparent);   color: var(--warn); }
+.k-pill-bad    { background: color-mix(in srgb, var(--bad) 11%, transparent);    color: var(--bad); }
+.k-pill-accent { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
 
 /* ---- status wells: the soft-filled BLOCK sibling of .k-pill (KPI cards,
    callouts, tone rows) — same color-mix family, box radius instead of full.
@@ -500,28 +498,24 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
   padding: var(--sp-1) 0; margin-bottom: var(--sp-2);
 }
 
-/* ---- rendered prose: the shared container for render_prose() output
-   (design_language §9; src/ui/prose.py). ONE token-only treatment for every
-   stored analyst/LLM body / note / memo / narrative. render_prose starts
-   headings at <h3> (a panel owns the <h2> above its prose), so h3 is the top
-   content tier and h4-h6 step down. A surface adds ONLY the wrapper's
-   padding/width — it never re-skins the rendered children. ---- */
-.prose { font-size: var(--fs-body); line-height: 1.6; color: var(--fg-soft); }
+/* ---- rendered prose: editorial serif voice for analytical narrative, crisp
+   sans for headings/tables, mono for inline code ---- */
+.prose { font-family: var(--serif); font-size: 14px; line-height: 1.65; color: var(--fg-soft); }
 .prose > :first-child { margin-top: 0; }
 .prose > :last-child { margin-bottom: 0; }
 .prose p { margin: 0 0 var(--sp-3); }
-.prose h3 { font-size: var(--fs-title); font-weight: 600; color: var(--fg);
-  margin: var(--sp-4) 0 var(--sp-2); }
-.prose h4, .prose h5, .prose h6 { font-size: var(--fs-body); font-weight: 600;
+.prose h3 { font-family: var(--sans); font-size: var(--fs-title); font-weight: 600; color: var(--fg);
+  letter-spacing: -0.01em; margin: var(--sp-4) 0 var(--sp-2); }
+.prose h4, .prose h5, .prose h6 { font-family: var(--sans); font-size: var(--fs-body); font-weight: 600;
   color: var(--fg); margin: var(--sp-3) 0 var(--sp-1); }
 .prose ul, .prose ol { margin: 0 0 var(--sp-3); padding-left: var(--sp-5); }
 .prose li { margin-bottom: var(--sp-1); }
 .prose strong { font-weight: 600; color: var(--fg); }
 .prose em { font-style: italic; }
 .prose code { font-family: var(--mono); font-size: var(--fs-caption);
-  background: var(--paper); border-radius: var(--radius); padding: 0.05em 0.35em; }
+  background: var(--paper); border-radius: var(--radius-sm); padding: 0.05em 0.35em; }
 .prose hr { border: none; border-top: 1px solid var(--border); margin: var(--sp-4) 0; }
-.prose table { width: 100%; border-collapse: collapse; font-size: var(--fs-body);
+.prose table { font-family: var(--sans); width: 100%; border-collapse: collapse; font-size: var(--fs-body);
   margin: 0 0 var(--sp-3); }
 .prose th, .prose td { padding: var(--sp-2) var(--sp-3);
   border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
@@ -568,7 +562,7 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
    test_mark_never_fills_a_control keeps that absolute rather than "absolute
    except this one 1px case". */
 .k-doc-mast::after { content: ""; position: absolute; left: 0; bottom: -1px;
-  width: 84px; border-top: 1px solid var(--mark); }
+  width: 72px; border-top: 2px solid var(--mark); }
 
 /* The margin note. --mark-soft is a KEYLINE token (below the text floor by
    design) so it is legal here on the 1px rule and nowhere on the type. */
@@ -660,9 +654,9 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
   border-radius: var(--radius); padding: var(--sp-2); margin: var(--sp-1) 0 0;
   white-space: pre-wrap; word-break: break-word; overflow-x: auto; }
 
-/* ---- card surface + compact content roles: one geometry, no fixed height ---- */
+/* ---- card surface + compact content roles: hairline planes, no drop shadow ---- */
 .k-card {
-  min-width: 0; padding: var(--sp-3); overflow: hidden; user-select: text;
+  min-width: 0; padding: var(--sp-4); overflow: hidden; user-select: text;
   background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); box-shadow: var(--shadow-card);
 }
@@ -676,15 +670,15 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 .k-card-stat { padding: 0; }
 .k-card-action { padding: var(--sp-2) var(--sp-3); }
 .k-card-nav { display: flex; flex-direction: column; gap: var(--sp-1); }
-.k-card-title { margin: 0; font-size: var(--fs-title); font-weight: 600; color: var(--fg); }
+.k-card-title { margin: 0; font-size: var(--fs-title); font-weight: 600; color: var(--fg); letter-spacing: -0.01em; }
 .k-card-row-title { margin: 0; font-size: var(--fs-body); font-weight: 600; color: var(--fg); }
 .k-card-meta { margin: 0; font-size: var(--fs-caption); color: var(--muted); }
 .k-stat-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); }
-.k-stat-cell { min-width: 0; padding: var(--sp-3); border-inline-start: 1px solid var(--hairline); }
+.k-stat-cell { min-width: 0; padding: var(--sp-4); border-inline-start: 1px solid var(--hairline); }
 .k-stat-cell:first-child { border-inline-start: 0; }
 .k-section-head { display: flex; align-items: baseline; justify-content: space-between;
   gap: var(--sp-3); min-width: 0; }
-.k-section-title { margin: 0; font-size: var(--fs-title); font-weight: 600; color: var(--fg); }
+.k-section-title { margin: 0; font-size: var(--fs-title); font-weight: 600; color: var(--fg); letter-spacing: -0.01em; }
 .k-section-meta { margin: 0; font-size: var(--fs-caption); color: var(--muted); }
 .k-table-shell { min-width: 0; overflow: hidden; background: var(--surface);
   border: 1px solid var(--border); border-radius: var(--radius);
@@ -695,17 +689,16 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
   .k-stat-cell:nth-child(n + 3) { border-block-start: 1px solid var(--hairline); }
   .k-card-head, .k-section-head { align-items: stretch; flex-direction: column; }
 }
-/* ---- Work OS Card Animations & Zero-Layout-Pop Dismissal ---- */
+/* ---- Work OS Card Transitions & Zero-Layout-Pop Dismissal ---- */
 .k-card-interactive {
-  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1), box-shadow 200ms cubic-bezier(0.16, 1, 0.3, 1), border-color 150ms ease;
+  transition: border-color var(--transition), background-color var(--transition);
 }
 .k-card-interactive:hover {
-  transform: translateY(-2px);
-  box-shadow: var(--shadow-card-hover);
   border-color: var(--border-2);
+  background: color-mix(in srgb, var(--surface) 92%, var(--paper));
 }
 .card-dismissing {
-  transform: scale(0.97) translateY(-2px) !important;
+  transform: scale(0.98) !important;
   opacity: 0 !important;
   max-height: 0 !important;
   padding-top: 0 !important;
@@ -725,8 +718,8 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 .card-grid-risk { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: var(--sp-4); }
 
 /* ---- Performance & Stat Numbers ---- */
-.stat-heading { font-size: var(--fs-caption); color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; }
-.stat-number { font-family: var(--mono); font-size: var(--fs-display); font-weight: 600; margin-top: var(--sp-1); font-feature-settings: 'tnum', 'zero'; }
+.stat-heading { font-size: var(--fs-caption); color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em; }
+.stat-number { font-family: var(--mono); font-size: var(--fs-display); font-weight: 600; line-height: 1.15; letter-spacing: -0.02em; margin-top: var(--sp-1); font-feature-settings: 'tnum', 'zero'; }
 .stat-subtext { font-size: var(--fs-caption); color: var(--muted); margin-top: var(--sp-1); }
 
 /* ---- Time Horizon Picker ---- */

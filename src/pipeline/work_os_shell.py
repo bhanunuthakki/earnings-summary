@@ -471,7 +471,7 @@ def _add_production_contract(
     reader = render_brief_reader_shell()
     full_page_detail = _render_full_page_detail_host()
     controls = (
-        f'<style id="work-os-controls-css">{palette_css("dark")}{controls_css("dark")}</style>'
+        f'<style id="work-os-controls-css">{palette_css("paper")}{controls_css("paper")}</style>'
     )
     select_runtime = f"<script data-k-select-runtime>{controls_js()}</script>"
     grid_assets = living_grid_head_assets()
