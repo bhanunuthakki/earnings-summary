@@ -280,6 +280,123 @@ def test_known_speakers_for_returns_none_for_unknown_ticker() -> None:
     assert "Avishai Abrahami" in wix_speakers
 
 
+def test_segment_by_speaker_structured_meta_bypasses_known_speakers_whitelist() -> None:
+    """Validated `Name, Title` / `Name, Analyst, Firm` headers bypass `known_speakers`."""
+    from compute.transcript_ingest import known_speakers_for
+
+    goog_text = (
+        "Philipp Schindler, Chief Business Officer\n"
+        "8m 15s\n"
+        "Search and YouTube monetization remained strong.\n"
+        "Anat Ashkenazi, Chief Financial Officer\n"
+        "14m 20s\n"
+        "Consolidated revenue was $90 billion.\n"
+        "Jordan Taylor, Chief Operating Officer\n"
+        "22m 05s\n"
+        "Infrastructure efficiency improved across regions.\n"
+        "[Operator Instructions]\n"
+        "28m 00s\n"
+        "Our first question comes from Brian Nowak with Morgan Stanley.\n"
+        "Brian Nowak, Analyst, Morgan Stanley\n"
+        "28m 12s\n"
+        "Thanks for taking my question on Cloud capex.\n"
+    )
+    goog_turns = segment_by_speaker(goog_text, known_speakers=known_speakers_for("GOOG"))
+    assert [t.speaker for t in goog_turns] == [
+        "Philipp Schindler",
+        "Anat Ashkenazi",
+        "Jordan Taylor",
+        "Operator",
+        "Brian Nowak",
+    ]
+    cfo_turn = next(t for t in goog_turns if t.speaker == "Anat Ashkenazi")
+    assert "Consolidated revenue was $90 billion." in cfo_turn.text
+    analyst_turn = next(t for t in goog_turns if t.speaker == "Brian Nowak")
+    assert "Cloud capex" in analyst_turn.text
+
+    wix_text = (
+        "Avishai Abrahami, Co-Founder and Chief Executive Officer\n"
+        "2m 00s\n"
+        "Bookings accelerated in the quarter.\n"
+        "Dana Cohen, Chief Revenue Officer\n"
+        "9m 45s\n"
+        "Partner adoption expanded across agencies.\n"
+        "Operator\n"
+        "18m 00s\n"
+        "Our first question comes from Clarke Jeffries with Piper Sandler.\n"
+        "Clarke Jeffries, Analyst, Piper Sandler\n"
+        "18m 15s\n"
+        "Could you break down Studio retention?\n"
+    )
+    wix_turns = segment_by_speaker(wix_text, known_speakers=known_speakers_for("WIX"))
+    assert [t.speaker for t in wix_turns] == [
+        "Avishai Abrahami",
+        "Dana Cohen",
+        "Operator",
+        "Clarke Jeffries",
+    ]
+    wix_analyst = next(t for t in wix_turns if t.speaker == "Clarke Jeffries")
+    assert "Studio retention" in wix_analyst.text
+
+
+def test_segment_by_speaker_whitelist_still_rejects_bare_product_names() -> None:
+    """Bare metadata-free product names stay filtered out and merge into the prior turn."""
+    from compute.transcript_ingest import known_speakers_for
+
+    goog_text = (
+        "Sundar Pichai\n\n"
+        "We saw strong engagement across products.\n\n"
+        "YouTube Music\n\n"
+        "Subscribers continued to grow rapidly.\n\n"
+        "AI Mode\n\n"
+        "Query volume doubled quarter over quarter.\n\n"
+        "Anat Ashkenazi\n\n"
+        "Thanks, Sundar. Let me review the financial results."
+    )
+    goog_turns = segment_by_speaker(goog_text, known_speakers=known_speakers_for("GOOG"))
+    assert [t.speaker for t in goog_turns] == ["Sundar Pichai", "Anat Ashkenazi"]
+    assert "YouTube Music" in goog_turns[0].text
+    assert "AI Mode" in goog_turns[0].text
+
+    wix_text = (
+        "Avishai Abrahami\n\n"
+        "Commerce momentum continued.\n\n"
+        "Wix Payments\n\n"
+        "GPV grew strongly across merchants.\n\n"
+        "Lior Shemesh\n\n"
+        "Thanks, Avishai."
+    )
+    wix_turns = segment_by_speaker(wix_text, known_speakers=known_speakers_for("WIX"))
+    assert [t.speaker for t in wix_turns] == ["Avishai Abrahami", "Lior Shemesh"]
+    assert "Wix Payments" in wix_turns[0].text
+
+
+def test_known_speakers_for_goog_accepts_bare_anat_ashkenazi() -> None:
+    """GOOG whitelist uses exact spelling 'Anat Ashkenazi' for bare headers."""
+    from compute.transcript_ingest import known_speakers_for
+
+    goog_speakers = known_speakers_for("GOOG")
+    assert goog_speakers is not None
+    assert "Anat Ashkenazi" in goog_speakers
+    assert "Anant Ashkenazi" not in goog_speakers
+
+    colon_text = (
+        "Sundar Pichai: Thanks, Jim. Great quarter.\n"
+        "Anat Ashkenazi: Thanks, Sundar. Revenue grew 15%.\n"
+    )
+    colon_turns = segment_by_speaker(colon_text, known_speakers=goog_speakers)
+    assert [t.speaker for t in colon_turns] == ["Sundar Pichai", "Anat Ashkenazi"]
+    assert "Revenue grew 15%." in colon_turns[1].text
+
+    newline_text = (
+        "Sundar Pichai\n\nThanks, Jim. Great quarter.\n\n"
+        "Anat Ashkenazi\n\nThanks, Sundar. Revenue grew 15%.\n"
+    )
+    newline_turns = segment_by_speaker(newline_text, known_speakers=goog_speakers)
+    assert [t.speaker for t in newline_turns] == ["Sundar Pichai", "Anat Ashkenazi"]
+    assert "Revenue grew 15%." in newline_turns[1].text
+
+
 # ---------------------------------------------------------------------------
 # Q&A section detection
 # ---------------------------------------------------------------------------
