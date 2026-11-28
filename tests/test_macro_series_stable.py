@@ -76,13 +76,25 @@ def test_stable_flat_list_round_trip_parses(monkeypatch: pytest.MonkeyPatch) -> 
 
 
 def test_yfinance_provider_is_first_for_revived_series() -> None:
-    """The five never-populated series (usd_brl foremost — the most thesis-
-    relevant factor for a MELI+NU book) and the frozen ones lead with the free
-    yfinance provider; fed_funds has no default Yahoo or NY Fed activation."""
-    for sid in ("usd_brl", "usd_eur", "usd_twd", "copper", "sox", "vix", "us_10y"):
-        first = REGISTRY[sid].providers[0]
-        assert first.kind == "yfinance", (sid, first.kind)
-    assert all(p.kind != "yfinance" for p in REGISTRY["fed_funds"].providers)
+    """FRED CSV leads for Treasury/credit/VIX/Brent/H.10 FX with Yahoo fallback;
+    Yahoo leads for futures/indices without FRED feeds; fed_funds stays dormant."""
+    for sid in (
+        "us_10y",
+        "us_30y",
+        "vix",
+        "brent",
+        "usd_brl",
+        "usd_inr",
+        "usd_eur",
+        "usd_cad",
+        "usd_twd",
+    ):
+        providers = REGISTRY[sid].providers
+        assert providers[0].kind == "fred_csv", (sid, providers[0].kind)
+        assert any(p.kind == "yfinance" for p in providers), sid
+    for sid in ("copper", "gold", "sox"):
+        assert REGISTRY[sid].providers[0].kind == "yfinance", sid
+    assert all(p.kind not in {"yfinance", "fred_csv"} for p in REGISTRY["fed_funds"].providers)
 
 
 def test_yfinance_rows_apply_provider_scale(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -102,7 +114,7 @@ def test_yfinance_rows_apply_provider_scale(monkeypatch: pytest.MonkeyPatch) -> 
         return 1
 
     monkeypatch.setattr(fms, "upsert_series_value", fake_upsert)
-    spec = REGISTRY["us_10y"].providers[0]
+    spec = next(p for p in REGISTRY["us_10y"].providers if p.kind == "yfinance")
     n = fms._yfinance_rows(spec, dry_run=False, series_id="us_10y")
     assert n == 1
     assert written == [("us_10y", pytest.approx(4.25))]

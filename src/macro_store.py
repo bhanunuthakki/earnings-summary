@@ -466,7 +466,7 @@ def fetch_sensitivities(
 
 
 SENSITIVITY_METRIC_VERSION = "v2_rate_diff"
-RATE_SERIES_IDS = frozenset({"us_10y", "fed_funds"})
+RATE_SERIES_IDS = frozenset({"us_10y", "fed_funds", "us_2y", "us_30y", "tips_10y", "hy_oas"})
 # Existing allocation macro-series freshness policy; shared by all rate readers.
 SENSITIVITY_MAX_AGE_DAYS = 45
 

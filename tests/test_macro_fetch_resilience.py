@@ -150,7 +150,7 @@ def test_network_loader_runs_without_database_write_lock(db: Path) -> None:
         return [(date(2026, 8, 11), 18.25)]
 
     receipt = macro.refresh_series(
-        series_ids=("vix",),
+        series_ids=("sox",),
         db_path=db,
         yfinance_loader=loader,
         timeout_seconds=0.5,
@@ -171,7 +171,7 @@ def test_yfinance_call_is_timeout_bounded_and_receipted(db: Path) -> None:
     started = time.monotonic()
     try:
         receipt = macro.refresh_series(
-            series_ids=("vix",),
+            series_ids=("sox",),
             db_path=db,
             yfinance_loader=loader,
             timeout_seconds=0.05,
@@ -246,6 +246,7 @@ def test_cached_degraded_is_explicit_and_partial_is_not_compute_eligible(db: Pat
         series_ids=("vix",),
         db_path=db,
         yfinance_loader=lambda *_a, **_k: [],
+        fred_loader=lambda *_a, **_k: [],
         timeout_seconds=0.05,
         now=datetime(2026, 8, 12, 12, 0, 0, tzinfo=UTC),
     )
@@ -253,6 +254,7 @@ def test_cached_degraded_is_explicit_and_partial_is_not_compute_eligible(db: Pat
         series_ids=("vix", "fed_funds"),
         db_path=db,
         yfinance_loader=lambda *_a, **_k: [],
+        fred_loader=lambda *_a, **_k: [],
         provider_loaders={"nyfed_effr": _empty_authoritative_loader},
         timeout_seconds=0.05,
         now=datetime(2026, 8, 12, 12, 0, 0, tzinfo=UTC),
@@ -266,7 +268,7 @@ def test_cached_degraded_is_explicit_and_partial_is_not_compute_eligible(db: Pat
 
 def test_successful_yahoo_payload_older_than_freshness_guard_is_not_fresh(db: Path) -> None:
     receipt = macro.refresh_series(
-        series_ids=("vix",),
+        series_ids=("sox",),
         db_path=db,
         yfinance_loader=lambda *_a, **_k: [(date(2026, 6, 1), 18.25)],
         timeout_seconds=0.05,
@@ -309,8 +311,37 @@ def test_fed_funds_sixty_day_cache_is_stale_under_canonical_guard(db: Path) -> N
 
 
 def test_registry_still_has_yfinance_first_and_fmp_fallbacks() -> None:
-    assert REGISTRY["vix"].providers[0].kind == "yfinance"
-    assert any(p.kind.startswith("fmp_") for p in REGISTRY["vix"].providers)
+    for sid in ("vix", "us_10y", "brent", "usd_brl", "usd_eur"):
+        providers = REGISTRY[sid].providers
+        assert providers[0].kind == "fred_csv", sid
+        assert any(p.kind == "yfinance" for p in providers), sid
+        assert any(p.kind.startswith("fmp_") for p in providers), sid
+    assert REGISTRY["usd_eur"].providers[0].invert is True
+    assert REGISTRY["sox"].providers[0].kind == "yfinance"
+    assert any(p.kind.startswith("fmp_") for p in REGISTRY["sox"].providers)
+
+
+def test_fred_invert_converts_dexuseu_to_eur_per_usd(db: Path) -> None:
+    def _fred_loader(code: str, *, timeout_seconds: float) -> list[tuple[date, float]]:
+        _ = timeout_seconds
+        return [(date(2026, 8, 12), 1.25)] if code == "DEXUSEU" else []
+
+    receipt = macro.refresh_series(
+        series_ids=("usd_eur",),
+        db_path=db,
+        fred_loader=_fred_loader,
+        timeout_seconds=0.5,
+        now=datetime(2026, 8, 12, 12, 0, 0, tzinfo=UTC),
+    )
+    assert receipt.status is macro.RefreshStatus.FRESH
+    row = (
+        sqlite3.connect(db)
+        .execute("SELECT series_id, value, source FROM macro_series WHERE series_id='usd_eur'")
+        .fetchone()
+    )
+    assert row[0] == "usd_eur"
+    assert row[1] == pytest.approx(0.8)
+    assert row[2] == "fred"
 
 
 def test_typed_exit_codes_preserve_degradation() -> None:
@@ -318,3 +349,43 @@ def test_typed_exit_codes_preserve_degradation() -> None:
     assert macro._exit_code(macro.RefreshStatus.CACHED_DEGRADED) == 2
     assert macro._exit_code(macro.RefreshStatus.PARTIAL) == 3
     assert macro._exit_code(macro.RefreshStatus.FAILED) == 1
+
+
+def test_parse_fred_csv_skips_missing_markers_and_allows_negative_tips() -> None:
+    raw = "DATE,DFII10\n2026-08-10,.\n2026-08-11,-0.25\n2026-08-12,2.10\n"
+    parsed = macro._parse_fred_csv(raw)
+    assert parsed == [(date(2026, 8, 11), -0.25), (date(2026, 8, 12), 2.10)]
+
+
+def test_fred_csv_refresh_persists_tips_and_hy_oas(db: Path) -> None:
+    def fake_fred(series_code: str, *, timeout_seconds: float) -> list[tuple[date, float]]:
+        del timeout_seconds
+        if series_code == "DFII10":
+            return [(date(2026, 8, 11), -0.15), (date(2026, 8, 12), 1.95)]
+        if series_code == "BAMLH0A0HYM2":
+            return [(date(2026, 8, 11), 3.40), (date(2026, 8, 12), 3.52)]
+        return []
+
+    receipt = macro.refresh_series(
+        series_ids=("tips_10y", "hy_oas"),
+        db_path=db,
+        fred_loader=fake_fred,
+        timeout_seconds=0.5,
+        now=datetime(2026, 8, 12, 12, 0, 0, tzinfo=UTC),
+    )
+
+    assert receipt.status is macro.RefreshStatus.FRESH
+    assert receipt.write.inserted == 4
+    rows = (
+        sqlite3.connect(db)
+        .execute(
+            "SELECT series_id, rate_date, value, source FROM macro_series ORDER BY series_id, rate_date"
+        )
+        .fetchall()
+    )
+    assert rows == [
+        ("hy_oas", "2026-08-11", 3.40, "fred"),
+        ("hy_oas", "2026-08-12", 3.52, "fred"),
+        ("tips_10y", "2026-08-11", -0.15, "fred"),
+        ("tips_10y", "2026-08-12", 1.95, "fred"),
+    ]

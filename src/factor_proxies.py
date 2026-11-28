@@ -41,6 +41,8 @@ from allocation.price_history import daily_log_returns
 __all__ = [
     "HELD_ETF_TICKERS",
     "PROXY_TICKERS",
+    "TACTICAL_PROXY_TICKERS",
+    "discover_held_tickers",
     "fetch_proxy_series",
     "load_proxy_closes",
     "load_proxy_returns",
@@ -53,6 +55,23 @@ __all__ = [
 # WHICH spreads exist; this store just keeps the series they need fresh).
 PROXY_TICKERS: tuple[str, ...] = ("SPY", "VTV", "VUG", "IWM", "MTUM")
 
+# Tactical market-regime, defensive-spread, fixed-income, and sector ETFs.
+TACTICAL_PROXY_TICKERS: tuple[str, ...] = (
+    "QQQ",
+    "RSP",
+    "QUAL",
+    "USMV",
+    "TLT",
+    "HYG",
+    "SGOV",
+    "XLP",
+    "XLU",
+    "XLK",
+    "XLV",
+    "XLE",
+    "XLF",
+)
+
 # Held ETFs the FMP price-chart cache doesn't cover (no SEC filer / not a
 # tracked-company price-chart pull — directives/monthly_red_team.md PR4) but
 # that portfolio_correlation / portfolio_style_factors / portfolio_montecarlo
@@ -62,11 +81,13 @@ PROXY_TICKERS: tuple[str, ...] = ("SPY", "VTV", "VUG", "IWM", "MTUM")
 # default is unaffected — only the CLI's default --tickers list (and so
 # morning-pipeline stage 0g) picks these up, keeping the cache fresh
 # alongside the style proxies without a second fetch stage.
-HELD_ETF_TICKERS: tuple[str, ...] = ("FLKR", "VTI", "VOO")
+HELD_ETF_TICKERS: tuple[str, ...] = ("FLKR", "VTI", "VOO", "AVDV", "AVDE", "AVUV", "VDE")
 
-# ~2 calendar years of daily closes comfortably covers the 252-observation
-# regression window plus the calendar-intersection losses against holdings.
-DEFAULT_PERIOD = "2y"
+_NON_PROXY_CASH_TICKERS = frozenset({"USD", "CASH", "CURRENCY", "CUR:USD", "FDRXX"})
+
+# 10 calendar years of daily closes aligns with the FMP 10y chart cache so
+# multi-regime crisis replays (2018 / 2020 / 2022 / 2024) cover held ETFs.
+DEFAULT_PERIOD = "10y"
 
 _DIR_REL: tuple[str, ...] = ("data", "factor_proxies")
 
@@ -185,6 +206,23 @@ def fetch_proxy_series(ticker: str, *, period: str = DEFAULT_PERIOD) -> list[tup
             out.append((d, v))
     out.sort(key=lambda r: r[0])
     return out
+
+
+def discover_held_tickers(repo_root: Path) -> tuple[str, ...]:
+    """Return held non-cash tickers lacking an FMP 10y price chart on disk."""
+    from portfolio_weights import read_materialized_weights
+
+    weights = read_materialized_weights(repo_root)
+    fmp_dir = repo_root / "data" / "historical" / "fmp"
+    discovered: list[str] = []
+    for raw_ticker, weight in sorted(weights.items()):
+        upper = raw_ticker.upper()
+        if weight <= 0 or upper in _NON_PROXY_CASH_TICKERS:
+            continue
+        fmp_chart = fmp_dir / f"{upper}_price_chart_10y_div_adj.json"
+        if not fmp_chart.exists():
+            discovered.append(upper)
+    return tuple(discovered)
 
 
 def refresh_factor_proxies(

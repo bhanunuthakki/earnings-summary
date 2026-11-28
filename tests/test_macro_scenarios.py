@@ -19,12 +19,20 @@ EXPECTED_SCENARIO_IDS = {
     "oil_to_50",
     "copper_doubles",
     "recession_2026",
+    "fiscal_term_premium_steepener",
+    "credit_funding_stress",
 }
 
 EXPECTED_SERIES_IDS = {
     "fed_funds",
+    "us_2y",
     "us_10y",
+    "us_30y",
+    "tips_10y",
+    "hy_oas",
     "vix",
+    "vix3m",
+    "dxy",
     "usd_brl",
     "usd_inr",
     "usd_eur",
@@ -37,7 +45,7 @@ EXPECTED_SERIES_IDS = {
 }
 
 
-def test_all_six_scenarios_present() -> None:
+def test_all_scenarios_present() -> None:
     assert set(SCENARIOS.keys()) == EXPECTED_SCENARIO_IDS
     assert set(all_scenario_ids()) == EXPECTED_SCENARIO_IDS
 
@@ -61,24 +69,25 @@ def test_get_returns_scenario_or_none() -> None:
     assert get("does_not_exist") is None
 
 
-def test_series_registry_has_all_twelve() -> None:
+def test_series_registry_has_all_series() -> None:
     assert set(REGISTRY.keys()) == EXPECTED_SERIES_IDS
     assert set(all_series_ids()) == EXPECTED_SERIES_IDS
 
 
 def test_series_categories_partition() -> None:
-    """Every series belongs to exactly one of rates/fx/commodity/index, and
-    counts match the expected layout from the spec."""
+    """Every series belongs to exactly one of rates/credit/fx/commodity/index."""
     by_cat = {
         "rates": {s.series_id for s in by_category("rates")},
+        "credit": {s.series_id for s in by_category("credit")},
         "fx": {s.series_id for s in by_category("fx")},
         "commodity": {s.series_id for s in by_category("commodity")},
         "index": {s.series_id for s in by_category("index")},
     }
-    assert by_cat["rates"] == {"fed_funds", "us_10y"}
-    assert by_cat["fx"] == {"usd_brl", "usd_inr", "usd_eur", "usd_cad", "usd_twd"}
+    assert by_cat["rates"] == {"fed_funds", "us_2y", "us_10y", "us_30y", "tips_10y"}
+    assert by_cat["credit"] == {"hy_oas"}
+    assert by_cat["fx"] == {"dxy", "usd_brl", "usd_inr", "usd_eur", "usd_cad", "usd_twd"}
     assert by_cat["commodity"] == {"brent", "copper", "gold"}
-    assert by_cat["index"] == {"vix", "sox"}
+    assert by_cat["index"] == {"vix", "vix3m", "sox"}
     # Disjoint partition
     union: set[str] = set()
     for cat_set in by_cat.values():
@@ -88,15 +97,13 @@ def test_series_categories_partition() -> None:
 
 
 def test_series_providers_well_formed() -> None:
-    """Each series must declare at least one provider; each provider must
-    name an FMP endpoint kind and a path. Sanity-only — we don't ground-
-    truth against FMP itself."""
+    """Each series must declare at least one provider with non-empty fields."""
     for sid, spec in REGISTRY.items():
         assert spec.providers, f"{sid}: no providers configured"
         assert get_series(sid) is spec
         for prov in spec.providers:
-            assert prov.kind == "yfinance" or prov.kind.startswith("fmp_"), (
-                f"{sid} provider kind {prov.kind!r} should be yfinance or fmp_*"
+            assert prov.kind in {"yfinance", "fred_csv"} or prov.kind.startswith("fmp_"), (
+                f"{sid} provider kind {prov.kind!r} should be yfinance, fred_csv, or fmp_*"
             )
             assert prov.path, f"{sid} provider has empty path"
             assert prov.date_key
