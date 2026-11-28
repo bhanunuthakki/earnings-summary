@@ -481,7 +481,7 @@ def test_dashboard_page_returns_shell(client: FlaskClient) -> None:
 
     performance_risk = client.get("/api/panel/performance_risk")
     assert performance_risk.status_code == 200
-    assert "Risk Explorer" in performance_risk.get_data(as_text=True)
+    assert "fragment=positioning" in performance_risk.get_data(as_text=True)
 
     correlation = client.get("/api/panel/performance_risk?fragment=correlation")
     assert correlation.status_code == 200
@@ -500,7 +500,7 @@ def test_dashboard_page_returns_shell(client: FlaskClient) -> None:
     health = client.get("/api/panel/portfolio_health")
     assert health.status_code == 200
     health_body = health.get_data(as_text=True)
-    assert 'data-src="/api/panel/performance_risk?fragment=thesis"' in health_body
+    assert "fragment=positioning" in health_body
 
     health_fragment = client.get("/api/panel/portfolio_health?fragment=thesis")
     assert health_fragment.status_code == 200

@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from filings.edgar_sections import split_10k
 from llm.structured import StructuredParseError, call_llm_structured
 from llm.untrusted import spotlight
 
@@ -37,11 +38,33 @@ _ITEM_9_RX = re.compile(
 
 
 def _extract_item_8_section(text: str) -> str | None:
-    start = _ITEM_8_RX.search(text)
-    if start is None:
-        return None
-    end = _ITEM_9_RX.search(text, pos=start.end())
-    return text[start.start() : end.start()] if end is not None else text[start.start() :]
+    split = split_10k(text)
+    inline = [
+        s.text
+        for s in split.slices
+        if s.concept == "financial_statements" and len(s.text.strip()) >= 2_000
+    ]
+    if inline:
+        return inline[0]
+
+    fpages = [
+        s.text
+        for s in split.slices
+        if s.concept in ("exhibits", "form_summary") and len(_NOTE_HEADER_RX.findall(s.text)) >= 2
+    ]
+    if fpages:
+        return "\n\n".join(fpages)
+
+    best_short: str | None = None
+    for start in _ITEM_8_RX.finditer(text):
+        end = _ITEM_9_RX.search(text, pos=start.end())
+        candidate = text[start.start() : end.start()] if end is not None else text[start.start() :]
+        stripped = candidate.strip()
+        if len(stripped) >= 120:
+            return candidate
+        if stripped and (best_short is None or len(stripped) > len(best_short.strip())):
+            best_short = candidate
+    return best_short
 
 
 DEFAULT_MAX_CHARS = 120_000
@@ -304,33 +327,67 @@ def slice_high_signal_notes(
     )
 
 
+_LEGACY_10K_NAME_RX = re.compile(r"^([A-Z0-9.\-]+)_10k_(\d{4})\.txt$")
+_ACCN_10K_NAME_RX = re.compile(r"^([A-Z0-9.\-]+)_10k_(\d{10})(\d{2})(\d{6})\.txt$")
+_COVER_FY_RX = re.compile(
+    r"for\s+the\s+fiscal\s+year\s+ended\s+[^\n\r]{0,80}\b(20\d{2}|19\d{2})\b",
+    re.IGNORECASE,
+)
+
+
+def _infer_10k_sort_key(path: Path, *, upper_ticker: str) -> tuple[int, int, str] | None:
+    """Return ``(fiscal_year, filing_yy, name)`` for legacy or accession-named 10-K files."""
+    legacy = _LEGACY_10K_NAME_RX.match(path.name)
+    if legacy is not None and legacy.group(1) == upper_ticker:
+        fy = int(legacy.group(2))
+        return (fy, fy % 100, path.name)
+
+    accn = _ACCN_10K_NAME_RX.match(path.name)
+    if accn is None or accn.group(1) != upper_ticker:
+        return None
+    filing_yy = int(accn.group(3))
+    fallback_fy = (2000 + filing_yy) - 1
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(16_000)
+    except OSError:
+        head = ""
+    cover_match = _COVER_FY_RX.search(head)
+    inferred_fy = int(cover_match.group(1)) if cover_match is not None else fallback_fy
+    return (inferred_fy, filing_yy, path.name)
+
+
 def load_cached_item_8_text(
     *,
     repo_root: Path,
     ticker: str,
     fiscal_year: int | None = None,
 ) -> tuple[int, str] | None:
-    """Read retained ``data/sec_text/<TICKER>_10k_<FY>.txt`` without network calls."""
+    """Read retained ``data/sec_text/<TICKER>_10k_*.txt`` without network calls."""
     cache_dir = repo_root / "data" / "sec_text"
     if not cache_dir.is_dir():
         return None
     upper = ticker.upper()
-    if fiscal_year is not None:
-        candidate = cache_dir / f"{upper}_10k_{fiscal_year}.txt"
-        candidates = [candidate] if candidate.is_file() else []
-    else:
-        candidates = sorted(cache_dir.glob(f"{upper}_10k_*.txt"), reverse=True)
-    for path in candidates:
-        m = re.search(r"_10k_(\d{4})\.txt$", path.name)
-        if m is None:
+    ranked: list[tuple[int, int, str, Path]] = []
+    for path in cache_dir.glob(f"{upper}_10k_*.txt"):
+        if not path.is_file():
             continue
-        fy = int(m.group(1))
+        sort_key = _infer_10k_sort_key(path, upper_ticker=upper)
+        if sort_key is None:
+            continue
+        inferred_fy, filing_yy, name = sort_key
+        if fiscal_year is not None and inferred_fy != fiscal_year:
+            continue
+        ranked.append((inferred_fy, filing_yy, name, path))
+
+    ranked.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    for inferred_fy, _filing_yy, _name, path in ranked:
         text = path.read_text(encoding="utf-8", errors="replace")
         item_8 = _extract_item_8_section(text)
         if item_8 and item_8.strip():
-            return fy, item_8
+            return inferred_fy, item_8
         if text.strip():
-            return fy, text
+            return inferred_fy, text
     return None
 
 

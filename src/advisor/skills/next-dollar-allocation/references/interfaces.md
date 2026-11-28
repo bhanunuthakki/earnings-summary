@@ -23,6 +23,7 @@ the environment. Do not invoke checkout-default legacy entrypoints unchanged.
 | Position facts and deterministic tax pre-analysis | `advisor.position_review.build_pre_analysis(repo_root, ticker, db_path=explicit_path)`; alternatively `execution/review_position.py TICKER --json --db <resolved-path>` with the approved tracker origin |
 | Lot-based tax calculation | `advisor.position_tax.build_position_tax_view`; use existing validated reconstruction/history and configured tax profile |
 | Risk and candidate comparisons | `allocation.book_risk`, `allocation.what_if`, company candidate-fit and existing portfolio context |
+| Full-book positioning, macro shocks, tactical & tax ladder | `execution/build_portfolio_positioning_report.py --db-path <resolved-path>`; implementation `allocation.positioning_report` (JSON + Markdown + standalone HTML) |
 | Company-reported facts | Local micro-thesis, canonical provenance-aware financial readers and transcripts; use the project's source policy |
 
 ## Remote read-only dashboard access

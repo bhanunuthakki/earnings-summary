@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import math
 import random
+from collections.abc import Callable
 from datetime import date, timedelta
+from pathlib import Path
 
 import pytest
 
@@ -208,3 +210,41 @@ def test_compute_sensitivities_for_us_10y_uses_first_difference() -> None:
     assert beta == pytest.approx(-5.0, abs=1.0)
     assert r_sq > 0.4
     assert n_obs >= 40
+
+
+def test_compute_macro_sensitivities_full_book_includes_factor_proxy_etf(
+    tmp_path: Path, migrated_db: Callable[..., Path]
+) -> None:
+    import json
+
+    import execution.compute_macro_sensitivities as cms
+    from factor_proxies import store_proxy_series
+    from macro_store import SeriesValue, fetch_sensitivities, upsert_series_values
+
+    db_path = migrated_db(tmp_path / "sens.db")
+    dates = _daily_dates(200, end=date.today())
+    vti_prices = [(d, 200.0 * (1.001**i)) for i, d in enumerate(dates)]
+    store_proxy_series(tmp_path, "VTI", vti_prices)
+    weights_payload = {
+        "computed_at": "2026-08-12T00:00:00",
+        "weights": {"VTI": 0.60, "SGOV": 0.40},
+    }
+    (tmp_path / "data" / "portfolio_weights.json").write_text(
+        json.dumps(weights_payload), encoding="utf-8"
+    )
+    upsert_series_values(
+        tuple(
+            SeriesValue(
+                series_id="us_2y",
+                rate_date=d,
+                value=4.0 + 0.01 * (i % 7),
+                source="fred",
+            )
+            for i, d in enumerate(dates)
+        ),
+        db_path=db_path,
+    )
+    rc = cms.main(["--full-book", "--repo-root", str(tmp_path), "--db-path", str(db_path)])
+    assert rc == 0
+    sens = fetch_sensitivities(ticker="VTI", db_path=db_path)
+    assert any(s.series_id == "us_2y" for s in sens)

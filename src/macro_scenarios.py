@@ -155,6 +155,41 @@ SCENARIOS: dict[str, Scenario] = {
             MacroShock(series_id="sox", magnitude=25.0, unit="pct", direction="down"),
         ),
     ),
+    "fiscal_term_premium_steepener": Scenario(
+        id="fiscal_term_premium_steepener",
+        title="Fiscal / term-premium bear steepener",
+        description=(
+            "Treasury supply and fiscal deficit pressure drive a long-end bear "
+            "steepener: 10Y and 30Y nominal and TIPS real yields jump while the "
+            "2Y stays relatively anchored, compressing long-duration growth multiples."
+        ),
+        historical_analog="Aug-Oct 2023 Treasury supply / term-premium repricing",
+        timeframe_days=90,
+        shocks=(
+            MacroShock(series_id="us_10y", magnitude=50, unit="bps", direction="up"),
+            MacroShock(series_id="us_30y", magnitude=65, unit="bps", direction="up"),
+            MacroShock(series_id="tips_10y", magnitude=35, unit="bps", direction="up"),
+            MacroShock(series_id="us_2y", magnitude=10, unit="bps", direction="up"),
+        ),
+    ),
+    "credit_funding_stress": Scenario(
+        id="credit_funding_stress",
+        title="Credit & funding-chain stress",
+        description=(
+            "High-yield credit spreads widen sharply past funding-stress thresholds "
+            "and volatility spikes while front-end and 10Y Treasuries rally on "
+            "flight-to-quality and USD strengthens."
+        ),
+        historical_analog="March 2023 regional-bank / 2016 credit spread blowout",
+        timeframe_days=90,
+        shocks=(
+            MacroShock(series_id="hy_oas", magnitude=150, unit="bps", direction="up"),
+            MacroShock(series_id="vix", magnitude=60.0, unit="pct", direction="up"),
+            MacroShock(series_id="us_10y", magnitude=40, unit="bps", direction="down"),
+            MacroShock(series_id="us_2y", magnitude=60, unit="bps", direction="down"),
+            MacroShock(series_id="dxy", magnitude=3.0, unit="pct", direction="up"),
+        ),
+    ),
 }
 
 

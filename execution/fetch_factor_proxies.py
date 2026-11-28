@@ -36,10 +36,23 @@ from factor_proxies import (  # noqa: E402
     DEFAULT_PERIOD,
     HELD_ETF_TICKERS,
     PROXY_TICKERS,
+    TACTICAL_PROXY_TICKERS,
+    discover_held_tickers,
     refresh_factor_proxies,
 )
 
-_DEFAULT_TICKERS: tuple[str, ...] = (*PROXY_TICKERS, *HELD_ETF_TICKERS)
+
+def _default_tickers(repo_root: Path) -> tuple[str, ...]:
+    return tuple(
+        dict.fromkeys(
+            (
+                *PROXY_TICKERS,
+                *TACTICAL_PROXY_TICKERS,
+                *HELD_ETF_TICKERS,
+                *discover_held_tickers(repo_root),
+            )
+        )
+    )
 
 
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
@@ -58,15 +71,17 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--tickers",
         nargs="*",
-        default=list(_DEFAULT_TICKERS),
-        help="proxy/held ETFs to refresh (default: style proxies + held ETFs)",
+        default=None,
+        help="proxy/held ETFs to refresh (default: style proxies + tactical + held ETFs)",
     )
     return parser.parse_args(argv)
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    counts = refresh_factor_proxies(args.repo_root, args.tickers, period=args.period)
+    repo_root = args.repo_root.resolve()
+    tickers = args.tickers if args.tickers is not None else _default_tickers(repo_root)
+    counts = refresh_factor_proxies(repo_root, tickers, period=args.period)
     print(json.dumps({"persisted": counts}, sort_keys=True))
     return 0 if any(n > 0 for n in counts.values()) else 1
 

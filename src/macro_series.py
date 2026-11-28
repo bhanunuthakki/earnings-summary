@@ -1,13 +1,13 @@
-"""Macro-series registry — 12 macro slugs the scenario engine depends on.
+"""Macro-series registry — 18 macro slugs for scenarios and tactical regime.
 
 Each entry declares default provider metadata in preference order. The macro job
-calls only timeout-bounded Yahoo candidates by default. The New York Fed EFFR
-adapter is dormant and must be injected explicitly by an isolated caller. FMP
-entries remain declarative metadata for future admission through the shared FMP
-circuit/budget/recovery service; ``execution/fetch_macro_series.py`` never calls
-them directly. A
-series without a fresh or explicitly cached-degraded observation is unavailable
-and prevents the scheduled sensitivity recompute.
+calls timeout-bounded FRED public CSV and Yahoo Finance candidates by default.
+The New York Fed EFFR adapter is dormant and must be injected explicitly by an
+isolated caller. FMP entries remain declarative metadata for future admission
+through the shared FMP circuit/budget/recovery service;
+``execution/fetch_macro_series.py`` never calls them directly. A series without
+a fresh or explicitly cached-degraded observation is unavailable and prevents the
+scheduled sensitivity recompute.
 
 Provider config shape:
     {
@@ -63,6 +63,7 @@ class ProviderSpec:
     value_key: str = "close"
     source: str = "FMP"
     scale: float = 1.0
+    invert: bool = False
 
 
 class MacroObservation(BaseModel):
@@ -99,6 +100,11 @@ class MacroObservation(BaseModel):
 def _yf(symbol: str, *, scale: float = 1.0) -> ProviderSpec:
     """Build the timeout-bounded Yahoo candidate used by the macro job."""
     return ProviderSpec(kind="yfinance", path=symbol, source="yfinance", scale=scale)
+
+
+def _fred(series_code: str, *, invert: bool = False) -> ProviderSpec:
+    """Build the timeout-bounded FRED public CSV candidate used by the macro job."""
+    return ProviderSpec(kind="fred_csv", path=series_code, source="fred", invert=invert)
 
 
 @dataclass(slots=True, frozen=True)
@@ -149,12 +155,20 @@ REGISTRY: dict[str, SeriesSpec] = {
             ),
         ),
     ),
+    "us_2y": SeriesSpec(
+        series_id="us_2y",
+        display="US 2-Year Treasury Yield",
+        units="pct",
+        category="rates",
+        providers=(_fred("DGS2"),),
+    ),
     "us_10y": SeriesSpec(
         series_id="us_10y",
         display="US 10-Year Treasury Yield",
         units="pct",
         category="rates",
         providers=(
+            _fred("DGS10"),
             _yf("^TNX", scale=0.1),  # CBOE 10y-yield index quotes yield x 10
             ProviderSpec(
                 kind="fmp_treasury",
@@ -164,12 +178,37 @@ REGISTRY: dict[str, SeriesSpec] = {
             ),
         ),
     ),
+    "us_30y": SeriesSpec(
+        series_id="us_30y",
+        display="US 30-Year Treasury Yield",
+        units="pct",
+        category="rates",
+        providers=(
+            _fred("DGS30"),
+            _yf("^TYX", scale=0.1),  # CBOE 30y-yield index quotes yield x 10
+        ),
+    ),
+    "tips_10y": SeriesSpec(
+        series_id="tips_10y",
+        display="US 10-Year TIPS Real Yield",
+        units="pct",
+        category="rates",
+        providers=(_fred("DFII10"),),
+    ),
+    "hy_oas": SeriesSpec(
+        series_id="hy_oas",
+        display="ICE BofA US High Yield OAS",
+        units="pct",
+        category="credit",
+        providers=(_fred("BAMLH0A0HYM2"),),
+    ),
     "vix": SeriesSpec(
         series_id="vix",
         display="CBOE Volatility Index",
         units="level",
         category="index",
         providers=(
+            _fred("VIXCLS"),
             _yf("^VIX"),
             ProviderSpec(
                 kind="fmp_historical",
@@ -178,12 +217,27 @@ REGISTRY: dict[str, SeriesSpec] = {
             ),
         ),
     ),
+    "vix3m": SeriesSpec(
+        series_id="vix3m",
+        display="CBOE 3-Month Volatility Index",
+        units="level",
+        category="index",
+        providers=(_yf("^VIX3M"),),
+    ),
+    "dxy": SeriesSpec(
+        series_id="dxy",
+        display="US Dollar Index (DXY)",
+        units="level",
+        category="fx",
+        providers=(_yf("DX-Y.NYB"),),
+    ),
     "usd_brl": SeriesSpec(
         series_id="usd_brl",
         display="USD / BRL exchange rate",
         units="fx_rate",
         category="fx",
         providers=(
+            _fred("DEXBZUS"),
             _yf("BRL=X"),  # yf "<CCY>=X" = CCY per USD, matching USDBRL
             ProviderSpec(
                 kind="fmp_fx",
@@ -198,6 +252,7 @@ REGISTRY: dict[str, SeriesSpec] = {
         units="fx_rate",
         category="fx",
         providers=(
+            _fred("DEXINUS"),
             _yf("INR=X"),
             ProviderSpec(
                 kind="fmp_fx",
@@ -212,6 +267,7 @@ REGISTRY: dict[str, SeriesSpec] = {
         units="fx_rate",
         category="fx",
         providers=(
+            _fred("DEXUSEU", invert=True),
             _yf("EUR=X"),
             ProviderSpec(
                 kind="fmp_fx",
@@ -226,6 +282,7 @@ REGISTRY: dict[str, SeriesSpec] = {
         units="fx_rate",
         category="fx",
         providers=(
+            _fred("DEXCAUS"),
             _yf("CAD=X"),
             ProviderSpec(
                 kind="fmp_fx",
@@ -240,6 +297,7 @@ REGISTRY: dict[str, SeriesSpec] = {
         units="fx_rate",
         category="fx",
         providers=(
+            _fred("DEXTAUS"),
             _yf("TWD=X"),
             ProviderSpec(
                 kind="fmp_fx",
@@ -254,6 +312,7 @@ REGISTRY: dict[str, SeriesSpec] = {
         units="usd_per_bbl",
         category="commodity",
         providers=(
+            _fred("DCOILBRENTEU"),
             _yf("BZ=F"),
             ProviderSpec(
                 kind="fmp_historical",

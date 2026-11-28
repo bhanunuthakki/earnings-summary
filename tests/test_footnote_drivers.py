@@ -12,6 +12,7 @@ from filings.footnote_drivers import (
     MAX_ROWS_PER_FILING,
     FootnoteDriverRow,
     extract_footnote_drivers_from_text,
+    load_cached_item_8_text,
     persist_footnote_drivers,
     slice_high_signal_notes,
     verify_source_excerpt,
@@ -180,3 +181,123 @@ def test_cli_extract_for_ticker_does_not_fetch_without_flag(
     )
     assert outcome["status"] == "missing_retained_text"
     assert outcome["n"] == 0
+
+
+def test_load_cached_item_8_text_supports_accession_filenames_and_mixed_ciks(
+    tmp_path: Path,
+) -> None:
+    sec_dir = tmp_path / "data" / "sec_text"
+    sec_dir.mkdir(parents=True)
+    # Earlier filing uses higher CIK prefix (0001562762 vs 0001099590); fiscal year must win.
+    older = sec_dir / "MELI_10k_000156276222000049.txt"
+    older.write_text(
+        "For the fiscal year ended December 31, 2021\nItem 8. Financial Statements\nNote 1 Old 2021 note.",
+        encoding="utf-8",
+    )
+    newer = sec_dir / "MELI_10k_000109959026000006.txt"
+    newer.write_text(
+        "For the fiscal year ended December 31, 2025\nItem 8. Financial Statements\nNote 1 Fresh 2025 note.",
+        encoding="utf-8",
+    )
+    # Accession without cover date falls back to (2000 + yy) - 1.
+    fallback = sec_dir / "META_10k_000162828026003942.txt"
+    fallback.write_text(
+        "Item 8. Financial Statements\nNote 9 Unrecognized SBC $28.5B.", encoding="utf-8"
+    )
+
+    latest = load_cached_item_8_text(repo_root=tmp_path, ticker="MELI")
+    assert latest is not None
+    assert latest[0] == 2025
+    assert "Fresh 2025 note" in latest[1]
+
+    by_year = load_cached_item_8_text(repo_root=tmp_path, ticker="MELI", fiscal_year=2021)
+    assert by_year is not None
+    assert by_year[0] == 2021
+    assert "Old 2021 note" in by_year[1]
+
+    meta_fallback = load_cached_item_8_text(repo_root=tmp_path, ticker="META")
+    assert meta_fallback is not None
+    assert meta_fallback[0] == 2025
+    assert "Unrecognized SBC" in meta_fallback[1]
+
+
+def test_load_cached_item_8_text_skips_toc_and_reads_real_item_8(tmp_path: Path) -> None:
+    sec_dir = tmp_path / "data" / "sec_text"
+    sec_dir.mkdir(parents=True)
+    toc = "\n".join(
+        [
+            "TABLE OF CONTENTS",
+            "Item 1. Business",
+            "Item 1A. Risk Factors",
+            "Item 7. Management's Discussion and Analysis",
+            "Item 8. Financial Statements and Supplementary Data",
+            "Item 9. Changes in and Disagreements with Accountants",
+            "Item 9A. Controls and Procedures",
+        ]
+    )
+    item8_body = (
+        "Consolidated Balance Sheets and Income Statements.\n"
+        + "Note 5 Revenue Disaggregation\n"
+        + ("Subscription revenue recognized ratably over contract life. " * 40)
+        + "\nNote 12 Leases\n"
+        + ("Operating lease right-of-use assets and maturities schedule. " * 20)
+    )
+    filing_text = "\n\n".join(
+        [
+            "For the fiscal year ended December 31, 2025",
+            toc,
+            "Item 1. Business\n" + ("Core software platform operations. " * 25),
+            "Item 1A. Risk Factors\n" + ("Competition and regulatory risks. " * 25),
+            "Item 7. Management's Discussion and Analysis\n" + ("Revenue grew 22% YoY. " * 30),
+            "Item 8. Financial Statements and Supplementary Data\n" + item8_body,
+            "Item 9. Changes in and Disagreements with Accountants\nNone.",
+            "Item 9A. Controls and Procedures\n" + ("Disclosure controls are effective. " * 25),
+        ]
+    )
+    (sec_dir / "META_10k_000162828026003942.txt").write_text(filing_text, encoding="utf-8")
+
+    result = load_cached_item_8_text(repo_root=tmp_path, ticker="META")
+    assert result is not None
+    fy, extracted = result
+    assert fy == 2025
+    assert len(extracted) >= 2_000
+    assert "Note 5 Revenue Disaggregation" in extracted
+    assert "Note 12 Leases" in extracted
+
+
+def test_load_cached_item_8_text_extracts_fpages_under_item_16(tmp_path: Path) -> None:
+    sec_dir = tmp_path / "data" / "sec_text"
+    sec_dir.mkdir(parents=True)
+    fpages_body = (
+        "INDEX TO CONSOLIDATED FINANCIAL STATEMENTS\n"
+        "Note 1 Basis of Presentation\n"
+        + ("Prepared in accordance with US GAAP. " * 25)
+        + "\nNote 4 Debt and Credit Facilities\n"
+        + ("Senior unsecured notes due 2030 carrying value $4.2 billion. " * 25)
+        + "\nNote 8 Segment Reporting\n"
+        + ("Operating segments reviewed by the CODM. " * 25)
+    )
+    filing_text = "\n\n".join(
+        [
+            "For the fiscal year ended December 31, 2025",
+            "Item 1. Business\n" + ("Global online travel marketplace. " * 25),
+            "Item 7. Management's Discussion and Analysis\n"
+            + ("Gross bookings increased 11%. " * 25),
+            "Item 8. Financial Statements and Supplementary Data\n"
+            "The financial statements required by Item 8 are incorporated by reference from Item 15(a).",
+            "Item 9. Changes in and Disagreements with Accountants\nNone.",
+            "Item 9A. Controls and Procedures\n" + ("Controls effective as of year-end. " * 25),
+            "Item 15. Exhibits and Financial Statement Schedules\n"
+            + ("See attached exhibits index and certifications. " * 25),
+            "Item 16. Form 10-K Summary\n" + fpages_body,
+        ]
+    )
+    (sec_dir / "BKNG_10k_000107553126000009.txt").write_text(filing_text, encoding="utf-8")
+
+    result = load_cached_item_8_text(repo_root=tmp_path, ticker="BKNG")
+    assert result is not None
+    fy, extracted = result
+    assert fy == 2025
+    assert "Note 1 Basis of Presentation" in extracted
+    assert "Note 4 Debt and Credit Facilities" in extracted
+    assert "Note 8 Segment Reporting" in extracted

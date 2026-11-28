@@ -32,10 +32,10 @@ import sys
 from contextlib import nullcontext
 from datetime import date
 from pathlib import Path
-from typing import cast
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
+from allocation.price_history import load_daily_closes
 from db_paths import db_path_context
 from macro_series import REGISTRY
 from macro_store import (
@@ -45,83 +45,69 @@ from macro_store import (
     persist_rate_sensitivity,
     upsert_sensitivity,
 )
+from portfolio_weights import read_materialized_weights
 from run_lock import hold_run_lock
+from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 log = logging.getLogger("compute_macro_sensitivities")
 
 DEFAULT_LOOKBACK = 252
+_CASH_TICKERS = frozenset({"USD", "CASH", "CURRENCY", "CUR:USD", "SGOV", "FDRXX"})
 
 
 def _load_ticker_prices(ticker: str, repo_root: Path) -> list[tuple[date, float]]:
-    """Read the most recent FMP price-chart JSON for the ticker. Returns
-    ascending date-sorted (date, adj_close) tuples."""
-    fmp_dir = repo_root / "data" / "historical" / "fmp"
-    if not fmp_dir.exists():
-        return []
-    upper = ticker.upper()
-    candidates = list(fmp_dir.glob(f"{upper}_*price_chart*.json"))
-    candidates.extend(fmp_dir.glob(f"{upper}L_*price_chart*.json"))  # GOOG ↔ GOOGL
-    for path in candidates:
-        try:
-            with open(path, encoding="utf-8") as f:
-                data = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            continue
-        rows: list[dict[str, object]] = []
-        if isinstance(data, list):
-            raw_list = cast("list[object]", data)
-            rows = [cast("dict[str, object]", r) for r in raw_list if isinstance(r, dict)]
-        elif isinstance(data, dict):
-            inner = cast("dict[str, object]", data).get("historical")
-            if isinstance(inner, list):
-                inner_list = cast("list[object]", inner)
-                rows = [cast("dict[str, object]", r) for r in inner_list if isinstance(r, dict)]
-        out: list[tuple[date, float]] = []
-        for r in rows:
-            d_raw = r.get("date")
-            v_raw = (
-                r.get("adjClose") if "adjClose" in r else r.get("close") if "close" in r else None
-            )
-            if not isinstance(d_raw, str) or v_raw is None:
-                continue
-            if not isinstance(v_raw, (str, int, float)) or isinstance(v_raw, bool):
-                continue
-            try:
-                d = date.fromisoformat(d_raw[:10])
-                v = float(v_raw)
-            except (ValueError, TypeError):
-                continue
-            if v <= 0:
-                continue
-            out.append((d, v))
-        if out:
-            out.sort(key=lambda t: t[0])
-            return out
-    return []
+    """Read daily closes from FMP price-chart cache or factor_proxies store."""
+    return load_daily_closes(ticker, repo_root)
 
 
-def _load_macro_series(series_id: str, lookback_days: int) -> list[tuple[date, float]]:
-    pts = fetch_series(series_id=series_id, lookback_days=lookback_days * 2)
+def _load_macro_series(
+    series_id: str, lookback_days: int, *, db_path: Path | None = None
+) -> list[tuple[date, float]]:
+    pts = fetch_series(series_id=series_id, lookback_days=lookback_days * 2, db_path=db_path)
     pts_sorted = sorted(pts, key=lambda p: p.rate_date)
     return [(p.rate_date, p.value) for p in pts_sorted]
 
 
-def _select_tickers(args: argparse.Namespace) -> list[str]:
+def _tracked_tickers(db_path: Path, list_types: tuple[str, ...]) -> list[str]:
+    placeholders = ",".join("?" for _ in list_types)
+    conn = connect_sqlite(db_path, role=SQLiteConnectionRole.READ_ONLY)
+    try:
+        rows = conn.execute(
+            f"SELECT ticker FROM tracked_companies WHERE archived_at IS NULL AND list_type IN ({placeholders}) ORDER BY ticker",
+            list_types,
+        ).fetchall()
+        return [str(r[0]).upper() for r in rows]
+    finally:
+        conn.close()
+
+
+def _select_tickers(args: argparse.Namespace, repo_root: Path, db_path: Path) -> list[str]:
     if args.ticker:
-        return [args.ticker.upper()]
+        return [str(args.ticker).upper()]
     import db
 
-    companies = db.get_tracked_companies()
     if args.portfolio:
-        return [str(c["ticker"]) for c in companies if c["list_type"] == "portfolio"]
+        return _tracked_tickers(db_path, ("portfolio",))
+    if args.full_book:
+        selected = set(_tracked_tickers(db_path, ("portfolio",)))
+        weights = read_materialized_weights(repo_root)
+        selected.update(
+            t.upper() for t, w in weights.items() if w > 0 and t.upper() not in _CASH_TICKERS
+        )
+        return sorted(selected)
     if args.all:
-        return [str(c["ticker"]) for c in companies if c["list_type"] in db.ACTIVE_LIST_TYPES]
+        return _tracked_tickers(db_path, tuple(db.ACTIVE_LIST_TYPES))
     return []
 
 
 def _run_one_ticker(
-    ticker: str, *, lookback_days: int, repo_root: Path, dry_run: bool
+    ticker: str,
+    *,
+    lookback_days: int,
+    repo_root: Path,
+    db_path: Path,
+    dry_run: bool,
 ) -> dict[str, tuple[float, float, int]]:
     prices = _load_ticker_prices(ticker, repo_root)
     if not prices:
@@ -131,7 +117,7 @@ def _run_one_ticker(
         return {}
     series_data: dict[str, list[tuple[date, float]]] = {}
     for sid in REGISTRY:
-        rows = _load_macro_series(sid, lookback_days)
+        rows = _load_macro_series(sid, lookback_days, db_path=db_path)
         if rows:
             series_data[sid] = rows
     if not series_data:
@@ -155,6 +141,7 @@ def _run_one_ticker(
                 ticker_prices=prices,
                 series_points=series_data[sid],
                 lookback_days=lookback_days,
+                db_path=db_path,
             )
         else:
             row_id = upsert_sensitivity(
@@ -164,17 +151,23 @@ def _run_one_ticker(
                 r_squared=r_sq,
                 n_obs=n,
                 lookback_window_days=lookback_days,
+                db_path=db_path,
             )
         if row_id is not None:
             persisted[sid] = (beta, r_sq, n)
     return persisted
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--ticker", help="Single ticker (e.g. AMZN).")
     group.add_argument("--portfolio", action="store_true", help="All portfolio holdings.")
+    group.add_argument(
+        "--full-book",
+        action="store_true",
+        help="Union of portfolio companies and held non-cash ETFs in portfolio_weights.json.",
+    )
     group.add_argument("--all", action="store_true", help="All active-universe tickers.")
     parser.add_argument(
         "--lookback-days",
@@ -186,7 +179,7 @@ def main() -> int:
     parser.add_argument("--repo-root", type=Path, default=PROJECT_ROOT)
     parser.add_argument("--db-path", type=Path, default=os.environ.get("EARNINGS_SUMMARY_DB_PATH"))
     parser.add_argument("--verbose", "-v", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -209,8 +202,8 @@ def main() -> int:
 
 
 def _run(args: argparse.Namespace, repo_root: Path) -> int:
-
-    tickers = _select_tickers(args)
+    db_path = Path(args.db_path)
+    tickers = _select_tickers(args, repo_root, db_path)
     if not tickers:
         print("No tickers selected.", file=sys.stderr)
         return 2
@@ -219,7 +212,11 @@ def _run(args: argparse.Namespace, repo_root: Path) -> int:
     total_pairs = 0
     for t in tickers:
         results = _run_one_ticker(
-            t, lookback_days=args.lookback_days, repo_root=repo_root, dry_run=args.dry_run
+            t,
+            lookback_days=args.lookback_days,
+            repo_root=repo_root,
+            db_path=db_path,
+            dry_run=args.dry_run,
         )
         if results:
             total_pairs += len(results)

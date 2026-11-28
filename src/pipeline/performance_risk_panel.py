@@ -19,7 +19,14 @@ from integrations.portfolio_allocation import (
     PortfolioAllocationProjection,
     fetch_portfolio_allocation,
 )
-from integrations.portfolio_tracker_client import PolicyMix, PortfolioAnalytics
+from integrations.portfolio_tracker_client import (
+    LivePortfolio,
+    LiveTransaction,
+    PolicyMix,
+    PortfolioAnalytics,
+    fetch_live_portfolio,
+    fetch_transaction_history,
+)
 from pipeline.console_scaffold import render_console
 from pipeline.portfolio_decision_support import render_portfolio_posture_section
 from pipeline.portfolio_panel import render_portfolio_panel, render_weekly_portfolio_values
@@ -475,6 +482,44 @@ def _risk_explorer() -> str:
     )
 
 
+def _render_positioning_section(
+    db_path: Path,
+    repo_root: Path,
+    *,
+    analytics: PortfolioAnalytics | None = None,
+    allocation: PortfolioAllocationProjection | None = None,
+    live_portfolio: LivePortfolio | None = None,
+    transactions: list[LiveTransaction] | None = None,
+) -> str:
+    """Render the 4-Act Portfolio Positioning & Risk terminal below benchmarking."""
+    from allocation.positioning_render import render_positioning_fragment_html
+    from allocation.positioning_report import build_portfolio_positioning_report
+
+    try:
+        resolved_live = (
+            live_portfolio
+            if live_portfolio is not None
+            else fetch_live_portfolio(transactions_limit=500)
+        )
+        resolved_txns = transactions
+        if resolved_txns is None and resolved_live.available:
+            resolved_txns = fetch_transaction_history(limit=500)
+        report = build_portfolio_positioning_report(
+            repo_root=repo_root,
+            db_path=db_path if db_path.is_file() else None,
+            live_portfolio=resolved_live if resolved_live.available else None,
+            transactions=resolved_txns,
+            analytics=analytics,
+            allocation=allocation,
+        )
+        return render_positioning_fragment_html(report)
+    except Exception:
+        return panel_empty(
+            "Portfolio positioning report unavailable.",
+            title="Portfolio Positioning &amp; Risk",
+        )
+
+
 def render_performance_risk_panel(
     db_path: Path,
     repo_root: Path,
@@ -501,34 +546,30 @@ def render_performance_risk_panel(
         anchors = (
             ("performance", "Index Benchmarking"),
             ("weekly-values", "Portfolio Value History"),
-            ("posture", "Portfolio Posture"),
-            ("allocation", "Portfolio Allocation"),
-            ("risk-budget", "Risk Budget"),
-            ("targets", "Portfolio Targets"),
+            ("positioning", "Portfolio Positioning & Risk"),
+            ("allocation", "Accounting Allocation & Covered Calls"),
         )
-        return (
-            portfolio_css()
-            + render_console(
-                "Performance & Risk",
-                [(key, label, lambda: "") for key, label in anchors],
-                wrap_class="performance-risk-panel",
-                nav_exclude=tuple(key for key, _label in anchors),
-                heading_exclude=("performance", "posture", "allocation", "risk-budget"),
-                collapsed=("targets",),
-                deferred={
-                    key: "/api/panel/performance_risk?" + urlencode({"fragment": key, **window})
-                    for key, _label in anchors
-                },
-            )
-            + _risk_explorer()
+        return portfolio_css() + render_console(
+            "Performance & Risk",
+            [(key, label, lambda: "") for key, label in anchors],
+            wrap_class="performance-risk-panel",
+            nav_exclude=tuple(key for key, _label in anchors),
+            heading_exclude=("performance", "positioning", "allocation"),
+            collapsed=("allocation",),
+            deferred={
+                key: "/api/panel/performance_risk?" + urlencode({"fragment": key, **window})
+                for key, _label in anchors
+            },
         )
     captured: dict[str, PolicyMix | None] = {"policy": None}
+    captured_analytics: dict[str, PortfolioAnalytics | None] = {"analytics": None}
     if performance_renderer is not None:
         performance = performance_renderer()
     else:
 
         def capture(analytics: PortfolioAnalytics) -> None:
             captured["policy"] = analytics.policy
+            captured_analytics["analytics"] = analytics
 
         performance = render_portfolio_panel(
             start_date=start_date,
@@ -541,11 +582,14 @@ def render_performance_risk_panel(
             refresh_target_selector="#workOsPerformanceMount",
             analytics_observer=capture,
         )
-    allocation_card = render_allocation_card(
-        allocation if allocation is not None else fetch_portfolio_allocation()
+    resolved_alloc = allocation if allocation is not None else fetch_portfolio_allocation()
+    allocation_card = render_allocation_card(resolved_alloc)
+    positioning_html = _render_positioning_section(
+        db_path,
+        repo_root,
+        analytics=captured_analytics["analytics"],
+        allocation=resolved_alloc,
     )
-
-    posture = render_portfolio_posture_section(db_path, repo_root, include_actions=False)
     policy_editor = _policy_editor(policy if policy is not None else captured["policy"])
     return (
         portfolio_css()
@@ -553,12 +597,10 @@ def render_performance_risk_panel(
         + performance
         + render_weekly_portfolio_values()
         + policy_editor
-        + '<div class="pr-secondary-grid">'
-        + posture
+        + positioning_html
+        + '<details class="pf-quiet-details"><summary>Accounting allocation &amp; covered calls</summary>'
         + allocation_card
-        + "</div>"
-        + _risk_explorer()
-        + _targets(db_path, repo_root)
+        + "</details>"
         + "</div>"
     )
 
@@ -582,6 +624,8 @@ def render_performance_risk_fragment(
     include_backfill: bool = False,
 ) -> str:
     """Render independent performance sections through their existing owners."""
+    if fragment == "positioning":
+        return portfolio_css() + _render_positioning_section(db_path, repo_root)
     if fragment == "targets":
         from pipeline.positioning_panel import render_positioning_panel
 
