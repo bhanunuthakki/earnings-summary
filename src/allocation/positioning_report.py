@@ -43,6 +43,7 @@ from allocation.index_valuation import ValuationMosComparison, build_valuation_c
 from allocation.model import MACRO_BETA_LOOKBACK, MACRO_MIN_N_OBS, MACRO_MIN_R_SQUARED
 from allocation.tactical_regime import TacticalRegimeRead, build_tactical_regime
 from compute import valuation_basis
+from compute.thesis_evaluation_episodes import EpisodeStoreError, episode_history_source
 from dcf.latest import latest_dcf_rows
 from dcf.scenario_reward import scenario_reward
 from etf_overlap import compute_lookthrough_overlap
@@ -1370,19 +1371,27 @@ def _build_holding_triage(
                 except (sqlite3.Error, OSError, ValueError):
                     brief_urls = {}
 
-                # Read thesis_evaluations (preferred) then thesis_state fallback
+                # Read canonical owner-facing thesis episode history, then thesis_state fallback
                 ts_tables = {
                     str(r[0])
                     for r in conn.execute(
-                        "SELECT name FROM sqlite_master WHERE type='table'"
+                        "SELECT name FROM sqlite_master WHERE type IN ('table', 'view')"
                     ).fetchall()
                 }
                 placeholders = ",".join("?" for _ in active_list)
-                if "thesis_evaluations" in ts_tables:
-                    cols = {
-                        str(r[1]) for r in conn.execute("PRAGMA table_info(thesis_evaluations)")
-                    }
-                    if {"ticker", "evaluated_at", "overall_status"}.issubset(cols):
+                try:
+                    ep_src = episode_history_source(conn)
+                except (EpisodeStoreError, sqlite3.Error):
+                    ep_src = None
+                if ep_src is not None:
+                    rel = ep_src.relation
+                    cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({rel})")}
+                    order_col = (
+                        ep_src.latest_checked_column
+                        if ep_src.latest_checked_column in cols
+                        else "evaluated_at"
+                    )
+                    if {"ticker", order_col, "overall_status"}.issubset(cols):
                         re_col = (
                             "rule_evaluations_json"
                             if "rule_evaluations_json" in cols
@@ -1395,8 +1404,8 @@ def _build_holding_triage(
                         )
                         sql = (
                             f"SELECT UPPER(ticker) AS ticker, overall_status, {re_col}, {sr_col} "
-                            f"FROM thesis_evaluations WHERE UPPER(ticker) IN ({placeholders}) "
-                            "ORDER BY UPPER(ticker), evaluated_at DESC"
+                            f"FROM {rel} WHERE UPPER(ticker) IN ({placeholders}) "
+                            f"ORDER BY UPPER(ticker), {order_col} DESC"
                         )
                         for r in conn.execute(sql, active_list).fetchall():
                             tk = str(r["ticker"]).upper()
