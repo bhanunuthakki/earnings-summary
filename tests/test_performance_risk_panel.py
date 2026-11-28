@@ -152,14 +152,11 @@ def test_covered_call_details_distinguish_stock_capital_net_value_and_missing_de
     assert "Synthetic &lt;account&gt;" in html
 
 
-def test_unified_panel_composes_read_only_sections_and_correlation_first(
+def test_unified_panel_composes_benchmark_and_positioning_terminal(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     def render_benchmark(**_kwargs: object) -> str:
         return '<section data-testid="benchmark">Index Benchmarking</section>'
-
-    def render_posture(*_args: object, **_kwargs: object) -> str:
-        return '<section data-testid="posture">Portfolio Posture</section>'
 
     def fetch_allocation() -> PortfolioAllocationProjection:
         return _allocation()
@@ -169,45 +166,36 @@ def test_unified_panel_composes_read_only_sections_and_correlation_first(
         "render_portfolio_panel",
         render_benchmark,
     )
-    monkeypatch.setattr(
-        panel,
-        "render_portfolio_posture_section",
-        render_posture,
-    )
     monkeypatch.setattr(panel, "fetch_portfolio_allocation", fetch_allocation)
 
     html = panel.render_performance_risk_panel(tmp_path / "portfolio.db", tmp_path)
 
     assert 'data-testid="benchmark"' in html
-    assert 'data-testid="posture"' in html
+    assert "Portfolio Positioning &amp; Risk" in html
+    assert "Immediate PM Triage Queue" in html
+    assert "Macro Stress Blind Spots &amp; Historical Bear Reality Check" in html
+    assert "Capital Weight vs. Real Risk Share &amp; Hidden Overlap" in html
+    assert "Metric definitions &amp; methodology" in html
+    assert "Accounting allocation &amp; covered calls" in html
     assert "Portfolio Allocation" in html
     assert "US ETF" in html and "Global ETF" in html and "Intl Equity" in html
     assert "Cash" in html and "Unclassified" in html
-    assert "Next dollar" not in html
-    assert "Risk Budget" in html and "No risk snapshot yet" in html
-    assert 'data-pr-tab="correlation" aria-selected="true"' in html
-    assert 'data-src="/api/panel/performance_risk?fragment=correlation"' in html
+    assert "Risk Explorer" not in html
     assert "Policy mix unavailable from the tracker" in html
 
 
-def test_unified_panel_keeps_window_refreshes_and_posture_read_only(
+def test_unified_panel_keeps_window_refreshes_read_only(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     captured_performance: dict[str, object] = {}
-    captured_posture: dict[str, object] = {}
 
     def performance_renderer(**kwargs: object) -> str:
         captured_performance.update(kwargs)
         return '<section data-testid="benchmark">Index Benchmarking</section>'
 
-    def posture_renderer(*_args: object, **kwargs: object) -> str:
-        captured_posture.update(kwargs)
-        return '<section data-testid="posture">Portfolio Posture</section>'
-
     monkeypatch.setattr(panel, "render_portfolio_panel", performance_renderer)
-    monkeypatch.setattr(panel, "render_portfolio_posture_section", posture_renderer)
 
-    panel.render_performance_risk_panel(
+    html = panel.render_performance_risk_panel(
         tmp_path / "portfolio.db",
         tmp_path,
         allocation=_allocation(),
@@ -215,7 +203,7 @@ def test_unified_panel_keeps_window_refreshes_and_posture_read_only(
 
     assert captured_performance["refresh_endpoint"] == "/api/panel/performance_risk"
     assert captured_performance["refresh_target_selector"] == "#workOsPerformanceMount"
-    assert captured_posture["include_actions"] is False
+    assert "Portfolio Positioning &amp; Risk" in html
 
 
 def test_allocation_card_is_truthful_when_source_is_unavailable() -> None:
@@ -326,9 +314,21 @@ def test_lazy_performance_shell_does_not_call_dependencies(
     )
     assert "fragment=performance&amp;start_date=2026-01-01" in html
     assert "fragment=weekly-values" in html
+    assert "fragment=positioning" in html
     assert "fragment=allocation" in html
-    assert "fragment=posture" in html
-    assert 'data-pr-panel="correlation"' in html
+    assert 'data-pr-panel="correlation"' not in html
+
+
+def test_positioning_fragment_renders_terminal_without_benchmark(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    def blocked(**_kwargs: object) -> str:
+        raise AssertionError("Benchmark renderer must not run for positioning fragment")
+
+    monkeypatch.setattr(panel, "render_portfolio_panel", blocked)
+    html = panel.render_performance_risk_fragment(tmp_path / "unused.db", tmp_path, "positioning")
+    assert "Portfolio Positioning &amp; Risk" in html
+    assert "Metric definitions &amp; methodology" in html
 
 
 def test_performance_fragment_excludes_unrelated_allocation(

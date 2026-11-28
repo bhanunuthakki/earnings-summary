@@ -692,7 +692,7 @@ def test_bounded_all_series_canary_does_not_regress_other_eleven(db: Path) -> No
                 series_id=series_id,
                 rate_date=date(2026, 8, 13),
                 value=10.0,
-                source="yfinance",
+                source=REGISTRY[series_id].providers[0].source,
             )
             for series_id in other_ids
         ),
@@ -709,13 +709,18 @@ def test_bounded_all_series_canary_does_not_regress_other_eleven(db: Path) -> No
 
     def yahoo(symbol: str, *, timeout_seconds: float) -> list[tuple[date, float]]:
         del timeout_seconds
-        raw_value = 100.0 if symbol == "^TNX" else 10.0
+        raw_value = 100.0 if symbol in {"^TNX", "^TYX"} else 10.0
         return [(date(2026, 8, 13), raw_value)]
+
+    def fred(series_code: str, *, timeout_seconds: float) -> list[tuple[date, float]]:
+        del timeout_seconds
+        return [(date(2026, 8, 13), 0.1 if series_code == "DEXUSEU" else 10.0)]
 
     receipt = macro.refresh_series(
         series_ids=tuple(REGISTRY),
         db_path=db,
         yfinance_loader=yahoo,
+        fred_loader=fred,
         provider_overrides={"fed_funds": (NYFED_PROVIDER,)},
         provider_loaders={"nyfed_effr": _loader("nyfed_effr_fresh.json")},
         timeout_seconds=0.1,
@@ -731,7 +736,7 @@ def test_bounded_all_series_canary_does_not_regress_other_eleven(db: Path) -> No
     )
 
     assert receipt.status is macro.RefreshStatus.FRESH
-    assert receipt.write.unchanged == 11
+    assert receipt.write.unchanged == len(other_ids)
     assert before == after
     fed = next(item for item in receipt.series if item.series_id == "fed_funds")
     assert fed.availability is macro.SeriesAvailability.FRESH
