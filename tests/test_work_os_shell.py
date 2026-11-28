@@ -661,12 +661,15 @@ def test_work_os_copilot_is_not_a_top_right_header_action() -> None:
     assert 'aria-controls="workOsCopilot"' in launcher
 
 
-def test_work_os_shell_composes_the_canonical_dark_control_baseline() -> None:
+def test_work_os_shell_composes_the_editorial_ledger_theme_baseline() -> None:
     html = render_work_os_shell()
 
     assert '<style id="work-os-controls-css">' in html
-    assert "--bg: #090a0c" in html
-    assert ":root { color-scheme: dark;" in html
+    assert "--bg: #f6f4ee" in html
+    assert ':root[data-theme="dark"]' in html
+    assert "--bg: #121210" in html
+    assert ":root { color-scheme: light;" in html
+    assert 'id="workOsThemeToggle"' in html
     assert 'input[type="search"]' in html
     assert "select, textarea" in html
     assert "font-family: var(--sans)" in html
