@@ -21,6 +21,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
+from filings.edgar_sections import split_10k
 from llm.structured import StructuredParseError, call_llm_structured
 from llm.untrusted import spotlight
 
@@ -37,11 +38,33 @@ _ITEM_9_RX = re.compile(
 
 
 def _extract_item_8_section(text: str) -> str | None:
-    start = _ITEM_8_RX.search(text)
-    if start is None:
-        return None
-    end = _ITEM_9_RX.search(text, pos=start.end())
-    return text[start.start() : end.start()] if end is not None else text[start.start() :]
+    split = split_10k(text)
+    inline = [
+        s.text
+        for s in split.slices
+        if s.concept == "financial_statements" and len(s.text.strip()) >= 2_000
+    ]
+    if inline:
+        return inline[0]
+
+    fpages = [
+        s.text
+        for s in split.slices
+        if s.concept in ("exhibits", "form_summary") and len(_NOTE_HEADER_RX.findall(s.text)) >= 2
+    ]
+    if fpages:
+        return "\n\n".join(fpages)
+
+    best_short: str | None = None
+    for start in _ITEM_8_RX.finditer(text):
+        end = _ITEM_9_RX.search(text, pos=start.end())
+        candidate = text[start.start() : end.start()] if end is not None else text[start.start() :]
+        stripped = candidate.strip()
+        if len(stripped) >= 120:
+            return candidate
+        if stripped and (best_short is None or len(stripped) > len(best_short.strip())):
+            best_short = candidate
+    return best_short
 
 
 DEFAULT_MAX_CHARS = 120_000
