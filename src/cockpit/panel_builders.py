@@ -85,6 +85,7 @@ def _panel_performance_risk(ctx: ServerContext) -> Response | tuple[str, int]:
     fragment = request.args.get("fragment")
     if fragment in (
         "performance",
+        "positioning",
         "allocation",
         "posture",
         "risk-budget",

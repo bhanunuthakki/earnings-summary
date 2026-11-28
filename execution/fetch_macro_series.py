@@ -10,9 +10,13 @@ transaction.
 from __future__ import annotations
 
 import argparse
+import csv
+import io
 import json
 import math
+import os
 import queue
+import re
 import sqlite3
 import sys
 import threading
@@ -165,11 +169,15 @@ class MacroProviderFetchError(RuntimeError):
 
 
 YFinanceLoader = Callable[..., list[tuple[date, float]]]
+FredCsvLoader = Callable[..., list[tuple[date, float]]]
 MacroProviderLoader = Callable[..., tuple[MacroObservation, ...]]
 DEFAULT_TIMEOUT_SECONDS = 10.0
 MAX_CACHED_AGE_DAYS = 45
 MAX_PROVIDER_RESPONSE_BYTES = 2_000_000
 FMP_STABLE = DEFAULT_FMP_BASE_URL
+_FRED_CSV_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv"
+_FRED_ID_RE = re.compile(r"^[A-Z0-9_]{2,32}$")
+_NONPOSITIVE_ALLOWED_SERIES = frozenset({"tips_10y"})
 _NYFED_EFFR_PROVIDER = ProviderSpec(
     kind="nyfed_effr",
     path="https://markets.newyorkfed.org/api/rates/unsecured/effr/search.json",
@@ -266,6 +274,8 @@ def _yfinance_rows(provider: ProviderSpec, *, dry_run: bool, series_id: str) -> 
 def _populate_one_series(series: Any, *, dry_run: bool, sleep_seconds: float) -> int:
     """Legacy parser-test seam; production routes through :func:`refresh_series`."""
     for provider in series.providers:
+        if provider.kind == "fred_csv":
+            continue
         if provider.kind == "yfinance":
             count = _yfinance_rows(provider, dry_run=dry_run, series_id=series.series_id)
             if count:
@@ -414,11 +424,73 @@ def _default_nyfed_effr_loader(
         ) from None
 
 
-def _bounded_yfinance_call(
-    loader: YFinanceLoader,
+def _parse_fred_csv(raw_text: str) -> list[tuple[date, float]]:
+    """Parse FRED's two-column CSV (`DATE,<SERIES>` or `observation_date,<SERIES>`)."""
+    reader = csv.reader(io.StringIO(raw_text))
+    header = next(reader, None)
+    if header is None or len(header) < 2:
+        raise ValueError("FRED CSV response missing header")
+    out: list[tuple[date, float]] = []
+    for row in reader:
+        if len(row) < 2:
+            continue
+        raw_date = row[0].strip()
+        raw_val = row[1].strip()
+        if not raw_date or not raw_val or raw_val == ".":
+            continue
+        parsed_date = date.fromisoformat(raw_date[:10])
+        parsed_val = float(raw_val)
+        if not math.isfinite(parsed_val):
+            continue
+        out.append((parsed_date, parsed_val))
+    return out
+
+
+def _default_fred_csv_loader(
+    series_code: str, *, timeout_seconds: float
+) -> list[tuple[date, float]]:
+    """Fetch one FRED public CSV series with strict URL and size bounds."""
+    if not _FRED_ID_RE.match(series_code):
+        raise MacroProviderFetchError(f"Invalid FRED series code: {series_code!r}")
+    url = f"{_FRED_CSV_URL}?{urlencode({'id': series_code})}"
+    parsed_endpoint = urlsplit(url)
+    if (
+        parsed_endpoint.scheme != "https"
+        or parsed_endpoint.netloc != "fred.stlouisfed.org"
+        or parsed_endpoint.path != "/graph/fredgraph.csv"
+    ):
+        raise MacroProviderFetchError("FRED CSV endpoint is not the approved HTTPS URL")
+    request = Request(
+        url,
+        headers={
+            "Accept": "text/csv,text/plain",
+            "User-Agent": "earnings-summary-macro/1.0",
+        },
+    )
+    try:
+        # Exact HTTPS origin and path validated immediately above.
+        with urlopen(request, timeout=timeout_seconds) as response:  # nosec B310
+            raw = response.read(MAX_PROVIDER_RESPONSE_BYTES + 1)
+    except (HTTPError, URLError, OSError, TimeoutError) as exc:
+        raise MacroProviderFetchError(f"FRED CSV request failed: {redact(exc)}") from None
+    if len(raw) > MAX_PROVIDER_RESPONSE_BYTES:
+        raise MacroProviderFetchError("FRED CSV response exceeded the size limit")
+    try:
+        rows = _parse_fred_csv(raw.decode("utf-8", errors="replace"))
+    except (ValueError, UnicodeDecodeError) as exc:
+        raise MacroProviderFetchError(f"FRED CSV validation failed: {redact(exc)}") from None
+    # Keep ~2y window matching yfinance loader so storage stays compact.
+    if len(rows) > 600:
+        rows = rows[-600:]
+    return rows
+
+
+def _bounded_series_call(
+    loader: Callable[..., list[tuple[date, float]]],
     symbol: str,
     *,
     timeout_seconds: float,
+    thread_prefix: str,
 ) -> tuple[AttemptOutcome, list[tuple[date, float]], int, str | None]:
     result: queue.Queue[tuple[bool, object]] = queue.Queue(maxsize=1)
 
@@ -429,7 +501,7 @@ def _bounded_yfinance_call(
             result.put((False, exc))
 
     started = time.monotonic()
-    worker = threading.Thread(target=invoke, daemon=True, name=f"macro-yf-{symbol}")
+    worker = threading.Thread(target=invoke, daemon=True, name=f"{thread_prefix}-{symbol}")
     worker.start()
     worker.join(timeout_seconds)
     latency_ms = int((time.monotonic() - started) * 1000)
@@ -440,6 +512,17 @@ def _bounded_yfinance_call(
         return AttemptOutcome.ERROR, [], latency_ms, type(cast("Exception", payload)).__name__
     rows = cast("list[tuple[date, float]]", payload)
     return (AttemptOutcome.OK if rows else AttemptOutcome.EMPTY), rows, latency_ms, None
+
+
+def _bounded_yfinance_call(
+    loader: YFinanceLoader,
+    symbol: str,
+    *,
+    timeout_seconds: float,
+) -> tuple[AttemptOutcome, list[tuple[date, float]], int, str | None]:
+    return _bounded_series_call(
+        loader, symbol, timeout_seconds=timeout_seconds, thread_prefix="macro-yf"
+    )
 
 
 def _bounded_provider_call(
@@ -491,12 +574,22 @@ def _bounded_provider_call(
 
 
 def _validate_rows(
-    rows: list[tuple[date, float]], provider: ProviderSpec, *, today: date
+    rows: list[tuple[date, float]],
+    provider: ProviderSpec,
+    *,
+    today: date,
+    allow_nonpositive: bool = False,
 ) -> tuple[SeriesValue, ...]:
     staged: dict[date, SeriesValue] = {}
     for rate_date, raw_value in rows:
-        value = float(raw_value) * provider.scale
-        if rate_date > today or not math.isfinite(value) or value <= 0:
+        raw_f = float(raw_value)
+        if provider.invert:
+            if not math.isfinite(raw_f) or raw_f <= 0:
+                raise ValueError("provider returned an implausible macro value")
+            value = (1.0 / raw_f) * provider.scale
+        else:
+            value = raw_f * provider.scale
+        if rate_date > today or not math.isfinite(value) or (not allow_nonpositive and value <= 0):
             raise ValueError("provider returned an implausible macro value")
         point = SeriesValue(
             series_id="__pending__",
@@ -645,6 +738,7 @@ def refresh_series(
     series_ids: tuple[str, ...],
     db_path: Path,
     yfinance_loader: YFinanceLoader = _default_yfinance_loader,
+    fred_loader: FredCsvLoader = _default_fred_csv_loader,
     provider_overrides: Mapping[str, tuple[ProviderSpec, ...]] | None = None,
     provider_loaders: Mapping[str, MacroProviderLoader] | None = None,
     timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
@@ -684,15 +778,23 @@ def refresh_series(
                 call_receipts.append(_source_call(attempt, series_id))
                 continue
             validated: tuple[SeriesValue, ...] = ()
-            if provider.kind == "yfinance":
-                outcome, rows, latency_ms, reason = _bounded_yfinance_call(
-                    yfinance_loader,
+            if provider.kind in {"yfinance", "fred_csv"}:
+                loader_fn = yfinance_loader if provider.kind == "yfinance" else fred_loader
+                prefix = "macro-yf" if provider.kind == "yfinance" else "macro-fred"
+                outcome, rows, latency_ms, reason = _bounded_series_call(
+                    loader_fn,
                     provider.path,
                     timeout_seconds=timeout_seconds,
+                    thread_prefix=prefix,
                 )
                 if outcome is AttemptOutcome.OK:
                     try:
-                        pending = _validate_rows(rows, provider, today=today)
+                        pending = _validate_rows(
+                            rows,
+                            provider,
+                            today=today,
+                            allow_nonpositive=series_id in _NONPOSITIVE_ALLOWED_SERIES,
+                        )
                         validated = tuple(
                             SeriesValue(
                                 series_id=series_id,
@@ -836,6 +938,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--timeout-seconds", type=float, default=DEFAULT_TIMEOUT_SECONDS)
     parser.add_argument("--repo-root", type=Path, default=PROJECT_ROOT)
+    parser.add_argument("--db-path", type=Path, default=os.environ.get("EARNINGS_SUMMARY_DB_PATH"))
     args = parser.parse_args(argv)
     ids = (
         tuple(item.strip() for item in args.series.split(",") if item.strip())
@@ -846,7 +949,7 @@ def main(argv: list[str] | None = None) -> int:
     if missing:
         print(json.dumps({"event": "macro_unknown_series", "series_ids": missing}), file=sys.stderr)
         return 1
-    db_path = _sync_db_path(args.repo_root.resolve())
+    db_path = Path(args.db_path) if args.db_path else _sync_db_path(args.repo_root.resolve())
     receipt = refresh_series(
         series_ids=ids,
         db_path=db_path,
