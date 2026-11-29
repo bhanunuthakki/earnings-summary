@@ -9,6 +9,31 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+
+def _schema_sql() -> str:
+    return resources.files("kernel").joinpath("schema.sql").read_text(encoding="utf-8")
+
+
+def _statements(script: str) -> list[str]:
+    """Split SQL into whole statements (a trigger body keeps its inner semicolons)."""
+    out: list[str] = []
+    current = ""
+    for line in script.splitlines(keepends=True):
+        if not current and line.lstrip().startswith("--"):
+            continue
+        current += line
+        if sqlite3.complete_statement(current):
+            out.append(current.strip())
+            current = ""
+    return out
+
+
+def _schema_statements(table: str) -> list[str]:
+    """The latest schema's statements that create ``table``, its indexes and triggers."""
+    words = (f"TABLE {table} (", f"ON {table} (", f"ON {table}\n")
+    return [s for s in _statements(_schema_sql()) if any(w in s for w in words)]
+
+
 # ``schema.sql`` creates the latest version. ``MIGRATIONS[n]`` moves a version n-1 file to
 # version n; they run in order, in one transaction, after a backup (``kernel migrate``).
 MIGRATIONS: dict[int, str] = {
@@ -37,16 +62,15 @@ MIGRATIONS: dict[int, str] = {
             PRIMARY KEY (issuer_id, list)
         );
     """,
+    # v5: `series` becomes the dated home of prices, consensus, FX, weights, valuation and DCF
+    # runs. The v4 table was never written, so it is replaced, not copied.
+    5: "DROP TABLE series;\n" + "\n".join(_schema_statements("series")),
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
 
 class SchemaVersionError(RuntimeError):
     """The file's schema version is not the one this code runs."""
-
-
-def _schema_sql() -> str:
-    return resources.files("kernel").joinpath("schema.sql").read_text(encoding="utf-8")
 
 
 def _connect(path: Path) -> sqlite3.Connection:
@@ -80,9 +104,8 @@ def migrate(path: Path) -> list[int]:
     try:
         conn.execute("BEGIN")
         for number in pending:
-            for statement in MIGRATIONS[number].split(";"):
-                if statement.strip():
-                    conn.execute(statement)
+            for statement in _statements(MIGRATIONS[number]):
+                conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {number}")
         conn.commit()
     except BaseException:
@@ -159,7 +182,16 @@ class KernelStore:
 
     def counts(self) -> dict[str, int]:
         """Row counts of the tables a restore must reproduce."""
-        tables = ("issuers", "documents", "passages", "facts", "artifacts", "thesis_checks", "runs")
+        tables = (
+            "issuers",
+            "documents",
+            "passages",
+            "facts",
+            "artifacts",
+            "thesis_checks",
+            "runs",
+            "series",
+        )
         return {
             table: int(self.conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])  # nosec B608
             for table in tables
@@ -610,13 +642,19 @@ class KernelStore:
             )
         ]
 
-    def add_conversation(self, scope: str, messages: Sequence[Mapping[str, Any]]) -> int:
-        """One Ask exchange: a conversation row and its messages, in one transaction."""
+    def add_conversation(
+        self, scope: str, messages: Sequence[Mapping[str, Any]], conversation_id: int | None = None
+    ) -> int:
+        """One Ask exchange in one transaction: a new conversation, or a follow-up turn
+        appended to ``conversation_id``."""
         own = not self.in_transaction
         if own:
             self.begin()
         stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-        conversation_id = self.insert_one("conversations", {"scope": scope, "started_at": stamp})
+        if conversation_id is None:
+            conversation_id = self.insert_one(
+                "conversations", {"scope": scope, "started_at": stamp}
+            )
         for message in messages:
             self.insert_one(
                 "messages", {"conversation_id": conversation_id, "created_at": stamp, **message}
@@ -665,6 +703,67 @@ class KernelStore:
         return self.conn.execute(
             "SELECT * FROM documents WHERE sha256 = ? ORDER BY id LIMIT 1", (sha256,)
         ).fetchone()
+
+    # --- series: dated market and model observations (append-only) ------------------------
+
+    def add_series(self, rows: Sequence[Mapping[str, Any]]) -> list[int]:
+        """Insert observations and return their ids. A row equal in key, date, publisher and
+        capture time to a stored one is the same observation: its id comes back unchanged."""
+        own = not self.in_transaction
+        if own:
+            self.begin()
+        ids: list[int] = []
+        for row in rows:
+            found = self.conn.execute(
+                "SELECT id FROM series WHERE series_key = ? AND observed_on = ? AND publisher = ? "
+                "AND captured_at = ?",
+                (row["series_key"], row["observed_on"], row["publisher"], row["captured_at"]),
+            ).fetchone()
+            ids.append(int(found[0]) if found else self.insert_one("series", row))
+        if own:
+            self.commit()
+        return ids
+
+    def series_by_id(self, ids: Sequence[int]) -> list[sqlite3.Row]:
+        if not ids:
+            return []
+        marks = ",".join("?" * len(ids))
+        return self.conn.execute(
+            f"SELECT * FROM series WHERE id IN ({marks}) ORDER BY id", tuple(ids)
+        ).fetchall()
+
+    def series(
+        self,
+        series_key: str,
+        *,
+        start: str | None = None,
+        end: str | None = None,
+        latest_only: bool = False,
+    ) -> list[sqlite3.Row]:
+        """Current (not superseded) observations of one key between two dates, oldest first;
+        the newest capture wins when one date was observed twice."""
+        rows = self.conn.execute(
+            "SELECT * FROM series s WHERE series_key = ? AND observed_on >= ? AND observed_on <= ? "
+            "AND NOT EXISTS (SELECT 1 FROM series n WHERE n.supersedes_id = s.id) "
+            + (
+                "ORDER BY observed_on DESC, captured_at DESC, id DESC LIMIT 1"
+                if latest_only
+                else "ORDER BY observed_on, captured_at, id"
+            ),
+            (series_key, start or "0000", end or "9999"),
+        ).fetchall()
+        by_date = {str(row["observed_on"]): row for row in rows}
+        out = [by_date[day] for day in sorted(by_date)]
+        return out[-1:] if latest_only else out
+
+    def series_keys(self, ticker: str, kind: str) -> list[str]:
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT series_key FROM series WHERE ticker = ? AND kind = ? ORDER BY 1",
+                (ticker, kind),
+            )
+        ]
 
     def close(self) -> None:
         self.conn.close()

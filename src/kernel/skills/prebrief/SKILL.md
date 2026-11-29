@@ -25,7 +25,15 @@ the call, and where the thesis is most falsifiable. Lead with the argument.
 - `open_claims`: what management said earlier about the coming quarter (guidance and
   commitments, each with its quote and cite). Each is a number to check at the print.
 - `owner_open_items`: the owner's open watch items and questions. They hold no data.
+- `consensus`: the third-party consensus EPS and revenue for the quarter that prints, with
+  `[s:<id>]` cites. Call each one a consensus estimate (its publisher, as of its date), never
+  a company figure, and use it as the beat-or-miss bar in "Numbers to check".
+- `call_tone`: the same speakers' passages from the last two calls on the topics that
+  matter. Say in one or two sentences what changed in tone (more or less confident, new
+  hedges, dropped topics), quoting short phrases with their cites. Tone is inference: say so.
 - `gaps`: what the kernel does not hold yet. State each one in one line.
+- The code appends a dated `## Valuation` section after your body (price, multiples, DCF).
+  Do not write that section and do not repeat its figures.
 
 ## Body
 
@@ -47,10 +55,13 @@ the call, and where the thesis is most falsifiable. Lead with the argument.
   watch [t:amzn_ads_growth_below_18]." A rule judged excluding one-time items also needs
   that verdict, cited `[t:<rule_id>@ex_items]`.
 - **What to listen for on the call:** the owner's open items and questions, the last
-  readout's items to verify, and the guidance management gave (attributed, cited).
+  readout's items to verify, the guidance management gave (attributed, cited), and the
+  change in call tone from `call_tone`.
 - **Thesis pressure points:** where the case is most falsifiable this quarter and which
-  result would change it, both ways. State the case verdict with `[t:case]`.
-- Then one line per gap: no consensus bar, no valuation.
+  result would change it, both ways. State the case verdict with `[t:case]`; when the case
+  reason lists soft rules not ported, the same sentence says the soft rules were not judged
+  (no count).
+- Then one line per gap in `gaps`, if any.
 
 350–600 words; cover only the rules that matter this quarter in full. No preamble, no
 sign-off.

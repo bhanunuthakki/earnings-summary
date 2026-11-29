@@ -254,3 +254,38 @@ def test_coming_prints_show_a_refused_brief_and_decisions_show_their_call(db: Pa
     )
     assert "add · conviction high · outcome correct" in reader.today(store, "2026-09-30", Path("."))
     store.close()
+
+
+def test_k7_pages_journal_edits_and_the_dcf_editor(base: str, db: Path) -> None:
+    from kernel import dcf
+    from kernel.tests.dcf_synthetic import FCFF
+
+    store = KernelStore.open(db)
+    store.begin()
+    run = dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={}, price_cite=None)
+    store.commit()
+    store.close()
+    status, _, series = _get(f"{base}/s/s{run['id']}")
+    assert status == 200 and "dcf:ACME:fcff" in series and "not company-reported" in series
+    status, _, company = _get(base + "/c/ACME")
+    assert status == 200 and "Edit inputs" in company and "reverse DCF" in company
+    store = KernelStore.open(db)
+    assert len(store.series_keys("ACME", "valuation")) == 0  # the GET computed and wrote nothing
+    store.close()
+    assert _get(base + "/p")[0] == 200 and _get(base + "/j")[0] == 200
+    preview = urllib.request.Request(
+        f"{base}/dcf/ACME", data=b"action=preview&in:exit_multiple=99", method="POST"
+    )
+    preview.add_header("Origin", base)
+    with urllib.request.urlopen(preview) as response:
+        assert "Preview (not saved)" in response.read().decode()
+    assert _post(f"{base}/dcf/ACME", b"action=save&in:exit_multiple=99", base) == 303
+    store = KernelStore.open(db)
+    latest = dcf.latest(store, "ACME")
+    assert latest is not None and latest["id"] != run["id"]
+    assert _post(base + "/j", b"body=Old&kind=question&ticker=ACME", base) == 303
+    entry = store.journal()[0]["id"]
+    assert _post(f"{base}/j/{entry}", b"action=reclassify&value=watch", base) == 303
+    assert _post(f"{base}/j/{entry}", b"action=supersede&value=New", base) == 303
+    assert {r["body"]: r["status"] for r in store.journal()} == {"Old": "superseded", "New": "open"}
+    store.close()

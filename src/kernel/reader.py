@@ -18,16 +18,27 @@ from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 from urllib.parse import parse_qs, quote, urlsplit
 
-from kernel import commitments, facts, journal, loop, prebrief, roster, thesis
+from kernel import (
+    commitments,
+    dcf,
+    facts,
+    journal,
+    loop,
+    portfolio,
+    prebrief,
+    roster,
+    thesis,
+    valuation,
+)
 from kernel.store import KernelStore
 from ui.controls import controls_css, controls_js
 from ui.tokens import palette_css
 
 PORT = 7431
-_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
+_CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _TONE = {
     "met": "ok",
@@ -99,7 +110,8 @@ def _page(title: str, body: str) -> str:
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
         f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
         f"{_LOCAL_CSS}</style></head><body><header class='top'>"
-        "<a href='/'>Today</a><a href='/a'>Ask history</a></header>"
+        "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/j'>Journal</a>"
+        "<a href='/a'>Ask history</a></header>"
         f"<main><div class='k-doc'>{body}</div></main>"
         f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
     )
@@ -418,6 +430,8 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
             + "</ul>",
         )
     here = f"/c/{quote(ticker)}"
+    body += _section("Valuation", _stored_valuation(store, issuer_id))
+    body += _section("DCF", dcf_panel(store, ticker))
     body += _section("Journal", _journal_list(store.journal(issuer_id=issuer_id), here))
     body += _section("Ask", _ask_form(ticker))
     body += _section("Add to the journal", _journal_form(ticker, here))
@@ -496,9 +510,36 @@ def _passage_block(passage: sqlite3.Row, highlight: dict[str, Any] | None = None
 
 def source(store: KernelStore, token: str) -> str:
     kind, ref = token[:1], token[1:]
-    if kind not in "fpd" or not ref.isdigit():
+    if kind not in "fpds" or not ref.isdigit():
         raise NotFoundError(token)
     ident = int(ref)
+    if kind == "s":
+        rows = store.series_by_id([ident])
+        if not rows:
+            raise NotFoundError(token)
+        row = rows[0]
+        shown = (
+            "series_key",
+            "observed_on",
+            "period_end",
+            "value",
+            "unit",
+            "currency",
+            "publisher",
+            "captured_at",
+            "supersedes_id",
+        )
+        cells = [
+            f"<tr><td class='k-label'>{k}</td><td class='mono'>{escape(str(row[k]))}</td></tr>"
+            for k in shown
+        ]
+        detail = json.dumps(json.loads(row["detail_json"] or "{}"), indent=1, sort_keys=True)
+        return _page(
+            token,
+            _mast(f"Series s{ident}", "Third-party or calculated series, not company-reported")
+            + _table(["Field", "Value"], cells)
+            + _section("Detail", f"<pre class='mono scroll'>{escape(detail[:20000])}</pre>"),
+        )
     if kind == "d":
         docs = store.documents_by_id([ident])
         if not docs:
@@ -635,7 +676,7 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
             f"<input type='hidden' name='action' value='{a}'><input type='hidden' name='next' value='{escape(back)}'>"
             f"<button class='k-btn k-btn-quiet k-btn-sm'>{a}</button></form>"
             for a in (("unarchive",) if row["status"] == "archived" else ("resolve", "archive"))
-        )
+        ) + _journal_edit(row, back)
         ticker = (
             f"<a class='mono' href='/c/{quote(str(row['ticker']))}'>{escape(str(row['ticker']))}</a>"
             if row["ticker"]
@@ -648,6 +689,205 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
             f"<td class='hide-narrow'>{actions}</td></tr>"
         )
     return _table(["Ticker", "Kind", "Entry", ""], out)
+
+
+def _journal_edit(row: sqlite3.Row, back: str) -> str:
+    """Reclassify, set ticker and supersede (a new entry replaces this one; the old stays)."""
+    if row["status"] in {"archived", "superseded"}:
+        return ""
+    kinds = "".join(
+        f"<option{' selected' if k == row['kind'] else ''}>{k}</option>" for k in journal.KINDS
+    )
+
+    def form(action: str, field: str, label: str) -> str:
+        return (
+            f"<form class='inline' method='post' action='/j/{row['id']}'>"
+            f"<input type='hidden' name='action' value='{action}'><input type='hidden' name='next' value='{escape(back)}'>"
+            f"{field}<button class='k-btn k-btn-quiet k-btn-sm'>{label}</button></form>"
+        )
+
+    return (
+        "<details><summary class='k-label'>edit</summary>"
+        + form(
+            "reclassify", f"<select name='value' aria-label='Kind'>{kinds}</select>", "reclassify"
+        )
+        + form(
+            "set_ticker",
+            f"<input name='value' aria-label='Ticker' placeholder='Ticker' value='{escape(str(row['ticker'] or ''))}'>",
+            "set ticker",
+        )
+        + form(
+            "supersede",
+            f"<textarea name='value' required aria-label='New text'>{escape(str(row['body']))}</textarea>",
+            "supersede",
+        )
+        + "</details>"
+    )
+
+
+def journal_page(store: KernelStore) -> str:
+    rows = store.journal()
+    return _page(
+        "Journal",
+        _mast("Journal", f"{len(rows)} entries")
+        + _section("Add", _journal_form(None, "/j"))
+        + _journal_list(rows, "/j"),
+    )
+
+
+def _scenario_rows(scenarios: dict[str, Any]) -> list[str]:
+    rows: list[str] = []
+    for name, scenario in scenarios.items():
+        raw: object = (
+            cast(dict[str, object], scenario).get("value_per_share")
+            if isinstance(scenario, dict)
+            else scenario
+        )
+        value = float(raw) if isinstance(raw, (int, float)) else None
+        rows.append(
+            f"<tr><td>{escape(name)}</td><td class='num'>{_number(value, 'per_share')}</td></tr>"
+        )
+    return rows
+
+
+def _stored_valuation(store: KernelStore, issuer_id: int) -> str:
+    """The newest gated artifact's dated Valuation section; a GET never computes or writes."""
+    for listed in sorted(
+        store.artifact_list(issuer_id), key=lambda a: str(a["created_at"]), reverse=True
+    ):
+        row = store.artifact_by_id(int(listed["id"]))
+        _, found, rest = str(row["body_md"] if row else "").partition(valuation.HEADING)
+        if found:
+            text = rest.split("\n## ", 1)[0].strip()
+            where = f"From the {str(listed['kind']).replace('_', ' ')} saved {str(listed['created_at'])[:10]}."
+            return (
+                f"<div class='prose'>{markdown(text)}</div><p class='k-label'>{escape(where)}</p>"
+            )
+    return _empty("No valuation stored yet (kernel value --stamp, or the next readout or brief).")
+
+
+def _lever_rows(levers: list[dict[str, Any]]) -> list[str]:
+    def shown(value: object, unit: str) -> str:
+        if not isinstance(value, (int, float)):
+            return "—"
+        return (
+            f"{value * 100:.1f}%"
+            if unit == "pct"
+            else f"{value:,.2f}" + ("x" if unit == "turns" else "")
+        )
+
+    return [
+        f"<tr><td>{escape(str(lv.get('label')))}</td><td class='num'>{shown(lv.get('base_value'), str(lv.get('unit')))}</td>"
+        f"<td class='num'>{shown(lv.get('implied_value'), str(lv.get('unit')))}</td><td>{escape(str(lv.get('status')))}</td></tr>"
+        for lv in levers
+    ]
+
+
+def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = None) -> str:
+    """The latest dated DCF and its editor: change yellow inputs, preview, then save a run."""
+    row = dcf.latest(store, ticker)
+    if row is None:
+        return _empty("No DCF stored (no portable inputs).")
+    detail = json.loads(row["detail_json"] or "{}")
+    source = preview if preview is not None else detail  # a preview keeps the edited inputs
+    inputs = cast(dict[str, Any], source.get("inputs") or {})
+    scen = cast(dict[str, Any], detail.get("scenarios") or {})
+    values = _scenario_rows(scen)
+    shown = ""
+    if preview is not None:
+        out = cast(dict[str, Any], preview.get("scenarios") or {})
+        shown = _section(
+            "Preview (not saved)",
+            _table(
+                ["Scenario", "Per share"],
+                [*_scenario_rows(out)],
+            ),
+        )
+    fields = "".join(
+        f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
+        for k, v in sorted(inputs.items())
+        if isinstance(v, (int, float, str)) and not isinstance(v, bool)
+    )
+    editor = (
+        f"<details><summary class='k-label'>Edit inputs</summary><form method='post' action='/dcf/{quote(ticker)}'>"
+        f"{_table(['Input', 'Value'], [fields])}"
+        "<button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
+        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form></details>"
+    )
+    head = (
+        f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
+        f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
+    )
+    weights = cast(dict[str, float], detail.get("weights") or {})
+    weighted = ", ".join(f"{k} {w * 100:.0f}%" for k, w in weights.items())
+    levers = cast(list[dict[str, Any]], detail.get("levers") or [])
+    implied = (
+        _section(
+            "What the price implies (reverse DCF)",
+            _table(["Lever", "Model", "Implied", "Status"], _lever_rows(levers)),
+        )
+        if levers
+        else ""
+    )
+    return (
+        f"<div class='prose'>{markdown(head)}</div>"
+        + _table(["Scenario", "Per share"], values)
+        + (f"<p class='k-label'>Expected value weights: {escape(weighted)}</p>" if weighted else "")
+        + implied
+        + shown
+        + editor
+    )
+
+
+PORTFOLIO_SCOPE = "PORTFOLIO"  # ask.PORTFOLIO; the reader does not import ask
+
+
+def _weight(row: sqlite3.Row) -> str:
+    return f"{float(row['value']) * 100:.1f}% [s:{row['id']}]"
+
+
+def portfolio_page(store: KernelStore) -> str:
+    """Weights, zones and posture as ratios (never market values), the chip and the cash band."""
+    day = dt.date.today()
+    held = portfolio.book(store, day.isoformat())
+    rows = [
+        f"<tr><td><a class='mono' href='/c/{quote(t)}'>{escape(t)}</a></td>"
+        f"<td class='num'>{_cites(_weight(w))}</td>"
+        f"<td>{escape(portfolio.zone(float(w['value']))[0].replace('_', ' '))}</td></tr>"
+        for t, w in sorted(held["weights"].items(), key=lambda kv: -float(kv[1]["value"]))
+    ]
+    posture = [
+        f"<tr><td>{escape(k.split(':', 1)[1].replace('_', ' '))}</td><td class='num'>"
+        + (
+            _cites(f"{_number(float(r['value']), r['unit'])} [s:{r['id']}]")
+            if r["value"] is not None
+            else escape(
+                "unavailable: "
+                + ", ".join(json.loads(r["detail_json"] or "{}").get("reason_codes", []))
+            )
+        )
+        + "</td></tr>"
+        for k, r in held["posture"].items()
+    ]
+    need = portfolio.cash_need(today=day)
+    band = f"{need['band'] or 'unknown'}" + (
+        f" ({', '.join(need.get('reasons', []))})" if need.get("reasons") else ""
+    )
+    return _page(
+        "Portfolio",
+        _mast("Portfolio", f"weights as of {held['as_of'] or 'none'}")
+        + f"<p><span class='k-chip'>{escape(portfolio.chip(store, day.isoformat()))}</span> "
+        f"<span class='k-chip'>Capacity / liquidity: cash need {escape(band)}</span></p>"
+        + _section(
+            "Weights",
+            _table(["Name", "Weight", "Zone"], rows) if rows else _empty("No weights stored."),
+        )
+        + _section(
+            "Posture",
+            _table(["Reading", "Value"], posture) if posture else _empty("No posture stored."),
+        )
+        + _section("Ask about the book", _ask_form(PORTFOLIO_SCOPE)),
+    )
 
 
 def _owner_list(store: KernelStore, name: str, root: Path) -> str:
@@ -778,6 +1018,10 @@ def make_handler(
                 self._with_store(lambda s: source(s, parts[1]))
             elif parts[0] == "r" and len(parts) == 2 and parts[1].isdigit():
                 self._with_store(lambda s: artifact_page(s, int(parts[1])))
+            elif path == "/j":
+                self._with_store(journal_page)
+            elif path == "/p":
+                self._with_store(portfolio_page)
             elif parts[0] == "a" and len(parts) <= 2:
                 cid = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else None
                 self._with_store(lambda s: ask_history(s, cid))
@@ -839,6 +1083,35 @@ def make_handler(
                         raise ValueError("empty question")
                     cid = asker(store, form.get("ticker", "").strip().upper(), question)
                     back = f"/a/{cid}" if cid is not None else "/a"
+                elif len(path) == 2 and path[0] == "dcf":
+                    changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
+                    base = dcf.latest(store, path[1].upper())
+                    loaded: object = json.loads(base["detail_json"] or "{}") if base else {}
+                    stored = (
+                        cast(dict[str, object], loaded).get("inputs")
+                        if isinstance(loaded, dict)
+                        else None
+                    )
+                    known = cast(dict[str, object], stored) if isinstance(stored, dict) else {}
+                    changes = {k: v for k, v in changes.items() if str(known.get(k)) != v}
+                    preview = form.get("action") != "save"
+                    done = dcf.edit(
+                        store,
+                        path[1].upper(),
+                        changes,
+                        on=dt.date.today().isoformat(),
+                        preview=preview,
+                    )
+                    if preview and isinstance(done, dict):
+                        page = _page(
+                            "DCF preview",
+                            _mast(f"{path[1].upper()} DCF", "Preview")
+                            + dcf_panel(store, path[1].upper(), done),
+                        )
+                        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+                        return
+                    store.commit()
+                    back = f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "j" and path[1].isdigit():
                     journal.act(
                         store, int(path[1]), form.get("action", ""), form.get("value") or None

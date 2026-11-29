@@ -1,7 +1,9 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
-``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
+``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``backup``, ``restore``, ``migrate``,
+``doctor``.
 """
 
 from __future__ import annotations
@@ -13,7 +15,7 @@ import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kernel import (
     acquire,
@@ -21,16 +23,22 @@ from kernel import (
     ask,
     calc,
     commitments,
+    dcf,
+    dcf_legacy,
     extract,
     facts,
     journal,
+    legacy_sync,
     llm,
     loop,
     passages,
+    portfolio,
     prebrief,
     protect,
+    research,
     roster,
     thesis,
+    valuation,
 )
 from kernel import store as kernel_store
 from kernel.store import KernelStore
@@ -156,9 +164,45 @@ def _command(argv: list[str] | None) -> int:
     carry.add_argument("--legacy-db", type=Path, required=True)
     question = commands.add_parser("ask", help="answer one question from kernel evidence (gated)")
     question.add_argument("--db", type=Path, required=True)
-    question.add_argument("--ticker", required=True)
+    question.add_argument(
+        "--ticker", help="issuer, or PORTFOLIO for the book; a follow-up keeps its scope"
+    )
     question.add_argument("--period", help="quarter end; the latest readout quarter by default")
+    question.add_argument("--conversation", type=int, help="follow-up turn in this conversation")
     question.add_argument("question")
+    quotes = commands.add_parser("market", help="sync prices, consensus and FX (Yahoo Finance)")
+    quotes.add_argument("--db", type=Path, required=True)
+    quotes.add_argument("--ticker", action="append", help="issuer; the portfolio by default")
+    quotes.add_argument("--no-peers", action="store_true", help="skip each name's peer set")
+    quotes.add_argument("--book", action="store_true", help="also every name the book weights")
+    worth = commands.add_parser("value", help="the dated, cited valuation line per issuer")
+    worth.add_argument("--db", type=Path, required=True)
+    worth.add_argument("--ticker", action="append", help="issuer; the portfolio by default")
+    worth.add_argument("--as-of", default=None, help="YYYY-MM-DD (default today)")
+    worth.add_argument(
+        "--stamp",
+        action="store_true",
+        help="re-issue the latest readout and brief with the line (gated)",
+    )
+    model = commands.add_parser("dcf", help="dated DCF runs: show, edit, refresh, sheets, legacy")
+    model.add_argument("verb", choices=["show", "edit", "refresh", "export", "import", "legacy"])
+    model.add_argument("--db", type=Path, required=True)
+    model.add_argument("--ticker", required=True)
+    model.add_argument("--set", dest="changes", action="append", default=[], help="edit: KEY=VALUE")
+    model.add_argument("--preview", action="store_true", help="edit: value it without saving")
+    model.add_argument("--path", type=Path, help="export/import: the workbook")
+    model.add_argument("--legacy-db", type=Path, help="legacy: database, read-only")
+    model.add_argument("--run-id", type=int, help="legacy: the dcf_runs id")
+    model.add_argument("--workbook", type=Path, help="legacy: the run's FCFF workbook")
+    model.add_argument("--as-of", default=None, help="the run date, YYYY-MM-DD (default today)")
+    book = commands.add_parser("portfolio", help="book weights and posture (never market values)")
+    book.add_argument("verb", choices=["sync", "show", "cma-export"])
+    book.add_argument("--db", type=Path, required=True)
+    book.add_argument("--tracker", default=None, help="Portfolio Tracker API base")
+    book.add_argument("--out", type=Path, help="cma-export: book_cma.json path")
+    book.add_argument("--n-paths", type=int, default=50_000)
+    book.add_argument("--seed", type=int, default=42)
+    book.add_argument("--t-df", type=int, default=4)
     said = commands.add_parser("commitments", help="management claims: list or extract")
     said.add_argument("verb", choices=["list", "extract", "import"])
     said.add_argument("--db", type=Path, required=True)
@@ -173,6 +217,10 @@ def _command(argv: list[str] | None) -> int:
         default=None,
         help="the day to write as, YYYY-MM-DD, or 'due' for each name's due date (default today)",
     )
+    study = commands.add_parser("research", help="a gated research memo from SEC reports")
+    study.add_argument("--db", type=Path, required=True)
+    study.add_argument("--ticker", required=True)
+    study.add_argument("--no-acquire", action="store_true", help="use the stored sources only")
     trial = commands.add_parser("ask-eval", help="run an Ask question set and score it")
     trial.add_argument("--db", type=Path, required=True)
     trial.add_argument("--set", dest="items", type=Path, required=True, help="question set JSON")
@@ -371,6 +419,28 @@ def _command(argv: list[str] | None) -> int:
         finally:
             store.close()
 
+    if args.command == "research":
+        if loop.protected(dt.datetime.now()):
+            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            return 4
+        store = KernelStore.open(args.db)
+        today, ticker = dt.date.today(), args.ticker.upper()
+        try:
+            got = [] if args.no_acquire else research.acquire_sources(store, ticker, today)
+            store.commit()
+            memo = research.write(
+                store,
+                ticker,
+                _llm_writer(store, purpose=research.KIND),
+                today=today,
+                model=llm.MODEL,
+            )
+        finally:
+            store.close()
+        memo.acquired = got
+        print(json.dumps(asdict(memo), indent=2))
+        return 0 if memo.status in {"saved", "reused"} else 1
+
     if args.command == "prebrief":
         if loop.protected(dt.datetime.now()):
             print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
@@ -400,17 +470,21 @@ def _command(argv: list[str] | None) -> int:
         written = _llm_writer(store, purpose="ask")
 
         def answer_writer(prompt: str) -> str:
-            return written(prompt, args.ticker if args.command == "ask" else "ask-eval")
+            return written(prompt, (args.ticker or "ask") if args.command == "ask" else "ask-eval")
 
         try:
             if args.command == "ask":
+                if args.ticker is None and args.conversation is None:
+                    print("pass --ticker or --conversation", file=sys.stderr)
+                    return 2
                 got = ask.ask(
                     store,
-                    args.ticker,
+                    args.ticker or "",
                     args.question,
                     answer_writer,
                     period_end=args.period,
                     model=llm.MODEL,
+                    conversation_id=args.conversation,
                 )
                 print(json.dumps(asdict(got), indent=2))
                 return 0 if got.status in {"answered", "no_evidence"} else 1
@@ -512,6 +586,8 @@ def _command(argv: list[str] | None) -> int:
         store.close()
         print(json.dumps(asdict(result), indent=2, default=str))
         return 0
+    if args.command in {"market", "value", "dcf", "portfolio"}:
+        return _valuation_command(args)
     if args.command == "passages":
         if (args.q is None) == (args.document is None):
             print("pass exactly one of --q and --document", file=sys.stderr)
@@ -526,6 +602,138 @@ def _command(argv: list[str] | None) -> int:
         print(json.dumps([asdict(passage) for passage in found], indent=2))
         return 0
     return 2  # argparse already refused any other command
+
+
+def _day(text: str | None) -> dt.date:
+    return dt.date.fromisoformat(text) if text else dt.date.today()
+
+
+def _valuation_command(args: argparse.Namespace) -> int:
+    """``market``, ``value``, ``dcf`` and ``portfolio``. Prints weights and ratios only."""
+    store = KernelStore.open(args.db)
+    try:
+        given: object = getattr(args, "ticker", None)
+        raw = [given] if isinstance(given, str) else cast(list[str], given or [])
+        tickers: list[str] = [str(t).upper() for t in raw]
+        if args.command == "market":
+            names: list[str] = tickers or store.portfolio_tickers()
+            if args.book:
+                names += [
+                    t
+                    for t in portfolio.book(store)["weights"]
+                    if t not in names and t not in portfolio.CASH_LIKE
+                ]
+            done = valuation.sync_market(
+                store, names, dt.date.today(), with_peers=not args.no_peers
+            )
+            print(json.dumps([asdict(d) for d in done], indent=2))
+            return 0 if all(d.status == "ok" for d in done) else 1
+        if args.command == "value":
+            day = _day(args.as_of)
+            names = tickers or store.portfolio_tickers()
+            if not args.stamp:
+                print(json.dumps({t: valuation.line(store, t, day) for t in names}, indent=2))
+                return 0
+            stamped: list[dict[str, Any]] = []
+            for t in names:
+                issuer_id = store.issuer_id(t)
+                plan = prebrief.schedule(store, t)
+                for kind, verdicts in (
+                    (loop.KIND, None),
+                    (prebrief.KIND, plan.last_period if plan else None),
+                ):
+                    rows = store.artifacts_for(issuer_id, kind) if issuer_id is not None else []
+                    if not rows:
+                        stamped.append({"ticker": t, "kind": kind, "status": "none"})
+                        continue
+                    period = max(str(r["period_end"])[:10] for r in rows)
+                    got = valuation.stamp(store, kind, t, period, day, verdicts)
+                    stamped.append(
+                        {
+                            "ticker": t,
+                            "kind": kind,
+                            "period_end": period,
+                            "saved": got.saved,
+                            "artifact_id": got.artifact_id,
+                            "failures": [asdict(f) for f in got.failures][:5],
+                        }
+                    )
+            print(json.dumps(stamped, indent=2))
+            return 0 if all(r.get("saved", True) for r in stamped) else 1
+        if args.command == "portfolio":
+            if args.verb == "sync":
+                got = portfolio.sync(store, args.tracker, today=dt.date.today())
+                print(json.dumps(got, indent=2))
+                return 0 if got["status"] == "ok" else 1
+            if args.verb == "show":
+                held = portfolio.book(store)
+                shown = {
+                    "as_of": held["as_of"],
+                    "weights_pct": {
+                        t: round(float(r["value"]) * 100, 2) for t, r in held["weights"].items()
+                    },
+                    "posture": {k: r["value"] for k, r in held["posture"].items()},
+                    "cash_need": portfolio.cash_need(),
+                    "chip": portfolio.chip(store),
+                }
+                print(json.dumps(shown, indent=2))
+                return 0
+            day = dt.date.today().isoformat()
+            export = portfolio.book_cma(
+                store, on=day, n_paths=args.n_paths, seed=args.seed, t_df=args.t_df
+            )
+            if export is None:
+                print("kernel: too little shared daily price history to simulate", file=sys.stderr)
+                return 1
+            portfolio.save_vol(store, export, day)
+            if args.out:
+                args.out.write_text(json.dumps(export, indent=2), "utf-8")
+            print(portfolio.chip(store))
+            return 0
+        day = _day(args.as_of).isoformat()
+        ticker = args.ticker.upper()
+        if args.verb == "legacy":
+            run = legacy_sync.legacy_dcf_run(
+                legacy_sync.open_legacy_read_only(args.legacy_db), args.run_id
+            )
+            if run is None:
+                print(f"kernel: no legacy run {args.run_id}", file=sys.stderr)
+                return 1
+            print(json.dumps(dcf_legacy.parity(store, run, args.workbook, on=day), indent=2))
+            return 0
+        if args.verb == "edit":
+            changes = dict(c.split("=", 1) for c in args.changes)
+            got = dcf.edit(store, ticker, changes, on=day, preview=args.preview)
+            if isinstance(got, dict):
+                print(
+                    json.dumps(
+                        {k: got[k] for k in ("scenarios", "levers")}
+                        | {"value": got["outputs"]["value_per_share"]},
+                        indent=2,
+                    )
+                )
+                return 0
+            row = got
+        elif args.verb == "refresh":
+            row = dcf.refresh(store, ticker, on=day)
+        elif args.verb == "import":
+            row = dcf.import_sheet(store, ticker, args.path, on=day)
+        else:
+            found = dcf.latest(store, ticker)
+            if found is None:
+                print(f"kernel: no DCF stored for {ticker}", file=sys.stderr)
+                return 1
+            row = found
+            if args.verb == "export":
+                print(dcf.export_sheet(row, args.path))
+                return 0
+        print(json.dumps(dcf.as_dict(row), indent=2, default=str))
+        return 0
+    except dcf.DcfError as error:
+        print(f"kernel: {error}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
 
 
 if __name__ == "__main__":

@@ -17,25 +17,28 @@ import datetime as dt
 import json
 import re
 from dataclasses import asdict, dataclass, field
-from importlib import resources
 from typing import Any
 
-from kernel import artifacts, ask, commitments, loop, passages, thesis
+from kernel import artifacts, ask, commitments, extract, loop, passages, thesis, valuation
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@3"
+PROMPT_VERSION = "kernel-prebrief@4"
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
 REFRESH_DAYS = 1  # changed evidence rewrites it only this close (legacy REFRESH_WINDOW_DAYS)
 GUIDANCE_LIMIT = 12
 GUIDANCE_TERMS = "guidance outlook expect expects expected forecast target"
-GAPS = (
-    "consensus: the kernel holds no dated consensus estimate yet, so the brief sets no beat or "
-    "miss bar from consensus",
-    "valuation: the kernel holds no valuation yet, so the brief states no price or multiple view",
+NO_TONE = (
+    "call tone: the kernel holds fewer than two call transcripts, so the brief draws no tone change"
 )
+NO_CONSENSUS = (
+    "consensus: the kernel holds no consensus estimate for this quarter, so the brief sets no "
+    "beat or miss bar from consensus"
+)
+TONE_CALLS, TONE_PER_CALL = 5, 6  # the last call and up to four before it, as legacy compared
+TONE_TERMS = "confident demand pressure headwind tailwind uncertain expect momentum cautious"
 _SECTIONS = ("What to verify next quarter", "What management said")
 
 
@@ -139,8 +142,50 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
     ]
     evidence["open_claims"] = commitments.open_claims(store, plan.ticker, plan.period_end)
     evidence["print"] = asdict(plan) | {"days_until": (_date(plan.expected_print) - as_of).days}
-    evidence["gaps"] = list(GAPS)
+    evidence["consensus"] = [
+        {
+            "cite": f"[s:{row['id']}]",
+            "measure": measure,
+            "value": row["value"],
+            "currency": row["currency"],
+            "observed_on": row["observed_on"],
+            "publisher": row["publisher"],
+            "class": "third_party_consensus",
+        }
+        for measure in ("eps", "revenue")
+        if (
+            found := store.series(
+                f"consensus:{plan.ticker}:{measure}_q:{plan.period_end}",
+                end=as_of.isoformat(),
+                latest_only=True,
+            )
+        )
+        for row in found
+        if row["value"] is not None
+    ]
+    evidence["call_tone"] = call_tone(store, plan.ticker, issuer_id)
+    evidence["gaps"] = ([] if evidence["consensus"] else [NO_CONSENSUS]) + (
+        [] if len(evidence["call_tone"]) >= 2 else [NO_TONE]
+    )
     return evidence
+
+
+def call_tone(store: KernelStore, ticker: str, issuer_id: int) -> list[dict[str, Any]]:
+    """The same topics' passages from each recent call, newest first, for the tone change."""
+    calls = sorted(
+        store.documents(issuer_id=issuer_id, kinds=sorted(extract.TRANSCRIPT_KINDS)),
+        key=lambda d: str(d["period_end"]),
+        reverse=True,
+    )[:TONE_CALLS]
+    period = {int(d["id"]): str(d["period_end"])[:10] for d in calls}
+    found = passages.search(
+        store, f"{GUIDANCE_TERMS} {TONE_TERMS}", ticker=ticker, limit=500, any_term=True
+    )
+    by_call: dict[int, list[dict[str, Any]]] = {i: [] for i in period}
+    for p in found:
+        if p.document_id in by_call and len(by_call[p.document_id]) < TONE_PER_CALL:
+            by_call[p.document_id].append({"cite": p.cite, "speaker": p.speaker, "text": p.text})
+    return [{"period_end": period[i], "passages": rows} for i, rows in by_call.items() if rows]
 
 
 def printed(store: KernelStore, plan: Schedule) -> bool:
@@ -157,17 +202,13 @@ def _date(text: str) -> dt.date:
     return dt.date.fromisoformat(text[:10])
 
 
-def _skill() -> str:
-    return resources.files("kernel").joinpath("skills/prebrief/SKILL.md").read_text("utf-8")
-
-
 def prompt(evidence: dict[str, Any]) -> str:
     return (
         "You write one pre-earnings brief. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only the "
         "cite tokens in that JSON; every number sits in a sentence with a cite whose value "
         "matches it at the precision you show. Return only the Markdown body.\n\n"
-        f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1)}\n"
+        f"<skill>\n{loop.skill('prebrief')}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1)}\n"
         "</evidence>"
     )
 
@@ -211,7 +252,9 @@ def write(
         return BriefResult(ticker, "refused_unchanged", **head)
     owner = thesis.get(ticker)
     asked = prompt(evidence)
-    body = writer(asked, ticker)
+    # code-written, priced on the latest stored day (a run ahead of the season is not priced ahead)
+    priced = valuation.section(store, ticker, plan.last_period, min(as_of, dt.date.today()))
+    body = valuation.with_line(writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -231,7 +274,8 @@ def write(
                 ticker, "saved", artifact_id=result.artifact_id, revisions=attempt, **head
             )
         if attempt == 0:
-            body = writer(loop.revision(body, list(result.failures), asked), ticker)
+            revised = writer(loop.revision(body, list(result.failures), asked), ticker)
+            body = valuation.with_line(revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     detail = head | {"ticker": ticker, "input_sha256": key, "gate": gate, "failures": failures}

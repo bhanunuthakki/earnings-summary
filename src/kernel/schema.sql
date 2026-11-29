@@ -183,14 +183,41 @@ CREATE TABLE runs (
     detail_json TEXT
 );
 
+-- Dated market and model observations: prices, third-party consensus, FX, portfolio weights,
+-- valuation multiples and DCF runs. None of it is company-reported, so it never enters `facts`
+-- and cannot join a reported series. `kind` is the class and `publisher` the source; rows are
+-- append-only and a correction supersedes.
 CREATE TABLE series (
+    id INTEGER PRIMARY KEY,
     series_key TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    kind TEXT NOT NULL CHECK (kind IN ('price', 'consensus', 'fx', 'weight', 'valuation', 'dcf')),
     observed_on TEXT NOT NULL,
+    period_end TEXT,
     value REAL,
-    source TEXT,
-    captured_at TEXT,
-    PRIMARY KEY (series_key, observed_on, source)
+    unit TEXT,
+    currency TEXT,
+    publisher TEXT NOT NULL,
+    detail_json TEXT,
+    captured_at TEXT NOT NULL,
+    supersedes_id INTEGER REFERENCES series(id),
+    UNIQUE (series_key, observed_on, publisher, captured_at)
 );
+CREATE INDEX series_key_date ON series (series_key, observed_on);
+CREATE INDEX series_ticker_kind ON series (ticker, kind, observed_on);
+CREATE INDEX series_superseded ON series (supersedes_id) WHERE supersedes_id IS NOT NULL;
+
+CREATE TRIGGER series_append_only
+BEFORE UPDATE ON series
+BEGIN
+    SELECT RAISE(ABORT, 'series rows are append-only: add a superseding row');
+END;
+
+CREATE TRIGGER series_never_deleted
+BEFORE DELETE ON series
+BEGIN
+    SELECT RAISE(ABORT, 'series rows are append-only: add a superseding row');
+END;
 
 CREATE TABLE thesis_checks (
     id INTEGER PRIMARY KEY,
