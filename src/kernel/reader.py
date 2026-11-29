@@ -327,7 +327,7 @@ def _coming(store: KernelStore) -> str:
     for ticker in store.portfolio_tickers():
         plan = prebrief.schedule(store, ticker)
         issuer_id = store.issuer_id(ticker)
-        if plan is None or issuer_id is None or plan.expected_print < dt.date.today().isoformat():
+        if plan is None or issuer_id is None or prebrief.printed(store, plan):
             continue
         brief = store.artifact(kind=prebrief.KIND, issuer_id=issuer_id, period_end=plan.period_end)
         failed = refused.get((ticker, plan.period_end))

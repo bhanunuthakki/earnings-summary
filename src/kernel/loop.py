@@ -235,6 +235,11 @@ def prompt(bundle: dict[str, Any]) -> str:
 
 def revision(first: str, failures: list[artifacts.GateFailure], original: str) -> str:
     listed = "\n".join(f"- {f.reason}: {f.figure!r} in: {f.sentence[:200]}" for f in failures)
+    if any(f.reason.startswith("verdict_mismatch") for f in failures):
+        listed += (
+            "\nA verdict_mismatch sentence may name only the code's verdict word: reword any "
+            "other verdict word out (write 'no rule failed', not 'nothing is broken')."
+        )
     if any(f.reason.startswith("verdict_not_stated") for f in failures):
         listed += (
             "\nA verdict_not_stated rule needs one sentence without would, could, if, unless or "
@@ -438,7 +443,9 @@ def run_once(
             detail["readouts"].append(asdict(result))
             detail["commitments"].append(_commitments(store, ticker, period_end, writer, model))
         if writer is not None and not protected(now()):
-            detail["prebriefs"].append(_prebrief(store, ticker, writer, now().date(), model, sec))
+            detail["prebriefs"].append(
+                prebrief_step(store, ticker, writer, now().date(), model, sec)
+            )
     status = (
         "failed"
         if any(
@@ -475,19 +482,22 @@ def _commitments(
         return {"ticker": ticker, "period_end": period_end, "status": "failed", "reason": reason}
 
 
-def _prebrief(
+def prebrief_step(
     store: KernelStore, ticker: str, writer: Writer, today: dt.date, model: str | None, sec: bool
 ) -> dict[str, Any]:
     """The pre-earnings brief when it is due; an issuer's failure is recorded, not raised.
-    A new holding lacks last year's filing for the coming quarter (it dates the print), so
-    that filing is fetched once."""
+    A new holding lacks last year's filing for the coming quarter (it dates the print), and
+    may lack any quarter at all, so those filings are fetched once."""
     from kernel import prebrief  # prebrief builds on this module
 
     try:
         found = prebrief.quarters(store, ticker)
-        if sec and found is not None and prebrief.schedule(store, ticker) is None:
+        if sec and prebrief.schedule(store, ticker) is None:
+            # With no quarter yet (a January fiscal year leaves the last quarter before the
+            # loop's --since), a year and a month of filings gives both quarter and year-ago.
+            since = found[2] if found else (today - dt.timedelta(days=400)).isoformat()
             store.begin()
-            for item in acquire.sec_filings(store, ticker=ticker, since=found[2]):
+            for item in acquire.sec_filings(store, ticker=ticker, since=since):
                 if item.document_id is not None and not item.reused:
                     extract.document(store, item.document_id)
             store.commit()

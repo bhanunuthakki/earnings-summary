@@ -26,7 +26,8 @@ Rules (spec P2, with one tightening):
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
-Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
+Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``),
+accounting-standard names (``IAS 34``, ``ASC 606``) and numbers inside cite
 tokens are not figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
 Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact.
@@ -47,7 +48,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v6"  # v6: [s:] series cites, ISO dates; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v7"  # v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _SCALE = {
@@ -73,6 +74,8 @@ _NUMBER = re.compile(
 )
 _RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
 _FORM = re.compile(r"-(?:K|Q|F)\b")
+# "IAS 34", "IFRS 15", "ASC 606", "Topic 842": a standard's number is part of its name.
+_STANDARD = re.compile(r"\b(?:IAS|IFRS|ASC|SFAS|FAS|Topic)\s*$")
 _LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
 
@@ -135,7 +138,9 @@ def figures(sentence: str) -> Iterator[Figure]:
     matches = [
         m
         for m in _NUMBER.finditer(text)
-        if not _is_year(m) and not _FORM.match(text, m.end())  # "10-K", "20-F" are names
+        if not _is_year(m)
+        and not _FORM.match(text, m.end())  # "10-K", "20-F" are names
+        and not _STANDARD.search(text, 0, m.start())
     ]
     for index, match in enumerate(matches):
         unit = match.group("unit")

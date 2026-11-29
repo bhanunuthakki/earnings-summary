@@ -19,9 +19,9 @@ It adds no artifact schema, accepted threshold, acquisition route or write permi
    whether the complete relevant exchange is available. Unknown coverage stays
    unknown. Preserve source/context manifests or claim-level citations.
    Existing verified facts are the first source for every financial narrative.
-   If the requested window or claim classes lack verified evidence, flag the gap
-   before generation and agree on a bounded source/period/effort plan before new
-   collection or lower-coverage research. Honor the exact scope already approved.
+   If the requested window or claim classes lack verified evidence, state the gap
+   and continue with the supported analysis. Ask first only for metered spend or
+   collection beyond the coverage target in `AGENTS.md`.
    A shorter ad hoc window lowers coverage, not the accuracy of included facts.
    Use only a verified transcript summary and its SayDo evidence when available;
    do not substitute unverified generated summaries or historical memo files.

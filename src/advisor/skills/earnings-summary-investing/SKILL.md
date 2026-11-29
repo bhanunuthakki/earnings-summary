@@ -51,9 +51,9 @@ live database, fallback host or place for duplicate background services.
 
 Apply the [financial narrative contract](../../../../directives/llm_calls.md#financial-narrative-grounding)
 to every requested brief, evaluation, assessment and financial answer. Use existing
-verified facts first. If the requested evidence is unavailable, flag the gap early
-and agree on the source classes, period window, effort and output limits before
-new collection or a response with lower coverage. Honor an already approved exact
+verified facts first. If the requested evidence is unavailable, state the gap and
+continue with the supported analysis. Ask first only for metered spend or for
+collection beyond the coverage target in `AGENTS.md`. Honor an approved exact
 scope. A bounded request needs accurate facts within that window; it does not
 require an unrequested full-history ingestion. Open-ended reasoning may use
 explicit assumptions, but its factual anchors still require source support.
@@ -75,13 +75,27 @@ or unannounced. Check
 currency, unit, scope, accounting basis, segment changes and comparative recasts.
 
 Use the shared provenance-aware readers. Preserve source wording and raw bytes.
-Separate acquisition completeness from extraction completeness. A URL, captured
-document or generated report alone does not establish complete evidence. Report
-missing packages, sections, facts and rejected semantic admissions explicitly.
-Call an output decision-grade only when source authority, completeness, semantic
-admission, reader parity and reconstruction checks all pass under project policy.
+A URL, captured document or generated report alone does not establish complete
+evidence. Name the missing documents, sections and facts in the output.
 
 ## Form the investor judgment
+
+The owner's analysis bar applies to every brief, readout, valuation and memo:
+
+- Start with the business story and its operating drivers, then convert it to
+  numbers. Link each assumption to the thesis, the owner's recorded beliefs,
+  guidance and consensus. Do not start from the model.
+- Say what matters, why, and what would change the decision. Do not fill a
+  fixed section list; an evidence dump is not analysis.
+- State what the price already assumes, and name the low-confidence
+  assumptions plainly.
+- Lead valuation with forward multiples relevant to the company, estimate
+  revisions and peers. Use a DCF only when its inputs are current.
+- Judge each thesis rule on single quarters unless the rule states trailing or
+  annual.
+- Show the key metrics and the scenario arithmetic as tables.
+- Use company-specific operations and earnings-call detail, not generic
+  finance commentary.
 
 For company reports, earnings preparation/readouts and thesis work, follow the
 [research method](references/research-method.md) and its shared application adapter

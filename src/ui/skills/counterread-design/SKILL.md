@@ -55,6 +55,13 @@ Never re-define or shadow `.k-*` classes or `:root` palette tokens inside a page
    - Write normal local layout CSS (`display: grid`, `grid-template-columns`, `flex`, `gap`, `max-width`, media queries) where a surface lives.
    - Do **not** stuff one-off component dimensions or magic pixels into `src/ui/tokens.py`.
 
+## Before building a new page or a redesign
+
+1. List the decisions the owner makes on the page and the analyses a practitioner needs for them. Choose the content before the layout.
+2. Show two or three mockups on live data and wait for the owner's choice. Do not build before that choice.
+3. Aim for one or two screens: use toggles and collapsed detail, and define each non-obvious metric inline.
+4. A layout or styling pass renders stored data only: no new LLM calls and no schema changes.
+
 ## Workflow before finishing any visible UI change
 
 1. **Inspect first:** Look at the affected screen and its nearest sibling surface before editing so spacing, borders, and controls match.
