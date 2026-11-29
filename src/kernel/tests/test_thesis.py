@@ -204,7 +204,9 @@ def _levels(store: KernelStore, metric: str, values: dict[str, float]) -> None:
 
 def test_a_disclosed_one_time_item_is_judged_on_both_bases(store: KernelStore) -> None:
     """Owner decision 2026-11-29: report both the reported and the ex-items verdict."""
-    rule = thesis.Rule("universal_operating_loss", "Operating Margin (GAAP)", "lt", 35.0, "percent", 2, "")
+    rule = thesis.Rule(
+        "universal_operating_loss", "Operating Margin (GAAP)", "lt", 35.0, "percent", 2, ""
+    )
     owner = thesis.Thesis("ACME", "sha", {}, {rule.rule_id: rule})
     _levels(store, "fin:revenue", {"2026-09-30": 100.0, "2026-06-30": 100.0})
     _levels(store, "fin:operating_income", {"2026-09-30": 20.0, "2026-06-30": 30.0})
@@ -306,6 +308,8 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     )
     assert owner.rules["soft_level"].soft and owner.rules["soft_level"].unported is None
     assert "compound" in (owner.rules["soft_compound"].unported or "")
+    prose = owner.rules["soft_prose_1"]  # FRVO-style prose rules are kept, as cannot_judge
+    assert prose.narrative == "a prose-only soft rule" and "prose" in (prose.unported or "")
     _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
     fired = thesis.judge(store, "ACME", owner.rules["soft_level"], "2026-09-30", {"fact": "kpi:g"})
     assert (fired.status, fired.reason) == ("watch", "2_consecutive_quarters_breach")
@@ -480,3 +484,54 @@ def test_free_cash_flow_refuses_mixed_currencies(store: KernelStore) -> None:
     )
     got = calc.derive(store, "ACME", "free_cash_flow@1", "2026-09-30", "Q3")
     assert got == calc.Failure("free_cash_flow@1", "2026-09-30", "mixed_or_unknown_currency")
+
+
+def test_soft_yoy_pp_over_a_level_is_judged_and_over_a_ratio_is_not(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """legacy soft_rule_evaluator yoy_pp: the level's change from a year earlier, in pp."""
+
+    def yoy_pp(name: str, inner: dict[str, object]) -> dict[str, object]:
+        return {
+            "name": name,
+            "predicate": {
+                "type": "metric_threshold",
+                "params": {
+                    "expression": {"operation": "yoy_pp", "input": inner},
+                    "comparator": "le",
+                    "threshold": -2,
+                    "periods": 2,
+                },
+            },
+        }
+
+    owner = _thesis_file(
+        tmp_path,
+        {
+            "break_rules_soft": [
+                yoy_pp("mix_down", {"operation": "level", "name": "growth"}),
+                yoy_pp("ratio_up", {"operation": "ttm_ratio"}),
+                yoy_pp("unknown_kpi", {"operation": "level", "name": "no such kpi"}),
+            ]
+        },
+    )
+    _facts(
+        store,
+        {
+            "2026-09-30": (40.0, "40"),
+            "2026-06-30": (41.0, "41"),
+            "2025-09-30": (43.0, "43"),
+            "2025-06-30": (44.0, "44"),
+        },
+    )
+    verdicts = {v.rule_id: v for v in thesis.check(store, "ACME", "2026-09-30", owner)}
+    fired = verdicts["mix_down"]
+    assert (fired.status, fired.reason, fired.source) == (
+        "watch",
+        "2_consecutive_quarters_breach",
+        "calc:sum_change_pp@1:kpi:g",
+    )
+    assert [round(q[2], 6) for q in fired.quarters] == [-3.0, -3.0]
+    assert verdicts["ratio_up"].reason.startswith("not_ported")
+    assert "yoy_pp(ttm_ratio)" in verdicts["ratio_up"].reason
+    assert verdicts["unknown_kpi"].reason == "not_reported: no kernel metric for no such kpi"
