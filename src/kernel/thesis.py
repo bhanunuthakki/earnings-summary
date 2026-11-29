@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any, cast
 
 DEFAULT_ROOT = Path("micro_thesis/holdings")
+# Share classes that share one thesis file.
+FILE_TICKER = {"GOOGL": "GOOG"}
 
 
 @dataclass(frozen=True)
@@ -35,7 +37,7 @@ class Thesis:
 
 
 def get(ticker: str, root: Path = DEFAULT_ROOT) -> Thesis | None:
-    path = root / f"{ticker.upper()}.json"
+    path = root / f"{FILE_TICKER.get(ticker.upper(), ticker.upper())}.json"
     if not path.is_file():
         return None
     raw = path.read_bytes()

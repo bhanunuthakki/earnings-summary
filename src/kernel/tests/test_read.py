@@ -381,6 +381,9 @@ def test_gate_checks_thesis_thresholds(store: KernelStore, tmp_path: Path) -> No
     failures, _ = artifacts.check(store, "NPL 90+ was 8.2% [t:npl_7].", owner)
     assert [f.figure for f in failures] == ["8.2%"]
     assert thesis.get("missing", tmp_path) is None
+    (tmp_path / "GOOG.json").write_text(json.dumps({"break_rules": []}))
+    googl = thesis.get("GOOGL", tmp_path)
+    assert googl is not None and googl.ticker == "GOOGL"
 
 
 def test_cli_save_uses_the_thesis_and_reuses_unchanged_inputs(
