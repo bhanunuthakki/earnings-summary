@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, thesis
+from kernel import artifacts, calc, thesis
 from kernel.store import KernelStore
 
 _QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
@@ -394,3 +394,89 @@ def test_gate_requires_unported_soft_rules_named_with_the_case(store: KernelStor
         )
         == []
     )
+
+
+def _money(store: KernelStore, rows: list[tuple[int, str, float, str]]) -> None:
+    store.begin()
+    store.insert_rows(
+        "metrics",
+        [
+            {"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"},
+            {"key": "fin:capital_expenditure", "family": "financial", "label": "capex"},
+        ],
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "id": fact_id,
+                "issuer_id": 1,
+                "metric_key": key,
+                "period_end": "2026-09-30",
+                "period_type": "Q3",
+                "dims_json": "{}",
+                "value": value,
+                "unit": currency,
+                "currency": currency,
+                "kind": "reported",
+                "document_id": 1,
+                "status": "admitted",
+            }
+            for fact_id, key, value, currency in rows
+        ],
+    )
+    store.commit()
+
+
+def test_free_cash_flow_keeps_the_inputs_currency(store: KernelStore) -> None:
+    """NVO and TSM free cash flow were labelled USD; a money result is in its inputs' currency.
+    A row stored before the fix (same inputs, unit USD) is superseded, never edited."""
+    _money(
+        store,
+        [
+            (101, "fin:net_cash_from_operating", 40.0e9, "DKK"),
+            (102, "fin:capital_expenditure", -13.0e9, "DKK"),
+        ],
+    )
+    derivation = calc.run(
+        "free_cash_flow@1",
+        [
+            calc.series(store, "ACME", "fin:net_cash_from_operating"),
+            calc.series(store, "ACME", "fin:capital_expenditure"),
+        ],
+        "2026-09-30",
+        "Q3",
+    )
+    assert isinstance(derivation, calc.Derivation) and derivation.unit == "DKK"
+    old = calc.derived_row(
+        derivation,
+        {
+            "issuer_id": 1,
+            "metric_key": "calc:free_cash_flow",
+            "metric_def_version": "free_cash_flow@1",
+        },
+        supersedes_id=None,
+    )
+    store.begin()
+    store.ensure_metrics([{"key": "calc:free_cash_flow", "family": "financial", "label": "fcf"}])
+    old_id = store.insert_one("facts", {**old, "unit": "USD", "currency": None})
+    store.commit()
+    got = calc.derive(store, "ACME", "free_cash_flow@1", "2026-09-30", "Q3")
+    assert not isinstance(got, calc.Failure)
+    row = store.facts_by_id([got[0]])[0]
+    assert (row["unit"], row["currency"], row["value"]) == ("DKK", "DKK", 27.0e9)
+    assert row["supersedes_id"] == old_id
+    assert store.facts_by_id([old_id])[0]["unit"] == "USD"  # the old row is untouched
+    assert calc.derive(store, "ACME", "free_cash_flow@1", "2026-09-30", "Q3") == got  # idempotent
+
+
+def test_free_cash_flow_refuses_mixed_currencies(store: KernelStore) -> None:
+    _money(
+        store,
+        [
+            (101, "fin:net_cash_from_operating", 40.0e9, "DKK"),
+            (102, "fin:capital_expenditure", -13.0e9, "USD"),
+        ],
+    )
+    got = calc.derive(store, "ACME", "free_cash_flow@1", "2026-09-30", "Q3")
+    assert got == calc.Failure("free_cash_flow@1", "2026-09-30", "mixed_or_unknown_currency")
