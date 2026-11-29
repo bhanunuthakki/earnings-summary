@@ -24,7 +24,7 @@ from kernel import artifacts, ask, commitments, loop, passages, thesis
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@1"
+PROMPT_VERSION = "kernel-prebrief@2"
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
@@ -52,7 +52,7 @@ class Schedule:
 @dataclass
 class BriefResult:
     ticker: str
-    status: str  # saved | reused | kept | refused | not_due | printed | no_schedule | failed
+    status: str  # saved | reused | kept | refused | refused_unchanged | not_due | printed | ...
     period_end: str | None = None
     expected_print: str | None = None
     artifact_id: int | None = None
@@ -196,6 +196,9 @@ def write(
     earlier = store.artifact(kind=KIND, issuer_id=issuer_id, period_end=plan.period_end)
     if earlier is not None and window and days > REFRESH_DAYS:
         return BriefResult(ticker, "kept", artifact_id=int(earlier["id"]), **head)
+    gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}"
+    if store.refused(KIND, key, gate):  # retry when the evidence, gate or prompt changes
+        return BriefResult(ticker, "refused_unchanged", **head)
     owner = thesis.get(ticker)
     asked = prompt(evidence)
     body = writer(asked, ticker)
@@ -221,7 +224,8 @@ def write(
             body = writer(loop.revision(body, list(result.failures), asked), ticker)
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    detail = head | {"ticker": ticker, "input_sha256": key, "failures": failures, "body_md": body}
+    detail = head | {"ticker": ticker, "input_sha256": key, "gate": gate, "failures": failures}
+    detail |= {"body_md": body}
     own = not store.in_transaction
     if own:
         store.begin()

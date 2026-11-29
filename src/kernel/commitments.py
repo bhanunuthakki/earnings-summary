@@ -8,8 +8,9 @@ the quarter it was made in as a dimension and the quote, speaker and locator of 
 
 Judging keeps legacy say-do semantics (``compute/say_do.py``): ``ge``/``gt`` is met when the
 reported figure reaches the target, ``le``/``lt`` mirrors it, ``eq`` is met within 5% of the
-target, and a range is met inside its bounds. ``beat`` is met with 10% of the target to spare
-in the claim's direction. No reported figure for the target quarter is ``cannot_judge``.
+target. ``beat`` is met with 10% of the target to spare in the claim's direction. A range
+(new in the kernel) is met inside its bounds, else ``below_range`` or ``above_range``: it has
+no direction, so it is never a beat or a miss. No reported figure for the target quarter is ``cannot_judge``.
 """
 
 from __future__ import annotations
@@ -58,7 +59,7 @@ class Claim:
 @dataclass(frozen=True)
 class Outcome:
     claim: Claim
-    status: str  # met | beat | missed | cannot_judge
+    status: str  # met | beat | missed | below_range | above_range | cannot_judge
     reported: float | None = None
     reported_fact_id: int | None = None
     reason: str | None = None
@@ -313,9 +314,10 @@ def judge_value(claim: Claim, reported: float) -> str:
         met = reported < target if claim.comparator == "lt" else reported <= target
         return "missed" if not met else "beat" if reported <= target - margin else "met"
     if claim.comparator == "range" and claim.high is not None:
+        # A range carries no direction (revenue over the top is good, capex over it is not).
         if reported < claim.low:
-            return "missed"
-        return "beat" if reported >= claim.high + BEAT_MARGIN * abs(claim.high) else "met"
+            return "below_range"
+        return "above_range" if reported > claim.high else "met"
     return "met" if abs(reported - target) <= EQ_TOLERANCE * abs(target) else "missed"
 
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -133,3 +134,18 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     rows = store.artifacts_for(1, prebrief.KIND)
     assert len(rows) == 2 and {str(r["period_end"]) for r in rows} == {"2026-12-31"}
     assert write("2027-01-29").status == "printed"
+
+
+def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore) -> None:
+    prompts: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        prompts.append(prompt)
+        return "## What this quarter must show\n\nRevenue must top $1.2 billion."
+
+    day = dt.date(2027, 1, 25)
+    assert prebrief.write(store, "ACME", writer, as_of=day, model="fake").status == "refused"
+    again = prebrief.write(store, "ACME", writer, as_of=day, model="fake")
+    assert again.status == "refused_unchanged" and len(prompts) == 2
+    (run,) = store.runs(prebrief.KIND)
+    assert json.loads(run["detail_json"])["failures"][0]["reason"] == "uncited_figure"

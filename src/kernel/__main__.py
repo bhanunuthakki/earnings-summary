@@ -426,7 +426,21 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "serve":
         from kernel import reader  # imports the shared UI kit only when serving
 
-        reader.serve(args.db, root=args.root, since=args.since, port=args.port)
+        def asker(store: KernelStore, ticker: str, question: str) -> int | None:
+            if loop.protected(dt.datetime.now()):
+                raise ValueError("protected LLM window (03:55-05:05 PT)")
+            written = _llm_writer(store, purpose="ask")
+            try:
+                got = ask.ask(
+                    store, ticker, question, lambda p: written(p, ticker), model=llm.MODEL
+                )
+            except llm.LLMError as error:  # recorded in runs; the page gets the kind only
+                raise ValueError(f"the LLM call failed ({type(error).__name__})") from None
+            if got.conversation_id is None:
+                raise ValueError(got.body)
+            return got.conversation_id
+
+        reader.serve(args.db, root=args.root, since=args.since, port=args.port, asker=asker)
         return 0
 
     if args.command == "thesis":

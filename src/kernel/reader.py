@@ -38,6 +38,7 @@ _TONE = {
     "cannot_judge": "",
     "beat": "ok",
     "missed": "bad",
+    "refused": "bad",
 }
 _LOCAL_CSS = """
 body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }
@@ -305,17 +306,31 @@ def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) ->
 def _coming(store: KernelStore) -> str:
     """Each portfolio name's expected print (an estimate) and its pre-earnings brief."""
     rows: list[tuple[str, str]] = []
+    refused: dict[tuple[str, str], list[dict[str, str]]] = {}
+    for run in store.runs(prebrief.KIND):  # the latest refusal per print wins
+        detail = json.loads(run["detail_json"] or "{}")
+        if run["status"] == "refused":
+            refused[(detail.get("ticker"), detail.get("period_end"))] = detail.get("failures", [])
     for ticker in store.portfolio_tickers():
         plan = prebrief.schedule(store, ticker)
         issuer_id = store.issuer_id(ticker)
         if plan is None or issuer_id is None or plan.expected_print < dt.date.today().isoformat():
             continue
         brief = store.artifact(kind=prebrief.KIND, issuer_id=issuer_id, period_end=plan.period_end)
-        link = (
-            f"<a href='/r/{brief['id']}'>brief</a>"
-            if brief is not None
-            else f"<span class='k-empty'>due {escape(plan.due)}</span>"
-        )
+        failed = refused.get((ticker, plan.period_end))
+        if brief is not None:
+            link = f"<a href='/r/{brief['id']}'>brief</a>"
+        elif failed is not None:
+            items = "".join(
+                f"<li>{escape(f.get('reason', ''))} {escape(f.get('figure', ''))}</li>"
+                for f in failed
+            )
+            link = (
+                f"<details><summary>{_pill('refused')} {len(failed)} gate failures"
+                f"</summary><ul>{items}</ul></details>"
+            )
+        else:
+            link = f"<span class='k-empty'>due {escape(plan.due)}</span>"
         rows.append(
             (
                 plan.expected_print,
@@ -403,6 +418,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         )
     here = f"/c/{quote(ticker)}"
     body += _section("Journal", _journal_list(store.journal(issuer_id=issuer_id), here))
+    body += _section("Ask", _ask_form(ticker))
     body += _section("Add to the journal", _journal_form(ticker, here))
     return _page(ticker.upper(), body)
 
@@ -584,6 +600,30 @@ def source(store: KernelStore, token: str) -> str:
     return _page(token, body)
 
 
+_DECISION_FIELDS = (
+    ("recommendation_kind", ""),
+    ("recommendation_value", ""),
+    ("conviction", "conviction "),
+    ("user_action_kind", ""),
+    ("outcome_label", "outcome "),
+    ("outcome_pct", "outcome % "),
+    ("falsifier", "falsifier: "),
+)
+
+
+def _decision(row: sqlite3.Row) -> str:
+    """A decision's structured fields; legacy kept the call there, not in the note."""
+    if row["kind"] != "decision" or not row["detail_json"]:
+        return ""
+    detail = json.loads(str(row["detail_json"]))
+    parts = [
+        f"{label}{f'{v:.3g}' if isinstance(v := detail[k], float) else v}"
+        for k, label in _DECISION_FIELDS
+        if detail.get(k) not in (None, "")
+    ]
+    return f"<br><small>{escape(' · '.join(parts))}</small>" if parts else ""
+
+
 def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
     if not rows:
         return _empty("Nothing in the journal.")
@@ -602,7 +642,7 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
         )
         out.append(
             f"<tr><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
-            f"<td>{escape(str(row['body']))}<br><small class='k-label'>{escape(str(row['author']))} · "
+            f"<td>{escape(str(row['body']))}{_decision(row)}<br><small class='k-label'>{escape(str(row['author']))} · "
             f"{escape(str(row['created_at'])[:10])} · {escape(str(row['status']))}</small></td>"
             f"<td class='hide-narrow'>{actions}</td></tr>"
         )
@@ -648,6 +688,19 @@ def _journal_form(ticker: str | None, back: str) -> str:
     )
 
 
+# Answers one question and returns its conversation id; __main__ wires the LLM writer.
+Asker = Callable[[KernelStore, str, str], int | None]
+
+
+def _ask_form(ticker: str | None) -> str:
+    return (
+        "<form class='add' method='post' action='/a'>"
+        f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' required aria-label='Ticker'>"
+        "<textarea name='question' required placeholder='Question' aria-label='Question'></textarea>"
+        "<button class='k-btn k-btn-primary'>Ask (about a minute)</button></form>"
+    )
+
+
 def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
     if conversation_id is None:
         rows = [
@@ -656,14 +709,8 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
             f"<td class='num'>{escape(str(c['started_at'])[:16])}</td></tr>"
             for c in store.conversations()
         ]
-        inner = (
-            _table(["Scope", "Question", "Asked"], rows)
-            if rows
-            else _empty(
-                'No question yet. Ask from the terminal: python -m kernel ask --ticker T "question"'
-            )
-        )
-        return _page("Ask history", _mast("Ask history", "Ask") + inner)
+        inner = _table(["Scope", "Question", "Asked"], rows) if rows else _empty("No question yet.")
+        return _page("Ask history", _mast("Ask history", "Ask") + _ask_form(None) + inner)
     messages = store.messages(conversation_id)
     if not messages:
         raise NotFoundError(str(conversation_id))
@@ -678,7 +725,9 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
 # --- server ----------------------------------------------------------------------------------
 
 
-def make_handler(db: Path, root: Path, since: str, port: int) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    db: Path, root: Path, since: str, port: int, asker: Asker | None = None
+) -> type[BaseHTTPRequestHandler]:
     origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
 
     class Handler(BaseHTTPRequestHandler):
@@ -781,6 +830,14 @@ def make_handler(db: Path, root: Path, since: str, port: int) -> type[BaseHTTPRe
                         add=path[1] == "add",
                         note=form.get("note") or None,
                     )
+                elif path == ["a"]:
+                    if asker is None:
+                        raise ValueError("Ask is not available: the reader runs without a writer")
+                    question = form.get("question", "").strip()
+                    if not question:
+                        raise ValueError("empty question")
+                    cid = asker(store, form.get("ticker", "").strip().upper(), question)
+                    back = f"/a/{cid}" if cid is not None else "/a"
                 elif len(path) == 2 and path[0] == "j" and path[1].isdigit():
                     journal.act(
                         store, int(path[1]), form.get("action", ""), form.get("value") or None
@@ -800,10 +857,12 @@ def make_handler(db: Path, root: Path, since: str, port: int) -> type[BaseHTTPRe
     return Handler
 
 
-def serve(db: Path, *, root: Path, since: str, port: int = PORT) -> None:
+def serve(
+    db: Path, *, root: Path, since: str, port: int = PORT, asker: Asker | None = None
+) -> None:
     """Serve on loopback only until interrupted."""
     KernelStore.open(db).close()  # refuse early on a wrong schema version
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port))
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port, asker))
     print(f"kernel reader on http://127.0.0.1:{port}/", flush=True)
     try:
         server.serve_forever()

@@ -162,8 +162,8 @@ def test_extract_admits_only_supported_claims_once(store: KernelStore) -> None:
         ("eq", 100.0, None, 104.0, "met"),
         ("eq", 100.0, None, 106.0, "missed"),
         ("range", 1.3, 1.4, 1.35, "met"),
-        ("range", 1.3, 1.4, 1.2, "missed"),
-        ("range", 1.3, 1.4, 1.6, "beat"),
+        ("range", 1.3, 1.4, 1.2, "below_range"),
+        ("range", 1.3, 1.4, 1.6, "above_range"),
     ],
 )
 def test_judging_keeps_legacy_say_do_semantics(

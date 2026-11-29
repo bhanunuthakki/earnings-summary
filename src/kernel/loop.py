@@ -221,6 +221,12 @@ def prompt(bundle: dict[str, Any]) -> str:
 
 def revision(first: str, failures: list[artifacts.GateFailure], original: str) -> str:
     listed = "\n".join(f"- {f.reason}: {f.figure!r} in: {f.sentence[:200]}" for f in failures)
+    if any(f.reason.startswith("verdict_not_stated") for f in failures):
+        listed += (
+            "\nA verdict_not_stated rule needs one sentence without would, could, if, unless or "
+            "until that cites it and states its verdict as: met, on watch, broken or cannot be "
+            "judged."
+        )
     return (
         f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
         f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
@@ -254,7 +260,7 @@ def write_readout(
     )
     if existing is not None:
         return ReadoutResult(ticker, period_end, "reused", int(existing["id"]))
-    if store.refused_readout(key, artifacts.GATE_VERSION):  # retry when evidence or gate change
+    if store.refused("readout", key, artifacts.GATE_VERSION):  # retry when evidence or gate change
         return ReadoutResult(ticker, period_end, "refused_unchanged")
     owner = thesis.get(ticker)
     asked = prompt(bundle)

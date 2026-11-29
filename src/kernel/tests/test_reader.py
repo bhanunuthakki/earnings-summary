@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import threading
 import urllib.error
@@ -12,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import reader
+from kernel import journal, reader
 from kernel.store import KernelStore
 
 BODY = "## Quarter\n\n- Revenue was **$1.2 billion** [f:1][p:1] and the case is broken [t:case].\n"
@@ -181,4 +182,75 @@ def test_journal_writes_are_same_origin(base: str, db: Path) -> None:
     assert [r["body"] for r in rows] == ["Hello"]
     assert _post(f"{base}/j/{rows[0]['id']}", b"action=archive", base) == 303
     assert store.journal()[0]["status"] == "archived"
+    store.close()
+
+
+def test_ask_form_answers_through_the_asker(db: Path, tmp_path: Path) -> None:
+    asked: list[tuple[str, str]] = []
+
+    def asker(store: KernelStore, ticker: str, question: str) -> int | None:
+        asked.append((ticker, question))
+        return 7
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = server.server_address[1]
+    server.RequestHandlerClass = reader.make_handler(db, tmp_path, "2026-09-30", port, asker)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        assert _post(base + "/a", b"ticker=acme&question=How+did+revenue+do", base) == 303
+        assert asked == [("ACME", "How did revenue do")]
+        assert _post(base + "/a", b"ticker=ACME&question=", base) == 400
+        assert "action='/a'" in _get(base + "/c/ACME")[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_without_an_asker_the_form_says_so(base: str) -> None:
+    assert _post(base + "/a", b"ticker=ACME&question=Why", base) == 400
+
+
+def test_coming_prints_show_a_refused_brief_and_decisions_show_their_call(db: Path) -> None:
+    store = KernelStore.open(db)
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "id": 9,
+                "issuer_id": 1,
+                "kind": "sec_earnings_filing",
+                "sha256": "c" * 64,
+                "period_end": "2025-12-31",
+                "filed_at": (dt.date.today() - dt.timedelta(days=360)).isoformat(),
+            }
+        ],
+    )
+    detail = {
+        "ticker": "ACME",
+        "period_end": "2026-12-31",
+        "failures": [{"reason": "uncited_figure", "figure": "$1"}],
+    }
+    store.insert_one(
+        "runs",
+        {
+            "job": "pre_earnings_brief",
+            "started_at": "x",
+            "status": "refused",
+            "detail_json": json.dumps(detail),
+        },
+    )
+    store.commit()
+    html = reader.today(store, "2026-09-30", Path("."))
+    assert "refused" in html and "uncited_figure" in html
+    journal.add(
+        store,
+        body="auto-reconciled",
+        kind="decision",
+        ticker="ACME",
+        detail={"recommendation_kind": "add", "conviction": "high", "outcome_label": "correct"},
+    )
+    assert "add · conviction high · outcome correct" in reader.today(store, "2026-09-30", Path("."))
     store.close()

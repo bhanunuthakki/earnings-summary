@@ -40,8 +40,12 @@ the call, and where the thesis is most falsifiable. Lead with the argument.
   now, from the break rules and the last readout.
 - **Numbers to check the moment they print:** each relevant KPI or line with its latest
   value (cited) and the threshold that would change a rule's verdict, written with "would"
-  or "if" and the rule's `[t:<rule_id>]`. A verdict word in such a sentence must equal the
-  code verdict, so a forward-looking line names no verdict word.
+  or "if" and the rule's `[t:<rule_id>]`. A conditional line names no verdict word.
+- **Every rule you cite needs its last-quarter verdict stated once**, in a plain sentence
+  (no "would", "could", "if", "unless" or "until") with its `[t:<rule_id>]`, in the code's
+  words: met, on watch, broken, cannot be judged. Example: "In Q3 the ads-growth rule was on
+  watch [t:amzn_ads_growth_below_18]." A rule judged excluding one-time items also needs
+  that verdict, cited `[t:<rule_id>@ex_items]`.
 - **What to listen for on the call:** the owner's open items and questions, the last
   readout's items to verify, and the guidance management gave (attributed, cited).
 - **Thesis pressure points:** where the case is most falsifiable this quarter and which
