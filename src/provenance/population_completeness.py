@@ -31,9 +31,6 @@ REQUIRED_CUTOVER_AUDIT_GATES = (
     "document_processing_evidence",
     "document_processing_snapshots",
     "research_snapshots",
-    "embedding_runtime_promotions",
-    "embedding_runtime_artifacts",
-    "embedding_runtime_projection_seals",
 )
 PopulationPlaneName = Literal[
     "identity_scope",

@@ -20,20 +20,10 @@ from provenance.evidence_ledger import (
     SourceObservation,
 )
 from search.corpus_builder import lexical_index_config_sha256
-from search.embedding_runtime_artifact import (
-    EmbeddingRuntimeArtifact,
-    RuntimeArtifactFile,
-    RuntimeComponentVersion,
-)
-from search.embedding_runtime_registration import (
-    persist_runtime_registration,
-    registration_from_artifact,
-)
 from search.grounded import (
     CorpusDocumentMembership,
     CorpusManifest,
     CorpusManifestSeal,
-    EmbeddingArtifact,
     GroundedSearchStore,
     HybridRetriever,
     IndexMembership,
@@ -52,16 +42,7 @@ PRIOR = "0215_observation_resolution_ledger"
 HEAD = "0216_search_corpus_foundation"
 STAMP = datetime(2026, 7, 26, 20, 0, 0)
 A, B, C = "a" * 64, "b" * 64, "c" * 64
-_RUNTIME_ARTIFACT = EmbeddingRuntimeArtifact(
-    provider="future-provider",
-    model="future-model",
-    dimensions=3,
-    execution_provider="CPUExecutionProvider",
-    execution_settings=(),
-    component_versions=(RuntimeComponentVersion(component="fastembed", version="1.2.3"),),
-    files=(RuntimeArtifactFile(logical_name="model.onnx", role="model", size_bytes=3, sha256=C),),
-)
-_RUNTIME_SHA = _RUNTIME_ARTIFACT.sha256()
+_RUNTIME_SHA = "d" * 64
 _MIGRATED_DB_BUILDER: Callable[..., Path] | None = None
 
 
@@ -148,14 +129,6 @@ def _seed_evidence(conn: sqlite3.Connection) -> None:
             text="Revenue grew strongly.",
             recorded_at=STAMP,
         )
-    )
-    persist_runtime_registration(
-        conn,
-        registration_from_artifact(
-            _RUNTIME_ARTIFACT,
-            registered_at=STAMP,
-            purpose="evidence_vector_retrieval",
-        ),
     )
 
 
@@ -351,32 +324,6 @@ def _index(
                 recorded_at=STAMP,
             )
         )
-        if kind == "vector":
-            chunk_row = conn.execute(
-                "SELECT content_sha256 FROM search_chunks WHERE chunk_id = ?",
-                (chunk_id,),
-            ).fetchone()
-            chunk_input_sha = str(chunk_row[0]) if chunk_row is not None else A
-            store.persist(
-                EmbeddingArtifact(
-                    embedding_artifact_id=f"{run_id}:seed:{chunk_id}",
-                    idempotency_key=f"{run_id}:seed:{chunk_id}",
-                    index_run_id=run_id,
-                    chunk_id=chunk_id,
-                    purpose="grounded_search",
-                    provider="future-provider",
-                    model="future-model",
-                    dimensions=3,
-                    vector_sha256=C,
-                    storage_uri=f"vector://index/{run_id}/{chunk_id}",
-                    input_sha256=chunk_input_sha,
-                    request_config_sha256=A,
-                    runtime_artifact_sha256=_RUNTIME_SHA,
-                    outcome="succeeded",
-                    started_at=STAMP,
-                    completed_at=STAMP,
-                )
-            )
         if seal:
             _seal_projection(conn, run_id=run_id, manifest_id=manifest_id, kind=kind)
     return run_id
@@ -547,61 +494,6 @@ def test_chunk_fts_is_transactional_and_embedding_contract_is_explicit(tmp_path:
             "SELECT COUNT(*) FROM search_lexical_chunks WHERE search_lexical_chunks MATCH 'Revenue'"
         ).fetchone() == (2,)
         assert store.persist(chunk).created is False
-        vector_run_id = _index(conn, store, kind="vector", seal=False)
-        store.persist(
-            EmbeddingArtifact(
-                embedding_artifact_id="embed",
-                idempotency_key="embed",
-                index_run_id=vector_run_id,
-                chunk_id="chunk",
-                purpose="grounded_search",
-                provider="future-provider",
-                model="future-model",
-                dimensions=3,
-                vector_sha256=C,
-                storage_uri="vector://index/embed",
-                input_sha256=chunk.content_sha256 or "",
-                request_config_sha256=A,
-                runtime_artifact_sha256=_RUNTIME_SHA,
-                outcome="succeeded",
-                started_at=STAMP,
-                completed_at=STAMP,
-            )
-        )
-        store.persist(
-            EmbeddingArtifact(
-                embedding_artifact_id="embed-failed",
-                idempotency_key="embed-failed",
-                index_run_id=vector_run_id,
-                chunk_id="chunk",
-                purpose="grounded_search",
-                provider="future-provider",
-                model="future-model",
-                dimensions=3,
-                input_sha256=chunk.content_sha256 or "",
-                request_config_sha256=A,
-                outcome="failed",
-                failure_reason="provider unavailable",
-                started_at=STAMP,
-                completed_at=STAMP,
-            )
-        )
-        with pytest.raises(ValueError, match="completed_at"):
-            EmbeddingArtifact(
-                embedding_artifact_id="bad-clock",
-                idempotency_key="bad-clock",
-                index_run_id=vector_run_id,
-                chunk_id="chunk",
-                purpose="grounded_search",
-                provider="future-provider",
-                model="future-model",
-                dimensions=3,
-                input_sha256=chunk.content_sha256 or "",
-                request_config_sha256=A,
-                outcome="failed",
-                started_at=STAMP.replace(hour=1),
-                completed_at=STAMP.replace(hour=0),
-            )
     finally:
         conn.close()
 
@@ -701,26 +593,6 @@ def test_vector_candidates_are_db_filtered_before_rrf(tmp_path: Path) -> None:
                 chunk_id="aaa-other",
                 membership_status="included",
                 recorded_at=STAMP,
-            )
-        )
-        store.persist(
-            EmbeddingArtifact(
-                embedding_artifact_id="manifest:vector:1:seed:aaa-other",
-                idempotency_key="manifest:vector:1:seed:aaa-other",
-                index_run_id="manifest:vector:1",
-                chunk_id="aaa-other",
-                purpose="grounded_search",
-                provider="future-provider",
-                model="future-model",
-                dimensions=3,
-                vector_sha256=C,
-                storage_uri="vector://index/manifest:vector:1/aaa-other",
-                input_sha256=sha256(other_text.encode("utf-8")).hexdigest(),
-                request_config_sha256=A,
-                runtime_artifact_sha256=_RUNTIME_SHA,
-                outcome="succeeded",
-                started_at=STAMP,
-                completed_at=STAMP,
             )
         )
         _seal(store, [acme, other])

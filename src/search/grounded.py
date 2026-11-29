@@ -114,45 +114,6 @@ class SearchChunk(_Record):
         return self
 
 
-class EmbeddingArtifact(_Record):
-    embedding_artifact_id: str = Field(min_length=1, max_length=128)
-    idempotency_key: str = Field(min_length=1, max_length=256)
-    index_run_id: str = Field(min_length=1, max_length=128)
-    chunk_id: str = Field(min_length=1, max_length=128)
-    purpose: str = Field(min_length=1, max_length=64)
-    provider: str = Field(min_length=1, max_length=64)
-    model: str = Field(min_length=1, max_length=128)
-    dimensions: int = Field(gt=0)
-    vector_sha256: str | None = None
-    storage_uri: str | None = None
-    input_sha256: str
-    request_config_sha256: str
-    runtime_artifact_sha256: str | None = None
-    outcome: Outcome
-    failure_reason: str | None = None
-    cost_usd: float | None = Field(default=None, ge=0)
-    latency_ms: int | None = Field(default=None, ge=0)
-    started_at: datetime
-    completed_at: datetime
-
-    _vector = field_validator("vector_sha256")(_optional_sha)
-    _input = field_validator("input_sha256")(_sha)
-    _config = field_validator("request_config_sha256")(_sha)
-    _runtime = field_validator("runtime_artifact_sha256")(_optional_sha)
-
-    @model_validator(mode="after")
-    def _validate_outcome_artifact(self) -> EmbeddingArtifact:
-        if self.outcome == "succeeded" and (self.vector_sha256 is None or self.storage_uri is None):
-            raise ValueError("a successful embedding requires vector hash and storage URI")
-        if self.outcome == "failed" and (
-            self.vector_sha256 is not None or self.storage_uri is not None
-        ):
-            raise ValueError("a failed embedding must not claim a stored vector")
-        if self.completed_at < self.started_at:
-            raise ValueError("completed_at must not precede started_at")
-        return self
-
-
 class IndexRun(_Record):
     index_run_id: str = Field(min_length=1, max_length=128)
     idempotency_key: str = Field(min_length=1, max_length=256)
@@ -206,7 +167,6 @@ class GroundedSearchStore:
         | CorpusDocumentMembership
         | CorpusManifestSeal
         | SearchChunk
-        | EmbeddingArtifact
         | IndexRun
         | IndexMembership,
     ) -> PersistResult:
@@ -258,7 +218,6 @@ class GroundedSearchStore:
         | CorpusDocumentMembership
         | CorpusManifestSeal
         | SearchChunk
-        | EmbeddingArtifact
         | IndexRun
         | IndexMembership,
     ) -> tuple[str, tuple[str, ...], tuple[object, ...], str, str]:
@@ -371,63 +330,6 @@ class GroundedSearchStore:
                 ),
                 "chunk_id",
                 record.chunk_id,
-            )
-        if isinstance(record, EmbeddingArtifact):
-            columns = (
-                "embedding_artifact_id",
-                "idempotency_key",
-                "index_run_id",
-                "chunk_id",
-                "purpose",
-                "provider",
-                "model",
-                "dimensions",
-                "vector_sha256",
-                "storage_uri",
-                "input_sha256",
-                "request_config_sha256",
-                "runtime_artifact_sha256",
-                "outcome",
-                "failure_reason",
-                "cost_usd",
-                "latency_ms",
-                "started_at",
-                "completed_at",
-            )
-            values = (
-                record.embedding_artifact_id,
-                record.idempotency_key,
-                record.index_run_id,
-                record.chunk_id,
-                record.purpose,
-                record.provider,
-                record.model,
-                record.dimensions,
-                record.vector_sha256,
-                record.storage_uri,
-                record.input_sha256,
-                record.request_config_sha256,
-                record.runtime_artifact_sha256,
-                record.outcome,
-                record.failure_reason,
-                record.cost_usd,
-                record.latency_ms,
-                record.started_at,
-                record.completed_at,
-            )
-            has_runtime_column = any(
-                str(row[1]) == "runtime_artifact_sha256"
-                for row in self._conn.execute("PRAGMA table_info(search_embedding_artifacts)")
-            )
-            if not has_runtime_column:
-                columns = (*columns[:12], *columns[13:])
-                values = (*values[:12], *values[13:])
-            return (
-                "search_embedding_artifacts",
-                columns,
-                values,
-                "embedding_artifact_id",
-                record.embedding_artifact_id,
             )
         if isinstance(record, IndexRun):
             return (

@@ -3411,3 +3411,35 @@ for NASDAQ/NYSE tickers as the first discovery source before falling back to per
 crawling (`discover_inventory_hybrid`). Manifest notes record explicit
 `discovered:google_finance_quartr:<url>` provenance; `--skip-google-finance` and
 `--include-ir-site` preserve direct issuer IR site discovery and Excel supplement fallback.
+
+## Wave 5 dead embedding, image-OCR, and fact-selection retirement (2026-11-28)
+
+Disposition: **retired unused offline CLIs and 10 verified-empty tables; no active cockpit, report, DCF, Ask, or scheduled surface changed**.
+Migration `0083_retire_embedding_image_ocr_and_fact_selection` drops 10 verified-empty tables
+(39 triggers including 2 vector-only cross-triggers on `search_projection_seals`) and 2 views
+(`v_search_embedding_model_promotion_current`, `v_fact_selection_current`) across three unused
+subsystems: local vector/embedding promotion (`search_embedding_*`), image OCR extraction
+governance (`image_ocr_*`), and retired fact selection / orphan attention repair
+(`fact_selection_decisions`, `current_fact_selection`, `operations_attention_repair_references`).
+Four retired offline CLIs (`build_evidence_vector_index.py`, `evaluate_embedding_models.py`,
+`promote_embedding_model.py`, `backfill_image_ocr_evidence.py`) and 8 backing modules
+(`src/search/local_vector.py`, `embedding_promotion.py`, `embedding_eval.py`,
+`embedding_runtime_artifact.py`, `embedding_runtime_registration.py`,
+`src/provenance/image_ocr_extraction.py`, `legacy_canonical_parity.py`, `scope_identity.py`)
+are removed. Lexical FTS5 search, PDF OCR governance, research snapshots (lexical-only mode),
+and all active cockpit/report/Ask/DCF/cron paths remain unchanged.
+
+## Wave 6 trigger and operational integrity-audit slimming (2026-11-28)
+
+Disposition: **schema trigger consolidation and offline integrity-audit simplification; no active cockpit, report, DCF, Ask, or scheduled surface changed**.
+Migration `0084_slim_triggers_and_audit_surface` drops 315 redundant SQLite `BEFORE INSERT/UPDATE/DELETE`
+guard triggers whose invariants are owned by typed Python persistence models, `CHECK` constraints,
+and foreign keys, while preserving all 11 data/FTS5/dirty-flag sync triggers, all runtime-referenced
+triggers, all `canonical_financial_revision` cache-token immutability triggers, and all active
+financial-lineage contract guards. `src/provenance/integrity_audit.py` removes dead 0-row/v2
+cryptographic-chain audits (`_audit_fact_plane_v2`, `_audit_semantic_dispositions`,
+`_audit_ocr_governance`, `_audit_source_inventory_seals`, `_audit_search_corpus`) and hardcoded
+`sqlite_master` append-only trigger-name assertions while retaining all operational integrity checks
+(`PRAGMA foreign_key_check`, `PRAGMA integrity_check`, blob bytes, external archives, fact match
+proofs, observation resolution, fact compatibility drift, issuer/reporting registry, source
+coverage, and `verify_filing_xbrl_run`).

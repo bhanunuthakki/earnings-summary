@@ -448,8 +448,8 @@ def test_retrieval_coordinate_requires_vector_projection() -> None:
         """
     )
 
-    with pytest.raises(ResearchSnapshotPlanError, match="vector_projection_seal_missing"):
-        select_retrieval_coordinates(conn, "manifest-1", _CUTOFF)
+    with pytest.raises(ResearchSnapshotPlanError, match="semantic_vector_projection_retired"):
+        select_retrieval_coordinates(conn, "manifest-1", _CUTOFF, projection_mode="semantic")
 
 
 def test_retrieval_coordinate_binds_exact_promoted_runtime_artifact() -> None:
@@ -466,40 +466,17 @@ def test_retrieval_coordinate_binds_exact_promoted_runtime_artifact() -> None:
             runtime_artifact_sha256 TEXT,
             sealed_at TEXT NOT NULL
         );
-        CREATE TABLE search_embedding_model_promotions (
-            promotion_id TEXT PRIMARY KEY,
-            purpose TEXT NOT NULL,
-            revision INTEGER NOT NULL,
-            provider TEXT NOT NULL,
-            model TEXT NOT NULL,
-            dimensions INTEGER NOT NULL,
-            runtime_artifact_sha256 TEXT NOT NULL,
-            approved_at TEXT NOT NULL,
-            knowledge_at TEXT NOT NULL,
-            recorded_at TEXT NOT NULL
-        );
         INSERT INTO search_projection_seals VALUES (
             'lexical-1','manifest-1','lexical',NULL,NULL,NULL,NULL,
             '2026-07-28T00:00:00+00:00'
-        );
-        INSERT INTO search_projection_seals VALUES (
-            'vector-1','manifest-1','vector','local','model-a',768,
-            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-            '2026-07-28T00:00:00+00:00'
-        );
-        INSERT INTO search_embedding_model_promotions VALUES (
-            'promotion-1','evidence_vector_retrieval',1,'local','model-a',768,
-            'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
-            '2026-07-27T00:00:00+00:00','2026-07-27T00:00:00+00:00',
-            '2026-07-27T00:00:00+00:00'
         );
         """
     )
 
     assert select_retrieval_coordinates(conn, "manifest-1", _CUTOFF) == (
         "lexical-1",
-        "vector-1",
-        "promotion-1",
+        None,
+        None,
     )
 
 
@@ -691,7 +668,7 @@ def test_current_corpus_and_retrieval_coordinates_ignore_retained_and_future_his
         "manifest-current",
         _CUTOFF,
         observed_through=observed,
-    ) == ("lexical-current", "vector-current", "promotion-current")
+    ) == ("lexical-current", None, None)
 
 
 def test_current_processing_and_fact_coordinates_select_latest_complete_as_of_o() -> None:

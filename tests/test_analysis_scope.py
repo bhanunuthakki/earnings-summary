@@ -1014,7 +1014,7 @@ def test_reconciled_migrations_preserve_both_historical_upgrade_paths(
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")
         }
-        assert {"current_fact_selection", "sec_companyfacts_fetch_receipts"} <= tables
+        assert {"sec_companyfacts_fetch_receipts"} <= tables
         assert conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='index' "
             "AND name='ix_observation_resolution_selected_observation'"

@@ -235,27 +235,6 @@ class TestValidationIssuesCollapse:
         aconn = sqlite3.connect(arc)
         assert aconn.execute("SELECT COUNT(*) FROM validation_issues").fetchone()[0] == 2
 
-    def test_fk_referenced_duplicate_is_protected(self, gc_db: Path) -> None:
-        self._seed(gc_db)
-        conn = sqlite3.connect(gc_db)
-        oldest_id = conn.execute(
-            "SELECT id FROM validation_issues WHERE ticker='NU' ORDER BY raised_at LIMIT 1"
-        ).fetchone()[0]
-        conn.execute(
-            "INSERT INTO fact_selection_decisions (target_table, target_row_id,"
-            " validation_issue_id) VALUES ('kpi_facts', 1, ?)",
-            (oldest_id,),
-        )
-        conn.commit()
-        conn.close()
-        _run(gc_db, apply=True, policies=["validation-issues"])
-        conn = sqlite3.connect(gc_db)
-        surviving = {
-            r[0] for r in conn.execute("SELECT id FROM validation_issues WHERE ticker='NU'")
-        }
-        assert oldest_id in surviving  # protected row kept
-        assert len(surviving) == 2  # survivor + protected; middle dup deleted
-
     def test_dry_run_writes_nothing(self, gc_db: Path) -> None:
         self._seed(gc_db)
         report = _run(gc_db, apply=False, policies=["validation-issues"])
@@ -427,41 +406,6 @@ class TestNullFingerprintBackfill:
         archived = aconn.execute("SELECT run_id FROM validation_issues").fetchall()
         aconn.close()
         assert archived == [("run-legacy",)]
-
-    def test_referenced_collision_is_stranded_loudly_not_deleted(self, gc_db: Path) -> None:
-        """An FK-referenced collision can be neither fingerprinted nor deleted."""
-        conn = sqlite3.connect(gc_db)
-        cur = conn.execute(
-            "INSERT INTO validation_issues (run_id, source_doc_id, ticker, severity,"
-            " rule, raw_value, expected, raised_at, fingerprint, occurrence_count)"
-            " VALUES ('run-legacy', 7, 'NU', 'warn', NULL, 'x=1', 'x<1',"
-            " '2026-07-20 04:00:00', NULL, 1)"
-        )
-        conn.execute(
-            "INSERT INTO fact_selection_decisions (target_table, target_row_id,"
-            " validation_issue_id) VALUES ('kpi_facts', 1, ?)",
-            (cur.lastrowid,),
-        )
-        conn.commit()
-        conn.close()
-        self._record_with_rule(gc_db, rule="None")
-
-        report = _run(gc_db, apply=True, policies=["validation-issues"])
-        (pol,) = report.policies
-        assert pol.detail["fingerprint_blocked_referenced"] == 1
-        assert pol.detail["fingerprint_collisions"] == 0
-        assert pol.rows_deleted["validation_issues"] == 0
-
-        conn = sqlite3.connect(gc_db)
-        assert conn.execute("SELECT COUNT(*) FROM validation_issues").fetchone()[0] == 2
-        # Stranded, but reported — never silently "fixed".
-        assert (
-            conn.execute(
-                "SELECT COUNT(*) FROM validation_issues WHERE fingerprint IS NULL"
-            ).fetchone()[0]
-            == 1
-        )
-        conn.close()
 
 
 class TestTelemetryRetention:

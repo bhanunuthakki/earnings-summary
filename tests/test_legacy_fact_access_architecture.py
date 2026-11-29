@@ -129,8 +129,6 @@ AUDITED_LEGACY_FACT_READS = {
     # row's declared inputs before admitting the selected observation. These
     # are resolver-boundary reads, not product-consumer fallbacks.
     "src/provenance/financial_fact_resolution.py": 5,
-    "src/provenance/integrity_audit.py": 1,
-    "src/provenance/legacy_canonical_parity.py": 2,
     "src/synthesis/lenses/_shared.py": 1,
     # Admitted semantic persistence validates the exact legacy projection row's
     # stored unit before appending context. This is a write-boundary guard, not

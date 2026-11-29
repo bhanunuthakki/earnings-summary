@@ -751,101 +751,6 @@ def _seed_pdf_ocr_governance(
     return nodes
 
 
-def _seed_image_ocr_governance(
-    conn: sqlite3.Connection,
-    *,
-    document_version_id: str,
-    blob_sha: str,
-    run_id: str,
-) -> None:
-    nodes = _seed_run(
-        conn,
-        document_version_id=document_version_id,
-        blob_sha=blob_sha,
-        run_id=run_id,
-        extractor_name="governed-image-ocr",
-        extractor_code_version="governed-image-ocr@1",
-        extractor_config_sha256="4" * 64,
-        children=(
-            (
-                "passage",
-                "Chart annotation",
-                EvidenceLocator(source_ref="chart.png", page_number=1),
-            ),
-        ),
-    )
-    assessment_id = f"assessment:{run_id}"
-    conn.execute(
-        "INSERT INTO image_ocr_assessments ("
-        "assessment_id,idempotency_key,document_version_id,input_sha256,"
-        "observed_sha256,observed_byte_size,media_type,width,height,"
-        "pixel_count,page_count,detector_name,detector_config_sha256,"
-        "detector_code_version,outcome,reason_code,assessed_at"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            assessment_id,
-            assessment_id,
-            document_version_id,
-            blob_sha,
-            blob_sha,
-            100,
-            "image/png",
-            10,
-            10,
-            100,
-            1,
-            "image-preflight",
-            "5" * 64,
-            "image-preflight@1",
-            "ocr_required",
-            None,
-            T0,
-        ),
-    )
-    conn.execute(
-        "INSERT INTO image_ocr_extraction_governance ("
-        "extraction_run_id,assessment_id,engine_name,engine_version,"
-        "engine_binary_sha256,model_name,model_version,"
-        "model_manifest_sha256,model_artifacts_json,languages_json,"
-        "engine_config_json,extractor_config_sha256,recorded_at"
-        ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
-        (
-            run_id,
-            assessment_id,
-            "tesseract",
-            "5",
-            "6" * 64,
-            "eng",
-            "1",
-            "7" * 64,
-            "[]",
-            '["eng"]',
-            "{}",
-            "4" * 64,
-            T0,
-        ),
-    )
-    locator = EvidenceLocator(source_ref="chart.png", page_number=1)
-    conn.execute(
-        "INSERT INTO image_ocr_results ("
-        "extraction_run_id,page_number,node_id,outcome,output_sha256,"
-        "mean_confidence,locator_json,locator_sha256,reason_code,"
-        "recorded_at) VALUES (?,?,?,?,?,?,?,?,?,?)",
-        (
-            run_id,
-            1,
-            nodes[1].node_id,
-            "accepted",
-            _sha(nodes[1].text),
-            98.0,
-            locator.canonical_json,
-            locator.canonical_sha256,
-            None,
-            T0,
-        ),
-    )
-
-
 def test_pptx_slides_are_exact_ordered_replay_and_row_factory_neutral(
     conn: sqlite3.Connection,
 ) -> None:
@@ -1645,33 +1550,6 @@ def test_pdf_ocr_rejects_partial_required_page_set_then_closes_exactly(
     )
 
 
-def test_image_ocr_closes_exact_governance_model_and_output(
-    conn: sqlite3.Connection,
-) -> None:
-    blob = _seed_document(conn, document_version_id="image-ocr-v1", media_type="image/png")
-    _seed_image_ocr_governance(
-        conn,
-        document_version_id="image-ocr-v1",
-        blob_sha=blob,
-        run_id="image-ocr-run",
-    )
-    receipt = publish_document_processing_evidence(
-        conn,
-        document_version_id="image-ocr-v1",
-        processing_lane="image_ocr",
-        cutoff_at=T1,
-        recorded_at=T2,
-    )
-    assert receipt.member_count == 1
-    member = conn.execute(
-        "SELECT native_commitment_json FROM "
-        "document_processing_evidence_members WHERE evidence_seal_id=?",
-        (receipt.evidence_seal_id,),
-    ).fetchone()
-    assert member is not None
-    assert set(json.loads(str(member[0]))) == {"governance_sha256", "lane", "node_sha256", "result"}
-
-
 def test_member_omission_reorder_extra_and_native_loss_are_blocked_or_detected(
     conn: sqlite3.Connection,
 ) -> None:
@@ -2413,7 +2291,7 @@ def test_cutover_processing_evidence_dual_clocks(
         assert receipt.member_count == 1
         # Other absent populations remain blockers; native evidence cannot waive them.
         assert summary.has_blockers
-        assert len(summary.coverage) == 12
+        assert len(summary.coverage) == 9
 
 
 @pytest.mark.parametrize("retained_identity", RETAINED_PDF_FULLTEXT_EXTRACTORS)

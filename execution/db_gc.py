@@ -840,13 +840,7 @@ def _fingerprint_backfill_plan(
             "WHERE fingerprint IS NOT NULL AND id NOT IN (SELECT id FROM _gc_doomed)"
         )
     }
-    referenced: set[int] = {
-        int(row[0])
-        for row in conn.execute(
-            "SELECT validation_issue_id FROM fact_selection_decisions "
-            "WHERE validation_issue_id IS NOT NULL"
-        )
-    }
+    referenced: set[int] = set()
     updates: list[tuple[object, ...]] = []
     collided: list[int] = []
     blocked: list[int] = []
@@ -934,10 +928,6 @@ def collapse_validation_issues(
         INSERT INTO _gc_doomed (id)
         SELECT id FROM _gc_vi
         WHERE rn > 1
-          AND id NOT IN (
-            SELECT validation_issue_id FROM fact_selection_decisions
-            WHERE validation_issue_id IS NOT NULL
-          )
         """
     )
     doomed_total = conn.execute("SELECT COUNT(*) FROM _gc_doomed").fetchone()[0]
@@ -1541,7 +1531,6 @@ def facts_depth(
     for tbl, table_col, id_col in (
         ("fact_observation_revisions", "fact_table", "fact_row_id"),
         ("legacy_fact_evidence_match_revisions", "fact_table", "fact_row_id"),
-        ("fact_selection_decisions", "target_table", "target_row_id"),
     ):
         try:
             with _txn(conn):
