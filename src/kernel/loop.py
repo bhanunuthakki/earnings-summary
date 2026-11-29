@@ -70,7 +70,7 @@ def protected(now: dt.datetime) -> bool:
     return now.day == 1 and 19 * 60 + 55 <= minutes < 23 * 60 + 35
 
 
-def _quarter_before(period_end: str, months: int) -> str:
+def quarter_before(period_end: str, months: int) -> str:
     day = dt.date.fromisoformat(period_end)
     month = (day.month - months - 1) % 12 + 1
     year = day.year + (day.month - months - 1) // 12
@@ -82,7 +82,7 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive."""
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
-    periods = [period_end, _quarter_before(period_end, 3), _quarter_before(period_end, 12)]
+    periods = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
     found = facts.get(store, ticker, [f"fin:{line}" for line in LINES], periods=periods)
     rows = [
         {
@@ -337,6 +337,7 @@ def run_once(
         "sec": {},
         "filings": {},
         "readouts": [],
+        "prebriefs": [],
     }
     if legacy_db is not None:
         store.begin()
@@ -395,8 +396,14 @@ def run_once(
                     reason=f"{type(error).__name__}: {str(error)[:200]}",
                 )
             detail["readouts"].append(asdict(result))
+        if writer is not None and not protected(now()):
+            detail["prebriefs"].append(_prebrief(store, ticker, writer, now().date(), model, sec))
     status = (
-        "failed" if any(r["status"] in {"failed", "refused"} for r in detail["readouts"]) else "ok"
+        "failed"
+        if any(
+            r["status"] in {"failed", "refused"} for r in detail["readouts"] + detail["prebriefs"]
+        )
+        else "ok"
     )
     store.begin()
     store.finish_run(
@@ -407,6 +414,30 @@ def run_once(
     )
     store.commit()
     return {"run_id": run_id, "status": status, **detail}
+
+
+def _prebrief(
+    store: KernelStore, ticker: str, writer: Writer, today: dt.date, model: str | None, sec: bool
+) -> dict[str, Any]:
+    """The pre-earnings brief when it is due; an issuer's failure is recorded, not raised.
+    A new holding lacks last year's filing for the coming quarter (it dates the print), so
+    that filing is fetched once."""
+    from kernel import prebrief  # prebrief builds on this module
+
+    try:
+        found = prebrief.quarters(store, ticker)
+        if sec and found is not None and prebrief.schedule(store, ticker) is None:
+            store.begin()
+            for item in acquire.sec_filings(store, ticker=ticker, since=found[2]):
+                if item.document_id is not None and not item.reused:
+                    extract.document(store, item.document_id)
+            store.commit()
+        return asdict(prebrief.write(store, ticker, writer, as_of=today, model=model))
+    except Exception as error:
+        if store.in_transaction:
+            store.rollback()
+        reason = f"{type(error).__name__}: {str(error)[:200]}"
+        return asdict(prebrief.BriefResult(ticker, "failed", reason=reason))
 
 
 def coverage(store: KernelStore, *, since: str) -> list[dict[str, Any]]:

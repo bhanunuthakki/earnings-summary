@@ -13,6 +13,7 @@ import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
 from kernel import (
     acquire,
@@ -25,6 +26,7 @@ from kernel import (
     llm,
     loop,
     passages,
+    prebrief,
     protect,
     roster,
     thesis,
@@ -156,6 +158,14 @@ def _command(argv: list[str] | None) -> int:
     question.add_argument("--ticker", required=True)
     question.add_argument("--period", help="quarter end; the latest readout quarter by default")
     question.add_argument("question")
+    brief = commands.add_parser("prebrief", help="write pre-earnings briefs that are due (gated)")
+    brief.add_argument("--db", type=Path, required=True)
+    brief.add_argument("--ticker", action="append", help="issuer; every portfolio name by default")
+    brief.add_argument(
+        "--as-of",
+        default=None,
+        help="the day to write as, YYYY-MM-DD, or 'due' for each name's due date (default today)",
+    )
     trial = commands.add_parser("ask-eval", help="run an Ask question set and score it")
     trial.add_argument("--db", type=Path, required=True)
     trial.add_argument("--set", dest="items", type=Path, required=True, help="question set JSON")
@@ -317,6 +327,27 @@ def _command(argv: list[str] | None) -> int:
             store.close()
         print(json.dumps(listed, indent=2, default=str))
         return 0
+
+    if args.command == "prebrief":
+        if loop.protected(dt.datetime.now()):
+            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            return 4
+        store = KernelStore.open(args.db)
+        writer = _llm_writer(store, purpose=prebrief.KIND)
+        results: list[dict[str, Any]] = []
+        try:
+            for ticker in args.ticker or store.portfolio_tickers():
+                plan = prebrief.schedule(store, ticker.upper())
+                if args.as_of == "due":
+                    as_of = dt.date.fromisoformat(plan.due) if plan else dt.date.today()
+                else:
+                    as_of = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
+                got = prebrief.write(store, ticker, writer, as_of=as_of, model=llm.MODEL)
+                results.append(asdict(got) | {"as_of": as_of.isoformat()})
+        finally:
+            store.close()
+        print(json.dumps(results, indent=2))
+        return 0 if all(r["status"] not in {"refused", "failed"} for r in results) else 1
 
     if args.command in {"ask", "ask-eval"}:
         if loop.protected(dt.datetime.now()):  # local clock, as the loop uses

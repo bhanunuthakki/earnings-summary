@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from kernel import facts, journal, loop, roster, thesis
+from kernel import facts, journal, loop, prebrief, roster, thesis
 from kernel.store import KernelStore
 from ui.controls import controls_css
 from ui.tokens import palette_css
@@ -49,6 +49,7 @@ main { padding: var(--sp-4); }
 .prose h2 { font-family: var(--sans); font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
 .nowrap { white-space: nowrap; }
 .mono, td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+td.num { white-space: nowrap; }
 a.k-fn { text-decoration: none; }
 a.k-fn + a.k-fn { margin-left: 3px; }
 table.t { width: 100%; border-collapse: collapse; font-size: var(--fs-body); }
@@ -271,6 +272,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section(
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
+        + _section("Coming prints", _coming(store))
         + _section("Readouts due", due_html)
         + _section("Restatements", restated_html)
         + _section("Evaluation list", _owner_list(store, "evaluation", root))
@@ -278,6 +280,33 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
         + _section("Add to the journal", _journal_form(None, "/")),
     )
+
+
+def _coming(store: KernelStore) -> str:
+    """Each portfolio name's expected print (an estimate) and its pre-earnings brief."""
+    rows: list[tuple[str, str]] = []
+    for ticker in store.portfolio_tickers():
+        plan = prebrief.schedule(store, ticker)
+        issuer_id = store.issuer_id(ticker)
+        if plan is None or issuer_id is None or plan.expected_print < dt.date.today().isoformat():
+            continue
+        brief = store.artifact(kind=prebrief.KIND, issuer_id=issuer_id, period_end=plan.period_end)
+        link = (
+            f"<a href='/r/{brief['id']}'>brief</a>"
+            if brief is not None
+            else f"<span class='k-empty'>due {escape(plan.due)}</span>"
+        )
+        rows.append(
+            (
+                plan.expected_print,
+                f"<tr><td><a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a></td>"
+                f"<td class='num'>{escape(plan.period_end)}</td>"
+                f"<td class='num'>{escape(plan.expected_print)}</td><td>{link}</td></tr>",
+            )
+        )
+    if not rows:
+        return _empty("No coming print is dated yet.")
+    return _table(["Ticker", "Quarter", "Expected print", "Brief"], [r for _, r in sorted(rows)])
 
 
 def _rule_rows(checks: Sequence[sqlite3.Row], owner: thesis.Thesis | None) -> list[str]:

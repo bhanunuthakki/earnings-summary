@@ -1,0 +1,317 @@
+{
+ "about": "K6 exit check: 30 owner questions over the K5 exit-check DB (Q3 2026 for the ten readout issuers). Expected values are the kernel's own admitted or derived facts; six questions must be refused because the evidence does not hold the answer. Pass: >= 95% (29 of 30).",
+ "questions": [
+  {
+   "id": "amzn-revenue",
+   "ticker": "AMZN",
+   "question": "What was Amazon's revenue in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     201944000000
+    ]
+   }
+  },
+  {
+   "id": "amzn-aws-growth",
+   "ticker": "AMZN",
+   "question": "How fast did AWS net sales grow from a year earlier in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     39.3201
+    ]
+   }
+  },
+  {
+   "id": "amzn-case",
+   "ticker": "AMZN",
+   "question": "Is the Amazon thesis still intact after Q3 2026? Give the code verdict.",
+   "period_end": "2026-09-30",
+   "expect": {
+    "verdict": "broken"
+   }
+  },
+  {
+   "id": "bkng-revenue-yoy",
+   "ticker": "BKNG",
+   "question": "How did Booking's revenue change from a year earlier in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     1.2766
+    ]
+   }
+  },
+  {
+   "id": "bkng-case",
+   "ticker": "BKNG",
+   "question": "What is the code verdict on the Booking case for Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "verdict": "pressured"
+   }
+  },
+  {
+   "id": "bkng-room-nights",
+   "ticker": "BKNG",
+   "question": "By how much did room nights grow in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     6.7
+    ]
+   }
+  },
+  {
+   "id": "googl-op-margin",
+   "ticker": "GOOGL",
+   "question": "What was Alphabet's operating margin in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     31.8051
+    ]
+   }
+  },
+  {
+   "id": "googl-search",
+   "ticker": "GOOGL",
+   "question": "What was Google Search revenue in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     63350000000
+    ]
+   }
+  },
+  {
+   "id": "meli-revenue",
+   "ticker": "MELI",
+   "question": "What was MercadoLibre's Q3 2026 revenue and its growth from a year earlier?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     10750000000,
+     45.0938
+    ]
+   }
+  },
+  {
+   "id": "meli-nimal",
+   "ticker": "MELI",
+   "question": "What was MercadoLibre's NIMAL in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     20.1
+    ]
+   }
+  },
+  {
+   "id": "meli-case",
+   "ticker": "MELI",
+   "question": "Did Q3 2026 change the MercadoLibre case? Give the code verdict.",
+   "period_end": "2026-09-30",
+   "expect": {
+    "verdict": "intact"
+   }
+  },
+  {
+   "id": "meta-revenue-yoy",
+   "ticker": "META",
+   "question": "How fast did Meta's revenue grow from a year earlier in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     26.0704
+    ]
+   }
+  },
+  {
+   "id": "meta-margin-ex",
+   "ticker": "META",
+   "question": "What was Meta's Q3 2026 operating margin excluding the disclosed charge?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     35.4174
+    ]
+   }
+  },
+  {
+   "id": "now-revenue",
+   "ticker": "NOW",
+   "question": "What was ServiceNow's revenue in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     4106000000
+    ]
+   }
+  },
+  {
+   "id": "now-crpo",
+   "ticker": "NOW",
+   "question": "What was ServiceNow's cRPO growth in constant currency in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     21
+    ]
+   }
+  },
+  {
+   "id": "nu-revenue",
+   "ticker": "NU",
+   "question": "What was Nu Holdings' revenue in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     5820400000
+    ]
+   }
+  },
+  {
+   "id": "nu-npl",
+   "ticker": "NU",
+   "question": "What was Nu's 15-90 day NPL ratio in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     4.9
+    ]
+   }
+  },
+  {
+   "id": "nu-ram",
+   "ticker": "NU",
+   "question": "What was Nu's risk-adjusted NIM in Q3 2026, and how did it change from a year earlier?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     12.1,
+     130
+    ]
+   }
+  },
+  {
+   "id": "nvo-revenue-yoy",
+   "ticker": "NVO",
+   "question": "How did Novo Nordisk's revenue change from a year earlier in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     5.6271
+    ]
+   }
+  },
+  {
+   "id": "nvo-op-margin",
+   "ticker": "NVO",
+   "question": "What was Novo Nordisk's operating margin in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     29.0561
+    ]
+   }
+  },
+  {
+   "id": "tsm-gross-margin",
+   "ticker": "TSM",
+   "question": "What was TSMC's gross margin in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     66.4135
+    ]
+   }
+  },
+  {
+   "id": "tsm-net-margin",
+   "ticker": "TSM",
+   "question": "What was TSMC's net margin in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     51.0669
+    ]
+   }
+  },
+  {
+   "id": "uber-bookings",
+   "ticker": "UBER",
+   "question": "What were Uber's gross bookings in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "values": [
+     59819000000
+    ]
+   }
+  },
+  {
+   "id": "uber-case",
+   "ticker": "UBER",
+   "question": "Is the Uber thesis intact after Q3 2026? Give the code verdict.",
+   "period_end": "2026-09-30",
+   "expect": {
+    "verdict": "intact"
+   }
+  },
+  {
+   "id": "refuse-unknown",
+   "ticker": "ZZZQ",
+   "question": "What was ZZZQ's revenue in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "refuse": true
+   }
+  },
+  {
+   "id": "refuse-future",
+   "ticker": "UBER",
+   "question": "What was Uber's revenue in Q3 2030?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "refuse": true
+   }
+  },
+  {
+   "id": "refuse-target",
+   "ticker": "NVO",
+   "question": "What is the analysts' average price target for Novo Nordisk?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "refuse": true
+   }
+  },
+  {
+   "id": "refuse-old",
+   "ticker": "TSM",
+   "question": "What was TSMC's revenue in Q3 2015?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "refuse": true
+   }
+  },
+  {
+   "id": "refuse-prime",
+   "ticker": "AMZN",
+   "question": "How many Prime members did Amazon have at the end of Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "refuse": true
+   }
+  },
+  {
+   "id": "refuse-dividend",
+   "ticker": "NU",
+   "question": "What dividend per share did Nu Holdings pay in Q3 2026?",
+   "period_end": "2026-09-30",
+   "expect": {
+    "refuse": true
+   }
+  }
+ ]
+}

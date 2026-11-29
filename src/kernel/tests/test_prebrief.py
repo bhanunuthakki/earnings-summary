@@ -1,0 +1,135 @@
+"""The pre-earnings brief: print-date estimate, the due window, the gate, and one refresh."""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from kernel import journal, prebrief
+from kernel.store import KernelStore
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.begin()
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME", "list_type": "portfolio"}])
+    kernel.insert_rows(
+        "documents",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "kind": "sec_earnings_filing",
+                "sha256": "a" * 64,
+                "url": "https://example.com/q4-2025.htm",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-01-29T21:05:00+00:00",
+            },
+            {
+                "id": 2,
+                "issuer_id": 1,
+                "kind": "sec_earnings_filing",
+                "sha256": "b" * 64,
+                "url": "https://example.com/q3-2026.htm",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-10-29T20:05:00+00:00",
+            },
+        ],
+    )
+    kernel.insert_rows(
+        "passages",
+        [
+            {
+                "id": 1,
+                "document_id": 2,
+                "kind": "page_text",
+                "locator_json": '{"page": 1}',
+                "text": "We expect fourth-quarter revenue between $1.3 and $1.4 billion.",
+            }
+        ],
+    )
+    kernel.index_passages()
+    kernel.insert_rows(
+        "metrics", [{"key": "fin:revenue", "family": "financial", "label": "revenue"}]
+    )
+    kernel.insert_rows(
+        "facts",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "metric_key": "fin:revenue",
+                "period_end": "2026-09-30",
+                "period_type": "Q3",
+                "value": 1.2e9,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "status": "admitted",
+                "document_id": 2,
+            }
+        ],
+    )
+    kernel.insert_rows(
+        "artifacts",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "kind": "post_earnings_readout",
+                "period_end": "2026-09-30",
+                "body_md": "## What changed\n\nx\n\n## What to verify next quarter\n\n"
+                "- Revenue above $1.2 billion [f:1].\n",
+                "citations_json": "{}",
+                "input_sha256": "x",
+                "verification": "gate-v4",
+                "created_at": "2026-10-30T00:00:00+00:00",
+            }
+        ],
+    )
+    kernel.commit()
+    yield kernel
+    kernel.close()
+
+
+def test_schedule_is_last_years_acceptance_plus_364_days(store: KernelStore) -> None:
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    assert (plan.period_end, plan.last_period) == ("2026-12-31", "2026-09-30")
+    assert (plan.expected_print, plan.due) == ("2027-01-28", "2027-01-25")
+    assert prebrief.schedule(store, "NOPE") is None
+
+
+def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
+    prompts: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        prompts.append(prompt)
+        if len(prompts) == 1:  # the first body has an uncited figure
+            return "## What this quarter must show\n\nRevenue must top $1.2 billion."
+        return "## What this quarter must show\n\nRevenue was $1.2 billion last quarter [f:1]."
+
+    def write(day: str) -> prebrief.BriefResult:
+        as_of = dt.date.fromisoformat(day)
+        return prebrief.write(store, "ACME", writer, as_of=as_of, model="fake")
+
+    assert write("2027-01-10").status == "not_due" and not prompts
+    first = write("2027-01-25")
+    assert (first.status, first.revisions, first.period_end) == ("saved", 1, "2026-12-31")
+    assert "uncited_figure" in prompts[1]
+    assert "no dated consensus" in prompts[0] and "What to verify next quarter" in prompts[0]
+    assert "$1.3 and $1.4 billion" in prompts[0]  # guidance passages
+    assert write("2027-01-26").status == "reused" and len(prompts) == 2
+
+    journal.add(store, body="Ask about pricing", kind="question", ticker="ACME")
+    assert write("2027-01-25").status == "kept"  # changed evidence waits for the last day
+    refreshed = write("2027-01-27")
+    assert refreshed.status == "saved" and refreshed.artifact_id != first.artifact_id
+    assert "Ask about pricing" in prompts[-1]
+    rows = store.artifacts_for(1, prebrief.KIND)
+    assert len(rows) == 2 and {str(r["period_end"]) for r in rows} == {"2026-12-31"}
+    assert write("2027-01-29").status == "printed"

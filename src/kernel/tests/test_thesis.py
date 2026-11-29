@@ -363,6 +363,11 @@ def test_gate_requires_the_case_and_skips_conditional_sentences(store: KernelSto
         )
         == []
     )
+    # an Ask answer states the case only when it cites it
+    failures, _ = artifacts.check(
+        store, "The rule [t:r] is met.", owner, verdicts, require_case=False
+    )
+    assert failures == []
 
 
 def test_legacy_units_and_foreign_filers_ported() -> None:

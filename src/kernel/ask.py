@@ -18,7 +18,7 @@ from typing import Any
 from kernel import artifacts, facts, loop, passages, thesis
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-ask@1"
+PROMPT_VERSION = "kernel-ask@2"
 NO_EVIDENCE = "Not in the evidence:"
 QUARTERS = 6  # quarterly history offered to the writer
 SEARCH_LIMIT = 12
@@ -167,7 +167,9 @@ def ask(
     citations: list[dict[str, object]] = []
     revisions = 0
     for attempt in range(2):
-        failures, citations = artifacts.check(store, body, owner, verdicts, unported)
+        failures, citations = artifacts.check(
+            store, body, owner, verdicts, unported, require_case=False
+        )
         if not failures:
             break
         if attempt == 0:

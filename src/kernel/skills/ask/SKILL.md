@@ -14,12 +14,19 @@ have; you cannot run commands or search the web.
   `[t:rule]`) whose value matches it at the precision you show. Never do arithmetic in prose.
 - A thesis verdict is the code's: report it with its `[t:rule]` cite in the words `met`,
   `on watch`, `broken` or `cannot be judged`; do not re-judge it. When a rule has
-  `excluding_one_time_items`, state both bases.
+  `excluding_one_time_items`, state both bases. Cite a rule only in a sentence that states
+  its verdict, or in a conditional sentence ("would", "if") about its threshold.
+- The case verdict (`[t:case]`: `intact`, `pressured` or `broken`) belongs in the answer
+  only when the question asks whether the thesis or case holds. When its reason lists soft
+  rules not ported, the same sentence says the soft rules were not judged (no count).
+- A sentence that states a verdict uses that one verdict word and no other: write "no rule
+  failed or is under watch" rather than "nothing broken or on watch".
 - Management wording comes only from passages. Quote short phrases, name the speaker, and
   call it management's claim.
 - Say which quarter a figure is for. Mark inference as inference.
 - When the evidence does not answer the question, start the answer with
   `Not in the evidence:` and say what is missing in one sentence, with no figures. Do this
   for prices, price targets, consensus estimates, forecasts of unreported quarters, other
-  companies, and anything the cited facts and passages do not state. Never present absent
-  evidence as zero or as a negative finding.
+  companies, and anything the cited facts and passages do not state. Such an answer is that
+  one sentence only: no other claims, cites or context. Never present absent evidence as
+  zero or as a negative finding.
