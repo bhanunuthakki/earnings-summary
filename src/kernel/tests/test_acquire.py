@@ -1,0 +1,222 @@
+"""Kernel P3: acquire, extract and calc.derive, offline, on payloads shaped like real sources."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import acquire, artifacts, calc, extract, facts
+from kernel.store import KernelStore
+
+
+def _entry(
+    start: str | None, end: str, val: float, form: str, filed: str, **extra: Any
+) -> dict[str, Any]:
+    row: dict[str, Any] = {"end": end, "val": val, "form": form, "filed": filed, "accn": filed}
+    if start:
+        row["start"] = start
+    row.update(extra)
+    return row
+
+
+def _payload() -> dict[str, Any]:
+    usd = "USD"
+    return {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        usd: [
+                            _entry("2025-01-01", "2025-12-31", 400, "10-K", "2026-02-01", fp="FY"),
+                            _entry("2025-07-01", "2025-09-30", 100, "10-Q", "2025-10-30"),
+                            # restated in a later 10-Q's comparative column
+                            _entry("2025-07-01", "2025-09-30", 98, "10-Q", "2026-10-30"),
+                            _entry("2026-07-01", "2026-09-30", 120, "10-Q", "2026-10-30"),
+                            _entry("2026-07-01", "2026-09-30", 999, "DEF 14A", "2027-03-01"),
+                        ]
+                    }
+                },
+                "NetCashProvidedByUsedInOperatingActivities": {
+                    "units": {
+                        usd: [
+                            _entry("2026-01-01", "2026-03-31", 10, "10-Q", "2026-04-30"),
+                            _entry("2026-01-01", "2026-06-30", 25, "10-Q", "2026-07-30"),
+                            _entry("2026-01-01", "2026-09-30", 45, "10-Q", "2026-10-30"),
+                            _entry("2025-01-01", "2025-09-30", 30, "10-Q", "2025-10-30"),
+                            _entry("2025-01-01", "2025-12-31", 50, "10-K", "2026-02-01", fp="FY"),
+                        ]
+                    }
+                },
+                "EarningsPerShareDiluted": {
+                    "units": {
+                        "USD/shares": [
+                            _entry("2025-01-01", "2025-09-30", 9.0, "10-Q", "2025-10-30"),
+                            _entry("2025-01-01", "2025-12-31", 12.0, "10-K", "2026-02-01"),
+                        ]
+                    }
+                },
+                "Assets": {"units": {usd: [_entry(None, "2025-12-31", 900, "10-K", "2026-02-01")]}},
+            }
+        }
+    }
+
+
+def _rows() -> dict[tuple[str, str, str], list[dict[str, Any]]]:
+    out: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    for row in extract.companyfacts_rows(_payload(), issuer_id=1, document_id=1, captured_at="t"):
+        out.setdefault((row["metric_key"], row["period_end"], row["period_type"]), []).append(row)
+    return out
+
+
+def test_companyfacts_periods_restatements_and_ytd_quarters() -> None:
+    rows = _rows()
+    q3 = rows["fin:revenue", "2026-09-30", "Q3"]
+    assert [(r["value"], r["status"], r["basis"]) for r in q3] == [(120.0, "admitted", "GAAP")]
+    restated = rows["fin:revenue", "2025-09-30", "Q3"]
+    assert [(r["value"], r["status"], r["reason_code"]) for r in restated] == [
+        (98.0, "admitted", None),
+        (100.0, "superseded", "restated_in_later_filing"),
+    ]
+    assert rows["fin:revenue", "2025-12-31", "FY"][0]["value"] == 400.0
+    assert rows["fin:total_assets", "2025-12-31", "Q4"][0]["value"] == 900.0  # FYE instant
+    # Cash flow is year-to-date in 10-Qs: Q2 = 6M - 3M, Q3 = 9M - 6M, Q4 = FY - 9M.
+    ocf = {
+        key[1:]: (r["value"], r["kind"], r["formula_id"])
+        for key, found in rows.items()
+        if key[0] == "fin:net_cash_from_operating"
+        for r in found
+    }
+    assert ocf["2026-06-30", "Q2"] == (15.0, "derived", "quarter_from_ytd@1")
+    assert ocf["2026-09-30", "Q3"] == (20.0, "derived", "quarter_from_ytd@1")
+    assert ocf["2025-12-31", "Q4"] == (20.0, "derived", "quarter_from_ytd@1")
+    assert ocf["2026-03-31", "Q1"] == (10.0, "reported", None)
+    # Per-share values never subtract (FY EPS - 9M EPS is not Q4 EPS).
+    assert not any(key[0] == "fin:eps_diluted" and key[2] == "Q4" for key in rows)
+
+
+TRANSCRIPT = """Acme Corp Q3 2026 Call
+
+Jane Roe, Director, Investor Relations
+
+Thank you. Welcome to the call.
+
+John Smith, CEO
+
+Revenue grew 12% this quarter.
+..............................................................................
+Ann Lee
+Chief Financial Officer, Acme Corp.
+Margin was 30%.
+Operator:    Your first question comes from Bob Ray.
+Bob Ray:    How is demand?
+"""
+
+
+def test_transcript_turns_cover_three_speaker_layouts() -> None:
+    speakers = [(t.speaker, t.title) for t in extract.turns(TRANSCRIPT)]
+    assert speakers == [
+        (None, None),
+        ("Jane Roe", "Director, Investor Relations"),
+        ("John Smith", "CEO"),
+        ("Ann Lee", "Chief Financial Officer, Acme Corp."),
+        ("Operator", None),
+        ("Bob Ray", None),
+    ]
+    one_word = "\n \n".join(
+        [
+            "Thanks.",
+            "MARIA",
+            "SILVA:",
+            "Growth",
+            "was",
+            "41%",
+            "this",
+            "quarter.",
+            "OPERATOR:",
+            "Next.",
+        ]
+    )
+    assert [t.speaker for t in extract.turns(one_word)] == [None, "MARIA SILVA", "OPERATOR"]
+    rows = extract.transcript_rows(TRANSCRIPT, document_id=7)
+    roles = {r["speaker"]: json.loads(r["locator_json"])["speaker_role"] for r in rows}
+    assert roles["John Smith"] == "management" and roles["Operator"] == "operator"
+
+
+def test_acquire_extract_calc_and_gate_without_network(tmp_path: Path) -> None:
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    blobs = acquire.blobs_dir(db)
+    store.begin()
+    content = json.dumps(_payload()).encode()
+    first = acquire.store_bytes(
+        store,
+        blobs,
+        ticker="ACME",
+        source="sec_xbrl",
+        kind="sec_companyfacts_snapshot",
+        url="https://data.sec.gov/x",
+        content=content,
+        period_end="2026-09-30",
+    )
+    again = acquire.store_bytes(
+        store,
+        blobs,
+        ticker="ACME",
+        source="sec_xbrl",
+        kind="sec_companyfacts_snapshot",
+        url="https://data.sec.gov/x",
+        content=content,
+        period_end="2026-09-30",
+    )
+    assert first.status == "acquired" and again.reused and again.document_id == first.document_id
+    assert first.document_id is not None
+    done = extract.document(store, first.document_id)
+    assert done.status == "extracted" and done.facts > 0
+    assert extract.document(store, first.document_id).status == "reused"
+    release = acquire.store_bytes(
+        store,
+        blobs,
+        ticker="ACME",
+        source="ir_doc",
+        kind="ir_press_release",
+        url="https://ir.acme/q3.html",
+        period_end="2026-09-30",
+        content=b"<html><script>x()</script><p>Revenue grew 22% to $120.</p></html>",
+    )
+    assert release.document_id is not None
+    assert extract.document(store, release.document_id).passages == 1
+    store.commit()
+    coverage = {row["document_kind"]: row["extraction_status"] for row in store.coverage(1)}
+    assert coverage == {"sec_companyfacts_snapshot": "extracted", "ir_press_release": "extracted"}
+
+    got = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    assert not isinstance(got, calc.Failure)
+    fact_id, derivation = got
+    assert derivation.value == pytest.approx((120 / 98 - 1) * 100)  # restated base
+    store.close()
+    store = KernelStore.open(db)  # the derived fact persisted
+    again_id = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    assert not isinstance(again_id, calc.Failure) and again_id[0] == fact_id
+    resolved = facts.get(store, "ACME", ["fin:revenue"], periods=["2025-09-30"]).facts
+    assert [f.value for f in resolved] == [98.0]
+
+    body = (
+        f"Revenue grew 22.4% [f:{fact_id}], per the 10-Q. The release says revenue grew 22% [p:1]."
+    )
+    failures, _ = artifacts.check(store, body)
+    assert failures == []
+    store.close()
+
+
+def test_sec_contact_goes_only_to_sec(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(acquire.SEC_CONTACT_ENV, "owner contact")
+    assert acquire.user_agent("https://data.sec.gov/api/x") == "owner contact"
+    assert acquire.user_agent("https://www.sec.gov/files/x") == "owner contact"
+    assert acquire.user_agent("https://s21.q4cdn.com/x.pdf") == acquire.DEFAULT_USER_AGENT
+    assert acquire.user_agent("https://notsec.gov.example/x") == acquire.DEFAULT_USER_AGENT
+    monkeypatch.delenv(acquire.SEC_CONTACT_ENV)
+    with pytest.raises(acquire.SecContactMissing):
+        acquire.user_agent("https://data.sec.gov/api/x")

@@ -1,54 +1,226 @@
-"""Kernel CLI: ``python -m kernel <command>``. P1 has one command, ``import``."""
+"""Kernel CLI: ``python -m kernel <command>``: ``loop``, ``coverage``, ``acquire``, ``calc``, ``get``, ``passages``, ``save``."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
-from kernel.legacy_import import run_import
+from kernel import acquire, artifacts, calc, extract, facts, llm, loop, passages, thesis
+from kernel.store import KernelStore
+
+
+def _llm_writer(store: KernelStore, *, allow_api_key: bool = False) -> loop.Writer:
+    """Readout writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
+
+    def write(prompt: str, ticker: str) -> str:
+        purpose = "post_earnings_readout"
+        try:
+            done = llm.complete(prompt, allow_api_key=allow_api_key)
+        except llm.LLMError as error:
+            llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
+            raise
+        llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
+        body = done.text.strip()
+        if body.startswith("```"):
+            body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        return body
+
+    return write
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="kernel")
     commands = parser.add_subparsers(dest="command", required=True)
-    build = commands.add_parser("import", help="build a kernel database from a legacy database")
-    build.add_argument(
-        "--legacy-db", type=Path, required=True, help="legacy database, opened read-only"
+    read = commands.add_parser("get", help="resolve admitted facts (facts.get) as JSON")
+    read.add_argument("--db", type=Path, required=True)
+    read.add_argument("--ticker", required=True)
+    read.add_argument("--metric", action="append", required=True, help="metric key or label")
+    read.add_argument("--period", action="append", help="period end, YYYY-MM-DD")
+    read.add_argument("--period-type")
+    read.add_argument("--as-of")
+    text = commands.add_parser("passages", help="search or list passages as JSON")
+    text.add_argument("--db", type=Path, required=True)
+    text.add_argument("--ticker")
+    text.add_argument("--q", help="search words, ANDed")
+    text.add_argument("--document", type=int, help="list one document's passages")
+    text.add_argument("--limit", type=int, default=20)
+    publish = commands.add_parser("save", help="gate and save an artifact (artifact.save)")
+    publish.add_argument("--db", type=Path, required=True)
+    publish.add_argument("--kind", required=True)
+    publish.add_argument("--ticker", required=True)
+    publish.add_argument("--period", required=True)
+    publish.add_argument("--body", type=Path, required=True, help="Markdown body with cite tokens")
+    publish.add_argument(
+        "--input-file",
+        type=Path,
+        action="append",
+        default=[],
+        help="other evidence the writer used, hashed into the input key",
     )
-    build.add_argument("--out", type=Path, required=True, help="new kernel database file")
-    build.add_argument("--report", type=Path, required=True, help="import report JSON")
-    build.add_argument("--replace", action="store_true", help="replace an existing --out file")
-    build.add_argument("--portfolio-list-type", default="portfolio")
-    build.add_argument(
-        "--source-root", type=Path, help="root that legacy document paths resolve under"
+    publish.add_argument("--model")
+    publish.add_argument("--prompt-version")
+    publish.add_argument("--dry-run", action="store_true", help="check only; write nothing")
+    publish.add_argument(
+        "--thesis-root",
+        type=Path,
+        default=thesis.DEFAULT_ROOT,
+        help="folder of <TICKER>.json thesis files for [t:rule_id] cites",
     )
-    build.add_argument("--blobs-dir", type=Path, help="content-addressed copy target for raw bytes")
+    fetch = commands.add_parser("acquire", help="fetch one source document and extract it")
+    fetch.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
+    fetch.add_argument("--ticker", required=True)
+    fetch.add_argument("--period", required=True, help="period end the document is for")
+    source = fetch.add_mutually_exclusive_group(required=True)
+    source.add_argument("--sec", action="store_true", help="the SEC companyfacts snapshot")
+    source.add_argument("--url", help="an issuer document URL")
+    fetch.add_argument("--kind", default="ir_transcript", help="document kind for --url")
+    fetch.add_argument("--cik", help="SEC CIK; looked up from the ticker when omitted")
+    compute = commands.add_parser("calc", help="derive and store a registered formula")
+    compute.add_argument("--db", type=Path, required=True)
+    compute.add_argument("--ticker", required=True)
+    compute.add_argument("--formula", action="append", required=True, choices=sorted(calc.FORMULAS))
+    compute.add_argument("--period", required=True)
+    compute.add_argument("--period-type", required=True)
+    cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
+    cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
+    cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
+    cycle.add_argument("--since", required=True, help="first period end to cover, YYYY-MM-DD")
+    cycle.add_argument("--no-llm", action="store_true", help="sync only; write no readouts")
+    cycle.add_argument("--no-sec", action="store_true", help="skip the SEC companyfacts sync")
+    cycle.add_argument(
+        "--allow-api-key",
+        action="store_true",
+        help="owner permission for this run: on subscription quota, retry on CLAUDE_API_KEY (metered)",
+    )
+    report = commands.add_parser("coverage", help="sources and readouts per portfolio issuer")
+    report.add_argument("--db", type=Path, required=True)
+    report.add_argument("--since", required=True)
     args = parser.parse_args(argv)
 
-    if args.out.exists() and not args.replace:
-        print(f"refusing to replace {args.out}; pass --replace", file=sys.stderr)
-        return 2
-    if (args.source_root is None) != (args.blobs_dir is None):
-        print("--source-root and --blobs-dir go together", file=sys.stderr)
-        return 2
-    report = run_import(
-        args.legacy_db,
-        args.out,
-        portfolio_list_type=args.portfolio_list_type,
-        source_root=args.source_root,
-        blobs_dir=args.blobs_dir,
-    )
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report.to_json(), indent=2, sort_keys=True) + "\n")
-    portfolio = report.portfolio
-    print(
-        f"facts={report.kernel.get('table_counts', {}).get('facts')} "
-        f"portfolio_mapped={portfolio.get('mapped_share')} pass={portfolio.get('pass')} "
-        f"problems={len(report.problems)} seconds={report.elapsed_seconds:.0f}"
-    )
-    return 0 if not report.problems else 1
+    if args.command == "loop":
+        store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
+        writer = None if args.no_llm else _llm_writer(store, allow_api_key=args.allow_api_key)
+        result = loop.run_once(
+            store,
+            args.db,
+            legacy_db=args.legacy_db,
+            since=args.since,
+            writer=writer,
+            model="purpose:post_earnings_readout",
+            sec=not args.no_sec,
+        )
+        store.close()
+        print(json.dumps(result, indent=2, default=str))
+        return 0 if result["status"] == "ok" else 1
+
+    if args.command == "coverage":
+        store = KernelStore.open(args.db)
+        rows = loop.coverage(store, since=args.since)
+        store.close()
+        print(json.dumps(rows, indent=2))
+        return 0
+
+    if args.command == "calc":
+        store = KernelStore.open(args.db)
+        out: list[dict[str, object]] = []
+        for formula_id in args.formula:
+            got = calc.derive(store, args.ticker, formula_id, args.period, args.period_type)
+            if isinstance(got, calc.Failure):
+                out.append({"formula": formula_id, "failed": got.reason})
+            else:
+                fact_id, derivation = got
+                out.append(
+                    {
+                        "formula": formula_id,
+                        "cite": f"[f:{fact_id}]",
+                        "value": derivation.value,
+                        "unit": derivation.unit,
+                    }
+                )
+        store.close()
+        print(json.dumps(out, indent=2))
+        return 0 if all("cite" in item for item in out) else 1
+
+    if args.command == "acquire":
+        store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
+        blobs = acquire.blobs_dir(args.db)
+        store.begin()
+        got = (
+            acquire.sec_sync(store, blobs, ticker=args.ticker, period_end=args.period, cik=args.cik)
+            if args.sec
+            else acquire.fetch(
+                store,
+                blobs,
+                ticker=args.ticker,
+                url=args.url,
+                kind=args.kind,
+                period_end=args.period,
+            )
+        )
+        done = extract.document(store, got.document_id) if got.document_id is not None else None
+        store.commit()
+        store.close()
+        print(json.dumps({"acquire": asdict(got), "extract": done and asdict(done)}, indent=2))
+        return 0 if done is not None and done.status in {"extracted", "reused"} else 1
+
+    if args.command == "save":
+        body = args.body.read_text(encoding="utf-8")
+        store = KernelStore.open(args.db)
+        owner_thesis = thesis.get(args.ticker, args.thesis_root)
+        failures, citations = artifacts.check(store, body, owner_thesis)
+        if failures or args.dry_run:
+            store.close()
+            print(json.dumps({"saved": False, "failures": [asdict(f) for f in failures]}, indent=2))
+            return 1 if failures else 0
+        key = artifacts.input_hash(
+            [json.dumps(citations, sort_keys=True)]
+            + [path.read_text(encoding="utf-8") for path in args.input_file]
+        )
+        result = artifacts.save(
+            store,
+            kind=args.kind,
+            ticker=args.ticker,
+            period_end=args.period,
+            body_md=body,
+            input_sha256=key,
+            model=args.model,
+            prompt_version=args.prompt_version,
+            thesis=owner_thesis,
+        )
+        store.close()
+        print(json.dumps(asdict(result), indent=2, default=str))
+        return 0 if result.saved else 1
+
+    if args.command == "get":
+        store = KernelStore.open(args.db)
+        result = facts.get(
+            store,
+            args.ticker,
+            args.metric,
+            periods=args.period,
+            period_type=args.period_type,
+            as_of=args.as_of,
+        )
+        store.close()
+        print(json.dumps(asdict(result), indent=2, default=str))
+        return 0
+    if args.command == "passages":
+        if (args.q is None) == (args.document is None):
+            print("pass exactly one of --q and --document", file=sys.stderr)
+            return 2
+        store = KernelStore.open(args.db)
+        found = (
+            passages.document(store, args.document)
+            if args.document is not None
+            else passages.search(store, args.q, ticker=args.ticker, limit=args.limit)
+        )
+        store.close()
+        print(json.dumps([asdict(passage) for passage in found], indent=2))
+        return 0
+    return 2  # argparse already refused any other command
 
 
 if __name__ == "__main__":

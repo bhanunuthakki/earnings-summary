@@ -132,7 +132,7 @@ reportUnusedFunction = false
 reportConstantRedefinition = false
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "src/kernel/tests"]
 addopts = "-ra --strict-markers"
 pythonpath = ["src", "execution"]
 markers = [

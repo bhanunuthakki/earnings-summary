@@ -1,5 +1,5 @@
-"""Counterread kernel: one store, typed tools, and the legacy importer.
+"""Counterread kernel: one store and typed tools.
 
-Only ``kernel.store`` runs SQL against the kernel database. ``kernel.legacy_import``
-reads the old database read-only and writes through the store.
+Only ``kernel.store`` runs SQL against the kernel database. ``kernel.legacy_sync``
+reads recent transcripts from the old database read-only and writes through the store.
 """

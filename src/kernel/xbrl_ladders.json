@@ -1,0 +1,1098 @@
+[
+ {
+  "line_item": "revenue",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "Revenues"
+   ],
+   [
+    "us-gaap",
+    "RevenueFromContractWithCustomerExcludingAssessedTax"
+   ],
+   [
+    "us-gaap",
+    "RevenueFromContractWithCustomerIncludingAssessedTax"
+   ],
+   [
+    "us-gaap",
+    "SalesRevenueNet"
+   ],
+   [
+    "ifrs-full",
+    "Revenue"
+   ],
+   [
+    "ifrs-full",
+    "RevenueFromContractsWithCustomers"
+   ]
+  ]
+ },
+ {
+  "line_item": "cost_of_revenue",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "CostOfRevenue"
+   ],
+   [
+    "us-gaap",
+    "CostOfGoodsAndServicesSold"
+   ],
+   [
+    "us-gaap",
+    "CostOfGoodsSold"
+   ],
+   [
+    "ifrs-full",
+    "CostOfSales"
+   ]
+  ]
+ },
+ {
+  "line_item": "gross_profit",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "GrossProfit"
+   ],
+   [
+    "ifrs-full",
+    "GrossProfit"
+   ]
+  ]
+ },
+ {
+  "line_item": "research_and_development",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ResearchAndDevelopmentExpense"
+   ],
+   [
+    "ifrs-full",
+    "ResearchAndDevelopmentExpense"
+   ]
+  ]
+ },
+ {
+  "line_item": "sga",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "SellingGeneralAndAdministrativeExpense"
+   ],
+   [
+    "ifrs-full",
+    "SellingGeneralAndAdministrativeExpense"
+   ],
+   [
+    "ifrs-full",
+    "AdministrativeExpense"
+   ]
+  ]
+ },
+ {
+  "line_item": "operating_income",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "OperatingIncomeLoss"
+   ],
+   [
+    "ifrs-full",
+    "ProfitLossFromOperatingActivities"
+   ],
+   [
+    "ifrs-full",
+    "OperatingProfitLoss"
+   ]
+  ]
+ },
+ {
+  "line_item": "depreciation_and_amortization",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "DepreciationDepletionAndAmortization"
+   ],
+   [
+    "us-gaap",
+    "DepreciationAndAmortization"
+   ],
+   [
+    "us-gaap",
+    "DepreciationAmortizationAndAccretionNet"
+   ],
+   [
+    "ifrs-full",
+    "DepreciationAndAmortisationExpense"
+   ]
+  ]
+ },
+ {
+  "line_item": "interest_expense",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "InterestExpense"
+   ],
+   [
+    "us-gaap",
+    "InterestExpenseNonoperating"
+   ],
+   [
+    "us-gaap",
+    "InterestAndDebtExpense"
+   ],
+   [
+    "ifrs-full",
+    "FinanceCosts"
+   ],
+   [
+    "ifrs-full",
+    "InterestExpense"
+   ]
+  ]
+ },
+ {
+  "line_item": "interest_income",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "InvestmentIncomeInterest"
+   ],
+   [
+    "ifrs-full",
+    "FinanceIncome"
+   ],
+   [
+    "ifrs-full",
+    "InterestRevenueCalculatedUsingEffectiveInterestMethod"
+   ],
+   [
+    "ifrs-full",
+    "InterestIncome"
+   ]
+  ]
+ },
+ {
+  "line_item": "income_before_tax",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+   ],
+   [
+    "us-gaap",
+    "IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments"
+   ],
+   [
+    "ifrs-full",
+    "ProfitLossBeforeTax"
+   ]
+  ]
+ },
+ {
+  "line_item": "income_tax_expense",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "IncomeTaxExpenseBenefit"
+   ],
+   [
+    "ifrs-full",
+    "IncomeTaxExpenseContinuingOperations"
+   ]
+  ]
+ },
+ {
+  "line_item": "net_income",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "NetIncomeLoss"
+   ],
+   [
+    "ifrs-full",
+    "ProfitLossAttributableToOwnersOfParent"
+   ],
+   [
+    "ifrs-full",
+    "ProfitLoss"
+   ]
+  ]
+ },
+ {
+  "line_item": "eps",
+  "kind": "per_share",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "EarningsPerShareBasic"
+   ],
+   [
+    "ifrs-full",
+    "BasicEarningsLossPerShare"
+   ]
+  ]
+ },
+ {
+  "line_item": "eps_diluted",
+  "kind": "per_share",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "EarningsPerShareDiluted"
+   ],
+   [
+    "ifrs-full",
+    "DilutedEarningsLossPerShare"
+   ]
+  ]
+ },
+ {
+  "line_item": "weighted_avg_shares",
+  "kind": "shares",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "WeightedAverageNumberOfSharesOutstandingBasic"
+   ],
+   [
+    "ifrs-full",
+    "WeightedAverageShares"
+   ]
+  ]
+ },
+ {
+  "line_item": "weighted_avg_shares_diluted",
+  "kind": "shares",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "WeightedAverageNumberOfDilutedSharesOutstanding"
+   ],
+   [
+    "ifrs-full",
+    "AdjustedWeightedAverageShares"
+   ]
+  ]
+ },
+ {
+  "line_item": "cash_and_equivalents",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "CashAndCashEquivalentsAtCarryingValue"
+   ],
+   [
+    "ifrs-full",
+    "CashAndCashEquivalents"
+   ]
+  ]
+ },
+ {
+  "line_item": "short_term_investments",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ShortTermInvestments"
+   ],
+   [
+    "us-gaap",
+    "MarketableSecuritiesCurrent"
+   ],
+   [
+    "us-gaap",
+    "AvailableForSaleSecuritiesDebtSecuritiesCurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "net_receivables",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "AccountsReceivableNetCurrent"
+   ],
+   [
+    "us-gaap",
+    "ReceivablesNetCurrent"
+   ],
+   [
+    "ifrs-full",
+    "TradeAndOtherCurrentReceivables"
+   ],
+   [
+    "ifrs-full",
+    "CurrentTradeReceivables"
+   ]
+  ]
+ },
+ {
+  "line_item": "inventory",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "InventoryNet"
+   ],
+   [
+    "ifrs-full",
+    "Inventories"
+   ]
+  ]
+ },
+ {
+  "line_item": "total_current_assets",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "AssetsCurrent"
+   ],
+   [
+    "ifrs-full",
+    "CurrentAssets"
+   ]
+  ]
+ },
+ {
+  "line_item": "goodwill",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "Goodwill"
+   ],
+   [
+    "ifrs-full",
+    "Goodwill"
+   ]
+  ]
+ },
+ {
+  "line_item": "intangible_assets",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "IntangibleAssetsNetExcludingGoodwill"
+   ],
+   [
+    "ifrs-full",
+    "IntangibleAssetsOtherThanGoodwill"
+   ]
+  ]
+ },
+ {
+  "line_item": "goodwill_and_intangible_assets",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "IntangibleAssetsNetIncludingGoodwill"
+   ]
+  ]
+ },
+ {
+  "line_item": "total_assets",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "Assets"
+   ],
+   [
+    "ifrs-full",
+    "Assets"
+   ]
+  ]
+ },
+ {
+  "line_item": "accounts_payable",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "AccountsPayableCurrent"
+   ],
+   [
+    "us-gaap",
+    "AccountsPayableTradeCurrent"
+   ],
+   [
+    "ifrs-full",
+    "TradeAndOtherCurrentPayables"
+   ]
+  ]
+ },
+ {
+  "line_item": "deferred_revenue",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ContractWithCustomerLiabilityCurrent"
+   ],
+   [
+    "us-gaap",
+    "DeferredRevenueCurrent"
+   ],
+   [
+    "ifrs-full",
+    "ContractLiabilities"
+   ]
+  ]
+ },
+ {
+  "line_item": "total_current_liabilities",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "LiabilitiesCurrent"
+   ],
+   [
+    "ifrs-full",
+    "CurrentLiabilities"
+   ]
+  ]
+ },
+ {
+  "line_item": "short_term_debt",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "DebtCurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "long_term_debt",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "LongTermDebtAndCapitalLeaseObligations"
+   ],
+   [
+    "us-gaap",
+    "LongTermDebtNoncurrent"
+   ],
+   [
+    "us-gaap",
+    "LongTermDebt"
+   ],
+   [
+    "ifrs-full",
+    "LongtermBorrowings"
+   ]
+  ]
+ },
+ {
+  "line_item": "long_term_debt_current_excluding_leases",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "LongTermDebtCurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "long_term_debt_non_current_excluding_leases",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "LongTermDebtNoncurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "total_debt",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "DebtAndCapitalLeaseObligations"
+   ]
+  ]
+ },
+ {
+  "line_item": "operating_lease_liability",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "OperatingLeaseLiability"
+   ]
+  ]
+ },
+ {
+  "line_item": "operating_lease_liability_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "OperatingLeaseLiabilityCurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "operating_lease_liability_non_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "OperatingLeaseLiabilityNoncurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "finance_lease_liability",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "FinanceLeaseLiability"
+   ]
+  ]
+ },
+ {
+  "line_item": "finance_lease_liability_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "FinanceLeaseLiabilityCurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "finance_lease_liability_non_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "FinanceLeaseLiabilityNoncurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "deferred_revenue_non_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ContractWithCustomerLiabilityNoncurrent"
+   ],
+   [
+    "us-gaap",
+    "DeferredRevenueNoncurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "total_liabilities",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "Liabilities"
+   ],
+   [
+    "ifrs-full",
+    "Liabilities"
+   ]
+  ]
+ },
+ {
+  "line_item": "retained_earnings",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "RetainedEarningsAccumulatedDeficit"
+   ],
+   [
+    "ifrs-full",
+    "RetainedEarnings"
+   ]
+  ]
+ },
+ {
+  "line_item": "additional_paid_in_capital",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "AdditionalPaidInCapital"
+   ],
+   [
+    "us-gaap",
+    "AdditionalPaidInCapitalCommonStock"
+   ]
+  ]
+ },
+ {
+  "line_item": "total_stockholders_equity",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "StockholdersEquity"
+   ],
+   [
+    "ifrs-full",
+    "EquityAttributableToOwnersOfParent"
+   ]
+  ]
+ },
+ {
+  "line_item": "total_equity",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+   ],
+   [
+    "ifrs-full",
+    "Equity"
+   ]
+  ]
+ },
+ {
+  "line_item": "net_cash_from_operating",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInOperatingActivities"
+   ],
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"
+   ],
+   [
+    "ifrs-full",
+    "CashFlowsFromUsedInOperatingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "operating_cash_flow",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInOperatingActivities"
+   ],
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"
+   ],
+   [
+    "ifrs-full",
+    "CashFlowsFromUsedInOperatingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "net_cash_from_investing",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInInvestingActivities"
+   ],
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInInvestingActivitiesContinuingOperations"
+   ],
+   [
+    "ifrs-full",
+    "CashFlowsFromUsedInInvestingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "net_cash_from_financing",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInFinancingActivities"
+   ],
+   [
+    "us-gaap",
+    "NetCashProvidedByUsedInFinancingActivitiesContinuingOperations"
+   ],
+   [
+    "ifrs-full",
+    "CashFlowsFromUsedInFinancingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "capital_expenditure",
+  "kind": "monetary",
+  "sign": -1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PaymentsToAcquirePropertyPlantAndEquipment"
+   ],
+   [
+    "us-gaap",
+    "PaymentsToAcquireProductiveAssets"
+   ],
+   [
+    "ifrs-full",
+    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "investments_in_ppe",
+  "kind": "monetary",
+  "sign": -1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PaymentsToAcquirePropertyPlantAndEquipment"
+   ],
+   [
+    "us-gaap",
+    "PaymentsToAcquireProductiveAssets"
+   ],
+   [
+    "ifrs-full",
+    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "stock_based_compensation",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ShareBasedCompensation"
+   ],
+   [
+    "ifrs-full",
+    "AdjustmentsForSharebasedPayments"
+   ]
+  ]
+ },
+ {
+  "line_item": "common_stock_repurchased",
+  "kind": "monetary",
+  "sign": -1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PaymentsForRepurchaseOfCommonStock"
+   ],
+   [
+    "ifrs-full",
+    "PurchaseOfTreasuryShares"
+   ],
+   [
+    "ifrs-full",
+    "PaymentsToAcquireOrRedeemEntitysShares"
+   ]
+  ]
+ },
+ {
+  "line_item": "net_dividends_paid",
+  "kind": "monetary",
+  "sign": -1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PaymentsOfDividends"
+   ],
+   [
+    "ifrs-full",
+    "DividendsPaidClassifiedAsFinancingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "common_dividends_paid",
+  "kind": "monetary",
+  "sign": -1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PaymentsOfDividendsCommonStock"
+   ]
+  ]
+ },
+ {
+  "line_item": "acquisitions_net",
+  "kind": "monetary",
+  "sign": -1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PaymentsToAcquireBusinessesNetOfCashAcquired"
+   ],
+   [
+    "ifrs-full",
+    "CashFlowsUsedInObtainingControlOfSubsidiariesOrOtherBusinesses"
+   ]
+  ]
+ },
+ {
+  "line_item": "income_taxes_paid",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "IncomeTaxesPaid"
+   ],
+   [
+    "us-gaap",
+    "IncomeTaxesPaidNet"
+   ],
+   [
+    "ifrs-full",
+    "IncomeTaxesPaidClassifiedAsOperatingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "interest_paid",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "InterestPaid"
+   ],
+   [
+    "us-gaap",
+    "InterestPaidNet"
+   ],
+   [
+    "ifrs-full",
+    "InterestPaidClassifiedAsOperatingActivities"
+   ],
+   [
+    "ifrs-full",
+    "InterestPaidClassifiedAsFinancingActivities"
+   ]
+  ]
+ },
+ {
+  "line_item": "construction_in_progress",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ConstructionInProgressGross"
+   ],
+   [
+    "ifrs-full",
+    "ConstructionInProgress"
+   ]
+  ]
+ },
+ {
+  "line_item": "unconditional_purchase_obligations",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "UnconditionalPurchaseObligation"
+   ],
+   [
+    "us-gaap",
+    "PurchaseObligation"
+   ],
+   [
+    "us-gaap",
+    "LongTermPurchaseCommitmentAmount"
+   ]
+  ]
+ },
+ {
+  "line_item": "purchase_obligations_due_next_12m",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PurchaseObligationDueInNextTwelveMonths"
+   ],
+   [
+    "us-gaap",
+    "UnconditionalPurchaseObligationDueWithinOneYear"
+   ]
+  ]
+ },
+ {
+  "line_item": "remaining_performance_obligations",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "RevenueRemainingPerformanceObligation"
+   ]
+  ]
+ },
+ {
+  "line_item": "unrecognized_sbc_expense",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "EmployeeServiceShareBasedCompensationNonvestedAwardsTotalCompensationCostNotYetRecognized"
+   ],
+   [
+    "us-gaap",
+    "EmployeeServiceShareBasedCompensationNonvestedAwardsTotalCompensationCostNotYetRecognizedShareBasedAwardsOtherThanOptions"
+   ]
+  ]
+ },
+ {
+  "line_item": "unvested_rsu_shares",
+  "kind": "shares",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ShareBasedCompensationArrangementByShareBasedPaymentAwardEquityInstrumentsOtherThanOptionsNonvestedNumber"
+   ]
+  ]
+ },
+ {
+  "line_item": "rsu_granted_shares",
+  "kind": "shares",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ShareBasedCompensationArrangementByShareBasedPaymentAwardEquityInstrumentsOtherThanOptionsGrantsInPeriod"
+   ]
+  ]
+ },
+ {
+  "line_item": "rsu_vested_shares",
+  "kind": "shares",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ShareBasedCompensationArrangementByShareBasedPaymentAwardEquityInstrumentsOtherThanOptionsVestedInPeriod"
+   ]
+  ]
+ },
+ {
+  "line_item": "cash_taxes_paid_rsu_withholding",
+  "kind": "monetary",
+  "sign": -1,
+  "rungs": [
+   [
+    "us-gaap",
+    "PaymentsRelatedToTaxWithholdingForShareBasedCompensation"
+   ]
+  ]
+ },
+ {
+  "line_item": "common_shares_outstanding",
+  "kind": "shares",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "CommonStockSharesOutstanding"
+   ],
+   [
+    "dei",
+    "EntityCommonStockSharesOutstanding"
+   ],
+   [
+    "ifrs-full",
+    "NumberOfSharesIssued"
+   ]
+  ]
+ }
+]
