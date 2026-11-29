@@ -1,0 +1,67 @@
+"""``etf.overlap``: what a held ETF owns that the book already owns (look-through).
+
+Holdings snapshots are ``series`` rows (``kind`` ``weight``, key ``holding:<ETF>:<name>``)
+copied once from legacy (``legacy.copy_series``); ETF collection is retired
+(``directives/etf_data.md``), so no fetcher refreshes them. A snapshot whose weights sum
+below 98% is partial: it supports only the matched weight it shows, never a total.
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from kernel import portfolio
+from kernel.store import KernelStore
+
+COMPLETE = 0.98
+
+
+def snapshot(store: KernelStore, etf: str) -> tuple[str | None, list[Any]]:
+    """The latest holdings date of one ETF and its rows on that date."""
+    rows = [
+        found[0]
+        for key in store.series_keys(etf.upper(), "weight")
+        if key.startswith("holding:")
+        for found in [store.series(key, latest_only=True)]
+        if found
+    ]
+    day = max((str(r["observed_on"]) for r in rows), default=None)
+    return day, [r for r in rows if str(r["observed_on"]) == day]
+
+
+def overlap(store: KernelStore, etf: str) -> dict[str, Any]:
+    """Matched weight in names the book holds, the largest shared names, and the ETF's
+    country weights, with whether the snapshot is complete."""
+    day, rows = snapshot(store, etf)
+    if day is None:
+        return {"etf": etf.upper(), "status": "no_holdings"}
+    book = {t: float(r["value"]) for t, r in portfolio.book(store)["weights"].items() if r["value"]}
+    shared: list[dict[str, Any]] = []
+    countries: dict[str, float] = {}
+    total = 0.0
+    for row in rows:
+        detail = json.loads(row["detail_json"] or "{}")
+        weight = float(row["value"] or 0)
+        total += weight
+        country = str(detail.get("country") or "unknown")
+        countries[country] = countries.get(country, 0.0) + weight
+        held = str(detail.get("constituent_ticker") or "").upper()
+        if held in book:
+            shared.append(
+                {
+                    "ticker": held,
+                    "etf_weight": weight,
+                    "book_weight": book[held],
+                    "series_id": int(row["id"]),
+                }
+            )
+    return {
+        "etf": etf.upper(),
+        "as_of": day,
+        "status": "complete" if total >= COMPLETE else "partial",
+        "observed_weight": total,
+        "matched_weight": sum(s["etf_weight"] for s in shared),
+        "shared": sorted(shared, key=lambda s: -s["etf_weight"])[:8],
+        "countries": dict(sorted(countries.items(), key=lambda item: -item[1])[:8]),
+    }

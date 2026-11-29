@@ -2,7 +2,7 @@
 
 Delete at K9 with the legacy system: it reads the legacy redesign workbook, NU's committed
 inputs, MELI's seed constants (legacy FY2025 values) with the global CAPM, and BN's marks,
-and compares a legacy ``dcf_runs`` value (via ``legacy_sync.legacy_dcf_run``) with the
+and compares a legacy ``dcf_runs`` value (via ``legacy.legacy_dcf_run``) with the
 kernel's (``kernel dcf legacy``).
 """
 
@@ -180,7 +180,7 @@ MELI_SEEDS: Inputs = {
 
 
 def legacy_inputs(run: Mapping[str, Any], workbook: Path | None = None) -> tuple[str, Inputs]:
-    """The engine and inputs of one legacy ``dcf_runs`` row (``legacy_sync.legacy_dcf_run``),
+    """The engine and inputs of one legacy ``dcf_runs`` row (``legacy.legacy_dcf_run``),
     from what that run recorded."""
     if run["engine_version"] not in LEGACY_ENGINE:
         raise DcfError(f"legacy run {run['id']} has no portable engine")

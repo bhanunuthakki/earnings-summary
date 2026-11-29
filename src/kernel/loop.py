@@ -4,9 +4,9 @@ One run, for every portfolio issuer:
 
 1. ``roster``/``portfolio.sync`` (tracker names and book weights), ``valuation.sync_market``
    (third-party prices and consensus), ``acquire.sec_filings`` (earnings releases from SEC 8-K and 6-K filings, arriving at
-   SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts) and
-   ``legacy_sync.sync_recent`` (transcripts only: the kernel fetches an issuer transcript
-   URL itself and copies aggregator transcript text).
+   SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts), ``transcripts.sync``
+   (the call transcript of each quarter with a release: issuer feed or page, else an
+   aggregator page), ``insiders.sync`` (SEC Form 4) and ``sweep.run`` (disclosure changes).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -34,11 +34,13 @@ from kernel import (
     calc,
     extract,
     facts,
-    legacy_sync,
+    insiders,
     passages,
     portfolio,
     roster,
+    sweep,
     thesis,
+    transcripts,
     valuation,
 )
 from kernel.store import KernelStore
@@ -354,7 +356,6 @@ def run_once(
     store: KernelStore,
     db: Path,
     *,
-    legacy_db: Path | None,
     since: str,
     writer: Writer | None,
     model: str | None,
@@ -373,37 +374,15 @@ def run_once(
         "roster": roster.sync_portfolio(store, tracker) if tracker else None,
         "book": portfolio.sync(store, tracker, today=now().date()) if tracker else None,
         "market": None,
-        "sync": None,
-        "fetched": [],
+        "transcripts": {},
+        "insiders": {},
+        "sweep": {},
         "sec": {},
         "filings": {},
         "readouts": [],
         "prebriefs": [],
         "commitments": [],
     }
-    if legacy_db is not None:
-        store.begin()
-        synced = legacy_sync.sync_recent(legacy_db, store, since=since)
-        store.commit()
-        detail["sync"] = {
-            "issuers": synced.issuers,
-            "copied_documents": synced.copied_documents,
-            "copied_passages": synced.copied_passages,
-        }
-        for item in synced.to_fetch:
-            store.begin()
-            got = acquire.fetch(
-                store,
-                ticker=item["ticker"],
-                url=item["url"],
-                kind=item["kind"],
-                period_end=item["period_end"],
-            )
-            done = extract.document(store, got.document_id) if got.document_id else None
-            store.commit()
-            detail["fetched"].append(
-                {**item, "status": got.status, "extract": done.status if done else got.reason}
-            )
     if sec:  # network sources: prices and consensus before readouts price their section
         synced = valuation.sync_market(store, store.portfolio_tickers(), now().date())
         detail["market"] = {s.ticker: s.status for s in synced if s.status != "ok"} or "ok"
@@ -421,6 +400,14 @@ def run_once(
                     extract.document(store, item.document_id)
             store.commit()
             detail["filings"][ticker] = [item.reason or item.status for item in filed]
+            store.begin()
+            found = transcripts.sync(store, ticker, since=since, today=now().date())
+            detail["transcripts"][ticker] = [
+                f"{f.period_end}:{f.source}:{f.reason or f.status}" for f in found
+            ]
+            detail["insiders"][ticker] = insiders.sync(store, ticker, since=since)
+            detail["sweep"][ticker] = sweep.run(store, ticker)
+            store.commit()
         for period_end in due_periods(store, ticker, since):
             if writer is None:
                 continue

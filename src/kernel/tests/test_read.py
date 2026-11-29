@@ -418,13 +418,13 @@ def test_store_refuses_existing_file_and_unknown_columns(tmp_path: Path) -> None
         KernelStore.create(path)
 
 
-def test_only_the_store_and_legacy_sync_run_sql() -> None:
+def test_only_the_store_and_the_legacy_copies_run_sql() -> None:
     kernel_src = Path(artifacts.__file__).parent
     offenders = [
         path.name
         for path in kernel_src.glob("*.py")
         # host_remote.py reads the legacy production database on the host, read-only.
-        if path.name not in {"store.py", "legacy_sync.py", "host_remote.py"}
+        if path.name not in {"store.py", "legacy.py", "host_remote.py"}
         and re.search(r"\.execute(many|script)?\(", path.read_text())
     ]
     assert offenders == []

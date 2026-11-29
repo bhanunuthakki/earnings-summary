@@ -2,8 +2,8 @@
 
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
-``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``backup``, ``restore``, ``migrate``,
-``doctor``.
+``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``carry``, ``backup``,
+``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
@@ -25,10 +25,13 @@ from kernel import (
     commitments,
     dcf,
     dcf_legacy,
+    etf,
     extract,
+    factors,
     facts,
+    insiders,
     journal,
-    legacy_sync,
+    legacy,
     llm,
     loop,
     passages,
@@ -37,7 +40,9 @@ from kernel import (
     protect,
     research,
     roster,
+    sweep,
     thesis,
+    transcripts,
     valuation,
 )
 from kernel import store as kernel_store
@@ -232,7 +237,6 @@ def _command(argv: list[str] | None) -> int:
     read.add_argument("--port", type=int, default=7431)
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
     cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
-    cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
     cycle.add_argument("--since", required=True, help="first period end to cover, YYYY-MM-DD")
     cycle.add_argument("--no-llm", action="store_true", help="sync only; write no readouts")
     cycle.add_argument("--no-sec", action="store_true", help="skip the SEC companyfacts sync")
@@ -248,6 +252,24 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="owner permission for this run: on subscription quota, retry on CLAUDE_API_KEY (metered)",
     )
+    feed = commands.add_parser("feeds", help="one feed for some names: transcripts, insiders, ...")
+    feed.add_argument(
+        "feed", choices=["transcripts", "insiders", "sweep", "factors", "factor", "etf"]
+    )
+    feed.add_argument("--db", type=Path, required=True)
+    feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
+    feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
+    feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    feed.add_argument("--factor", help="factor: the taxonomy label the owner sets")
+    feed.add_argument("--loading", type=float, help="factor: the owner's loading, 0 to 1")
+    feed.add_argument("--note", help="factor: the owner's reason")
+    move_in = commands.add_parser("carry", help="one-time cutover copy from legacy (read-only)")
+    move_in.add_argument("what", choices=["kpis", "ask", "comments", "series"])
+    move_in.add_argument("--db", type=Path, required=True)
+    move_in.add_argument("--legacy-db", type=Path, required=True, help="read-only")
+    move_in.add_argument("--comments-dir", type=Path, help="comments: data/report_comments")
+    move_in.add_argument("--ticker", action="append", help="kpis: default the portfolio")
+    move_in.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     report = commands.add_parser("coverage", help="sources and readouts per portfolio issuer")
     report.add_argument("--db", type=Path, required=True)
     report.add_argument("--since", required=True)
@@ -296,7 +318,6 @@ def _command(argv: list[str] | None) -> int:
         result = loop.run_once(
             store,
             args.db,
-            legacy_db=args.legacy_db,
             since=args.since,
             writer=writer,
             model="purpose:post_earnings_readout",
@@ -308,6 +329,18 @@ def _command(argv: list[str] | None) -> int:
         store.close()
         print(json.dumps(result, indent=2, default=str))
         return 0 if result["status"] == "ok" else 1
+
+    if args.command in {"feeds", "carry"}:
+        store = KernelStore.open(args.db)
+        try:
+            done = _feeds(store, args) if args.command == "feeds" else _carry(store, args)
+        except ValueError as error:
+            print(f"kernel: refused: {error}", file=sys.stderr)
+            return 4
+        finally:
+            store.close()
+        print(json.dumps(done, indent=2, default=str))
+        return 0
 
     if args.command == "coverage":
         store = KernelStore.open(args.db)
@@ -604,6 +637,54 @@ def _command(argv: list[str] | None) -> int:
     return 2  # argparse already refused any other command
 
 
+def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
+    """Run one feed for each named ticker (default: the portfolio)."""
+    names = [t.upper() for t in args.ticker or store.portfolio_tickers()]
+    today = dt.date.today()
+    if args.feed == "etf":
+        return {t: etf.overlap(store, t) for t in names}
+    if args.feed == "factor":
+        if len(names) != 1 or args.factor is None or args.loading is None:
+            raise ValueError("factor needs one --ticker, --factor and --loading")
+        return {"id": factors.edit(store, names[0], args.factor, args.loading, args.note)}
+    if args.feed == "factors" and loop.protected(dt.datetime.now()):
+        raise ValueError("protected LLM window (03:55-05:05 PT)")
+    out: dict[str, Any] = {}
+    written = _llm_writer(store, purpose="business_factor_taxonomy")
+    for ticker in names:
+        if args.feed == "factors":
+            out[ticker] = factors.refresh(
+                store, ticker, lambda p, t=ticker: written(p, t), root=args.root, model=llm.MODEL
+            )
+            continue
+        store.begin()
+        if args.feed == "transcripts":
+            found = transcripts.sync(store, ticker, since=args.since, today=today)
+            out[ticker] = [asdict(f) for f in found]
+        elif args.feed == "insiders":
+            out[ticker] = insiders.sync(store, ticker, since=args.since)
+        else:
+            out[ticker] = sweep.run(store, ticker)
+        store.commit()
+    if args.feed == "factors":
+        out["book"] = factors.book_vector(store)
+    return out
+
+
+def _carry(store: KernelStore, args: argparse.Namespace) -> object:
+    """The one-time cutover copies; each is safe to run again."""
+    if args.what == "kpis":
+        names = args.ticker or store.portfolio_tickers()
+        return legacy.copy_kpis(store, args.legacy_db, names, args.root)
+    if args.what == "ask":
+        return legacy.copy_ask(store, args.legacy_db)
+    if args.what == "series":
+        return legacy.copy_series(store, args.legacy_db)
+    if args.comments_dir is None:
+        raise ValueError("comments needs --comments-dir")
+    return legacy.copy_comments(store, args.comments_dir, args.legacy_db)
+
+
 def _day(text: str | None) -> dt.date:
     return dt.date.fromisoformat(text) if text else dt.date.today()
 
@@ -693,9 +774,7 @@ def _valuation_command(args: argparse.Namespace) -> int:
         day = _day(args.as_of).isoformat()
         ticker = args.ticker.upper()
         if args.verb == "legacy":
-            run = legacy_sync.legacy_dcf_run(
-                legacy_sync.open_legacy_read_only(args.legacy_db), args.run_id
-            )
+            run = legacy.legacy_dcf_run(legacy.open_legacy_read_only(args.legacy_db), args.run_id)
             if run is None:
                 print(f"kernel: no legacy run {args.run_id}", file=sys.stderr)
                 return 1

@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from kernel.legacy_sync import legacy_rows, open_legacy_read_only
+from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
 
 KINDS = (

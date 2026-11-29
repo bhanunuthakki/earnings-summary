@@ -675,14 +675,51 @@ class KernelStore:
         ]
 
     def restatements(self, limit: int = 50) -> list[sqlite3.Row]:
-        """Superseding facts whose value differs from the row they supersede."""
+        """Facts whose value replaced a different earlier value, newest filing first: a
+        superseding row, or an issuer's latest SEC snapshot value whose earlier filing
+        (kept ``superseded``, reason ``restated_in_later_filing``) said otherwise."""
         return self.conn.execute(
-            "SELECT f.id, f.value, f.unit, f.metric_key, f.period_end, i.ticker, "
-            "o.id AS old_id, o.value AS old_value FROM facts f "
+            "SELECT * FROM (SELECT f.id, f.value, f.unit, f.metric_key, f.period_end, "
+            "f.period_type, i.ticker, o.id AS old_id, o.value AS old_value, "
+            "json_extract(f.locator_json, '$.filed') AS filed FROM facts f "
+            "JOIN facts o ON o.document_id = f.document_id AND o.issuer_id = f.issuer_id "
+            "AND o.metric_key = f.metric_key AND o.period_end = f.period_end "
+            "AND o.period_type IS f.period_type AND o.dims_json IS f.dims_json "
+            "AND o.status = 'superseded' AND o.reason_code = 'restated_in_later_filing' "
+            "JOIN issuers i ON i.id = f.issuer_id "
+            "WHERE f.status = 'admitted' AND f.value IS NOT o.value AND f.document_id = "
+            "(SELECT MAX(d.id) FROM documents d WHERE d.issuer_id = f.issuer_id "
+            "AND d.kind = 'sec_companyfacts_snapshot') "
+            "UNION ALL SELECT f.id, f.value, f.unit, f.metric_key, f.period_end, f.period_type, "
+            "i.ticker, o.id, o.value, substr(f.captured_at, 1, 10) FROM facts f "
             "JOIN facts o ON o.id = f.supersedes_id JOIN issuers i ON i.id = f.issuer_id "
-            "WHERE f.value IS NOT o.value ORDER BY f.id DESC LIMIT ?",
+            "WHERE f.value IS NOT o.value AND f.legacy_ref IS NULL) "
+            "ORDER BY filed DESC, id DESC LIMIT ?",
             (limit,),
         ).fetchall()
+
+    def alert_exists(self, issuer_id: int, kind: str, body: str) -> bool:
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM alerts WHERE issuer_id = ? AND kind = ? AND body = ? LIMIT 1",
+                (issuer_id, kind, body),
+            ).fetchone()
+            is not None
+        )
+
+    def alerts(
+        self, *, issuer_id: int | None = None, open_only: bool = True, limit: int = 200
+    ) -> list[sqlite3.Row]:
+        """Alerts with their ticker, newest first; dismissed ones only when asked."""
+        return self.conn.execute(
+            "SELECT a.*, i.ticker FROM alerts a LEFT JOIN issuers i ON i.id = a.issuer_id "
+            "WHERE (? IS NULL OR a.issuer_id = ?) AND (? = 0 OR a.resolved_at IS NULL) "
+            "ORDER BY a.id DESC LIMIT ?",
+            (issuer_id, issuer_id, int(open_only), limit),
+        ).fetchall()
+
+    def resolve_alert(self, alert_id: int, stamp: str) -> None:
+        self.conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (stamp, alert_id))
 
     def artifact_list(self, issuer_id: int) -> list[sqlite3.Row]:
         return self.conn.execute(
