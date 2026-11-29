@@ -32,6 +32,9 @@ AUDITED_RAW_RELATION_READS = {
     "execution/scan_ir_transcripts.py": 1,
     "src/compute/transcript_ingest.py": 2,
     "src/filings/section_items.py": 1,
+    # Read-only kernel importer: copies every transcript turn, superseded ones
+    # included, and records each turn's `current` flag on the kernel passage.
+    "src/kernel/legacy_import.py": 1,
     "src/pipeline/commitment_scan_receipts.py": 1,
     "src/pipeline/quarterly_refresh.py": 3,
     "src/pipeline/transcript_acquisition.py": 1,
