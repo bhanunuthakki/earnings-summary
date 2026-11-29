@@ -77,13 +77,19 @@ class TaskManifest:
     version: int
     namespace: str
     tasks: tuple[TaskSpec, ...]
+    # Live registrations in this namespace that another owner installs and schedules.
+    # The verifier accepts them; it does not register or schedule-check them.
+    external_tasks: tuple[str, ...] = ()
 
     def as_json(self) -> dict[str, object]:
-        return {
+        data: dict[str, object] = {
             "version": self.version,
             "namespace": self.namespace,
             "tasks": [task.as_json() for task in self.tasks],
         }
+        if self.external_tasks:
+            data["external_tasks"] = list(self.external_tasks)
+        return data
 
 
 @dataclass(frozen=True, slots=True)
@@ -198,7 +204,17 @@ def load_manifest(path: Path) -> TaskManifest:
                 ),
             )
         )
-    return TaskManifest(version=version, namespace=namespace, tasks=tuple(tasks))
+    external = _string_tuple(root, "external_tasks")
+    prefix = namespace.rstrip("\\").casefold() + "\\"
+    declared = {task.task_name.casefold() for task in tasks}
+    for name in external:
+        if not name.casefold().startswith(prefix):
+            raise ValueError(f"external task outside {namespace}: {name}")
+        if name.casefold() in declared:
+            raise ValueError(f"external task is also a manifest task: {name}")
+    return TaskManifest(
+        version=version, namespace=namespace, tasks=tuple(tasks), external_tasks=external
+    )
 
 
 def dump_manifest(manifest: TaskManifest) -> str:
@@ -518,6 +534,11 @@ def generated_inventory_markdown(manifest: TaskManifest) -> str:
             f"| `{task.task_name}` | {schedule_label(task.schedule)} | "
             f"`{task.xml}` | `{task.wrapper}` | Task Scheduler |"
         )
+    if manifest.external_tasks:
+        lines.extend(
+            ["", "Registered by another owner; accepted, not scheduled, by this manifest:", ""]
+        )
+        lines.extend(f"- `{name}`" for name in manifest.external_tasks)
     lines.extend(
         [
             "",

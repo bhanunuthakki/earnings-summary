@@ -458,5 +458,8 @@
     "months": []
    }
   }
+ ],
+ "external_tasks": [
+  "\\earnings-summary\\kernel_shadow_loop"
  ]
 }

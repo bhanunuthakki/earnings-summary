@@ -440,3 +440,19 @@ def test_validation_rejects_wrapper_without_standard_exit_tail(tmp_path: Path) -
     assert any(
         "wrapper does not end with standard 'endlocal & exit /b' exit tail" in err for err in errors
     )
+
+
+def test_external_tasks_name_the_kernel_shadow_loop_and_stay_in_namespace(tmp_path: Path) -> None:
+    manifest = load_manifest(CRON_DIR / "task_manifest.json")
+    kernel_xml = PROJECT_ROOT / "src/kernel/schedule/kernel_shadow_loop.task.xml"
+    assert manifest.external_tasks == (extract_xml_metadata(kernel_xml).task_name,)
+    assert validate_source_tree(manifest, cron_dir=CRON_DIR) == []
+
+    outside = tmp_path / "outside.json"
+    outside.write_text(
+        '{"version": 1, "namespace": "\\\\earnings-summary", "tasks": [],'
+        ' "external_tasks": ["\\\\other\\\\job"]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="external task outside"):
+        load_manifest(outside)
