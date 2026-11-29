@@ -129,8 +129,12 @@ def test_gate_requires_the_code_verdict_and_one_table_row(store: KernelStore) ->
 
     assert reasons(f"Growth was 8% [f:{fact_id}] and the rule [t:r] is met.") == []
     assert reasons(f"Growth was 8% [f:{fact_id}] and the rule [t:r] is broken.") == [
-        "verdict_mismatch: met"
+        "verdict_mismatch: met",
+        "verdict_not_stated: met",
     ]
+    # A sentence may cite the threshold alone, once the verdict is stated somewhere.
+    assert reasons("Watch Q4 growth against the threshold [t:r].") == ["verdict_not_stated: met"]
+    assert reasons("The rule [t:r] is met. Watch Q4 growth against the threshold [t:r].") == []
     assert reasons(f"It was 5 [p:{passage}].") == ["table_cell_ambiguous"]
     assert reasons(f"Revenue was 5 [p:{passage}].") == []
     assert reasons(f"Revenue was 6 [p:{passage}].") == ["figure_not_in_cited_source"]
@@ -233,7 +237,8 @@ def test_gate_requires_both_bases_when_both_were_judged(store: KernelStore) -> N
         == []
     )
     assert reasons("Excluding the charge the rule [t:r@ex_items] is broken.") == [
-        "verdict_mismatch: met"
+        "verdict_mismatch: met",
+        "verdict_not_stated: met",
     ]
 
 

@@ -13,8 +13,10 @@ Rules (spec P2, with one tightening):
 - A ``[p:]`` cite of a release table matches a cell, not the table text. When the number
   sits in more than one row, the sentence must name the row label
   (``table_cell_ambiguous`` otherwise).
-- A sentence that cites ``[t:<rule>]`` must state the verdict ``thesis.check`` stored for
-  that rule and quarter: ``met``, ``broken`` or ``cannot be judged`` (``verdict_mismatch``).
+- A sentence that cites ``[t:<rule>]`` and states a verdict must state the one ``thesis.check``
+  stored for that rule and quarter: ``met``, ``broken`` or ``cannot be judged``
+  (``verdict_mismatch``). Each cited rule has its verdict stated at least once
+  (``verdict_not_stated``); other sentences may cite the threshold alone.
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
@@ -39,7 +41,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import EX_ITEMS_BASIS, Rule, Thesis
 
-GATE_VERSION = "gate-v3"  # v3: table cells name their row; [t:] sentences state the code verdict
+GATE_VERSION = "gate-v4"  # v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
 _SCALE = {
     "thousand": 1e3,
@@ -189,12 +191,12 @@ _VERDICT_WORDS = {
 }
 
 
-def _verdict_states(sentence: str, status: str) -> bool:
-    """The sentence states ``status`` and no other verdict."""
+def _stated_verdicts(sentence: str) -> set[str]:
+    """The verdict words a sentence states ("not met" counts as its own claim)."""
     stated = {name for name, word in _VERDICT_WORDS.items() if word.search(sentence)}
     if re.search(r"\bnot met\b", sentence, re.IGNORECASE):
         stated.add("not_met")
-    return stated == {status}
+    return stated
 
 
 def _ids(body: str, kind: str) -> list[int]:
@@ -242,15 +244,16 @@ def check(
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
+    stated_rules: set[str] = set()
     for sentence in _sentences(body):
         cites = _CITE.findall(sentence)
+        stated = _stated_verdicts(sentence)
         for kind, i in cites:
-            if (
-                kind == "t"
-                and verdicts
-                and i in verdicts
-                and not _verdict_states(sentence, verdicts[i])
-            ):
+            if kind != "t" or not verdicts or i not in verdicts or not stated:
+                continue  # a sentence may cite a threshold without stating a verdict
+            if stated == {verdicts[i]}:
+                stated_rules.add(i)
+            else:
                 failures.append(
                     GateFailure(f"[t:{i}]", sentence, f"verdict_mismatch: {verdicts[i]}")
                 )
@@ -284,6 +287,11 @@ def check(
                 failures.append(
                     GateFailure(figure.text, sentence, reason or "figure_not_in_cited_source")
                 )
+    for rule_id in rule_ids:
+        if verdicts and rule_id in verdicts and rule_id not in stated_rules:
+            failures.append(
+                GateFailure(f"[t:{rule_id}]", "", f"verdict_not_stated: {verdicts[rule_id]}")
+            )
     fact_citations: list[dict[str, object]] = [
         {
             "cite": f"[f:{i}]",
