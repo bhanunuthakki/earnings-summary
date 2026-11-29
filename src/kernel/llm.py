@@ -24,7 +24,7 @@ from kernel.store import KernelStore
 
 MODEL = "claude-sonnet-5-5"  # legacy pin for purpose post_earnings_readout
 TRANSPORT = "subscription_cli"
-API_KEY_TRANSPORT = "api_key_cli"
+API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
 API_KEY_VAR = "CLAUDE_API_KEY"  # pragma: allowlist secret
 DROP_ENV: tuple[str, ...] = (
     "FMP_API_KEY",
