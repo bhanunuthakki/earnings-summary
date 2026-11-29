@@ -223,13 +223,14 @@ def ask(
 
 def score(answer: Answer, expect: Mapping[str, Any]) -> tuple[bool, str]:
     """Pass rule: a must-refuse question is refused; any other is answered through the gate
-    with a cite, states each expected value, and states the expected verdict word."""
+    with a cite (a fact, passage or rule), states each expected value, and states the expected
+    verdict word."""
     if expect.get("refuse"):
         ok = answer.status in {"no_evidence", "unknown_issuer"}
         return ok, "refused" if ok else f"should refuse, got {answer.status}"
     if answer.status != "answered":
         return False, answer.status
-    if not answer.citations:
+    if not answer.citations and "[t:" not in answer.body:  # a gated rule cite counts
         return False, "no cite"
     stated = [
         f for sentence in artifacts.sentences(answer.body) for f in artifacts.figures(sentence)
