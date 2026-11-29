@@ -226,3 +226,22 @@ def test_build_valuation_comparison_tolerates_legacy_etf_profile_field_evidence(
     assert by_t["AVDV"].distribution_yield_pct == pytest.approx(3.1)
     assert by_t["AVDV"].source == "issuer_factsheet"
     assert by_t["AVDV"].as_of == "2026-11-20"
+
+
+def test_fetch_index_valuations_defaults_state_root_from_db_env_and_is_wired_into_macro_cron(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import execution.fetch_index_valuations as cli
+
+    state_root = tmp_path / "scratch-state"
+    db_path = state_root / "data" / "portfolio.db"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("EARNINGS_SUMMARY_DB_PATH", str(db_path))
+    assert cli.default_state_root() == state_root.resolve()
+
+    repo_root = Path(__file__).resolve().parents[1]
+    bat = (repo_root / "cron" / "run_fetch_macro_series.bat").read_text(encoding="utf-8")
+    assert (
+        '"fetch-index-valuations" "market-data-refresh" execution\\fetch_index_valuations.py' in bat
+    )
+    assert "--full-book" in bat
