@@ -349,12 +349,14 @@ def compare(
     if manifest is not None:
         declared_names = {task.task_name.casefold() for task in manifest.tasks}
         namespace_prefixes = {manifest.namespace.rstrip("\\").casefold() + "\\"}
+        external_names = {name.casefold() for name in manifest.external_tasks}
     else:
+        external_names = set[str]()
         declared_names = {task.task_name.casefold() for task in xml_tasks}
         namespace_prefixes = {
             name.rpartition("\\")[0] + "\\" for name in declared_names if "\\" in name
         }
-    allowed_live_names = declared_names
+    allowed_live_names = declared_names | external_names
     if live is not None:
         report.extra.extend(
             sorted(

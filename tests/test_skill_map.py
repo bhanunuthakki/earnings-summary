@@ -204,7 +204,7 @@ def test_fails_on_orphan_handoff_missing_approval_missing_entrypoint_and_stale_m
 
 def test_check_baseline_reports_broken_skill_map_and_clean_generated_refs(tmp_path: Path) -> None:
     # Real repo check() must have zero errors mentioning skill-map.md or routes.md or skill graph.
-    real_report, _ = check_investing_skill.check(REPO_ROOT)
+    real_report = check_investing_skill.check(REPO_ROOT)
     assert isinstance(real_report["errors"], list)
     real_errors = [str(e) for e in cast("list[object]", real_report["errors"])]
     assert not any(
@@ -215,7 +215,7 @@ def test_check_baseline_reports_broken_skill_map_and_clean_generated_refs(tmp_pa
     # A broken skill map turns check() status invalid.
     _stage_clean_skill_repo(tmp_path)
     _add_specialist_skill(tmp_path, "unrouted-screen")
-    report, _ = check_investing_skill.check(tmp_path)
+    report = check_investing_skill.check(tmp_path)
     assert report["status"] == "invalid"
     assert isinstance(report["errors"], list)
     assert any("unrouted-screen" in str(e) for e in cast("list[object]", report["errors"]))

@@ -14,10 +14,8 @@ Do not load the generic Public Equity Investing plugin as a routine dependency.
 Read current source owners before executing a route. The installed skill points
 to its tracked source; procedure edits are read immediately, but its route map
 needs semantic review when an interface or owner changes. Run
-`python3 scripts/check_investing_skill.py --check` to detect source changes and
-broken references. The existing Monthly prompt architecture refresh job reviews
-that result and updates this project-owned skill. Hash drift prompts review; it
-does not approve a policy change. See [maintenance](references/routes.md#maintenance) and the monthly
+`python3 scripts/check_investing_skill.py` to find missing source references,
+broken links and a stale skill map. See [maintenance](references/routes.md#maintenance) and the monthly
 [assessment loop](references/assessment.md).
 
 ## Resolve the task and authority

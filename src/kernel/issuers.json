@@ -1,0 +1,11 @@
+{
+ "_doc": "Issuer facts legacy learned, ported as data. currency: the reporting currency for a table that states none (legacy src/sources/foreign_filers.py and sec_fpi_ingest._ISSUER_FALLBACK_CURRENCY). results_exhibit: a 6-K exhibit filename that holds quarterly results even when its text does not announce them (legacy sec_fpi_ingest._TICKER_EXHIBIT_HINT). thesis_file: the holdings file of another share class (legacy home_authority_registry ticker_aliases).",
+ "ASML": {"currency": "EUR", "results_exhibit": "financialstatements|pressrelease"},
+ "BHP": {"currency": "USD"},
+ "BN": {"currency": "USD", "results_exhibit": "(?:interimreport|bn-\\d{8})\\.htm$"},
+ "GOOGL": {"thesis_file": "GOOG"},
+ "NU": {"currency": "USD", "results_exhibit": "^nufs\\d.*_6k\\.htm$"},
+ "NVO": {"currency": "DKK", "results_exhibit": "^caq?\\d[\\dA-Za-z]*\\.htm$"},
+ "TSM": {"currency": "TWD", "results_exhibit": "^a20\\d{2}q[1-4]consolidatedreport.*\\.htm$"},
+ "WIX": {"currency": "USD", "results_exhibit": "^(?:first|second|third|fourth)quarter"}
+}
