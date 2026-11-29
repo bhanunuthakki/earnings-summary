@@ -8,8 +8,8 @@ each family, and the importer does not reimplement it:
 - Financial facts: the resolver's current selection (``canonical_fact_relation``).
   Rows that the resolver never captured stay candidates, because some of them repeat a
   selected key with a stale parser value.
-- KPI facts: the current ``kpi_fact_semantic_contexts`` status from atomic admission,
-  minus derived facts whose declared lineage fails the legacy derived-lineage check.
+- KPI facts: the current ``kpi_fact_semantic_contexts`` status from the Wave 1 atomic
+  admission (PR 1842), which every KPI writer, derived writers included, now uses.
 """
 
 from __future__ import annotations
@@ -159,31 +159,10 @@ def _financial_gate(conn: sqlite3.Connection, superseded: set[int]) -> dict[int,
     return gate
 
 
-def _invalid_derived_kpi_ids(conn: sqlite3.Connection) -> set[int]:
-    """Derived KPI facts whose declared lineage fails the legacy derived-source check.
-
-    The legacy graph check is not applied: it walks observation links, and most
-    admitted KPI facts never entered the observation plane.
-    """
-    from provenance import financial_fact_resolution as legacy_resolution
-    from provenance.semantic_disposition import semantic_quarantine_available
-    from sqlite_runtime import ensure_fact_capture_functions
-
-    if not semantic_quarantine_available(conn) or not _exists(conn, "v_kpi_facts_resolved_current"):
-        return set()  # pre-cutover schema: the legacy reader has no lineage check
-    ensure_fact_capture_functions(conn)
-    source_invalid = legacy_resolution._derived_source_quarantine_sql(  # pyright: ignore[reportPrivateUsage]
-        "fact", as_known=False
-    )
-    sql = f"SELECT fact.id FROM kpi_facts AS fact WHERE {source_invalid}"  # nosec B608 -- fixed legacy predicate
-    return {int(row[0]) for row in conn.execute(sql)}
-
-
 def _kpi_gate(
     conn: sqlite3.Connection, superseded: set[int], contexts: Mapping[int, sqlite3.Row]
 ) -> dict[int, str]:
-    """Reasons for current KPI facts outside last week's atomic semantic admission."""
-    invalid_derived = _invalid_derived_kpi_ids(conn)
+    """Reasons for current KPI facts outside the Wave 1 atomic semantic admission."""
     gate: dict[int, str] = {}
     for (legacy_id,) in conn.execute("SELECT id FROM kpi_facts"):
         legacy_id = int(legacy_id)
@@ -192,9 +171,8 @@ def _kpi_gate(
         context = contexts.get(legacy_id)
         status = str(context["status"]) if context is not None else None
         if status == "admitted":
-            if legacy_id in invalid_derived:
-                gate[legacy_id] = "derived_inputs_invalid"
-        elif status == "quarantined":
+            continue
+        if status == "quarantined":
             gate[legacy_id] = "semantic_quarantined"
         elif status == "legacy_unknown":
             gate[legacy_id] = "semantic_legacy_unknown"

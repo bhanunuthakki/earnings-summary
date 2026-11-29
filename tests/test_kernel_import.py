@@ -138,6 +138,7 @@ def test_financial_gate_keeps_the_resolver_selection(monkeypatch: pytest.MonkeyP
     conn.executemany(
         "INSERT INTO fact_observation_revisions VALUES ('financial_facts', ?)", [(1,), (2,)]
     )
+
     def selected(_conn: sqlite3.Connection, _table: str) -> set[int]:
         return {1}
 
