@@ -204,7 +204,7 @@ _sum_change = _expression(  # change in a sum of levels over a year, in the leve
 )
 
 
-def _ttm_window(level: Series, period_end: str) -> list[ResolvedFact] | None:
+def ttm_window(level: Series, period_end: str) -> list[ResolvedFact] | None:
     """The four adjacent fiscal quarters ending at ``period_end``, or None."""
     quarters = sorted(
         (fact for (_, kind), fact in level.items() if (kind or "").startswith("Q")),
@@ -223,7 +223,7 @@ def _ttm_fcf_margin(
     series: Sequence[Series], period_end: str, period_type: str | None
 ) -> tuple[float, Inputs] | str:
     """Trailing four quarters of (operating cash flow + capex) / revenue, as legacy did."""
-    operating, capex, revenue = (_ttm_window(part, period_end) for part in series)
+    operating, capex, revenue = (ttm_window(part, period_end) for part in series)
     if operating is None or capex is None or revenue is None:
         return "no_ttm_window"
     if any(float(fact.value or 0.0) > 0 for fact in capex):
@@ -238,6 +238,17 @@ def _ttm_fcf_margin(
         + [("revenue", f) for f in revenue]
     )
     return cash / total * 100.0, inputs
+
+
+def _ttm_sum(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    """The trailing four quarters of every input, added (free cash flow = OCF + capex)."""
+    windows = [ttm_window(part, period_end) for part in series]
+    if any(window is None for window in windows):
+        return "no_ttm_window"
+    used: Inputs = [(f"input{i}", f) for i, window in enumerate(windows) for f in window or []]
+    return sum(float(fact.value or 0.0) for _, fact in used), used
 
 
 FORMULAS: dict[str, Formula] = {
@@ -279,6 +290,12 @@ FORMULAS: dict[str, Formula] = {
         "percent",
         "trailing four quarters of (operating cash flow + capital expenditure) / revenue x 100",
         _ttm_fcf_margin,
+    ),
+    "ttm_free_cash_flow@1": Formula(
+        ("fin:net_cash_from_operating", "fin:capital_expenditure"),
+        CURRENCY,
+        "trailing four quarters of operating cash flow + capital expenditure",
+        _ttm_sum,
     ),
     "roe_ttm@1": Formula(
         ("fin:net_income", "fin:total_stockholders_equity"),

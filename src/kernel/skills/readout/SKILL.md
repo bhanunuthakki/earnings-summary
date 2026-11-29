@@ -118,4 +118,5 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 ## Evidence limits to state
 
 Say plainly when there is no dated consensus or saved pre-call bar (then no beat or miss
-claim), when Q&A coverage is partial, and when a valuation figure is not refreshed.
+claim) and when Q&A coverage is partial. Write nothing about valuation: code appends a
+dated Valuation section after the body.

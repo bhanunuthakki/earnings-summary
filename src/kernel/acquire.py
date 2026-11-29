@@ -3,7 +3,8 @@
 The caller names the source: a URL (an IR press release, slide deck or transcript), the
 issuer's SEC companyfacts snapshot, or its SEC earnings filings (``sec_filings``: 8-K item
 2.02 exhibits and quarter-end 6-Ks, discovered from the submissions index, with SEC's
-acceptance time as the arrival time). Other URL discovery is the skill's job.
+acceptance time as the arrival time), or its latest periodic reports (``sec_reports``: the
+primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction). Other URL discovery is the skill's job.
 The same bytes fetched twice give one document. A failed fetch is recorded on
 ``coverage`` with a reason, never as an empty document.
 """
@@ -34,6 +35,12 @@ SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 SEC_ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}/"
 EARNINGS_KIND = "sec_earnings_filing"
 OTHER_FILING_KIND = "sec_filing_other"  # kept (bytes and accession), never a readout source
+REPORT_KINDS = {
+    "10-K": "sec_annual_report",
+    "20-F": "sec_annual_report",
+    "40-F": "sec_annual_report",
+    "10-Q": "sec_quarterly_report",
+}
 # Wording that announces a quarter's results; a filing with none of it (an investor day,
 # a monthly revenue report) is kept as ``sec_filing_other``.
 RESULTS = re.compile(
@@ -256,6 +263,77 @@ def exhibit_urls(index_html: str) -> list[str]:
     return exhibits or main
 
 
+def _submissions(
+    store: KernelStore, ticker: str, period_end: str, kind: str, cik: str | None
+) -> tuple[str, dict[str, Any]] | Acquired:
+    """The issuer's SEC submissions index (and its fiscal year end), or a recorded failure."""
+    try:
+        cik = cik or cik_for(ticker)
+        if cik is None:
+            return _failed(store, ticker, period_end, kind, "cik_not_found")
+        loaded: object = json.loads(_get(SEC_SUBMISSIONS_URL.format(cik=f"{int(cik):010d}")))
+    except (requests.RequestException, ValueError) as error:
+        return _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
+    if not isinstance(loaded, dict):
+        return _failed(store, ticker, period_end, kind, "submissions_not_an_object")
+    submissions = cast(dict[str, Any], loaded)
+    if submissions.get("fiscalYearEnd"):
+        store.set_fiscal_year_end(store.ensure_issuer(ticker), str(submissions["fiscalYearEnd"]))
+    return cik, submissions
+
+
+def sec_reports(
+    store: KernelStore, *, ticker: str, today: dt.date, cik: str | None = None
+) -> list[Acquired]:
+    """``acquire.sec_reports``: the latest annual report and the latest 10-Q filed after it
+    (primary documents only), so research reads the issuer's own business, risk and MD&A text."""
+    loaded = _submissions(store, ticker, today.isoformat(), "sec_annual_report", cik)
+    if isinstance(loaded, Acquired):
+        return [loaded]
+    cik, submissions = loaded
+    recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
+    chosen: dict[str, int] = {}  # kind -> newest index (the index lists newest first)
+    for i, form in enumerate(recent.get("form", [])):
+        kind = REPORT_KINDS.get(form)
+        if kind and kind not in chosen and recent["primaryDocument"][i]:
+            chosen[kind] = i
+    annual = chosen.get("sec_annual_report")
+    if annual is not None and chosen.get("sec_quarterly_report", -1) > annual:
+        del chosen["sec_quarterly_report"]  # a 10-Q older than the annual report adds nothing
+    if not chosen:
+        return [
+            _failed(store, ticker, today.isoformat(), "sec_annual_report", "no_periodic_report")
+        ]
+    out: list[Acquired] = []
+    for kind, i in chosen.items():
+        accession = recent["accessionNumber"][i]
+        folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=accession.replace("-", ""))
+        url = folder + recent["primaryDocument"][i]
+        period_end = recent["reportDate"][i] or recent["filingDate"][i]
+        try:
+            content = _get(url)
+        except requests.RequestException as error:
+            out.append(
+                _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
+            )
+            continue
+        accepted = recent["acceptanceDateTime"][i].replace(".000Z", "+00:00").replace("Z", "+00:00")
+        out.append(
+            store_bytes(
+                store,
+                ticker=ticker,
+                source="sec_edgar",
+                kind=kind,
+                url=url,
+                content=content,
+                period_end=period_end,
+                filed_at=accepted,
+                accession=accession,
+            )
+        )
+    return out
+
+
 def sec_filings(
     store: KernelStore, *, ticker: str, since: str, cik: str | None = None
 ) -> list[Acquired]:
@@ -264,20 +342,10 @@ def sec_filings(
     A filing is kept whole or not at all, so a partial fetch is retried next run. Its kind
     is ``sec_earnings_filing`` only when a document in it announces quarterly results.
     """
-    try:
-        cik = cik or cik_for(ticker)
-        if cik is None:
-            return [_failed(store, ticker, since, EARNINGS_KIND, "cik_not_found")]
-        loaded: object = json.loads(_get(SEC_SUBMISSIONS_URL.format(cik=f"{int(cik):010d}")))
-    except (requests.RequestException, ValueError) as error:
-        return [
-            _failed(store, ticker, since, EARNINGS_KIND, f"fetch_failed:{type(error).__name__}")
-        ]
-    if not isinstance(loaded, dict):
-        return [_failed(store, ticker, since, EARNINGS_KIND, "submissions_not_an_object")]
-    submissions = cast(dict[str, Any], loaded)
-    if submissions.get("fiscalYearEnd"):
-        store.set_fiscal_year_end(store.ensure_issuer(ticker), str(submissions["fiscalYearEnd"]))
+    loaded = _submissions(store, ticker, since, EARNINGS_KIND, cik)
+    if isinstance(loaded, Acquired):
+        return [loaded]
+    cik, submissions = loaded
     out: list[Acquired] = []
     for filing in earnings_filings(submissions, since=since):
         if store.document_by_accession(filing.accession) is not None:
