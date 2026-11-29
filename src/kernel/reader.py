@@ -23,7 +23,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from kernel import commitments, facts, journal, loop, prebrief, roster, thesis
 from kernel.store import KernelStore
-from ui.controls import controls_css
+from ui.controls import controls_css, controls_js
 from ui.tokens import palette_css
 
 PORT = 7431
@@ -100,7 +100,8 @@ def _page(title: str, body: str) -> str:
         f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
         f"{_LOCAL_CSS}</style></head><body><header class='top'>"
         "<a href='/'>Today</a><a href='/a'>Ask history</a></header>"
-        f"<main><div class='k-doc'>{body}</div></main></body></html>"
+        f"<main><div class='k-doc'>{body}</div></main>"
+        f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
     )
 
 
