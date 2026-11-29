@@ -290,29 +290,39 @@ def curl_resolve_entries(url: str) -> list[str]:
     return entries
 
 
-def install_public_only_playwright_routing(context: Any, *, timeout_s: float) -> None:
+def install_public_only_playwright_routing(
+    context: Any,
+    *,
+    timeout_s: float,
+    allow_post_prefixes: tuple[str, ...] = (),
+) -> None:
     """Fulfil every browser request through the pinned transport.
 
     Chromium must also be launched with :data:`PLAYWRIGHT_NETWORK_LOCKDOWN_ARG`.
     The resolver rule makes direct browser network escape fail closed; this
-    route supplies approved GET/HEAD resources after public-IP validation.
+    route supplies approved GET/HEAD resources (plus optional explicitly
+    allowlisted public read-only POST RPC prefixes) after public-IP validation.
     """
+    post_headers = _BROWSER_FORWARD_HEADERS | {"content-type"}
 
     def _route_public_request(route: Any) -> None:
         request = route.request
         method = str(request.method).upper()
-        if method not in {"GET", "HEAD"}:
+        url = str(request.url)
+        post_allowed = method == "POST" and any(url.startswith(p) for p in allow_post_prefixes)
+        if method not in {"GET", "HEAD"} and not post_allowed:
             route.abort("blockedbyclient")
             return
-        url = str(request.url)
         try:
             ensure_safe_public_url(url)
+            allowed_headers = post_headers if post_allowed else _BROWSER_FORWARD_HEADERS
             headers = {
                 str(key): str(value)
                 for key, value in dict(request.headers).items()
-                if str(key).lower() in _BROWSER_FORWARD_HEADERS
+                if str(key).lower() in allowed_headers
             }
-            pinned_request = urllib.request.Request(url, headers=headers, method=method)
+            data = getattr(request, "post_data_buffer", None) if post_allowed else None
+            pinned_request = urllib.request.Request(url, data=data, headers=headers, method=method)
             with _build_browser_public_opener().open(
                 pinned_request,
                 timeout=min(max(timeout_s, 1.0), 15.0),
