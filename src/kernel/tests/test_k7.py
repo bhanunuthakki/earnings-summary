@@ -34,7 +34,7 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
     kernel.close()
 
 
-def _series(key: str, value: float | None, day: str, kind: str = "consensus") -> dict[str, Any]:
+def series_row(key: str, value: float | None, day: str, kind: str = "consensus") -> dict[str, Any]:
     return {
         "series_key": key,
         "ticker": "BOOK" if kind == "weight" else key.split(":")[1],
@@ -51,8 +51,10 @@ def _series(key: str, value: float | None, day: str, kind: str = "consensus") ->
 
 
 def test_series_are_append_only_and_cited_by_value(store: KernelStore) -> None:
-    (sid,) = store.add_series([_series("consensus:ACME:eps:2026-12-31", 5.25, "2026-11-20")])
-    assert store.add_series([_series("consensus:ACME:eps:2026-12-31", 5.25, "2026-11-20")]) == [sid]
+    (sid,) = store.add_series([series_row("consensus:ACME:eps:2026-12-31", 5.25, "2026-11-20")])
+    assert store.add_series([series_row("consensus:ACME:eps:2026-12-31", 5.25, "2026-11-20")]) == [
+        sid
+    ]
     with pytest.raises(Exception, match="append"):
         store.conn.execute("UPDATE series SET value = 1 WHERE id = ?", (sid,))
     ok, _ = artifacts.check(store, f"Consensus EPS for fiscal 2026 is $5.25 [s:{sid}].")
@@ -169,12 +171,12 @@ def test_book_cma_from_closes(store: KernelStore) -> None:
     for n in range(200):
         day = (dt.date(2026, 1, 1) + dt.timedelta(days=n)).isoformat()
         rows += [
-            _series("price:ACME", 100 * 1.001**n * (1.01 if n % 2 else 1.0), day, "price"),
-            _series("price:BETA", 50 * 0.999**n * (1.0 if n % 3 else 1.02), day, "price"),
+            series_row("price:ACME", 100 * 1.001**n * (1.01 if n % 2 else 1.0), day, "price"),
+            series_row("price:BETA", 50 * 0.999**n * (1.0 if n % 3 else 1.02), day, "price"),
         ]
     rows += [
-        _series("weight:ACME", 0.6, "2026-07-01", "weight"),
-        _series("weight:BETA", 0.4, "2026-07-01", "weight"),
+        series_row("weight:ACME", 0.6, "2026-07-01", "weight"),
+        series_row("weight:BETA", 0.4, "2026-07-01", "weight"),
     ]
     store.add_series(rows)
     out = portfolio.book_cma(store, on="2026-07-19", n_paths=2000)
@@ -185,7 +187,7 @@ def test_book_cma_from_closes(store: KernelStore) -> None:
 
 
 def test_portfolio_ask_and_a_follow_up_turn(store: KernelStore) -> None:
-    (sid,) = store.add_series([_series("weight:ACME", 0.13, "2026-11-27", "weight")])
+    (sid,) = store.add_series([series_row("weight:ACME", 0.13, "2026-11-27", "weight")])
     seen: list[str] = []
 
     def writer(prompt: str) -> str:
@@ -294,7 +296,7 @@ def test_a_later_close_replaces_the_intraday_quote(store: KernelStore) -> None:
     assert (last["observed_on"], last["value"]) == ("2026-11-27", 101.5)
 
 
-def _seedable(store: KernelStore, ticker: str, issuer_id: int, operating: float) -> None:
+def seedable(store: KernelStore, ticker: str, issuer_id: int, operating: float) -> None:
     store.begin()
     if issuer_id != 1:
         store.insert_rows("issuers", [{"id": issuer_id, "ticker": ticker}])
@@ -346,7 +348,9 @@ def _seedable(store: KernelStore, ticker: str, issuer_id: int, operating: float)
             if value is not None
         ],
     )
-    store.add_series([{**_series(f"price:{ticker}", 60.0, "2026-11-19", "price"), "unit": "USD"}])
+    store.add_series(
+        [{**series_row(f"price:{ticker}", 60.0, "2026-11-19", "price"), "unit": "USD"}]
+    )
     store.commit()
 
 
@@ -357,7 +361,7 @@ def test_a_new_dcf_is_seeded_from_reported_facts_and_labels_assumptions(
         dcf.edit(store, "ACME", {}, on="2026-11-20")
     with pytest.raises(dcf.DcfError, match="stored price"):
         dcf.new(store, "ACME", on="2026-11-20")
-    _seedable(store, "ACME", 1, 2_400e6)
+    seedable(store, "ACME", 1, 2_400e6)
     seen = dcf.new(store, "ACME", on="2026-11-20", preview=True)
     assert isinstance(seen, dict)
     inputs, source = seen["inputs"], seen["source"]
@@ -393,7 +397,7 @@ def test_a_new_dcf_is_seeded_from_reported_facts_and_labels_assumptions(
 
 
 def test_an_operating_loss_seeds_a_negative_margin(store: KernelStore) -> None:
-    _seedable(store, "LOSS", 2, -1_800e6)
+    seedable(store, "LOSS", 2, -1_800e6)
     seen = dcf.new(store, "LOSS", on="2026-11-20", preview=True)
     assert isinstance(seen, dict)
     assert seen["inputs"]["near_op_margin"] == pytest.approx(-0.1)  # -15% + 5% compensation

@@ -24,7 +24,9 @@ from kernel import (
     calc,
     commitments,
     dcf,
+    dcf_assume,
     dcf_legacy,
+    dcf_sheets,
     extract,
     facts,
     journal,
@@ -190,10 +192,25 @@ def _command(argv: list[str] | None) -> int:
         "dcf", help="dated DCF runs: show, new, edit, refresh, sheets, legacy"
     )
     model.add_argument(
-        "verb", choices=["show", "new", "edit", "refresh", "export", "import", "legacy"]
+        "verb",
+        choices=[
+            "show",
+            "new",
+            "edit",
+            "refresh",
+            "rebuild",
+            "export",
+            "import",
+            "legacy",
+            "import-all",
+            "push",
+            "pull",
+            "assume",
+        ],
     )
     model.add_argument("--db", type=Path, required=True)
-    model.add_argument("--ticker", required=True)
+    model.add_argument("--ticker", default="", help="the issuer (all verbs but import-all)")
+    model.add_argument("--share-with", help="push: the owner's Google account for a new Sheet")
     model.add_argument(
         "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
     )
@@ -201,7 +218,9 @@ def _command(argv: list[str] | None) -> int:
     model.add_argument("--path", type=Path, help="export/import: the workbook")
     model.add_argument("--legacy-db", type=Path, help="legacy: database, read-only")
     model.add_argument("--run-id", type=int, help="legacy: the dcf_runs id")
-    model.add_argument("--workbook", type=Path, help="legacy: the run's FCFF workbook")
+    model.add_argument(
+        "--workbook", type=Path, help="legacy: the run's FCFF workbook; import-all: their folder"
+    )
     model.add_argument("--as-of", default=None, help="the run date, YYYY-MM-DD (default today)")
     book = commands.add_parser("portfolio", help="book weights and posture (never market values)")
     book.add_argument("verb", choices=["sync", "show", "cma-export"])
@@ -720,6 +739,27 @@ def _valuation_command(args: argparse.Namespace) -> int:
             return 0
         day = _day(args.as_of).isoformat()
         ticker = args.ticker.upper()
+        if args.verb == "import-all":
+            legacy = legacy_sync.open_legacy_read_only(args.legacy_db)
+            report = dcf_legacy.import_all(store, legacy, args.workbook, on=day)
+            print(json.dumps(report, indent=2))
+            return 0
+        if not ticker:
+            print("kernel: dcf needs --ticker", file=sys.stderr)
+            return 2
+        if args.verb in {"push", "pull"}:
+            client = dcf_sheets.drive()
+            if args.verb == "push":
+                print(
+                    json.dumps(dcf_sheets.push(store, ticker, client, share_with=args.share_with))
+                )
+                return 0
+            row = dcf_sheets.pull(store, ticker, client, on=day)
+            print(json.dumps(dcf.as_dict(row), indent=2, default=str))
+            return 0
+        if args.verb == "assume":
+            print(json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2))
+            return 0
         if args.verb == "legacy":
             run = legacy_sync.legacy_dcf_run(
                 legacy_sync.open_legacy_read_only(args.legacy_db), args.run_id
@@ -729,9 +769,9 @@ def _valuation_command(args: argparse.Namespace) -> int:
                 return 1
             print(json.dumps(dcf_legacy.parity(store, run, args.workbook, on=day), indent=2))
             return 0
-        if args.verb in {"new", "edit"}:
+        if args.verb in {"new", "edit", "rebuild"}:
             changes = dict(c.split("=", 1) for c in args.changes)
-            start = dcf.new if args.verb == "new" else dcf.edit
+            start = {"new": dcf.new, "edit": dcf.edit, "rebuild": dcf.rebuild}[args.verb]
             got = start(store, ticker, changes, on=day, preview=args.preview)
             if isinstance(got, dict):
                 print(
