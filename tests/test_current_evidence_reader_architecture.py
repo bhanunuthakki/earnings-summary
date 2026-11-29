@@ -9,6 +9,9 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_ROOTS = (PROJECT_ROOT / "src", PROJECT_ROOT / "execution")
+# The kernel (src/kernel) is independent of legacy and enforces its own SQL boundary
+# in src/kernel/tests; these legacy scanners skip it.
+KERNEL = PROJECT_ROOT / "src" / "kernel"
 _RAW_RELATION = re.compile(r"\b(?:FROM|JOIN)\s+(?:transcripts|filing_sections)\b", re.IGNORECASE)
 
 # This exact inventory is migration debt, not an approved extension surface.
@@ -32,9 +35,6 @@ AUDITED_RAW_RELATION_READS = {
     "execution/scan_ir_transcripts.py": 1,
     "src/compute/transcript_ingest.py": 2,
     "src/filings/section_items.py": 1,
-    # Read-only kernel importer: copies every transcript turn, superseded ones
-    # included, and records each turn's `current` flag on the kernel passage.
-    "src/kernel/legacy_import.py": 1,
     "src/pipeline/commitment_scan_receipts.py": 1,
     "src/pipeline/quarterly_refresh.py": 3,
     "src/pipeline/transcript_acquisition.py": 1,
@@ -60,6 +60,7 @@ def test_current_evidence_readers_use_the_selection_boundary() -> None:
         path.relative_to(PROJECT_ROOT).as_posix()
         for root in PRODUCTION_ROOTS
         for path in root.rglob("*.py")
+        if not path.is_relative_to(KERNEL)
         for _ in range(_raw_relation_reads(path))
     )
     assert dict(actual) == AUDITED_RAW_RELATION_READS

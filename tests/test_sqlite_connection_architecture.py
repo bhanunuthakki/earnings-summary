@@ -8,6 +8,9 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_ROOTS = (PROJECT_ROOT / "src", PROJECT_ROOT / "execution")
+# The kernel (src/kernel) is independent of legacy and enforces its own SQL boundary
+# in src/kernel/tests; these legacy scanners skip it.
+KERNEL = PROJECT_ROOT / "src" / "kernel"
 INVESTOR_GRADE_CORE_ROOTS = (
     PROJECT_ROOT / "src" / "provenance",
     PROJECT_ROOT / "src" / "search",
@@ -71,9 +74,6 @@ INTENTIONAL_DIRECT_SQLITE_CONNECT_CALLS = {
     "execution/reconcile_issuer_document_coverage.py": 1,
     # Promoted from scratch/: opens explicit --db read-only before registry seeding.
     "execution/seed_kpi_registry.py": 3,
-    # The kernel owns its own single-writer database (AGENTS.md kernel rebuild);
-    # create and open use URI mode so the importer can ATTACH the legacy file read-only.
-    "src/kernel/store.py": 2,
 }
 SQLITE_RUNTIME_CALLS = 2
 
@@ -108,6 +108,7 @@ def test_only_the_central_runtime_owns_raw_sqlite_connections() -> None:
         path.relative_to(PROJECT_ROOT).as_posix()
         for root in PRODUCTION_ROOTS
         for path in root.rglob("*.py")
+        if not path.is_relative_to(KERNEL)
         for _ in range(_direct_sqlite_connect_calls(path))
     )
     assert dict(actual) == INTENTIONAL_DIRECT_SQLITE_CONNECT_CALLS
