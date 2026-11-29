@@ -52,13 +52,13 @@ def test_lexical_only_needs_no_vector_or_promotion_table(coordinates: sqlite3.Co
 
 
 def test_default_semantic_does_not_fall_back(coordinates: sqlite3.Connection) -> None:
-    with pytest.raises(ResearchSnapshotPlanError, match="vector_projection_seal"):
-        select_retrieval_coordinates(coordinates, "corpus", CUTOFF)
+    with pytest.raises(ResearchSnapshotPlanError, match="semantic_vector_projection_retired"):
+        select_retrieval_coordinates(coordinates, "corpus", CUTOFF, projection_mode="semantic")
 
 
 def test_projection_mode_is_explicit_and_typed() -> None:
     request = ResearchSnapshotPopulationRequest(cutoff_at=CUTOFF, operation_recorded_at=CUTOFF)
-    assert request.projection_mode == "semantic"
+    assert request.projection_mode == "lexical_only"
     with pytest.raises(ValidationError):
         ResearchSnapshotPopulationRequest.model_validate(
             {"cutoff_at": CUTOFF, "recorded_at": CUTOFF, "projection_mode": "automatic"}
@@ -194,11 +194,9 @@ def test_modes_have_distinct_identity_preserving_semantic_id(
         return "lexical", "vector", "promotion"
 
     monkeypatch.setattr(population, "select_retrieval_coordinates", semantic)
-    default = population.assemble_research_snapshot_request(population_control, "issuer", CUTOFF)
     explicit = population.assemble_research_snapshot_request(
         population_control, "issuer", CUTOFF, projection_mode="semantic"
     )
-    assert default == explicit
     legacy_payload = {
         "canonical_fact_projection_run_id": "corpus",
         "canonical_fact_resolution_snapshot_id": "corpus",
@@ -209,10 +207,10 @@ def test_modes_have_distinct_identity_preserving_semantic_id(
         "processing_snapshot_id": "processing",
         "source_fact_publication_ids": ["issuer"],
     }
-    assert default.research_snapshot_id == "research-snapshot:" + digest_text(
+    assert explicit.research_snapshot_id == "research-snapshot:" + digest_text(
         canonical_json(legacy_payload)
     )
-    assert lexical.research_snapshot_id != default.research_snapshot_id
+    assert lexical.research_snapshot_id != explicit.research_snapshot_id
     assert lexical.corpus_bundles[0].vector_index_run_id is None
     assert lexical.corpus_bundles[0].embedding_promotion_id is None
 

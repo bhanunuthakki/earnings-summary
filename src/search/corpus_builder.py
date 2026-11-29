@@ -44,10 +44,6 @@ from provenance.fulltext_extractor_identity import (
     resolve_fulltext_extractor_identity,
     select_approved_fulltext_run,
 )
-from provenance.image_ocr_extraction import (
-    IMAGE_OCR_EXTRACTOR_CODE_VERSION,
-    IMAGE_OCR_EXTRACTOR_NAME,
-)
 from provenance.reporting_document_scope import (
     REPORTING_DOCUMENT_SELECTION_POLICY,
     ReportingDocumentDecision,
@@ -712,19 +708,12 @@ def _document_extraction_complete(
     source_ref = str(row[0])
     media_type = str(row[1])
     fulltext_identity = resolve_fulltext_extractor_identity(source_ref, media_type)
-    accepted_image_node_ids = _accepted_current_image_ocr_node_ids(
-        conn,
-        document_version_id,
-        media_type=media_type,
-        observed_through=observed_through,
-    )
     if fulltext_identity != PDF_FULLTEXT_EXTRACTOR:
         return _has_approved_substantive_extraction(
             conn,
             document_version_id,
             extractor_names,
             fulltext_identity=fulltext_identity,
-            accepted_image_node_ids=accepted_image_node_ids,
             observed_through=observed_through,
         )
     if (
@@ -806,7 +795,6 @@ def _has_approved_substantive_extraction(
     extractor_names: tuple[str, ...],
     *,
     fulltext_identity: FulltextExtractorIdentity,
-    accepted_image_node_ids: frozenset[str],
     observed_through: datetime,
 ) -> bool:
     selected_run_id = select_approved_fulltext_run(
@@ -837,12 +825,7 @@ def _has_approved_substantive_extraction(
         ),
     ).fetchall()
     for row in rows:
-        node_id = str(row[0])
         extractor_name = str(row[1])
-        if extractor_name == IMAGE_OCR_EXTRACTOR_NAME:
-            if node_id in accepted_image_node_ids:
-                return True
-            continue
         if extractor_name == "governed-pdf-ocr":
             continue
         if extractor_name != FULLTEXT_EXTRACTOR_NAME:
@@ -854,74 +837,6 @@ def _has_approved_substantive_extraction(
         if receipt is not None and archive_receipt_has_substantive_kinds(receipt):
             return True
     return False
-
-
-def _accepted_current_image_ocr_node_ids(
-    conn: sqlite3.Connection,
-    document_version_id: str,
-    *,
-    media_type: str,
-    observed_through: datetime,
-) -> frozenset[str]:
-    if media_type.lower() not in {"image/jpeg", "image/png"}:
-        return frozenset()
-    required_tables = (
-        "image_ocr_assessments",
-        "image_ocr_extraction_governance",
-        "image_ocr_results",
-    )
-    existing = {
-        str(row[0])
-        for row in conn.execute(
-            "SELECT name FROM sqlite_master WHERE type = 'table' AND name IN (?, ?, ?)",
-            required_tables,
-        ).fetchall()
-    }
-    if existing != set(required_tables):
-        return frozenset()
-    assessment = conn.execute(
-        "SELECT assessment_id, outcome FROM image_ocr_assessments "
-        "WHERE document_version_id = ? "
-        "AND datetime(assessed_at)<=datetime(?) "
-        "ORDER BY assessed_at DESC, assessment_id DESC LIMIT 1",
-        (document_version_id, _db_clock(observed_through)),
-    ).fetchone()
-    if assessment is None or str(assessment[1]) != "ocr_required":
-        return frozenset()
-    rows = conn.execute(
-        "SELECT result.node_id FROM image_ocr_results AS result "
-        "JOIN image_ocr_extraction_governance AS governance "
-        "ON governance.extraction_run_id = result.extraction_run_id "
-        "JOIN image_ocr_assessments AS current_assessment "
-        "ON current_assessment.assessment_id = governance.assessment_id "
-        "JOIN evidence_extraction_runs AS run "
-        "ON run.extraction_run_id = result.extraction_run_id "
-        "JOIN evidence_nodes AS node ON node.node_id = result.node_id "
-        "WHERE current_assessment.assessment_id = ? "
-        "AND result.outcome = 'accepted' AND result.node_id IS NOT NULL "
-        "AND run.outcome = 'succeeded' "
-        "AND datetime(governance.recorded_at)<=datetime(?) "
-        "AND datetime(result.recorded_at)<=datetime(?) "
-        "AND datetime(run.completed_at)<=datetime(?) "
-        "AND datetime(node.recorded_at)<=datetime(?) "
-        "AND run.document_version_id = current_assessment.document_version_id "
-        "AND run.input_sha256 = current_assessment.input_sha256 "
-        "AND run.extractor_name = ? AND run.extractor_code_version = ? "
-        "AND run.extractor_config_sha256 = governance.extractor_config_sha256",
-        (
-            str(assessment[0]),
-            _db_clock(observed_through),
-            _db_clock(observed_through),
-            _db_clock(observed_through),
-            _db_clock(observed_through),
-            IMAGE_OCR_EXTRACTOR_NAME,
-            IMAGE_OCR_EXTRACTOR_CODE_VERSION,
-        ),
-    ).fetchall()
-    node_ids = frozenset(str(row[0]) for row in rows)
-    if len(node_ids) > 1:
-        raise ValueError("current image OCR assessment has multiple accepted governed results")
-    return node_ids
 
 
 def _human_nonsemantic_assessment(
@@ -1327,18 +1242,8 @@ def _selected_substantive_nodes(
                 raw_rows.sort(
                     key=lambda item: (str(item[10]), int(cast(int, item[11])), str(item[0]))
                 )
-        accepted_image_node_ids = _accepted_current_image_ocr_node_ids(
-            conn,
-            document_version_id,
-            media_type=str(media_row[1]),
-            observed_through=observed_through,
-        )
         selected_nodes = _canonical_non_pdf_nodes(
-            _authoritative_non_pdf_rows(
-                raw_rows,
-                selected_run_id,
-                accepted_image_node_ids=accepted_image_node_ids,
-            )
+            _authoritative_non_pdf_rows(raw_rows, selected_run_id)
         )
         if (
             rehydrate_archived
@@ -1437,8 +1342,6 @@ def _selected_substantive_nodes(
 def _authoritative_non_pdf_rows(
     raw_rows: Sequence[sqlite3.Row | tuple[object, ...]],
     selected_run_id: str | None,
-    *,
-    accepted_image_node_ids: frozenset[str],
 ) -> tuple[sqlite3.Row | tuple[object, ...], ...]:
     """Keep only the exact deliberately promoted full-text identity.
 
@@ -1453,11 +1356,9 @@ def _authoritative_non_pdf_rows(
         for row in raw_rows
         if (
             (str(row[5]) == FULLTEXT_EXTRACTOR_NAME and str(row[9]) == selected_run_id)
-            or (str(row[5]) == IMAGE_OCR_EXTRACTOR_NAME and str(row[0]) in accepted_image_node_ids)
             or str(row[5])
             not in {
                 FULLTEXT_EXTRACTOR_NAME,
-                IMAGE_OCR_EXTRACTOR_NAME,
                 "governed-pdf-ocr",
             }
         )

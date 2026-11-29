@@ -37,7 +37,6 @@ from provenance.research_snapshot import (
 )
 from runtime.deterministic import as_utc as _utc
 from runtime.deterministic import content_sha256 as _digest
-from search.embedding_promotion import PURPOSE
 
 _REPORTING_FAMILIES = (
     "annual_securities_report",
@@ -64,7 +63,7 @@ class ResearchSnapshotPopulationRequest(_FrozenModel):
         validation_alias=AliasChoices("operation_recorded_at", "recorded_at")
     )
     issuer_ids: tuple[str, ...] = ()
-    projection_mode: ProjectionMode = "semantic"
+    projection_mode: ProjectionMode = "lexical_only"
     source_publication_reference_clock: SourcePublicationReferenceClock = "cutoff_v1"
     apply: bool = False
     input_commitment_sha256: str | None = None
@@ -112,7 +111,7 @@ class IssuerResearchSnapshotStatus(_FrozenModel):
 
 class ResearchSnapshotPopulationResult(_FrozenModel):
     mode: Literal["dry_run", "apply"]
-    projection_mode: ProjectionMode = "semantic"
+    projection_mode: ProjectionMode = "lexical_only"
     issuer_count: int
     ready_issuer_count: int
     blocked_issuer_count: int
@@ -380,7 +379,7 @@ def assemble_research_snapshot_request(
     cutoff_at: datetime,
     *,
     observed_through: datetime | None = None,
-    projection_mode: ProjectionMode = "semantic",
+    projection_mode: ProjectionMode = "lexical_only",
     analysis_scope: AnalysisEvidenceScope | None = None,
     source_publication_reference_clock: SourcePublicationReferenceClock = "cutoff_v1",
 ) -> ResearchSnapshotRequest:
@@ -551,7 +550,6 @@ def _require_schema(conn: sqlite3.Connection) -> None:
         "search_corpus_manifest_seals",
         "search_corpus_manifests",
         "search_corpus_document_memberships",
-        "search_embedding_model_promotions",
         "search_manifest_source_inventories",
         "search_projection_seals",
         "source_fact_publications",
@@ -817,7 +815,7 @@ def select_retrieval_coordinates(
     cutoff: datetime,
     *,
     observed_through: datetime | None = None,
-    projection_mode: ProjectionMode = "semantic",
+    projection_mode: ProjectionMode = "lexical_only",
 ) -> tuple[str, str | None, str | None]:
     observed = cutoff if observed_through is None else _utc(observed_through)
     by_kind: dict[str, list[sqlite3.Row]] = {}
@@ -829,51 +827,11 @@ def select_retrieval_coordinates(
     ):
         by_kind.setdefault(str(row["index_kind"]), []).append(row)
     lexical_rows = by_kind.get("lexical", [])
-    vector_rows = by_kind.get("vector", [])
     if not lexical_rows:
         raise ResearchSnapshotPlanError("lexical_projection_seal_missing_or_ambiguous")
     if projection_mode == "lexical_only":
         return str(lexical_rows[0]["index_run_id"]), None, None
-    if not vector_rows:
-        raise ResearchSnapshotPlanError("vector_projection_seal_missing_or_ambiguous")
-    lexical = lexical_rows[0]
-    vector = vector_rows[0]
-    if (
-        vector["provider"] is None
-        or vector["model"] is None
-        or vector["dimensions"] is None
-        or vector["runtime_artifact_sha256"] is None
-    ):
-        raise ResearchSnapshotPlanError("vector_runtime_coordinate_missing")
-    promotions = conn.execute(
-        "SELECT promotion_id FROM search_embedding_model_promotions "
-        "WHERE purpose=? AND provider=? AND model=? AND dimensions=? "
-        "AND runtime_artifact_sha256=? "
-        "AND datetime(approved_at)<=datetime(?) "
-        "AND datetime(knowledge_at)<=datetime(?) "
-        "AND datetime(recorded_at)<=datetime(?) "
-        "AND NOT EXISTS (SELECT 1 FROM search_embedding_model_promotions newer "
-        "WHERE newer.purpose=search_embedding_model_promotions.purpose "
-        "AND newer.revision>search_embedding_model_promotions.revision "
-        "AND datetime(newer.knowledge_at)<=datetime(?) "
-        "AND datetime(newer.recorded_at)<=datetime(?)) "
-        "ORDER BY revision DESC,promotion_id",
-        (
-            PURPOSE,
-            str(vector["provider"]),
-            str(vector["model"]),
-            int(vector["dimensions"]),
-            str(vector["runtime_artifact_sha256"]),
-            _db_time(cutoff),
-            _db_time(cutoff),
-            _db_time(observed),
-            _db_time(cutoff),
-            _db_time(observed),
-        ),
-    ).fetchall()
-    if len(promotions) != 1:
-        raise ResearchSnapshotPlanError("embedding_model_not_uniquely_promoted")
-    return str(lexical["index_run_id"]), str(vector["index_run_id"]), str(promotions[0][0])
+    raise ResearchSnapshotPlanError("semantic_vector_projection_retired")
 
 
 def _ontology_coordinate(
@@ -1085,11 +1043,6 @@ def _request_input_manifest(
         for coordinate in (bundle.lexical_index_run_id, bundle.vector_index_run_id)
         if coordinate is not None
     )
-    promotion_ids = tuple(
-        bundle.embedding_promotion_id
-        for bundle in request.corpus_bundles
-        if bundle.embedding_promotion_id is not None
-    )
     publication_ids = request.source_fact_publication_ids
     obligation_ids = request.research_universe.source_obligation_revision_ids
     return {
@@ -1199,12 +1152,6 @@ def _request_input_manifest(
                 "WHERE manifest_id IN (SELECT value FROM json_each(?))",
                 manifest_ids,
             ),
-            "search_embedding_model_promotions": _rows_for_values(
-                conn,
-                "SELECT * FROM search_embedding_model_promotions "
-                "WHERE promotion_id IN (SELECT value FROM json_each(?))",
-                promotion_ids,
-            ),
             "search_manifest_source_inventories": _rows_for_values(
                 conn,
                 "SELECT * FROM search_manifest_source_inventories "
@@ -1245,7 +1192,7 @@ def _population_input_commitment(
     selected_issuer_ids: tuple[str, ...],
     issuer_inputs: list[dict[str, object]],
     *,
-    projection_mode: ProjectionMode = "semantic",
+    projection_mode: ProjectionMode = "lexical_only",
     analysis_scope: AnalysisEvidenceScope | None = None,
     source_publication_reference_clock: SourcePublicationReferenceClock = "cutoff_v1",
 ) -> str:

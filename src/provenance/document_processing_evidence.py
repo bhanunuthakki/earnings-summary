@@ -48,7 +48,6 @@ DocumentProcessingLane = Literal[
     "pdf_text",
     "pdf_ocr",
     "pdf_table",
-    "image_ocr",
     "pptx_slides",
     "pptx_charts",
     "pptx_tables",
@@ -63,7 +62,6 @@ SealableDocumentProcessingLane = Literal[
     "pdf_text",
     "pdf_ocr",
     "pdf_table",
-    "image_ocr",
     "pptx_slides",
     "pptx_charts",
     "pptx_tables",
@@ -1343,64 +1341,60 @@ def _assessment_scope(assessment: dict[str, object]) -> dict[str, object]:
 def _ocr_derived(
     conn: sqlite3.Connection,
     document: dict[str, object],
-    lane: Literal["pdf_ocr", "image_ocr"],
+    lane: Literal["pdf_ocr"],
     cutoff_at: datetime,
     pinned_run_id: str | None,
     pinned_assessment_id: str | None,
 ) -> _Derived:
-    is_pdf = lane == "pdf_ocr"
-    if is_pdf:
-        assessments = _rows(
-            conn,
-            "SELECT assessment_id,outcome FROM ocr_document_assessments "
-            "WHERE document_version_id=? AND datetime(assessed_at)<=datetime(?) "
-            "AND (? IS NULL OR assessment_id=?) ORDER BY assessed_at,assessment_id",
-            (
-                _require_text(document, "document_version_id"),
-                _iso(cutoff_at),
-                pinned_assessment_id,
-                pinned_assessment_id,
+    assessments = _rows(
+        conn,
+        "SELECT assessment_id,outcome FROM ocr_document_assessments "
+        "WHERE document_version_id=? AND datetime(assessed_at)<=datetime(?) "
+        "AND (? IS NULL OR assessment_id=?) ORDER BY assessed_at,assessment_id",
+        (
+            _require_text(document, "document_version_id"),
+            _iso(cutoff_at),
+            pinned_assessment_id,
+            pinned_assessment_id,
+        ),
+    )
+    if len(assessments) == 1 and assessments[0]["outcome"] == "native_sufficient":
+        assessment_id = _require_text(assessments[0], "assessment_id")
+        assessment = _pdf_native_assessment(
+            conn, _require_text(document, "document_version_id"), cutoff_at, assessment_id
+        )
+        if _require_sha(assessment, "input_sha256") != _require_sha(document, "blob_sha256"):
+            raise DocumentProcessingEvidenceIntegrityError("pdf_preflight_input_mismatch")
+        preflight = _pdf_preflight(conn, assessment, cutoff_at)
+        if any(_require_int(page, "requires_ocr") != 0 for page in preflight):
+            raise DocumentProcessingEvidenceIntegrityError("pdf_native_preflight_requires_ocr")
+        native = _node_derived(conn, document, "pdf_text", cutoff_at, pinned_run_id, assessment_id)
+        scope: dict[str, object] = dict(_JSON_OBJECT.validate_json(native.native_scope_json))
+        scope["ocr_decision"] = {
+            "profile": "native-sufficient-no-ocr-required/v1",
+            "outcome": "no_ocr_required",
+            "ocr_performed": False,
+            "preflight": [_scope_row(page) for page in preflight],
+        }
+        return replace(
+            native,
+            lane=lane,
+            native_scope_json=_canonical_json(scope),
+            knowledge_at=max(
+                native.knowledge_at,
+                _datetime(assessment["assessed_at"], "assessment.assessed_at"),
             ),
         )
-        if len(assessments) == 1 and assessments[0]["outcome"] == "native_sufficient":
-            assessment_id = _require_text(assessments[0], "assessment_id")
-            assessment = _pdf_native_assessment(
-                conn, _require_text(document, "document_version_id"), cutoff_at, assessment_id
-            )
-            if _require_sha(assessment, "input_sha256") != _require_sha(document, "blob_sha256"):
-                raise DocumentProcessingEvidenceIntegrityError("pdf_preflight_input_mismatch")
-            preflight = _pdf_preflight(conn, assessment, cutoff_at)
-            if any(_require_int(page, "requires_ocr") != 0 for page in preflight):
-                raise DocumentProcessingEvidenceIntegrityError("pdf_native_preflight_requires_ocr")
-            native = _node_derived(
-                conn, document, "pdf_text", cutoff_at, pinned_run_id, assessment_id
-            )
-            scope: dict[str, object] = dict(_JSON_OBJECT.validate_json(native.native_scope_json))
-            scope["ocr_decision"] = {
-                "profile": "native-sufficient-no-ocr-required/v1",
-                "outcome": "no_ocr_required",
-                "ocr_performed": False,
-                "preflight": [_scope_row(page) for page in preflight],
-            }
-            return replace(
-                native,
-                lane=lane,
-                native_scope_json=_canonical_json(scope),
-                knowledge_at=max(
-                    native.knowledge_at,
-                    _datetime(assessment["assessed_at"], "assessment.assessed_at"),
-                ),
-            )
     run = _run(
         conn,
         _require_text(document, "document_version_id"),
         cutoff_at,
-        extractor_name=("governed-pdf-ocr" if is_pdf else "governed-image-ocr"),
+        extractor_name="governed-pdf-ocr",
         pinned_run_id=pinned_run_id,
     )
-    governance_table = "ocr_extraction_governance" if is_pdf else "image_ocr_extraction_governance"
-    assessment_table = "ocr_document_assessments" if is_pdf else "image_ocr_assessments"
-    result_table = "ocr_page_results" if is_pdf else "image_ocr_results"
+    governance_table = "ocr_extraction_governance"
+    assessment_table = "ocr_document_assessments"
+    result_table = "ocr_page_results"
     governance = _one(
         conn,
         f"SELECT * FROM {governance_table} WHERE extraction_run_id=?",  # nosec B608 -- trusted internal SQL shape; values remain bound
@@ -1424,70 +1418,63 @@ def _ocr_derived(
     governance_at = _datetime(governance["recorded_at"], "governance.recorded_at")
     if max(assessed_at, governance_at) > _utc(cutoff_at):
         raise DocumentProcessingEvidenceIntegrityError("ocr_parent_after_cutoff")
-    layout_run = (
-        is_pdf and _require_text(run, "extractor_code_version") == "governed-pdf-ocr@2-layout"
-    )
-    nodes = _all_run_nodes(conn, run, cutoff_at, verify_output=not is_pdf)
+    layout_run = _require_text(run, "extractor_code_version") == "governed-pdf-ocr@2-layout"
+    nodes = _all_run_nodes(conn, run, cutoff_at, verify_output=False)
     node_by_id = {_require_text(row, "node_id"): row for row in nodes}
     results = _rows(
         conn,
         f"SELECT * FROM {result_table} WHERE extraction_run_id=? ORDER BY page_number",  # nosec B608 -- trusted internal SQL shape; values remain bound
         (_require_text(run, "extraction_run_id"),),
     )
-    if is_pdf:
-        preflight = _pdf_preflight(conn, assessment, cutoff_at)
-        required_pages = [
-            _require_int(row, "page_number") for row in preflight if bool(row["requires_ocr"])
-        ]
-    else:
-        preflight = []
-        required_pages = [1]
+    preflight = _pdf_preflight(conn, assessment, cutoff_at)
+    required_pages = [
+        _require_int(row, "page_number") for row in preflight if bool(row["requires_ocr"])
+    ]
     if [_require_int(row, "page_number") for row in results] != required_pages:
         raise DocumentProcessingEvidenceMissingError("ocr_result_page_set_incomplete")
     layout_by_page: dict[int, dict[str, object]] = {}
-    if is_pdf:
-        page_nodes = {
-            str(result["node_id"]): _require_int(result, "page_number")
-            for result in results
-            if result["node_id"] is not None
+    page_nodes = {
+        str(result["node_id"]): _require_int(result, "page_number")
+        for result in results
+        if result["node_id"] is not None
+    }
+    for node in nodes:
+        parent_id = node["parent_node_id"]
+        if parent_id in page_nodes and node["node_kind"] == "passage":
+            page_number = page_nodes[str(parent_id)]
+            if page_number in layout_by_page:
+                raise DocumentProcessingEvidenceIntegrityError("ocr_layout_ambiguous")
+            layout_by_page[page_number] = node
+    if layout_run and len(nodes) != 1 + len(results) + len(layout_by_page):
+        raise DocumentProcessingEvidenceIntegrityError("ocr_layout_node_population_mismatch")
+    result_commitment = [
+        {
+            "page_number": _require_int(result, "page_number"),
+            "outcome": result["outcome"],
+            "output_sha256": result["output_sha256"],
+            "mean_confidence": result["mean_confidence"],
+            "locator_sha256": result["locator_sha256"],
+            "reason_code": result["reason_code"],
+            "layout_sha256": (
+                None
+                if _require_int(result, "page_number") not in layout_by_page
+                else _digest(
+                    _require_text(layout_by_page[_require_int(result, "page_number")], "text")
+                )
+            ),
         }
-        for node in nodes:
-            parent_id = node["parent_node_id"]
-            if parent_id in page_nodes and node["node_kind"] == "passage":
-                page_number = page_nodes[str(parent_id)]
-                if page_number in layout_by_page:
-                    raise DocumentProcessingEvidenceIntegrityError("ocr_layout_ambiguous")
-                layout_by_page[page_number] = node
-        if layout_run and len(nodes) != 1 + len(results) + len(layout_by_page):
-            raise DocumentProcessingEvidenceIntegrityError("ocr_layout_node_population_mismatch")
-        result_commitment = [
-            {
-                "page_number": _require_int(result, "page_number"),
-                "outcome": result["outcome"],
-                "output_sha256": result["output_sha256"],
-                "mean_confidence": result["mean_confidence"],
-                "locator_sha256": result["locator_sha256"],
-                "reason_code": result["reason_code"],
-                "layout_sha256": (
-                    None
-                    if _require_int(result, "page_number") not in layout_by_page
-                    else _digest(
-                        _require_text(layout_by_page[_require_int(result, "page_number")], "text")
-                    )
-                ),
-            }
-            for result in results
+        for result in results
+    ]
+    if layout_run:
+        if _digest(result_commitment) != _require_sha(run, "output_sha256"):
+            raise DocumentProcessingEvidenceIntegrityError("ocr_layout_run_commitment_mismatch")
+    else:
+        legacy_result_commitment = [
+            {key: value for key, value in row.items() if key != "layout_sha256"}
+            for row in result_commitment
         ]
-        if layout_run:
-            if _digest(result_commitment) != _require_sha(run, "output_sha256"):
-                raise DocumentProcessingEvidenceIntegrityError("ocr_layout_run_commitment_mismatch")
-        else:
-            legacy_result_commitment = [
-                {key: value for key, value in row.items() if key != "layout_sha256"}
-                for row in result_commitment
-            ]
-            if _digest(legacy_result_commitment) != _require_sha(run, "output_sha256"):
-                _all_run_nodes(conn, run, cutoff_at)
+        if _digest(legacy_result_commitment) != _require_sha(run, "output_sha256"):
+            _all_run_nodes(conn, run, cutoff_at)
     members: list[_NativeMember] = []
     for result in results:
         if result["outcome"] != "accepted" or result["node_id"] is None:
@@ -2226,7 +2213,6 @@ def _derive(
         "pdf_text",
         "pdf_ocr",
         "pdf_table",
-        "image_ocr",
         "pptx_slides",
         "pptx_charts",
         "pptx_tables",
@@ -2305,11 +2291,11 @@ def _derive(
             pinned_assessment_id,
             report_pdf_table_scope,
         )
-    if lane in {"pdf_ocr", "image_ocr"}:
+    if lane == "pdf_ocr":
         return _ocr_derived(
             conn,
             document,
-            cast(Literal["pdf_ocr", "image_ocr"], lane),
+            "pdf_ocr",
             cutoff_at,
             pinned_run_id,
             pinned_assessment_id,

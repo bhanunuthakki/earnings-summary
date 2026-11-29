@@ -133,7 +133,7 @@ def _selected(conn: sqlite3.Connection) -> set[str]:
         T1,
         DocumentProcessingPolicy(policy_name="synthetic", policy_version="1"),
     )
-    assert len(obligations) == 14
+    assert len(obligations) == 13
     return {item.source_obligation_revision_id for item in obligations}
 
 

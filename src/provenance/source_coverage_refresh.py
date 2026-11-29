@@ -24,7 +24,6 @@ from provenance.fulltext_extractor_identity import (
     resolve_fulltext_extractor_identity,
     select_approved_fulltext_run,
 )
-from provenance.image_ocr_extraction import IMAGE_OCR_EXTRACTOR_NAME
 from provenance.search_index_lineage import IndexKind, sealed_index_lineage
 from provenance.source_coverage import CoverageAssessment, SourceCoverageLedger
 from runtime.deterministic import parse_iso8601_named as _datetime
@@ -45,12 +44,11 @@ class CoverageRefreshRequest(BaseModel):
         default=(
             "fulltext-evidence-backfill",
             "governed-pdf-ocr",
-            "governed-image-ocr",
         ),
         min_length=1,
     )
     index_kinds: tuple[IndexKind, ...] = Field(
-        default=("lexical", "vector"),
+        default=("lexical",),
         min_length=1,
     )
     batch_size: int = Field(default=500, ge=1, le=5_000)
@@ -513,29 +511,6 @@ def _approved_extraction_run(
         )
         return extraction_run_id == select_approved_fulltext_run(
             conn, document_version_id, identity
-        )
-    if extractor_name == IMAGE_OCR_EXTRACTOR_NAME:
-        return (
-            conn.execute(
-                "SELECT 1 FROM image_ocr_results AS result "
-                "JOIN image_ocr_extraction_governance AS governance "
-                "ON governance.extraction_run_id = result.extraction_run_id "
-                "JOIN image_ocr_assessments AS assessment "
-                "ON assessment.assessment_id = governance.assessment_id "
-                "WHERE result.extraction_run_id = ? AND result.outcome = 'accepted' "
-                "AND result.node_id IS NOT NULL AND assessment.document_version_id = ? "
-                "AND assessment.outcome = 'ocr_required' "
-                "AND assessment.assessment_id = ("
-                "SELECT current.assessment_id FROM image_ocr_assessments AS current "
-                "WHERE current.document_version_id = ? "
-                "ORDER BY current.assessed_at DESC, current.assessment_id DESC LIMIT 1)",
-                (
-                    extraction_run_id,
-                    document_version_id,
-                    document_version_id,
-                ),
-            ).fetchone()
-            is not None
         )
     if extractor_name == "governed-pdf-ocr":
         return (

@@ -1935,13 +1935,6 @@ def _input_commitment(
             values=document_ids,
             order_by="document_version_id,assessment_id",
         ),
-        "image_ocr_assessments": _rows_for_values(
-            conn,
-            table="image_ocr_assessments",
-            column="document_version_id",
-            values=document_ids,
-            order_by="document_version_id,assessment_id",
-        ),
         "pdf_table_artifacts": _rows_for_values(
             conn,
             table="pdf_table_extraction_artifact_headers",
@@ -2160,8 +2153,6 @@ def _input_commitment(
         ),
         ("ocr_governance", "ocr_extraction_governance", "extraction_run_id"),
         ("ocr_results", "ocr_page_results", "extraction_run_id,page_number"),
-        ("image_ocr_governance", "image_ocr_extraction_governance", "extraction_run_id"),
-        ("image_ocr_results", "image_ocr_results", "extraction_run_id,page_number"),
         (
             "filing_xbrl_seals",
             "filing_xbrl_extraction_disposition_seals",
