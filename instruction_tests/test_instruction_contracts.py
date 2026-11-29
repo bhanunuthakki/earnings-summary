@@ -255,10 +255,8 @@ def test_project_rulebook_names_external_db_authority_and_investment_grade_gate(
     assert "production database authority is configured outside this repository" in agents
     assert "checkout-local database is never a live" in agents
     assert "is never a live, fallback, replica, or roster authority" in agents
-    assert "Investment-grade financial-data invariant" in agents
-    assert (
-        "Acquisition completeness and extraction completeness are separate typed receipts" in agents
-    )
+    assert "## Financial-data contract" in agents
+    assert "Missing evidence does not block work" in agents
     assert "Every consumer" in agents and "provenance-aware fact resolver" in agents
     assert "a Mac checkout-local `data/portfolio.db` is an invalid artifact" in folder_contract
 
