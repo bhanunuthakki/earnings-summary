@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from kernel import acquire, artifacts, ask, dcf, extract, market, portfolio, valuation
+from kernel import acquire, artifacts, ask, dcf, extract, market, portfolio, reader, valuation
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF
 
@@ -283,3 +283,82 @@ def test_a_later_close_replaces_the_intraday_quote(store: KernelStore) -> None:
     market.sync(store, "ACME", source, today=day)
     last = store.series("price:ACME", latest_only=True)[0]
     assert (last["observed_on"], last["value"]) == ("2026-11-27", 101.5)
+
+
+def test_a_new_dcf_is_seeded_from_reported_facts_and_labels_assumptions(
+    store: KernelStore,
+) -> None:
+    with pytest.raises(dcf.DcfError, match="dcf new"):
+        dcf.edit(store, "ACME", {}, on="2026-11-20")
+    with pytest.raises(dcf.DcfError, match="stored price"):
+        dcf.new(store, "ACME", on="2026-11-20")
+    store.begin()
+    store.insert_rows(
+        "documents", [{"id": 1, "issuer_id": 1, "kind": "sec_annual_report", "source": "sec_edgar"}]
+    )
+    values = {
+        "fin:revenue": (10_000e6, 12_000e6),
+        "fin:operating_income": (None, 2_400e6),
+        "fin:depreciation_and_amortization": (None, 480e6),
+        "fin:capital_expenditure": (None, -600e6),
+        "fin:income_tax_expense": (None, 420e6),
+        "fin:income_before_tax": (None, 2_100e6),
+        "fin:weighted_avg_shares_diluted": (None, 500e6),
+        "fin:cash_and_equivalents": (None, 2_000e6),
+        "fin:long_term_debt": (None, 3_000e6),
+    }
+    store.insert_rows(
+        "metrics",
+        [{"key": k, "family": "financial", "label": k[4:]} for k in values],
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": key,
+                "period_end": end,
+                "period_type": "FY",
+                "dims_json": "{}",
+                "value": value,
+                "unit": "shares" if "shares" in key else "USD",
+                "raw_value_text": str(value),
+                "kind": "reported",
+                "document_id": 1,
+                "extractor": "kernel.extract.test",
+                "status": "admitted",
+            }
+            for key, pair in values.items()
+            for end, value in zip(("2024-12-31", "2025-12-31"), pair, strict=True)
+            if value is not None
+        ],
+    )
+    store.add_series([{**_series("price:ACME", 60.0, "2026-11-19", "price"), "unit": "USD"}])
+    store.commit()
+    seen = dcf.new(store, "ACME", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict)
+    inputs, source = seen["inputs"], seen["source"]
+    assert inputs["seg:Total company:base"] == pytest.approx(12_000)
+    assert inputs["seg:Total company:near"] == pytest.approx(0.2)
+    assert inputs["near_op_margin"] == pytest.approx(0.2)
+    assert inputs["tax_rate"] == pytest.approx(0.2)
+    assert inputs["capex_y1_m"] == pytest.approx(600 * 1.2)
+    assert (inputs["cash_m"], inputs["total_debt_m"], inputs["diluted_shares_m"]) == (
+        2_000,
+        3_000,
+        500,
+    )
+    assert source["from_facts"]["near_op_margin"].startswith("[f:")
+    assert {"near_sbc_pct", "exit_multiple", "beta", "terminal_op_margin"} <= set(source["assumed"])
+    assert "near_op_margin" not in source["assumed"]
+    assert seen["outputs"]["value_per_share"] > 0
+    panel = reader.dcf_panel(store, "ACME")
+    assert "Preview of a new FCFF run (not saved)" in panel and "name='in:exit_multiple'" in panel
+    assert dcf.latest(store, "ACME") is None  # the GET preview writes nothing
+    saved = dcf.new(store, "ACME", {"exit_multiple": "15"}, on="2026-11-20")
+    assert not isinstance(saved, dict)
+    detail = json.loads(saved["detail_json"])
+    assert detail["inputs"]["exit_multiple"] == 15.0
+    assert detail["source"]["kind"] == "seeded" and detail["source"]["edited"] == ["exit_multiple"]
+    edited = dcf.edit(store, "ACME", {"beta": "1.2"}, on="2026-11-21")
+    assert not isinstance(edited, dict) and int(edited["id"]) > int(saved["id"])
