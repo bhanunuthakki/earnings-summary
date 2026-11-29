@@ -1,0 +1,255 @@
+-- Counterread kernel schema, version 1.
+-- Every AGENTS.md financial-fact invariant field is a column on `facts`.
+-- Corrections add a row with `supersedes_id`; value columns never change and rows are never deleted.
+-- Resolution is computed on read from facts, fact_decisions and a policy version; it is not stored.
+
+CREATE TABLE issuers (
+    id INTEGER PRIMARY KEY,
+    ticker TEXT NOT NULL UNIQUE,
+    name TEXT,
+    list_type TEXT,
+    instrument_type TEXT,
+    filing_regime TEXT,
+    accounting_standard TEXT,
+    fiscal_year_end TEXT,
+    ir_url TEXT,
+    archived_at TEXT
+);
+
+CREATE TABLE metrics (
+    key TEXT PRIMARY KEY,
+    issuer_id INTEGER REFERENCES issuers(id),
+    family TEXT NOT NULL CHECK (family IN ('financial', 'kpi')),
+    label TEXT NOT NULL,
+    unit TEXT,
+    cadence TEXT,
+    origin TEXT,
+    notes TEXT,
+    legacy_ref TEXT UNIQUE
+);
+
+CREATE TABLE documents (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER REFERENCES issuers(id),
+    parent_id INTEGER REFERENCES documents(id) DEFERRABLE INITIALLY DEFERRED,
+    source TEXT,
+    kind TEXT,
+    period_start TEXT,
+    period_end TEXT,
+    url TEXT,
+    accession TEXT,
+    filed_at TEXT,
+    fetched_at TEXT,
+    fetch_status TEXT,
+    sha256 TEXT,
+    byte_size INTEGER,
+    source_path TEXT,
+    blob_path TEXT,
+    bytes_status TEXT NOT NULL DEFAULT 'not_attempted'
+        CHECK (bytes_status IN ('not_attempted', 'copied', 'missing', 'hash_mismatch', 'no_hash')),
+    quality_tier TEXT,
+    legacy_ref TEXT UNIQUE
+);
+CREATE INDEX documents_issuer_period ON documents (issuer_id, period_end);
+CREATE INDEX documents_sha256 ON documents (sha256);
+
+CREATE TABLE passages (
+    id INTEGER PRIMARY KEY,
+    document_id INTEGER NOT NULL REFERENCES documents(id),
+    kind TEXT NOT NULL,
+    locator_json TEXT NOT NULL,
+    speaker TEXT,
+    text TEXT NOT NULL,
+    cells_json TEXT,
+    legacy_ref TEXT UNIQUE
+);
+CREATE INDEX passages_document ON passages (document_id);
+CREATE VIRTUAL TABLE passages_fts USING fts5 (text, content='');
+
+CREATE TABLE facts (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+    metric_key TEXT NOT NULL REFERENCES metrics(key),
+    metric_def_version TEXT,
+    period_start TEXT,
+    period_end TEXT,
+    period_type TEXT,
+    dims_json TEXT,
+    value REAL,
+    text_value TEXT,
+    unit TEXT,
+    currency TEXT,
+    scale TEXT,
+    basis TEXT,
+    scope TEXT,
+    raw_label TEXT,
+    raw_value_text TEXT,
+    excerpt TEXT,
+    speaker TEXT,
+    kind TEXT NOT NULL CHECK (kind IN ('reported', 'management_claim', 'consensus', 'derived')),
+    formula_id TEXT,
+    inputs_json TEXT,
+    document_id INTEGER REFERENCES documents(id),
+    passage_id INTEGER REFERENCES passages(id),
+    evidence_ref TEXT,
+    locator_json TEXT,
+    extractor TEXT,
+    extractor_version TEXT,
+    confidence REAL,
+    captured_at TEXT,
+    status TEXT NOT NULL CHECK (status IN ('candidate', 'admitted', 'rejected', 'superseded')),
+    reason_code TEXT,
+    supersedes_id INTEGER REFERENCES facts(id) DEFERRABLE INITIALLY DEFERRED,
+    legacy_ref TEXT UNIQUE
+);
+CREATE INDEX facts_lookup ON facts (issuer_id, metric_key, period_end);
+CREATE INDEX facts_status ON facts (status);
+CREATE INDEX facts_supersedes ON facts (supersedes_id);
+
+CREATE TRIGGER facts_values_immutable
+BEFORE UPDATE OF issuer_id, metric_key, metric_def_version, period_start, period_end, period_type,
+    dims_json, value, text_value, unit, currency, scale, basis, scope, raw_label, raw_value_text,
+    excerpt, speaker, kind, formula_id, inputs_json, document_id, evidence_ref, locator_json, extractor,
+    extractor_version, captured_at, supersedes_id, legacy_ref
+ON facts
+BEGIN
+    SELECT RAISE(ABORT, 'facts are append-only: add a superseding row');
+END;
+
+CREATE TRIGGER facts_never_deleted
+BEFORE DELETE ON facts
+BEGIN
+    SELECT RAISE(ABORT, 'facts are append-only: add a superseding row');
+END;
+
+CREATE TABLE fact_decisions (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER REFERENCES issuers(id),
+    metric_key TEXT,
+    period_end TEXT,
+    period_type TEXT,
+    action TEXT NOT NULL,
+    value REAL,
+    unit TEXT,
+    rationale TEXT,
+    status TEXT,
+    decided_by TEXT,
+    decided_at TEXT,
+    retired_at TEXT,
+    payload_json TEXT,
+    legacy_ref TEXT UNIQUE
+);
+
+CREATE TABLE coverage (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+    period_end TEXT NOT NULL,
+    document_kind TEXT NOT NULL,
+    expected_at TEXT,
+    acquisition_status TEXT NOT NULL,
+    extraction_status TEXT NOT NULL,
+    document_id INTEGER REFERENCES documents(id),
+    reason_code TEXT,
+    checked_at TEXT,
+    UNIQUE (issuer_id, period_end, document_kind)
+);
+
+CREATE TABLE artifacts (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER REFERENCES issuers(id),
+    kind TEXT NOT NULL,
+    period_end TEXT,
+    body_md TEXT NOT NULL,
+    citations_json TEXT NOT NULL,
+    input_sha256 TEXT NOT NULL,
+    policy_version TEXT,
+    model TEXT,
+    prompt_version TEXT,
+    verification TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    supersedes_id INTEGER REFERENCES artifacts(id),
+    legacy_ref TEXT UNIQUE
+);
+CREATE INDEX artifacts_issuer_kind ON artifacts (issuer_id, kind, period_end);
+
+CREATE TABLE llm_calls (
+    id INTEGER PRIMARY KEY,
+    called_at TEXT NOT NULL,
+    purpose TEXT,
+    model TEXT,
+    input_tokens INTEGER,
+    output_tokens INTEGER,
+    elapsed_ms INTEGER,
+    cost_usd REAL,
+    error TEXT,
+    run_id INTEGER REFERENCES runs(id),
+    artifact_id INTEGER REFERENCES artifacts(id)
+);
+
+CREATE TABLE runs (
+    id INTEGER PRIMARY KEY,
+    job TEXT NOT NULL,
+    started_at TEXT NOT NULL,
+    ended_at TEXT,
+    status TEXT NOT NULL,
+    reason_code TEXT,
+    detail_json TEXT
+);
+
+CREATE TABLE series (
+    series_key TEXT NOT NULL,
+    observed_on TEXT NOT NULL,
+    value REAL,
+    source TEXT,
+    captured_at TEXT,
+    PRIMARY KEY (series_key, observed_on, source)
+);
+
+CREATE TABLE thesis_checks (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+    checked_at TEXT NOT NULL,
+    line_key TEXT NOT NULL,
+    status TEXT NOT NULL,
+    reason TEXT,
+    citations_json TEXT,
+    artifact_id INTEGER REFERENCES artifacts(id)
+);
+
+CREATE TABLE journal (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER REFERENCES issuers(id),
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    legacy_ref TEXT UNIQUE
+);
+
+CREATE TABLE conversations (
+    id INTEGER PRIMARY KEY,
+    scope TEXT,
+    started_at TEXT NOT NULL
+);
+
+CREATE TABLE messages (
+    id INTEGER PRIMARY KEY,
+    conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+    role TEXT NOT NULL,
+    body TEXT NOT NULL,
+    citations_json TEXT,
+    created_at TEXT NOT NULL
+);
+
+CREATE TABLE alerts (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER REFERENCES issuers(id),
+    kind TEXT NOT NULL,
+    body TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    resolved_at TEXT
+);
+
+CREATE TABLE settings (
+    key TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL
+);
