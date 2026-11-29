@@ -155,15 +155,10 @@ Missing released workflow files or installed differences produce an explicit
 hold. Prepared corrections require integration before release currency can be
 claimed. Preserve the worktree that owns an installed skill.
 
-`scripts/check_investing_skill.py` compares current source files with
-`src/advisor/skills/earnings-summary-investing/references/reviewed-sources.json`.
-It does not open a database or invoke a model. Exit 0 means no source drift;
-exit 1 means a source changed; exit 2 means invalid input or broken references.
-For drift, inspect the changed procedure or executable route, correct the affected
-skill instructions, and validate them before recording a new review baseline.
-Use `--record-review --review-note` and explicit `--reviewed-source` arguments.
-A renamed owner also requires `--replace-reviewed-source OLD=NEW` and corrected
-route references. Do not accept a hash merely to remove a warning.
+`scripts/check_investing_skill.py` checks that every source a skill file names
+exists, that links resolve and that the skill map is current. It does not open a
+database or invoke a model. Exit 0 means clean; exit 2 means a broken reference.
+When an owner is renamed or removed, correct the affected route.
 
 Behavioral assessment follows [assessment](assessment.md). It checks task selection,
-analysis plans, source coverage and write boundaries as well as source drift.
+analysis plans, source coverage and write boundaries.

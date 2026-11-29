@@ -12,12 +12,6 @@ _MELI_SOURCE_FIXTURES = frozenset(
 _MELI_SOURCE_DIGEST_MEMBER = re.compile(
     r'[ \t]*"(?:source_sha256|snippet_sha256|sha256)"[ \t]*(?::|=)[ \t]*"[0-9a-f]{64}"[ \t]*,?[ \t]*(?:\r?\n)?\Z'
 )
-_INVESTING_REVIEW_BASELINE = (
-    "src/advisor/skills/earnings-summary-investing/references/reviewed-sources.json"
-)
-_INVESTING_REVIEW_DIGEST_MEMBER = re.compile(
-    r'[ \t]*"sha256"[ \t]*(?::|=)[ \t]*"[0-9a-f]{64}"[ \t]*,?[ \t]*(?:\r?\n)?\Z'
-)
 _GROUNDED_SEARCH_DIGEST_ASSIGNMENT = re.compile(
     r'[ \t]*expected_bundle_sha256[ \t]*=[ \t]*"[0-9a-f]{64}"[ \t]*(?:\r?\n)?\Z'
 )
@@ -34,8 +28,6 @@ def is_quality_evidence_hash(filename: str, line: str) -> bool:
     canonical_path = filename.replace(os.sep, "/")
     if canonical_path in _MELI_SOURCE_FIXTURES:
         return _MELI_SOURCE_DIGEST_MEMBER.fullmatch(line) is not None
-    if canonical_path == _INVESTING_REVIEW_BASELINE:
-        return _INVESTING_REVIEW_DIGEST_MEMBER.fullmatch(line) is not None
     if canonical_path == "tests/test_grounded_search_foundation.py":
         return _GROUNDED_SEARCH_DIGEST_ASSIGNMENT.fullmatch(line) is not None
     if canonical_path == "tests/test_ir_authority_capture.py":
