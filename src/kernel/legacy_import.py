@@ -598,7 +598,11 @@ def _fact_rows(
 
 
 def _passage_rows(
-    conn: sqlite3.Connection, document_ids: set[int], gaps: Counter[str]
+    conn: sqlite3.Connection,
+    document_ids: set[int],
+    gaps: Counter[str],
+    *,
+    document_id: int | None = None,
 ) -> Iterator[dict[str, Any]]:
     """Transcript turns, one passage each, with the speaker kept as spoken."""
     if not (_exists(conn, "transcript_segments") and _exists(conn, "transcripts")):
@@ -609,7 +613,9 @@ def _passage_rows(
         "transcript.id AS transcript_id, transcript.document_id, transcript.is_current "
         "FROM transcript_segments AS segment "
         "JOIN transcripts AS transcript ON transcript.id = segment.transcript_id "
-        "ORDER BY segment.id"
+        "WHERE ? IS NULL OR transcript.document_id = ? "
+        "ORDER BY segment.id",
+        (document_id, document_id),
     ):
         document_id = row["document_id"]
         if document_id is None or int(document_id) not in document_ids:
@@ -877,3 +883,119 @@ def run_import(
         report.kernel["bytes"] = out_path.stat().st_size
     report.elapsed_seconds = time.monotonic() - started
     return report
+
+
+# ------------------------------------------------- shadow re-sync (P4)
+
+# Issuer documents the kernel fetches itself once legacy discovery has found the URL.
+FETCH_KINDS = frozenset(
+    {
+        "ir_transcript",
+        "earnings_call_transcript",
+        "ir_press_release",
+        "ir_supplement",
+        "ir_investor_update",
+        "ir_presentation",
+    }
+)
+# Hosts that serve a page, not the document: the text is copied from legacy instead.
+AGGREGATOR_HOSTS = ("google.com", "roic.ai")
+
+
+@dataclass
+class SyncReport:
+    issuers: int = 0
+    to_fetch: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    copied_documents: int = 0
+    copied_passages: int = 0
+
+
+def _fetchable(url: str | None) -> bool:
+    return (
+        bool(url)
+        and str(url).startswith("http")
+        and not any(host in str(url) for host in AGGREGATOR_HOSTS)
+    )
+
+
+def sync_recent(legacy_db: Path, store: KernelStore, *, since: str) -> SyncReport:
+    """Bring recent legacy discovery into a kernel database, read-only on legacy.
+
+    - Portfolio issuers are registered with their list type.
+    - An issuer document with a fetchable URL is returned in ``to_fetch``; the kernel
+      fetches and extracts it itself (``acquire.fetch``).
+    - A transcript legacy holds only as text (aggregator pages) is copied as a document
+      and its turns as passages, keyed by ``legacy_ref`` so a re-sync never duplicates.
+    Runs inside the caller's transaction.
+    """
+    conn = open_legacy_read_only(legacy_db)
+    report = SyncReport()
+    try:
+        portfolio = [r for r in _issuer_rows(conn) if r["list_type"] == "portfolio"]
+        for row in portfolio:
+            store.ensure_issuer(row["ticker"], list_type="portfolio")
+        report.issuers = len(portfolio)
+        tickers = [r["ticker"] for r in portfolio]
+        marks = ", ".join("?" for _ in tickers)
+        documents = conn.execute(
+            f"SELECT * FROM documents WHERE upper(ticker) IN ({marks}) "  # nosec B608
+            "AND substr(period_end, 1, 10) >= ? ORDER BY id",
+            (*tickers, since),
+        ).fetchall()
+        for doc in documents:
+            kind, url = _text(doc["doc_type"]), _text(doc["source_url"])
+            ticker = str(doc["ticker"]).upper()
+            if kind not in FETCH_KINDS:
+                continue
+            if _fetchable(url):
+                if store.document_by_url(url or "") is None:
+                    report.to_fetch.append(
+                        {
+                            "ticker": ticker,
+                            "url": url,
+                            "kind": kind,
+                            "period_end": _iso(doc["period_end"]),
+                        }
+                    )
+                continue
+            legacy_ref = f"documents:{int(doc['id'])}"
+            if store.document_by_legacy_ref(legacy_ref) is not None:
+                continue
+            gaps: Counter[str] = Counter()
+            turns = [row for row in _passage_rows_for(conn, int(doc["id"]), gaps)]
+            if not turns:
+                continue  # nothing to copy yet; a later sync picks it up
+            document_id = store.insert_one(
+                "documents",
+                {
+                    "issuer_id": store.ensure_issuer(ticker),
+                    "source": doc["source_type"],
+                    "kind": kind,
+                    "period_end": _iso(doc["period_end"]),
+                    "url": url,
+                    "fetched_at": _text(doc["fetched_at"]),
+                    "fetch_status": doc["fetch_status"],
+                    "sha256": doc["sha256"],
+                    "byte_size": doc["raw_bytes_size"],
+                    "quality_tier": doc["source_quality_tier"],
+                    "legacy_ref": legacy_ref,
+                },
+            )
+            store.insert_rows("passages", [{**t, "document_id": document_id} for t in turns])
+            store.index_passages(document_id)
+            report.copied_documents += 1
+            report.copied_passages += len(turns)
+    finally:
+        conn.close()
+    return report
+
+
+def _passage_rows_for(
+    conn: sqlite3.Connection, document_id: int, gaps: Counter[str]
+) -> list[dict[str, Any]]:
+    """Current transcript turns for one legacy document."""
+    return [
+        row
+        for row in _passage_rows(conn, {document_id}, gaps, document_id=document_id)
+        if json.loads(row["locator_json"])["current"]
+    ]

@@ -1,0 +1,395 @@
+"""The earnings loop (P4): sync sources, write due readouts through the gate, report coverage.
+
+One run, for every portfolio issuer:
+
+1. ``acquire.sec_sync`` (kernel SEC facts) and ``legacy_import.sync_recent`` (shadow
+   re-sync of legacy discovery: the kernel fetches each new issuer URL itself, and copies
+   transcript text legacy holds only from aggregator pages).
+2. A period is due when it has a transcript or release and no readout built from the
+   current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
+   a second readout.
+3. The writer (an LLM) gets the readout skill, the bundle and the thesis rules. The body
+   goes through ``artifact.save``. A refused body gets one revision with the failure
+   list; a second refusal is recorded, never loosened.
+
+LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, field
+from importlib import resources
+from pathlib import Path
+from typing import Any
+
+from kernel import acquire, artifacts, calc, extract, facts, legacy_import, passages, thesis
+from kernel.store import KernelStore
+
+KIND = "post_earnings_readout"
+PROMPT_VERSION = "kernel-loop-readout@1"
+SOURCE_KINDS = {"ir_transcript", "earnings_call_transcript", "ir_press_release"}
+LINES = (
+    "revenue",
+    "gross_profit",
+    "operating_income",
+    "net_income",
+    "eps_diluted",
+    "net_cash_from_operating",
+    "capital_expenditure",
+    "cash_and_equivalents",
+    "long_term_debt",
+)
+FORMULAS = (
+    "revenue_yoy@1",
+    "operating_income_yoy@1",
+    "operating_margin@1",
+    "free_cash_flow@1",
+    "fcf_margin@1",
+    "operating_cash_flow_yoy@1",
+    "roe_ttm@1",
+)
+MAX_PASSAGE_CHARS = 120_000
+Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
+
+
+def protected(now: dt.datetime) -> bool:
+    """The morning pipeline hour and the first-of-month model-eval sweep, with margins."""
+    minutes = now.hour * 60 + now.minute
+    if 3 * 60 + 55 <= minutes < 5 * 60 + 5:
+        return True
+    return now.day == 1 and 19 * 60 + 55 <= minutes < 23 * 60 + 35
+
+
+def _quarter_before(period_end: str, months: int) -> str:
+    day = dt.date.fromisoformat(period_end)
+    month = (day.month - months - 1) % 12 + 1
+    year = day.year + (day.month - months - 1) // 12
+    following = dt.date(year + (month == 12), month % 12 + 1, 1)
+    return (following - dt.timedelta(days=1)).isoformat()
+
+
+def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]:
+    """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive."""
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    periods = [period_end, _quarter_before(period_end, 3), _quarter_before(period_end, 12)]
+    found = facts.get(store, ticker, [f"fin:{line}" for line in LINES], periods=periods)
+    rows = [
+        {
+            "cite": f.cite,
+            "metric": f.metric_key,
+            "period_end": f.period_end,
+            "period_type": f.period_type,
+            "value": f.value,
+            "unit": f.unit,
+            "basis": f.basis,
+            "agreement": f.agreement,
+        }
+        for f in found.facts
+        if f.dims == "{}" and (f.period_type or "").startswith("Q")
+    ]
+    by_period = {
+        (f.period_end, f.period_type)
+        for f in found.facts
+        if f.dims == "{}" and f.period_type and f.period_type.startswith("Q")
+    }
+    for end, period_type in sorted(by_period):
+        for formula_id in FORMULAS:
+            got = calc.derive(store, ticker, formula_id, end, period_type)
+            if not isinstance(got, calc.Failure):
+                fact_id, derivation = got
+                rows.append(
+                    {
+                        "cite": f"[f:{fact_id}]",
+                        "metric": f"calc:{formula_id}",
+                        "period_end": end,
+                        "period_type": period_type,
+                        "value": round(derivation.value, 4),
+                        "unit": derivation.unit,
+                        "formula": derivation.display,
+                    }
+                )
+    texts: list[dict[str, Any]] = []
+    used = 0
+    sources: list[dict[str, Any]] = []
+    for doc in store.period_documents(issuer_id, period_end):
+        if doc["kind"] not in SOURCE_KINDS:
+            continue
+        sources.append(
+            {
+                "document_id": doc["id"],
+                "kind": doc["kind"],
+                "url": doc["url"],
+                "fetched_at": doc["fetched_at"],
+            }
+        )
+        for passage in passages.document(store, int(doc["id"])):
+            if used + len(passage.text) > MAX_PASSAGE_CHARS:
+                break
+            used += len(passage.text)
+            texts.append(
+                {
+                    "cite": passage.cite,
+                    "speaker": passage.speaker,
+                    "kind": doc["kind"],
+                    "text": passage.text,
+                }
+            )
+    owner = thesis.get(ticker)
+    rule_list: list[thesis.Rule] = list(owner.rules.values()) if owner else []
+    rules = [
+        {
+            "cite": f"[t:{r.rule_id}]",
+            "kpi": r.kpi_name,
+            "comparator": r.comparator,
+            "threshold": r.threshold,
+            "unit": r.unit,
+            "periods": r.consecutive_periods,
+        }
+        for r in rule_list
+    ]
+    return {
+        "ticker": ticker,
+        "period_end": period_end,
+        "facts": rows,
+        "passages": texts,
+        "rules": rules,
+        "sources": sources,
+        "thesis_sha256": owner.sha256 if owner else None,
+    }
+
+
+def _skill() -> str:
+    return resources.files("kernel").joinpath("skills/readout/SKILL.md").read_text("utf-8")
+
+
+def prompt(bundle: dict[str, Any]) -> str:
+    return (
+        "You write one post-earnings readout. Follow the skill below, but you cannot run "
+        "commands: the evidence is already gathered in the JSON that follows it. Cite only "
+        "the cite tokens in that JSON. Every number must sit in a sentence with a cite whose "
+        "value matches it at the precision you show. A rule you cannot judge from this "
+        "evidence is 'cannot be judged here'. Return only the Markdown body.\n\n"
+        f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
+    )
+
+
+def revision(first: str, failures: list[artifacts.GateFailure], original: str) -> str:
+    listed = "\n".join(f"- {f.reason}: {f.figure!r} in: {f.sentence[:200]}" for f in failures)
+    return (
+        f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
+        f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
+        "or re-cite every failing figure; do not invent a cite, and add no figure that the first "
+        "body did not have."
+    )
+
+
+@dataclass
+class ReadoutResult:
+    ticker: str
+    period_end: str
+    status: str  # saved | reused | refused | skipped_protected | no_source | failed
+    artifact_id: int | None = None
+    revisions: int = 0
+    failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
+    reason: str | None = None
+
+
+def write_readout(
+    store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
+) -> ReadoutResult:
+    bundle = evidence(store, ticker, period_end)
+    if not bundle["passages"]:
+        return ReadoutResult(ticker, period_end, "no_source")
+    key = artifacts.input_hash([json.dumps(bundle, sort_keys=True, default=str)])
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    existing = store.artifact(
+        kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key
+    )
+    if existing is not None:
+        return ReadoutResult(ticker, period_end, "reused", int(existing["id"]))
+    if store.refused_readout(key):  # retry only when the evidence changes
+        return ReadoutResult(ticker, period_end, "refused_unchanged")
+    owner = thesis.get(ticker)
+    asked = prompt(bundle)
+    body = writer(asked, ticker)
+    result = artifacts.SaveResult(saved=False)
+    for attempt in range(2):
+        result = artifacts.save(
+            store,
+            kind=KIND,
+            ticker=ticker,
+            period_end=period_end,
+            body_md=body,
+            input_sha256=key,
+            model=model,
+            prompt_version=PROMPT_VERSION,
+            thesis=owner,
+        )
+        if result.saved:
+            return ReadoutResult(ticker, period_end, "saved", result.artifact_id, attempt)
+        if attempt == 0:
+            body = writer(revision(body, result.failures, asked), ticker)
+    failures = [asdict(f) for f in result.failures][:20]
+    detail = {
+        "ticker": ticker,
+        "period_end": period_end,
+        "input_sha256": key,
+        "failures": failures,
+        "body_md": body,
+    }
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    store.insert_one(
+        "runs",
+        {
+            "job": "readout",
+            "started_at": stamp,
+            "ended_at": stamp,
+            "status": "refused",
+            "reason_code": "gate_refused",
+            "detail_json": json.dumps(detail),
+        },
+    )
+    if own:
+        store.commit()
+    return ReadoutResult(ticker, period_end, "refused", revisions=1, failures=failures)
+
+
+def due_periods(store: KernelStore, ticker: str, since: str) -> list[str]:
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return []
+    ends = {
+        str(doc["period_end"])[:10]
+        for doc in store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
+        if doc["period_end"] and str(doc["period_end"])[:10] >= since
+    }
+    return sorted(ends)
+
+
+def run_once(
+    store: KernelStore,
+    db: Path,
+    *,
+    legacy_db: Path | None,
+    since: str,
+    writer: Writer | None,
+    model: str | None,
+    now: Callable[[], dt.datetime] = dt.datetime.now,
+    sec: bool = True,
+) -> dict[str, Any]:
+    """One loop pass. Each step commits on its own, so a failure keeps earlier work."""
+    started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    store.begin()
+    run_id = store.insert_one(
+        "runs", {"job": "earnings_loop", "started_at": started, "status": "running"}
+    )
+    store.commit()
+    detail: dict[str, Any] = {"sync": None, "fetched": [], "sec": {}, "readouts": []}
+    blobs = acquire.blobs_dir(db)
+    if legacy_db is not None:
+        store.begin()
+        synced = legacy_import.sync_recent(legacy_db, store, since=since)
+        store.commit()
+        detail["sync"] = {
+            "issuers": synced.issuers,
+            "copied_documents": synced.copied_documents,
+            "copied_passages": synced.copied_passages,
+        }
+        for item in synced.to_fetch:
+            store.begin()
+            got = acquire.fetch(
+                store,
+                blobs,
+                ticker=item["ticker"],
+                url=item["url"],
+                kind=item["kind"],
+                period_end=item["period_end"],
+            )
+            done = extract.document(store, got.document_id) if got.document_id else None
+            store.commit()
+            detail["fetched"].append(
+                {**item, "status": got.status, "extract": done.status if done else got.reason}
+            )
+    for ticker in store.portfolio_tickers():
+        if sec:
+            store.begin()
+            got = acquire.sec_sync(store, blobs, ticker=ticker, period_end=since)
+            done = extract.document(store, got.document_id) if got.document_id else None
+            store.commit()
+            detail["sec"][ticker] = done.status if done else got.reason
+        for period_end in due_periods(store, ticker, since):
+            if writer is None:
+                continue
+            if protected(now()):
+                detail["readouts"].append(
+                    asdict(ReadoutResult(ticker, period_end, "skipped_protected"))
+                )
+                continue
+            try:
+                result = write_readout(store, ticker, period_end, writer, model=model)
+            except Exception as error:  # one issuer's failure must not stop the rest
+                if store.in_transaction:
+                    store.rollback()
+                result = ReadoutResult(
+                    ticker,
+                    period_end,
+                    "failed",
+                    reason=f"{type(error).__name__}: {str(error)[:200]}",
+                )
+            detail["readouts"].append(asdict(result))
+    status = (
+        "failed" if any(r["status"] in {"failed", "refused"} for r in detail["readouts"]) else "ok"
+    )
+    store.begin()
+    store.finish_run(
+        run_id,
+        status=status,
+        ended_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        detail_json=json.dumps(detail, sort_keys=True, default=str),
+    )
+    store.commit()
+    return {"run_id": run_id, "status": status, **detail}
+
+
+def coverage(store: KernelStore, *, since: str) -> list[dict[str, Any]]:
+    """Per portfolio issuer and period: sources, readout, and hours from source to readout."""
+    out: list[dict[str, Any]] = []
+    for ticker in store.portfolio_tickers():
+        issuer_id = store.issuer_id(ticker)
+        assert issuer_id is not None
+        readouts = {str(a["period_end"])[:10]: a for a in store.artifacts_for(issuer_id, KIND)}
+        for period_end in due_periods(store, ticker, since) or [None]:
+            row: dict[str, Any] = {"ticker": ticker, "period_end": period_end}
+            if period_end is None:
+                row["status"] = "no_source_yet"
+                out.append(row)
+                continue
+            docs = [
+                d
+                for d in store.period_documents(issuer_id, period_end)
+                if d["kind"] in SOURCE_KINDS
+            ]
+            row["sources"] = sorted({str(d["kind"]) for d in docs})
+            arrived = min((str(d["fetched_at"]) for d in docs if d["fetched_at"]), default=None)
+            artifact = readouts.get(period_end)
+            row["readout"] = int(artifact["id"]) if artifact else None
+            row["arrived_at"] = arrived
+            if artifact and arrived:
+                hours = (_when(str(artifact["created_at"])) - _when(arrived)).total_seconds() / 3600
+                row["hours_to_readout"] = round(hours, 1)
+            row["status"] = "readout" if artifact else "due"
+            out.append(row)
+    return out
+
+
+def _when(text: str) -> dt.datetime:
+    value = dt.datetime.fromisoformat(text.replace(" ", "T").replace("Z", "+00:00"))
+    return value if value.tzinfo else value.replace(tzinfo=dt.UTC)

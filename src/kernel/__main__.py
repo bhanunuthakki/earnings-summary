@@ -8,9 +8,29 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from kernel import acquire, artifacts, calc, extract, facts, passages, thesis
+from kernel import acquire, artifacts, calc, extract, facts, loop, passages, thesis
 from kernel.legacy_import import run_import
 from kernel.store import KernelStore
+
+
+def _llm_writer(ledger_db: Path | None) -> loop.Writer:
+    """The governed application LLM call (purpose ``post_earnings_readout``)."""
+    from llm_client import call_llm
+
+    def write(prompt: str, ticker: str) -> str:
+        text = call_llm(
+            prompt,
+            purpose="post_earnings_readout",
+            ticker=ticker,
+            scope="kernel_shadow",
+            db_path=ledger_db,
+        )
+        body = text.strip()
+        if body.startswith("```"):
+            body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+        return body
+
+    return write
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -78,7 +98,41 @@ def main(argv: list[str] | None = None) -> int:
     compute.add_argument("--formula", action="append", required=True, choices=sorted(calc.FORMULAS))
     compute.add_argument("--period", required=True)
     compute.add_argument("--period-type", required=True)
+    cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
+    cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
+    cycle.add_argument(
+        "--legacy-db", type=Path, help="legacy database: read-only discovery, LLM call ledger"
+    )
+    cycle.add_argument("--since", required=True, help="first period end to cover, YYYY-MM-DD")
+    cycle.add_argument("--no-llm", action="store_true", help="sync only; write no readouts")
+    cycle.add_argument("--no-sec", action="store_true", help="skip the SEC companyfacts sync")
+    report = commands.add_parser("coverage", help="sources and readouts per portfolio issuer")
+    report.add_argument("--db", type=Path, required=True)
+    report.add_argument("--since", required=True)
     args = parser.parse_args(argv)
+
+    if args.command == "loop":
+        store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
+        writer = None if args.no_llm else _llm_writer(args.legacy_db)
+        result = loop.run_once(
+            store,
+            args.db,
+            legacy_db=args.legacy_db,
+            since=args.since,
+            writer=writer,
+            model="purpose:post_earnings_readout",
+            sec=not args.no_sec,
+        )
+        store.close()
+        print(json.dumps(result, indent=2, default=str))
+        return 0 if result["status"] == "ok" else 1
+
+    if args.command == "coverage":
+        store = KernelStore.open(args.db)
+        rows = loop.coverage(store, since=args.since)
+        store.close()
+        print(json.dumps(rows, indent=2))
+        return 0
 
     if args.command == "calc":
         store = KernelStore.open(args.db)

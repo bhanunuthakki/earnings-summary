@@ -261,8 +261,12 @@ class KernelStore:
 
     # ---------------------------------------------------------- acquire writes
 
-    def ensure_issuer(self, ticker: str) -> int:
+    def ensure_issuer(self, ticker: str, *, list_type: str | None = None) -> int:
         self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker.upper(),))
+        if list_type is not None:
+            self.conn.execute(
+                "UPDATE issuers SET list_type = ? WHERE ticker = ?", (list_type, ticker.upper())
+            )
         issuer_id = self.issuer_id(ticker)
         assert issuer_id is not None
         return issuer_id
@@ -272,6 +276,53 @@ class KernelStore:
             "SELECT * FROM documents WHERE issuer_id = ? AND sha256 = ? ORDER BY id LIMIT 1",
             (issuer_id, sha256),
         ).fetchone()
+
+    def document_by_url(self, url: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE url = ? ORDER BY id LIMIT 1", (url,)
+        ).fetchone()
+
+    def document_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE legacy_ref = ?", (legacy_ref,)
+        ).fetchone()
+
+    def portfolio_tickers(self) -> list[str]:
+        return [
+            str(row["ticker"])
+            for row in self.conn.execute(
+                "SELECT ticker FROM issuers WHERE list_type = 'portfolio' ORDER BY ticker"
+            )
+        ]
+
+    def period_documents(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE issuer_id = ? AND substr(period_end, 1, 10) = ? "
+            "ORDER BY id",
+            (issuer_id, period_end),
+        ).fetchall()
+
+    def artifacts_for(self, issuer_id: int, kind: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, period_end, created_at, input_sha256, supersedes_id FROM artifacts "
+            "WHERE issuer_id = ? AND kind = ? ORDER BY id",
+            (issuer_id, kind),
+        ).fetchall()
+
+    def finish_run(self, run_id: int, *, status: str, ended_at: str, detail_json: str) -> None:
+        self.conn.execute(
+            "UPDATE runs SET status = ?, ended_at = ?, detail_json = ? WHERE id = ?",
+            (status, ended_at, detail_json, run_id),
+        )
+
+    def refused_readout(self, input_sha256: str) -> bool:
+        """True when the gate already refused a readout over exactly this input."""
+        found = self.conn.execute(
+            "SELECT 1 FROM runs WHERE job = 'readout' AND status = 'refused' "
+            "AND json_extract(detail_json, '$.input_sha256') = ? LIMIT 1",
+            (input_sha256,),
+        ).fetchone()
+        return found is not None
 
     def insert_one(self, table: str, row: Mapping[str, Any]) -> int:
         """Insert one row and return its id."""
