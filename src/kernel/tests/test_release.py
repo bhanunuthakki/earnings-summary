@@ -1,0 +1,160 @@
+"""Release tables to cells and reported facts (pure; no network)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from kernel import acquire, extract, facts, release, tables
+from kernel.store import KernelStore
+
+STATEMENT = """<html><body><p>Consolidated Statements of Operations (in millions, except per share)</p>
+<table>
+<tr><td></td><td colspan="5">Three Months Ended September 30,</td><td></td>
+    <td colspan="5">Nine Months Ended September 30,</td></tr>
+<tr><td></td><td colspan="2">2025</td><td></td><td colspan="2">2026</td><td></td>
+    <td colspan="2">2025</td><td></td><td colspan="2">2026</td></tr>
+<tr><td>Total net sales</td><td>$</td><td>180,169</td><td></td><td>$</td><td>200,100</td><td></td>
+    <td>$</td><td>500,000</td><td></td><td>$</td><td>584,069</td></tr>
+<tr><td>Operating income</td><td>$</td><td>17,422</td><td></td><td>$</td><td>(1,234)</td><td></td>
+    <td></td><td>40,000</td><td></td><td></td><td>50,000</td></tr>
+<tr><td>North America</td></tr>
+<tr><td>Net sales</td><td></td><td>106,267</td><td></td><td></td><td>112,852</td><td></td>
+    <td></td><td>1</td><td></td><td></td><td>2</td></tr>
+</table>
+<p>Fourth quarter guidance</p>
+<table><tr><td></td><td>Fourth Quarter 2026 Guidance Year/Year Growth (%)</td></tr>
+<tr><td>Total net sales</td><td>12%</td></tr></table>
+</body></html>"""
+
+FLAT = (
+    "Summary of Consolidated Other Performance Metrics Q3'26 Q2'26 % FXN QoQ Q3'25 % FXN YoY "
+    "Risk Adjusted NIM 12.1% 12.4% -0.3 p.p 10.8% 1.3 p.p ROE 32% 33% -1.2 p.p 31% 0.5 p.p "
+    "Accounting P&L (in $ millions) - Three-month period ended Q3'26 Q3'25 "
+    "Total revenue 5,820.4 4,172.7 Net income (loss) for the period 1,091.6 782.7 "
+    "Reconciliation Q3'26 Total Revenue 5,820.4 438.2 6,258.5"
+)
+
+
+def test_html_table_lines_numbers_up_with_spanned_headers() -> None:
+    parsed = tables.parse(STATEMENT)
+    assert len(parsed) == 2
+    cells = {(c.label, c.period_end, c.months): c for c in parsed[0].cells}
+    sales = cells[("Total net sales", "2026-09-30", 3)]
+    assert sales.value == 200_100 and sales.scale == 1e6 and sales.raw == "200,100"
+    assert cells[("Operating income", "2026-09-30", 3)].value == -1234
+    assert cells[("Net sales", "2026-09-30", 3)].section == "North America"
+    assert all(c.forecast and c.change for c in parsed[1].cells)
+    assert "Total net sales | " in parsed[0].text()
+
+
+def test_flattened_text_tables_read_quarter_columns_and_stop_at_a_wider_row() -> None:
+    parsed = tables.text_tables(FLAT)
+    first = {(c.label, c.header): c for c in parsed[0].cells}
+    assert first[("ROE", "Q3'26")].value == 32 and first[("ROE", "Q3'26")].percent
+    assert first[("ROE", "Q2'26")].period_end == "2026-06-30"
+    assert first[("ROE", "YoY change")].change
+    revenue = [c for c in parsed[1].cells if c.label == "Total revenue"]
+    assert [c.value * c.scale for c in revenue] == [5_820_400_000.0, 4_172_700_000.0]
+    assert not any(
+        c.label == "Total Revenue" for c in parsed[1].cells
+    )  # three numbers, two columns
+
+
+@pytest.mark.parametrize(
+    ("header", "months", "end"),
+    [
+        ("Three Months Ended September 30, 2026", 3, "2026-09-30"),
+        ("3Q26 Amount", 3, "2026-09-30"),
+        ("Q2 2026", 3, "2026-06-30"),
+        ("9M 2026", 9, "2026-09-30"),
+        ("Third Quarter 2026 GAAP Results Amount", 3, "2026-09-30"),
+        ("Year Ended December 31, 2025", 12, "2025-12-31"),
+    ],
+)
+def test_period_headers(header: str, months: int, end: str) -> None:
+    assert tables.period(header, 12) == tables.Period(months, end, False)
+
+
+def test_mapped_rows_become_reported_facts_and_conflicts_stay_candidates() -> None:
+    parsed = tables.parse(STATEMENT)
+    rows = release.facts_from_tables(
+        parsed,
+        [10, 11],
+        ticker="AMZN",
+        issuer_id=1,
+        document_id=2,
+        captured_at="2026-10-30T00:00:00+00:00",
+        fye_month=12,
+    )
+    got = {(r["metric_key"], r["period_end"], r["period_type"]): r for r in rows}
+    revenue = got[("fin:revenue", "2026-09-30", "Q3")]
+    assert revenue["value"] == 200_100_000_000 and revenue["status"] == "admitted"
+    assert json.loads(revenue["locator_json"])["row"] == 2 and revenue["passage_id"] == 10
+    assert got[("fin:revenue", "2026-09-30", "9M")]["value"] == 584_069_000_000
+    assert got[("kpi:AMZN:na_net_sales", "2026-09-30", "Q3")]["value"] == 112_852_000_000
+    assert not any(r["period_end"] == "2026-12-31" for r in rows)  # guidance is never a fact
+
+
+def test_release_extract_keeps_both_release_and_later_xbrl(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    got = acquire.store_bytes(
+        store,
+        ticker="AMZN",
+        source="sec_edgar",
+        kind="sec_earnings_filing",
+        url="https://www.sec.gov/x/ex991.htm",
+        content=STATEMENT.encode(),
+        period_end="2026-09-30",
+        filed_at="2026-10-29T20:05:00+00:00",
+        accession="0001-26-000001",
+    )
+    assert got.document_id is not None
+    done = extract.document(store, got.document_id)
+    assert done.status == "extracted" and done.facts >= 4
+    kinds = {p["kind"] for p in store.passages(document_id=got.document_id)}
+    assert kinds == {"document_text", "table"}
+    text = " ".join(
+        str(p["text"]) for p in store.passages(document_id=got.document_id) if p["kind"] != "table"
+    )
+    assert "180,169" not in text  # the figure table left the page text
+    store.commit()
+    found = facts.get(store, "AMZN", ["fin:revenue"], periods=["2026-09-30"], period_type="Q3")
+    assert found.facts[0].value == 200_100_000_000 and found.facts[0].agreement == "single"
+    store.close()
+
+
+def test_derived_quarter_from_year_to_date_across_releases(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer = store.ensure_issuer("ACME")
+    store.ensure_metrics(
+        [{"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"}]
+    )
+    base = {
+        "issuer_id": issuer,
+        "metric_key": "fin:net_cash_from_operating",
+        "kind": "reported",
+        "unit": "USD",
+        "extractor": release.EXTRACTOR,
+        "status": "admitted",
+        "raw_value_text": "x",
+        "captured_at": "2026-10-30",
+    }
+    store.insert_rows(
+        "facts",
+        [
+            {**base, "period_end": "2026-06-30", "period_type": "6M", "value": 50.0},
+            {**base, "period_end": "2026-09-30", "period_type": "9M", "value": 80.0},
+        ],
+    )
+    assert release.derive_quarters(store, issuer, 12) == 1
+    assert release.derive_quarters(store, issuer, 12) == 0
+    store.commit()
+    found = facts.get(store, "ACME", ["fin:net_cash_from_operating"], periods=["2026-09-30"])
+    quarter = found.one("fin:net_cash_from_operating", "2026-09-30", "Q3")
+    assert quarter is not None and quarter.value == 30.0 and quarter.kind == "derived"
+    store.close()

@@ -24,7 +24,7 @@ from kernel.store import KernelStore
 
 POLICY_VERSION = "resolve-v1"
 AGREEMENT_TOLERANCE = 0.005
-_ISSUER_SOURCES = frozenset({"sec_xbrl", "ir_doc", "transcript_audio", "sec", "edgar"})
+_ISSUER_SOURCES = frozenset({"sec_xbrl", "sec_edgar", "ir_doc", "transcript_audio"})
 _VENDOR_SOURCES = frozenset({"fmp"})
 
 Agreement = Literal["single", "agree", "conflict"]

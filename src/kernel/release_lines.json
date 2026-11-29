@@ -1,0 +1,70 @@
+{
+ "_doc": "Release-exhibit rows that become reported facts. 'label' must match the whole normalized row label; 'section', 'header' and 'context' are searched. The first matching cell per metric and period wins; a later row with another value is kept as a candidate. Issuer entries replace the generic entry for the same metric. 'prose' patterns read the release text for the document's own quarter.",
+ "*": [
+  {"metric": "fin:revenue", "label": "(total )?(net )?(revenues?|net sales|sales)|total net sales|net revenues and financial income", "unit": "currency"},
+  {"metric": "fin:gross_profit", "label": "(total )?gross profit", "unit": "currency"},
+  {"metric": "fin:operating_income", "label": "(total )?(income|profit) from operations|operating (income|profit)( \\(loss\\))?|(income|loss) \\(loss\\) from operations|income \\(loss\\) from operations|operating profit \\(ebit\\)", "unit": "currency"},
+  {"metric": "fin:net_income", "label": "net income( \\(loss\\))?( for the period)?|net (income|profit) attributable to [a-z .,]+|net profit", "unit": "currency"},
+  {"metric": "fin:net_cash_from_operating", "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows from) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities", "unit": "currency"},
+  {"metric": "fin:capital_expenditure", "label": "(less: )?purchases of property(,)? (plant )?and equipment|additions to property and equipment|capital expenditures?( \\(pp&e\\))?", "unit": "currency", "negate": true}
+ ],
+ "AMZN": [
+  {"metric": "kpi:AMZN:aws_net_sales", "label": "net sales", "section": "^aws$", "unit": "currency", "name": "AWS net sales"},
+  {"metric": "kpi:AMZN:aws_operating_income", "label": "operating income", "section": "^aws$", "unit": "currency", "name": "AWS operating income"},
+  {"metric": "kpi:AMZN:na_net_sales", "label": "net sales", "section": "^north america( segment)?$", "unit": "currency", "name": "North America segment net sales"},
+  {"metric": "kpi:AMZN:na_operating_income", "label": "operating income", "section": "^north america( segment)?$", "unit": "currency", "name": "North America segment operating income"},
+  {"metric": "kpi:AMZN:advertising_revenue", "label": "advertising services", "section": "^net sales$", "unit": "currency", "name": "Advertising services net sales"}
+ ],
+ "GOOGL": [
+  {"metric": "kpi:GOOGL:cloud_revenue", "label": "google cloud", "section": "^(revenues)?$", "unit": "currency", "name": "Google Cloud revenue"},
+  {"metric": "kpi:GOOGL:cloud_operating_income", "label": "google cloud", "section": "operating income", "unit": "currency", "name": "Google Cloud operating income"},
+  {"metric": "kpi:GOOGL:search_revenue", "label": "google search & other", "section": "^(revenues)?$", "unit": "currency", "name": "Google Search & other revenue"}
+ ],
+ "META": [
+  {"metric": "kpi:META:foa_revenue", "label": "family of apps", "section": "^revenue$", "unit": "currency", "name": "Family of Apps revenue"},
+  {"metric": "kpi:META:rl_operating_income", "label": "reality labs", "section": "income \\(loss\\) from operations", "unit": "currency", "name": "Reality Labs income (loss) from operations"}
+ ],
+ "META:prose": [
+  {"metric": "kpi:META:dap_growth", "pattern": "DAP was [\\d.]+ billion on average for \\w+ \\d{4}, an increase of (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "Family daily active people growth"}
+ ],
+ "NOW": [
+  {"metric": "kpi:NOW:crpo_growth", "label": "crpo", "header": "(?<!non-)gaap results.*growth", "change": true, "unit": "percent", "name": "cRPO year/year growth"},
+  {"metric": "kpi:NOW:crpo_growth_cc", "label": "crpo", "header": "non-gaap results.*growth", "change": true, "unit": "percent", "name": "cRPO year/year growth, constant currency"}
+ ],
+ "NOW:prose": [
+  {"metric": "kpi:NOW:customers_5m_acv_growth", "pattern": "c\\s?u\\s?stomers with more than \\$5 million in ACV, representing approximately (?P<value>\\d+(?:\\.\\d+)?)% year-over-year growth", "unit": "percent", "name": "Customers above $5M ACV growth"}
+ ],
+ "UBER": [
+  {"metric": "kpi:UBER:trips", "label": "trips", "unit": "count", "name": "Trips"},
+  {"metric": "kpi:UBER:gross_bookings", "label": "gross bookings", "section": "^$", "unit": "currency", "name": "Gross Bookings"},
+  {"metric": "kpi:UBER:gross_bookings_growth_cc", "label": "gross bookings", "header": "constant currency", "change": true, "unit": "percent", "name": "Gross Bookings growth, constant currency"},
+  {"metric": "kpi:UBER:adjusted_ebitda", "label": "adjusted ebitda", "unit": "currency", "basis": "non-GAAP", "name": "Adjusted EBITDA"}
+ ],
+ "BKNG": [
+  {"metric": "kpi:BKNG:room_nights", "label": "units sold room nights", "unit": "count", "name": "Room nights"},
+  {"metric": "kpi:BKNG:room_nights_growth", "label": "year/year growth", "section": "^units sold room nights$", "unit": "percent", "name": "Room nights year/year growth"},
+  {"metric": "kpi:BKNG:gross_bookings", "label": "total gross bookings", "unit": "currency", "name": "Gross bookings"}
+ ],
+ "BKNG:prose": [
+  {"metric": "kpi:BKNG:gross_bookings_growth_cc", "pattern": "Gross bookings grew \\d+(?:\\.\\d+)?% compared to the \\w+ quarter of \\d{4}, or approximately (?P<value>\\d+(?:\\.\\d+)?)% on a constant currency basis", "unit": "percent", "name": "Gross bookings growth, constant currency"}
+ ],
+ "MELI": [
+  {"metric": "kpi:MELI:gmv_growth_fxn", "label": "total meli", "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*Gross merchandise volume Q\\S+ Q\\S+ Q\\S+ Q\\S+ Q\\S+$", "unit": "percent", "change": true, "name": "GMV growth, FX-neutral"},
+  {"metric": "kpi:MELI:tpv_growth_fxn", "label": "tpv total", "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*$", "unit": "percent", "change": true, "name": "TPV growth, FX-neutral"},
+  {"metric": "kpi:MELI:nimal", "label": "nimal", "unit": "percent", "name": "NIMAL"}
+ ],
+ "MELI:prose": [
+  {"metric": "kpi:MELI:npl_15_90", "pattern": "15[\u2013-]90 day NPL of (?P<value>\\d+(?:\\.\\d+)?)%", "unit": "percent", "name": "15-90 day NPL"}
+ ],
+ "NU": [
+  {"metric": "fin:revenue", "label": "total revenue", "context": "Accounting P&L[^&]*$", "unit": "currency", "basis": "IFRS"},
+  {"metric": "fin:gross_profit", "label": "gross profit", "context": "Accounting P&L[^&]*$", "unit": "currency", "basis": "IFRS"},
+  {"metric": "fin:net_income", "label": "net income \\(loss\\) for the period", "unit": "currency", "basis": "IFRS"},
+  {"metric": "kpi:NU:roe", "label": "roe", "unit": "percent", "name": "ROE (annualized)"},
+  {"metric": "kpi:NU:risk_adjusted_nim", "label": "risk adjusted nim", "unit": "percent", "name": "Risk-adjusted NIM"},
+  {"metric": "kpi:NU:npl_15_90", "label": "npl 15-90", "unit": "percent", "name": "NPL 15-90"},
+  {"metric": "kpi:NU:npl_90", "label": "npl 90\\+", "unit": "percent", "name": "NPL 90+"},
+  {"metric": "kpi:NU:activity_rate", "label": "activity rate \\(%\\)", "unit": "percent", "name": "Activity rate"},
+  {"metric": "kpi:NU:arpac", "label": "monthly average revenue per active customer \\(in \\$\\)", "unit": "currency", "scale": 1, "name": "Monthly ARPAC"}
+ ]
+}

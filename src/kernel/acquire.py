@@ -262,8 +262,11 @@ def sec_filings(
         ]
     if not isinstance(loaded, dict):
         return [_failed(store, ticker, since, EARNINGS_KIND, "submissions_not_an_object")]
+    submissions = cast(dict[str, Any], loaded)
+    if submissions.get("fiscalYearEnd"):
+        store.set_fiscal_year_end(store.ensure_issuer(ticker), str(submissions["fiscalYearEnd"]))
     out: list[Acquired] = []
-    for filing in earnings_filings(cast(dict[str, Any], loaded), since=since):
+    for filing in earnings_filings(submissions, since=since):
         if store.document_by_accession(filing.accession) is not None:
             continue
         folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=filing.accession.replace("-", ""))

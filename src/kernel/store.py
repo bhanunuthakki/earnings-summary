@@ -216,6 +216,10 @@ class KernelStore:
         ).fetchone()
         return int(row["id"]) if row else None
 
+    def ticker(self, issuer_id: int) -> str:
+        row = self.conn.execute("SELECT ticker FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
+        return str(row["ticker"])
+
     def metric_keys(self, issuer_id: int, name: str) -> list[str]:
         """Keys whose key equals ``name``, or whose label matches it for this issuer."""
         rows = self.conn.execute(
@@ -420,6 +424,25 @@ class KernelStore:
             "SELECT * FROM coverage WHERE issuer_id = ? ORDER BY period_end DESC, document_kind",
             (issuer_id,),
         ).fetchall()
+
+    def release_facts(self, issuer_id: int, extractors: Sequence[str]) -> list[sqlite3.Row]:
+        marks = ", ".join("?" for _ in extractors)
+        return self.conn.execute(
+            f"SELECT * FROM facts WHERE issuer_id = ? AND extractor IN ({marks}) "  # nosec B608
+            "ORDER BY id",
+            (issuer_id, *extractors),
+        ).fetchall()
+
+    def fiscal_year_end_month(self, issuer_id: int) -> int:
+        """Month the fiscal year ends (``fiscal_year_end`` is SEC's ``MMDD``); December if unknown."""
+        row = self.conn.execute(
+            "SELECT fiscal_year_end FROM issuers WHERE id = ?", (issuer_id,)
+        ).fetchone()
+        text = str(row["fiscal_year_end"] or "") if row else ""
+        return int(text[:2]) if text[:2].isdigit() and 1 <= int(text[:2]) <= 12 else 12
+
+    def set_fiscal_year_end(self, issuer_id: int, mmdd: str) -> None:
+        self.conn.execute("UPDATE issuers SET fiscal_year_end = ? WHERE id = ?", (mmdd, issuer_id))
 
     def blob_hashes(self) -> list[str]:
         """Every sha256 a document says the kernel holds bytes for."""
