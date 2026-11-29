@@ -231,3 +231,20 @@ def test_protected_windows() -> None:
     assert loop.protected(dt.datetime(2026, 12, 1, 21, 0))
     assert not loop.protected(dt.datetime(2026, 12, 2, 21, 0))
     assert not loop.protected(dt.datetime(2026, 11, 2, 6, 0))
+
+
+def test_a_holding_with_no_quarter_fetches_a_year_of_filings_to_date_its_print(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
+
+    def filings(store: KernelStore, *, ticker: str, since: str) -> list[Any]:
+        asked.append(since)
+        return []
+
+    monkeypatch.setattr(acquire, "sec_filings", filings)
+    store = KernelStore.create(tmp_path / "k.db")
+    _portfolio(store)  # a January fiscal year: no quarter on or after the loop's --since
+    done = loop.prebrief_step(store, "ACME", lambda p, t: "", dt.date(2026, 11, 29), None, True)
+    assert asked == ["2025-10-25"] and done["status"] == "no_schedule"
+    store.close()
