@@ -1,14 +1,19 @@
 # Agent host operations runbook
 
 This runbook supplies mechanics under the production authority in `../AGENTS.md`; it does not
-choose a live path or grant execution permission. Read it before host access, service repair,
-database snapshot restoration, or resource handoff.
+choose a live path or grant execution permission. It covers host writes only: release, service
+repair, snapshot restoration, scheduled-task change, file copy to the host, and resource handoff.
+Each needs the owner's approval for the exact action.
+
+Read-only inspection does not need this runbook. `python -m kernel.host --help` lists the actions
+(`status`, `tasks`, `sql`, `ls`, `read`, `procs`); do not hand-write `ssh` for them. The route
+comes from `~/.config/earnings-summary/host.json`, which mirrors the private host registry. If
+that file is missing or the route fails, report it; do not guess a host.
 
 ## Mac/Windows listener ownership
 
-- The always-on production-shaped host is Windows: `es-dashboard` owns loopback `127.0.0.1:7421`, and the Portfolio Tracker API owns loopback `127.0.0.1:8000`. The dashboard reaches the tracker on that same Windows host.
-- The production database authority is configured outside this repository. The implicit checkout-default `data/portfolio.db` is never a live, fallback, replica, or roster authority and must not exist. Explicit disposable test databases and approved `.tmp/` snapshot restores below are distinct. Treat an implicit checkout-default database as an invalid local artifact: do not inspect it for product facts, migrate it, seed it, or make code pass against it.
-- Mac development and tests must name an explicit disposable migrated database under a test/temp root. A Mac task that needs live roster or production facts must coordinate Windows access and use the canonical Windows database read-only or an explicitly approved provenance-bearing snapshot/export (restore via `python cron/restore_db.py --latest --to .tmp/portfolio_local.db` and set `EARNINGS_SUMMARY_DB_PATH=.tmp/portfolio_local.db`). It must never silently create the checkout-default database.
+- Windows is the always-on host. `es-dashboard` owns loopback `127.0.0.1:7421`; the Portfolio Tracker API owns loopback `127.0.0.1:8000` on that same host (`kernel.host procs` shows the live owners).
+- A Mac task that needs more production data than `kernel.host sql` returns uses an approved provenance-bearing snapshot: `python cron/restore_db.py --latest --to .tmp/portfolio_local.db`, then `EARNINGS_SUMMARY_DB_PATH=.tmp/portfolio_local.db`. `../AGENTS.md` owns the checkout-local database ban.
 - A Mac browser must open the exact private HTTPS origin printed by live `tailscale serve status` on Windows. Mac `127.0.0.1:7421`, a remembered Windows computer name, a raw Tailnet IP, or the DNS name from `tailscale status` is not a substitute.
 - Expose only the dashboard through Tailscale Serve. Keep both backends loopback-only; do not expose port 8000 separately and never use Funnel.
 - After a Windows or Tailscale rename, run the documented Serve reset/reapply flow, set `COMMENTS_SERVER_CORS_WHITELIST` to that exact new HTTPS origin, restart `es-dashboard`, then prove Windows-local dashboard/tracker health and Mac-to-Windows dashboard hydration.
@@ -66,7 +71,7 @@ checkout does not make that database isolated.
    completeness or semantic admission from successful byte capture.
 6. Restore only the intended application owners and prior scheduler enabled states, retaining
    existing holds. Verify actual running code, configured state routing, and loopback service
-   ownership. A genuine subsequent scheduled run supplies recurrence proof. On failure,
+   ownership (`kernel.host status`, `tasks` and `procs`). A genuine subsequent scheduled run supplies recurrence proof. On failure,
    stop the changed work and restore the retained prior code and matching watchdog pins.
    Preserve appended evidence and immutable files. Database restoration must use the validated
    snapshot and account for intervening legitimate writes; never blindly replace live state
@@ -102,14 +107,6 @@ permission to delete an existing profile or unrelated temporary files.
    through the configured installation. Require its cleanup and exact source/ACL
    parity. Keep processing on hold if any proof is missing. Never delete V1 or
    reset an existing V2 profile as incidental recovery.
-
-The source-mode application caller uses `SourceLauncherSupervisor` for the
-manifest deadline, bounded input/output, cooperative cancellation and an outer
-Windows Job. It assigns the suspended launcher before resume. The launcher stops
-its nested child Job before private UI cleanup. A separate control pipe supplies
-trusted cleanup acknowledgement; parser stdout is not proof. The controller
-requires launcher exit, zero active outer Job processes, full permission parity
-and unchanged runtime/input bytes before it clears the pending invocation.
 
 The source installation descriptor must name the canonical protected
 `sandbox_state_root`. All approved V2 releases share it. A pending record blocks

@@ -45,9 +45,12 @@ The production database authority is configured outside this repository; the can
 owns production dashboard and tracker state. The implicit checkout-default `data/portfolio.db` is
 what “checkout-local database” means here: a checkout-local database is never a live, fallback, replica, or roster authority
 and must not exist. Explicit disposable migrated tests and approved provenance-bearing `.tmp/` snapshot
-restores are separate authorized artifacts, never silently inferred production state. Before live
-access, restoration, listener repair or resource handoff, read `directives/agent_host_operations.md`
-for exact private-origin, loopback-only, resource-ownership and recovery requirements.
+restores are separate authorized artifacts, never silently inferred production state. For read-only host
+inspection (revisions, services, health, scheduled tasks, read-only SQL, logs, processes) run
+`python -m kernel.host <action>`; it needs no approval and replaces hand-written `ssh`. Before a
+host write, restoration, listener repair or resource handoff, read
+`directives/agent_host_operations.md` for exact private-origin, loopback-only, resource-ownership
+and recovery requirements.
 
 ## Investment-grade financial-data invariant
 

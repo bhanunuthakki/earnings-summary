@@ -10,7 +10,8 @@ arguments before execution. CLI database defaults are not production authority.
 | --- | --- |
 | Policy classification | `directives/directive_manifest.json` |
 | Artifact location and lifecycle | `directives/folder_structure.md` |
-| Live host and database access | `directives/agent_host_operations.md`; global machine operations |
+| Live host and database reads | `python -m kernel.host <action>` |
+| Live host writes | `directives/agent_host_operations.md`; global machine operations |
 | Acquisition, pipeline identity and resumption | `directives/data_pipeline_dag.md` |
 | Document/fact lineage and decision-grade gate | `directives/data_provenance.md`; `DEFINITIONS.md` |
 | Thesis schema and approved thresholds | `directives/holdings_json_schema.md`; `micro_thesis/holdings/<TICKER>.json` |

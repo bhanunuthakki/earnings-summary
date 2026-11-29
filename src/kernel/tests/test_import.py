@@ -264,7 +264,8 @@ def test_cli_writes_report_and_refuses_to_replace(tmp_path: Path) -> None:
 
 
 def test_only_the_store_and_importer_run_sql() -> None:
-    allowed = {"store.py", "legacy_import.py"}
+    # host_remote.py runs read-only SQL on the host against the legacy production database.
+    allowed = {"store.py", "legacy_import.py", "host_remote.py"}
     offenders = [
         path.name
         for path in KERNEL_SRC.glob("*.py")
