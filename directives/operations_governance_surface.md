@@ -117,6 +117,16 @@ owner (updated July 14, 2025; checked November 12, 2026). The native checks must
 prove loopback access, immutable request ownership and child-process cleanup;
 documentation alone does not pass those gates.
 
+## Kernel shadow task in the scheduler manifest — November 29, 2026
+
+Disposition: **no surface change** (no task, wrapper, cadence, write lane or service
+changed). `cron/task_manifest.json` now names `\earnings-summary\kernel_shadow_loop` under
+`external_tasks`: the kernel installs and schedules it from its own checkout, and
+`verify_cron_registration.py` accepts it instead of reporting it as extra. The same day the
+retired `grade_calibration` and `onboard_pending` registrations were deleted from the host and
+`fetch_sec_xbrl` was aligned to 01:40. Tested by `tests/test_scheduler_manifest.py` and
+`tests/test_verify_cron_registration.py`.
+
 ## Scheduled-task cleanup and cadence — November 23, 2026
 
 Disposition: **scheduler surface changed; no panel, route or service changed**.
