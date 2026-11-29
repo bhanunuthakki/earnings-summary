@@ -279,6 +279,8 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
     store.begin()
     store.add_to_list("evaluation", "GAMA", added_at="2026-11-01")
     store.add_to_list("evaluation", "NOTH", added_at="2026-11-01")  # no thesis file
+    (root / "GOOG.json").write_text("{}")
+    store.add_to_list("evaluation", "GOOGL", added_at="2026-11-01")  # reads GOOG.json
     gone = store.ensure_issuer("META")  # sold, or missing from the tracker
     store.insert_one(
         "artifacts",
@@ -294,12 +296,13 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
         },
     )
     store.commit()
-    assert loop.covered(store, root) == ["ACME", "BETA", "GAMA"]
+    assert loop.covered(store, root) == ["ACME", "BETA", "GAMA", "GOOGL"]
     assert loop.uncovered(store, root) == ["META"]
     assert {r["ticker"] for r in loop.coverage(store, since="2026-06-30", root=root)} == {
         "ACME",
         "BETA",
         "GAMA",
+        "GOOGL",
     }
     assert "no longer reads" in reader.today(store, "2026-06-30", root)
     store.close()

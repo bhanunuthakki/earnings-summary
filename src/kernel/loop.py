@@ -34,6 +34,7 @@ from kernel import (
     calc,
     extract,
     facts,
+    issuers,
     legacy_sync,
     passages,
     portfolio,
@@ -517,7 +518,7 @@ def covered(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[str]:
     watched = {
         str(row["ticker"])
         for row in roster.owner_list(store, "evaluation", root)
-        if (root / f"{row['ticker']}.json").is_file()
+        if (root / f"{issuers.thesis_file(str(row['ticker']))}.json").is_file()
     }
     return held + sorted(watched - set(held))
 
