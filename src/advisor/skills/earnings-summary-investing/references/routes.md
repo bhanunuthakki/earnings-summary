@@ -25,7 +25,7 @@ arguments before execution. CLI database defaults are not production authority.
 
 `directives/micro_thesis_skill.md` and `directives/micro_thesis_runbook.md` provide
 task mechanics. Their static roster or examples do not replace canonical live
-membership. `directives/ir_events_ingestion.md` is a draft, not a live event policy.
+membership.
 
 ## Routing matrix
 
@@ -48,7 +48,7 @@ route is not authority to run it on production.
 | Portfolio risk / concentration / overlap | `execution/get_portfolio_risk_matrix.py`; `src/allocation/book_risk.py`; `src/allocation/what_if.py`; snapshot as-of and coverage; full holdings/account readers in the allocation skill | `execution/refresh_portfolio_risk_snapshot.py` for authorized snapshot refresh |
 | Next-dollar allocation / taxes / sizing | `src/advisor/skills/next-dollar-allocation/SKILL.md`; its `references/interfaces.md` | Follow that skill; use full holdings/accounts, owner context and recorded intent; no trade execution |
 | Ownership / 13F / Congress disclosure scan | [ownership-disclosure-scan](../../ownership-disclosure-scan/SKILL.md); [methodology](../../ownership-disclosure-scan/references/methodology.md) | Follow that skill on demand; official-source read-only scan with coverage receipts; no scheduling, DB writes or trade inference |
-| Research conversation / meeting preparation | Existing artifact, sources and typed context | `POST /api/ask/stream`; `execution/comments_server_viewspec_ask_routes.py`; can invoke LLM and retain conversation |
+| Research conversation / meeting preparation | Existing artifact, sources and typed context | `POST /api/ask/stream`; `src/cockpit/viewspec_ask_routes.py`; can invoke LLM and retain conversation |
 | Acquisition gaps / issuer releases, slides, filings | Inspect current source receipts first; authorized `execution/capture_issuer_document_inventory.py` reads the DB and writes a local receipt | `execution/manage_issuer_document_sources.py` prepare → validate → publish; `execution/fetch_ir_documents.py`; `execution/intake_documents.py` |
 | SEC expected coverage and financial facts | Existing issuer/filing identity and coverage receipts; [EDGAR mechanics](../../../../../directives/edgar_pipeline.md) | `execution/fetch_sec_xbrl.py` independently captures CompanyFacts and admits supported facts; `execution/sync_sec_filing_inventory.py` → `execution/capture_expected_sec_documents.py` captures native packages; `execution/ingest_sec_filing_xbrl.py` processes supported packages with its approved bundle; `execution/refresh_sec_accession.py` validates, captures, extracts, or resumes one exact SEC accession |
 | Transcript gaps / provenance | `transcripts/`; `execution/audit_transcript_evidence.py` | `execution/backfill_transcripts.py`; `execution/scan_ir_transcripts.py`; `execution/ingest_transcripts.py`; do not collect audio/webcasts |
@@ -155,15 +155,10 @@ Missing released workflow files or installed differences produce an explicit
 hold. Prepared corrections require integration before release currency can be
 claimed. Preserve the worktree that owns an installed skill.
 
-`scripts/check_investing_skill.py` compares current source files with
-`src/advisor/skills/earnings-summary-investing/references/reviewed-sources.json`.
-It does not open a database or invoke a model. Exit 0 means no source drift;
-exit 1 means a source changed; exit 2 means invalid input or broken references.
-For drift, inspect the changed procedure or executable route, correct the affected
-skill instructions, and validate them before recording a new review baseline.
-Use `--record-review --review-note` and explicit `--reviewed-source` arguments.
-A renamed owner also requires `--replace-reviewed-source OLD=NEW` and corrected
-route references. Do not accept a hash merely to remove a warning.
+`scripts/check_investing_skill.py` checks that every source a skill file names
+exists, that links resolve and that the skill map is current. It does not open a
+database or invoke a model. Exit 0 means clean; exit 2 means a broken reference.
+When an owner is renamed or removed, correct the affected route.
 
 Behavioral assessment follows [assessment](assessment.md). It checks task selection,
-analysis plans, source coverage and write boundaries as well as source drift.
+analysis plans, source coverage and write boundaries.
