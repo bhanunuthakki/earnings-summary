@@ -366,6 +366,8 @@ def judge(
         seen.append((cursor[0], cursor[1], value, fact_id))
         if half and abs(value - rule.threshold) <= half:
             return verdict("cannot_judge", "rounded_value_straddles_threshold", seen)
+        if not compare(value, rule.threshold) and rule.soft:
+            return verdict("met", "holds", seen)  # a soft rule fires only if every quarter breaches
         breaches += 1 if compare(value, rule.threshold) else 0
         cursor = _previous(keys, cursor[0])
     if breaches == periods:  # a soft rule only signals: legacy YELLOW, never a break

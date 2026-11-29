@@ -309,6 +309,9 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
     fired = thesis.judge(store, "ACME", owner.rules["soft_level"], "2026-09-30", {"fact": "kpi:g"})
     assert (fired.status, fired.reason) == ("watch", "2_consecutive_quarters_breach")
+    _facts(store, {"2026-12-31": (12.0, "12")})
+    early = thesis.judge(store, "ACME", owner.rules["soft_level"], "2026-12-31", {"fact": "kpi:g"})
+    assert (early.status, early.reason) == ("met", "holds")  # Q3 is not needed
     held = thesis.judge(store, "ACME", owner.rules["soft_compound"], "2026-09-30", {})
     assert held.status == "cannot_judge" and held.reason.startswith("not_ported")
     (case,) = thesis.rollup(owner.rules, [fired, held], "2026-09-30")
