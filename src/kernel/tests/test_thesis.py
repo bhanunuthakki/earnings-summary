@@ -204,7 +204,7 @@ def _levels(store: KernelStore, metric: str, values: dict[str, float]) -> None:
 
 def test_a_disclosed_one_time_item_is_judged_on_both_bases(store: KernelStore) -> None:
     """Owner decision 2026-11-29: report both the reported and the ex-items verdict."""
-    rule = thesis.Rule("universal_operating_loss", "Operating margin", "lt", 35.0, "percent", 2, "")
+    rule = thesis.Rule("universal_operating_loss", "Operating Margin (GAAP)", "lt", 35.0, "percent", 2, "")
     owner = thesis.Thesis("ACME", "sha", {}, {rule.rule_id: rule})
     _levels(store, "fin:revenue", {"2026-09-30": 100.0, "2026-06-30": 100.0})
     _levels(store, "fin:operating_income", {"2026-09-30": 20.0, "2026-06-30": 30.0})

@@ -203,9 +203,19 @@ def rule_map() -> dict[str, dict[str, dict[str, str]]]:
 _EXPRESSIONS = {"ttm_fcf_margin": "ttm_fcf_margin@1", "fcf_margin": "fcf_margin@1"}
 
 
-def spec(rule: Rule, ticker: str, mapping: dict[str, dict[str, dict[str, str]]]) -> dict[str, str]:
-    issuer = mapping.get(ticker.upper(), {})
-    mapped = issuer.get(rule.rule_id) or mapping["*"].get(rule.rule_id) or {}
+def spec(
+    rule: Rule,
+    ticker: str,
+    mapping: dict[str, dict[str, dict[str, str]]],
+    labels: Callable[[str], Sequence[str]] = lambda _: (),
+) -> dict[str, str]:
+    """How to judge ``rule``: its kpi_name in the issuer section, then in '*', then a kernel
+    metric whose label is the kpi_name (``labels`` looks it up), else nothing."""
+    name = rule.kpi_name.strip().lower()
+    mapped = mapping.get(ticker.upper(), {}).get(name) or mapping["*"].get(name) or {}
+    if not mapped and name:
+        keys = labels(rule.kpi_name)
+        mapped = {"fact": keys[0]} if len(keys) == 1 else {}
     operation = str((rule.expression or {}).get("operation", ""))
     if operation in _EXPRESSIONS:
         return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
@@ -398,7 +408,7 @@ def check(
     mapping = rule_map()
     verdicts: list[Verdict] = []
     for rule in owner.rules.values():
-        found = spec(rule, ticker, mapping)
+        found = spec(rule, ticker, mapping, lambda name: store.metric_keys(issuer_id, name))
         reported = judge(store, ticker, rule, period_end, found)
         verdicts.append(reported)
         excluded = _excluding_items(store, ticker, rule, period_end, found, reported)
