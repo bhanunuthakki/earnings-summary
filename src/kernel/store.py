@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from importlib import resources
@@ -529,6 +530,32 @@ class KernelStore:
         ).fetchall()
 
     # --- reader queries ---
+
+    def issuer_metric_keys(self, issuer_id: int) -> list[str]:
+        """Every metric with an admitted fact for this issuer."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT metric_key FROM facts WHERE issuer_id = ? AND status = 'admitted' "
+                "ORDER BY metric_key",
+                (issuer_id,),
+            )
+        ]
+
+    def add_conversation(self, scope: str, messages: Sequence[Mapping[str, Any]]) -> int:
+        """One Ask exchange: a conversation row and its messages, in one transaction."""
+        own = not self.in_transaction
+        if own:
+            self.begin()
+        stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        conversation_id = self.insert_one("conversations", {"scope": scope, "started_at": stamp})
+        for message in messages:
+            self.insert_one(
+                "messages", {"conversation_id": conversation_id, "created_at": stamp, **message}
+            )
+        if own:
+            self.commit()
+        return conversation_id
 
     def thesis_periods(self, issuer_id: int) -> list[str]:
         """Quarters with a code verdict, newest first."""

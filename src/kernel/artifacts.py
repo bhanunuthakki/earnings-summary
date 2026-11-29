@@ -143,7 +143,7 @@ def figures(sentence: str) -> Iterator[Figure]:
         yield _figure(match, unit)
 
 
-def _sentences(body: str) -> list[str]:
+def sentences(body: str) -> list[str]:
     return [part.strip() for part in _SENTENCE.split(body) if part and part.strip()]
 
 
@@ -162,7 +162,7 @@ def _fact_supports(figure: Figure, row: sqlite3.Row) -> bool:
 
 
 def _passage_supports(figure: Figure, text: str) -> bool:
-    for sentence in _sentences(text) or [text]:
+    for sentence in sentences(text) or [text]:
         for found in figures(sentence):
             if abs(found.value - figure.value) <= max(figure.tolerance, found.tolerance) + 1e-9:
                 return True
@@ -266,7 +266,7 @@ def check(
         if kind in {"f", "p"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
     stated_rules: set[str] = set()
-    for sentence in _sentences(body):
+    for sentence in sentences(body):
         cites = _CITE.findall(sentence)
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
@@ -350,6 +350,24 @@ def check(
     return failures, fact_citations + passage_citations + rule_citations
 
 
+def stored_verdicts(
+    store: KernelStore, issuer_id: int, period_end: str, thesis: Thesis | None
+) -> tuple[dict[str, str], set[str]]:
+    """The code verdicts stored for this quarter and thesis version, and the unported cases."""
+    rows = [
+        row
+        for row in store.thesis_checks(issuer_id, period_end)
+        if thesis is not None and row["thesis_sha256"] == thesis.sha256
+    ]
+    verdicts = {str(row["line_key"]): str(row["status"]) for row in rows}
+    unported = {
+        str(row["line_key"])
+        for row in rows
+        if str(row["line_key"]).startswith(CASE) and UNPORTED_NOTE in str(row["reason"])
+    }
+    return verdicts, unported
+
+
 def save(
     store: KernelStore,
     *,
@@ -373,17 +391,7 @@ def save(
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
-    rows = [
-        row
-        for row in store.thesis_checks(issuer_id, period_end)
-        if thesis is not None and row["thesis_sha256"] == thesis.sha256
-    ]
-    verdicts = {str(row["line_key"]): str(row["status"]) for row in rows}
-    unported = {
-        str(row["line_key"])
-        for row in rows
-        if str(row["line_key"]).startswith(CASE) and UNPORTED_NOTE in str(row["reason"])
-    }
+    verdicts, unported = stored_verdicts(store, issuer_id, period_end, thesis)
     failures, citations = check(store, body_md, thesis, verdicts, unported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)

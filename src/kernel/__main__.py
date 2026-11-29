@@ -1,12 +1,13 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
-``passages``, ``save``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+``passages``, ``save``, ``ask``, ``ask-eval``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
 import sys
 from dataclasses import asdict
@@ -15,6 +16,7 @@ from pathlib import Path
 from kernel import (
     acquire,
     artifacts,
+    ask,
     calc,
     extract,
     facts,
@@ -29,11 +31,12 @@ from kernel import store as kernel_store
 from kernel.store import KernelStore
 
 
-def _llm_writer(store: KernelStore, *, allow_api_key: bool = False) -> loop.Writer:
-    """Readout writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
+def _llm_writer(
+    store: KernelStore, *, allow_api_key: bool = False, purpose: str = "post_earnings_readout"
+) -> loop.Writer:
+    """Writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
 
     def write(prompt: str, ticker: str) -> str:
-        purpose = "post_earnings_readout"
         try:
             done = llm.complete(prompt, allow_api_key=allow_api_key)
         except llm.LLMError as error:
@@ -132,6 +135,15 @@ def _command(argv: list[str] | None) -> int:
     change.add_argument("value", nargs="?", help="note, kind, ticker or the new body")
     copy = verbs.add_parser("import", help="one-time copy of legacy owner rows (read-only)")
     copy.add_argument("--legacy-db", type=Path, required=True)
+    question = commands.add_parser("ask", help="answer one question from kernel evidence (gated)")
+    question.add_argument("--db", type=Path, required=True)
+    question.add_argument("--ticker", required=True)
+    question.add_argument("--period", help="quarter end; the latest readout quarter by default")
+    question.add_argument("question")
+    trial = commands.add_parser("ask-eval", help="run an Ask question set and score it")
+    trial.add_argument("--db", type=Path, required=True)
+    trial.add_argument("--set", dest="items", type=Path, required=True, help="question set JSON")
+    trial.add_argument("--only", action="append", help="question ids to run")
     read = commands.add_parser("serve", help="the owner's reader on 127.0.0.1 (loopback only)")
     read.add_argument("--db", type=Path, required=True)
     read.add_argument("--since", required=True, help="first period end for readouts due")
@@ -256,6 +268,37 @@ def _command(argv: list[str] | None) -> int:
         finally:
             store.close()
         return 0
+
+    if args.command in {"ask", "ask-eval"}:
+        if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
+            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            return 4
+        store = KernelStore.open(args.db)
+        written = _llm_writer(store, purpose="ask")
+
+        def answer_writer(prompt: str) -> str:
+            return written(prompt, args.ticker if args.command == "ask" else "ask-eval")
+
+        try:
+            if args.command == "ask":
+                got = ask.ask(
+                    store,
+                    args.ticker,
+                    args.question,
+                    answer_writer,
+                    period_end=args.period,
+                    model=llm.MODEL,
+                )
+                print(json.dumps(asdict(got), indent=2))
+                return 0 if got.status in {"answered", "no_evidence"} else 1
+            items = json.loads(args.items.read_text())["questions"]
+            if args.only:
+                items = [item for item in items if item["id"] in set(args.only)]
+            report = ask.evaluate(store, items, answer_writer, model=llm.MODEL)
+            print(json.dumps(report, indent=2))
+            return 0
+        finally:
+            store.close()
 
     if args.command == "serve":
         from kernel import reader  # imports the shared UI kit only when serving

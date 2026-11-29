@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -19,6 +20,8 @@ from kernel.facts import EX_ITEMS, ResolvedFact
 from kernel.store import KernelStore
 
 EXTRACTOR = "kernel.calc"
+CURRENCY = "currency"  # a formula unit: the inputs' own reporting currency
+_ISO_CURRENCY = re.compile(r"[A-Z]{3}")
 Series = Mapping[tuple[str, str | None], ResolvedFact]
 Inputs = list[tuple[str, ResolvedFact]]
 
@@ -288,7 +291,7 @@ FORMULAS: dict[str, Formula] = {
     ),
     "free_cash_flow@1": Formula(
         ("fin:net_cash_from_operating", "fin:capital_expenditure"),
-        "USD",
+        CURRENCY,
         "operating cash flow + capital expenditure (capex is stored negative)",
         _sum,
     ),
@@ -412,9 +415,13 @@ def run(
     if isinstance(outcome, str):
         return Failure(formula_id, period_end, outcome)
     value, used = outcome
-    return Derivation(
-        formula_id, period_end, period_type, value, found.unit, found.display, tuple(used)
-    )
+    unit = found.unit
+    if unit == CURRENCY:  # a money result is in its inputs' currency, never assumed USD
+        currencies = {fact.currency or fact.unit for _, fact in used}
+        if len(currencies) != 1 or None in currencies:
+            return Failure(formula_id, period_end, "mixed_or_unknown_currency")
+        unit = str(currencies.pop())
+    return Derivation(formula_id, period_end, period_type, value, unit, found.display, tuple(used))
 
 
 def derived_row(
@@ -432,7 +439,7 @@ def derived_row(
         "value": derivation.value,
         "text_value": None,
         "unit": derivation.unit,
-        "currency": None,
+        "currency": derivation.unit if _ISO_CURRENCY.fullmatch(derivation.unit) else None,
         "scale": None,
         "basis": None,
         "scope": None,
@@ -477,12 +484,15 @@ def derive(
     if isinstance(outcome, Failure):
         return outcome
     key = metric_key(formula_id)
+    supersedes: int | None = None
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
         stored = store.facts_by_id([fact.fact_id])
         if stored and stored[0]["inputs_json"] == outcome.inputs_json():
-            return fact.fact_id, outcome
+            if stored[0]["unit"] == outcome.unit:
+                return fact.fact_id, outcome
+            supersedes = fact.fact_id  # same inputs, corrected unit: a superseding row
     own = not store.in_transaction  # decide before any write opens an implicit transaction
     if own:
         store.begin()
@@ -501,7 +511,7 @@ def derive(
     row = derived_row(
         outcome,
         {"issuer_id": issuer_id, "metric_key": key, "metric_def_version": formula_id},
-        supersedes_id=None,
+        supersedes_id=supersedes,
     )
     fact_id = store.insert_one("facts", row)
     if own:
