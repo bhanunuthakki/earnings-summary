@@ -702,3 +702,23 @@ def test_main_exits_nonzero_on_wrong_checkout(tmp_path: Path) -> None:
         rc = main(["--cron-dir", str(tmp_path), "--quiet"])
 
     assert rc == 1
+
+
+def test_compare_accepts_external_task_named_by_manifest(tmp_path: Path) -> None:
+    external = r"\earnings-summary\kernel_shadow_loop"
+    stale = r"\earnings-summary\stale"
+    from scheduler_manifest import TaskManifest
+
+    manifest = TaskManifest(
+        version=1, namespace=r"\earnings-summary", tasks=(), external_tasks=(external,)
+    )
+    with (
+        patch(
+            "execution.verify_cron_registration._query_schtasks",
+            return_value={external.lower(): _ready(external), stale.lower(): _ready(stale)},
+        ),
+        patch("execution.verify_cron_registration._query_task_commands", return_value=None),
+    ):
+        report, _ = compare(tmp_path, manifest=manifest)
+
+    assert report.extra == [stale]

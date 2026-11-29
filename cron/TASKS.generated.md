@@ -32,6 +32,10 @@ Generated from `cron/task_manifest.json`; do not edit by hand.
 | `\earnings-summary\weekly_cleanup` | weekly Sunday at 13:00:00 | `weekly_cleanup.task.xml` | `run_weekly_cleanup.bat` | Task Scheduler |
 | `\earnings-summary\weekly_validation` | weekly Sunday at 03:00:00 | `weekly_validation.task.xml` | `run_weekly_validation.bat` | Task Scheduler |
 
+Registered by another owner; accepted, not scheduled, by this manifest:
+
+- `\earnings-summary\kernel_shadow_loop`
+
 Registration renders each XML action against the checkout invoking the command:
 
 ```powershell
