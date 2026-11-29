@@ -23,6 +23,12 @@ CREATE TABLE position_entries (id INTEGER PRIMARY KEY, ticker TEXT, entry_thesis
     created_at TEXT);
 CREATE TABLE thesis_ledger_entries (id INTEGER PRIMARY KEY, ticker TEXT, body TEXT,
     created_at TEXT);
+CREATE TABLE owner_profile_facts (id INTEGER PRIMARY KEY, category TEXT, key TEXT,
+    value_json TEXT, narrative TEXT, status TEXT, is_latest INTEGER, created_at TEXT);
+INSERT INTO owner_profile_facts VALUES
+    (1, 'capacity', 'human_capital.max_drawdown', '0.35', NULL, 'affirmed', 0, '2026-05-01'),
+    (2, 'capacity', 'human_capital.max_drawdown', '0.30', 'Can sit through a 30% fall',
+     'affirmed', 1, '2026-06-01');
 INSERT INTO analyst_notes VALUES
     (1, 'ACME', 'question', 'Is churn rising?', 'open', 'manual', '2026-01-02', NULL, NULL, 'u'),
     (2, 'ACME', 'question', 'Is churn rising in EU?', 'open', 'chat', '2026-01-03', NULL, 1, 'u'),
@@ -81,6 +87,7 @@ def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
         "decisions": 2,
         "position_entries": 1,
         "thesis_ledger_entries": 1,
+        "owner_profile_facts": 2,
     }
     assert legacy.read_bytes() == before  # read-only source
     rows = {r["legacy_ref"]: r for r in store.journal()}
@@ -93,5 +100,13 @@ def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
     assert rows["decisions:2"]["status"] == "resolved"
     assert rows["position_entries:1"]["status"] == "resolved"
     assert rows["thesis_ledger_entries:1"]["kind"] == "thesis_change"
+    limit = rows["owner_profile_facts:2"]
+    assert (limit["kind"], limit["status"], limit["body"]) == (
+        "constraint",
+        "open",
+        "Can sit through a 30% fall",
+    )
+    assert rows["owner_profile_facts:1"]["status"] == "archived"
+    assert rows["owner_profile_facts:1"]["body"] == "human_capital.max_drawdown: 0.35"
     assert "user_id" not in json.loads(rows["analyst_notes:1"]["detail_json"])
     assert journal.import_legacy(store, legacy) == dict.fromkeys(copied, 0)

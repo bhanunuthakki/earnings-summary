@@ -31,11 +31,13 @@ from kernel import (
     legacy_sync,
     llm,
     loop,
+    market,
     passages,
     portfolio,
     prebrief,
     protect,
     research,
+    risk,
     roster,
     thesis,
     valuation,
@@ -203,6 +205,12 @@ def _command(argv: list[str] | None) -> int:
     book.add_argument("--n-paths", type=int, default=50_000)
     book.add_argument("--seed", type=int, default=42)
     book.add_argument("--t-df", type=int, default=4)
+    page = commands.add_parser("risk", help="positioning and risk data and what-if (ratios only)")
+    page.add_argument("verb", choices=["sync", "show", "what-if"])
+    page.add_argument("--db", type=Path, required=True)
+    page.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    page.add_argument("--ticker", help="what-if: the candidate")
+    page.add_argument("--weight", type=float, default=5.0, help="what-if: percent of the book")
     said = commands.add_parser("commitments", help="management claims: list or extract")
     said.add_argument("verb", choices=["list", "extract", "import"])
     said.add_argument("--db", type=Path, required=True)
@@ -585,6 +593,20 @@ def _command(argv: list[str] | None) -> int:
         )
         store.close()
         print(json.dumps(asdict(result), indent=2, default=str))
+        return 0
+    if args.command == "risk":
+        store = KernelStore.open(args.db)
+        try:
+            day = dt.date.today()
+            if args.verb == "sync":
+                got: object = risk.sync(store, market.Yahoo(), today=day)
+            elif args.verb == "what-if":
+                got = risk.what_if(store, str(args.ticker), args.weight / 100, day.isoformat())
+            else:
+                got = risk.report(store, day.isoformat(), args.root)
+        finally:
+            store.close()
+        print(json.dumps(got, indent=2, default=str))
         return 0
     if args.command in {"market", "value", "dcf", "portfolio"}:
         return _valuation_command(args)

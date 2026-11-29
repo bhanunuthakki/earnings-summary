@@ -109,13 +109,23 @@ def sync(
         return {"status": "failed", "reason": str(error)}
     day = str(positions.get("snapshot_date") or today.isoformat())[:10]
     weights: dict[str, float] = {}
+    funds: set[str] = set()
     for p in roster.records(positions, "positions"):
         pct = _num(p.get("percent_of_portfolio"))
         if p.get("ticker") and not p.get("option_contract") and pct is not None and pct > 0:
             ticker = str(p["ticker"]).upper()
             weights[ticker] = weights.get(ticker, 0.0) + pct / 100.0
+            funds |= {ticker} if " ETF" in f" {p.get('name') or ''} ".upper() else set()
+    source = {"source": "/api/v1/portfolio/positions"}
     rows = [
-        _row(f"weight:{t}", day, w, "ratio", PUBLISHER, {"source": "/api/v1/portfolio/positions"})
+        _row(
+            f"weight:{t}",
+            day,
+            w,
+            "ratio",
+            PUBLISHER,
+            source | ({"fund": True} if t in funds else {}),
+        )
         for t, w in sorted(weights.items())
     ]
     reasons: list[str] = []
@@ -123,12 +133,20 @@ def sync(
         (
             "/api/v1/analytics/positioning",
             {
-                "concentration.top1_weight_pct": ("book:top1_weight", "ratio", 100.0),
-                "concentration.top5_weight_pct": ("book:top5_weight", "ratio", 100.0),
-                "concentration.top10_weight_pct": ("book:top10_weight", "ratio", 100.0),
-                "concentration.hhi": ("book:hhi", "index", 1.0),
-                "concentration.effective_holdings": ("book:effective_holdings", "count", 1.0),
-                "weighted_avg_correlation_spy": ("book:correlation_spy", "coefficient", 1.0),
+                "positioning.concentration.top1_weight_pct": ("book:top1_weight", "ratio", 100.0),
+                "positioning.concentration.top5_weight_pct": ("book:top5_weight", "ratio", 100.0),
+                "positioning.concentration.top10_weight_pct": ("book:top10_weight", "ratio", 100.0),
+                "positioning.concentration.hhi": ("book:hhi", "index", 1.0),
+                "positioning.concentration.effective_holdings": (
+                    "book:effective_holdings",
+                    "count",
+                    1.0,
+                ),
+                "positioning.weighted_avg_correlation_spy": (
+                    "book:correlation_spy",
+                    "coefficient",
+                    1.0,
+                ),
             },
         ),
         (
@@ -139,6 +157,8 @@ def sync(
                 "beta.beta": ("book:beta", "coefficient", 1.0),
                 "beta.sharpe": ("book:sharpe", "coefficient", 1.0),
                 "beta.sortino": ("book:sortino", "coefficient", 1.0),
+                "beta.r_squared": ("book:r_squared", "coefficient", 1.0),
+                "beta.risk_free_annual": ("book:risk_free", "ratio", 1.0),
             },
         ),
     ):
@@ -148,14 +168,21 @@ def sync(
             reasons.append(str(error))
             continue
         meta = cast(dict[str, Any], payload.get("meta") or {})
+        nested = payload.get("positioning")  # the live API nests the cuts under "positioning"
+        tilt = growth_tilt(cast(dict[str, Any], nested)) if isinstance(nested, dict) else None
+        if tilt is not None:
+            detail = {"source": path, "field": "correlations[].beta_qqq - beta_spy"}
+            rows.append(_row("book:growth_tilt", day, tilt, "coefficient", CALC, detail))
         for dotted, (key, unit, scale) in picks.items():
             node: object = payload
+            parent: object = None  # the leaf's section, which carries its reason codes
             for part in dotted.split("."):
+                parent = node
                 node = cast(dict[str, object], node).get(part) if isinstance(node, dict) else None
             value = _num(node)
             if value is None:
-                part = cast(dict[str, object], payload.get(dotted.split(".")[0]) or {})
-                codes = cast(list[str], part.get("calculation_reason_codes") or [])
+                section = cast(dict[str, object], parent) if isinstance(parent, dict) else {}
+                codes = cast(list[str], section.get("calculation_reason_codes") or [])
                 reasons.append(f"{key}:unavailable" + (f" ({', '.join(codes)})" if codes else ""))
                 status = {"status": "unavailable", "reason_codes": codes, "source": path}
                 rows.append(_row(key, day, None, unit, PUBLISHER, status))  # shown, never dropped
@@ -177,6 +204,24 @@ def sync(
         "names": len(weights),
         "reasons": reasons,
     }
+
+
+def growth_tilt(positioning: Mapping[str, Any]) -> float | None:
+    """The weighted beta to QQQ less the weighted beta to SPY, each leg renormalized over the
+    names with that estimate (legacy ``portfolio_risk.factor_exposure_rollup``)."""
+    rows = roster.records(positioning, "correlations")
+    legs: list[float] = []
+    for field in ("beta_qqq", "beta_spy"):
+        pairs = [
+            (w, b)
+            for r in rows
+            if (w := _num(r.get("weight_pct")) or 0) > 0 and (b := _num(r.get(field))) is not None
+        ]
+        total = sum(w for w, _ in pairs)
+        if not total:
+            return None
+        legs.append(sum(w * b for w, b in pairs) / total)
+    return legs[0] - legs[1]
 
 
 def book(store: KernelStore, on: str | None = None) -> dict[str, Any]:

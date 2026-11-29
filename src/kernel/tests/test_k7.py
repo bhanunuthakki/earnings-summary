@@ -134,7 +134,13 @@ def test_portfolio_sync_zone_and_unavailable_posture(store: KernelStore) -> None
                 {"ticker": "BETA", "percent_of_portfolio": 4.0},
             ],
         },
-        "/api/v1/analytics/positioning": {"concentration": {"top1_weight_pct": 13.0}},
+        # the tracker nests these under "positioning" and sends decimals as strings
+        "/api/v1/analytics/positioning": {
+            "positioning": {
+                "concentration": {"top1_weight_pct": "13.0", "hhi": 857.8},
+                "weighted_avg_correlation_spy": 0.56,
+            }
+        },
         "/api/v1/analytics/risk": {
             "drawdown": {"max_drawdown_pct": None, "calculation_reason_codes": ["coverage"]}
         },
@@ -144,6 +150,9 @@ def test_portfolio_sync_zone_and_unavailable_posture(store: KernelStore) -> None
     held = portfolio.book(store, "2026-11-29")
     assert float(held["weights"]["ACME"]["value"]) == pytest.approx(0.13)
     assert portfolio.zone(0.13)[0] == "concentrated" and portfolio.zone(0.05)[0] == "ordinary"
+    assert float(held["posture"]["book:top1_weight"]["value"]) == pytest.approx(0.13)
+    assert float(held["posture"]["book:hhi"]["value"]) == pytest.approx(857.8)
+    assert float(held["posture"]["book:correlation_spy"]["value"]) == pytest.approx(0.56)
     drawdown = held["posture"]["book:max_drawdown"]
     assert drawdown["value"] is None and "coverage" in drawdown["detail_json"]
 
