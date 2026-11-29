@@ -91,7 +91,8 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
   with `[t:<rule_id>]` and the figure excluding the disclosed items with
   `[t:<rule_id>@ex_items]`. Do not pick one basis. Then the case verdict code rolled up,
   with `[t:case]` (and `[t:case@ex_items]` when present): `intact`, `pressured` or `broken`,
-  with the reason. A forward-looking sentence may cite a threshold with "would" or "if"
+  with the reason. When the case reason lists soft rules not ported, the same sentence
+  says the soft rules were not judged (no count: a bare number needs a cite). A forward-looking sentence may cite a threshold with "would" or "if"
   and no verdict word.
 - **What to verify next quarter:** for each item, the source document, the figure and
   the threshold that would change the verdict.

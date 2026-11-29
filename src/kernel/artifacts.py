@@ -19,7 +19,8 @@ Rules (spec P2, with one tightening):
   (``verdict_not_stated``); other sentences may cite the threshold alone, and a conditional
   sentence ("would", "if") claims no verdict.
 - The body states the code's case verdict with ``[t:case]``: ``intact``, ``pressured`` or
-  ``broken`` (``case_verdict_missing``).
+  ``broken`` (``case_verdict_missing``). When the holding has soft rules the kernel has not
+  ported, that sentence says they were not judged (``case_unported_not_stated``).
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
@@ -36,13 +37,13 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
 from kernel import facts
 from kernel.store import KernelStore
-from kernel.thesis import CASE, EX_ITEMS_BASIS, Rule, Thesis
+from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
 GATE_VERSION = "gate-v4"  # v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
@@ -198,6 +199,7 @@ _CASE_WORDS = {
     "pressured": re.compile(r"\bpressured\b", re.IGNORECASE),
     "broken": re.compile(r"\bbroken\b", re.IGNORECASE),
 }
+_NOT_JUDGED = re.compile(r"\bnot (?:yet )?(?:judged|ported)\b", re.IGNORECASE)
 # A conditional sentence ("a second quarter below 18% would make it broken") claims no verdict.
 _CONDITIONAL = re.compile(r"\b(would|could|if|unless|until)\b", re.IGNORECASE)
 
@@ -228,10 +230,13 @@ def check(
     body: str,
     thesis: Thesis | None = None,
     verdicts: Mapping[str, str] | None = None,
+    unported: Collection[str] = (),
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
     """Verify every figure in ``body``. Returns failures and the frozen citation list.
 
     ``verdicts`` maps a rule id to the status ``thesis.check`` stored for this quarter.
+    ``unported`` names the case lines whose holding has soft rules the kernel cannot judge
+    yet; the sentence stating such a case must say they were not judged.
     """
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
@@ -271,6 +276,8 @@ def check(
                 continue  # a sentence may cite a threshold without stating a verdict
             if stated == {verdicts[i]}:
                 stated_rules.add(i)
+                if i in unported and not _NOT_JUDGED.search(sentence):
+                    failures.append(GateFailure(f"[t:{i}]", sentence, "case_unported_not_stated"))
             else:
                 failures.append(
                     GateFailure(f"[t:{i}]", sentence, f"verdict_mismatch: {verdicts[i]}")
@@ -366,16 +373,18 @@ def save(
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
-    verdicts = (
-        {
-            str(row["line_key"]): str(row["status"])
-            for row in store.thesis_checks(issuer_id, period_end)
-            if row["thesis_sha256"] == thesis.sha256
-        }
-        if thesis is not None
-        else {}
-    )
-    failures, citations = check(store, body_md, thesis, verdicts)
+    rows = [
+        row
+        for row in store.thesis_checks(issuer_id, period_end)
+        if thesis is not None and row["thesis_sha256"] == thesis.sha256
+    ]
+    verdicts = {str(row["line_key"]): str(row["status"]) for row in rows}
+    unported = {
+        str(row["line_key"])
+        for row in rows
+        if str(row["line_key"]).startswith(CASE) and UNPORTED_NOTE in str(row["reason"])
+    }
+    failures, citations = check(store, body_md, thesis, verdicts, unported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
     previous = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period_end)

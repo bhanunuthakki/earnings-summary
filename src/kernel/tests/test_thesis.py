@@ -375,3 +375,22 @@ def test_legacy_units_and_foreign_filers_ported() -> None:
     assert issuers.results_exhibit("WIX", "https://x/thirdquarter2026results.htm")
     assert issuers.results_exhibit("BN", "https://x/bn-20261112.htm")
     assert issuers.results_exhibit("ASML", "https://x/q3-2026-financialstatements.htm")
+
+
+def test_gate_requires_unported_soft_rules_named_with_the_case(store: KernelStore) -> None:
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
+    verdicts = {"r": "met", "case": "intact"}
+
+    def reasons(body: str) -> list[str]:
+        failures, _ = artifacts.check(store, body, owner, verdicts, {"case"})
+        return [failure.reason for failure in failures]
+
+    assert reasons("The rule [t:r] is met. The case [t:case] is intact.") == [
+        "case_unported_not_stated"
+    ]
+    assert (
+        reasons(
+            "The rule [t:r] is met. The case [t:case] is intact; its soft rules were not judged."
+        )
+        == []
+    )

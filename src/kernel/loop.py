@@ -207,7 +207,8 @@ def prompt(bundle: dict[str, Any]) -> str:
         "value matches it at the precision you show. Each rule carries the verdict code already "
         "judged: report it, do not re-judge it. A rule with excluding_one_time_items has a second "
         "verdict on figures excluding disclosed one-time items: state both. State the case verdict "
-        "with its [t:case] cite. Return only the Markdown body.\n\n"
+        "with its [t:case] cite, and in that sentence say the soft rules were not judged when "
+        "its reason lists soft rules not ported (write it without a count). Return only the Markdown body.\n\n"
         f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
     )
 

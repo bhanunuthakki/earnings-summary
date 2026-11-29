@@ -137,6 +137,7 @@ def _soft_predicate(item: dict[str, Any]) -> Rule | None:
 # rule. broken: every quarter breaches a break rule. cannot_judge: legacy UNRESOLVED.
 STATUSES = ("met", "watch", "broken", "cannot_judge")
 CASE = "case"  # the holding-level rollup line in thesis_checks: intact, pressured or broken
+UNPORTED_NOTE = "soft rules not ported"
 _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lt": lambda value, threshold: value < threshold,
     "gt": lambda value, threshold: value > threshold,
@@ -435,7 +436,7 @@ def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str)
         reason = f"{status}: {', '.join(named)}" if named else "intact: nothing broken or on watch"
         soft_unported = [rid for rid in unported if rules[rid].soft]
         if soft_unported:
-            reason += f"; soft rules not ported: {', '.join(soft_unported)}"
+            reason += f"; {UNPORTED_NOTE}: {', '.join(soft_unported)}"
         out.append(Verdict(CASE + suffix, status, reason, period_end, None, None, None, "rollup"))
     return out
 
