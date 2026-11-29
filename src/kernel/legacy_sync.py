@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -41,6 +42,19 @@ def legacy_rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
     if not table.isidentifier():
         raise ValueError(f"not a table name: {table!r}")
     return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+
+
+def legacy_segments(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """Legacy transcript segments by id (the source turn of a legacy commitment)."""
+    found: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(ids), 500):
+        chunk = list(ids[start : start + 500])
+        marks = ", ".join("?" for _ in chunk)
+        query = (
+            f"SELECT id, speaker, speaker_role, text FROM transcript_segments WHERE id IN ({marks})"  # nosec B608
+        )
+        found |= {int(row["id"]): dict(row) for row in conn.execute(query, chunk)}
+    return found
 
 
 def _text(value: Any) -> str | None:

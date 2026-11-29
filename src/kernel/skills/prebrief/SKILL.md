@@ -22,6 +22,8 @@ the call, and where the thesis is most falsifiable. Lead with the argument.
   cite tokens are valid; reuse them for any figure you repeat.
 - `guidance_passages`: management guidance and outlook. A guided number is management's
   claim; mark it so.
+- `open_claims`: what management said earlier about the coming quarter (guidance and
+  commitments, each with its quote and cite). Each is a number to check at the print.
 - `owner_open_items`: the owner's open watch items and questions. They hold no data.
 - `gaps`: what the kernel does not hold yet. State each one in one line.
 

@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, field
 from importlib import resources
 from typing import Any
 
-from kernel import artifacts, ask, loop, passages, thesis
+from kernel import artifacts, ask, commitments, loop, passages, thesis
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
@@ -137,6 +137,7 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         for row in store.journal(issuer_id=issuer_id, status="open")
         if row["kind"] in {"watch", "question"}
     ]
+    evidence["open_claims"] = commitments.open_claims(store, plan.ticker, plan.period_end)
     evidence["print"] = asdict(plan) | {"days_until": (_date(plan.expected_print) - as_of).days}
     evidence["gaps"] = list(GAPS)
     return evidence
@@ -219,4 +220,22 @@ def write(
         if attempt == 0:
             body = writer(loop.revision(body, list(result.failures), asked), ticker)
     failures = [asdict(f) for f in result.failures][:20]
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    detail = head | {"ticker": ticker, "input_sha256": key, "failures": failures, "body_md": body}
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    store.insert_one(
+        "runs",
+        {
+            "job": KIND,
+            "started_at": stamp,
+            "ended_at": stamp,
+            "status": "refused",
+            "reason_code": "gate_refused",
+            "detail_json": json.dumps(detail),
+        },
+    )
+    if own:
+        store.commit()
     return BriefResult(ticker, "refused", revisions=1, failures=failures, **head)

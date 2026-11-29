@@ -183,7 +183,9 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
             entry["excluding_one_time_items"] = judged(excluded)
         rules.append(entry)
     case = [judged(v) for v in verdicts.values() if v.rule_id.startswith(thesis.CASE)]
-    return {
+    from kernel import commitments  # commitments builds on this module
+
+    bundle: dict[str, Any] = {
         "ticker": ticker,
         "period_end": period_end,
         "facts": rows,
@@ -193,6 +195,10 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
         "sources": sources,
         "thesis_sha256": owner.sha256 if owner else None,
     }
+    claims = commitments.evidence(commitments.judge(store, ticker, period_end))
+    if claims:  # absent rather than empty, so an unchanged quarter keeps its input hash
+        bundle["claims_due"] = claims
+    return bundle
 
 
 def _skill() -> str:
@@ -338,6 +344,7 @@ def run_once(
         "filings": {},
         "readouts": [],
         "prebriefs": [],
+        "commitments": [],
     }
     if legacy_db is not None:
         store.begin()
@@ -396,12 +403,14 @@ def run_once(
                     reason=f"{type(error).__name__}: {str(error)[:200]}",
                 )
             detail["readouts"].append(asdict(result))
+            detail["commitments"].append(_commitments(store, ticker, period_end, writer, model))
         if writer is not None and not protected(now()):
             detail["prebriefs"].append(_prebrief(store, ticker, writer, now().date(), model, sec))
     status = (
         "failed"
         if any(
-            r["status"] in {"failed", "refused"} for r in detail["readouts"] + detail["prebriefs"]
+            r["status"] in {"failed", "refused"}
+            for r in detail["readouts"] + detail["prebriefs"] + detail["commitments"]
         )
         else "ok"
     )
@@ -414,6 +423,23 @@ def run_once(
     )
     store.commit()
     return {"run_id": run_id, "status": status, **detail}
+
+
+def _commitments(
+    store: KernelStore, ticker: str, period_end: str, writer: Writer, model: str | None
+) -> dict[str, Any]:
+    """Claims made in the quarter (one call, once per source set); failures are recorded."""
+    from kernel import commitments
+
+    try:
+        return commitments.extract(
+            store, ticker, period_end, lambda asked: writer(asked, ticker), model=model
+        )
+    except Exception as error:
+        if store.in_transaction:
+            store.rollback()
+        reason = f"{type(error).__name__}: {str(error)[:200]}"
+        return {"ticker": ticker, "period_end": period_end, "status": "failed", "reason": reason}
 
 
 def _prebrief(

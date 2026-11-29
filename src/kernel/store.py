@@ -473,6 +473,17 @@ class KernelStore:
             )
         ]
 
+    def fact_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT id FROM facts WHERE legacy_ref = ?", (legacy_ref,)
+        ).fetchone()
+
+    def runs(self, job: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, started_at, status, detail_json FROM runs WHERE job = ? ORDER BY id",
+            (job,),
+        ).fetchall()
+
     def last_run(self, job: str) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT id, started_at, ended_at, status FROM runs WHERE job = ? ORDER BY id DESC LIMIT 1",

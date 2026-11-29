@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from kernel import facts, journal, loop, prebrief, roster, thesis
+from kernel import commitments, facts, journal, loop, prebrief, roster, thesis
 from kernel.store import KernelStore
 from ui.controls import controls_css
 from ui.tokens import palette_css
@@ -36,6 +36,8 @@ _TONE = {
     "pressured": "warn",
     "broken": "bad",
     "cannot_judge": "",
+    "beat": "ok",
+    "missed": "bad",
 }
 _LOCAL_CSS = """
 body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }
@@ -282,6 +284,24 @@ def today(store: KernelStore, since: str, root: Path) -> str:
     )
 
 
+def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) -> str:
+    said = f"{claim.comparator} {_number(claim.low, claim.unit)}" + (
+        f" to {_number(claim.high, claim.unit)}" if claim.high is not None else ""
+    )
+    status = outcome.status if outcome else "open"
+    reported = (
+        f" <a href='/s/f{outcome.reported_fact_id}'>{_number(outcome.reported, claim.unit)}</a>"
+        if outcome and outcome.reported_fact_id is not None
+        else ""
+    )
+    return (
+        f"<tr><td class='num'>{escape(claim.made)}</td><td class='num'>{escape(claim.target)}</td>"
+        f"<td>{escape(claim.metric_key)}</td>"
+        f"<td><a href='/s/f{claim.fact_id}' title='{escape(claim.quote)}'>{escape(said)}</a></td>"
+        f"<td>{_pill(status)}{reported}</td></tr>"
+    )
+
+
 def _coming(store: KernelStore) -> str:
     """Each portfolio name's expected print (an estimate) and its pre-earnings brief."""
     rows: list[tuple[str, str]] = []
@@ -355,6 +375,20 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         if checks
         else _empty("No code verdicts yet."),
     )
+    said = commitments.claims(store, ticker)
+    if said:
+        outcomes = {
+            o.claim.fact_id: o
+            for target in {c.target for c in said}
+            for o in commitments.judge(store, ticker, target)
+        }
+        body += _section(
+            f"Management commitments ({len(said)})",
+            _table(
+                ["Made", "About", "Metric", "Said", "Outcome"],
+                [_claim_row(c, outcomes.get(c.fact_id)) for c in reversed(said)],
+            ),
+        )
     others = [a for a in store.artifact_list(issuer_id) if not readout or a["id"] != readout["id"]]
     if others:
         body += _section(

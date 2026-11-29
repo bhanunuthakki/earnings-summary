@@ -1,7 +1,7 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
-``passages``, ``save``, ``roster``, ``ask``, ``ask-eval``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from kernel import (
     artifacts,
     ask,
     calc,
+    commitments,
     extract,
     facts,
     journal,
@@ -158,6 +159,12 @@ def _command(argv: list[str] | None) -> int:
     question.add_argument("--ticker", required=True)
     question.add_argument("--period", help="quarter end; the latest readout quarter by default")
     question.add_argument("question")
+    said = commands.add_parser("commitments", help="management claims: list or extract")
+    said.add_argument("verb", choices=["list", "extract", "import"])
+    said.add_argument("--db", type=Path, required=True)
+    said.add_argument("--ticker", help="list and extract: the issuer")
+    said.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
+    said.add_argument("--period", help="extract: the quarter whose sources made the claims")
     brief = commands.add_parser("prebrief", help="write pre-earnings briefs that are due (gated)")
     brief.add_argument("--db", type=Path, required=True)
     brief.add_argument("--ticker", action="append", help="issuer; every portfolio name by default")
@@ -327,6 +334,42 @@ def _command(argv: list[str] | None) -> int:
             store.close()
         print(json.dumps(listed, indent=2, default=str))
         return 0
+
+    if args.command == "commitments":
+        store = KernelStore.open(args.db)
+        try:
+            if args.verb == "import":
+                print(json.dumps(commitments.import_legacy(store, args.legacy_db), indent=2))
+                return 0
+            if not args.ticker:
+                print("kernel: refused: --ticker is required", file=sys.stderr)
+                return 4
+            if args.verb == "list":
+                ticker = args.ticker.upper()
+                rows = [
+                    asdict(o)
+                    for target in sorted({c.target for c in commitments.claims(store, ticker)})
+                    for o in commitments.judge(store, ticker, target)
+                ]
+                print(json.dumps(rows, indent=2))
+                return 0
+            if not args.period or loop.protected(dt.datetime.now()):
+                print(
+                    "kernel: refused: --period is required, outside 03:55-05:05 PT", file=sys.stderr
+                )
+                return 4
+            written = _llm_writer(store, purpose="commitments")
+            done = commitments.extract(
+                store,
+                args.ticker.upper(),
+                args.period,
+                lambda asked: written(asked, args.ticker.upper()),
+                model=llm.MODEL,
+            )
+            print(json.dumps(done, indent=2))
+            return 0
+        finally:
+            store.close()
 
     if args.command == "prebrief":
         if loop.protected(dt.datetime.now()):

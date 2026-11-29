@@ -1,0 +1,242 @@
+"""Management commitments: admitted only when the source supports them; judged in code."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import sqlite3
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from kernel import commitments, loop, prebrief
+from kernel.store import KernelStore
+
+GUIDE = "For the fourth quarter we expect revenue between $1.3 billion and $1.4 billion."
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.begin()
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME", "list_type": "portfolio"}])
+    kernel.insert_rows(
+        "documents",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "kind": "sec_earnings_filing",
+                "sha256": "a" * 64,
+                "period_end": "2026-09-30",
+            }
+        ],
+    )
+    kernel.insert_rows(
+        "passages",
+        [
+            {
+                "id": 1,
+                "document_id": 1,
+                "kind": "transcript_turn",
+                "speaker": "CFO",
+                "locator_json": "{}",
+                "text": GUIDE,
+            }
+        ],
+    )
+    kernel.insert_rows(
+        "metrics", [{"key": "fin:revenue", "family": "financial", "label": "revenue"}]
+    )
+    kernel.insert_rows(
+        "facts",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "metric_key": "fin:revenue",
+                "period_end": "2026-09-30",
+                "period_type": "Q3",
+                "value": 1.2e9,
+                "unit": "USD",
+                "kind": "reported",
+                "status": "admitted",
+                "document_id": 1,
+            }
+        ],
+    )
+    kernel.commit()
+    yield kernel
+    kernel.close()
+
+
+def _claim(**overrides: object) -> dict[str, object]:
+    return {
+        "passage_id": 1,
+        "quote": "we expect revenue between $1.3 billion and $1.4 billion",
+        "metric": "fin:revenue",
+        "comparator": "range",
+        "low": 1.3e9,
+        "high": 1.4e9,
+        "unit": "USD",
+        "target_period_end": "2026-12-31",
+    } | overrides
+
+
+def test_extract_admits_only_supported_claims_once(store: KernelStore) -> None:
+    raw = [
+        _claim(),
+        _claim(quote="we expect revenue of $2 billion"),  # not the passage's words
+        _claim(low=1.5e9),  # a number the quote does not hold
+        _claim(metric="fin:made_up"),
+        _claim(target_period_end="2026-09-30"),  # not forward-looking
+        _claim(comparator="range", high=None),
+    ]
+    calls: list[str] = []
+
+    def writer(prompt: str) -> str:
+        calls.append(prompt)
+        return "```json\n" + json.dumps(raw) + "\n```"
+
+    done = commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert done["status"] == "extracted" and done["admitted"] == 1
+    assert done["rejected"] == {
+        "quote_not_in_passage": 1,
+        "number_not_in_quote": 1,
+        "unknown_metric": 1,
+        "not_forward_looking": 1,
+        "bad_comparator": 1,
+    }
+    again = commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert again["status"] == "reused" and len(calls) == 1
+    (claim,) = commitments.claims(store, "ACME")
+    assert (claim.metric_key, claim.made, claim.target) == (
+        "fin:revenue",
+        "2026-09-30",
+        "2026-12-31",
+    )
+    assert (claim.low, claim.high, claim.speaker) == (1.3e9, 1.4e9, "CFO")
+    assert commitments.judge(store, "ACME", "2026-12-31")[0].status == "cannot_judge"
+    assert [c["cite"] for c in commitments.open_claims(store, "ACME", "2026-12-31")] == [
+        f"[f:{claim.fact_id}]"
+    ]
+
+    store.begin()
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": "fin:revenue",
+                "period_end": "2026-12-31",
+                "period_type": "Q4",
+                "value": 1.35e9,
+                "unit": "USD",
+                "kind": "reported",
+                "status": "admitted",
+            }
+        ],
+    )
+    store.commit()
+    (outcome,) = commitments.judge(store, "ACME", "2026-12-31")
+    assert (outcome.status, outcome.reported) == ("met", 1.35e9)
+    bundle = loop.evidence(store, "ACME", "2026-12-31")
+    assert bundle["claims_due"][0]["outcome"] == "met"
+    assert "claims_due" not in loop.evidence(store, "ACME", "2026-09-30")  # hash unchanged
+    plan = prebrief.Schedule("ACME", "2026-12-31", "2026-09-30", "x", "2027-01-28", "2027-01-25")
+    day = dt.date(2027, 1, 25)
+    assert prebrief.bundle(store, plan, day)["open_claims"][0]["quote"].startswith("we")
+
+
+@pytest.mark.parametrize(
+    ("comparator", "low", "high", "reported", "status"),
+    [
+        ("ge", 10.0, None, 10.0, "met"),
+        ("ge", 10.0, None, 11.0, "beat"),
+        ("ge", 10.0, None, 9.9, "missed"),
+        ("gt", 10.0, None, 10.0, "missed"),
+        ("le", 10.0, None, 9.5, "met"),
+        ("le", 10.0, None, 8.9, "beat"),
+        ("lt", 10.0, None, 10.0, "missed"),
+        ("eq", 100.0, None, 104.0, "met"),
+        ("eq", 100.0, None, 106.0, "missed"),
+        ("range", 1.3, 1.4, 1.35, "met"),
+        ("range", 1.3, 1.4, 1.2, "missed"),
+        ("range", 1.3, 1.4, 1.6, "beat"),
+    ],
+)
+def test_judging_keeps_legacy_say_do_semantics(
+    comparator: str, low: float, high: float | None, reported: float, status: str
+) -> None:
+    claim = commitments.Claim(1, "m", "q", "t", comparator, low, high, None, "", None)
+    assert commitments.judge_value(claim, reported) == status
+
+
+def test_import_legacy_keeps_every_row_once(store: KernelStore, tmp_path: Path) -> None:
+    legacy = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy)
+    conn.executescript(
+        "CREATE TABLE transcript_segments (id INTEGER PRIMARY KEY, speaker TEXT, "
+        "speaker_role TEXT, text TEXT);"
+        "INSERT INTO transcript_segments VALUES (7, 'CEO', 'executive', 'Growth of 20% or more.');"
+        "CREATE TABLE management_commitments (id INTEGER PRIMARY KEY, ticker TEXT, period_made TEXT,"
+        " transcript_segment_id INTEGER, period_target TEXT, kpi_name TEXT, comparator TEXT,"
+        " target_value NUMERIC, unit TEXT, narrative TEXT, realized_value NUMERIC, outcome TEXT,"
+        " created_at TEXT);"
+        "INSERT INTO management_commitments VALUES"
+        " (1, 'ACME', '2026-06-30 00:00:00', 7, '2026-12-31 00:00:00', 'Revenue YoY Growth (USD)',"
+        "  'ge', 20, 'percent', 'Growth of at least 20%', NULL, NULL, '2026-07-01'),"
+        " (2, 'ACME', '2025-06-30', 7, '2025-12-31', 'Widgets shipped', 'ge', 5, 'millions',"
+        "  'Ship 5 million widgets', 6, 'beat', '2025-07-01');"
+    )
+    conn.close()
+    before = legacy.read_bytes()
+    assert commitments.import_legacy(store, legacy) == {"copied": 2, "kept_legacy_metric": 1}
+    assert commitments.import_legacy(store, legacy)["copied"] == 0
+    assert legacy.read_bytes() == before
+    growth, widgets = sorted(commitments.claims(store, "ACME"), key=lambda c: c.made, reverse=True)
+    assert (growth.metric_key, growth.formula, growth.speaker) == (
+        "calc:revenue_yoy",
+        "revenue_yoy@1",
+        "CEO",
+    )
+    assert growth.quote == "Growth of 20% or more."
+    assert (widgets.metric_key, widgets.low) == ("legacy:ACME:widgets_shipped", 5e6)
+    (old,) = commitments.judge(store, "ACME", "2025-12-31")
+    assert (old.status, old.reported, old.reason) == (
+        "beat",
+        6e6,
+        "legacy outcome (say-do matcher)",
+    )
+
+
+def test_a_claim_is_judged_only_on_its_span_and_unit(store: KernelStore) -> None:
+    def claim(fact_id: int, unit: str, span: str) -> dict[str, object]:
+        bounds = {"comparator": "ge", "low": 1.0e9, "high": None, "span": span}
+        return {
+            "id": fact_id,
+            "issuer_id": 1,
+            "metric_key": "claim:fin:revenue",
+            "period_end": "2026-09-30",
+            "dims_json": json.dumps({"made": f"2026-0{fact_id}-30", "span": span}),
+            "value": 1.0e9,
+            "text_value": json.dumps(bounds),
+            "unit": unit,
+            "kind": "management_claim",
+            "status": "admitted",
+        }
+
+    store.begin()
+    store.ensure_metrics([{"key": "claim:fin:revenue", "family": "kpi", "label": "guidance"}])
+    store.insert_rows(
+        "facts", [claim(4, "USD", "quarter"), claim(5, "TWD", "quarter"), claim(6, "USD", "year")]
+    )
+    store.commit()
+    outcomes = {o.claim.fact_id: o for o in commitments.judge(store, "ACME", "2026-09-30")}
+    assert (outcomes[4].status, outcomes[4].reported) == ("beat", 1.2e9)  # 20% over
+    assert (outcomes[5].status, outcomes[5].reason) == (
+        "cannot_judge",
+        "guided in TWD, reported in USD",
+    )
+    assert outcomes[6].reason == "no reported year figure for the period"
