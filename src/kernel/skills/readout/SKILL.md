@@ -1,0 +1,85 @@
+---
+name: kernel-readout
+description: Write a post-earnings readout for one issuer and quarter from Counterread kernel tools, and save it through the artifact.save gate. Use for "readout", "what changed in <TICKER> Q<n>", or a P2+ kernel readout.
+---
+
+# Kernel readout
+
+Answer three questions for the owner, in this order: what changed in the company this
+quarter, whether it changes the investment case, and what evidence supports that. Lead
+with the argument. Keep evidence behind the claims it supports, not in a dump.
+
+## Authority
+
+- Figures come only from `facts.get` or `calc.*` (through `python -m kernel get`). Never do
+  arithmetic in prose. If a growth rate or margin you need is not a fact, say it is not
+  available. Do not compute it.
+- Management wording comes only from transcript passages (`python -m kernel passages`).
+  Quote short phrases. Name the speaker.
+- Thesis, break rules and the bear case come from `micro_thesis/holdings/<TICKER>.json`.
+- No web search for company-reported data. No new collection: if evidence is missing,
+  say so and list it under "What to verify".
+
+## Steps
+
+1. **Quarter identity.** Pick the period end (for example `2026-09-30`) and period type
+   (`Q3`). Find the transcript document:
+   `python -m kernel passages --db <db> --ticker <T> --q "<distinctive words>"`, then
+   `python -m kernel passages --db <db> --document <id>` for every turn in order.
+   Use the turns whose `current` is true.
+2. **Facts.** Run `python -m kernel get --db <db> --ticker <T> --period <end> --metric ...`
+   for:
+   - the financial lines: `revenue`, `operating_income`, `net_income`,
+     `free_cash_flow`, `capital_expenditure`
+   - every `tier_1_kpis` and break-rule `kpi_name` in the thesis file, by label
+   - the same metrics a year earlier and a quarter earlier, when the argument needs the
+     comparison
+   Read `agreement`. If it is `conflict`, say which source the resolver chose and that
+   another admitted source differs. Read `basis` and `scope`. When they are `unknown`,
+   do not call a figure GAAP or consolidated unless a passage says so.
+3. **Thesis check.** For each break rule, state the rule, the cited value, and whether
+   the rule is met, not met, or cannot be judged. A rule over N consecutive periods
+   needs N cited periods. One quarter alone never breaks a two-quarter rule.
+4. **Write** the body (below), then run the gate:
+   `python -m kernel save --db <db> --kind post_earnings_readout --ticker <T>
+   --period <end> --body <file> --input-file micro_thesis/holdings/<T>.json --dry-run`
+5. **Fix every failure** the gate lists, then run it again without `--dry-run`. Stop
+   after two failed rounds and report the failures instead of loosening the text.
+
+## Body
+
+```
+## Quarter in one line
+## What changed
+## What management said
+## Thesis check
+## What to verify next quarter
+```
+
+- **Quarter in one line:** one sentence with the two or three figures that matter.
+- **What changed:** reported facts first, each with its cite. Then a paragraph that
+  starts with `Inference:` for your reading of them.
+- **What management said:** causes, guidance and claims, attributed. Mark a claim as
+  management's claim. A product effect that management reports is not independent proof.
+- **Thesis check:** one line per break rule, then the verdict on the case: intact,
+  pressured or broken, with the reason.
+- **What to verify next quarter:** for each item, the source document, the figure and
+  the threshold that would change the verdict.
+
+## Citation rules (the gate enforces them)
+
+- Put the cite token in the same sentence as the figure, before the full stop:
+  `Revenue was $64.6 billion [f:522657].`
+- `[f:<id>]` cites a fact. `[p:<id>]` cites a transcript turn. The number must match:
+  a fact at the precision you show (`$64.6 billion` matches 64,601,000,000), or a
+  number that appears in the cited passage.
+- Show figures at the precision of the source, or rounded. Write `26%` only if the
+  fact is between 25.5% and 26.5%.
+- An `Inference:` paragraph still cites every number it uses.
+- Years and quarter names (`2026`, `Q3`, `FY2026`) need no cite. Spell out small counts
+  that are not data ("two quarters").
+
+## Evidence limits to state
+
+Say plainly when there is no dated consensus or saved pre-call bar (then no beat or miss
+claim), when Q&A coverage is partial, and when a valuation figure is not refreshed.

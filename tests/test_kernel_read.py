@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from kernel import calc, facts, passages
+from kernel import artifacts, calc, facts, passages, thesis
 from kernel.store import KernelStore
 
 _FACT: dict[str, Any] = {
@@ -269,3 +269,144 @@ def test_passage_search_quotes_user_text(store: KernelStore) -> None:
     assert passages.search(store, "capex", ticker="OTHER") == []
     assert passages.search(store, "  ") == []
     assert [p.speaker for p in passages.document(store, 4)] == ["CEO", "CFO"]
+
+
+def test_gate_parses_figures_and_skips_years_and_quarters() -> None:
+    found = [
+        (figure.value, figure.tolerance)
+        for figure in artifacts.figures(
+            "In Q3 FY2026 capex guidance was $135\u2013145 billion, up 26.36% in 2026."
+        )
+    ]
+    assert found == [(135e9, 0.5e9), (145e9, 0.5e9), (26.36, 0.005)]
+    assert [f.text for f in artifacts.figures("Revenue [f:12] rose 1.7 percentage points.")] == [
+        "1.7 percentage points"
+    ]
+
+
+def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: KernelStore) -> None:
+    store.insert_rows(
+        "facts",
+        [
+            _fact(1, value=64_601_000_000.0),
+            _fact(2, value=26.36, metric_key="kpi:1", unit="percent"),
+            _fact(3, value=5.0, status="candidate", reason_code="missing_unit"),
+        ],
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "document_id": 4,
+                "kind": "transcript_turn",
+                "locator_json": "{}",
+                "speaker": "CFO",
+                "text": "Expenses rose 68% year over year.",
+                "cells_json": None,
+                "legacy_ref": None,
+            }
+        ],
+    )
+    (passage_id,) = [row["id"] for row in store.conn.execute("SELECT id FROM passages")]
+    good = (
+        "Revenue was $64.6 billion [f:1], and growth was 26.4% [f:2]. "
+        f"Expenses rose 68% (CFO) [p:{passage_id}].\n- In 2026, two quarters matter."
+    )
+    result = artifacts.save(
+        store,
+        kind="readout",
+        ticker="ACME",
+        period_end="2026-09-30",
+        body_md=good,
+        input_sha256="abc",
+    )
+    assert (result.saved, result.reused, result.failures) == (True, False, [])
+    assert [c["cite"] for c in result.citations] == ["[f:1]", "[f:2]", f"[p:{passage_id}]"]
+    again = artifacts.save(
+        store,
+        kind="readout",
+        ticker="ACME",
+        period_end="2026-09-30",
+        body_md=good,
+        input_sha256="abc",
+    )
+    assert (again.saved, again.reused, again.artifact_id) == (True, True, result.artifact_id)
+    bad = "Revenue was $65.1 billion [f:1]. Margin was 20%. Other [f:3] was 5. Ghost [f:99]."
+    refused = artifacts.save(
+        store,
+        kind="readout",
+        ticker="ACME",
+        period_end="2026-09-30",
+        body_md=bad,
+        input_sha256="def",
+    )
+    assert not refused.saved
+    assert sorted((f.figure, f.reason) for f in refused.failures) == [
+        ("$65.1 billion", "figure_not_in_cited_source"),
+        ("20%", "uncited_figure"),
+        ("5", "figure_not_in_cited_source"),
+        ("[f:3]", "citation_candidate"),
+        ("[f:99]", "unknown_citation"),
+    ]
+    assert store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 1
+
+
+def test_gate_checks_thesis_thresholds(store: KernelStore, tmp_path: Path) -> None:
+    (tmp_path / "ACME.json").write_text(
+        json.dumps(
+            {
+                "break_rules": [
+                    {
+                        "rule_id": "margin_35",
+                        "kpi_name": "Operating margin",
+                        "comparator": "lt",
+                        "threshold": 35,
+                        "unit": "percent",
+                        "consecutive_periods": 2,
+                    }
+                ]
+            }
+        )
+    )
+    owner = thesis.get("acme", tmp_path)
+    assert owner is not None and owner.rules["margin_35"].threshold == 35.0
+    failures, citations = artifacts.check(store, "The rule floor is 35% [t:margin_35].", owner)
+    assert failures == []
+    assert citations[0]["cite"] == "[t:margin_35]"
+    failures, _ = artifacts.check(store, "The floor is 30% [t:margin_35]. Other [t:nope].", owner)
+    assert sorted(f.reason for f in failures) == ["figure_not_in_cited_source", "unknown_citation"]
+    assert thesis.get("missing", tmp_path) is None
+
+
+def test_cli_save_uses_the_thesis_and_reuses_unchanged_inputs(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    from kernel.__main__ import main
+
+    store.insert_rows("facts", [_fact(1, value=20.1, metric_key="kpi:1", unit="percent")])
+    store.commit()
+    (tmp_path / "ACME.json").write_text(
+        json.dumps({"break_rules": [{"rule_id": "m35", "threshold": 35, "unit": "percent"}]})
+    )
+    body = tmp_path / "body.md"
+    body.write_text("Margin was 20.1% [f:1], below the 35% floor [t:m35].\n")
+    args = [
+        "save",
+        "--db",
+        str(tmp_path / "k.db"),
+        "--kind",
+        "readout",
+        "--ticker",
+        "ACME",
+        "--period",
+        "2026-09-30",
+        "--body",
+        str(body),
+        "--thesis-root",
+        str(tmp_path),
+    ]
+    assert main([*args, "--dry-run"]) == 0
+    assert main(args) == 0
+    assert main(args) == 0
+    rows = store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
+    assert rows == 1

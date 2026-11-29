@@ -85,6 +85,10 @@ class KernelStore:
             count += len(batch)
         return count
 
+    @property
+    def in_transaction(self) -> bool:
+        return self.conn.in_transaction
+
     def begin(self) -> None:
         self.conn.execute("BEGIN")
 
@@ -222,6 +226,26 @@ class KernelStore:
             "ORDER BY period_end DESC, id DESC",
             (issuer_id, *kinds),
         ).fetchall()
+
+    def facts_by_id(self, ids: Sequence[int]) -> list[sqlite3.Row]:
+        if not ids:
+            return []
+        marks = ", ".join("?" for _ in ids)
+        return self.conn.execute(
+            "SELECT fact.*, metric.label AS metric_label FROM facts AS fact "  # nosec B608
+            f"JOIN metrics AS metric ON metric.key = fact.metric_key WHERE fact.id IN ({marks})",
+            list(ids),
+        ).fetchall()
+
+    def artifact(
+        self, *, kind: str, issuer_id: int, period_end: str, input_sha256: str | None = None
+    ) -> sqlite3.Row | None:
+        """The latest artifact for a slot, or the one built from exactly ``input_sha256``."""
+        return self.conn.execute(
+            "SELECT * FROM artifacts WHERE kind = ? AND issuer_id = ? AND period_end = ? "
+            "AND (? IS NULL OR input_sha256 = ?) ORDER BY id DESC LIMIT 1",
+            (kind, issuer_id, period_end, input_sha256, input_sha256),
+        ).fetchone()
 
     def close(self) -> None:
         self.conn.close()

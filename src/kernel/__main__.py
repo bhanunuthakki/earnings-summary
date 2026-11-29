@@ -1,4 +1,4 @@
-"""Kernel CLI: ``python -m kernel <command>``: ``import``, ``get`` and ``passages``."""
+"""Kernel CLI: ``python -m kernel <command>``: ``import``, ``get``, ``passages``, ``save``."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from kernel import facts, passages
+from kernel import artifacts, facts, passages, thesis
 from kernel.legacy_import import run_import
 from kernel.store import KernelStore
 
@@ -41,7 +41,57 @@ def main(argv: list[str] | None = None) -> int:
     text.add_argument("--q", help="search words, ANDed")
     text.add_argument("--document", type=int, help="list one document's passages")
     text.add_argument("--limit", type=int, default=20)
+    publish = commands.add_parser("save", help="gate and save an artifact (artifact.save)")
+    publish.add_argument("--db", type=Path, required=True)
+    publish.add_argument("--kind", required=True)
+    publish.add_argument("--ticker", required=True)
+    publish.add_argument("--period", required=True)
+    publish.add_argument("--body", type=Path, required=True, help="Markdown body with cite tokens")
+    publish.add_argument(
+        "--input-file",
+        type=Path,
+        action="append",
+        default=[],
+        help="other evidence the writer used, hashed into the input key",
+    )
+    publish.add_argument("--model")
+    publish.add_argument("--prompt-version")
+    publish.add_argument("--dry-run", action="store_true", help="check only; write nothing")
+    publish.add_argument(
+        "--thesis-root",
+        type=Path,
+        default=thesis.DEFAULT_ROOT,
+        help="folder of <TICKER>.json thesis files for [t:rule_id] cites",
+    )
     args = parser.parse_args(argv)
+
+    if args.command == "save":
+        body = args.body.read_text(encoding="utf-8")
+        store = KernelStore.open(args.db)
+        owner_thesis = thesis.get(args.ticker, args.thesis_root)
+        failures, citations = artifacts.check(store, body, owner_thesis)
+        if failures or args.dry_run:
+            store.close()
+            print(json.dumps({"saved": False, "failures": [asdict(f) for f in failures]}, indent=2))
+            return 1 if failures else 0
+        key = artifacts.input_hash(
+            [json.dumps(citations, sort_keys=True)]
+            + [path.read_text(encoding="utf-8") for path in args.input_file]
+        )
+        result = artifacts.save(
+            store,
+            kind=args.kind,
+            ticker=args.ticker,
+            period_end=args.period,
+            body_md=body,
+            input_sha256=key,
+            model=args.model,
+            prompt_version=args.prompt_version,
+            thesis=owner_thesis,
+        )
+        store.close()
+        print(json.dumps(asdict(result), indent=2, default=str))
+        return 0 if result.saved else 1
 
     if args.command == "get":
         store = KernelStore.open(args.db)
