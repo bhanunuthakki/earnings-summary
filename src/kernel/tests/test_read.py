@@ -247,6 +247,8 @@ def test_gate_parses_figures_and_skips_years_and_quarters() -> None:
     assert [f.text for f in artifacts.figures("Revenue [f:12] rose 1.7 percentage points.")] == [
         "1.7 percentage points"
     ]
+    standards = "Reported under IAS 34, IFRS 15 and ASC 606, sales rose 4%."
+    assert [f.text for f in artifacts.figures(standards)] == ["4%"]
 
 
 def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: KernelStore) -> None:
