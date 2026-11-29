@@ -7,7 +7,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, thesis
+from kernel import artifacts, calc, thesis
 from kernel.store import KernelStore
 
 _QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
@@ -204,7 +204,9 @@ def _levels(store: KernelStore, metric: str, values: dict[str, float]) -> None:
 
 def test_a_disclosed_one_time_item_is_judged_on_both_bases(store: KernelStore) -> None:
     """Owner decision 2026-11-29: report both the reported and the ex-items verdict."""
-    rule = thesis.Rule("universal_operating_loss", "Operating margin", "lt", 35.0, "percent", 2, "")
+    rule = thesis.Rule(
+        "universal_operating_loss", "Operating Margin (GAAP)", "lt", 35.0, "percent", 2, ""
+    )
     owner = thesis.Thesis("ACME", "sha", {}, {rule.rule_id: rule})
     _levels(store, "fin:revenue", {"2026-09-30": 100.0, "2026-06-30": 100.0})
     _levels(store, "fin:operating_income", {"2026-09-30": 20.0, "2026-06-30": 30.0})
@@ -306,6 +308,8 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     )
     assert owner.rules["soft_level"].soft and owner.rules["soft_level"].unported is None
     assert "compound" in (owner.rules["soft_compound"].unported or "")
+    prose = owner.rules["soft_prose_1"]  # FRVO-style prose rules are kept, as cannot_judge
+    assert prose.narrative == "a prose-only soft rule" and "prose" in (prose.unported or "")
     _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
     fired = thesis.judge(store, "ACME", owner.rules["soft_level"], "2026-09-30", {"fact": "kpi:g"})
     assert (fired.status, fired.reason) == ("watch", "2_consecutive_quarters_breach")
@@ -359,6 +363,11 @@ def test_gate_requires_the_case_and_skips_conditional_sentences(store: KernelSto
         )
         == []
     )
+    # an Ask answer states the case only when it cites it
+    failures, _ = artifacts.check(
+        store, "The rule [t:r] is met.", owner, verdicts, require_case=False
+    )
+    assert failures == []
 
 
 def test_legacy_units_and_foreign_filers_ported() -> None:
@@ -394,3 +403,140 @@ def test_gate_requires_unported_soft_rules_named_with_the_case(store: KernelStor
         )
         == []
     )
+
+
+def _money(store: KernelStore, rows: list[tuple[int, str, float, str]]) -> None:
+    store.begin()
+    store.insert_rows(
+        "metrics",
+        [
+            {"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"},
+            {"key": "fin:capital_expenditure", "family": "financial", "label": "capex"},
+        ],
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "id": fact_id,
+                "issuer_id": 1,
+                "metric_key": key,
+                "period_end": "2026-09-30",
+                "period_type": "Q3",
+                "dims_json": "{}",
+                "value": value,
+                "unit": currency,
+                "currency": currency,
+                "kind": "reported",
+                "document_id": 1,
+                "status": "admitted",
+            }
+            for fact_id, key, value, currency in rows
+        ],
+    )
+    store.commit()
+
+
+def test_free_cash_flow_keeps_the_inputs_currency(store: KernelStore) -> None:
+    """NVO and TSM free cash flow were labelled USD; a money result is in its inputs' currency.
+    A row stored before the fix (same inputs, unit USD) is superseded, never edited."""
+    _money(
+        store,
+        [
+            (101, "fin:net_cash_from_operating", 40.0e9, "DKK"),
+            (102, "fin:capital_expenditure", -13.0e9, "DKK"),
+        ],
+    )
+    derivation = calc.run(
+        "free_cash_flow@1",
+        [
+            calc.series(store, "ACME", "fin:net_cash_from_operating"),
+            calc.series(store, "ACME", "fin:capital_expenditure"),
+        ],
+        "2026-09-30",
+        "Q3",
+    )
+    assert isinstance(derivation, calc.Derivation) and derivation.unit == "DKK"
+    old = calc.derived_row(
+        derivation,
+        {
+            "issuer_id": 1,
+            "metric_key": "calc:free_cash_flow",
+            "metric_def_version": "free_cash_flow@1",
+        },
+        supersedes_id=None,
+    )
+    store.begin()
+    store.ensure_metrics([{"key": "calc:free_cash_flow", "family": "financial", "label": "fcf"}])
+    old_id = store.insert_one("facts", {**old, "unit": "USD", "currency": None})
+    store.commit()
+    got = calc.derive(store, "ACME", "free_cash_flow@1", "2026-09-30", "Q3")
+    assert not isinstance(got, calc.Failure)
+    row = store.facts_by_id([got[0]])[0]
+    assert (row["unit"], row["currency"], row["value"]) == ("DKK", "DKK", 27.0e9)
+    assert row["supersedes_id"] == old_id
+    assert store.facts_by_id([old_id])[0]["unit"] == "USD"  # the old row is untouched
+    assert calc.derive(store, "ACME", "free_cash_flow@1", "2026-09-30", "Q3") == got  # idempotent
+
+
+def test_free_cash_flow_refuses_mixed_currencies(store: KernelStore) -> None:
+    _money(
+        store,
+        [
+            (101, "fin:net_cash_from_operating", 40.0e9, "DKK"),
+            (102, "fin:capital_expenditure", -13.0e9, "USD"),
+        ],
+    )
+    got = calc.derive(store, "ACME", "free_cash_flow@1", "2026-09-30", "Q3")
+    assert got == calc.Failure("free_cash_flow@1", "2026-09-30", "mixed_or_unknown_currency")
+
+
+def test_soft_yoy_pp_over_a_level_is_judged_and_over_a_ratio_is_not(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """legacy soft_rule_evaluator yoy_pp: the level's change from a year earlier, in pp."""
+
+    def yoy_pp(name: str, inner: dict[str, object]) -> dict[str, object]:
+        return {
+            "name": name,
+            "predicate": {
+                "type": "metric_threshold",
+                "params": {
+                    "expression": {"operation": "yoy_pp", "input": inner},
+                    "comparator": "le",
+                    "threshold": -2,
+                    "periods": 2,
+                },
+            },
+        }
+
+    owner = _thesis_file(
+        tmp_path,
+        {
+            "break_rules_soft": [
+                yoy_pp("mix_down", {"operation": "level", "name": "growth"}),
+                yoy_pp("ratio_up", {"operation": "ttm_ratio"}),
+                yoy_pp("unknown_kpi", {"operation": "level", "name": "no such kpi"}),
+            ]
+        },
+    )
+    _facts(
+        store,
+        {
+            "2026-09-30": (40.0, "40"),
+            "2026-06-30": (41.0, "41"),
+            "2025-09-30": (43.0, "43"),
+            "2025-06-30": (44.0, "44"),
+        },
+    )
+    verdicts = {v.rule_id: v for v in thesis.check(store, "ACME", "2026-09-30", owner)}
+    fired = verdicts["mix_down"]
+    assert (fired.status, fired.reason, fired.source) == (
+        "watch",
+        "2_consecutive_quarters_breach",
+        "calc:sum_change_pp@1:kpi:g",
+    )
+    assert [round(q[2], 6) for q in fired.quarters] == [-3.0, -3.0]
+    assert verdicts["ratio_up"].reason.startswith("not_ported")
+    assert "yoy_pp(ttm_ratio)" in verdicts["ratio_up"].reason
+    assert verdicts["unknown_kpi"].reason == "not_reported: no kernel metric for no such kpi"

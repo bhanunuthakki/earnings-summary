@@ -84,6 +84,9 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
   starts with `Inference:` for your reading of them.
 - **What management said:** causes, guidance and claims, attributed. Mark a claim as
   management's claim. A product effect that management reports is not independent proof.
+  When the evidence has `claims_due` (what management said earlier about this quarter),
+  state each with its cite, the reported figure's cite and the code outcome (`met`,
+  `beat`, `missed`, below or above the guided range, or `cannot be judged`); do not re-judge it.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
   quarter values and exactly one verdict word: `met`, `on watch`, `broken` or `cannot be judged`
   (with the reason). The gate refuses a sentence whose word differs from the code

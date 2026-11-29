@@ -1,78 +1,166 @@
 {
- "_doc": "How code judges each thesis rule: 'fact' reads a metric as stated, 'calc' derives it with a registered or parametric calc formula, 'cannot' names why no reported figure fits the rule. Rules in '*' apply to every issuer. 'note' is shown with the verdict.",
- "*": {
-  "universal_revenue_decline": {"calc": "revenue_yoy@1"},
-  "universal_fcf_margin_collapse": {"calc": "fcf_margin@1"},
-  "fcf_margin_collapse": {"calc": "fcf_margin@1"},
-  "universal_ocf_decline_yoy": {"calc": "operating_cash_flow_yoy@1"},
-  "ocf_decline_yoy": {"calc": "operating_cash_flow_yoy@1"},
-  "universal_operating_loss": {"calc": "operating_margin@1"},
-  "universal_gross_margin_collapse": {"calc": "gross_margin@1"},
-  "universal_net_loss": {"calc": "net_margin@1"},
-  "capex_intensity_too_high": {"calc": "capex_intensity@1"}
- },
- "AMZN": {
-  "aws_growth_not_accelerating": {"calc": "yoy@1:kpi:AMZN:aws_net_sales"},
-  "amzn_aws_growth_below_15": {"calc": "yoy@1:kpi:AMZN:aws_net_sales"},
-  "amzn_aws_op_margin_below_28": {"calc": "ratio@1:kpi:AMZN:aws_operating_income/kpi:AMZN:aws_net_sales"},
-  "amzn_na_retail_op_margin_below_4": {"calc": "ratio@1:kpi:AMZN:na_operating_income/kpi:AMZN:na_net_sales", "note": "North America segment margin; the segment includes advertising, and the release states no retail-only margin"},
-  "amzn_ads_growth_below_18": {"calc": "yoy@1:kpi:AMZN:advertising_revenue"},
-  "na_retail_ex_ads_not_accelerating": {"cannot": "the release states no North America retail revenue excluding advertising"}
- },
- "BKNG": {
-  "bkng_room_nights_below_5": {"fact": "kpi:BKNG:room_nights_growth"},
-  "bkng_gross_bookings_fxn_below_6": {"fact": "kpi:BKNG:gross_bookings_growth_cc"},
-  "bkng_gross_bookings_fxn_warning": {"fact": "kpi:BKNG:gross_bookings_growth_cc", "note": "soft rule"},
-  "bkng_fcf_margin_below_30": {"calc": "fcf_margin@1"}
- },
- "GOOGL": {
-  "goog_search_revenue_below_8": {"cannot": "the release states Search & other revenue in US dollars only; constant-currency growth is given for total revenues"},
-  "goog_gcp_revenue_below_25": {"calc": "yoy@1:kpi:GOOGL:cloud_revenue"},
-  "goog_gcp_margin_below_15": {"calc": "ratio@1:kpi:GOOGL:cloud_operating_income/kpi:GOOGL:cloud_revenue"},
-  "goog_consolidated_op_margin_below_28": {"calc": "operating_margin@1"}
- },
- "MELI": {
-  "meli_gmv_growth_below_20": {"fact": "kpi:MELI:gmv_growth_fxn"},
-  "meli_tpv_growth_below_25": {"fact": "kpi:MELI:tpv_growth_fxn"},
-  "meli_90plus_npl_above_21": {"cannot": "the release states the 15-90 day NPL only, not the 90+ day NPL"},
-  "meli_nimal_below_15": {"fact": "kpi:MELI:nimal"},
-  "meli_op_margin_below_4": {"calc": "operating_margin@1"},
-  "meli_roe_below_20": {"calc": "roe_annualized@1", "note": "quarter net income x 4 / period-end equity; the release states no ROE"},
-  "meli_early_npl_above_10": {"fact": "kpi:MELI:npl_15_90"}
- },
- "META": {
-  "meta_foa_revenue_below_10": {"cannot": "the release gives constant-currency growth for advertising revenue only, not Family of Apps revenue"},
-  "meta_dap_below_3": {"fact": "kpi:META:dap_growth"},
-  "meta_consolidated_op_margin_below_35": {"calc": "operating_margin@1"},
-  "meta_reality_labs_loss_below_neg_5b": {"fact": "kpi:META:rl_operating_income"}
- },
- "NOW": {
-  "now_crpo_growth_below_18": {"fact": "kpi:NOW:crpo_growth_cc"},
-  "now_assist_acv_growth_below_60": {"cannot": "the release states no Now Assist ACV growth for customers above $1M"},
-  "now_large_customer_growth_below_15": {"fact": "kpi:NOW:customers_5m_acv_growth"},
-  "now_fcf_margin_below_28": {"calc": "fcf_margin@1"}
- },
- "NU": {
-  "revenue_growth_deceleration_80pct": {"calc": "decel@1:fin:revenue", "note": "IFRS total revenue in US dollars"},
-  "roe_below_25pct_sustained": {"fact": "kpi:NU:roe"},
-  "risk_adjusted_nim_yoy_compression": {"calc": "change_bps@1:kpi:NU:risk_adjusted_nim"},
-  "capital_adequacy_below_13pct": {"cannot": "the release states no capital adequacy ratio"},
-  "npl_total_yoy_deterioration": {"calc": "sum_change_pp@1:kpi:NU:npl_15_90+kpi:NU:npl_90", "note": "NPL 15+ = NPL 15-90 + NPL 90+, both over the same portfolio"},
-  "nu_npl_above_7": {"fact": "kpi:NU:npl_90"},
-  "nu_arpac_below_10": {"fact": "kpi:NU:arpac"},
-  "nu_activity_rate_below_82": {"fact": "kpi:NU:activity_rate"},
-  "nu_early_npl_above_5": {"fact": "kpi:NU:npl_15_90"}
- },
- "NVO": {
-  "nvo_revenue_cc_below_12": {"calc": "revenue_yoy@1", "note": "growth in the reporting currency (DKK); the rule's KPI label says USD"},
-  "nvo_op_margin_below_30": {"calc": "operating_margin@1"},
-  "nvo_gross_margin_below_75": {"calc": "gross_margin@1"},
-  "nvo_capex_intensity_above_30": {"calc": "capex_intensity@1"}
- },
- "UBER": {
-  "uber_trips_below_8": {"calc": "yoy@1:kpi:UBER:trips"},
-  "uber_gross_bookings_cc_below_10": {"fact": "kpi:UBER:gross_bookings_growth_cc"},
-  "uber_adj_ebitda_margin_below_4_of_gb": {"calc": "ratio@1:kpi:UBER:adjusted_ebitda/kpi:UBER:gross_bookings"},
-  "uber_fcf_margin_below_15": {"calc": "fcf_margin@1"}
- }
+  "_doc": "How code judges a thesis rule, keyed by the rule's kpi_name (case-insensitive): 'fact' reads a metric as stated, 'calc' derives it with a registered or parametric calc formula, 'cannot' names why no reported figure fits. An issuer section wins over '*'. A kpi_name with no entry resolves to a kernel metric whose label equals it. 'note' is shown with the verdict.",
+  "*": {
+    "revenue yoy growth (usd)": {
+      "calc": "revenue_yoy@1"
+    },
+    "fcf margin (gaap)": {
+      "calc": "fcf_margin@1"
+    },
+    "operating cash flow yoy growth (usd)": {
+      "calc": "operating_cash_flow_yoy@1"
+    },
+    "operating margin (gaap)": {
+      "calc": "operating_margin@1"
+    },
+    "gross margin (gaap)": {
+      "calc": "gross_margin@1"
+    },
+    "net income margin (gaap)": {
+      "calc": "net_margin@1"
+    },
+    "capex / revenue (gaap)": {
+      "calc": "capex_intensity@1"
+    }
+  },
+  "AMZN": {
+    "aws revenue yoy growth": {
+      "calc": "yoy@1:kpi:AMZN:aws_net_sales"
+    },
+    "aws operating margin": {
+      "calc": "ratio@1:kpi:AMZN:aws_operating_income/kpi:AMZN:aws_net_sales"
+    },
+    "north america retail operating margin": {
+      "calc": "ratio@1:kpi:AMZN:na_operating_income/kpi:AMZN:na_net_sales",
+      "note": "North America segment margin; the segment includes advertising, and the release states no retail-only margin"
+    },
+    "advertising revenue yoy growth": {
+      "calc": "yoy@1:kpi:AMZN:advertising_revenue"
+    },
+    "north america retail revenue ex-ads yoy growth": {
+      "cannot": "the release states no North America retail revenue excluding advertising"
+    }
+  },
+  "BKNG": {
+    "room nights booked yoy growth": {
+      "fact": "kpi:BKNG:room_nights_growth"
+    },
+    "gross bookings yoy growth (fx-neutral)": {
+      "fact": "kpi:BKNG:gross_bookings_growth_cc"
+    },
+    "free cash flow margin": {
+      "calc": "fcf_margin@1"
+    }
+  },
+  "GOOGL": {
+    "search & other revenue growth (cc)": {
+      "cannot": "the release states Search & other revenue in US dollars only; constant-currency growth is given for total revenues"
+    },
+    "gcp revenue growth (yoy)": {
+      "calc": "yoy@1:kpi:GOOGL:cloud_revenue"
+    },
+    "gcp operating margin trajectory": {
+      "calc": "ratio@1:kpi:GOOGL:cloud_operating_income/kpi:GOOGL:cloud_revenue"
+    }
+  },
+  "MELI": {
+    "gmv growth fx-neutral (consolidated)": {
+      "fact": "kpi:MELI:gmv_growth_fxn"
+    },
+    "mercadopago tpv growth (fxn)": {
+      "fact": "kpi:MELI:tpv_growth_fxn"
+    },
+    "credit portfolio 90+ day npl": {
+      "cannot": "the release states the 15-90 day NPL only, not the 90+ day NPL"
+    },
+    "nimal (net interest margin after losses)": {
+      "fact": "kpi:MELI:nimal"
+    },
+    "operating margin (consolidated)": {
+      "calc": "operating_margin@1"
+    },
+    "roe": {
+      "calc": "roe_annualized@1",
+      "note": "quarter net income x 4 / period-end equity; the release states no ROE"
+    },
+    "credit portfolio 15-90 day npl": {
+      "fact": "kpi:MELI:npl_15_90"
+    }
+  },
+  "META": {
+    "family of apps revenue growth (cc)": {
+      "cannot": "the release gives constant-currency growth for advertising revenue only, not Family of Apps revenue"
+    },
+    "family dap (daily active people) growth": {
+      "fact": "kpi:META:dap_growth"
+    },
+    "consolidated operating margin": {
+      "calc": "operating_margin@1"
+    },
+    "reality labs operating loss": {
+      "fact": "kpi:META:rl_operating_income"
+    }
+  },
+  "NOW": {
+    "crpo growth (cc)": {
+      "fact": "kpi:NOW:crpo_growth_cc"
+    },
+    "now assist >$1m acv yoy growth": {
+      "cannot": "the release states no Now Assist ACV growth for customers above $1M"
+    },
+    "customers >$5m acv yoy growth": {
+      "fact": "kpi:NOW:customers_5m_acv_growth"
+    }
+  },
+  "NU": {
+    "revenue yoy growth deceleration (yoy of yoy growth rate)": {
+      "calc": "decel@1:fin:revenue",
+      "note": "IFRS total revenue in US dollars"
+    },
+    "roe (annualized, consolidated)": {
+      "fact": "kpi:NU:roe"
+    },
+    "risk-adjusted nim yoy change (bps)": {
+      "calc": "change_bps@1:kpi:NU:risk_adjusted_nim"
+    },
+    "capital adequacy ratio": {
+      "cannot": "the release states no capital adequacy ratio"
+    },
+    "npl 15d+ total yoy change (pp)": {
+      "calc": "sum_change_pp@1:kpi:NU:npl_15_90+kpi:NU:npl_90",
+      "note": "NPL 15+ = NPL 15-90 + NPL 90+, both over the same portfolio"
+    },
+    "npl 90d+": {
+      "fact": "kpi:NU:npl_90"
+    },
+    "monthly arpac (usd)": {
+      "fact": "kpi:NU:arpac"
+    },
+    "activity rate": {
+      "fact": "kpi:NU:activity_rate"
+    },
+    "npl 15-90d": {
+      "fact": "kpi:NU:npl_15_90"
+    }
+  },
+  "NVO": {
+    "revenue yoy growth (usd)": {
+      "calc": "revenue_yoy@1",
+      "note": "growth in the reporting currency (DKK); the rule's KPI label says USD"
+    }
+  },
+  "UBER": {
+    "trips yoy growth": {
+      "calc": "yoy@1:kpi:UBER:trips"
+    },
+    "gross bookings yoy growth (constant-currency)": {
+      "fact": "kpi:UBER:gross_bookings_growth_cc"
+    },
+    "adjusted ebitda margin (% of gross bookings)": {
+      "calc": "ratio@1:kpi:UBER:adjusted_ebitda/kpi:UBER:gross_bookings"
+    },
+    "free cash flow margin (fcf / revenue, gaap)": {
+      "calc": "fcf_margin@1"
+    }
+  }
 }

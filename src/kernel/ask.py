@@ -1,0 +1,278 @@
+"""``kernel ask``: one owner question, answered from kernel evidence through the readout gate.
+
+Tool-less by design: the evidence is the readout bundle for the quarter (``loop.evidence``),
+every admitted quarterly fact of the issuer, and the passages that best match the question's
+words. One membership call writes the answer; ``artifacts.check`` verifies every figure and
+verdict; a refused answer gets one revision, then the failures are shown instead of the text.
+Each exchange is stored in ``conversations``/``messages``.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import asdict, dataclass, field
+from importlib import resources
+from typing import Any
+
+from kernel import artifacts, facts, loop, passages, thesis
+from kernel.store import KernelStore
+
+PROMPT_VERSION = "kernel-ask@2"
+NO_EVIDENCE = "Not in the evidence:"
+QUARTERS = 6  # quarterly history offered to the writer
+SEARCH_LIMIT = 12
+_STOP = frozenset(
+    [
+        "the",
+        "a",
+        "an",
+        "and",
+        "or",
+        "of",
+        "in",
+        "on",
+        "for",
+        "to",
+        "was",
+        "were",
+        "is",
+        "are",
+        "what",
+        "how",
+        "did",
+        "does",
+        "do",
+        "its",
+        "it",
+        "their",
+        "with",
+        "from",
+        "by",
+        "at",
+        "as",
+        "this",
+        "that",
+        "which",
+        "who",
+        "whom",
+        "why",
+        "when",
+        "q1",
+        "q2",
+        "q3",
+        "q4",
+        "quarter",
+        "year",
+    ]
+)
+Writer = Callable[[str], str]  # prompt -> Markdown answer
+
+
+@dataclass
+class Answer:
+    ticker: str
+    question: str
+    status: str  # answered | no_evidence | refused | unknown_issuer | no_evidence_period
+    body: str = ""
+    period_end: str | None = None
+    conversation_id: int | None = None
+    revisions: int = 0
+    citations: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+    failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
+
+
+def latest_period(store: KernelStore, issuer_id: int) -> str | None:
+    """The newest quarter with a readout, else the newest with a code verdict."""
+    readouts = store.artifacts_for(issuer_id, loop.KIND)
+    if readouts:
+        return max(str(row["period_end"])[:10] for row in readouts)
+    periods = store.thesis_periods(issuer_id)
+    return periods[0] if periods else None
+
+
+def bundle(store: KernelStore, ticker: str, question: str, period_end: str) -> dict[str, Any]:
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    evidence = loop.evidence(store, ticker, period_end)
+    cited = {row["cite"] for row in evidence["facts"]}
+    found = facts.get(store, ticker, store.issuer_metric_keys(issuer_id))
+    quarters = sorted(
+        {f.period_end for f in found.facts if (f.period_type or "").startswith("Q")}, reverse=True
+    )[:QUARTERS]
+    evidence["history"] = [
+        {
+            "cite": f.cite,
+            "metric": f.metric_key,
+            "label": f.metric_label,
+            "period_end": f.period_end,
+            "period_type": f.period_type,
+            "value": f.value,
+            "unit": f.unit,
+            "basis": f.basis,
+        }
+        for f in found.facts
+        if f.period_end in quarters
+        and f.dims == "{}"
+        and f.cite not in cited
+        and f.value is not None
+    ]
+    terms = " ".join(w for w in question.lower().split() if w.strip("?.,'s") not in _STOP)
+    shown = {row["cite"] for row in evidence["passages"]}
+    evidence["question_passages"] = [
+        {"cite": p.cite, "speaker": p.speaker, "kind": p.kind, "text": p.text}
+        for p in passages.search(store, terms, ticker=ticker, limit=SEARCH_LIMIT, any_term=True)
+        if p.cite not in shown
+    ]
+    return evidence
+
+
+def _skill() -> str:
+    return resources.files("kernel").joinpath("skills/ask/SKILL.md").read_text("utf-8")
+
+
+def prompt(question: str, evidence: Mapping[str, Any]) -> str:
+    return (
+        f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1)}\n"
+        f"</evidence>\n\n<question>\n{question}\n</question>\n\nReturn only the answer in Markdown."
+    )
+
+
+def ask(
+    store: KernelStore,
+    ticker: str,
+    question: str,
+    writer: Writer,
+    *,
+    period_end: str | None = None,
+    model: str | None = None,
+) -> Answer:
+    ticker = ticker.upper()
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return Answer(
+            ticker, question, "unknown_issuer", f"{NO_EVIDENCE} the kernel has no {ticker}."
+        )
+    period = period_end or latest_period(store, issuer_id)
+    if period is None:
+        return Answer(
+            ticker, question, "no_evidence_period", f"{NO_EVIDENCE} no quarter for {ticker}."
+        )
+    evidence = bundle(store, ticker, question, period)
+    owner = thesis.get(ticker)
+    verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period, owner)
+    asked = prompt(question, evidence)
+    body = writer(asked).strip()
+    failures: Sequence[artifacts.GateFailure] = ()
+    citations: list[dict[str, object]] = []
+    revisions = 0
+    for attempt in range(2):
+        failures, citations = artifacts.check(
+            store, body, owner, verdicts, unported, require_case=False
+        )
+        if not failures:
+            break
+        if attempt == 0:
+            revisions = 1
+            body = writer(loop.revision(body, list(failures), asked)).strip()
+    if failures:
+        status = "refused"
+    elif body.startswith(NO_EVIDENCE):
+        status = "no_evidence"
+    else:
+        status = "answered"
+    shown = [asdict(f) for f in failures][:20]
+    answer = Answer(
+        ticker,
+        question,
+        status,
+        body,
+        period,
+        revisions=revisions,
+        citations=citations if not failures else [],
+        failures=shown,
+    )
+    reply = (
+        {"role": "assistant", "body": body, "citations_json": json.dumps(citations)}
+        if not failures
+        else {
+            "role": "gate",
+            "body": "The gate refused the answer:\n"
+            + "\n".join(f"- {f['reason']}: {f['figure']}" for f in shown),
+            "citations_json": json.dumps({"failures": shown, "refused_body": body}),
+        }
+    )
+    answer.conversation_id = store.add_conversation(
+        ticker,
+        [
+            {
+                "role": "user",
+                "body": question,
+                "citations_json": json.dumps(
+                    {"period_end": period, "model": model, "prompt_version": PROMPT_VERSION}
+                ),
+            },
+            reply,
+        ],
+    )
+    return answer
+
+
+# --- the Ask set (K6 exit check) -------------------------------------------------------------
+
+
+def score(answer: Answer, expect: Mapping[str, Any]) -> tuple[bool, str]:
+    """Pass rule: a must-refuse question is refused; any other is answered through the gate
+    with a cite (a fact, passage or rule), states each expected value, and states the expected
+    verdict word."""
+    if expect.get("refuse"):
+        ok = answer.status in {"no_evidence", "unknown_issuer"}
+        return ok, "refused" if ok else f"should refuse, got {answer.status}"
+    if answer.status != "answered":
+        return False, answer.status
+    if not answer.citations and "[t:" not in answer.body:  # a gated rule cite counts
+        return False, "no cite"
+    stated = [
+        f for sentence in artifacts.sentences(answer.body) for f in artifacts.figures(sentence)
+    ]
+    for value in expect.get("values", []):
+        if not any(abs(f.value - float(value)) <= f.tolerance * 1.0001 for f in stated):
+            return False, f"missing value {value}"
+    verdict = expect.get("verdict")
+    if verdict and verdict.replace("_", " ") not in answer.body.lower():
+        return False, f"missing verdict {verdict}"
+    return True, "ok"
+
+
+def evaluate(
+    store: KernelStore, items: Sequence[Mapping[str, Any]], writer: Writer, *, model: str | None
+) -> dict[str, Any]:
+    results: list[dict[str, Any]] = []
+    for item in items:
+        answer = ask(
+            store,
+            str(item["ticker"]),
+            str(item["question"]),
+            writer,
+            period_end=item.get("period_end"),
+            model=model,
+        )
+        ok, why = score(answer, item.get("expect", {}))
+        results.append(
+            {
+                "id": item["id"],
+                "pass": ok,
+                "why": why,
+                "status": answer.status,
+                "conversation_id": answer.conversation_id,
+                "revisions": answer.revisions,
+                "failures": answer.failures[:3],
+            }
+        )
+    passed = sum(r["pass"] for r in results)
+    return {
+        "passed": passed,
+        "total": len(results),
+        "rate": passed / max(len(results), 1),
+        "results": results,
+    }

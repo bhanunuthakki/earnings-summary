@@ -45,7 +45,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v4"  # v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v5"  # v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
 _SCALE = {
     "thousand": 1e3,
@@ -143,7 +143,7 @@ def figures(sentence: str) -> Iterator[Figure]:
         yield _figure(match, unit)
 
 
-def _sentences(body: str) -> list[str]:
+def sentences(body: str) -> list[str]:
     return [part.strip() for part in _SENTENCE.split(body) if part and part.strip()]
 
 
@@ -156,13 +156,15 @@ def _fact_supports(figure: Figure, row: sqlite3.Row) -> bool:
         candidates.append(abs(float(value)) * 100.0)  # a fraction shown as a percent
     if figure.scale == 1.0 and not figure.percent_like:
         # "$64.6 billion" and "$64,601 million" both match 64,601,000,000; a bare number
-        # may be the value in thousands, millions or billions.
+        # may be the value in thousands, millions or billions, or part of the metric's name
+        # (the 15 and 90 of ``kpi:NU:npl_15_90``).
         candidates += [abs(float(value)) / scale for scale in (1e3, 1e6, 1e9)]
+        candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row["metric_key"]))]
     return any(abs(candidate - figure.value) <= figure.tolerance + 1e-9 for candidate in candidates)
 
 
 def _passage_supports(figure: Figure, text: str) -> bool:
-    for sentence in _sentences(text) or [text]:
+    for sentence in sentences(text) or [text]:
         for found in figures(sentence):
             if abs(found.value - figure.value) <= max(figure.tolerance, found.tolerance) + 1e-9:
                 return True
@@ -231,12 +233,15 @@ def check(
     thesis: Thesis | None = None,
     verdicts: Mapping[str, str] | None = None,
     unported: Collection[str] = (),
+    *,
+    require_case: bool = True,
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
     """Verify every figure in ``body``. Returns failures and the frozen citation list.
 
     ``verdicts`` maps a rule id to the status ``thesis.check`` stored for this quarter.
     ``unported`` names the case lines whose holding has soft rules the kernel cannot judge
-    yet; the sentence stating such a case must say they were not judged.
+    yet; the sentence stating such a case must say they were not judged. A readout must
+    state the case verdict (``require_case``); an Ask answer states it only when it cites it.
     """
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
@@ -260,13 +265,13 @@ def check(
         excluded = rule_id + EX_ITEMS_BASIS
         if verdicts and excluded in verdicts and excluded not in rule_ids:
             failures.append(GateFailure(f"[t:{excluded}]", "", "ex_items_verdict_missing"))
-    if verdicts and CASE in verdicts and CASE not in rule_ids:
+    if require_case and verdicts and CASE in verdicts and CASE not in rule_ids:
         failures.append(GateFailure(f"[t:{CASE}]", "", f"case_verdict_missing: {verdicts[CASE]}"))
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
     stated_rules: set[str] = set()
-    for sentence in _sentences(body):
+    for sentence in sentences(body):
         cites = _CITE.findall(sentence)
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
@@ -350,29 +355,10 @@ def check(
     return failures, fact_citations + passage_citations + rule_citations
 
 
-def save(
-    store: KernelStore,
-    *,
-    kind: str,
-    ticker: str,
-    period_end: str,
-    body_md: str,
-    input_sha256: str,
-    model: str | None = None,
-    prompt_version: str | None = None,
-    thesis: Thesis | None = None,
-) -> SaveResult:
-    """Gate and store an artifact. Nothing is written when any figure fails."""
-    issuer_id = store.issuer_id(ticker)
-    if issuer_id is None:
-        return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])
-    existing = store.artifact(
-        kind=kind, issuer_id=issuer_id, period_end=period_end, input_sha256=input_sha256
-    )
-    if existing is not None and existing["body_md"] == body_md:
-        return SaveResult(
-            True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
-        )
+def stored_verdicts(
+    store: KernelStore, issuer_id: int, period_end: str, thesis: Thesis | None
+) -> tuple[dict[str, str], set[str]]:
+    """The code verdicts stored for this quarter and thesis version, and the unported cases."""
     rows = [
         row
         for row in store.thesis_checks(issuer_id, period_end)
@@ -384,6 +370,36 @@ def save(
         for row in rows
         if str(row["line_key"]).startswith(CASE) and UNPORTED_NOTE in str(row["reason"])
     }
+    return verdicts, unported
+
+
+def save(
+    store: KernelStore,
+    *,
+    kind: str,
+    ticker: str,
+    period_end: str,
+    body_md: str,
+    input_sha256: str,
+    model: str | None = None,
+    prompt_version: str | None = None,
+    thesis: Thesis | None = None,
+    verdict_period: str | None = None,
+) -> SaveResult:
+    """Gate and store an artifact. Nothing is written when any figure fails. Rule cites are
+    checked against the verdicts of ``verdict_period`` (default: the artifact's own quarter;
+    a pre-earnings brief cites the last judged quarter)."""
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])
+    existing = store.artifact(
+        kind=kind, issuer_id=issuer_id, period_end=period_end, input_sha256=input_sha256
+    )
+    if existing is not None and existing["body_md"] == body_md:
+        return SaveResult(
+            True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
+        )
+    verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
     failures, citations = check(store, body_md, thesis, verdicts, unported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)

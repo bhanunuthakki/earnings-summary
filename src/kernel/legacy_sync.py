@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,6 +35,26 @@ def open_legacy_read_only(path: Path) -> sqlite3.Connection:
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = 1")
     return conn
+
+
+def legacy_rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
+    """Every row of one legacy owner table, oldest first (the journal's one-time copy)."""
+    if not table.isidentifier():
+        raise ValueError(f"not a table name: {table!r}")
+    return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+
+
+def legacy_segments(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[int, dict[str, Any]]:
+    """Legacy transcript segments by id (the source turn of a legacy commitment)."""
+    found: dict[int, dict[str, Any]] = {}
+    for start in range(0, len(ids), 500):
+        chunk = list(ids[start : start + 500])
+        marks = ", ".join("?" for _ in chunk)
+        query = (
+            f"SELECT id, speaker, speaker_role, text FROM transcript_segments WHERE id IN ({marks})"  # nosec B608
+        )
+        found |= {int(row["id"]): dict(row) for row in conn.execute(query, chunk)}
+    return found
 
 
 def _text(value: Any) -> str | None:
@@ -92,7 +113,8 @@ def _turns(conn: sqlite3.Connection, document_id: int) -> list[dict[str, Any]]:
 
 
 def sync_recent(legacy_db: Path, store: KernelStore, *, since: str) -> SyncReport:
-    """Register active portfolio issuers and bring in their transcripts since ``since``.
+    """Bring in the kernel portfolio's transcripts since ``since`` (legacy never sets the
+    portfolio: the Portfolio Tracker does, through ``roster.sync_portfolio``).
 
     A transcript copied from legacy is keyed by ``legacy_ref``, so a re-sync never
     duplicates it. Runs inside the caller's transaction.
@@ -100,18 +122,7 @@ def sync_recent(legacy_db: Path, store: KernelStore, *, since: str) -> SyncRepor
     conn = open_legacy_read_only(legacy_db)
     report = SyncReport()
     try:
-        tickers = sorted(
-            {
-                str(ticker).strip().upper()
-                for (ticker,) in conn.execute(
-                    "SELECT ticker FROM tracked_companies "
-                    "WHERE list_type = 'portfolio' AND archived_at IS NULL"
-                )
-                if _text(ticker)
-            }
-        )
-        for ticker in tickers:
-            store.ensure_issuer(ticker, list_type="portfolio")
+        tickers = store.portfolio_tickers()
         report.issuers = len(tickers)
         marks = ", ".join("?" for _ in tickers)
         documents = conn.execute(

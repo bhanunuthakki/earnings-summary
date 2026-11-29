@@ -37,6 +37,12 @@ def _version_one(path: Path) -> None:
         "ALTER TABLE thesis_checks DROP COLUMN period_type;"
         "ALTER TABLE thesis_checks DROP COLUMN value;"
         "ALTER TABLE thesis_checks DROP COLUMN thesis_sha256;"
+        "DROP TABLE owner_lists;"
+        "ALTER TABLE journal DROP COLUMN status;"
+        "ALTER TABLE journal DROP COLUMN updated_at;"
+        "ALTER TABLE journal DROP COLUMN ref_id;"
+        "ALTER TABLE journal DROP COLUMN detail_json;"
+        "ALTER TABLE journal DROP COLUMN author;"
         "PRAGMA user_version = 1;"
     )
     conn.close()
@@ -49,7 +55,7 @@ def test_migrations_bring_version_one_to_the_new_schema(tmp_path: Path) -> None:
     _version_one(old)
     with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
         KernelStore.open(old)
-    assert kernel_store.migrate(old) == [2]
+    assert kernel_store.migrate(old) == [2, 3, 4]
     assert _columns(old) == _columns(fresh)
     KernelStore.open(old).close()
     assert kernel_store.migrate(old) == []
