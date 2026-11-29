@@ -282,6 +282,9 @@ button.k-chip.is-on, .k-chip-btn.is-on { color: var(--accent); border-color: var
   color: var(--accent); border-color: transparent;
   box-shadow: inset 0 -2px 0 0 var(--accent);
 }
+/* button.k-chip.is-on outranks the rule above; restate the no-perimeter rule
+   at matching specificity so a <button> tab never gains an accent ring. */
+button.k-chip.k-chip-tab.is-on { border-color: transparent; }
 
 /* ---- the canonical ticker label: mono symbol + muted truncated name ---- */
 .k-tick { display: inline-flex; align-items: baseline; gap: 7px; min-width: 0;
