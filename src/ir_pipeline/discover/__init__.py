@@ -82,6 +82,22 @@ def discover_history_hybrid(
     return generic.truncate_to_quarters(list(inventory.candidates), max_quarters)
 
 
+def discover_google_finance_inventory(
+    *,
+    earnings_url: str,
+    timeout_ms: int = 30_000,
+    include_filings: bool = False,
+) -> DocumentDiscoveryInventory:
+    """First-source IR discovery from Google Finance Beta's Earnings tab (Quartr PDFs)."""
+    from ir_pipeline.discover import google_finance
+
+    return google_finance.discover_google_finance_inventory(
+        earnings_url=earnings_url,
+        timeout_ms=timeout_ms,
+        include_filings=include_filings,
+    )
+
+
 def discover_inventory_hybrid(
     *, ir_url: str, config: IrConfig | None = None, timeout_ms: int = 60_000
 ) -> DocumentDiscoveryInventory:

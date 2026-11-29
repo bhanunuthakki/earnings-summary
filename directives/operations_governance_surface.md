@@ -3401,3 +3401,13 @@ clear redundant audit JSON payloads (`candidate_manifest_json`, `fact_payload_js
 `original_locator_json`) on accepted match revisions under the existing single-writer `JobLock`
 and append-only trigger maintenance transaction while preserving `relocated_locator_json`,
 `matched_entry_sha256`, all SHA-256 digests, and `integrity_audit` parity. Dry-run remains the default.
+
+## Google Finance Beta first-source IR document discovery (2026-11-28)
+
+Disposition: **additive discovery adapter and opt-out flags on existing `execution/discover_ir_documents.py` CLI; no new schedule or UI action**.
+`src/ir_pipeline/discover/google_finance.py` extracts outbound `files.quartr.com` PDF links
+(`presentation` and `press_release`) from Google Finance Beta's Earnings tab (`?tab=earnings`)
+for NASDAQ/NYSE tickers as the first discovery source before falling back to per-issuer IR
+crawling (`discover_inventory_hybrid`). Manifest notes record explicit
+`discovered:google_finance_quartr:<url>` provenance; `--skip-google-finance` and
+`--include-ir-site` preserve direct issuer IR site discovery and Excel supplement fallback.

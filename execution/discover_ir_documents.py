@@ -36,10 +36,16 @@ except ImportError:
 from ir_pipeline.config import get_config
 from ir_pipeline.discover import (
     IrDiscoveryAuthenticationDeniedError,
+    discover_google_finance_inventory,
     discover_inventory_hybrid,
 )
 from ir_pipeline.discover._docmeta import CandidateDoc
-from ir_pipeline.discover.generic import truncate_to_quarters
+from ir_pipeline.discover.generic import (
+    CrawlPageOutcome,
+    DocumentDiscoveryInventory,
+    truncate_to_quarters,
+)
+from ir_pipeline.discover.google_finance import GOOGLE_FINANCE_QUARTR_NOTE_PREFIX
 from ir_pipeline.ir_url_overrides import resolve_ir_url
 from ir_pipeline.manifest import ManifestEntry, manifest_path, merge_write
 from pipeline.source_policy import (
@@ -50,6 +56,7 @@ from pipeline.source_policy import (
     authorize_stored_collection_target,
 )
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+from ui.earnings_audio import google_finance_earnings_url
 
 
 def _db_ir_url(db_path: Path, ticker: str) -> str | None:
@@ -80,17 +87,23 @@ def _db_ir_url(db_path: Path, ticker: str) -> str | None:
 
 def _to_entries(ticker: str, cands: list[CandidateDoc]) -> list[ManifestEntry]:
     """Map discovered candidates to manifest rows (period/doc_type are hints)."""
-    return [
-        ManifestEntry(
-            ticker=ticker.upper(),
-            doc_type=c.doc_type_guess or "document",
-            url=c.url,
-            year=c.year_guess,
-            quarter=f"Q{c.quarter_guess}" if c.quarter_guess else None,
-            note=f"discovered:{c.source_page}" if c.source_page else None,
+    entries: list[ManifestEntry] = []
+    for c in cands:
+        if c.source_page and "google.com/finance/" in c.source_page:
+            note: str | None = f"{GOOGLE_FINANCE_QUARTR_NOTE_PREFIX}{c.source_page}"
+        else:
+            note = f"discovered:{c.source_page}" if c.source_page else None
+        entries.append(
+            ManifestEntry(
+                ticker=ticker.upper(),
+                doc_type=c.doc_type_guess or "document",
+                url=c.url,
+                year=c.year_guess,
+                quarter=f"Q{c.quarter_guess}" if c.quarter_guess else None,
+                note=note,
+            )
         )
-        for c in cands
-    ]
+    return entries
 
 
 def _emit_policy_denial(ticker: str, authorization: StoredCollectionAuthorization) -> None:
@@ -132,46 +145,102 @@ def main(argv: list[str] | None = None) -> int:
     cfg = get_config(ticker, repo_root)
     config_url = cfg.results_center_url if cfg else None
     db_ir_url = _db_ir_url(cast("Path", args.db), ticker)
-    crawl_url = cast("str | None", args.url) or resolve_ir_url(ticker, db_ir_url, config_url)
+    explicit_url = cast("str | None", args.url)
+    crawl_url = explicit_url or resolve_ir_url(ticker, db_ir_url, config_url)
+    gf_url = (
+        None
+        if (explicit_url is not None or cast("bool", args.skip_google_finance))
+        else google_finance_earnings_url(repo_root, ticker)
+    )
 
-    if not crawl_url:
+    if not gf_url and not crawl_url:
         print(json.dumps({"ticker": ticker, "status": "no_ir_url", "discovered": 0, "added": 0}))
         return 0
 
-    try:
-        inventory = discover_inventory_hybrid(
-            ir_url=crawl_url,
-            config=cfg,
+    discovery_sources: list[str] = []
+    combined_candidates: list[CandidateDoc] = []
+    combined_pages: list[CrawlPageOutcome] = []
+    crawl_complete = True
+    crawl_stop_reason = "frontier_exhausted"
+    authority_complete = False
+    authority_reason = "publisher_authority_evidence_required"
+
+    # 1. First source: Google Finance Beta (Presentation Slides + Earnings Releases via Quartr PDFs).
+    gf_inventory: DocumentDiscoveryInventory | None = None
+    if gf_url:
+        gf_inventory = discover_google_finance_inventory(
+            earnings_url=gf_url,
             timeout_ms=cast("int", args.timeout),
         )
-    except IrDiscoveryAuthenticationDeniedError as exc:
-        sys.stderr.write(
-            json.dumps(
-                {
-                    "event": "source_authentication_denied",
-                    "ticker": ticker,
-                    "status": exc.status_code,
-                },
-                sort_keys=True,
+        discovery_sources.append("google_finance_beta")
+        combined_candidates.extend(gf_inventory.candidates)
+        combined_pages.extend(gf_inventory.pages)
+        crawl_complete = gf_inventory.crawl_complete
+        crawl_stop_reason = gf_inventory.crawl_stop_reason
+        authority_complete = gf_inventory.authority_complete
+        authority_reason = gf_inventory.authority_reason
+
+    # 2. Fallback / supplement: Issuer IR site crawl when explicit --url is given,
+    # Google Finance found nothing, --include-ir-site is requested, or the issuer has
+    # an mz spreadsheet adapter.
+    need_ir_fallback = bool(crawl_url) and (
+        explicit_url is not None
+        or cast("bool", args.include_ir_site)
+        or not combined_candidates
+        or (cfg is not None and cfg.platform == "mz")
+    )
+    if need_ir_fallback and crawl_url is not None:
+        try:
+            ir_inventory = discover_inventory_hybrid(
+                ir_url=crawl_url,
+                config=cfg,
+                timeout_ms=cast("int", args.timeout),
             )
-            + "\n"
+        except IrDiscoveryAuthenticationDeniedError as exc:
+            sys.stderr.write(
+                json.dumps(
+                    {
+                        "event": "source_authentication_denied",
+                        "ticker": ticker,
+                        "status": exc.status_code,
+                    },
+                    sort_keys=True,
+                )
+                + "\n"
+            )
+            return 10
+        discovery_sources.append("issuer_ir")
+        seen_urls = {c.url for c in combined_candidates}
+        for cand in ir_inventory.candidates:
+            if cand.url not in seen_urls:
+                seen_urls.add(cand.url)
+                combined_candidates.append(cand)
+        combined_pages.extend(ir_inventory.pages)
+        crawl_complete = (
+            ir_inventory.crawl_complete
+            if not gf_inventory
+            else (crawl_complete and ir_inventory.crawl_complete)
         )
-        return 10
-    cands = truncate_to_quarters(list(inventory.candidates), cast("int", args.max_quarters))
+        if not ir_inventory.crawl_complete:
+            crawl_stop_reason = ir_inventory.crawl_stop_reason
+        authority_complete = ir_inventory.authority_complete
+        authority_reason = ir_inventory.authority_reason
+
+    cands = truncate_to_quarters(combined_candidates, cast("int", args.max_quarters))
     added, total = merge_write(repo_root, ticker, _to_entries(ticker, cands))
     print(
         json.dumps(
             {
                 "ticker": ticker,
-                "status": ("done" if cands else "no_docs")
-                if inventory.crawl_complete
-                else "partial",
-                "crawl_complete": inventory.crawl_complete,
-                "crawl_stop_reason": inventory.crawl_stop_reason,
-                "authority_complete": inventory.authority_complete,
-                "authority_reason": inventory.authority_reason,
+                "status": ("done" if cands else "no_docs") if crawl_complete else "partial",
+                "crawl_complete": crawl_complete,
+                "crawl_stop_reason": crawl_stop_reason,
+                "authority_complete": authority_complete,
+                "authority_reason": authority_reason,
                 "archive_complete": False,
-                "inventory_discovered": len(inventory.candidates),
+                "discovery_sources": discovery_sources,
+                "google_finance_url": gf_url,
+                "inventory_discovered": len(combined_candidates),
                 "pages": [
                     {
                         "page_url": page.page_url,
@@ -179,9 +248,9 @@ def main(argv: list[str] | None = None) -> int:
                         "anchor_count": page.anchor_count,
                         "failure_reason": page.failure_reason,
                     }
-                    for page in inventory.pages
+                    for page in combined_pages
                 ],
-                "ir_url": crawl_url,
+                "ir_url": crawl_url or gf_url,
                 "discovered": len(cands),
                 "added": added,
                 "manifest_total": total,
@@ -207,6 +276,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         "--timeout", type=int, default=60_000, help="Per-page headless-browser timeout (ms)"
     )
     p.add_argument("--url", help="Override the resolved IR URL (a ticker's first run / testing)")
+    p.add_argument(
+        "--skip-google-finance",
+        action="store_true",
+        help="Skip Google Finance Beta first-source discovery and crawl the issuer IR site directly",
+    )
+    p.add_argument(
+        "--include-ir-site",
+        action="store_true",
+        help="Also crawl the issuer IR site even when Google Finance Beta returns documents",
+    )
     p.add_argument(
         "--db",
         type=Path,
