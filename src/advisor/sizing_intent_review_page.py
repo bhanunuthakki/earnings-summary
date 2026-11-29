@@ -22,7 +22,7 @@ from advisor.sizing_intent_review import (
 from pipeline.work_os_route_contract import DESTINATION_SURFACE_IDS
 from ui.app_styles import sizing_intent_review_css
 from ui.controls import controls_css, controls_js
-from ui.tokens import FAVICON_LINK, palette_css
+from ui.tokens import FAVICON_LINK, THEME_SYNC_SCRIPT, palette_css
 
 __all__ = ["render_sizing_intent_review_page"]
 
@@ -62,9 +62,10 @@ def render_sizing_intent_review_page(
         (
             '<!doctype html><html lang="en"><head><meta charset="utf-8">'
             '<meta name="viewport" content="width=device-width,initial-scale=1">'
-            f"{FAVICON_LINK}<title>{escape(clean_ticker)} sizing-intent review</title><style>",
-            palette_css("dark"),
-            controls_css("dark"),
+            f"{FAVICON_LINK}{THEME_SYNC_SCRIPT}"
+            f"<title>{escape(clean_ticker)} sizing-intent review</title><style>",
+            palette_css("paper"),
+            controls_css("paper"),
             sizing_intent_review_css(),
             '</style></head><body class="sir-body"><main class="sir-main">',
             f'<a class="sir-back" href="{escape(_work_os_return_url(work_os_origin), quote=True)}">← Workspace</a><header class="sir-head"><p class="k-label">Owner decision record</p><h1>{escape(clean_ticker)} sizing-intent review</h1>',

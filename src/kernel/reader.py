@@ -11,9 +11,10 @@ from __future__ import annotations
 import datetime as dt
 import json
 import mimetypes
+import os
 import re
 import sqlite3
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -29,6 +30,7 @@ from kernel import (
     loop,
     portfolio,
     prebrief,
+    risk,
     roster,
     thesis,
     valuation,
@@ -110,7 +112,7 @@ def _page(title: str, body: str) -> str:
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
         f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
         f"{_LOCAL_CSS}</style></head><body><header class='top'>"
-        "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/j'>Journal</a>"
+        "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/risk'>Risk</a><a href='/j'>Journal</a>"
         "<a href='/a'>Ask history</a></header>"
         f"<main><div class='k-doc'>{body}</div></main>"
         f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
@@ -894,6 +896,12 @@ def portfolio_page(store: KernelStore) -> str:
         + "</td></tr>"
         for k, r in held["posture"].items()
     ]
+    limits = [
+        f"<li>{escape(str(r['body']))} <span class='k-label'>"
+        f"{escape(str(json.loads(r['detail_json'] or '{}').get('category') or ''))}</span></li>"
+        for r in store.journal(status="open")
+        if r["kind"] == "constraint"
+    ]
     need = portfolio.cash_need(today=day)
     band = f"{need['band'] or 'unknown'}" + (
         f" ({', '.join(need.get('reasons', []))})" if need.get("reasons") else ""
@@ -911,7 +919,272 @@ def portfolio_page(store: KernelStore) -> str:
             "Posture",
             _table(["Reading", "Value"], posture) if posture else _empty("No posture stored."),
         )
+        + _section(
+            "Affirmed limits",
+            f"<ul>{''.join(limits)}</ul>" if limits else _empty("No affirmed owner limits stored."),
+        )
         + _section("Ask about the book", _ask_form(PORTFOLIO_SCOPE)),
+    )
+
+
+def _pct(value: object, signed: bool = True, digits: int = 1) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "—"
+    return f"{value:+.{digits}f}%" if signed else f"{value:.{digits}f}%"
+
+
+def _grid(headers: Sequence[str], cells: Iterable[Sequence[str]]) -> str:
+    """A table from cells already escaped; a cell that starts with '#' is numeric."""
+    rows = [
+        "<tr>"
+        + "".join(f"<td class='num'>{c[1:]}</td>" if c[:1] == "#" else f"<td>{c}</td>" for c in row)
+        + "</tr>"
+        for row in cells
+    ]
+    return _table(headers, rows) if rows else _empty("None.")
+
+
+def _what_if(store: KernelStore, ticker: str, raw_weight: str, day: str) -> str:
+    try:
+        w = risk.what_if(store, ticker, float(raw_weight) / 100, day)
+    except ValueError as error:
+        return _empty(str(error))
+
+    def tilt(value: float | None) -> str:
+        return "—" if value is None else f"{value:+.2f}"
+
+    delta = w.get("sharpe_delta_bps")
+    pairs = (
+        ("Resulting weight", f"{_pct(w['resulting_pct'], False)} ({w['zone'].replace('_', ' ')})"),
+        (
+            "Volatility",
+            f"{_pct(w.get('vol_before_pct'), False)} → {_pct(w.get('vol_after_pct'), False)}",
+        ),
+        ("Sharpe change", f"{delta:+.0f} bps" if delta is not None else "—"),
+        (
+            "Growth tilt",
+            f"{tilt(w['tilt_before'])} → {tilt(w['tilt_after'])} "
+            f"(the name {tilt(w['tilt_candidate'])})",
+        ),
+        ("Top correlations", ", ".join(f"{t} {c:+.2f}" for t, c in w.get("top_correlations", []))),
+        ("Limits", "; ".join(w["degraded"]) or "none"),
+    )
+    return (
+        "<dl class='kv'>"
+        + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v or '—')}</dd>" for k, v in pairs)
+        + "</dl>"
+    )
+
+
+def _tax_ladder(tax: dict[str, Any]) -> str:
+    if not tax["available"]:
+        return _empty(f"Tax funding ladder unavailable: {tax['reason']}.")
+    out = ""
+    for tier, items in tax["tiers"].items():
+        cells = [
+            [
+                escape(i["ticker"]),
+                "#" + _pct(i["weight_pct"], False),
+                "#" + (_pct(i["trim_fraction"] * 100, False, 0) if "trim_fraction" in i else "—"),
+                "#" + "${:.0f} to {:.0f}".format(*i["per_1k"]),
+                "#" + (str(i["days_until_lt"]) if i.get("days_until_lt") is not None else "—"),
+                escape(
+                    "; ".join(
+                        [*i.get("reasons", []), *["wash-sale risk"][: i.get("wash_sale_risk", 0)]]
+                    )
+                ),
+            ]
+            for i in items
+        ]
+        headers = ["Name", "Weight", "Trim", "Tax per $1k raised", "Days to LT", "Notes"]
+        out += f"<h3 class='k-label'>{escape(tier.replace('_', ' '))}</h3>" + _grid(headers, cells)
+    return out + _empty(tax["profile"] + " " + " ".join(tax["notes"]))
+
+
+def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
+    """Positioning & Risk: margin of safety, crises, macro shocks, risk share, look-through,
+    the tax funding ladder, the rotation queue and what-if at a weight. Ratios only."""
+    day = dt.date.today().isoformat()
+    got = risk.report(store, day, root, tracker=os.environ.get("PORTFOLIO_TRACKER_URL"))
+    mos, dd, macro = got["margin_of_safety"], got["down_days"], got["macro"]
+    share, look, rot = got["risk_share"], got["look_through"], got["rotation"]
+    active = mos["active"]
+    chips = " ".join(
+        f"<span class='k-chip'>{escape(k)} {_pct(v, False)}</span>"
+        for k, v in got["sleeves"].items()
+    )
+    passive = [
+        [
+            escape(r["label"]),
+            "#" + _pct(r["held_pct"], False),
+            "#"
+            + (
+                f"{r['pe']:.1f} {'fwd' if r['basis'] == 'forward_pe' else 'ttm'}"
+                if r["pe"]
+                else "—"
+            ),
+            "#" + _pct(r["ey_pct"], False, 2),
+            "#" + _pct(r["erp_pct"], True, 2),
+            "#" + _pct(r["real_erp_pct"], True, 2),
+            _cites(r["cite"] or ""),
+        ]
+        for r in mos["passive"]
+    ]
+    passive.append(
+        [
+            "Active book: weighted DCF expected upside",
+            "#" + _pct(active["weight_pct"], False),
+            f"modeled {_pct(active['modeled_pct'], False)}",
+            "#" + _pct(active["expected_upside_pct"]),
+            f"#vs SPY EY {_pct(active['spread_vs_spy_ey_pp'], True, 2)}",
+            f"#bear {_pct(active['bear_pct'])}",
+            _cites(" ".join(u["cite"] for u in active["names"].values())),
+        ]
+    )
+    rates = (
+        f"10-year {_pct(mos['us_10y_pct'], False, 2)}, TIPS {_pct(mos['tips_10y_pct'], False, 2)}, "
+        f"cash real yield {_pct(mos['cash_real_yield_pct'], True, 2)}."
+    )
+    crises = [
+        [
+            escape(c["label"]),
+            f"<span class='nowrap'>{c['start']} → {c['end']}</span>",
+            "#" + _pct(c.get("book_pct")) if c["available"] else escape(c["reason"]),
+            "#" + _pct(c.get("spy_pct")),
+            "#" + _pct(c.get("qqq_pct")),
+            "#" + (f"{c['spread_bps']:+d} bps" if c["available"] else "—"),
+            "#" + _pct(c.get("coverage_pct"), False),
+            escape(", ".join(f"{w['ticker']} {w['return_pct']:+.0f}%" for w in c.get("worst", []))),
+        ]
+        for c in got["crises"]
+    ]
+    down = (
+        _empty(
+            f"{dd['stress_days']} worst-decile SPY days (SPY at or below {dd['spy_cutoff_pct']:+.2f}%)."
+        )
+        + _grid(
+            ["", *dd["tickers"]],
+            (
+                [escape(t), *(f"#{v:.2f}" for v in row)]
+                for t, row in zip(dd["tickers"], dd["matrix"], strict=True)
+            ),
+        )
+        if dd["available"]
+        else _empty(dd["reason"])
+    )
+
+    def names(items: Sequence[dict[str, Any]]) -> str:
+        return escape(", ".join(f"{i['ticker']} {i['book_pct']:+.2f}%" for i in items))
+
+    shocks = [
+        [
+            escape(m["title"]),
+            "#" + _pct(m["book_pct"], True, 2),
+            "#" + _pct(m["modeled_weight_pct"], False),
+            names(m["detractors"]),
+            names(m["offsets"]),
+        ]
+        for m in macro["scenarios"]
+    ]
+    shares = (
+        _empty(
+            f"Book volatility {_pct(share['book_vol_pct'], False)}, shrinkage "
+            f"{share['shrinkage']:.2f}, {share['observations']} days to {share['prices_through']}."
+        )
+        + _grid(
+            ["Name", "Weight", "Risk share", "Marginal vol", "Corr. to book"],
+            (
+                [
+                    escape(r["ticker"]),
+                    "#" + _pct(r["weight_pct"], False),
+                    "#" + _pct(r["risk_share_pct"], False),
+                    "#" + _pct(r["marginal_vol_pct"], False),
+                    f"#{r['corr_to_book']:.2f}",
+                ]
+                for r in share["rows"]
+            ),
+        )
+        if share["available"]
+        else _empty(share["reason"])
+    )
+    through = _grid(
+        ["Name", "Direct", "Via ETFs"],
+        (
+            [
+                escape(r["ticker"]),
+                "#" + _pct(r["direct_pct"], False, 2),
+                "#" + _pct(r["via_etf_pct"], False, 2),
+            ]
+            for r in look["overlap"]
+        ),
+    ) + _empty(
+        f"ETFs without stored constituents: {', '.join(look['etfs_missing']) or 'none'}. "
+        f"Revenue geography: {look['revenue_geography']}."
+    )
+    weak = [
+        [
+            escape(r["ticker"]),
+            "#" + _pct(r["weight_pct"], False),
+            escape(str(r["case"] or "no verdict")),
+            "#" + (_pct(r["upside"]["base_pct"]) if r["upside"] else "no DCF"),
+        ]
+        for r in rot["weakest"]
+    ]
+    best = [
+        [
+            escape(r["ticker"]),
+            escape(r["list"]),
+            "#" + _pct(r["upside"]["expected_pct"]),
+            "#" + _pct(r["upside"]["bear_pct"]),
+            "#" + _pct(r["upside"]["bull_pct"]),
+            _cites(r["upside"]["cite"]),
+        ]
+        for r in rot["best_unheld"]
+    ]
+    ticker, raw_weight = query.get("t", "").strip().upper(), query.get("w", "5")
+    options = "".join(
+        f"<option value='{w}'{' selected' if str(w) == raw_weight else ''}>{w}%</option>"
+        for w in risk.WHAT_IF_PRESETS
+    )
+    form = (
+        "<form class='inline' method='get' action='/risk'>"
+        f"<input name='t' placeholder='Ticker' aria-label='Ticker' value='{escape(ticker)}' required>"
+        f"<select name='w' aria-label='Weight'>{options}</select>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>What if</button></form>"
+    ) + (_what_if(store, ticker, raw_weight, day) if ticker else "")
+    series = ", ".join(macro["series_stored"]) or "none"
+    return _page(
+        "Risk",
+        _mast("Positioning & risk", f"weights as of {got['as_of'] or 'none'}")
+        + f"<p>{chips}</p>"
+        + _section(
+            "Margin of safety",
+            _empty(rates)
+            + _grid(
+                ["Sleeve", "Held", "P/E", "Earnings yield", "ERP vs 10y", "Real ERP", ""], passive
+            ),
+        )
+        + _section(
+            "Crisis replays",
+            _grid(["Window", "Dates", "Book", "SPY", "QQQ", "Spread", "Covered", "Worst"], crises),
+        )
+        + _section("Down-day correlation", down)
+        + _section(
+            "Macro shocks",
+            _grid(["Scenario", "Book", "Modeled", "Detractors", "Offsets"], shocks)
+            + _empty(
+                f"Macro series stored: {series}. No qualified beta: {', '.join(macro['unmodeled']) or 'none'}."
+            ),
+        )
+        + _section("Risk share", shares)
+        + _section("ETF look-through and geography", through)
+        + _section("Tax funding ladder", _tax_ladder(got["tax"]))
+        + _section(
+            "Rotation queue",
+            _grid(["Weakest held", "Weight", "Case", "DCF base upside"], weak)
+            + _grid(["Best unheld", "List", "Expected", "Bear", "Bull", ""], best),
+        )
+        + _section("What if", form),
     )
 
 
@@ -1047,6 +1320,9 @@ def make_handler(
                 self._with_store(journal_page)
             elif path == "/p":
                 self._with_store(portfolio_page)
+            elif path == "/risk":
+                query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
+                self._with_store(lambda s: risk_page(s, root, query))
             elif parts[0] == "a" and len(parts) <= 2:
                 cid = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else None
                 self._with_store(lambda s: ask_history(s, cid))

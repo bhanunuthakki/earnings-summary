@@ -41,7 +41,7 @@ from allocation.positioning_report import (
 )
 from ui.app_styles import positioning_report_css
 from ui.controls import controls_css, prov_drawer
-from ui.tokens import FAVICON_LINK, palette_css
+from ui.tokens import FAVICON_LINK, THEME_SYNC_SCRIPT, palette_css
 
 __all__ = [
     "render_positioning_fragment_html",
@@ -1629,14 +1629,14 @@ def render_positioning_fragment_html(report: PortfolioPositioningReport) -> str:
 
 
 def render_positioning_standalone_html(report: PortfolioPositioningReport) -> str:
-    """Wrap the 4-Act IC Memo fragment in the app's canonical dark Work OS shell."""
+    """Wrap the 4-Act IC Memo fragment in a standalone Paper/Ink document."""
     title = f"Portfolio Positioning & Risk — {report.as_of}"
     body = render_positioning_fragment_html(report)
     return (
         '<!doctype html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{escape(title)}</title>{FAVICON_LINK}"
-        f"<style>{palette_css('dark')}\n{controls_css('dark')}</style>"
+        f"<title>{escape(title)}</title>{FAVICON_LINK}{THEME_SYNC_SCRIPT}"
+        f"<style>{palette_css('paper')}\n{controls_css('paper')}</style>"
         f"</head><body>{body}</body></html>"
     )
 

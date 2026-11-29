@@ -35,7 +35,7 @@ import db  # noqa: E402
 from calendar_clock import calendar_today  # noqa: E402
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite  # noqa: E402
 from ui.controls import controls_css, icon_svg, ticker_label  # noqa: E402
-from ui.tokens import FAVICON_LINK, palette_css  # noqa: E402
+from ui.tokens import FAVICON_LINK, THEME_SYNC_SCRIPT, palette_css  # noqa: E402
 
 UPCOMING_WINDOW_DAYS = 90
 RECENT_WINDOW_DAYS = 45
@@ -335,14 +335,15 @@ def _render_html(
     evaluation_upcoming = sum(1 for row in upcoming if row.list_type == "evaluation")
 
     return f"""<!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Counterread — Earnings Calendar — {today.isoformat()}</title>
 {FAVICON_LINK}
+{THEME_SYNC_SCRIPT}
 <style>
-{palette_css("dark")}
-{controls_css("dark")}
+{palette_css("paper")}
+{controls_css("paper")}
 * {{ box-sizing: border-box; }}
 body {{ margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }}
 .calendar-shell {{ min-height: 100dvh; display: grid;

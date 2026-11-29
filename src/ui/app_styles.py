@@ -12,11 +12,29 @@ from ui.controls import controls_css
 from ui.source_chip import SOURCE_CHIP_CSS
 from ui.tokens import palette_css
 
+# Panel primitives every embedded panel assumes from its host (KPI strip,
+# sub-heading, command hint). The legacy dashboard and the Work OS shell both
+# compose this one block so a panel renders the same in either host.
+PANEL_PRIMITIVES_CSS = r"""
+.cli-hint { font-family: var(--mono); font-size: var(--fs-caption); padding: var(--sp-3) var(--sp-3); background: var(--paper); border-radius: var(--radius); color: var(--fg-soft); overflow-x: auto; margin: var(--sp-2) 0 0; }
+.panel-h3 { font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); font-weight: 600; color: var(--fg); }
+.kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--sp-2); margin: var(--sp-2) 0 var(--sp-3); }
+.kpi-card { background: var(--paper); border-radius: var(--radius); padding: var(--sp-3) var(--sp-3); text-align: center; }
+.kpi-card.tone-good { border-left: 3px solid var(--ok); }
+.kpi-card.tone-warn { border-left: 3px solid var(--warn); }
+.kpi-card.tone-bad { border-left: 3px solid var(--bad); }
+.kpi-card.tone-muted { border-left: 3px solid var(--muted); }
+.kpi-label { font-size: var(--fs-caption); color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; }
+.kpi-value { font-size: var(--fs-display); font-weight: 600; margin: var(--sp-1) 0; color: var(--fg); font-variant-numeric: tabular-nums; }
+.kpi-sub { font-size: var(--fs-caption); color: var(--muted); font-family: var(--sans); }
+"""
+
 # ===========================================================================
 # Work OS shell, overlays, copilot, and ticker command center
 # ===========================================================================
 
-WORK_OS_CSS = """
+WORK_OS_CSS = (
+    """
 html { scrollbar-gutter: stable; }
 html, body { min-height: 100dvh; }
 body { padding-bottom: env(safe-area-inset-bottom); }
@@ -34,6 +52,10 @@ body { padding-bottom: env(safe-area-inset-bottom); }
 .work-os-action-copy { min-inline-size:0; }
 .work-os-action-copy .research-actions { margin-block-start:var(--sp-1); }
 .work-os-sort-button { inline-size:100%; justify-content:space-between; white-space:nowrap; }
+/* Sort controls read as ledger column labels, not boxed buttons. */
+.work-os-portfolio-table th .work-os-sort-button { padding-inline:0; border-color:transparent; background:transparent; color:var(--muted); text-transform:uppercase; letter-spacing:0.08em; }
+.work-os-portfolio-table th .work-os-sort-button:hover { color:var(--fg); background:transparent; border-color:transparent; }
+.work-os-portfolio-table th[aria-sort="none"] .work-os-sort-button > span[aria-hidden="true"] { opacity:0.35; }
 .work-os-portfolio-table th[aria-sort="ascending"] .work-os-sort-button, .work-os-portfolio-table th[aria-sort="descending"] .work-os-sort-button { color:var(--accent); }
 .work-os-threshold-link { display:inline-block; margin-block-start:var(--sp-1); color:var(--fg-soft); }
 .work-os-evaluation-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:var(--sp-2); margin-block-end:var(--sp-2); }
@@ -117,6 +139,46 @@ body[data-work-os-sidebar-collapsed="true"] .work-os-reader { inset-inline-start
 .research-screen { display: flex; flex-direction: column; gap: var(--sp-3); min-height: 0; }
 .research-toolbar, .research-actions { display: flex; flex-direction: row; justify-content: space-between; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 .research-toolbar.k-card { overflow: visible; }
+.research-actions { justify-content: flex-start; }
+/* Screen masthead: kicker, title and standfirst over one rule, with the bronze
+   mark as a short accent under its left edge (same furniture as .k-doc-mast). */
+.screen-view .research-toolbar.k-card { position: relative; align-items: flex-end; padding: 0 0 var(--sp-3); border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
+.screen-view .research-toolbar.k-card::after { content: ""; position: absolute; inset-inline-start: 0; inset-block-end: -1px; inline-size: 72px; border-block-start: 2px solid var(--mark); }
+.screen-view .research-toolbar .k-card-title { font-size: var(--fs-display); letter-spacing: -0.02em; line-height: 1.2; }
+.screen-view .research-toolbar > div:first-child > .k-card-meta:first-child { color: var(--mark); font-weight: 600; text-transform: uppercase; letter-spacing: 0.12em; }
+.screen-view .research-toolbar > div:first-child > .k-card-title ~ .k-card-meta { font-size: var(--fs-body); color: var(--fg-soft); }
+/* Embedded panels share one heading scale, caption tone and section rhythm. */
+.screen-view .console-sec .panel > h2, .screen-view .console-sec h2.k-toolbar-title { margin: 0 0 var(--sp-2); font-size: var(--fs-title); font-weight: 600; letter-spacing: -0.01em; color: var(--fg); }
+.screen-view .console-sec .panel .sub { margin: 0 0 var(--sp-2); max-inline-size: var(--reading-measure); color: var(--fg-soft); font-size: var(--fs-body); }
+.screen-view .console-sec .muted { color: var(--muted); overflow-wrap: anywhere; }
+.screen-view .console-sec .panel > p { margin: 0 0 var(--sp-2); }
+.screen-view .console-sec details > summary { cursor: pointer; color: var(--fg-soft); }
+/* Embedded panel tables are ledgers: caption headers, hairline rows, tabular
+   numerals. :where() keeps these at element specificity so any panel-owned
+   table class still wins. */
+:where(.screen-view .console-sec, .screen-view .operations-panel) table { inline-size: 100%; border-collapse: collapse; font-size: var(--fs-body); font-variant-numeric: tabular-nums; }
+:where(.screen-view .console-sec, .screen-view .operations-panel) th { padding: var(--sp-2) var(--sp-3); border-block-end: 1px solid var(--border); text-align: start; font-family: var(--sans); font-size: var(--fs-caption); font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--muted); white-space: nowrap; }
+:where(.screen-view .console-sec, .screen-view .operations-panel) td { padding: var(--sp-2) var(--sp-3); border-block-end: 1px solid var(--hairline); vertical-align: middle; }
+:where(.screen-view .console-sec, .screen-view .operations-panel) :is(th, td):where(.num) { text-align: end; }
+:where(.screen-view .console-sec, .screen-view .operations-panel) th.num { font-family: var(--sans); }
+:where(.screen-view .console-sec) h2 { margin: 0 0 var(--sp-2); font-size: var(--fs-title); font-weight: 600; letter-spacing: -0.01em; color: var(--fg); }
+.screen-view .console-sec .panel + .panel { margin-block-start: var(--sp-4); }
+:where(.screen-view .console-sec, .screen-view .operations-panel) h3 { margin: var(--sp-4) 0 var(--sp-2); font-size: var(--fs-body); font-weight: 600; color: var(--fg); }
+.screen-view .console-sec .pf-tracker-banner { padding-inline-start: var(--sp-3); }
+.portfolio-record-console { display: grid; gap: var(--sp-3); }
+.screen-view details.console-sec:not([open]) { gap: 0; }
+/* Operations carries its own title; it takes the same masthead rule and mark. */
+.screen-view .operations-panel > .k-toolbar { position: relative; padding-block-end: var(--sp-3); border-block-end: 1px solid var(--border); }
+.screen-view .operations-panel > .k-toolbar::after { content: ""; position: absolute; inset-inline-start: 0; inset-block-end: -1px; inline-size: 72px; border-block-start: 2px solid var(--mark); }
+.screen-view .operations-panel > .k-toolbar .k-card-title { font-size: var(--fs-display); letter-spacing: -0.02em; line-height: 1.2; }
+/* A caption above a card title is an uppercase ledger label. */
+.screen-view .k-card-heading > div.k-card-meta:first-child:not(:only-child) { font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; }
+/* Tabs keep the underline affordance; the kit's boxed quiet button does not apply. */
+.research-tabs .research-tab.k-btn { border-color: transparent; border-radius: 0; background: transparent; }
+.research-tabs .research-tab.k-btn:hover { color: var(--fg); background: transparent; border-color: transparent; }
+#deskThesisRisk .prose { margin-block: var(--sp-2); }
+#deskWarnings { overflow-wrap: anywhere; }
+#deskThesisRisk ul.research-list { padding: 0; list-style: none; }
 .work-os-explore-title { margin:var(--sp-half) 0 0; font-size:var(--fs-title); line-height:1.05; }
 .research-decision-band { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .research-decision-band[data-units="8"] { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
@@ -236,6 +298,8 @@ body[data-work-os-sidebar-collapsed="true"] .work-os-reader { inset-inline-start
 @media (prefers-reduced-motion: reduce) { *, *::before, *::after { animation-duration: 0s !important; transition-duration: 0s !important; scroll-behavior: auto !important; } }
 
 """
+    + PANEL_PRIMITIVES_CSS
+)
 
 CC_ACTION_CSS = """
 .cc-act-leave { transition: opacity var(--transition), transform var(--transition); opacity: 0; transform: translateY(-2px); pointer-events: none; }
@@ -469,25 +533,14 @@ a.cc-fdot { text-decoration: none; cursor: pointer; }
 </style>"""
 
 
-def work_os_style_block(*, theme: str = "dark") -> str:
-    """Return the family style block, including canonical palette and kit."""
-    return (
-        '<style id="work-os-family-css">'
-        + palette_css(theme)
-        + controls_css(theme)
-        + WORK_OS_CSS
-        + "</style>"
-    )
-
-
 # ===========================================================================
 # Dashboard & cockpit surfaces
 # ===========================================================================
 
 BASE_CSS = (
     "\n/* Shared palette (single source: src/ui/tokens.py) + local layout tokens. */\n"
-    + palette_css("dark")
-    + controls_css("dark")
+    + palette_css("paper")
+    + controls_css("paper")
     + r"""
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
@@ -685,7 +738,7 @@ button { transition: color var(--transition), border-color var(--transition),
 INBOX_CSS = r"""
 .ix-stream { display: flex; flex-direction: column; gap: var(--sp-2); }
 .ix-card { border-radius: var(--radius); background: var(--surface); padding: 9px 12px; }
-.ix-head { display: flex; align-items: baseline; gap: var(--sp-2); }
+.ix-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: var(--sp-1) var(--sp-2); min-width: 0; }
 .ix-ticker { font-family: var(--mono); font-weight: 600; font-size: var(--fs-caption); color: var(--fg); text-decoration: none; }
 .ix-ticker:hover { color: var(--accent); }
 .ix-when { margin-left: auto; color: var(--muted); font-size: var(--fs-caption); font-family: var(--mono); white-space: nowrap; }
@@ -769,7 +822,8 @@ input.ir-ticker { width: 170px; text-transform: uppercase; font-family: var(--mo
 .maint-export { margin: var(--sp-3) 0 0; }
 """.strip()
 
-ANALYTICAL_CSS = r"""
+ANALYTICAL_CSS = (
+    r"""
 .analytical-dashboard { margin: 0; padding: var(--sp-5); font-family: var(--sans); background: var(--bg); color: var(--fg); line-height: 1.5; font-size: var(--fs-body); }
 .analytical-dashboard h1 { font-size: var(--fs-display); margin: 0 0 var(--sp-1); font-weight: 600; }
 .analytical-dashboard h2 { font-size: var(--fs-title); margin: 0 0 var(--sp-1); font-weight: 600; }
@@ -823,17 +877,6 @@ td.signal-weak { color: var(--muted); }
 .reread-body strong { color: var(--fg); }
 .reread-body ul { padding-left: var(--sp-4); }
 .reread-body hr { border: none; border-top: 1px solid var(--border); margin: var(--sp-3) 0; }
-.cli-hint { font-family: var(--mono); font-size: var(--fs-caption); padding: var(--sp-3) var(--sp-3); background: var(--paper); border-radius: var(--radius); color: var(--fg-soft); overflow-x: auto; margin: var(--sp-2) 0 0; }
-.panel-h3 { font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); font-weight: 600; color: var(--fg); }
-.kpi-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: var(--sp-2); margin: var(--sp-2) 0 var(--sp-3); }
-.kpi-card { background: var(--paper); border-radius: var(--radius); padding: var(--sp-3) var(--sp-3); text-align: center; }
-.kpi-card.tone-good { border-left: 3px solid var(--ok); }
-.kpi-card.tone-warn { border-left: 3px solid var(--warn); }
-.kpi-card.tone-bad { border-left: 3px solid var(--bad); }
-.kpi-card.tone-muted { border-left: 3px solid var(--muted); }
-.kpi-label { font-size: var(--fs-caption); color: var(--muted); letter-spacing: 0.06em; text-transform: uppercase; }
-.kpi-value { font-size: var(--fs-display); font-weight: 600; margin: var(--sp-1) 0; color: var(--fg); font-variant-numeric: tabular-nums; }
-.kpi-sub { font-size: var(--fs-caption); color: var(--muted); font-family: var(--sans); }
 .calib-strip { display: flex; flex-direction: column; gap: var(--sp-2); margin: var(--sp-2) 0 var(--sp-5); }
 .calib-row { display: grid; grid-template-columns: 80px 1fr 110px; gap: var(--sp-3); align-items: center; font-size: var(--fs-caption); }
 .calib-label { color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
@@ -860,7 +903,9 @@ td.signal-weak { color: var(--muted); }
 .tier-strip-label { color: var(--muted); font-size: var(--fs-caption); text-transform: uppercase; letter-spacing: 0.06em; margin-right: var(--sp-2); }
 .tier-stale-count { color: var(--bad); font-weight: 600; }
 .tier-stale-count-muted { color: var(--muted); font-weight: 400; }
-""".strip()
+"""
+    + PANEL_PRIMITIVES_CSS
+).strip()
 
 COCKPIT_CSS = r"""
 .cockpit-section h2 { display: flex; align-items: baseline; gap: var(--sp-2); }
@@ -1479,7 +1524,7 @@ _DECISIONS = r"""
 .dl-more { margin-top:var(--sp-3); }.dl-more>summary { color:var(--muted); cursor:pointer; font-size:var(--fs-body); }.dl-imports { display:flex; flex-wrap:wrap; gap:var(--sp-1) var(--sp-3); list-style:none; margin:var(--sp-2) 0 0; padding:0; color:var(--muted); font-size:var(--fs-caption); }.dl-foot { margin:var(--sp-3) 0 0; font-size:var(--fs-caption); }
 details.console-sec>summary { cursor:pointer; }details.console-sec[open]>summary { margin-bottom:var(--sp-2); }details.jr-body>summary { cursor:pointer; }
 @media (max-width:75rem) { .dl-line { grid-template-columns:minmax(0,1fr) auto; gap:var(--sp-half) var(--sp-2); }.dl-what { grid-column:1; grid-row:1; }.dl-outcome { grid-column:2; grid-row:1; }.dl-why { grid-column:1/-1; }.dl-date { grid-column:1/-1; }.dl-detail { padding-left:0; } }
-.ad-table td,.ad-timeline td { vertical-align:middle; }.ad-note { font-size:var(--fs-caption); margin:0 0 var(--sp-2); }.ad-score { color:var(--warn); font-variant-numeric:tabular-nums; margin-right:var(--sp-2); }.ad-chip { margin:var(--sp-half) var(--sp-1) var(--sp-half) 0; }.ad-mismatch { max-width:340px; }.ad-aligned { font-size:var(--fs-caption); }.ad-editor { display:flex; align-items:center; gap:var(--sp-2); flex-wrap:wrap; font-size:var(--fs-caption); padding:var(--sp-1) 0; }.ad-editor span,.ad-timeline td.when,.adc-kpis,.adc-line,.adc-sub,.sk-lbl,.cpnl-line { color:var(--muted); }.ad-editor select,.ad-editor input { padding:var(--sp-half) var(--sp-1); font-size:var(--fs-caption); }.ad-editor input.ad-target { width:240px; }.ad-editor input.ad-note-input { flex:1; min-width:240px; }.ad-timeline td.tk { font-weight:600; white-space:nowrap; font-family:var(--mono); }.ad-timeline td.when { white-space:nowrap; }.adc-kpis { display:flex; gap:var(--sp-5); flex-wrap:wrap; margin:var(--sp-half) 0 var(--sp-3); font-size:var(--fs-body); }.adc-kpi b { color:var(--fg); font-variant-numeric:tabular-nums; margin-right:var(--sp-1); }.adc-table { margin-bottom:var(--sp-3); }.adc-line { font-size:var(--fs-caption); margin:var(--sp-1) 0; }.adc-sub { font-size:var(--fs-body); font-weight:600; text-transform:uppercase; letter-spacing:.05em; margin:var(--sp-3) 0 var(--sp-1); }.ad-body { font-size:var(--fs-body); line-height:1.5; }.adc-spark { width:100%; max-width:340px; height:240px; display:block; margin:var(--sp-half) 0 var(--sp-2); }.adc-trend th,.adc-trend td { padding-top:var(--sp-half); padding-bottom:var(--sp-half); }.adc-trend sup { color:var(--muted); font-size:var(--fs-caption); }.sk-kpis .adc-kpi { display:flex; flex-direction:column; gap:var(--sp-half); }.sk-val { font-variant-numeric:tabular-nums; font-size:var(--fs-body); }.sk-lbl { font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:.04em; }.sk-read { font-size:var(--fs-body); color:var(--fg); margin:var(--sp-half) 0 var(--sp-3); }.cpnl-hoist { margin:0 0 var(--sp-3); }.cpnl-hoist .adc-kpis { margin:0; }.cpnl-line { font-size:var(--fs-caption); margin:var(--sp-1) 0; }.cpnl-line b { color:var(--fg); font-variant-numeric:tabular-nums; }.cpnl-list { display:flex; flex-direction:column; gap:var(--sp-half); }.cpnl-unmute-btn { margin-left:var(--sp-1); }
+.ad-table td,.ad-timeline td { vertical-align:middle; }.ad-note { font-size:var(--fs-caption); margin:0 0 var(--sp-2); }.ad-score { color:var(--warn); font-variant-numeric:tabular-nums; margin-right:var(--sp-2); }.ad-chip { margin:var(--sp-half) var(--sp-1) var(--sp-half) 0; }.ad-mismatch { max-width:340px; }.ad-aligned { font-size:var(--fs-caption); }.ad-editor { display:flex; align-items:center; gap:var(--sp-2); flex-wrap:wrap; font-size:var(--fs-caption); padding:var(--sp-1) 0; }.ad-editor span,.ad-timeline td.when,.adc-kpis,.adc-line,.adc-sub,.sk-lbl,.cpnl-line { color:var(--muted); }.ad-editor select,.ad-editor input { padding:var(--sp-half) var(--sp-1); font-size:var(--fs-caption); }.ad-editor input.ad-target { width:240px; }.ad-editor input.ad-note-input { flex:1; min-width:240px; }.ad-timeline td.tk { font-weight:600; white-space:nowrap; font-family:var(--mono); }.ad-timeline td.when { white-space:nowrap; }.adc-kpis { display:flex; gap:var(--sp-5); flex-wrap:wrap; margin:var(--sp-half) 0 var(--sp-3); font-size:var(--fs-body); }.adc-kpi b { color:var(--fg); font-variant-numeric:tabular-nums; margin-right:var(--sp-1); }.adc-table { margin-bottom:var(--sp-3); }.adc-line { font-size:var(--fs-caption); margin:var(--sp-1) 0; }.adc-sub { font-size:var(--fs-body); font-weight:600; text-transform:uppercase; letter-spacing:.05em; margin:var(--sp-3) 0 var(--sp-1); }.ad-body { font-size:var(--fs-body); line-height:1.5; }.adc-spark { width:100%; max-width:340px; height:auto; aspect-ratio:308/56; display:block; margin:var(--sp-half) 0 var(--sp-2); }.adc-trend th,.adc-trend td { padding-top:var(--sp-half); padding-bottom:var(--sp-half); }.adc-trend sup { color:var(--muted); font-size:var(--fs-caption); }.sk-kpis .adc-kpi { display:flex; flex-direction:column; gap:var(--sp-half); }.sk-val { font-variant-numeric:tabular-nums; font-size:var(--fs-body); }.sk-lbl { font-size:var(--fs-caption); text-transform:uppercase; letter-spacing:.04em; }.sk-read { font-size:var(--fs-body); color:var(--fg); margin:var(--sp-half) 0 var(--sp-3); }.cpnl-hoist { margin:0 0 var(--sp-3); }.cpnl-hoist .adc-kpis { margin:0; }.cpnl-line { font-size:var(--fs-caption); margin:var(--sp-1) 0; }.cpnl-line b { color:var(--fg); font-variant-numeric:tabular-nums; }.cpnl-list { display:flex; flex-direction:column; gap:var(--sp-half); }.cpnl-unmute-btn { margin-left:var(--sp-1); }
 .adc-spark .adc-trend-line { fill:none; stroke:var(--accent); stroke-width:2px; }.adc-spark .adc-trend-midline { fill:none; stroke:var(--border); stroke-width:1px; stroke-dasharray:3 3; }.adc-spark .adc-dot { stroke:var(--accent); }.adc-spark .adc-dot-confident { fill:var(--accent); stroke-width:1px; }.adc-spark .adc-dot-thin { fill:var(--bg); stroke-width:1px; }
 """
 
@@ -1770,7 +1815,7 @@ DISCOVERY_STYLE = """<style>
 </style>"""
 
 CRON_HEALTH_STYLE = """<style>
-.ch-dir{font-weight:600;white-space:nowrap}.ch-dots{white-space:nowrap}.ch-dot{margin:0 1px}.ch-dot-miss{color:var(--border)}.ch-status-ok{color:var(--ok);font-weight:600}.ch-status-fail{color:var(--bad);font-weight:600}.ch-status-miss{color:var(--muted)}.ch-note{margin-top:14px;padding:10px 13px;background:var(--paper);border:1px solid var(--border);border-radius:var(--radius);font-size:var(--fs-body);line-height:1.55}.ch-note code,.ch-alarm code{background:var(--surface);padding:1px 5px;border-radius:var(--radius)}.ch-alarm{margin-bottom:var(--sp-3);line-height:1.55}.ch-alarm strong{display:block;margin-bottom:var(--sp-1)}
+.operations-panel>[role=tabpanel]{min-inline-size:0}.ch-scroll{overflow-x:auto;max-inline-size:100%}.ch-dir{font-weight:600;white-space:nowrap}.ch-dots{white-space:nowrap}.ch-dot{margin:0 1px}.ch-dot-miss{color:var(--border)}.ch-status-ok{color:var(--ok);font-weight:600}.ch-status-fail{color:var(--bad);font-weight:600}.ch-status-miss{color:var(--muted)}.ch-note{margin-top:14px;padding:10px 13px;background:var(--paper);border:1px solid var(--border);border-radius:var(--radius);font-size:var(--fs-body);line-height:1.55}.ch-note code,.ch-alarm code{background:var(--surface);padding:1px 5px;border-radius:var(--radius)}.ch-alarm{margin-bottom:var(--sp-3);line-height:1.55}.ch-alarm strong{display:block;margin-bottom:var(--sp-1)}
 </style>"""
 
 MODEL_EVAL_STYLE = """<style>

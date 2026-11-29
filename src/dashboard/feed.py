@@ -34,7 +34,7 @@ from pipeline.cc_action import CC_ACTION_CSS, CC_ACTION_JS
 from schema_compat import SchemaRevisionMismatch
 from ui.app_styles import DASHBOARD_CSS as CSS
 from ui.time import stamp_html
-from ui.tokens import FAVICON_LINK
+from ui.tokens import FAVICON_LINK, THEME_SYNC_SCRIPT
 
 
 def render_alert_feed(
@@ -187,12 +187,13 @@ def _render_footer(body: StringIO) -> None:
 
 def _document(body: str) -> str:
     return f"""<!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Portfolio · inbox feed</title>
 {FAVICON_LINK}
+{THEME_SYNC_SCRIPT}
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&family=Source+Serif+4:opsz,wght@8..60,400;8..60,500;8..60,600&display=swap" rel="stylesheet">
