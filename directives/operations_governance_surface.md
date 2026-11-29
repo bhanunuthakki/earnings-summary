@@ -120,7 +120,7 @@ documentation alone does not pass those gates.
 ## Kernel shadow task in the scheduler manifest — November 29, 2026
 
 Disposition: **no surface change** (no task, wrapper, cadence, write lane or service
-changed). `cron/task_manifest.json` now names `\\earnings-summary\\kernel_shadow_loop` under
+changed). `cron/task_manifest.json` now names `\earnings-summary\kernel_shadow_loop` under
 `external_tasks`: the kernel installs and schedules it from its own checkout, and
 `verify_cron_registration.py` accepts it instead of reporting it as extra. The same day the
 retired `grade_calibration` and `onboard_pending` registrations were deleted from the host and
