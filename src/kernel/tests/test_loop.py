@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import sqlite3
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -14,16 +12,12 @@ import requests
 
 from kernel import acquire, loop, passages
 from kernel.store import KernelStore
+from kernel.tests import legacy_schema
 
 
-def _legacy(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
-    path = migrated_db(tmp_path / "legacy.db")
-    conn = sqlite3.connect(path)
-    for (name,) in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN "
-        "('documents', 'tracked_companies', 'transcripts', 'transcript_segments')"
-    ).fetchall():
-        conn.execute(f'DROP TRIGGER "{name}"')
+def _legacy(tmp_path: Path) -> Path:
+    path = tmp_path / "legacy.db"
+    conn = legacy_schema.create(path)
     conn.execute(
         "INSERT INTO tracked_companies (ticker, name, list_type) VALUES ('ACME', 'Acme', 'portfolio')"
     )
@@ -139,9 +133,9 @@ def test_partial_filing_fetch_stores_nothing_and_retries(
 
 
 def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
-    tmp_path: Path, migrated_db: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    legacy = _legacy(tmp_path, migrated_db)
+    legacy = _legacy(tmp_path)
     fetched: list[str] = []
 
     def fake_get(url: str) -> bytes:
@@ -192,9 +186,9 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
 
 
 def test_refused_twice_is_recorded_not_loosened(
-    tmp_path: Path, migrated_db: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    legacy = _legacy(tmp_path, migrated_db)
+    legacy = _legacy(tmp_path)
 
     def fake_get(url: str) -> bytes:
         return b"<html><p>Nothing.</p></html>"

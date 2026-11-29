@@ -13,7 +13,8 @@ One run, for every portfolio issuer:
    goes through ``artifact.save``. A refused body gets one revision with the failure
    list; a second refusal is recorded, never loosened.
 
-LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``.
+LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``. The schedule
+is ``kernel/schedule/kernel_shadow_loop.task.xml``.
 """
 
 from __future__ import annotations

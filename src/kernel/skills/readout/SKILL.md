@@ -52,7 +52,9 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
    do not call a figure GAAP or consolidated unless a passage says so.
 3. **Thesis check.** For each break rule, state the rule, the cited value, and whether
    the rule is met, not met, or cannot be judged. A rule over N consecutive periods
-   needs N cited periods. One quarter alone never breaks a two-quarter rule.
+   needs N cited periods. One quarter alone never breaks a two-quarter rule. Judge
+   every rule on single fiscal quarters unless the rule itself states a trailing or
+   annual basis; seasonal quarters count. Say "met" plainly; do not ask the owner.
 4. **Write** the body (below), then run the gate:
    `python -m kernel save --db <db> --kind post_earnings_readout --ticker <T>
    --period <end> --body <file> --input-file micro_thesis/holdings/<T>.json --dry-run`

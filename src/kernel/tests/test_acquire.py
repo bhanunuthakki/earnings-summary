@@ -212,8 +212,11 @@ def test_acquire_extract_calc_and_gate_without_network(tmp_path: Path) -> None:
 
 
 def test_sec_contact_goes_only_to_sec(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(acquire, "sec_user_agent", lambda: "owner contact")
+    monkeypatch.setenv(acquire.SEC_CONTACT_ENV, "owner contact")
     assert acquire.user_agent("https://data.sec.gov/api/x") == "owner contact"
     assert acquire.user_agent("https://www.sec.gov/files/x") == "owner contact"
     assert acquire.user_agent("https://s21.q4cdn.com/x.pdf") == acquire.DEFAULT_USER_AGENT
     assert acquire.user_agent("https://notsec.gov.example/x") == acquire.DEFAULT_USER_AGENT
+    monkeypatch.delenv(acquire.SEC_CONTACT_ENV)
+    with pytest.raises(acquire.SecContactMissing):
+        acquire.user_agent("https://data.sec.gov/api/x")

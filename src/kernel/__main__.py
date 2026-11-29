@@ -8,24 +8,23 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from kernel import acquire, artifacts, calc, extract, facts, loop, passages, thesis
+from kernel import acquire, artifacts, calc, extract, facts, llm, loop, passages, thesis
 from kernel.legacy_import import run_import
 from kernel.store import KernelStore
 
 
-def _llm_writer(ledger_db: Path | None) -> loop.Writer:
-    """The governed application LLM call (purpose ``post_earnings_readout``)."""
-    from llm_client import call_llm
+def _llm_writer(store: KernelStore) -> loop.Writer:
+    """Readout writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
 
     def write(prompt: str, ticker: str) -> str:
-        text = call_llm(
-            prompt,
-            purpose="post_earnings_readout",
-            ticker=ticker,
-            scope="kernel_shadow",
-            db_path=ledger_db,
-        )
-        body = text.strip()
+        purpose = "post_earnings_readout"
+        try:
+            done = llm.complete(prompt)
+        except llm.LLMError as error:
+            llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
+            raise
+        llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
+        body = done.text.strip()
         if body.startswith("```"):
             body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
         return body
@@ -100,9 +99,7 @@ def main(argv: list[str] | None = None) -> int:
     compute.add_argument("--period-type", required=True)
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
     cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
-    cycle.add_argument(
-        "--legacy-db", type=Path, help="legacy database: read-only discovery, LLM call ledger"
-    )
+    cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
     cycle.add_argument("--since", required=True, help="first period end to cover, YYYY-MM-DD")
     cycle.add_argument("--no-llm", action="store_true", help="sync only; write no readouts")
     cycle.add_argument("--no-sec", action="store_true", help="skip the SEC companyfacts sync")
@@ -113,7 +110,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "loop":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
-        writer = None if args.no_llm else _llm_writer(args.legacy_db)
+        writer = None if args.no_llm else _llm_writer(store)
         result = loop.run_once(
             store,
             args.db,

@@ -15,6 +15,7 @@ import functools
 import hashlib
 import html
 import json
+import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -24,7 +25,6 @@ from urllib.parse import urlparse
 import requests
 
 from kernel.store import KernelStore
-from sec_identity import sec_user_agent
 
 DEFAULT_USER_AGENT = "counterread-kernel/0.1 (+https://github.com/bhanunuthakki/earnings-summary)"
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
@@ -53,12 +53,22 @@ class Acquired:
     reason: str | None = None
 
 
+SEC_CONTACT_ENV = "EDGAR_USER_AGENT"  # set by the caller; SEC refuses anonymous agents
+
+
+class SecContactMissing(requests.RequestException):
+    """No SEC contact in the environment, so no request is sent."""
+
+
 def user_agent(url: str) -> str:
-    """SEC asks for the operator's declared contact; other hosts get a generic agent."""
+    """SEC gets the operator's declared contact; other hosts get a generic agent."""
     host = urlparse(url).hostname or ""
-    return (
-        sec_user_agent() if host == "sec.gov" or host.endswith(".sec.gov") else DEFAULT_USER_AGENT
-    )
+    if host != "sec.gov" and not host.endswith(".sec.gov"):
+        return DEFAULT_USER_AGENT
+    contact = os.environ.get(SEC_CONTACT_ENV, "").strip()
+    if not contact:
+        raise SecContactMissing(SEC_CONTACT_ENV)
+    return contact
 
 
 def _get(url: str) -> bytes:

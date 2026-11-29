@@ -4,7 +4,6 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -13,24 +12,15 @@ import pytest
 from kernel.__main__ import main
 from kernel.legacy_import import classify, run_import
 from kernel.store import KernelStore
+from kernel.tests import legacy_schema
 
-KERNEL_SRC = Path(__file__).resolve().parents[1] / "src" / "kernel"
+KERNEL_SRC = Path(__file__).resolve().parents[1]
 
 
-def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
-    """Current legacy schema without the observation plane, so the resolver uses every row."""
-    path = migrated_db(tmp_path / "legacy.db")
-    conn = sqlite3.connect(path)
-    for (name,) in conn.execute(
-        "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN "
-        "('financial_facts', 'kpi_facts', 'documents', 'kpi_fact_semantic_contexts', "
-        "'kpi_definitions', 'tracked_companies', 'fact_overrides', 'transcripts', "
-        "'transcript_segments')"
-    ).fetchall():
-        conn.execute(f'DROP TRIGGER "{name}"')
-    conn.execute("DROP VIEW IF EXISTS v_financial_facts_resolved_current")
-    conn.execute("DROP VIEW IF EXISTS v_kpi_facts_resolved_current")
-    conn.execute("DROP TABLE fact_observation_revisions")
+def _legacy_db(tmp_path: Path) -> Path:
+    """A small legacy database without the observation plane, so the resolver uses every row."""
+    path = tmp_path / "legacy.db"
+    conn = legacy_schema.create(path)
     conn.execute(
         "INSERT INTO tracked_companies (ticker, name, list_type) VALUES ('ACME', 'Acme', 'portfolio')"
     )
@@ -56,8 +46,8 @@ def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     conn.execute(fin, (13, "ACME", "capex", "7", "actual", 999, None))  # dangling document
     conn.execute(fin, (14, "BETA", "revenue", "9", "actual", 1, None))  # not portfolio
     conn.execute(
-        "INSERT INTO kpi_definitions (id, ticker, name, unit, primary_source) "
-        "VALUES (900001, 'ACME', 'Active customers', 'count', 'ir')"
+        "INSERT INTO kpi_definitions (id, ticker, name, unit, notes) "
+        "VALUES (900001, 'ACME', 'Active customers', 'count', NULL)"
     )
     kpi = (
         "INSERT INTO kpi_facts (id, ticker, period_end, fiscal_period_type, kpi_definition_id, "
@@ -71,16 +61,15 @@ def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     conn.execute(earlier, (23, "40", 1, None, None))  # legacy_unknown context
     conn.execute(earlier, (24, "45", 2, None, None))  # no semantic context
     ctx = (
-        "INSERT INTO kpi_fact_semantic_contexts (kpi_fact_id, revision, metric_name_as_reported, "
-        "period_role, publication_lane, accounting_basis, consolidation_scope, dimensions_json, "
-        "unit_scale, status, reviewed_by, knowledge_at, source_value_text, reported_period_end, "
-        "reason_code) VALUES (?, 1, 'Active customers', 'current', 'current_actual', "
-        "'management', 'consolidated', '{}', 'none', ?, 'test', '2026-08-01', ?, '2026-06-30', ?)"
+        "INSERT INTO kpi_fact_semantic_contexts (kpi_fact_id, metric_name_as_reported, "
+        "accounting_basis, consolidation_scope, dimensions_json, unit_scale, status, "
+        "source_value_text) VALUES (?, 'Active customers', 'management', 'consolidated', "
+        "'{}', 'none', ?, ?)"
     )
-    conn.execute(ctx, (20, "admitted", "50", None))
-    conn.execute(ctx, (21, "quarantined", "60", "unit_conflict"))
-    conn.execute(ctx, (22, "admitted", "70", None))
-    conn.execute(ctx, (23, "legacy_unknown", "40", "legacy_unclassified"))
+    conn.execute(ctx, (20, "admitted", "50"))
+    conn.execute(ctx, (21, "quarantined", "60"))
+    conn.execute(ctx, (22, "admitted", "70"))
+    conn.execute(ctx, (23, "legacy_unknown", "40"))
     conn.execute("INSERT INTO transcripts (id, document_id, ticker) VALUES (1, 3, 'ACME')")
     conn.execute("INSERT INTO transcripts (id, document_id, ticker) VALUES (2, 999, 'ACME')")
     conn.execute(
@@ -157,10 +146,8 @@ def test_financial_gate_keeps_the_resolver_selection(monkeypatch: pytest.MonkeyP
     }
 
 
-def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(
-    tmp_path: Path, migrated_db: Callable[..., Path]
-) -> None:
-    legacy = _legacy_db(tmp_path, migrated_db)
+def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(tmp_path: Path) -> None:
+    legacy = _legacy_db(tmp_path)
     before = _sha(legacy)
     source_root = tmp_path / "src-root"
     (source_root / "docs").mkdir(parents=True)
@@ -244,8 +231,8 @@ def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(
     conn.close()
 
 
-def test_facts_are_append_only(tmp_path: Path, migrated_db: Callable[..., Path]) -> None:
-    legacy = _legacy_db(tmp_path, migrated_db)
+def test_facts_are_append_only(tmp_path: Path) -> None:
+    legacy = _legacy_db(tmp_path)
     run_import(legacy, tmp_path / "kernel.db")
     conn = sqlite3.connect(tmp_path / "kernel.db")
     with pytest.raises(sqlite3.IntegrityError, match="append-only"):
@@ -266,10 +253,8 @@ def test_store_refuses_existing_file_and_unknown_columns(tmp_path: Path) -> None
         KernelStore.create(path)
 
 
-def test_cli_writes_report_and_refuses_to_replace(
-    tmp_path: Path, migrated_db: Callable[..., Path]
-) -> None:
-    legacy = _legacy_db(tmp_path, migrated_db)
+def test_cli_writes_report_and_refuses_to_replace(tmp_path: Path) -> None:
+    legacy = _legacy_db(tmp_path)
     out, report = tmp_path / "k.db", tmp_path / "report.json"
     args = ["import", "--legacy-db", str(legacy), "--out", str(out), "--report", str(report)]
     assert main(args) == 0
