@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
 
-from kernel import facts, journal, loop, thesis
+from kernel import facts, journal, loop, roster, thesis
 from kernel.store import KernelStore
 from ui.controls import controls_css
 from ui.tokens import palette_css
@@ -222,7 +222,7 @@ def _changes(store: KernelStore, issuer_id: int) -> tuple[str | None, list[str]]
     return latest.get(thesis.CASE), moved
 
 
-def today(store: KernelStore, since: str) -> str:
+def today(store: KernelStore, since: str, root: Path) -> str:
     rows: list[str] = []
     for ticker in store.portfolio_tickers():
         issuer_id = store.issuer_id(ticker)
@@ -273,6 +273,8 @@ def today(store: KernelStore, since: str) -> str:
         )
         + _section("Readouts due", due_html)
         + _section("Restatements", restated_html)
+        + _section("Evaluation list", _owner_list(store, "evaluation", root))
+        + _section("Watchlist", _owner_list(store, "watchlist", root))
         + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
         + _section("Add to the journal", _journal_form(None, "/")),
     )
@@ -544,6 +546,33 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
     return _table(["Ticker", "Kind", "Entry", ""], out)
 
 
+def _owner_list(store: KernelStore, name: str, root: Path) -> str:
+    rows = roster.owner_list(store, name, root)
+    hidden = f"<input type='hidden' name='list' value='{name}'><input type='hidden' name='next' value='/'>"
+    body = [
+        f"<tr><td><a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a></td>"
+        f"<td>{escape(str(r['note'] or ''))}</td><td class='num'>{escape(str(r['added_at'] or '')[:10])}</td>"
+        + (
+            f"<td><form class='inline' method='post' action='/l/remove'>{hidden}"
+            f"<input type='hidden' name='ticker' value='{escape(r['ticker'])}'>"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>remove</button></form></td>"
+            if r["source"] == "kernel"
+            else "<td><span class='k-chip'>thesis file</span></td>"
+        )
+        + "</tr>"
+        for r in rows
+    ]
+    add = (
+        f"<form class='inline' method='post' action='/l/add'>{hidden}"
+        "<input name='ticker' placeholder='Ticker' aria-label='Ticker' required>"
+        "<input name='note' placeholder='Note' aria-label='Note'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Add</button></form>"
+    )
+    return (
+        _table(["Ticker", "Note", "Added", ""], body) if body else _empty("The list is empty.")
+    ) + add
+
+
 def _journal_form(ticker: str | None, back: str) -> str:
     kinds = "".join(f"<option>{k}</option>" for k in journal.KINDS)
     return (
@@ -629,7 +658,7 @@ def make_handler(db: Path, root: Path, since: str, port: int) -> type[BaseHTTPRe
             path = urlsplit(self.path).path.rstrip("/") or "/"
             parts = path.strip("/").split("/")
             if path == "/":
-                self._with_store(lambda s: today(s, since))
+                self._with_store(lambda s: today(s, since, root))
             elif parts[0] == "c" and len(parts) == 2:
                 self._with_store(lambda s: company(s, parts[1].upper(), root))
             elif parts[0] == "s" and len(parts) == 2:
@@ -680,6 +709,14 @@ def make_handler(db: Path, root: Path, since: str, port: int) -> type[BaseHTTPRe
                         body=form.get("body", ""),
                         kind=form.get("kind", "observation"),
                         ticker=form.get("ticker") or None,
+                    )
+                elif len(path) == 2 and path[0] == "l" and path[1] in {"add", "remove"}:
+                    roster.change(
+                        store,
+                        form.get("list", ""),
+                        form.get("ticker", ""),
+                        add=path[1] == "add",
+                        note=form.get("note") or None,
                     )
                 elif len(path) == 2 and path[0] == "j" and path[1].isdigit():
                     journal.act(

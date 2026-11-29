@@ -221,6 +221,18 @@ CREATE TABLE journal (
     author TEXT NOT NULL DEFAULT 'owner'  -- owner | agent | machine (legacy advisor rows)
 );
 
+-- The owner's evaluation list and watchlist. The portfolio is issuers.list_type, synced
+-- from the Portfolio Tracker (roster.py), never edited here.
+CREATE TABLE owner_lists (
+    issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+    list TEXT NOT NULL CHECK (list IN ('evaluation', 'watchlist')),
+    added_at TEXT NOT NULL,
+    note TEXT,
+    author TEXT NOT NULL DEFAULT 'owner',
+    legacy_ref TEXT UNIQUE,
+    PRIMARY KEY (issuer_id, list)
+);
+
 CREATE TABLE conversations (
     id INTEGER PRIMARY KEY,
     scope TEXT,

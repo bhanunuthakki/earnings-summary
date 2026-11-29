@@ -1,7 +1,7 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
-``passages``, ``save``, ``ask``, ``ask-eval``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+``passages``, ``save``, ``roster``, ``ask``, ``ask-eval``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -25,6 +26,7 @@ from kernel import (
     loop,
     passages,
     protect,
+    roster,
     thesis,
 )
 from kernel import store as kernel_store
@@ -135,6 +137,20 @@ def _command(argv: list[str] | None) -> int:
     change.add_argument("value", nargs="?", help="note, kind, ticker or the new body")
     copy = verbs.add_parser("import", help="one-time copy of legacy owner rows (read-only)")
     copy.add_argument("--legacy-db", type=Path, required=True)
+    lists = commands.add_parser("roster", help="portfolio (from the tracker) and owner lists")
+    lists.add_argument("--db", type=Path, required=True)
+    roster_verbs = lists.add_subparsers(dest="verb", required=True)
+    pull = roster_verbs.add_parser("sync", help="set the portfolio from the Portfolio Tracker")
+    pull.add_argument("--tracker", help="tracker API base (default $PORTFOLIO_TRACKER_URL)")
+    show = roster_verbs.add_parser("list", help="the portfolio, evaluation list and watchlist")
+    show.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    for verb in ("add", "remove"):
+        edit = roster_verbs.add_parser(verb, help=f"{verb} a ticker on an owner list")
+        edit.add_argument("ticker")
+        edit.add_argument("--list", dest="name", default="evaluation", choices=roster.LISTS)
+        edit.add_argument("--note")
+    carry = roster_verbs.add_parser("import", help="one-time copy of legacy owner lists")
+    carry.add_argument("--legacy-db", type=Path, required=True)
     question = commands.add_parser("ask", help="answer one question from kernel evidence (gated)")
     question.add_argument("--db", type=Path, required=True)
     question.add_argument("--ticker", required=True)
@@ -155,6 +171,13 @@ def _command(argv: list[str] | None) -> int:
     cycle.add_argument("--since", required=True, help="first period end to cover, YYYY-MM-DD")
     cycle.add_argument("--no-llm", action="store_true", help="sync only; write no readouts")
     cycle.add_argument("--no-sec", action="store_true", help="skip the SEC companyfacts sync")
+    cycle.add_argument(
+        "--tracker",
+        default=None,
+        help="Portfolio Tracker API base for the portfolio (default: $PORTFOLIO_TRACKER_URL "
+        "or http://127.0.0.1:8000)",
+    )
+    cycle.add_argument("--no-tracker", action="store_true", help="keep the stored portfolio")
     cycle.add_argument(
         "--allow-api-key",
         action="store_true",
@@ -213,6 +236,9 @@ def _command(argv: list[str] | None) -> int:
             writer=writer,
             model="purpose:post_earnings_readout",
             sec=not args.no_sec,
+            tracker=None
+            if args.no_tracker
+            else args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL,
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
@@ -267,6 +293,29 @@ def _command(argv: list[str] | None) -> int:
             return 2
         finally:
             store.close()
+        return 0
+
+    if args.command == "roster":
+        store = KernelStore.open(args.db)
+        try:
+            if args.verb == "sync":
+                listed: object = roster.sync_portfolio(store, args.tracker)
+            elif args.verb == "list":
+                listed = {
+                    "portfolio": store.portfolio_tickers(),
+                    **{name: roster.owner_list(store, name, args.root) for name in roster.LISTS},
+                }
+            elif args.verb == "import":
+                listed = roster.import_legacy(store, args.legacy_db)
+            else:
+                listed = {
+                    "changed": roster.change(
+                        store, args.name, args.ticker, add=args.verb == "add", note=args.note
+                    )
+                }
+        finally:
+            store.close()
+        print(json.dumps(listed, indent=2, default=str))
         return 0
 
     if args.command in {"ask", "ask-eval"}:

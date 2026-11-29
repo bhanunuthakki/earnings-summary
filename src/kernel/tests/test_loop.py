@@ -15,6 +15,12 @@ from kernel.store import KernelStore
 from kernel.tests import legacy_schema
 
 
+def _portfolio(store: KernelStore) -> None:
+    store.begin()
+    store.set_portfolio(["ACME"])
+    store.commit()
+
+
 def _legacy(tmp_path: Path) -> Path:
     path = tmp_path / "legacy.db"
     conn = legacy_schema.create(path)
@@ -145,6 +151,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     monkeypatch.setattr(acquire, "cik_for", _cik)
     db = tmp_path / "kernel.db"
     store = KernelStore.create(db)
+    _portfolio(store)  # the tracker sets it in production (roster.sync_portfolio)
     prompts: list[str] = []
 
     def writer(prompt: str, ticker: str) -> str:
@@ -195,6 +202,7 @@ def test_refused_twice_is_recorded_not_loosened(
     monkeypatch.setattr(acquire, "_get", fake_get)
     db = tmp_path / "kernel.db"
     store = KernelStore.create(db)
+    _portfolio(store)  # the tracker sets it in production (roster.sync_portfolio)
     result = loop.run_once(
         store,
         db,

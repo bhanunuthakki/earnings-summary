@@ -27,7 +27,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passages, thesis
+from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passages, roster, thesis
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
@@ -321,6 +321,7 @@ def run_once(
     model: str | None,
     now: Callable[[], dt.datetime] = dt.datetime.now,
     sec: bool = True,
+    tracker: str | None = None,
 ) -> dict[str, Any]:
     """One loop pass. Each step commits on its own, so a failure keeps earlier work."""
     started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
@@ -330,6 +331,7 @@ def run_once(
     )
     store.commit()
     detail: dict[str, Any] = {
+        "roster": roster.sync_portfolio(store, tracker) if tracker else None,
         "sync": None,
         "fetched": [],
         "sec": {},

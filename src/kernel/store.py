@@ -26,6 +26,17 @@ MIGRATIONS: dict[int, str] = {
         ALTER TABLE journal ADD COLUMN detail_json TEXT;
         ALTER TABLE journal ADD COLUMN author TEXT NOT NULL DEFAULT 'owner';
     """,
+    4: """
+        CREATE TABLE owner_lists (
+            issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+            list TEXT NOT NULL CHECK (list IN ('evaluation', 'watchlist')),
+            added_at TEXT NOT NULL,
+            note TEXT,
+            author TEXT NOT NULL DEFAULT 'owner',
+            legacy_ref TEXT UNIQUE,
+            PRIMARY KEY (issuer_id, list)
+        );
+    """,
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
@@ -528,6 +539,52 @@ class KernelStore:
         return self.conn.execute(
             "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
         ).fetchall()
+
+    # --- roster ---
+
+    def set_portfolio(self, tickers: Sequence[str]) -> tuple[list[str], list[str]]:
+        """Make ``tickers`` the portfolio; return (added, removed). Caller owns the transaction."""
+        before = set(self.portfolio_tickers())
+        wanted = {t.upper() for t in tickers}
+        for ticker in sorted(wanted - before):
+            self.ensure_issuer(ticker, list_type="portfolio")
+        for ticker in sorted(before - wanted):
+            self.conn.execute("UPDATE issuers SET list_type = NULL WHERE ticker = ?", (ticker,))
+        return sorted(wanted - before), sorted(before - wanted)
+
+    def owner_list(self, name: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT o.*, i.ticker FROM owner_lists o JOIN issuers i ON i.id = o.issuer_id "
+            "WHERE o.list = ? ORDER BY i.ticker",
+            (name,),
+        ).fetchall()
+
+    def add_to_list(
+        self,
+        name: str,
+        ticker: str,
+        *,
+        added_at: str,
+        note: str | None = None,
+        author: str = "owner",
+        legacy_ref: str | None = None,
+    ) -> bool:
+        """True when added; False when the issuer is already on the list."""
+        issuer_id = self.ensure_issuer(ticker)
+        cursor = self.conn.execute(
+            "INSERT OR IGNORE INTO owner_lists (issuer_id, list, added_at, note, author, legacy_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (issuer_id, name, added_at, note, author, legacy_ref),
+        )
+        return cursor.rowcount == 1
+
+    def remove_from_list(self, name: str, ticker: str) -> bool:
+        cursor = self.conn.execute(
+            "DELETE FROM owner_lists WHERE list = ? AND issuer_id = "
+            "(SELECT id FROM issuers WHERE ticker = ?)",
+            (name, ticker.upper()),
+        )
+        return cursor.rowcount == 1
 
     # --- reader queries ---
 

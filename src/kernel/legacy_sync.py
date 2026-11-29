@@ -99,7 +99,8 @@ def _turns(conn: sqlite3.Connection, document_id: int) -> list[dict[str, Any]]:
 
 
 def sync_recent(legacy_db: Path, store: KernelStore, *, since: str) -> SyncReport:
-    """Register active portfolio issuers and bring in their transcripts since ``since``.
+    """Bring in the kernel portfolio's transcripts since ``since`` (legacy never sets the
+    portfolio: the Portfolio Tracker does, through ``roster.sync_portfolio``).
 
     A transcript copied from legacy is keyed by ``legacy_ref``, so a re-sync never
     duplicates it. Runs inside the caller's transaction.
@@ -107,18 +108,7 @@ def sync_recent(legacy_db: Path, store: KernelStore, *, since: str) -> SyncRepor
     conn = open_legacy_read_only(legacy_db)
     report = SyncReport()
     try:
-        tickers = sorted(
-            {
-                str(ticker).strip().upper()
-                for (ticker,) in conn.execute(
-                    "SELECT ticker FROM tracked_companies "
-                    "WHERE list_type = 'portfolio' AND archived_at IS NULL"
-                )
-                if _text(ticker)
-            }
-        )
-        for ticker in tickers:
-            store.ensure_issuer(ticker, list_type="portfolio")
+        tickers = store.portfolio_tickers()
         report.issuers = len(tickers)
         marks = ", ".join("?" for _ in tickers)
         documents = conn.execute(
