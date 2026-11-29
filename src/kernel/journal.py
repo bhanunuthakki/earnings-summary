@@ -31,6 +31,7 @@ KINDS = (
     "thesis_change",
     "tenet",  # tenets.py: an investing tenet, current or proposed
     "prediction",  # predictions.py: a falsifiable prediction judged after its date
+    "constraint",  # an affirmed owner limit (legacy owner_profile_facts), shown on /p
 )
 STATUSES = ("open", "resolved", "superseded", "archived")
 ACTIONS = ("archive", "unarchive", "resolve", "reclassify", "set_ticker", "supersede")
@@ -136,6 +137,7 @@ _TABLES: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
     ("decisions", "decision", ("user_notes", "source_prose", "rationale_excerpt")),
     ("position_entries", "position", ("entry_thesis_excerpt", "lessons", "exit_reason")),
     ("thesis_ledger_entries", "thesis_change", ("body",)),
+    ("owner_profile_facts", "constraint", ("narrative",)),
 )
 
 
@@ -165,6 +167,8 @@ def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
                 if store.journal_by_legacy_ref(ref) is not None:
                     continue
                 body = next((str(row[c]) for c in body_columns if row.get(c)), "")
+                if not body and table == "owner_profile_facts":
+                    body = f"{row.get('key')}: {row.get('value_json')}"
                 ticker = row.get("ticker")
                 detail = {k: v for k, v in row.items() if k not in {*body_columns, "user_id"}}
                 journal_id = store.insert_one(
@@ -208,4 +212,6 @@ def _status(table: str, row: Mapping[str, Any]) -> str:
         return "resolved"
     if table == "decisions" and row.get("outcome_label"):
         return "resolved"
+    if table == "owner_profile_facts":
+        return "open" if row.get("status") == "affirmed" and row.get("is_latest") else "archived"
     return "open"
