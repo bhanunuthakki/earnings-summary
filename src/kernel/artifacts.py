@@ -14,9 +14,12 @@ Rules (spec P2, with one tightening):
   sits in more than one row, the sentence must name the row label
   (``table_cell_ambiguous`` otherwise).
 - A sentence that cites ``[t:<rule>]`` and states a verdict must state the one ``thesis.check``
-  stored for that rule and quarter: ``met``, ``broken`` or ``cannot be judged``
+  stored for that rule and quarter: ``met``, ``on watch``, ``broken`` or ``cannot be judged``
   (``verdict_mismatch``). Each cited rule has its verdict stated at least once
-  (``verdict_not_stated``); other sentences may cite the threshold alone.
+  (``verdict_not_stated``); other sentences may cite the threshold alone, and a conditional
+  sentence ("would", "if") claims no verdict.
+- The body states the code's case verdict with ``[t:case]``: ``intact``, ``pressured`` or
+  ``broken`` (``case_verdict_missing``).
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
@@ -39,7 +42,7 @@ from typing import Any, cast
 
 from kernel import facts
 from kernel.store import KernelStore
-from kernel.thesis import EX_ITEMS_BASIS, Rule, Thesis
+from kernel.thesis import CASE, EX_ITEMS_BASIS, Rule, Thesis
 
 GATE_VERSION = "gate-v4"  # v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
@@ -186,15 +189,26 @@ def _table_support(figure: Figure, cells_json: str, sentence: str) -> str | None
 
 _VERDICT_WORDS = {
     "met": re.compile(r"\bmet\b", re.IGNORECASE),
+    "watch": re.compile(r"\bon watch\b", re.IGNORECASE),
     "broken": re.compile(r"\bbroken\b", re.IGNORECASE),
     "cannot_judge": re.compile(r"\bcannot be judged\b", re.IGNORECASE),
 }
+_CASE_WORDS = {
+    "intact": re.compile(r"\bintact\b", re.IGNORECASE),
+    "pressured": re.compile(r"\bpressured\b", re.IGNORECASE),
+    "broken": re.compile(r"\bbroken\b", re.IGNORECASE),
+}
+# A conditional sentence ("a second quarter below 18% would make it broken") claims no verdict.
+_CONDITIONAL = re.compile(r"\b(would|could|if|unless|until)\b", re.IGNORECASE)
 
 
-def _stated_verdicts(sentence: str) -> set[str]:
+def _stated_verdicts(sentence: str, *, case: bool = False) -> set[str]:
     """The verdict words a sentence states ("not met" counts as its own claim)."""
-    stated = {name for name, word in _VERDICT_WORDS.items() if word.search(sentence)}
-    if re.search(r"\bnot met\b", sentence, re.IGNORECASE):
+    if _CONDITIONAL.search(_CITE.sub(" ", sentence)):
+        return set()
+    words = _CASE_WORDS if case else _VERDICT_WORDS
+    stated = {name for name, word in words.items() if word.search(sentence)}
+    if not case and re.search(r"\bnot met\b", sentence, re.IGNORECASE):
         stated.add("not_met")
     return stated
 
@@ -236,20 +250,24 @@ def check(
         if passage_id not in passage_rows:
             failures.append(GateFailure(f"[p:{passage_id}]", "", "unknown_citation"))
     for rule_id in rule_ids:
-        if rule_id.removesuffix(EX_ITEMS_BASIS) not in rules:
+        if rule_id.removesuffix(EX_ITEMS_BASIS) not in {*rules, CASE}:
             failures.append(GateFailure(f"[t:{rule_id}]", "", "unknown_citation"))
         excluded = rule_id + EX_ITEMS_BASIS
         if verdicts and excluded in verdicts and excluded not in rule_ids:
             failures.append(GateFailure(f"[t:{excluded}]", "", "ex_items_verdict_missing"))
+    if verdicts and CASE in verdicts and CASE not in rule_ids:
+        failures.append(GateFailure(f"[t:{CASE}]", "", f"case_verdict_missing: {verdicts[CASE]}"))
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
     stated_rules: set[str] = set()
     for sentence in _sentences(body):
         cites = _CITE.findall(sentence)
-        stated = _stated_verdicts(sentence)
         for kind, i in cites:
-            if kind != "t" or not verdicts or i not in verdicts or not stated:
+            if kind != "t" or not verdicts or i not in verdicts:
+                continue
+            stated = _stated_verdicts(sentence, case=i.removesuffix(EX_ITEMS_BASIS) == CASE)
+            if not stated:
                 continue  # a sentence may cite a threshold without stating a verdict
             if stated == {verdicts[i]}:
                 stated_rules.add(i)

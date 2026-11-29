@@ -53,7 +53,9 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 3. **Thesis check.** Code judges every break rule: run
    `python -m kernel thesis --db <db> --ticker <T> --period <end>` (the loop puts the same
    verdicts in its evidence). Each rule has a status, a reason and the cited quarters:
-   - `met`: the thesis line holds (the break condition did not hold for all its quarters)
+   - `met`: the thesis line holds (the break condition held in none of its quarters)
+   - `watch` (write "on watch"): some, not all, of a break rule's quarters breach (legacy
+     WARN), or a soft rule fired in all its quarters. Soft rules never break the case.
    - `broken`: the break condition held in every one of the rule's consecutive quarters
    - `cannot_judge`: no reported figure fits, a quarter is missing, or a rounded figure
      sits on the threshold
@@ -83,12 +85,14 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 - **What management said:** causes, guidance and claims, attributed. Mark a claim as
   management's claim. A product effect that management reports is not independent proof.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
-  quarter values and exactly one verdict word: `met`, `broken` or `cannot be judged`
+  quarter values and exactly one verdict word: `met`, `on watch`, `broken` or `cannot be judged`
   (with the reason). The gate refuses a sentence whose word differs from the code
   verdict. A rule judged on both bases gets one sentence for each: the reported figure
   with `[t:<rule_id>]` and the figure excluding the disclosed items with
-  `[t:<rule_id>@ex_items]`. Do not pick one basis. Then the verdict on the case: intact,
-  pressured or broken, with the reason.
+  `[t:<rule_id>@ex_items]`. Do not pick one basis. Then the case verdict code rolled up,
+  with `[t:case]` (and `[t:case@ex_items]` when present): `intact`, `pressured` or `broken`,
+  with the reason. A forward-looking sentence may cite a threshold with "would" or "if"
+  and no verdict word.
 - **What to verify next quarter:** for each item, the source document, the figure and
   the threshold that would change the verdict.
 

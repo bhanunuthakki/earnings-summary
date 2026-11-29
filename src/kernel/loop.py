@@ -31,7 +31,7 @@ from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passag
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@3"
+PROMPT_VERSION = "kernel-loop-readout@4"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -171,6 +171,7 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     for rule in owned:
         entry: dict[str, Any] = {
             "kpi": rule.kpi_name,
+            "soft": rule.soft,
             "comparator": rule.comparator,
             "threshold": rule.threshold,
             "unit": rule.unit,
@@ -181,12 +182,14 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
         if excluded is not None:  # the owner wants both bases stated
             entry["excluding_one_time_items"] = judged(excluded)
         rules.append(entry)
+    case = [judged(v) for v in verdicts.values() if v.rule_id.startswith(thesis.CASE)]
     return {
         "ticker": ticker,
         "period_end": period_end,
         "facts": rows,
         "passages": texts,
         "rules": rules,
+        "case": case,
         "sources": sources,
         "thesis_sha256": owner.sha256 if owner else None,
     }
@@ -203,7 +206,8 @@ def prompt(bundle: dict[str, Any]) -> str:
         "the cite tokens in that JSON. Every number must sit in a sentence with a cite whose "
         "value matches it at the precision you show. Each rule carries the verdict code already "
         "judged: report it, do not re-judge it. A rule with excluding_one_time_items has a second "
-        "verdict on figures excluding disclosed one-time items: state both. Return only the Markdown body.\n\n"
+        "verdict on figures excluding disclosed one-time items: state both. State the case verdict "
+        "with its [t:case] cite. Return only the Markdown body.\n\n"
         f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
     )
 

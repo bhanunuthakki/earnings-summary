@@ -41,6 +41,8 @@ class Rule:
     # The owner's ``metric_expression`` (for example ``{"operation": "ttm_fcf_margin"}``);
     # when present it decides the calculation, ahead of ``thesis_rules.json``.
     expression: dict[str, Any] | None = None
+    soft: bool = False  # a ``break_rules_soft`` watch signal: it never breaks the thesis
+    unported: str | None = None  # a soft predicate the kernel cannot evaluate yet
 
 
 @dataclass(frozen=True)
@@ -69,26 +71,72 @@ def get(ticker: str, root: Path = DEFAULT_ROOT) -> Thesis | None:
             if not isinstance(entry, dict):
                 continue
             item = cast(dict[str, Any], entry)
-            if "rule_id" not in item or not isinstance(item.get("threshold"), int | float):
+            soft = key == "break_rules_soft"
+            if "predicate" in item and soft:
+                rule = _soft_predicate(item)
+            elif "rule_id" in item and isinstance(item.get("threshold"), int | float):
+                rule = Rule(
+                    rule_id=str(item["rule_id"]),
+                    kpi_name=str(item.get("kpi_name", "")),
+                    comparator=str(item.get("comparator", "")),
+                    threshold=float(item["threshold"]),
+                    unit=str(item.get("unit", "")),
+                    consecutive_periods=int(item.get("consecutive_periods") or 1),
+                    narrative=str(item.get("narrative", "")),
+                    expression=cast(dict[str, Any], item["metric_expression"])
+                    if isinstance(item.get("metric_expression"), dict)
+                    else None,
+                    soft=soft,
+                )
+            else:
                 continue
-            rules[str(item["rule_id"])] = Rule(
-                rule_id=str(item["rule_id"]),
-                kpi_name=str(item.get("kpi_name", "")),
-                comparator=str(item.get("comparator", "")),
-                threshold=float(item["threshold"]),
-                unit=str(item.get("unit", "")),
-                consecutive_periods=int(item.get("consecutive_periods") or 1),
-                narrative=str(item.get("narrative", "")),
-                expression=cast(dict[str, Any], item["metric_expression"])
-                if isinstance(item.get("metric_expression"), dict)
-                else None,
-            )
+            if rule is not None:
+                rules[rule.rule_id] = rule
     return Thesis(ticker.upper(), hashlib.sha256(raw).hexdigest(), document, rules)
+
+
+def _soft_predicate(item: dict[str, Any]) -> Rule | None:
+    """A legacy soft rule (``{"name", "predicate": {"type", "params"}}``).
+
+    ``metric_threshold`` over a ``level`` is judged like a break rule; every other
+    predicate stays visible as ``cannot_judge`` until it is ported (legacy
+    src/compute/soft_rule_evaluator.py).
+    """
+    name = item.get("name") or item.get("rule_id")
+    predicate: object = item.get("predicate")
+    if not name or not isinstance(predicate, dict):
+        return None
+    shape = cast(dict[str, Any], predicate)
+    params_obj: object = shape.get("params")
+    params = cast(dict[str, Any], params_obj) if isinstance(params_obj, dict) else {}
+    expression_obj: object = params.get("expression")
+    expression = cast(dict[str, Any], expression_obj) if isinstance(expression_obj, dict) else {}
+    kind = str(shape.get("type", ""))
+    operation = str(expression.get("operation", "level"))
+    raw_threshold: object = params.get("threshold")
+    numeric = isinstance(raw_threshold, int | float) and not isinstance(raw_threshold, bool)
+    threshold = float(raw_threshold) if isinstance(raw_threshold, int | float) else 0.0
+    ported = kind == "metric_threshold" and operation == "level" and numeric
+    what = f"{kind}/{operation}" if kind == "metric_threshold" else kind
+    return Rule(
+        rule_id=str(name),
+        kpi_name=str(expression.get("name") or item.get("description") or name),
+        comparator=str(params.get("comparator", "")),
+        threshold=threshold,
+        unit=str(params.get("unit") or "percent"),
+        consecutive_periods=int(params.get("periods") or 1),
+        narrative=str(item.get("description") or item.get("narrative") or ""),
+        soft=True,
+        unported=None if ported else f"soft predicate {what} is not ported to the kernel yet",
+    )
 
 
 # --- thesis.check: rule verdicts judged in code -------------------------------------------
 
-STATUSES = ("met", "broken", "cannot_judge")  # met: the thesis line holds this quarter
+# met: the line holds. watch: legacy WARN (some, not all, quarters breach) or a fired soft
+# rule. broken: every quarter breaches a break rule. cannot_judge: legacy UNRESOLVED.
+STATUSES = ("met", "watch", "broken", "cannot_judge")
+CASE = "case"  # the holding-level rollup line in thesis_checks: intact, pressured or broken
 _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lt": lambda value, threshold: value < threshold,
     "gt": lambda value, threshold: value > threshold,
@@ -100,7 +148,8 @@ _COMPARE: dict[str, Callable[[float, float], bool]] = {
 # Legacy src/models/unit_convert.py: two families. Money and counts rescale by powers of
 # ten (kernel values are in units); proportions share a ratio base (pp reads as percent).
 _MAGNITUDE = {"actual": 1.0, "thousands": 1e3, "millions": 1e6, "billions": 1e9}
-_PROPORTION = {"ratio": 1.0, "percent": 0.01, "pp": 0.01, "bps": 0.0001}
+# ``percent_decel`` (KVYO) is a percent of growth slowdown, so it reads as percent.
+_PROPORTION = {"ratio": 1.0, "percent": 0.01, "percent_decel": 0.01, "pp": 0.01, "bps": 0.0001}
 
 
 def convert(value: float, value_unit: str | None, rule_unit: str) -> float | None:
@@ -248,6 +297,18 @@ def judge(
     ``require_adjacent_quarters`` holds by construction.
     """
     note = spec.get("note")
+    if rule.unported:
+        return Verdict(
+            rule.rule_id,
+            "cannot_judge",
+            f"not_ported: {rule.unported}",
+            period_end,
+            None,
+            None,
+            None,
+            "none",
+            note,
+        )
     if "cannot" in spec or not spec:
         reason = spec.get("cannot", "no mapping from this rule to a fact or formula")
         return Verdict(
@@ -307,11 +368,15 @@ def judge(
             return verdict("cannot_judge", "rounded_value_straddles_threshold", seen)
         breaches += 1 if compare(value, rule.threshold) else 0
         cursor = _previous(keys, cursor[0])
-    if breaches == periods:
-        return verdict("broken", f"{periods}_consecutive_quarters_breach", seen)
-    # Legacy WARN: some, not all, of the quarters breach. The thesis line still holds.
-    reason = "holds" if breaches == 0 else f"{breaches}_of_{len(seen)}_quarters_breach"
-    return verdict("met", reason, seen)
+    if breaches == periods:  # a soft rule only signals: legacy YELLOW, never a break
+        return verdict(
+            "watch" if rule.soft else "broken", f"{periods}_consecutive_quarters_breach", seen
+        )
+    if breaches == 0 or rule.soft:  # legacy soft GREEN unless every quarter breaches
+        return verdict(
+            "met", "holds" if breaches == 0 else f"{breaches}_of_{len(seen)}_quarters_breach", seen
+        )
+    return verdict("watch", f"{breaches}_of_{len(seen)}_quarters_breach", seen)  # legacy WARN
 
 
 def check(
@@ -336,9 +401,41 @@ def check(
         excluded = _excluding_items(store, ticker, rule, period_end, found, reported)
         if excluded is not None:
             verdicts.append(excluded)
+    verdicts += rollup(owner.rules, verdicts, period_end)
     if write:
         record(store, issuer_id, verdicts, owner.sha256)
     return verdicts
+
+
+def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str) -> list[Verdict]:
+    """The holding's case per basis, as legacy ``_rollup_with_soft``: a broken break rule
+    breaks it; a rule on watch, or a soft rule the data cannot judge, presses it; otherwise
+    it is intact. A soft rule the kernel has not ported is named, not counted."""
+    reported = {v.rule_id: v for v in verdicts if v.rule_id in rules}
+    excluded = {
+        v.rule_id.removesuffix(EX_ITEMS_BASIS): v
+        for v in verdicts
+        if v.rule_id.endswith(EX_ITEMS_BASIS)
+    }
+    bases = [("", reported)] + ([(EX_ITEMS_BASIS, {**reported, **excluded})] if excluded else [])
+    out: list[Verdict] = []
+    for suffix, chosen in bases:
+        broken = [rid for rid, v in chosen.items() if v.status == "broken"]
+        unported = [rid for rid, v in chosen.items() if v.reason.startswith("not_ported")]
+        pressing = [
+            rid
+            for rid, v in chosen.items()
+            if v.status == "watch"
+            or (rules[rid].soft and v.status == "cannot_judge" and rid not in unported)
+        ]
+        status = "broken" if broken else "pressured" if pressing else "intact"
+        named = broken or pressing
+        reason = f"{status}: {', '.join(named)}" if named else "intact: nothing broken or on watch"
+        soft_unported = [rid for rid in unported if rules[rid].soft]
+        if soft_unported:
+            reason += f"; soft rules not ported: {', '.join(soft_unported)}"
+        out.append(Verdict(CASE + suffix, status, reason, period_end, None, None, None, "rollup"))
+    return out
 
 
 def _excluding_items(

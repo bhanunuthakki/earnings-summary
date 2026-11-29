@@ -22,6 +22,7 @@
  "BKNG": {
   "bkng_room_nights_below_5": {"fact": "kpi:BKNG:room_nights_growth"},
   "bkng_gross_bookings_fxn_below_6": {"fact": "kpi:BKNG:gross_bookings_growth_cc"},
+  "bkng_gross_bookings_fxn_warning": {"fact": "kpi:BKNG:gross_bookings_growth_cc", "note": "soft rule"},
   "bkng_fcf_margin_below_30": {"calc": "fcf_margin@1"}
  },
  "GOOGL": {
