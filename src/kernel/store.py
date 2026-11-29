@@ -698,14 +698,25 @@ class KernelStore:
             (limit,),
         ).fetchall()
 
-    def alert_exists(self, issuer_id: int, kind: str, body: str) -> bool:
+    def alert_exists(self, issuer_id: int, kind: str, key: str) -> bool:
+        """An alert of this kind whose body starts with ``key`` (its stable first sentence)."""
         return (
             self.conn.execute(
-                "SELECT 1 FROM alerts WHERE issuer_id = ? AND kind = ? AND body = ? LIMIT 1",
-                (issuer_id, kind, body),
+                "SELECT 1 FROM alerts WHERE issuer_id = ? AND kind = ? AND substr(body, 1, ?) = ? "
+                "LIMIT 1",
+                (issuer_id, kind, len(key), key),
             ).fetchone()
             is not None
         )
+
+    def metric_labels(self, issuer_id: int, prefix: str) -> list[tuple[str, str]]:
+        """(key, label) of the issuer's own metrics whose key starts with ``prefix``."""
+        rows = self.conn.execute(
+            "SELECT key, label FROM metrics WHERE issuer_id = ? AND substr(key, 1, ?) = ? "
+            "ORDER BY key",
+            (issuer_id, len(prefix), prefix),
+        )
+        return [(str(r["key"]), str(r["label"])) for r in rows]
 
     def alerts(
         self, *, issuer_id: int | None = None, open_only: bool = True, limit: int = 200

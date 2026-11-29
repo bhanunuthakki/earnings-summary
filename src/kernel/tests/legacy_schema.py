@@ -47,6 +47,10 @@ CREATE TABLE etf_holdings (
     ticker TEXT, as_of_date TEXT, constituent_ticker TEXT, name TEXT, weight_pct REAL,
     shares_held REAL, market_value_usd REAL, sector TEXT, asset_class TEXT,
     rank_position INTEGER, source TEXT, fetched_at TEXT, country TEXT);
+CREATE TABLE disclosure_events (
+    id INTEGER PRIMARY KEY, ticker TEXT, event_type TEXT, fiscal_year INTEGER,
+    fiscal_period TEXT, subject TEXT, subject_label TEXT, evidence_quote TEXT, status TEXT,
+    thesis_materiality TEXT, thesis_materiality_rationale TEXT, created_at TEXT);
 """
 
 

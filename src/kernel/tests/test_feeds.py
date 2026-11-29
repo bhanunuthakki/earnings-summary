@@ -399,3 +399,164 @@ def test_etf_overlap_marks_a_partial_snapshot(store: KernelStore) -> None:
     assert (got["status"], got["matched_weight"], got["as_of"]) == ("partial", 0.05, "2026-05-31")
     assert [s["ticker"] for s in got["shared"]] == ["ACME"]
     assert etf.overlap(store, "AVUV")["status"] == "no_holdings"
+
+
+def _turn(pid: int, speaker: str, text: str, role: str | None = None) -> dict[str, Any]:
+    locator = json.dumps({"speaker_role": role} if role else {})
+    return {"id": pid, "speaker": speaker, "text": text, "locator_json": locator}
+
+
+def test_call_checks_find_analysts_answers_and_kpi_mentions() -> None:
+    call = [
+        _turn(1, "Operator", "Welcome. Our first question comes from Bob Ray with Firm A."),
+        _turn(2, "Jane Roe", "Revenue grew; take rate held at 3%."),
+        _turn(3, "Ann Lee", "Thanks, Jane."),
+        _turn(4, "Bob Ray", "How is demand?"),
+        _turn(5, "Jane Roe", "Demand is strong."),
+        _turn(6, "Ann Lee", "Margins are steady."),
+        _turn(7, "Operator", "Next question comes from Cy Dee with Firm B."),
+        _turn(8, "Cy Dee", "Thanks. On costs?"),
+        _turn(9, "Jane Roe", "Costs fell."),
+        _turn(10, "Ann Lee", "Opex is flat."),
+        _turn(11, "Cy Dee", "And capex?"),
+        _turn(12, "Jane Roe", "Capex rose."),
+    ]
+    assert sweep.analysts(call) == {"Bob Ray": 4, "Cy Dee": 8}
+    assert sweep.answers(call) == {  # executives: two or more answer turns, the top four
+        "Jane Roe": ("Demand is strong. Costs fell. Capex rose.", 5),
+        "Ann Lee": ("Margins are steady. Opex is flat.", 6),
+    }
+    titled = [
+        _turn(1, "Kim Su", "Question?", "analyst"),
+        _turn(2, "Jane Roe", "Answer.", "management"),
+    ]
+    assert sweep.analysts(titled) == {"Kim Su": 1}
+
+    assert sweep.kpi_phrases("GMV; take rate (net); Revenue [legacy 9]") == ["GMV", "take rate"]
+    assert sweep.mention(call, ["take rate"]) == 2
+    assert sweep.mention(call, ["GMV"]) is None
+
+
+def test_guidance_cadence_outlook_phrases_and_section_change() -> None:
+    assert sweep.cadence([1, 2, 3], 9) is None  # under four guided quarters
+    assert sweep.stopped(sweep.cadence([1, 2, 3, 4], 7))  # three silent, longest gap one
+    assert not sweep.stopped(sweep.cadence([1, 3, 5, 7], 9))  # its own two-quarter habit
+    assert not sweep.stopped(sweep.cadence([1, 2, 3, 4], 5))  # one quarter is not a stop
+
+    text = "Business Performance and Outlook. Recently Adopted Accounting Guidance applies."
+    assert sweep.outlooks(text) == {"Business Performance and Outlook"}
+
+    assert sweep.overlap("a b c d", "a b c e") == 3 / 5
+    assert sweep.bucket("2026-01-31") == sweep.bucket("2025-12-31") == "2025Q4"
+    rows = [
+        _turn(
+            7,
+            "",
+            "The same risk sentence stays here today. A wholly novel risk about tariffs appears now.",
+        )
+    ]
+    assert sweep.novel(rows, "The same risk sentence stays here today.") == (
+        "A wholly novel risk about tariffs appears now.",
+        7,
+    )
+
+
+def test_tone_shift_needs_the_surprise_control_and_flags_a_residual_move(
+    store: KernelStore,
+) -> None:
+    ends = ("2026-06-30", "2026-09-30")
+    store.begin()
+    issuer_id = store.ensure_issuer("ACME", list_type="portfolio")
+    observed: list[tuple[str, str, float, float]] = [
+        (f"T{i}", end, 2.0 * i + j, 0.01 * (2.0 * i + j))
+        for i in range(5)
+        for j, end in enumerate(ends)
+    ]
+    observed += [("ACME", ends[0], 1.0, 0.01), ("ACME", ends[1], 2.0, -0.6)]
+    for ticker, end, cut, score in observed:
+        scores = {"Jane Roe": {"score": score, "rationale": "Hedged answers.", "passage_id": 9}}
+        store.insert_one(
+            "runs",
+            {
+                "job": "tone",
+                "started_at": "2026-11-01",
+                "status": "ok",
+                "detail_json": json.dumps({"ticker": ticker, "period_end": end, "scores": scores}),
+            },
+        )
+        if ticker != "ACME" or end == ends[0]:
+            store.add_series(
+                [
+                    {
+                        "series_key": f"surprise:{ticker}:eps_pct:{end}",
+                        "ticker": ticker,
+                        "kind": "consensus",
+                        "observed_on": "2026-11-01",
+                        "period_end": end,
+                        "value": cut,
+                        "unit": "percent",
+                        "currency": None,
+                        "publisher": "yahoo_finance",
+                        "detail_json": None,
+                        "captured_at": "2026-11-01T00:00:00",
+                        "supersedes_id": None,
+                    }
+                ]
+            )
+    calls: dict[str, list[Any]] = {end: [] for end in ends}
+    assert sweep.tone_shift(store, issuer_id, "ACME", calls) == "no_surprise"
+    store.add_series(
+        [
+            {
+                "series_key": f"surprise:ACME:eps_pct:{ends[1]}",
+                "ticker": "ACME",
+                "kind": "consensus",
+                "observed_on": "2026-11-01",
+                "period_end": ends[1],
+                "value": 2.0,
+                "unit": "percent",
+                "currency": None,
+                "publisher": "yahoo_finance",
+                "detail_json": None,
+                "captured_at": "2026-11-01T00:00:00",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    assert sweep.tone_shift(store, issuer_id, "ACME", calls) == 1
+    assert sweep.tone_shift(store, issuer_id, "ACME", calls) == 0  # stored once
+    store.commit()
+    (alert,) = store.alerts()
+    assert str(alert["body"]).startswith("Jane Roe's answer tone on the 2026-09-30 call moved")
+    assert str(alert["body"]).endswith("[p:9]")
+    assert sweep.parse_tone('{"tone": {"Jane Roe": {"score": 3, "rationale": "x"}}}') == {
+        "Jane Roe": (1.0, "x")
+    }
+    assert sweep.parse_tone("not json") == {}
+
+
+def test_section_similarity_ranks_each_name_against_the_held_book(store: KernelStore) -> None:
+    store.begin()
+    words = " ".join(f"w{i}" for i in range(200))
+    rewritten = " ".join(f"n{i}" for i in range(150)) + ". " + words
+    for n, ticker in enumerate(["ACME", "BETA", "CORP", "DELT"]):
+        issuer_id = store.ensure_issuer(ticker, list_type="portfolio")
+        for end, text in [
+            ("2024-12-31", words),
+            ("2025-12-31", rewritten if n == 0 else f"{words} x{n}"),
+        ]:
+            doc = store.insert_one(
+                "documents",
+                {"issuer_id": issuer_id, "kind": "sec_annual_report", "period_end": end},
+            )
+            for part, item, body in [("I", "1A", words), ("II", "7", text)]:  # a 10-K layout
+                locator = json.dumps({"part": part, "item": item})
+                store.insert_one(
+                    "passages",
+                    {"document_id": doc, "kind": "section", "locator_json": locator, "text": body},
+                )
+    assert sweep.similarity(store) == {"ACME": 1}
+    assert sweep.similarity(store) == {"ACME": 0}  # stored once
+    store.commit()
+    (alert,) = store.alerts()
+    assert str(alert["body"]).startswith("The MD&A of the annual report for 2025-12-31 changed")

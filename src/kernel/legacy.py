@@ -552,3 +552,53 @@ def copy_series(store: KernelStore, legacy_db: Path) -> dict[str, int]:
         conn.close()
     ids = store.add_series(rows)
     return {"rows": len(rows), "series_ids": len(set(ids))}
+
+
+def copy_sweep(store: KernelStore, legacy_db: Path) -> dict[str, int]:
+    """The legacy disclosure changes the owner was shown, as dismissable alerts: rows not
+    dismissed that the thesis-materiality judge elevated (``restricts_measurement``, the only
+    rows the ticker page rendered), for held names. The other rows were never elevated; they
+    stay in the legacy archive. The sweep reruns its detectors on kernel sources."""
+    conn = open_legacy_read_only(legacy_db)
+    held = set(store.portfolio_tickers())
+    counts = {"elevated": 0, "held": 0, "copied": 0}
+    own = _own(store)
+    try:
+        for row in conn.execute(
+            "SELECT * FROM disclosure_events WHERE status != 'dismissed' "
+            "AND thesis_materiality = 'restricts_measurement' ORDER BY id"
+        ):
+            counts["elevated"] += 1
+            ticker = str(row["ticker"]).upper()
+            if ticker not in held:
+                continue
+            counts["held"] += 1
+            issuer_id = store.ensure_issuer(ticker)
+            kind = f"disclosure:{row['event_type']}"
+            key = (
+                f"Legacy disclosure change {row['id']} ({row['fiscal_period'] or ''} "
+                f"{row['fiscal_year'] or ''}): {row['subject_label'] or row['subject']}."
+            )
+            if store.alert_exists(issuer_id, kind, key):
+                continue
+            quote = " ".join(str(row["evidence_quote"] or "").split())[:400]
+            judged = row["thesis_materiality_rationale"] or ""
+            store.insert_one(
+                "alerts",
+                {
+                    "issuer_id": issuer_id,
+                    "kind": kind,
+                    "body": f'{key} Source text: "{quote}" Legacy judge: {judged}'.strip(),
+                    "created_at": _iso(row["created_at"]) or _stamp(),
+                },
+            )
+            counts["copied"] += 1
+    except Exception:
+        if own:
+            store.rollback()
+        raise
+    finally:
+        conn.close()
+    if own:
+        store.commit()
+    return counts

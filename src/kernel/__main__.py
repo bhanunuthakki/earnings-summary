@@ -262,7 +262,7 @@ def _command(argv: list[str] | None) -> int:
     )
     feed = commands.add_parser("feeds", help="one feed for some names: transcripts, insiders, ...")
     feed.add_argument(
-        "feed", choices=["transcripts", "insiders", "sweep", "factors", "factor", "etf"]
+        "feed", choices=["transcripts", "insiders", "sweep", "tone", "factors", "factor", "etf"]
     )
     feed.add_argument("--db", type=Path, required=True)
     feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
@@ -272,7 +272,7 @@ def _command(argv: list[str] | None) -> int:
     feed.add_argument("--loading", type=float, help="factor: the owner's loading, 0 to 1")
     feed.add_argument("--note", help="factor: the owner's reason")
     move_in = commands.add_parser("carry", help="one-time cutover copy from legacy (read-only)")
-    move_in.add_argument("what", choices=["kpis", "ask", "comments", "series"])
+    move_in.add_argument("what", choices=["kpis", "ask", "comments", "series", "sweep"])
     move_in.add_argument("--db", type=Path, required=True)
     move_in.add_argument("--legacy-db", type=Path, required=True, help="read-only")
     move_in.add_argument("--comments-dir", type=Path, help="comments: data/report_comments")
@@ -333,6 +333,11 @@ def _command(argv: list[str] | None) -> int:
             tracker=None
             if args.no_tracker
             else args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL,
+            tone_writer=None
+            if args.no_llm
+            else _llm_writer(
+                store, allow_api_key=args.allow_api_key, purpose="transcript_qa_judgment"
+            ),
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
@@ -669,11 +674,17 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
         if len(names) != 1 or args.factor is None or args.loading is None:
             raise ValueError("factor needs one --ticker, --factor and --loading")
         return {"id": factors.edit(store, names[0], args.factor, args.loading, args.note)}
-    if args.feed == "factors" and loop.protected(dt.datetime.now()):
+    if args.feed in {"factors", "tone"} and loop.protected(dt.datetime.now()):
         raise ValueError("protected LLM window (03:55-05:05 PT)")
     out: dict[str, Any] = {}
-    written = _llm_writer(store, purpose="business_factor_taxonomy")
+    written = _llm_writer(
+        store,
+        purpose="business_factor_taxonomy" if args.feed == "factors" else "transcript_qa_judgment",
+    )
     for ticker in names:
+        if args.feed == "tone":
+            out[ticker] = sweep.score_tone(store, ticker, lambda p, t=ticker: written(p, t))
+            continue
         if args.feed == "factors":
             out[ticker] = factors.refresh(
                 store, ticker, lambda p, t=ticker: written(p, t), root=args.root, model=llm.MODEL
@@ -690,6 +701,10 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
         store.commit()
     if args.feed == "factors":
         out["book"] = factors.book_vector(store)
+    if args.feed == "sweep":
+        store.begin()
+        out["book_similarity"] = sweep.similarity(store)
+        store.commit()
     return out
 
 
@@ -702,6 +717,8 @@ def _carry(store: KernelStore, args: argparse.Namespace) -> object:
         return legacy.copy_ask(store, args.legacy_db)
     if args.what == "series":
         return legacy.copy_series(store, args.legacy_db)
+    if args.what == "sweep":
+        return legacy.copy_sweep(store, args.legacy_db)
     if args.comments_dir is None:
         raise ValueError("comments needs --comments-dir")
     return legacy.copy_comments(store, args.comments_dir, args.legacy_db)

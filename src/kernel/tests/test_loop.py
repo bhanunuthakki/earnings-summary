@@ -145,7 +145,17 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert result["filings"] == {"ACME": ["acquired"]}
     assert result["transcripts"] == {"ACME": ["2026-09-30:roic:acquired"]}
     assert result["insiders"] == {"ACME": {"acquired": 0, "failed": 0}}
-    assert result["sweep"] == {"ACME": {"tags": 0, "speakers": 0, "items": 0}}
+    assert result["sweep"] == {
+        "ACME": {
+            "tags": 0,
+            "speakers": 0,
+            "topics": 0,
+            "guidance": 0,
+            "tone": 0,
+            "items": 0,
+        },
+        "book_similarity": {},
+    }
     assert [(r["status"], r["revisions"]) for r in result["readouts"]] == [("saved", 1)]
     assert "uncited_figure" in prompts[1] and "<evidence>" in prompts[0]
     assert "Jane Roe" in prompts[0]  # the call is evidence for the readout

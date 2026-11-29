@@ -123,11 +123,13 @@ Disposition: **wrapper change, no new task or cadence**. `src/kernel/schedule/ru
 no longer passes `--legacy-db`; `src/kernel/legacy_sync.py` is deleted. Each loop pass now
 finds its own transcripts (`src/kernel/transcripts.py`: issuer results feed or page, else an
 aggregator page), keeps SEC Form 4 filings (`src/kernel/insiders.py`) and runs the code-only
-disclosure sweep (`src/kernel/sweep.py`); none of these call an LLM. Two operator verbs are new:
-`python -m kernel feeds <transcripts|insiders|sweep|factors|factor|etf>` and the one-time
-cutover copies `python -m kernel carry <kpis|ask|comments|series> --legacy-db <db>`, which read
-the legacy database read-only. `feeds factors` is the only LLM path (one call per name whose
-inputs changed, refused in the protected windows); it is not scheduled. The reader shows open
+disclosure sweep (`src/kernel/sweep.py`). The sweep's tone score is the one scheduled LLM call:
+one per new call transcript, reused while the text is unchanged, skipped in the protected
+windows. Two operator verbs are new:
+`python -m kernel feeds <transcripts|insiders|sweep|tone|factors|factor|etf>` and the one-time
+cutover copies `python -m kernel carry <kpis|ask|comments|series|sweep> --legacy-db <db>`, which
+read the legacy database read-only. `feeds factors` and `feeds tone` call an LLM (refused in the
+protected windows); `feeds factors` is not scheduled. The reader shows open
 disclosure changes (dismiss is a same-origin POST), insider trades, factor loadings and ETF
 look-through. Tested by `src/kernel/tests/test_loop.py`, `test_feeds.py` and `test_carry.py`.
 

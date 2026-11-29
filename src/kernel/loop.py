@@ -6,7 +6,8 @@ One run, for every portfolio issuer:
    (third-party prices and consensus), ``acquire.sec_filings`` (earnings releases from SEC 8-K and 6-K filings, arriving at
    SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts), ``transcripts.sync``
    (the call transcript of each quarter with a release: issuer feed or page, else an
-   aggregator page), ``insiders.sync`` (SEC Form 4) and ``sweep.run`` (disclosure changes).
+   aggregator page), ``insiders.sync`` (SEC Form 4), ``sweep.score_tone`` (one LLM tone
+   score per new call, with the tone writer) and ``sweep.run`` (disclosure changes).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -362,6 +363,7 @@ def run_once(
     now: Callable[[], dt.datetime] = dt.datetime.now,
     sec: bool = True,
     tracker: str | None = None,
+    tone_writer: Writer | None = None,
 ) -> dict[str, Any]:
     """One loop pass. Each step commits on its own, so a failure keeps earlier work."""
     started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
@@ -376,6 +378,7 @@ def run_once(
         "market": None,
         "transcripts": {},
         "insiders": {},
+        "tone": {},
         "sweep": {},
         "sec": {},
         "filings": {},
@@ -406,8 +409,18 @@ def run_once(
                 f"{f.period_end}:{f.source}:{f.reason or f.status}" for f in found
             ]
             detail["insiders"][ticker] = insiders.sync(store, ticker, since=since)
-            detail["sweep"][ticker] = sweep.run(store, ticker)
             store.commit()
+            if tone_writer is not None and not protected(now()):  # outside a transaction
+                detail["tone"][ticker] = sweep.score_tone(
+                    store, ticker, lambda asked, t=ticker, w=tone_writer: w(asked, t)
+                )
+            store.begin()
+            try:
+                detail["sweep"][ticker] = sweep.run(store, ticker)
+                store.commit()
+            except Exception as error:  # a detector fault must not stop the readouts
+                store.rollback()
+                detail["sweep"][ticker] = f"failed: {type(error).__name__}: {str(error)[:200]}"
         for period_end in due_periods(store, ticker, since):
             if writer is None:
                 continue
@@ -433,6 +446,10 @@ def run_once(
             detail["prebriefs"].append(
                 prebrief_step(store, ticker, writer, now().date(), model, sec)
             )
+    if sec:  # ranked across the book, so after every issuer's reports are in
+        store.begin()
+        detail["sweep"]["book_similarity"] = sweep.similarity(store)
+        store.commit()
     status = (
         "failed"
         if any(

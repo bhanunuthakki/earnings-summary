@@ -179,3 +179,30 @@ def test_ask_comments_and_series_copy_once(
         "digital ad spend": (0.7, "legacy:segment_derived"),
         "rates/duration": (0.3, "owner"),
     }
+
+
+def test_only_elevated_legacy_disclosure_changes_of_held_names_become_alerts(
+    store: KernelStore, legacy_db: Path
+) -> None:
+    conn = legacy_schema.create(legacy_db.with_name("sweep.db"))
+    conn.executemany(
+        "INSERT INTO disclosure_events VALUES (?, ?, ?, 2025, 'FY', 's', ?, 'Old text.', ?, ?, "
+        "'Restricts the margin rule.', '2026-07-25 21:15:39')",
+        [
+            (1, "ACME", "item_removed", "Item 1C removed", "new", "restricts_measurement"),
+            (2, "ACME", "item_reworded", "Item 7 reworded", "new", "not_material"),
+            (3, "ACME", "item_added", "Item 9 added", "dismissed", "restricts_measurement"),
+            (4, "ZZZ", "item_removed", "Item 2 removed", "new", "restricts_measurement"),
+        ],
+    )
+    conn.commit()
+    conn.close()
+    store.begin()
+    store.ensure_issuer("ACME", list_type="portfolio")
+    store.commit()
+    source = legacy_db.with_name("sweep.db")
+    assert legacy.copy_sweep(store, source) == {"elevated": 2, "held": 1, "copied": 1}
+    assert legacy.copy_sweep(store, source)["copied"] == 0
+    (alert,) = store.alerts()
+    assert alert["kind"] == "disclosure:item_removed"
+    assert str(alert["body"]).startswith("Legacy disclosure change 1 (FY 2025): Item 1C removed.")
