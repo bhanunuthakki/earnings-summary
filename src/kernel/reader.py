@@ -785,11 +785,46 @@ def _lever_rows(levers: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _editor(ticker: str, inputs: dict[str, Any], *, open_: bool = False) -> str:
+    fields = "".join(
+        f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
+        for k, v in sorted(inputs.items())
+        if isinstance(v, (int, float, str)) and not isinstance(v, bool)
+    )
+    return (
+        f"<details{' open' if open_ else ''}><summary class='k-label'>Edit inputs</summary><form method='post' action='/dcf/{quote(ticker)}'>"
+        f"{_table(['Input', 'Value'], [fields])}"
+        "<button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
+        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form></details>"
+    )
+
+
+def _seed_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None) -> str:
+    """No run yet: a seeded FCFF preview (nothing saved) and the editor that starts one."""
+    try:
+        shown = preview or dcf.new(store, ticker, on=dt.date.today().isoformat(), preview=True)
+    except dcf.DcfError as error:
+        return _empty(f"No DCF stored. {error}")
+    seeded = cast(dict[str, Any], shown)
+    source = cast(dict[str, Any], seeded.get("source") or {})
+    head = (
+        f"No DCF stored. Preview of a new FCFF run (not saved), seeded from the "
+        f"{source.get('facts_period_end')} reported facts and the stored price. Assumed inputs, "
+        f"to check before saving: {', '.join(cast(list[str], source.get('assumed') or []))}."
+    )
+    scen = cast(dict[str, Any], seeded.get("scenarios") or {})
+    return (
+        f"<div class='prose'>{markdown(head)}</div>"
+        + _table(["Scenario", "Per share"], _scenario_rows(scen))
+        + _editor(ticker, cast(dict[str, Any], seeded.get("inputs") or {}), open_=True)
+    )
+
+
 def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = None) -> str:
     """The latest dated DCF and its editor: change yellow inputs, preview, then save a run."""
     row = dcf.latest(store, ticker)
     if row is None:
-        return _empty("No DCF stored (no portable inputs).")
+        return _seed_panel(store, ticker, preview)
     detail = json.loads(row["detail_json"] or "{}")
     source = preview if preview is not None else detail  # a preview keeps the edited inputs
     inputs = cast(dict[str, Any], source.get("inputs") or {})
@@ -805,17 +840,7 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
                 [*_scenario_rows(out)],
             ),
         )
-    fields = "".join(
-        f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
-        for k, v in sorted(inputs.items())
-        if isinstance(v, (int, float, str)) and not isinstance(v, bool)
-    )
-    editor = (
-        f"<details><summary class='k-label'>Edit inputs</summary><form method='post' action='/dcf/{quote(ticker)}'>"
-        f"{_table(['Input', 'Value'], [fields])}"
-        "<button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
-        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form></details>"
-    )
+    editor = _editor(ticker, inputs)
     head = (
         f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
         f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
@@ -1362,16 +1387,21 @@ def make_handler(
                 elif len(path) == 2 and path[0] == "dcf":
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
                     base = dcf.latest(store, path[1].upper())
+                    today = dt.date.today().isoformat()
                     loaded: object = json.loads(base["detail_json"] or "{}") if base else {}
                     stored = (
                         cast(dict[str, object], loaded).get("inputs")
                         if isinstance(loaded, dict)
                         else None
                     )
-                    known = cast(dict[str, object], stored) if isinstance(stored, dict) else {}
+                    known = (
+                        cast(dict[str, object], stored)
+                        if isinstance(stored, dict)
+                        else dict(dcf.seed(store, path[1].upper(), on=today)[0])
+                    )
                     changes = {k: v for k, v in changes.items() if str(known.get(k)) != v}
                     preview = form.get("action") != "save"
-                    done = dcf.edit(
+                    done = (dcf.edit if base else dcf.new)(
                         store,
                         path[1].upper(),
                         changes,
