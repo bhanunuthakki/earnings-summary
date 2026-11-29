@@ -69,14 +69,14 @@ currency, unit/scale, scope, accounting basis, precision, and actual versus
 guidance/consensus/assumption status in the model context. Derived values need
 their operands, compatible definitions and reproducible calculation.
 
-If the required corpus is insufficient, flag the missing evidence early. Before
-new collection or a response with lower coverage, obtain the owner's agreement
-to the exact source classes, period window, expected effort and output limits.
-An existing approval covering those facts is sufficient; do not ask repeatedly.
+If the required corpus is insufficient, state the gap and continue with the
+supported analysis; mark each missing value unavailable. Routine intake inside
+the coverage target in `AGENTS.md` needs no new approval. Ask the owner first
+only for metered spend or for collection beyond that target.
 Use the authorized native intake routes. Do not turn a request for one year of
 earnings and forward estimates into an unapproved full-history ingestion.
-Unattended work defers or returns an explicit missing-evidence result when it
-cannot obtain that decision; it does not invent consent.
+Unattended work continues the same way and never invents consent for metered
+spend.
 
 Bounded research reduces the population to verify, not factual fidelity. A
 source-checked ad hoc assessment may be useful without recurring-series admission

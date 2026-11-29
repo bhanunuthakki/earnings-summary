@@ -4,14 +4,6 @@
 
 <!-- One or two lines: what this changes and the reason. -->
 
-## Operations & Governance impact
-
-<!-- Select exactly one for changes that can affect operations, data governance, or operator actions. Add the reason/evidence inline. -->
-
-- [ ] None — reason:
-- [ ] Existing dynamic projection remains truthful — evidence:
-- [ ] Surface/registry/freshness/action contract updated — evidence:
-
 ## Frontend / visual check (delete if this PR renders nothing)
 
 Follow `src/ui/skills/counterread-design/SKILL.md` and `directives/design_language.md`:
