@@ -29,6 +29,8 @@ KINDS = (
     "intent",
     "position",
     "thesis_change",
+    "tenet",  # tenets.py: an investing tenet, current or proposed
+    "prediction",  # predictions.py: a falsifiable prediction judged after its date
 )
 STATUSES = ("open", "resolved", "superseded", "archived")
 ACTIONS = ("archive", "unarchive", "resolve", "reclassify", "set_ticker", "supersede")
