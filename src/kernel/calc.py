@@ -10,7 +10,7 @@ import datetime as dt
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from kernel import facts
@@ -18,8 +18,6 @@ from kernel.facts import ResolvedFact
 from kernel.store import KernelStore
 
 EXTRACTOR = "kernel.calc"
-LEGACY_TOLERANCE = 0.005
-
 Series = Mapping[tuple[str, str | None], ResolvedFact]
 Inputs = list[tuple[str, ResolvedFact]]
 
@@ -239,14 +237,8 @@ FORMULAS: dict[str, Formula] = {
     ),
 }
 
+
 # Legacy metrics whose writer stored a calculation without its inputs.
-LEGACY_DERIVED: dict[str, str] = {
-    "ROE": "roe_ttm@1",
-    "Revenue YoY Growth Deceleration (YoY of YoY growth rate)": "revenue_growth_decel@1",
-    "Risk-adjusted NIM YoY change (bps)": "risk_adjusted_nim_change_bps@1",
-}
-
-
 def series(
     store: KernelStore, ticker: str, metric: str
 ) -> dict[tuple[str, str | None], ResolvedFact]:
@@ -312,67 +304,6 @@ def derived_row(
         "supersedes_id": supersedes_id,
         "legacy_ref": None,
     }
-
-
-@dataclass
-class RederiveReport:
-    replaced: dict[str, int] = field(default_factory=dict[str, int])
-    agree_with_legacy: int = 0
-    differ_from_legacy: int = 0
-    not_derived: dict[str, int] = field(default_factory=dict[str, int])
-    replaced_by_issuer: dict[str, int] = field(default_factory=dict[str, int])
-
-    def to_json(self) -> dict[str, Any]:
-        return {
-            "replaced": dict(sorted(self.replaced.items())),
-            "agree_with_legacy": self.agree_with_legacy,
-            "differ_from_legacy": self.differ_from_legacy,
-            "not_derived": dict(sorted(self.not_derived.items())),
-        }
-
-
-def rederive_legacy(store: KernelStore) -> RederiveReport:
-    """Replace lineage-less legacy calculations with derived facts that name their inputs.
-
-    Runs inside the caller's transaction. A legacy row is replaced only when every input
-    resolves to an admitted fact; otherwise it stays a candidate and is counted.
-    """
-    report = RederiveReport()
-    cache: dict[tuple[str, str], dict[tuple[str, str | None], ResolvedFact]] = {}
-    rows: list[dict[str, Any]] = []
-    replaced_ids: list[int] = []
-    for target in store.facts_with_reason("missing_derivation_inputs"):
-        formula_id = LEGACY_DERIVED.get(str(target["metric_label"]))
-        if formula_id is None:
-            key = "no_registered_formula"
-            report.not_derived[key] = report.not_derived.get(key, 0) + 1
-            continue
-        ticker = str(target["ticker"])
-        inputs: list[Series] = []
-        for metric in FORMULAS[formula_id].inputs:
-            if (ticker, metric) not in cache:
-                cache[ticker, metric] = series(store, ticker, metric)
-            inputs.append(cache[ticker, metric])
-        period_end = facts.iso_date(target["period_end"]) or ""
-        outcome = run(formula_id, inputs, period_end, target["period_type"])
-        if isinstance(outcome, Failure):
-            key = f"{formula_id}:{outcome.reason}"
-            report.not_derived[key] = report.not_derived.get(key, 0) + 1
-            continue
-        legacy_value = target["value"]
-        if legacy_value is not None and abs(outcome.value - legacy_value) <= max(
-            0.05, abs(legacy_value) * LEGACY_TOLERANCE
-        ):
-            report.agree_with_legacy += 1
-        else:
-            report.differ_from_legacy += 1
-        rows.append(derived_row(outcome, target, supersedes_id=int(target["id"])))
-        replaced_ids.append(int(target["id"]))
-        report.replaced[formula_id] = report.replaced.get(formula_id, 0) + 1
-        report.replaced_by_issuer[ticker] = report.replaced_by_issuer.get(ticker, 0) + 1
-    store.insert_rows("facts", rows)
-    store.mark_superseded(replaced_ids)
-    return report
 
 
 def derive(

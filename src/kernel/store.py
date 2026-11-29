@@ -98,27 +98,6 @@ class KernelStore:
     def rollback(self) -> None:
         self.conn.rollback()
 
-    def table_counts(self) -> dict[str, int]:
-        tables = [
-            str(row[0])
-            for row in self.conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table' "
-                "AND name NOT LIKE 'sqlite_%' AND name NOT LIKE 'passages_fts%' ORDER BY name"
-            )
-        ]
-        return {
-            table: int(self.conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])
-            for table in tables
-        }
-
-    def facts_by_status(self) -> dict[str, int]:
-        return {
-            str(status): int(count)
-            for status, count in self.conn.execute(
-                "SELECT status, COUNT(*) FROM facts GROUP BY status ORDER BY status"
-            )
-        }
-
     def check(self) -> list[str]:
         """Return integrity and foreign-key problems; an empty list means clean."""
         problems = [
@@ -163,28 +142,6 @@ class KernelStore:
             "AND fact.status = 'admitted' ORDER BY fact.id",
             (issuer_id, *metric_keys),
         ).fetchall()
-
-    def facts_with_reason(self, reason_code: str) -> list[sqlite3.Row]:
-        return self.conn.execute(
-            "SELECT fact.*, metric.label AS metric_label, issuer.ticker AS ticker "
-            "FROM facts AS fact JOIN metrics AS metric ON metric.key = fact.metric_key "
-            "JOIN issuers AS issuer ON issuer.id = fact.issuer_id "
-            "WHERE fact.reason_code = ? AND fact.status = 'candidate' ORDER BY fact.id",
-            (reason_code,),
-        ).fetchall()
-
-    def mark_superseded(self, fact_ids: Sequence[int]) -> int:
-        """Set the status of replaced facts. Values stay untouched (the trigger enforces it)."""
-        count = 0
-        for start in range(0, len(fact_ids), 500):
-            chunk = list(fact_ids[start : start + 500])
-            marks = ", ".join("?" for _ in chunk)
-            cursor = self.conn.execute(
-                f"UPDATE facts SET status = 'superseded' WHERE id IN ({marks})",  # nosec B608
-                chunk,
-            )
-            count += cursor.rowcount
-        return count
 
     def index_passages(self, document_id: int | None = None) -> int:
         """Add passages to the search index: all of them, or one document's."""

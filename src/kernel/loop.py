@@ -4,7 +4,7 @@ One run, for every portfolio issuer:
 
 1. ``acquire.sec_filings`` (earnings releases from SEC 8-K and 6-K filings, arriving at
    SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts) and
-   ``legacy_import.sync_recent`` (transcripts only: the kernel fetches an issuer transcript
+   ``legacy_sync.sync_recent`` (transcripts only: the kernel fetches an issuer transcript
    URL itself and copies aggregator transcript text).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
@@ -27,7 +27,7 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from kernel import acquire, artifacts, calc, extract, facts, legacy_import, passages, thesis
+from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passages, thesis
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
@@ -310,7 +310,7 @@ def run_once(
     blobs = acquire.blobs_dir(db)
     if legacy_db is not None:
         store.begin()
-        synced = legacy_import.sync_recent(legacy_db, store, since=since)
+        synced = legacy_sync.sync_recent(legacy_db, store, since=since)
         store.commit()
         detail["sync"] = {
             "issuers": synced.issuers,

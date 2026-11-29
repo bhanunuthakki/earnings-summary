@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import re
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -197,45 +199,6 @@ def test_formulas_name_their_inputs(store: KernelStore) -> None:
     )
 
 
-def test_rederive_replaces_lineage_less_legacy_calculations(store: KernelStore) -> None:
-    lineage_less: dict[str, Any] = {
-        "status": "candidate",
-        "reason_code": "missing_derivation_inputs",
-        "kind": "derived",
-        "document_id": None,
-        "extractor": "kpi_transform_derived",
-        "unit": "percent",
-    }
-    store.insert_rows(
-        "facts",
-        [
-            *_quarters("kpi:1", {"2025-09-30": 20.0, "2026-09-30": 25.0}, 30),
-            _fact(40, metric_key="kpi:2", value=-25.0, legacy_ref="kpi_facts:40", **lineage_less),
-            _fact(41, metric_key="kpi:3", value=9.0, legacy_ref="kpi_facts:41", **lineage_less),
-        ],
-    )
-    report = calc.rederive_legacy(store)
-    assert report.to_json() == {
-        "replaced": {"revenue_growth_decel@1": 1},
-        "agree_with_legacy": 1,
-        "differ_from_legacy": 0,
-        "not_derived": {"roe_ttm@1:no_equity": 1},
-    }
-    (row,) = store.conn.execute("SELECT * FROM facts WHERE supersedes_id = 40").fetchall()
-    assert (row["status"], row["kind"], row["formula_id"], row["extractor"]) == (
-        "admitted",
-        "derived",
-        "revenue_growth_decel@1",
-        "kernel.calc",
-    )
-    assert [item["fact_id"] for item in json.loads(row["inputs_json"])["inputs"]] == [31, 30]
-    status = dict(
-        store.conn.execute("SELECT id, status FROM facts WHERE id IN (40, 41)").fetchall()
-    )
-    assert status == {40: "superseded", 41: "candidate"}
-    assert facts.get(store, "ACME", ["kpi:2"]).facts[0].fact_id == row["id"]
-
-
 def test_passage_search_quotes_user_text(store: KernelStore) -> None:
     turn: dict[str, Any] = {"document_id": 4, "kind": "transcript_turn", "cells_json": None}
     store.insert_rows(
@@ -418,3 +381,37 @@ def test_cli_save_uses_the_thesis_and_reuses_unchanged_inputs(
     assert main(args) == 0
     rows = store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
     assert rows == 1
+
+
+def test_facts_are_append_only(store: KernelStore, tmp_path: Path) -> None:
+    store.insert_rows("facts", [_fact(9)])
+    store.commit()
+    conn = sqlite3.connect(tmp_path / "k.db")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        conn.execute("UPDATE facts SET value = 1 WHERE id = 9")
+    with pytest.raises(sqlite3.IntegrityError, match="append-only"):
+        conn.execute("DELETE FROM facts WHERE id = 9")
+    conn.execute("UPDATE facts SET status = 'rejected' WHERE id = 9")
+    conn.close()
+
+
+def test_store_refuses_existing_file_and_unknown_columns(tmp_path: Path) -> None:
+    path = tmp_path / "other.db"
+    kernel = KernelStore.create(path)
+    with pytest.raises(KeyError, match="unknown columns"):
+        kernel.insert_rows("issuers", [{"ticker": "X", "nope": 1}])
+    kernel.close()
+    with pytest.raises(FileExistsError):
+        KernelStore.create(path)
+
+
+def test_only_the_store_and_legacy_sync_run_sql() -> None:
+    kernel_src = Path(artifacts.__file__).parent
+    offenders = [
+        path.name
+        for path in kernel_src.glob("*.py")
+        # host_remote.py reads the legacy production database on the host, read-only.
+        if path.name not in {"store.py", "legacy_sync.py", "host_remote.py"}
+        and re.search(r"\.execute(many|script)?\(", path.read_text())
+    ]
+    assert offenders == []

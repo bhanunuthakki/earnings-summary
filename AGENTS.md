@@ -17,7 +17,7 @@ unless the owner explicitly changes them.
 
 The application is being rebuilt as a small kernel in `src/kernel/`: one append-only fact
 table, about 20 tables, and typed tools that skills call. The kernel is built beside the
-legacy system and filled from it by a read-only importer (`python -m kernel import`). It runs
+legacy system and acquires its own sources (SEC filings and issuer documents). It runs
 in shadow through the Q4 2026 earnings season. Then it takes over, and legacy code is deleted
 directory by directory.
 
@@ -26,7 +26,7 @@ directory by directory.
   earnings loop running.
 - New capability goes into `src/kernel/` or into a skill over kernel tools.
 - Only `src/kernel/store.py` runs SQL against the kernel database.
-  `src/kernel/legacy_import.py` reads the legacy database read-only. Kernel facts are never
+  `src/kernel/legacy_sync.py` reads recent legacy transcripts read-only. Kernel facts are never
   updated in place or deleted. A correction is a superseding row.
 
 ## Investing task routing
