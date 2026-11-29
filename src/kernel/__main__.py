@@ -95,7 +95,7 @@ def _command(argv: list[str] | None) -> int:
     compute = commands.add_parser("calc", help="derive and store a registered formula")
     compute.add_argument("--db", type=Path, required=True)
     compute.add_argument("--ticker", required=True)
-    compute.add_argument("--formula", action="append", required=True, choices=sorted(calc.FORMULAS))
+    compute.add_argument("--formula", action="append", required=True)
     compute.add_argument("--period", required=True)
     compute.add_argument("--period-type", required=True)
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")

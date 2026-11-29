@@ -158,3 +158,44 @@ def test_derived_quarter_from_year_to_date_across_releases(tmp_path: Path) -> No
     quarter = found.one("fin:net_cash_from_operating", "2026-09-30", "Q3")
     assert quarter is not None and quarter.value == 30.0 and quarter.kind == "derived"
     store.close()
+
+
+def test_text_header_with_quarter_and_year_spans() -> None:
+    text = (
+        "Consolidated Statements of Operations (In millions) Three Months Ended December 31, "
+        "Year Ended December 31, 2026 2025 2026 2025 Total revenues 6,349 5,471 26,917 23,739 "
+        "Net income 1,000 900 5,000 4,000"
+    )
+    (table,) = tables.text_tables(text, fye_month=12)
+    revenue = [c for c in table.cells if c.label == "Total revenues"]
+    assert [(c.months, c.period_end, c.value) for c in revenue] == [
+        (3, "2026-12-31", 6349.0),
+        (3, "2025-12-31", 5471.0),
+        (12, "2026-12-31", 26917.0),
+        (12, "2025-12-31", 23739.0),
+    ]
+
+
+def test_unscaled_table_with_a_clashing_row_reads_no_money() -> None:
+    stated = tables.text_tables(
+        "(In millions) Three Months Ended June 30, 2025 2024 Total revenues 6,798 5,862 "
+        "Net income 1,000 900",
+        fye_month=12,
+    )
+    stat = tables.text_tables(
+        "Statistics 2Q25 1Q25 Total revenues 6.8 4.8 Net income 1,000 333", fye_month=12
+    )
+    assert release.table_scales([*stated, *stat])[1] is None
+
+
+def test_a_table_a_thousandfold_off_is_not_read() -> None:
+    statement = tables.text_tables(
+        "(In millions) Three Months Ended June 30, 2025 2024 Total revenues 6,798 5,862 "
+        "Net income 1,000 900",
+        fye_month=12,
+    )
+    stats = tables.text_tables(
+        "Room nights (in millions) 2Q24 2Q25 Total Revenues 5.9 6.8 Room Nights 287 309",
+        fye_month=12,
+    )
+    assert release.table_scales([*statement, *stats]) == [1e6, None]

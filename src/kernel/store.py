@@ -461,5 +461,22 @@ class KernelStore:
         ).fetchone()
         return dict(row) if row else None
 
+    def latest_thesis_check(
+        self, issuer_id: int, line_key: str, period_end: str
+    ) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM thesis_checks WHERE issuer_id = ? AND line_key = ? AND period_end = ? "
+            "ORDER BY id DESC LIMIT 1",
+            (issuer_id, line_key, period_end),
+        ).fetchone()
+
+    def thesis_checks(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
+        """The latest verdict per rule for one quarter."""
+        return self.conn.execute(
+            "SELECT * FROM thesis_checks WHERE id IN (SELECT MAX(id) FROM thesis_checks "
+            "WHERE issuer_id = ? AND period_end = ? GROUP BY line_key) ORDER BY line_key",
+            (issuer_id, period_end),
+        ).fetchall()
+
     def close(self) -> None:
         self.conn.close()

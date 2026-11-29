@@ -31,7 +31,7 @@ from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passag
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@1"
+PROMPT_VERSION = "kernel-loop-readout@2"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -146,18 +146,34 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
                 }
             )
     owner = thesis.get(ticker)
-    rule_list: list[thesis.Rule] = list(owner.rules.values()) if owner else []
-    rules = [
-        {
-            "cite": f"[t:{r.rule_id}]",
-            "kpi": r.kpi_name,
-            "comparator": r.comparator,
-            "threshold": r.threshold,
-            "unit": r.unit,
-            "periods": r.consecutive_periods,
-        }
-        for r in rule_list
-    ]
+    verdicts = {v.rule_id: v for v in thesis.check(store, ticker, period_end, owner)}
+    rules: list[dict[str, Any]] = []
+    owned: list[thesis.Rule] = list(owner.rules.values()) if owner else []
+    for rule in owned:
+        verdict = verdicts[rule.rule_id]
+        rules.append(
+            {
+                "cite": f"[t:{rule.rule_id}]",
+                "kpi": rule.kpi_name,
+                "comparator": rule.comparator,
+                "threshold": rule.threshold,
+                "unit": rule.unit,
+                "periods": rule.consecutive_periods,
+                "verdict": verdict.status,
+                "reason": verdict.reason,
+                "note": verdict.note,
+                "quarters": [
+                    {
+                        "cite": f"[f:{fact_id}]",
+                        "period_end": end,
+                        "period_type": kind,
+                        "value": round(value, 4),
+                        "unit": verdict.unit,
+                    }
+                    for end, kind, value, fact_id in verdict.quarters
+                ],
+            }
+        )
     return {
         "ticker": ticker,
         "period_end": period_end,
@@ -178,8 +194,8 @@ def prompt(bundle: dict[str, Any]) -> str:
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
         "the cite tokens in that JSON. Every number must sit in a sentence with a cite whose "
-        "value matches it at the precision you show. A rule you cannot judge from this "
-        "evidence is 'cannot be judged here'. Return only the Markdown body.\n\n"
+        "value matches it at the precision you show. Each rule carries the verdict code already "
+        "judged: report it, do not re-judge it. Return only the Markdown body.\n\n"
         f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
     )
 

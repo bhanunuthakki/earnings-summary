@@ -169,28 +169,56 @@ def _key(cell: Cell) -> tuple[str, str | None, int | None, float]:
 
 def table_scales(tables: Sequence[Table]) -> list[float | None]:
     """Each table's money scale. A table that states none takes the scale of a stated table
-    in the same release that holds the same row and figure ("Total revenues 8,893"); with
-    no such row its money cells are not read, since "8.9" may be billions."""
-    stated = {
-        _key(cell): cell.scale
-        for table in tables
-        for cell in table.cells
-        if cell.scale != 1.0 and not cell.percent
-    }
+    in the same release that holds the same row and figure ("Total revenues 8,893"), unless
+    another shared row differs ("Total revenues 6.8" in billions against 6,798 in millions).
+    Otherwise its money cells are not read, since "8.9" may be billions."""
+    stated: dict[tuple[str, str | None, int | None, float], float] = {}
+    shown: dict[tuple[str, str | None, int | None], set[float]] = {}
+    for table in tables:
+        for cell in table.cells:
+            if cell.scale != 1.0 and not cell.percent:
+                stated[_key(cell)] = cell.scale
+                shown.setdefault(_key(cell)[:3], set()).add(_key(cell)[3])
     out: list[float | None] = []
     for table in tables:
         if table.scale != 1.0:
             out.append(table.scale)
             continue
-        found = [stated[_key(c)] for c in table.cells if not c.percent and _key(c) in stated]
-        out.append(found[0] if found else None)
+        money = [c for c in table.cells if not c.percent]
+        found = [stated[_key(c)] for c in money if _key(c) in stated]
+        clash = any(_key(c)[:3] in shown and _key(c) not in stated for c in money)
+        out.append(found[0] if found and not clash else None)
+    return _drop_thousandfold(tables, out)
+
+
+def _drop_thousandfold(tables: Sequence[Table], scales: list[float | None]) -> list[float | None]:
+    """Two tables that show one row a thousandfold apart disagree on scale ("6.8" billions
+    read as millions against "6,798" millions); the one showing the smaller figure is not read."""
+    seen: dict[tuple[str, str | None, int | None], tuple[int, float, float]] = {}
+    out = list(scales)
+    for index, (table, scale) in enumerate(zip(tables, scales, strict=True)):
+        if scale is None:
+            continue
+        for cell in table.cells:
+            if cell.percent or not cell.value or (cell.scale == 1.0 and scale == 1.0):
+                continue
+            key = _key(cell)[:3]
+            other = seen.get(key)
+            if other is None:
+                seen[key] = (index, cell.value, cell.value * scale)
+                continue
+            ratio = abs(cell.value * scale / other[2]) if other[2] else 0.0
+            if 900 <= ratio <= 1100 or (ratio and 900 <= 1 / ratio <= 1100):
+                out[index if abs(cell.value) < abs(other[1]) else other[0]] = None
     return out
 
 
 def _money_scale(cell: Cell, table_scale: float | None) -> float | None:
-    if cell.scale != 1.0 or cell.percent or PER_SHARE.search(cell.label):
+    if cell.percent or PER_SHARE.search(cell.label):
         return cell.scale
-    return table_scale
+    if table_scale is None:
+        return None  # the table's scale is unknown or contradicted: read no money from it
+    return cell.scale if cell.scale != 1.0 else table_scale
 
 
 def facts_from_tables(

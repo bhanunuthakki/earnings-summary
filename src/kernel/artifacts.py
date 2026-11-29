@@ -10,6 +10,11 @@ Rules (spec P2, with one tightening):
   passage matches when the same number appears in its text.
 - Tightening: an ``Inference:`` label marks a claim as the analyst's, but a number inside
   it still needs a citation. Every figure comes from ``facts.get`` or ``calc.*``.
+- A ``[p:]`` cite of a release table matches a cell, not the table text. When the number
+  sits in more than one row, the sentence must name the row label
+  (``table_cell_ambiguous`` otherwise).
+- A sentence that cites ``[t:<rule>]`` must state the verdict ``thesis.check`` stored for
+  that rule and quarter: ``met``, ``broken`` or ``cannot be judged`` (``verdict_mismatch``).
 
 Years, quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
 tokens are not figures.
@@ -24,14 +29,15 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import Rule, Thesis
 
-GATE_VERSION = "gate-v2"  # v2: a [t:] cite also supports numbers in its KPI label
+GATE_VERSION = "gate-v3"  # v3: table cells name their row; [t:] sentences state the code verdict
 _CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.-]+)\]")
 _SCALE = {
     "thousand": 1e3,
@@ -155,6 +161,40 @@ def _passage_supports(figure: Figure, text: str) -> bool:
     return False
 
 
+def _table_support(figure: Figure, cells_json: str, sentence: str) -> str | None:
+    """``None`` when one table row holds the number (or the sentence names its row)."""
+    cells = cast(list[dict[str, Any]], json.loads(cells_json))
+    rows: dict[str, str] = {}
+    for cell in cells:
+        value = abs(float(cell["value"]))
+        candidates = [value, value * float(cell.get("scale") or 1.0)]
+        if any(abs(c - figure.value) <= figure.tolerance + 1e-9 for c in candidates):
+            label = str(cell["label"])
+            rows[f"{cell.get('section', '')} > {label}"] = label
+    if not rows:
+        return "figure_not_in_cited_source"
+    if len(rows) == 1:
+        return None
+    lowered = re.sub(r"\s+", " ", sentence.lower())
+    named = any(re.sub(r"\s+", " ", label.lower()) in lowered for label in rows.values())
+    return None if named else "table_cell_ambiguous"
+
+
+_VERDICT_WORDS = {
+    "met": re.compile(r"\bmet\b", re.IGNORECASE),
+    "broken": re.compile(r"\bbroken\b", re.IGNORECASE),
+    "cannot_judge": re.compile(r"\bcannot be judged\b", re.IGNORECASE),
+}
+
+
+def _verdict_states(sentence: str, status: str) -> bool:
+    """The sentence states ``status`` and no other verdict."""
+    stated = {name for name, word in _VERDICT_WORDS.items() if word.search(sentence)}
+    if re.search(r"\bnot met\b", sentence, re.IGNORECASE):
+        stated.add("not_met")
+    return stated == {status}
+
+
 def _ids(body: str, kind: str) -> list[int]:
     return sorted({int(i) for k, i in _CITE.findall(body) if k == kind and i.isdigit()})
 
@@ -166,9 +206,15 @@ def _rule_supports(figure: Figure, rule: Rule) -> bool:
 
 
 def check(
-    store: KernelStore, body: str, thesis: Thesis | None = None
+    store: KernelStore,
+    body: str,
+    thesis: Thesis | None = None,
+    verdicts: Mapping[str, str] | None = None,
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
-    """Verify every figure in ``body``. Returns failures and the frozen citation list."""
+    """Verify every figure in ``body``. Returns failures and the frozen citation list.
+
+    ``verdicts`` maps a rule id to the status ``thesis.check`` stored for this quarter.
+    """
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
     rules = thesis.rules if thesis is not None else {}
@@ -193,29 +239,42 @@ def check(
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
     for sentence in _sentences(body):
         cites = _CITE.findall(sentence)
+        for kind, i in cites:
+            if (
+                kind == "t"
+                and verdicts
+                and i in verdicts
+                and not _verdict_states(sentence, verdicts[i])
+            ):
+                failures.append(
+                    GateFailure(f"[t:{i}]", sentence, f"verdict_mismatch: {verdicts[i]}")
+                )
         for figure in figures(sentence):
             if not cites:
                 failures.append(GateFailure(figure.text, sentence, "uncited_figure"))
                 continue
-            supported = any(
-                (
-                    kind == "f"
-                    and i.isdigit()
-                    and int(i) in fact_rows
-                    and fact_rows[int(i)]["status"] == "admitted"
-                    and _fact_supports(figure, fact_rows[int(i)])
+            reasons: set[str] = set()
+            for kind, i in cites:
+                if kind == "f" and i.isdigit() and int(i) in fact_rows:
+                    row = fact_rows[int(i)]
+                    if row["status"] == "admitted" and _fact_supports(figure, row):
+                        break
+                elif kind == "p" and i.isdigit() and int(i) in passage_rows:
+                    passage = passage_rows[int(i)]
+                    if passage["kind"] == "table" and passage["cells_json"]:
+                        reason = _table_support(figure, str(passage["cells_json"]), sentence)
+                        if reason is None:
+                            break
+                        reasons.add(reason)
+                    elif _passage_supports(figure, str(passage["text"])):
+                        break
+                elif kind == "t" and i in rules and _rule_supports(figure, rules[i]):
+                    break
+            else:
+                reason = "table_cell_ambiguous" if "table_cell_ambiguous" in reasons else None
+                failures.append(
+                    GateFailure(figure.text, sentence, reason or "figure_not_in_cited_source")
                 )
-                or (
-                    kind == "p"
-                    and i.isdigit()
-                    and int(i) in passage_rows
-                    and _passage_supports(figure, str(passage_rows[int(i)]["text"]))
-                )
-                or (kind == "t" and i in rules and _rule_supports(figure, rules[i]))
-                for kind, i in cites
-            )
-            if not supported:
-                failures.append(GateFailure(figure.text, sentence, "figure_not_in_cited_source"))
     fact_citations: list[dict[str, object]] = [
         {
             "cite": f"[f:{i}]",
@@ -272,7 +331,16 @@ def save(
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
-    failures, citations = check(store, body_md, thesis)
+    verdicts = (
+        {
+            str(row["line_key"]): str(row["status"])
+            for row in store.thesis_checks(issuer_id, period_end)
+            if row["thesis_sha256"] == thesis.sha256
+        }
+        if thesis is not None
+        else {}
+    )
+    failures, citations = check(store, body_md, thesis, verdicts)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
     previous = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period_end)

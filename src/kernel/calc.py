@@ -11,6 +11,7 @@ import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from itertools import pairwise
 from typing import Any
 
 from kernel import facts
@@ -111,19 +112,28 @@ def _roe(
     return total / float(equity_fact.value) * 100.0, inputs
 
 
-def _growth_decel(
+def _decel(
     series: Sequence[Series], period_end: str, period_type: str | None
 ) -> tuple[float, Inputs] | str:
-    (growth,) = series
-    current = growth.get((period_end, period_type))
-    prior = _year_ago(growth, period_end, period_type)
+    """How much year-over-year growth slowed, from three levels a year apart."""
+    (level,) = series
+    current = level.get((period_end, period_type))
+    prior = _year_ago(level, period_end, period_type)
     if current is None or current.value is None:
-        return "no_current_growth"
+        return "no_current_value"
     if prior is None or not prior.value:
+        return "no_year_ago_value"
+    earlier = _year_ago(level, prior.period_end, period_type)
+    if earlier is None or not earlier.value:
+        return "no_two_years_ago_value"
+    growth = current.value / prior.value - 1.0
+    growth_before = prior.value / earlier.value - 1.0
+    if not growth_before:
         return "no_year_ago_growth"
-    return -(current.value / prior.value - 1.0) * 100.0, [
-        ("growth", current),
-        ("growth_year_ago", prior),
+    return -(growth / growth_before - 1.0) * 100.0, [
+        ("value", current),
+        ("year_ago", prior),
+        ("two_years_ago", earlier),
     ]
 
 
@@ -183,6 +193,77 @@ def _sum(
     return sum(float(fact.value or 0.0) for _, fact in used), used
 
 
+def _sum_change(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    """Change in a sum of levels over a year, in the levels' own unit (pp for percents)."""
+    used: Inputs = []
+    total = 0.0
+    for part in series:
+        current = part.get((period_end, period_type))
+        prior = _year_ago(part, period_end, period_type)
+        if current is None or current.value is None:
+            return "no_current_value"
+        if prior is None or prior.value is None:
+            return "no_year_ago_value"
+        used += [("value", current), ("year_ago", prior)]
+        total += current.value - prior.value
+    return total, used
+
+
+def _negated(
+    compute: Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str],
+) -> Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]:
+    def run(series: Sequence[Series], period_end: str, period_type: str | None):
+        outcome = compute(series, period_end, period_type)
+        return outcome if isinstance(outcome, str) else (-outcome[0], outcome[1])
+
+    return run
+
+
+def _annualized_roe(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    outcome = _ratio(series, period_end, period_type)
+    return outcome if isinstance(outcome, str) else (outcome[0] * 4.0, outcome[1])
+
+
+def _ttm_window(level: Series, period_end: str) -> list[ResolvedFact] | None:
+    """The four adjacent fiscal quarters ending at ``period_end``, or None."""
+    quarters = sorted(
+        (fact for (_, kind), fact in level.items() if (kind or "").startswith("Q")),
+        key=lambda fact: fact.period_end,
+    )
+    window = [fact for fact in quarters if fact.period_end <= period_end][-4:]
+    if len(window) < 4 or window[-1].period_end[:10] != period_end[:10]:
+        return None
+    gaps = [(_date(b.period_end) - _date(a.period_end)).days for a, b in pairwise(window)]
+    if any(not 80 <= gap <= 100 for gap in gaps) or any(f.value is None for f in window):
+        return None
+    return window
+
+
+def _ttm_fcf_margin(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    """Trailing four quarters of (operating cash flow + capex) / revenue, as legacy did."""
+    operating, capex, revenue = (_ttm_window(part, period_end) for part in series)
+    if operating is None or capex is None or revenue is None:
+        return "no_ttm_window"
+    if any(float(fact.value or 0.0) > 0 for fact in capex):
+        return "capital_expenditure_requires_signed_outflow"
+    total = sum(float(fact.value or 0.0) for fact in revenue)
+    if total <= 0:
+        return "nonpositive_denominator"
+    cash = sum(float(f.value or 0.0) for f in operating) + sum(float(f.value or 0.0) for f in capex)
+    inputs: Inputs = (
+        [("operating_cash_flow", f) for f in operating]
+        + [("capital_expenditure", f) for f in capex]
+        + [("revenue", f) for f in revenue]
+    )
+    return cash / total * 100.0, inputs
+
+
 FORMULAS: dict[str, Formula] = {
     "revenue_yoy@1": Formula(
         ("fin:revenue",), "percent", "(revenue / revenue a year earlier - 1) x 100", _yoy
@@ -217,28 +298,78 @@ FORMULAS: dict[str, Formula] = {
         "(operating cash flow + capital expenditure) / revenue x 100",
         _ratio,
     ),
+    "ttm_fcf_margin@1": Formula(
+        ("fin:net_cash_from_operating", "fin:capital_expenditure", "fin:revenue"),
+        "percent",
+        "trailing four quarters of (operating cash flow + capital expenditure) / revenue x 100",
+        _ttm_fcf_margin,
+    ),
     "roe_ttm@1": Formula(
         ("fin:net_income", "fin:total_stockholders_equity"),
         "percent",
         "sum of the last four quarters of net income / period-end stockholders' equity x 100",
         _roe,
     ),
-    "revenue_growth_decel@1": Formula(
-        ("Revenue YoY Growth (USD)",),
-        "percent",
-        "-(revenue growth / revenue growth a year earlier - 1) x 100; positive means growth slowed",
-        _growth_decel,
+    "gross_margin@1": Formula(
+        ("fin:gross_profit", "fin:revenue"), "percent", "gross profit / revenue x 100", _ratio
     ),
-    "risk_adjusted_nim_change_bps@1": Formula(
-        ("Risk-adjusted NIM (NIM minus cost of risk)",),
-        "bps",
-        "(risk-adjusted NIM - risk-adjusted NIM a year earlier) x 100",
-        _change_bps,
+    "net_margin@1": Formula(
+        ("fin:net_income", "fin:revenue"), "percent", "net income / revenue x 100", _ratio
+    ),
+    "capex_intensity@1": Formula(
+        ("fin:capital_expenditure", "fin:revenue"),
+        "percent",
+        "capital expenditure / revenue x 100 (capex is stored negative, so the sign flips)",
+        _negated(_ratio),
+    ),
+    "roe_annualized@1": Formula(
+        ("fin:net_income", "fin:total_stockholders_equity"),
+        "percent",
+        "quarter net income x 4 / period-end stockholders' equity x 100",
+        _annualized_roe,
     ),
 }
 
+# Parametric families: ``<family>@1:<metric>`` (or ``<a>/<b>``, ``<a>+<b>``) over any metric key.
+_FAMILIES: dict[
+    str,
+    tuple[str, str, str, Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]],
+] = {
+    "yoy@1": (":", "percent", "({0} / {0} a year earlier - 1) x 100", _yoy),
+    "ratio@1": ("/", "percent", "{0} / {1} x 100", _ratio),
+    "change_bps@1": (":", "bps", "({0} - {0} a year earlier) x 100", _change_bps),
+    "decel@1": (
+        ":",
+        "percent",
+        "-(growth of {0} / its growth a year earlier - 1) x 100; positive means growth slowed",
+        _decel,
+    ),
+    "sum_change_pp@1": ("+", "pp", "({0}) - (the same sum a year earlier)", _sum_change),
+}
 
-# Legacy metrics whose writer stored a calculation without its inputs.
+
+def formula(formula_id: str) -> Formula | None:
+    """A registered formula, or a parametric one such as ``yoy@1:kpi:AMZN:aws_net_sales``."""
+    if formula_id in FORMULAS:
+        return FORMULAS[formula_id]
+    family, _, args = formula_id.partition(":")
+    spec = _FAMILIES.get(family)
+    if spec is None or not args:
+        return None
+    separator, unit, display, compute = spec
+    inputs = tuple(args.split(separator)) if separator != ":" else (args,)
+    if any(not part for part in inputs) or len(inputs) > 3:
+        return None
+    text = display.format(*inputs) if separator != "+" else display.format(" + ".join(inputs))
+    return Formula(inputs, unit, text, compute)
+
+
+def metric_key(formula_id: str) -> str:
+    """The derived fact's metric key: ``calc:revenue_yoy`` or ``calc:yoy:kpi:AMZN:aws_net_sales``."""
+    family, _, args = formula_id.partition(":")
+    return f"calc:{family.split('@')[0]}" + (f":{args}" if args else "")
+
+
 def series(
     store: KernelStore, ticker: str, metric: str
 ) -> dict[tuple[str, str | None], ResolvedFact]:
@@ -253,15 +384,15 @@ def series(
 def run(
     formula_id: str, inputs: Sequence[Series], period_end: str, period_type: str | None
 ) -> Derivation | Failure:
-    formula = FORMULAS.get(formula_id)
-    if formula is None:
+    found = formula(formula_id)
+    if found is None:
         return Failure(formula_id, period_end, "unknown_formula")
-    outcome = formula.compute(inputs, period_end, period_type)
+    outcome = found.compute(inputs, period_end, period_type)
     if isinstance(outcome, str):
         return Failure(formula_id, period_end, outcome)
     value, used = outcome
     return Derivation(
-        formula_id, period_end, period_type, value, formula.unit, formula.display, tuple(used)
+        formula_id, period_end, period_type, value, found.unit, found.display, tuple(used)
     )
 
 
@@ -313,18 +444,18 @@ def derive(
 
     Idempotent: the same formula, period and inputs return the stored fact.
     """
-    formula = FORMULAS.get(formula_id)
+    found = formula(formula_id)
     issuer_id = store.issuer_id(ticker)
-    if formula is None or issuer_id is None:
+    if found is None or issuer_id is None:
         return Failure(
-            formula_id, period_end, "unknown_formula" if formula is None else "unknown_issuer"
+            formula_id, period_end, "unknown_formula" if found is None else "unknown_issuer"
         )
     outcome = run(
-        formula_id, [series(store, ticker, m) for m in formula.inputs], period_end, period_type
+        formula_id, [series(store, ticker, m) for m in found.inputs], period_end, period_type
     )
     if isinstance(outcome, Failure):
         return outcome
-    key = f"calc:{formula_id.split('@')[0]}"
+    key = metric_key(formula_id)
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
@@ -340,9 +471,9 @@ def derive(
                 "key": key,
                 "family": "financial",
                 "label": key[5:],
-                "unit": formula.unit,
+                "unit": found.unit,
                 "origin": "kernel.calc",
-                "notes": formula.display,
+                "notes": found.display,
             }
         ]
     )

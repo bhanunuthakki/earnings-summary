@@ -50,11 +50,15 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
    Read `agreement`. If it is `conflict`, say which source the resolver chose and that
    another admitted source differs. Read `basis` and `scope`. When they are `unknown`,
    do not call a figure GAAP or consolidated unless a passage says so.
-3. **Thesis check.** For each break rule, state the rule, the cited value, and whether
-   the rule is met, not met, or cannot be judged. A rule over N consecutive periods
-   needs N cited periods. One quarter alone never breaks a two-quarter rule. Judge
-   every rule on single fiscal quarters unless the rule itself states a trailing or
-   annual basis; seasonal quarters count. Say "met" plainly; do not ask the owner.
+3. **Thesis check.** Code judges every break rule: run
+   `python -m kernel thesis --db <db> --ticker <T> --period <end>` (the loop puts the same
+   verdicts in its evidence). Each rule has a status, a reason and the cited quarters:
+   - `met`: the thesis line holds (the break condition did not hold for all its quarters)
+   - `broken`: the break condition held in every one of the rule's consecutive quarters
+   - `cannot_judge`: no reported figure fits, a quarter is missing, or a rounded figure
+     sits on the threshold
+   Report the status; do not re-judge it. If you think a verdict is wrong, keep it and
+   say why under "What to verify next quarter".
 4. **Write** the body (below), then run the gate:
    `python -m kernel save --db <db> --kind post_earnings_readout --ticker <T>
    --period <end> --body <file> --input-file micro_thesis/holdings/<T>.json --dry-run`
@@ -76,8 +80,10 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
   starts with `Inference:` for your reading of them.
 - **What management said:** causes, guidance and claims, attributed. Mark a claim as
   management's claim. A product effect that management reports is not independent proof.
-- **Thesis check:** one line per break rule, then the verdict on the case: intact,
-  pressured or broken, with the reason.
+- **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
+  quarter values and exactly one verdict word: `met`, `broken` or `cannot be judged`
+  (with the reason). The gate refuses a sentence whose word differs from the code
+  verdict. Then the verdict on the case: intact, pressured or broken, with the reason.
 - **What to verify next quarter:** for each item, the source document, the figure and
   the threshold that would change the verdict.
 
@@ -85,9 +91,10 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 
 - Put the cite token in the same sentence as the figure, before the full stop:
   `Revenue was $64.6 billion [f:522657].`
-- `[f:<id>]` cites a fact. `[p:<id>]` cites a transcript turn. The number must match:
-  a fact at the precision you show (`$64.6 billion` matches 64,601,000,000), or a
-  number that appears in the cited passage.
+- `[f:<id>]` cites a fact. `[p:<id>]` cites a transcript turn or a release page or
+  table. The number must match: a fact at the precision you show (`$64.6 billion`
+  matches 64,601,000,000), or a number that appears in the cited passage. For a release
+  table, the number must sit in one row, or the sentence must name the row label.
 - Show figures at the precision of the source, or rounded. Write `26%` only if the
   fact is between 25.5% and 26.5%.
 - An `Inference:` paragraph still cites every number it uses.

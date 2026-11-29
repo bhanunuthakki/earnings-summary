@@ -36,7 +36,10 @@ _MONTHS = {
     )
     for name in names
 }
-_SPAN = {"three": 3, "six": 6, "nine": 9, "twelve": 12, "3": 3, "6": 6, "9": 9, "12": 12}
+_SPAN = {
+    **{"three": 3, "six": 6, "nine": 9, "twelve": 12, "year": 12},
+    **{"3": 3, "6": 6, "9": 9, "12": 12},
+}
 _SPAN_WORDS = re.compile(r"(?i)\b(three|six|nine|twelve|3|6|9|12)[- ]months?\b")
 _QUARTER_ENDED = re.compile(r"(?i)\b(quarter|three months) ended\b")
 _QUARTER_WORDS = re.compile(
@@ -356,7 +359,7 @@ def parse(content: str, *, fye_month: int = 12) -> list[Table]:
 # A table there is a header of period columns, then rows of a label and one value per column.
 
 _SPAN_PHRASE = re.compile(
-    r"(?i)\b(three|six|nine|twelve) months ended,?\s+([a-z]+)\.?\s+(\d{1,2}),?"
+    r"(?i)\b(three|six|nine|twelve|year)(?: months)? ended,?\s+([a-z]+)\.?\s+(\d{1,2}),?"
 )
 _QUARTER_TOKEN = re.compile(r"(?i)^(?:([1-4])Q|Q([1-4]))['\u2019]?(\d{2}|\d{4})$")
 _CHANGE = re.compile(r"(?i)^(?:yoy|qoq|y/y|q/q|year/year)$")
@@ -500,8 +503,13 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 values.append((raw, got[0], got[1] or raw.endswith("%") or "p" in raw[-3:]))
                 probe += 1
             following = tokens[probe] if probe < len(tokens) else ""
+            last_row = False
             if len(values) == len(columns) and _token_value(following) is not None:
-                break  # more numbers than columns: a different table starts here
+                # More numbers than columns: a different table starts here. A row of
+                # percents followed by a bare number (a page number) is still this table's.
+                if not (label and all(p for *_, p in values) and "%" not in following):
+                    break
+                last_row = True
             if len(values) == len(columns) and label:
                 name = " ".join(label)
                 if _CHANGE_HEADER.search(name) and table.rows and not section_of(name):
@@ -532,6 +540,8 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 label = []
                 idle = 0
                 index = probe
+                if last_row:
+                    break
                 continue
             if values:  # a short row: its numbers belong to no column
                 label = []

@@ -27,11 +27,8 @@
  "META:prose": [
   {"metric": "kpi:META:dap_growth", "pattern": "DAP was [\\d.]+ billion on average for \\w+ \\d{4}, an increase of (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "Family daily active people growth"}
  ],
- "NOW": [
-  {"metric": "kpi:NOW:crpo_growth", "label": "crpo", "header": "(?<!non-)gaap results.*growth", "change": true, "unit": "percent", "name": "cRPO year/year growth"},
-  {"metric": "kpi:NOW:crpo_growth_cc", "label": "crpo", "header": "non-gaap results.*growth", "change": true, "unit": "percent", "name": "cRPO year/year growth, constant currency"}
- ],
  "NOW:prose": [
+  {"metric": "kpi:NOW:crpo_growth_cc", "pattern": "\\(\\W?cRPO\\W?\\)[^%]*?representing \\d+(?:\\.\\d+)?% year-over-year growth and (?P<value>\\d+(?:\\.\\d+)?)% in constant", "unit": "percent", "name": "cRPO year/year growth, constant currency"},
   {"metric": "kpi:NOW:customers_5m_acv_growth", "pattern": "c\\s?u\\s?stomers with more than \\$5 million in ACV, representing approximately (?P<value>\\d+(?:\\.\\d+)?)% year-over-year growth", "unit": "percent", "name": "Customers above $5M ACV growth"}
  ],
  "UBER": [
@@ -42,7 +39,7 @@
  ],
  "BKNG": [
   {"metric": "kpi:BKNG:room_nights", "label": "units sold room nights", "unit": "count", "name": "Room nights"},
-  {"metric": "kpi:BKNG:room_nights_growth", "label": "year/year growth", "section": "^units sold room nights$", "unit": "percent", "name": "Room nights year/year growth"},
+  {"metric": "kpi:BKNG:room_nights_growth", "label": "year/year growth", "section": "^units sold room nights$", "unit": "percent", "change": true, "name": "Room nights year/year growth"},
   {"metric": "kpi:BKNG:gross_bookings", "label": "total gross bookings", "unit": "currency", "name": "Gross bookings"}
  ],
  "BKNG:prose": [
