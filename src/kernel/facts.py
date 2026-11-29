@@ -26,6 +26,9 @@ POLICY_VERSION = "resolve-v1"
 AGREEMENT_TOLERANCE = 0.005
 _ISSUER_SOURCES = frozenset({"sec_xbrl", "sec_edgar", "ir_doc", "transcript_audio"})
 _VENDOR_SOURCES = frozenset({"fmp"})
+# ``ex_items:<metric>``: the release's own figure for ``<metric>`` excluding the one-time items it
+# discloses ("Excluding this charge, income from operations ... would have been $22.88 billion").
+EX_ITEMS = "ex_items:"
 
 Agreement = Literal["single", "agree", "conflict"]
 

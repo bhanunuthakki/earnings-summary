@@ -57,6 +57,8 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
    - `broken`: the break condition held in every one of the rule's consecutive quarters
    - `cannot_judge`: no reported figure fits, a quarter is missing, or a rounded figure
      sits on the threshold
+   When a judged quarter's release discloses one-time items, the rule is judged twice:
+   as reported (`[t:<rule_id>]`) and excluding the items (`[t:<rule_id>@ex_items]`).
    Report the status; do not re-judge it. If you think a verdict is wrong, keep it and
    say why under "What to verify next quarter".
 4. **Write** the body (below), then run the gate:
@@ -83,7 +85,10 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
   quarter values and exactly one verdict word: `met`, `broken` or `cannot be judged`
   (with the reason). The gate refuses a sentence whose word differs from the code
-  verdict. Then the verdict on the case: intact, pressured or broken, with the reason.
+  verdict. A rule judged on both bases gets one sentence for each: the reported figure
+  with `[t:<rule_id>]` and the figure excluding the disclosed items with
+  `[t:<rule_id>@ex_items]`. Do not pick one basis. Then the verdict on the case: intact,
+  pressured or broken, with the reason.
 - **What to verify next quarter:** for each item, the source document, the figure and
   the threshold that would change the verdict.
 

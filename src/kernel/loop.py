@@ -31,7 +31,7 @@ from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passag
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@2"
+PROMPT_VERSION = "kernel-loop-readout@3"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -149,31 +149,38 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     verdicts = {v.rule_id: v for v in thesis.check(store, ticker, period_end, owner)}
     rules: list[dict[str, Any]] = []
     owned: list[thesis.Rule] = list(owner.rules.values()) if owner else []
+
+    def judged(verdict: thesis.Verdict) -> dict[str, Any]:
+        return {
+            "cite": f"[t:{verdict.rule_id}]",
+            "verdict": verdict.status,
+            "reason": verdict.reason,
+            "note": verdict.note,
+            "quarters": [
+                {
+                    "cite": f"[f:{fact_id}]",
+                    "period_end": end,
+                    "period_type": kind,
+                    "value": round(value, 4),
+                    "unit": verdict.unit,
+                }
+                for end, kind, value, fact_id in verdict.quarters
+            ],
+        }
+
     for rule in owned:
-        verdict = verdicts[rule.rule_id]
-        rules.append(
-            {
-                "cite": f"[t:{rule.rule_id}]",
-                "kpi": rule.kpi_name,
-                "comparator": rule.comparator,
-                "threshold": rule.threshold,
-                "unit": rule.unit,
-                "periods": rule.consecutive_periods,
-                "verdict": verdict.status,
-                "reason": verdict.reason,
-                "note": verdict.note,
-                "quarters": [
-                    {
-                        "cite": f"[f:{fact_id}]",
-                        "period_end": end,
-                        "period_type": kind,
-                        "value": round(value, 4),
-                        "unit": verdict.unit,
-                    }
-                    for end, kind, value, fact_id in verdict.quarters
-                ],
-            }
-        )
+        entry: dict[str, Any] = {
+            "kpi": rule.kpi_name,
+            "comparator": rule.comparator,
+            "threshold": rule.threshold,
+            "unit": rule.unit,
+            "periods": rule.consecutive_periods,
+            **judged(verdicts[rule.rule_id]),
+        }
+        excluded = verdicts.get(rule.rule_id + thesis.EX_ITEMS_BASIS)
+        if excluded is not None:  # the owner wants both bases stated
+            entry["excluding_one_time_items"] = judged(excluded)
+        rules.append(entry)
     return {
         "ticker": ticker,
         "period_end": period_end,
@@ -195,7 +202,8 @@ def prompt(bundle: dict[str, Any]) -> str:
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
         "the cite tokens in that JSON. Every number must sit in a sentence with a cite whose "
         "value matches it at the precision you show. Each rule carries the verdict code already "
-        "judged: report it, do not re-judge it. Return only the Markdown body.\n\n"
+        "judged: report it, do not re-judge it. A rule with excluding_one_time_items has a second "
+        "verdict on figures excluding disclosed one-time items: state both. Return only the Markdown body.\n\n"
         f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
     )
 

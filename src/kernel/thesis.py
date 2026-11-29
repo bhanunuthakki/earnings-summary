@@ -4,6 +4,10 @@ The thesis files stay where they are (spec: they are not moved into the kernel
 database). A readout cites a rule threshold as ``[t:<rule_id>]``. ``thesis_rules.json``
 maps each rule to a fact or a ``calc`` formula; ``check`` judges every rule and stores
 the verdicts in ``thesis_checks``, so the readout reports verdicts instead of deciding them.
+
+When a judged quarter's release discloses one-time items (an ``ex_items:`` figure), the rule
+is judged twice: as reported (``<rule_id>``) and excluding the items (``<rule_id>@ex_items``).
+The owner wants both bases stated; neither is picked.
 """
 
 from __future__ import annotations
@@ -13,15 +17,16 @@ import hashlib
 import json
 import re
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import calc, issuers
+from kernel import calc, facts, issuers
 from kernel.store import KernelStore
 
 DEFAULT_ROOT = Path("micro_thesis/holdings")
+EX_ITEMS_BASIS = "@ex_items"  # the verdict line of a rule judged excluding one-time items
 
 
 @dataclass(frozen=True)
@@ -323,13 +328,51 @@ def check(
     if owner is None or issuer_id is None:
         return []
     mapping = rule_map()
-    verdicts = [
-        judge(store, ticker, rule, period_end, spec(rule, ticker, mapping))
-        for rule in owner.rules.values()
-    ]
+    verdicts: list[Verdict] = []
+    for rule in owner.rules.values():
+        found = spec(rule, ticker, mapping)
+        reported = judge(store, ticker, rule, period_end, found)
+        verdicts.append(reported)
+        excluded = _excluding_items(store, ticker, rule, period_end, found, reported)
+        if excluded is not None:
+            verdicts.append(excluded)
     if write:
         record(store, issuer_id, verdicts, owner.sha256)
     return verdicts
+
+
+def _excluding_items(
+    store: KernelStore,
+    ticker: str,
+    rule: Rule,
+    period_end: str,
+    found: dict[str, str],
+    reported: Verdict,
+) -> Verdict | None:
+    """The rule judged excluding disclosed one-time items, when a judged quarter has any."""
+    formula = calc.formula(found["calc"]) if "calc" in found else None
+    if formula is None or found["calc"].startswith(calc.EX_ITEMS_FORMULA):
+        return None
+    keys = [facts.EX_ITEMS + m for m in formula.inputs if m.startswith("fin:")]
+    ends = {end[:10] for end, *_ in reported.quarters} | {period_end[:10]}
+    disclosed = keys and any(
+        fact.period_end[:10] in ends for fact in facts.get(store, ticker, keys).facts
+    )
+    if not disclosed:
+        return None
+    excluded = judge(
+        store,
+        ticker,
+        rule,
+        period_end,
+        {
+            "calc": calc.EX_ITEMS_FORMULA + found["calc"],
+            "note": "excluding the one-time items the release discloses",
+        },
+    )
+    if [round(q[2], 6) for q in excluded.quarters] == [round(q[2], 6) for q in reported.quarters]:
+        return None  # the stated figure excluding items equals the reported one
+    return replace(excluded, rule_id=rule.rule_id + EX_ITEMS_BASIS)
 
 
 def record(

@@ -15,7 +15,7 @@ from itertools import pairwise
 from typing import Any
 
 from kernel import facts
-from kernel.facts import ResolvedFact
+from kernel.facts import EX_ITEMS, ResolvedFact
 from kernel.store import KernelStore
 
 EXTRACTOR = "kernel.calc"
@@ -348,10 +348,25 @@ _FAMILIES: dict[
 }
 
 
+EX_ITEMS_FORMULA = "ex_items@1:"
+
+
 def formula(formula_id: str) -> Formula | None:
-    """A registered formula, or a parametric one such as ``yoy@1:kpi:AMZN:aws_net_sales``."""
+    """A registered formula, or a parametric one such as ``yoy@1:kpi:AMZN:aws_net_sales``.
+
+    ``ex_items@1:<formula>`` is that formula over each financial input excluding the one-time
+    items its release discloses (``ex_items:<metric>``); a quarter without one uses the
+    reported figure.
+    """
     if formula_id in FORMULAS:
         return FORMULAS[formula_id]
+    if formula_id.startswith(EX_ITEMS_FORMULA):
+        inner = formula(formula_id.removeprefix(EX_ITEMS_FORMULA))
+        if inner is None or formula_id.count(EX_ITEMS_FORMULA) > 1:
+            return None
+        inputs = tuple(EX_ITEMS + m if m.startswith("fin:") else m for m in inner.inputs)
+        display = f"{inner.display}, excluding the one-time items the release discloses"
+        return Formula(inputs, inner.unit, display, inner.compute)
     family, _, args = formula_id.partition(":")
     spec = _FAMILIES.get(family)
     if spec is None or not args:
@@ -373,11 +388,17 @@ def metric_key(formula_id: str) -> str:
 def series(
     store: KernelStore, ticker: str, metric: str
 ) -> dict[tuple[str, str | None], ResolvedFact]:
-    """All admitted periods of one metric. The first metric key wins a shared period."""
+    """All admitted periods of one metric. The first metric key wins a shared period.
+
+    For ``ex_items:<metric>`` a period the release states no such figure for takes the
+    reported ``<metric>``: without a disclosed item the two are the same figure.
+    """
     result: dict[tuple[str, str | None], ResolvedFact] = {}
     for fact in facts.get(store, ticker, [metric]).facts:
         if fact.dims == "{}":
             result.setdefault((fact.period_end, fact.period_type), fact)
+    if metric.startswith(EX_ITEMS):
+        return {**series(store, ticker, metric.removeprefix(EX_ITEMS)), **result}
     return result
 
 

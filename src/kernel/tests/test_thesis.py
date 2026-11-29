@@ -170,3 +170,92 @@ def test_issuer_data_ported_from_legacy() -> None:
     assert issuers.currency("NVO") == "DKK"
     assert issuers.currency("AMZN") == "USD"
     assert issuers.thesis_file("GOOGL") == "GOOG"
+
+
+def _levels(store: KernelStore, metric: str, values: dict[str, float]) -> None:
+    store.begin()
+    store.ensure_metrics([{"key": metric, "family": "financial", "label": metric}])
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": metric,
+                "period_end": end,
+                "period_type": _QUARTER[end[5:]],
+                "dims_json": "{}",
+                "value": value,
+                "unit": "USD",
+                "raw_value_text": f"{value:g}",
+                "kind": "reported",
+                "document_id": 1,
+                "extractor": "kernel.extract.release_table",
+                "status": "admitted",
+            }
+            for end, value in values.items()
+        ],
+    )
+    store.commit()
+
+
+def test_a_disclosed_one_time_item_is_judged_on_both_bases(store: KernelStore) -> None:
+    """Owner decision 2026-11-29: report both the reported and the ex-items verdict."""
+    rule = thesis.Rule("universal_operating_loss", "Operating margin", "lt", 35.0, "percent", 2, "")
+    owner = thesis.Thesis("ACME", "sha", {}, {rule.rule_id: rule})
+    _levels(store, "fin:revenue", {"2026-09-30": 100.0, "2026-06-30": 100.0})
+    _levels(store, "fin:operating_income", {"2026-09-30": 20.0, "2026-06-30": 30.0})
+    assert [v.rule_id for v in thesis.check(store, "ACME", "2026-09-30", owner)] == [
+        rule.rule_id
+    ]  # no disclosed item: one basis
+    _levels(store, "ex_items:fin:operating_income", {"2026-09-30": 40.0})
+    reported, excluded = thesis.check(store, "ACME", "2026-09-30", owner)
+    assert (reported.status, reported.reason) == ("broken", "2_consecutive_quarters_breach")
+    assert excluded.rule_id == "universal_operating_loss@ex_items"
+    assert (excluded.status, excluded.reason) == ("met", "1_of_2_quarters_breach")
+    assert [round(q[2], 2) for q in excluded.quarters] == [40.0, 30.0]  # Q2 had no item
+    stored = {row["line_key"]: row["status"] for row in store.thesis_checks(1, "2026-09-30")}
+    assert stored == {rule.rule_id: "broken", excluded.rule_id: "met"}
+
+
+def test_gate_requires_both_bases_when_both_were_judged(store: KernelStore) -> None:
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule(35.0)})
+    verdicts = {"r": "broken", "r@ex_items": "met"}
+
+    def reasons(body: str) -> list[str]:
+        failures, _ = artifacts.check(store, body, owner, verdicts)
+        return [failure.reason for failure in failures]
+
+    assert reasons("As reported the rule [t:r] is broken.") == ["ex_items_verdict_missing"]
+    assert (
+        reasons(
+            "As reported the rule [t:r] is broken. Excluding the charge [t:r@ex_items] it is met."
+        )
+        == []
+    )
+    assert reasons("Excluding the charge the rule [t:r@ex_items] is broken.") == [
+        "verdict_mismatch: met"
+    ]
+
+
+def test_release_prose_states_the_figure_excluding_a_charge() -> None:
+    from kernel import release
+
+    text = (
+        "Excluding this charge, the third quarter 2026: • Income from operations of $12.99 "
+        "billion would have increased by $9.89 billion to $22.88 billion."
+    )
+    (row,) = release.facts_from_prose(
+        [(7, text)],
+        ticker="META",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-10-29",
+        period_end="2026-09-30",
+        fye_month=12,
+    )
+    assert (row["metric_key"], row["value"], row["scale"], row["scope"]) == (
+        "ex_items:fin:operating_income",
+        pytest.approx(22.88e9),
+        "1e+09",
+        "consolidated",
+    )

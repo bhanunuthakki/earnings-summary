@@ -1,7 +1,7 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
-Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``get``, ``passages``, ``save``,
-``backup``, ``restore``, ``migrate``, ``doctor``.
+Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``get``, ``passages``,
+``save``, ``backup``, ``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
@@ -98,6 +98,11 @@ def _command(argv: list[str] | None) -> int:
     compute.add_argument("--formula", action="append", required=True)
     compute.add_argument("--period", required=True)
     compute.add_argument("--period-type", required=True)
+    judge = commands.add_parser("thesis", help="judge every break rule and store the verdicts")
+    judge.add_argument("--db", type=Path, required=True)
+    judge.add_argument("--ticker", required=True)
+    judge.add_argument("--period", required=True, help="quarter end, YYYY-MM-DD")
+    judge.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
     cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
     cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
@@ -194,6 +199,14 @@ def _command(argv: list[str] | None) -> int:
         store.close()
         print(json.dumps(out, indent=2))
         return 0 if all("cite" in item for item in out) else 1
+
+    if args.command == "thesis":
+        store = KernelStore.open(args.db)
+        owner = thesis.get(args.ticker, args.root)
+        verdicts = thesis.check(store, args.ticker, args.period, owner)
+        store.close()
+        print(json.dumps([{"cite": f"[t:{v.rule_id}]", **asdict(v)} for v in verdicts], indent=2))
+        return 0 if owner is not None else 1
 
     if args.command == "acquire":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)

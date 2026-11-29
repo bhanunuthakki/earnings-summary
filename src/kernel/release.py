@@ -24,6 +24,7 @@ from importlib import resources
 from typing import Any, cast
 
 from kernel import issuers
+from kernel.facts import EX_ITEMS
 from kernel.store import KernelStore
 from kernel.tables import PER_SHARE, Cell, Table
 
@@ -157,7 +158,9 @@ def _base(
         "unit": unit,
         "currency": currency if line.unit == "currency" else None,
         "basis": line.basis,
-        "scope": "consolidated" if line.metric.startswith("fin:") else "segment_or_kpi",
+        "scope": "consolidated"
+        if line.metric.removeprefix(EX_ITEMS).startswith("fin:")
+        else "segment_or_kpi",
         "kind": "reported",
         "excerpt": None,
         "document_id": document_id,
@@ -337,6 +340,7 @@ def facts_from_prose(
             if found is None:
                 continue
             raw = found.group("value")
+            scale = line.scale if line.scale is not None else 1.0
             rows.append(
                 {
                     **_base(
@@ -344,12 +348,12 @@ def facts_from_prose(
                         issuer_id=issuer_id,
                         document_id=document_id,
                         captured_at=captured_at,
-                        currency="USD",
+                        currency=issuers.currency(ticker),
                     ),
                     "period_end": period_end,
                     "period_type": kind,
-                    "value": float(raw.replace(",", "")),
-                    "scale": None,
+                    "value": float(raw.replace(",", "")) * scale,
+                    "scale": None if line.unit == "percent" else f"{scale:g}",
                     "raw_label": line.name,
                     "raw_value_text": raw,
                     "excerpt": found.group(0)[:500],

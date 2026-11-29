@@ -15,6 +15,8 @@ Rules (spec P2, with one tightening):
   (``table_cell_ambiguous`` otherwise).
 - A sentence that cites ``[t:<rule>]`` must state the verdict ``thesis.check`` stored for
   that rule and quarter: ``met``, ``broken`` or ``cannot be judged`` (``verdict_mismatch``).
+  When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
+  a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
 Years, quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
 tokens are not figures.
@@ -35,10 +37,10 @@ from typing import Any, cast
 
 from kernel import facts
 from kernel.store import KernelStore
-from kernel.thesis import Rule, Thesis
+from kernel.thesis import EX_ITEMS_BASIS, Rule, Thesis
 
 GATE_VERSION = "gate-v3"  # v3: table cells name their row; [t:] sentences state the code verdict
-_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.-]+)\]")
+_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
 _SCALE = {
     "thousand": 1e3,
     "k": 1e3,
@@ -232,8 +234,11 @@ def check(
         if passage_id not in passage_rows:
             failures.append(GateFailure(f"[p:{passage_id}]", "", "unknown_citation"))
     for rule_id in rule_ids:
-        if rule_id not in rules:
+        if rule_id.removesuffix(EX_ITEMS_BASIS) not in rules:
             failures.append(GateFailure(f"[t:{rule_id}]", "", "unknown_citation"))
+        excluded = rule_id + EX_ITEMS_BASIS
+        if verdicts and excluded in verdicts and excluded not in rule_ids:
+            failures.append(GateFailure(f"[t:{excluded}]", "", "ex_items_verdict_missing"))
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
@@ -268,7 +273,11 @@ def check(
                         reasons.add(reason)
                     elif _passage_supports(figure, str(passage["text"])):
                         break
-                elif kind == "t" and i in rules and _rule_supports(figure, rules[i]):
+                elif (
+                    kind == "t"
+                    and (rule := rules.get(i.removesuffix(EX_ITEMS_BASIS))) is not None
+                    and _rule_supports(figure, rule)
+                ):
                     break
             else:
                 reason = "table_cell_ambiguous" if "table_cell_ambiguous" in reasons else None
@@ -298,12 +307,12 @@ def check(
     rule_citations: list[dict[str, object]] = [
         {
             "cite": f"[t:{i}]",
-            "threshold": rules[i].threshold,
-            "unit": rules[i].unit,
+            "threshold": rules[i.removesuffix(EX_ITEMS_BASIS)].threshold,
+            "unit": rules[i.removesuffix(EX_ITEMS_BASIS)].unit,
             "thesis_sha256": thesis.sha256 if thesis is not None else None,
         }
         for i in rule_ids
-        if i in rules
+        if i.removesuffix(EX_ITEMS_BASIS) in rules
     ]
     return failures, fact_citations + passage_citations + rule_citations
 

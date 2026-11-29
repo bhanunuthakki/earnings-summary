@@ -1,5 +1,5 @@
 {
- "_doc": "Release-exhibit rows that become reported facts. 'label' must match the whole normalized row label; 'section', 'header' and 'context' are searched. The first matching cell per metric and period wins; a later row with another value is kept as a candidate. Issuer entries replace the generic entry for the same metric. 'prose' patterns read the release text for the document's own quarter.",
+ "_doc": "Release-exhibit rows that become reported facts. 'label' must match the whole normalized row label; 'section', 'header' and 'context' are searched. The first matching cell per metric and period wins; a later row with another value is kept as a candidate. Issuer entries replace the generic entry for the same metric. 'prose' patterns read the release text for the document's own quarter. An 'ex_items:<metric>' line reads the release's own figure for that metric excluding the one-time items it discloses; thesis.check judges a rule on it as a second basis.",
  "*": [
   {"metric": "fin:revenue", "label": "(total )?(net )?(revenues?|net sales|sales)|total net sales|net revenues and financial income", "unit": "currency"},
   {"metric": "fin:gross_profit", "label": "(total )?gross profit", "unit": "currency"},
@@ -26,7 +26,12 @@
   {"metric": "kpi:META:rl_operating_income", "label": "reality labs", "section": "income \\(loss\\) from operations", "unit": "currency", "name": "Reality Labs income (loss) from operations"}
  ],
  "META:prose": [
+  {"metric": "ex_items:fin:operating_income", "pattern": "Excluding (?:this|these|the) [^.:]*?charges?, the \\w+ quarter \\d{4}:\\W*Income from operations of \\$[\\d.]+ billion would have (?:increased|decreased) by \\$[\\d.]+ billion to \\$(?P<value>[\\d.]+) billion", "unit": "currency", "scale": 1e9, "basis": "excluding the disclosed charge", "name": "Income from operations excluding the disclosed one-time charge"},
   {"metric": "kpi:META:dap_growth", "pattern": "DAP was [\\d.]+ billion on average for \\w+ \\d{4}, an increase of (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "Family daily active people growth"}
+ ],
+ "NVO": [
+  {"metric": "ex_items:fin:operating_income", "label": "adjusted operating profit( \\(ebit\\))?", "unit": "currency", "basis": "adjusted: excludes major impairments, major legal matters, major restructuring and 340B provision reversals", "name": "Operating profit excluding one-time items (Adjusted operating profit)"},
+  {"metric": "ex_items:fin:gross_profit", "label": "adjusted gross profit", "unit": "currency", "basis": "adjusted: excludes major impairments, major legal matters, major restructuring and 340B provision reversals", "name": "Gross profit excluding one-time items (Adjusted gross profit)"}
  ],
  "NOW:prose": [
   {"metric": "kpi:NOW:crpo_growth_cc", "pattern": "\\(\\W?cRPO\\W?\\)[^%]*?representing \\d+(?:\\.\\d+)?% year-over-year growth and (?P<value>\\d+(?:\\.\\d+)?)% in constant", "unit": "percent", "name": "cRPO year/year growth, constant currency"},
