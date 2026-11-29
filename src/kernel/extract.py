@@ -36,10 +36,17 @@ from kernel.store import KernelStore
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
 TRANSCRIPT_EXTRACTOR = "kernel.extract.transcript"
 TEXT_EXTRACTOR = "kernel.extract.page_text"
+SECTION_EXTRACTOR = "kernel.extract.filing_section"
 EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
 RELEASE_KINDS = {"sec_earnings_filing", "ir_press_release"}
+REPORT_KINDS = {"sec_annual_report", "sec_quarterly_report"}
+_HEADING = re.compile(
+    r"(?i)^(?:part\s+(?P<part>iv|i{1,3})\b.{0,80}|item\s+(?P<item>\d{1,2}[a-d]?)\b\s*[.:\u2014-]?\s*(?P<title>.{0,180}))$"
+)
+_BLOCK_END = re.compile(r"(?i)<(?:br|/p|/div|/tr|/h\d|/li|/table)\b[^>]*>")
+MIN_SECTION = 300  # characters; a table-of-contents entry is shorter
 _TABLE_BLOCK = re.compile(r"(?is)<table\b.*?</table>")
 _UNITS = {"monetary": None, "per_share": "/shares", "shares": "shares"}
 _QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
@@ -472,6 +479,55 @@ def page_rows(
     return rows
 
 
+def section_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
+    """A 10-K/10-Q/20-F primary document, chunked under its part and item headings (Item 1
+    Business, 1A Risk Factors, 7 MD&A ...). Table-of-contents entries (too short) are dropped;
+    text before the first heading is the ``cover`` section."""
+    html = re.sub(
+        r"(?is)<(script|style|ix:header)\b.*?</\1>", " ", content.decode("utf-8", "replace")
+    )
+    text = unescape(re.sub(r"<[^>]+>", " ", _BLOCK_END.sub("\n", html))).replace("\xa0", " ")
+    sections: list[tuple[dict[str, str], list[str]]] = [({"item": "cover", "title": ""}, [])]
+    part = ""
+    for line in (re.sub(r"\s+", " ", raw).strip() for raw in text.splitlines()):
+        heading = _HEADING.match(line) if line and len(line) < 200 else None
+        if heading and heading["part"]:
+            part = heading["part"].upper()
+            sections.append(({"part": part, "item": "", "title": ""}, []))
+        elif heading:
+            sections.append(
+                ({"part": part, "item": heading["item"].upper(), "title": heading["title"]}, [])
+            )
+        elif line:
+            sections[-1][1].append(line)
+    starts = [
+        i
+        for i, (label, _) in enumerate(sections)
+        if label == {"part": "I", "item": "", "title": ""}
+    ]
+    if starts:  # text before the body's own "Part I" (the contents table, forward-looking notes)
+        cover = [line for _, lines in sections[: starts[-1]] for line in lines]
+        sections = [({"item": "cover", "title": ""}, cover), *sections[starts[-1] :]]
+    rows: list[dict[str, Any]] = []
+    for label, lines in sections:
+        body = " ".join(lines)
+        if len(body) < MIN_SECTION:
+            continue
+        for number, chunk in enumerate(_chunks(body)):
+            locator = {**label, "part_no": number, "current": True}
+            locator["extractor"] = f"{SECTION_EXTRACTOR}@{EXTRACTOR_VERSION}"
+            rows.append(
+                {
+                    "document_id": document_id,
+                    "kind": "filing_section",
+                    "locator_json": json.dumps(locator, sort_keys=True),
+                    "speaker": None,
+                    "text": chunk,
+                }
+            )
+    return rows
+
+
 # ------------------------------------------------------------------ releases
 
 
@@ -587,6 +643,15 @@ def document(store: KernelStore, document_id: int) -> Extracted:
     elif doc["kind"] in TRANSCRIPT_KINDS:
         text = _pdf_text(content) if content[:5] == b"%PDF-" else content.decode("utf-8", "replace")
         passages = transcript_rows(text, document_id=document_id)
+        store.insert_rows("passages", passages)
+        result = Extracted(
+            document_id,
+            "extracted" if passages else "failed",
+            passages=len(passages),
+            reason=None if passages else "no_text",
+        )
+    elif doc["kind"] in REPORT_KINDS:
+        passages = section_rows(content, document_id=document_id)
         store.insert_rows("passages", passages)
         result = Extracted(
             document_id,

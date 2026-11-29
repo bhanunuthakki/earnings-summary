@@ -1,0 +1,304 @@
+"""``market.*``: dated third-party observations (prices, consensus, FX) into ``series``.
+
+The publisher is Yahoo Finance through ``yfinance``, an unofficial API. Every row carries its
+class (``kind``), publisher and date; none of it is company-reported, so it never enters
+``facts``. Each consensus row keeps the currency the publisher states for its own table: Yahoo
+gives NVO's estimates in DKK while the ADR trades in USD, so a multiple converts first.
+A failed name is reported and skipped; it never stops the others.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Any, Protocol, cast
+
+from kernel.store import KernelStore
+
+PUBLISHER = "yahoo_finance"
+HISTORY_YEARS = 5
+PEER_HISTORY_DAYS = 120
+_TREND = {"current": 0, "7daysAgo": 7, "30daysAgo": 30, "60daysAgo": 60, "90daysAgo": 90}
+
+
+class Source(Protocol):
+    def quote(self, ticker: str) -> dict[str, Any]: ...
+    def history(self, ticker: str, start: str) -> list[tuple[str, float]]: ...
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]: ...
+
+
+@dataclass
+class Synced:
+    ticker: str
+    status: str  # ok | failed
+    rows: int = 0
+    reasons: list[str] = field(default_factory=list[str])
+
+
+def _records(frame: object) -> list[dict[str, Any]]:
+    """A pandas frame (indexed by period label) as plain records; anything else is empty."""
+    to_dict = getattr(frame, "to_dict", None)
+    if to_dict is None:
+        return []
+    table = cast(dict[str, dict[str, Any]], to_dict(orient="index"))
+    return [{"period": str(label), **row} for label, row in table.items()]
+
+
+class Yahoo:
+    """The live publisher. Imported lazily so tests and the loop never need the network."""
+
+    def _ticker(self, ticker: str) -> Any:
+        import yfinance
+
+        return yfinance.Ticker(ticker)
+
+    def quote(self, ticker: str) -> dict[str, Any]:
+        info = cast(dict[str, Any], self._ticker(ticker).info or {})
+        return {
+            "price": info.get("regularMarketPrice") or info.get("currentPrice"),
+            "currency": info.get("currency"),
+            "financial_currency": info.get("financialCurrency"),
+            "market_cap": info.get("marketCap"),
+            "fiscal_year_end": info.get("nextFiscalYearEnd"),
+            "last_quarter_end": info.get("mostRecentQuarter"),
+        }
+
+    def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
+        frame = self._ticker(ticker).history(start=start, auto_adjust=False)
+        closes = cast(dict[Any, float], frame["Close"].to_dict()) if len(frame) else {}
+        return [(str(day)[:10], float(close)) for day, close in closes.items()]
+
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
+        handle = self._ticker(ticker)
+        return {
+            "eps": _records(handle.earnings_estimate),
+            "eps_trend": _records(handle.eps_trend),
+            "revenue": _records(handle.revenue_estimate),
+        }
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    number = float(value)
+    return number if math.isfinite(number) and number != 0.0 else None
+
+
+def _month_end(day: dt.date, months: int) -> dt.date:
+    first = dt.date(day.year + (day.month - 1 + months) // 12, (day.month - 1 + months) % 12 + 1, 1)
+    return (first + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
+
+
+def fiscal_year_ends(next_end_epoch: object, last_quarter_epoch: object = None) -> dict[str, str]:
+    """Yahoo's ``0y`` ends at ``nextFiscalYearEnd``, ``+1y`` a year later; ``0q`` is the
+    quarter after ``mostRecentQuarter`` and ``+1q`` the one after that."""
+    ends: dict[str, str] = {}
+    seconds = _number(next_end_epoch)
+    if seconds is not None:
+        first = dt.datetime.fromtimestamp(seconds, dt.UTC).date()
+        ends |= {"0y": first.isoformat(), "+1y": _month_end(first, 12).isoformat()}
+    quarter = _number(last_quarter_epoch)
+    if quarter is not None:
+        last = dt.datetime.fromtimestamp(quarter, dt.UTC).date()
+        ends |= {"0q": _month_end(last, 3).isoformat(), "+1q": _month_end(last, 6).isoformat()}
+    return ends
+
+
+def _row(
+    key: str, ticker: str, kind: str, day: str, value: float, unit: str, **extra: Any
+) -> dict[str, Any]:
+    detail = extra.pop("detail", None)
+    return {
+        "series_key": key,
+        "ticker": ticker,
+        "kind": kind,
+        "observed_on": day,
+        "value": value,
+        "unit": unit,
+        "currency": extra.pop("currency", None),
+        "period_end": extra.pop("period_end", None),
+        "publisher": PUBLISHER,
+        "detail_json": json.dumps(detail, sort_keys=True) if detail else None,
+        "captured_at": extra.pop("captured_at"),
+        "supersedes_id": None,
+    }
+
+
+def consensus_rows(
+    ticker: str,
+    estimates: Mapping[str, Sequence[Mapping[str, Any]]],
+    ends: Mapping[str, str],
+    day: str,
+    captured: str,
+) -> list[dict[str, Any]]:
+    """One row per fiscal year and measure: the mean estimate, with the publisher's own
+    currency, analyst count, range and (for EPS) the 7- to 90-day trend."""
+    trend = {str(r["period"]): r for r in estimates.get("eps_trend", [])}
+    rows: list[dict[str, Any]] = []
+    for measure in ("eps", "revenue"):
+        for record in estimates.get(measure, []):
+            label = str(record["period"])
+            avg = _number(record.get("avg"))
+            if label not in ends or avg is None:
+                continue
+            detail: dict[str, Any] = {
+                "class": "third_party_consensus",
+                "period_label": label,
+                "analysts": record.get("numberOfAnalysts"),
+                "low": _number(record.get("low")),
+                "high": _number(record.get("high")),
+                "basis": "as published (often adjusted, not GAAP)" if measure == "eps" else None,
+            }
+            if measure == "eps" and label in trend:
+                detail["trend"] = {
+                    str(days): _number(trend[label].get(name)) for name, days in _TREND.items()
+                }
+            rows.append(
+                _row(
+                    f"consensus:{ticker}:{measure}{'_q' if label.endswith('q') else ''}:{ends[label]}",
+                    ticker,
+                    "consensus",
+                    day,
+                    avg,
+                    "per_share" if measure == "eps" else "amount",
+                    currency=record.get("currency"),
+                    period_end=ends[label],
+                    detail=detail,
+                    captured_at=captured,
+                )
+            )
+    return rows
+
+
+def sync(
+    store: KernelStore,
+    ticker: str,
+    source: Source,
+    *,
+    today: dt.date,
+    peer: bool = False,
+) -> Synced:
+    """Store today's quote and consensus and the closes the store lacks. A peer keeps only
+    recent closes; a followed name keeps five years for its own multiple history. The last
+    stored day is read again, so an intraday quote is replaced by the close (a later capture
+    of the same day wins); an unchanged value is not stored twice."""
+    day0 = today.isoformat()
+    captured = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
+    result = Synced(ticker, "ok")
+    try:
+        quote = source.quote(ticker)
+        estimates = source.estimates(ticker)
+        last = store.series(f"price:{ticker}", latest_only=True)
+        span = PEER_HISTORY_DAYS if peer else 366 * HISTORY_YEARS
+        start = max(
+            (today - dt.timedelta(days=span)).isoformat(),
+            str(last[0]["observed_on"]) if last else "0000",
+        )
+        closes = source.history(ticker, start)
+    except Exception as error:  # an unofficial API: any failure is this name's alone
+        return Synced(ticker, "failed", reasons=[f"fetch_failed:{type(error).__name__}"])
+    currency = str(quote.get("currency") or "") or None
+    rows = [
+        _row(
+            f"price:{ticker}",
+            ticker,
+            "price",
+            day,
+            close,
+            "per_share",
+            currency=currency,
+            captured_at=captured,
+        )
+        for day, close in closes
+        if day >= (str(last[0]["observed_on"]) if last else "") and _number(close) is not None
+    ]
+    price = _number(quote.get("price"))
+    if price is not None and not any(r["observed_on"] == day0 for r in rows):
+        rows.append(
+            _row(
+                f"price:{ticker}",
+                ticker,
+                "price",
+                day0,
+                price,
+                "per_share",
+                currency=currency,
+                captured_at=captured,
+            )
+        )
+    cap = _number(quote.get("market_cap"))
+    if cap is not None:
+        rows.append(
+            _row(
+                f"market_cap:{ticker}",
+                ticker,
+                "price",
+                day0,
+                cap,
+                "amount",
+                currency=currency,
+                captured_at=captured,
+            )
+        )
+    ends = fiscal_year_ends(quote.get("fiscal_year_end"), quote.get("last_quarter_end"))
+    if "0y" not in ends:
+        result.reasons.append("no_fiscal_year_end")
+    rows += consensus_rows(ticker, estimates, ends, day0, captured)
+    currencies = {str(r["currency"]) for r in rows if r["currency"]}
+    financial = str(quote.get("financial_currency") or "")
+    currencies |= {financial} if financial else set()
+    for other in sorted(currencies - {"USD"}):
+        rate = fx_rate(source, other)
+        if rate is not None:
+            rows.append(
+                _row(
+                    f"fx:{other}USD",
+                    "FX",
+                    "fx",
+                    day0,
+                    rate,
+                    "USD per unit",
+                    currency=other,
+                    captured_at=captured,
+                )
+            )
+        else:
+            result.reasons.append(f"no_fx:{other}")
+    result.rows = len(store.add_series([r for r in rows if _changed(store, r)]))
+    return result
+
+
+def _changed(store: KernelStore, row: dict[str, Any]) -> bool:
+    day = str(row["observed_on"])
+    stored = store.series(str(row["series_key"]), start=day, end=day, latest_only=True)
+    return not stored or stored[0]["value"] != row["value"]
+
+
+def fx_rate(source: Source, currency: str) -> float | None:
+    """USD per one unit of ``currency`` from the publisher's ``<CCY>USD=X`` quote."""
+    try:
+        return _number(source.quote(f"{currency}USD=X").get("price"))
+    except Exception:  # an unofficial API
+        return None
+
+
+def to_currency(
+    store: KernelStore, value: float, source: str, target: str, day: str
+) -> tuple[float, int | None] | None:
+    """``value`` converted from ``source`` to ``target`` currency at the latest rate on or
+    before ``day``, with the rate's series id (``None`` when no conversion was needed)."""
+    if source == target:
+        return value, None
+    rates: dict[str, tuple[float, int]] = {}
+    for code in {source, target} - {"USD"}:
+        found = store.series(f"fx:{code}USD", end=day, latest_only=True)
+        if not found or found[0]["value"] is None:
+            return None
+        rates[code] = (float(found[0]["value"]), int(found[0]["id"]))
+    usd = value * rates[source][0] if source != "USD" else value
+    converted = usd / rates[target][0] if target != "USD" else usd
+    used = rates.get(source) or rates.get(target)
+    return converted, used[1] if used else None
