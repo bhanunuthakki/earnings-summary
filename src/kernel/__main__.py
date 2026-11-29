@@ -1,4 +1,4 @@
-"""Kernel CLI: ``python -m kernel <command>``: ``import``, ``acquire``, ``get``, ``passages``, ``save``."""
+"""Kernel CLI: ``python -m kernel <command>``: ``loop``, ``coverage``, ``acquire``, ``calc``, ``get``, ``passages``, ``save``."""
 
 from __future__ import annotations
 
@@ -9,7 +9,6 @@ from dataclasses import asdict
 from pathlib import Path
 
 from kernel import acquire, artifacts, calc, extract, facts, llm, loop, passages, thesis
-from kernel.legacy_import import run_import
 from kernel.store import KernelStore
 
 
@@ -35,18 +34,6 @@ def _llm_writer(store: KernelStore, *, allow_api_key: bool = False) -> loop.Writ
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="kernel")
     commands = parser.add_subparsers(dest="command", required=True)
-    build = commands.add_parser("import", help="build a kernel database from a legacy database")
-    build.add_argument(
-        "--legacy-db", type=Path, required=True, help="legacy database, opened read-only"
-    )
-    build.add_argument("--out", type=Path, required=True, help="new kernel database file")
-    build.add_argument("--report", type=Path, required=True, help="import report JSON")
-    build.add_argument("--replace", action="store_true", help="replace an existing --out file")
-    build.add_argument("--portfolio-list-type", default="portfolio")
-    build.add_argument(
-        "--source-root", type=Path, help="root that legacy document paths resolve under"
-    )
-    build.add_argument("--blobs-dir", type=Path, help="content-addressed copy target for raw bytes")
     read = commands.add_parser("get", help="resolve admitted facts (facts.get) as JSON")
     read.add_argument("--db", type=Path, required=True)
     read.add_argument("--ticker", required=True)
@@ -233,28 +220,7 @@ def main(argv: list[str] | None = None) -> int:
         store.close()
         print(json.dumps([asdict(passage) for passage in found], indent=2))
         return 0
-    if args.out.exists() and not args.replace:
-        print(f"refusing to replace {args.out}; pass --replace", file=sys.stderr)
-        return 2
-    if (args.source_root is None) != (args.blobs_dir is None):
-        print("--source-root and --blobs-dir go together", file=sys.stderr)
-        return 2
-    report = run_import(
-        args.legacy_db,
-        args.out,
-        portfolio_list_type=args.portfolio_list_type,
-        source_root=args.source_root,
-        blobs_dir=args.blobs_dir,
-    )
-    args.report.parent.mkdir(parents=True, exist_ok=True)
-    args.report.write_text(json.dumps(report.to_json(), indent=2, sort_keys=True) + "\n")
-    portfolio = report.portfolio
-    print(
-        f"facts={report.kernel.get('table_counts', {}).get('facts')} "
-        f"portfolio_mapped={portfolio.get('mapped_share')} pass={portfolio.get('pass')} "
-        f"problems={len(report.problems)} seconds={report.elapsed_seconds:.0f}"
-    )
-    return 0 if not report.problems else 1
+    return 2  # argparse already refused any other command
 
 
 if __name__ == "__main__":
