@@ -315,7 +315,11 @@ def _timeline_table(
     )
     rows = ""
     for directive, label in display:
-        dots = "".join(_dot(all_runs.get((directive, ds))) for ds in date_strs)
+        # One cell per day so each dot sits under its own day header.
+        dots = "".join(
+            f'<td class="ch-dots num">{_dot(all_runs.get((directive, ds)))}</td>'
+            for ds in date_strs
+        )
         latest: str | None = next(
             (
                 all_runs[(directive, ds)]
@@ -333,19 +337,19 @@ def _timeline_table(
         rows += (
             "<tr>"
             f'<td class="ch-dir">{escape(label)}</td>'
-            f'<td class="ch-dots">{dots}</td>'
+            f"{dots}"
             f'<td class="{status_cls}">{escape(status_txt)}</td>'
             "</tr>"
         )
 
     return (
-        '<table class="p-table"><thead><tr>'
+        '<div class="ch-scroll"><table class="p-table"><thead><tr>'
         "<th>Job</th>"
         f"{header}"
         "<th>Last status</th>"
         "</tr></thead><tbody>"
         f"{rows}"
-        "</tbody></table>"
+        "</tbody></table></div>"
     )
 
 

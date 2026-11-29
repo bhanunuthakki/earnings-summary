@@ -209,6 +209,18 @@ FAVICON_LINK: str = (
 )
 
 
+# Standalone pages and embedded documents follow the Work OS Paper/Ink choice.
+# The shell's toggle writes ``localStorage['counterread:theme']``; this head
+# script applies it before first paint and tracks later changes from the shell.
+THEME_SYNC_SCRIPT: str = (
+    "<script data-counterread-theme>(function(){var k='counterread:theme',"
+    "r=document.documentElement;function a(v){if(v==='dark')"
+    "r.setAttribute('data-theme','dark');else r.removeAttribute('data-theme');}"
+    "try{a(localStorage.getItem(k));addEventListener('storage',function(e){"
+    "if(e.key===k)a(e.newValue);});}catch(e){}})();</script>"
+)
+
+
 def page_title(*parts: str) -> str:
     """Browser-tab title: non-empty parts joined with ' · '."""
     return " · ".join(p.strip() for p in parts if p and p.strip())
