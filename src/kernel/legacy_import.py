@@ -1,9 +1,15 @@
 """Build a fresh kernel database from a legacy portfolio database, read-only.
 
 The import report is the P1 parity proof: every legacy fact row becomes exactly one
-kernel fact, and every legacy-visible fact that is not admitted carries a typed reason.
-Legacy visibility comes from the legacy resolver itself (``canonical_fact_relation``),
-so the importer does not reimplement legacy selection.
+kernel fact, and every legacy-admitted fact that the kernel does not admit carries a
+typed reason. Admission keeps the authority that the November cleanup established for
+each family, and the importer does not reimplement it:
+
+- Financial facts: the resolver's current selection (``canonical_fact_relation``).
+  Rows that the resolver never captured stay candidates, because some of them repeat a
+  selected key with a stale parser value.
+- KPI facts: the current ``kpi_fact_semantic_contexts`` status from atomic admission,
+  minus derived facts whose declared lineage fails the legacy derived-lineage check.
 """
 
 from __future__ import annotations
@@ -37,22 +43,25 @@ class Verdict:
 def classify(
     *,
     superseded: bool,
-    visible: bool,
+    gate: str | None,
     kind: str,
     has_value: bool,
     unit: str | None,
     has_document: bool,
     has_inputs: bool,
     extractor: str | None,
-    semantic_status: str | None,
 ) -> Verdict:
-    """Map one legacy fact to a kernel status. The order of checks is the contract."""
+    """Map one legacy fact to a kernel status. The order of checks is the contract.
+
+    ``gate`` is ``None`` when the fact passes its family's legacy admission, otherwise
+    the reason it does not.
+    """
     if superseded:
         return Verdict("superseded", None)
-    if not visible:
-        return Verdict("candidate", "legacy_not_resolved")
-    if semantic_status == "quarantined":
-        return Verdict("rejected", "semantic_quarantined")
+    if gate == "semantic_quarantined":
+        return Verdict("rejected", gate)
+    if gate is not None:
+        return Verdict("candidate", gate)
     if not has_value:
         return Verdict("candidate", "missing_value")
     if not unit:
@@ -63,8 +72,6 @@ def classify(
         return Verdict("candidate", "missing_source_document")
     if not extractor:
         return Verdict("candidate", "missing_extractor")
-    if semantic_status == "legacy_unknown":
-        return Verdict("admitted", "semantic_legacy_unknown")
     return Verdict("admitted", None)
 
 
@@ -112,12 +119,88 @@ def _columns(conn: sqlite3.Connection, table: str) -> set[str]:
     return {str(row[1]) for row in conn.execute(f'PRAGMA table_info("{table}")')}
 
 
-def _visible_ids(conn: sqlite3.Connection, table: FactTable) -> set[int]:
+def _resolver_selected_ids(conn: sqlite3.Connection, table: FactTable) -> set[int]:
     from provenance.financial_fact_resolution import canonical_fact_relation
 
     relation = canonical_fact_relation(conn, table)
-    sql = f"SELECT visible.id FROM {relation.sql} AS visible"  # nosec B608 -- fixed resolver relation
+    sql = f"SELECT selected.id FROM {relation.sql} AS selected"  # nosec B608 -- fixed resolver relation
     return {int(row[0]) for row in conn.execute(sql)}
+
+
+def _financial_gate(conn: sqlite3.Connection, superseded: set[int]) -> dict[int, str]:
+    """Reasons for current financial facts outside the resolver's selection."""
+    if not _exists(conn, "fact_observation_revisions"):
+        return {}  # pre-cutover schema: the legacy reader uses every row
+    selected = _resolver_selected_ids(conn, "financial_facts")
+    captured = {
+        int(r[0])
+        for r in conn.execute(
+            "SELECT DISTINCT fact_row_id FROM fact_observation_revisions "
+            "WHERE fact_table = 'financial_facts'"
+        )
+    }
+    rows = [
+        (int(r[0]), (r[1], r[2], r[3], r[4]))
+        for r in conn.execute(
+            "SELECT id, ticker, line_item, period_end, fiscal_period_type FROM financial_facts"
+        )
+    ]
+    selected_keys = {key for legacy_id, key in rows if legacy_id in selected}
+    gate: dict[int, str] = {}
+    for legacy_id, key in rows:
+        if legacy_id in selected or legacy_id in superseded:
+            continue
+        if legacy_id in captured:
+            gate[legacy_id] = "resolver_not_selected"
+        elif key in selected_keys:
+            gate[legacy_id] = "not_captured_duplicate"
+        else:
+            gate[legacy_id] = "not_captured"
+    return gate
+
+
+def _invalid_derived_kpi_ids(conn: sqlite3.Connection) -> set[int]:
+    """Derived KPI facts whose declared lineage fails the legacy derived-source check.
+
+    The legacy graph check is not applied: it walks observation links, and most
+    admitted KPI facts never entered the observation plane.
+    """
+    from provenance import financial_fact_resolution as legacy_resolution
+    from provenance.semantic_disposition import semantic_quarantine_available
+    from sqlite_runtime import ensure_fact_capture_functions
+
+    if not semantic_quarantine_available(conn) or not _exists(conn, "v_kpi_facts_resolved_current"):
+        return set()  # pre-cutover schema: the legacy reader has no lineage check
+    ensure_fact_capture_functions(conn)
+    source_invalid = legacy_resolution._derived_source_quarantine_sql(  # pyright: ignore[reportPrivateUsage]
+        "fact", as_known=False
+    )
+    sql = f"SELECT fact.id FROM kpi_facts AS fact WHERE {source_invalid}"  # nosec B608 -- fixed legacy predicate
+    return {int(row[0]) for row in conn.execute(sql)}
+
+
+def _kpi_gate(
+    conn: sqlite3.Connection, superseded: set[int], contexts: Mapping[int, sqlite3.Row]
+) -> dict[int, str]:
+    """Reasons for current KPI facts outside last week's atomic semantic admission."""
+    invalid_derived = _invalid_derived_kpi_ids(conn)
+    gate: dict[int, str] = {}
+    for (legacy_id,) in conn.execute("SELECT id FROM kpi_facts"):
+        legacy_id = int(legacy_id)
+        if legacy_id in superseded:
+            continue
+        context = contexts.get(legacy_id)
+        status = str(context["status"]) if context is not None else None
+        if status == "admitted":
+            if legacy_id in invalid_derived:
+                gate[legacy_id] = "derived_inputs_invalid"
+        elif status == "quarantined":
+            gate[legacy_id] = "semantic_quarantined"
+        elif status == "legacy_unknown":
+            gate[legacy_id] = "semantic_legacy_unknown"
+        else:
+            gate[legacy_id] = "no_semantic_admission"
+    return gate
 
 
 def _text(value: Any) -> str | None:
@@ -352,17 +435,19 @@ def _fact_query(conn: sqlite3.Connection, table: str) -> str:
 class _FactPlan:
     kernel_ids: dict[str, dict[int, int]]
     superseded: dict[str, set[int]]
-    visible: dict[str, set[int]]
+    gate: dict[str, dict[int, str]]
+    contexts: dict[int, sqlite3.Row]
 
 
 def _plan_fact_ids(conn: sqlite3.Connection) -> _FactPlan:
     kernel_ids: dict[str, dict[int, int]] = {}
     superseded: dict[str, set[int]] = {}
-    visible: dict[str, set[int]] = {}
+    gate: dict[str, dict[int, str]] = {}
+    contexts = _latest_semantic_contexts(conn)
     next_id = 1
     for table in FACT_TABLES:
         if not _exists(conn, table):
-            kernel_ids[table], superseded[table], visible[table] = {}, set(), set()
+            kernel_ids[table], superseded[table], gate[table] = {}, set(), {}
             continue
         ids = [int(r[0]) for r in conn.execute(f"SELECT id FROM {table} ORDER BY id")]  # nosec B608
         kernel_ids[table] = {legacy: next_id + offset for offset, legacy in enumerate(ids)}
@@ -373,8 +458,12 @@ def _plan_fact_ids(conn: sqlite3.Connection) -> _FactPlan:
                 f"SELECT DISTINCT supersedes_id FROM {table} WHERE supersedes_id IS NOT NULL"  # nosec B608
             )
         }
-        visible[table] = _visible_ids(conn, table)
-    return _FactPlan(kernel_ids, superseded, visible)
+        gate[table] = (
+            _financial_gate(conn, superseded[table])
+            if table == "financial_facts"
+            else _kpi_gate(conn, superseded[table], contexts)
+        )
+    return _FactPlan(kernel_ids, superseded, gate, contexts)
 
 
 def _fact_rows(
@@ -385,7 +474,7 @@ def _fact_rows(
     document_ids: set[int],
     report: ImportReport,
 ) -> Iterator[dict[str, Any]]:
-    contexts = _latest_semantic_contexts(conn) if table == "kpi_facts" else {}
+    contexts = plan.contexts if table == "kpi_facts" else {}
     verdicts: Counter[str] = Counter()
     by_issuer: dict[str, Counter[str]] = {}
     is_kpi = table == "kpi_facts"
@@ -397,7 +486,8 @@ def _fact_rows(
         context_keys: set[str] = set(context.keys()) if context is not None else set()
         computed_from = _text(row["computed_from"]) if "computed_from" in keys else None
         formula_id = _text(row["formula_id"]) if "formula_id" in keys else None
-        kind = "derived" if (computed_from or formula_id) else "reported"
+        derived_by = "derived" in (_text(row["extracted_by"]) or "").lower()
+        kind = "derived" if (computed_from or formula_id or derived_by) else "reported"
         value = _number(row["value"])
         text_value = None if value is not None else _text(row["value"])
         doc_ref = row["source_doc_id"]
@@ -405,25 +495,20 @@ def _fact_rows(
         has_document = document_id is not None and document_id in document_ids
         if doc_ref is not None and not has_document:
             report.invariant_gaps["dangling_source_document_ref"] += 1
-        semantic_status = (
-            (str(context["status"]) if context is not None else "legacy_unknown")
-            if is_kpi
-            else None
-        )
-        visible = legacy_id in plan.visible[table]
+        superseded = legacy_id in plan.superseded[table]
+        gate = plan.gate[table].get(legacy_id)
         verdict = classify(
-            superseded=legacy_id in plan.superseded[table],
-            visible=visible,
+            superseded=superseded,
+            gate=gate,
             kind=kind,
             has_value=value is not None or text_value is not None,
             unit=_text(row["unit"]),
             has_document=has_document,
             has_inputs=bool(computed_from),
             extractor=_text(row["extracted_by"]),
-            semantic_status=semantic_status,
         )
         verdicts[f"{verdict.status}:{verdict.reason or '-'}"] += 1
-        if visible and legacy_id not in plan.superseded[table]:
+        if gate is None and not superseded:
             by_issuer.setdefault(ticker, Counter())[
                 "admitted" if verdict.status == "admitted" else f"unmapped:{verdict.reason}"
             ] += 1
@@ -506,7 +591,10 @@ def _fact_rows(
         }
     report.facts[table] = {
         "legacy_rows": len(plan.kernel_ids[table]),
-        "legacy_visible": len(plan.visible[table]),
+        "legacy_admitted": len(plan.kernel_ids[table])
+        - len(plan.superseded[table])
+        - len(plan.gate[table]),
+        "not_admitted_by_gate": dict(sorted(Counter(plan.gate[table].values()).items())),
         "by_status_reason": dict(sorted(verdicts.items())),
     }
     report.facts.setdefault("_by_issuer", {})
@@ -550,24 +638,24 @@ def _decision_rows(
 
 def _portfolio_summary(report: ImportReport, portfolio: list[str]) -> dict[str, Any]:
     by_issuer: dict[str, dict[str, int]] = report.facts.get("_by_issuer", {})
-    visible = admitted = 0
+    legacy_admitted = admitted = 0
     unmapped: Counter[str] = Counter()
     for ticker in portfolio:
         counts = by_issuer.get(ticker, {})
         for key, count in counts.items():
-            visible += count
+            legacy_admitted += count
             if key == "admitted":
                 admitted += count
             else:
                 unmapped[key.removeprefix("unmapped:")] += count
-    share = admitted / visible if visible else 0.0
+    share = admitted / legacy_admitted if legacy_admitted else 0.0
     return {
         "issuers": portfolio,
-        "legacy_visible": visible,
+        "legacy_admitted": legacy_admitted,
         "admitted": admitted,
         "mapped_share": round(share, 5),
         "threshold": PORTFOLIO_THRESHOLD,
-        "pass": visible > 0 and share >= PORTFOLIO_THRESHOLD,
+        "pass": legacy_admitted > 0 and share >= PORTFOLIO_THRESHOLD,
         "unmapped_by_reason": dict(sorted(unmapped.items())),
     }
 

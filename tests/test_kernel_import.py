@@ -18,7 +18,7 @@ KERNEL_SRC = Path(__file__).resolve().parents[1] / "src" / "kernel"
 
 
 def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
-    """Current legacy schema in its pre-cutover reading mode, so every row is visible."""
+    """Current legacy schema without the observation plane, so the resolver uses every row."""
     path = migrated_db(tmp_path / "legacy.db")
     conn = sqlite3.connect(path)
     for (name,) in conn.execute(
@@ -66,6 +66,9 @@ def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     conn.execute(kpi, (20, "50", 1, "We now serve 50 customers.", None))  # admitted
     conn.execute(kpi, (21, "60", 2, None, None))  # quarantined context
     conn.execute(kpi, (22, "70", 3, None, '{"inputs": [20]}'))  # derived
+    earlier = kpi.replace("'2026-06-30'", "'2026-03-31'")
+    conn.execute(earlier, (23, "40", 1, None, None))  # legacy_unknown context
+    conn.execute(earlier, (24, "45", 2, None, None))  # no semantic context
     ctx = (
         "INSERT INTO kpi_fact_semantic_contexts (kpi_fact_id, revision, metric_name_as_reported, "
         "period_role, publication_lane, accounting_basis, consolidation_scope, dimensions_json, "
@@ -76,6 +79,7 @@ def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     conn.execute(ctx, (20, "admitted", "50", None))
     conn.execute(ctx, (21, "quarantined", "60", "unit_conflict"))
     conn.execute(ctx, (22, "admitted", "70", None))
+    conn.execute(ctx, (23, "legacy_unknown", "40", "legacy_unclassified"))
     conn.commit()
     conn.close()
     return path
@@ -87,14 +91,13 @@ def _sha(path: Path) -> str:
 
 _BASE: dict[str, Any] = {
     "superseded": False,
-    "visible": True,
+    "gate": None,
     "kind": "reported",
     "has_value": True,
     "unit": "USD",
     "has_document": True,
     "has_inputs": False,
     "extractor": "xbrl",
-    "semantic_status": None,
 }
 
 
@@ -105,9 +108,9 @@ def _verdict(**overrides: Any) -> tuple[str, str | None]:
 
 def test_classify_order_is_the_contract() -> None:
     assert _verdict() == ("admitted", None)
-    assert _verdict(superseded=True, visible=False) == ("superseded", None)
-    assert _verdict(visible=False) == ("candidate", "legacy_not_resolved")
-    assert _verdict(semantic_status="quarantined") == ("rejected", "semantic_quarantined")
+    assert _verdict(superseded=True, gate="not_captured") == ("superseded", None)
+    assert _verdict(gate="semantic_quarantined") == ("rejected", "semantic_quarantined")
+    assert _verdict(gate="not_captured", has_value=False) == ("candidate", "not_captured")
     assert _verdict(has_value=False) == ("candidate", "missing_value")
     assert _verdict(has_document=False) == ("candidate", "missing_source_document")
     assert _verdict(kind="derived", has_document=False) == (
@@ -116,7 +119,34 @@ def test_classify_order_is_the_contract() -> None:
     )
     assert _verdict(kind="derived", has_document=False, has_inputs=True) == ("admitted", None)
     assert _verdict(extractor=None) == ("candidate", "missing_extractor")
-    assert _verdict(semantic_status="legacy_unknown") == ("admitted", "semantic_legacy_unknown")
+
+
+def test_financial_gate_keeps_the_resolver_selection(monkeypatch: pytest.MonkeyPatch) -> None:
+    from kernel import legacy_import
+
+    conn = sqlite3.connect(":memory:")
+    conn.execute(
+        "CREATE TABLE financial_facts (id INTEGER PRIMARY KEY, ticker, line_item, period_end, "
+        "fiscal_period_type)"
+    )
+    conn.execute("CREATE TABLE fact_observation_revisions (fact_table, fact_row_id)")
+    key = ("ACME", "revenue", "2026-06-30", "Q2")
+    conn.executemany(
+        "INSERT INTO financial_facts VALUES (?, ?, ?, ?, ?)",
+        [(1, *key), (2, *key), (3, *key), (4, "ACME", "capex", "2026-06-30", "Q2"), (5, *key)],
+    )
+    conn.executemany(
+        "INSERT INTO fact_observation_revisions VALUES ('financial_facts', ?)", [(1,), (2,)]
+    )
+    def selected(_conn: sqlite3.Connection, _table: str) -> set[int]:
+        return {1}
+
+    monkeypatch.setattr(legacy_import, "_resolver_selected_ids", selected)
+    assert legacy_import._financial_gate(conn, superseded={5}) == {  # pyright: ignore[reportPrivateUsage]
+        2: "resolver_not_selected",
+        3: "not_captured_duplicate",
+        4: "not_captured",
+    }
 
 
 def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(
@@ -142,7 +172,7 @@ def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(
         if name != "rows"
     )
     assert _sha(legacy) == before
-    assert report.kernel["table_counts"]["facts"] == 8
+    assert report.kernel["table_counts"]["facts"] == 10
     conn = sqlite3.connect(tmp_path / "kernel.db")
     rows = {
         ref: (status, reason)
@@ -157,6 +187,8 @@ def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(
         "kpi_facts:20": ("admitted", None),
         "kpi_facts:21": ("rejected", "semantic_quarantined"),
         "kpi_facts:22": ("admitted", None),
+        "kpi_facts:23": ("candidate", "semantic_legacy_unknown"),
+        "kpi_facts:24": ("candidate", "no_semantic_admission"),
     }
     successor, predecessor = conn.execute(
         "SELECT s.supersedes_id, p.id FROM facts s JOIN facts p "
@@ -180,12 +212,16 @@ def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(
     assert (blobs / good[:2] / good).read_bytes() == b"hello"
     assert report.invariant_gaps["dangling_source_document_ref"] == 1
     assert report.portfolio["issuers"] == ["ACME"]
-    assert report.portfolio["legacy_visible"] == 6
+    assert report.portfolio["legacy_admitted"] == 5
     assert report.portfolio["admitted"] == 3
     assert report.portfolio["pass"] is False
     assert report.portfolio["unmapped_by_reason"] == {
         "missing_source_document": 1,
         "missing_unit": 1,
+    }
+    assert report.facts["kpi_facts"]["not_admitted_by_gate"] == {
+        "no_semantic_admission": 1,
+        "semantic_legacy_unknown": 1,
         "semantic_quarantined": 1,
     }
     conn.close()
@@ -220,7 +256,7 @@ def test_cli_writes_report_and_refuses_to_replace(
     out, report = tmp_path / "k.db", tmp_path / "report.json"
     args = ["import", "--legacy-db", str(legacy), "--out", str(out), "--report", str(report)]
     assert main(args) == 0
-    assert json.loads(report.read_text())["kernel"]["table_counts"]["facts"] == 8
+    assert json.loads(report.read_text())["kernel"]["table_counts"]["facts"] == 10
     assert main(args) == 2
     assert main([*args, "--replace"]) == 0
 
