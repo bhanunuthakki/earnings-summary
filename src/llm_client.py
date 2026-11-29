@@ -19,8 +19,9 @@ Architecture after the split:
 
 Setup (one-time, user action required):
 1. Install Claude Code CLI: see https://code.claude.com/docs/en/setup
-2. Set ``ANTHROPIC_API_KEY`` in the shell / ``.env``, OR run ``claude auth login``
-   for the subscription path. Either works.
+2. Run ``claude auth login`` for the subscription path. ``ANTHROPIC_API_KEY`` is
+   stripped from the CLI child env; the metered ``CLAUDE_API_KEY`` fallback is
+   kernel-only and needs ``--allow-api-key`` per run.
 3. (Optional but recommended) Add ``GEMINI_API_KEY`` to ``.env`` to enable the
    fallback path. Without it, Claude CLI failures surface as hard errors. See
    .env.example.

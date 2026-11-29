@@ -115,6 +115,11 @@ _stripped_base_url_logged = False
 
 
 _STRIPPED_SUBPROCESS_ENV_KEYS = (
+    # Owner rule (2026-11-29): the app never inherits an Anthropic key. Metered use goes
+    # only through CLAUDE_API_KEY with per-run permission (kernel `--allow-api-key`).
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "CLAUDE_API_KEY",
     "FMP_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
@@ -900,8 +905,7 @@ def _verify_setup_once() -> None:
     if resolved is None:
         raise LLMSetupError(
             "Claude Code CLI ('claude') not found in PATH. Install it from "
-            "https://code.claude.com/docs/en/setup, then either set "
-            "ANTHROPIC_API_KEY in your shell / .env or run `claude auth login`."
+            "https://code.claude.com/docs/en/setup, then run `claude auth login`."
         )
     llm_client.cache_claude_setup(resolved)
 

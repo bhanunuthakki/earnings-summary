@@ -13,13 +13,13 @@ from kernel.legacy_import import run_import
 from kernel.store import KernelStore
 
 
-def _llm_writer(store: KernelStore) -> loop.Writer:
+def _llm_writer(store: KernelStore, *, allow_api_key: bool = False) -> loop.Writer:
     """Readout writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
 
     def write(prompt: str, ticker: str) -> str:
         purpose = "post_earnings_readout"
         try:
-            done = llm.complete(prompt)
+            done = llm.complete(prompt, allow_api_key=allow_api_key)
         except llm.LLMError as error:
             llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
             raise
@@ -103,6 +103,11 @@ def main(argv: list[str] | None = None) -> int:
     cycle.add_argument("--since", required=True, help="first period end to cover, YYYY-MM-DD")
     cycle.add_argument("--no-llm", action="store_true", help="sync only; write no readouts")
     cycle.add_argument("--no-sec", action="store_true", help="skip the SEC companyfacts sync")
+    cycle.add_argument(
+        "--allow-api-key",
+        action="store_true",
+        help="owner permission for this run: on subscription quota, retry on CLAUDE_API_KEY (metered)",
+    )
     report = commands.add_parser("coverage", help="sources and readouts per portfolio issuer")
     report.add_argument("--db", type=Path, required=True)
     report.add_argument("--since", required=True)
@@ -110,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "loop":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
-        writer = None if args.no_llm else _llm_writer(store)
+        writer = None if args.no_llm else _llm_writer(store, allow_api_key=args.allow_api_key)
         result = loop.run_once(
             store,
             args.db,
