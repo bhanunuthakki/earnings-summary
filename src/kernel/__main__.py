@@ -1,13 +1,16 @@
-"""Kernel CLI: ``python -m kernel <command>``. P1 has one command, ``import``."""
+"""Kernel CLI: ``python -m kernel <command>``: ``import``, ``get`` and ``passages``."""
 
 from __future__ import annotations
 
 import argparse
 import json
 import sys
+from dataclasses import asdict
 from pathlib import Path
 
+from kernel import facts, passages
 from kernel.legacy_import import run_import
+from kernel.store import KernelStore
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -25,8 +28,47 @@ def main(argv: list[str] | None = None) -> int:
         "--source-root", type=Path, help="root that legacy document paths resolve under"
     )
     build.add_argument("--blobs-dir", type=Path, help="content-addressed copy target for raw bytes")
+    read = commands.add_parser("get", help="resolve admitted facts (facts.get) as JSON")
+    read.add_argument("--db", type=Path, required=True)
+    read.add_argument("--ticker", required=True)
+    read.add_argument("--metric", action="append", required=True, help="metric key or label")
+    read.add_argument("--period", action="append", help="period end, YYYY-MM-DD")
+    read.add_argument("--period-type")
+    read.add_argument("--as-of")
+    text = commands.add_parser("passages", help="search or list passages as JSON")
+    text.add_argument("--db", type=Path, required=True)
+    text.add_argument("--ticker")
+    text.add_argument("--q", help="search words, ANDed")
+    text.add_argument("--document", type=int, help="list one document's passages")
+    text.add_argument("--limit", type=int, default=20)
     args = parser.parse_args(argv)
 
+    if args.command == "get":
+        store = KernelStore.open(args.db)
+        result = facts.get(
+            store,
+            args.ticker,
+            args.metric,
+            periods=args.period,
+            period_type=args.period_type,
+            as_of=args.as_of,
+        )
+        store.close()
+        print(json.dumps(asdict(result), indent=2, default=str))
+        return 0
+    if args.command == "passages":
+        if (args.q is None) == (args.document is None):
+            print("pass exactly one of --q and --document", file=sys.stderr)
+            return 2
+        store = KernelStore.open(args.db)
+        found = (
+            passages.document(store, args.document)
+            if args.document is not None
+            else passages.search(store, args.q, ticker=args.ticker, limit=args.limit)
+        )
+        store.close()
+        print(json.dumps([asdict(passage) for passage in found], indent=2))
+        return 0
     if args.out.exists() and not args.replace:
         print(f"refusing to replace {args.out}; pass --replace", file=sys.stderr)
         return 2

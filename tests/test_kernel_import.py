@@ -24,7 +24,8 @@ def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     for (name,) in conn.execute(
         "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN "
         "('financial_facts', 'kpi_facts', 'documents', 'kpi_fact_semantic_contexts', "
-        "'kpi_definitions', 'tracked_companies', 'fact_overrides')"
+        "'kpi_definitions', 'tracked_companies', 'fact_overrides', 'transcripts', "
+        "'transcript_segments')"
     ).fetchall():
         conn.execute(f'DROP TRIGGER "{name}"')
     conn.execute("DROP VIEW IF EXISTS v_financial_facts_resolved_current")
@@ -80,6 +81,12 @@ def _legacy_db(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     conn.execute(ctx, (21, "quarantined", "60", "unit_conflict"))
     conn.execute(ctx, (22, "admitted", "70", None))
     conn.execute(ctx, (23, "legacy_unknown", "40", "legacy_unclassified"))
+    conn.execute("INSERT INTO transcripts (id, document_id, ticker) VALUES (1, 3, 'ACME')")
+    conn.execute("INSERT INTO transcripts (id, document_id, ticker) VALUES (2, 999, 'ACME')")
+    conn.execute(
+        "INSERT INTO transcript_segments (id, transcript_id, seq, speaker, speaker_role, text) "
+        "VALUES (1, 1, 1, 'CFO', 'executive', 'Revenue grew.'), (2, 2, 1, 'CEO', NULL, 'Hi.')"
+    )
     conn.commit()
     conn.close()
     return path
@@ -212,6 +219,15 @@ def test_import_accounts_for_every_fact_and_leaves_legacy_untouched(
     good = hashlib.sha256(b"hello").hexdigest()
     assert (blobs / good[:2] / good).read_bytes() == b"hello"
     assert report.invariant_gaps["dangling_source_document_ref"] == 1
+    assert report.passages == {"rows": 1, "gaps": {"transcript_segment_without_document": 1}}
+    speaker, text, locator = conn.execute(
+        "SELECT speaker, text, locator_json FROM passages WHERE legacy_ref = 'transcript_segments:1'"
+    ).fetchone()
+    assert (speaker, text, json.loads(locator)["speaker_role"]) == (
+        "CFO",
+        "Revenue grew.",
+        "executive",
+    )
     assert report.portfolio["issuers"] == ["ACME"]
     assert report.portfolio["legacy_admitted"] == 5
     assert report.portfolio["admitted"] == 3

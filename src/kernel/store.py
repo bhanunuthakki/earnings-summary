@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -29,6 +29,7 @@ class KernelStore:
             raise FileExistsError(f"kernel database already exists: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
         conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
+        conn.row_factory = sqlite3.Row
         conn.executescript(_schema_sql())
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("PRAGMA foreign_keys = ON")
@@ -40,6 +41,7 @@ class KernelStore:
         if not path.exists():
             raise FileNotFoundError(f"kernel database not found: {path}")
         conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
+        conn.row_factory = sqlite3.Row
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version != SCHEMA_VERSION:
             conn.close()
@@ -125,6 +127,101 @@ class KernelStore:
             for row in self.conn.execute("PRAGMA foreign_key_check")
         ]
         return problems
+
+    # ------------------------------------------------------------ read queries
+
+    def issuer_id(self, ticker: str) -> int | None:
+        row = self.conn.execute(
+            "SELECT id FROM issuers WHERE ticker = ?", (ticker.upper(),)
+        ).fetchone()
+        return int(row["id"]) if row else None
+
+    def metric_keys(self, issuer_id: int, name: str) -> list[str]:
+        """Keys whose key equals ``name``, or whose label matches it for this issuer."""
+        rows = self.conn.execute(
+            "SELECT key FROM metrics WHERE key = ? OR (lower(label) = lower(?) "
+            "AND (issuer_id = ? OR family = 'financial')) ORDER BY key",
+            (name, name, issuer_id),
+        )
+        return [str(row["key"]) for row in rows]
+
+    def admitted_facts(self, issuer_id: int, metric_keys: Sequence[str]) -> list[sqlite3.Row]:
+        """Admitted facts for an issuer and metrics, with the document fields resolution ranks on."""
+        if not metric_keys:
+            return []
+        marks = ", ".join("?" for _ in metric_keys)
+        return self.conn.execute(
+            "SELECT fact.*, metric.label AS metric_label, doc.source AS doc_source, "  # nosec B608
+            "doc.kind AS doc_kind, doc.filed_at AS doc_filed_at, doc.fetched_at AS doc_fetched_at "
+            "FROM facts AS fact JOIN metrics AS metric ON metric.key = fact.metric_key "
+            "LEFT JOIN documents AS doc ON doc.id = fact.document_id "
+            f"WHERE fact.issuer_id = ? AND fact.metric_key IN ({marks}) "
+            "AND fact.status = 'admitted' ORDER BY fact.id",
+            (issuer_id, *metric_keys),
+        ).fetchall()
+
+    def facts_with_reason(self, reason_code: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT fact.*, metric.label AS metric_label, issuer.ticker AS ticker "
+            "FROM facts AS fact JOIN metrics AS metric ON metric.key = fact.metric_key "
+            "JOIN issuers AS issuer ON issuer.id = fact.issuer_id "
+            "WHERE fact.reason_code = ? AND fact.status = 'candidate' ORDER BY fact.id",
+            (reason_code,),
+        ).fetchall()
+
+    def mark_superseded(self, fact_ids: Sequence[int]) -> int:
+        """Set the status of replaced facts. Values stay untouched (the trigger enforces it)."""
+        count = 0
+        for start in range(0, len(fact_ids), 500):
+            chunk = list(fact_ids[start : start + 500])
+            marks = ", ".join("?" for _ in chunk)
+            cursor = self.conn.execute(
+                f"UPDATE facts SET status = 'superseded' WHERE id IN ({marks})",  # nosec B608
+                chunk,
+            )
+            count += cursor.rowcount
+        return count
+
+    def index_passages(self) -> int:
+        self.conn.execute("INSERT INTO passages_fts (rowid, text) SELECT id, text FROM passages")
+        return int(self.conn.execute("SELECT COUNT(*) FROM passages").fetchone()[0])
+
+    def search_passages(
+        self, match: str, *, issuer_id: int | None = None, limit: int = 20
+    ) -> list[sqlite3.Row]:
+        """FTS5 search. ``match`` must already be a safe FTS5 expression."""
+        return self.conn.execute(
+            "SELECT passage.*, doc.issuer_id, doc.kind AS doc_kind, doc.period_end AS doc_period_end "
+            "FROM passages_fts JOIN passages AS passage ON passage.id = passages_fts.rowid "
+            "JOIN documents AS doc ON doc.id = passage.document_id "
+            "WHERE passages_fts MATCH ? AND (? IS NULL OR doc.issuer_id = ?) "
+            "ORDER BY passages_fts.rank LIMIT ?",
+            (match, issuer_id, issuer_id, limit),
+        ).fetchall()
+
+    def passages(
+        self, *, ids: Sequence[int] = (), document_id: int | None = None
+    ) -> list[sqlite3.Row]:
+        if document_id is not None:
+            return self.conn.execute(
+                "SELECT * FROM passages WHERE document_id = ? ORDER BY id", (document_id,)
+            ).fetchall()
+        if not ids:
+            return []
+        marks = ", ".join("?" for _ in ids)
+        return self.conn.execute(
+            f"SELECT * FROM passages WHERE id IN ({marks}) ORDER BY id",  # nosec B608
+            list(ids),
+        ).fetchall()
+
+    def documents(self, *, issuer_id: int, kinds: Sequence[str] = ()) -> list[sqlite3.Row]:
+        marks = ", ".join("?" for _ in kinds)
+        kind_filter = f"AND kind IN ({marks}) " if kinds else ""
+        return self.conn.execute(
+            f"SELECT * FROM documents WHERE issuer_id = ? {kind_filter}"  # nosec B608
+            "ORDER BY period_end DESC, id DESC",
+            (issuer_id, *kinds),
+        ).fetchall()
 
     def close(self) -> None:
         self.conn.close()

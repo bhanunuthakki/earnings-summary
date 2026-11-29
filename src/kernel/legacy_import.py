@@ -25,6 +25,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PureWindowsPath
 from typing import Any, Literal
 
+from kernel import calc
 from kernel.store import KernelStore
 
 FactTable = Literal["financial_facts", "kpi_facts"]
@@ -82,6 +83,8 @@ class ImportReport:
     facts: dict[str, dict[str, Any]] = field(default_factory=dict[str, dict[str, Any]])
     invariant_gaps: Counter[str] = field(default_factory=Counter[str])
     documents: dict[str, Any] = field(default_factory=dict[str, Any])
+    passages: dict[str, Any] = field(default_factory=dict[str, Any])
+    derived: dict[str, Any] = field(default_factory=dict[str, Any])
     portfolio: dict[str, Any] = field(default_factory=dict[str, Any])
     parity: dict[str, dict[str, int]] = field(default_factory=dict[str, dict[str, int]])
     problems: list[str] = field(default_factory=list[str])
@@ -94,6 +97,8 @@ class ImportReport:
             "facts": self.facts,
             "invariant_gaps": dict(sorted(self.invariant_gaps.items())),
             "documents": self.documents,
+            "passages": self.passages,
+            "derived": self.derived,
             "portfolio": self.portfolio,
             "parity": self.parity,
             "problems": self.problems,
@@ -186,6 +191,14 @@ def _text(value: Any) -> str | None:
         return None
     text = str(value).strip()
     return text or None
+
+
+def _iso(value: Any) -> str | None:
+    """Legacy periods mix ``2026-06-30``, ``2026-06-30 00:00:00`` and ``...T00:00:00``."""
+    text = _text(value)
+    if text and len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        return text[:10]
+    return text
 
 
 def _number(value: Any) -> float | None:
@@ -305,8 +318,8 @@ def _document_rows(
             "parent_id": row["parent_document_id"],
             "source": row["source_type"],
             "kind": row["doc_type"],
-            "period_start": _text(row["period_start"]),
-            "period_end": _text(row["period_end"]),
+            "period_start": _iso(row["period_start"]),
+            "period_end": _iso(row["period_end"]),
             "url": row["source_url"],
             "accession": row["accession_number"],
             "filed_at": row["filing_date"],
@@ -527,12 +540,12 @@ def _fact_rows(
                     _text(row["line_item_concept_id"]) if "line_item_concept_id" in keys else None
                 )
             ),
-            "period_start": _text(context["reported_period_start"])
+            "period_start": _iso(context["reported_period_start"])
             if context is not None
             and "reported_period_start" in context_keys
             and context["reported_period_start"]
-            else _text(row["obs_period_start"]),
-            "period_end": _text(row["period_end"]),
+            else _iso(row["obs_period_start"]),
+            "period_end": _iso(row["period_end"]),
             "period_type": row["fiscal_period_type"],
             "dims_json": (context["dimensions_json"] if context is not None else None)
             or row["obs_dimensions_json"],
@@ -584,6 +597,48 @@ def _fact_rows(
         report.facts["_by_issuer"][ticker] = dict(merged)
 
 
+def _passage_rows(
+    conn: sqlite3.Connection, document_ids: set[int], gaps: Counter[str]
+) -> Iterator[dict[str, Any]]:
+    """Transcript turns, one passage each, with the speaker kept as spoken."""
+    if not (_exists(conn, "transcript_segments") and _exists(conn, "transcripts")):
+        return
+    for row in conn.execute(
+        "SELECT segment.id, segment.seq, segment.speaker, segment.speaker_role, "
+        "segment.time_code_start, segment.time_code_end, segment.text, "
+        "transcript.id AS transcript_id, transcript.document_id, transcript.is_current "
+        "FROM transcript_segments AS segment "
+        "JOIN transcripts AS transcript ON transcript.id = segment.transcript_id "
+        "ORDER BY segment.id"
+    ):
+        document_id = row["document_id"]
+        if document_id is None or int(document_id) not in document_ids:
+            gaps["transcript_segment_without_document"] += 1
+            continue
+        if not _text(row["text"]):
+            gaps["transcript_segment_without_text"] += 1
+            continue
+        yield {
+            "document_id": int(document_id),
+            "kind": "transcript_turn",
+            "locator_json": json.dumps(
+                {
+                    "transcript_id": int(row["transcript_id"]),
+                    "seq": row["seq"],
+                    "speaker_role": row["speaker_role"],
+                    "time_start": row["time_code_start"],
+                    "time_end": row["time_code_end"],
+                    "current": bool(row["is_current"]),
+                },
+                sort_keys=True,
+            ),
+            "speaker": row["speaker"],
+            "text": str(row["text"]),
+            "cells_json": None,
+            "legacy_ref": f"transcript_segments:{int(row['id'])}",
+        }
+
+
 def _decision_rows(
     conn: sqlite3.Connection, issuer_ids: Mapping[str, int]
 ) -> Iterator[dict[str, Any]]:
@@ -596,7 +651,7 @@ def _decision_rows(
             "id": int(row["id"]),
             "issuer_id": issuer_ids.get(ticker),
             "metric_key": f"{kind}:{_text(row['fact_key'])}",
-            "period_end": _text(row["period_end"]),
+            "period_end": _iso(row["period_end"]),
             "period_type": row["fiscal_period_type"],
             "action": _text(row["action"]) or "unknown",
             "value": _number(row["value"]),
@@ -614,9 +669,16 @@ def _decision_rows(
 # ---------------------------------------------------------------- entrypoint
 
 
-def _portfolio_summary(report: ImportReport, portfolio: list[str]) -> dict[str, Any]:
+def _portfolio_summary(
+    report: ImportReport, portfolio: list[str], rederived: Mapping[str, int]
+) -> dict[str, Any]:
+    """Share of legacy-admitted portfolio facts that the kernel admits or re-derives.
+
+    A re-derived fact is a lineage-less legacy calculation replaced by a kernel
+    calculation that names its admitted inputs.
+    """
     by_issuer: dict[str, dict[str, int]] = report.facts.get("_by_issuer", {})
-    legacy_admitted = admitted = 0
+    legacy_admitted = admitted = replaced = 0
     unmapped: Counter[str] = Counter()
     for ticker in portfolio:
         counts = by_issuer.get(ticker, {})
@@ -626,11 +688,15 @@ def _portfolio_summary(report: ImportReport, portfolio: list[str]) -> dict[str, 
                 admitted += count
             else:
                 unmapped[key.removeprefix("unmapped:")] += count
-    share = admitted / legacy_admitted if legacy_admitted else 0.0
+        replaced += rederived.get(ticker, 0)
+        unmapped["missing_derivation_inputs"] -= rederived.get(ticker, 0)
+    unmapped = Counter({key: count for key, count in unmapped.items() if count > 0})
+    share = (admitted + replaced) / legacy_admitted if legacy_admitted else 0.0
     return {
         "issuers": portfolio,
         "legacy_admitted": legacy_admitted,
         "admitted": admitted,
+        "rederived": replaced,
         "mapped_share": round(share, 5),
         "threshold": PORTFOLIO_THRESHOLD,
         "pass": legacy_admitted > 0 and share >= PORTFOLIO_THRESHOLD,
@@ -669,7 +735,7 @@ def _admitted_parity(kernel: sqlite3.Connection, legacy_path: Path) -> dict[str,
                 "SELECT COUNT(*), "
                 "COALESCE(SUM(fact.value IS NOT CAST(legacy_row.value AS REAL) "
                 "AND NOT (fact.value IS NULL AND fact.text_value = legacy_row.value)), 0), "
-                "COALESCE(SUM(fact.period_end IS NOT legacy_row.period_end), 0), "
+                "COALESCE(SUM(fact.period_end IS NOT substr(legacy_row.period_end, 1, 10)), 0), "
                 "COALESCE(SUM(fact.unit IS NOT legacy_row.unit), 0), "
                 "COALESCE(SUM(fact.currency IS NOT legacy_row.currency), 0), "
                 f"COALESCE(SUM(fact.metric_key IS NOT {metric}), 0), "
@@ -764,12 +830,22 @@ def run_import(
                     "facts", _fact_rows(legacy, table, plan, issuer_ids, document_ids, report)
                 )
         store.insert_rows("fact_decisions", _decision_rows(legacy, issuer_ids))
+        passage_gaps: Counter[str] = Counter()
+        store.insert_rows("passages", _passage_rows(legacy, document_ids, passage_gaps))
+        report.passages = {
+            "rows": store.index_passages(),
+            "gaps": dict(sorted(passage_gaps.items())),
+        }
+        rederived = calc.rederive_legacy(store)
+        report.derived = rederived.to_json()
         store.commit()
         counts = store.table_counts()
-        expected = sum(len(ids) for ids in plan.kernel_ids.values())
+        expected = sum(len(ids) for ids in plan.kernel_ids.values()) + sum(
+            rederived.replaced.values()
+        )
         if counts["facts"] != expected:
             report.problems.append(
-                f"fact accounting: legacy rows {expected}, kernel rows {counts['facts']}"
+                f"fact accounting: expected {expected} rows, kernel has {counts['facts']}"
             )
         report.problems += store.check()
         report.parity = _admitted_parity(store.conn, legacy_path)
@@ -780,7 +856,7 @@ def run_import(
         portfolio: list[str] = sorted(
             str(row["ticker"]) for row in issuers if row.get("list_type") == portfolio_list_type
         )
-        report.portfolio = _portfolio_summary(report, portfolio)
+        report.portfolio = _portfolio_summary(report, portfolio, rederived.replaced_by_issuer)
         report.kernel = {
             "path": str(out_path),
             "table_counts": counts,
