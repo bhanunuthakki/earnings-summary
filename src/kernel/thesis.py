@@ -132,7 +132,7 @@ def rule_map() -> dict[str, dict[str, dict[str, str]]]:
 _EXPRESSIONS = {"ttm_fcf_margin": "ttm_fcf_margin@1", "fcf_margin": "fcf_margin@1"}
 
 
-def _spec(rule: Rule, ticker: str, mapping: dict[str, dict[str, dict[str, str]]]) -> dict[str, str]:
+def spec(rule: Rule, ticker: str, mapping: dict[str, dict[str, dict[str, str]]]) -> dict[str, str]:
     issuer = mapping.get(ticker.upper(), {})
     mapped = issuer.get(rule.rule_id) or mapping["*"].get(rule.rule_id) or {}
     operation = str((rule.expression or {}).get("operation", ""))
@@ -309,7 +309,7 @@ def check(
         return []
     mapping = rule_map()
     verdicts = [
-        judge(store, ticker, rule, period_end, _spec(rule, ticker, mapping))
+        judge(store, ticker, rule, period_end, spec(rule, ticker, mapping))
         for rule in owner.rules.values()
     ]
     if write:
