@@ -1,0 +1,538 @@
+"""``extract.document``: turn one acquired document into facts or passages.
+
+Two extractors, chosen by document kind:
+
+- ``sec_companyfacts_snapshot``: SEC XBRL companyfacts JSON to reported financial facts.
+  A line item takes the first tag in its ladder (``xbrl_ladders.json``) that has data for a
+  period. The value from the latest filing is admitted. An older filing's different value
+  is kept as ``superseded`` (reason ``restated_in_later_filing``), so a restatement never
+  erases the first report.
+- Transcripts (PDF or text): speaker turns, split into passages of about 1,500
+  characters at sentence ends.
+- Any other issuer PDF or HTML (press release, shareholder letter, slides): page text in
+  the same passage size, located by page.
+
+Coverage records acquisition and extraction as separate statuses.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import io
+import json
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass
+from importlib import resources
+from pathlib import Path
+from typing import Any, cast
+
+from kernel.store import KernelStore
+
+COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
+TRANSCRIPT_EXTRACTOR = "kernel.extract.transcript"
+TEXT_EXTRACTOR = "kernel.extract.page_text"
+EXTRACTOR_VERSION = "1"
+FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
+TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
+_UNITS = {"monetary": None, "per_share": "/shares", "shares": "shares"}
+_QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
+
+
+@dataclass(frozen=True)
+class Extracted:
+    document_id: int
+    status: str  # extracted | reused | failed | unsupported
+    facts: int = 0
+    passages: int = 0
+    reason: str | None = None
+
+
+def _ladders() -> list[dict[str, Any]]:
+    text = resources.files("kernel").joinpath("xbrl_ladders.json").read_text(encoding="utf-8")
+    return cast(list[dict[str, Any]], json.loads(text))
+
+
+def _date(text: str) -> dt.date:
+    return dt.date.fromisoformat(text[:10])
+
+
+def _month(end: dt.date) -> int:
+    # 52/53-week years end a few days either side of a month end.
+    return (end - dt.timedelta(days=10)).month
+
+
+def _fiscal_year_end_month(entries: list[dict[str, Any]]) -> int | None:
+    months: dict[int, int] = {}
+    for entry in entries:
+        if (
+            entry.get("form") in {"10-K", "20-F", "40-F"}
+            and entry.get("fp") == "FY"
+            and "start" in entry
+            and (_date(entry["end"]) - _date(entry["start"])).days >= 350
+        ):
+            month = _month(_date(entry["end"]))
+            months[month] = months.get(month, 0) + 1
+    return max(months, key=lambda m: months[m]) if months else None
+
+
+def _period_type(entry: dict[str, Any], fye_month: int) -> str | None:
+    end = _date(entry["end"])
+    if "start" in entry:
+        days = (end - _date(entry["start"])).days
+        if 350 <= days <= 380:
+            return "FY"
+        if not 80 <= days <= 100:
+            return None  # year-to-date and other spans are not stored
+    return _QUARTER_BY_OFFSET.get((_month(end) - fye_month) % 12)
+
+
+def companyfacts_rows(
+    payload: dict[str, Any], *, issuer_id: int, document_id: int, captured_at: str
+) -> list[dict[str, Any]]:
+    """Reported fact rows from one companyfacts payload (pure)."""
+    tagged = cast(dict[str, dict[str, Any]], payload.get("facts") or {})
+    every = [
+        entry
+        for taxonomy in tagged.values()
+        for concept in taxonomy.values()
+        for entries in cast(dict[str, list[dict[str, Any]]], concept.get("units", {})).values()
+        for entry in entries
+    ]
+    fye_month = _fiscal_year_end_month(every)
+    if fye_month is None:
+        return []
+    rows: list[dict[str, Any]] = []
+    for ladder in _ladders():
+        claimed: set[tuple[str, str]] = set()
+        for taxonomy, tag in ladder["rungs"]:
+            concept = tagged.get(taxonomy, {}).get(tag)
+            if not concept:
+                continue
+            found: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
+            usable: list[tuple[str, dict[str, Any]]] = []
+            for unit, entries in cast(dict[str, list[dict[str, Any]]], concept["units"]).items():
+                suffix = _UNITS[ladder["kind"]]
+                if suffix == "shares" and unit != "shares":
+                    continue
+                if suffix == "/shares" and not unit.endswith("/shares"):
+                    continue
+                if suffix is None and (unit == "shares" or "/" in unit):
+                    continue
+                usable.extend((unit, e) for e in entries if e.get("form") in FILING_FORMS)
+            for unit, entry in usable:
+                period_type = _period_type(entry, fye_month)
+                if period_type is None:
+                    continue
+                key = (str(entry["end"])[:10], period_type)
+                if key not in claimed:
+                    found.setdefault(key, []).append((unit, entry))
+            for key, candidates in found.items():
+                claimed.add(key)
+                candidates.sort(key=lambda item: (str(item[1].get("filed")), str(item[1]["accn"])))
+                seen: set[float] = set()
+                for index, (unit, entry) in enumerate(reversed(candidates)):
+                    value = float(entry["val"]) * int(ladder["sign"])
+                    if index and value in seen:
+                        continue  # the same value repeated in a later comparative column
+                    seen.add(value)
+                    rows.append(
+                        _fact_row(
+                            ladder["line_item"],
+                            taxonomy,
+                            tag,
+                            unit,
+                            entry,
+                            key,
+                            value,
+                            issuer_id=issuer_id,
+                            document_id=document_id,
+                            captured_at=captured_at,
+                            latest=index == 0,
+                        )
+                    )
+            # Only flows add up over time; per-share and share counts never do.
+            ytd = _quarters_from_ytd(usable, fye_month) if ladder["kind"] == "monetary" else {}
+            for key, derived in ytd.items():
+                if key not in claimed:
+                    claimed.add(key)
+                    rows.append(
+                        _derived_row(
+                            ladder,
+                            taxonomy,
+                            tag,
+                            key,
+                            derived,
+                            issuer_id=issuer_id,
+                            document_id=document_id,
+                            captured_at=captured_at,
+                        )
+                    )
+    return rows
+
+
+_Entry = tuple[str, dict[str, Any]]
+
+
+def _quarters_from_ytd(
+    usable: list[_Entry], fye_month: int
+) -> dict[tuple[str, str], tuple[_Entry, _Entry]]:
+    """Quarters a filing gives only as year-to-date: this span minus the span 3 months shorter.
+
+    10-Qs report cash flows as 6- and 9-month totals, and a 10-K reports no Q4.
+    """
+    latest: dict[tuple[str, str], _Entry] = {}
+    for unit, entry in usable:
+        if "start" not in entry:
+            continue
+        span = (str(entry["start"])[:10], str(entry["end"])[:10])
+        held = latest.get(span)
+        if held is None or (str(entry.get("filed")), str(entry["accn"])) > (
+            str(held[1].get("filed")),
+            str(held[1]["accn"]),
+        ):
+            latest[span] = (unit, entry)
+    quarters: dict[tuple[str, str], tuple[_Entry, _Entry]] = {}
+    for (start, end), later in latest.items():
+        days = (_date(end) - _date(start)).days
+        if not (170 <= days <= 200 or 260 <= days <= 290 or 350 <= days <= 380):
+            continue
+        for (other_start, other_end), earlier in latest.items():
+            if other_start == start and 80 <= (_date(end) - _date(other_end)).days <= 100:
+                if earlier[0] != later[0]:
+                    continue
+                period_type = _QUARTER_BY_OFFSET.get((_month(_date(end)) - fye_month) % 12)
+                if period_type is not None:
+                    quarters[(end, period_type)] = (earlier, later)
+    return quarters
+
+
+def _derived_row(
+    ladder: dict[str, Any],
+    taxonomy: str,
+    tag: str,
+    key: tuple[str, str],
+    pair: tuple[_Entry, _Entry],
+    *,
+    issuer_id: int,
+    document_id: int,
+    captured_at: str,
+) -> dict[str, Any]:
+    (unit, earlier), (_, later) = pair
+    value = (float(later["val"]) - float(earlier["val"])) * int(ladder["sign"])
+    row = _fact_row(
+        ladder["line_item"],
+        taxonomy,
+        tag,
+        unit,
+        later,
+        key,
+        value,
+        issuer_id=issuer_id,
+        document_id=document_id,
+        captured_at=captured_at,
+        latest=True,
+    )
+    row["period_start"] = (_date(str(earlier["end"])) + dt.timedelta(days=1)).isoformat()
+    row["kind"] = "derived"
+    row["formula_id"] = "quarter_from_ytd@1"
+    row["inputs_json"] = json.dumps(
+        [
+            {k: e.get(k) for k in ("start", "end", "val", "accn", "form", "filed")}
+            for e in (later, earlier)
+        ],
+        sort_keys=True,
+    )
+    row["raw_value_text"] = f"{later['val']} - {earlier['val']}"
+    return row
+
+
+def _fact_row(
+    line_item: str,
+    taxonomy: str,
+    tag: str,
+    unit: str,
+    entry: dict[str, Any],
+    key: tuple[str, str],
+    value: float,
+    *,
+    issuer_id: int,
+    document_id: int,
+    captured_at: str,
+    latest: bool,
+) -> dict[str, Any]:
+    currency = unit.split("/")[0] if unit != "shares" else None
+    return {
+        "issuer_id": issuer_id,
+        "metric_key": f"fin:{line_item}",
+        "period_start": entry.get("start"),
+        "period_end": key[0],
+        "period_type": key[1],
+        "dims_json": "{}",
+        "value": value,
+        "unit": unit,
+        "currency": currency,
+        "basis": {"us-gaap": "GAAP", "ifrs-full": "IFRS"}.get(taxonomy),
+        "scope": "consolidated",  # companyfacts carries entity-level values only
+        "raw_label": f"{taxonomy}:{tag}",
+        "raw_value_text": str(entry["val"]),
+        "kind": "reported",
+        "formula_id": None,
+        "inputs_json": None,
+        "document_id": document_id,
+        "locator_json": json.dumps(
+            {
+                k: entry.get(k)
+                for k in ("accn", "form", "filed", "fy", "fp", "frame")
+                if entry.get(k) is not None
+            },
+            sort_keys=True,
+        ),
+        "extractor": COMPANYFACTS_EXTRACTOR,
+        "extractor_version": EXTRACTOR_VERSION,
+        "captured_at": captured_at,
+        "status": "admitted" if latest else "superseded",
+        "reason_code": None if latest else "restated_in_later_filing",
+    }
+
+
+# ------------------------------------------------------------------ transcripts
+
+_DOTS = re.compile(r"^\s*\.{20,}\s*$")
+_NAME = r"[A-Z\u00c0-\u00dd][\w\u00c0-\u00ff.'\u2019-]*"
+_INLINE = re.compile(rf"^\s*({_NAME}(?:\s+{_NAME}){{0,4}}):\s+(.*)$")
+_CAPS_INLINE = re.compile(
+    r"(?<=[.?!\"\u201d])\s+(?=(?:[A-Z\u00c0-\u00dd][A-Z\u00c0-\u00dd.'-]+\s){0,4}"
+    r"[A-Z\u00c0-\u00dd][A-Z\u00c0-\u00dd.'-]+:\s)"
+)
+_HEADER = re.compile(rf"^\s*({_NAME}(?:\s+{_NAME}){{1,4}}),\s+(.{{2,90}}?)\s*$")
+_NAME_LINE = re.compile(rf"^\s*{_NAME}(?:\s+{_NAME}){{1,5}}\s*$")
+_ROLE = re.compile(
+    r"\b(CEO|CFO|COO|CTO|Officer|President|Director|Relations|Chairman|Founder|Head|"
+    r"VP|Vice|Treasurer|Analyst|Partner|Managing)\b"
+)
+_SENTENCE_END = re.compile(r"(?<=[.!?])\s+")
+
+
+@dataclass
+class _Turn:
+    speaker: str | None
+    title: str | None
+    lines: list[str]
+
+
+def _pdf_text(content: bytes) -> str:
+    from pypdf import PdfReader
+
+    return "\n".join(page.extract_text() or "" for page in PdfReader(io.BytesIO(content)).pages)
+
+
+def _normalize(text: str) -> list[str]:
+    lines = [line.rstrip() for line in text.splitlines()]
+    filled = [line for line in lines if line.strip()]
+    if filled and sum(len(line.split()) == 1 for line in filled) / len(filled) > 0.6:
+        # One word per line (some PDF exports): rejoin, then break before CAPS labels.
+        joined = " ".join(line.strip() for line in filled)
+        return _CAPS_INLINE.sub("\n", joined).split("\n")
+    return [line for line in lines if not line.strip().isdigit()]
+
+
+def _role(speaker: str | None, title: str | None) -> str | None:
+    if speaker and speaker.lower() == "operator":
+        return "operator"
+    if title and "analyst" in title.lower():
+        return "analyst"
+    return "management" if title and _ROLE.search(title) else None
+
+
+def turns(text: str) -> list[_Turn]:
+    lines = _normalize(text)
+    found: list[_Turn] = [_Turn(None, None, [])]
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        previous_blank = index == 0 or not lines[index - 1].strip()
+        if _DOTS.match(line):
+            following = [
+                i for i in range(index + 1, min(index + 4, len(lines))) if lines[i].strip()
+            ]
+            # A turn after a rule is "Name" then "Title, Firm"; cover-page rules are not.
+            if (
+                len(following) > 1
+                and _NAME_LINE.match(lines[following[0]])
+                and "," in lines[following[1]]
+            ):
+                found.append(_Turn(lines[following[0]].strip(), lines[following[1]].strip(), []))
+                index = following[1] + 1
+                continue
+            index += 1
+            continue
+        header = _HEADER.match(line)
+        if header and previous_blank and _ROLE.search(header.group(2)):
+            found.append(_Turn(header.group(1), header.group(2), []))
+            index += 1
+            continue
+        inline = _INLINE.match(line)
+        if inline and len(inline.group(1)) <= 40:
+            found.append(_Turn(inline.group(1).strip(), None, [inline.group(2)]))
+            index += 1
+            continue
+        found[-1].lines.append(line)
+        index += 1
+    titles = {turn.speaker.lower(): turn.title for turn in found if turn.speaker and turn.title}
+    for turn in found:
+        if turn.speaker and turn.title is None:
+            turn.title = titles.get(turn.speaker.lower())
+    return [turn for turn in found if " ".join(turn.lines).strip()]
+
+
+def _chunks(text: str, limit: int = 1500) -> Iterator[str]:
+    piece = ""
+    for sentence in _SENTENCE_END.split(text):
+        if piece and len(piece) + len(sentence) + 1 > limit:
+            yield piece
+            piece = sentence
+        else:
+            piece = f"{piece} {sentence}".strip()
+    if piece:
+        yield piece
+
+
+def transcript_rows(text: str, *, document_id: int) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for number, turn in enumerate(turns(text)):
+        body = re.sub(r"\s+", " ", " ".join(turn.lines)).strip()
+        for part, chunk in enumerate(_chunks(body)):
+            rows.append(
+                {
+                    "document_id": document_id,
+                    "kind": "transcript_turn",
+                    "locator_json": json.dumps(
+                        {
+                            "turn": number,
+                            "part": part,
+                            "speaker_title": turn.title,
+                            "speaker_role": _role(turn.speaker, turn.title),
+                            "current": True,
+                            "extractor": f"{TRANSCRIPT_EXTRACTOR}@{EXTRACTOR_VERSION}",
+                        },
+                        sort_keys=True,
+                    ),
+                    "speaker": turn.speaker,
+                    "text": chunk,
+                }
+            )
+    return rows
+
+
+def page_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
+    """Any other issuer PDF or HTML (press release, letter, slides): text by page."""
+    if content[:5] == b"%PDF-":
+        from pypdf import PdfReader
+
+        pages = [page.extract_text() or "" for page in PdfReader(io.BytesIO(content)).pages]
+    else:
+        html = content.decode("utf-8", "replace")
+        html = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", html)
+        pages = [re.sub(r"<[^>]+>", " ", html)]
+    rows: list[dict[str, Any]] = []
+    for number, text in enumerate(pages, start=1):
+        body = re.sub(r"\s+", " ", text).strip()
+        for part, chunk in enumerate(_chunks(body)):
+            rows.append(
+                {
+                    "document_id": document_id,
+                    "kind": "document_text",
+                    "locator_json": json.dumps(
+                        {
+                            "page": number,
+                            "part": part,
+                            "current": True,
+                            "extractor": f"{TEXT_EXTRACTOR}@{EXTRACTOR_VERSION}",
+                        },
+                        sort_keys=True,
+                    ),
+                    "speaker": None,
+                    "text": chunk,
+                }
+            )
+    return rows
+
+
+# ------------------------------------------------------------------ the tool
+
+
+def document(store: KernelStore, document_id: int) -> Extracted:
+    """``extract.document``: idempotent; a document with content is not re-extracted."""
+    rows = store.documents_by_id([document_id])
+    if not rows:
+        return Extracted(document_id, "failed", reason="unknown_document")
+    doc = rows[0]
+    if store.document_has_content(document_id):
+        return Extracted(document_id, "reused")
+    content = Path(str(doc["blob_path"])).read_bytes()
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    if doc["kind"] == "sec_companyfacts_snapshot":
+        loaded: object = json.loads(content)
+        if not isinstance(loaded, dict):
+            result = Extracted(document_id, "failed", reason="companyfacts_not_object")
+        else:
+            facts = companyfacts_rows(
+                cast(dict[str, Any], loaded),
+                issuer_id=int(doc["issuer_id"]),
+                document_id=document_id,
+                captured_at=str(doc["fetched_at"]),
+            )
+            store.ensure_metrics(
+                [
+                    {"key": key, "family": "financial", "label": key[4:], "origin": "xbrl_ladder"}
+                    for key in sorted({row["metric_key"] for row in facts})
+                ]
+            )
+            store.insert_rows("facts", facts)
+            result = Extracted(
+                document_id,
+                "extracted" if facts else "failed",
+                facts=len(facts),
+                reason=None if facts else "no_ladder_facts",
+            )
+    elif doc["kind"] in TRANSCRIPT_KINDS:
+        text = _pdf_text(content) if content[:5] == b"%PDF-" else content.decode("utf-8", "replace")
+        passages = transcript_rows(text, document_id=document_id)
+        store.insert_rows("passages", passages)
+        result = Extracted(
+            document_id,
+            "extracted" if passages else "failed",
+            passages=len(passages),
+            reason=None if passages else "no_text",
+        )
+    elif content[:5] == b"%PDF-" or b"<html" in content[:2000].lower():
+        passages = page_rows(content, document_id=document_id)
+        store.insert_rows("passages", passages)
+        result = Extracted(
+            document_id,
+            "extracted" if passages else "failed",
+            passages=len(passages),
+            reason=None if passages else "no_text",
+        )
+    else:
+        result = Extracted(document_id, "unsupported", reason=f"no_extractor:{doc['kind']}")
+    store.set_coverage(
+        {
+            "issuer_id": int(doc["issuer_id"]),
+            "period_end": str(doc["period_end"]),
+            "document_kind": str(doc["kind"]),
+            "acquisition_status": "acquired",
+            "extraction_status": result.status,
+            "document_id": document_id,
+            "reason_code": result.reason,
+            "checked_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        }
+    )
+    if result.passages:
+        store.index_passages(document_id)
+    if own:
+        store.commit()
+    return result

@@ -11,7 +11,8 @@ Rules (spec P2, with one tightening):
 - Tightening: an ``Inference:`` label marks a claim as the analyst's, but a number inside
   it still needs a citation. Every figure comes from ``facts.get`` or ``calc.*``.
 
-Years, quarter names (``Q3``, ``FY2026``) and numbers inside cite tokens are not figures.
+Years, quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
+tokens are not figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
 Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact.
 """
@@ -54,6 +55,7 @@ _NUMBER = re.compile(
     re.IGNORECASE,
 )
 _RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
+_FORM = re.compile(r"-(?:K|Q|F)\b")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
 
 
@@ -112,7 +114,11 @@ def _is_year(match: re.Match[str]) -> bool:
 def figures(sentence: str) -> Iterator[Figure]:
     """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
     text = _CITE.sub(" ", sentence)
-    matches = [m for m in _NUMBER.finditer(text) if not _is_year(m)]
+    matches = [
+        m
+        for m in _NUMBER.finditer(text)
+        if not _is_year(m) and not _FORM.match(text, m.end())  # "10-K", "20-F" are names
+    ]
     for index, match in enumerate(matches):
         unit = match.group("unit")
         if unit is None and index + 1 < len(matches):

@@ -186,9 +186,21 @@ class KernelStore:
             count += cursor.rowcount
         return count
 
-    def index_passages(self) -> int:
-        self.conn.execute("INSERT INTO passages_fts (rowid, text) SELECT id, text FROM passages")
+    def index_passages(self, document_id: int | None = None) -> int:
+        """Add passages to the search index: all of them, or one document's."""
+        self.conn.execute(
+            "INSERT INTO passages_fts (rowid, text) SELECT id, text FROM passages "
+            "WHERE ? IS NULL OR document_id = ?",
+            (document_id, document_id),
+        )
         return int(self.conn.execute("SELECT COUNT(*) FROM passages").fetchone()[0])
+
+    def documents_by_id(self, ids: Sequence[int]) -> list[sqlite3.Row]:
+        marks = ", ".join("?" for _ in ids)
+        return self.conn.execute(
+            f"SELECT * FROM documents WHERE id IN ({marks})",  # nosec B608
+            list(ids),
+        ).fetchall()
 
     def search_passages(
         self, match: str, *, issuer_id: int | None = None, limit: int = 20
@@ -246,6 +258,57 @@ class KernelStore:
             "AND (? IS NULL OR input_sha256 = ?) ORDER BY id DESC LIMIT 1",
             (kind, issuer_id, period_end, input_sha256, input_sha256),
         ).fetchone()
+
+    # ---------------------------------------------------------- acquire writes
+
+    def ensure_issuer(self, ticker: str) -> int:
+        self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker.upper(),))
+        issuer_id = self.issuer_id(ticker)
+        assert issuer_id is not None
+        return issuer_id
+
+    def document_by_sha(self, issuer_id: int, sha256: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE issuer_id = ? AND sha256 = ? ORDER BY id LIMIT 1",
+            (issuer_id, sha256),
+        ).fetchone()
+
+    def insert_one(self, table: str, row: Mapping[str, Any]) -> int:
+        """Insert one row and return its id."""
+        self.insert_rows(table, [row])
+        return int(self.conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    def ensure_metrics(self, rows: Sequence[Mapping[str, Any]]) -> None:
+        for row in rows:
+            keys = tuple(row)
+            self.conn.execute(
+                f"INSERT OR IGNORE INTO metrics ({', '.join(keys)}) "  # nosec B608
+                f"VALUES ({', '.join('?' for _ in keys)})",
+                tuple(row[key] for key in keys),
+            )
+
+    def document_has_content(self, document_id: int) -> bool:
+        row = self.conn.execute(
+            "SELECT EXISTS (SELECT 1 FROM facts WHERE document_id = ?) "
+            "OR EXISTS (SELECT 1 FROM passages WHERE document_id = ?)",
+            (document_id, document_id),
+        ).fetchone()
+        return bool(row[0])
+
+    def set_coverage(self, row: Mapping[str, Any]) -> None:
+        """One acquisition and extraction status per issuer, period and document kind."""
+        keys = tuple(row)
+        self.conn.execute(
+            f"INSERT OR REPLACE INTO coverage ({', '.join(keys)}) "  # nosec B608
+            f"VALUES ({', '.join('?' for _ in keys)})",
+            tuple(row[key] for key in keys),
+        )
+
+    def coverage(self, issuer_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM coverage WHERE issuer_id = ? ORDER BY period_end DESC, document_kind",
+            (issuer_id,),
+        ).fetchall()
 
     def close(self) -> None:
         self.conn.close()

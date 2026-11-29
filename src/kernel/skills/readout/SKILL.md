@@ -11,10 +11,12 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 
 ## Authority
 
-- Figures come only from `facts.get` or `calc.*` (through `python -m kernel get`). Never do
+- Figures come only from `facts.get` or `calc.*` (`python -m kernel get` / `kernel calc`),
+  or from a passage that states them. Never do
   arithmetic in prose. If a growth rate or margin you need is not a fact, say it is not
   available. Do not compute it.
-- Management wording comes only from transcript passages (`python -m kernel passages`).
+- Management wording comes only from passages (`python -m kernel passages`): call turns,
+  or press-release and letter pages.
   Quote short phrases. Name the speaker.
 - Thesis, break rules and the bear case come from `micro_thesis/holdings/<TICKER>.json`.
 - No web search for company-reported data. No new collection: if evidence is missing,
@@ -22,6 +24,13 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 
 ## Steps
 
+0. **Acquire, if the quarter is not in the kernel yet.** Each command fetches one source,
+   keeps its bytes by sha256 and extracts it (a repeat fetch of the same bytes is a no-op):
+   - `python -m kernel acquire --db <db> --ticker <T> --period <end> --sec` (SEC XBRL facts)
+   - `python -m kernel acquire --db <db> --ticker <T> --period <end> --url <issuer URL>
+     --kind ir_transcript` (or `ir_press_release`, `ir_presentation`, ...)
+   Use only issuer URLs (the IR site, its CDN, sec.gov). If a source is missing, say so;
+   new sources outside the agreed scope need the owner's approval.
 1. **Quarter identity.** Pick the period end (for example `2026-09-30`) and period type
    (`Q3`). Find the transcript document:
    `python -m kernel passages --db <db> --ticker <T> --q "<distinctive words>"`, then
@@ -34,6 +43,10 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
    - every `tier_1_kpis` and break-rule `kpi_name` in the thesis file, by label
    - the same metrics a year earlier and a quarter earlier, when the argument needs the
      comparison
+   Growth, margins and free cash flow come from
+   `python -m kernel calc --db <db> --ticker <T> --period <end> --period-type <Q3>
+   --formula revenue_yoy@1 --formula operating_margin@1 ...`, which stores each result as a
+   citable derived fact and prints its `[f:id]`.
    Read `agreement`. If it is `conflict`, say which source the resolver chose and that
    another admitted source differs. Read `basis` and `scope`. When they are `unknown`,
    do not call a figure GAAP or consolidated unless a passage says so.

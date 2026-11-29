@@ -142,7 +142,83 @@ def _change_bps(
     return (current.value - prior.value) * 100.0, [("value", current), ("value_year_ago", prior)]
 
 
+def _yoy(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    (level,) = series
+    current = level.get((period_end, period_type))
+    prior = _year_ago(level, period_end, period_type)
+    if current is None or current.value is None:
+        return "no_current_value"
+    if prior is None or not prior.value:
+        return "no_year_ago_value"
+    return (current.value / prior.value - 1.0) * 100.0, [("value", current), ("year_ago", prior)]
+
+
+def _ratio(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    *numerators, denominator = series
+    base = denominator.get((period_end, period_type))
+    if base is None or not base.value:
+        return "no_denominator"
+    used: Inputs = []
+    total = 0.0
+    for numerator in numerators:
+        part = numerator.get((period_end, period_type))
+        if part is None or part.value is None:
+            return "no_numerator"
+        used.append(("numerator", part))
+        total += part.value
+    return total / base.value * 100.0, [*used, ("denominator", base)]
+
+
+def _sum(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    used: Inputs = []
+    for part in series:
+        fact = part.get((period_end, period_type))
+        if fact is None or fact.value is None:
+            return "no_input"
+        used.append(("term", fact))
+    return sum(float(fact.value or 0.0) for _, fact in used), used
+
+
 FORMULAS: dict[str, Formula] = {
+    "revenue_yoy@1": Formula(
+        ("fin:revenue",), "percent", "(revenue / revenue a year earlier - 1) x 100", _yoy
+    ),
+    "operating_income_yoy@1": Formula(
+        ("fin:operating_income",),
+        "percent",
+        "(operating income / operating income a year earlier - 1) x 100",
+        _yoy,
+    ),
+    "operating_cash_flow_yoy@1": Formula(
+        ("fin:net_cash_from_operating",),
+        "percent",
+        "(operating cash flow / operating cash flow a year earlier - 1) x 100",
+        _yoy,
+    ),
+    "operating_margin@1": Formula(
+        ("fin:operating_income", "fin:revenue"),
+        "percent",
+        "operating income / revenue x 100",
+        _ratio,
+    ),
+    "free_cash_flow@1": Formula(
+        ("fin:net_cash_from_operating", "fin:capital_expenditure"),
+        "USD",
+        "operating cash flow + capital expenditure (capex is stored negative)",
+        _sum,
+    ),
+    "fcf_margin@1": Formula(
+        ("fin:net_cash_from_operating", "fin:capital_expenditure", "fin:revenue"),
+        "percent",
+        "(operating cash flow + capital expenditure) / revenue x 100",
+        _ratio,
+    ),
     "roe_ttm@1": Formula(
         ("fin:net_income", "fin:total_stockholders_equity"),
         "percent",
@@ -297,3 +373,54 @@ def rederive_legacy(store: KernelStore) -> RederiveReport:
     store.insert_rows("facts", rows)
     store.mark_superseded(replaced_ids)
     return report
+
+
+def derive(
+    store: KernelStore, ticker: str, formula_id: str, period_end: str, period_type: str | None
+) -> tuple[int, Derivation] | Failure:
+    """``calc.run`` that stores the result as a citable derived fact (``calc:<formula>``).
+
+    Idempotent: the same formula, period and inputs return the stored fact.
+    """
+    formula = FORMULAS.get(formula_id)
+    issuer_id = store.issuer_id(ticker)
+    if formula is None or issuer_id is None:
+        return Failure(
+            formula_id, period_end, "unknown_formula" if formula is None else "unknown_issuer"
+        )
+    outcome = run(
+        formula_id, [series(store, ticker, m) for m in formula.inputs], period_end, period_type
+    )
+    if isinstance(outcome, Failure):
+        return outcome
+    key = f"calc:{formula_id.split('@')[0]}"
+    for fact in facts.get(
+        store, ticker, [key], periods=[period_end], period_type=period_type
+    ).facts:
+        stored = store.facts_by_id([fact.fact_id])
+        if stored and stored[0]["inputs_json"] == outcome.inputs_json():
+            return fact.fact_id, outcome
+    own = not store.in_transaction  # decide before any write opens an implicit transaction
+    if own:
+        store.begin()
+    store.ensure_metrics(
+        [
+            {
+                "key": key,
+                "family": "financial",
+                "label": key[5:],
+                "unit": formula.unit,
+                "origin": "kernel.calc",
+                "notes": formula.display,
+            }
+        ]
+    )
+    row = derived_row(
+        outcome,
+        {"issuer_id": issuer_id, "metric_key": key, "metric_def_version": formula_id},
+        supersedes_id=None,
+    )
+    fact_id = store.insert_one("facts", row)
+    if own:
+        store.commit()
+    return fact_id, outcome

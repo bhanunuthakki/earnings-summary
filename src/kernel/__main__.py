@@ -1,4 +1,4 @@
-"""Kernel CLI: ``python -m kernel <command>``: ``import``, ``get``, ``passages``, ``save``."""
+"""Kernel CLI: ``python -m kernel <command>``: ``import``, ``acquire``, ``get``, ``passages``, ``save``."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from kernel import artifacts, facts, passages, thesis
+from kernel import acquire, artifacts, calc, extract, facts, passages, thesis
 from kernel.legacy_import import run_import
 from kernel.store import KernelStore
 
@@ -63,7 +63,65 @@ def main(argv: list[str] | None = None) -> int:
         default=thesis.DEFAULT_ROOT,
         help="folder of <TICKER>.json thesis files for [t:rule_id] cites",
     )
+    fetch = commands.add_parser("acquire", help="fetch one source document and extract it")
+    fetch.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
+    fetch.add_argument("--ticker", required=True)
+    fetch.add_argument("--period", required=True, help="period end the document is for")
+    source = fetch.add_mutually_exclusive_group(required=True)
+    source.add_argument("--sec", action="store_true", help="the SEC companyfacts snapshot")
+    source.add_argument("--url", help="an issuer document URL")
+    fetch.add_argument("--kind", default="ir_transcript", help="document kind for --url")
+    fetch.add_argument("--cik", help="SEC CIK; looked up from the ticker when omitted")
+    compute = commands.add_parser("calc", help="derive and store a registered formula")
+    compute.add_argument("--db", type=Path, required=True)
+    compute.add_argument("--ticker", required=True)
+    compute.add_argument("--formula", action="append", required=True, choices=sorted(calc.FORMULAS))
+    compute.add_argument("--period", required=True)
+    compute.add_argument("--period-type", required=True)
     args = parser.parse_args(argv)
+
+    if args.command == "calc":
+        store = KernelStore.open(args.db)
+        out: list[dict[str, object]] = []
+        for formula_id in args.formula:
+            got = calc.derive(store, args.ticker, formula_id, args.period, args.period_type)
+            if isinstance(got, calc.Failure):
+                out.append({"formula": formula_id, "failed": got.reason})
+            else:
+                fact_id, derivation = got
+                out.append(
+                    {
+                        "formula": formula_id,
+                        "cite": f"[f:{fact_id}]",
+                        "value": derivation.value,
+                        "unit": derivation.unit,
+                    }
+                )
+        store.close()
+        print(json.dumps(out, indent=2))
+        return 0 if all("cite" in item for item in out) else 1
+
+    if args.command == "acquire":
+        store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
+        blobs = acquire.blobs_dir(args.db)
+        store.begin()
+        got = (
+            acquire.sec_sync(store, blobs, ticker=args.ticker, period_end=args.period, cik=args.cik)
+            if args.sec
+            else acquire.fetch(
+                store,
+                blobs,
+                ticker=args.ticker,
+                url=args.url,
+                kind=args.kind,
+                period_end=args.period,
+            )
+        )
+        done = extract.document(store, got.document_id) if got.document_id is not None else None
+        store.commit()
+        store.close()
+        print(json.dumps({"acquire": asdict(got), "extract": done and asdict(done)}, indent=2))
+        return 0 if done is not None and done.status in {"extracted", "reused"} else 1
 
     if args.command == "save":
         body = args.body.read_text(encoding="utf-8")
