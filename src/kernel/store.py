@@ -28,7 +28,7 @@ class KernelStore:
         if path.exists():
             raise FileExistsError(f"kernel database already exists: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path)
+        conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
         conn.executescript(_schema_sql())
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("PRAGMA foreign_keys = ON")
@@ -39,7 +39,7 @@ class KernelStore:
     def open(cls, path: Path) -> KernelStore:
         if not path.exists():
             raise FileNotFoundError(f"kernel database not found: {path}")
-        conn = sqlite3.connect(path)
+        conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
         if version != SCHEMA_VERSION:
             conn.close()

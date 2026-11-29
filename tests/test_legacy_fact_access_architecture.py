@@ -140,6 +140,9 @@ AUDITED_LEGACY_FACT_READS = {
     "src/triggers/kpi_inflection.py": 1,
     "src/user_state/kpi_catalog.py": 1,
     "src/viewspec/engine.py": 1,
+    # The kernel importer copies every raw legacy fact row read-only and takes
+    # visibility from canonical_fact_relation; it retires at kernel cutover.
+    "src/kernel/legacy_import.py": 2,
 }
 
 

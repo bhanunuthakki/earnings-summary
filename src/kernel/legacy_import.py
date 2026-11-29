@@ -95,7 +95,9 @@ class ImportReport:
 
 
 def open_legacy_read_only(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True)
+    from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
+
+    conn = connect_sqlite(path, role=SQLiteConnectionRole.READ_ONLY, schema_preflight=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA query_only = 1")
     return conn
