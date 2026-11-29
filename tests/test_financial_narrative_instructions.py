@@ -46,6 +46,7 @@ def test_lens_prompt_and_cache_identity_change_with_grounding_policy(
 def test_research_method_delivers_same_financial_boundary(mode: ResearchMode) -> None:
     method = load_research_method(mode)
     assert "Existing verified facts are the first source" in method.instructions
-    assert "before generation" in method.instructions
+    assert "state the gap" in method.instructions
+    assert "continue with the supported analysis" in method.instructions
     assert "complete output against the selected corpus" in method.instructions
     assert "actual/forecast" in method.instructions
