@@ -133,7 +133,22 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     assert "Ask about pricing" in prompts[-1]
     rows = store.artifacts_for(1, prebrief.KIND)
     assert len(rows) == 2 and {str(r["period_end"]) for r in rows} == {"2026-12-31"}
-    assert write("2027-01-29").status == "printed"
+    assert write("2027-01-29").status == "reused"  # past the estimate, but not yet filed
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": 1,
+                "kind": "sec_earnings_filing",
+                "sha256": "c" * 64,
+                "period_end": "2026-12-31",
+                "filed_at": "2027-02-02T21:05:00+00:00",
+            }
+        ],
+    )
+    store.commit()
+    assert write("2027-02-03").status == "printed"
 
 
 def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore) -> None:

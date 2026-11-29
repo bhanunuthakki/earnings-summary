@@ -143,6 +143,16 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
     return evidence
 
 
+def printed(store: KernelStore, plan: Schedule) -> bool:
+    """The coming quarter's SEC earnings filing is in. The expected date is only an estimate
+    (VEEV printed 2025-11-20 but 2026-12-03), so a passed date alone is not a print."""
+    issuer_id = store.issuer_id(plan.ticker)
+    return issuer_id is not None and any(
+        str(doc["period_end"])[:10] == plan.period_end
+        for doc in store.documents(issuer_id=issuer_id, kinds=["sec_earnings_filing"])
+    )
+
+
 def _date(text: str) -> dt.date:
     return dt.date.fromisoformat(text[:10])
 
@@ -178,8 +188,8 @@ def write(
     if plan is None:
         return BriefResult(ticker, "no_schedule", reason="no quarter or no year-ago SEC filing")
     head: dict[str, Any] = {"period_end": plan.period_end, "expected_print": plan.expected_print}
-    days = (_date(plan.expected_print) - as_of).days
-    if days < 0:
+    days = max((_date(plan.expected_print) - as_of).days, 0)  # a late print is still due
+    if printed(store, plan):
         return BriefResult(ticker, "printed", **head)
     if window and days > WINDOW_DAYS:
         return BriefResult(ticker, "not_due", **head)
