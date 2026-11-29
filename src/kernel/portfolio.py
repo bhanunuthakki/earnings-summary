@@ -133,12 +133,20 @@ def sync(
         (
             "/api/v1/analytics/positioning",
             {
-                "concentration.top1_weight_pct": ("book:top1_weight", "ratio", 100.0),
-                "concentration.top5_weight_pct": ("book:top5_weight", "ratio", 100.0),
-                "concentration.top10_weight_pct": ("book:top10_weight", "ratio", 100.0),
-                "concentration.hhi": ("book:hhi", "index", 1.0),
-                "concentration.effective_holdings": ("book:effective_holdings", "count", 1.0),
-                "weighted_avg_correlation_spy": ("book:correlation_spy", "coefficient", 1.0),
+                "positioning.concentration.top1_weight_pct": ("book:top1_weight", "ratio", 100.0),
+                "positioning.concentration.top5_weight_pct": ("book:top5_weight", "ratio", 100.0),
+                "positioning.concentration.top10_weight_pct": ("book:top10_weight", "ratio", 100.0),
+                "positioning.concentration.hhi": ("book:hhi", "index", 1.0),
+                "positioning.concentration.effective_holdings": (
+                    "book:effective_holdings",
+                    "count",
+                    1.0,
+                ),
+                "positioning.weighted_avg_correlation_spy": (
+                    "book:correlation_spy",
+                    "coefficient",
+                    1.0,
+                ),
             },
         ),
         (
@@ -161,19 +169,20 @@ def sync(
             continue
         meta = cast(dict[str, Any], payload.get("meta") or {})
         nested = payload.get("positioning")  # the live API nests the cuts under "positioning"
-        body = cast(dict[str, Any], nested) if isinstance(nested, dict) else payload
-        tilt = growth_tilt(body)
+        tilt = growth_tilt(cast(dict[str, Any], nested)) if isinstance(nested, dict) else None
         if tilt is not None:
             detail = {"source": path, "field": "correlations[].beta_qqq - beta_spy"}
             rows.append(_row("book:growth_tilt", day, tilt, "coefficient", CALC, detail))
         for dotted, (key, unit, scale) in picks.items():
-            node: object = body
+            node: object = payload
+            parent: object = None  # the leaf's section, which carries its reason codes
             for part in dotted.split("."):
+                parent = node
                 node = cast(dict[str, object], node).get(part) if isinstance(node, dict) else None
             value = _num(node)
             if value is None:
-                part = cast(dict[str, object], body.get(dotted.split(".")[0]) or {})
-                codes = cast(list[str], part.get("calculation_reason_codes") or [])
+                section = cast(dict[str, object], parent) if isinstance(parent, dict) else {}
+                codes = cast(list[str], section.get("calculation_reason_codes") or [])
                 reasons.append(f"{key}:unavailable" + (f" ({', '.join(codes)})" if codes else ""))
                 status = {"status": "unavailable", "reason_codes": codes, "source": path}
                 rows.append(_row(key, day, None, unit, PUBLISHER, status))  # shown, never dropped
