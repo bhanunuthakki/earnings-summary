@@ -282,6 +282,11 @@ class KernelStore:
             "SELECT * FROM documents WHERE url = ? ORDER BY id LIMIT 1", (url,)
         ).fetchone()
 
+    def document_by_accession(self, accession: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE accession = ? ORDER BY id LIMIT 1", (accession,)
+        ).fetchone()
+
     def document_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
         return self.conn.execute(
             "SELECT * FROM documents WHERE legacy_ref = ?", (legacy_ref,)

@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import sqlite3
 from collections.abc import Callable
 from pathlib import Path
+from typing import Any
 
 import pytest
+import requests
 
-from kernel import acquire, loop
+from kernel import acquire, loop, passages
 from kernel.store import KernelStore
 
 
@@ -32,9 +35,10 @@ def _legacy(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     conn.execute(
         doc, (1, "ir_doc", "earnings_call_transcript", "https://www.google.com/finance/x", 1)
     )
-    conn.execute(doc, (2, "ir_doc", "ir_press_release", "https://ir.acme.example/q3.html", 2))
-    conn.execute(doc, (3, "ir_doc", "ir_press_release", "https://ir.acme.example/old.html", 3))
+    conn.execute(doc, (2, "ir_doc", "ir_transcript", "https://ir.acme.example/call.txt", 2))
+    conn.execute(doc, (3, "ir_doc", "ir_transcript", "https://ir.acme.example/old.txt", 3))
     conn.execute("UPDATE documents SET period_end = '2025-12-31' WHERE id = 3")  # before --since
+    conn.execute(doc, (4, "ir_doc", "ir_press_release", "https://ir.acme.example/q3.html", 4))
     conn.execute(
         "INSERT INTO transcripts (id, document_id, ticker, is_current) VALUES (1, 1, 'ACME', 1)"
     )
@@ -47,6 +51,93 @@ def _legacy(tmp_path: Path, migrated_db: Callable[..., Path]) -> Path:
     return path
 
 
+ACCESSION = "0000000001-26-000010"
+FOLDER = "https://www.sec.gov/Archives/edgar/data/1/000000000126000010/"
+SUBMISSIONS: dict[str, Any] = {
+    "fiscalYearEnd": "1231",
+    "filings": {
+        "recent": {
+            "accessionNumber": [ACCESSION, "0000000001-26-000009", "0000000001-26-000008"],
+            "form": ["8-K", "8-K", "6-K"],
+            "filingDate": ["2026-10-29", "2026-10-20", "2026-11-25"],
+            "acceptanceDateTime": [
+                "2026-10-29T20:05:00.000Z",
+                "2026-10-20T12:00:00.000Z",
+                "2026-11-25T11:00:00.000Z",
+            ],
+            "items": ["2.02,9.01", "8.01", ""],
+            "reportDate": ["2026-10-29", "2026-10-20", "2026-10-31"],
+        }
+    },
+}
+INDEX = (
+    "<table><tr><th>Seq</th></tr>"
+    '<tr><td>1</td><td>8-K</td><td><a href="/ix?doc=/Archives/edgar/data/1/000000000126000010/'
+    'a8k.htm">a8k.htm</a></td><td>8-K</td></tr>'
+    '<tr><td>2</td><td>PRESS RELEASE</td><td><a href="/Archives/edgar/data/1/000000000126000010/'
+    'ex99.htm">ex99.htm</a></td><td>EX-99.1</td></tr>'
+    '<tr><td>3</td><td>GRAPHIC</td><td><a href="/Archives/edgar/data/1/000000000126000010/'
+    'logo.jpg">logo.jpg</a></td><td>GRAPHIC</td></tr></table>'
+)
+SEC = {
+    "https://data.sec.gov/submissions/CIK0000000001.json": json.dumps(SUBMISSIONS).encode(),
+    "https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json": b'{"facts": {}}',
+    f"{FOLDER}{ACCESSION}-index.htm": INDEX.encode(),
+    f"{FOLDER}ex99.htm": b"<html><p>Acme Reports Third Quarter Results. Revenue was $50 million.</p></html>",
+    "https://ir.acme.example/call.txt": b"Acme call.\n\nJane Roe, CFO\n\nWe had a good quarter.\n",
+}
+
+
+def _cik(ticker: str) -> str:
+    return "0000000001"
+
+
+def test_earnings_filings_map_8k_and_6k_to_fiscal_quarters() -> None:
+    found = acquire.earnings_filings(SUBMISSIONS, since="2026-06-30")
+    assert found == [acquire.Filing(ACCESSION, "8-K", "2026-10-29T20:05:00+00:00", "2026-09-30")]
+    january = {**SUBMISSIONS, "fiscalYearEnd": "0131"}
+    recent = {
+        **SUBMISSIONS["filings"]["recent"],
+        "filingDate": ["2026-12-03", "2026-10-20", "2026-11-25"],
+    }
+    january["filings"] = {"recent": recent}
+    assert [f.period_end for f in acquire.earnings_filings(january, since="2026-06-30")] == [
+        "2026-10-31",  # FYE January: the 8-K reports the October quarter
+        "2026-10-31",  # and the 6-K's October 31 report date is now a quarter end
+    ]
+    assert acquire.exhibit_urls(INDEX) == [f"{FOLDER}ex99.htm"]
+    assert acquire.announces_results(b"<p>Acme Reports Third Quarter 2026 Financial Results</p>")
+    assert acquire.announces_results(b"Financial report for the period 1 January to 30 September")
+    assert not acquire.announces_results(b"<p>Investor Day: FY2028 revenue target $5 billion</p>")
+    assert not acquire.announces_results(b"<p>September 2026 Revenue Report</p>")
+
+
+def test_partial_filing_fetch_stores_nothing_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[str] = []
+
+    def flaky(url: str) -> bytes:
+        calls.append(url)
+        if url.endswith("ex99.htm") and calls.count(url) == 1:
+            raise requests.ConnectionError("reset")
+        return SEC[url]
+
+    monkeypatch.setattr(acquire, "_get", flaky)
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    blobs = acquire.blobs_dir(db)
+    first = acquire.sec_filings(store, blobs, ticker="ACME", since="2026-06-30", cik="1")
+    assert [(a.status, a.reason) for a in first] == [("failed", "fetch_failed:ConnectionError")]
+    assert store.document_by_accession(ACCESSION) is None
+    second = acquire.sec_filings(store, blobs, ticker="ACME", since="2026-06-30", cik="1")
+    assert [a.status for a in second] == ["acquired"]
+    doc = store.document_by_accession(ACCESSION)
+    assert doc is not None and doc["filed_at"] == "2026-10-29T20:05:00+00:00"
+    assert acquire.sec_filings(store, blobs, ticker="ACME", since="2026-06-30", cik="1") == []
+    store.close()
+
+
 def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     tmp_path: Path, migrated_db: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -55,56 +146,48 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
 
     def fake_get(url: str) -> bytes:
         fetched.append(url)
-        return b"<html><p>Acme Q3 revenue was $50 million.</p></html>"
+        return SEC[url]
 
     monkeypatch.setattr(acquire, "_get", fake_get)
+    monkeypatch.setattr(acquire, "cik_for", _cik)
     db = tmp_path / "kernel.db"
     store = KernelStore.create(db)
     prompts: list[str] = []
 
     def writer(prompt: str, ticker: str) -> str:
         prompts.append(prompt)
+        release = store.document_by_accession(ACCESSION)
+        assert release is not None
+        cite = passages.document(store, int(release["id"]))[0].cite
         if len(prompts) == 1:  # the first body has an uncited figure
             return "Revenue grew 12% [p:1]. Margin was 30%."
-        return "## Quarter in one line\n\nRevenue grew 12% [p:1] to $50 million [p:2]."
+        return f"## Quarter in one line\n\nRevenue grew 12% [p:1] to $50 million {cite}."
 
     noon = lambda: dt.datetime(2026, 10, 30, 12, 0)  # noqa: E731
     result = loop.run_once(
-        store,
-        db,
-        legacy_db=legacy,
-        since="2026-06-30",
-        writer=writer,
-        model="fake",
-        now=noon,
-        sec=False,
+        store, db, legacy_db=legacy, since="2026-06-30", writer=writer, model="fake", now=noon
     )
-    assert fetched == ["https://ir.acme.example/q3.html"]
+    assert [f["url"] for f in result["fetched"]] == ["https://ir.acme.example/call.txt"]
+    assert "https://ir.acme.example/q3.html" not in fetched  # releases come from SEC
+    assert result["filings"] == {"ACME": ["acquired"]}
     assert result["sync"] == {"issuers": 1, "copied_documents": 1, "copied_passages": 1}
     assert [(r["status"], r["revisions"]) for r in result["readouts"]] == [("saved", 1)]
     assert "uncited_figure" in prompts[1] and "<evidence>" in prompts[0]
     assert result["status"] == "ok"
 
     again = loop.run_once(
-        store,
-        db,
-        legacy_db=legacy,
-        since="2026-06-30",
-        writer=writer,
-        model="fake",
-        now=noon,
-        sec=False,
+        store, db, legacy_db=legacy, since="2026-06-30", writer=writer, model="fake", now=noon
     )
     assert [r["status"] for r in again["readouts"]] == ["reused"]
     assert len(prompts) == 2 and again["sync"]["copied_documents"] == 0
-    assert again["fetched"] == []
+    assert again["fetched"] == [] and again["filings"] == {"ACME": []}
+    assert fetched.count(f"{FOLDER}{ACCESSION}-index.htm") == 1
 
-    rows = loop.coverage(store, since="2026-06-30")
-    assert rows[0]["status"] == "readout" and rows[0]["sources"] == [
-        "earnings_call_transcript",
-        "ir_press_release",
-    ]
-    assert rows[0]["hours_to_readout"] is not None
+    (row,) = loop.coverage(store, since="2026-06-30")
+    assert row["status"] == "readout"
+    assert row["sources"] == ["earnings_call_transcript", "ir_transcript", "sec_earnings_filing"]
+    assert row["arrived_at"] == "2026-10-29T20:05:00+00:00"  # SEC acceptance, not fetch time
+    assert row["hours_to_readout"] is not None
     store.close()
 
 

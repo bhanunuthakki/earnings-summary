@@ -887,17 +887,9 @@ def run_import(
 
 # ------------------------------------------------- shadow re-sync (P4)
 
-# Issuer documents the kernel fetches itself once legacy discovery has found the URL.
-FETCH_KINDS = frozenset(
-    {
-        "ir_transcript",
-        "earnings_call_transcript",
-        "ir_press_release",
-        "ir_supplement",
-        "ir_investor_update",
-        "ir_presentation",
-    }
-)
+# Transcripts only: releases come from SEC filings (``acquire.sec_filings``). An issuer
+# transcript URL is fetched by the kernel; aggregator text is copied from legacy.
+FETCH_KINDS = frozenset({"ir_transcript", "earnings_call_transcript"})
 # Hosts that serve a page, not the document: the text is copied from legacy instead.
 AGGREGATOR_HOSTS = ("google.com", "roic.ai")
 

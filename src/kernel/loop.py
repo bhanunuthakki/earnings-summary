@@ -2,10 +2,11 @@
 
 One run, for every portfolio issuer:
 
-1. ``acquire.sec_sync`` (kernel SEC facts) and ``legacy_import.sync_recent`` (shadow
-   re-sync of legacy discovery: the kernel fetches each new issuer URL itself, and copies
-   transcript text legacy holds only from aggregator pages).
-2. A period is due when it has a transcript or release and no readout built from the
+1. ``acquire.sec_filings`` (earnings releases from SEC 8-K and 6-K filings, arriving at
+   SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts) and
+   ``legacy_import.sync_recent`` (transcripts only: the kernel fetches an issuer transcript
+   URL itself and copies aggregator transcript text).
+2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
 3. The writer (an LLM) gets the readout skill, the bundle and the thesis rules. The body
@@ -30,7 +31,12 @@ from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
 PROMPT_VERSION = "kernel-loop-readout@1"
-SOURCE_KINDS = {"ir_transcript", "earnings_call_transcript", "ir_press_release"}
+SOURCE_KINDS = {
+    "ir_transcript",
+    "earnings_call_transcript",
+    "ir_press_release",
+    acquire.EARNINGS_KIND,
+}
 LINES = (
     "revenue",
     "gross_profit",
@@ -292,7 +298,13 @@ def run_once(
         "runs", {"job": "earnings_loop", "started_at": started, "status": "running"}
     )
     store.commit()
-    detail: dict[str, Any] = {"sync": None, "fetched": [], "sec": {}, "readouts": []}
+    detail: dict[str, Any] = {
+        "sync": None,
+        "fetched": [],
+        "sec": {},
+        "filings": {},
+        "readouts": [],
+    }
     blobs = acquire.blobs_dir(db)
     if legacy_db is not None:
         store.begin()
@@ -325,6 +337,13 @@ def run_once(
             done = extract.document(store, got.document_id) if got.document_id else None
             store.commit()
             detail["sec"][ticker] = done.status if done else got.reason
+            store.begin()
+            filed = acquire.sec_filings(store, blobs, ticker=ticker, since=since)
+            for item in filed:
+                if item.document_id is not None and not item.reused:
+                    extract.document(store, item.document_id)
+            store.commit()
+            detail["filings"][ticker] = [item.reason or item.status for item in filed]
         for period_end in due_periods(store, ticker, since):
             if writer is None:
                 continue
@@ -365,7 +384,9 @@ def coverage(store: KernelStore, *, since: str) -> list[dict[str, Any]]:
     for ticker in store.portfolio_tickers():
         issuer_id = store.issuer_id(ticker)
         assert issuer_id is not None
-        readouts = {str(a["period_end"])[:10]: a for a in store.artifacts_for(issuer_id, KIND)}
+        readouts: dict[str, Any] = {}  # the first readout per period
+        for artifact in store.artifacts_for(issuer_id, KIND):
+            readouts.setdefault(str(artifact["period_end"])[:10], artifact)
         for period_end in due_periods(store, ticker, since) or [None]:
             row: dict[str, Any] = {"ticker": ticker, "period_end": period_end}
             if period_end is None:
@@ -378,7 +399,13 @@ def coverage(store: KernelStore, *, since: str) -> list[dict[str, Any]]:
                 if d["kind"] in SOURCE_KINDS
             ]
             row["sources"] = sorted({str(d["kind"]) for d in docs})
-            arrived = min((str(d["fetched_at"]) for d in docs if d["fetched_at"]), default=None)
+            # Arrival: SEC acceptance time when filed, else when the document was first fetched.
+            times = [
+                str(d["filed_at"] or d["fetched_at"])
+                for d in docs
+                if d["filed_at"] or d["fetched_at"]
+            ]
+            arrived = min(times, key=_when, default=None)
             artifact = readouts.get(period_end)
             row["readout"] = int(artifact["id"]) if artifact else None
             row["arrived_at"] = arrived

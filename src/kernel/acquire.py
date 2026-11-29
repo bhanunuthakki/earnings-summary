@@ -1,7 +1,9 @@
 """``acquire.*``: fetch issuer source bytes, keep them by sha256, record the document.
 
-The caller names the source: a URL (an IR press release, slide deck or transcript) or the
-issuer's SEC companyfacts snapshot. Discovery of URLs is the skill's job, not code's.
+The caller names the source: a URL (an IR press release, slide deck or transcript), the
+issuer's SEC companyfacts snapshot, or its SEC earnings filings (``sec_filings``: 8-K item
+2.02 exhibits and quarter-end 6-Ks, discovered from the submissions index, with SEC's
+acceptance time as the arrival time). Other URL discovery is the skill's job.
 The same bytes fetched twice give one document. A failed fetch is recorded on
 ``coverage`` with a reason, never as an empty document.
 """
@@ -9,11 +11,14 @@ The same bytes fetched twice give one document. A failed fetch is recorded on
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
+import html
 import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 from urllib.parse import urlparse
 
 import requests
@@ -24,8 +29,20 @@ from sec_identity import sec_user_agent
 DEFAULT_USER_AGENT = "counterread-kernel/0.1 (+https://github.com/bhanunuthakki/earnings-summary)"
 SEC_TICKERS_URL = "https://www.sec.gov/files/company_tickers.json"
 SEC_COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json"
+SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
+SEC_ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}/"
+EARNINGS_KIND = "sec_earnings_filing"
+OTHER_FILING_KIND = "sec_filing_other"  # kept (bytes and accession), never a readout source
+# Wording that announces a quarter's results; a filing with none of it (an investor day,
+# a monthly revenue report) is kept as ``sec_filing_other``.
+RESULTS = re.compile(
+    r"(?i)\b(?:(?:first|second|third|fourth|1st|2nd|3rd|4th)[- ]quarter|q[1-4]|[1-4]q\s?\d{2})\b"
+    r"[^.]{0,80}?\b(?:results|earnings|financial statements|eps|consolidated report)\b"
+    r"|\breports?\b[^.]{0,40}\b(?:first|second|third|fourth)[- ]quarter"
+    r"|\b(?:financial|interim|quarterly) report\b"
+)
 # Issuer-published sources resolve at tier 0 (see facts._tier).
-ISSUER_SOURCES = {"sec_xbrl", "ir_doc"}
+ISSUER_SOURCES = {"sec_xbrl", "sec_edgar", "ir_doc"}
 
 
 @dataclass(frozen=True)
@@ -65,6 +82,7 @@ def store_bytes(
     content: bytes,
     period_end: str | None,
     filed_at: str | None = None,
+    accession: str | None = None,
 ) -> Acquired:
     """Keep ``content`` by hash and record one document row (idempotent on the hash)."""
     issuer_id = store.ensure_issuer(ticker)
@@ -84,6 +102,7 @@ def store_bytes(
             "kind": kind,
             "period_end": period_end,
             "url": url,
+            "accession": accession,
             "filed_at": filed_at,
             "fetched_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
             "fetch_status": "ok",
@@ -124,16 +143,157 @@ def fetch(
     )
 
 
-def cik_for(ticker: str) -> str | None:
+@functools.cache
+def _ciks() -> dict[str, str]:
+    """SEC's ticker map, fetched once per process."""
     loaded: object = json.loads(_get(SEC_TICKERS_URL))
+    out: dict[str, str] = {}
+    if isinstance(loaded, dict):
+        for entry in cast(dict[str, object], loaded).values():
+            if isinstance(entry, dict):
+                item = cast(dict[str, object], entry)
+                out.setdefault(
+                    str(item.get("ticker", "")).upper(), f"{int(str(item['cik_str'])):010d}"
+                )
+    return out
+
+
+def cik_for(ticker: str) -> str | None:
+    return _ciks().get(ticker.upper())
+
+
+@dataclass(frozen=True)
+class Filing:
+    accession: str
+    form: str
+    accepted_at: str
+    period_end: str
+
+
+def _month_end(year: int, month: int) -> dt.date:
+    following = dt.date(year + (month == 12), month % 12 + 1, 1)
+    return following - dt.timedelta(days=1)
+
+
+def earnings_filings(submissions: dict[str, Any], *, since: str) -> list[Filing]:
+    """Earnings filings in an SEC submissions index, each with the fiscal quarter it reports.
+
+    An 8-K with item 2.02 reports the latest fiscal quarter ended before it was filed. A
+    6-K (foreign issuer, no item codes) counts when its report date is a fiscal quarter end
+    within 100 days of filing.
+    """
+    recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
+    fye_month = int(str(submissions.get("fiscalYearEnd") or "1231")[:2])
+    quarter_months = {(fye_month + 3 * k - 1) % 12 + 1 for k in range(4)}
+    out: list[Filing] = []
+    for i, form in enumerate(recent.get("form", [])):
+        filed = dt.date.fromisoformat(recent["filingDate"][i])
+        if form == "8-K" and "2.02" in recent["items"][i].split(","):
+            year, month = filed.year, filed.month
+            while True:
+                end = _month_end(year, month)
+                if month in quarter_months and end < filed:
+                    break
+                year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+        elif form == "6-K" and recent["reportDate"][i]:
+            end = dt.date.fromisoformat(recent["reportDate"][i])
+            if end.month not in quarter_months or end != _month_end(end.year, end.month):
+                continue
+            if not 0 <= (filed - end).days <= 100:
+                continue
+        else:
+            continue
+        if end.isoformat() < since:
+            continue
+        accepted = recent["acceptanceDateTime"][i].replace(".000Z", "+00:00").replace("Z", "+00:00")
+        out.append(Filing(recent["accessionNumber"][i], form, accepted, end.isoformat()))
+    return out
+
+
+_ROW = re.compile(r"<tr[^>]*>(.*?)</tr>", re.S | re.I)
+_CELL = re.compile(r"<td[^>]*>(.*?)</td>", re.S | re.I)
+_HREF = re.compile(r'href="([^"]+)"', re.I)
+_TAG = re.compile(r"<[^>]+>")
+
+
+def announces_results(content: bytes) -> bool:
+    """True when an HTML or text filing document announces quarterly results."""
+    text = html.unescape(_TAG.sub(" ", content.decode("utf-8", "replace")))
+    return RESULTS.search(" ".join(text.split())) is not None
+
+
+def exhibit_urls(index_html: str) -> list[str]:
+    """The filing's EX-99 exhibits (the release), else its main 6-K or 8-K document."""
+    exhibits: list[str] = []
+    main: list[str] = []
+    for row in _ROW.findall(index_html):
+        cells = [_TAG.sub("", cell).strip() for cell in _CELL.findall(row)]
+        href = _HREF.search(row)
+        if len(cells) < 4 or href is None:
+            continue
+        path = href.group(1).removeprefix("/ix?doc=")
+        if not path.lower().endswith((".htm", ".html", ".pdf", ".txt")):
+            continue
+        kind = cells[3].upper()
+        if kind.startswith("EX-99"):
+            exhibits.append(f"https://www.sec.gov{path}")
+        elif kind in {"6-K", "8-K"}:
+            main.append(f"https://www.sec.gov{path}")
+    return exhibits or main
+
+
+def sec_filings(
+    store: KernelStore, blobs: Path, *, ticker: str, since: str, cik: str | None = None
+) -> list[Acquired]:
+    """``acquire.sec_filings``: earnings filings since ``since`` that the kernel lacks.
+
+    A filing is kept whole or not at all, so a partial fetch is retried next run. Its kind
+    is ``sec_earnings_filing`` only when a document in it announces quarterly results.
+    """
+    try:
+        cik = cik or cik_for(ticker)
+        if cik is None:
+            return [_failed(store, ticker, since, EARNINGS_KIND, "cik_not_found")]
+        loaded: object = json.loads(_get(SEC_SUBMISSIONS_URL.format(cik=f"{int(cik):010d}")))
+    except (requests.RequestException, ValueError) as error:
+        return [
+            _failed(store, ticker, since, EARNINGS_KIND, f"fetch_failed:{type(error).__name__}")
+        ]
     if not isinstance(loaded, dict):
-        return None
-    for entry in cast(dict[str, object], loaded).values():
-        if isinstance(entry, dict):
-            item = cast(dict[str, object], entry)
-            if str(item.get("ticker", "")).upper() == ticker.upper():
-                return f"{int(str(item['cik_str'])):010d}"
-    return None
+        return [_failed(store, ticker, since, EARNINGS_KIND, "submissions_not_an_object")]
+    out: list[Acquired] = []
+    for filing in earnings_filings(cast(dict[str, Any], loaded), since=since):
+        if store.document_by_accession(filing.accession) is not None:
+            continue
+        folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=filing.accession.replace("-", ""))
+        try:
+            index = _get(f"{folder}{filing.accession}-index.htm").decode("utf-8", "replace")
+            contents = [(url, _get(url)) for url in exhibit_urls(index)]
+        except requests.RequestException as error:
+            reason = f"fetch_failed:{type(error).__name__}"
+            out.append(_failed(store, ticker, filing.period_end, EARNINGS_KIND, reason))
+            continue
+        kind = (
+            EARNINGS_KIND
+            if any(announces_results(content) for _, content in contents)
+            else OTHER_FILING_KIND
+        )
+        for url, content in contents:
+            out.append(
+                store_bytes(
+                    store,
+                    blobs,
+                    ticker=ticker,
+                    source="sec_edgar",
+                    kind=kind,
+                    url=url,
+                    content=content,
+                    period_end=filing.period_end,
+                    filed_at=filing.accepted_at,
+                    accession=filing.accession,
+                )
+            )
+    return out
 
 
 def sec_sync(
