@@ -385,28 +385,8 @@
       overflow: hidden;
     }
 
-    /* Shell-specific helpers not defined in src/ui/controls.py */
-    .k-select {
-      appearance: none;
-      background-color: var(--paper);
-      background-image: var(--k-chevron);
-      background-repeat: no-repeat;
-      background-position: right var(--sp-3) center;
-      background-size: 14px;
-      border: 1px solid var(--border);
-      border-radius: var(--radius);
-      color: var(--fg);
-      font-family: var(--sans);
-      font-size: var(--fs-body);
-      font-weight: 500;
-      padding: var(--sp-2) var(--sp-6) var(--sp-2) var(--sp-3);
-      cursor: pointer;
-      outline: none;
-      transition: border-color var(--transition), box-shadow var(--transition);
-    }
-    .k-select:hover { border-color: var(--border-2); }
-    .k-select:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-
+    /* Shell-specific helpers not defined in src/ui/controls.py.
+       Selects use the kit's single-select trigger; no local select box here. */
     .k-chip.is-active {
       background-color: var(--accent-soft);
       color: var(--accent);
@@ -519,12 +499,15 @@
       border-bottom: 1px solid var(--hairline);
       margin-bottom: var(--sp-3);
     }
-    .sidebar-home {
+    /* Sidebar controls reuse .k-btn-quiet for behavior but stay flat rows; the
+       .app-sidebar scope outranks the kit's bordered quiet-button fill. */
+    .app-sidebar .sidebar-home {
       min-block-size: var(--icon-button-size);
       min-inline-size: var(--icon-button-size);
       justify-content: flex-start;
       padding: var(--sp-1);
       border-color: transparent;
+      background: transparent;
     }
     .counterread-mark {
       inline-size: var(--icon-size);
@@ -564,8 +547,10 @@
       padding: var(--sp-3) var(--sp-2) var(--sp-1) var(--sp-2);
     }
 
-    .nav-item {
+    .app-sidebar .nav-item {
       display: flex;
+      inline-size: 100%;
+      justify-content: flex-start;
       align-items: center;
       gap: var(--sp-2);
       padding: var(--sp-2) var(--sp-3);
@@ -580,8 +565,8 @@
       transition: background-color var(--transition), color var(--transition);
       margin-bottom: var(--sp-1);
     }
-    .nav-item:hover { background-color: var(--paper); border-color: transparent; color: var(--fg); }
-    .nav-item.is-active { background-color: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
+    .app-sidebar .nav-item:hover { background-color: var(--paper); border-color: transparent; color: var(--fg); }
+    .app-sidebar .nav-item.is-active { background-color: var(--accent-soft); border-color: transparent; color: var(--accent); font-weight: 600; }
     .nav-svg-icon { opacity: 0.85; flex-shrink: 0; }
     .sidebar-footer {
       padding-top: var(--sp-3);
@@ -590,7 +575,7 @@
       flex-direction: column;
       gap: var(--sp-1);
     }
-    .sidebar-theme-btn {
+    .app-sidebar .sidebar-theme-btn {
       width: 100%;
       justify-content: flex-start;
       border-color: transparent;
@@ -598,7 +583,7 @@
       color: var(--muted);
       font-weight: 500;
     }
-    .sidebar-theme-btn:hover { color: var(--fg); background: var(--paper); border-color: transparent; }
+    .app-sidebar .sidebar-theme-btn:hover { color: var(--fg); background: var(--paper); border-color: transparent; }
     .app-sidebar.is-collapsed .sidebar-theme-btn { justify-content: center; padding: var(--sp-2); }
 
     /* COLLAPSED SIDEBAR HOVER TOOLTIP FLOATING LABELS */
@@ -1977,6 +1962,7 @@
         else if (navName === 'allocation') breadcrumb.innerText = 'Portfolio Allocation & Risk Engine';
         else if (navName === 'workspace') breadcrumb.innerText = `Company Desk (${activeCompanyTicker})`;
         else if (navName === 'evaluation') breadcrumb.innerText = 'Evaluation';
+        else if (navName === 'brief-library') breadcrumb.innerText = 'Brief Library';
         else if (navName === 'full-brief') breadcrumb.innerText = `Full Equity Research Brief (${activeCompanyTicker})`;
         else if (navName === 'analytics-playground') breadcrumb.innerText = `Explore`;
         else if (navName === 'audit-log') breadcrumb.innerText = 'Decision Audit Log & Governance Ledger';

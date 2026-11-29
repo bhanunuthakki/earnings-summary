@@ -45,7 +45,7 @@ from provenance.evidence_node_store import (
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 from ui.app_styles import RESEARCH_PANEL_STYLE
 from ui.controls import controls_css
-from ui.tokens import FAVICON_LINK, palette_css
+from ui.tokens import FAVICON_LINK, THEME_SYNC_SCRIPT, palette_css
 
 _TRANSCRIPT_DOC_TYPES = frozenset({"earnings_call_transcript", "ir_transcript"})
 _FORM_JSON_DOC_TYPES = frozenset({"fmp_10k_json", "fmp_10q_json"})
@@ -139,10 +139,10 @@ def load_document(db_path: Path, doc_id: int) -> SourceDocRow | None:
 def _page(title: str, head_extra: str, body: str) -> str:
     return (
         "<!doctype html>"
-        '<html lang="en" data-theme="dark"><head><meta charset="utf-8">'
+        '<html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width, initial-scale=1">'
-        f"<title>{escape(title)}</title>{FAVICON_LINK}"
-        f"<style>{palette_css('dark')}{controls_css('dark')}"
+        f"<title>{escape(title)}</title>{FAVICON_LINK}{THEME_SYNC_SCRIPT}"
+        f"<style>{palette_css('paper')}{controls_css('paper')}"
         f"{RESEARCH_PANEL_STYLE.removeprefix('<style>').removesuffix('</style>')}"
         f'{_PAGE_CSS}</style></head><body class="sv-page">'
         f'<div class="sv-head">{head_extra}</div>'

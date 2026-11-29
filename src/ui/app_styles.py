@@ -469,25 +469,14 @@ a.cc-fdot { text-decoration: none; cursor: pointer; }
 </style>"""
 
 
-def work_os_style_block(*, theme: str = "dark") -> str:
-    """Return the family style block, including canonical palette and kit."""
-    return (
-        '<style id="work-os-family-css">'
-        + palette_css(theme)
-        + controls_css(theme)
-        + WORK_OS_CSS
-        + "</style>"
-    )
-
-
 # ===========================================================================
 # Dashboard & cockpit surfaces
 # ===========================================================================
 
 BASE_CSS = (
     "\n/* Shared palette (single source: src/ui/tokens.py) + local layout tokens. */\n"
-    + palette_css("dark")
-    + controls_css("dark")
+    + palette_css("paper")
+    + controls_css("paper")
     + r"""
 * { box-sizing: border-box; }
 html, body { margin: 0; padding: 0; background: var(--bg); color: var(--fg); }
