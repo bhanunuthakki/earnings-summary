@@ -18,6 +18,13 @@ MIGRATIONS: dict[int, str] = {
         ALTER TABLE thesis_checks ADD COLUMN value REAL;
         ALTER TABLE thesis_checks ADD COLUMN thesis_sha256 TEXT;
     """,
+    3: """
+        ALTER TABLE journal ADD COLUMN status TEXT NOT NULL DEFAULT 'open';
+        ALTER TABLE journal ADD COLUMN updated_at TEXT;
+        ALTER TABLE journal ADD COLUMN ref_id INTEGER;
+        ALTER TABLE journal ADD COLUMN detail_json TEXT;
+        ALTER TABLE journal ADD COLUMN author TEXT NOT NULL DEFAULT 'owner';
+    """,
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 
@@ -476,6 +483,49 @@ class KernelStore:
             "SELECT * FROM thesis_checks WHERE id IN (SELECT MAX(id) FROM thesis_checks "
             "WHERE issuer_id = ? AND period_end = ? GROUP BY line_key) ORDER BY line_key",
             (issuer_id, period_end),
+        ).fetchall()
+
+    # ---------------------------------------------------------------- journal
+
+    def journal(
+        self, *, issuer_id: int | None = None, status: str | None = None, ids: Sequence[int] = ()
+    ) -> list[sqlite3.Row]:
+        """Journal rows with their ticker, newest first."""
+        marks = ",".join("?" * len(ids))
+        return self.conn.execute(
+            "SELECT j.*, i.ticker FROM journal j LEFT JOIN issuers i ON i.id = j.issuer_id "
+            "WHERE (? IS NULL OR j.issuer_id = ?) AND (? IS NULL OR j.status = ?) "
+            + (f"AND j.id IN ({marks}) " if ids else "")
+            + "ORDER BY j.created_at DESC, j.id DESC",
+            (issuer_id, issuer_id, status, status, *ids),
+        ).fetchall()
+
+    def journal_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM journal WHERE legacy_ref = ?", (legacy_ref,)
+        ).fetchone()
+
+    def update_journal(self, journal_id: int, fields: Mapping[str, Any]) -> None:
+        allowed = {"status", "kind", "issuer_id", "updated_at", "ref_id", "detail_json"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"journal fields cannot change: {sorted(unknown)}")
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self.conn.execute(
+            f"UPDATE journal SET {assignments} WHERE id = ?", (*fields.values(), journal_id)
+        )
+
+    def conversations(self, *, scope: str | None = None) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT c.*, (SELECT body FROM messages m WHERE m.conversation_id = c.id "
+            "AND m.role = 'user' ORDER BY m.id LIMIT 1) AS question FROM conversations c "
+            "WHERE (? IS NULL OR c.scope = ?) ORDER BY c.id DESC",
+            (scope, scope),
+        ).fetchall()
+
+    def messages(self, conversation_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
         ).fetchall()
 
     def close(self) -> None:

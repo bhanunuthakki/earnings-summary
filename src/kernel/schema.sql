@@ -213,7 +213,12 @@ CREATE TABLE journal (
     kind TEXT NOT NULL,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    legacy_ref TEXT UNIQUE
+    legacy_ref TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'open',  -- open | resolved | superseded | archived
+    updated_at TEXT,
+    ref_id INTEGER,  -- the row this one supersedes, or a linked decision or position
+    detail_json TEXT,  -- structured fields (a decision's conviction, outcome, conditions)
+    author TEXT NOT NULL DEFAULT 'owner'  -- owner | agent | machine (legacy advisor rows)
 );
 
 CREATE TABLE conversations (

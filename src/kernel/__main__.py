@@ -1,7 +1,7 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
-Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``get``, ``passages``,
-``save``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
+``passages``, ``save``, ``backup``, ``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
@@ -12,7 +12,19 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from kernel import acquire, artifacts, calc, extract, facts, llm, loop, passages, protect, thesis
+from kernel import (
+    acquire,
+    artifacts,
+    calc,
+    extract,
+    facts,
+    journal,
+    llm,
+    loop,
+    passages,
+    protect,
+    thesis,
+)
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -103,6 +115,23 @@ def _command(argv: list[str] | None) -> int:
     judge.add_argument("--ticker", required=True)
     judge.add_argument("--period", required=True, help="quarter end, YYYY-MM-DD")
     judge.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    notes = commands.add_parser("journal", help="the owner's notes, questions and decisions")
+    notes.add_argument("--db", type=Path, required=True)
+    verbs = notes.add_subparsers(dest="verb", required=True)
+    entry = verbs.add_parser("add", help="add an entry")
+    entry.add_argument("body")
+    entry.add_argument("--kind", default="observation", choices=journal.KINDS)
+    entry.add_argument("--ticker")
+    entry.add_argument("--author", default="owner", choices=("owner", "agent"))
+    shown = verbs.add_parser("list", help="list entries as JSON")
+    shown.add_argument("--ticker")
+    shown.add_argument("--status", choices=journal.STATUSES)
+    change = verbs.add_parser("act", help="archive, unarchive, resolve, reclassify, ...")
+    change.add_argument("id", type=int)
+    change.add_argument("action", choices=journal.ACTIONS)
+    change.add_argument("value", nargs="?", help="note, kind, ticker or the new body")
+    copy = verbs.add_parser("import", help="one-time copy of legacy owner rows (read-only)")
+    copy.add_argument("--legacy-db", type=Path, required=True)
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
     cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
     cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
@@ -199,6 +228,29 @@ def _command(argv: list[str] | None) -> int:
         store.close()
         print(json.dumps(out, indent=2))
         return 0 if all("cite" in item for item in out) else 1
+
+    if args.command == "journal":
+        store = KernelStore.open(args.db)
+        try:
+            if args.verb == "add":
+                made = journal.add(
+                    store, body=args.body, kind=args.kind, ticker=args.ticker, author=args.author
+                )
+                print(json.dumps({"id": made}))
+            elif args.verb == "act":
+                print(json.dumps({"id": journal.act(store, args.id, args.action, args.value)}))
+            elif args.verb == "import":
+                print(json.dumps(journal.import_legacy(store, args.legacy_db), indent=2))
+            else:
+                issuer = store.issuer_id(args.ticker) if args.ticker else None
+                rows = store.journal(issuer_id=issuer, status=args.status)
+                print(json.dumps([dict(row) for row in rows], indent=2, default=str))
+        except ValueError as error:
+            print(f"kernel: {error}", file=sys.stderr)
+            return 2
+        finally:
+            store.close()
+        return 0
 
     if args.command == "thesis":
         store = KernelStore.open(args.db)

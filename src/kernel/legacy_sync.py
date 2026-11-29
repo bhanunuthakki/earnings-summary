@@ -36,6 +36,13 @@ def open_legacy_read_only(path: Path) -> sqlite3.Connection:
     return conn
 
 
+def legacy_rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
+    """Every row of one legacy owner table, oldest first (the journal's one-time copy)."""
+    if not table.isidentifier():
+        raise ValueError(f"not a table name: {table!r}")
+    return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
+
+
 def _text(value: Any) -> str | None:
     text = str(value).strip() if value is not None else ""
     return text or None
