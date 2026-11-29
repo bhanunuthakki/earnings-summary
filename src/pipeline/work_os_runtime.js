@@ -66,6 +66,10 @@
     const context = workOsReadCompanyContext();
     const breadcrumb = document.getElementById('breadcrumb-title');
     if (!breadcrumb || !context.ticker) return;
+    // The company context stays in the URL after the owner leaves a company
+    // screen; only that screen may take its title from the context.
+    const contextView = document.getElementById(WORK_OS_COMPANY_CONTEXT_SCREENS[context.screen] || '');
+    if (!contextView || !contextView.classList.contains('is-active')) return;
     if (context.screen === 'company-desk') breadcrumb.textContent = 'Company Desk';
     if (context.screen === 'analytics-playground') breadcrumb.textContent = 'Explore';
   }
@@ -1569,11 +1573,13 @@
         } else {
           const breakRules = Array.isArray(thesisRisk.break_rules) ? thesisRisk.break_rules : [];
           const thesisSentences = workOsSplitThesisSentences(thesisRisk.thesis);
+          // The owner's thesis is reading text: the shared serif .prose column.
           const thesisCopy = thesisSentences.length
-            ? '<p class="stat-subtext">' + escapeWorkOsHtml(thesisSentences[0]) + '</p>'
+            ? '<div class="prose"><p>' + escapeWorkOsHtml(thesisSentences[0]) + '</p>'
               + (thesisSentences.length > 1
-                ? '<ul class="research-list">' + thesisSentences.slice(1).map(function (sentence) { return '<li>' + escapeWorkOsHtml(sentence) + '</li>'; }).join('') + '</ul>'
+                ? '<ul>' + thesisSentences.slice(1).map(function (sentence) { return '<li>' + escapeWorkOsHtml(sentence) + '</li>'; }).join('') + '</ul>'
                 : '')
+              + '</div>'
             : '';
           const attentionRules = breakRules.filter(function (rule) { return workOsThesisStatus(rule.status).label !== 'PASS'; });
           const passingCount = breakRules.length - attentionRules.length;

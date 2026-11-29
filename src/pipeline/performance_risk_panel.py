@@ -557,7 +557,7 @@ def render_performance_risk_panel(
             [(key, label, lambda: "") for key, label in anchors],
             wrap_class="performance-risk-panel",
             nav_exclude=tuple(key for key, _label in anchors),
-            heading_exclude=("performance", "positioning", "allocation"),
+            heading_exclude=("performance", "weekly-values", "positioning", "allocation"),
             collapsed=("allocation",),
             deferred={
                 key: "/api/panel/performance_risk?" + urlencode({"fragment": key, **window})

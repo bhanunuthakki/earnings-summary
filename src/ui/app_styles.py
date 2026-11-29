@@ -34,6 +34,10 @@ body { padding-bottom: env(safe-area-inset-bottom); }
 .work-os-action-copy { min-inline-size:0; }
 .work-os-action-copy .research-actions { margin-block-start:var(--sp-1); }
 .work-os-sort-button { inline-size:100%; justify-content:space-between; white-space:nowrap; }
+/* Sort controls read as ledger column labels, not boxed buttons. */
+.work-os-portfolio-table th .work-os-sort-button { padding-inline:0; border-color:transparent; background:transparent; color:var(--muted); text-transform:uppercase; letter-spacing:0.08em; }
+.work-os-portfolio-table th .work-os-sort-button:hover { color:var(--fg); background:transparent; border-color:transparent; }
+.work-os-portfolio-table th[aria-sort="none"] .work-os-sort-button > span[aria-hidden="true"] { opacity:0.35; }
 .work-os-portfolio-table th[aria-sort="ascending"] .work-os-sort-button, .work-os-portfolio-table th[aria-sort="descending"] .work-os-sort-button { color:var(--accent); }
 .work-os-threshold-link { display:inline-block; margin-block-start:var(--sp-1); color:var(--fg-soft); }
 .work-os-evaluation-controls { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:var(--sp-2); margin-block-end:var(--sp-2); }
@@ -117,6 +121,35 @@ body[data-work-os-sidebar-collapsed="true"] .work-os-reader { inset-inline-start
 .research-screen { display: flex; flex-direction: column; gap: var(--sp-3); min-height: 0; }
 .research-toolbar, .research-actions { display: flex; flex-direction: row; justify-content: space-between; align-items: center; gap: var(--sp-3); flex-wrap: wrap; }
 .research-toolbar.k-card { overflow: visible; }
+.research-actions { justify-content: flex-start; }
+/* Screen masthead: kicker, title and standfirst over one rule, with the bronze
+   mark as a short accent under its left edge (same furniture as .k-doc-mast). */
+.screen-view .research-toolbar.k-card { position: relative; align-items: flex-end; padding: 0 0 var(--sp-3); border: 0; border-bottom: 1px solid var(--border); border-radius: 0; background: transparent; }
+.screen-view .research-toolbar.k-card::after { content: ""; position: absolute; inset-inline-start: 0; inset-block-end: -1px; inline-size: 72px; border-block-start: 2px solid var(--mark); }
+.screen-view .research-toolbar .k-card-title { font-size: var(--fs-display); letter-spacing: -0.02em; line-height: 1.2; }
+.screen-view .research-toolbar div.k-card-meta { color: var(--mark); font-weight: 600; text-transform: uppercase; letter-spacing: 0.12em; }
+.screen-view .research-toolbar p.k-card-meta { font-size: var(--fs-body); color: var(--fg-soft); }
+/* Embedded panels share one heading scale, caption tone and section rhythm. */
+.screen-view .console-sec .panel > h2, .screen-view .console-sec h2.k-toolbar-title { margin: 0 0 var(--sp-2); font-size: var(--fs-title); font-weight: 600; letter-spacing: -0.01em; color: var(--fg); }
+.screen-view .console-sec .panel .sub { margin: 0 0 var(--sp-2); max-inline-size: var(--reading-measure); color: var(--fg-soft); font-size: var(--fs-body); }
+.screen-view .console-sec .muted { color: var(--muted); }
+.screen-view .console-sec .panel > p { margin: 0 0 var(--sp-2); }
+.screen-view .console-sec details > summary { cursor: pointer; color: var(--fg-soft); }
+.screen-view .console-sec .pf-tracker-banner { padding-inline-start: var(--sp-3); }
+.portfolio-record-console { display: grid; gap: var(--sp-3); }
+.screen-view details.console-sec:not([open]) { gap: 0; }
+/* Operations carries its own title; it takes the same masthead rule and mark. */
+.screen-view .operations-panel > .k-toolbar { position: relative; padding-block-end: var(--sp-3); border-block-end: 1px solid var(--border); }
+.screen-view .operations-panel > .k-toolbar::after { content: ""; position: absolute; inset-inline-start: 0; inset-block-end: -1px; inline-size: 72px; border-block-start: 2px solid var(--mark); }
+.screen-view .operations-panel > .k-toolbar .k-card-title { font-size: var(--fs-display); letter-spacing: -0.02em; line-height: 1.2; }
+/* A caption above a card title is an uppercase ledger label. */
+.screen-view .k-card-heading > div.k-card-meta:first-child:not(:only-child) { font-weight: 600; text-transform: uppercase; letter-spacing: 0.08em; }
+/* Tabs keep the underline affordance; the kit's boxed quiet button does not apply. */
+.research-tabs .research-tab.k-btn { border-color: transparent; border-radius: 0; background: transparent; }
+.research-tabs .research-tab.k-btn:hover { color: var(--fg); background: transparent; border-color: transparent; }
+#deskThesisRisk .prose { margin-block: var(--sp-2); }
+#deskWarnings { overflow-wrap: anywhere; }
+#deskThesisRisk ul.research-list { padding: 0; list-style: none; }
 .work-os-explore-title { margin:var(--sp-half) 0 0; font-size:var(--fs-title); line-height:1.05; }
 .research-decision-band { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .research-decision-band[data-units="8"] { grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); }
