@@ -8,19 +8,87 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-SCHEMA_VERSION = 1
+# ``schema.sql`` creates the latest version. ``MIGRATIONS[n]`` moves a version n-1 file to
+# version n; they run in order, in one transaction, after a backup (``kernel migrate``).
+MIGRATIONS: dict[int, str] = {
+    2: """
+        DROP TABLE llm_calls;
+        ALTER TABLE thesis_checks ADD COLUMN period_end TEXT;
+        ALTER TABLE thesis_checks ADD COLUMN period_type TEXT;
+        ALTER TABLE thesis_checks ADD COLUMN value REAL;
+        ALTER TABLE thesis_checks ADD COLUMN thesis_sha256 TEXT;
+    """,
+}
+SCHEMA_VERSION = max(MIGRATIONS)
+
+
+class SchemaVersionError(RuntimeError):
+    """The file's schema version is not the one this code runs."""
 
 
 def _schema_sql() -> str:
     return resources.files("kernel").joinpath("schema.sql").read_text(encoding="utf-8")
 
 
+def _connect(path: Path) -> sqlite3.Connection:
+    conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def file_version(path: Path) -> int:
+    conn = _connect(path)
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def migrate(path: Path) -> list[int]:
+    """Apply the pending migrations in order and return their versions.
+
+    Refuse a file newer than this code or older than the first migration's base.
+    The caller takes a backup first.
+    """
+    version = file_version(path)
+    if version > SCHEMA_VERSION or version < min(MIGRATIONS) - 1:
+        raise SchemaVersionError(
+            f"kernel schema version {version} is unknown to this code (knows "
+            f"{min(MIGRATIONS) - 1}-{SCHEMA_VERSION})"
+        )
+    pending = [n for n in sorted(MIGRATIONS) if n > version]
+    conn = _connect(path)
+    try:
+        conn.execute("BEGIN")
+        for number in pending:
+            for statement in MIGRATIONS[number].split(";"):
+                if statement.strip():
+                    conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {number}")
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+    return pending
+
+
 class KernelStore:
     """A single-writer handle on one kernel database file."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, path: Path) -> None:
         self.conn = conn
+        self.path = path
         self._columns: dict[str, tuple[str, ...]] = {}
+
+    @property
+    def blobs(self) -> Path:
+        """Source bytes, one file per sha256, beside the database."""
+        return self.path.with_name(self.path.name + ".blobs")
+
+    def blob(self, sha256: str) -> Path:
+        return self.blobs / sha256
 
     @classmethod
     def create(cls, path: Path) -> KernelStore:
@@ -28,26 +96,55 @@ class KernelStore:
         if path.exists():
             raise FileExistsError(f"kernel database already exists: {path}")
         path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
-        conn.row_factory = sqlite3.Row
+        conn = _connect(path)
         conn.executescript(_schema_sql())
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.commit()
-        return cls(conn)
+        return cls(conn, path)
 
     @classmethod
-    def open(cls, path: Path) -> KernelStore:
+    def open(cls, path: Path, *, any_version: bool = False) -> KernelStore:
+        """Open a file at exactly this code's schema version; any other version is refused.
+
+        ``any_version`` is for backup and restore only, which copy a file as it is.
+        """
         if not path.exists():
             raise FileNotFoundError(f"kernel database not found: {path}")
-        conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
-        conn.row_factory = sqlite3.Row
+        conn = _connect(path)
         version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-        if version != SCHEMA_VERSION:
+        if version != SCHEMA_VERSION and not any_version:
             conn.close()
-            raise RuntimeError(f"kernel schema version {version}, expected {SCHEMA_VERSION}")
+            hint = (
+                "back it up, then run `python -m kernel migrate`"
+                if min(MIGRATIONS) - 1 <= version < SCHEMA_VERSION
+                else "this code does not know that version"
+            )
+            raise SchemaVersionError(
+                f"kernel schema version {version}, this code runs {SCHEMA_VERSION}: {hint}"
+            )
         conn.execute("PRAGMA foreign_keys = ON")
-        return cls(conn)
+        return cls(conn, path)
+
+    @property
+    def version(self) -> int:
+        return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
+
+    def backup_to(self, target: Path) -> None:
+        """A consistent copy through the SQLite backup API (safe while others read)."""
+        out = sqlite3.connect(target.resolve().as_uri(), uri=True)
+        try:
+            self.conn.backup(out)
+        finally:
+            out.close()
+
+    def counts(self) -> dict[str, int]:
+        """Row counts of the tables a restore must reproduce."""
+        tables = ("issuers", "documents", "passages", "facts", "artifacts", "thesis_checks", "runs")
+        return {
+            table: int(self.conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])  # nosec B608
+            for table in tables
+        }
 
     def columns(self, table: str) -> tuple[str, ...]:
         if table not in self._columns:
@@ -323,6 +420,23 @@ class KernelStore:
             "SELECT * FROM coverage WHERE issuer_id = ? ORDER BY period_end DESC, document_kind",
             (issuer_id,),
         ).fetchall()
+
+    def blob_hashes(self) -> list[str]:
+        """Every sha256 a document says the kernel holds bytes for."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT sha256 FROM documents WHERE sha256 IS NOT NULL "
+                "AND bytes_status = 'copied' ORDER BY sha256"
+            )
+        ]
+
+    def last_run(self, job: str) -> dict[str, Any] | None:
+        row = self.conn.execute(
+            "SELECT id, started_at, ended_at, status FROM runs WHERE job = ? ORDER BY id DESC LIMIT 1",
+            (job,),
+        ).fetchone()
+        return dict(row) if row else None
 
     def close(self) -> None:
         self.conn.close()

@@ -307,7 +307,6 @@ def run_once(
         "filings": {},
         "readouts": [],
     }
-    blobs = acquire.blobs_dir(db)
     if legacy_db is not None:
         store.begin()
         synced = legacy_sync.sync_recent(legacy_db, store, since=since)
@@ -321,7 +320,6 @@ def run_once(
             store.begin()
             got = acquire.fetch(
                 store,
-                blobs,
                 ticker=item["ticker"],
                 url=item["url"],
                 kind=item["kind"],
@@ -335,12 +333,12 @@ def run_once(
     for ticker in store.portfolio_tickers():
         if sec:
             store.begin()
-            got = acquire.sec_sync(store, blobs, ticker=ticker, period_end=since)
+            got = acquire.sec_sync(store, ticker=ticker, period_end=since)
             done = extract.document(store, got.document_id) if got.document_id else None
             store.commit()
             detail["sec"][ticker] = done.status if done else got.reason
             store.begin()
-            filed = acquire.sec_filings(store, blobs, ticker=ticker, since=since)
+            filed = acquire.sec_filings(store, ticker=ticker, since=since)
             for item in filed:
                 if item.document_id is not None and not item.reused:
                     extract.document(store, item.document_id)
@@ -407,18 +405,18 @@ def coverage(store: KernelStore, *, since: str) -> list[dict[str, Any]]:
                 for d in docs
                 if d["filed_at"] or d["fetched_at"]
             ]
-            arrived = min(times, key=_when, default=None)
+            arrived = min(times, key=when, default=None)
             artifact = readouts.get(period_end)
             row["readout"] = int(artifact["id"]) if artifact else None
             row["arrived_at"] = arrived
             if artifact and arrived:
-                hours = (_when(str(artifact["created_at"])) - _when(arrived)).total_seconds() / 3600
+                hours = (when(str(artifact["created_at"])) - when(arrived)).total_seconds() / 3600
                 row["hours_to_readout"] = round(hours, 1)
             row["status"] = "readout" if artifact else "due"
             out.append(row)
     return out
 
 
-def _when(text: str) -> dt.datetime:
+def when(text: str) -> dt.datetime:
     value = dt.datetime.fromisoformat(text.replace(" ", "T").replace("Z", "+00:00"))
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)

@@ -18,7 +18,6 @@ import json
 import os
 import re
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -77,13 +76,8 @@ def _get(url: str) -> bytes:
     return response.content
 
 
-def blobs_dir(db: Path) -> Path:
-    return db.with_name(db.name + ".blobs")
-
-
 def store_bytes(
     store: KernelStore,
-    blobs: Path,
     *,
     ticker: str,
     source: str,
@@ -100,8 +94,8 @@ def store_bytes(
     existing = store.document_by_sha(issuer_id, digest)
     if existing is not None:
         return Acquired(int(existing["id"]), True, "reused")
-    blobs.mkdir(parents=True, exist_ok=True)
-    blob = blobs / digest
+    blob = store.blob(digest)
+    blob.parent.mkdir(parents=True, exist_ok=True)
     if not blob.exists():
         blob.write_bytes(content)
     document_id = store.insert_one(
@@ -118,7 +112,6 @@ def store_bytes(
             "fetch_status": "ok",
             "sha256": digest,
             "byte_size": len(content),
-            "blob_path": str(blob),
             "bytes_status": "copied",
             "quality_tier": "issuer" if source in ISSUER_SOURCES else None,
         },
@@ -128,7 +121,6 @@ def store_bytes(
 
 def fetch(
     store: KernelStore,
-    blobs: Path,
     *,
     ticker: str,
     url: str,
@@ -143,7 +135,6 @@ def fetch(
         return _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
     return store_bytes(
         store,
-        blobs,
         ticker=ticker,
         source=source,
         kind=kind,
@@ -253,7 +244,7 @@ def exhibit_urls(index_html: str) -> list[str]:
 
 
 def sec_filings(
-    store: KernelStore, blobs: Path, *, ticker: str, since: str, cik: str | None = None
+    store: KernelStore, *, ticker: str, since: str, cik: str | None = None
 ) -> list[Acquired]:
     """``acquire.sec_filings``: earnings filings since ``since`` that the kernel lacks.
 
@@ -292,7 +283,6 @@ def sec_filings(
             out.append(
                 store_bytes(
                     store,
-                    blobs,
                     ticker=ticker,
                     source="sec_edgar",
                     kind=kind,
@@ -307,7 +297,7 @@ def sec_filings(
 
 
 def sec_sync(
-    store: KernelStore, blobs: Path, *, ticker: str, period_end: str, cik: str | None = None
+    store: KernelStore, *, ticker: str, period_end: str, cik: str | None = None
 ) -> Acquired:
     """``acquire.sec_sync``: the issuer's SEC XBRL companyfacts snapshot."""
     kind = "sec_companyfacts_snapshot"
@@ -321,7 +311,6 @@ def sec_sync(
         return _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
     return store_bytes(
         store,
-        blobs,
         ticker=ticker,
         source="sec_xbrl",
         kind=kind,

@@ -24,7 +24,6 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from importlib import resources
-from pathlib import Path
 from typing import Any, cast
 
 from kernel.store import KernelStore
@@ -470,7 +469,10 @@ def document(store: KernelStore, document_id: int) -> Extracted:
     doc = rows[0]
     if store.document_has_content(document_id):
         return Extracted(document_id, "reused")
-    content = Path(str(doc["blob_path"])).read_bytes()
+    blob = store.blob(str(doc["sha256"]))
+    if not doc["sha256"] or not blob.is_file():
+        return Extracted(document_id, "failed", reason="no_source_bytes")
+    content = blob.read_bytes()
     own = not store.in_transaction
     if own:
         store.begin()
