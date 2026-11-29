@@ -1,27 +1,47 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
-Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``get``, ``passages``,
-``save``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
+``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import json
+import os
 import sys
 from dataclasses import asdict
 from pathlib import Path
+from typing import Any
 
-from kernel import acquire, artifacts, calc, extract, facts, llm, loop, passages, protect, thesis
+from kernel import (
+    acquire,
+    artifacts,
+    ask,
+    calc,
+    commitments,
+    extract,
+    facts,
+    journal,
+    llm,
+    loop,
+    passages,
+    prebrief,
+    protect,
+    roster,
+    thesis,
+)
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
 
-def _llm_writer(store: KernelStore, *, allow_api_key: bool = False) -> loop.Writer:
-    """Readout writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
+def _llm_writer(
+    store: KernelStore, *, allow_api_key: bool = False, purpose: str = "post_earnings_readout"
+) -> loop.Writer:
+    """Writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
 
     def write(prompt: str, ticker: str) -> str:
-        purpose = "post_earnings_readout"
         try:
             done = llm.complete(prompt, allow_api_key=allow_api_key)
         except llm.LLMError as error:
@@ -103,12 +123,78 @@ def _command(argv: list[str] | None) -> int:
     judge.add_argument("--ticker", required=True)
     judge.add_argument("--period", required=True, help="quarter end, YYYY-MM-DD")
     judge.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    notes = commands.add_parser("journal", help="the owner's notes, questions and decisions")
+    notes.add_argument("--db", type=Path, required=True)
+    verbs = notes.add_subparsers(dest="verb", required=True)
+    entry = verbs.add_parser("add", help="add an entry")
+    entry.add_argument("body")
+    entry.add_argument("--kind", default="observation", choices=journal.KINDS)
+    entry.add_argument("--ticker")
+    entry.add_argument("--author", default="owner", choices=("owner", "agent"))
+    shown = verbs.add_parser("list", help="list entries as JSON")
+    shown.add_argument("--ticker")
+    shown.add_argument("--status", choices=journal.STATUSES)
+    change = verbs.add_parser("act", help="archive, unarchive, resolve, reclassify, ...")
+    change.add_argument("id", type=int)
+    change.add_argument("action", choices=journal.ACTIONS)
+    change.add_argument("value", nargs="?", help="note, kind, ticker or the new body")
+    copy = verbs.add_parser("import", help="one-time copy of legacy owner rows (read-only)")
+    copy.add_argument("--legacy-db", type=Path, required=True)
+    lists = commands.add_parser("roster", help="portfolio (from the tracker) and owner lists")
+    lists.add_argument("--db", type=Path, required=True)
+    roster_verbs = lists.add_subparsers(dest="verb", required=True)
+    pull = roster_verbs.add_parser("sync", help="set the portfolio from the Portfolio Tracker")
+    pull.add_argument("--tracker", help="tracker API base (default $PORTFOLIO_TRACKER_URL)")
+    show = roster_verbs.add_parser("list", help="the portfolio, evaluation list and watchlist")
+    show.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    for verb in ("add", "remove"):
+        edit = roster_verbs.add_parser(verb, help=f"{verb} a ticker on an owner list")
+        edit.add_argument("ticker")
+        edit.add_argument("--list", dest="name", default="evaluation", choices=roster.LISTS)
+        edit.add_argument("--note")
+    carry = roster_verbs.add_parser("import", help="one-time copy of legacy owner lists")
+    carry.add_argument("--legacy-db", type=Path, required=True)
+    question = commands.add_parser("ask", help="answer one question from kernel evidence (gated)")
+    question.add_argument("--db", type=Path, required=True)
+    question.add_argument("--ticker", required=True)
+    question.add_argument("--period", help="quarter end; the latest readout quarter by default")
+    question.add_argument("question")
+    said = commands.add_parser("commitments", help="management claims: list or extract")
+    said.add_argument("verb", choices=["list", "extract", "import"])
+    said.add_argument("--db", type=Path, required=True)
+    said.add_argument("--ticker", help="list and extract: the issuer")
+    said.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
+    said.add_argument("--period", help="extract: the quarter whose sources made the claims")
+    brief = commands.add_parser("prebrief", help="write pre-earnings briefs that are due (gated)")
+    brief.add_argument("--db", type=Path, required=True)
+    brief.add_argument("--ticker", action="append", help="issuer; every portfolio name by default")
+    brief.add_argument(
+        "--as-of",
+        default=None,
+        help="the day to write as, YYYY-MM-DD, or 'due' for each name's due date (default today)",
+    )
+    trial = commands.add_parser("ask-eval", help="run an Ask question set and score it")
+    trial.add_argument("--db", type=Path, required=True)
+    trial.add_argument("--set", dest="items", type=Path, required=True, help="question set JSON")
+    trial.add_argument("--only", action="append", help="question ids to run")
+    read = commands.add_parser("serve", help="the owner's reader on 127.0.0.1 (loopback only)")
+    read.add_argument("--db", type=Path, required=True)
+    read.add_argument("--since", required=True, help="first period end for readouts due")
+    read.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    read.add_argument("--port", type=int, default=7431)
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
     cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
     cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
     cycle.add_argument("--since", required=True, help="first period end to cover, YYYY-MM-DD")
     cycle.add_argument("--no-llm", action="store_true", help="sync only; write no readouts")
     cycle.add_argument("--no-sec", action="store_true", help="skip the SEC companyfacts sync")
+    cycle.add_argument(
+        "--tracker",
+        default=None,
+        help="Portfolio Tracker API base for the portfolio (default: $PORTFOLIO_TRACKER_URL "
+        "or http://127.0.0.1:8000)",
+    )
+    cycle.add_argument("--no-tracker", action="store_true", help="keep the stored portfolio")
     cycle.add_argument(
         "--allow-api-key",
         action="store_true",
@@ -167,6 +253,9 @@ def _command(argv: list[str] | None) -> int:
             writer=writer,
             model="purpose:post_earnings_readout",
             sec=not args.no_sec,
+            tracker=None
+            if args.no_tracker
+            else args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL,
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
@@ -199,6 +288,160 @@ def _command(argv: list[str] | None) -> int:
         store.close()
         print(json.dumps(out, indent=2))
         return 0 if all("cite" in item for item in out) else 1
+
+    if args.command == "journal":
+        store = KernelStore.open(args.db)
+        try:
+            if args.verb == "add":
+                made = journal.add(
+                    store, body=args.body, kind=args.kind, ticker=args.ticker, author=args.author
+                )
+                print(json.dumps({"id": made}))
+            elif args.verb == "act":
+                print(json.dumps({"id": journal.act(store, args.id, args.action, args.value)}))
+            elif args.verb == "import":
+                print(json.dumps(journal.import_legacy(store, args.legacy_db), indent=2))
+            else:
+                issuer = store.issuer_id(args.ticker) if args.ticker else None
+                rows = store.journal(issuer_id=issuer, status=args.status)
+                print(json.dumps([dict(row) for row in rows], indent=2, default=str))
+        except ValueError as error:
+            print(f"kernel: {error}", file=sys.stderr)
+            return 2
+        finally:
+            store.close()
+        return 0
+
+    if args.command == "roster":
+        store = KernelStore.open(args.db)
+        try:
+            if args.verb == "sync":
+                listed: object = roster.sync_portfolio(store, args.tracker)
+            elif args.verb == "list":
+                listed = {
+                    "portfolio": store.portfolio_tickers(),
+                    **{name: roster.owner_list(store, name, args.root) for name in roster.LISTS},
+                }
+            elif args.verb == "import":
+                listed = roster.import_legacy(store, args.legacy_db)
+            else:
+                listed = {
+                    "changed": roster.change(
+                        store, args.name, args.ticker, add=args.verb == "add", note=args.note
+                    )
+                }
+        finally:
+            store.close()
+        print(json.dumps(listed, indent=2, default=str))
+        return 0
+
+    if args.command == "commitments":
+        store = KernelStore.open(args.db)
+        try:
+            if args.verb == "import":
+                print(json.dumps(commitments.import_legacy(store, args.legacy_db), indent=2))
+                return 0
+            if not args.ticker:
+                print("kernel: refused: --ticker is required", file=sys.stderr)
+                return 4
+            if args.verb == "list":
+                ticker = args.ticker.upper()
+                rows = [
+                    asdict(o)
+                    for target in sorted({c.target for c in commitments.claims(store, ticker)})
+                    for o in commitments.judge(store, ticker, target)
+                ]
+                print(json.dumps(rows, indent=2))
+                return 0
+            if not args.period or loop.protected(dt.datetime.now()):
+                print(
+                    "kernel: refused: --period is required, outside 03:55-05:05 PT", file=sys.stderr
+                )
+                return 4
+            written = _llm_writer(store, purpose="commitments")
+            done = commitments.extract(
+                store,
+                args.ticker.upper(),
+                args.period,
+                lambda asked: written(asked, args.ticker.upper()),
+                model=llm.MODEL,
+            )
+            print(json.dumps(done, indent=2))
+            return 0
+        finally:
+            store.close()
+
+    if args.command == "prebrief":
+        if loop.protected(dt.datetime.now()):
+            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            return 4
+        store = KernelStore.open(args.db)
+        writer = _llm_writer(store, purpose=prebrief.KIND)
+        results: list[dict[str, Any]] = []
+        try:
+            for ticker in args.ticker or store.portfolio_tickers():
+                plan = prebrief.schedule(store, ticker.upper())
+                if args.as_of == "due":
+                    as_of = dt.date.fromisoformat(plan.due) if plan else dt.date.today()
+                else:
+                    as_of = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
+                got = prebrief.write(store, ticker, writer, as_of=as_of, model=llm.MODEL)
+                results.append(asdict(got) | {"as_of": as_of.isoformat()})
+        finally:
+            store.close()
+        print(json.dumps(results, indent=2))
+        return 0 if all(r["status"] not in {"refused", "failed"} for r in results) else 1
+
+    if args.command in {"ask", "ask-eval"}:
+        if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
+            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            return 4
+        store = KernelStore.open(args.db)
+        written = _llm_writer(store, purpose="ask")
+
+        def answer_writer(prompt: str) -> str:
+            return written(prompt, args.ticker if args.command == "ask" else "ask-eval")
+
+        try:
+            if args.command == "ask":
+                got = ask.ask(
+                    store,
+                    args.ticker,
+                    args.question,
+                    answer_writer,
+                    period_end=args.period,
+                    model=llm.MODEL,
+                )
+                print(json.dumps(asdict(got), indent=2))
+                return 0 if got.status in {"answered", "no_evidence"} else 1
+            items = json.loads(args.items.read_text())["questions"]
+            if args.only:
+                items = [item for item in items if item["id"] in set(args.only)]
+            report = ask.evaluate(store, items, answer_writer, model=llm.MODEL)
+            print(json.dumps(report, indent=2))
+            return 0
+        finally:
+            store.close()
+
+    if args.command == "serve":
+        from kernel import reader  # imports the shared UI kit only when serving
+
+        def asker(store: KernelStore, ticker: str, question: str) -> int | None:
+            if loop.protected(dt.datetime.now()):
+                raise ValueError("protected LLM window (03:55-05:05 PT)")
+            written = _llm_writer(store, purpose="ask")
+            try:
+                got = ask.ask(
+                    store, ticker, question, lambda p: written(p, ticker), model=llm.MODEL
+                )
+            except llm.LLMError as error:  # recorded in runs; the page gets the kind only
+                raise ValueError(f"the LLM call failed ({type(error).__name__})") from None
+            if got.conversation_id is None:
+                raise ValueError(got.body)
+            return got.conversation_id
+
+        reader.serve(args.db, root=args.root, since=args.since, port=args.port, asker=asker)
+        return 0
 
     if args.command == "thesis":
         store = KernelStore.open(args.db)

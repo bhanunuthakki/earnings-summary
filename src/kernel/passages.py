@@ -45,18 +45,25 @@ def _passage(row: sqlite3.Row) -> Passage:
     )
 
 
-def match_expression(query: str) -> str | None:
-    """Quote every token, so user text can never inject FTS5 syntax. Tokens are ANDed."""
+def match_expression(query: str, *, any_term: bool = False) -> str | None:
+    """Quote every token, so user text can never inject FTS5 syntax. Tokens are ANDed,
+    or ORed with ``any_term`` (a question's words rank passages rather than filter them)."""
     tokens = _TOKEN.findall(query)
     if not tokens:
         return None
-    return " ".join('"' + token.replace('"', '""') + '"' for token in tokens)
+    joiner = " OR " if any_term else " "
+    return joiner.join('"' + token.replace('"', '""') + '"' for token in tokens)
 
 
 def search(
-    store: KernelStore, query: str, *, ticker: str | None = None, limit: int = 20
+    store: KernelStore,
+    query: str,
+    *,
+    ticker: str | None = None,
+    limit: int = 20,
+    any_term: bool = False,
 ) -> list[Passage]:
-    expression = match_expression(query)
+    expression = match_expression(query, any_term=any_term)
     if expression is None:
         return []
     issuer_id = store.issuer_id(ticker) if ticker else None

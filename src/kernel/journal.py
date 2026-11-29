@@ -1,0 +1,209 @@
+"""``journal.*``: the owner's notes, questions, decisions and position entries.
+
+A journal row is owner state, not a fact: its status changes in place (archive, resolve).
+Superseding keeps the old row and links the new one to it (``ref_id``). ``author`` tells the
+owner's own words from agent and machine rows (legacy advisor decisions, reconciler entries).
+
+``import_legacy`` copies the legacy owner rows once, read-only, keyed by ``legacy_ref``
+(owner decision 2026-11-29: run it on the host at K8 cutover, after a backup).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from kernel.legacy_sync import legacy_rows, open_legacy_read_only
+from kernel.store import KernelStore
+
+KINDS = (
+    "question",
+    "decision",
+    "watch",
+    "assumption",
+    "observation",
+    "musing",
+    "intent",
+    "position",
+    "thesis_change",
+)
+STATUSES = ("open", "resolved", "superseded", "archived")
+ACTIONS = ("archive", "unarchive", "resolve", "reclassify", "set_ticker", "supersede")
+
+
+def _now() -> str:
+    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+
+
+def add(
+    store: KernelStore,
+    *,
+    body: str,
+    kind: str = "observation",
+    ticker: str | None = None,
+    author: str = "owner",
+    detail: Mapping[str, Any] | None = None,
+    ref_id: int | None = None,
+) -> int:
+    if kind not in KINDS:
+        raise ValueError(f"unknown journal kind {kind!r}; one of {', '.join(KINDS)}")
+    if not body.strip():
+        raise ValueError("a journal entry needs a body")
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    journal_id = store.insert_one(
+        "journal",
+        {
+            "issuer_id": store.ensure_issuer(ticker) if ticker else None,
+            "kind": kind,
+            "body": body.strip(),
+            "created_at": _now(),
+            "status": "open",
+            "author": author,
+            "detail_json": json.dumps(dict(detail), sort_keys=True) if detail else None,
+            "ref_id": ref_id,
+        },
+    )
+    if own:
+        store.commit()
+    return journal_id
+
+
+def act(store: KernelStore, journal_id: int, action: str, value: str | None = None) -> int:
+    """Apply one action; return the id of the row the owner now sees (a new one on supersede)."""
+    rows = store.journal(ids=[journal_id])
+    if not rows:
+        raise ValueError(f"no journal entry {journal_id}")
+    row = rows[0]
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    fields: dict[str, Any] = {"updated_at": _now()}
+    result = journal_id
+    if action == "archive":
+        fields["status"] = "archived"
+    elif action == "unarchive":
+        fields["status"] = "open"
+    elif action == "resolve":
+        detail = json.loads(row["detail_json"] or "{}")
+        if value:
+            detail["resolution_note"] = value
+        fields |= {"status": "resolved", "detail_json": json.dumps(detail, sort_keys=True)}
+    elif action == "reclassify":
+        if value not in KINDS:
+            raise ValueError(f"unknown journal kind {value!r}")
+        fields["kind"] = value
+    elif action == "set_ticker":
+        if not value:
+            raise ValueError("set_ticker needs a ticker")
+        fields["issuer_id"] = store.ensure_issuer(value)
+    elif action == "supersede":
+        if not value:
+            raise ValueError("supersede needs the new body")
+        result = store.insert_one(
+            "journal",
+            {
+                "issuer_id": row["issuer_id"],
+                "kind": row["kind"],
+                "body": value.strip(),
+                "created_at": _now(),
+                "status": "open",
+                "author": "owner",
+                "ref_id": journal_id,
+            },
+        )
+        fields["status"] = "superseded"
+    else:
+        raise ValueError(f"unknown journal action {action!r}; one of {', '.join(ACTIONS)}")
+    store.update_journal(journal_id, fields)
+    if own:
+        store.commit()
+    return result
+
+
+# --- one-time legacy copy ------------------------------------------------------------------
+
+_NOTE_AUTHOR = {"manual": "owner", "comment": "owner", "capture": "owner", "chat": "agent"}
+# (legacy table, journal kind or None for the row's own kind, body columns in order of choice)
+_TABLES: tuple[tuple[str, str | None, tuple[str, ...]], ...] = (
+    ("analyst_notes", None, ("body",)),
+    ("decisions", "decision", ("user_notes", "source_prose", "rationale_excerpt")),
+    ("position_entries", "position", ("entry_thesis_excerpt", "lessons", "exit_reason")),
+    ("thesis_ledger_entries", "thesis_change", ("body",)),
+)
+
+
+def _author(table: str, row: Mapping[str, Any]) -> str:
+    if table == "analyst_notes":
+        return _NOTE_AUTHOR.get(str(row.get("source")), "machine")
+    if table == "decisions":
+        return "owner" if row.get("decided_by") == "owner" else "machine"
+    if table == "position_entries":
+        return "owner" if row.get("source") == "manual" else "machine"
+    return "owner"
+
+
+def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
+    """Copy legacy owner rows once (read-only source). Idempotent on ``legacy_ref``."""
+    source = open_legacy_read_only(legacy_db)
+    copied: dict[str, int] = {}
+    links: list[tuple[int, str]] = []  # (kernel id, legacy ref it supersedes)
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    try:
+        for table, kind, body_columns in _TABLES:
+            copied[table] = 0
+            for row in legacy_rows(source, table):
+                ref = f"{table}:{row['id']}"
+                if store.journal_by_legacy_ref(ref) is not None:
+                    continue
+                body = next((str(row[c]) for c in body_columns if row.get(c)), "")
+                ticker = row.get("ticker")
+                detail = {k: v for k, v in row.items() if k not in {*body_columns, "user_id"}}
+                journal_id = store.insert_one(
+                    "journal",
+                    {
+                        "issuer_id": store.ensure_issuer(str(ticker)) if ticker else None,
+                        "kind": kind or str(row.get("kind")),
+                        "body": body or f"({table} {row['id']} has no text)",
+                        "created_at": str(row.get("created_at") or row.get("made_at") or ""),
+                        "updated_at": row.get("updated_at"),
+                        "status": _status(table, row),
+                        "author": _author(table, row),
+                        "detail_json": json.dumps(detail, sort_keys=True, default=str),
+                        "legacy_ref": ref,
+                    },
+                )
+                copied[table] += 1
+                previous = row.get("supersedes_id")
+                if previous:
+                    links.append((journal_id, f"{table}:{previous}"))
+        for journal_id, previous_ref in links:
+            target = store.journal_by_legacy_ref(previous_ref)
+            if target is not None:
+                store.update_journal(journal_id, {"ref_id": int(target["id"])})
+    except Exception:
+        if own:
+            store.rollback()
+        raise
+    finally:
+        source.close()
+    if own:
+        store.commit()
+    return copied
+
+
+def _status(table: str, row: Mapping[str, Any]) -> str:
+    if table == "analyst_notes":
+        status = str(row.get("status") or "open")
+        return status if status in STATUSES else "open"
+    if table == "position_entries" and (row.get("exit_date") or row.get("superseded_by_entry_id")):
+        return "resolved"
+    if table == "decisions" and row.get("outcome_label"):
+        return "resolved"
+    return "open"

@@ -20,7 +20,6 @@ from __future__ import annotations
 from html import escape
 from typing import TYPE_CHECKING
 
-from models.validation import Severity
 from ui.tokens import PALETTE_DARK, PALETTE_LIGHT
 
 if TYPE_CHECKING:
@@ -1307,10 +1306,10 @@ def k_empty(line: str, chip_html: str = "") -> str:
 # to neither and rendered MUTED GREY — the worst issue, hidden. Keying on the
 # enum means a renamed/added severity that nobody maps degrades to a neutral
 # tick, and ``test_provenance_severity_contract`` fails until it is mapped here.
-_SEVERITY_TONE: dict[Severity, str] = {
-    Severity.HALT: "bad",
-    Severity.WARN: "warn",
-}
+# Keyed by the enum's string values (``Severity`` is a StrEnum, so the contract test still
+# compares against the live members) so this module imports no legacy model: the kernel
+# reader composes these primitives.
+_SEVERITY_TONE: dict[str, str] = {"halt": "bad", "warn": "warn"}
 
 
 def prov_severity_tone(severity: str | None) -> str:
@@ -1322,6 +1321,8 @@ def prov_severity_tone(severity: str | None) -> str:
     Validation panel, and the freshness peek all route severity through here."""
     if not severity:
         return "muted"
+    from models.validation import Severity  # local: keeps ui.controls free of legacy imports
+
     try:
         sev = Severity(severity.strip().lower())
     except ValueError:

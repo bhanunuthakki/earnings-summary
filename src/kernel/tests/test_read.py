@@ -314,6 +314,10 @@ def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: Ker
         ("[f:99]", "unknown_citation"),
     ]
     assert store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 1
+    store.ensure_metrics([{"key": "kpi:NU:npl_15_90", "family": "kpi", "label": "npl"}])
+    store.insert_rows("facts", [_fact(4, value=4.9, metric_key="kpi:NU:npl_15_90", unit="percent")])
+    named = "The 15-to-90-day NPL ratio was 4.9% [f:4]. The 30-day one was 4.9% [f:4]."
+    assert [f.figure for f in artifacts.check(store, named)[0]] == ["30"]  # names, not figures
 
 
 def test_gate_checks_thesis_thresholds(store: KernelStore, tmp_path: Path) -> None:

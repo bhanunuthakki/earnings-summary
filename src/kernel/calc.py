@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -19,8 +20,13 @@ from kernel.facts import EX_ITEMS, ResolvedFact
 from kernel.store import KernelStore
 
 EXTRACTOR = "kernel.calc"
+CURRENCY = "currency"  # a formula unit: the inputs' own reporting currency
+_ISO_CURRENCY = re.compile(r"[A-Z]{3}")
 Series = Mapping[tuple[str, str | None], ResolvedFact]
 Inputs = list[tuple[str, ResolvedFact]]
+Compute = Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]
+# One pick: (input index, years back, role, failure reason, the value must be nonzero).
+Pick = tuple[int, int, str, str, bool]
 
 
 @dataclass(frozen=True)
@@ -70,7 +76,7 @@ class Formula:
     inputs: tuple[str, ...]
     unit: str
     display: str
-    compute: Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]
+    compute: Compute
 
 
 def _date(text: str) -> dt.date:
@@ -112,120 +118,90 @@ def _roe(
     return total / float(equity_fact.value) * 100.0, inputs
 
 
-def _decel(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
+def _back(
+    level: Series, period_end: str, period_type: str | None, years: int
+) -> ResolvedFact | None:
+    fact = level.get((period_end, period_type))
+    for _ in range(years):
+        fact = fact and _year_ago(level, fact.period_end, period_type)
+    return fact
+
+
+def _expression(
+    picks: Callable[[int], list[Pick]], combine: Callable[[list[float]], float | str]
+) -> Compute:
+    """A formula as its picks, checked in order, and one arithmetic step over their values
+    (in pick order). Inputs are recorded by input, then by years back."""
+
+    def compute(series: Sequence[Series], period_end: str, period_type: str | None):
+        chosen = picks(len(series))
+        used: list[tuple[int, int, str, ResolvedFact]] = []
+        for index, years, role, reason, nonzero in chosen:
+            fact = _back(series[index], period_end, period_type, years)
+            if fact is None or fact.value is None or (nonzero and not fact.value):
+                return reason
+            used.append((index, years, role, fact))
+        value = combine([float(fact.value or 0.0) for *_, fact in used])
+        if isinstance(value, str):
+            return value
+        return value, [(role, fact) for *_, role, fact in sorted(used, key=lambda u: u[:2])]
+
+    return compute
+
+
+_NOW = (0, 0, "value", "no_current_value", False)
+_yoy = _expression(
+    lambda _: [_NOW, (0, 1, "year_ago", "no_year_ago_value", True)],
+    lambda v: (v[0] / v[1] - 1.0) * 100.0,
+)
+_change_bps = _expression(
+    lambda _: [_NOW, (0, 1, "value_year_ago", "no_year_ago_value", False)],
+    lambda v: (v[0] - v[1]) * 100.0,
+)
+
+
+def _slowed(v: list[float]) -> float | str:
     """How much year-over-year growth slowed, from three levels a year apart."""
-    (level,) = series
-    current = level.get((period_end, period_type))
-    prior = _year_ago(level, period_end, period_type)
-    if current is None or current.value is None:
-        return "no_current_value"
-    if prior is None or not prior.value:
-        return "no_year_ago_value"
-    earlier = _year_ago(level, prior.period_end, period_type)
-    if earlier is None or not earlier.value:
-        return "no_two_years_ago_value"
-    growth = current.value / prior.value - 1.0
-    growth_before = prior.value / earlier.value - 1.0
+    growth_before = v[1] / v[2] - 1.0
     if not growth_before:
         return "no_year_ago_growth"
-    return -(growth / growth_before - 1.0) * 100.0, [
-        ("value", current),
-        ("year_ago", prior),
-        ("two_years_ago", earlier),
-    ]
+    return -((v[0] / v[1] - 1.0) / growth_before - 1.0) * 100.0
 
 
-def _change_bps(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
-    (level,) = series
-    current = level.get((period_end, period_type))
-    prior = _year_ago(level, period_end, period_type)
-    if current is None or current.value is None:
-        return "no_current_value"
-    if prior is None or prior.value is None:
-        return "no_year_ago_value"
-    return (current.value - prior.value) * 100.0, [("value", current), ("value_year_ago", prior)]
+_decel = _expression(
+    lambda _: [
+        _NOW,
+        (0, 1, "year_ago", "no_year_ago_value", True),
+        (0, 2, "two_years_ago", "no_two_years_ago_value", True),
+    ],
+    _slowed,
+)
 
 
-def _yoy(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
-    (level,) = series
-    current = level.get((period_end, period_type))
-    prior = _year_ago(level, period_end, period_type)
-    if current is None or current.value is None:
-        return "no_current_value"
-    if prior is None or not prior.value:
-        return "no_year_ago_value"
-    return (current.value / prior.value - 1.0) * 100.0, [("value", current), ("year_ago", prior)]
+def _ratio_picks(count: int) -> list[Pick]:
+    denominator: Pick = (count - 1, 0, "denominator", "no_denominator", True)
+    return [denominator, *((i, 0, "numerator", "no_numerator", False) for i in range(count - 1))]
 
 
-def _ratio(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
-    *numerators, denominator = series
-    base = denominator.get((period_end, period_type))
-    if base is None or not base.value:
-        return "no_denominator"
-    used: Inputs = []
-    total = 0.0
-    for numerator in numerators:
-        part = numerator.get((period_end, period_type))
-        if part is None or part.value is None:
-            return "no_numerator"
-        used.append(("numerator", part))
-        total += part.value
-    return total / base.value * 100.0, [*used, ("denominator", base)]
+def _numerators_over(v: list[float]) -> float:
+    return sum(v[1:], 0.0) / v[0] * 100.0
 
 
-def _sum(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
-    used: Inputs = []
-    for part in series:
-        fact = part.get((period_end, period_type))
-        if fact is None or fact.value is None:
-            return "no_input"
-        used.append(("term", fact))
-    return sum(float(fact.value or 0.0) for _, fact in used), used
-
-
-def _sum_change(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
-    """Change in a sum of levels over a year, in the levels' own unit (pp for percents)."""
-    used: Inputs = []
-    total = 0.0
-    for part in series:
-        current = part.get((period_end, period_type))
-        prior = _year_ago(part, period_end, period_type)
-        if current is None or current.value is None:
-            return "no_current_value"
-        if prior is None or prior.value is None:
-            return "no_year_ago_value"
-        used += [("value", current), ("year_ago", prior)]
-        total += current.value - prior.value
-    return total, used
-
-
-def _negated(
-    compute: Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str],
-) -> Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]:
-    def run(series: Sequence[Series], period_end: str, period_type: str | None):
-        outcome = compute(series, period_end, period_type)
-        return outcome if isinstance(outcome, str) else (-outcome[0], outcome[1])
-
-    return run
-
-
-def _annualized_roe(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
-    outcome = _ratio(series, period_end, period_type)
-    return outcome if isinstance(outcome, str) else (outcome[0] * 4.0, outcome[1])
+_ratio = _expression(_ratio_picks, _numerators_over)
+_negated_ratio = _expression(_ratio_picks, lambda v: -_numerators_over(v))
+_annualized_roe = _expression(_ratio_picks, lambda v: _numerators_over(v) * 4.0)
+_sum = _expression(lambda n: [(i, 0, "term", "no_input", False) for i in range(n)], sum)
+_sum_change = _expression(  # change in a sum of levels over a year, in the levels' own unit
+    lambda n: [
+        pick
+        for i in range(n)
+        for pick in (
+            (i, 0, "value", "no_current_value", False),
+            (i, 1, "year_ago", "no_year_ago_value", False),
+        )
+    ],
+    lambda v: sum((now - before for now, before in zip(v[::2], v[1::2], strict=True)), 0.0),
+)
 
 
 def _ttm_window(level: Series, period_end: str) -> list[ResolvedFact] | None:
@@ -288,7 +264,7 @@ FORMULAS: dict[str, Formula] = {
     ),
     "free_cash_flow@1": Formula(
         ("fin:net_cash_from_operating", "fin:capital_expenditure"),
-        "USD",
+        CURRENCY,
         "operating cash flow + capital expenditure (capex is stored negative)",
         _sum,
     ),
@@ -320,7 +296,7 @@ FORMULAS: dict[str, Formula] = {
         ("fin:capital_expenditure", "fin:revenue"),
         "percent",
         "capital expenditure / revenue x 100 (capex is stored negative, so the sign flips)",
-        _negated(_ratio),
+        _negated_ratio,
     ),
     "roe_annualized@1": Formula(
         ("fin:net_income", "fin:total_stockholders_equity"),
@@ -331,10 +307,7 @@ FORMULAS: dict[str, Formula] = {
 }
 
 # Parametric families: ``<family>@1:<metric>`` (or ``<a>/<b>``, ``<a>+<b>``) over any metric key.
-_FAMILIES: dict[
-    str,
-    tuple[str, str, str, Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]],
-] = {
+_FAMILIES: dict[str, tuple[str, str, str, Compute]] = {
     "yoy@1": (":", "percent", "({0} / {0} a year earlier - 1) x 100", _yoy),
     "ratio@1": ("/", "percent", "{0} / {1} x 100", _ratio),
     "change_bps@1": (":", "bps", "({0} - {0} a year earlier) x 100", _change_bps),
@@ -412,9 +385,13 @@ def run(
     if isinstance(outcome, str):
         return Failure(formula_id, period_end, outcome)
     value, used = outcome
-    return Derivation(
-        formula_id, period_end, period_type, value, found.unit, found.display, tuple(used)
-    )
+    unit = found.unit
+    if unit == CURRENCY:  # a money result is in its inputs' currency, never assumed USD
+        currencies = {fact.currency or fact.unit for _, fact in used}
+        if len(currencies) != 1 or None in currencies:
+            return Failure(formula_id, period_end, "mixed_or_unknown_currency")
+        unit = str(currencies.pop())
+    return Derivation(formula_id, period_end, period_type, value, unit, found.display, tuple(used))
 
 
 def derived_row(
@@ -432,7 +409,7 @@ def derived_row(
         "value": derivation.value,
         "text_value": None,
         "unit": derivation.unit,
-        "currency": None,
+        "currency": derivation.unit if _ISO_CURRENCY.fullmatch(derivation.unit) else None,
         "scale": None,
         "basis": None,
         "scope": None,
@@ -477,12 +454,15 @@ def derive(
     if isinstance(outcome, Failure):
         return outcome
     key = metric_key(formula_id)
+    supersedes: int | None = None
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
         stored = store.facts_by_id([fact.fact_id])
         if stored and stored[0]["inputs_json"] == outcome.inputs_json():
-            return fact.fact_id, outcome
+            if stored[0]["unit"] == outcome.unit:
+                return fact.fact_id, outcome
+            supersedes = fact.fact_id  # same inputs, corrected unit: a superseding row
     own = not store.in_transaction  # decide before any write opens an implicit transaction
     if own:
         store.begin()
@@ -501,7 +481,7 @@ def derive(
     row = derived_row(
         outcome,
         {"issuer_id": issuer_id, "metric_key": key, "metric_def_version": formula_id},
-        supersedes_id=None,
+        supersedes_id=supersedes,
     )
     fact_id = store.insert_one("facts", row)
     if own:

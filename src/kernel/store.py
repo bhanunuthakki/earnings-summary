@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import sqlite3
 from collections.abc import Iterable, Mapping, Sequence
 from importlib import resources
@@ -17,6 +18,24 @@ MIGRATIONS: dict[int, str] = {
         ALTER TABLE thesis_checks ADD COLUMN period_type TEXT;
         ALTER TABLE thesis_checks ADD COLUMN value REAL;
         ALTER TABLE thesis_checks ADD COLUMN thesis_sha256 TEXT;
+    """,
+    3: """
+        ALTER TABLE journal ADD COLUMN status TEXT NOT NULL DEFAULT 'open';
+        ALTER TABLE journal ADD COLUMN updated_at TEXT;
+        ALTER TABLE journal ADD COLUMN ref_id INTEGER;
+        ALTER TABLE journal ADD COLUMN detail_json TEXT;
+        ALTER TABLE journal ADD COLUMN author TEXT NOT NULL DEFAULT 'owner';
+    """,
+    4: """
+        CREATE TABLE owner_lists (
+            issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+            list TEXT NOT NULL CHECK (list IN ('evaluation', 'watchlist')),
+            added_at TEXT NOT NULL,
+            note TEXT,
+            author TEXT NOT NULL DEFAULT 'owner',
+            legacy_ref TEXT UNIQUE,
+            PRIMARY KEY (issuer_id, list)
+        );
     """,
 }
 SCHEMA_VERSION = max(MIGRATIONS)
@@ -378,13 +397,13 @@ class KernelStore:
             (status, ended_at, detail_json, run_id),
         )
 
-    def refused_readout(self, input_sha256: str, gate: str) -> bool:
-        """True when this gate version already refused a readout over exactly this input."""
+    def refused(self, job: str, input_sha256: str, gate: str) -> bool:
+        """True when this gate version already refused ``job`` over exactly this input."""
         found = self.conn.execute(
-            "SELECT 1 FROM runs WHERE job = 'readout' AND status = 'refused' "
+            "SELECT 1 FROM runs WHERE job = ? AND status = 'refused' "
             "AND json_extract(detail_json, '$.input_sha256') = ? "
             "AND json_extract(detail_json, '$.gate') = ? LIMIT 1",
-            (input_sha256, gate),
+            (job, input_sha256, gate),
         ).fetchone()
         return found is not None
 
@@ -454,6 +473,17 @@ class KernelStore:
             )
         ]
 
+    def fact_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT id FROM facts WHERE legacy_ref = ?", (legacy_ref,)
+        ).fetchone()
+
+    def runs(self, job: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, started_at, status, detail_json FROM runs WHERE job = ? ORDER BY id",
+            (job,),
+        ).fetchall()
+
     def last_run(self, job: str) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT id, started_at, ended_at, status FROM runs WHERE job = ? ORDER BY id DESC LIMIT 1",
@@ -477,6 +507,164 @@ class KernelStore:
             "WHERE issuer_id = ? AND period_end = ? GROUP BY line_key) ORDER BY line_key",
             (issuer_id, period_end),
         ).fetchall()
+
+    # ---------------------------------------------------------------- journal
+
+    def journal(
+        self, *, issuer_id: int | None = None, status: str | None = None, ids: Sequence[int] = ()
+    ) -> list[sqlite3.Row]:
+        """Journal rows with their ticker, newest first."""
+        marks = ",".join("?" * len(ids))
+        return self.conn.execute(
+            "SELECT j.*, i.ticker FROM journal j LEFT JOIN issuers i ON i.id = j.issuer_id "
+            "WHERE (? IS NULL OR j.issuer_id = ?) AND (? IS NULL OR j.status = ?) "
+            + (f"AND j.id IN ({marks}) " if ids else "")
+            + "ORDER BY j.created_at DESC, j.id DESC",
+            (issuer_id, issuer_id, status, status, *ids),
+        ).fetchall()
+
+    def journal_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM journal WHERE legacy_ref = ?", (legacy_ref,)
+        ).fetchone()
+
+    def update_journal(self, journal_id: int, fields: Mapping[str, Any]) -> None:
+        allowed = {"status", "kind", "issuer_id", "updated_at", "ref_id", "detail_json"}
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"journal fields cannot change: {sorted(unknown)}")
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self.conn.execute(
+            f"UPDATE journal SET {assignments} WHERE id = ?", (*fields.values(), journal_id)
+        )
+
+    def conversations(self, *, scope: str | None = None) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT c.*, (SELECT body FROM messages m WHERE m.conversation_id = c.id "
+            "AND m.role = 'user' ORDER BY m.id LIMIT 1) AS question FROM conversations c "
+            "WHERE (? IS NULL OR c.scope = ?) ORDER BY c.id DESC",
+            (scope, scope),
+        ).fetchall()
+
+    def messages(self, conversation_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
+        ).fetchall()
+
+    # --- roster ---
+
+    def set_portfolio(self, tickers: Sequence[str]) -> tuple[list[str], list[str]]:
+        """Make ``tickers`` the portfolio; return (added, removed). Caller owns the transaction."""
+        before = set(self.portfolio_tickers())
+        wanted = {t.upper() for t in tickers}
+        for ticker in sorted(wanted - before):
+            self.ensure_issuer(ticker, list_type="portfolio")
+        for ticker in sorted(before - wanted):
+            self.conn.execute("UPDATE issuers SET list_type = NULL WHERE ticker = ?", (ticker,))
+        return sorted(wanted - before), sorted(before - wanted)
+
+    def owner_list(self, name: str) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT o.*, i.ticker FROM owner_lists o JOIN issuers i ON i.id = o.issuer_id "
+            "WHERE o.list = ? ORDER BY i.ticker",
+            (name,),
+        ).fetchall()
+
+    def add_to_list(
+        self,
+        name: str,
+        ticker: str,
+        *,
+        added_at: str,
+        note: str | None = None,
+        author: str = "owner",
+        legacy_ref: str | None = None,
+    ) -> bool:
+        """True when added; False when the issuer is already on the list."""
+        issuer_id = self.ensure_issuer(ticker)
+        cursor = self.conn.execute(
+            "INSERT OR IGNORE INTO owner_lists (issuer_id, list, added_at, note, author, legacy_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?)",
+            (issuer_id, name, added_at, note, author, legacy_ref),
+        )
+        return cursor.rowcount == 1
+
+    def remove_from_list(self, name: str, ticker: str) -> bool:
+        cursor = self.conn.execute(
+            "DELETE FROM owner_lists WHERE list = ? AND issuer_id = "
+            "(SELECT id FROM issuers WHERE ticker = ?)",
+            (name, ticker.upper()),
+        )
+        return cursor.rowcount == 1
+
+    # --- reader queries ---
+
+    def issuer_metric_keys(self, issuer_id: int) -> list[str]:
+        """Every metric with an admitted fact for this issuer."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT metric_key FROM facts WHERE issuer_id = ? AND status = 'admitted' "
+                "ORDER BY metric_key",
+                (issuer_id,),
+            )
+        ]
+
+    def add_conversation(self, scope: str, messages: Sequence[Mapping[str, Any]]) -> int:
+        """One Ask exchange: a conversation row and its messages, in one transaction."""
+        own = not self.in_transaction
+        if own:
+            self.begin()
+        stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        conversation_id = self.insert_one("conversations", {"scope": scope, "started_at": stamp})
+        for message in messages:
+            self.insert_one(
+                "messages", {"conversation_id": conversation_id, "created_at": stamp, **message}
+            )
+        if own:
+            self.commit()
+        return conversation_id
+
+    def thesis_periods(self, issuer_id: int) -> list[str]:
+        """Quarters with a code verdict, newest first."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT period_end FROM thesis_checks WHERE issuer_id = ? "
+                "AND period_end IS NOT NULL ORDER BY period_end DESC",
+                (issuer_id,),
+            )
+        ]
+
+    def restatements(self, limit: int = 50) -> list[sqlite3.Row]:
+        """Superseding facts whose value differs from the row they supersede."""
+        return self.conn.execute(
+            "SELECT f.id, f.value, f.unit, f.metric_key, f.period_end, i.ticker, "
+            "o.id AS old_id, o.value AS old_value FROM facts f "
+            "JOIN facts o ON o.id = f.supersedes_id JOIN issuers i ON i.id = f.issuer_id "
+            "WHERE f.value IS NOT o.value ORDER BY f.id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    def artifact_list(self, issuer_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, kind, period_end, created_at, verification FROM artifacts "
+            "WHERE issuer_id = ? ORDER BY period_end DESC, id DESC",
+            (issuer_id,),
+        ).fetchall()
+
+    def artifact_by_id(self, artifact_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT a.*, i.ticker FROM artifacts a LEFT JOIN issuers i ON i.id = a.issuer_id "
+            "WHERE a.id = ?",
+            (artifact_id,),
+        ).fetchone()
+
+    def blob_document(self, sha256: str) -> sqlite3.Row | None:
+        """The first document whose stored bytes have this hash."""
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE sha256 = ? ORDER BY id LIMIT 1", (sha256,)
+        ).fetchone()
 
     def close(self) -> None:
         self.conn.close()

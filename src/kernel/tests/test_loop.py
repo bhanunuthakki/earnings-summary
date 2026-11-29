@@ -15,6 +15,12 @@ from kernel.store import KernelStore
 from kernel.tests import legacy_schema
 
 
+def _portfolio(store: KernelStore) -> None:
+    store.begin()
+    store.set_portfolio(["ACME"])
+    store.commit()
+
+
 def _legacy(tmp_path: Path) -> Path:
     path = tmp_path / "legacy.db"
     conn = legacy_schema.create(path)
@@ -145,6 +151,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     monkeypatch.setattr(acquire, "cik_for", _cik)
     db = tmp_path / "kernel.db"
     store = KernelStore.create(db)
+    _portfolio(store)  # the tracker sets it in production (roster.sync_portfolio)
     prompts: list[str] = []
 
     def writer(prompt: str, ticker: str) -> str:
@@ -152,6 +159,8 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         release = store.document_by_accession(ACCESSION)
         assert release is not None
         cite = passages.document(store, int(release["id"]))[0].cite
+        if "forward-looking numeric guidance" in prompt:  # the commitments extraction
+            return "[]"
         if len(prompts) == 1:  # the first body has an uncited figure
             return "Revenue grew 12% [p:1]. Margin was 30%."
         return f"## Quarter in one line\n\nRevenue grew 12% [p:1] to $50 million {cite}."
@@ -172,7 +181,9 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         store, db, legacy_db=legacy, since="2026-06-30", writer=writer, model="fake", now=noon
     )
     assert [r["status"] for r in again["readouts"]] == ["reused"]
-    assert len(prompts) == 2 and again["sync"]["copied_documents"] == 0
+    assert [c["status"] for c in result["commitments"]] == ["extracted"]
+    assert [c["status"] for c in again["commitments"]] == ["reused"]
+    assert len(prompts) == 3 and again["sync"]["copied_documents"] == 0
     assert again["fetched"] == [] and again["filings"] == {"ACME": []}
     assert fetched.count(f"{FOLDER}{ACCESSION}-index.htm") == 1
 
@@ -195,6 +206,7 @@ def test_refused_twice_is_recorded_not_loosened(
     monkeypatch.setattr(acquire, "_get", fake_get)
     db = tmp_path / "kernel.db"
     store = KernelStore.create(db)
+    _portfolio(store)  # the tracker sets it in production (roster.sync_portfolio)
     result = loop.run_once(
         store,
         db,

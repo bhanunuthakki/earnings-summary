@@ -1,0 +1,256 @@
+"""The reader: pages render from a tiny database, cites link, writes are same-origin only."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import threading
+import urllib.error
+import urllib.request
+from collections.abc import Iterator
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+import pytest
+
+from kernel import journal, reader
+from kernel.store import KernelStore
+
+BODY = "## Quarter\n\n- Revenue was **$1.2 billion** [f:1][p:1] and the case is broken [t:case].\n"
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Path:
+    path = tmp_path / "k.db"
+    store = KernelStore.create(path)
+    store.begin()
+    store.insert_rows("issuers", [{"id": 1, "ticker": "ACME", "list_type": "portfolio"}])
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "kind": "sec_earnings_filing",
+                "sha256": "a" * 64,
+                "url": "https://example.com/x.htm",
+                "period_end": "2026-09-30",
+            }
+        ],
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 1,
+                "document_id": 1,
+                "kind": "page_text",
+                "locator_json": '{"page": 2}',
+                "text": "Revenue <b>rose</b> to $1.2 billion.",
+            }
+        ],
+    )
+    store.insert_rows(
+        "metrics", [{"key": "fin:revenue", "family": "financial", "label": "revenue"}]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "metric_key": "fin:revenue",
+                "period_end": "2026-09-30",
+                "period_type": "Q3",
+                "value": 1.2e9,
+                "unit": "USD",
+                "kind": "reported",
+                "status": "admitted",
+                "document_id": 1,
+                "passage_id": 1,
+                "locator_json": '{"page": 2}',
+            }
+        ],
+    )
+    store.insert_rows(
+        "artifacts",
+        [
+            {
+                "id": 1,
+                "issuer_id": 1,
+                "kind": "post_earnings_readout",
+                "period_end": "2026-09-30",
+                "body_md": BODY,
+                "citations_json": "{}",
+                "input_sha256": "x",
+                "verification": "gate-v4",
+                "created_at": "2026-11-01T00:00:00+00:00",
+            }
+        ],
+    )
+    store.insert_rows(
+        "thesis_checks",
+        [
+            {
+                "issuer_id": 1,
+                "checked_at": "2026-11-01",
+                "line_key": "case",
+                "status": "broken",
+                "period_end": "2026-09-30",
+                "citations_json": json.dumps({"quarters": []}),
+            }
+        ],
+    )
+    store.commit()
+    store.blobs.mkdir()
+    store.blob("a" * 64).write_text("<script>alert(1)</script>")
+    store.close()
+    return path
+
+
+@pytest.fixture
+def base(db: Path, tmp_path: Path) -> Iterator[str]:
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = server.server_address[1]
+    server.RequestHandlerClass = reader.make_handler(db, tmp_path, "2026-09-30", port)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield f"http://127.0.0.1:{port}"
+    server.shutdown()
+    server.server_close()
+
+
+def _get(url: str) -> tuple[int, str, str]:
+    try:
+        with urllib.request.urlopen(url) as response:
+            return response.status, response.headers["Content-Type"], response.read().decode()
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers["Content-Type"], error.read().decode()
+
+
+def test_markdown_links_cites_and_escapes() -> None:
+    html = reader.markdown(BODY + "\nA <tag> line [f:9]\n")
+    assert "<h3>Quarter</h3>" in html and "<li>" in html
+    assert "<strong>$1.2 billion</strong>" in html
+    assert "href='/s/f1'" in html and "href='/s/p1'" in html and "href='#t-case'" in html
+    assert "&lt;tag&gt;" in html and "<tag>" not in html
+
+
+def test_pages_render(base: str) -> None:
+    status, _, today = _get(base + "/")
+    assert status == 200 and "/c/ACME" in today and "broken" in today
+    status, _, company = _get(base + "/c/acme")
+    assert status == 200 and "href='/s/f1'" in company and "id='t-case'" in company
+    status, _, fact = _get(base + "/s/f1")
+    assert status == 200 and "1.20B" in fact and "Revenue &lt;b&gt;rose" in fact
+    assert f"/b/{'a' * 64}#page=2" in fact
+    assert _get(base + "/s/f99")[0] == 404
+    assert _get(base + "/c/NOPE")[0] == 404
+    assert _get(base + "/a")[0] == 200
+
+
+def test_bytes_are_shown_not_run(base: str) -> None:
+    status, content_type, body = _get(f"{base}/b/{'a' * 64}")
+    assert status == 200 and content_type.startswith("text/plain")
+    assert body == "<script>alert(1)</script>"
+    assert _get(f"{base}/b/{'b' * 64}")[0] == 404
+
+
+def _post(url: str, data: bytes, origin: str | None) -> int:
+    request = urllib.request.Request(url, data=data, method="POST")
+    if origin:
+        request.add_header("Origin", origin)
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        with opener.open(request) as response:
+            return response.status
+    except urllib.error.HTTPError as error:
+        return error.code
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args: object, **kwargs: object) -> None:
+        return None
+
+
+def test_journal_writes_are_same_origin(base: str, db: Path) -> None:
+    assert _post(base + "/j", b"body=Hello&kind=question&ticker=ACME&next=/c/ACME", base) == 303
+    assert _post(base + "/j", b"body=Evil&kind=question", "https://evil.example") == 403
+    assert _post(base + "/j", b"body=x&kind=bogus", base) == 400
+    store = KernelStore.open(db)
+    rows = store.journal()
+    assert [r["body"] for r in rows] == ["Hello"]
+    assert _post(f"{base}/j/{rows[0]['id']}", b"action=archive", base) == 303
+    assert store.journal()[0]["status"] == "archived"
+    store.close()
+
+
+def test_ask_form_answers_through_the_asker(db: Path, tmp_path: Path) -> None:
+    asked: list[tuple[str, str]] = []
+
+    def asker(store: KernelStore, ticker: str, question: str) -> int | None:
+        asked.append((ticker, question))
+        return 7
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
+    port = server.server_address[1]
+    server.RequestHandlerClass = reader.make_handler(db, tmp_path, "2026-09-30", port, asker)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    try:
+        assert _post(base + "/a", b"ticker=acme&question=How+did+revenue+do", base) == 303
+        assert asked == [("ACME", "How did revenue do")]
+        assert _post(base + "/a", b"ticker=ACME&question=", base) == 400
+        assert "action='/a'" in _get(base + "/c/ACME")[2]
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_without_an_asker_the_form_says_so(base: str) -> None:
+    assert _post(base + "/a", b"ticker=ACME&question=Why", base) == 400
+
+
+def test_coming_prints_show_a_refused_brief_and_decisions_show_their_call(db: Path) -> None:
+    store = KernelStore.open(db)
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "id": 9,
+                "issuer_id": 1,
+                "kind": "sec_earnings_filing",
+                "sha256": "c" * 64,
+                "period_end": "2025-12-31",
+                "filed_at": (dt.date.today() - dt.timedelta(days=360)).isoformat(),
+            }
+        ],
+    )
+    detail = {
+        "ticker": "ACME",
+        "period_end": "2026-12-31",
+        "failures": [{"reason": "uncited_figure", "figure": "$1"}],
+    }
+    store.insert_one(
+        "runs",
+        {
+            "job": "pre_earnings_brief",
+            "started_at": "x",
+            "status": "refused",
+            "detail_json": json.dumps(detail),
+        },
+    )
+    store.commit()
+    html = reader.today(store, "2026-09-30", Path("."))
+    assert "refused" in html and "uncited_figure" in html
+    journal.add(
+        store,
+        body="auto-reconciled",
+        kind="decision",
+        ticker="ACME",
+        detail={"recommendation_kind": "add", "conviction": "high", "outcome_label": "correct"},
+    )
+    assert "add · conviction high · outcome correct" in reader.today(store, "2026-09-30", Path("."))
+    store.close()

@@ -26,6 +26,7 @@ from kernel import calc, facts, issuers
 from kernel.store import KernelStore
 
 DEFAULT_ROOT = Path("micro_thesis/holdings")
+PROSE = "soft_prose_"  # a prose-only soft rule (FRVO): shown as cannot_judge, never dropped
 EX_ITEMS_BASIS = "@ex_items"  # the verdict line of a rule judged excluding one-time items
 
 
@@ -68,10 +69,25 @@ def get(ticker: str, root: Path = DEFAULT_ROOT) -> Thesis | None:
         if not isinstance(entries, list):
             continue
         for entry in cast(list[object], entries):
+            soft = key == "break_rules_soft"
+            if soft and isinstance(entry, str) and entry.strip():
+                prose = len([r for r in rules.values() if r.rule_id.startswith(PROSE)]) + 1
+                rule = Rule(
+                    rule_id=f"{PROSE}{prose}",
+                    kpi_name="",
+                    comparator="",
+                    threshold=0.0,
+                    unit="",
+                    consecutive_periods=1,
+                    narrative=entry.strip(),
+                    soft=True,
+                    unported="prose soft rule: it states no predicate the kernel can judge",
+                )
+                rules[rule.rule_id] = rule
+                continue
             if not isinstance(entry, dict):
                 continue
             item = cast(dict[str, Any], entry)
-            soft = key == "break_rules_soft"
             if "predicate" in item and soft:
                 rule = _soft_predicate(item)
             elif "rule_id" in item and isinstance(item.get("threshold"), int | float):
@@ -113,14 +129,23 @@ def _soft_predicate(item: dict[str, Any]) -> Rule | None:
     expression = cast(dict[str, Any], expression_obj) if isinstance(expression_obj, dict) else {}
     kind = str(shape.get("type", ""))
     operation = str(expression.get("operation", "level"))
+    input_obj: object = expression.get("input")
+    inner = cast(dict[str, Any], input_obj) if isinstance(input_obj, dict) else {}
     raw_threshold: object = params.get("threshold")
     numeric = isinstance(raw_threshold, int | float) and not isinstance(raw_threshold, bool)
     threshold = float(raw_threshold) if isinstance(raw_threshold, int | float) else 0.0
-    ported = kind == "metric_threshold" and operation == "level" and numeric
+    # yoy_pp over a level: the level's change from a year earlier, in percentage points.
+    yoy_pp = operation == "yoy_pp" and inner.get("operation") == "level"
+    ported = kind == "metric_threshold" and (operation == "level" or yoy_pp) and numeric
     what = f"{kind}/{operation}" if kind == "metric_threshold" else kind
+    if operation == "yoy_pp" and not yoy_pp:
+        what += f"({inner.get('operation')})"
     return Rule(
         rule_id=str(name),
-        kpi_name=str(expression.get("name") or item.get("description") or name),
+        kpi_name=str(
+            (inner if yoy_pp else expression).get("name") or item.get("description") or name
+        ),
+        expression=expression if yoy_pp else None,
         comparator=str(params.get("comparator", "")),
         threshold=threshold,
         unit=str(params.get("unit") or "percent"),
@@ -203,10 +228,24 @@ def rule_map() -> dict[str, dict[str, dict[str, str]]]:
 _EXPRESSIONS = {"ttm_fcf_margin": "ttm_fcf_margin@1", "fcf_margin": "fcf_margin@1"}
 
 
-def spec(rule: Rule, ticker: str, mapping: dict[str, dict[str, dict[str, str]]]) -> dict[str, str]:
-    issuer = mapping.get(ticker.upper(), {})
-    mapped = issuer.get(rule.rule_id) or mapping["*"].get(rule.rule_id) or {}
+def spec(
+    rule: Rule,
+    ticker: str,
+    mapping: dict[str, dict[str, dict[str, str]]],
+    labels: Callable[[str], Sequence[str]] = lambda _: (),
+) -> dict[str, str]:
+    """How to judge ``rule``: its kpi_name in the issuer section, then in '*', then a kernel
+    metric whose label is the kpi_name (``labels`` looks it up), else nothing."""
+    name = rule.kpi_name.strip().lower()
+    mapped = mapping.get(ticker.upper(), {}).get(name) or mapping["*"].get(name) or {}
+    if not mapped and name:
+        keys = labels(rule.kpi_name)
+        mapped = {"fact": keys[0]} if len(keys) == 1 else {}
     operation = str((rule.expression or {}).get("operation", ""))
+    if operation == "yoy_pp":
+        if "fact" not in mapped:
+            return {"cannot": f"no kernel metric for {rule.kpi_name}"}
+        return {"calc": f"sum_change_pp@1:{mapped['fact']}", "note": "change from a year earlier"}
     if operation in _EXPRESSIONS:
         return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
     if rule.expression is not None and operation != "level":
@@ -398,7 +437,7 @@ def check(
     mapping = rule_map()
     verdicts: list[Verdict] = []
     for rule in owner.rules.values():
-        found = spec(rule, ticker, mapping)
+        found = spec(rule, ticker, mapping, lambda name: store.metric_keys(issuer_id, name))
         reported = judge(store, ticker, rule, period_end, found)
         verdicts.append(reported)
         excluded = _excluding_items(store, ticker, rule, period_end, found, reported)

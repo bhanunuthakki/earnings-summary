@@ -213,7 +213,24 @@ CREATE TABLE journal (
     kind TEXT NOT NULL,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    legacy_ref TEXT UNIQUE
+    legacy_ref TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'open',  -- open | resolved | superseded | archived
+    updated_at TEXT,
+    ref_id INTEGER,  -- the row this one supersedes, or a linked decision or position
+    detail_json TEXT,  -- structured fields (a decision's conviction, outcome, conditions)
+    author TEXT NOT NULL DEFAULT 'owner'  -- owner | agent | machine (legacy advisor rows)
+);
+
+-- The owner's evaluation list and watchlist. The portfolio is issuers.list_type, synced
+-- from the Portfolio Tracker (roster.py), never edited here.
+CREATE TABLE owner_lists (
+    issuer_id INTEGER NOT NULL REFERENCES issuers(id),
+    list TEXT NOT NULL CHECK (list IN ('evaluation', 'watchlist')),
+    added_at TEXT NOT NULL,
+    note TEXT,
+    author TEXT NOT NULL DEFAULT 'owner',
+    legacy_ref TEXT UNIQUE,
+    PRIMARY KEY (issuer_id, list)
 );
 
 CREATE TABLE conversations (
