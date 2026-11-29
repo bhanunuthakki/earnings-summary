@@ -1,7 +1,7 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
-``passages``, ``save``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+``passages``, ``save``, ``serve``, ``backup``, ``restore``, ``migrate``, ``doctor``.
 """
 
 from __future__ import annotations
@@ -132,6 +132,11 @@ def _command(argv: list[str] | None) -> int:
     change.add_argument("value", nargs="?", help="note, kind, ticker or the new body")
     copy = verbs.add_parser("import", help="one-time copy of legacy owner rows (read-only)")
     copy.add_argument("--legacy-db", type=Path, required=True)
+    read = commands.add_parser("serve", help="the owner's reader on 127.0.0.1 (loopback only)")
+    read.add_argument("--db", type=Path, required=True)
+    read.add_argument("--since", required=True, help="first period end for readouts due")
+    read.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    read.add_argument("--port", type=int, default=7431)
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
     cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
     cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
@@ -250,6 +255,12 @@ def _command(argv: list[str] | None) -> int:
             return 2
         finally:
             store.close()
+        return 0
+
+    if args.command == "serve":
+        from kernel import reader  # imports the shared UI kit only when serving
+
+        reader.serve(args.db, root=args.root, since=args.since, port=args.port)
         return 0
 
     if args.command == "thesis":

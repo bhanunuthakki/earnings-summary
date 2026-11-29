@@ -528,5 +528,48 @@ class KernelStore:
             "SELECT * FROM messages WHERE conversation_id = ? ORDER BY id", (conversation_id,)
         ).fetchall()
 
+    # --- reader queries ---
+
+    def thesis_periods(self, issuer_id: int) -> list[str]:
+        """Quarters with a code verdict, newest first."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT period_end FROM thesis_checks WHERE issuer_id = ? "
+                "AND period_end IS NOT NULL ORDER BY period_end DESC",
+                (issuer_id,),
+            )
+        ]
+
+    def restatements(self, limit: int = 50) -> list[sqlite3.Row]:
+        """Superseding facts whose value differs from the row they supersede."""
+        return self.conn.execute(
+            "SELECT f.id, f.value, f.unit, f.metric_key, f.period_end, i.ticker, "
+            "o.id AS old_id, o.value AS old_value FROM facts f "
+            "JOIN facts o ON o.id = f.supersedes_id JOIN issuers i ON i.id = f.issuer_id "
+            "WHERE f.value IS NOT o.value ORDER BY f.id DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+
+    def artifact_list(self, issuer_id: int) -> list[sqlite3.Row]:
+        return self.conn.execute(
+            "SELECT id, kind, period_end, created_at, verification FROM artifacts "
+            "WHERE issuer_id = ? ORDER BY period_end DESC, id DESC",
+            (issuer_id,),
+        ).fetchall()
+
+    def artifact_by_id(self, artifact_id: int) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT a.*, i.ticker FROM artifacts a LEFT JOIN issuers i ON i.id = a.issuer_id "
+            "WHERE a.id = ?",
+            (artifact_id,),
+        ).fetchone()
+
+    def blob_document(self, sha256: str) -> sqlite3.Row | None:
+        """The first document whose stored bytes have this hash."""
+        return self.conn.execute(
+            "SELECT * FROM documents WHERE sha256 = ? ORDER BY id LIMIT 1", (sha256,)
+        ).fetchone()
+
     def close(self) -> None:
         self.conn.close()

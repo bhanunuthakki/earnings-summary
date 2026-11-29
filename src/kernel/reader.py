@@ -1,0 +1,713 @@
+"""``kernel serve``: the owner's read-only reader over a kernel database (loopback only).
+
+Today lists each portfolio issuer with its case and what changed; Company shows the readout
+with every cite linked, the code verdicts and the journal; ``/s/<f|p|d><id>`` is the one
+source panel; ``/b/<sha>`` serves stored bytes. The only writes are journal actions (POST,
+same origin). Ask runs from the CLI (``kernel ask``); its history is listed here.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import mimetypes
+import re
+import sqlite3
+from collections.abc import Callable, Sequence
+from html import escape
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, quote, urlsplit
+
+from kernel import facts, journal, loop, thesis
+from kernel.store import KernelStore
+from ui.controls import controls_css
+from ui.tokens import palette_css
+
+PORT = 7431
+_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
+_SHA = re.compile(r"[0-9a-f]{64}")
+_TONE = {
+    "met": "ok",
+    "intact": "ok",
+    "watch": "warn",
+    "pressured": "warn",
+    "broken": "bad",
+    "cannot_judge": "",
+}
+_LOCAL_CSS = """
+body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }
+header.top { display: flex; gap: var(--sp-4); align-items: baseline; flex-wrap: wrap;
+  padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border); }
+header.top a { color: var(--fg-soft); text-decoration: none; font-weight: 600; }
+header.top a:hover { color: var(--accent); }
+main { padding: var(--sp-4); }
+.k-doc { margin: 0 auto; }
+.prose { font-family: var(--serif); line-height: 1.6; }
+.prose h2 { font-family: var(--sans); font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
+.nowrap { white-space: nowrap; }
+.mono, td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+a.k-fn { text-decoration: none; }
+a.k-fn + a.k-fn { margin-left: 3px; }
+table.t { width: 100%; border-collapse: collapse; font-size: var(--fs-body); }
+table.t th, table.t td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--hairline);
+  vertical-align: top; }
+table.t th { font-size: var(--fs-caption); color: var(--muted); font-weight: 600; }
+table.t td.cited { outline: 2px solid var(--accent); outline-offset: -2px; }
+table.t tr:target { background: color-mix(in srgb, var(--accent) 10%, transparent); }
+section { margin-top: var(--sp-5); }
+form.inline { display: inline-flex; gap: 4px; margin: 0; }
+form.add { display: grid; gap: var(--sp-2); grid-template-columns: 8rem 6rem 1fr auto; }
+form.add textarea { min-height: 2.4rem; font: inherit; }
+input, select, textarea { font: inherit; background: var(--surface); color: var(--fg);
+  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 3px 6px; }
+.scroll { overflow-x: auto; }
+dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px var(--sp-3); margin: 0; }
+dl.kv dt { color: var(--muted); font-size: var(--fs-caption); }
+dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(--paper);
+  padding: var(--sp-3); border-radius: var(--radius); max-height: 32rem; overflow: auto; }
+@media (max-width: 720px) {
+  main { padding: var(--sp-3); }
+  form.add { grid-template-columns: 1fr 1fr; }
+  form.add textarea, form.add button { grid-column: 1 / -1; }
+  .hide-narrow { display: none; }
+}
+"""
+_THEME = (
+    "<script>if(matchMedia('(prefers-color-scheme: dark)').matches)"
+    "document.documentElement.dataset.theme='dark'</script>"
+)
+
+
+class NotFoundError(Exception):
+    pass
+
+
+# --- small HTML helpers ----------------------------------------------------------------------
+
+
+def _page(title: str, body: str) -> str:
+    return (
+        "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width, initial-scale=1'>"
+        f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
+        f"{_LOCAL_CSS}</style></head><body><header class='top'>"
+        "<a href='/'>Today</a><a href='/a'>Ask history</a></header>"
+        f"<main><div class='k-doc'>{body}</div></main></body></html>"
+    )
+
+
+def _pill(status: str | None) -> str:
+    label = (status or "none").replace("_", " ")
+    tone = _TONE.get(status or "", "")
+    return f"<span class='k-pill{' k-pill-' + tone if tone else ''}'>{escape(label)}</span>"
+
+
+def _mast(title: str, meta: str = "") -> str:
+    return (
+        f"<div class='k-doc-mast'><span class='k-label k-label-mark'>{escape(meta)}</span>"
+        f"<h1 class='k-section-title'>{escape(title)}</h1></div>"
+    )
+
+
+def _section(title: str, inner: str) -> str:
+    return f"<section><h2 class='k-section-title'>{escape(title)}</h2>{inner}</section>"
+
+
+def _empty(line: str) -> str:
+    return f"<p class='k-empty'>{escape(line)}</p>"
+
+
+def _table(headers: Sequence[str], rows: Sequence[str]) -> str:
+    head = "".join(f"<th>{escape(h)}</th>" for h in headers)
+    return (
+        f"<div class='k-table-shell scroll'><table class='t'><thead><tr>{head}</tr></thead>"
+        f"<tbody>{''.join(rows)}</tbody></table></div>"
+    )
+
+
+def _cites(text: str) -> str:
+    """Escape ``text`` and turn each cite token into a link to its source."""
+
+    def link(match: re.Match[str]) -> str:
+        kind, ref = match.group(1), match.group(2)
+        href = f"#t-{ref}" if kind == "t" else f"/s/{kind}{ref}"
+        return f"<a class='k-fn' href='{escape(href)}'>{kind}{escape(ref)}</a>"
+
+    out: list[str] = []
+    last = 0
+    for match in _CITE.finditer(text):
+        out.append(_bold(text[last : match.start()]))
+        out.append(link(match))
+        last = match.end()
+    out.append(_bold(text[last:]))
+    return "".join(out)
+
+
+def _bold(text: str) -> str:
+    return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escape(text))
+
+
+def markdown(body: str) -> str:
+    """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold."""
+    html: list[str] = []
+    in_list = False
+    for line in body.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("- ") and not in_list:
+            html.append("<ul>")
+            in_list = True
+        elif not stripped.startswith("- ") and in_list:
+            html.append("</ul>")
+            in_list = False
+        if not stripped:
+            continue
+        if stripped.startswith("#"):
+            level = min(len(stripped) - len(stripped.lstrip("#")) + 1, 4)
+            html.append(f"<h{level}>{_cites(stripped.lstrip('# '))}</h{level}>")
+        elif stripped.startswith("- "):
+            html.append(f"<li>{_cites(stripped[2:])}</li>")
+        else:
+            html.append(f"<p>{_cites(stripped)}</p>")
+    if in_list:
+        html.append("</ul>")
+    return "".join(html)
+
+
+def _number(value: float | None, unit: str | None) -> str:
+    if value is None:
+        return "—"
+    if unit == "percent":
+        return f"{value:,.2f}%"
+    if abs(value) >= 1e9:
+        return f"{value / 1e9:,.2f}B"
+    if abs(value) >= 1e6:
+        return f"{value / 1e6:,.1f}M"
+    return f"{value:,.4g}"
+
+
+# --- pages -----------------------------------------------------------------------------------
+
+
+def _latest_readout(store: KernelStore, issuer_id: int) -> sqlite3.Row | None:
+    found = store.artifacts_for(issuer_id, loop.KIND)
+    if not found:
+        return None
+    return store.artifact(
+        kind=loop.KIND, issuer_id=issuer_id, period_end=str(found[-1]["period_end"])
+    )
+
+
+def _changes(store: KernelStore, issuer_id: int) -> tuple[str | None, list[str]]:
+    """The latest quarter's case and the rules whose verdict moved since the prior quarter."""
+    periods = store.thesis_periods(issuer_id)
+    if not periods:
+        return None, []
+    latest = {
+        str(r["line_key"]): str(r["status"]) for r in store.thesis_checks(issuer_id, periods[0])
+    }
+    prior = (
+        {str(r["line_key"]): str(r["status"]) for r in store.thesis_checks(issuer_id, periods[1])}
+        if len(periods) > 1
+        else {}
+    )
+    moved = [
+        f"{key}: {prior[key]} → {status}"
+        for key, status in sorted(latest.items())
+        if key in prior and prior[key] != status and not key.startswith(thesis.CASE)
+    ]
+    return latest.get(thesis.CASE), moved
+
+
+def today(store: KernelStore, since: str) -> str:
+    rows: list[str] = []
+    for ticker in store.portfolio_tickers():
+        issuer_id = store.issuer_id(ticker)
+        assert issuer_id is not None
+        readout = _latest_readout(store, issuer_id)
+        case, moved = _changes(store, issuer_id)
+        period = str(readout["period_end"])[:10] if readout else "—"
+        rows.append(
+            f"<tr><td><a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a></td>"
+            f"<td class='num'>{escape(period)}</td><td>{_pill(case)}</td>"
+            f"<td>{escape('; '.join(moved)) or '<span class=k-empty>no change</span>'}</td></tr>"
+        )
+    due = [r for r in loop.coverage(store, since=since) if r.get("status") == "due"]
+    due_html = (
+        _table(
+            ["Ticker", "Quarter", "Sources", "Arrived"],
+            [
+                f"<tr><td class='mono'>{escape(r['ticker'])}</td><td class='num'>{escape(str(r['period_end']))}</td>"
+                f"<td>{escape(', '.join(r.get('sources', [])))}</td>"
+                f"<td class='num'>{escape(str(r.get('arrived_at') or '—'))}</td></tr>"
+                for r in due
+            ],
+        )
+        if due
+        else _empty("No readout is due.")
+    )
+    restated = store.restatements()
+    restated_html = (
+        _table(
+            ["Ticker", "Metric", "Period", "Was", "Now"],
+            [
+                f"<tr><td class='mono'>{escape(r['ticker'])}</td><td>{escape(r['metric_key'])}</td>"
+                f"<td class='num'>{escape(str(r['period_end']))}</td>"
+                f"<td class='num'><a href='/s/f{r['old_id']}'>{_number(r['old_value'], r['unit'])}</a></td>"
+                f"<td class='num'><a href='/s/f{r['id']}'>{_number(r['value'], r['unit'])}</a></td></tr>"
+                for r in restated
+            ],
+        )
+        if restated
+        else _empty("No restated fact.")
+    )
+    open_items = store.journal(status="open")
+    return _page(
+        "Today",
+        _mast("Today", dt.date.today().isoformat())
+        + _section(
+            "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
+        )
+        + _section("Readouts due", due_html)
+        + _section("Restatements", restated_html)
+        + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
+        + _section("Add to the journal", _journal_form(None, "/")),
+    )
+
+
+def _rule_rows(checks: Sequence[sqlite3.Row], owner: thesis.Thesis | None) -> list[str]:
+    rows: list[str] = []
+    for check in checks:
+        key = str(check["line_key"])
+        rule = owner.rules.get(key.split("@")[0]) if owner else None
+        cited = json.loads(check["citations_json"] or "{}")
+        quarters = "<br>".join(
+            f"<a href='/s/f{q[3]}'>{escape(str(q[1]))} {_number(q[2], rule.unit if rule else None)}</a>"
+            if len(q) > 3 and q[3]
+            else escape(str(q[1]))
+            for q in cited.get("quarters", [])
+        )
+        label = escape(rule.narrative if rule and rule.narrative else key)
+        soft = " <span class='k-chip'>soft</span>" if rule and rule.soft else ""
+        rows.append(
+            f"<tr id='t-{escape(key)}'><td><span class='mono'>{escape(key)}</span>{soft}"
+            f"<br><small>{label}</small></td><td>{_pill(str(check['status']))}"
+            f"<br><small>{escape(str(check['reason'] or '').replace('_', ' '))}</small></td>"
+            f"<td class='num nowrap'>{quarters}</td></tr>"
+        )
+    return rows
+
+
+def company(store: KernelStore, ticker: str, root: Path) -> str:
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        raise NotFoundError(ticker)
+    readout = _latest_readout(store, issuer_id)
+    owner = thesis.get(ticker, root)
+    periods = store.thesis_periods(issuer_id)
+    checks = store.thesis_checks(issuer_id, periods[0]) if periods else []
+    body = _mast(ticker.upper(), "Company")
+    if readout:
+        body += (
+            f"<p class='k-label'>Readout · {escape(str(readout['period_end'])[:10])} · "
+            f"{escape(str(readout['verification']))} · {escape(str(readout['model'] or ''))}</p>"
+            f"<div class='prose'>{markdown(str(readout['body_md']))}</div>"
+        )
+    else:
+        body += _empty("No readout yet.")
+    body += _section(
+        f"Thesis rules · {periods[0] if periods else 'no check'}",
+        _table(["Rule", "Verdict", "Quarters"], _rule_rows(checks, owner))
+        if checks
+        else _empty("No code verdicts yet."),
+    )
+    others = [a for a in store.artifact_list(issuer_id) if not readout or a["id"] != readout["id"]]
+    if others:
+        body += _section(
+            "Other artifacts",
+            "<ul>"
+            + "".join(
+                f"<li><a href='/r/{a['id']}'>{escape(str(a['kind']))} {escape(str(a['period_end'])[:10])}</a> "
+                f"<span class='k-label'>{escape(str(a['created_at'])[:16])}</span></li>"
+                for a in others
+            )
+            + "</ul>",
+        )
+    here = f"/c/{quote(ticker)}"
+    body += _section("Journal", _journal_list(store.journal(issuer_id=issuer_id), here))
+    body += _section("Add to the journal", _journal_form(ticker, here))
+    return _page(ticker.upper(), body)
+
+
+def artifact_page(store: KernelStore, artifact_id: int) -> str:
+    row = store.artifact_by_id(artifact_id)
+    if row is None:
+        raise NotFoundError(str(artifact_id))
+    title = f"{row['ticker'] or ''} {row['kind']} {str(row['period_end'])[:10]}"
+    return _page(
+        title,
+        _mast(title, str(row["verification"]))
+        + f"<div class='prose'>{markdown(str(row['body_md']))}</div>",
+    )
+
+
+def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
+    sha = doc["sha256"]
+    link = (
+        f"<a class='k-btn k-btn-quiet k-btn-sm' href='/b/{sha}{f'#page={page}' if page else ''}'>"
+        "Open stored bytes</a>"
+        if sha
+        else "<span class='k-empty'>bytes not stored</span>"
+    )
+    return (
+        "<dl class='kv'>"
+        f"<dt>Document</dt><dd class='mono'><a href='/s/d{doc['id']}'>d{doc['id']}</a> {escape(str(doc['kind']))}</dd>"
+        f"<dt>Period</dt><dd class='mono'>{escape(str(doc['period_end'] or '—'))}</dd>"
+        f"<dt>Filed</dt><dd class='mono'>{escape(str(doc['filed_at'] or doc['fetched_at'] or '—'))}</dd>"
+        f"<dt>Accession</dt><dd class='mono'>{escape(str(doc['accession'] or '—'))}</dd>"
+        f"<dt>Source</dt><dd><a href='{escape(str(doc['url'] or ''))}' rel='noreferrer'>"
+        f"{escape(str(doc['url'] or '—'))}</a></dd></dl><p>{link}</p>"
+    )
+
+
+def _locator(locator: dict[str, Any]) -> str:
+    return " ".join(
+        f"{key} {value}" for key, value in locator.items() if key not in {"current", "extractor"}
+    )
+
+
+def _passage_block(passage: sqlite3.Row, highlight: dict[str, Any] | None = None) -> str:
+    locator = json.loads(passage["locator_json"] or "{}")
+    if passage["cells_json"]:
+        cells = json.loads(passage["cells_json"])
+        rows: dict[int, dict[int, Any]] = {}
+        labels: dict[int, str] = {}
+        headers: dict[int, str] = {}
+        for cell in cells:
+            rows.setdefault(int(cell["row"]), {})[int(cell["col"])] = cell
+            labels[int(cell["row"])] = str(cell.get("label") or "")
+            headers[int(cell["col"])] = str(cell.get("header") or "")
+        cols = sorted(headers)
+        mark = (highlight or {}).get("row"), (highlight or {}).get("col")
+        body = [
+            f"<tr><td>{escape(labels[r])}</td>"
+            + "".join(
+                f"<td class='num{' cited' if (r, c) == mark else ''}'>"
+                f"{escape(str(rows[r][c]['raw'])) if c in rows[r] else ''}</td>"
+                for c in cols
+            )
+            + "</tr>"
+            for r in sorted(rows)
+        ]
+        inner = _table(["Line", *[headers[c] for c in cols]], body)
+    else:
+        inner = f"<pre class='passage'>{escape(str(passage['text']))}</pre>"
+    speaker = f" · {escape(str(passage['speaker']))}" if passage["speaker"] else ""
+    return (
+        f"<p class='k-label'><a href='/s/p{passage['id']}'>p{passage['id']}</a> · "
+        f"{escape(str(passage['kind']))}{speaker} · {escape(_locator(locator))}</p>{inner}"
+    )
+
+
+def source(store: KernelStore, token: str) -> str:
+    kind, ref = token[:1], token[1:]
+    if kind not in "fpd" or not ref.isdigit():
+        raise NotFoundError(token)
+    ident = int(ref)
+    if kind == "d":
+        docs = store.documents_by_id([ident])
+        if not docs:
+            raise NotFoundError(token)
+        passages = store.passages(document_id=ident)
+        listing = "".join(
+            f"<li><a href='/s/p{p['id']}'>p{p['id']}</a> {escape(str(p['kind']))} "
+            f"{escape(str(p['text'])[:120])}</li>"
+            for p in passages[:200]
+        )
+        return _page(
+            token,
+            _mast(f"Document d{ident}", "Source")
+            + _document_block(docs[0])
+            + _section(f"Passages ({len(passages)})", f"<ul>{listing}</ul>"),
+        )
+    if kind == "p":
+        found = store.passages(ids=[ident])
+        if not found:
+            raise NotFoundError(token)
+        passage = found[0]
+        doc = store.documents_by_id([int(passage["document_id"])])[0]
+        page = json.loads(passage["locator_json"] or "{}").get("page")
+        return _page(
+            token,
+            _mast(f"Passage p{ident}", "Source")
+            + _passage_block(passage)
+            + _section("Document", _document_block(doc, page)),
+        )
+    rows = store.facts_by_id([ident])
+    if not rows:
+        raise NotFoundError(token)
+    fact = rows[0]
+    ticker = store.ticker(int(fact["issuer_id"]))
+    resolved = facts.get(
+        store, ticker, [str(fact["metric_key"])], periods=[str(fact["period_end"])]
+    )
+    winner = next(
+        (f for f in resolved.facts if ident in {f.fact_id, *(a.fact_id for a in f.alternates)}),
+        None,
+    )
+    agreement = ""
+    if winner:
+        alternates = ", ".join(
+            f"<a href='/s/f{a.fact_id}'>f{a.fact_id}</a> {_number(a.value, fact['unit'])}"
+            for a in winner.alternates
+        )
+        chosen = (
+            "this fact"
+            if winner.fact_id == ident
+            else f"<a href='/s/f{winner.fact_id}'>f{winner.fact_id}</a>"
+        )
+        agreement = (
+            f"<dt>Resolver</dt><dd>{chosen} wins · {escape(str(winner.agreement))}"
+            f"{' · alternates ' + alternates if alternates else ''}</dd>"
+        )
+    inputs = json.loads(fact["inputs_json"] or "{}")
+    formula = ""
+    if inputs:
+        formula = (
+            f"<dt>Formula</dt><dd class='mono'>{escape(str(inputs.get('display') or fact['formula_id']))}</dd>"
+            + "".join(
+                f"<dt>{escape(str(i.get('role')))}</dt><dd><a href='/s/f{i['fact_id']}'>f{i['fact_id']}</a> "
+                f"{escape(str(i.get('metric_key')))} {escape(str(i.get('period_end')))} "
+                f"<span class='mono'>{_number(i.get('value'), None)}</span></dd>"
+                for i in inputs.get("inputs", [])
+                if i.get("fact_id")
+            )
+        )
+    value = (
+        _number(fact["value"], fact["unit"])
+        if fact["value"] is not None
+        else escape(str(fact["text_value"]))
+    )
+    body = _mast(f"{ticker} {fact['metric_key']}", f"Fact f{ident} · {fact['kind']}") + (
+        "<dl class='kv'>"
+        f"<dt>Value</dt><dd class='mono'>{value} {escape(str(fact['currency'] or fact['unit'] or ''))}</dd>"
+        f"<dt>Period</dt><dd class='mono'>{escape(str(fact['period_type'] or ''))} "
+        f"{escape(str(fact['period_start'] or '') + ' to ' if fact['period_start'] else 'ending ')}"
+        f"{escape(str(fact['period_end']))}</dd>"
+        f"<dt>Basis · scope</dt><dd>{escape(str(fact['basis'] or 'unknown'))} · {escape(str(fact['scope'] or 'unknown'))}</dd>"
+        f"<dt>As written</dt><dd>{escape(str(fact['raw_label'] or ''))} "
+        f"<span class='mono'>{escape(str(fact['raw_value_text'] or ''))}</span></dd>"
+        f"<dt>Extractor</dt><dd class='mono'>{escape(str(fact['extractor'] or ''))} "
+        f"{escape(str(fact['extractor_version'] or ''))}</dd>"
+        f"<dt>Captured</dt><dd class='mono'>{escape(str(fact['captured_at'] or 'unknown'))}</dd>"
+        f"{agreement}{formula}</dl>"
+    )
+    if fact["excerpt"]:
+        body += _section("Excerpt", f"<pre class='passage'>{escape(str(fact['excerpt']))}</pre>")
+    locator = json.loads(fact["locator_json"] or "{}")
+    if fact["passage_id"]:
+        passage = store.passages(ids=[int(fact["passage_id"])])
+        if passage:
+            body += _section("Passage", _passage_block(passage[0], locator))
+    if fact["document_id"]:
+        doc = store.documents_by_id([int(fact["document_id"])])
+        if doc:
+            body += _section("Document", _document_block(doc[0], locator.get("page")))
+    return _page(token, body)
+
+
+def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
+    if not rows:
+        return _empty("Nothing in the journal.")
+    out: list[str] = []
+    for row in rows:
+        actions = "".join(
+            f"<form class='inline' method='post' action='/j/{row['id']}'>"
+            f"<input type='hidden' name='action' value='{a}'><input type='hidden' name='next' value='{escape(back)}'>"
+            f"<button class='k-btn k-btn-quiet k-btn-sm'>{a}</button></form>"
+            for a in (("unarchive",) if row["status"] == "archived" else ("resolve", "archive"))
+        )
+        ticker = (
+            f"<a class='mono' href='/c/{quote(str(row['ticker']))}'>{escape(str(row['ticker']))}</a>"
+            if row["ticker"]
+            else ""
+        )
+        out.append(
+            f"<tr><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
+            f"<td>{escape(str(row['body']))}<br><small class='k-label'>{escape(str(row['author']))} · "
+            f"{escape(str(row['created_at'])[:10])} · {escape(str(row['status']))}</small></td>"
+            f"<td class='hide-narrow'>{actions}</td></tr>"
+        )
+    return _table(["Ticker", "Kind", "Entry", ""], out)
+
+
+def _journal_form(ticker: str | None, back: str) -> str:
+    kinds = "".join(f"<option>{k}</option>" for k in journal.KINDS)
+    return (
+        "<form class='add' method='post' action='/j'>"
+        f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' aria-label='Ticker'>"
+        f"<select name='kind' aria-label='Kind'>{kinds}</select>"
+        "<textarea name='body' required placeholder='Note, question or decision' aria-label='Entry'></textarea>"
+        f"<input type='hidden' name='next' value='{escape(back)}'>"
+        "<button class='k-btn k-btn-primary'>Add</button></form>"
+    )
+
+
+def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
+    if conversation_id is None:
+        rows = [
+            f"<tr><td class='mono'>{escape(str(c['scope'] or ''))}</td>"
+            f"<td><a href='/a/{c['id']}'>{escape(str(c['question'] or '(no question)'))}</a></td>"
+            f"<td class='num'>{escape(str(c['started_at'])[:16])}</td></tr>"
+            for c in store.conversations()
+        ]
+        inner = (
+            _table(["Scope", "Question", "Asked"], rows)
+            if rows
+            else _empty(
+                'No question yet. Ask from the terminal: python -m kernel ask --ticker T "question"'
+            )
+        )
+        return _page("Ask history", _mast("Ask history", "Ask") + inner)
+    messages = store.messages(conversation_id)
+    if not messages:
+        raise NotFoundError(str(conversation_id))
+    body = "".join(
+        f"<div class='k-well'><p class='k-label'>{escape(str(m['role']))}</p>"
+        f"<div class='prose'>{markdown(str(m['body']))}</div></div>"
+        for m in messages
+    )
+    return _page("Ask", _mast(f"Conversation {conversation_id}", "Ask") + body)
+
+
+# --- server ----------------------------------------------------------------------------------
+
+
+def make_handler(db: Path, root: Path, since: str, port: int) -> type[BaseHTTPRequestHandler]:
+    origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "kernel-reader"
+
+        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+            return  # quiet: no request log (paths can carry journal ids only)
+
+        def _send(
+            self, status: int, body: bytes, content_type: str, extra: dict[str, str] | None = None
+        ) -> None:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header(
+                "Content-Security-Policy",
+                "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+            )
+            for key, value in (extra or {}).items():
+                self.send_header(key, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _with_store(self, render: Callable[[KernelStore], str]) -> None:
+            store = KernelStore.open(db)
+            try:
+                html = render(store)
+                self._send(HTTPStatus.OK, html.encode(), "text/html; charset=utf-8")
+            except NotFoundError as missing:
+                self._send(
+                    HTTPStatus.NOT_FOUND,
+                    _page("Not found", _empty(f"Not found: {missing}")).encode(),
+                    "text/html; charset=utf-8",
+                )
+            finally:
+                store.close()
+
+        def do_GET(self) -> None:
+            path = urlsplit(self.path).path.rstrip("/") or "/"
+            parts = path.strip("/").split("/")
+            if path == "/":
+                self._with_store(lambda s: today(s, since))
+            elif parts[0] == "c" and len(parts) == 2:
+                self._with_store(lambda s: company(s, parts[1].upper(), root))
+            elif parts[0] == "s" and len(parts) == 2:
+                self._with_store(lambda s: source(s, parts[1]))
+            elif parts[0] == "r" and len(parts) == 2 and parts[1].isdigit():
+                self._with_store(lambda s: artifact_page(s, int(parts[1])))
+            elif parts[0] == "a" and len(parts) <= 2:
+                cid = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else None
+                self._with_store(lambda s: ask_history(s, cid))
+            elif parts[0] == "b" and len(parts) == 2 and _SHA.fullmatch(parts[1]):
+                self._bytes(parts[1])
+            else:
+                self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+        def _bytes(self, sha: str) -> None:
+            store = KernelStore.open(db)
+            try:
+                doc = store.blob_document(sha)
+                path = store.blob(sha)
+            finally:
+                store.close()
+            if doc is None or not path.is_file():
+                self._send(HTTPStatus.NOT_FOUND, b"bytes not stored", "text/plain")
+                return
+            guessed = mimetypes.guess_type(str(doc["url"] or ""))[0] or "application/octet-stream"
+            if guessed == "text/html":
+                guessed = "text/plain; charset=utf-8"  # stored issuer HTML is shown, never run
+            self._send(HTTPStatus.OK, path.read_bytes(), guessed, {"Content-Disposition": "inline"})
+
+        def do_POST(self) -> None:
+            origin = self.headers.get("Origin")
+            if (origin and origin not in origins) or self.headers.get(
+                "Sec-Fetch-Site"
+            ) == "cross-site":
+                self._send(HTTPStatus.FORBIDDEN, b"cross-origin write refused", "text/plain")
+                return
+            length = min(int(self.headers.get("Content-Length") or 0), 64_000)
+            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+            back = form.get("next", "/")
+            if not back.startswith("/") or back.startswith("//"):
+                back = "/"
+            path = urlsplit(self.path).path.strip("/").split("/")
+            store = KernelStore.open(db)
+            try:
+                if path == ["j"]:
+                    journal.add(
+                        store,
+                        body=form.get("body", ""),
+                        kind=form.get("kind", "observation"),
+                        ticker=form.get("ticker") or None,
+                    )
+                elif len(path) == 2 and path[0] == "j" and path[1].isdigit():
+                    journal.act(
+                        store, int(path[1]), form.get("action", ""), form.get("value") or None
+                    )
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+                    return
+            except ValueError as refused:
+                self._send(
+                    HTTPStatus.BAD_REQUEST, str(refused).encode(), "text/plain; charset=utf-8"
+                )
+                return
+            finally:
+                store.close()
+            self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": back})
+
+    return Handler
+
+
+def serve(db: Path, *, root: Path, since: str, port: int = PORT) -> None:
+    """Serve on loopback only until interrupted."""
+    KernelStore.open(db).close()  # refuse early on a wrong schema version
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port))
+    print(f"kernel reader on http://127.0.0.1:{port}/", flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
