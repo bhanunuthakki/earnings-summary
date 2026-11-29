@@ -199,3 +199,41 @@ def test_a_table_a_thousandfold_off_is_not_read() -> None:
         fye_month=12,
     )
     assert release.table_scales([*statement, *stats]) == [1e6, None]
+
+
+@pytest.mark.parametrize(
+    ("header", "months", "end"),
+    [
+        # legacy: tests/test_period_axis.py (parse_period_label cases)
+        ("6 Months Ended June 30, 2025", 6, "2025-06-30"),
+        ("Three Months Ended March 31, 2025", 3, "2025-03-31"),
+        ("Nine Months Ended September 30, 2025", 9, "2025-09-30"),
+        ("June 30, 2025", None, "2025-06-30"),
+        # legacy: period_axis._DURATION_RX / _DURATION_WEEK_RX / DATE_FORMATS
+        ("Three-month period ended 09/30/2026", 3, "2026-09-30"),
+        ("13 Weeks Ended November 2, 2025", 3, "2025-11-02"),
+        ("Fifty-two weeks ended February 1, 2026", 12, "2026-02-01"),
+        ("2026-09-30", None, "2026-09-30"),
+    ],
+)
+def test_period_headers_match_legacy_period_axis(header: str, months: int | None, end: str) -> None:
+    found = tables.period(header, 12)
+    assert (found.months, found.end) == (months, end)
+
+
+def test_ifrs_header_on_two_rows() -> None:
+    html = (
+        "<table><tr><td></td><td colspan=2>Three-month period ended</td>"
+        "<td colspan=2>Nine-month period ended</td></tr>"
+        "<tr><td>Note</td><td>09/30/2026</td><td>09/30/2025</td><td>09/30/2026</td>"
+        "<td>09/30/2025</td></tr>"
+        "<tr><td>Total revenue</td><td>5,820,364</td><td>4,172,716</td><td>16,301,539</td>"
+        "<td>11,088,875</td></tr></table>"
+    )
+    (table,) = tables.parse(html)
+    assert [(c.months, c.period_end) for c in table.cells] == [
+        (3, "2026-09-30"),
+        (3, "2025-09-30"),
+        (9, "2026-09-30"),
+        (9, "2025-09-30"),
+    ]

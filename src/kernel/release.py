@@ -23,6 +23,7 @@ from functools import cache
 from importlib import resources
 from typing import Any, cast
 
+from kernel import issuers
 from kernel.store import KernelStore
 from kernel.tables import PER_SHARE, Cell, Table
 
@@ -56,6 +57,7 @@ class Line:
     basis: str | None = None
     name: str | None = None
     scale: float | None = None  # the row states its own unit ("ARPAC (in $)")
+    instant: bool = False  # a balance-sheet row: the value at the quarter's end date
 
 
 def _line(entry: dict[str, Any]) -> Line:
@@ -78,6 +80,7 @@ def _line(entry: dict[str, Any]) -> Line:
         basis=entry.get("basis"),
         name=entry.get("name"),
         scale=float(entry["scale"]) if "scale" in entry else None,
+        instant=bool(entry.get("instant")),
     )
 
 
@@ -116,7 +119,7 @@ def period_type(months: int | None, end: str, fye_month: int) -> str | None:
 
 
 def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
-    if cell.forecast or (cell.change and not line.change):
+    if cell.forecast or (cell.change and not line.change) or cell.instant != line.instant:
         return False
     if cell.percent != (line.unit == "percent"):
         return False
@@ -238,7 +241,8 @@ def facts_from_tables(
     for table, passage_id, table_scale in zip(
         tables, passage_ids, table_scales(tables), strict=True
     ):
-        currency = _CURRENCIES.get(table.currency or "", table.currency or "USD")
+        stated = table.currency or ""
+        currency = _CURRENCIES.get(stated, stated) or issuers.currency(ticker)
         for _, _, row in table.rows:
             for cell in row:
                 line = next(
@@ -251,7 +255,7 @@ def facts_from_tables(
                 )
                 if line is None:
                     continue
-                months, end = _cell_period(cell, row)
+                months, end = (3, cell.period_end) if line.instant else _cell_period(cell, row)
                 kind = period_type(months, end, fye_month) if end else None
                 if kind is None or end is None:
                     continue

@@ -6,7 +6,8 @@
   {"metric": "fin:operating_income", "label": "(total )?(income|profit) from operations|operating (income|profit)( \\(loss\\))?|(income|loss) \\(loss\\) from operations|income \\(loss\\) from operations|operating profit \\(ebit\\)", "unit": "currency"},
   {"metric": "fin:net_income", "label": "net income( \\(loss\\))?( for the period)?|net (income|profit) attributable to [a-z .,]+|net profit", "unit": "currency"},
   {"metric": "fin:net_cash_from_operating", "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows from) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities", "unit": "currency"},
-  {"metric": "fin:capital_expenditure", "label": "(less: )?purchases of property(,)? (plant )?and equipment|additions to property and equipment|capital expenditures?( \\(pp&e\\))?", "unit": "currency", "negate": true}
+  {"metric": "fin:total_stockholders_equity", "label": "total (?!liabilities)([a-z0-9.,&' -]+ )?(stockholders'|shareholders'|share ?holders') equity( \\(deficit\\))?|total equity( \\(deficit\\))?|total stockholders' deficit", "unit": "currency", "instant": true},
+  {"metric": "fin:capital_expenditure", "label": "(less: )?(purchases|acquisitions?) of property(,)? (plant )?and equipment|additions to property and equipment|capital expenditures?( \\(pp&e\\))?", "unit": "currency", "negate": true}
  ],
  "AMZN": [
   {"metric": "kpi:AMZN:aws_net_sales", "label": "net sales", "section": "^aws$", "unit": "currency", "name": "AWS net sales"},
@@ -54,9 +55,9 @@
   {"metric": "kpi:MELI:npl_15_90", "pattern": "15[\u2013-]90 day NPL of (?P<value>\\d+(?:\\.\\d+)?)%", "unit": "percent", "name": "15-90 day NPL"}
  ],
  "NU": [
-  {"metric": "fin:revenue", "label": "total revenue", "context": "Accounting P&L[^&]*$", "unit": "currency", "basis": "IFRS"},
+  {"metric": "fin:revenue", "label": "total revenue", "context": "Accounting P&L[^&]*$|statements of (?:profit or loss|income)(?:(?!statements? of).)*$", "unit": "currency", "basis": "IFRS"},
   {"metric": "fin:gross_profit", "label": "gross profit", "context": "Accounting P&L[^&]*$", "unit": "currency", "basis": "IFRS"},
-  {"metric": "fin:net_income", "label": "net income \\(loss\\) for the period", "unit": "currency", "basis": "IFRS"},
+  {"metric": "fin:net_income", "label": "net income( \\(loss\\))? for the period", "context": "Accounting P&L[^&]*$|statements of (?:profit or loss|income)(?:(?!statements? of).)*$", "unit": "currency", "basis": "IFRS"},
   {"metric": "kpi:NU:roe", "label": "roe", "unit": "percent", "name": "ROE (annualized)"},
   {"metric": "kpi:NU:risk_adjusted_nim", "label": "risk adjusted nim", "unit": "percent", "name": "Risk-adjusted NIM"},
   {"metric": "kpi:NU:npl_15_90", "label": "npl 15-90", "unit": "percent", "name": "NPL 15-90"},

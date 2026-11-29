@@ -17,12 +17,14 @@ import html
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import urlparse
 
 import requests
 
+from kernel import issuers
 from kernel.store import KernelStore
 
 DEFAULT_USER_AGENT = "counterread-kernel/0.1 (+https://github.com/bhanunuthakki/earnings-summary)"
@@ -223,6 +225,17 @@ def announces_results(content: bytes) -> bool:
     return RESULTS.search(" ".join(text.split())) is not None
 
 
+def filing_kind(ticker: str, contents: Sequence[tuple[str, bytes]]) -> str:
+    """A filing is an earnings filing when a document announces results or is a results
+    exhibit by the issuer's own filename (NU ``nufs3q26_6k.htm`` states no headline)."""
+    if any(
+        issuers.results_exhibit(ticker, url) or announces_results(content)
+        for url, content in contents
+    ):
+        return EARNINGS_KIND
+    return OTHER_FILING_KIND
+
+
 def exhibit_urls(index_html: str) -> list[str]:
     """The filing's EX-99 exhibits (the release), else its main 6-K or 8-K document."""
     exhibits: list[str] = []
@@ -277,11 +290,7 @@ def sec_filings(
             reason = f"fetch_failed:{type(error).__name__}"
             out.append(_failed(store, ticker, filing.period_end, EARNINGS_KIND, reason))
             continue
-        kind = (
-            EARNINGS_KIND
-            if any(announces_results(content) for _, content in contents)
-            else OTHER_FILING_KIND
-        )
+        kind = filing_kind(ticker, contents)
         for url, content in contents:
             out.append(
                 store_bytes(

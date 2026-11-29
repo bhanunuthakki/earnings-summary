@@ -134,3 +134,39 @@ def test_gate_requires_the_code_verdict_and_one_table_row(store: KernelStore) ->
     assert reasons(f"It was 5 [p:{passage}].") == ["table_cell_ambiguous"]
     assert reasons(f"Revenue was 5 [p:{passage}].") == []
     assert reasons(f"Revenue was 6 [p:{passage}].") == ["figure_not_in_cited_source"]
+
+
+@pytest.mark.parametrize(
+    ("value", "value_unit", "rule_unit", "expected"),
+    [
+        (12.5, "percent", "percent", 12.5),
+        (125.0, "bps", "percent", 1.25),
+        (1.5, "pp", "percent", 1.5),
+        (-4_129_000_000.0, "USD", "millions", -4129.0),
+        (17.7, "USD", "actual", 17.7),
+        (3.0, "percent", "millions", None),  # a rate against a level: legacy returns None
+        (5.0, "USD", "percent", None),
+    ],
+)
+def test_unit_conversion_follows_legacy_families(
+    value: float, value_unit: str, rule_unit: str, expected: float | None
+) -> None:
+    """legacy: src/models/unit_convert.py::convert_unit"""
+    got = thesis.convert(value, value_unit, rule_unit)
+    assert got == (pytest.approx(expected) if expected is not None else None)
+
+
+def test_issuer_data_ported_from_legacy() -> None:
+    """legacy: sec_fpi_ingest._TICKER_EXHIBIT_HINT, foreign_filers roster, ticker_aliases"""
+    from kernel import acquire, issuers
+
+    base = "https://www.sec.gov/Archives/edgar/data/1691493/000129281426005275/"
+    assert acquire.filing_kind("NU", [(base + "nufs3q26_6k.htm", b"Balance sheet")]) == (
+        acquire.EARNINGS_KIND
+    )
+    assert acquire.filing_kind("NU", [(base + "nu20261111_6k.htm", b"Notice")]) == (
+        acquire.OTHER_FILING_KIND
+    )
+    assert issuers.currency("NVO") == "DKK"
+    assert issuers.currency("AMZN") == "USD"
+    assert issuers.thesis_file("GOOGL") == "GOOG"

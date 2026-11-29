@@ -18,12 +18,10 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import calc
+from kernel import calc, issuers
 from kernel.store import KernelStore
 
 DEFAULT_ROOT = Path("micro_thesis/holdings")
-# Share classes that share one thesis file.
-FILE_TICKER = {"GOOGL": "GOOG"}
 
 
 @dataclass(frozen=True)
@@ -49,7 +47,7 @@ class Thesis:
 
 
 def get(ticker: str, root: Path = DEFAULT_ROOT) -> Thesis | None:
-    path = root / f"{FILE_TICKER.get(ticker.upper(), ticker.upper())}.json"
+    path = root / f"{issuers.thesis_file(ticker)}.json"
     if not path.is_file():
         return None
     raw = path.read_bytes()
@@ -94,7 +92,25 @@ _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lte": lambda value, threshold: value <= threshold,
     "gte": lambda value, threshold: value >= threshold,
 }
-_UNITS = {"percent": {"percent", "pp"}, "bps": {"bps"}}
+# Legacy src/models/unit_convert.py: two families. Money and counts rescale by powers of
+# ten (kernel values are in units); proportions share a ratio base (pp reads as percent).
+_MAGNITUDE = {"actual": 1.0, "thousands": 1e3, "millions": 1e6, "billions": 1e9}
+_PROPORTION = {"ratio": 1.0, "percent": 0.01, "pp": 0.01, "bps": 0.0001}
+
+
+def convert(value: float, value_unit: str | None, rule_unit: str) -> float | None:
+    """``value`` in the rule's unit, or None across families (a level against a rate)."""
+    if rule_unit in _PROPORTION:
+        if value_unit not in _PROPORTION:
+            return None
+        return value * _PROPORTION[value_unit] / _PROPORTION[rule_unit]
+    if rule_unit in _MAGNITUDE:
+        if value_unit in _PROPORTION:
+            return None
+        return value / _MAGNITUDE[rule_unit]
+    return None
+
+
 Reading = tuple[float, int, float]  # value, fact id, half the last shown digit
 
 
@@ -260,12 +276,10 @@ def judge(
 
     if compare is None:
         return verdict("cannot_judge", f"unknown_comparator: {rule.comparator}", [])
-    allowed = _UNITS.get(rule.unit)
-    if unit is not None and (
-        (allowed is not None and unit not in allowed)
-        or (allowed is None and unit in {"percent", "pp", "bps"})
-    ):
+    factor = convert(1.0, unit, rule.unit) if unit is not None else 1.0
+    if factor is None:
         return verdict("cannot_judge", f"unit_mismatch: rule {rule.unit}, value {unit}", [])
+    unit = rule.unit  # every value below is converted to the rule's unit
     seen: list[tuple[str, str, float, int]] = []
     breaches = 0
     cursor = target
@@ -280,8 +294,9 @@ def judge(
             if breaches == index:  # every quarter so far breaches: the missing one decides
                 return verdict("cannot_judge", f"quarter_{index + 1}_of_{periods}: {got}", seen)
             break
-        value, fact_id, half = got
+        raw_value, fact_id, raw_half = got
         assert cursor is not None
+        value, half = raw_value * factor, raw_half * factor
         seen.append((cursor[0], cursor[1], value, fact_id))
         if half and abs(value - rule.threshold) <= half:
             return verdict("cannot_judge", "rounded_value_straddles_threshold", seen)

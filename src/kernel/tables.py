@@ -41,6 +41,17 @@ _SPAN = {
     **{"3": 3, "6": 6, "9": 9, "12": 12},
 }
 _SPAN_WORDS = re.compile(r"(?i)\b(three|six|nine|twelve|3|6|9|12)[- ]months?\b")
+# legacy src/table_extractors/period_axis.py: week spans (52/53-week filers) and the
+# numeric header dates it parses (%m/%d/%Y, %Y-%m-%d).
+_SPAN_WEEKS = re.compile(
+    r"(?i)\b(1[234]|26|39|5[23]|thirteen|twenty[- ]six|thirty[- ]nine|fifty[- ]two|"
+    r"fifty[- ]three)[- ]?weeks?\b"
+)
+_WEEK_MONTHS = {
+    **{"12": 3, "13": 3, "14": 3, "26": 6, "39": 9, "52": 12, "53": 12, "thirteen": 3},
+    **{"twentysix": 6, "thirtynine": 9, "fiftytwo": 12, "fiftythree": 12},
+}
+_NUMERIC_DATE = re.compile(r"\b(?:(\d{1,2})/(\d{1,2})/(\d{4})|(\d{4})-(\d{2})-(\d{2}))\b")
 _QUARTER_ENDED = re.compile(r"(?i)\b(quarter|three months) ended\b")
 _QUARTER_WORDS = re.compile(
     r"(?i)\b(first|second|third|fourth) quarter (?:of )?(?:fiscal )?(\d{4})\b"
@@ -221,6 +232,7 @@ def _is_header(row: list[tuple[int, str]], fye_month: int) -> bool:
         _YEAR.fullmatch(t.strip())
         or period(t, fye_month).end
         or _SPAN_WORDS.search(t)
+        or _SPAN_WEEKS.search(t)
         or _QUARTER_ENDED.search(t)
         or _YEAR_ENDED.search(t)
         for t in texts
@@ -266,15 +278,30 @@ def period(header: str, fye_month: int) -> Period:
     years = _YEAR.findall(header)
     day = _MONTH_DAY.search(header)
     span = _SPAN_WORDS.search(header)
+    weeks = _SPAN_WEEKS.search(header)
     months = (
         _SPAN[span.group(1).lower()]
         if span
+        else _WEEK_MONTHS[re.sub(r"[- ]", "", weeks.group(1).lower())]
+        if weeks
         else 3
         if _QUARTER_ENDED.search(header)
         else 12
         if _YEAR_ENDED.search(header)
         else None
     )
+    numeric = _NUMERIC_DATE.search(header)
+    if numeric and not day:
+        us_month, us_day, us_year, iso_year, iso_month, iso_day = numeric.groups()
+        try:
+            end = (
+                dt.date(int(us_year), int(us_month), int(us_day))
+                if us_year
+                else dt.date(int(iso_year), int(iso_month), int(iso_day))
+            )
+        except ValueError:
+            return Period(None, None, False)
+        return Period(months, end.isoformat(), months is None)
     if day and years:
         month = _MONTHS[day.group(1).lower()]
         try:
