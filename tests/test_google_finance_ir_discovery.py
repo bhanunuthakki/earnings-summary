@@ -241,3 +241,97 @@ def test_cli_falls_back_to_issuer_ir_when_google_finance_returns_empty(
     assert out["status"] == "done"
     assert out["discovery_sources"] == ["google_finance_beta", "issuer_ir"]
     assert out["discovered"] == 1
+
+
+def test_pinned_playwright_routing_allows_only_prefixed_public_post(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import urllib.request
+    from typing import Any, ClassVar
+
+    import ir_pipeline._net as net
+
+    class _FakeResp:
+        status = 200
+        headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json"}
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _limit: int) -> bytes:
+            return b"[]"
+
+    class _FakeOpener:
+        def __init__(self) -> None:
+            self.requests: list[urllib.request.Request] = []
+
+        def open(self, req: urllib.request.Request, **_kw: object) -> _FakeResp:
+            self.requests.append(req)
+            return _FakeResp()
+
+    class _FakeReq:
+        def __init__(self, url: str, method: str, body: bytes | None = None) -> None:
+            self.url = url
+            self.method = method
+            self.headers = {
+                "Accept": "*/*",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Cookie": "secret=1",
+            }
+            self.post_data_buffer = body
+
+    class _FakeRoute:
+        def __init__(self, request: _FakeReq) -> None:
+            self.request = request
+            self.aborted = False
+            self.fulfilled: dict[str, Any] | None = None
+
+        def abort(self, _reason: str) -> None:
+            self.aborted = True
+
+        def fulfill(self, **kwargs: Any) -> None:
+            self.fulfilled = kwargs
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.handler: Any = None
+
+        def route(self, _pattern: str, handler: Any) -> None:
+            self.handler = handler
+
+        def route_web_socket(self, _pattern: str, _handler: Any) -> None:
+            return None
+
+    def _allow_url(_url: str) -> None:
+        return None
+
+    opener = _FakeOpener()
+    monkeypatch.setattr(net, "_build_browser_public_opener", lambda: opener)
+    monkeypatch.setattr(net, "ensure_safe_public_url", _allow_url)
+    ctx = _FakeContext()
+    net.install_public_only_playwright_routing(
+        ctx,
+        timeout_s=5.0,
+        allow_post_prefixes=("https://www.google.com/finance/beta/_/FinHubUi/data/",),
+    )
+
+    allowed = _FakeRoute(
+        _FakeReq(
+            "https://www.google.com/finance/beta/_/FinHubUi/data/batchexecute",
+            "POST",
+            b"f.req=[]",
+        )
+    )
+    blocked = _FakeRoute(_FakeReq("https://issuer.example/api", "POST", b"{}"))
+    ctx.handler(allowed)
+    ctx.handler(blocked)
+
+    assert allowed.aborted is False
+    assert allowed.fulfilled is not None
+    assert blocked.aborted is True
+    assert len(opener.requests) == 1
+    assert opener.requests[0].data == b"f.req=[]"
+    assert "Cookie" not in opener.requests[0].headers

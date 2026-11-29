@@ -185,7 +185,11 @@ def _playwright_fetch_rows(url: str, timeout_ms: int) -> list[GoogleFinanceQuart
                 ),
                 service_workers="block",
             )
-            install_public_only_playwright_routing(context, timeout_s=max(1.0, timeout_ms / 1000.0))
+            install_public_only_playwright_routing(
+                context,
+                timeout_s=max(1.0, timeout_ms / 1000.0),
+                allow_post_prefixes=("https://www.google.com/finance/beta/_/FinHubUi/data/",),
+            )
             page = context.new_page()
             page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:
