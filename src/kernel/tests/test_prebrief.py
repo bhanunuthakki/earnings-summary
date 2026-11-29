@@ -122,7 +122,10 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     first = write("2027-01-25")
     assert (first.status, first.revisions, first.period_end) == ("saved", 1, "2026-12-31")
     assert "uncited_figure" in prompts[1]
-    assert "no dated consensus" in prompts[0] and "What to verify next quarter" in prompts[0]
+    assert (
+        "no consensus estimate for this quarter" in prompts[0]
+        and "What to verify next quarter" in prompts[0]
+    )
     assert "$1.3 and $1.4 billion" in prompts[0]  # guidance passages
     assert write("2027-01-26").status == "reused" and len(prompts) == 2
 

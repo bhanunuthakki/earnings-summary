@@ -1,0 +1,455 @@
+"""``portfolio.*``: the owner's book as dated weights, its risk posture, and the evidence for
+next-dollar and swap questions (asked through ``ask`` with the ``PORTFOLIO`` scope).
+
+The Portfolio Tracker is the authority for holdings. This module reads only percentages and
+ratios from its read-only API (weights, concentration, correlation, drawdown, beta); it never
+stores, logs or prints a market value, cost or quantity. Each reading is a ``weight`` series row
+under the ticker ``BOOK``, so an answer can cite it as ``[s:id]``.
+
+Wealth-plan parity (legacy Performance & Risk):
+- "Capacity / liquidity": the cash-need band from the wealthplan plan file (labels only:
+  ``elevated`` when a life event falls within two years, else ``normal``).
+- The chip "wealthplan CMA assumes 16% vol · this book N%".
+- ``book_cma``: the ``book_cma.json`` hand-off of realized volatility in the legacy schema
+  (normal and Student-t one-shot annual simulation, the joint LatAm stress).
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+import json
+import math
+import os
+from collections.abc import Callable, Mapping
+from pathlib import Path
+from typing import Any, cast
+
+from kernel import artifacts, dcf, roster, thesis, valuation
+from kernel.store import KernelStore
+
+PUBLISHER = "portfolio_tracker"
+CALC = "kernel.portfolio"
+BOOK = "BOOK"
+CASH_LIKE = frozenset({"SGOV", "FDRXX", "CUR:USD"})
+CASH_RETURN = 0.04
+CMA_VOL_PCT = 16.0  # the wealthplan project's assumed book volatility
+TRADING_DAYS, LOOKBACK, MIN_OVERLAP = 252, 252, 120
+DRAWDOWNS = (("-20%", -0.20), ("-30%", -0.30), ("-40%", -0.40), ("-50%", -0.50))
+LATAM = {"MELI": -38.0, "NU": -52.0}  # legacy fallbacks when no bear DCF is stored
+OTHER_EQUITY_STRESS = -15.0
+ZONES = (
+    (20.0, "exceptional", "full hold/trim/diversify comparison"),
+    (15.0, "highly_concentrated", "a high evidence hurdle for any add"),
+    (12.0, "concentrated", "triggers an explicit hold-versus-trim assessment"),
+    (10.0, "meaningful", "show risk contribution when adding; no trim implication"),
+    (0.0, "ordinary", "weight alone creates no concern"),
+)
+PLAN_EVENTS = {
+    "baby": ("birth_date", "baby window"),
+    "buy_house": ("purchase_date", "home purchase"),
+    "move": ("move_date", "relocation"),
+    "work_break": ("start_date", "work break"),
+    "startup": ("start_date", "startup transition"),
+    "exit_payout": ("payout_date", "liquidity event"),
+}
+
+
+def _stamp() -> str:
+    return dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
+
+
+def _num(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        return None
+    try:
+        got = float(value)
+    except ValueError:
+        return None
+    return got if math.isfinite(got) else None
+
+
+def _row(
+    key: str, day: str, value: float | None, unit: str, publisher: str, detail: Mapping[str, Any]
+) -> dict[str, Any]:
+    return {
+        "series_key": key,
+        "ticker": BOOK,
+        "kind": "weight",
+        "observed_on": day,
+        "period_end": None,
+        "value": value,
+        "unit": unit,
+        "currency": None,
+        "publisher": publisher,
+        "detail_json": json.dumps(dict(detail), sort_keys=True),
+        "captured_at": _stamp(),
+        "supersedes_id": None,
+    }
+
+
+def sync(
+    store: KernelStore,
+    base: str | None = None,
+    *,
+    today: dt.date,
+    get: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Store the tracker's weights and posture ratios for its snapshot date. ``get`` reads
+    one API path (the tracker over loopback by default)."""
+    url = base or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL
+
+    def tracker(path: str) -> dict[str, Any]:
+        return roster.fetch(url, path)
+
+    fetch = get or tracker
+    try:
+        positions = fetch("/api/v1/portfolio/positions")
+    except roster.TrackerError as error:
+        return {"status": "failed", "reason": str(error)}
+    day = str(positions.get("snapshot_date") or today.isoformat())[:10]
+    weights: dict[str, float] = {}
+    for p in roster.records(positions, "positions"):
+        pct = _num(p.get("percent_of_portfolio"))
+        if p.get("ticker") and not p.get("option_contract") and pct is not None and pct > 0:
+            ticker = str(p["ticker"]).upper()
+            weights[ticker] = weights.get(ticker, 0.0) + pct / 100.0
+    rows = [
+        _row(f"weight:{t}", day, w, "ratio", PUBLISHER, {"source": "/api/v1/portfolio/positions"})
+        for t, w in sorted(weights.items())
+    ]
+    reasons: list[str] = []
+    for path, picks in (
+        (
+            "/api/v1/analytics/positioning",
+            {
+                "concentration.top1_weight_pct": ("book:top1_weight", "ratio", 100.0),
+                "concentration.top5_weight_pct": ("book:top5_weight", "ratio", 100.0),
+                "concentration.top10_weight_pct": ("book:top10_weight", "ratio", 100.0),
+                "concentration.hhi": ("book:hhi", "index", 1.0),
+                "concentration.effective_holdings": ("book:effective_holdings", "count", 1.0),
+                "weighted_avg_correlation_spy": ("book:correlation_spy", "coefficient", 1.0),
+            },
+        ),
+        (
+            "/api/v1/analytics/risk",
+            {
+                "drawdown.max_drawdown_pct": ("book:max_drawdown", "ratio", 100.0),
+                "drawdown.current_drawdown_pct": ("book:current_drawdown", "ratio", 100.0),
+                "beta.beta": ("book:beta", "coefficient", 1.0),
+                "beta.sharpe": ("book:sharpe", "coefficient", 1.0),
+                "beta.sortino": ("book:sortino", "coefficient", 1.0),
+            },
+        ),
+    ):
+        try:
+            payload = fetch(path)
+        except roster.TrackerError as error:
+            reasons.append(str(error))
+            continue
+        meta = cast(dict[str, Any], payload.get("meta") or {})
+        for dotted, (key, unit, scale) in picks.items():
+            node: object = payload
+            for part in dotted.split("."):
+                node = cast(dict[str, object], node).get(part) if isinstance(node, dict) else None
+            value = _num(node)
+            if value is None:
+                part = cast(dict[str, object], payload.get(dotted.split(".")[0]) or {})
+                codes = cast(list[str], part.get("calculation_reason_codes") or [])
+                reasons.append(f"{key}:unavailable" + (f" ({', '.join(codes)})" if codes else ""))
+                status = {"status": "unavailable", "reason_codes": codes, "source": path}
+                rows.append(_row(key, day, None, unit, PUBLISHER, status))  # shown, never dropped
+                continue
+            rows.append(
+                _row(
+                    key,
+                    day,
+                    value / scale,
+                    unit,
+                    PUBLISHER,
+                    {"source": path, "field": dotted, "as_of": meta.get("as_of")},
+                )
+            )
+    store.add_series(rows)
+    return {
+        "status": "ok" if weights else "failed",
+        "snapshot_date": day,
+        "names": len(weights),
+        "reasons": reasons,
+    }
+
+
+def book(store: KernelStore, on: str | None = None) -> dict[str, Any]:
+    """The latest stored readings on or before ``on``: weights and posture ratios with cites."""
+    latest: dict[str, Any] = {}
+    for key in store.series_keys(BOOK, "weight"):
+        found = store.series(key, end=on, latest_only=True)
+        if found and (found[0]["value"] is not None or key.startswith("book:")):
+            latest[key] = found[0]
+    day = max(
+        (str(r["observed_on"]) for k, r in latest.items() if k.startswith("weight:")), default=None
+    )
+    weights = {
+        k.split(":", 1)[1]: r
+        for k, r in latest.items()
+        if k.startswith("weight:") and str(r["observed_on"]) == day
+    }
+    return {
+        "as_of": day,
+        "weights": weights,
+        "posture": {k: r for k, r in latest.items() if k.startswith("book:")},
+    }
+
+
+def zone(weight: float) -> tuple[str, str]:
+    pct = weight * 100.0
+    return next((name, treatment) for floor, name, treatment in ZONES if pct >= floor)
+
+
+def cash_need(root: Path | None = None, today: dt.date | None = None) -> dict[str, Any]:
+    """The wealthplan cash-need band: labels only, never an amount."""
+    roots = [Path(os.environ["WEALTHPLAN_ROOT"])] if os.environ.get("WEALTHPLAN_ROOT") else []
+    roots += [
+        Path.home() / ".gemini/antigravity/scratch/wealthplan",
+        Path("/Applications/wealthplan"),
+    ]
+    found = [r for r in roots if (r / "data" / "plan.local.json").is_file()]
+    root = root or (found[0] if found else roots[0])
+    path, today = root / "data" / "plan.local.json", today or dt.date.today()
+    try:
+        plan = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return {"band": None, "reason": "no wealthplan plan file", "as_of": None}
+    events = (
+        cast(list[object], (plan.get("baseline") or {}).get("events") or [])
+        if isinstance(plan, dict)
+        else []
+    )
+    reasons: list[str] = []
+    for event in events:
+        if not isinstance(event, dict):
+            continue
+        kind = PLAN_EVENTS.get(str(cast(dict[str, object], event).get("type")))
+        when = str(cast(dict[str, object], event).get(kind[0]) or "")[:10] if kind else ""
+        try:
+            days = (dt.date.fromisoformat(when) - today).days
+        except ValueError:
+            continue
+        if kind and 0 <= days <= 730 and kind[1] not in reasons:
+            reasons.append(kind[1])
+    stamp = dt.datetime.fromtimestamp(path.stat().st_mtime, dt.UTC).date().isoformat()
+    return {"band": "elevated" if reasons else "normal", "reasons": reasons, "as_of": stamp}
+
+
+# --- realized volatility and the book_cma.json hand-off ---------------------------------------
+
+
+def _returns(store: KernelStore, ticker: str, on: str) -> dict[str, float]:
+    closes = [
+        (str(r["observed_on"]), float(r["value"]))
+        for r in store.series(f"price:{ticker}", end=on)
+        if r["value"] is not None and float(r["value"]) > 0
+    ]
+    return {d: math.log(c / p) for (_, p), (d, c) in itertools.pairwise(closes)}
+
+
+def book_cma(
+    store: KernelStore, *, on: str, n_paths: int = 50_000, seed: int = 42, t_df: int = 4
+) -> dict[str, Any] | None:
+    """Realized book volatility and tails in the legacy ``BookCmaExport`` schema, or ``None``
+    with too little shared daily history (two names, 120 common days)."""
+    import numpy as np
+
+    held = book(store, on)
+    weights = {t: float(r["value"]) for t, r in held["weights"].items()}
+    cash = {t: w for t, w in weights.items() if t in CASH_LIKE}
+    risky = {t: w for t, w in weights.items() if t not in CASH_LIKE}
+    series = {t: _returns(store, t, on) for t in sorted(risky)}
+    dropped = {
+        t: f"only {len(r)} daily returns on file (need {MIN_OVERLAP})"
+        for t, r in series.items()
+        if len(r) < MIN_OVERLAP
+    }
+    kept = [t for t in series if t not in dropped]
+    shared: set[str] = set(series[kept[0]]) if kept else set()
+    for t in kept[1:]:
+        shared &= set(series[t])
+    common = sorted(shared)[-LOOKBACK:]
+    if len(kept) < 2 or len(common) < MIN_OVERLAP:
+        return None
+    matrix = np.array([[series[t][d] for t in kept] for d in common])
+    mean, cov = matrix.mean(axis=0) * TRADING_DAYS, np.cov(matrix, rowvar=False) * TRADING_DAYS
+    chol = np.linalg.cholesky(cov + 1e-12 * np.eye(len(kept)))
+    rng = np.random.default_rng(seed)
+    shock = rng.standard_normal(size=(n_paths, len(kept))) @ chol.T
+    scale = np.sqrt(t_df / rng.chisquare(df=t_df, size=n_paths))
+    w = np.array([risky[t] for t in kept])
+    cash_part = sum(cash.values()) * CASH_RETURN
+    paths = {
+        "normal": np.expm1(mean + shock) @ w + cash_part,
+        "student_t": np.expm1(mean + shock * scale[:, None]) @ w + cash_part,
+    }
+
+    def tail(method: str) -> dict[str, Any]:
+        raw = paths[method]
+        clipped = np.clip(raw, -1.0, 50.0)
+        return {
+            "method": method,
+            "mean_pct": float(clipped.mean()) * 100,
+            "vol_pct": float(clipped.std(ddof=1)) * 100,
+            "pct_5th": float(np.percentile(raw, 5)) * 100,
+            "pct_1st": float(np.percentile(raw, 1)) * 100,
+            "prob_below": {label: float((raw < cut).mean()) for label, cut in DRAWDOWNS},
+        }
+
+    modeled = 100.0 * (sum(risky[t] for t in kept) + sum(cash.values()))
+    return {
+        "computed_at": dt.datetime.now(dt.UTC).replace(tzinfo=None).isoformat(timespec="seconds"),
+        "weights_as_of": held["as_of"],
+        "tickers_modeled": kept,
+        "n_tickers_modeled": len(kept),
+        "modeled_weight_pct": modeled,
+        "unmodeled_weight_pct": 100.0 - modeled,
+        "dropped": dropped,
+        "wealthplan_cma_assumed_vol_pct": CMA_VOL_PCT,
+        "book_vol": {
+            "cov_based_pct": math.sqrt(max(float(w @ cov @ w), 0.0)) * 100,
+            "simulated_normal_pct": tail("normal")["vol_pct"],
+        },
+        "normal_tail": tail("normal"),
+        "student_t_tail": tail("student_t"),
+        "t_df": t_df,
+        "n_paths": n_paths,
+        "seed": seed,
+        "drift_source": "sample mean of the aligned daily log returns, annualized (x252) — "
+        "regime-biased by the lookback window, treat as low-confidence",
+        "joint_latam_stress": latam_stress(store, weights, on),
+    }
+
+
+def latam_stress(
+    store: KernelStore, weights: Mapping[str, float], on: str
+) -> dict[str, Any] | None:
+    """MELI and NU at their stored bear-case DCF value at once; other equities -15%; cash flat."""
+    legs: list[dict[str, Any]] = []
+    notes: list[str] = []
+    total = 0.0
+    for t, w in sorted(weights.items()):
+        if t in CASH_LIKE:
+            ret, label = 0.0, "cash-like (flat)"
+        elif t in LATAM:
+            run, price = dcf.latest(store, t), store.series(f"price:{t}", end=on, latest_only=True)
+            bear = (
+                json.loads(run["detail_json"])["scenarios"]["bear"]["value_per_share"]
+                if run
+                else None
+            )
+            if run is not None and bear is not None and price and price[0]["value"]:
+                ret = (float(bear) / float(price[0]["value"]) - 1) * 100
+                label = f"stored bear-case DCF [s:{run['id']}]"
+            else:
+                ret, label = LATAM[t], f"fallback {LATAM[t]:+.0f}% (no bear DCF stored)"
+                notes.append(f"fallback used for {t}")
+        else:
+            ret, label = OTHER_EQUITY_STRESS, "other equities (generic macro drag)"
+        total += w * ret
+        legs.append({"ticker": t, "weight_pct": w * 100, "return_pct": ret, "label": label})
+    if not legs:
+        return None
+    return {
+        "scenario_id": "joint_latam",
+        "title": "Joint LatAm credit/macro shock",
+        "book_return_pct": total,
+        "legs": sorted(legs, key=lambda leg: leg["return_pct"]),
+        "notes": notes,
+    }
+
+
+def save_vol(store: KernelStore, export: Mapping[str, Any], on: str) -> dict[str, int]:
+    """Store the realized volatility beside the wealthplan constant, so answers cite both."""
+    detail = {
+        "n_paths": export["n_paths"],
+        "seed": export["seed"],
+        "tickers": export["tickers_modeled"],
+    }
+    ids = store.add_series(
+        [
+            _row(
+                "book:realized_vol",
+                on,
+                export["book_vol"]["cov_based_pct"] / 100,
+                "ratio",
+                CALC,
+                detail,
+            ),
+            _row(
+                "book:wealthplan_cma_vol",
+                on,
+                CMA_VOL_PCT / 100,
+                "ratio",
+                "wealthplan_cma (constant)",
+                {"note": "the wealthplan plan's assumed book volatility"},
+            ),
+        ]
+    )
+    return {"book:realized_vol": ids[0], "book:wealthplan_cma_vol": ids[1]}
+
+
+def chip(store: KernelStore, on: str | None = None) -> str:
+    vol = book(store, on)["posture"].get("book:realized_vol")
+    mine = (
+        f"{float(vol['value']) * 100:.0f}%"
+        if vol is not None and vol["value"] is not None
+        else "not computed"
+    )
+    return f"wealthplan CMA assumes {CMA_VOL_PCT:.0f}% vol · this book {mine}"
+
+
+# --- evidence for portfolio questions --------------------------------------------------------
+
+
+def evidence(store: KernelStore, *, on: dt.date) -> tuple[dict[str, Any], dict[str, str], set[str]]:
+    """Weights, posture, each held name's valuation and code case verdict, as cited rows; plus
+    the verdicts and unported cases the gate holds an answer to (keys ``<TICKER>.case``)."""
+    day = on.isoformat()
+    held = book(store, day)
+
+    cite = valuation.cited
+
+    names: list[dict[str, Any]] = []
+    verdicts: dict[str, str] = {}
+    unported: set[str] = set()
+    for t, w in sorted(held["weights"].items(), key=lambda kv: -float(kv[1]["value"])):
+        entry: dict[str, Any] = {"ticker": t, "weight": cite(w), "zone": zone(float(w["value"]))}
+        issuer_id = store.issuer_id(t)
+        if issuer_id is not None:
+            from kernel import ask
+
+            period = ask.latest_period(store, issuer_id)
+            owner = thesis.get(t)
+            if period is not None:
+                found, gaps = artifacts.stored_verdicts(store, issuer_id, period, owner)
+                if thesis.CASE in found:
+                    verdicts[f"{t}.{thesis.CASE}"] = found[thesis.CASE]
+                    entry["case"] = {
+                        "cite": f"[t:{t}.{thesis.CASE}]",
+                        "verdict": found[thesis.CASE],
+                        "period_end": period,
+                    }
+                    unported |= {f"{t}.{thesis.CASE}"} if thesis.CASE in gaps else set()
+            v = valuation.compute(store, t, on)
+            entry["valuation"] = {name: cite(row) for name, row in v.rows.items()}
+            entry["valuation_gaps"] = v.gaps
+        names.append(entry)
+    posture = {k.split(":", 1)[1]: cite(r) for k, r in held["posture"].items()}
+    return (
+        {
+            "as_of": held["as_of"],
+            "holdings": names,
+            "posture": posture,
+            "cash_need": cash_need(),
+            "cma_chip": chip(store, day),
+        },
+        verdicts,
+        unported,
+    )

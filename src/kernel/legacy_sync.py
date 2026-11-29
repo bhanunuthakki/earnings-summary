@@ -44,6 +44,33 @@ def legacy_rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
     return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY id")]
 
 
+def legacy_dcf_run(conn: sqlite3.Connection, run_id: int) -> dict[str, Any] | None:
+    """One legacy ``dcf_runs`` row with its parsed assumption snapshot and its recorded
+    inputs by role (the market price, the global CAPM assumptions)."""
+    row = conn.execute(
+        "SELECT ticker, engine_version, npv_per_share, valuation_date, assumption_snapshot_json "
+        "FROM dcf_runs WHERE id = ?",
+        (run_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    roles = {
+        str(r["role"]): json.loads(r["detail_json"] or "{}")
+        for r in conn.execute(
+            "SELECT role, detail_json FROM dcf_run_inputs WHERE dcf_run_id = ?", (run_id,)
+        )
+    }
+    return {
+        "id": run_id,
+        "ticker": str(row["ticker"]),
+        "engine_version": str(row["engine_version"]),
+        "npv_per_share": row["npv_per_share"],
+        "valuation_date": str(row["valuation_date"] or "")[:10] or None,
+        "snapshot": json.loads(row["assumption_snapshot_json"] or "{}"),
+        "inputs": roles,
+    }
+
+
 def legacy_segments(conn: sqlite3.Connection, ids: Sequence[int]) -> dict[int, dict[str, Any]]:
     """Legacy transcript segments by id (the source turn of a legacy commitment)."""
     found: dict[int, dict[str, Any]] = {}

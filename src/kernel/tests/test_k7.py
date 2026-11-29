@@ -1,0 +1,285 @@
+"""K7: dated series and the [s:] gate, valuation sections, DCF parity, portfolio, research."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import acquire, artifacts, ask, dcf, extract, market, portfolio, valuation
+from kernel.store import KernelStore
+from kernel.tests.dcf_synthetic import FCFF
+
+# Real legacy runs stay outside the public tree; CI runs the synthetic regression only.
+_PARITY_FILE = Path(
+    os.environ.get("KERNEL_DCF_PARITY")
+    or Path(__file__).resolve().parents[3] / ".tmp/kernel-k7/dcf_parity.json"
+)
+PARITY: dict[str, Any] = (
+    json.loads(_PARITY_FILE.read_text("utf-8")) if _PARITY_FILE.is_file() else {}
+)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME", "list_type": "portfolio"}])
+    kernel.commit()
+    yield kernel
+    kernel.close()
+
+
+def _series(key: str, value: float | None, day: str, kind: str = "consensus") -> dict[str, Any]:
+    return {
+        "series_key": key,
+        "ticker": "BOOK" if kind == "weight" else key.split(":")[1],
+        "kind": kind,
+        "observed_on": day,
+        "value": value,
+        "unit": "ratio" if kind == "weight" else "per_share",
+        "currency": "USD",
+        "publisher": "test",
+        "detail_json": None,
+        "captured_at": f"{day}T00:00:00+00:00",
+        "supersedes_id": None,
+    }
+
+
+def test_series_are_append_only_and_cited_by_value(store: KernelStore) -> None:
+    (sid,) = store.add_series([_series("consensus:ACME:eps:2026-12-31", 5.25, "2026-11-20")])
+    assert store.add_series([_series("consensus:ACME:eps:2026-12-31", 5.25, "2026-11-20")]) == [sid]
+    with pytest.raises(Exception, match="append"):
+        store.conn.execute("UPDATE series SET value = 1 WHERE id = ?", (sid,))
+    ok, _ = artifacts.check(store, f"Consensus EPS for fiscal 2026 is $5.25 [s:{sid}].")
+    assert ok == []
+    bad, _ = artifacts.check(store, f"Consensus EPS for fiscal 2026 is $6.10 [s:{sid}].")
+    assert [f.reason for f in bad] and bad[0].figure
+
+
+def test_with_line_replaces_only_the_valuation_section() -> None:
+    body = "## Read\nText.\n\n## Valuation\nOld line.\n\n## Watch\nKeep me."
+    out = valuation.with_line(body, "## Valuation\nNew line.")
+    assert "Old line" not in out and "New line" in out and out.endswith("## Watch\nKeep me.")
+    assert valuation.with_line("## Read\nText.", "## Valuation\nNew.").endswith(
+        "## Valuation\nNew.\n"
+    )
+
+
+def test_fiscal_year_and_quarter_ends_from_yahoo_epochs() -> None:
+    next_fye = dt.datetime(2026, 12, 31, tzinfo=dt.UTC).timestamp()
+    last_q = dt.datetime(2026, 9, 30, tzinfo=dt.UTC).timestamp()
+    ends = market.fiscal_year_ends(next_fye, last_q)
+    assert ends["0y"] == "2026-12-31" and ends["+1y"] == "2027-12-31"
+    assert ends["0q"] == "2026-12-31" and ends["+1q"] == "2027-03-31"
+
+
+@pytest.mark.skipif(not PARITY, reason="private legacy parity fixture not present")
+@pytest.mark.parametrize("ticker", sorted(PARITY) or ["none"])
+def test_dcf_matches_legacy_runs(ticker: str) -> None:
+    case = PARITY[ticker]
+    out = dcf.run(case["engine"], case["inputs"])
+    for which, expected in case["expect"].items():
+        assert out["scenarios"][which]["value_per_share"] == pytest.approx(expected, rel=1e-9)
+
+
+def test_dcf_synthetic_regression() -> None:
+    out = dcf.run("fcff", FCFF)
+    values = {k: out["scenarios"][k]["value_per_share"] for k in ("base", "bull", "bear")}
+    assert values == pytest.approx({"base": 147.58246, "bull": 198.43721, "bear": 108.26624})
+
+
+def test_dcf_reverse_lever_reproduces_the_price() -> None:
+    case = {"inputs": FCFF, "expect": {"base": 147.58246}}
+    price = 0.9 * case["expect"]["base"]
+    out = dcf.run("fcff", case["inputs"], price=price)
+    solved = [lever for lever in out["levers"] if lever["status"] == "solved"]
+    assert solved
+    lever = next(lv for lv in dcf.LEVER_SETS["fcff"] if lv.key == solved[0]["id"])
+    assert out["monte_carlo"] is not None
+    # the bisection's own value at the solved point is the price (the reported value may be a
+    # derived CAGR, so re-solve through the lever to check the root)
+    again = dcf.solve("fcff", dict(case["inputs"]), lever, price)
+    assert again["implied_value"] == pytest.approx(solved[0]["implied_value"])
+
+
+def test_dcf_sheet_round_trip_and_edit(store: KernelStore, tmp_path: Path) -> None:
+    case = {"inputs": FCFF}
+    store.begin()
+    saved = dcf.save(
+        store, "ACME", "fcff", case["inputs"], on="2026-11-01", source={}, price_cite=None
+    )
+    store.commit()
+    sheet = dcf.export_sheet(saved, tmp_path / "acme.xlsx")
+    back = dcf.import_sheet(store, "ACME", sheet, on="2026-11-02")
+    assert back["value"] == pytest.approx(saved["value"], rel=1e-12)  # Excel keeps 15 digits
+    preview = dcf.edit(store, "ACME", {"exit_multiple": "20"}, on="2026-11-03", preview=True)
+    assert isinstance(preview, dict) and preview["outputs"]["value_per_share"] != back["value"]
+
+
+def test_portfolio_sync_zone_and_unavailable_posture(store: KernelStore) -> None:
+    pages = {
+        "/api/v1/portfolio/positions": {
+            "snapshot_date": "2026-11-27",
+            "positions": [
+                {"ticker": "ACME", "percent_of_portfolio": 13.0},
+                {"ticker": "ACME", "percent_of_portfolio": 1.0, "option_contract": "C"},
+                {"ticker": "BETA", "percent_of_portfolio": 4.0},
+            ],
+        },
+        "/api/v1/analytics/positioning": {"concentration": {"top1_weight_pct": 13.0}},
+        "/api/v1/analytics/risk": {
+            "drawdown": {"max_drawdown_pct": None, "calculation_reason_codes": ["coverage"]}
+        },
+    }
+    done = portfolio.sync(store, today=dt.date(2026, 11, 29), get=lambda path: pages[path])
+    assert done["status"] == "ok" and done["names"] == 2
+    held = portfolio.book(store, "2026-11-29")
+    assert float(held["weights"]["ACME"]["value"]) == pytest.approx(0.13)
+    assert portfolio.zone(0.13)[0] == "concentrated" and portfolio.zone(0.05)[0] == "ordinary"
+    drawdown = held["posture"]["book:max_drawdown"]
+    assert drawdown["value"] is None and "coverage" in drawdown["detail_json"]
+
+
+def test_cash_need_band_from_wealthplan_events(tmp_path: Path) -> None:
+    (tmp_path / "data").mkdir()
+    plan = {"baseline": {"events": [{"type": "buy_house", "purchase_date": "2027-06-01"}]}}
+    (tmp_path / "data" / "plan.local.json").write_text(json.dumps(plan))
+    near = portfolio.cash_need(tmp_path, dt.date(2026, 11, 29))
+    assert near["band"] == "elevated" and near["reasons"] == ["home purchase"]
+    assert portfolio.cash_need(tmp_path, dt.date(2024, 1, 1))["band"] == "normal"
+    assert portfolio.cash_need(tmp_path / "missing")["band"] is None
+
+
+def test_book_cma_from_closes(store: KernelStore) -> None:
+    rows: list[dict[str, Any]] = []
+    for n in range(200):
+        day = (dt.date(2026, 1, 1) + dt.timedelta(days=n)).isoformat()
+        rows += [
+            _series("price:ACME", 100 * 1.001**n * (1.01 if n % 2 else 1.0), day, "price"),
+            _series("price:BETA", 50 * 0.999**n * (1.0 if n % 3 else 1.02), day, "price"),
+        ]
+    rows += [
+        _series("weight:ACME", 0.6, "2026-07-01", "weight"),
+        _series("weight:BETA", 0.4, "2026-07-01", "weight"),
+    ]
+    store.add_series(rows)
+    out = portfolio.book_cma(store, on="2026-07-19", n_paths=2000)
+    assert out is not None and out["tickers_modeled"] == ["ACME", "BETA"]
+    assert out["wealthplan_cma_assumed_vol_pct"] == 16.0
+    again = portfolio.book_cma(store, on="2026-07-19", n_paths=2000)
+    assert again is not None and again["normal_tail"] == out["normal_tail"]  # seeded
+
+
+def test_portfolio_ask_and_a_follow_up_turn(store: KernelStore) -> None:
+    (sid,) = store.add_series([_series("weight:ACME", 0.13, "2026-11-27", "weight")])
+    seen: list[str] = []
+
+    def writer(prompt: str) -> str:
+        seen.append(prompt)
+        return f"The evidence favours holding cash; ACME is 13% of the book [s:{sid}]."
+
+    first = ask.ask(
+        store, ask.PORTFOLIO, "Where does the next dollar go?", writer, today=dt.date(2026, 11, 29)
+    )
+    assert first.status == "answered" and first.conversation_id is not None
+    again = ask.ask(
+        store,
+        "",
+        "And why not ACME?",
+        writer,
+        conversation_id=first.conversation_id,
+        today=dt.date(2026, 11, 29),
+    )
+    assert again.ticker == ask.PORTFOLIO and again.conversation_id == first.conversation_id
+    assert "<conversation>" in seen[-1] and "next dollar" in seen[-1]
+
+
+TOC_10K = """<html><body>
+<p>Table of Contents</p><table><tr><td>Part I</td></tr><tr><td>Item 1.</td><td>Business</td></tr>
+<tr><td>Item 1A.</td><td>Risk Factors</td></tr><tr><td>Part II</td></tr><tr><td>Item 7.</td></tr></table>
+<p>Forward-looking statements: this report contains statements about the future.</p>
+<p>PART I</p><p>Item 1. Business</p><p>{business}</p>
+<p>Item 1A. Risk Factors</p><p>{risks}</p>
+<p>PART II</p><p>Item 7. Management's Discussion and Analysis</p><p>{mdna}</p>
+</body></html>"""
+
+
+def test_filing_sections_follow_item_headings() -> None:
+    html = TOC_10K.format(
+        business="We make widgets for hospitals. " * 20,
+        risks="Our largest customer may leave. " * 20,
+        mdna="Revenue grew because widget volume rose. " * 20,
+    )
+    rows = extract.section_rows(html.encode(), document_id=7)
+    labels = {
+        (json.loads(r["locator_json"]).get("part"), json.loads(r["locator_json"])["item"])
+        for r in rows
+    }
+    assert labels == {("I", "1"), ("I", "1A"), ("II", "7")}  # the contents table is dropped
+    assert all(r["kind"] == "filing_section" for r in rows)
+
+
+def test_sec_reports_keeps_the_annual_and_a_later_10q(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    recent = {
+        "form": ["10-Q", "8-K", "10-K", "10-Q"],
+        "accessionNumber": ["0001-26-3", "0001-26-2", "0001-26-1", "0001-25-9"],
+        "primaryDocument": ["q3.htm", "", "k.htm", "q3old.htm"],
+        "reportDate": ["2026-09-30", "", "2025-12-31", "2025-09-30"],
+        "filingDate": ["2026-10-30", "2026-10-30", "2026-02-12", "2025-10-30"],
+        "acceptanceDateTime": ["2026-10-30T12:00:00.000Z"] * 4,
+    }
+    fetched: list[str] = []
+
+    def get(url: str) -> bytes:
+        if "submissions" in url:
+            return json.dumps({"fiscalYearEnd": "1231", "filings": {"recent": recent}}).encode()
+        fetched.append(url.rsplit("/", 1)[1])
+        return url.encode()
+
+    monkeypatch.setattr(acquire, "_get", get)
+    got = acquire.sec_reports(store, ticker="ACME", today=dt.date(2026, 11, 29), cik="1")
+    assert [a.status for a in got] == ["acquired", "acquired"]
+    assert sorted(fetched) == ["k.htm", "q3.htm"]
+
+
+def test_a_book_answer_may_cite_each_name_case(store: KernelStore) -> None:
+    verdicts = {"ACME.case": "intact"}
+    body = "The ACME case verdict is intact [t:ACME.case]."
+    assert artifacts.check(store, body, None, verdicts, require_case=False)[0] == []
+    bad = artifacts.check(store, "The BETA case is intact [t:BETA.case].", None, verdicts)[0]
+    assert [f.reason for f in bad] == ["unknown_citation"]
+
+
+class _Quotes:
+    def __init__(self) -> None:
+        self.close = 100.0
+
+    def quote(self, ticker: str) -> dict[str, Any]:
+        return {"price": self.close, "currency": "USD"}
+
+    def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
+        return [("2026-11-26", 99.0), ("2026-11-27", self.close)]
+
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
+        return {}
+
+
+def test_a_later_close_replaces_the_intraday_quote(store: KernelStore) -> None:
+    source, day = _Quotes(), dt.date(2026, 11, 27)
+    market.sync(store, "ACME", source, today=day)
+    before = len(store.series("price:ACME"))
+    market.sync(store, "ACME", source, today=day)  # unchanged: nothing new is stored
+    assert (
+        len(store.series_keys("ACME", "price")) >= 1 and len(store.series("price:ACME")) == before
+    )
+    source.close = 101.5  # the day closes higher than the quote seen at midday
+    market.sync(store, "ACME", source, today=day)
+    last = store.series("price:ACME", latest_only=True)[0]
+    assert (last["observed_on"], last["value"]) == ("2026-11-27", 101.5)

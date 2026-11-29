@@ -36,7 +36,7 @@ def _now() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
-def _get(base: str, path: str) -> dict[str, Any]:
+def fetch(base: str, path: str) -> dict[str, Any]:
     url = base.rstrip("/") + path
     if not url.startswith(("http://127.0.0.1", "http://localhost", "https://")):
         raise TrackerError(f"refused tracker address {base!r}")
@@ -50,7 +50,7 @@ def _get(base: str, path: str) -> dict[str, Any]:
     return cast(dict[str, Any], loaded)
 
 
-def _records(payload: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
+def records(payload: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
     items = payload.get(key)
     if not isinstance(items, list):
         return []
@@ -63,11 +63,11 @@ def held_stocks(positions: Mapping[str, Any], securities: Mapping[str, Any]) -> 
     """Tickers of held stocks: a positive position, no option contract, asset type Stock."""
     stock_ids = {
         s.get("security_id")
-        for s in _records(securities, "securities")
+        for s in records(securities, "securities")
         if s.get("asset_type") == "Stock" and not s.get("option_contract")
     }
     held: set[str] = set()
-    for position in _records(positions, "positions"):
+    for position in records(positions, "positions"):
         if position.get("option_contract"):
             continue
         try:
@@ -85,8 +85,8 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
     started = _now()
     detail: dict[str, Any] = {"source": "portfolio_tracker"}
     try:
-        positions = _get(base, "/api/v1/portfolio/positions")
-        tickers = held_stocks(positions, _get(base, "/api/v1/securities"))
+        positions = fetch(base, "/api/v1/portfolio/positions")
+        tickers = held_stocks(positions, fetch(base, "/api/v1/securities"))
         if not tickers:
             raise TrackerError("the tracker returned no held stock")
         detail["snapshot_date"] = positions.get("snapshot_date")

@@ -4,21 +4,25 @@ Tool-less by design: the evidence is the readout bundle for the quarter (``loop.
 every admitted quarterly fact of the issuer, and the passages that best match the question's
 words. One membership call writes the answer; ``artifacts.check`` verifies every figure and
 verdict; a refused answer gets one revision, then the failures are shown instead of the text.
-Each exchange is stored in ``conversations``/``messages``.
+Each exchange is stored in ``conversations``/``messages``; a follow-up turn names its
+conversation and sees the earlier turns. The ``PORTFOLIO`` scope answers next-dollar and swap
+questions from ``portfolio.evidence`` (weights, posture, valuation and case verdicts).
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
-from importlib import resources
 from typing import Any
 
-from kernel import artifacts, facts, loop, passages, thesis
+from kernel import artifacts, facts, loop, passages, portfolio, thesis
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-ask@2"
+PROMPT_VERSION = "kernel-ask@3"
+PORTFOLIO = "PORTFOLIO"
+HISTORY_TURNS = 6  # earlier messages a follow-up shows the writer
 NO_EVIDENCE = "Not in the evidence:"
 QUARTERS = 6  # quarterly history offered to the writer
 SEARCH_LIMIT = 12
@@ -127,15 +131,40 @@ def bundle(store: KernelStore, ticker: str, question: str, period_end: str) -> d
     return evidence
 
 
-def _skill() -> str:
-    return resources.files("kernel").joinpath("skills/ask/SKILL.md").read_text("utf-8")
-
-
-def prompt(question: str, evidence: Mapping[str, Any]) -> str:
-    return (
-        f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1)}\n"
-        f"</evidence>\n\n<question>\n{question}\n</question>\n\nReturn only the answer in Markdown."
+def prompt(
+    question: str,
+    evidence: Mapping[str, Any],
+    history: Sequence[Mapping[str, str]] = (),
+    skill: str = "ask",
+) -> str:
+    earlier = (
+        "<conversation>\n"
+        + "\n\n".join(f"{m['role']}: {m['body']}" for m in history)
+        + "\n</conversation>\n\n"
+        if history
+        else ""
     )
+    return (
+        f"<skill>\n{loop.skill(skill)}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1, default=str)}\n"
+        f"</evidence>\n\n{earlier}<question>\n{question}\n</question>\n\nReturn only the answer in Markdown."
+    )
+
+
+def history(
+    store: KernelStore, conversation_id: int | None
+) -> tuple[str | None, list[dict[str, str]]]:
+    """The scope and the last answered turns of a conversation (gate refusals are left out)."""
+    if conversation_id is None:
+        return None, []
+    found = [c for c in store.conversations() if int(c["id"]) == conversation_id]
+    if not found:
+        raise ValueError(f"no conversation {conversation_id}")
+    turns = [
+        {"role": str(m["role"]), "body": str(m["body"])}
+        for m in store.messages(conversation_id)
+        if m["role"] in {"user", "assistant"}
+    ]
+    return str(found[0]["scope"]), turns[-HISTORY_TURNS:]
 
 
 def ask(
@@ -146,22 +175,37 @@ def ask(
     *,
     period_end: str | None = None,
     model: str | None = None,
+    conversation_id: int | None = None,
+    today: dt.date | None = None,
 ) -> Answer:
-    ticker = ticker.upper()
+    scope, earlier = history(store, conversation_id)
+    ticker = (scope or ticker).upper()
     issuer_id = store.issuer_id(ticker)
-    if issuer_id is None:
+    owner: thesis.Thesis | None = None
+    if ticker == PORTFOLIO:
+        evidence, verdicts, unported = portfolio.evidence(store, on=today or dt.date.today())
+        period = evidence["as_of"]
+        if period is None:
+            return Answer(
+                ticker,
+                question,
+                "no_evidence_period",
+                f"{NO_EVIDENCE} no portfolio weights stored.",
+            )
+    elif issuer_id is None:
         return Answer(
             ticker, question, "unknown_issuer", f"{NO_EVIDENCE} the kernel has no {ticker}."
         )
-    period = period_end or latest_period(store, issuer_id)
-    if period is None:
-        return Answer(
-            ticker, question, "no_evidence_period", f"{NO_EVIDENCE} no quarter for {ticker}."
-        )
-    evidence = bundle(store, ticker, question, period)
-    owner = thesis.get(ticker)
-    verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period, owner)
-    asked = prompt(question, evidence)
+    else:
+        period = period_end or latest_period(store, issuer_id)
+        if period is None:
+            return Answer(
+                ticker, question, "no_evidence_period", f"{NO_EVIDENCE} no quarter for {ticker}."
+            )
+        evidence = bundle(store, ticker, question, period)
+        owner = thesis.get(ticker)
+        verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period, owner)
+    asked = prompt(question, evidence, earlier, "portfolio" if ticker == PORTFOLIO else "ask")
     body = writer(asked).strip()
     failures: Sequence[artifacts.GateFailure] = ()
     citations: list[dict[str, object]] = []
@@ -214,6 +258,7 @@ def ask(
             },
             reply,
         ],
+        conversation_id,
     )
     return answer
 

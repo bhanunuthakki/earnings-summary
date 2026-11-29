@@ -2,7 +2,8 @@
 
 One run, for every portfolio issuer:
 
-1. ``acquire.sec_filings`` (earnings releases from SEC 8-K and 6-K filings, arriving at
+1. ``roster``/``portfolio.sync`` (tracker names and book weights), ``valuation.sync_market``
+   (third-party prices and consensus), ``acquire.sec_filings`` (earnings releases from SEC 8-K and 6-K filings, arriving at
    SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts) and
    ``legacy_sync.sync_recent`` (transcripts only: the kernel fetches an issuer transcript
    URL itself and copies aggregator transcript text).
@@ -27,11 +28,23 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
-from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passages, roster, thesis
+from kernel import (
+    acquire,
+    artifacts,
+    calc,
+    extract,
+    facts,
+    legacy_sync,
+    passages,
+    portfolio,
+    roster,
+    thesis,
+    valuation,
+)
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@4"
+PROMPT_VERSION = "kernel-loop-readout@5"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -201,8 +214,9 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     return bundle
 
 
-def _skill() -> str:
-    return resources.files("kernel").joinpath("skills/readout/SKILL.md").read_text("utf-8")
+def skill(name: str = "readout") -> str:
+    """A kernel skill's instructions, as the writer prompt carries them."""
+    return resources.files("kernel").joinpath(f"skills/{name}/SKILL.md").read_text("utf-8")
 
 
 def prompt(bundle: dict[str, Any]) -> str:
@@ -215,7 +229,7 @@ def prompt(bundle: dict[str, Any]) -> str:
         "verdict on figures excluding disclosed one-time items: state both. State the case verdict "
         "with its [t:case] cite, and in that sentence say the soft rules were not judged when "
         "its reason lists soft rules not ported (write it without a count). Return only the Markdown body.\n\n"
-        f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
+        f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
     )
 
 
@@ -226,6 +240,11 @@ def revision(first: str, failures: list[artifacts.GateFailure], original: str) -
             "\nA verdict_not_stated rule needs one sentence without would, could, if, unless or "
             "until that cites it and states its verdict as: met, on watch, broken or cannot be "
             "judged."
+        )
+    if any(f.reason == "case_unported_not_stated" for f in failures):
+        listed += (
+            "\nThe sentence that states the case verdict must also say, in the same sentence, "
+            "that the soft rules were not judged (no count)."
         )
     return (
         f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
@@ -264,7 +283,8 @@ def write_readout(
         return ReadoutResult(ticker, period_end, "refused_unchanged")
     owner = thesis.get(ticker)
     asked = prompt(bundle)
-    body = writer(asked, ticker)
+    priced = valuation.section(store, ticker, period_end, dt.date.today())  # code-written
+    body = valuation.with_line(writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -281,7 +301,9 @@ def write_readout(
         if result.saved:
             return ReadoutResult(ticker, period_end, "saved", result.artifact_id, attempt)
         if attempt == 0:
-            body = writer(revision(body, result.failures, asked), ticker)
+            body = valuation.with_line(
+                writer(revision(body, result.failures, asked), ticker), priced
+            )
     failures = [asdict(f) for f in result.failures][:20]
     detail = {
         "ticker": ticker,
@@ -344,6 +366,8 @@ def run_once(
     store.commit()
     detail: dict[str, Any] = {
         "roster": roster.sync_portfolio(store, tracker) if tracker else None,
+        "book": portfolio.sync(store, tracker, today=now().date()) if tracker else None,
+        "market": None,
         "sync": None,
         "fetched": [],
         "sec": {},
@@ -375,6 +399,9 @@ def run_once(
             detail["fetched"].append(
                 {**item, "status": got.status, "extract": done.status if done else got.reason}
             )
+    if sec:  # network sources: prices and consensus before readouts price their section
+        synced = valuation.sync_market(store, store.portfolio_tickers(), now().date())
+        detail["market"] = {s.ticker: s.status for s in synced if s.status != "ok"} or "ok"
     for ticker in store.portfolio_tickers():
         if sec:
             store.begin()

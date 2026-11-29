@@ -4,7 +4,9 @@ Rules (spec P2, with one tightening):
 
 - Every number in the body sits in a sentence that carries a cite token: ``[f:<fact id>]``
   for an admitted fact (derived facts included), ``[p:<passage id>]`` for source text, or
-  ``[t:<rule id>]`` for a threshold in the owner's thesis file.
+  ``[t:<rule id>]`` for a threshold in the owner's thesis file, or ``[s:<series id>]`` for a
+  dated market or model observation (a price, a consensus estimate, a valuation multiple, a
+  DCF value), which is never a company-reported fact.
 - The number must match a cited object. A fact matches when its value equals the number
   at the number's shown precision (``64.6 billion`` covers 64.55-64.65 billion). A
   passage matches when the same number appears in its text.
@@ -24,7 +26,7 @@ Rules (spec P2, with one tightening):
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
-Years, quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
+Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
 tokens are not figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
 Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact.
@@ -45,8 +47,9 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v5"  # v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
-_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
+GATE_VERSION = "gate-v6"  # v6: [s:] series cites, ISO dates; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+_CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
+_ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _SCALE = {
     "thousand": 1e3,
     "k": 1e3,
@@ -128,7 +131,7 @@ def _is_year(match: re.Match[str]) -> bool:
 
 def figures(sentence: str) -> Iterator[Figure]:
     """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
-    text = _CITE.sub(" ", sentence)
+    text = _ISO_DATE.sub(" ", _CITE.sub(" ", sentence))
     matches = [
         m
         for m in _NUMBER.finditer(text)
@@ -147,19 +150,19 @@ def sentences(body: str) -> list[str]:
     return [part.strip() for part in _SENTENCE.split(body) if part and part.strip()]
 
 
-def _fact_supports(figure: Figure, row: sqlite3.Row) -> bool:
+def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -> bool:
     value = row["value"]
     if value is None:
         return False
     candidates = [abs(float(value))]
-    if figure.percent_like and abs(float(value)) <= 1.5:
+    if figure.percent_like and (abs(float(value)) <= 1.5 or row["unit"] == "ratio"):
         candidates.append(abs(float(value)) * 100.0)  # a fraction shown as a percent
     if figure.scale == 1.0 and not figure.percent_like:
         # "$64.6 billion" and "$64,601 million" both match 64,601,000,000; a bare number
         # may be the value in thousands, millions or billions, or part of the metric's name
         # (the 15 and 90 of ``kpi:NU:npl_15_90``).
         candidates += [abs(float(value)) / scale for scale in (1e3, 1e6, 1e9)]
-        candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row["metric_key"]))]
+        candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
     return any(abs(candidate - figure.value) <= figure.tolerance + 1e-9 for candidate in candidates)
 
 
@@ -245,6 +248,7 @@ def check(
     """
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
+    series_rows = {int(row["id"]): row for row in store.series_by_id(_ids(body, "s"))}
     rules = thesis.rules if thesis is not None else {}
     rule_ids = sorted({i for k, i in _CITE.findall(body) if k == "t"})
     fact_rows = {int(row["id"]): row for row in store.facts_by_id(fact_ids)}
@@ -256,11 +260,14 @@ def check(
             failures.append(GateFailure(f"[f:{fact_id}]", "", "unknown_citation"))
         elif row["status"] != "admitted":
             failures.append(GateFailure(f"[f:{fact_id}]", "", f"citation_{row['status']}"))
+    for series_id in _ids(body, "s"):
+        if series_id not in series_rows:
+            failures.append(GateFailure(f"[s:{series_id}]", "", "unknown_citation"))
     for passage_id in passage_ids:
         if passage_id not in passage_rows:
             failures.append(GateFailure(f"[p:{passage_id}]", "", "unknown_citation"))
     for rule_id in rule_ids:
-        if rule_id.removesuffix(EX_ITEMS_BASIS) not in {*rules, CASE}:
+        if rule_id.removesuffix(EX_ITEMS_BASIS) not in {*rules, CASE, *(verdicts or {})}:
             failures.append(GateFailure(f"[t:{rule_id}]", "", "unknown_citation"))
         excluded = rule_id + EX_ITEMS_BASIS
         if verdicts and excluded in verdicts and excluded not in rule_ids:
@@ -268,7 +275,7 @@ def check(
     if require_case and verdicts and CASE in verdicts and CASE not in rule_ids:
         failures.append(GateFailure(f"[t:{CASE}]", "", f"case_verdict_missing: {verdicts[CASE]}"))
     for kind, i in _CITE.findall(body):
-        if kind in {"f", "p"} and not i.isdigit():
+        if kind in {"f", "p", "s"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
     stated_rules: set[str] = set()
     for sentence in sentences(body):
@@ -276,7 +283,9 @@ def check(
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
                 continue
-            stated = _stated_verdicts(sentence, case=i.removesuffix(EX_ITEMS_BASIS) == CASE)
+            stated = _stated_verdicts(
+                sentence, case=i.removesuffix(EX_ITEMS_BASIS).rsplit(".", 1)[-1] == CASE
+            )
             if not stated:
                 continue  # a sentence may cite a threshold without stating a verdict
             if stated == {verdicts[i]}:
@@ -296,6 +305,9 @@ def check(
                 if kind == "f" and i.isdigit() and int(i) in fact_rows:
                     row = fact_rows[int(i)]
                     if row["status"] == "admitted" and _fact_supports(figure, row):
+                        break
+                elif kind == "s" and i.isdigit() and int(i) in series_rows:
+                    if _fact_supports(figure, series_rows[int(i)], "series_key"):
                         break
                 elif kind == "p" and i.isdigit() and int(i) in passage_rows:
                     passage = passage_rows[int(i)]
@@ -352,7 +364,18 @@ def check(
         for i in rule_ids
         if i.removesuffix(EX_ITEMS_BASIS) in rules
     ]
-    return failures, fact_citations + passage_citations + rule_citations
+    series_citations: list[dict[str, object]] = [
+        {
+            "cite": f"[s:{i}]",
+            "series_key": row["series_key"],
+            "observed_on": row["observed_on"],
+            "value": row["value"],
+            "unit": row["unit"],
+            "publisher": row["publisher"],
+        }
+        for i, row in sorted(series_rows.items())
+    ]
+    return failures, fact_citations + passage_citations + rule_citations + series_citations
 
 
 def stored_verdicts(

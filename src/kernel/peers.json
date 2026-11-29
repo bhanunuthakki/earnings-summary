@@ -1,0 +1,774 @@
+{
+ "_source": "legacy comparable_set_members, snapshot 0084, harvested 2026-11-29: llm_ratified, then llm_ratified context-only, then industry_seed; at most six; owner-editable",
+ "ABNB": [
+  "ETSY",
+  "UBER",
+  "DESP",
+  "GRAB",
+  "MMYT",
+  "TCOM"
+ ],
+ "AGX": [
+  "AMRC",
+  "EME",
+  "MTRX",
+  "PWR",
+  "CTRI",
+  "FLR"
+ ],
+ "AMAT": [
+  "ACLS",
+  "AEIS",
+  "ENTG",
+  "MKSI",
+  "KLIC",
+  "ONTO"
+ ],
+ "AMD": [
+  "LSCC",
+  "ARM",
+  "NVDA",
+  "ADI",
+  "AVGO",
+  "INTC"
+ ],
+ "AMZN": [
+  "EBAY",
+  "GOOGL",
+  "MELI",
+  "MSFT",
+  "SE",
+  "WMT"
+ ],
+ "ASML": [
+  "AMAT",
+  "ASMI",
+  "ATEYY",
+  "CAJPY",
+  "KLAC",
+  "LSRCY"
+ ],
+ "AVGO": [
+  "ANET",
+  "MCHP",
+  "MRVL",
+  "ROP",
+  "ALAB",
+  "ARM"
+ ],
+ "BAM": [
+  "CG",
+  "HLNE",
+  "MQBKY",
+  "OWL",
+  "STEP",
+  "TPG"
+ ],
+ "BHP": [
+  "MOS",
+  "AAL.L",
+  "ANTO.L",
+  "GLEN.L",
+  "NTR",
+  "RIO"
+ ],
+ "BIPC": [
+  "AMT",
+  "CCI",
+  "KMI",
+  "SRE",
+  "TRP",
+  "WMB"
+ ],
+ "BKNG": [
+  "ABNB",
+  "EDR.MC",
+  "FLT.AX",
+  "MMYT",
+  "TCOM",
+  "TRIP"
+ ],
+ "BN": [
+  "CG",
+  "HLNE",
+  "MQBKY",
+  "OWL",
+  "TPG",
+  "AMP"
+ ],
+ "BRK-B": [
+  "BAM",
+  "CBRE",
+  "GLRE",
+  "WRB",
+  "BBRYF",
+  "FFH"
+ ],
+ "CDNS": [
+  "KEYS",
+  "PTC",
+  "SNPS",
+  "ALTR",
+  "ARM",
+  "BSY"
+ ],
+ "CFLT": [
+  "DDOG",
+  "ESTC",
+  "GTLB",
+  "NET",
+  "SNOW",
+  "DT"
+ ],
+ "CGEH": [
+  "CMI",
+  "GNRC",
+  "PLUG",
+  "BE",
+  "BLDP",
+  "RR"
+ ],
+ "CIEN": [
+  "ADTN",
+  "CALX",
+  "ERIC",
+  "NOK",
+  "VIAV",
+  "LITE"
+ ],
+ "COHR": [
+  "AAOI",
+  "CIEN",
+  "LITE",
+  "AXTI",
+  "IPGP",
+  "JNPKF"
+ ],
+ "COIN": [
+  "CBOE",
+  "BKKT",
+  "BLSH",
+  "ETOR",
+  "GLXY",
+  "CME"
+ ],
+ "CRM": [
+  "HUBS",
+  "ORCL",
+  "PEGA",
+  "VEEV",
+  "WDAY",
+  "SAP"
+ ],
+ "CRWD": [
+  "VRNS",
+  "FTNT",
+  "OKTA",
+  "S",
+  "TENB"
+ ],
+ "CRWV": [
+  "NBIS",
+  "ORCL",
+  "AER",
+  "AL",
+  "APLD",
+  "GATX"
+ ],
+ "DASH": [
+  "SE",
+  "UBER",
+  "CART",
+  "CPNG",
+  "DHER.DE",
+  "GRAB"
+ ],
+ "DDOG": [
+  "CRWD",
+  "GTLB",
+  "NET",
+  "DT",
+  "ESTC",
+  "MDB"
+ ],
+ "DHR": [
+  "BIM.PA",
+  "BRKR",
+  "DIM.PA",
+  "MRK.DE",
+  "RGEN",
+  "TECH"
+ ],
+ "DLO": [
+  "MELI",
+  "NU",
+  "SE",
+  "ADYEY",
+  "FLYW",
+  "GLBE"
+ ],
+ "DUOL": [
+  "CHGG",
+  "BMBL",
+  "COE",
+  "COUR",
+  "LIF",
+  "MTCH"
+ ],
+ "ENB": [
+  "ET",
+  "PAA",
+  "PBA",
+  "WES",
+  "EPD",
+  "KMI"
+ ],
+ "EPD": [
+  "DTM",
+  "ET",
+  "MPLX",
+  "PAA",
+  "PBA",
+  "ENB"
+ ],
+ "ESTC": [
+  "CFLT",
+  "CRWD",
+  "DDOG",
+  "MDB",
+  "SNOW",
+  "DT"
+ ],
+ "FCX": [
+  "AAL",
+  "ANTO",
+  "FM",
+  "GLEN",
+  "IVN",
+  "LUN"
+ ],
+ "FIGR": [
+  "LC",
+  "LDI",
+  "PGY",
+  "RKT",
+  "UPST",
+  "UWMC"
+ ],
+ "FNV": [
+  "TPL",
+  "BSM",
+  "EMX",
+  "OR",
+  "RGLD",
+  "SAND"
+ ],
+ "FRVO": [
+  "CEG",
+  "AY",
+  "BE",
+  "CWEN",
+  "OKLO",
+  "SMR"
+ ],
+ "FTNT": [
+  "CSCO",
+  "QLYS",
+  "CHKP",
+  "S",
+  "TENB",
+  "CRWD"
+ ],
+ "GOOG": [
+  "AMZN",
+  "MSFT",
+  "ORCL",
+  "BABA",
+  "BIDU",
+  "NAVER"
+ ],
+ "GOOGL": [
+  "AMZN",
+  "MSFT",
+  "TTD",
+  "BIDU",
+  "PINS",
+  "SNAP"
+ ],
+ "GOOS": [
+  "LULU",
+  "RL",
+  "AS",
+  "BRBY",
+  "MONRF",
+  "ONON"
+ ],
+ "HDB": [
+  "BBAR.BA",
+  "BCA.JK",
+  "CIMB.KL",
+  "SBIN.NS",
+  "FITB",
+  "IBN"
+ ],
+ "HEI": [
+  "AIR",
+  "DCO",
+  "MRCY",
+  "TDY",
+  "VSEC",
+  "MOG.A"
+ ],
+ "IFNNY": [
+  "ADI",
+  "MCHP",
+  "MPWR",
+  "MRVL",
+  "MTSI",
+  "NXPI"
+ ],
+ "ISRG": [
+  "ALGN",
+  "GMED",
+  "HOLX",
+  "OCPNY",
+  "ABT",
+  "BSX"
+ ],
+ "JPM": [
+  "BCS",
+  "BNPQY",
+  "DB",
+  "HSBC",
+  "UBS",
+  "BAC"
+ ],
+ "KLAC": [
+  "ACLS",
+  "TER",
+  "CAMT",
+  "ONTO",
+  "TOELY",
+  "ADI"
+ ],
+ "KVYO": [
+  "HUBS",
+  "AMPL",
+  "BRZE",
+  "DOTD",
+  "RAMP",
+  "SINCH"
+ ],
+ "LITE": [
+  "CIEN",
+  "COHR",
+  "IPGP",
+  "LASR",
+  "VIAV",
+  "MSI"
+ ],
+ "LLY": [
+  "REGN",
+  "VRTX",
+  "AZN",
+  "RHHBY",
+  "ABBV",
+  "JNJ"
+ ],
+ "LMND": [
+  "NU",
+  "TRUP",
+  "CLOV",
+  "KNSL",
+  "OSCR",
+  "PLMR"
+ ],
+ "MA": [
+  "CPAY",
+  "FIS",
+  "GPN",
+  "PYPL",
+  "ADYEY",
+  "FI"
+ ],
+ "MDB": [
+  "DDOG",
+  "SNOW",
+  "BASE",
+  "CFLT",
+  "DT",
+  "ESTC"
+ ],
+ "MELI": [
+  "AMZN",
+  "NU",
+  "XYZ",
+  "BABA",
+  "CPNG",
+  "JD"
+ ],
+ "META": [
+  "GOOGL",
+  "APP",
+  "RDDT",
+  "TTD",
+  "PINS",
+  "SNAP"
+ ],
+ "MPWR": [
+  "IFNNY",
+  "SLAB",
+  "NVTS",
+  "PI",
+  "RNECY",
+  "STM"
+ ],
+ "MRVL": [
+  "AMD",
+  "AVGO",
+  "MTSI",
+  "RMBS",
+  "ALAB",
+  "CRDO"
+ ],
+ "MSFT": [
+  "ADBE",
+  "AMZN",
+  "GOOGL",
+  "IBM",
+  "NOW",
+  "WDAY"
+ ],
+ "MU": [
+  "HXSCL",
+  "NANYF",
+  "SSNLF",
+  "WBDNF",
+  "ADI",
+  "AMD"
+ ],
+ "NBIS": [
+  "CRWV",
+  "ORCL",
+  "APLD",
+  "BIDU",
+  "BTBT",
+  "CORZ"
+ ],
+ "NEE": [
+  "AES",
+  "BEPC",
+  "AY",
+  "CWEN",
+  "DNNGY",
+  "EDPFY"
+ ],
+ "NOW": [
+  "FRSH",
+  "PEGA",
+  "APPN",
+  "CRM",
+  "MNDY",
+  "PATH"
+ ],
+ "NSP": [
+  "ADP",
+  "PAYC",
+  "PAYX",
+  "PCTY",
+  "DAY",
+  "MAN"
+ ],
+ "NTDOY": [
+  "DIS",
+  "HAS",
+  "CCOEY",
+  "NCBDY",
+  "SGAMY",
+  "SONY"
+ ],
+ "NTRA": [
+  "EXAS",
+  "MYGN",
+  "NEO",
+  "TEM",
+  "VCYT",
+  "CDNA"
+ ],
+ "NU": [
+  "MELI",
+  "SE",
+  "SOFI",
+  "GRAB",
+  "INTR",
+  "KSPI"
+ ],
+ "NVDA": [
+  "ANET",
+  "MRVL",
+  "ALAB",
+  "ARM",
+  "AVGO",
+  "TSM"
+ ],
+ "NVO": [
+  "AZN",
+  "NVS",
+  "SNY",
+  "VKTX",
+  "ABBV",
+  "AMGN"
+ ],
+ "NVS": [
+  "LLY",
+  "AZN",
+  "GSK",
+  "RHHBY",
+  "SNY",
+  "ABBV"
+ ],
+ "OKTA": [
+  "CRWD",
+  "NET",
+  "PANW",
+  "VRNS",
+  "S"
+ ],
+ "ON": [
+  "ADI",
+  "VSH",
+  "ALGM",
+  "IFNNY",
+  "RNECY",
+  "ROHCY"
+ ],
+ "ONON": [
+  "CROX",
+  "DECK",
+  "SHOO"
+ ],
+ "ORCL": [
+  "AMZN",
+  "GOOGL",
+  "CRWV",
+  "SAP",
+  "SNOW",
+  "TDC"
+ ],
+ "PANW": [
+  "QLYS",
+  "VRNS",
+  "CHKP",
+  "FTNT",
+  "OKTA",
+  "S"
+ ],
+ "PCOR": [
+  "BOX",
+  "CALX",
+  "CVLT",
+  "DBD",
+  "DLO",
+  "DUOL"
+ ],
+ "QCOM": [
+  "AVGO",
+  "IDCC",
+  "RMBS",
+  "SWKS",
+  "ARM",
+  "MDTKF"
+ ],
+ "RBRK": [
+  "CRWD",
+  "CVLT",
+  "PANW",
+  "NTNX",
+  "RPD"
+ ],
+ "RGEN": [
+  "DHR",
+  "TMO",
+  "BIO",
+  "DIM",
+  "BAX",
+  "COO"
+ ],
+ "RIO": [
+  "AA",
+  "GLNCY",
+  "NGLOY",
+  "VALE",
+  "BHP"
+ ],
+ "ROP": [
+  "BR",
+  "FTV",
+  "TRMB",
+  "VRSK",
+  "CNSWF",
+  "DHR"
+ ],
+ "SE": [
+  "NU",
+  "BABA",
+  "CPNG",
+  "GOTO.JK",
+  "GRAB",
+  "KSPI"
+ ],
+ "SNOW": [
+  "MDB",
+  "ORCL",
+  "PLTR",
+  "CFLT",
+  "DT",
+  "ESTC"
+ ],
+ "SNPS": [
+  "CEVA",
+  "KEYS",
+  "PTC",
+  "RMBS",
+  "ALTR",
+  "ARM"
+ ],
+ "SOFI": [
+  "AFRM",
+  "ALLY",
+  "DAVE",
+  "LC",
+  "MQ",
+  "NRDS"
+ ],
+ "STNE": [
+  "DLO",
+  "MELI",
+  "NU",
+  "SE",
+  "ADYEY",
+  "PAGS"
+ ],
+ "TDG": [
+  "AME",
+  "ATRO",
+  "PH",
+  "ROP",
+  "HEI",
+  "MOG.A"
+ ],
+ "TECH": [
+  "A",
+  "RGEN",
+  "WAT",
+  "AKYA",
+  "BRKR",
+  "LAB"
+ ],
+ "TEM": [
+  "EXAS",
+  "MYGN",
+  "NEO",
+  "GH",
+  "NTRA",
+  "RXRX"
+ ],
+ "TJX": [
+  "ROST"
+ ],
+ "TMO": [
+  "BRKR",
+  "DHR",
+  "ICLR",
+  "LONN.SW",
+  "MEDP",
+  "MRK.DE"
+ ],
+ "TOL": [
+  "KBH",
+  "BKGFF",
+  "HHH",
+  "CVCO",
+  "DHI",
+  "IBP"
+ ],
+ "TOST": [
+  "AKAM",
+  "CPAY",
+  "FFIV",
+  "GDDY",
+  "GEN",
+  "NET"
+ ],
+ "TSM": [
+  "GFS",
+  "SSNLF",
+  "TSEM",
+  "UMC",
+  "AMD"
+ ],
+ "TXN": [
+  "MCHP",
+  "ON",
+  "IFNNY",
+  "RNECY",
+  "STM",
+  "ADI"
+ ],
+ "UBER": [
+  "DASH",
+  "DHER.DE",
+  "DIDIY",
+  "GOTO.JK",
+  "GRAB",
+  "LYFT"
+ ],
+ "V": [
+  "CPAY",
+  "DLO",
+  "PYPL",
+  "WEX",
+  "WISE.L",
+  "WU"
+ ],
+ "VEEV": [
+  "ORCL",
+  "PTC",
+  "CERT",
+  "CRM",
+  "DASTY",
+  "OTEX"
+ ],
+ "VFC": [
+  "NKE",
+  "AS",
+  "GOOS",
+  "KTB",
+  "UAA",
+  "AIN"
+ ],
+ "WGS": [
+  "EXAS",
+  "NTRA",
+  "CDNA",
+  "GH",
+  "GRAL",
+  "SOPH"
+ ],
+ "WIX": [
+  "ADBE",
+  "GTLB",
+  "HUBS",
+  "APPN",
+  "BIGC",
+  "IOS"
+ ],
+ "XEL": [
+  "IDA",
+  "NWE",
+  "POR",
+  "AEE",
+  "AEP",
+  "CMS"
+ ]
+}
