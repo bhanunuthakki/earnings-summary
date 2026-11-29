@@ -29,9 +29,9 @@ from dataclasses import dataclass, field
 
 from kernel import facts
 from kernel.store import KernelStore
-from kernel.thesis import Thesis
+from kernel.thesis import Rule, Thesis
 
-GATE_VERSION = "gate-v1"
+GATE_VERSION = "gate-v2"  # v2: a [t:] cite also supports numbers in its KPI label
 _CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.-]+)\]")
 _SCALE = {
     "thousand": 1e3,
@@ -56,6 +56,7 @@ _NUMBER = re.compile(
 )
 _RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
 _FORM = re.compile(r"-(?:K|Q|F)\b")
+_LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
 
 
@@ -158,8 +159,10 @@ def _ids(body: str, kind: str) -> list[int]:
     return sorted({int(i) for k, i in _CITE.findall(body) if k == kind and i.isdigit()})
 
 
-def _rule_supports(figure: Figure, threshold: float) -> bool:
-    return abs(abs(threshold) - figure.value) <= figure.tolerance + 1e-9
+def _rule_supports(figure: Figure, rule: Rule) -> bool:
+    """The rule's threshold, or a number in its KPI label (the 90 in "NPL 90d+")."""
+    values = [abs(rule.threshold), *(float(n) for n in _LABEL_NUMBER.findall(rule.kpi_name))]
+    return any(abs(value - figure.value) <= figure.tolerance + 1e-9 for value in values)
 
 
 def check(
@@ -208,7 +211,7 @@ def check(
                     and int(i) in passage_rows
                     and _passage_supports(figure, str(passage_rows[int(i)]["text"]))
                 )
-                or (kind == "t" and i in rules and _rule_supports(figure, rules[i].threshold))
+                or (kind == "t" and i in rules and _rule_supports(figure, rules[i]))
                 for kind, i in cites
             )
             if not supported:

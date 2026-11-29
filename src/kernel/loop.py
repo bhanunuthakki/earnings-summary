@@ -219,7 +219,7 @@ def write_readout(
     )
     if existing is not None:
         return ReadoutResult(ticker, period_end, "reused", int(existing["id"]))
-    if store.refused_readout(key):  # retry only when the evidence changes
+    if store.refused_readout(key, artifacts.GATE_VERSION):  # retry when evidence or gate change
         return ReadoutResult(ticker, period_end, "refused_unchanged")
     owner = thesis.get(ticker)
     asked = prompt(bundle)
@@ -246,6 +246,7 @@ def write_readout(
         "ticker": ticker,
         "period_end": period_end,
         "input_sha256": key,
+        "gate": artifacts.GATE_VERSION,
         "failures": failures,
         "body_md": body,
     }

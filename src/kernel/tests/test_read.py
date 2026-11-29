@@ -363,7 +363,8 @@ def test_gate_checks_thesis_thresholds(store: KernelStore, tmp_path: Path) -> No
                         "threshold": 35,
                         "unit": "percent",
                         "consecutive_periods": 2,
-                    }
+                    },
+                    {"rule_id": "npl_7", "kpi_name": "NPL 90d+", "threshold": 7},
                 ]
             }
         )
@@ -375,6 +376,10 @@ def test_gate_checks_thesis_thresholds(store: KernelStore, tmp_path: Path) -> No
     assert citations[0]["cite"] == "[t:margin_35]"
     failures, _ = artifacts.check(store, "The floor is 30% [t:margin_35]. Other [t:nope].", owner)
     assert sorted(f.reason for f in failures) == ["figure_not_in_cited_source", "unknown_citation"]
+    # A number in the rule's KPI label is the metric's name, not a claim.
+    assert artifacts.check(store, "NPL 90+ above 7.0% meets it [t:npl_7].", owner)[0] == []
+    failures, _ = artifacts.check(store, "NPL 90+ was 8.2% [t:npl_7].", owner)
+    assert [f.figure for f in failures] == ["8.2%"]
     assert thesis.get("missing", tmp_path) is None
 
 

@@ -320,12 +320,13 @@ class KernelStore:
             (status, ended_at, detail_json, run_id),
         )
 
-    def refused_readout(self, input_sha256: str) -> bool:
-        """True when the gate already refused a readout over exactly this input."""
+    def refused_readout(self, input_sha256: str, gate: str) -> bool:
+        """True when this gate version already refused a readout over exactly this input."""
         found = self.conn.execute(
             "SELECT 1 FROM runs WHERE job = 'readout' AND status = 'refused' "
-            "AND json_extract(detail_json, '$.input_sha256') = ? LIMIT 1",
-            (input_sha256,),
+            "AND json_extract(detail_json, '$.input_sha256') = ? "
+            "AND json_extract(detail_json, '$.gate') = ? LIMIT 1",
+            (input_sha256, gate),
         ).fetchone()
         return found is not None
 
