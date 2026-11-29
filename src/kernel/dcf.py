@@ -33,6 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
+from kernel import market
 from kernel.store import KernelStore
 
 PUBLISHER = "kernel.dcf"
@@ -97,7 +98,7 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
             seg[s] *= 1 + term + (near - term) * ((n - 1 - j) / (n - 1)) ** curve
         rev = sum(seg.values())
         margin = f["near_op_margin"] + (f["terminal_op_margin"] - f["near_op_margin"]) * min(
-            1.0, j / steps
+            1.0, j / steps if steps > 0 else 1.0
         )
         rows.append(
             {"year": j + 1, "revenue": rev, "ebit": rev * margin, "da": rev * f["da_ratio"]}
@@ -729,7 +730,6 @@ SEED_ASSUMED: Inputs = {
     "terminal_basis": "EV/EBITDA",
     "exit_multiple": 12.0,
     "terminal_growth_g": 0.025,
-    "fx_to_usd": 1.0,
 }
 _SEED_FACTS = {
     "revenue": "fin:revenue",
@@ -768,17 +768,24 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     revenue = year.get(_SEED_FACTS["revenue"])
     if revenue is None or not revenue.value:
         raise DcfError(f"{ticker}: no reported revenue for {annual[-1]}")
-    if (revenue.unit or "USD") != str(quote[0]["currency"] or "USD"):
+    reported = revenue.unit or "USD"
+    if reported != str(quote[0]["currency"] or "USD"):
         raise DcfError(f"{ticker}: reported_currency_differs_from_quote; start it from a sheet")
     rev = float(revenue.value)
-    cites: dict[str, str] = {"seg:Total company:base": revenue.cite}  # the rest are assumed
+    price_cite = f"[s:{quote[0]['id']}]"
+    cites: dict[str, str] = {"seg:Total company:base": revenue.cite, "price": price_cite}
+    fx = market.to_currency(store, 1.0, reported, "USD", on)
+    if fx is None:
+        raise DcfError(f"{ticker}: no stored {reported}USD rate to seed fx_to_usd")
+    cites["fx_to_usd"] = f"[s:{fx[1]}]" if fx[1] is not None else revenue.cite  # its unit
 
-    def ratio(name: str, key: str, default: float, lo: float, hi: float) -> float:
+    def outflow(name: str, key: str, default: float) -> float:
+        """A cost as a share of revenue (capex is reported negative, so the size is used)."""
         fact = year.get(_SEED_FACTS[name])
         if fact is None or fact.value is None:
             return default
         cites[key] = fact.cite
-        return min(hi, max(lo, abs(float(fact.value)) / rev))
+        return min(1.0, abs(float(fact.value)) / rev)
 
     before = prior.get(_SEED_FACTS["revenue"])
     if before is not None and before.value:
@@ -786,7 +793,17 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         cites["seg:Total company:near"] = f"{revenue.cite} {before.cite}"
     else:
         growth = 0.05
-    margin = ratio("operating_income", "near_op_margin", 0.15, -0.5, 0.8)
+    # The engine subtracts stock compensation itself, so the margin excludes it (legacy
+    # redesign contract): GAAP operating income plus stock compensation, signed.
+    op, sbc_fact = year.get(_SEED_FACTS["operating_income"]), year.get(_SEED_FACTS["sbc"])
+    sbc = outflow("sbc", "near_sbc_pct", 0.0)
+    if op is not None and op.value is not None:
+        margin = min(0.8, max(-0.5, float(op.value) / rev + sbc))
+        cites["near_op_margin"] = " ".join(
+            [op.cite, *([sbc_fact.cite] if sbc_fact is not None and sbc else [])]
+        )
+    else:
+        margin = 0.15
     tax, pretax = year.get(_SEED_FACTS["tax"]), year.get(_SEED_FACTS["pretax"])
     if tax and pretax and tax.value is not None and pretax.value and float(pretax.value) > 0:
         tax_rate = min(0.35, max(0.0, float(tax.value) / float(pretax.value)))
@@ -797,20 +814,15 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     if shares is None or not shares.value:
         raise DcfError(f"{ticker}: no reported diluted shares for {annual[-1]}")
     cites["diluted_shares_m"] = shares.cite
-    latest_end = annual[-1]
+    sheet = [f for f in plain if f.metric_key in sum(_BALANCE.values(), ())]
+    latest_end = max([annual[-1], *(f.period_end for f in sheet)])  # one balance-sheet date
     balance: dict[str, float] = {}
     for key, metrics in _BALANCE.items():
-        hits = [
-            max((f for f in plain if f.metric_key == m), key=lambda f: f.period_end, default=None)
-            for m in metrics
-        ]
-        used = [f for f in hits if f is not None and f.period_end >= annual[-1]]
+        used = [f for f in sheet if f.metric_key in metrics and f.period_end == latest_end]
         balance[key] = sum(float(f.value or 0) for f in used) / 1e6
-        latest_end = max([latest_end, *(f.period_end for f in used)])
         if used:
             cites[key] = " ".join(f.cite for f in used)
-    capex = ratio("capex", "capex_y1_m", 0.04, 0.0, 1.0) * rev * (1 + growth) / 1e6
-    sbc = ratio("sbc", "near_sbc_pct", 0.0, 0.0, 0.5)
+    capex = outflow("capex", "capex_y1_m", 0.04) * rev * (1 + growth) / 1e6
     inputs: Inputs = {
         **SEED_ASSUMED,
         "seg:Total company:base": rev / 1e6,
@@ -818,12 +830,13 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         "near_op_margin": margin,
         "terminal_op_margin": margin,
         "tax_rate": tax_rate,
-        "da_ratio": ratio("da", "da_ratio", 0.04, 0.0, 1.0),
+        "da_ratio": outflow("da", "da_ratio", 0.04),
         "capex_y1_m": capex,
         "near_sbc_pct": sbc,
         "terminal_sbc_pct": sbc,
         "diluted_shares_m": float(shares.value) / 1e6,
         "price": float(quote[0]["value"]),
+        "fx_to_usd": fx[0],
         **balance,
     }
     source = {
@@ -834,7 +847,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         "assumed": sorted(k for k in inputs if k not in cites),
         "inputs_as_of": on,
     }
-    return inputs, {"source": source, "price_cite": f"[s:{quote[0]['id']}]"}
+    return inputs, {"source": source, "price_cite": price_cite}
 
 
 def new(
