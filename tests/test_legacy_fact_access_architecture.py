@@ -16,6 +16,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_ROOTS = (ROOT / "src", ROOT / "execution")
+# The kernel (src/kernel) is independent of legacy and enforces its own SQL boundary
+# in src/kernel/tests; these legacy scanners skip it.
+KERNEL = ROOT / "src" / "kernel"
 
 _DIRECT_MUTATION = re.compile(
     r"\b(?:INSERT(?:\s+OR\s+\w+)?\s+INTO|UPDATE|DELETE\s+FROM)"
@@ -329,7 +332,7 @@ def _matching_files(pattern: re.Pattern[str]) -> set[str]:
         path.relative_to(ROOT).as_posix()
         for production_root in PRODUCTION_ROOTS
         for path in production_root.rglob("*.py")
-        if pattern.search(path.read_text(encoding="utf-8"))
+        if not path.is_relative_to(KERNEL) and pattern.search(path.read_text(encoding="utf-8"))
     }
 
 
@@ -337,6 +340,8 @@ def _dynamic_legacy_mutation_files() -> set[str]:
     result: set[str] = set()
     for production_root in PRODUCTION_ROOTS:
         for path in production_root.rglob("*.py"):
+            if path.is_relative_to(KERNEL):
+                continue
             text = path.read_text(encoding="utf-8")
             if _DYNAMIC_MUTATION.search(text) and "financial_facts" in text and "kpi_facts" in text:
                 result.add(path.relative_to(ROOT).as_posix())
@@ -454,6 +459,7 @@ def test_no_new_legacy_fact_readers_before_canonical_cutover() -> None:
         path.relative_to(ROOT).as_posix()
         for production_root in PRODUCTION_ROOTS
         for path in production_root.rglob("*.py")
+        if not path.is_relative_to(KERNEL)
         for _ in range(_legacy_read_count(path))
     )
     assert dict(actual) == AUDITED_LEGACY_FACT_READS

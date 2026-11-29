@@ -13,6 +13,22 @@ and better UI families within authorized work while distinguishing reported fact
 analyst inference. Production authority, financial lineage and publication permissions remain fixed
 unless the owner explicitly changes them.
 
+## Kernel rebuild and legacy freeze (owner-approved 2026-11-29)
+
+The application is being rebuilt as a small kernel in `src/kernel/`: one append-only fact
+table, about 20 tables, and typed tools that skills call. The kernel is built beside the
+legacy system and acquires its own sources (SEC filings and issuer documents). It runs
+in shadow through the Q4 2026 earnings season. Then it takes over, and legacy code is deleted
+directory by directory.
+
+- Freeze: do not add tables, seals, receipts, ledgers, directives, CI gates or governance
+  checks to the legacy system. Change legacy code only to fix live breakage that keeps the
+  earnings loop running.
+- New capability goes into `src/kernel/` or into a skill over kernel tools.
+- Only `src/kernel/store.py` runs SQL against the kernel database.
+  `src/kernel/legacy_sync.py` reads recent legacy transcripts read-only. Kernel facts are never
+  updated in place or deleted. A correction is a superseding row.
+
 ## Investing task routing
 
 Use [earnings-summary-investing](src/advisor/skills/earnings-summary-investing/SKILL.md)
@@ -29,9 +45,12 @@ The production database authority is configured outside this repository; the can
 owns production dashboard and tracker state. The implicit checkout-default `data/portfolio.db` is
 what “checkout-local database” means here: a checkout-local database is never a live, fallback, replica, or roster authority
 and must not exist. Explicit disposable migrated tests and approved provenance-bearing `.tmp/` snapshot
-restores are separate authorized artifacts, never silently inferred production state. Before live
-access, restoration, listener repair or resource handoff, read `directives/agent_host_operations.md`
-for exact private-origin, loopback-only, resource-ownership and recovery requirements.
+restores are separate authorized artifacts, never silently inferred production state. For read-only host
+inspection (revisions, services, health, scheduled tasks, read-only SQL, logs, processes) run
+`python -m kernel.host <action>`; it needs no approval and replaces hand-written `ssh`. Before a
+host write, restoration, listener repair or resource handoff, read
+`directives/agent_host_operations.md` for exact private-origin, loopback-only, resource-ownership
+and recovery requirements.
 
 ## Financial-data contract
 

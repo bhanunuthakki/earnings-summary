@@ -1,0 +1,166 @@
+"""Shadow re-sync: recent legacy transcripts into a kernel database, read-only on legacy.
+
+Releases come from SEC filings (``acquire.sec_filings``). Legacy supplies only the
+transcripts it has found. An issuer transcript URL is returned for the kernel to fetch
+itself; text that legacy holds only from an aggregator page is copied with its turns.
+"""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from kernel.store import KernelStore
+
+FETCH_KINDS = frozenset({"ir_transcript", "earnings_call_transcript"})
+# Hosts that serve a page, not the document: the text is copied from legacy instead.
+AGGREGATOR_HOSTS = ("google.com", "roic.ai")
+
+
+@dataclass
+class SyncReport:
+    issuers: int = 0
+    to_fetch: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    copied_documents: int = 0
+    copied_passages: int = 0
+
+
+def open_legacy_read_only(path: Path) -> sqlite3.Connection:
+    """``mode=ro`` with a busy timeout: never writes, checkpoints or creates the file."""
+    conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=30)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA query_only = 1")
+    return conn
+
+
+def _text(value: Any) -> str | None:
+    text = str(value).strip() if value is not None else ""
+    return text or None
+
+
+def _iso(value: Any) -> str | None:
+    """Legacy periods mix ``2026-06-30``, ``2026-06-30 00:00:00`` and ``...T00:00:00``."""
+    text = _text(value)
+    return text[:10] if text and len(text) >= 10 and text[4] == "-" else text
+
+
+def _fetchable(url: str | None) -> bool:
+    return (
+        bool(url)
+        and str(url).startswith("http")
+        and not any(h in str(url) for h in AGGREGATOR_HOSTS)
+    )
+
+
+def _turns(conn: sqlite3.Connection, document_id: int) -> list[dict[str, Any]]:
+    """Current transcript turns of one legacy document, one passage each, speaker as spoken."""
+    rows = conn.execute(
+        "SELECT segment.id, segment.seq, segment.speaker, segment.speaker_role, "
+        "segment.time_code_start, segment.time_code_end, segment.text, "
+        "transcript.id AS transcript_id "
+        "FROM transcript_segments AS segment "
+        "JOIN transcripts AS transcript ON transcript.id = segment.transcript_id "
+        "WHERE transcript.document_id = ? AND transcript.is_current "
+        "ORDER BY segment.id",
+        (document_id,),
+    )
+    return [
+        {
+            "kind": "transcript_turn",
+            "locator_json": json.dumps(
+                {
+                    "transcript_id": int(row["transcript_id"]),
+                    "seq": row["seq"],
+                    "speaker_role": row["speaker_role"],
+                    "time_start": row["time_code_start"],
+                    "time_end": row["time_code_end"],
+                    "current": True,
+                },
+                sort_keys=True,
+            ),
+            "speaker": row["speaker"],
+            "text": str(row["text"]),
+            "cells_json": None,
+            "legacy_ref": f"transcript_segments:{int(row['id'])}",
+        }
+        for row in rows
+        if _text(row["text"])
+    ]
+
+
+def sync_recent(legacy_db: Path, store: KernelStore, *, since: str) -> SyncReport:
+    """Register active portfolio issuers and bring in their transcripts since ``since``.
+
+    A transcript copied from legacy is keyed by ``legacy_ref``, so a re-sync never
+    duplicates it. Runs inside the caller's transaction.
+    """
+    conn = open_legacy_read_only(legacy_db)
+    report = SyncReport()
+    try:
+        tickers = sorted(
+            {
+                str(ticker).strip().upper()
+                for (ticker,) in conn.execute(
+                    "SELECT ticker FROM tracked_companies "
+                    "WHERE list_type = 'portfolio' AND archived_at IS NULL"
+                )
+                if _text(ticker)
+            }
+        )
+        for ticker in tickers:
+            store.ensure_issuer(ticker, list_type="portfolio")
+        report.issuers = len(tickers)
+        marks = ", ".join("?" for _ in tickers)
+        documents = conn.execute(
+            f"SELECT * FROM documents WHERE upper(ticker) IN ({marks}) "  # nosec B608
+            "AND substr(period_end, 1, 10) >= ? ORDER BY id",
+            (*tickers, since),
+        ).fetchall()
+        for doc in documents:
+            kind, url = _text(doc["doc_type"]), _text(doc["source_url"])
+            ticker = str(doc["ticker"]).upper()
+            if kind not in FETCH_KINDS:
+                continue
+            if _fetchable(url):
+                if store.document_by_url(url or "") is None:
+                    report.to_fetch.append(
+                        {
+                            "ticker": ticker,
+                            "url": url,
+                            "kind": kind,
+                            "period_end": _iso(doc["period_end"]),
+                        }
+                    )
+                continue
+            legacy_ref = f"documents:{int(doc['id'])}"
+            if store.document_by_legacy_ref(legacy_ref) is not None:
+                continue
+            turns = _turns(conn, int(doc["id"]))
+            if not turns:
+                continue  # nothing to copy yet; a later sync picks it up
+            document_id = store.insert_one(
+                "documents",
+                {
+                    "issuer_id": store.ensure_issuer(ticker),
+                    "source": doc["source_type"],
+                    "kind": kind,
+                    "period_end": _iso(doc["period_end"]),
+                    "url": url,
+                    "fetched_at": _text(doc["fetched_at"]),
+                    "fetch_status": doc["fetch_status"],
+                    "sha256": doc["sha256"],
+                    "byte_size": doc["raw_bytes_size"],
+                    "quality_tier": doc["source_quality_tier"],
+                    "legacy_ref": legacy_ref,
+                },
+            )
+            store.insert_rows("passages", [{**t, "document_id": document_id} for t in turns])
+            store.index_passages(document_id)
+            report.copied_documents += 1
+            report.copied_passages += len(turns)
+    finally:
+        conn.close()
+    return report

@@ -42,9 +42,11 @@ Read the canonical roster for portfolio and evaluation membership and levels.
 Do not infer the roster from thesis files, a static ticker list or a prior brief.
 For allocation, use the full account book through `next-dollar-allocation`.
 
-Before live access, follow `directives/agent_host_operations.md` and the machine
-operations procedure. Resolve the configured host and database. Use an explicit
-approved database path for database commands. A development checkout is not a
+Read live host state with `python -m kernel.host <action>` (`status`, `tasks`,
+`sql`, `ls`, `read`, `procs`); it is read-only and uses the configured host and
+database. Before a host write, follow `directives/agent_host_operations.md` and the
+machine operations procedure. Use an explicit approved database path for local
+database commands. A development checkout is not a
 live database, fallback host or place for duplicate background services.
 
 ## Establish the evidence

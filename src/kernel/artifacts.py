@@ -1,0 +1,316 @@
+"""``artifact.save``: the verification gate every generated artifact passes through.
+
+Rules (spec P2, with one tightening):
+
+- Every number in the body sits in a sentence that carries a cite token: ``[f:<fact id>]``
+  for an admitted fact (derived facts included), ``[p:<passage id>]`` for source text, or
+  ``[t:<rule id>]`` for a threshold in the owner's thesis file.
+- The number must match a cited object. A fact matches when its value equals the number
+  at the number's shown precision (``64.6 billion`` covers 64.55-64.65 billion). A
+  passage matches when the same number appears in its text.
+- Tightening: an ``Inference:`` label marks a claim as the analyst's, but a number inside
+  it still needs a citation. Every figure comes from ``facts.get`` or ``calc.*``.
+
+Years, quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
+tokens are not figures.
+A refused save returns every failure, so the writer can fix them all in one revision.
+Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+import sqlite3
+from collections.abc import Iterator, Sequence
+from dataclasses import dataclass, field
+
+from kernel import facts
+from kernel.store import KernelStore
+from kernel.thesis import Rule, Thesis
+
+GATE_VERSION = "gate-v2"  # v2: a [t:] cite also supports numbers in its KPI label
+_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.-]+)\]")
+_SCALE = {
+    "thousand": 1e3,
+    "k": 1e3,
+    "million": 1e6,
+    "mn": 1e6,
+    "m": 1e6,
+    "billion": 1e9,
+    "bn": 1e9,
+    "b": 1e9,
+    "trillion": 1e12,
+    "tn": 1e12,
+}
+_UNIT = (
+    r"%|percent|percentage points?|pp|bps|basis points|x|"
+    r"thousand|million|billion|trillion|mn|bn|tn|[kmb](?![a-z])"
+)
+_NUMBER = re.compile(
+    r"(?<![\w.:\[])(?P<currency>[$€£])?(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
+    rf"(?:\s?(?P<unit>{_UNIT}))?(?![\w])",
+    re.IGNORECASE,
+)
+_RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
+_FORM = re.compile(r"-(?:K|Q|F)\b")
+_LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
+
+
+@dataclass(frozen=True)
+class Figure:
+    text: str
+    value: float
+    tolerance: float
+    scale: float
+    percent_like: bool
+
+
+@dataclass(frozen=True)
+class GateFailure:
+    figure: str
+    sentence: str
+    reason: str
+
+
+@dataclass
+class SaveResult:
+    saved: bool
+    artifact_id: int | None = None
+    reused: bool = False
+    failures: list[GateFailure] = field(default_factory=list[GateFailure])
+    citations: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
+
+def _figure(match: re.Match[str], unit_override: str | None = None) -> Figure:
+    digits = match.group("int").replace(",", "")
+    decimals = match.group("dec") or ""
+    unit = (unit_override or match.group("unit") or "").lower()
+    scale = _SCALE.get(unit, 1.0)
+    value = float(f"{digits}.{decimals}" if decimals else digits)
+    tolerance = 0.5 * 10 ** (-len(decimals))
+    return Figure(
+        text=match.group(0).strip(),
+        value=value * scale,
+        tolerance=tolerance * scale,
+        scale=scale,
+        percent_like=unit
+        in {"%", "percent", "pp", "percentage point", "percentage points", "bps", "basis points"},
+    )
+
+
+def _is_year(match: re.Match[str]) -> bool:
+    return (
+        not match.group("currency")
+        and not match.group("unit")
+        and not match.group("dec")
+        and len(match.group("int")) == 4
+        and match.group("int")[:2] in {"19", "20"}
+    )
+
+
+def figures(sentence: str) -> Iterator[Figure]:
+    """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
+    text = _CITE.sub(" ", sentence)
+    matches = [
+        m
+        for m in _NUMBER.finditer(text)
+        if not _is_year(m) and not _FORM.match(text, m.end())  # "10-K", "20-F" are names
+    ]
+    for index, match in enumerate(matches):
+        unit = match.group("unit")
+        if unit is None and index + 1 < len(matches):
+            following = matches[index + 1]
+            if _RANGE_JOIN.match(text[match.end() : following.start()]) and following.group("unit"):
+                unit = following.group("unit")
+        yield _figure(match, unit)
+
+
+def _sentences(body: str) -> list[str]:
+    return [part.strip() for part in _SENTENCE.split(body) if part and part.strip()]
+
+
+def _fact_supports(figure: Figure, row: sqlite3.Row) -> bool:
+    value = row["value"]
+    if value is None:
+        return False
+    candidates = [abs(float(value))]
+    if figure.percent_like and abs(float(value)) <= 1.5:
+        candidates.append(abs(float(value)) * 100.0)  # a fraction shown as a percent
+    if figure.scale == 1.0 and not figure.percent_like:
+        # "$64.6 billion" and "$64,601 million" both match 64,601,000,000; a bare number
+        # may be the value in thousands, millions or billions.
+        candidates += [abs(float(value)) / scale for scale in (1e3, 1e6, 1e9)]
+    return any(abs(candidate - figure.value) <= figure.tolerance + 1e-9 for candidate in candidates)
+
+
+def _passage_supports(figure: Figure, text: str) -> bool:
+    for sentence in _sentences(text) or [text]:
+        for found in figures(sentence):
+            if abs(found.value - figure.value) <= max(figure.tolerance, found.tolerance) + 1e-9:
+                return True
+    return False
+
+
+def _ids(body: str, kind: str) -> list[int]:
+    return sorted({int(i) for k, i in _CITE.findall(body) if k == kind and i.isdigit()})
+
+
+def _rule_supports(figure: Figure, rule: Rule) -> bool:
+    """The rule's threshold, or a number in its KPI label (the 90 in "NPL 90d+")."""
+    values = [abs(rule.threshold), *(float(n) for n in _LABEL_NUMBER.findall(rule.kpi_name))]
+    return any(abs(value - figure.value) <= figure.tolerance + 1e-9 for value in values)
+
+
+def check(
+    store: KernelStore, body: str, thesis: Thesis | None = None
+) -> tuple[list[GateFailure], list[dict[str, object]]]:
+    """Verify every figure in ``body``. Returns failures and the frozen citation list."""
+    fact_ids = _ids(body, "f")
+    passage_ids = _ids(body, "p")
+    rules = thesis.rules if thesis is not None else {}
+    rule_ids = sorted({i for k, i in _CITE.findall(body) if k == "t"})
+    fact_rows = {int(row["id"]): row for row in store.facts_by_id(fact_ids)}
+    passage_rows = {int(row["id"]): row for row in store.passages(ids=passage_ids)}
+    failures: list[GateFailure] = []
+    for fact_id in fact_ids:
+        row = fact_rows.get(fact_id)
+        if row is None:
+            failures.append(GateFailure(f"[f:{fact_id}]", "", "unknown_citation"))
+        elif row["status"] != "admitted":
+            failures.append(GateFailure(f"[f:{fact_id}]", "", f"citation_{row['status']}"))
+    for passage_id in passage_ids:
+        if passage_id not in passage_rows:
+            failures.append(GateFailure(f"[p:{passage_id}]", "", "unknown_citation"))
+    for rule_id in rule_ids:
+        if rule_id not in rules:
+            failures.append(GateFailure(f"[t:{rule_id}]", "", "unknown_citation"))
+    for kind, i in _CITE.findall(body):
+        if kind in {"f", "p"} and not i.isdigit():
+            failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
+    for sentence in _sentences(body):
+        cites = _CITE.findall(sentence)
+        for figure in figures(sentence):
+            if not cites:
+                failures.append(GateFailure(figure.text, sentence, "uncited_figure"))
+                continue
+            supported = any(
+                (
+                    kind == "f"
+                    and i.isdigit()
+                    and int(i) in fact_rows
+                    and fact_rows[int(i)]["status"] == "admitted"
+                    and _fact_supports(figure, fact_rows[int(i)])
+                )
+                or (
+                    kind == "p"
+                    and i.isdigit()
+                    and int(i) in passage_rows
+                    and _passage_supports(figure, str(passage_rows[int(i)]["text"]))
+                )
+                or (kind == "t" and i in rules and _rule_supports(figure, rules[i]))
+                for kind, i in cites
+            )
+            if not supported:
+                failures.append(GateFailure(figure.text, sentence, "figure_not_in_cited_source"))
+    fact_citations: list[dict[str, object]] = [
+        {
+            "cite": f"[f:{i}]",
+            "metric_key": row["metric_key"],
+            "period_end": facts.iso_date(row["period_end"]),
+            "value": row["value"],
+            "unit": row["unit"],
+            "status": row["status"],
+        }
+        for i, row in sorted(fact_rows.items())
+    ]
+    passage_citations: list[dict[str, object]] = [
+        {
+            "cite": f"[p:{i}]",
+            "document_id": row["document_id"],
+            "speaker": row["speaker"],
+            "text_sha256": hashlib.sha256(str(row["text"]).encode()).hexdigest(),
+        }
+        for i, row in sorted(passage_rows.items())
+    ]
+    rule_citations: list[dict[str, object]] = [
+        {
+            "cite": f"[t:{i}]",
+            "threshold": rules[i].threshold,
+            "unit": rules[i].unit,
+            "thesis_sha256": thesis.sha256 if thesis is not None else None,
+        }
+        for i in rule_ids
+        if i in rules
+    ]
+    return failures, fact_citations + passage_citations + rule_citations
+
+
+def save(
+    store: KernelStore,
+    *,
+    kind: str,
+    ticker: str,
+    period_end: str,
+    body_md: str,
+    input_sha256: str,
+    model: str | None = None,
+    prompt_version: str | None = None,
+    thesis: Thesis | None = None,
+) -> SaveResult:
+    """Gate and store an artifact. Nothing is written when any figure fails."""
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])
+    existing = store.artifact(
+        kind=kind, issuer_id=issuer_id, period_end=period_end, input_sha256=input_sha256
+    )
+    if existing is not None and existing["body_md"] == body_md:
+        return SaveResult(
+            True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
+        )
+    failures, citations = check(store, body_md, thesis)
+    if failures:
+        return SaveResult(False, failures=failures, citations=citations)
+    previous = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period_end)
+    own_transaction = not store.in_transaction
+    if own_transaction:
+        store.begin()
+    store.insert_rows(
+        "artifacts",
+        [
+            {
+                "issuer_id": issuer_id,
+                "kind": kind,
+                "period_end": period_end,
+                "body_md": body_md,
+                "citations_json": json.dumps(citations, sort_keys=True),
+                "input_sha256": input_sha256,
+                "policy_version": facts.POLICY_VERSION,
+                "model": model,
+                "prompt_version": prompt_version,
+                "verification": GATE_VERSION,
+                "created_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+                "supersedes_id": int(previous["id"]) if previous is not None else None,
+                "legacy_ref": None,
+            }
+        ],
+    )
+    if own_transaction:
+        store.commit()
+    saved = store.artifact(
+        kind=kind, issuer_id=issuer_id, period_end=period_end, input_sha256=input_sha256
+    )
+    return SaveResult(True, int(saved["id"]) if saved is not None else None, citations=citations)
+
+
+def input_hash(parts: Sequence[str]) -> str:
+    """Stable hash of the evidence a writer used, for idempotent saves."""
+    digest = hashlib.sha256()
+    for part in parts:
+        digest.update(part.encode())
+        digest.update(b"\0")
+    return digest.hexdigest()

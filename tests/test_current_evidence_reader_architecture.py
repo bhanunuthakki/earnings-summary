@@ -9,6 +9,9 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
 PRODUCTION_ROOTS = (PROJECT_ROOT / "src", PROJECT_ROOT / "execution")
+# The kernel (src/kernel) is independent of legacy and enforces its own SQL boundary
+# in src/kernel/tests; these legacy scanners skip it.
+KERNEL = PROJECT_ROOT / "src" / "kernel"
 _RAW_RELATION = re.compile(r"\b(?:FROM|JOIN)\s+(?:transcripts|filing_sections)\b", re.IGNORECASE)
 
 # This exact inventory is migration debt, not an approved extension surface.
@@ -57,6 +60,7 @@ def test_current_evidence_readers_use_the_selection_boundary() -> None:
         path.relative_to(PROJECT_ROOT).as_posix()
         for root in PRODUCTION_ROOTS
         for path in root.rglob("*.py")
+        if not path.is_relative_to(KERNEL)
         for _ in range(_raw_relation_reads(path))
     )
     assert dict(actual) == AUDITED_RAW_RELATION_READS
