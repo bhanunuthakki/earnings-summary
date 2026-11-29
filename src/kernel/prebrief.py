@@ -24,7 +24,7 @@ from kernel import artifacts, ask, commitments, loop, passages, thesis
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@2"
+PROMPT_VERSION = "kernel-prebrief@3"
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
