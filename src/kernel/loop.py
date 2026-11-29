@@ -513,11 +513,12 @@ def prebrief_step(
 
 
 def covered(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[str]:
-    """Holdings, then evaluation names with a thesis file: the names the loop reads."""
+    """Holdings, then kernel evaluation-list names with a thesis file: the names the loop
+    reads. A thesis file alone does not add a name (an owner decision is pending)."""
     held = store.portfolio_tickers()
     watched = {
         str(row["ticker"])
-        for row in roster.owner_list(store, "evaluation", root)
+        for row in store.owner_list("evaluation")
         if (root / f"{issuers.thesis_file(str(row['ticker']))}.json").is_file()
     }
     return held + sorted(watched - set(held))

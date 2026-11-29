@@ -272,7 +272,7 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
 
     root = tmp_path / "holdings"
     root.mkdir()
-    (root / "BETA.json").write_text('{"_status": "evaluation"}')  # thesis-file evaluation name
+    (root / "BETA.json").write_text('{"_status": "evaluation"}')  # a thesis file alone: not read
     (root / "GAMA.json").write_text("{}")
     store = KernelStore.create(tmp_path / "k.db")
     _portfolio(store)
@@ -296,11 +296,10 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
         },
     )
     store.commit()
-    assert loop.covered(store, root) == ["ACME", "BETA", "GAMA", "GOOGL"]
+    assert loop.covered(store, root) == ["ACME", "GAMA", "GOOGL"]
     assert loop.uncovered(store, root) == ["META"]
     assert {r["ticker"] for r in loop.coverage(store, since="2026-06-30", root=root)} == {
         "ACME",
-        "BETA",
         "GAMA",
         "GOOGL",
     }
