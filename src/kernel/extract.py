@@ -11,6 +11,9 @@ Two extractors, chosen by document kind:
   characters at sentence ends.
 - Any other issuer PDF or HTML (press release, shareholder letter, slides): page text in
   the same passage size, located by page.
+- An earnings release (SEC 8-K/6-K exhibit or issuer press release) also gets one ``table``
+  passage per table, with ``cells_json``, and reported facts for the rows that
+  ``release_lines.json`` maps (``kernel.release``). Its page text leaves those tables out.
 
 Coverage records acquisition and extraction as separate statuses.
 """
@@ -23,10 +26,11 @@ import json
 import re
 from collections.abc import Iterator
 from dataclasses import dataclass
+from html import unescape
 from importlib import resources
-from pathlib import Path
 from typing import Any, cast
 
+from kernel import release, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
@@ -35,6 +39,8 @@ TEXT_EXTRACTOR = "kernel.extract.page_text"
 EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
+RELEASE_KINDS = {"sec_earnings_filing", "ir_press_release"}
+_TABLE_BLOCK = re.compile(r"(?is)<table\b.*?</table>")
 _UNITS = {"monetary": None, "per_share": "/shares", "shares": "shares"}
 _QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
 
@@ -425,16 +431,23 @@ def transcript_rows(text: str, *, document_id: int) -> list[dict[str, Any]]:
     return rows
 
 
-def page_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
-    """Any other issuer PDF or HTML (press release, letter, slides): text by page."""
+def _pages(content: bytes, *, drop_tables: bool = False) -> list[str]:
     if content[:5] == b"%PDF-":
         from pypdf import PdfReader
 
-        pages = [page.extract_text() or "" for page in PdfReader(io.BytesIO(content)).pages]
-    else:
-        html = content.decode("utf-8", "replace")
-        html = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", html)
-        pages = [re.sub(r"<[^>]+>", " ", html)]
+        return [page.extract_text() or "" for page in PdfReader(io.BytesIO(content)).pages]
+    html = content.decode("utf-8", "replace")
+    html = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", html)
+    if drop_tables:  # a figure table becomes its own passage; layout tables stay as text
+        html = _TABLE_BLOCK.sub(lambda m: " " if tables.parse(m.group(0)) else m.group(0), html)
+    return [unescape(re.sub(r"<[^>]+>", " ", html))]
+
+
+def page_rows(
+    content: bytes, *, document_id: int, drop_tables: bool = False
+) -> list[dict[str, Any]]:
+    """Any other issuer PDF or HTML (press release, letter, slides): text by page."""
+    pages = _pages(content, drop_tables=drop_tables)
     rows: list[dict[str, Any]] = []
     for number, text in enumerate(pages, start=1):
         body = re.sub(r"\s+", " ", text).strip()
@@ -459,6 +472,76 @@ def page_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
     return rows
 
 
+# ------------------------------------------------------------------ releases
+
+
+def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
+    """Page text, one passage per table, and the mapped reported facts."""
+    document_id, issuer_id = int(doc["id"]), int(doc["issuer_id"])
+    fye_month = store.fiscal_year_end_month(issuer_id)
+    if content[:5] == b"%PDF-":
+        found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
+        pages = page_rows(content, document_id=document_id)
+    else:
+        found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
+        pages = page_rows(content, document_id=document_id, drop_tables=True)
+    page_ids = [store.insert_one("passages", row) for row in pages]
+    table_ids = [
+        store.insert_one(
+            "passages",
+            {
+                "document_id": document_id,
+                "kind": "table",
+                "locator_json": json.dumps(
+                    {
+                        "table": table.index,
+                        "source": table.source,
+                        "current": True,
+                        "extractor": f"{release.EXTRACTOR}@{release.EXTRACTOR_VERSION}",
+                    },
+                    sort_keys=True,
+                ),
+                "speaker": None,
+                "text": table.text(),
+                "cells_json": json.dumps(table.cells_json(), sort_keys=True),
+            },
+        )
+        for table in found
+    ]
+    ticker = store.ticker(issuer_id)
+    captured_at = str(doc["fetched_at"])
+    rows = release.facts_from_tables(
+        found,
+        table_ids,
+        ticker=ticker,
+        issuer_id=issuer_id,
+        document_id=document_id,
+        captured_at=captured_at,
+        fye_month=fye_month,
+    )
+    if doc["period_end"]:
+        rows += release.facts_from_prose(
+            [(pid, str(row["text"])) for pid, row in zip(page_ids, pages, strict=True)],
+            ticker=ticker,
+            issuer_id=issuer_id,
+            document_id=document_id,
+            captured_at=captured_at,
+            period_end=str(doc["period_end"])[:10],
+            fye_month=fye_month,
+        )
+    store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
+    store.insert_rows("facts", rows)
+    derived = release.derive_quarters(store, issuer_id, fye_month)
+    passages = len(page_ids) + len(table_ids)
+    return Extracted(
+        document_id,
+        "extracted" if passages else "failed",
+        facts=len(rows) + derived,
+        passages=passages,
+        reason=None if passages else "no_text",
+    )
+
+
 # ------------------------------------------------------------------ the tool
 
 
@@ -470,7 +553,10 @@ def document(store: KernelStore, document_id: int) -> Extracted:
     doc = rows[0]
     if store.document_has_content(document_id):
         return Extracted(document_id, "reused")
-    content = Path(str(doc["blob_path"])).read_bytes()
+    blob = store.blob(str(doc["sha256"]))
+    if not doc["sha256"] or not blob.is_file():
+        return Extracted(document_id, "failed", reason="no_source_bytes")
+    content = blob.read_bytes()
     own = not store.in_transaction
     if own:
         store.begin()
@@ -508,6 +594,10 @@ def document(store: KernelStore, document_id: int) -> Extracted:
             passages=len(passages),
             reason=None if passages else "no_text",
         )
+    elif doc["kind"] in RELEASE_KINDS and (
+        content[:5] == b"%PDF-" or b"<html" in content[:2000].lower()
+    ):
+        result = _release(store, doc, content)
     elif content[:5] == b"%PDF-" or b"<html" in content[:2000].lower():
         passages = page_rows(content, document_id=document_id)
         store.insert_rows("passages", passages)

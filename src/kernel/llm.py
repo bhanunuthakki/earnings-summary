@@ -108,6 +108,26 @@ def api_key() -> str | None:
     return None
 
 
+def signed_in() -> bool:
+    """``claude auth status``: true when the CLI holds a sign-in. No model call, no cost."""
+    binary = shutil.which("claude")
+    if binary is None:
+        return False
+    try:
+        run = subprocess.run(
+            [binary, "auth", "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            env=_env(),
+            check=False,
+        )
+        payload: object = json.loads(run.stdout)
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        return False
+    return isinstance(payload, dict) and cast("dict[str, Any]", payload).get("loggedIn") is True
+
+
 def _reason(text: str, default: str) -> str:
     low = text.lower()
     if any(p in low for p in _QUOTA):

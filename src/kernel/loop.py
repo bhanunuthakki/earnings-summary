@@ -31,7 +31,7 @@ from kernel import acquire, artifacts, calc, extract, facts, legacy_sync, passag
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@1"
+PROMPT_VERSION = "kernel-loop-readout@4"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -146,24 +146,50 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
                 }
             )
     owner = thesis.get(ticker)
-    rule_list: list[thesis.Rule] = list(owner.rules.values()) if owner else []
-    rules = [
-        {
-            "cite": f"[t:{r.rule_id}]",
-            "kpi": r.kpi_name,
-            "comparator": r.comparator,
-            "threshold": r.threshold,
-            "unit": r.unit,
-            "periods": r.consecutive_periods,
+    verdicts = {v.rule_id: v for v in thesis.check(store, ticker, period_end, owner)}
+    rules: list[dict[str, Any]] = []
+    owned: list[thesis.Rule] = list(owner.rules.values()) if owner else []
+
+    def judged(verdict: thesis.Verdict) -> dict[str, Any]:
+        return {
+            "cite": f"[t:{verdict.rule_id}]",
+            "verdict": verdict.status,
+            "reason": verdict.reason,
+            "note": verdict.note,
+            "quarters": [
+                {
+                    "cite": f"[f:{fact_id}]",
+                    "period_end": end,
+                    "period_type": kind,
+                    "value": round(value, 4),
+                    "unit": verdict.unit,
+                }
+                for end, kind, value, fact_id in verdict.quarters
+            ],
         }
-        for r in rule_list
-    ]
+
+    for rule in owned:
+        entry: dict[str, Any] = {
+            "kpi": rule.kpi_name,
+            "soft": rule.soft,
+            "comparator": rule.comparator,
+            "threshold": rule.threshold,
+            "unit": rule.unit,
+            "periods": rule.consecutive_periods,
+            **judged(verdicts[rule.rule_id]),
+        }
+        excluded = verdicts.get(rule.rule_id + thesis.EX_ITEMS_BASIS)
+        if excluded is not None:  # the owner wants both bases stated
+            entry["excluding_one_time_items"] = judged(excluded)
+        rules.append(entry)
+    case = [judged(v) for v in verdicts.values() if v.rule_id.startswith(thesis.CASE)]
     return {
         "ticker": ticker,
         "period_end": period_end,
         "facts": rows,
         "passages": texts,
         "rules": rules,
+        "case": case,
         "sources": sources,
         "thesis_sha256": owner.sha256 if owner else None,
     }
@@ -178,8 +204,11 @@ def prompt(bundle: dict[str, Any]) -> str:
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
         "the cite tokens in that JSON. Every number must sit in a sentence with a cite whose "
-        "value matches it at the precision you show. A rule you cannot judge from this "
-        "evidence is 'cannot be judged here'. Return only the Markdown body.\n\n"
+        "value matches it at the precision you show. Each rule carries the verdict code already "
+        "judged: report it, do not re-judge it. A rule with excluding_one_time_items has a second "
+        "verdict on figures excluding disclosed one-time items: state both. State the case verdict "
+        "with its [t:case] cite, and in that sentence say the soft rules were not judged when "
+        "its reason lists soft rules not ported (write it without a count). Return only the Markdown body.\n\n"
         f"<skill>\n{_skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
     )
 
@@ -307,7 +336,6 @@ def run_once(
         "filings": {},
         "readouts": [],
     }
-    blobs = acquire.blobs_dir(db)
     if legacy_db is not None:
         store.begin()
         synced = legacy_sync.sync_recent(legacy_db, store, since=since)
@@ -321,7 +349,6 @@ def run_once(
             store.begin()
             got = acquire.fetch(
                 store,
-                blobs,
                 ticker=item["ticker"],
                 url=item["url"],
                 kind=item["kind"],
@@ -335,12 +362,12 @@ def run_once(
     for ticker in store.portfolio_tickers():
         if sec:
             store.begin()
-            got = acquire.sec_sync(store, blobs, ticker=ticker, period_end=since)
+            got = acquire.sec_sync(store, ticker=ticker, period_end=since)
             done = extract.document(store, got.document_id) if got.document_id else None
             store.commit()
             detail["sec"][ticker] = done.status if done else got.reason
             store.begin()
-            filed = acquire.sec_filings(store, blobs, ticker=ticker, since=since)
+            filed = acquire.sec_filings(store, ticker=ticker, since=since)
             for item in filed:
                 if item.document_id is not None and not item.reused:
                     extract.document(store, item.document_id)
@@ -407,18 +434,18 @@ def coverage(store: KernelStore, *, since: str) -> list[dict[str, Any]]:
                 for d in docs
                 if d["filed_at"] or d["fetched_at"]
             ]
-            arrived = min(times, key=_when, default=None)
+            arrived = min(times, key=when, default=None)
             artifact = readouts.get(period_end)
             row["readout"] = int(artifact["id"]) if artifact else None
             row["arrived_at"] = arrived
             if artifact and arrived:
-                hours = (_when(str(artifact["created_at"])) - _when(arrived)).total_seconds() / 3600
+                hours = (when(str(artifact["created_at"])) - when(arrived)).total_seconds() / 3600
                 row["hours_to_readout"] = round(hours, 1)
             row["status"] = "readout" if artifact else "due"
             out.append(row)
     return out
 
 
-def _when(text: str) -> dt.datetime:
+def when(text: str) -> dt.datetime:
     value = dt.datetime.fromisoformat(text.replace(" ", "T").replace("Z", "+00:00"))
     return value if value.tzinfo else value.replace(tzinfo=dt.UTC)

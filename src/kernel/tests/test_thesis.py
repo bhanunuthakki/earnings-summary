@@ -1,0 +1,396 @@
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import artifacts, thesis
+from kernel.store import KernelStore
+
+_QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.begin()
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME"}])
+    kernel.insert_rows(
+        "documents",
+        [{"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar"}],
+    )
+    kernel.insert_rows(
+        "metrics", [{"key": "kpi:g", "issuer_id": 1, "family": "kpi", "label": "growth"}]
+    )
+    kernel.commit()
+    yield kernel
+    kernel.close()
+
+
+def _facts(store: KernelStore, values: dict[str, tuple[float, str]]) -> None:
+    rows: list[dict[str, Any]] = [
+        {
+            "issuer_id": 1,
+            "metric_key": "kpi:g",
+            "period_end": end,
+            "period_type": _QUARTER[end[5:]],
+            "dims_json": "{}",
+            "value": value,
+            "unit": "percent",
+            "raw_value_text": raw,
+            "kind": "reported",
+            "document_id": 1,
+            "extractor": "kernel.extract.release_table",
+            "status": "admitted",
+        }
+        for end, (value, raw) in values.items()
+    ]
+    store.begin()
+    store.insert_rows("facts", rows)
+    store.commit()
+
+
+def _rule(threshold: float = 10.0, periods: int = 2) -> thesis.Rule:
+    return thesis.Rule("r", "Growth", "lt", threshold, "percent", periods, "")
+
+
+@pytest.mark.parametrize(
+    ("values", "status", "reason"),
+    [
+        ({"2026-09-30": 8.0, "2026-06-30": 9.0}, "broken", "2_consecutive_quarters_breach"),
+        ({"2026-09-30": 8.0, "2026-06-30": 12.0}, "watch", "1_of_2_quarters_breach"),
+        ({"2026-09-30": 12.0, "2026-06-30": 8.0}, "watch", "1_of_2_quarters_breach"),  # WARN
+        ({"2026-09-30": 12.0, "2026-06-30": 11.0}, "met", "holds"),
+        ({"2026-09-30": 12.0}, "met", "holds"),  # a holding quarter decides alone
+        ({"2026-09-30": 8.0}, "cannot_judge", "quarter_2_of_2: quarter_missing"),
+        ({"2026-06-30": 8.0}, "cannot_judge", "no_value_for_quarter"),
+        ({"2026-09-30": 8.0, "2026-03-31": 8.0}, "cannot_judge", "quarter_2_of_2: quarter_missing"),
+    ],
+)
+def test_rule_verdicts(
+    store: KernelStore, values: dict[str, float], status: str, reason: str
+) -> None:
+    _facts(store, {end: (value, f"{value:g}") for end, value in values.items()})
+    verdict = thesis.judge(store, "ACME", _rule(), "2026-09-30", {"fact": "kpi:g"})
+    assert (verdict.status, verdict.reason) == (status, reason)
+    if status == "broken":
+        assert len(verdict.fact_ids) == 2
+
+
+def test_a_rounded_figure_on_the_threshold_cannot_be_judged(store: KernelStore) -> None:
+    _facts(store, {"2026-09-30": (3.0, "3"), "2026-06-30": (2.0, "2")})
+    verdict = thesis.judge(store, "ACME", _rule(3.0), "2026-09-30", {"fact": "kpi:g"})
+    assert (verdict.status, verdict.reason) == ("cannot_judge", "rounded_value_straddles_threshold")
+
+
+def test_unreported_rule_and_recorded_verdicts(store: KernelStore) -> None:
+    verdict = thesis.judge(store, "ACME", _rule(), "2026-09-30", {"cannot": "not stated"})
+    assert (verdict.status, verdict.reason) == ("cannot_judge", "not_reported: not stated")
+    assert thesis.record(store, 1, [verdict], "sha") == 1
+    assert thesis.record(store, 1, [verdict], "sha") == 0  # unchanged verdicts are not repeated
+    assert [row["status"] for row in store.thesis_checks(1, "2026-09-30")] == ["cannot_judge"]
+
+
+def test_owner_expression_decides_the_formula() -> None:
+    rule = thesis.Rule(
+        "r", "FCF margin", "lt", 30.0, "percent", 2, "", {"operation": "ttm_fcf_margin"}
+    )
+    mapping = {"*": {"r": {"calc": "fcf_margin@1"}}}
+    assert thesis.spec(rule, "ACME", mapping)["calc"] == "ttm_fcf_margin@1"
+
+
+def test_gate_requires_the_code_verdict_and_one_table_row(store: KernelStore) -> None:
+    _facts(store, {"2026-09-30": (8.0, "8")})
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
+    cells = [
+        {"row": 0, "label": "Revenue", "section": "", "value": 5.0, "scale": 1.0},
+        {"row": 1, "label": "Cost of revenue", "section": "", "value": 5.0, "scale": 1.0},
+    ]
+    store.begin()
+    passage = store.insert_one(
+        "passages",
+        {
+            "document_id": 1,
+            "kind": "table",
+            "locator_json": "{}",
+            "text": "Revenue | Q3: 5\nCost of revenue | Q3: 5",
+            "cells_json": json.dumps(cells),
+        },
+    )
+    store.commit()
+    fact_id = store.release_facts(1, ["kernel.extract.release_table"])[0]["id"]
+
+    def reasons(body: str) -> list[str]:
+        failures, _ = artifacts.check(store, body, owner, {"r": "met"})
+        return [failure.reason for failure in failures]
+
+    assert reasons(f"Growth was 8% [f:{fact_id}] and the rule [t:r] is met.") == []
+    assert reasons(f"Growth was 8% [f:{fact_id}] and the rule [t:r] is broken.") == [
+        "verdict_mismatch: met",
+        "verdict_not_stated: met",
+    ]
+    # A sentence may cite the threshold alone, once the verdict is stated somewhere.
+    assert reasons("Watch Q4 growth against the threshold [t:r].") == ["verdict_not_stated: met"]
+    assert reasons("The rule [t:r] is met. Watch Q4 growth against the threshold [t:r].") == []
+    assert reasons(f"It was 5 [p:{passage}].") == ["table_cell_ambiguous"]
+    assert reasons(f"Revenue was 5 [p:{passage}].") == []
+    assert reasons(f"Revenue was 6 [p:{passage}].") == ["figure_not_in_cited_source"]
+
+
+@pytest.mark.parametrize(
+    ("value", "value_unit", "rule_unit", "expected"),
+    [
+        (12.5, "percent", "percent", 12.5),
+        (125.0, "bps", "percent", 1.25),
+        (1.5, "pp", "percent", 1.5),
+        (-4_129_000_000.0, "USD", "millions", -4129.0),
+        (17.7, "USD", "actual", 17.7),
+        (3.0, "percent", "millions", None),  # a rate against a level: legacy returns None
+        (5.0, "USD", "percent", None),
+    ],
+)
+def test_unit_conversion_follows_legacy_families(
+    value: float, value_unit: str, rule_unit: str, expected: float | None
+) -> None:
+    """legacy: src/models/unit_convert.py::convert_unit"""
+    got = thesis.convert(value, value_unit, rule_unit)
+    assert got == (pytest.approx(expected) if expected is not None else None)
+
+
+def test_issuer_data_ported_from_legacy() -> None:
+    """legacy: sec_fpi_ingest._TICKER_EXHIBIT_HINT, foreign_filers roster, ticker_aliases"""
+    from kernel import acquire, issuers
+
+    base = "https://www.sec.gov/Archives/edgar/data/1691493/000129281426005275/"
+    assert acquire.filing_kind("NU", [(base + "nufs3q26_6k.htm", b"Balance sheet")]) == (
+        acquire.EARNINGS_KIND
+    )
+    assert acquire.filing_kind("NU", [(base + "nu20261111_6k.htm", b"Notice")]) == (
+        acquire.OTHER_FILING_KIND
+    )
+    assert issuers.currency("NVO") == "DKK"
+    assert issuers.currency("AMZN") == "USD"
+    assert issuers.thesis_file("GOOGL") == "GOOG"
+
+
+def _levels(store: KernelStore, metric: str, values: dict[str, float]) -> None:
+    store.begin()
+    store.ensure_metrics([{"key": metric, "family": "financial", "label": metric}])
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": metric,
+                "period_end": end,
+                "period_type": _QUARTER[end[5:]],
+                "dims_json": "{}",
+                "value": value,
+                "unit": "USD",
+                "raw_value_text": f"{value:g}",
+                "kind": "reported",
+                "document_id": 1,
+                "extractor": "kernel.extract.release_table",
+                "status": "admitted",
+            }
+            for end, value in values.items()
+        ],
+    )
+    store.commit()
+
+
+def test_a_disclosed_one_time_item_is_judged_on_both_bases(store: KernelStore) -> None:
+    """Owner decision 2026-11-29: report both the reported and the ex-items verdict."""
+    rule = thesis.Rule("universal_operating_loss", "Operating margin", "lt", 35.0, "percent", 2, "")
+    owner = thesis.Thesis("ACME", "sha", {}, {rule.rule_id: rule})
+    _levels(store, "fin:revenue", {"2026-09-30": 100.0, "2026-06-30": 100.0})
+    _levels(store, "fin:operating_income", {"2026-09-30": 20.0, "2026-06-30": 30.0})
+    assert [v.rule_id for v in thesis.check(store, "ACME", "2026-09-30", owner)] == [
+        rule.rule_id,
+        "case",
+    ]  # no disclosed item: one basis
+    _levels(store, "ex_items:fin:operating_income", {"2026-09-30": 40.0})
+    reported, excluded, case, case_excluded = thesis.check(store, "ACME", "2026-09-30", owner)
+    assert (reported.status, reported.reason) == ("broken", "2_consecutive_quarters_breach")
+    assert excluded.rule_id == "universal_operating_loss@ex_items"
+    assert (excluded.status, excluded.reason) == ("watch", "1_of_2_quarters_breach")
+    assert (case.rule_id, case.status) == ("case", "broken")
+    assert (case_excluded.rule_id, case_excluded.status) == ("case@ex_items", "pressured")
+    assert [round(q[2], 2) for q in excluded.quarters] == [40.0, 30.0]  # Q2 had no item
+    stored = {row["line_key"]: row["status"] for row in store.thesis_checks(1, "2026-09-30")}
+    assert stored == {
+        rule.rule_id: "broken",
+        excluded.rule_id: "watch",
+        "case": "broken",
+        "case@ex_items": "pressured",
+    }
+
+
+def test_gate_requires_both_bases_when_both_were_judged(store: KernelStore) -> None:
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule(35.0)})
+    verdicts = {"r": "broken", "r@ex_items": "met"}
+
+    def reasons(body: str) -> list[str]:
+        failures, _ = artifacts.check(store, body, owner, verdicts)
+        return [failure.reason for failure in failures]
+
+    assert reasons("As reported the rule [t:r] is broken.") == ["ex_items_verdict_missing"]
+    assert (
+        reasons(
+            "As reported the rule [t:r] is broken. Excluding the charge [t:r@ex_items] it is met."
+        )
+        == []
+    )
+    assert reasons("Excluding the charge the rule [t:r@ex_items] is broken.") == [
+        "verdict_mismatch: met",
+        "verdict_not_stated: met",
+    ]
+
+
+def test_release_prose_states_the_figure_excluding_a_charge() -> None:
+    from kernel import release
+
+    text = (
+        "Excluding this charge, the third quarter 2026: • Income from operations of $12.99 "
+        "billion would have increased by $9.89 billion to $22.88 billion."
+    )
+    (row,) = release.facts_from_prose(
+        [(7, text)],
+        ticker="META",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-10-29",
+        period_end="2026-09-30",
+        fye_month=12,
+    )
+    assert (row["metric_key"], row["value"], row["scale"], row["scope"]) == (
+        "ex_items:fin:operating_income",
+        pytest.approx(22.88e9),
+        "1e+09",
+        "consolidated",
+    )
+
+
+def _thesis_file(tmp_path: Path, document: dict[str, Any]) -> thesis.Thesis:
+    (tmp_path / "ACME.json").write_text(json.dumps(document))
+    owner = thesis.get("ACME", tmp_path)
+    assert owner is not None
+    return owner
+
+
+def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """legacy: soft_rule_evaluator._eval_metric_threshold and thesis_evaluator._rollup_with_soft"""
+    level = {
+        "type": "metric_threshold",
+        "params": {
+            "expression": {"operation": "level", "name": "Growth"},
+            "comparator": "lt",
+            "threshold": 10,
+            "periods": 2,
+        },
+    }
+    owner = _thesis_file(
+        tmp_path,
+        {
+            "break_rules_soft": [
+                {"name": "soft_level", "predicate": level},
+                {"name": "soft_compound", "predicate": {"type": "compound", "params": {}}},
+                "a prose-only soft rule",
+            ]
+        },
+    )
+    assert owner.rules["soft_level"].soft and owner.rules["soft_level"].unported is None
+    assert "compound" in (owner.rules["soft_compound"].unported or "")
+    _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
+    fired = thesis.judge(store, "ACME", owner.rules["soft_level"], "2026-09-30", {"fact": "kpi:g"})
+    assert (fired.status, fired.reason) == ("watch", "2_consecutive_quarters_breach")
+    _facts(store, {"2026-12-31": (12.0, "12")})
+    early = thesis.judge(store, "ACME", owner.rules["soft_level"], "2026-12-31", {"fact": "kpi:g"})
+    assert (early.status, early.reason) == ("met", "holds")  # Q3 is not needed
+    held = thesis.judge(store, "ACME", owner.rules["soft_compound"], "2026-09-30", {})
+    assert held.status == "cannot_judge" and held.reason.startswith("not_ported")
+    (case,) = thesis.rollup(owner.rules, [fired, held], "2026-09-30")
+    assert case.status == "pressured"
+    assert case.reason == "pressured: soft_level; soft rules not ported: soft_compound"
+
+
+def test_case_rollup_follows_legacy_precedence() -> None:
+    rules = {
+        "a": _rule(),
+        "b": _rule(),
+        "s": thesis.Rule("s", "", "lt", 1, "percent", 1, "", soft=True),
+    }
+
+    def case(*statuses: tuple[str, str]) -> str:
+        made = [
+            thesis.Verdict(r, st, "x", "2026-09-30", None, None, None, "t") for r, st in statuses
+        ]
+        return thesis.rollup(rules, made, "2026-09-30")[0].status
+
+    assert case(("a", "broken"), ("b", "watch")) == "broken"
+    assert case(("a", "met"), ("b", "watch")) == "pressured"
+    assert case(("a", "met"), ("b", "cannot_judge")) == "intact"  # hard UNRESOLVED ranks as OK
+    assert case(("a", "met"), ("s", "cannot_judge")) == "pressured"  # soft UNRESOLVED is WARN
+
+
+def test_gate_requires_the_case_and_skips_conditional_sentences(store: KernelStore) -> None:
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
+    verdicts = {"r": "met", "case": "pressured"}
+
+    def reasons(body: str) -> list[str]:
+        failures, _ = artifacts.check(store, body, owner, verdicts)
+        return [failure.reason for failure in failures]
+
+    assert reasons("The rule [t:r] is met.") == ["case_verdict_missing: pressured"]
+    assert reasons("The rule [t:r] is met. The case [t:case] is pressured.") == []
+    assert reasons("The rule [t:r] is met. The case [t:case] is intact.") == [
+        "verdict_mismatch: pressured",
+        "verdict_not_stated: pressured",
+    ]
+    assert (
+        reasons(
+            "The rule [t:r] is met. A second weak quarter [t:r] would make it broken. "
+            "The case [t:case] is pressured."
+        )
+        == []
+    )
+
+
+def test_legacy_units_and_foreign_filers_ported() -> None:
+    """legacy: KVYO percent_decel; foreign_filers roster; sec_fpi_ingest._TICKER_EXHIBIT_HINT"""
+    from kernel import issuers
+
+    assert thesis.convert(40.0, "percent", "percent_decel") == pytest.approx(40.0)
+    assert [issuers.currency(t) for t in ("ASML", "BHP", "BN", "WIX")] == [
+        "EUR",
+        "USD",
+        "USD",
+        "USD",
+    ]
+    assert issuers.results_exhibit("WIX", "https://x/thirdquarter2026results.htm")
+    assert issuers.results_exhibit("BN", "https://x/bn-20261112.htm")
+    assert issuers.results_exhibit("ASML", "https://x/q3-2026-financialstatements.htm")
+
+
+def test_gate_requires_unported_soft_rules_named_with_the_case(store: KernelStore) -> None:
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
+    verdicts = {"r": "met", "case": "intact"}
+
+    def reasons(body: str) -> list[str]:
+        failures, _ = artifacts.check(store, body, owner, verdicts, {"case"})
+        return [failure.reason for failure in failures]
+
+    assert reasons("The rule [t:r] is met. The case [t:case] is intact.") == [
+        "case_unported_not_stated"
+    ]
+    assert (
+        reasons(
+            "The rule [t:r] is met. The case [t:case] is intact; its soft rules were not judged."
+        )
+        == []
+    )

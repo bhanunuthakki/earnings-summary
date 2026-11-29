@@ -171,7 +171,7 @@ def test_formulas_name_their_inputs(store: KernelStore) -> None:
             10,
         )
         + _quarters("fin:total_stockholders_equity", {"2026-09-30": 50}, 20)
-        + _quarters("kpi:1", {"2025-09-30": 20.0, "2026-09-30": 25.0}, 30),
+        + _quarters("kpi:1", {"2024-09-30": 100.0, "2025-09-30": 120.0, "2026-09-30": 150.0}, 30),
     )
     roe = calc.run(
         "roe_ttm@1",
@@ -185,15 +185,17 @@ def test_formulas_name_their_inputs(store: KernelStore) -> None:
     assert isinstance(roe, calc.Derivation)
     assert roe.value == pytest.approx(20.0)
     assert [fact.fact_id for _, fact in roe.inputs] == [10, 11, 12, 13, 20]
-    decel = calc.run(
-        "revenue_growth_decel@1", [calc.series(store, "ACME", "kpi:1")], "2026-09-30", "Q3"
-    )
+    decel = calc.run("decel@1:kpi:1", [calc.series(store, "ACME", "kpi:1")], "2026-09-30", "Q3")
     assert isinstance(decel, calc.Derivation)
     assert decel.value == pytest.approx(-25.0)  # growth sped up from 20% to 25%
-    missing = calc.run(
-        "revenue_growth_decel@1", [calc.series(store, "ACME", "kpi:1")], "2025-09-30", "Q3"
-    )
-    assert missing == calc.Failure("revenue_growth_decel@1", "2025-09-30", "no_year_ago_growth")
+    assert [fact.fact_id for _, fact in decel.inputs] == [32, 31, 30]
+    missing = calc.run("decel@1:kpi:1", [calc.series(store, "ACME", "kpi:1")], "2025-09-30", "Q3")
+    assert missing == calc.Failure("decel@1:kpi:1", "2025-09-30", "no_two_years_ago_value")
+    found = calc.formula("ratio@1:kpi:a/kpi:b")
+    assert found is not None and found.inputs == ("kpi:a", "kpi:b")
+    assert calc.metric_key("yoy@1:kpi:AMZN:aws") == "calc:yoy:kpi:AMZN:aws"
+    assert calc.metric_key("revenue_yoy@1") == "calc:revenue_yoy"
+    assert calc.formula("yoy@1") is None
     assert calc.run("nope@1", [], "2026-09-30", "Q3") == calc.Failure(
         "nope@1", "2026-09-30", "unknown_formula"
     )

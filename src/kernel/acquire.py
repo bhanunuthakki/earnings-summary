@@ -17,13 +17,14 @@ import html
 import json
 import os
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
 
 import requests
 
+from kernel import issuers
 from kernel.store import KernelStore
 
 DEFAULT_USER_AGENT = "counterread-kernel/0.1 (+https://github.com/bhanunuthakki/earnings-summary)"
@@ -77,13 +78,8 @@ def _get(url: str) -> bytes:
     return response.content
 
 
-def blobs_dir(db: Path) -> Path:
-    return db.with_name(db.name + ".blobs")
-
-
 def store_bytes(
     store: KernelStore,
-    blobs: Path,
     *,
     ticker: str,
     source: str,
@@ -100,8 +96,8 @@ def store_bytes(
     existing = store.document_by_sha(issuer_id, digest)
     if existing is not None:
         return Acquired(int(existing["id"]), True, "reused")
-    blobs.mkdir(parents=True, exist_ok=True)
-    blob = blobs / digest
+    blob = store.blob(digest)
+    blob.parent.mkdir(parents=True, exist_ok=True)
     if not blob.exists():
         blob.write_bytes(content)
     document_id = store.insert_one(
@@ -118,7 +114,6 @@ def store_bytes(
             "fetch_status": "ok",
             "sha256": digest,
             "byte_size": len(content),
-            "blob_path": str(blob),
             "bytes_status": "copied",
             "quality_tier": "issuer" if source in ISSUER_SOURCES else None,
         },
@@ -128,7 +123,6 @@ def store_bytes(
 
 def fetch(
     store: KernelStore,
-    blobs: Path,
     *,
     ticker: str,
     url: str,
@@ -143,7 +137,6 @@ def fetch(
         return _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
     return store_bytes(
         store,
-        blobs,
         ticker=ticker,
         source=source,
         kind=kind,
@@ -232,6 +225,17 @@ def announces_results(content: bytes) -> bool:
     return RESULTS.search(" ".join(text.split())) is not None
 
 
+def filing_kind(ticker: str, contents: Sequence[tuple[str, bytes]]) -> str:
+    """A filing is an earnings filing when a document announces results or is a results
+    exhibit by the issuer's own filename (NU ``nufs3q26_6k.htm`` states no headline)."""
+    if any(
+        issuers.results_exhibit(ticker, url) or announces_results(content)
+        for url, content in contents
+    ):
+        return EARNINGS_KIND
+    return OTHER_FILING_KIND
+
+
 def exhibit_urls(index_html: str) -> list[str]:
     """The filing's EX-99 exhibits (the release), else its main 6-K or 8-K document."""
     exhibits: list[str] = []
@@ -253,7 +257,7 @@ def exhibit_urls(index_html: str) -> list[str]:
 
 
 def sec_filings(
-    store: KernelStore, blobs: Path, *, ticker: str, since: str, cik: str | None = None
+    store: KernelStore, *, ticker: str, since: str, cik: str | None = None
 ) -> list[Acquired]:
     """``acquire.sec_filings``: earnings filings since ``since`` that the kernel lacks.
 
@@ -271,8 +275,11 @@ def sec_filings(
         ]
     if not isinstance(loaded, dict):
         return [_failed(store, ticker, since, EARNINGS_KIND, "submissions_not_an_object")]
+    submissions = cast(dict[str, Any], loaded)
+    if submissions.get("fiscalYearEnd"):
+        store.set_fiscal_year_end(store.ensure_issuer(ticker), str(submissions["fiscalYearEnd"]))
     out: list[Acquired] = []
-    for filing in earnings_filings(cast(dict[str, Any], loaded), since=since):
+    for filing in earnings_filings(submissions, since=since):
         if store.document_by_accession(filing.accession) is not None:
             continue
         folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=filing.accession.replace("-", ""))
@@ -283,16 +290,11 @@ def sec_filings(
             reason = f"fetch_failed:{type(error).__name__}"
             out.append(_failed(store, ticker, filing.period_end, EARNINGS_KIND, reason))
             continue
-        kind = (
-            EARNINGS_KIND
-            if any(announces_results(content) for _, content in contents)
-            else OTHER_FILING_KIND
-        )
+        kind = filing_kind(ticker, contents)
         for url, content in contents:
             out.append(
                 store_bytes(
                     store,
-                    blobs,
                     ticker=ticker,
                     source="sec_edgar",
                     kind=kind,
@@ -307,7 +309,7 @@ def sec_filings(
 
 
 def sec_sync(
-    store: KernelStore, blobs: Path, *, ticker: str, period_end: str, cik: str | None = None
+    store: KernelStore, *, ticker: str, period_end: str, cik: str | None = None
 ) -> Acquired:
     """``acquire.sec_sync``: the issuer's SEC XBRL companyfacts snapshot."""
     kind = "sec_companyfacts_snapshot"
@@ -321,7 +323,6 @@ def sec_sync(
         return _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
     return store_bytes(
         store,
-        blobs,
         ticker=ticker,
         source="sec_xbrl",
         kind=kind,

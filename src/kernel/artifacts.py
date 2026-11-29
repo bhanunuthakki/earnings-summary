@@ -10,6 +10,19 @@ Rules (spec P2, with one tightening):
   passage matches when the same number appears in its text.
 - Tightening: an ``Inference:`` label marks a claim as the analyst's, but a number inside
   it still needs a citation. Every figure comes from ``facts.get`` or ``calc.*``.
+- A ``[p:]`` cite of a release table matches a cell, not the table text. When the number
+  sits in more than one row, the sentence must name the row label
+  (``table_cell_ambiguous`` otherwise).
+- A sentence that cites ``[t:<rule>]`` and states a verdict must state the one ``thesis.check``
+  stored for that rule and quarter: ``met``, ``on watch``, ``broken`` or ``cannot be judged``
+  (``verdict_mismatch``). Each cited rule has its verdict stated at least once
+  (``verdict_not_stated``); other sentences may cite the threshold alone, and a conditional
+  sentence ("would", "if") claims no verdict.
+- The body states the code's case verdict with ``[t:case]``: ``intact``, ``pressured`` or
+  ``broken`` (``case_verdict_missing``). When the holding has soft rules the kernel has not
+  ported, that sentence says they were not judged (``case_unported_not_stated``).
+  When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
+  a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
 Years, quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``) and numbers inside cite
 tokens are not figures.
@@ -24,15 +37,16 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Iterator, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from typing import Any, cast
 
 from kernel import facts
 from kernel.store import KernelStore
-from kernel.thesis import Rule, Thesis
+from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v2"  # v2: a [t:] cite also supports numbers in its KPI label
-_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.-]+)\]")
+GATE_VERSION = "gate-v4"  # v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+_CITE = re.compile(r"\[(f|p|t):([A-Za-z0-9_.@-]+)\]")
 _SCALE = {
     "thousand": 1e3,
     "k": 1e3,
@@ -155,6 +169,52 @@ def _passage_supports(figure: Figure, text: str) -> bool:
     return False
 
 
+def _table_support(figure: Figure, cells_json: str, sentence: str) -> str | None:
+    """``None`` when one table row holds the number (or the sentence names its row)."""
+    cells = cast(list[dict[str, Any]], json.loads(cells_json))
+    rows: dict[str, str] = {}
+    for cell in cells:
+        value = abs(float(cell["value"]))
+        candidates = [value, value * float(cell.get("scale") or 1.0)]
+        if any(abs(c - figure.value) <= figure.tolerance + 1e-9 for c in candidates):
+            label = str(cell["label"])
+            rows[f"{cell.get('section', '')} > {label}"] = label
+    if not rows:
+        return "figure_not_in_cited_source"
+    if len(rows) == 1:
+        return None
+    lowered = re.sub(r"\s+", " ", sentence.lower())
+    named = any(re.sub(r"\s+", " ", label.lower()) in lowered for label in rows.values())
+    return None if named else "table_cell_ambiguous"
+
+
+_VERDICT_WORDS = {
+    "met": re.compile(r"\bmet\b", re.IGNORECASE),
+    "watch": re.compile(r"\bon watch\b", re.IGNORECASE),
+    "broken": re.compile(r"\bbroken\b", re.IGNORECASE),
+    "cannot_judge": re.compile(r"\bcannot be judged\b", re.IGNORECASE),
+}
+_CASE_WORDS = {
+    "intact": re.compile(r"\bintact\b", re.IGNORECASE),
+    "pressured": re.compile(r"\bpressured\b", re.IGNORECASE),
+    "broken": re.compile(r"\bbroken\b", re.IGNORECASE),
+}
+_NOT_JUDGED = re.compile(r"\bnot (?:yet )?(?:judged|ported)\b", re.IGNORECASE)
+# A conditional sentence ("a second quarter below 18% would make it broken") claims no verdict.
+_CONDITIONAL = re.compile(r"\b(would|could|if|unless|until)\b", re.IGNORECASE)
+
+
+def _stated_verdicts(sentence: str, *, case: bool = False) -> set[str]:
+    """The verdict words a sentence states ("not met" counts as its own claim)."""
+    if _CONDITIONAL.search(_CITE.sub(" ", sentence)):
+        return set()
+    words = _CASE_WORDS if case else _VERDICT_WORDS
+    stated = {name for name, word in words.items() if word.search(sentence)}
+    if not case and re.search(r"\bnot met\b", sentence, re.IGNORECASE):
+        stated.add("not_met")
+    return stated
+
+
 def _ids(body: str, kind: str) -> list[int]:
     return sorted({int(i) for k, i in _CITE.findall(body) if k == kind and i.isdigit()})
 
@@ -166,9 +226,18 @@ def _rule_supports(figure: Figure, rule: Rule) -> bool:
 
 
 def check(
-    store: KernelStore, body: str, thesis: Thesis | None = None
+    store: KernelStore,
+    body: str,
+    thesis: Thesis | None = None,
+    verdicts: Mapping[str, str] | None = None,
+    unported: Collection[str] = (),
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
-    """Verify every figure in ``body``. Returns failures and the frozen citation list."""
+    """Verify every figure in ``body``. Returns failures and the frozen citation list.
+
+    ``verdicts`` maps a rule id to the status ``thesis.check`` stored for this quarter.
+    ``unported`` names the case lines whose holding has soft rules the kernel cannot judge
+    yet; the sentence stating such a case must say they were not judged.
+    """
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
     rules = thesis.rules if thesis is not None else {}
@@ -186,36 +255,68 @@ def check(
         if passage_id not in passage_rows:
             failures.append(GateFailure(f"[p:{passage_id}]", "", "unknown_citation"))
     for rule_id in rule_ids:
-        if rule_id not in rules:
+        if rule_id.removesuffix(EX_ITEMS_BASIS) not in {*rules, CASE}:
             failures.append(GateFailure(f"[t:{rule_id}]", "", "unknown_citation"))
+        excluded = rule_id + EX_ITEMS_BASIS
+        if verdicts and excluded in verdicts and excluded not in rule_ids:
+            failures.append(GateFailure(f"[t:{excluded}]", "", "ex_items_verdict_missing"))
+    if verdicts and CASE in verdicts and CASE not in rule_ids:
+        failures.append(GateFailure(f"[t:{CASE}]", "", f"case_verdict_missing: {verdicts[CASE]}"))
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
+    stated_rules: set[str] = set()
     for sentence in _sentences(body):
         cites = _CITE.findall(sentence)
+        for kind, i in cites:
+            if kind != "t" or not verdicts or i not in verdicts:
+                continue
+            stated = _stated_verdicts(sentence, case=i.removesuffix(EX_ITEMS_BASIS) == CASE)
+            if not stated:
+                continue  # a sentence may cite a threshold without stating a verdict
+            if stated == {verdicts[i]}:
+                stated_rules.add(i)
+                if i in unported and not _NOT_JUDGED.search(sentence):
+                    failures.append(GateFailure(f"[t:{i}]", sentence, "case_unported_not_stated"))
+            else:
+                failures.append(
+                    GateFailure(f"[t:{i}]", sentence, f"verdict_mismatch: {verdicts[i]}")
+                )
         for figure in figures(sentence):
             if not cites:
                 failures.append(GateFailure(figure.text, sentence, "uncited_figure"))
                 continue
-            supported = any(
-                (
-                    kind == "f"
-                    and i.isdigit()
-                    and int(i) in fact_rows
-                    and fact_rows[int(i)]["status"] == "admitted"
-                    and _fact_supports(figure, fact_rows[int(i)])
+            reasons: set[str] = set()
+            for kind, i in cites:
+                if kind == "f" and i.isdigit() and int(i) in fact_rows:
+                    row = fact_rows[int(i)]
+                    if row["status"] == "admitted" and _fact_supports(figure, row):
+                        break
+                elif kind == "p" and i.isdigit() and int(i) in passage_rows:
+                    passage = passage_rows[int(i)]
+                    if passage["kind"] == "table" and passage["cells_json"]:
+                        reason = _table_support(figure, str(passage["cells_json"]), sentence)
+                        if reason is None:
+                            break
+                        reasons.add(reason)
+                    elif _passage_supports(figure, str(passage["text"])):
+                        break
+                elif (
+                    kind == "t"
+                    and (rule := rules.get(i.removesuffix(EX_ITEMS_BASIS))) is not None
+                    and _rule_supports(figure, rule)
+                ):
+                    break
+            else:
+                reason = "table_cell_ambiguous" if "table_cell_ambiguous" in reasons else None
+                failures.append(
+                    GateFailure(figure.text, sentence, reason or "figure_not_in_cited_source")
                 )
-                or (
-                    kind == "p"
-                    and i.isdigit()
-                    and int(i) in passage_rows
-                    and _passage_supports(figure, str(passage_rows[int(i)]["text"]))
-                )
-                or (kind == "t" and i in rules and _rule_supports(figure, rules[i]))
-                for kind, i in cites
+    for rule_id in rule_ids:
+        if verdicts and rule_id in verdicts and rule_id not in stated_rules:
+            failures.append(
+                GateFailure(f"[t:{rule_id}]", "", f"verdict_not_stated: {verdicts[rule_id]}")
             )
-            if not supported:
-                failures.append(GateFailure(figure.text, sentence, "figure_not_in_cited_source"))
     fact_citations: list[dict[str, object]] = [
         {
             "cite": f"[f:{i}]",
@@ -239,12 +340,12 @@ def check(
     rule_citations: list[dict[str, object]] = [
         {
             "cite": f"[t:{i}]",
-            "threshold": rules[i].threshold,
-            "unit": rules[i].unit,
+            "threshold": rules[i.removesuffix(EX_ITEMS_BASIS)].threshold,
+            "unit": rules[i.removesuffix(EX_ITEMS_BASIS)].unit,
             "thesis_sha256": thesis.sha256 if thesis is not None else None,
         }
         for i in rule_ids
-        if i in rules
+        if i.removesuffix(EX_ITEMS_BASIS) in rules
     ]
     return failures, fact_citations + passage_citations + rule_citations
 
@@ -272,7 +373,18 @@ def save(
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
-    failures, citations = check(store, body_md, thesis)
+    rows = [
+        row
+        for row in store.thesis_checks(issuer_id, period_end)
+        if thesis is not None and row["thesis_sha256"] == thesis.sha256
+    ]
+    verdicts = {str(row["line_key"]): str(row["status"]) for row in rows}
+    unported = {
+        str(row["line_key"])
+        for row in rows
+        if str(row["line_key"]).startswith(CASE) and UNPORTED_NOTE in str(row["reason"])
+    }
+    failures, citations = check(store, body_md, thesis, verdicts, unported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
     previous = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period_end)

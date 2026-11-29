@@ -120,15 +120,14 @@ def test_partial_filing_fetch_stores_nothing_and_retries(
     monkeypatch.setattr(acquire, "_get", flaky)
     db = tmp_path / "k.db"
     store = KernelStore.create(db)
-    blobs = acquire.blobs_dir(db)
-    first = acquire.sec_filings(store, blobs, ticker="ACME", since="2026-06-30", cik="1")
+    first = acquire.sec_filings(store, ticker="ACME", since="2026-06-30", cik="1")
     assert [(a.status, a.reason) for a in first] == [("failed", "fetch_failed:ConnectionError")]
     assert store.document_by_accession(ACCESSION) is None
-    second = acquire.sec_filings(store, blobs, ticker="ACME", since="2026-06-30", cik="1")
+    second = acquire.sec_filings(store, ticker="ACME", since="2026-06-30", cik="1")
     assert [a.status for a in second] == ["acquired"]
     doc = store.document_by_accession(ACCESSION)
     assert doc is not None and doc["filed_at"] == "2026-10-29T20:05:00+00:00"
-    assert acquire.sec_filings(store, blobs, ticker="ACME", since="2026-06-30", cik="1") == []
+    assert acquire.sec_filings(store, ticker="ACME", since="2026-06-30", cik="1") == []
     store.close()
 
 

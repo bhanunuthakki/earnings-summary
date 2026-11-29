@@ -1,4 +1,5 @@
--- Counterread kernel schema, version 1.
+-- Counterread kernel schema, latest version (store.SCHEMA_VERSION). Older files move
+-- forward through store.MIGRATIONS; this file always creates the latest version.
 -- Every AGENTS.md financial-fact invariant field is a column on `facts`.
 -- Corrections add a row with `supersedes_id`; value columns never change and rows are never deleted.
 -- Resolution is computed on read from facts, fact_decisions and a policy version; it is not stored.
@@ -172,20 +173,6 @@ CREATE TABLE artifacts (
 );
 CREATE INDEX artifacts_issuer_kind ON artifacts (issuer_id, kind, period_end);
 
-CREATE TABLE llm_calls (
-    id INTEGER PRIMARY KEY,
-    called_at TEXT NOT NULL,
-    purpose TEXT,
-    model TEXT,
-    input_tokens INTEGER,
-    output_tokens INTEGER,
-    elapsed_ms INTEGER,
-    cost_usd REAL,
-    error TEXT,
-    run_id INTEGER REFERENCES runs(id),
-    artifact_id INTEGER REFERENCES artifacts(id)
-);
-
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY,
     job TEXT NOT NULL,
@@ -213,7 +200,11 @@ CREATE TABLE thesis_checks (
     status TEXT NOT NULL,
     reason TEXT,
     citations_json TEXT,
-    artifact_id INTEGER REFERENCES artifacts(id)
+    artifact_id INTEGER REFERENCES artifacts(id),
+    period_end TEXT,
+    period_type TEXT,
+    value REAL,
+    thesis_sha256 TEXT
 );
 
 CREATE TABLE journal (

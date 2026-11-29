@@ -148,12 +148,10 @@ def test_transcript_turns_cover_three_speaker_layouts() -> None:
 def test_acquire_extract_calc_and_gate_without_network(tmp_path: Path) -> None:
     db = tmp_path / "k.db"
     store = KernelStore.create(db)
-    blobs = acquire.blobs_dir(db)
     store.begin()
     content = json.dumps(_payload()).encode()
     first = acquire.store_bytes(
         store,
-        blobs,
         ticker="ACME",
         source="sec_xbrl",
         kind="sec_companyfacts_snapshot",
@@ -163,7 +161,6 @@ def test_acquire_extract_calc_and_gate_without_network(tmp_path: Path) -> None:
     )
     again = acquire.store_bytes(
         store,
-        blobs,
         ticker="ACME",
         source="sec_xbrl",
         kind="sec_companyfacts_snapshot",
@@ -178,7 +175,6 @@ def test_acquire_extract_calc_and_gate_without_network(tmp_path: Path) -> None:
     assert extract.document(store, first.document_id).status == "reused"
     release = acquire.store_bytes(
         store,
-        blobs,
         ticker="ACME",
         source="ir_doc",
         kind="ir_press_release",

@@ -1,4 +1,8 @@
-"""Kernel CLI: ``python -m kernel <command>``: ``loop``, ``coverage``, ``acquire``, ``calc``, ``get``, ``passages``, ``save``."""
+"""Kernel CLI: ``python -m kernel <command>``.
+
+Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``get``, ``passages``,
+``save``, ``backup``, ``restore``, ``migrate``, ``doctor``.
+"""
 
 from __future__ import annotations
 
@@ -8,7 +12,8 @@ import sys
 from dataclasses import asdict
 from pathlib import Path
 
-from kernel import acquire, artifacts, calc, extract, facts, llm, loop, passages, thesis
+from kernel import acquire, artifacts, calc, extract, facts, llm, loop, passages, protect, thesis
+from kernel import store as kernel_store
 from kernel.store import KernelStore
 
 
@@ -32,6 +37,15 @@ def _llm_writer(store: KernelStore, *, allow_api_key: bool = False) -> loop.Writ
 
 
 def main(argv: list[str] | None = None) -> int:
+    """Run one command. A database at another schema version is refused with exit code 3."""
+    try:
+        return _command(argv)
+    except kernel_store.SchemaVersionError as error:
+        print(f"kernel: refused: {error}", file=sys.stderr)
+        return 3
+
+
+def _command(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(prog="kernel")
     commands = parser.add_subparsers(dest="command", required=True)
     read = commands.add_parser("get", help="resolve admitted facts (facts.get) as JSON")
@@ -81,9 +95,14 @@ def main(argv: list[str] | None = None) -> int:
     compute = commands.add_parser("calc", help="derive and store a registered formula")
     compute.add_argument("--db", type=Path, required=True)
     compute.add_argument("--ticker", required=True)
-    compute.add_argument("--formula", action="append", required=True, choices=sorted(calc.FORMULAS))
+    compute.add_argument("--formula", action="append", required=True)
     compute.add_argument("--period", required=True)
     compute.add_argument("--period-type", required=True)
+    judge = commands.add_parser("thesis", help="judge every break rule and store the verdicts")
+    judge.add_argument("--db", type=Path, required=True)
+    judge.add_argument("--ticker", required=True)
+    judge.add_argument("--period", required=True, help="quarter end, YYYY-MM-DD")
+    judge.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     cycle = commands.add_parser("loop", help="one earnings-loop pass (sync, readouts)")
     cycle.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
     cycle.add_argument("--legacy-db", type=Path, help="legacy database, read-only discovery input")
@@ -98,7 +117,44 @@ def main(argv: list[str] | None = None) -> int:
     report = commands.add_parser("coverage", help="sources and readouts per portfolio issuer")
     report.add_argument("--db", type=Path, required=True)
     report.add_argument("--since", required=True)
+    keep = commands.add_parser("backup", help="consistent copy of the database and its blobs")
+    keep.add_argument("--db", type=Path, required=True)
+    keep.add_argument("--to", type=Path, required=True, help="backup folder")
+    back = commands.add_parser("restore", help="restore a backup to a new database path")
+    back.add_argument("--from", dest="source", type=Path, required=True, help="backup .db file")
+    back.add_argument("--db", type=Path, required=True, help="new database path")
+    move = commands.add_parser("migrate", help="back up, then apply schema migrations in order")
+    move.add_argument("--db", type=Path, required=True)
+    move.add_argument("--backup-to", type=Path, required=True, help="backup folder")
+    check = commands.add_parser("doctor", help="integrity, blobs, CLI sign-in, overdue readouts")
+    check.add_argument("--db", type=Path, required=True)
+    check.add_argument("--since", required=True, help="first period end to check, YYYY-MM-DD")
+    check.add_argument("--no-cli", action="store_true", help="skip the claude sign-in check")
     args = parser.parse_args(argv)
+
+    if args.command in {"backup", "migrate"}:
+        store = KernelStore.open(args.db, any_version=True)
+        made = protect.backup(store, args.to if args.command == "backup" else args.backup_to)
+        store.close()
+        if made["integrity"]:
+            print(json.dumps(made, indent=2))
+            return 1
+        if args.command == "migrate":
+            made = {"backup": made["backup"], "applied": kernel_store.migrate(args.db)}
+        print(json.dumps(made, indent=2))
+        return 0
+
+    if args.command == "restore":
+        done = protect.restore(args.source, args.db)
+        print(json.dumps(done, indent=2))
+        return 0 if done["ok"] else 1
+
+    if args.command == "doctor":
+        store = KernelStore.open(args.db)
+        report = protect.doctor(store, since=args.since, cli=not args.no_cli)
+        store.close()
+        print(json.dumps(report, indent=2, default=str))
+        return 0 if report["ok"] else 1
 
     if args.command == "loop":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
@@ -144,16 +200,22 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(out, indent=2))
         return 0 if all("cite" in item for item in out) else 1
 
+    if args.command == "thesis":
+        store = KernelStore.open(args.db)
+        owner = thesis.get(args.ticker, args.root)
+        verdicts = thesis.check(store, args.ticker, args.period, owner)
+        store.close()
+        print(json.dumps([{"cite": f"[t:{v.rule_id}]", **asdict(v)} for v in verdicts], indent=2))
+        return 0 if owner is not None else 1
+
     if args.command == "acquire":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
-        blobs = acquire.blobs_dir(args.db)
         store.begin()
         got = (
-            acquire.sec_sync(store, blobs, ticker=args.ticker, period_end=args.period, cik=args.cik)
+            acquire.sec_sync(store, ticker=args.ticker, period_end=args.period, cik=args.cik)
             if args.sec
             else acquire.fetch(
                 store,
-                blobs,
                 ticker=args.ticker,
                 url=args.url,
                 kind=args.kind,
