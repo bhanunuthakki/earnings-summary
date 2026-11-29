@@ -3428,3 +3428,18 @@ Four retired offline CLIs (`build_evidence_vector_index.py`, `evaluate_embedding
 `src/provenance/image_ocr_extraction.py`, `legacy_canonical_parity.py`, `scope_identity.py`)
 are removed. Lexical FTS5 search, PDF OCR governance, research snapshots (lexical-only mode),
 and all active cockpit/report/Ask/DCF/cron paths remain unchanged.
+
+## Wave 6 trigger and operational integrity-audit slimming (2026-11-28)
+
+Disposition: **schema trigger consolidation and offline integrity-audit simplification; no active cockpit, report, DCF, Ask, or scheduled surface changed**.
+Migration `0084_slim_triggers_and_audit_surface` drops 315 redundant SQLite `BEFORE INSERT/UPDATE/DELETE`
+guard triggers whose invariants are owned by typed Python persistence models, `CHECK` constraints,
+and foreign keys, while preserving all 11 data/FTS5/dirty-flag sync triggers, all runtime-referenced
+triggers, all `canonical_financial_revision` cache-token immutability triggers, and all active
+financial-lineage contract guards. `src/provenance/integrity_audit.py` removes dead 0-row/v2
+cryptographic-chain audits (`_audit_fact_plane_v2`, `_audit_semantic_dispositions`,
+`_audit_ocr_governance`, `_audit_source_inventory_seals`, `_audit_search_corpus`) and hardcoded
+`sqlite_master` append-only trigger-name assertions while retaining all operational integrity checks
+(`PRAGMA foreign_key_check`, `PRAGMA integrity_check`, blob bytes, external archives, fact match
+proofs, observation resolution, fact compatibility drift, issuer/reporting registry, source
+coverage, and `verify_filing_xbrl_run`).

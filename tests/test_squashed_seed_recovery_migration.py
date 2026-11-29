@@ -19,7 +19,7 @@ _RECOVERY_REVISION = "0003_restore_baseline_defaults"
 _ACTIVE_HEAD = expected_head()
 # The newest revision whose downgrade refuses. Reversible revisions above it may
 # step down first; the refusal must still keep every retired-data guarantee.
-_IRREVERSIBLE_BARRIER = "0083_retire_embedding_image_ocr_and_fact_selection"
+_IRREVERSIBLE_BARRIER = "0084_slim_triggers_and_audit_surface"
 
 
 def _digest_rows(rows: list[tuple[object, ...]]) -> str:
