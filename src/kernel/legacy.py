@@ -35,6 +35,12 @@ def legacy_rows(conn: sqlite3.Connection, table: str) -> list[dict[str, Any]]:
     return [dict(row) for row in conn.execute(f"SELECT * FROM {table} ORDER BY rowid")]
 
 
+def legacy_dcf_latest(conn: sqlite3.Connection) -> list[int]:
+    """The ids of the latest legacy ``dcf_runs`` rows, by ticker."""
+    query = "SELECT id FROM dcf_runs WHERE is_latest = 1 ORDER BY ticker, id"
+    return [int(row["id"]) for row in conn.execute(query)]
+
+
 def legacy_dcf_run(conn: sqlite3.Connection, run_id: int) -> dict[str, Any] | None:
     """One legacy ``dcf_runs`` row with its parsed assumption snapshot and its recorded
     inputs by role (the market price, the global CAPM assumptions)."""

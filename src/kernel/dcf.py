@@ -17,6 +17,10 @@ Engines (legacy name):
 - ``platform_fcfe`` (``nu_platform_fcfe_v1``): customers x ARPAC, credit-book capital, FCFE.
 - ``holdco_sotp`` (``holdco_sotp_v1``): BN's five-part net asset value.
 - ``bank_excess_return`` (``bank_excess_return_v1``): residual income on book equity.
+- ``onon_economic_fcff`` (``onon_economic_fcff_v1``): ON's five-year economic FCFF
+  (``dcf_onon``), with its own bear/base/bull cases, Gordon grid and stresses.
+- ``legacy_value``: a legacy run's stored values carried over when its inputs cannot be
+  rebuilt to the cent (``dcf_legacy.import_all`` says why); edits start a new FCFF run.
 """
 
 from __future__ import annotations
@@ -33,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import market
+from kernel import dcf_onon, market
 from kernel.store import KernelStore
 
 PUBLISHER = "kernel.dcf"
@@ -433,6 +437,24 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
     ),
     "holdco_sotp": (),
     "bank_excess_return": (),  # legacy drew no reverse for the bank lens
+    "onon_economic_fcff": (
+        Lever(
+            "constant_growth_5y",
+            "Implied constant 5-year revenue growth",
+            "pct",
+            lambda i: math.prod(1 + float(i[f"base_growth_{y}"]) for y in range(1, 6)) ** 0.2 - 1,
+            dcf_onon.growth_lever,
+            (0.0, 0.30),
+        ),
+        Lever(
+            "ebitda_margin_shift",
+            "Implied shift in the five base EBITDA margins",
+            "pct",
+            lambda i: 0.0,
+            dcf_onon.margin_lever,
+            (-0.10, 0.05),
+        ),
+    ),
 }
 TERMINAL_G = Lever(
     "terminal_growth_g",
@@ -442,12 +464,32 @@ TERMINAL_G = Lever(
     _set("terminal_growth_g"),
     (-0.05, 0.10),
 )
+
+
+def onon(i: Mapping[str, Any]) -> dict[str, Any]:
+    try:
+        return dcf_onon.onon(i)
+    except ValueError as error:
+        raise DcfError(str(error)) from error
+
+
+def legacy_value(i: Mapping[str, Any]) -> dict[str, Any]:
+    """A carried-over legacy run: its stored base, bull and bear values, no model."""
+    if not isinstance(i.get("value_per_share"), (int, float)):
+        raise DcfError("a carried-over legacy run needs its value_per_share")
+    cases = {k: i.get(k) for k in ("bear", "bull")}
+    own = {k: float(v) if isinstance(v, (int, float)) else None for k, v in cases.items()}
+    return {"value_per_share": float(i["value_per_share"]), "scenarios": own}
+
+
 ENGINES: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {
     "fcff": fcff,
     "meli_sotp": meli_sotp,
     "platform_fcfe": platform_fcfe,
     "holdco_sotp": holdco_sotp,
     "bank_excess_return": bank_excess_return,
+    "onon_economic_fcff": onon,
+    "legacy_value": legacy_value,
 }
 
 
@@ -614,7 +656,9 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
         else WEIGHTS
     )
     scenarios: dict[str, Any] = {"base": {"value_per_share": out["value_per_share"]}}
-    for which, seed in (("bull", BULL_SEED), ("bear", BEAR_SEED)):
+    own = cast(dict[str, float | None], out.pop("scenarios", {}))  # an engine's own cases
+    scenarios |= {k: {"value_per_share": v} for k, v in own.items() if k != "base"}
+    for which, seed in () if own else (("bull", BULL_SEED), ("bear", BEAR_SEED)):
         deltas = {k: float(i.get(f"{which}:{k}", seed[k])) for k in LEVERS}
         scenarios[which] = {
             "value_per_share": _value(engine, shift(engine, i, which, deltas)),
@@ -623,7 +667,7 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
     if all(s["value_per_share"] is not None for s in scenarios.values()):
         scenarios["expected"] = sum(weights[k] * scenarios[k]["value_per_share"] for k in WEIGHTS)
     market = price if price is not None else (float(i["price"]) if i.get("price") else None)
-    chosen = LEVER_SETS[engine]
+    chosen = LEVER_SETS.get(engine, ())
     if engine == "fcff" and i["terminal_method"] == "Perpetuity":
         g_hi = min(0.10, float(out["wacc"]) - 0.0025)
         chosen = (chosen[0], dataclasses.replace(TERMINAL_G, bounds=(-0.05, g_hi)))
@@ -637,7 +681,7 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
         "scenarios": scenarios,
         "weights": weights,
         "levers": levers,
-        "grid": grid(engine, i),
+        "grid": out.pop("grid", None) or grid(engine, i),
         "monte_carlo": monte_carlo(i, market) if engine == "fcff" else None,
     }
 
@@ -875,6 +919,10 @@ def edit(
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
     detail = json.loads(base["detail_json"])
+    if detail["engine"] == "legacy_value":
+        raise DcfError(
+            f"{ticker}: a carried-over legacy value has no model; start one with kernel dcf new"
+        )
     inputs = _apply(dict(detail["inputs"]), changes)
     if preview:
         return run(detail["engine"], inputs)
@@ -918,6 +966,64 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
     )
 
 
+_DATA = ("price", "fx_to_usd", "cash_m", "total_debt_m", "diluted_shares_m", "da_ratio")
+
+
+def rebuild(
+    store: KernelStore,
+    ticker: str,
+    changes: Mapping[str, str] | None = None,
+    *,
+    on: str,
+    preview: bool = False,
+) -> dict[str, Any] | sqlite3.Row:
+    """The full refresh after a print (legacy ``refresh_dcf``): the latest reported facts and
+    price replace the run's data inputs, the WACC weights follow the new price, shares and
+    debt, and the owner's assumptions stay. Consensus revenue is compared with the first two
+    forecast years, never forced. A one-segment run also takes the new reported revenue."""
+    base = latest(store, ticker)
+    if base is None:
+        raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
+    detail = json.loads(base["detail_json"])
+    if detail["engine"] != "fcff":
+        raise DcfError(f"{ticker}: rebuild covers FCFF runs; reprice a {detail['engine']} run")
+    fresh, meta = seed(store, ticker, on=on)
+    cites = cast(dict[str, str], meta["source"]["from_facts"])
+    old: Inputs = dict(detail["inputs"])
+    keys = [k for k in _DATA if k in cites and k in old]
+    if segments(old) == ["Total company"]:
+        keys.append("seg:Total company:base")
+    inputs = _apply({**old, **{k: fresh[k] for k in keys}}, changes or {})
+    result = run("fcff", inputs)
+    year = int(str(meta["source"]["facts_period_end"])[:4])
+    check = []
+    for j, row in enumerate(cast(list[dict[str, float]], result["outputs"]["rows"][:2])):
+        for k in store.series_keys(ticker, "consensus"):
+            if k.startswith(f"consensus:{ticker}:revenue:{year + j + 1}"):
+                got = store.series(k, end=on, latest_only=True)
+                same = float(inputs.get("fx_to_usd", 1.0)) == 1.0  # a USD reporter: comparable
+                if got and got[0]["value"] and same and (got[0]["currency"] or "USD") == "USD":
+                    model = row["revenue"] * 1e6
+                    check.append(
+                        {"year": j + 1, "consensus": f"[s:{got[0]['id']}]", "currency": got[0]["currency"],
+                         "model_over_consensus": model / float(got[0]["value"]) - 1}
+                    )  # fmt: skip
+    source = {
+        "kind": "full_refresh",
+        "from_run": f"[s:{base['id']}]",
+        "refreshed": {k: cites.get(k, cites.get("seg:Total company:base")) for k in keys},
+        "kept": sorted(k for k in old if k not in keys),
+        "segment_bases_kept": len(segments(old)) > 1,
+        "consensus_check": check,
+        "facts_period_end": meta["source"]["facts_period_end"],
+        "edited": sorted(changes or {}),
+        "inputs_as_of": inputs_as_of(base),
+    }
+    if preview:
+        return {**result, "source": source}
+    return save(store, ticker, "fcff", inputs, on=on, source=source, price_cite=meta["price_cite"])
+
+
 # --- sheets ----------------------------------------------------------------------------------
 
 _YELLOW = "FFF2CC"
@@ -941,9 +1047,12 @@ def export_sheet(row: sqlite3.Row, path: Path) -> Path:
             f"{row['ticker']} {detail['engine']} DCF, run s{row['id']}, {row['observed_on']}",
         ]
     )
+    refs: dict[str, str] = {}
     for key, value in detail["inputs"].items():
         sheet.append([key, value])
         sheet.cell(sheet.max_row, 2).fill = PatternFill("solid", fgColor=_YELLOW)
+        refs[key] = f"Inputs!$B${sheet.max_row}"
+    live = _model_sheet(book, detail["inputs"], refs) if detail["engine"] == "fcff" else None
     projection = book.create_sheet("Projection")
     rows = cast(list[dict[str, float]], detail["outputs"].get("rows") or [])
     if rows:
@@ -951,9 +1060,11 @@ def export_sheet(row: sqlite3.Row, path: Path) -> Path:
         for item in rows:
             projection.append(list(item.values()))
     outputs = book.create_sheet("Outputs")
+    if live:
+        outputs.append(["value_per_share_live", f"={live}", "recomputes from Inputs"])
     for key, value in detail["outputs"].items():
         if key != "rows":
-            outputs.append([key, value])
+            outputs.append([key, value if not isinstance(value, dict) else json.dumps(value)])
     for name, scenario in detail["scenarios"].items():
         outputs.append(
             [
@@ -963,15 +1074,106 @@ def export_sheet(row: sqlite3.Row, path: Path) -> Path:
         )
     for lever in detail["levers"]:
         outputs.append([f"implied:{lever['id']}", lever.get("implied_value"), lever.get("status")])
-    if detail.get("grid"):
+    if grid_ := detail.get("grid"):
+        cols, rows_ = (
+            ("wacc_axis", "multiple_axis") if "wacc_axis" in grid_ else ("rate_axis", "g_axis")
+        )
         sens = book.create_sheet("Sensitivity")
-        sens.append(["multiple \\ WACC", *detail["grid"]["wacc_axis"]])
-        for mult, values in zip(
-            detail["grid"]["multiple_axis"], detail["grid"]["values"], strict=True
-        ):
-            sens.append([mult, *values])
+        sens.append([f"{rows_} \\ {cols}", *grid_[cols]])
+        for head, values in zip(grid_[rows_], grid_["values"], strict=True):
+            sens.append([head, *values])
     book.save(path)
     return path
+
+
+def _model_sheet(book: Any, inputs: Mapping[str, Any], refs: Mapping[str, str]) -> str:
+    """The FCFF engine as live formulas over the Inputs cells (``fcff`` line for line), so an
+    edited yellow cell revalues the sheet. Returns the value-per-share cell."""
+    model = book.create_sheet("Model")
+    n, names = YEARS, segments(inputs)
+    col = [chr(ord("C") + j) for j in range(n)]  # years 1..n in C..L
+    model.append(["line", "scalar", *range(1, n + 1)])
+
+    def ref(key: str) -> str:
+        return refs[key]
+
+    def line(label: str, scalar: str | None, cells: list[str] | None = None) -> int:
+        model.append([label, scalar, *(cells or [])])
+        return int(model.max_row)
+
+    steps = f"({ref('consensus_years')}-1)"
+    curve = ref("growth_fade_curvature") if "growth_fade_curvature" in refs else "2"
+    seg_rows = []
+    for s in names:
+        near, term, r = ref(f"seg:{s}:near"), ref(f"seg:{s}:term"), int(model.max_row) + 1
+        cells = [
+            f"={ref(f'seg:{s}:base') if j == 0 else f'{col[j - 1]}{r}'}"
+            f"*(1+{term}+({near}-{term})*(({n - 1 - j})/{n - 1})^{curve})"
+            for j in range(n)
+        ]
+        seg_rows.append(line(f"revenue:{s}", None, cells))
+    rev = line("revenue", None, [f"=SUM({c}{seg_rows[0]}:{c}{seg_rows[-1]})" for c in col])
+    nm, tm = ref("near_op_margin"), ref("terminal_op_margin")
+    margin = line(
+        "op_margin",
+        None,
+        [f"={nm}+({tm}-{nm})*IF({steps}>0,MIN(1,{j}/MAX({steps},1E-9)),1)" for j in range(n)],
+    )
+    ebit = line("ebit", None, [f"={c}{rev}*{c}{margin}" for c in col])
+    da = line("da", None, [f"={c}{rev}*{ref('da_ratio')}" for c in col])
+    c0 = line("capex_da_y1", f"={ref('capex_y1_m')}/IF(C{da}=0,1,C{da})")
+    tcd = ref("terminal_capex_da")
+    capex = line(
+        "capex",
+        None,
+        [f"={c}{da}*($B${c0}+({tcd}-$B${c0})*{j}/{n - 1})" for j, c in enumerate(col)],
+    )
+    tax = ref("tax_rate")
+    nsbc = ref("near_sbc_pct") if "near_sbc_pct" in refs else "0"
+    tsbc = ref("terminal_sbc_pct") if "terminal_sbc_pct" in refs else "0"
+    sbc = line(
+        "sbc",
+        None,
+        [f"=({nsbc}+({tsbc}-{nsbc})*{j}/{n - 1})*{c}{rev}*(1-{tax})" for j, c in enumerate(col)],
+    )
+    base = "+".join(ref(f"seg:{s}:base") for s in names)
+    fcf = line(
+        "fcf",
+        None,
+        [
+            f"={c}{ebit}*(1-{tax})+{c}{da}-{c}{capex}-({c}{rev}-{f'({base})' if j == 0 else f'{col[j - 1]}{rev}'})*{NWC_PCT}-{c}{sbc}"
+            for j, c in enumerate(col)
+        ],
+    )
+    cap = f"({ref('price')}*{ref('diluted_shares_m')})"
+    debt, rf, erp = ref("total_debt_m"), ref("risk_free_rate"), ref("equity_risk_premium")
+    crp = f"+{ref('country_risk_premium')}" if "country_risk_premium" in refs else ""
+    w = line("equity_weight", f"=IF({cap}+{debt}>0,{cap}/({cap}+{debt}),1)")
+    ke = f"({rf}+{ref('beta')}*{erp}{crp})"
+    wacc_f = f"$B${w}*{ke}+(1-$B${w})*{ref('cost_of_debt')}*(1-{tax})"
+    if "wacc_override" in refs:
+        wacc_f = f"IF({ref('wacc_override')}<>0,{ref('wacc_override')},{wacc_f})"
+    wacc = line("wacc", f"={wacc_f}")
+    disc = line("pv_fcf", None, [f"={c}{fcf}/(1+$B${wacc})^{j + 1}" for j, c in enumerate(col)])
+    last, g = col[-1], ref("terminal_growth_g")
+    basis = ref("terminal_basis")
+    metric = (
+        f'IF({basis}="EV/EBITDA",{last}{ebit}-{tsbc}*{last}{rev}+{last}{da},'
+        f'IF({basis}="EV/Sales",{last}{rev},IF({basis}="EV/EBIT",{last}{ebit},{last}{fcf})))'
+    )
+    tv = line(
+        "terminal_value",
+        f'=IF({ref("terminal_method")}="Perpetuity",{last}{fcf}*(1+{g})/($B${wacc}-{g}),'
+        f"{metric}*{ref('exit_multiple')})",
+    )
+    pv_tv = line("pv_terminal", f"=$B${tv}/(1+$B${wacc})^{n}")
+    equity = line(
+        "equity_value_m",
+        f"=SUM(C{disc}:{last}{disc})+$B${pv_tv}+{ref('cash_m')}-{ref('total_debt_m')}",
+    )
+    fx = ref("fx_to_usd") if "fx_to_usd" in refs else "1"
+    vps = line("value_per_share", f"=$B${equity}/{ref('diluted_shares_m')}*{fx}")
+    return f"Model!$B${vps}"
 
 
 def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sqlite3.Row:
@@ -987,7 +1189,8 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
     inputs: Inputs = {}
     for key, value, *_ in sheet.iter_rows(min_row=2, values_only=True):
         if key is not None:
-            inputs[str(key)] = value if isinstance(value, str) else float(cast(float, value))
+            text = isinstance(value, str) or value is None  # None: a carried value not recorded
+            inputs[str(key)] = value if text else float(cast(float, value))
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
     return save(
         store,

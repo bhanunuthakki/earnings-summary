@@ -3,7 +3,8 @@
 Delete at K9 with the legacy system: it reads the legacy redesign workbook, NU's committed
 inputs, MELI's seed constants (legacy FY2025 values) with the global CAPM, and BN's marks,
 and compares a legacy ``dcf_runs`` value (via ``legacy.legacy_dcf_run``) with the
-kernel's (``kernel dcf legacy``).
+kernel's (``kernel dcf legacy``). ``import_all`` imports every latest legacy run once: the
+engine run when it rebuilds the legacy value to 1e-9, else the stored values carried over.
 """
 
 from __future__ import annotations
@@ -13,7 +14,19 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
-from kernel.dcf import BEAR_SEED, BULL_SEED, LEVERS, MC_SD, YEARS, DcfError, Inputs, save
+from kernel import legacy
+from kernel.dcf import (
+    BEAR_SEED,
+    BULL_SEED,
+    ENGINES,
+    LEVERS,
+    MC_SD,
+    YEARS,
+    DcfError,
+    Inputs,
+    latest,
+    save,
+)
 from kernel.store import KernelStore
 
 LEGACY_ENGINE = {
@@ -22,6 +35,13 @@ LEGACY_ENGINE = {
     "nu_platform_fcfe_v1": "platform_fcfe",
     "holdco_sotp_v1": "holdco_sotp",
     "bank_excess_return_v1": "bank_excess_return",
+    "onon_economic_fcff_v1": "onon_economic_fcff",
+}
+_SNAPSHOT_FCFF = {  # the run's own bridge, which the workbook may have moved since
+    "cash_m": "cash_M",
+    "total_debt_m": "total_debt_M",
+    "diluted_shares_m": "diluted_shares_M",
+    "fx_to_usd": "fx_to_usd",
 }
 
 
@@ -179,9 +199,12 @@ MELI_SEEDS: Inputs = {
 }
 
 
-def legacy_inputs(run: Mapping[str, Any], workbook: Path | None = None) -> tuple[str, Inputs]:
+def legacy_inputs(
+    run: Mapping[str, Any], workbook: Path | None = None, *, bridge: bool = False
+) -> tuple[str, Inputs]:
     """The engine and inputs of one legacy ``dcf_runs`` row (``legacy.legacy_dcf_run``),
-    from what that run recorded."""
+    from what that run recorded. With ``bridge`` an FCFF run takes the price, cash, debt,
+    shares and FX its snapshot recorded over the workbook's current cells."""
     if run["engine_version"] not in LEGACY_ENGINE:
         raise DcfError(f"legacy run {run['id']} has no portable engine")
     engine, snap = LEGACY_ENGINE[run["engine_version"]], cast(dict[str, Any], run["snapshot"])
@@ -205,10 +228,17 @@ def legacy_inputs(run: Mapping[str, Any], workbook: Path | None = None) -> tuple
             "country_risk_premium": float(snap["country_risk_premium"]),
             "price": float(price) if price else None,
         }
+    elif engine == "onon_economic_fcff":
+        model = cast(dict[str, float], snap["effective_model_inputs"])
+        inputs = {("price" if k == "price_usd" else k): v for k, v in model.items()}
     elif engine == "fcff":
         if workbook is None:
             raise DcfError("a legacy FCFF run is imported from its workbook (--workbook)")
         inputs = legacy_workbook_inputs(workbook)
+        if bridge:
+            recorded = {k: snap.get(v) for k, v in _SNAPSHOT_FCFF.items()}
+            inputs |= {k: float(v) for k, v in recorded.items() if v is not None}
+            inputs |= {"price": float(price)} if price else {}
     else:
         raise DcfError(f"legacy {engine} runs are imported from their actuals file")
     scenarios = cast(dict[str, dict[str, Any]], snap.get("scenarios") or {})
@@ -255,3 +285,64 @@ def parity(
             for k in ("bull", "bear")
         },
     }
+
+
+SKIP = {"legacy_pre_0211": "pre-redesign engine, superseded in legacy"}
+
+
+def _carried(run: Mapping[str, Any]) -> Inputs:
+    snap, roles = cast(dict[str, Any], run["snapshot"]), cast(dict[str, Any], run["inputs"])
+    scenarios = cast(dict[str, dict[str, Any]], snap.get("scenarios") or {})
+    price = cast(dict[str, Any], roles.get("market_price") or {}).get("price")
+    return {
+        "value_per_share": float(run["npv_per_share"]),
+        "price": float(price) if price else None,
+        **{k: scenarios.get(k, {}).get("fair_value_per_share_usd") for k in ("bull", "bear")},
+    }
+
+
+def import_all(
+    store: KernelStore, conn: Any, workbooks: Path | None, *, on: str, tolerance: float = 1e-9
+) -> list[dict[str, Any]]:
+    """Import each latest legacy run once (a ticker with a kernel DCF is left alone): the
+    engine run when it rebuilds the legacy value per share within ``tolerance``, else a
+    ``legacy_value`` carry-over that says why. Returns one line per legacy run."""
+    report: list[dict[str, Any]] = []
+    for run_id in legacy.legacy_dcf_latest(conn):
+        run = cast(dict[str, Any], legacy.legacy_dcf_run(conn, run_id))
+        ticker, version = str(run["ticker"]), run["engine_version"]
+        line: dict[str, Any] = {"ticker": ticker, "legacy_run_id": run_id, "version": version}
+        if version in SKIP or run["npv_per_share"] is None or latest(store, ticker):
+            why = SKIP.get(version) or ("no value" if run["npv_per_share"] is None else "")
+            report.append(line | {"status": "skipped", "reason": why or "kernel run exists"})
+            continue
+        if version in (None, "None") and "cash_M" in run["snapshot"]:  # an unversioned redesign run
+            run |= {"engine_version": "redesign_fcff_v1"}
+        books = (
+            [workbooks / f"{ticker}.xlsx", workbooks / "redesign" / f"{ticker}.xlsx"]
+            if workbooks
+            else []
+        )
+        found: list[Path | None] = [b for b in books if b.is_file()]
+        engine, why, inputs = "legacy_value", "", _carried(run)
+        for book, bridge in [(b, x) for b in found or [None] for x in (False, True)]:
+            try:
+                tried, got = legacy_inputs(run, book, bridge=bridge)
+                gap = float(ENGINES[tried](got)["value_per_share"]) - float(run["npv_per_share"])
+            except (DcfError, KeyError, ValueError, ZeroDivisionError) as error:
+                why = f"{type(error).__name__}: {error}"
+                continue
+            if abs(gap) <= tolerance:
+                engine, inputs, why = tried, got, ""
+                break
+            why = f"rebuilt value differs by {gap:+.6f} per share"
+        source = {
+            "kind": "legacy_dcf_run" if engine != "legacy_value" else "legacy_value_carried",
+            "legacy_run_id": run_id,
+            "legacy_engine": version,
+            "inputs_as_of": run.get("valuation_date") or on,
+        } | ({"why": why} if why else {})
+        row = save(store, ticker, engine, inputs, on=on, source=source)
+        report.append(line | {"status": engine, "kernel": f"[s:{row['id']}]", "reason": why})
+    store.commit()
+    return report
