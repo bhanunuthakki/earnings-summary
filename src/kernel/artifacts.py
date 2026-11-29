@@ -48,7 +48,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v7"  # v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v8"  # v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _SCALE = {
@@ -74,6 +74,11 @@ _NUMBER = re.compile(
 )
 _RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
 _FORM = re.compile(r"-(?:K|Q|F)\b")
+# "TWD920 billion" (TSM's transcripts): an ISO code glued to the number is a currency.
+_GLUED_CURRENCY = re.compile(
+    r"\b(USD|EUR|GBP|JPY|CNY|RMB|TWD|NTD|DKK|SEK|NOK|CHF|CAD|AUD|HKD|SGD|INR|KRW|BRL|MXN|ARS"
+    r"|COP|CLP|ZAR)(?=\d)"
+)
 # "IAS 34", "IFRS 15", "ASC 606", "Topic 842": a standard's number is part of its name.
 _STANDARD = re.compile(r"\b(?:IAS|IFRS|ASC|SFAS|FAS|Topic)\s*$")
 _LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
@@ -134,7 +139,7 @@ def _is_year(match: re.Match[str]) -> bool:
 
 def figures(sentence: str) -> Iterator[Figure]:
     """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
-    text = _ISO_DATE.sub(" ", _CITE.sub(" ", sentence))
+    text = _GLUED_CURRENCY.sub(r"\1 ", _ISO_DATE.sub(" ", _CITE.sub(" ", sentence)))
     matches = [
         m
         for m in _NUMBER.finditer(text)
