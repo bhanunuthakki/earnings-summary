@@ -71,6 +71,9 @@ INTENTIONAL_DIRECT_SQLITE_CONNECT_CALLS = {
     "execution/reconcile_issuer_document_coverage.py": 1,
     # Promoted from scratch/: opens explicit --db read-only before registry seeding.
     "execution/seed_kpi_registry.py": 3,
+    # The kernel owns its own single-writer database (AGENTS.md kernel rebuild);
+    # create and open use URI mode so the importer can ATTACH the legacy file read-only.
+    "src/kernel/store.py": 2,
 }
 SQLITE_RUNTIME_CALLS = 2
 

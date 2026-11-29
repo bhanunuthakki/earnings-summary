@@ -13,6 +13,22 @@ and better UI families within authorized work while distinguishing reported fact
 analyst inference. Production authority, financial lineage and publication permissions remain fixed
 unless the owner explicitly changes them.
 
+## Kernel rebuild and legacy freeze (owner-approved 2026-11-29)
+
+The application is being rebuilt as a small kernel in `src/kernel/`: one append-only fact
+table, about 20 tables, and typed tools that skills call. The kernel is built beside the
+legacy system and filled from it by a read-only importer (`python -m kernel import`). It runs
+in shadow through the Q4 2026 earnings season. Then it takes over, and legacy code is deleted
+directory by directory.
+
+- Freeze: do not add tables, seals, receipts, ledgers, directives, CI gates or governance
+  checks to the legacy system. Change legacy code only to fix live breakage that keeps the
+  earnings loop running.
+- New capability goes into `src/kernel/` or into a skill over kernel tools.
+- Only `src/kernel/store.py` runs SQL against the kernel database.
+  `src/kernel/legacy_import.py` reads the legacy database read-only. Kernel facts are never
+  updated in place or deleted. A correction is a superseding row.
+
 ## Investing task routing
 
 Use [earnings-summary-investing](src/advisor/skills/earnings-summary-investing/SKILL.md)
