@@ -7,6 +7,8 @@ and helper formatting) without pinning brittle aesthetic hex/px literals.
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from ui.tokens import (
@@ -17,6 +19,7 @@ from ui.tokens import (
     PALETTE_LIGHT,
     PALETTE_WHITE_OVERRIDES,
     SPACING_SCALE,
+    THEME_SYNC_SCRIPT,
     page_title,
     palette_css,
 )
@@ -89,3 +92,15 @@ def test_page_title_joins_with_middle_dots_and_drops_empties() -> None:
     assert page_title("NU", "workspace") == "NU · workspace"
     assert page_title("Portfolio", "", "  ", "command center") == "Portfolio · command center"
     assert page_title() == ""
+
+
+def test_theme_sync_script_follows_the_shell_paper_ink_choice() -> None:
+    """Standalone pages read the same key the Work OS toggle writes."""
+    shell = (Path(__file__).resolve().parent.parent / "templates" / "work_os_shell.html").read_text(
+        encoding="utf-8"
+    )
+    assert "'counterread:theme'" in shell
+    assert "'counterread:theme'" in THEME_SYNC_SCRIPT
+    assert "setAttribute('data-theme','dark')" in THEME_SYNC_SCRIPT
+    assert "removeAttribute('data-theme')" in THEME_SYNC_SCRIPT
+    assert "addEventListener('storage'" in THEME_SYNC_SCRIPT

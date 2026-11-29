@@ -28,7 +28,7 @@ from operations.models import (
 )
 from pipeline.provenance_panel import PROVENANCE_SECTIONS
 from runtime.portfolio_tracker import health_is_healthy
-from ui.app_styles import OPERATIONS_STYLE
+from ui.app_styles import CRON_HEALTH_STYLE, OPERATIONS_STYLE
 
 Tone = Literal["ok", "warn", "bad"]
 _BAD_JOB_STATUSES = frozenset({"failed", "blocked_schema_drift"})
@@ -1178,7 +1178,7 @@ def render_operations_panel(view: OperationsPanelView, *, diagnostics_html: str 
         )
     return f"""
 <section class="k-card k-card-section operations-panel" aria-labelledby="operations-title">
-  {OPERATIONS_STYLE}
+  {OPERATIONS_STYLE}{CRON_HEALTH_STYLE if diagnostics_html else ""}
   <div class="k-toolbar">
     <div><h1 class="k-card-title" id="operations-title">Operations</h1>
       <div class="k-card-meta">Declared ownership, runtime receipts, recovery evidence, and governed attention actions · {_html(view.observed_label)}</div></div>

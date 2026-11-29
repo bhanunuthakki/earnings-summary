@@ -815,7 +815,7 @@ details.panel > summary:hover { background: var(--paper); }
   display: flex; align-items: center; gap: var(--sp-2);
   font-size: var(--fs-caption); color: var(--fg-soft);
 }
-.legend-swatch { width: 10px; height: 10px; border-radius: 2px; }
+.legend-swatch { width: 10px; height: 10px; border-radius: var(--radius-sm); }
 .overlay-stat {
   position: absolute; top: 14px; right: 30px;
   display: flex; flex-direction: column; align-items: flex-end;
@@ -935,7 +935,7 @@ details.panel > summary:hover { background: var(--paper); }
 .seg-desc { color: var(--fg-soft); font-size: var(--fs-body); }
 .seg-bar {
   display: inline-block; height: 6px; vertical-align: middle;
-  background: var(--accent); border-radius: 2px; min-width: 1px;
+  background: var(--accent); border-radius: var(--radius-sm); min-width: 1px;
 }
 
 .ir-card {
@@ -1203,16 +1203,14 @@ details.panel > summary:hover { background: var(--paper); }
 }
 .twk-seg button {
   appearance: none; border: 0; background: transparent;
-  flex: 1; padding: var(--sp-1) var(--sp-2); border-radius: calc(var(--radius) - 2px);
+  flex: 1; padding: var(--sp-1) var(--sp-2); border-radius: var(--radius-sm);
   font: inherit; font-weight: 500; color: var(--muted);
   cursor: pointer;
 }
 .twk-seg button.active {
   background: var(--surface); color: var(--fg);
-  /* --scrim is the palette's one black-wash primitive (a neutral 50%-alpha
-     black in both themes, per tokens.py) — color-mix at 12% reproduces the
-     exact alpha this micro shadow needs, without a raw function-color literal. */
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--scrim) 12%, transparent);
+  /* Flat Editorial Ledger selection: a hairline ring, no drop shadow. */
+  box-shadow: inset 0 0 0 1px var(--border-2);
 }
 .twk-toggle {
   position: relative; width: var(--sp-6); height: 18px;
@@ -1224,9 +1222,6 @@ details.panel > summary:hover { background: var(--paper); }
   content: ''; position: absolute; top: 2px; left: 2px;
   width: 14px; height: 14px; border-radius: 50%;
   background: var(--surface);
-  /* Same --scrim color-mix idiom as .twk-seg button.active above, at a
-     stronger mix for this knob's slightly deeper shadow. */
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--scrim) 50%, transparent);
   transition: transform var(--transition);
 }
 .twk-toggle[data-on="1"]::after { transform: translateX(14px); }
@@ -1890,7 +1885,7 @@ COMMENTS_CSS = r"""
   font-family: var(--mono); font-size: var(--fs-caption); font-weight: 600;
   background: color-mix(in srgb, var(--fg) 4%, transparent);
   border: 1px solid var(--hairline);
-  border-radius: 10px;
+  border-radius: var(--radius-full);
   color: var(--muted); cursor: pointer; opacity: 0.45;
   transition: opacity 0.15s, background 0.15s, border-color 0.15s;
 }
@@ -1989,13 +1984,13 @@ COMMENTS_CSS = r"""
 .cmt-status-open { color: var(--warn); }
 .cmt-status-addressed { color: var(--ok); }
 .cmt-status-dismissed { color: var(--muted); }
-.cmt-intent { background: color-mix(in srgb, var(--fg) 5%, transparent); padding: 1px 6px; border-radius: 3px; }
+.cmt-intent { background: color-mix(in srgb, var(--fg) 5%, transparent); padding: 1px 6px; border-radius: var(--radius-sm); }
 .cmt-time { margin-left: auto; font-family: var(--mono); }
 .cmt-body { color: var(--fg); line-height: 1.5; white-space: pre-wrap; }
 .cmt-resolution {
   margin-top: var(--sp-2); padding: var(--sp-2) 10px;
   background: color-mix(in srgb, var(--ok) 8%, transparent); border-left: 2px solid var(--ok);
-  border-radius: 3px; font-size: var(--fs-caption); color: var(--muted);
+  border-radius: var(--radius-sm); font-size: var(--fs-caption); color: var(--muted);
 }
 .cmt-thread { margin-top: var(--sp-2); padding-top: 6px; border-top: 1px dashed var(--hairline); }
 .cmt-thread-turn { display: flex; gap: var(--sp-2); padding: var(--sp-1) 0; font-size: var(--fs-caption); }
