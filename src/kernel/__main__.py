@@ -191,12 +191,18 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="re-issue the latest readout and brief with the line (gated)",
     )
-    model = commands.add_parser("dcf", help="dated DCF runs: show, edit, refresh, sheets, legacy")
-    model.add_argument("verb", choices=["show", "edit", "refresh", "export", "import", "legacy"])
+    model = commands.add_parser(
+        "dcf", help="dated DCF runs: show, new, edit, refresh, sheets, legacy"
+    )
+    model.add_argument(
+        "verb", choices=["show", "new", "edit", "refresh", "export", "import", "legacy"]
+    )
     model.add_argument("--db", type=Path, required=True)
     model.add_argument("--ticker", required=True)
-    model.add_argument("--set", dest="changes", action="append", default=[], help="edit: KEY=VALUE")
-    model.add_argument("--preview", action="store_true", help="edit: value it without saving")
+    model.add_argument(
+        "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
+    )
+    model.add_argument("--preview", action="store_true", help="new/edit: value it without saving")
     model.add_argument("--path", type=Path, help="export/import: the workbook")
     model.add_argument("--legacy-db", type=Path, help="legacy: database, read-only")
     model.add_argument("--run-id", type=int, help="legacy: the dcf_runs id")
@@ -819,9 +825,10 @@ def _valuation_command(args: argparse.Namespace) -> int:
                 return 1
             print(json.dumps(dcf_legacy.parity(store, run, args.workbook, on=day), indent=2))
             return 0
-        if args.verb == "edit":
+        if args.verb in {"new", "edit"}:
             changes = dict(c.split("=", 1) for c in args.changes)
-            got = dcf.edit(store, ticker, changes, on=day, preview=args.preview)
+            start = dcf.new if args.verb == "new" else dcf.edit
+            got = start(store, ticker, changes, on=day, preview=args.preview)
             if isinstance(got, dict):
                 print(
                     json.dumps(
