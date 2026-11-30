@@ -103,7 +103,7 @@ def test_dcf_reverse_lever_reproduces_the_price() -> None:
     assert solved
     lever = next(lv for lv in dcf.LEVER_SETS["fcff"] if lv.key == solved[0]["id"])
     assert out["monte_carlo"] is not None
-    # the bisection's own value at the solved point is the price (the reported value may be a
+    # the solver's own value at the solved point is the price (the reported value may be a
     # derived CAGR, so re-solve through the lever to check the root)
     again = dcf.solve("fcff", dict(case["inputs"]), lever, price)
     assert again["implied_value"] == pytest.approx(solved[0]["implied_value"])

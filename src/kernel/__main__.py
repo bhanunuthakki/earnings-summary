@@ -228,6 +228,12 @@ def _command(argv: list[str] | None) -> int:
     model.add_argument(
         "--workbook", type=Path, help="legacy: the run's FCFF workbook; import-all: their folder"
     )
+    model.add_argument(
+        "--workbook-dir", type=Path, action="append", default=[], help="import-all: more folders"
+    )
+    model.add_argument(
+        "--assumptions", type=Path, action="append", default=[], help="import-all: owner JSONs"
+    )
     model.add_argument("--as-of", default=None, help="the run date, YYYY-MM-DD (default today)")
     book = commands.add_parser("portfolio", help="book weights and posture (never market values)")
     book.add_argument("verb", choices=["sync", "show", "cma-export"])
@@ -844,7 +850,10 @@ def _valuation_command(args: argparse.Namespace) -> int:
         ticker = args.ticker.upper()
         if args.verb == "import-all":
             legacy_db = legacy.open_legacy_read_only(args.legacy_db)
-            report = dcf_legacy.import_all(store, legacy_db, args.workbook, on=day)
+            folders = [p for p in (args.workbook, *args.workbook_dir) if p]
+            report = dcf_legacy.import_all(
+                store, legacy_db, folders, on=day, assumptions=args.assumptions
+            )
             print(json.dumps(report, indent=2))
             return 0
         if not ticker:

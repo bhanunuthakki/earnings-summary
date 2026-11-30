@@ -17,6 +17,9 @@ dev = [
     "sqlalchemy>=2.0",
     "ruff>=0.5",
     "pyright==1.1.414",
+    # Test-only spreadsheet engine: recalculates the exported DCF workbook
+    # (src/kernel/tests/test_dcf_recalc.py). Never imported by the app.
+    "formulas==1.3.4",
 ]
 # IR-document discovery (execution/refresh_ir_kpis.py --discover): a headless
 # browser renders the JS results-center to resolve hash-keyed document URLs.

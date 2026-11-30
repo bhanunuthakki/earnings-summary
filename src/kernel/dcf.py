@@ -38,6 +38,22 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import dcf_onon, market
+from kernel.dcf_cells import (
+    X,
+    both,
+    either,
+    flag,
+    iff,
+    line,
+    lit,
+    num,
+    recording,
+    same,
+    section,
+    sym,
+    vmax,
+    vmin,
+)
 from kernel.store import KernelStore
 
 PUBLISHER = "kernel.dcf"
@@ -54,16 +70,16 @@ class DcfError(ValueError):
     """An input set the engine cannot value (stated, never repaired)."""
 
 
-def _fade(near: float, term: float, t: int, n: int, curvature: float = 2.0) -> float:
+def _fade(near: Any, term: Any, t: int, n: int, curvature: Any = 2.0) -> Any:
     """Convex growth fade: year 1 = near, year n = term, front-loaded deceleration."""
     return near if n <= 1 else term + (near - term) * ((n - t) / (n - 1)) ** curvature
 
 
-def _ramp(near: float, term: float, t: int, n: int) -> float:
+def _ramp(near: Any, term: Any, t: int, n: int) -> Any:
     return near if n <= 1 else near + (term - near) * (t - 1) / (n - 1)
 
 
-def capm(i: Mapping[str, Any], beta_key: str = "beta") -> float:
+def capm(i: Mapping[str, Any], beta_key: str = "beta") -> Any:
     f = _nums(i)
     return (
         f["risk_free_rate"]
@@ -72,22 +88,39 @@ def capm(i: Mapping[str, Any], beta_key: str = "beta") -> float:
     )
 
 
-# --- engines ---------------------------------------------------------------------------------
+def _switched(
+    f: Mapping[str, Any],
+    switch: str,
+    derive: Callable[[], Any],
+    given: Callable[[], Any],
+    beta: str,
+) -> Any:
+    """``derive`` (CAPM) when the 0/1 ``switch`` input is on, else ``given``. A sheet whose run
+    lacks the CAPM inputs keeps the given rate (its switch has nothing to derive from)."""
+    if not {"risk_free_rate", beta, "equity_risk_premium"} <= f.keys():
+        return derive() if flag(dict(f), switch) is True else given()
+    return iff(flag(dict(f), switch), derive, given)
 
 
-def _nums(i: Mapping[str, Any]) -> dict[str, float]:
-    return {k: float(v) for k, v in i.items() if isinstance(v, (int, float))}
+# --- engines (one code path: numbers value a run, sheet cells write its formulas) -----------
+
+
+def _nums(i: Mapping[str, Any]) -> dict[str, Any]:
+    return {k: num(v) for k, v in i.items() if isinstance(v, (int, float, X))}
 
 
 def segments(i: Mapping[str, Any]) -> list[str]:
     return [k.split(":")[1] for k in i if k.startswith("seg:") and k.endswith(":base")]
 
 
-def fcff_wacc(i: Mapping[str, Any]) -> float:
+def fcff_wacc(i: Mapping[str, Any]) -> Any:
     f = _nums(i)
     cap = f["price"] * f["diluted_shares_m"]
-    weight = cap / (cap + f["total_debt_m"]) if cap + f["total_debt_m"] > 0 else 1.0
+    weight = iff(cap + f["total_debt_m"] > 0, lambda: cap / (cap + f["total_debt_m"]), 1.0)
     return weight * capm(f) + (1 - weight) * f["cost_of_debt"] * (1 - f["tax_rate"])
+
+
+BASES = ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
 
 
 def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
@@ -95,57 +128,90 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     tax, curve, steps = f["tax_rate"], f.get("growth_fade_curvature", 2.0), f["consensus_years"] - 1
     seg = {s: f[f"seg:{s}:base"] for s in names}
     near_sbc, term_sbc = f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
-    rows: list[dict[str, float]] = []
+    rows: list[dict[str, Any]] = []
     for j in range(n):
         for s in names:
             near, term = f[f"seg:{s}:near"], f[f"seg:{s}:term"]
-            seg[s] *= 1 + term + (near - term) * ((n - 1 - j) / (n - 1)) ** curve
-        rev = sum(seg.values())
-        margin = f["near_op_margin"] + (f["terminal_op_margin"] - f["near_op_margin"]) * min(
-            1.0, j / steps if steps > 0 else 1.0
+            grown = seg[s] * (1 + term + (near - term) * ((n - 1 - j) / (n - 1)) ** curve)
+            seg[s] = line(f"revenue:{s}", j + 1, grown)
+        rev = line("revenue", j + 1, sum(seg.values()))
+        ramp = iff(steps > 0, vmin(1.0, j / vmax(steps, 1e-9)), 1.0)
+        margin = line(
+            "op_margin",
+            j + 1,
+            f["near_op_margin"] + (f["terminal_op_margin"] - f["near_op_margin"]) * ramp,
         )
-        rows.append(
-            {"year": j + 1, "revenue": rev, "ebit": rev * margin, "da": rev * f["da_ratio"]}
-        )
-    capex_da0, previous = (
-        f["capex_y1_m"] / (rows[0]["da"] or 1.0),
-        sum(f[f"seg:{s}:base"] for s in names),
-    )
+        ebit, da = line("ebit", j + 1, rev * margin), line("da", j + 1, rev * f["da_ratio"])
+        rows.append({"year": j + 1, "revenue": rev, "ebit": ebit, "da": da})
+    d0 = rows[0]["da"]
+    capex_da0 = line("capex_da_y1", None, f["capex_y1_m"] / iff(same(d0, 0), 1.0, d0))
+    previous = sum(f[f"seg:{s}:base"] for s in names)
     for j, r in enumerate(rows):
-        r["capex"] = r["da"] * (capex_da0 + (f["terminal_capex_da"] - capex_da0) * j / (n - 1))
-        sbc = (near_sbc + (term_sbc - near_sbc) * j / (n - 1)) * r["revenue"] * (1 - tax)
-        r["fcf"] = (
-            r["ebit"] * (1 - tax) + r["da"] - r["capex"] - (r["revenue"] - previous) * NWC_PCT - sbc
+        tcd = f["terminal_capex_da"]
+        r["capex"] = line("capex", j + 1, r["da"] * (capex_da0 + (tcd - capex_da0) * j / (n - 1)))
+        sbc = line(
+            "sbc",
+            j + 1,
+            (near_sbc + (term_sbc - near_sbc) * j / (n - 1)) * r["revenue"] * (1 - tax),
+        )
+        r["fcf"] = line(
+            "fcf",
+            j + 1,
+            r["ebit"] * (1 - tax)
+            + r["da"]
+            - r["capex"]
+            - (r["revenue"] - previous) * NWC_PCT
+            - sbc,
         )
         previous = r["revenue"]
-    wacc, last = f.get("wacc_override") or fcff_wacc(i), rows[-1]
-    if i["terminal_method"] == "Perpetuity":
-        g = f["terminal_growth_g"]
-        if wacc <= g:
+    override = f.get("wacc_override")
+    wacc = line(
+        "wacc",
+        None,
+        fcff_wacc(i)
+        if override is None
+        else iff(same(override, 0), lambda: fcff_wacc(i), override),
+    )
+    last, method, g = rows[-1], i["terminal_method"], f.get("terminal_growth_g", 0.0)
+
+    def perpetuity() -> tuple[Any, Any]:
+        if not sym(wacc, g) and wacc <= g:
             raise DcfError(f"perpetuity needs WACC {wacc:.4f} above terminal growth {g:.4f}")
-        metric, multiple = last["fcf"], (1 + g) / (wacc - g)
-    else:
+        return last["fcf"], (1 + g) / (wacc - g)
+
+    def exit_multiple() -> tuple[Any, Any]:
         ebitda = last["ebit"] - term_sbc * last["revenue"] + last["da"]
-        basis = {
-            "EV/EBITDA": ebitda,
-            "EV/Sales": last["revenue"],
-            "EV/EBIT": last["ebit"],
-            "EV/FCF": last["fcf"],
-        }
-        metric, multiple = basis[str(i["terminal_basis"])], f["exit_multiple"]
-    if multiple <= 0:
+        metrics: dict[str, Any] = dict(
+            zip(BASES, (ebitda, last["revenue"], last["ebit"], last["fcf"]), strict=True)
+        )
+        basis = i["terminal_basis"]
+        if not isinstance(basis, X):
+            return metrics[str(basis)], f["exit_multiple"]
+        chosen = metrics["EV/FCF"]
+        for name in ("EV/EBIT", "EV/Sales", "EV/EBITDA"):
+            chosen = iff(same(basis, name), metrics[name], chosen)
+        return chosen, f["exit_multiple"]
+
+    if isinstance(method, X):
+        (pm, pk), (em, ek) = perpetuity(), exit_multiple()
+        chose = same(method, "Perpetuity")
+        metric, multiple = iff(chose, pm, em), iff(chose, pk, ek)
+    else:
+        metric, multiple = perpetuity() if method == "Perpetuity" else exit_multiple()
+    if not sym(multiple) and multiple <= 0:
         raise DcfError("terminal multiple must be positive")
-    pv = sum(r["fcf"] / (1 + wacc) ** (k + 1) for k, r in enumerate(rows))
-    pv_tv = metric * multiple / (1 + wacc) ** n
-    equity = pv + pv_tv + f["cash_m"] - f["total_debt_m"]
-    per_share = equity / f["diluted_shares_m"]
+    pv = sum(line("pv_fcf", k + 1, r["fcf"] / (1 + wacc) ** (k + 1)) for k, r in enumerate(rows))
+    pv_tv = line("pv_terminal", None, metric * multiple / (1 + wacc) ** n)
+    equity = line("equity_value_m", None, pv + pv_tv + f["cash_m"] - f["total_debt_m"])
+    per_share = line("value_per_share_reporting", None, equity / f["diluted_shares_m"])
+    operating = pv + pv_tv
     return {
-        "value_per_share": per_share * f.get("fx_to_usd", 1.0),
+        "value_per_share": line("value_per_share", None, per_share * f.get("fx_to_usd", 1.0)),
         "value_per_share_reporting": per_share,
         "wacc": wacc,
-        "operating_value_m": pv + pv_tv,
+        "operating_value_m": operating,
         "equity_value_m": equity,
-        "terminal_share": pv_tv / (pv + pv_tv) if pv + pv_tv else 0.0,
+        "terminal_share": iff(same(operating, 0), 0.0, lambda: pv_tv / operating),
         "rows": rows,
     }
 
@@ -153,24 +219,40 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
 def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
     f = _nums(i)
     n, tax = int(f["years"]), f["tax"]
-    wacc = capm(f, "beta_op") if f.get("derive_capm") else f["wacc"]
-    ke = capm(f, "beta_credit") if f.get("derive_capm") else f["credit_ke"]
+    wacc = _switched(f, "derive_capm", lambda: capm(f, "beta_op"), lambda: f["wacc"], "beta_op")
+    ke = _switched(
+        f, "derive_capm", lambda: capm(f, "beta_credit"), lambda: f["credit_ke"], "beta_credit"
+    )
+    wacc, ke = line("wacc", None, wacc), line("credit_ke", None, ke)
     comm, fpay, book = f["comm_rev0"], f["fpay_rev0"], f["cb0"]
     op_prev, cap_prev = comm + fpay, f["cap_ratio"] * book
-    rows: list[dict[str, float]] = []
+    rows: list[dict[str, Any]] = []
     pv_op = pv_cr = 0.0
     for t in range(1, n + 1):
-        comm *= 1 + _fade(f["comm_g_near"], f["comm_g_term"], t, n)
-        fpay *= 1 + _fade(f["fpay_g_near"], f["fpay_g_term"], t, n)
-        op_rev = comm + fpay
+        comm = line(
+            "commerce_revenue", t, comm * (1 + _fade(f["comm_g_near"], f["comm_g_term"], t, n))
+        )
+        fpay = line(
+            "fintech_revenue", t, fpay * (1 + _fade(f["fpay_g_near"], f["fpay_g_term"], t, n))
+        )
+        op_rev = line("operating_revenue", t, comm + fpay)
         ebit = comm * _ramp(f["comm_margin_near"], f["comm_margin_term"], t, n)
-        ebit += fpay * _ramp(f["fpay_margin_near"], f["fpay_margin_term"], t, n)
+        ebit = line(
+            "operating_ebit",
+            t,
+            ebit + fpay * _ramp(f["fpay_margin_near"], f["fpay_margin_term"], t, n),
+        )
         capex = op_rev * _ramp(f["capex_pct_near"], f["capex_pct_term"], t, n)
-        fcf = ebit * (1 - tax) + op_rev * f["da_pct"] - capex - (op_rev - op_prev) * f["nwc_pct"]
-        new_book = book * (1 + _fade(f["cbg_near"], f["cbg_term"], t, n))
+        fcf = line(
+            "operating_fcff",
+            t,
+            ebit * (1 - tax) + op_rev * f["da_pct"] - capex - (op_rev - op_prev) * f["nwc_pct"],
+        )
+        new_book = line("credit_book", t, book * (1 + _fade(f["cbg_near"], f["cbg_term"], t, n)))
         spread = _ramp(f["nimal_near"], f["nimal_term"], t, n) - f["credit_opex_ratio"]
-        credit_ni = (new_book + book) / 2 * spread * (1 - tax)
+        credit_ni = line("credit_net_income", t, (new_book + book) / 2 * spread * (1 - tax))
         capital = f["cap_ratio"] * new_book
+        fcfe = line("credit_fcfe", t, credit_ni - (capital - cap_prev))
         pv_op += fcf / (1 + wacc) ** t
         pv_cr += (credit_ni - (capital - cap_prev)) / (1 + ke) ** t
         rows.append(
@@ -183,18 +265,21 @@ def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
                 "operating_fcff": fcf,
                 "credit_book": new_book,
                 "credit_net_income": credit_ni,
-                "credit_fcfe": credit_ni - (capital - cap_prev),
+                "credit_fcfe": fcfe,
             }
         )
         op_prev, book, cap_prev = op_rev, new_book, capital
     last = rows[-1]
     ebitda = last["operating_ebit"] + last["operating_revenue"] * f["da_pct"]
-    operating = pv_op + ebitda * f["op_exit_ebitda_mult"] / (1 + wacc) ** n
+    operating = line(
+        "operating_ev_m", None, pv_op + ebitda * f["op_exit_ebitda_mult"] / (1 + wacc) ** n
+    )
     g, roe = f["credit_g_term"], f["credit_terminal_roe"]
     credit = pv_cr + last["credit_net_income"] * (1 + g) * (1 - g / roe) / (ke - g) / (1 + ke) ** n
-    equity = operating + f["net_cash"] + credit
+    credit = line("credit_equity_value_m", None, credit)
+    equity = line("equity_value_m", None, operating + f["net_cash"] + credit)
     return {
-        "value_per_share": equity / f["shares"],
+        "value_per_share": line("value_per_share", None, equity / f["shares"]),
         "wacc": wacc,
         "credit_ke": ke,
         "operating_ev_m": operating,
@@ -206,22 +291,25 @@ def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
 
 def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
     f = _nums(i)
-    n, ke = int(f["years"]), capm(f) if f.get("derive_ke_capm") else f["ke"]
+    n = int(f["years"])
+    ke = line("ke", None, _switched(f, "derive_ke_capm", lambda: capm(f), lambda: f["ke"], "beta"))
     cust, arpac, book, equity = f["cust0"], f["arpac0"], f["cb0"], f["eq0"]
     cap_prev = f["cap_ratio"] * book
-    rows: list[dict[str, float]] = []
+    rows: list[dict[str, Any]] = []
     pv = pv_ri = 0.0
     for t in range(1, n + 1):
-        cust *= 1 + _ramp(f["custg_near"], f["custg_term"], t, n)
-        arpac *= 1 + _ramp(f["arpacg_near"], f["arpacg_term"], t, n)
-        rev = cust * f["activity"] * arpac * 12.0
-        gp = rev * _ramp(f["gpm_near"], f["gpm_term"], t, n)
+        cust = line("customers_m", t, cust * (1 + _ramp(f["custg_near"], f["custg_term"], t, n)))
+        arpac = line("arpac", t, arpac * (1 + _ramp(f["arpacg_near"], f["arpacg_term"], t, n)))
+        rev = line("revenue", t, cust * f["activity"] * arpac * 12.0)
+        gp = line("gross_profit", t, rev * _ramp(f["gpm_near"], f["gpm_term"], t, n))
         ni = (gp - rev * _ramp(f["opex_near"], f["opex_term"], t, n)) * (1 - f["tax"])
-        book *= 1 + _ramp(f["cbg_near"], f["cbg_term"], t, n)
+        ni = line("net_income", t, ni)
+        book = line("credit_book", t, book * (1 + _ramp(f["cbg_near"], f["cbg_term"], t, n)))
         capital = f["cap_ratio"] * book
+        fcfe = line("fcfe", t, ni - (capital - cap_prev))
         pv += (ni - (capital - cap_prev)) / (1 + ke) ** t
         pv_ri += (ni - ke * equity) / (1 + ke) ** t
-        equity += ni
+        equity = line("book_equity", t, equity + ni)
         rows.append(
             {
                 "year": t,
@@ -231,15 +319,16 @@ def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
                 "gross_profit": gp,
                 "net_income": ni,
                 "credit_book": book,
-                "fcfe": ni - (capital - cap_prev),
+                "fcfe": fcfe,
             }
         )
         cap_prev = capital
     last, df, g = rows[-1], 1 / (1 + ke) ** n, f["g_term"]
     value = pv + last["net_income"] * (1 + g) * (1 - g / f["terminal_roe"]) / (ke - g) * df
+    value = line("equity_value_m", None, value)
     residual = f["eq0"] + pv_ri + (last["net_income"] / equity - ke) * equity / (ke - g) * df
     return {
-        "value_per_share": value / f["shares"],
+        "value_per_share": line("value_per_share", None, value / f["shares"]),
         "ke": ke,
         "equity_value_m": value,
         "value_per_share_residual_income": residual / f["shares"],
@@ -259,9 +348,10 @@ def holdco_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
         "invested_capital_b": f["ic_listed"] + f["ic_private"] * (1 - f["ic_re_haircut"]),
         "corporate_b": -(f["corp_recourse_debt"] + f["corp_preferred"] + f["corp_overhead_pv"]),
     }
-    equity = sum(parts.values())
+    parts = {k: line(k, None, v) for k, v in parts.items()}
+    equity = line("sotp_equity_b", None, sum(parts.values()))
     return {
-        "value_per_share": equity * 1000.0 / f["shares_m"],
+        "value_per_share": line("value_per_share", None, equity * 1000.0 / f["shares_m"]),
         "sotp_equity_b": equity,
         **parts,
         "rows": [{"part": k, "value_b": v} for k, v in parts.items()],
@@ -270,21 +360,23 @@ def holdco_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
 
 def bank_excess_return(i: Mapping[str, Any]) -> dict[str, Any]:
     f = _nums(i)
-    n, ke = int(f["years"]), capm(f)
+    n, ke = int(f["years"]), line("ke", None, capm(f))
     book, ea, equity = f["book"], f["earning_assets"], f["equity"]
-    rows: list[dict[str, float]] = []
+    rows: list[dict[str, Any]] = []
     pv = 0.0
     for t in range(1, n + 1):
 
-        def at(name: str, t: int = t) -> float:
+        def at(name: str, t: int = t) -> Any:
             return _ramp(f[f"{name}_near"], f[f"{name}_term"], t, n)
 
-        new_book = book * (1 + at("g"))
-        avg_book, new_ea = (new_book + book) / 2, new_book * f["ea_mult"]
-        nii, fees = at("nim") * (new_ea + ea) / 2, at("fee") * avg_book
+        new_book = line("book", t, book * (1 + at("g")))
+        avg_book, new_ea = (new_book + book) / 2, line("earning_assets", t, new_book * f["ea_mult"])
+        nii = line("net_interest_income", t, at("nim") * (new_ea + ea) / 2)
+        fees = at("fee") * avg_book
         ni = (nii - at("cor") * avg_book + fees - at("eff") * (nii + fees)) * (1 - f["tax"])
-        new_equity = equity + ni * (1 - at("pay"))
-        roe = ni / ((new_equity + equity) / 2)
+        ni = line("net_income", t, ni)
+        new_equity = line("equity", t, equity + ni * (1 - at("pay")))
+        roe = line("roe", t, ni / ((new_equity + equity) / 2))
         pv += (roe - ke) * equity / (1 + ke) ** t
         rows.append(
             {
@@ -298,24 +390,74 @@ def bank_excess_return(i: Mapping[str, Any]) -> dict[str, Any]:
         )
         book, ea, equity = new_book, new_ea, new_equity
     terminal = (rows[-1]["roe"] - ke) * equity / (ke - f["g_terminal"]) / (1 + ke) ** n
-    per_share = (f["equity"] + pv + terminal) / f["shares"]
+    per_share = line("value_per_share_reporting", None, (f["equity"] + pv + terminal) / f["shares"])
     return {
-        "value_per_share": per_share * f["adr_ratio"] * f["fx_to_usd"],
+        "value_per_share": line(
+            "value_per_share", None, per_share * f["adr_ratio"] * f["fx_to_usd"]
+        ),
         "value_per_share_reporting": per_share,
         "ke": ke,
         "rows": rows,
     }
 
 
+FINTECH_SEGMENTS = ("lending", "fs", "tech")
+FINTECH_CASES = {"bear": (5.0, 9.0, 10.0), "bull": (9.0, 18.0, 18.0)}  # legacy scenario multiples
+
+
+def fintech_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
+    """SoFi-style hybrid sum of the parts (legacy ``fintech_sotp_v1``): each segment's
+    contribution profit times its multiple, less a tapering DCF of corporate overhead and
+    net corporate debt. Bear and bull change the three multiples (legacy's own cases)."""
+    f = _nums(i)
+    ke = _switched(
+        f,
+        "derive_ke_capm",
+        lambda: f["risk_free_rate"] + f["beta"] * f["equity_risk_premium"],
+        lambda: f["ke"],
+        "beta",
+    )
+    ke, n, g = line("ke", None, ke), int(f["corp_years"]), f["corp_growth"]
+    pv = sum(
+        line("corporate_pv", t, f["corp_cost"] * (1 + g) ** t / (1 + ke) ** t)
+        for t in range(1, n + 1)
+    )
+    corp_n = f["corp_cost"] * (1 + g) ** n
+    drag = line("corporate_drag_m", None, pv + corp_n * f["corp_terminal_mult"] / (1 + ke) ** n)
+
+    def value(mults: list[Any]) -> tuple[Any, list[Any]]:
+        parts = [f[f"{s}_cp"] * m for s, m in zip(FINTECH_SEGMENTS, mults, strict=True)]
+        return (parts[0] + parts[1] + parts[2] - drag - f["net_corp_debt"]), parts
+
+    equity, parts = value([f[f"{s}_mult"] for s in FINTECH_SEGMENTS])
+    parts = [line(f"{s}_value_m", None, p) for s, p in zip(FINTECH_SEGMENTS, parts, strict=True)]
+    equity = line("sotp_equity_m", None, equity)
+    own: dict[str, Any] = {}
+    with section("Scenarios", labelled=False):
+        for case, seeds in FINTECH_CASES.items():
+            mults = [
+                f.get(f"{case}:{s}_mult", m) for s, m in zip(FINTECH_SEGMENTS, seeds, strict=True)
+            ]
+            own[case] = value(mults)[0] / f["shares_m"]
+    return {
+        "value_per_share": line("value_per_share", None, equity / f["shares_m"]),
+        "sotp_equity_m": equity,
+        **{f"{s}_value_m": p for s, p in zip(FINTECH_SEGMENTS, parts, strict=True)},
+        "corporate_drag_m": drag,
+        "scenarios": own,
+        "rows": [{"part": s, "value_m": p} for s, p in zip(FINTECH_SEGMENTS, parts, strict=True)],
+    }
+
+
 # --- scenarios, levers, sensitivity ----------------------------------------------------------
 
 
-def _add(i: Inputs, keys: tuple[str, ...], delta: float) -> None:
+def _add(i: Inputs, keys: tuple[str, ...], delta: Any) -> None:
     for key in keys:
-        i[key] = float(i[key]) + delta
+        i[key] = num(i[key]) + delta
 
 
-def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, float]) -> Inputs:
+def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]) -> Inputs:
     """Base inputs moved by one scenario under the legacy lever mapping for its engine."""
     i: Inputs = dict(base)
     if engine == "holdco_sotp":  # legacy: bull drops the haircuts, bear credits no carry or RE
@@ -324,7 +466,7 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, floa
         else:
             i |= {"carry_accrued_gross": 0.0, "carry_future_net_annual": 0.0, "ic_private": 0.0}
         return i
-    gn, gt, mn, mt, em, tg = (float(d.get(k, 0.0)) for k in LEVERS)
+    gn, gt, mn, mt, em, tg = (num(d.get(k, 0.0)) for k in LEVERS)
     if engine == "fcff":
         names = segments(i)
         _add(i, tuple(f"seg:{s}:near" for s in names), gn)
@@ -338,17 +480,17 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, floa
         _add(i, ("comm_g_term", "fpay_g_term", "cbg_term"), gt)
         _add(i, ("comm_margin_near", "fpay_margin_near", "nimal_near"), mn)
         _add(i, ("comm_margin_term", "fpay_margin_term", "nimal_term"), mt)
-        i["op_exit_ebitda_mult"] = max(1.0, float(i["op_exit_ebitda_mult"]) + em)
+        i["op_exit_ebitda_mult"] = vmax(1.0, num(i["op_exit_ebitda_mult"]) + em)
         _add(i, ("credit_g_term", "g_term"), tg)
     elif engine == "platform_fcfe":
         _add(i, ("custg_near", "arpacg_near"), gn)
         _add(i, ("custg_term", "arpacg_term"), gt)
         _add(i, ("gpm_near",), mn)
         _add(i, ("gpm_term",), mt)
-        i["terminal_roe"] = float(i["terminal_roe"]) + em / 100.0
-        ke = capm(i) if i.get("derive_ke_capm") else float(i["ke"])
-        i["g_term"] = min(float(i["g_term"]) + tg, ke - 0.01)
-        i["terminal_roe"] = max(float(i["terminal_roe"]), float(i["g_term"]) + 0.01)
+        i["terminal_roe"] = num(i["terminal_roe"]) + em / 100.0
+        ke = _switched(i, "derive_ke_capm", lambda: capm(i), lambda: num(i["ke"]), "beta")
+        i["g_term"] = vmin(num(i["g_term"]) + tg, ke - 0.01)
+        i["terminal_roe"] = vmax(num(i["terminal_roe"]), num(i["g_term"]) + 0.01)
     elif engine == "bank_excess_return":
         _add(i, ("g_near",), gn)
         _add(i, ("g_term",), gt)
@@ -366,21 +508,33 @@ class Lever:
     key: str
     label: str
     unit: str
-    base: Callable[[Inputs], float]
-    apply: Callable[[Inputs, float], Inputs]
-    bounds: tuple[float, float]
-    report: Callable[[Inputs, float], float | None] | None = None
+    base: Callable[[Inputs], Any]
+    apply: Callable[[Inputs, Any], Inputs]
+    bounds: tuple[Any, Any]
+    report: Callable[[Inputs, Any], Any] | None = None
 
 
-def _set(key: str) -> Callable[[Inputs, float], Inputs]:
+def _set(key: str) -> Callable[[Inputs, Any], Inputs]:
     return lambda i, x: {**i, key: x}
 
 
-def _cagr5(i: Inputs, x: float) -> float | None:
+def _cagr5(i: Inputs, x: Any) -> Any:
     shifted = shift("fcff", i, "lever", {"growth_near": x})
-    base = sum(float(i[f"seg:{s}:base"]) for s in segments(i))
+    base = sum(num(i[f"seg:{s}:base"]) for s in segments(i))
     year5 = fcff(shifted)["rows"][4]["revenue"]
-    return (year5 / base) ** 0.2 - 1 if base > 0 and year5 > 0 else None
+    return iff(both(base > 0, year5 > 0), lambda: (year5 / base) ** 0.2 - 1, None)
+
+
+def _cagr5_base(i: Inputs) -> Any:
+    got = _cagr5(i, 0.0)
+    return 0.0 if got is None else got
+
+
+def _onon_growth_base(i: Inputs) -> Any:
+    total: Any = 1
+    for y in range(1, 6):
+        total = total * (1 + num(i[f"base_growth_{y}"]))
+    return total**0.2 - 1
 
 
 LEVER_SETS: dict[str, tuple[Lever, ...]] = {
@@ -389,7 +543,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             "revenue_cagr_5y",
             "Implied 5-year revenue CAGR",
             "pct",
-            lambda i: _cagr5(i, 0.0) or 0.0,
+            _cagr5_base,
             lambda i, x: shift("fcff", i, "lever", {"growth_near": x}),
             (-0.60, 1.00),
             _cagr5,
@@ -398,7 +552,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             "exit_multiple",
             "Implied exit multiple",
             "turns",
-            lambda i: float(i["exit_multiple"]),
+            lambda i: num(i["exit_multiple"]),
             _set("exit_multiple"),
             (0.5, 75.0),
         ),
@@ -408,7 +562,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             "op_exit_ebitda_mult",
             "Implied operating exit EBITDA multiple",
             "turns",
-            lambda i: float(i["op_exit_ebitda_mult"]),
+            lambda i: num(i["op_exit_ebitda_mult"]),
             _set("op_exit_ebitda_mult"),
             (1.0, 75.0),
         ),
@@ -421,8 +575,8 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             lambda i: 0.0,
             lambda i, x: {
                 **i,
-                "custg_near": float(i["custg_near"]) + x,
-                "arpacg_near": float(i["arpacg_near"]) + x,
+                "custg_near": num(i["custg_near"]) + x,
+                "arpacg_near": num(i["arpacg_near"]) + x,
             },
             (-0.5, 0.5),
         ),
@@ -430,19 +584,20 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             "terminal_roe",
             "Implied terminal ROE",
             "pct",
-            lambda i: float(i["terminal_roe"]),
+            lambda i: num(i["terminal_roe"]),
             _set("terminal_roe"),
             (0.0, 1.0),
         ),
     ),
     "holdco_sotp": (),
     "bank_excess_return": (),  # legacy drew no reverse for the bank lens
+    "fintech_sotp": (),  # legacy's reverse is the closed-form segment residual
     "onon_economic_fcff": (
         Lever(
             "constant_growth_5y",
             "Implied constant 5-year revenue growth",
             "pct",
-            lambda i: math.prod(1 + float(i[f"base_growth_{y}"]) for y in range(1, 6)) ** 0.2 - 1,
+            _onon_growth_base,
             dcf_onon.growth_lever,
             (0.0, 0.30),
         ),
@@ -460,7 +615,7 @@ TERMINAL_G = Lever(
     "terminal_growth_g",
     "Implied terminal growth (g)",
     "pct",
-    lambda i: float(i["terminal_growth_g"]),
+    lambda i: num(i["terminal_growth_g"]),
     _set("terminal_growth_g"),
     (-0.05, 0.10),
 )
@@ -488,24 +643,37 @@ ENGINES: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {
     "platform_fcfe": platform_fcfe,
     "holdco_sotp": holdco_sotp,
     "bank_excess_return": bank_excess_return,
+    "fintech_sotp": fintech_sotp,
     "onon_economic_fcff": onon,
     "legacy_value": legacy_value,
 }
 
 
-def _value(engine: str, i: Mapping[str, Any]) -> float | None:
+def _value(engine: str, i: Mapping[str, Any]) -> Any:
     try:
-        got = float(ENGINES[engine](i)["value_per_share"])
+        got = ENGINES[engine](i)["value_per_share"]
+        if isinstance(got, X):
+            return got
+        got = float(got)
     except (DcfError, ZeroDivisionError, OverflowError, ValueError):
         return None
     return got if math.isfinite(got) else None
 
 
-def solve(engine: str, i: Inputs, lever: Lever, price: float) -> dict[str, Any]:
-    """Bisection on a bracketed, monotone lever; an unbracketed price is ``unreachable``."""
+STEPS = 16  # Illinois steps: a linear lever lands in one, a curved one in a few
+
+
+def _secant(a: Any, b: Any, fa: Any, fb: Any) -> Any:
+    return iff(same(fb, fa), (a + b) / 2, lambda: (a * fb - b * fa) / (fb - fa))
+
+
+def solve(engine: str, i: Inputs, lever: Lever, price: Any) -> dict[str, Any]:
+    """Illinois regula falsi on a bracketed, monotone lever, stopped once the value is within
+    1e-6 of the price; an unbracketed price is ``unreachable``. On a sheet the same steps are
+    formulas, each frozen once the price is hit, so the workbook solves as the kernel does."""
     lo, hi = lever.bounds
     if lever.key == "terminal_roe":
-        lo = max(float(i["g_term"]) + 0.01, 0.01)
+        lo = vmax(num(i["g_term"]) + 0.01, 0.01)
     out: dict[str, Any] = {
         "id": lever.key,
         "label": lever.label,
@@ -516,50 +684,94 @@ def solve(engine: str, i: Inputs, lever: Lever, price: float) -> dict[str, Any]:
     v_lo, v_hi = _value(engine, lever.apply(i, lo)), _value(engine, lever.apply(i, hi))
     if v_lo is None or v_hi is None:
         return out | {"status": "unavailable"}
-    if not min(v_lo, v_hi) <= price <= max(v_lo, v_hi):
+    reach = both(vmin(v_lo, v_hi) <= price, price <= vmax(v_lo, v_hi))
+    if reach is False:
         return out | {"status": "unreachable"}
-    rising, mid = v_hi >= v_lo, (lo + hi) / 2
-    for _ in range(80):
-        mid = (lo + hi) / 2
-        v_mid = _value(engine, lever.apply(i, mid))
-        if v_mid is None:
+    tol = 1e-6 * vmax(abs(price), 1.0)
+    a, b, fa, fb, side, x, done = lo, hi, v_lo - price, v_hi - price, 0, lo, False
+    for _ in range(STEPS):
+        m = _secant(a, b, fa, fb)
+        v = _value(engine, lever.apply(i, m))
+        if v is None:
             return out | {"status": "unavailable"}
-        if abs(v_mid - price) <= 1e-6 * max(abs(price), 1.0):
+        fm = v - price
+        hit, x = abs(fm) <= tol, iff(done, x, m)
+        stay, right = either(done, hit), fm * fb > 0  # right: m replaces b
+        a, fa, b, fb, side = (
+            iff(stay, a, iff(right, a, m)),
+            iff(stay, fa, iff(right, iff(same(side, -1), fa / 2, fa), fm)),
+            iff(stay, b, iff(right, m, b)),
+            iff(stay, fb, iff(right, fm, iff(same(side, 1), fb / 2, fb))),
+            iff(stay, side, iff(right, -1, 1)),
+        )
+        done = either(done, hit)
+        if done is True:
             break
-        lo, hi = (mid, hi) if (v_mid < price) == rising else (lo, mid)
-    implied = lever.report(i, mid) if lever.report else mid
-    return out | {"implied_value": implied, "status": "solved"}
+    implied = lever.report(i, x) if lever.report else x
+    status = iff(done, "solved", "unconverged")
+    if isinstance(reach, X):
+        return out | {
+            "implied_value": iff(reach, implied, None),
+            "status": iff(reach, status, "unreachable"),
+        }
+    return out | {"implied_value": implied, "status": status}
 
 
 def residuals(
-    engine: str, i: Mapping[str, Any], out: Mapping[str, Any], price: float
+    engine: str, i: Mapping[str, Any], out: Mapping[str, Any], price: Any
 ) -> list[dict[str, Any]]:
     """Legacy bridge residuals: what the market pays for the contested part."""
+
+    def item(key: str, label: str, unit: str, base: Any, implied: Any) -> dict[str, Any]:
+        return {"id": key, "label": label, "unit": unit, "base_value": base} | {
+            "implied_value": implied,
+            "status": "solved",
+        }
+
     if engine == "meli_sotp":
-        implied = price * float(i["shares"]) - float(out["operating_ev_m"]) - float(i["net_cash"])
+        implied = price * num(i["shares"]) - out["operating_ev_m"] - num(i["net_cash"])
         return [
-            {
-                "id": "implied_credit_equity_value",
-                "label": "Market-implied credit equity value",
-                "unit": "usd_m",
-                "base_value": out["credit_equity_value_m"],
-                "implied_value": implied,
-                "status": "solved",
-            }
+            item(
+                "implied_credit_equity_value",
+                "Market-implied credit equity value",
+                "usd_m",
+                out["credit_equity_value_m"],
+                implied,
+            )
         ]
     if engine == "holdco_sotp":
-        floor = sum(float(out[k]) for k in ("asset_management_b", "insurance_b", "corporate_b"))
-        implied = price * float(i["shares_m"]) / 1000.0 - floor - float(i["ic_listed"])
-        modeled = float(out["carry_b"]) + float(i["ic_private"]) * (1 - float(i["ic_re_haircut"]))
+        floor = out["asset_management_b"] + out["insurance_b"] + out["corporate_b"]
+        implied = price * num(i["shares_m"]) / 1000.0 - floor - num(i["ic_listed"])
+        modeled = out["carry_b"] + num(i["ic_private"]) * (1 - num(i["ic_re_haircut"]))
         return [
-            {
-                "id": "implied_carry_private_re_value",
-                "label": "Market-implied carry + private / real-estate value",
-                "unit": "usd_b",
-                "base_value": modeled,
-                "implied_value": implied,
-                "status": "solved",
-            }
+            item(
+                "implied_carry_private_re_value",
+                "Market-implied carry + private / real-estate value",
+                "usd_b",
+                modeled,
+                implied,
+            )
+        ]
+    if engine == "fintech_sotp":
+        parts = [out[f"{s}_value_m"] for s in FINTECH_SEGMENTS]
+        subtotal = parts[0] + parts[1] + parts[2]
+        cp = num(i["lending_cp"]) + num(i["fs_cp"]) + num(i["tech_cp"])
+        implied = price * num(i["shares_m"]) + out["corporate_drag_m"] + num(i["net_corp_debt"])
+        return [
+            item(
+                "implied_segment_value",
+                "Market-implied segment value",
+                "usd_m",
+                subtotal,
+                implied,
+            ),
+            item(
+                "implied_blended_ev_cp",
+                "Market-implied blended EV / contribution profit",
+                "turns",
+                subtotal / cp,
+                implied / cp,
+            ),
         ]
     return []
 
@@ -571,7 +783,7 @@ def grid(engine: str, i: Inputs) -> dict[str, Any] | None:
         return None
     wacc = fcff_wacc(i)
     steps = (-0.015, -0.01, -0.005, 0.0, 0.005, 0.01, 0.015)
-    mults = [float(i["exit_multiple"]) + d for d in (-3, -2, -1, 0, 1, 2, 3)]
+    mults = [num(i["exit_multiple"]) + d for d in (-3, -2, -1, 0, 1, 2, 3)]
     rows = []
     for m in mults:
         row = []
@@ -643,37 +855,48 @@ def monte_carlo(
 
 def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> dict[str, Any]:
     """Value, scenarios, levers and grid for one input set (pure). ``price`` is the market
-    price the levers solve to; the inputs' own ``price`` (FCFF WACC weights) is kept."""
+    price the levers solve to; the inputs' own ``price`` (FCFF WACC weights) is kept. With
+    sheet-cell inputs inside a ``dcf_cells`` tape the same steps write the live workbook."""
     if engine not in ENGINES:
         raise DcfError(f"unknown engine {engine!r}")
     i: Inputs = dict(inputs)
-    out = ENGINES[engine](i)
-    weights = {k: float(i.get(f"weight:{k}", v)) for k, v in WEIGHTS.items()}
-    total = sum(weights.values())
-    weights = (
-        {k: v / total for k, v in weights.items()}
-        if total > 0 and min(weights.values()) >= 0
-        else WEIGHTS
-    )
+    with section("Model"):
+        out = ENGINES[engine](i)
+    raw = {k: num(i.get(f"weight:{k}", v)) for k, v in WEIGHTS.items()}
+    total = sum(raw.values())
+    valid = both(total > 0, vmin(*raw.values()) >= 0)
+    weights = {k: iff(valid, lambda k=k: raw[k] / total, WEIGHTS[k]) for k in WEIGHTS}
     scenarios: dict[str, Any] = {"base": {"value_per_share": out["value_per_share"]}}
-    own = cast(dict[str, float | None], out.pop("scenarios", {}))  # an engine's own cases
+    own = cast(dict[str, Any], out.pop("scenarios", {}))  # an engine's own cases
     scenarios |= {k: {"value_per_share": v} for k, v in own.items() if k != "base"}
     for which, seed in () if own else (("bull", BULL_SEED), ("bear", BEAR_SEED)):
-        deltas = {k: float(i.get(f"{which}:{k}", seed[k])) for k in LEVERS}
-        scenarios[which] = {
-            "value_per_share": _value(engine, shift(engine, i, which, deltas)),
-            "deltas": deltas,
-        }
+        deltas = {k: num(i.get(f"{which}:{k}", seed[k])) for k in LEVERS}
+        with section(which.title()):
+            moved = _value(engine, shift(engine, i, which, deltas))
+        scenarios[which] = {"value_per_share": moved, "deltas": deltas}
     if all(s["value_per_share"] is not None for s in scenarios.values()):
         scenarios["expected"] = sum(weights[k] * scenarios[k]["value_per_share"] for k in WEIGHTS)
-    market = price if price is not None else (float(i["price"]) if i.get("price") else None)
+    quoted = i.get("price")
+    market = price if price is not None else (num(quoted) if sym(quoted) or quoted else None)
     chosen = LEVER_SETS.get(engine, ())
-    if engine == "fcff" and i["terminal_method"] == "Perpetuity":
-        g_hi = min(0.10, float(out["wacc"]) - 0.0025)
-        chosen = (chosen[0], dataclasses.replace(TERMINAL_G, bounds=(-0.05, g_hi)))
-    levers = [solve(engine, i, lever, market) for lever in chosen] if market else []
-    if market:
+    if engine == "fcff":
+        g_hi = vmin(0.10, num(out["wacc"]) - 0.0025)
+        perpetuity = dataclasses.replace(TERMINAL_G, bounds=(-0.05, g_hi))
+        if sym(i["terminal_method"]):  # a sheet solves both terminal levers
+            chosen = (*chosen, perpetuity)
+        elif i["terminal_method"] == "Perpetuity":
+            chosen = (chosen[0], perpetuity)
+    levers: list[dict[str, Any]] = []
+    if market is not None and (sym(market) or market):
+        for lever in chosen:
+            with section(f"Solve {lever.key}", labelled=False):
+                levers.append(solve(engine, i, lever, market))
         levers += residuals(engine, i, out, market)
+    sensitivity = out.pop("grid", None)
+    if sensitivity is None:
+        with section("Grid", labelled=False):
+            sensitivity = grid(engine, i)
+    fcff_run = engine == "fcff" and not sym(*i.values())
     return {
         "engine": engine,
         "inputs": i,
@@ -681,8 +904,8 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
         "scenarios": scenarios,
         "weights": weights,
         "levers": levers,
-        "grid": out.pop("grid", None) or grid(engine, i),
-        "monte_carlo": monte_carlo(i, market) if engine == "fcff" else None,
+        "grid": sensitivity,
+        "monte_carlo": monte_carlo(i, market) if fcff_run else None,
     }
 
 
@@ -1026,154 +1249,106 @@ def rebuild(
 
 # --- sheets ----------------------------------------------------------------------------------
 
-_YELLOW = "FFF2CC"
+_YELLOW, _GREY = "FFF2CC", "E7E6E6"
+STRUCTURAL = ("years", "corp_years")  # they set the sheet's row and column layout
+
+
+def _flat(result: Mapping[str, Any]) -> dict[str, Any]:
+    """The outputs, scenarios, weights and levers of a run, one key per cell."""
+    out: dict[str, Any] = {}
+    for key, value in cast(dict[str, Any], result["outputs"]).items():
+        if isinstance(value, dict):
+            out |= {f"{key}:{k}": v for k, v in cast(dict[str, Any], value).items()}
+        elif key != "rows":
+            out[key] = value
+    for name, scenario in cast(dict[str, Any], result["scenarios"]).items():
+        case = cast(dict[str, Any], scenario) if isinstance(scenario, dict) else None
+        out[f"scenario:{name}"] = scenario if case is None else case.get("value_per_share")
+    out |= {f"weight:{k}": v for k, v in cast(dict[str, Any], result["weights"]).items()}
+    for lever in cast(list[dict[str, Any]], result["levers"]):
+        for k in ("base_value", "implied_value", "status"):
+            out[f"lever:{lever['id']}:{k}"] = lever[k]
+    for key, value in cast(dict[str, Any], result.get("monte_carlo") or {}).items():
+        if isinstance(value, dict):
+            out |= {f"monte_carlo:{key}:{k}": v for k, v in cast(dict[str, Any], value).items()}
+        else:
+            out[f"monte_carlo:{key}"] = value
+    return out
+
+
+def _cell(value: Any) -> Any:
+    return f"={lit(value)}" if sym(value) else value
+
+
+SHIFTED = ("fcff", "meli_sotp", "platform_fcfe", "bank_excess_return")  # seeded bull and bear
+
+
+def _scenario_controls(engine: str) -> Inputs:
+    """The scenario weights and bull/bear settings at their defaults, so a sheet shows them
+    as input cells even when a run leaves them unset."""
+    out: Inputs = {f"weight:{k}": v for k, v in WEIGHTS.items()}
+    if engine in SHIFTED:
+        for which, seed in (("bull", BULL_SEED), ("bear", BEAR_SEED)):
+            out |= {f"{which}:{k}": seed[k] for k in LEVERS}
+    if engine == "fintech_sotp":
+        for case, seeds in FINTECH_CASES.items():
+            out |= {f"{case}:{s}_mult": m for s, m in zip(FINTECH_SEGMENTS, seeds, strict=True)}
+    return out
 
 
 def export_sheet(row: sqlite3.Row, path: Path) -> Path:
-    """An editable workbook: yellow input cells, the projection, the outputs and scenarios.
-    ``import_sheet`` reads the Inputs sheet back; the MELI workbook is this sheet for MELI."""
+    """A live workbook: yellow input cells drive the model, the bull and bear cases, the
+    reverse-DCF solves, the sensitivity grid and every output, written as formulas by the
+    engine itself (``dcf_cells``). Outputs column C holds the kernel's values at export; the
+    seeded Monte Carlo stays values there. ``import_sheet`` reads the Inputs back as a run."""
     from openpyxl import Workbook
     from openpyxl.styles import PatternFill
 
     detail = json.loads(row["detail_json"])
-    book = Workbook()
+    engine, book = str(detail["engine"]), Workbook()
     sheet = book.active
     assert sheet is not None
     sheet.title = "Inputs"
-    sheet.append(
-        [
-            "key",
-            "value",
-            f"{row['ticker']} {detail['engine']} DCF, run s{row['id']}, {row['observed_on']}",
-        ]
-    )
-    refs: dict[str, str] = {}
-    for key, value in detail["inputs"].items():
+    title = f"{row['ticker']} {engine} DCF, run s{row['id']}, {row['observed_on']}"
+    sheet.append(["key", "value", title])
+    refs, inputs = Inputs(), cast(dict[str, Any], detail["inputs"])
+    if engine != "legacy_value":
+        inputs = inputs | {k: v for k, v in _scenario_controls(engine).items() if k not in inputs}
+    for key, value in inputs.items():
         sheet.append([key, value])
-        sheet.cell(sheet.max_row, 2).fill = PatternFill("solid", fgColor=_YELLOW)
-        refs[key] = f"Inputs!$B${sheet.max_row}"
-    live = _model_sheet(book, detail["inputs"], refs) if detail["engine"] == "fcff" else None
-    projection = book.create_sheet("Projection")
-    rows = cast(list[dict[str, float]], detail["outputs"].get("rows") or [])
-    if rows:
-        projection.append(list(rows[0]))
-        for item in rows:
-            projection.append(list(item.values()))
+        if value is None:  # a carried value legacy never recorded
+            continue
+        fixed = key in STRUCTURAL or engine == "legacy_value"
+        fill = PatternFill("solid", fgColor=_GREY if fixed else _YELLOW)
+        sheet.cell(sheet.max_row, 2).fill = fill
+        refs[key] = value if fixed else X(f"Inputs!$B${sheet.max_row}")
+        if key in STRUCTURAL:
+            sheet.cell(sheet.max_row, 3, "sets the layout: change it with kernel dcf edit")
     outputs = book.create_sheet("Outputs")
-    if live:
-        outputs.append(["value_per_share_live", f"={live}", "recomputes from Inputs"])
-    for key, value in detail["outputs"].items():
-        if key != "rows":
-            outputs.append([key, value if not isinstance(value, dict) else json.dumps(value)])
-    for name, scenario in detail["scenarios"].items():
-        outputs.append(
-            [
-                f"scenario:{name}",
-                scenario if isinstance(scenario, float) else scenario.get("value_per_share"),
-            ]
-        )
-    for lever in detail["levers"]:
-        outputs.append([f"implied:{lever['id']}", lever.get("implied_value"), lever.get("status")])
-    if grid_ := detail.get("grid"):
-        cols, rows_ = (
-            ("wacc_axis", "multiple_axis") if "wacc_axis" in grid_ else ("rate_axis", "g_axis")
-        )
-        sens = book.create_sheet("Sensitivity")
-        sens.append([f"{rows_} \\ {cols}", *grid_[cols]])
-        for head, values in zip(grid_[rows_], grid_["values"], strict=True):
-            sens.append([head, *values])
+    outputs.append(["output", "live", "kernel at export"])
+    stored = _flat(detail)
+    if engine == "legacy_value":  # no model: the carried values only
+        for key, value in stored.items():
+            outputs.append([key, value, value])
+    else:
+        with recording(book):
+            live = run(engine, refs)
+            for key, value in _flat(live).items():
+                outputs.append([key, _cell(value), stored.get(key)])
+            for key in sorted(stored.keys() - _flat(live).keys()):  # the seeded Monte Carlo
+                outputs.append([key, None, stored[key]])
+            if sens := cast(dict[str, Any] | None, live.get("grid")):
+                wacc = "wacc_axis" in sens
+                cols, rows = ("wacc_axis", "multiple_axis") if wacc else ("rate_axis", "g_axis")
+                grid_sheet = book.create_sheet("Sensitivity")
+                grid_sheet.append([f"{rows} by {cols}", *map(_cell, sens[cols])])
+                for head, values in zip(sens[rows], sens["values"], strict=True):
+                    grid_sheet.append([_cell(head), *map(_cell, values)])
+    order = ["Inputs", "Outputs", "Model", "Bull", "Bear", "Sensitivity", "Calc"]
+    for position, name in enumerate(n for n in order if n in book.sheetnames):
+        book.move_sheet(name, position - book.sheetnames.index(name))
     book.save(path)
     return path
-
-
-def _model_sheet(book: Any, inputs: Mapping[str, Any], refs: Mapping[str, str]) -> str:
-    """The FCFF engine as live formulas over the Inputs cells (``fcff`` line for line), so an
-    edited yellow cell revalues the sheet. Returns the value-per-share cell."""
-    model = book.create_sheet("Model")
-    n, names = YEARS, segments(inputs)
-    col = [chr(ord("C") + j) for j in range(n)]  # years 1..n in C..L
-    model.append(["line", "scalar", *range(1, n + 1)])
-
-    def ref(key: str) -> str:
-        return refs[key]
-
-    def line(label: str, scalar: str | None, cells: list[str] | None = None) -> int:
-        model.append([label, scalar, *(cells or [])])
-        return int(model.max_row)
-
-    steps = f"({ref('consensus_years')}-1)"
-    curve = ref("growth_fade_curvature") if "growth_fade_curvature" in refs else "2"
-    seg_rows = []
-    for s in names:
-        near, term, r = ref(f"seg:{s}:near"), ref(f"seg:{s}:term"), int(model.max_row) + 1
-        cells = [
-            f"={ref(f'seg:{s}:base') if j == 0 else f'{col[j - 1]}{r}'}"
-            f"*(1+{term}+({near}-{term})*(({n - 1 - j})/{n - 1})^{curve})"
-            for j in range(n)
-        ]
-        seg_rows.append(line(f"revenue:{s}", None, cells))
-    rev = line("revenue", None, [f"=SUM({c}{seg_rows[0]}:{c}{seg_rows[-1]})" for c in col])
-    nm, tm = ref("near_op_margin"), ref("terminal_op_margin")
-    margin = line(
-        "op_margin",
-        None,
-        [f"={nm}+({tm}-{nm})*IF({steps}>0,MIN(1,{j}/MAX({steps},1E-9)),1)" for j in range(n)],
-    )
-    ebit = line("ebit", None, [f"={c}{rev}*{c}{margin}" for c in col])
-    da = line("da", None, [f"={c}{rev}*{ref('da_ratio')}" for c in col])
-    c0 = line("capex_da_y1", f"={ref('capex_y1_m')}/IF(C{da}=0,1,C{da})")
-    tcd = ref("terminal_capex_da")
-    capex = line(
-        "capex",
-        None,
-        [f"={c}{da}*($B${c0}+({tcd}-$B${c0})*{j}/{n - 1})" for j, c in enumerate(col)],
-    )
-    tax = ref("tax_rate")
-    nsbc = ref("near_sbc_pct") if "near_sbc_pct" in refs else "0"
-    tsbc = ref("terminal_sbc_pct") if "terminal_sbc_pct" in refs else "0"
-    sbc = line(
-        "sbc",
-        None,
-        [f"=({nsbc}+({tsbc}-{nsbc})*{j}/{n - 1})*{c}{rev}*(1-{tax})" for j, c in enumerate(col)],
-    )
-    base = "+".join(ref(f"seg:{s}:base") for s in names)
-    fcf = line(
-        "fcf",
-        None,
-        [
-            f"={c}{ebit}*(1-{tax})+{c}{da}-{c}{capex}-({c}{rev}-{f'({base})' if j == 0 else f'{col[j - 1]}{rev}'})*{NWC_PCT}-{c}{sbc}"
-            for j, c in enumerate(col)
-        ],
-    )
-    cap = f"({ref('price')}*{ref('diluted_shares_m')})"
-    debt, rf, erp = ref("total_debt_m"), ref("risk_free_rate"), ref("equity_risk_premium")
-    crp = f"+{ref('country_risk_premium')}" if "country_risk_premium" in refs else ""
-    w = line("equity_weight", f"=IF({cap}+{debt}>0,{cap}/({cap}+{debt}),1)")
-    ke = f"({rf}+{ref('beta')}*{erp}{crp})"
-    wacc_f = f"$B${w}*{ke}+(1-$B${w})*{ref('cost_of_debt')}*(1-{tax})"
-    if "wacc_override" in refs:
-        wacc_f = f"IF({ref('wacc_override')}<>0,{ref('wacc_override')},{wacc_f})"
-    wacc = line("wacc", f"={wacc_f}")
-    disc = line("pv_fcf", None, [f"={c}{fcf}/(1+$B${wacc})^{j + 1}" for j, c in enumerate(col)])
-    last, g = col[-1], ref("terminal_growth_g")
-    basis = ref("terminal_basis")
-    metric = (
-        f'IF({basis}="EV/EBITDA",{last}{ebit}-{tsbc}*{last}{rev}+{last}{da},'
-        f'IF({basis}="EV/Sales",{last}{rev},IF({basis}="EV/EBIT",{last}{ebit},{last}{fcf})))'
-    )
-    tv = line(
-        "terminal_value",
-        f'=IF({ref("terminal_method")}="Perpetuity",{last}{fcf}*(1+{g})/($B${wacc}-{g}),'
-        f"{metric}*{ref('exit_multiple')})",
-    )
-    pv_tv = line("pv_terminal", f"=$B${tv}/(1+$B${wacc})^{n}")
-    equity = line(
-        "equity_value_m",
-        f"=SUM(C{disc}:{last}{disc})+$B${pv_tv}+{ref('cash_m')}-{ref('total_debt_m')}",
-    )
-    fx = ref("fx_to_usd") if "fx_to_usd" in refs else "1"
-    vps = line("value_per_share", f"=$B${equity}/{ref('diluted_shares_m')}*{fx}")
-    return f"Model!$B${vps}"
 
 
 def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sqlite3.Row:
