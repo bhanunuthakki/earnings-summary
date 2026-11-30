@@ -339,6 +339,62 @@ def sec_reports(
     return out
 
 
+INSTANCE_KIND = "sec_xbrl_instance"
+INSTANCE_FORMS = {"10-Q", "10-K", "20-F", "40-F", "10-Q/A", "10-K/A", "20-F/A", "40-F/A"}
+
+
+def instance_url(report_url: str) -> str:
+    """EDGAR's extracted XBRL instance beside an inline-XBRL primary document."""
+    return re.sub(r"\.htm$", "_htm.xml", report_url)
+
+
+def sec_instances(
+    store: KernelStore, *, ticker: str, since: str, cik: str | None = None
+) -> list[Acquired]:
+    """``acquire.sec_instances``: the XBRL instance of every periodic report (10-Q, 10-K,
+    20-F, 40-F) whose report date is on or after ``since``, unless already kept. The
+    instance holds the filing's dimensioned figures (segments, products, areas)."""
+    loaded = _submissions(store, ticker, since, INSTANCE_KIND, cik)
+    if isinstance(loaded, Acquired):
+        return [loaded]
+    cik, submissions = loaded
+    recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
+    inline = recent.get("isInlineXBRL") or []
+    out: list[Acquired] = []
+    for i, form in enumerate(recent.get("form", [])):
+        period_end = recent["reportDate"][i]
+        if form not in INSTANCE_FORMS or not period_end or period_end < since:
+            continue
+        if not recent["primaryDocument"][i].endswith(".htm") or not (i < len(inline) and inline[i]):
+            continue  # EDGAR writes the instance beside an inline-XBRL primary document only
+        accession = recent["accessionNumber"][i]
+        folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=accession.replace("-", ""))
+        url = instance_url(folder + recent["primaryDocument"][i])
+        if store.document_by_url(url) is not None:
+            continue
+        try:
+            content = _get(url)
+        except requests.RequestException as error:
+            reason = f"fetch_failed:{type(error).__name__}"
+            out.append(_failed(store, ticker, period_end, INSTANCE_KIND, reason))
+            continue
+        accepted = recent["acceptanceDateTime"][i].replace(".000Z", "+00:00").replace("Z", "+00:00")
+        out.append(
+            store_bytes(
+                store,
+                ticker=ticker,
+                source="sec_edgar",
+                kind=INSTANCE_KIND,
+                url=url,
+                content=content,
+                period_end=period_end,
+                filed_at=accepted,
+                accession=accession,
+            )
+        )
+    return out
+
+
 def sec_filings(
     store: KernelStore, *, ticker: str, since: str, cik: str | None = None
 ) -> list[Acquired]:

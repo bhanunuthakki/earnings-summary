@@ -401,6 +401,8 @@ def run_once(
             detail["sec"][ticker] = done.status if done else got.reason
             store.begin()
             filed = acquire.sec_filings(store, ticker=ticker, since=since)
+            # segment history wants 8 quarters of instances, more than the readout window
+            filed += acquire.sec_instances(store, ticker=ticker, since=quarter_before(since, 24))
             for item in filed:
                 if item.document_id is not None and not item.reused:
                     extract.document(store, item.document_id)

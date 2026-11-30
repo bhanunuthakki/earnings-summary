@@ -31,5 +31,11 @@ def results_exhibit(ticker: str, url: str) -> bool:
     return bool(pattern) and re.search(pattern, url.rsplit("/", 1)[-1], re.IGNORECASE) is not None
 
 
+def segment_tables(ticker: str) -> list[dict[str, str]]:
+    """6-K release tables that hold quarterly segment figures (``segments.table_rows``)."""
+    found: object = cast(dict[str, object], profile(ticker)).get("segment_tables")
+    return cast(list[dict[str, str]], found) if isinstance(found, list) else []
+
+
 def thesis_file(ticker: str) -> str:
     return profile(ticker).get("thesis_file", ticker.upper())

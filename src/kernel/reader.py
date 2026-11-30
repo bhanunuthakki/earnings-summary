@@ -36,6 +36,7 @@ from kernel import (
     review,
     risk,
     roster,
+    segments,
     thesis,
     valuation,
 )
@@ -319,6 +320,62 @@ def _factors(store: KernelStore, ticker: str) -> str:
     return _table(["Factor", "Loading", "By"], rows) if rows else _empty("No factor loadings.")
 
 
+_SEGMENT_NOTES = {"derived": "d", "restated": "r", "earlier basis": "e"}
+_SEGMENT_TITLES = {
+    ("segment", segments.REVENUE): "Revenue by segment",
+    ("segment", segments.OPERATING): "Operating income by segment",
+    ("product", segments.REVENUE): "Revenue by product or service",
+    ("geography", segments.REVENUE): "Revenue by geography",
+}
+
+
+def _segment_cell(cell: segments.Cell) -> str:
+    note = cell.note or ""
+    mark = _SEGMENT_NOTES.get(note, "n" if note.startswith("as ") else "")
+    tip = f" title='{escape(note)}'" if note else ""
+    if cell.value is None:
+        return f"<td class='num k-label'{tip}>unavailable</td>"
+    shown = escape(_number(cell.value, None))
+    if cell.cite:
+        shown = f"<a href='/s/f{escape(cell.cite.strip('[]').partition(':')[2])}'>{shown}</a>"
+    return f"<td class='num'{tip}>{shown}{f'<sup>{mark}</sup>' if mark else ''}</td>"
+
+
+def _segment_history(store: KernelStore, ticker: str) -> str:
+    """Quarterly segment tables: each value links to its fact; breaks mark their quarter."""
+    out: list[str] = []
+    for table in segments.history(store, ticker):
+        if len(table.rows) < 2:
+            continue
+        heads = [
+            f"{end[:7]} {kind}{' · break' if end in table.breaks else ''}"
+            for end, kind in table.periods
+        ]
+        rows = [
+            f"<tr><td>{escape(name)}</td>{''.join(_segment_cell(c) for c in cells)}</tr>"
+            for name, cells in table.rows
+        ]
+        notes = [
+            f"<li>{escape(end[:10])} {escape(str(b.get('kind')))}: "
+            f"{escape(', '.join(b.get('before') or []) or 'none')} → "
+            f"{escape(', '.join(b.get('after') or []) or 'none')} {_cites(str(b.get('cite') or ''))}</li>"
+            for end, b in sorted(table.breaks.items())
+        ]
+        title = _SEGMENT_TITLES.get((table.axis, table.metric), f"{table.metric} by {table.axis}")
+        out.append(
+            f"<p class='k-label'>{escape(title)} · {escape(table.currency or 'currency unknown')}</p>"
+            + _table(["Member", *heads], rows)
+            + (f"<ul>{''.join(notes)}</ul>" if notes else "")
+        )
+    if not out:
+        return _empty("No segment figures in the filings read so far.")
+    legend = (
+        "d derived from year-to-date figures · r restated by a later filing · "
+        "e an earlier basis the latest filing recast · n shown under its earlier name"
+    )
+    return "".join(out) + f"<p class='k-label'>{escape(legend)}</p>"
+
+
 def _book_factors(store: KernelStore) -> str:
     got = factors.book_vector(store)
     rows = [
@@ -557,6 +614,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     here = f"/c/{quote(ticker)}"
     body += _section("Insider trades", _insiders(store, ticker))
     body += _section("Business factors", _factors(store, ticker))
+    body += _section("Segment history", _segment_history(store, ticker))
     body += _section(
         "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=20), here)
     )
