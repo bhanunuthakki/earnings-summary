@@ -130,6 +130,9 @@ form.draft-fix textarea, form.draft-fix button { grid-column: 1 / -1; font: inhe
 .arm[hidden] { display: none; }
 form.add.anchor-add, form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
 form.add[hidden] { display: none; }
+form.add .intent-fields { display: none; grid-column: 1 / -1; gap: var(--sp-3); flex-wrap: wrap; align-items: center; }
+form.add:has(option[value='intent']:checked) .intent-fields { display: flex; }
+form.add .intent-fields input { width: 6rem; }
 .anchor-note { font-family: var(--sans); font-size: var(--fs-body); margin: var(--sp-1) 0 var(--sp-2);
   padding: var(--sp-1) var(--sp-2); border-left: 3px solid var(--accent); background: var(--paper);
   overflow-wrap: anywhere; }
@@ -1179,7 +1182,7 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
             else ""
         )
         out.append(
-            f"<tr><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
+            f"<tr id='j{row['id']}'><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
             f"<td>{escape(str(row['body']))}{_decision(row)}{_red_team(row, back)}"
             f"<br><small class='k-label'>{escape(str(row['author']))} · "
             f"{escape(str(row['created_at'])[:10])} · {escape(str(row['status']))}</small></td>"
@@ -2029,7 +2032,7 @@ def _risk_triage(rows: Sequence[dict[str, Any]]) -> str:
     headers = ["Name", "Weight", "Look-through", "Risk share", "Multiple", "DCF base",
                "Priced in", "Thesis", "Zone", "vs intent", "Catalyst", "Flags"]  # fmt: skip
     return _grid(headers, cells) + _empty(
-        "vs intent reads an open journal sizing intent with target_weight_pct; a dash means "
+        "vs intent reads the open target-weight sizing intent (journal kind intent); a dash means "
         "none is stored."
     )
 
@@ -2520,14 +2523,20 @@ def _owner_list(store: KernelStore, name: str, root: Path) -> str:
 
 
 def _journal_form(ticker: str | None, back: str) -> str:
-    kinds = "".join(f"<option>{k}</option>" for k in journal.KINDS)
+    """A note, question or decision; kind ``intent`` also takes legacy's sizing fields."""
+    kinds = "".join(f"<option value='{k}'>{k}</option>" for k in journal.KINDS)
     return (
         "<form class='add' method='post' action='/j'>"
         f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' aria-label='Ticker'>"
         f"<select name='kind' aria-label='Kind'>{kinds}</select>"
-        "<textarea name='body' required placeholder='Note, question or decision' aria-label='Entry'></textarea>"
+        "<textarea name='body' placeholder='Note, question or decision' aria-label='Entry'></textarea>"
         f"<input type='hidden' name='next' value='{escape(back)}'>"
-        "<button class='k-btn k-btn-primary'>Add</button></form>"
+        "<button class='k-btn k-btn-primary'>Add</button>"
+        "<div class='intent-fields'><label class='k-label'>Target weight % <input "
+        "name='target_weight_pct' type='number' min='0' max='100' step='0.01'></label>"
+        "<label class='k-label'>Conviction 1-5 <input name='conviction' type='number' min='1' "
+        "max='5' step='1'></label><span class='k-label'>A new intent supersedes the open one "
+        "of the same kind.</span></div></form>"
     )
 
 
@@ -3110,6 +3119,16 @@ def make_handler(
                 elif len(path) == 3 and path[0] == "c" and path[2] == "upload":
                     doc_id = upload_document(store, path[1].upper(), form, files.get("document"))
                     back = f"/s/d{doc_id}"
+                elif path == ["j"] and form.get("kind") == "intent":
+                    journal.intent(
+                        store,
+                        ticker=form.get("ticker", ""),
+                        values={
+                            k: float(form[k]) if form.get(k) else None
+                            for k in journal.INTENT_FIELDS
+                        },
+                        body=form.get("body", ""),
+                    )
                 elif path == ["j"]:
                     journal.add(
                         store,

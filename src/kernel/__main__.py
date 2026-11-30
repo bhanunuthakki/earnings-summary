@@ -157,9 +157,11 @@ def _command(argv: list[str] | None) -> int:
     notes.add_argument("--db", type=Path, required=True)
     verbs = notes.add_subparsers(dest="verb", required=True)
     entry = verbs.add_parser("add", help="add an entry")
-    entry.add_argument("body")
+    entry.add_argument("body", nargs="?", default="")
     entry.add_argument("--kind", default="observation", choices=journal.KINDS)
     entry.add_argument("--ticker")
+    entry.add_argument("--target-weight-pct", type=float, help="kind intent: 0-100")
+    entry.add_argument("--conviction", type=float, help="kind intent: 1-5")
     entry.add_argument("--author", default="owner", choices=("owner", "agent"))
     shown = verbs.add_parser("list", help="list entries as JSON")
     shown.add_argument("--ticker")
@@ -487,7 +489,14 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "journal":
         store = KernelStore.open(args.db)
         try:
-            if args.verb == "add":
+            if args.verb == "add" and args.kind == "intent":
+                values = {"target_weight_pct": args.target_weight_pct, "conviction": args.conviction}
+                made_ids = journal.intent(
+                    store, ticker=args.ticker or "", values=values, body=args.body,
+                    author=args.author,
+                )  # fmt: skip
+                print(json.dumps({"ids": made_ids}))
+            elif args.verb == "add":
                 made = journal.add(
                     store, body=args.body, kind=args.kind, ticker=args.ticker, author=args.author
                 )

@@ -426,6 +426,18 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
         ["book_cma", "drafts", "executions", "predictions"],  # a new day exports again
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
+
+    def unreachable(store: KernelStore, source: object, *, today: dt.date) -> dict[str, Any]:
+        calls.append(f"risk-down:{today}")  # every fetch failed: nothing stored
+        return {"status": "partial", "rows": 0, "facts": 0, "failed": ["price:SPY:Timeout"]}
+
+    monkeypatch.setattr(risk, "sync", unreachable)
+    assert "risk" not in daily(dt.datetime(2026, 12, 2, 1, 20))["done_earlier"]
+    monkeypatch.setattr(risk, "sync", synced)
+    retried = daily(dt.datetime(2026, 12, 2, 5, 20))  # the next 4-hour pass tries again
+    assert retried["risk"]["status"] == "ok" and "risk" not in retried["done_earlier"]
+    assert "risk" in daily(dt.datetime(2026, 12, 2, 9, 20))["done_earlier"]
+    assert [c for c in calls if c.startswith("risk")][-2:] == ["risk-down:2026-12-02", "risk:2026-12-02"]
     store.close()
 
 

@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from openpyxl import load_workbook
 
-from kernel import dcf, dcf_assume, dcf_sheets, drafts, journal, lenses, llm, reader, tenets
+from kernel import dcf, dcf_assume, dcf_sheets, drafts, journal, lenses, llm, reader, risk, tenets
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_k7 import seedable
@@ -280,6 +280,28 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
     assert len(_runs(db)) == 2
     with _serve(db, tmp_path) as base:
         assert _call(base + "/dcf/ACME/assume", b"x=1", base)[0] == 400
+
+
+def test_the_journal_form_records_a_sizing_intent_and_rows_carry_their_anchor_id(
+    db: Path, tmp_path: Path
+) -> None:
+    with _serve(db, tmp_path) as base:
+        page = _page(base + "/j")
+        assert "name='target_weight_pct'" in page and "name='conviction'" in page
+        form = b"kind=intent&ticker=acme&target_weight_pct=6&conviction=&body=Room+to+add&next=/j"
+        assert _call(base + "/j", form, base)[0] == 303
+        assert _call(base + "/j", b"kind=intent&ticker=ACME&target_weight_pct=7", base)[0] == 303
+        assert _call(base + "/j", b"kind=intent&ticker=ACME&conviction=9", base)[0] == 400
+        assert _call(base + "/j", b"kind=observation&ticker=ACME&body=", base)[0] == 400
+        page = _page(base + "/j")
+    store = KernelStore.open(db)
+    try:
+        rows = [r for r in store.journal() if r["kind"] == "intent"]
+        assert [r["status"] for r in rows] == ["open", "superseded"]  # newest first
+        assert risk.targets(store) == {"ACME": 7.0}
+        assert all(f"<tr id='j{r['id']}'>" in page for r in rows)  # /j#j<id> lands on the row
+    finally:
+        store.close()
 
 
 @pytest.mark.parametrize("engine", ["platform_fcfe", "bank_excess_return"])
