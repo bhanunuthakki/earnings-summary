@@ -189,3 +189,37 @@ def test_a_failed_upload_is_recorded_and_the_doctor_reports_it(
     problems = protect.backup_problems(folder, dt.datetime.now(dt.UTC))
     assert problems == [f"off-host backup failed: {got['problem']}"]
     assert offsite.run(tmp_path / "none", keep=30)["ok"] is False
+
+
+def test_a_failed_upload_still_releases_the_sealed_file(tmp_path: Path) -> None:
+    """On Windows an open upload handle blocks deleting the sealed copy; it is closed even
+    when the upload fails, so the real upload error is what surfaces."""
+    from kernel import offsite
+
+    closed: list[bool] = []
+
+    class Stream:
+        def close(self) -> None:
+            closed.append(True)
+
+    class Body:
+        def stream(self) -> Stream:
+            return Stream()
+
+    class Request:
+        def next_chunk(self, num_retries: int) -> tuple[None, None]:
+            raise offsite.OffsiteError("network down")
+
+    class Files:
+        def create(self, **_: object) -> Request:
+            return Request()
+
+    class Client:
+        def files(self) -> Files:
+            return Files()
+
+    path = tmp_path / "x.gz.enc"
+    path.write_bytes(b"sealed")
+    with pytest.raises(offsite.OffsiteError, match="network down"):
+        offsite.put(Client(), "root", path, lambda _p: Body())
+    assert closed == [True]

@@ -3103,7 +3103,7 @@ def workbook(store: KernelStore, ticker: str) -> tuple[str, bytes]:
     if row is None:
         raise NotFoundError(f"no DCF for {ticker}")
     name = f"{ticker}_dcf_s{row['id']}_{row['observed_on']}.xlsx"
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         return name, dcf.export_sheet(row, Path(tmp) / name).read_bytes()
 
 
