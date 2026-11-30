@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import re
 import sqlite3
+import statistics
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
@@ -539,6 +540,9 @@ FORMULAS: dict[str, Formula] = {
         "trailing four quarters of operating cash flow + capital expenditure",
         _ttm_sum,
     ),
+    "ttm_revenue@1": Formula(
+        ("fin:revenue",), CURRENCY, "trailing four quarters of revenue", _ttm_sum
+    ),
     "roe_ttm@1": Formula(
         ("fin:net_income", "fin:total_stockholders_equity"),
         "percent",
@@ -769,3 +773,197 @@ def derive(
     if own:
         store.commit()
     return fact_id, outcome
+
+
+# --- Group formulas (``kernel.chain``): one figure over the lines of several issuers. The
+# result is stored on the issuer the comparison is for, with ``dims`` naming the segment.
+
+
+@dataclass(frozen=True)
+class Part:
+    """One input of a group formula: whose line (``issuer`` or a peer ticker), which year
+    (``now`` or ``year_ago``), which measure (``line``, ``operating`` or ``company``), the
+    fact, and the rate that puts it in the issuer's currency (1.0, no id, when they agree)."""
+
+    who: str
+    when: str
+    measure: str
+    fact: ResolvedFact
+    rate: float = 1.0
+    rate_id: int | None = None
+
+
+def _total(parts: Sequence[Part], who: str | None, when: str, measure: str = "line") -> float:
+    """The sum of the matching parts; ``who`` None means every peer (not the issuer)."""
+    return sum(
+        float(p.fact.value or 0.0) * p.rate
+        for p in parts
+        if (p.who == who if who else p.who != "issuer") and p.when == when and p.measure == measure
+    )
+
+
+def _peers(parts: Sequence[Part]) -> list[str] | str:
+    """The peers, each with a line in both years (the same members both years)."""
+    seen = {(p.who, p.when) for p in parts if p.who != "issuer" and p.measure == "line"}
+    names = sorted({who for who, _ in seen})
+    if any((who, when) not in seen for who in names for when in ("now", "year_ago")):
+        return "peer_without_both_years"
+    return names or "no_peers"
+
+
+def _pct_change(now: float, before: float) -> float | str:
+    """Growth of a level; an outflow stored negative (capex) grows as its size does."""
+    if before == 0:
+        return "no_year_ago_value"
+    return "sign_change" if (now < 0) != (before < 0) else (now / before - 1.0) * 100.0
+
+
+def _line_growth(parts: Sequence[Part]) -> float | str:
+    return _pct_change(_total(parts, "issuer", "now"), _total(parts, "issuer", "year_ago"))
+
+
+def _group_growth(parts: Sequence[Part]) -> float | str:
+    peers = _peers(parts)
+    if isinstance(peers, str):
+        return peers
+    return _pct_change(_total(parts, None, "now"), _total(parts, None, "year_ago"))
+
+
+def _gap(parts: Sequence[Part]) -> float | str:
+    line, group = _line_growth(parts), _group_growth(parts)
+    return line if isinstance(line, str) else group if isinstance(group, str) else line - group
+
+
+def _share(parts: Sequence[Part], when: str) -> float | str:
+    peers = _peers(parts)
+    if isinstance(peers, str):
+        return peers
+    own, total = _total(parts, "issuer", when), _total(parts, None, when)
+    return "no_issuer_line" if own <= 0 else own / (own + total) * 100.0
+
+
+def _share_change(parts: Sequence[Part]) -> float | str:
+    now, before = _share(parts, "now"), _share(parts, "year_ago")
+    return now if isinstance(now, str) else before if isinstance(before, str) else now - before
+
+
+def _line_share(parts: Sequence[Part]) -> float | str:
+    company = _total(parts, "issuer", "now", "company")
+    if company <= 0:
+        return "nonpositive_company_revenue"
+    return _total(parts, "issuer", "now") / company * 100.0
+
+
+def _line_margin(parts: Sequence[Part]) -> float | str:
+    line = _total(parts, "issuer", "now")
+    if line <= 0:
+        return "nonpositive_line"
+    return _total(parts, "issuer", "now", "operating") / line * 100.0
+
+
+def _peer_margin_median(parts: Sequence[Part]) -> float | str:
+    margins: list[float] = []
+    for who in sorted({p.who for p in parts if p.who != "issuer" and p.measure == "operating"}):
+        line = _total(parts, who, "now")
+        if line > 0:
+            margins.append(_total(parts, who, "now", "operating") / line * 100.0)
+    return "too_few_peers" if len(margins) < 3 else statistics.median(margins)
+
+
+GROUP_FORMULAS: dict[str, tuple[str, str, Callable[[Sequence[Part]], float | str]]] = {
+    "line_growth@1": ("percent", "(line / line a year earlier - 1) x 100", _line_growth),
+    "group_growth@1": (
+        "percent",
+        "(sum of the peers' lines / the same peers' lines a year earlier - 1) x 100",
+        _group_growth,
+    ),
+    "growth_gap@1": ("pp", "line growth - the peers' aggregate growth", _gap),
+    "set_share@1": (
+        "percent",
+        "line / (line + the peers' lines) x 100",
+        lambda p: _share(p, "now"),
+    ),
+    "set_share_change@1": (
+        "pp",
+        "share of the tracked set now - the same peers' share a year earlier",
+        _share_change,
+    ),
+    "line_share@1": ("percent", "line / company revenue x 100 (the same quarters)", _line_share),
+    "line_margin@1": ("percent", "line operating income / line revenue x 100", _line_margin),
+    "peer_margin_median@1": (
+        "percent",
+        "median of the peers' line operating income / line revenue x 100 (three or more peers)",
+        _peer_margin_median,
+    ),
+}
+
+
+def derive_group(
+    store: KernelStore,
+    ticker: str,
+    formula_id: str,
+    period_end: str,
+    period_type: str | None,
+    dims: Mapping[str, str],
+    parts: Sequence[Part],
+) -> tuple[int, float] | Failure:
+    """A group formula stored as a citable derived fact on ``ticker`` (``calc:<family>``,
+    ``dims`` naming the segment). Idempotent: the same inputs return the stored fact; new
+    inputs for the same period and dims supersede it. Each input keeps its rate."""
+    spec, issuer_id = GROUP_FORMULAS.get(formula_id), store.issuer_id(ticker)
+    if spec is None or issuer_id is None:
+        reason = "unknown_formula" if spec is None else "unknown_issuer"
+        return Failure(formula_id, period_end, reason)
+    unit, display, compute = spec
+    value = compute(parts)
+    if isinstance(value, str):
+        return Failure(formula_id, period_end, value)
+    ordered = sorted(parts, key=lambda p: (p.who != "issuer", p.who, p.when, p.measure))
+    roles = [(f"{p.who}:{p.when}:{p.measure}", p) for p in ordered]
+    inputs = json.dumps(
+        {
+            "formula": formula_id,
+            "display": display,
+            "inputs": [
+                {
+                    "role": role,
+                    "fact_id": p.fact.fact_id,
+                    "metric_key": p.fact.metric_key,
+                    "period_end": p.fact.period_end,
+                    "value": p.fact.value,
+                    "rate": p.rate,
+                    "rate_series_id": p.rate_id,
+                }
+                for role, p in roles
+            ],
+        },
+        sort_keys=True,
+    )
+    key, dims_json = metric_key(formula_id), json.dumps(dict(dims), sort_keys=True)
+    same = [
+        row
+        for row in store.admitted_facts(issuer_id, [key])
+        if row["dims_json"] == dims_json and str(row["period_end"]) == period_end
+    ]
+    latest = max(same, key=lambda row: int(row["id"]), default=None)
+    if latest is not None and latest["inputs_json"] == inputs and latest["value"] == value:
+        return int(latest["id"]), value
+    derivation = Derivation(
+        formula_id, period_end, period_type, value, unit, display,
+        tuple((role, p.fact) for role, p in roles),
+    )  # fmt: skip
+    target = {"issuer_id": issuer_id, "metric_key": key, "metric_def_version": formula_id}
+    row = derived_row(
+        derivation, target, supersedes_id=None if latest is None else int(latest["id"])
+    ) | {"dims_json": dims_json, "inputs_json": inputs}
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    store.ensure_metrics(
+        [{"key": key, "family": "financial", "label": key[5:], "unit": unit,
+          "origin": "kernel.calc", "notes": display}]
+    )  # fmt: skip
+    fact_id = store.insert_one("facts", row)
+    if own:
+        store.commit()
+    return fact_id, value
