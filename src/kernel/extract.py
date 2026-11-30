@@ -71,7 +71,7 @@ class Extracted:
     reason: str | None = None
 
 
-def _ladders() -> list[dict[str, Any]]:
+def ladders() -> list[dict[str, Any]]:
     text = resources.files("kernel").joinpath("xbrl_ladders.json").read_text(encoding="utf-8")
     return cast(list[dict[str, Any]], json.loads(text))
 
@@ -126,7 +126,7 @@ def companyfacts_rows(
     if fye_month is None:
         return []
     rows: list[dict[str, Any]] = []
-    for ladder in _ladders():
+    for ladder in ladders():
         claimed: set[tuple[str, str]] = set()
         for taxonomy, tag in ladder["rungs"]:
             concept = tagged.get(taxonomy, {}).get(tag)
@@ -691,6 +691,55 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     )
 
 
+def reread_release(store: KernelStore, document_id: int) -> int:
+    """Read a kept release again for the lines ``release_lines.json`` gained after it was
+    extracted. Only metrics the document has no fact for are added, cited to the passages
+    already kept; nothing kept changes. A parse that no longer matches the kept tables adds
+    nothing. Returns how many facts were added."""
+    rows = store.documents_by_id([document_id])
+    if not rows or rows[0]["kind"] not in RELEASE_KINDS or not rows[0]["sha256"]:
+        return 0
+    doc = rows[0]
+    blob = store.blob(str(doc["sha256"]))
+    if not blob.is_file():
+        return 0
+    content = blob.read_bytes()
+    issuer_id = int(doc["issuer_id"])
+    fye_month = store.fiscal_year_end_month(issuer_id)
+    if content[:5] == b"%PDF-":
+        found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
+    else:
+        found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
+    kept = store.passages(document_id=document_id)
+    by_table = {
+        json.loads(row["locator_json"] or "{}").get("table"): int(row["id"])
+        for row in kept
+        if row["kind"] == "table"
+    }
+    if any(table.index not in by_table for table in found):
+        return 0
+    ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
+    added = release.facts_from_tables(
+        found, [by_table[table.index] for table in found], ticker=ticker, issuer_id=issuer_id,
+        document_id=document_id, captured_at=captured_at, fye_month=fye_month,
+    )  # fmt: skip
+    if doc["period_end"]:
+        added += release.facts_from_prose(
+            [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"],
+            ticker=ticker, issuer_id=issuer_id, document_id=document_id,
+            captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
+        )  # fmt: skip
+    have = store.document_metric_keys(document_id)
+    added = [row for row in added if row["metric_key"] not in have]
+    if added:
+        store.ensure_metrics(
+            release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
+        )
+        store.insert_rows("facts", added)
+        release.derive_quarters(store, issuer_id, fye_month)
+    return len(added)
+
+
 # ------------------------------------------------------------------ insider filings
 
 _CODES = {
@@ -828,15 +877,19 @@ def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted
 
 
 def document(store: KernelStore, document_id: int) -> Extracted:
-    """``extract.document``: idempotent; a document with content is not re-extracted."""
+    """``extract.document``: idempotent; a document with content is not re-extracted. A
+    companyfacts snapshot gains only the lines of a ladder rung added since (new rows, never
+    a changed one)."""
     rows = store.documents_by_id([document_id])
     if not rows:
         return Extracted(document_id, "failed", reason="unknown_document")
     doc = rows[0]
+    held = store.document_lines(document_id)
     if (
         all(store.document_has_content(document_id, x) for x in INSTANCE_EXTRACTORS)
         if doc["kind"] == acquire.INSTANCE_KIND
         else store.document_has_content(document_id)
+        and (doc["kind"] != "sec_companyfacts_snapshot" or not held)
     ):
         return Extracted(document_id, "reused")
     blob = store.blob(str(doc["sha256"]))
@@ -851,12 +904,20 @@ def document(store: KernelStore, document_id: int) -> Extracted:
         if not isinstance(loaded, dict):
             result = Extracted(document_id, "failed", reason="companyfacts_not_object")
         else:
-            facts = companyfacts_rows(
-                cast(dict[str, Any], loaded),
-                issuer_id=int(doc["issuer_id"]),
-                document_id=document_id,
-                captured_at=str(doc["fetched_at"]),
-            )
+            facts = [
+                row
+                for row in companyfacts_rows(
+                    cast(dict[str, Any], loaded),
+                    issuer_id=int(doc["issuer_id"]),
+                    document_id=document_id,
+                    captured_at=str(doc["fetched_at"]),
+                )
+                if (row["metric_key"], row["raw_label"]) not in held
+            ]
+            if held and not facts:
+                if own:
+                    store.rollback()
+                return Extracted(document_id, "reused")
             store.ensure_metrics(
                 [
                     {"key": key, "family": "financial", "label": key[4:], "origin": "xbrl_ladder"}

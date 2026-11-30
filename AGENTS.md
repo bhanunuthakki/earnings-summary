@@ -20,8 +20,9 @@ table, about 20 tables, and typed tools that skills call. It is built beside the
 system, acquires its own sources (SEC filings and issuer documents) and moves in phases:
 K5 stand alone, K6 reader and Ask, K7 portfolio and valuation, K8 cutover before the first
 Q4 2026 print if K5–K7 pass by about 2027-01-10, K9 delete legacy within one week behind a
-`legacy-final` tag, and K10 live-season proof. The kernel stays at or below 12k lines (review
-at 15k), and each item on the removal list still needs the owner's consent at K8. Not yet
+`legacy-final` tag, and K10 live-season proof. The kernel stays near 26k non-test lines after K9
+(owner, 2026-11-30): growth needs function, not machinery, and a trim pass follows K9. Each
+item on the removal list still needs the owner's consent at K8. Not yet
 ported, and shown as `cannot_judge` with a `not_ported` reason rather than dropped: prose-only
 soft rules (owner-consented) and the legacy `ratio_breach` soft predicate, which no holding uses
 (legacy `soft_rule_evaluator.py`).

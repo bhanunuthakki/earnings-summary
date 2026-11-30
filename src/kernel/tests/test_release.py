@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
-from kernel import acquire, extract, facts, release, tables
+from kernel import acquire, calc, extract, facts, release, segments, tables
 from kernel.store import KernelStore
 
 STATEMENT = """<html><body><p>Consolidated Statements of Operations (in millions, except per share)</p>
@@ -237,3 +238,87 @@ def test_ifrs_header_on_two_rows() -> None:
         (9, "2026-09-30"),
         (9, "2025-09-30"),
     ]
+
+
+ARR = """<html><body><p>Acme announces results. Acme had 1,204 customers with Subscription ARR of
+$100,000 or more, up 23% year-over-year.</p><p>Subscription ARR Contribution Margin (in thousands)</p>
+<table>
+<tr><td></td><td colspan="2">Twelve Months Ended September 30,</td></tr>
+<tr><td></td><td>2026</td><td>2025</td></tr>
+<tr><td>Subscription ARR</td><td>$ 1,660,903</td><td>$ 1,252,423</td></tr>
+<tr><td>Total revenue</td><td>$ 900,000</td><td>$ 700,000</td></tr>
+</table></body></html>"""
+
+
+def test_a_kept_release_is_read_again_for_lines_added_later(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A stock stated in a trailing-twelve-months column (``at_end``) is the value at that
+    quarter's end. A line added after a release was extracted reaches it through
+    ``reread_release``, which adds only metrics the document has none of."""
+    lines: dict[str, list[release.Line]] = {"*": [], "ACME": [], "ACME:prose": []}
+    monkeypatch.setattr(release, "_lines", lambda: lines)
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    got = acquire.store_bytes(
+        store, ticker="ACME", source="issuer", kind="sec_earnings_filing",
+        url="https://example.com/ex99.htm", content=ARR.encode(), period_end="2026-09-30",
+    )  # fmt: skip
+    assert got.document_id is not None
+    assert extract.document(store, got.document_id).facts == 0
+    lines["ACME"] = [
+        release.Line(
+            "kpi:ACME:arr", "currency", label=re.compile("(?:subscription arr)$"), at_end=True
+        )
+    ]
+    growth_text = r"Subscription ARR of \$100,000 or more, up (?P<value>\d+)% year-over-year"
+    lines["ACME:prose"] = [
+        release.Line("kpi:ACME:big_growth", "percent", pattern=re.compile(growth_text))
+    ]
+    assert extract.reread_release(store, got.document_id) == 3
+    assert extract.reread_release(store, got.document_id) == 0  # nothing twice
+    store.commit()
+    arr = calc.series(store, "ACME", "kpi:ACME:arr")
+    assert {key: fact.value for key, fact in arr.items()} == {
+        ("2026-09-30", "Q3"): 1_660_903_000.0,
+        ("2025-09-30", "Q3"): 1_252_423_000.0,
+    }
+    (growth,) = calc.series(store, "ACME", "kpi:ACME:big_growth").values()
+    assert (growth.period_end, growth.value) == ("2026-09-30", 23.0)
+    store.close()
+
+
+def test_a_formula_reads_one_member_of_a_dimensioned_series(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    store.insert_rows("issuers", [{"id": 1, "ticker": "ACME"}])
+    store.ensure_metrics(segments.METRIC_ROWS)
+    store.insert_rows(
+        "facts",
+        [
+            {"issuer_id": 1, "metric_key": "segment:revenue", "period_end": end,
+             "period_type": "Q3", "dims_json": dims, "value": value, "unit": "USD",
+             "kind": "reported", "status": "admitted"}
+            for end, dims, value in [
+                ("2026-09-30", '{"product": "Subscription"}', 120.0),
+                ("2025-09-30", '{"product": "Subscription"}', 100.0),
+                ("2026-09-30", '{"product": "Services"}', 50.0),
+                ("2026-09-30", "{}", 170.0),
+            ]
+        ],
+    )  # fmt: skip
+    store.commit()
+    assert calc.member("segment:revenue[product=Subscription]") == (
+        "segment:revenue",
+        '{"product": "Subscription"}',
+    )
+    member = calc.series(store, "ACME", "segment:revenue[product=Subscription]")
+    assert sorted(fact.value or 0.0 for fact in member.values()) == [100.0, 120.0]
+    got = calc.run(
+        "yoy@1:segment:revenue[product=Subscription]",
+        [member],
+        "2026-09-30",
+        "Q3",
+    )
+    assert not isinstance(got, calc.Failure) and got.value == pytest.approx(20.0)
+    store.close()

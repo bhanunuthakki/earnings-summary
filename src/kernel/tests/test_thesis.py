@@ -149,6 +149,8 @@ def test_gate_requires_the_code_verdict_and_one_table_row(store: KernelStore) ->
         (1.5, "pp", "percent", 1.5),
         (-4_129_000_000.0, "USD", "millions", -4129.0),
         (17.7, "USD", "actual", 17.7),
+        (3.4, "millions", "millions", 3.4),  # a carried figure stored in millions
+        (1.2, "billions", "millions", 1200.0),
         (3.0, "percent", "millions", None),  # a rate against a level: legacy returns None
         (5.0, "USD", "percent", None),
     ],

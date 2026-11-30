@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import facts, issuers, thesis
+from kernel import dcf, facts, issuers, thesis
 from kernel.store import KernelStore
 
 
@@ -229,7 +229,8 @@ def copy_kpis(
                 if str(row["name"]).strip().lower() in wanted
             ]
             counts = report.setdefault(
-                ticker, {"metrics": 0, "facts": 0, "admitted": 0, "owner_admitted": 0}
+                ticker,
+                {"metrics": 0, "facts": 0, "admitted": 0, "owner_admitted": 0, "unit_fixed": 0},
             )
             decision = owner_admitted.get(ticker)
             issuer_id = store.ensure_issuer(ticker)
@@ -247,7 +248,7 @@ def copy_kpis(
                             "issuer_id": issuer_id,
                             "family": "kpi",
                             "label": name,
-                            "unit": definition["unit"],
+                            "unit": stated_unit(name, definition["unit"]),
                             "cadence": definition["reporting_cadence"],
                             "origin": "legacy_kpi_carry",
                             "notes": definition["notes"],
@@ -259,11 +260,22 @@ def copy_kpis(
                 ids: dict[int, int] = {}
                 for row in conn.execute(_KPI_QUERY, (definition["id"],)):
                     ref = f"kpi_facts:{row['id']}"
-                    done = store.fact_by_legacy_ref(ref)
-                    if done is not None:
+                    unit = stated_unit(name, row["unit"])
+                    done = store.fact_by_legacy_ref(ref + UNIT_FIX) or store.fact_by_legacy_ref(ref)
+                    if done is not None and done["unit"] == unit:
                         ids[int(row["id"])] = int(done["id"])
                         continue
-                    fact = _kpi_row(store, conn, row, issuer_id, key, ids)
+                    fact = _kpi_row(store, conn, row, issuer_id, key, ids) | {"unit": unit}
+                    if done is not None:  # carried before in the wrong unit: a correction row
+                        fact |= {
+                            "status": done["status"],
+                            "reason_code": done["reason_code"],
+                            "supersedes_id": int(done["id"]),
+                            "legacy_ref": ref + UNIT_FIX,
+                        }
+                        ids[int(row["id"])] = store.insert_one("facts", fact)
+                        counts["unit_fixed"] += 1
+                        continue
                     admit = decision if fact["status"] == "candidate" else None
                     legacy_reason = fact["reason_code"]
                     if admit is not None:
@@ -456,6 +468,18 @@ def _status(row: sqlite3.Row) -> tuple[str, str | None]:
     if row["semantic_status"] == "admitted":
         return "admitted", None
     return "candidate", f"legacy_semantic_{row['semantic_status'] or 'none'}"
+
+
+UNIT_FIX = "#unit"  # the legacy_ref suffix of a row that corrects a carried fact's unit
+_STATED_SCALE = re.compile(r"\((?:usd |in )?(thousands|millions|billions)\b", re.IGNORECASE)
+
+
+def stated_unit(name: str, unit: str | None) -> str | None:
+    """The unit a carried figure is in. Legacy stored some counts as the figure its
+    definition names ("Total customers (millions)": 142.6, unit ``count``); that figure is
+    in millions, so it is carried with unit ``millions``, which ``thesis.convert`` scales."""
+    found = _STATED_SCALE.search(name) if unit in ("count", "actual") else None
+    return found.group(1).lower() if found else unit
 
 
 def _kpi_row(
@@ -1069,6 +1093,35 @@ def copy_dcf_pre_0211(store: KernelStore, legacy_db: Path) -> dict[str, int]:
         conn.close()
     ids = store.add_series(rows)
     return {"legacy_runs": len(rows), "series_ids": len(set(ids))}
+
+
+def copy_dcf_shared(store: KernelStore, legacy_db: Path) -> dict[str, Any]:
+    """Legacy ``global_dcf_assumptions`` (risk-free rate, equity premium, tax rate) as the
+    first version of the kernel's shared DCF set, dated when legacy last changed it. Once: a
+    database that already holds a shared set is left alone."""
+    if dcf.shared(store) is not None:
+        return {"copied": 0, "why": "a shared set is already stored"}
+    conn = open_legacy_read_only(legacy_db)
+    try:
+        rows = legacy_rows(conn, "global_dcf_assumptions")
+    finally:
+        conn.close()
+    values = {str(r["field"]): float(r["value"]) for r in rows if r["field"] in dcf.SHARED_KEYS}
+    if not values:
+        return {"copied": 0, "why": "legacy holds no global DCF assumptions"}
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    made = dcf.set_shared(
+        store,
+        values,
+        on=max(str(r["updated_at"] or "")[:10] for r in rows),
+        note="carried from legacy global_dcf_assumptions",
+        source="legacy",
+    )
+    if own:
+        store.commit()
+    return {"copied": 1, "version": made["version"], "set_on": made["set_on"]}
 
 
 _DCF_JSON = (

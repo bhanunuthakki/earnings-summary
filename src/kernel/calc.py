@@ -93,12 +93,15 @@ def _year_ago(series: Series, period_end: str, period_type: str | None) -> Resol
 
 
 def _roe(
-    series: Sequence[Series], period_end: str, period_type: str | None
+    series: Sequence[Series], period_end: str, period_type: str | None, *, average: bool = False
 ) -> tuple[float, Inputs] | str:
     net_income, equity = series
     equity_fact = equity.get((period_end, period_type))
     if equity_fact is None or not equity_fact.value:
         return "no_equity"
+    opening = _year_ago(equity, period_end, period_type) if average else None
+    if average and (opening is None or not opening.value):
+        return "no_year_ago_equity"
     end = _date(period_end)
     window = sorted(
         (
@@ -116,7 +119,16 @@ def _roe(
         return "no_ttm_window"
     total = sum(float(fact.value or 0.0) for fact in window)
     inputs: Inputs = [("net_income", fact) for fact in window] + [("equity", equity_fact)]
-    return total / float(equity_fact.value) * 100.0, inputs
+    if opening is None:
+        return total / float(equity_fact.value) * 100.0, inputs
+    mean = (float(equity_fact.value) + float(opening.value or 0.0)) / 2.0
+    return total / mean * 100.0, [*inputs, ("equity_year_ago", opening)]
+
+
+def _roe_average(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    return _roe(series, period_end, period_type, average=True)
 
 
 def _back(
@@ -549,6 +561,13 @@ FORMULAS: dict[str, Formula] = {
         "sum of the last four quarters of net income / period-end stockholders' equity x 100",
         _roe,
     ),
+    "roe_ttm_avg@1": Formula(
+        ("fin:net_income", "fin:total_stockholders_equity"),
+        "percent",
+        "sum of the last four quarters of net income / the average of period-end and year-earlier"
+        " stockholders' equity x 100",
+        _roe_average,
+    ),
     "gross_margin@1": Formula(
         ("fin:gross_profit", "fin:revenue"), "percent", "gross profit / revenue x 100", _ratio
     ),
@@ -639,6 +658,17 @@ def metric_key(formula_id: str) -> str:
     return f"calc:{family.split('@')[0]}" + (f":{args}" if args else "")
 
 
+def member(metric: str) -> tuple[str, str]:
+    """``segment:revenue[product=Subscription And Circulation]`` names one member of a
+    dimensioned series: (metric key, its dimensions as stored). A plain key reads the
+    undimensioned figure."""
+    key, _, rest = metric.partition("[")
+    if not rest.endswith("]") or "=" not in rest:
+        return metric, "{}"
+    pairs = dict(part.split("=", 1) for part in rest[:-1].split(";"))
+    return key, json.dumps(pairs, sort_keys=True)
+
+
 def series(
     store: KernelStore, ticker: str, metric: str
 ) -> dict[tuple[str, str | None], ResolvedFact]:
@@ -648,8 +678,9 @@ def series(
     reported ``<metric>``: without a disclosed item the two are the same figure.
     """
     result: dict[tuple[str, str | None], ResolvedFact] = {}
-    for fact in facts.get(store, ticker, [metric]).facts:
-        if fact.dims == "{}":
+    key, dims = member(metric)
+    for fact in facts.get(store, ticker, [key]).facts:
+        if fact.dims == dims:
             result.setdefault((fact.period_end, fact.period_type), fact)
     if metric.startswith(EX_ITEMS):
         return {**series(store, ticker, metric.removeprefix(EX_ITEMS)), **result}
