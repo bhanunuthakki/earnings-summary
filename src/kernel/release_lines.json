@@ -46,9 +46,12 @@
  "BKNG": [
   {"metric": "kpi:BKNG:room_nights", "label": "units sold room nights", "unit": "count", "name": "Room nights"},
   {"metric": "kpi:BKNG:room_nights_growth", "label": "year/year growth", "section": "^units sold room nights$", "unit": "percent", "change": true, "name": "Room nights year/year growth"},
-  {"metric": "kpi:BKNG:gross_bookings", "label": "total gross bookings", "unit": "currency", "name": "Gross bookings"}
+  {"metric": "kpi:BKNG:gross_bookings", "label": "total gross bookings", "unit": "currency", "scale": 1e9, "name": "Gross bookings"},
+  {"metric": "kpi:BKNG:marketing_expense", "label": "marketing expenses", "section": "^operating expenses$", "unit": "currency", "name": "Marketing expenses"},
+  {"metric": "kpi:BKNG:adjusted_ebitda", "label": "adjusted ebitda", "unit": "currency", "name": "Adjusted EBITDA"}
  ],
  "BKNG:prose": [
+  {"metric": "kpi:BKNG:adjusted_ebitda", "pattern": "Adjusted EBITDA \\$ ?(?P<value>\\d{1,3}(?:,\\d{3})+) \\$ ?\\d", "unit": "currency", "scale": 1e6, "name": "Adjusted EBITDA"},
   {"metric": "kpi:BKNG:gross_bookings_growth_cc", "pattern": "Gross bookings grew \\d+(?:\\.\\d+)?% compared to the \\w+ quarter of \\d{4}, or approximately (?P<value>\\d+(?:\\.\\d+)?)% on a constant currency basis", "unit": "percent", "name": "Gross bookings growth, constant currency"}
  ],
  "MELI": [
@@ -68,6 +71,17 @@
   {"metric": "kpi:NU:npl_15_90", "label": "npl 15-90", "unit": "percent", "name": "NPL 15-90"},
   {"metric": "kpi:NU:npl_90", "label": "npl 90\\+", "unit": "percent", "name": "NPL 90+"},
   {"metric": "kpi:NU:activity_rate", "label": "activity rate \\(%\\)", "unit": "percent", "name": "Activity rate"},
-  {"metric": "kpi:NU:arpac", "label": "monthly average revenue per active customer \\(in \\$\\)", "unit": "currency", "scale": 1, "name": "Monthly ARPAC"}
+  {"metric": "kpi:NU:arpac", "label": "monthly average revenue per active customer \\(in \\$\\)", "unit": "currency", "scale": 1, "name": "Monthly ARPAC"},
+  {"metric": "kpi:NU:capital_adequacy_ratio", "label": "car", "unit": "percent", "instant": true, "name": "Capital adequacy ratio (CAR), prudential conglomerate"}
+ ],
+ "RBRK": [
+  {"metric": "kpi:RBRK:subscription_arr", "label": "subscription arr", "unit": "currency", "at_end": true, "name": "Subscription ARR"}
+ ],
+ "RBRK:prose": [
+  {"metric": "kpi:RBRK:customers_100k_growth", "pattern": "customers with Subscription ARR of \\$100,000 or more, up (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "Customers with $100K+ Subscription ARR, year/year growth"}
+ ],
+ "VEEV": [
+  {"metric": "kpi:VEEV:rd_quality_subscription_revenue", "label": "veeva r&d and quality solutions", "section": "includes subscription revenues", "unit": "currency", "name": "Veeva R&D and Quality Solutions subscription revenue"},
+  {"metric": "kpi:VEEV:non_gaap_operating_margin", "label": "operating margin on a non-gaap basis", "unit": "percent", "name": "Operating margin on a non-GAAP basis"}
  ]
 }

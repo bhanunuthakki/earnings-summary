@@ -323,7 +323,18 @@ def _command(argv: list[str] | None) -> int:
     )
     feed = commands.add_parser("feeds", help="one feed for some names: transcripts, insiders, ...")
     feed.add_argument(
-        "feed", choices=["transcripts", "insiders", "sweep", "tone", "factors", "factor", "etf"]
+        "feed",
+        choices=[
+            "transcripts",
+            "insiders",
+            "sweep",
+            "tone",
+            "factors",
+            "factor",
+            "etf",
+            "releases",
+        ],
+        help="releases: read kept earnings releases again for release lines added since",
     )
     feed.add_argument("--db", type=Path, required=True)
     feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
@@ -895,6 +906,14 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
             out[ticker] = [asdict(f) for f in found]
         elif args.feed == "insiders":
             out[ticker] = insiders.sync(store, ticker, since=args.since)
+        elif args.feed == "releases":
+            issuer_id = store.issuer_id(ticker)
+            kept = (
+                store.documents(issuer_id=issuer_id, kinds=sorted(extract.RELEASE_KINDS))
+                if issuer_id is not None
+                else []
+            )
+            out[ticker] = sum(extract.reread_release(store, int(doc["id"])) for doc in kept)
         else:
             out[ticker] = sweep.run(store, ticker)
         store.commit()

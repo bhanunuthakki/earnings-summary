@@ -574,6 +574,14 @@ class KernelStore:
         ).fetchone()
         return int(row[0])
 
+    def document_metric_keys(self, document_id: int) -> set[str]:
+        return {
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT metric_key FROM facts WHERE document_id = ?", (document_id,)
+            )
+        }
+
     def document_has_content(self, document_id: int, extractor: str | None = None) -> bool:
         """Any fact or passage of the document; with ``extractor``, a fact that one made."""
         if extractor is not None:

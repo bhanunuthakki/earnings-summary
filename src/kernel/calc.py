@@ -635,6 +635,17 @@ def metric_key(formula_id: str) -> str:
     return f"calc:{family.split('@')[0]}" + (f":{args}" if args else "")
 
 
+def member(metric: str) -> tuple[str, str]:
+    """``segment:revenue[product=Subscription And Circulation]`` names one member of a
+    dimensioned series: (metric key, its dimensions as stored). A plain key reads the
+    undimensioned figure."""
+    key, _, rest = metric.partition("[")
+    if not rest.endswith("]") or "=" not in rest:
+        return metric, "{}"
+    pairs = dict(part.split("=", 1) for part in rest[:-1].split(";"))
+    return key, json.dumps(pairs, sort_keys=True)
+
+
 def series(
     store: KernelStore, ticker: str, metric: str
 ) -> dict[tuple[str, str | None], ResolvedFact]:
@@ -644,8 +655,9 @@ def series(
     reported ``<metric>``: without a disclosed item the two are the same figure.
     """
     result: dict[tuple[str, str | None], ResolvedFact] = {}
-    for fact in facts.get(store, ticker, [metric]).facts:
-        if fact.dims == "{}":
+    key, dims = member(metric)
+    for fact in facts.get(store, ticker, [key]).facts:
+        if fact.dims == dims:
             result.setdefault((fact.period_end, fact.period_type), fact)
     if metric.startswith(EX_ITEMS):
         return {**series(store, ticker, metric.removeprefix(EX_ITEMS)), **result}
