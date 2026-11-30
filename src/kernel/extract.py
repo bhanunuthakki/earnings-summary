@@ -691,6 +691,55 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     )
 
 
+def reread_release(store: KernelStore, document_id: int) -> int:
+    """Read a kept release again for the lines ``release_lines.json`` gained after it was
+    extracted. Only metrics the document has no fact for are added, cited to the passages
+    already kept; nothing kept changes. A parse that no longer matches the kept tables adds
+    nothing. Returns how many facts were added."""
+    rows = store.documents_by_id([document_id])
+    if not rows or rows[0]["kind"] not in RELEASE_KINDS or not rows[0]["sha256"]:
+        return 0
+    doc = rows[0]
+    blob = store.blob(str(doc["sha256"]))
+    if not blob.is_file():
+        return 0
+    content = blob.read_bytes()
+    issuer_id = int(doc["issuer_id"])
+    fye_month = store.fiscal_year_end_month(issuer_id)
+    if content[:5] == b"%PDF-":
+        found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
+    else:
+        found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
+    kept = store.passages(document_id=document_id)
+    by_table = {
+        json.loads(row["locator_json"] or "{}").get("table"): int(row["id"])
+        for row in kept
+        if row["kind"] == "table"
+    }
+    if any(table.index not in by_table for table in found):
+        return 0
+    ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
+    added = release.facts_from_tables(
+        found, [by_table[table.index] for table in found], ticker=ticker, issuer_id=issuer_id,
+        document_id=document_id, captured_at=captured_at, fye_month=fye_month,
+    )  # fmt: skip
+    if doc["period_end"]:
+        added += release.facts_from_prose(
+            [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"],
+            ticker=ticker, issuer_id=issuer_id, document_id=document_id,
+            captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
+        )  # fmt: skip
+    have = store.document_metric_keys(document_id)
+    added = [row for row in added if row["metric_key"] not in have]
+    if added:
+        store.ensure_metrics(
+            release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
+        )
+        store.insert_rows("facts", added)
+        release.derive_quarters(store, issuer_id, fye_month)
+    return len(added)
+
+
 # ------------------------------------------------------------------ insider filings
 
 _CODES = {

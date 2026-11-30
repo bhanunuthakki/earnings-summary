@@ -1,0 +1,21 @@
+{
+  "_doc": "KPIs an issuer states only on its earnings call, read by one membership LLM call per transcript (call_kpis.py; owner approval 2026-11-30). 'terms' pick the turns sent (case-insensitive); a transcript with no such turn costs no call. 'ask' says what the figure is. Map a thesis rule to 'metric' in thesis_rules.json.",
+  "NOW": [
+    {
+      "metric": "kpi:NOW:now_assist_1m_acv_customers_growth",
+      "label": "Now Assist customers above $1M ACV, year-over-year growth",
+      "unit": "percent",
+      "terms": ["Now Assist"],
+      "ask": "the year-over-year growth, in percent, of the number of customers with more than $1 million in Now Assist annual contract value (ACV)"
+    }
+  ],
+  "RBRK": [
+    {
+      "metric": "kpi:RBRK:subscription_nrr",
+      "label": "Subscription net retention rate",
+      "unit": "percent",
+      "terms": ["retention"],
+      "ask": "the subscription dollar-based net retention rate (NRR), in percent"
+    }
+  ]
+}

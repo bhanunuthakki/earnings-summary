@@ -1,5 +1,5 @@
 {
-  "_doc": "How code judges a thesis rule, keyed by the rule's kpi_name (case-insensitive): 'fact' reads a metric as stated, 'calc' derives it with a registered or parametric calc formula, 'cannot' names why no reported figure fits. An issuer section wins over '*'. A kpi_name with no entry resolves to a kernel metric whose label equals it. 'note' is shown with the verdict.",
+  "_doc": "How code judges a thesis rule, keyed by the rule's kpi_name (case-insensitive): 'fact' reads a metric as stated, 'calc' derives it with a registered or parametric calc formula, 'cannot' names why no reported figure fits. An issuer section wins over '*'. A kpi_name with no entry resolves to a kernel metric whose label equals it. 'note' is shown with the verdict. A metric key ending in [dim=value] reads one member of a dimensioned series (segment:revenue[product=...]).",
   "*": {
     "revenue yoy growth (usd)": {
       "calc": "revenue_yoy@1"
@@ -50,11 +50,29 @@
     },
     "free cash flow margin": {
       "calc": "fcf_margin@1"
+    },
+    "adjusted_ebitda": {
+      "fact": "kpi:BKNG:adjusted_ebitda"
+    },
+    "revenue": {
+      "fact": "fin:revenue"
+    },
+    "marketing_expense": {
+      "fact": "kpi:BKNG:marketing_expense"
+    },
+    "gross_bookings": {
+      "fact": "kpi:BKNG:gross_bookings"
+    },
+    "marketing efficiency (marketing/gross profit)": {
+      "calc": "ratio@1:kpi:BKNG:marketing_expense/fin:revenue",
+      "population": "measurement_window=quarterly",
+      "note": "quarter marketing expenses / total revenues; Booking reports no cost of revenues, so its gross profit is total revenues"
     }
   },
   "GOOGL": {
     "search & other revenue growth (cc)": {
-      "cannot": "the release states Search & other revenue in US dollars only; constant-currency growth is given for total revenues"
+      "calc": "yoy@1:kpi:GOOGL:search_revenue",
+      "note": "growth in US dollars: the release gives constant-currency growth for total revenues only, not for Search & other"
     },
     "gcp revenue growth (yoy)": {
       "calc": "yoy@1:kpi:GOOGL:cloud_revenue"
@@ -71,7 +89,8 @@
       "fact": "kpi:MELI:tpv_growth_fxn"
     },
     "credit portfolio 90+ day npl": {
-      "cannot": "the release states the 15-90 day NPL only, not the 90+ day NPL"
+      "fact": "kpi:MELI:credit_portfolio_90_day_npl",
+      "note": "carried from legacy; the release states the 15-90 day NPL only"
     },
     "nimal (net interest margin after losses)": {
       "fact": "kpi:MELI:nimal"
@@ -106,7 +125,8 @@
       "fact": "kpi:NOW:crpo_growth_cc"
     },
     "now assist >$1m acv yoy growth": {
-      "cannot": "the release states no Now Assist ACV growth for customers above $1M"
+      "fact": "kpi:NOW:now_assist_1m_acv_customers_growth",
+      "note": "stated on the call only; read by kernel call-kpis"
     },
     "customers >$5m acv yoy growth": {
       "fact": "kpi:NOW:customers_5m_acv_growth"
@@ -124,7 +144,8 @@
       "calc": "change_bps@1:kpi:NU:risk_adjusted_nim"
     },
     "capital adequacy ratio": {
-      "cannot": "the release states no capital adequacy ratio"
+      "fact": "kpi:NU:capital_adequacy_ratio",
+      "note": "CAR of the Brazilian prudential conglomerate, from the release's regulatory capital table"
     },
     "npl 15d+ total yoy change (pp)": {
       "calc": "sum_change_pp@1:kpi:NU:npl_15_90+kpi:NU:npl_90",
@@ -149,6 +170,25 @@
       "note": "growth in the reporting currency (DKK); the rule's KPI label says USD"
     }
   },
+  "RBRK": {
+    "subscription arr yoy growth": {
+      "calc": "yoy@1:kpi:RBRK:subscription_arr"
+    },
+    "net new subscription arr (usd millions)": {
+      "calc": "delta@1:kpi:RBRK:subscription_arr"
+    },
+    "customers >$100k arr yoy growth": {
+      "fact": "kpi:RBRK:customers_100k_growth"
+    },
+    "net revenue retention rate (nrr)": {
+      "fact": "kpi:RBRK:subscription_nrr",
+      "note": "stated on the call only; read by kernel call-kpis"
+    },
+    "sbc / subscription revenue": {
+      "calc": "ratio@1:fin:stock_based_compensation/segment:revenue[product=Subscription And Circulation]",
+      "note": "share-based compensation (cash flow statement) / subscription revenue (SEC product member)"
+    }
+  },
   "UBER": {
     "trips yoy growth": {
       "calc": "yoy@1:kpi:UBER:trips"
@@ -161,6 +201,22 @@
     },
     "free cash flow margin (fcf / revenue, gaap)": {
       "calc": "fcf_margin@1"
+    }
+  },
+  "VEEV": {
+    "total revenue yoy growth": {
+      "calc": "revenue_yoy@1"
+    },
+    "subscription revenue yoy growth": {
+      "calc": "yoy@1:segment:revenue[product=Subscription And Circulation]",
+      "note": "subscription revenue from the SEC product member"
+    },
+    "r&d solutions revenue yoy growth": {
+      "calc": "yoy@1:kpi:VEEV:rd_quality_subscription_revenue",
+      "note": "subscription revenue of R&D and Quality Solutions, the product area the release states since fiscal 2026"
+    },
+    "non-gaap operating margin": {
+      "fact": "kpi:VEEV:non_gaap_operating_margin"
     }
   }
 }

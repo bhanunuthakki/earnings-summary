@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import factors, legacy
+from kernel import factors, legacy, thesis
 from kernel.store import KernelStore
 from kernel.tests import legacy_schema
 
@@ -21,6 +21,7 @@ INSERT INTO documents (id, ticker, source_type, doc_type, period_end, file_path,
 INSERT INTO kpi_definitions VALUES (1, 'ACME', 'Net revenue retention', '%', NULL, 'quarterly'),
     (2, 'ACME', 'Net Revenue Retention', '%', 'a second definition', 'quarterly'),
     (3, 'ACME', 'Store count', 'count', NULL, 'quarterly'),
+    (5, 'ACME', 'Total customers (millions)', 'count', NULL, 'quarterly'),
     (4, 'ZETA', 'Net revenue retention', '%', NULL, 'quarterly');
 INSERT INTO kpi_facts (id, ticker, period_end, fiscal_period_type, kpi_definition_id, value,
     unit, source_doc_id, source_excerpt, confidence, extracted_by, supersedes_id, locator,
@@ -31,7 +32,11 @@ INSERT INTO kpi_facts (id, ticker, period_end, fiscal_period_type, kpi_definitio
      '{"page": 4}', NULL),
     (12, 'ACME', '2026-06-30', 'Q2', 1, '121', '%', 7, 'NRR was 121%', 0.9, 'llm', 11, NULL, NULL),
     (13, 'ACME', '2026-06-30', 'Q2', 2, 'about 120', '%', NULL, NULL, NULL, 'manual', NULL, NULL, NULL),
-    (14, 'ACME', '2026-06-30', 'Q2', 3, '40', 'count', NULL, NULL, NULL, 'llm', NULL, NULL, NULL);
+    (14, 'ACME', '2026-06-30', 'Q2', 3, '40', 'count', NULL, NULL, NULL, 'llm', NULL, NULL, NULL),
+    (15, 'ACME', '2026-06-30', 'Q2', 5, '142.6', 'count', NULL, NULL, NULL, 'llm', NULL, NULL,
+     NULL);
+INSERT INTO kpi_fact_semantic_contexts (id, kpi_fact_id, supersedes_context_id, status,
+    reason_code, created_at) VALUES (5, 15, NULL, 'admitted', NULL, '2026-08-01');
 INSERT INTO kpi_fact_semantic_contexts (id, kpi_fact_id, supersedes_context_id, status,
     reason_code, created_at, metric_name_as_reported, accounting_basis) VALUES
     (1, 10, NULL, 'admitted', NULL, '2026-05-01', 'Net revenue retention', 'non_gaap'),
@@ -96,7 +101,7 @@ def test_kpi_history_keeps_provenance_admission_and_supersession(
     assert legacy.kpi_names("ACME", root) == {"net revenue retention", "gross margin"}
     done = legacy.copy_kpis(store, legacy_db, ["ACME"], root)
     assert done == {
-        "ACME": {"metrics": 2, "facts": 4, "admitted": 2, "owner_admitted": 0}
+        "ACME": {"metrics": 2, "facts": 4, "admitted": 2, "owner_admitted": 0, "unit_fixed": 0}
     }  # Store count is not a thesis KPI
     rows = {
         str(r["legacy_ref"]): r
@@ -136,6 +141,41 @@ def test_kpi_history_keeps_provenance_admission_and_supersession(
     ]
 
 
+def test_a_count_its_name_states_in_millions_is_carried_in_millions(
+    store: KernelStore, legacy_db: Path, tmp_path: Path
+) -> None:
+    """Legacy kept "Total customers (millions)" as 142.6 with unit count: a soft rule's
+    5 (millions) threshold then read 1.4e-04. The figure is carried in millions, and a fact
+    an earlier carry kept as a count gets a superseding row, never an edit."""
+    root = tmp_path / "holdings"
+    root.mkdir()
+    document = {"tier_1_kpis": [{"name": "Total customers (millions)"}]}
+    (root / "ACME.json").write_text(json.dumps(document))
+    assert legacy.stated_unit("Total customers (millions)", "count") == "millions"
+    assert legacy.stated_unit("Shares (in thousands of shares)", "count") == "thousands"
+    assert legacy.stated_unit("Deals exceeding $5 million", "count") == "count"
+    store.begin()
+    issuer_id = store.ensure_issuer("ACME")
+    store.insert_rows(
+        "metrics",
+        [{"key": "kpi:ACME:old", "issuer_id": issuer_id, "family": "kpi", "label": "old"}],
+    )
+    first = store.insert_one(
+        "facts",
+        {"issuer_id": issuer_id, "metric_key": "kpi:ACME:old", "period_end": "2026-06-30",
+         "period_type": "Q2", "dims_json": "{}", "value": 142.6, "unit": "count",
+         "kind": "reported", "status": "admitted", "legacy_ref": "kpi_facts:15"},
+    )  # fmt: skip
+    store.commit()
+    assert legacy.copy_kpis(store, legacy_db, ["ACME"], root)["ACME"]["unit_fixed"] == 1
+    (fixed,) = store.conn.execute("SELECT * FROM facts WHERE legacy_ref = 'kpi_facts:15#unit'")
+    assert (fixed["value"], fixed["unit"], fixed["supersedes_id"]) == (142.6, "millions", first)
+    assert fixed["status"] == "admitted"
+    again = legacy.copy_kpis(store, legacy_db, ["ACME"], root)["ACME"]
+    assert (again["facts"], again["unit_fixed"]) == (0, 0)
+    assert thesis.convert(142.6 - 139.0, fixed["unit"], "millions") == pytest.approx(3.6)
+
+
 def test_an_owner_admission_admits_carried_candidates_on_record(
     store: KernelStore, legacy_db: Path, tmp_path: Path
 ) -> None:
@@ -143,7 +183,13 @@ def test_an_owner_admission_admits_carried_candidates_on_record(
     _thesis(root)
     decision = {"decided_by": "owner", "decided_at": "2026-11-29", "rationale": "Owner said so."}
     done = legacy.copy_kpis(store, legacy_db, ["ACME"], root, {"ACME": decision})
-    assert done["ACME"] == {"metrics": 2, "facts": 4, "admitted": 2, "owner_admitted": 1}
+    assert done["ACME"] == {
+        "metrics": 2,
+        "facts": 4,
+        "admitted": 2,
+        "owner_admitted": 1,
+        "unit_fixed": 0,
+    }
     (fact,) = store.conn.execute("SELECT * FROM facts WHERE legacy_ref = 'kpi_facts:13'")
     assert (fact["status"], fact["reason_code"]) == ("admitted", "owner_decision:2026-11-29")
     (row,) = store.conn.execute("SELECT * FROM fact_decisions")
