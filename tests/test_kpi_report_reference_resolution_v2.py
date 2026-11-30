@@ -1362,3 +1362,55 @@ def test_confidence_rescore_preserves_verified_binding(tmp_path: Path) -> None:
     assert verified.kpi_definition_id == 1
     assert verified.definition_name == "Total customers (millions)"
     conn.close()
+
+
+def test_desk_skips_ledger_comparability_and_report_keeps_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The desk opt-out skips the as-known comparability read; every default caller keeps it."""
+    from pipeline import work_os_company
+    from report.sections._kpi_comparability import LedgerKpiComparability
+
+    conn = _db()
+    repo = _repo(tmp_path)
+    _accepted_binding(conn, repo, user_id=DEFAULT_USER_ID)
+    calls: list[int] = []
+    aligned: list[tuple[str, float | None]] = [("2024-12-31", 114.0)]
+
+    def recording_comparability(
+        _conn: sqlite3.Connection, *, kpi_definition_id: int, is_annual: bool = False
+    ) -> LedgerKpiComparability:
+        del is_annual
+        calls.append(kpi_definition_id)
+        return LedgerKpiComparability(
+            status="eligible",
+            segments=[],
+            breaks=[],
+            history=aligned,
+            comparable_yoy_delta=None,
+            comparable_yoy_pct=None,
+            comparable_yoy_status=None,
+            comparable_yoy_bridge_kind=None,
+            comparable_yoy_reason=None,
+        )
+
+    monkeypatch.setattr(thesis_module, "resolve_ledger_kpi_comparability", recording_comparability)
+
+    report = thesis_module.build("NU", repo, conn=conn)
+    assert calls == [1]
+    assert report.kpi_ledger[0].history == aligned
+    assert report.kpi_ledger[0].comparability_status == "eligible"
+
+    calls.clear()
+    seam: object = getattr(work_os_company, "_thesis_projections")
+    assert callable(seam)
+    projections = cast(
+        "Callable[..., tuple[object, work_os_company.KpiSummaryProjection, list[str]]]", seam
+    )
+    _, kpi_summary, _ = projections(repo, conn, "NU", as_of=NOW)
+    assert calls == []
+    assert kpi_summary.status == "available"
+    item = kpi_summary.items[0]
+    assert item.evidence_ref == "kpi:NU:1"
+    assert item.latest_period == "2024-12-31"
+    assert item.latest_value == pytest.approx(114200000.0)
