@@ -48,9 +48,16 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v9"  # v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v10"  # v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+# A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
+# "DSO was 45 days" and a "30-day" NPL bucket still need support.
+_WINDOW = re.compile(
+    r"\b(?:over|past|last|prior|within)\s+(?:the\s+)?(?:(?:last|past|prior)\s+)?\d+\s+"
+    r"(?:days?|weeks?|months?)\b",
+    re.IGNORECASE,
+)
 _SCALE = {
     "thousand": 1e3,
     "k": 1e3,
@@ -139,7 +146,8 @@ def _is_year(match: re.Match[str]) -> bool:
 
 def figures(sentence: str) -> Iterator[Figure]:
     """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
-    text = _GLUED_CURRENCY.sub(r"\1 ", _ISO_DATE.sub(" ", _CITE.sub(" ", sentence)))
+    text = _CITE.sub(" ", sentence)
+    text = _GLUED_CURRENCY.sub(r"\1 ", _WINDOW.sub(" ", _ISO_DATE.sub(" ", text)))
     matches = [
         m
         for m in _NUMBER.finditer(text)
