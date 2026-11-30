@@ -4,9 +4,10 @@
   (``/api/v1/portfolio/positions`` and ``/api/v1/securities``). Funds, cash and option legs
   are not issuers to read out. When the tracker cannot be read, the last list stands and the
   failure is recorded; a partial answer never empties the portfolio.
-- **Evaluation list and watchlist**: owned here and edited by the owner (reader or CLI),
-  carried over once from legacy. A thesis file's ``"_status": "evaluation"`` stays behind
-  the kernel list as a fallback: such a name shows with ``source = thesis_file``.
+- **Evaluation list and watchlist**: owned here and edited by the owner (reader or CLI).
+  A legacy row joins a list only when the owner marks it "keep" on ``/review`` (review.py).
+  A thesis file's ``"_status": "evaluation"`` stays behind the kernel list as a fallback:
+  such a name shows with ``source = thesis_file``.
 """
 
 from __future__ import annotations
@@ -20,7 +21,6 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import thesis
-from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
 
 TRACKER_URL = "http://127.0.0.1:8000"  # the tracker API's loopback address on the host
@@ -169,35 +169,3 @@ def change(
     if own:
         store.commit()
     return done
-
-
-def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
-    """Copy legacy's active evaluation list and watchlist once (read-only source)."""
-    source = open_legacy_read_only(legacy_db)
-    copied: dict[str, int] = dict.fromkeys(LISTS, 0)
-    own = not store.in_transaction
-    if own:
-        store.begin()
-    try:
-        for row in legacy_rows(source, "tracked_companies"):
-            name = row.get("list_type")
-            if name not in LISTS or row.get("archived_at") or not row.get("ticker"):
-                continue
-            added = store.add_to_list(
-                str(name),
-                str(row["ticker"]).strip().upper(),
-                added_at=str(row.get("added_at") or row.get("created_at") or _now()),
-                note=row.get("notes") or row.get("note"),
-                author="owner",
-                legacy_ref=f"tracked_companies:{row['id']}",
-            )
-            copied[str(name)] += int(added)
-    except Exception:
-        if own:
-            store.rollback()
-        raise
-    finally:
-        source.close()
-    if own:
-        store.commit()
-    return copied
