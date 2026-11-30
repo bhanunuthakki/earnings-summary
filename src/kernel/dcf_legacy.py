@@ -2,7 +2,7 @@
 
 Delete at K9 with the legacy system: it reads the legacy redesign workbook, NU's committed
 inputs, MELI's seed constants (legacy FY2025 values) with the global CAPM, and BN's marks,
-and compares a legacy ``dcf_runs`` value (via ``legacy_sync.legacy_dcf_run``) with the
+and compares a legacy ``dcf_runs`` value (via ``legacy.legacy_dcf_run``) with the
 kernel's (``kernel dcf legacy``). ``import_all`` imports every latest legacy run once: the
 engine run when it rebuilds the legacy value to 1e-9, else the stored values carried over.
 """
@@ -14,7 +14,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import legacy_sync
+from kernel import legacy
 from kernel.dcf import (
     BEAR_SEED,
     BULL_SEED,
@@ -202,7 +202,7 @@ MELI_SEEDS: Inputs = {
 def legacy_inputs(
     run: Mapping[str, Any], workbook: Path | None = None, *, bridge: bool = False
 ) -> tuple[str, Inputs]:
-    """The engine and inputs of one legacy ``dcf_runs`` row (``legacy_sync.legacy_dcf_run``),
+    """The engine and inputs of one legacy ``dcf_runs`` row (``legacy.legacy_dcf_run``),
     from what that run recorded. With ``bridge`` an FCFF run takes the price, cash, debt,
     shares and FX its snapshot recorded over the workbook's current cells."""
     if run["engine_version"] not in LEGACY_ENGINE:
@@ -308,8 +308,8 @@ def import_all(
     engine run when it rebuilds the legacy value per share within ``tolerance``, else a
     ``legacy_value`` carry-over that says why. Returns one line per legacy run."""
     report: list[dict[str, Any]] = []
-    for run_id in legacy_sync.legacy_dcf_latest(conn):
-        run = cast(dict[str, Any], legacy_sync.legacy_dcf_run(conn, run_id))
+    for run_id in legacy.legacy_dcf_latest(conn):
+        run = cast(dict[str, Any], legacy.legacy_dcf_run(conn, run_id))
         ticker, version = str(run["ticker"]), run["engine_version"]
         line: dict[str, Any] = {"ticker": ticker, "legacy_run_id": run_id, "version": version}
         if version in SKIP or run["npv_per_share"] is None or latest(store, ticker):

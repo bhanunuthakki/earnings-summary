@@ -30,7 +30,8 @@ predicates other than a `metric_threshold` over a `level` (legacy `soft_rule_eva
   earnings loop running.
 - New capability goes into `src/kernel/` or into a skill over kernel tools.
 - Only `src/kernel/store.py` runs SQL against the kernel database.
-  `src/kernel/legacy_sync.py` reads recent legacy transcripts read-only. Kernel facts are never
+  `src/kernel/legacy.py` holds the one-time cutover copies; it reads the legacy database
+  read-only and never runs in the loop. Kernel facts are never
   updated in place or deleted. A correction is a superseding row.
 
 ## Investing task routing

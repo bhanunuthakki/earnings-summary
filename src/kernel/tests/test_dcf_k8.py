@@ -14,7 +14,7 @@ from typing import Any
 import pytest
 from openpyxl import load_workbook
 
-from kernel import dcf, dcf_assume, dcf_legacy, dcf_sheets, legacy_sync, llm
+from kernel import dcf, dcf_assume, dcf_legacy, dcf_sheets, legacy, llm
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF, ONON
 from kernel.tests.test_k7 import seedable, series_row
@@ -94,7 +94,7 @@ def _legacy_db(path: Path) -> sqlite3.Connection:
     conn.execute("INSERT INTO dcf_run_inputs VALUES (2, 'market_price', '{\"price\": 45.0}')")
     conn.commit()
     conn.close()
-    return legacy_sync.open_legacy_read_only(path)
+    return legacy.open_legacy_read_only(path)
 
 
 def test_import_all_rebuilds_or_carries_each_latest_run(store: KernelStore, tmp_path: Path) -> None:

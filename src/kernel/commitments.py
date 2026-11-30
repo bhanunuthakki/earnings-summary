@@ -438,17 +438,17 @@ def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
     """Copy legacy ``management_commitments`` once (read-only source). Each row keeps the
     management words of its source turn, the speaker, the legacy outcome and its id; a KPI
     name with no kernel metric keeps a ``legacy:`` key so nothing is dropped."""
-    from kernel import legacy_sync, thesis
+    from kernel import legacy, thesis
 
-    source = legacy_sync.open_legacy_read_only(legacy_db)
+    source = legacy.open_legacy_read_only(legacy_db)
     mapping = thesis.rule_map()
     copied = {"copied": 0, "kept_legacy_metric": 0}
     own = not store.in_transaction
     if own:
         store.begin()
     try:
-        rows = legacy_sync.legacy_rows(source, "management_commitments")
-        segments = legacy_sync.legacy_segments(
+        rows = legacy.legacy_rows(source, "management_commitments")
+        segments = legacy.legacy_segments(
             source, sorted({int(r["transcript_segment_id"]) for r in rows})
         )
         stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")

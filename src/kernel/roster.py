@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import thesis
-from kernel.legacy_sync import legacy_rows, open_legacy_read_only
+from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
 
 TRACKER_URL = "http://127.0.0.1:8000"  # the tracker API's loopback address on the host

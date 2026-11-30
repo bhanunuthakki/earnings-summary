@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import journal, loop, roster
-from kernel.legacy_sync import legacy_rows, open_legacy_read_only
+from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
 
 WAITING = "awaiting_confirmation"

@@ -85,6 +85,11 @@ def _get(url: str) -> bytes:
     return response.content
 
 
+def get(url: str) -> bytes:
+    """One URL's bytes, for a discovery page or feed the caller reads before keeping bytes."""
+    return _get(url)
+
+
 def store_bytes(
     store: KernelStore,
     *,
@@ -398,6 +403,11 @@ def sec_sync(
         content=content,
         period_end=period_end,
     )
+
+
+def failed(store: KernelStore, ticker: str, period_end: str, kind: str, reason: str) -> Acquired:
+    """Record a failed acquisition on ``coverage``; nothing is stored as a document."""
+    return _failed(store, ticker, period_end, kind, reason)
 
 
 def _failed(store: KernelStore, ticker: str, period_end: str, kind: str, reason: str) -> Acquired:
