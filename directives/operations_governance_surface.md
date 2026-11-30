@@ -117,6 +117,21 @@ owner (updated July 14, 2025; checked November 12, 2026). The native checks must
 prove loopback access, immutable request ownership and child-process cleanup;
 documentation alone does not pass those gates.
 
+## Kernel keep-or-discard review before cutover — November 29, 2026
+
+Disposition: **new owner page and operator verb; no task, cadence or service changed**. The
+kernel reader serves `/review` (loopback only, same-origin writes): one row per legacy item the
+owner keeps or discards, by category, with batch marks. A mark saves at once and can change
+until the owner presses Apply. `python -m kernel review <load|list|mark|add|apply>` is the
+operator verb: `load --legacy-db <db>` fills the items read-only and adds nothing twice; `add`
+puts an open question on the page; `apply` runs only the marked items and records on each what
+it did. Nothing joins the kernel without a mark: `kernel roster import` is removed, a legacy
+decision draft never expires while it waits, and the legacy consensus history, peer comps and
+pre-redesign DCF runs are imported only when kept (discard leaves them in the legacy file, which
+is kept). `kernel carry kpis` admits the legacy candidates of an issuer the owner admitted
+(`legacy.OWNER_ADMITTED`) with a `fact_decisions` row per fact. Items live in `settings`; no
+schema change. Tested by `src/kernel/tests/test_review.py` and `test_carry.py`.
+
 ## Kernel monthly eval wrapper, dividends and style drift — November 29, 2026
 
 Disposition: **new wrapper, no task installed**. `src/kernel/schedule/run_kernel_eval.bat` is
