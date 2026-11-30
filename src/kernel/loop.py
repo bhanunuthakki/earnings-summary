@@ -14,8 +14,9 @@ One run, for every portfolio issuer:
    ``export_book_cma.py``), ``drafts.sync`` (decision drafts for unexplained tracker
    fills, then stale kernel drafts expire; legacy morning stage 0c2), ``executions.sync``
    (each open decision linked to the tracker trades that followed it; legacy stage 0c2 and
-   ``reconcile-recorded-trades``) and ``predictions.judge`` (due predictions; one grade call
-   each outside the protected windows).
+   ``reconcile-recorded-trades``), ``predictions.judge`` (due predictions; one grade call
+   each outside the protected windows) and ``guards.record`` (thesis guards that cannot
+   fire on the last 8 quarters; in code).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -45,6 +46,7 @@ from kernel import (
     calc,
     extract,
     facts,
+    guards,
     insiders,
     issuers,
     market,
@@ -417,6 +419,7 @@ def run_once(
             risk_source=risk_source,
             grade_writer=grade_writer,
             cma_out=cma_out,
+            root=root,
         )
     except BaseException as error:  # never leave the run row at "running"
         if store.in_transaction:
@@ -587,6 +590,7 @@ def daily(
     risk_source: market.Source | None,
     grade_writer: Callable[[str], str] | None,
     cma_out: Path | None = None,
+    root: Path = thesis.DEFAULT_ROOT,
 ) -> dict[str, Any]:
     """The duties legacy ran on daily timers, once per local date each. A duty is done when it
     finishes with what it needs; a failure, an unreachable tracker, or a grade pass with no
@@ -653,6 +657,8 @@ def daily(
         attempt("executions", linked)
     if "predictions" not in done:
         attempt("predictions", graded)
+    if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
+        attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
     if results:
         stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
         store.begin()

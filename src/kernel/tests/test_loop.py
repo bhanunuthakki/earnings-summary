@@ -390,21 +390,23 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
             risk_source=cast(market.Source, object()),
             grade_writer=grade,
             cma_out=tmp_path / "book_cma.json",
+            root=tmp_path,  # no thesis files: the guard audit finds nothing to flag
         )
 
     early = daily(dt.datetime(2026, 11, 30, 4, 30))  # the morning window: no grade call
     assert early["risk"]["status"] == "ok" and early["drafts"]["status"] == "tracker_unavailable"
     assert early["predictions"] == [{"id": made, "status": "open", "reason": "needs an LLM grade"}]
     assert graded == [] and early["book_cma"] == {"written": "book_cma.json"}
+    assert early["guards"] == {}
     assert json.loads((tmp_path / "book_cma.json").read_text())["as_of"] == "2026-11-30"
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))
-    assert later["done_earlier"] == ["book_cma", "risk"] and "risk" not in later
+    assert later["done_earlier"] == ["book_cma", "guards", "risk"] and "risk" not in later
     assert later["drafts"]["drafted"] == 1
     assert later["predictions"] == [{"id": made, "status": "resolved", "outcome": "met"}]
     assert len(graded) == 1
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
-        "done_earlier": ["book_cma", "drafts", "executions", "predictions", "risk"]
+        "done_earlier": ["book_cma", "drafts", "executions", "guards", "predictions", "risk"]
     }
     assert calls == [
         "risk:2026-11-30",
@@ -421,9 +423,9 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma"],
+        ["risk", "book_cma", "guards"],
         ["drafts", "executions", "predictions"],
-        ["book_cma", "drafts", "executions", "predictions"],  # a new day exports again
+        ["book_cma", "drafts", "executions", "predictions", "guards"],  # a new day exports again
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -456,6 +458,6 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         sec=False,
         root=tmp_path,
     )
-    assert result["daily"] == {"done_earlier": [], "predictions": []}  # no tracker or network
-    assert loop.done_today(store, dt.date(2026, 11, 30)) == {"predictions"}
+    assert result["daily"] == {"done_earlier": [], "predictions": [], "guards": {}}  # no network
+    assert loop.done_today(store, dt.date(2026, 11, 30)) == {"predictions", "guards"}
     store.close()

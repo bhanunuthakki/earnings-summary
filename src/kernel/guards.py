@@ -1,0 +1,413 @@
+"""``thesis audit``: can each thesis guard fire on the facts the kernel holds?
+
+``thesis.check`` judges one quarter. This module judges each rule, hard and soft, on the
+issuer's last quarters (8 by default, 4 at least) and classifies it:
+
+- ``parse_gap``: no value in most quarters, but the metric's wording is in the issuer's
+  stored passages (or a stored metric label) for those quarters: the data exists, the
+  extraction or mapping misses it. The match is shown.
+- ``not_disclosed``: no value and no match: rewrite or drop the guard.
+- ``unreachable``: it cannot fire, whatever the issuer reports: an AND rule over a metric
+  that is never there, a rule the kernel cannot evaluate (unit, comparator, predicate), or a
+  series that is stored but never per quarter, or never on the judged quarter ends.
+- ``far_from_range``: the threshold lies farther outside the observed range than the range
+  is wide. A heuristic: far from the range, never impossible.
+- ``always_breached``: every quarter with a value breaches, so it is probably mis-set.
+- ``ok``.
+
+No LLM: the search is SQLite FTS5 over stored passages. ``audit`` writes nothing; the
+loop's daily duty ``record`` keeps the flagged rules as a ``guard_audit`` run, which the
+company page shows, so a page view never re-judges eight quarters.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import math
+import operator
+import re
+from collections import Counter
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, replace
+from pathlib import Path
+
+from kernel import calc, facts, thesis
+from kernel.store import KernelStore
+
+CLASSES = ("parse_gap", "not_disclosed", "unreachable", "far_from_range", "always_breached", "ok")
+MIN_QUARTERS = 4
+JOB = "guard_audit"  # the runs row the daily duty writes and the company page reads
+_MERGE_DAYS = 20  # period ends this close are one fiscal quarter (52/53-week calendars)
+_STRUCTURAL = ("not_ported", "malformed", "unit_mismatch", "unknown_comparator")
+_NO_FORMULA = ("has no kernel formula", "no kernel formula for", " needs ")
+_BREACH = {"lt": operator.lt, "gt": operator.gt, "le": operator.le, "ge": operator.ge}
+_BREACH |= {"lte": operator.le, "gte": operator.ge}  # thesis.py accepts both spellings
+_FILLER = {
+    "a", "an", "and", "as", "at", "the", "of", "on", "or", "in", "by", "per", "for", "to", "vs", "each",
+    "yoy", "qoq", "change", "growth", "decel", "deceleration", "acceleration", "annualized",
+    "consolidated", "total", "trajectory", "bps", "pp", "percent", "millions", "billions",
+}  # fmt: skip
+
+
+@dataclass(frozen=True)
+class Hit:
+    """Stored text or a stored metric that names the guard's metric."""
+
+    ref: str  # p<passage id> or a metric key
+    where: str  # document kind and period, or "stored metric"
+    text: str
+
+
+@dataclass(frozen=True)
+class Audit:
+    ticker: str
+    rule_id: str
+    soft: bool
+    metric: str
+    comparator: str
+    threshold: float
+    unit: str
+    quarters: tuple[str, ...]  # judged quarter ends, newest first
+    statuses: tuple[str, ...]
+    values: tuple[float | None, ...]  # in the rule's unit, per quarter
+    cannot: dict[str, int]  # cannot_judge reasons and how many quarters each
+    verdict: str
+    why: str
+    hits: tuple[Hit, ...] = ()
+    children: tuple[Audit, ...] = ()
+
+    @property
+    def with_value(self) -> int:
+        return sum(value is not None for value in self.values)
+
+    @property
+    def observed(self) -> tuple[float, float, float] | None:
+        """(min, max, last) of the values, or None."""
+        got = [value for value in self.values if value is not None]
+        return (min(got), max(got), got[0]) if got else None
+
+
+def quarter_ends(store: KernelStore, ticker: str, count: int) -> list[str]:
+    """The issuer's last ``count`` fiscal quarter ends with admitted single-quarter facts.
+    Ends within a few days are one quarter; the end most facts use stands for it."""
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return []
+    today = dt.date.today().isoformat()
+    clusters: list[list[tuple[str, int]]] = []
+    for end, used in store.quarter_ends(issuer_id):
+        if end > today:
+            continue
+        day = dt.date.fromisoformat(end)
+        if clusters and (dt.date.fromisoformat(clusters[-1][-1][0]) - day).days <= _MERGE_DAYS:
+            clusters[-1].append((end, used))
+        else:
+            clusters.append([(end, used)])
+    return [max(cluster, key=lambda item: item[1])[0] for cluster in clusters[:count]]
+
+
+def audit(
+    store: KernelStore, ticker: str, owner: thesis.Thesis | None, quarters: int = 8
+) -> list[Audit]:
+    """Every rule of ``owner`` judged on the issuer's last ``quarters`` quarters."""
+    issuer_id = store.issuer_id(ticker)
+    if owner is None or issuer_id is None:
+        return []
+    ends = quarter_ends(store, ticker, max(quarters, MIN_QUARTERS))
+    mapping = thesis.rule_map()
+
+    def labels(name: str) -> list[str]:
+        return store.metric_keys(issuer_id, name)
+
+    out: list[Audit] = []
+    for rule in owner.rules.values():
+        if not rule.children:
+            found = thesis.spec(rule, ticker, mapping, labels)
+            out.append(_simple(store, ticker, rule, found, ends, quarters))
+            continue
+        specs = [thesis.spec(child, ticker, mapping, labels) for child in rule.children]
+        children = tuple(
+            _simple(store, ticker, child, found, ends, quarters)
+            for child, found in zip(rule.children, specs, strict=True)
+        )
+        verdicts = [thesis.judge_compound(store, ticker, rule, end, specs) for end in ends]
+        out.append(_compound(ticker, rule, ends, verdicts, children))
+    return out
+
+
+def _base(
+    ticker: str, rule: thesis.Rule, ends: Sequence[str], verdicts: Sequence[thesis.Verdict]
+) -> Audit:
+    cannot = Counter(v.reason[:120] for v in verdicts if v.status == "cannot_judge")
+    return Audit(
+        ticker, rule.rule_id, rule.soft, rule.kpi_name, rule.comparator, rule.threshold,
+        rule.unit, tuple(ends), tuple(v.status for v in verdicts),
+        tuple(v.value for v in verdicts), dict(cannot.most_common()), "ok", "",
+    )  # fmt: skip
+
+
+def _missing_limit(ends: Sequence[str], quarters: int) -> int:
+    """Quarters without a value that make a rule unavailable: 6 of 8, or all when fewer."""
+    wanted = max(quarters, MIN_QUARTERS)
+    return math.ceil(0.75 * wanted) if len(ends) >= wanted else len(ends)
+
+
+def _simple(
+    store: KernelStore,
+    ticker: str,
+    rule: thesis.Rule,
+    found: dict[str, str],
+    ends: Sequence[str],
+    quarters: int,
+) -> Audit:
+    verdicts = [thesis.judge(store, ticker, rule, end, found) for end in ends]
+    got = _base(ticker, rule, ends, verdicts)
+    reasons = list(got.cannot)
+    structural = next(
+        (
+            r
+            for r in reasons
+            if r.startswith(_STRUCTURAL)
+            or (r.startswith("not_reported") and any(t in r for t in _NO_FORMULA))
+        ),
+        None,
+    )
+    if structural is not None or rule.unported or rule.malformed:
+        why = structural or f"not_ported: {rule.unported or rule.malformed}"
+        return _set(got, "unreachable", f"the kernel cannot evaluate it: {why}")
+    if not ends:
+        return _set(got, "not_disclosed", "no quarter with facts on file")
+    if len(ends) - got.with_value >= _missing_limit(ends, quarters):
+        series = _series_problem(store, ticker, found, ends, got)
+        if series is not None:
+            return _set(got, "unreachable", series)
+        hits = search(store, ticker, rule, found, ends)
+        noun = f"no value in {len(ends) - got.with_value} of {len(ends)} quarters"
+        top = f" ({reasons[0]})" if reasons else ""
+        if hits:
+            return _set(got, "parse_gap", f"{noun}{top}; the wording is stored", hits)
+        return _set(got, "not_disclosed", f"{noun}{top}; no stored passage names it")
+    compare = _BREACH.get(rule.comparator)
+    values = [value for value in got.values if value is not None]
+    if compare is not None and len(values) >= 2 and all(compare(v, rule.threshold) for v in values):
+        why = f"breaches in all {len(values)} quarters with a value"
+        if rule.threshold and max(abs(v) for v in values) < abs(rule.threshold) * 1e-3:
+            why += (
+                f"; the values are under 1/1000 of {rule.threshold:g}: likely a unit scale mismatch"
+            )
+        return _set(got, "always_breached", why)
+    observed = got.observed
+    if observed is not None and len(values) >= 2:
+        low, high, _ = observed
+        span = high - low
+        gap = low - rule.threshold if rule.threshold < low else rule.threshold - high
+        if gap > 0 and gap > span:
+            return _set(
+                got,
+                "far_from_range",
+                f"threshold {rule.threshold:g} is {gap:.3g} outside the {len(ends)}-quarter "
+                f"range {low:.3g} to {high:.3g} (span {span:.3g})",
+            )
+    return got
+
+
+def _compound(
+    ticker: str,
+    rule: thesis.Rule,
+    ends: Sequence[str],
+    verdicts: Sequence[thesis.Verdict],
+    children: tuple[Audit, ...],
+) -> Audit:
+    got = _base(ticker, rule, ends, verdicts)
+    got = replace(got, children=children)
+    if rule.unported or rule.malformed:
+        return _set(
+            got, "unreachable", f"the kernel cannot evaluate it: {rule.unported or rule.malformed}"
+        )
+    absent = [
+        child
+        for child in children
+        if child.verdict in ("parse_gap", "not_disclosed", "unreachable")
+    ]
+    if absent and (rule.op == "and" or len(absent) == len(children)):
+        rank = ("unreachable", "parse_gap", "not_disclosed")
+        first = min(absent, key=lambda child: rank.index(child.verdict))
+        hits = tuple(hit for child in absent for hit in child.hits)
+        if rule.op == "and" and len(absent) < len(children):
+            why = (
+                f"AND needs {first.metric or first.rule_id}, which is {first.verdict}: {first.why}"
+            )
+            return _set(got, "unreachable", why, hits)
+        return _set(got, first.verdict, f"no part has a value: {first.why}", hits)
+    judged = [status for status in got.statuses if status != "cannot_judge"]
+    if len(judged) >= 2 and all(status == "watch" for status in judged):
+        return _set(got, "always_breached", f"fires in all {len(judged)} judged quarters")
+    return got
+
+
+def _set(got: Audit, verdict: str, why: str, hits: Sequence[Hit] = ()) -> Audit:
+    return replace(got, verdict=verdict, why=why, hits=tuple(hits))
+
+
+def _inputs(found: dict[str, str]) -> list[str]:
+    if "fact" in found:
+        return [found["fact"]]
+    formula = calc.formula(found["calc"]) if "calc" in found else None
+    return list(formula.inputs) if formula else []
+
+
+def _window(ends: Sequence[str]) -> tuple[str, str]:
+    pad = dt.timedelta(days=_MERGE_DAYS)
+    first = dt.date.fromisoformat(ends[-1]) - pad
+    return first.isoformat(), (dt.date.fromisoformat(ends[0]) + pad).isoformat()
+
+
+def _quarterly(store: KernelStore, ticker: str, metric: str, ends: Sequence[str]) -> list[str]:
+    """The undimensioned single quarters of ``metric`` in the judged window, oldest first."""
+    first, last = _window(ends)
+    stored = calc.series(store, ticker, metric)
+    return sorted(
+        e[:10] for e, kind in stored if kind and kind[0] == "Q" and first <= e[:10] <= last
+    )
+
+
+def _series_problem(
+    store: KernelStore, ticker: str, found: dict[str, str], ends: Sequence[str], got: Audit
+) -> str | None:
+    """Why a mapped series never gives the rule a value, when the series itself is stored."""
+    inputs = _inputs(found)
+    windows = [_quarterly(store, ticker, metric, ends) for metric in inputs]
+    for metric in inputs:
+        stored = facts.get(store, ticker, [metric]).facts
+        if stored and not any(fact.dims == "{}" for fact in stored):
+            dims = sorted({fact.dims for fact in stored})[0]
+            return (
+                f"{metric} is stored only with dimensions {dims}; the rule reads the plain figure"
+            )
+        kinds = sorted({fact.period_type or "?" for fact in stored if fact.dims == "{}"})
+        if kinds and not any(kind.startswith("Q") for kind in kinds):
+            return f"{metric} is stored only as {'/'.join(kinds)} periods, never per quarter"
+    if got.with_value or not inputs or any(len(quarterly) < 2 for quarterly in windows):
+        return None
+    metric, quarterly = inputs[0], windows[0]
+    if not {end[:10] for end in ends} & set(quarterly):
+        shown = ", ".join(quarterly[-3:])
+        return f"{metric} has {len(quarterly)} quarters ({shown}), none on the judged quarter ends"
+    reason = next(iter(got.cannot), "no value")
+    return f"every input has 2+ quarters, but every quarter gives {reason}"
+
+
+def terms(name: str) -> list[str]:
+    """The words that name a metric: no parentheticals, units or change words."""
+    core = re.sub(r"\([^)]*\)?", " ", name.split(" [legacy")[0])
+    return [w for w in re.findall(r"[a-z0-9]+", core.lower()) if w not in _FILLER]
+
+
+def search(
+    store: KernelStore,
+    ticker: str,
+    rule: thesis.Rule,
+    found: dict[str, str],
+    ends: Sequence[str],
+) -> list[Hit]:
+    """Passages of the issuer's documents for the judged quarters, and stored metric labels,
+    that name the rule's metric. FTS5 NEAR over the name's words; no LLM."""
+    issuer_id = store.issuer_id(ticker)
+    names = [n for n in rule.kpi_name.split(", ") if n] or [rule.rule_id]
+    if issuer_id is None or not ends:
+        return []
+    first, last = _window(ends)
+    own = set(_inputs(found))
+    hits: list[Hit] = []
+    for name in names:
+        words = terms(name)
+        if not words:
+            continue
+        # every word near each other; else, for 4+ words, all but one (a name with a word
+        # the issuer does not use, such as "Net Revenue Retention Rate" for "net retention rate")
+        tries = [words] + (
+            [words[:i] + words[i + 1 :] for i in range(len(words))] if len(words) > 3 else []
+        )
+        for chosen in tries:
+            quoted = " ".join(f'"{w}"' for w in chosen)
+            match = f"NEAR({quoted}, 8)" if len(chosen) > 1 else quoted
+            rows = store.search_issuer_passages(match, issuer_id, first, last)
+            hits += [
+                Hit(
+                    f"p{row['id']}",
+                    f"{row['doc_kind']} {row['doc_period_end']}",
+                    _snippet(str(row["text"]), max(chosen, key=len)),
+                )
+                for row in rows
+            ]
+            if rows:
+                break
+        for key, label in store.metric_labels(issuer_id, ""):
+            named = set(re.findall(r"[a-z0-9]+", label.lower()))
+            if key in own or not named.issuperset(words):
+                continue
+            stored = _quarterly(store, ticker, key, ends)
+            if stored:  # a stored metric the rule does not read, with figures in the window
+                hits.append(Hit(key, f"stored metric, {len(stored)} quarters", label))
+    return hits[:4]
+
+
+def _snippet(text: str, word: str) -> str:
+    flat = " ".join(text.split())
+    at = max(flat.lower().find(word), 0)
+    start = max(at - 60, 0)
+    return ("…" if start else "") + flat[start : at + 120] + ("…" if at + 120 < len(flat) else "")
+
+
+def audit_all(
+    store: KernelStore, tickers: Sequence[str], root: Path, quarters: int = 8
+) -> list[Audit]:
+    return [
+        found
+        for ticker in tickers
+        for found in audit(store, ticker, thesis.get(ticker, root), quarters)
+    ]
+
+
+def record(store: KernelStore, tickers: Sequence[str], root: Path) -> dict[str, str]:
+    """The loop's daily duty: audit ``tickers`` and keep the flagged rules as a ``JOB`` run.
+    Returns ``<ticker>:<rule>`` -> class for each flagged rule."""
+    found = [a for a in audit_all(store, tickers, root) if a.verdict != "ok"]
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    detail = {"tickers": list(tickers), "flagged": [asdict(a) for a in found]}
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    store.insert_one(
+        "runs",
+        {"job": JOB, "started_at": stamp, "ended_at": stamp, "status": "ok",
+         "detail_json": json.dumps(detail, sort_keys=True)},
+    )  # fmt: skip
+    if own:
+        store.commit()
+    return {f"{a.ticker}:{a.rule_id}": a.verdict for a in found}
+
+
+def _number(value: float | None) -> str:
+    return "—" if value is None else f"{value:.4g}"
+
+
+def table(audits: Sequence[Audit]) -> str:
+    """A readable table: one line per rule, then the evidence of each flagged rule."""
+    lines = [
+        f"{'Ticker':<6} {'Rule':<44} {'Class':<15} {'Values':<7} {'Min/Max/Last vs threshold':<34} Why"
+    ]
+    for item in audits:
+        seen = item.observed
+        span = "/".join(_number(v) for v in seen) if seen else "—"
+        against = f"{span} {item.comparator} {item.threshold:g} {item.unit}"
+        lines.append(
+            f"{item.ticker:<6} {item.rule_id[:44]:<44} {item.verdict:<15} "
+            f"{item.with_value}/{len(item.quarters):<5} {against[:34]:<34} {item.why}"
+        )
+        for hit in item.hits:
+            lines.append(f"{'':<6}   found {hit.ref} ({hit.where}): {hit.text[:160]}")
+    counts = Counter(item.verdict for item in audits)
+    lines.append("Totals: " + ", ".join(f"{name} {counts.get(name, 0)}" for name in CLASSES))
+    return "\n".join(lines)

@@ -401,6 +401,33 @@ class KernelStore:
             (match, issuer_id, issuer_id, limit),
         ).fetchall()
 
+    def search_issuer_passages(
+        self, match: str, issuer_id: int, first: str, last: str, limit: int = 3
+    ) -> list[sqlite3.Row]:
+        """FTS5 search in one issuer's documents for periods ending ``first``..``last``,
+        newest first. ``match`` must already be a safe FTS5 expression."""
+        return self.conn.execute(
+            "SELECT passage.*, doc.kind AS doc_kind, substr(doc.period_end, 1, 10) AS doc_period_end "
+            "FROM passages_fts JOIN passages AS passage ON passage.id = passages_fts.rowid "
+            "JOIN documents AS doc ON doc.id = passage.document_id "
+            "WHERE passages_fts MATCH ? AND doc.issuer_id = ? "
+            "AND substr(doc.period_end, 1, 10) BETWEEN ? AND ? "
+            "ORDER BY doc.period_end DESC, passages_fts.rank LIMIT ?",
+            (match, issuer_id, first, last, limit),
+        ).fetchall()
+
+    def quarter_ends(self, issuer_id: int) -> list[tuple[str, int]]:
+        """(period end, admitted fact count) of an issuer's single-quarter facts, newest first."""
+        return [
+            (str(row[0]), int(row[1]))
+            for row in self.conn.execute(
+                "SELECT substr(period_end, 1, 10) AS day, COUNT(*) FROM facts "
+                "WHERE issuer_id = ? AND status = 'admitted' AND period_type LIKE 'Q%' "
+                "AND period_end IS NOT NULL GROUP BY day ORDER BY day DESC",
+                (issuer_id,),
+            )
+        ]
+
     def passages(
         self, *, ids: Sequence[int] = (), document_id: int | None = None
     ) -> list[sqlite3.Row]:
@@ -623,6 +650,13 @@ class KernelStore:
             (job,),
         ).fetchone()
         return dict(row) if row else None
+
+    def last_detail(self, job: str) -> sqlite3.Row | None:
+        """The newest run of ``job`` with its detail."""
+        return self.conn.execute(
+            "SELECT id, started_at, detail_json FROM runs WHERE job = ? ORDER BY id DESC LIMIT 1",
+            (job,),
+        ).fetchone()
 
     def latest_thesis_check(
         self, issuer_id: int, line_key: str, period_end: str

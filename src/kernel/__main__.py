@@ -32,6 +32,7 @@ from kernel import (
     extract,
     factors,
     facts,
+    guards,
     insiders,
     journal,
     legacy,
@@ -149,9 +150,14 @@ def _command(argv: list[str] | None) -> int:
     compute.add_argument("--period", required=True)
     compute.add_argument("--period-type", required=True)
     judge = commands.add_parser("thesis", help="judge every break rule and store the verdicts")
+    judge.add_argument(
+        "action", nargs="?", choices=["audit"], help="audit: can each guard fire (no writes)"
+    )
     judge.add_argument("--db", type=Path, required=True)
-    judge.add_argument("--ticker", required=True)
-    judge.add_argument("--period", required=True, help="quarter end, YYYY-MM-DD")
+    judge.add_argument("--ticker", help="required to judge; audit: default every covered name")
+    judge.add_argument("--period", help="quarter end to judge, YYYY-MM-DD")
+    judge.add_argument("--quarters", type=int, default=8, help="audit: quarters to look at (>= 4)")
+    judge.add_argument("--json", action="store_true", help="audit: JSON instead of a table")
     judge.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     notes = commands.add_parser("journal", help="the owner's notes, questions and decisions")
     notes.add_argument("--db", type=Path, required=True)
@@ -711,7 +717,20 @@ def _command(argv: list[str] | None) -> int:
         reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
         return 0
 
+    if args.command == "thesis" and args.action == "audit":
+        store = KernelStore.open(args.db)
+        names = [args.ticker.upper()] if args.ticker else loop.covered(store, args.root)
+        found = guards.audit_all(store, names, args.root, max(args.quarters, guards.MIN_QUARTERS))
+        store.close()
+        print(
+            json.dumps([asdict(a) for a in found], indent=2) if args.json else guards.table(found)
+        )
+        return 0
+
     if args.command == "thesis":
+        if not (args.ticker and args.period):
+            print("kernel: thesis needs --ticker and --period", file=sys.stderr)
+            return 2
         store = KernelStore.open(args.db)
         owner = thesis.get(args.ticker, args.root)
         verdicts = thesis.check(store, args.ticker, args.period, owner)

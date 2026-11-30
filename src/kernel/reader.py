@@ -39,6 +39,7 @@ from kernel import (
     extract,
     factors,
     facts,
+    guards,
     insiders,
     journal,
     lenses,
@@ -701,6 +702,53 @@ def _rule_rows(checks: Sequence[sqlite3.Row], owner: thesis.Thesis | None) -> li
     return rows
 
 
+def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -> str:
+    """Rules that cannot do their job on the last 8 quarters, from the loop's newest daily
+    guard audit (``guards.record``); the page never re-judges the quarters itself."""
+    run = store.last_detail(guards.JOB)
+    detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}")) if run else {}
+    if owner is None:
+        return ""
+    if ticker.upper() not in detail.get("tickers", []):
+        return _section(
+            "Guard check", _empty("Not audited yet: the loop audits the guards once a day.")
+        )
+    when = f"Audited {str(run['started_at'])[:10]}" if run else ""
+    rows = [cast(dict[str, Any], a) for a in detail.get("flagged", [])]
+    flagged = [a for a in rows if a.get("ticker") == ticker.upper()]
+    if not flagged:
+        return _section(
+            "Guard check", _empty(f"{when}: every rule can fire on the last 8 quarters.")
+        )
+    items: list[str] = []
+    for item in flagged:
+        hits = [cast(dict[str, str], hit) for hit in item.get("hits", [])][:2]
+        found = "".join(
+            f"<li><small>{escape(hit['where'])}: <a href='/s/{escape(hit['ref'])}'>"
+            f"{escape(hit['ref'])}</a> “{escape(hit['text'][:140])}”</small></li>"
+            if hit["ref"].startswith("p")
+            else f"<li><small>Stored as <span class='mono wrap'>{escape(hit['ref'])}</span>"
+            f" ({escape(hit['where'])})</small></li>"
+            for hit in hits
+        )
+        if found:  # the evidence stays folded behind the finding
+            found = (
+                f"<details><summary class='k-label'>Where the wording is ({len(hits)})</summary>"
+                f"<ul>{found}</ul></details>"
+            )
+        valued = sum(value is not None for value in item.get("values", []))
+        items.append(
+            f"<li><span class='mono wrap'>{escape(str(item['rule_id']))}</span> "
+            f"{_pill(str(item['verdict']))} <small>{valued} of "
+            f"{len(item.get('quarters', []))} quarters with a value</small>"
+            f"<br><small class='wrap'>{escape(str(item['why']))}</small>{found}</li>"
+        )
+    return _section(
+        f"Guard check ({len(flagged)})",
+        f"<p class='k-label'>{escape(when)}</p><ul>{''.join(items)}</ul>",
+    )
+
+
 def company(store: KernelStore, ticker: str, root: Path) -> str:
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
@@ -724,6 +772,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         if checks
         else _empty("No code verdicts yet."),
     )
+    body += _guard_check(store, ticker, owner)
     said = commitments.claims(store, ticker)
     if said:
         outcomes = {
