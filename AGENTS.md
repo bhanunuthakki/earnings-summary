@@ -22,8 +22,9 @@ K5 stand alone, K6 reader and Ask, K7 portfolio and valuation, K8 cutover before
 Q4 2026 print if K5–K7 pass by about 2027-01-10, K9 delete legacy within one week behind a
 `legacy-final` tag, and K10 live-season proof. The kernel stays at or below 12k lines (review
 at 15k), and each item on the removal list still needs the owner's consent at K8. Not yet
-ported, and shown as `cannot_judge` with a `not_ported` reason rather than dropped: soft-rule
-predicates other than a `metric_threshold` over a `level` (legacy `soft_rule_evaluator.py`).
+ported, and shown as `cannot_judge` with a `not_ported` reason rather than dropped: prose-only
+soft rules (owner-consented) and the legacy `ratio_breach` soft predicate, which no holding uses
+(legacy `soft_rule_evaluator.py`).
 
 - Freeze: do not add tables, seals, receipts, ledgers, directives, CI gates or governance
   checks to the legacy system. Change legacy code only to fix live breakage that keeps the

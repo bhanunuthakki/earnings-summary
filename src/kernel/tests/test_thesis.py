@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -301,13 +302,15 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
         {
             "break_rules_soft": [
                 {"name": "soft_level", "predicate": level},
+                {"name": "soft_ratio", "predicate": {"type": "ratio_breach", "params": {}}},
                 {"name": "soft_compound", "predicate": {"type": "compound", "params": {}}},
                 "a prose-only soft rule",
             ]
         },
     )
     assert owner.rules["soft_level"].soft and owner.rules["soft_level"].unported is None
-    assert "compound" in (owner.rules["soft_compound"].unported or "")
+    assert "ratio_breach" in (owner.rules["soft_ratio"].unported or "")  # no holding uses it
+    assert "compound" in (owner.rules["soft_compound"].malformed or "")
     prose = owner.rules["soft_prose_1"]  # FRVO-style prose rules are kept, as cannot_judge
     assert prose.narrative == "a prose-only soft rule" and "prose" in (prose.unported or "")
     _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
@@ -316,11 +319,16 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     _facts(store, {"2026-12-31": (12.0, "12")})
     early = thesis.judge(store, "ACME", owner.rules["soft_level"], "2026-12-31", {"fact": "kpi:g"})
     assert (early.status, early.reason) == ("met", "holds")  # Q3 is not needed
-    held = thesis.judge(store, "ACME", owner.rules["soft_compound"], "2026-09-30", {})
+    held = thesis.judge(store, "ACME", owner.rules["soft_ratio"], "2026-09-30", {})
     assert held.status == "cannot_judge" and held.reason.startswith("not_ported")
-    (case,) = thesis.rollup(owner.rules, [fired, held], "2026-09-30")
+    bad = thesis.judge_compound(store, "ACME", owner.rules["soft_compound"], "2026-09-30", [])
+    assert (bad.status, bad.reason.split(":")[0]) == ("cannot_judge", "malformed")
+    rules = {k: v for k, v in owner.rules.items() if k != "soft_compound"}
+    (case,) = thesis.rollup(rules, [fired, held], "2026-09-30")
     assert case.status == "pressured"
-    assert case.reason == "pressured: soft_level; soft rules not ported: soft_compound"
+    assert case.reason == "pressured: soft_level; soft rules not ported: soft_ratio"
+    (case,) = thesis.rollup(owner.rules, [held, bad], "2026-09-30")  # legacy: UNRESOLVED is WARN
+    assert case.reason == "pressured: soft_compound; soft rules not ported: soft_ratio"
 
 
 def test_case_rollup_follows_legacy_precedence() -> None:
@@ -491,9 +499,7 @@ def test_free_cash_flow_refuses_mixed_currencies(store: KernelStore) -> None:
     assert got == calc.Failure("free_cash_flow@1", "2026-09-30", "mixed_or_unknown_currency")
 
 
-def test_soft_yoy_pp_over_a_level_is_judged_and_over_a_ratio_is_not(
-    store: KernelStore, tmp_path: Path
-) -> None:
+def test_soft_yoy_pp_over_a_level(store: KernelStore, tmp_path: Path) -> None:
     """legacy soft_rule_evaluator yoy_pp: the level's change from a year earlier, in pp."""
 
     def yoy_pp(name: str, inner: dict[str, object]) -> dict[str, object]:
@@ -515,7 +521,7 @@ def test_soft_yoy_pp_over_a_level_is_judged_and_over_a_ratio_is_not(
         {
             "break_rules_soft": [
                 yoy_pp("mix_down", {"operation": "level", "name": "growth"}),
-                yoy_pp("ratio_up", {"operation": "ttm_ratio"}),
+                yoy_pp("ratio_up", {"operation": "ttm_ratio"}),  # no operands
                 yoy_pp("unknown_kpi", {"operation": "level", "name": "no such kpi"}),
             ]
         },
@@ -534,11 +540,12 @@ def test_soft_yoy_pp_over_a_level_is_judged_and_over_a_ratio_is_not(
     assert (fired.status, fired.reason, fired.source) == (
         "watch",
         "2_consecutive_quarters_breach",
-        "calc:sum_change_pp@1:kpi:g",
+        "calc:yoy_pp@1:kpi:g",
     )
     assert [round(q[2], 6) for q in fired.quarters] == [-3.0, -3.0]
-    assert verdicts["ratio_up"].reason.startswith("not_ported")
-    assert "yoy_pp(ttm_ratio)" in verdicts["ratio_up"].reason
+    assert verdicts["ratio_up"].reason == (
+        "not_reported: ttm_ratio needs numerator and denominator"
+    )
     assert verdicts["unknown_kpi"].reason == "not_reported: no kernel metric for no such kpi"
 
 
@@ -556,3 +563,251 @@ def test_the_holdings_folder_comes_from_kernel_thesis_root(tmp_path: Path) -> No
         [sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True
     ).stdout.split()
     assert out == [str(tmp_path), "True"]
+
+
+# --- the soft predicates ported from legacy src/compute/soft_rule_evaluator.py ---------------
+
+_ENDS = ["2024-12-31", "2025-03-31", "2025-06-30", "2025-09-30"]
+_ENDS += ["2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+
+
+def _series(
+    store: KernelStore,
+    key: str,
+    label: str,
+    unit: str,
+    values: list[float],
+    *,
+    scale: float = 1.0,
+    basis: str | None = None,
+) -> None:
+    """``values`` for the last quarters of ``_ENDS``, oldest first."""
+    financial = key.startswith("fin:")
+    metric: dict[str, Any] = {"key": key, "family": "financial" if financial else "kpi"}
+    metric |= {"label": label} | ({} if financial else {"issuer_id": 1})
+    store.begin()
+    store.ensure_metrics([metric])
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": key,
+                "period_end": end,
+                "period_type": _QUARTER[end[5:]],
+                "dims_json": "{}",
+                "value": value,
+                "unit": unit,
+                "currency": unit if unit == "USD" else None,
+                "scale": None if scale == 1 else f"{scale:g}",
+                "basis": basis,
+                "raw_value_text": f"{value / scale:g}",
+                "kind": "reported",
+                "document_id": 1,
+                "extractor": "kernel.extract.release_table",
+                "status": "admitted",
+            }
+            for end, value in zip(_ENDS[-len(values) :], values, strict=True)
+        ],
+    )
+    store.commit()
+
+
+def _soft(tmp_path: Path, **predicates: dict[str, Any]) -> thesis.Thesis:
+    rules = [
+        {"name": name, "predicate": {"type": shape["type"], "params": shape}}
+        for name, shape in predicates.items()
+    ]
+    return _thesis_file(tmp_path, {"break_rules_soft": rules})
+
+
+Seen = tuple[str, str, list[float]]
+
+
+def _verdicts(store: KernelStore, owner: thesis.Thesis, end: str = "2026-09-30") -> dict[str, Seen]:
+    return {
+        v.rule_id: (v.status, v.reason, [round(q[2], 4) for q in v.quarters])
+        for v in thesis.check(store, "ACME", end, owner, write=False)
+    }
+
+
+def test_series_below_above_and_net_adds(store: KernelStore, tmp_path: Path) -> None:
+    """legacy series_below / series_above, and derived delta: the change from the quarter
+    before (net adds), in the millions the metric name states."""
+    customers = [100.0, 104.0, 108.5, 112.0, 115.0, 118.0]
+    _series(store, "kpi:subs", "Subscribers (millions)", "count", [v * 1e6 for v in customers])
+    _series(store, "kpi:nrr", "Net retention", "percent", [118.0, 121.0, 119.0])
+    adds = {"metric": "Subscribers (millions)", "source": "kpi", "derived": "delta"}
+    nrr = {"type": "series_below", "metric": "Net retention", "source": "kpi"}
+    owner = _soft(
+        tmp_path,
+        adds_low={"type": "series_below", **adds, "threshold": 5, "periods": 2},
+        adds_high={"type": "series_above", **adds, "threshold": 3.2, "periods": 2},
+        nrr_low={**nrr, "threshold": 120, "periods": 2},
+        nrr_wide={**nrr, "threshold": 122, "periods": 3},
+        no_periods={**nrr, "threshold": 1},
+    )
+    got = _verdicts(store, owner)
+    assert got["adds_low"] == ("watch", "2_consecutive_quarters_breach", [3.0, 3.0])
+    assert got["adds_high"] == ("met", "holds", [3.0])
+    assert got["nrr_low"] == ("met", "holds", [119.0, 121.0])
+    assert got["nrr_wide"][:2] == ("watch", "3_consecutive_quarters_breach")
+    assert got["no_periods"][:2] == (
+        "cannot_judge",
+        "malformed: series_below periods must be a whole number >= 1",
+    )
+    assert got["case"][0] == "pressured"
+
+
+def test_net_adds_refuse_a_falling_or_rescaled_cumulative_series(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """legacy _fetch_series_with_derived: a fall or a >1000x step is a data error."""
+    _series(store, "kpi:subs", "Subscribers (millions)", "count", [9e6, 8e6, 9e6])
+    _series(store, "kpi:users", "Users (millions)", "count", [5.0, 6.0, 6e6])
+    delta = {"type": "series_below", "derived": "delta", "threshold": 5, "source": "kpi"}
+    owner = _soft(
+        tmp_path,
+        fell={**delta, "metric": "Subscribers (millions)", "periods": 2},
+        jump={**delta, "metric": "Users (millions)", "periods": 1},
+    )
+    got = _verdicts(store, owner)
+    assert got["fell"][:2] == ("cannot_judge", "quarter_2_of_2: cumulative_level_fell")
+    assert got["jump"][:2] == ("cannot_judge", "unit_discontinuity")
+
+
+def test_series_decel_in_basis_points(store: KernelStore, tmp_path: Path) -> None:
+    """legacy series_decel: YoY growth a quarter earlier less YoY growth now, in bps."""
+    _series(store, "fin:revenue", "revenue", "USD", [100.0] * 4 + [120.0, 118.0, 116.0])
+    decel = {"type": "series_decel", "metric": "revenue", "periods": 2}
+    owner = _soft(
+        tmp_path,
+        slowing={**decel, "threshold_bps": 150},
+        steady={**decel, "threshold_bps": 250},
+    )
+    got = _verdicts(store, owner)
+    assert got["slowing"] == ("watch", "2_consecutive_quarters_breach", [200.0, 200.0])
+    assert got["steady"] == ("met", "holds", [200.0])
+    early = _verdicts(store, owner, "2026-03-31")  # no growth a quarter earlier on file
+    assert early["slowing"][:2] == ("cannot_judge", "prior_quarter_no_year_ago_value")
+
+
+def test_trajectory_projects_a_straight_line(store: KernelStore, tmp_path: Path) -> None:
+    """legacy trajectory: fit the last lookback prints; fire if a projection trips."""
+    _series(store, "kpi:nim", "Margin after losses", "percent", [22.0, 21.0, 20.0, 19.0])
+    line = {"type": "trajectory", "kpi_name": "Margin after losses", "lookback_prints": 4}
+    owner = _soft(
+        tmp_path,
+        floor={**line, "comparator": "lt", "threshold": 17.5, "horizon_prints": 2},
+        far_floor={**line, "comparator": "lt", "threshold": 16.5, "horizon_prints": 2},
+        ceiling={**line, "comparator": "gt", "threshold": 17.5, "horizon_prints": 2},
+        long={**line, "comparator": "lt", "threshold": 1, "lookback_prints": 5},
+        short={**line, "comparator": "lt", "threshold": 1, "lookback_prints": 2},
+    )
+    got = _verdicts(store, owner)
+    assert got["floor"] == ("watch", "1_consecutive_quarters_breach", [17.0])  # min of 18, 17
+    assert got["far_floor"] == ("met", "holds", [17.0])
+    assert got["ceiling"] == ("watch", "1_consecutive_quarters_breach", [18.0])  # max
+    assert got["long"][:2] == ("cannot_judge", "no_lookback_window")
+    assert got["short"][1].startswith("malformed: trajectory needs lookback >= 3")
+
+
+def _level(name: str, source: str = "financial") -> dict[str, Any]:
+    return {"operation": "level", "name": name, "source": source}
+
+
+def _threshold(expression: dict[str, Any], comparator: str, value: float, periods: int):
+    return {
+        "type": "metric_threshold",
+        "expression": expression,
+        "comparator": comparator,
+        "threshold": value,
+        "periods": periods,
+    }
+
+
+def test_metric_expressions_ttm_ratio_difference_and_yoy_pp(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """legacy thesis_metric_series: ttm_ratio (bases must agree unless mixed is allowed),
+    yoy_pp over it, and difference."""
+    _series(store, "fin:revenue", "revenue", "USD", [100.0] * 8)
+    margin = [30.0] * 4 + [35.0] * 4
+    _series(store, "fin:adj_ebitda", "adj_ebitda", "USD", margin, basis="non-GAAP")
+    _series(store, "kpi:own", "Own growth", "percent", [6.0, 4.0, 3.0])
+    _series(store, "kpi:market", "Market growth", "percent", [5.0, 5.0, 5.0])
+
+    def ratio(mixed: bool) -> dict[str, Any]:
+        return {
+            "operation": "ttm_ratio",
+            "numerator": _level("adj_ebitda"),
+            "denominator": _level("revenue"),
+            "allow_mixed_basis": mixed,
+        }
+
+    share = {
+        "operation": "difference",
+        "left": _level("Own growth", "kpi"),
+        "right": _level("Market growth", "kpi"),
+    }
+    owner = _soft(
+        tmp_path,
+        mixed=_threshold(ratio(True), "lt", 36, 2),
+        same_basis=_threshold(ratio(False), "lt", 36, 2),
+        widening=_threshold({"operation": "yoy_pp", "input": ratio(True)}, ">=", 4, 1),
+        losing_share=_threshold(share, "lt", 0, 2),
+    )
+    got = _verdicts(store, owner)
+    assert got["mixed"] == ("watch", "2_consecutive_quarters_breach", [35.0, 33.75])
+    assert got["same_basis"][:2] == ("cannot_judge", "expression_accounting_basis_mismatch")
+    assert got["widening"] == ("watch", "1_consecutive_quarters_breach", [5.0])  # 35% vs 30%
+    assert got["losing_share"] == ("watch", "2_consecutive_quarters_breach", [-2.0, -1.0])
+
+
+def test_compound_is_three_valued(store: KernelStore) -> None:
+    """legacy _eval_compound: Kleene AND / OR, so an unjudged child is never read as clear."""
+    _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
+    fires = thesis.Rule("fires", "Growth", "lt", 10.0, "percent", 2, "", soft=True)
+    clear = replace(fires, rule_id="clear", threshold=5.0)
+    unknown = replace(fires, rule_id="unknown")
+    specs = {"fires": {"fact": "kpi:g"}, "clear": {"fact": "kpi:g"}, "unknown": {"cannot": "x"}}
+
+    def status(op: str, *children: thesis.Rule) -> str:
+        rule = thesis.Rule("c", "", op, 0.0, "", 1, "", soft=True, op=op, children=children)
+        found = [specs[child.rule_id] for child in children]
+        return thesis.judge_compound(store, "ACME", rule, "2026-09-30", found).status
+
+    assert status("and", fires, fires) == "watch"
+    assert status("and", fires, unknown) == "cannot_judge"
+    assert status("and", clear, unknown) == "met"
+    assert status("or", fires, unknown) == "watch"
+    assert status("or", clear, unknown) == "cannot_judge"
+    assert status("or", clear, clear) == "met"
+
+
+def test_soft_leaves_resolve_like_break_rules_and_keep_populations() -> None:
+    """A leaf name resolves through thesis_rules.json like a break rule's kpi_name. A
+    required source population (legacy required_dimensions) must be stated there."""
+    mix = {"fact": "kpi:mix", "population": "population=B2C"}
+    mapping = {"*": thesis.rule_map()["*"], "ACME": {"mix": mix}}
+
+    def spec(expression: dict[str, Any]) -> dict[str, str]:
+        rule = thesis.Rule("r", "", "lt", 1, "percent", 1, "", expression, soft=True)
+        return thesis.spec(rule, "ACME", mapping)
+
+    fcf = _level("FCF Margin (GAAP)")
+    assert spec(fcf) == {"calc": "fcf_margin@1"}
+    trend = {"operation": "trend", "input": fcf, "lookback": 4, "horizon": 2, "high": False}
+    assert spec(trend)["calc"] == "trend_low@1:4:2:fcf_margin@1"
+    stated = {**_level("mix", "kpi"), "required_dimensions": {"population": "B2C"}}
+    assert spec(stated) == {"fact": "kpi:mix"}
+    assert spec({**stated, "required_dimensions": {"population": "B2B"}}) == {
+        "cannot": "required_source_population_unavailable: mix (population=B2B)"
+    }
+    ratio = {"operation": "ttm_ratio", "numerator": fcf, "denominator": fcf}
+    assert "needs two reported metrics" in spec(ratio)["cannot"]
+    assert calc.formula("trend_low@1:2:2:kpi:x") is None  # legacy: lookback_prints >= 3
+    assert calc.formula("ttm_ratio@1:kpi:a") is None
+    assert calc.formula("yoy_pp@1:free_cash_flow@1") is None  # a money amount has no points
+    excluded = calc.formula("ex_items@1:yoy_decel_bps@1:fin:revenue")  # one-time items, too
+    assert excluded is not None and excluded.inputs == ("ex_items:fin:revenue",)

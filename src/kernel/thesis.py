@@ -49,6 +49,9 @@ class Rule:
     expression: dict[str, Any] | None = None
     soft: bool = False  # a ``break_rules_soft`` watch signal: it never breaks the thesis
     unported: str | None = None  # a soft predicate the kernel cannot evaluate yet
+    malformed: str | None = None  # a soft predicate legacy would refuse (legacy UNRESOLVED)
+    op: str = ""  # a compound soft rule: "and" or "or" over ``children``
+    children: tuple[Rule, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -119,46 +122,149 @@ def get(ticker: str, root: Path = DEFAULT_ROOT) -> Thesis | None:
 def _soft_predicate(item: dict[str, Any]) -> Rule | None:
     """A legacy soft rule (``{"name", "predicate": {"type", "params"}}``).
 
-    ``metric_threshold`` over a ``level`` is judged like a break rule; every other
-    predicate stays visible as ``cannot_judge`` until it is ported (legacy
-    src/compute/soft_rule_evaluator.py).
+    Every predicate type the holdings use is judged with legacy semantics
+    (src/compute/soft_rule_evaluator.py): ``metric_threshold``, ``series_below``,
+    ``series_above``, ``series_decel``, ``trajectory`` and ``compound``. Its calculation
+    becomes an expression tree that ``spec`` turns into a calc formula. ``ratio_breach``,
+    which no holding uses, stays visible as ``cannot_judge``.
     """
     name = item.get("name") or item.get("rule_id")
     predicate: object = item.get("predicate")
     if not name or not isinstance(predicate, dict):
         return None
-    shape = cast(dict[str, Any], predicate)
+    narrative = str(item.get("description") or item.get("narrative") or "")
+    return _predicate(str(name), cast(dict[str, Any], predicate), narrative)
+
+
+_SYMBOLS = {"<": "lt", "<=": "le", ">": "gt", ">=": "ge"}
+_SOFT_COMPARATORS = ("lt", "le", "gt", "ge")
+
+
+def _number(value: object) -> float | None:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    return float(value)
+
+
+def _whole(value: object, default: int) -> int | None:
+    if value is None:
+        return default
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value
+
+
+def _series_unit(metric: str) -> str:
+    """Legacy series predicates compare the stored figure, which carries no unit in the
+    rule: a ``(millions)`` metric is counted in millions, anything else is a percentage."""
+    return "millions" if "(millions)" in metric.lower() else "percent"
+
+
+def _predicate(name: str, shape: dict[str, Any], narrative: str) -> Rule:
     params_obj: object = shape.get("params")
     params = cast(dict[str, Any], params_obj) if isinstance(params_obj, dict) else {}
-    expression_obj: object = params.get("expression")
-    expression = cast(dict[str, Any], expression_obj) if isinstance(expression_obj, dict) else {}
     kind = str(shape.get("type", ""))
-    operation = str(expression.get("operation", "level"))
-    input_obj: object = expression.get("input")
-    inner = cast(dict[str, Any], input_obj) if isinstance(input_obj, dict) else {}
-    raw_threshold: object = params.get("threshold")
-    numeric = isinstance(raw_threshold, int | float) and not isinstance(raw_threshold, bool)
-    threshold = float(raw_threshold) if isinstance(raw_threshold, int | float) else 0.0
-    # yoy_pp over a level: the level's change from a year earlier, in percentage points.
-    yoy_pp = operation == "yoy_pp" and inner.get("operation") == "level"
-    ported = kind == "metric_threshold" and (operation == "level" or yoy_pp) and numeric
-    what = f"{kind}/{operation}" if kind == "metric_threshold" else kind
-    if operation == "yoy_pp" and not yoy_pp:
-        what += f"({inner.get('operation')})"
-    return Rule(
-        rule_id=str(name),
-        kpi_name=str(
-            (inner if yoy_pp else expression).get("name") or item.get("description") or name
-        ),
-        expression=expression if yoy_pp else None,
-        comparator=str(params.get("comparator", "")),
-        threshold=threshold,
-        unit=str(params.get("unit") or "percent"),
-        consecutive_periods=int(params.get("periods") or 1),
-        narrative=str(item.get("description") or item.get("narrative") or ""),
-        soft=True,
-        unported=None if ported else f"soft predicate {what} is not ported to the kernel yet",
-    )
+    base = Rule(name, "", "", 0.0, "percent", 1, narrative, soft=True)
+    if kind == "compound":
+        op = str(params.get("op", "")).lower()
+        raw: object = params.get("predicates")
+        entries = cast(list[object], raw) if isinstance(raw, list) else []
+        children = tuple(
+            _predicate(f"{name}.{index + 1}", cast(dict[str, Any], entry), "")
+            for index, entry in enumerate(entries)
+            if isinstance(entry, dict)
+        )
+        if op not in ("and", "or") or not entries or len(children) != len(entries):
+            return replace(base, malformed="compound needs op and/or over predicate objects")
+        unported = next((child.unported for child in children if child.unported), None)
+        return replace(
+            base,
+            comparator=op,
+            op=op,
+            children=children,
+            unported=unported,
+            kpi_name=f" {op} ".join(child.kpi_name for child in children),
+        )
+    source = str(params.get("source") or ("kpi" if kind == "trajectory" else "financial"))
+    derived = str(params.get("derived") or "level")
+    metric = str(params.get("kpi_name" if kind == "trajectory" else "metric") or "")
+    leaf: dict[str, Any] = {"operation": "level", "name": metric, "source": source}
+    if derived == "delta":
+        leaf = {"operation": "delta", "input": leaf}
+    # legacy: series predicates must state periods; metric_threshold defaults to one quarter
+    periods = _whole(params.get("periods"), 1 if kind in ("metric_threshold", "trajectory") else 0)
+    if kind in ("series_below", "series_above", "series_decel", "trajectory"):
+        threshold = _number(params.get("threshold_bps" if kind == "series_decel" else "threshold"))
+        if not metric or derived not in ("level", "delta") or threshold is None:
+            return replace(base, malformed=f"{kind} needs a metric, a threshold and level/delta")
+        if periods is None or periods < 1:
+            return replace(base, malformed=f"{kind} periods must be a whole number >= 1")
+        rule = replace(base, kpi_name=metric, threshold=threshold, consecutive_periods=periods)
+        if kind == "series_decel":  # every quarter's growth slowed by at least the threshold
+            expression = {"operation": "yoy_decel_bps", "input": leaf}
+            return replace(rule, comparator="ge", unit="bps", expression=expression)
+        if kind != "trajectory":
+            comparator = "lt" if kind == "series_below" else "gt"
+            return replace(rule, comparator=comparator, unit=_series_unit(metric), expression=leaf)
+        comparator = str(params.get("comparator", "")).lower()
+        lookback = _whole(params.get("lookback_prints"), 4)
+        horizon = _whole(params.get("horizon_prints"), 2)
+        if comparator not in _SOFT_COMPARATORS or not lookback or not horizon:
+            return replace(base, malformed="trajectory needs a comparator and whole prints")
+        if lookback < 3 or horizon < 1:
+            return replace(base, malformed="trajectory needs lookback >= 3 and horizon >= 1")
+        expression = {
+            "operation": "trend",
+            "input": leaf,
+            "lookback": lookback,
+            "horizon": horizon,
+            "high": comparator in ("gt", "ge"),
+        }
+        return replace(
+            rule,
+            comparator=comparator,
+            consecutive_periods=1,
+            unit=_series_unit(metric),
+            expression=expression,
+        )
+    if kind == "metric_threshold":
+        expression_obj: object = params.get("expression")
+        comparator = str(params.get("comparator", ""))
+        comparator = _SYMBOLS.get(comparator, comparator)
+        threshold = _number(params.get("threshold"))
+        if (
+            not isinstance(expression_obj, dict)
+            or comparator not in _SOFT_COMPARATORS
+            or threshold is None
+            or periods is None
+            or not 1 <= periods <= 12
+        ):
+            return replace(
+                base, malformed="metric_threshold needs an expression, lt/le/gt/ge, 1-12 periods"
+            )
+        expression = cast(dict[str, Any], expression_obj)
+        return replace(
+            base,
+            kpi_name=_leaf_names(expression) or name,
+            comparator=comparator,
+            threshold=threshold,
+            unit=str(params.get("unit") or "percent"),
+            consecutive_periods=periods,
+            expression=expression,
+        )
+    return replace(base, unported=f"soft predicate {kind} is not ported to the kernel yet")
+
+
+def _leaf_names(expression: dict[str, Any]) -> str:
+    """The metric names an expression reads, for display."""
+    if expression.get("operation", "level") == "level":
+        return str(expression.get("name") or "")
+    names = [
+        _leaf_names(cast(dict[str, Any], part))
+        for key in ("input", "numerator", "denominator", "left", "right")
+        if isinstance(part := expression.get(key), dict)
+    ]
+    return ", ".join(name for name in names if name)
 
 
 # --- thesis.check: rule verdicts judged in code -------------------------------------------
@@ -240,22 +346,111 @@ def spec(
     labels: Callable[[str], Sequence[str]] = lambda _: (),
 ) -> dict[str, str]:
     """How to judge ``rule``: its kpi_name in the issuer section, then in '*', then a kernel
-    metric whose label is the kpi_name (``labels`` looks it up), else nothing."""
-    name = rule.kpi_name.strip().lower()
-    mapped = mapping.get(ticker.upper(), {}).get(name) or mapping["*"].get(name) or {}
-    if not mapped and name:
-        keys = labels(rule.kpi_name)
-        mapped = {"fact": keys[0]} if len(keys) == 1 else {}
+    metric whose label is the kpi_name (``labels`` looks it up), else nothing. A soft rule's
+    expression resolves each metric name it reads the same way, then becomes a formula."""
+    if rule.soft and rule.expression is not None:  # a legacy soft predicate's calculation
+        compiled = _compile(rule.expression, ticker, mapping, labels)
+        if isinstance(compiled, str):
+            return {"cannot": compiled}
+        kind, target = compiled
+        if kind == "calc" and calc.formula(target) is None:
+            return {"cannot": f"no kernel formula for {target}"}
+        note = _NOTES.get(str(rule.expression.get("operation", "")))
+        return {kind: target, "note": note} if note else {kind: target}
+    mapped = _mapped(rule.kpi_name, ticker, mapping, labels)
     operation = str((rule.expression or {}).get("operation", ""))
-    if operation == "yoy_pp":
-        if "fact" not in mapped:
-            return {"cannot": f"no kernel metric for {rule.kpi_name}"}
-        return {"calc": f"sum_change_pp@1:{mapped['fact']}", "note": "change from a year earlier"}
     if operation in _EXPRESSIONS:
         return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
     if rule.expression is not None and operation != "level":
         return {"cannot": f"owner metric_expression {operation} has no kernel formula yet"}
     return mapped
+
+
+_NOTES = {
+    "yoy_pp": "change from a year earlier",
+    "delta": "change from the quarter before",
+    "yoy_decel_bps": "slowdown in year-over-year growth from the quarter before",
+    "trend": "projected on a straight line through recent quarters",
+}
+
+
+def _mapped(
+    kpi_name: str,
+    ticker: str,
+    mapping: dict[str, dict[str, dict[str, str]]],
+    labels: Callable[[str], Sequence[str]],
+) -> dict[str, str]:
+    name = kpi_name.strip().lower()
+    mapped = mapping.get(ticker.upper(), {}).get(name) or mapping["*"].get(name) or {}
+    if not mapped and name:
+        keys = labels(kpi_name)
+        mapped = {"fact": keys[0]} if len(keys) == 1 else {}
+    return mapped
+
+
+def population(dimensions: dict[str, Any]) -> str:
+    """A required source population as ``key=value`` pairs, the form ``thesis_rules.json``
+    states it in (``"population"``) when a kernel metric is that population."""
+    return ",".join(f"{key}={dimensions[key]}" for key in sorted(dimensions))
+
+
+def _compile(
+    expression: dict[str, Any],
+    ticker: str,
+    mapping: dict[str, dict[str, dict[str, str]]],
+    labels: Callable[[str], Sequence[str]],
+) -> tuple[str, str] | str:
+    """A legacy metric expression as ``("fact", metric)`` or ``("calc", formula)``, or why
+    the kernel cannot compute it (legacy thesis_metric_series.MetricExpression)."""
+    operation = str(expression.get("operation", "level"))
+    parts = {
+        key: cast(dict[str, Any], part)
+        for key in ("input", "numerator", "denominator", "left", "right")
+        if isinstance(part := expression.get(key), dict)
+    }
+    if operation == "level":
+        name = str(expression.get("name") or "")
+        mapped = _mapped(name, ticker, mapping, labels)
+        if "cannot" in mapped:
+            return mapped["cannot"]
+        required_obj: object = expression.get("required_dimensions")
+        if isinstance(required_obj, dict) and required_obj:
+            required = population(cast(dict[str, Any], required_obj))
+            if mapped.get("population") != required:  # legacy: the population must be stated
+                return f"required_source_population_unavailable: {name} ({required})"
+        if "fact" in mapped:
+            return "fact", mapped["fact"]
+        if "calc" in mapped:
+            return "calc", mapped["calc"]
+        return f"no kernel metric for {name}"
+    if operation in _EXPRESSIONS:
+        return "calc", _EXPRESSIONS[operation]
+    if operation in ("ttm_ratio", "difference"):
+        sides = ("numerator", "denominator") if operation == "ttm_ratio" else ("left", "right")
+        if any(side not in parts for side in sides):
+            return f"{operation} needs {' and '.join(sides)}"
+        operands = [_compile(parts[side], ticker, mapping, labels) for side in sides]
+        for got in operands:
+            if isinstance(got, str):
+                return got
+            if got[0] != "fact":
+                return f"{operation} needs two reported metrics, not {got[1]}"
+        keys = [got[1] for got in operands if not isinstance(got, str)]
+        if operation == "difference":
+            return "calc", f"difference@1:{keys[0]},{keys[1]}"
+        mixed = "_mixed" if expression.get("allow_mixed_basis") is True else ""
+        return "calc", f"ttm_ratio{mixed}@1:{keys[0]}/{keys[1]}"
+    if operation in ("yoy_pp", "delta", "yoy_decel_bps", "trend") and "input" in parts:
+        inner = _compile(parts["input"], ticker, mapping, labels)
+        if isinstance(inner, str):
+            return inner
+        if operation == "trend":
+            side = "high" if expression.get("high") else "low"
+            prefix = f"trend_{side}@1:{expression.get('lookback')}:{expression.get('horizon')}"
+        else:
+            prefix = f"{operation}@1"
+        return "calc", f"{prefix}:{inner[1]}"
+    return f"owner metric_expression {operation} has no kernel formula yet"
 
 
 def _half_digit(row: Any) -> float:
@@ -317,12 +512,10 @@ def _reader(
         fact_id, derivation = got
         return derivation.value, fact_id, 0.0
 
-    return (
-        _quarter_keys(store, ticker, formula.inputs),
-        read_calc,
-        f"calc:{formula_id}",
-        formula.unit,
-    )
+    unit = formula.unit
+    if unit == calc.SAME:  # a level, change or trend keeps its input's unit
+        unit = next((f.unit for f in calc.series(store, ticker, formula.inputs[0]).values()), None)
+    return _quarter_keys(store, ticker, formula.inputs), read_calc, f"calc:{formula_id}", unit
 
 
 def judge(
@@ -342,30 +535,16 @@ def judge(
     ``require_adjacent_quarters`` holds by construction.
     """
     note = spec.get("note")
-    if rule.unported:
-        return Verdict(
-            rule.rule_id,
-            "cannot_judge",
-            f"not_ported: {rule.unported}",
-            period_end,
-            None,
-            None,
-            None,
-            "none",
-            note,
+    if rule.unported or rule.malformed or "cannot" in spec or not spec:
+        reason = (
+            f"not_ported: {rule.unported}"
+            if rule.unported
+            else f"malformed: {rule.malformed}"
+            if rule.malformed
+            else f"not_reported: {spec.get('cannot', 'no mapping from this rule to a fact or formula')}"
         )
-    if "cannot" in spec or not spec:
-        reason = spec.get("cannot", "no mapping from this rule to a fact or formula")
         return Verdict(
-            rule.rule_id,
-            "cannot_judge",
-            f"not_reported: {reason}",
-            period_end,
-            None,
-            None,
-            None,
-            "none",
-            note,
+            rule.rule_id, "cannot_judge", reason, period_end, None, None, None, "none", note
         )
     keys, read, source, unit = _reader(store, ticker, spec)
     compare = _COMPARE.get(rule.comparator)
@@ -426,6 +605,41 @@ def judge(
     return verdict("watch", f"{breaches}_of_{len(seen)}_quarters_breach", seen)  # legacy WARN
 
 
+def judge_compound(
+    store: KernelStore,
+    ticker: str,
+    rule: Rule,
+    period_end: str,
+    specs: Sequence[dict[str, str]],
+) -> Verdict:
+    """A compound soft rule, as legacy ``_eval_compound``: three-valued AND / OR over its
+    children, so a child the data cannot judge leaves the rule ``cannot_judge`` unless
+    another child decides it. Children are judged at the same quarter, so legacy
+    ``require_same_period`` holds by construction."""
+    if rule.unported or rule.malformed or not rule.children:
+        return judge(store, ticker, rule, period_end, {})
+    children = [
+        judge(store, ticker, child, period_end, found)
+        for child, found in zip(rule.children, specs, strict=True)
+    ]
+    fired = [{"watch": True, "met": False}.get(child.status) for child in children]
+    decisive = rule.op == "or"  # OR: one fired child decides; AND: one clear child decides
+    if decisive in fired:
+        status = "watch" if decisive else "met"
+    elif None in fired:
+        status = "cannot_judge"
+    else:
+        status = "met" if decisive else "watch"
+    reason = f"{rule.op}: " + "; ".join(
+        f"{child.rule_id} {child.status} ({child.reason})" for child in children
+    )
+    quarters = tuple(quarter for child in children for quarter in child.quarters)
+    target = next((child.period_type for child in children if child.period_type), None)
+    return Verdict(
+        rule.rule_id, status, reason, period_end, target, None, None, "compound", None, quarters
+    )
+
+
 def check(
     store: KernelStore,
     ticker: str,
@@ -441,8 +655,16 @@ def check(
         return []
     mapping = rule_map()
     verdicts: list[Verdict] = []
+
+    def labels(name: str) -> list[str]:
+        return store.metric_keys(issuer_id, name)
+
     for rule in owner.rules.values():
-        found = spec(rule, ticker, mapping, lambda name: store.metric_keys(issuer_id, name))
+        if rule.children:
+            specs = [spec(child, ticker, mapping, labels) for child in rule.children]
+            verdicts.append(judge_compound(store, ticker, rule, period_end, specs))
+            continue
+        found = spec(rule, ticker, mapping, labels)
         reported = judge(store, ticker, rule, period_end, found)
         verdicts.append(reported)
         excluded = _excluding_items(store, ticker, rule, period_end, found, reported)
