@@ -281,11 +281,12 @@ def grade(store: KernelStore, judge: Callable[[str], str]) -> dict[str, Any]:
     )
     start, end = reply.find("{"), reply.rfind("}")
     parsed: object = json.loads(reply[start : end + 1]) if 0 <= start < end else {}
-    scores = cast(dict[str, Any], parsed).get("scores", {}) if isinstance(parsed, dict) else {}
-    marks = [float(scores[f]) for f in facets if isinstance(scores.get(f), (int, float))]
+    raw = cast(dict[str, object], parsed).get("scores") if isinstance(parsed, dict) else None
+    scores = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+    marks = [float(v) for f in facets if isinstance(v := scores.get(f), (int, float))]
     status = "graded" if len(marks) == len(facets) else "judge_degraded"
     score = sum(marks) / len(facets) if status == "graded" else None
-    result = {
+    result: dict[str, Any] = {
         "status": status,
         "journal_id": int(row["id"]),
         "rubric": RUBRIC.name,

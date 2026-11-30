@@ -161,7 +161,8 @@ def _insiders(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]
     open-market tallies and signals, each line with its passage cite."""
     year = insiders.activity(store, ticker, today=today, days=365)
     ranked = insiders.signals(store, ticker, today=today)
-    filed = store.documents(issuer_id=store.issuer_id(ticker), kinds=[extract.FORM4_KIND])
+    issuer_id = store.issuer_id(ticker)
+    filed = store.documents(issuer_id=issuer_id, kinds=[extract.FORM4_KIND]) if issuer_id else []
     return {
         "window_days": 365,
         "form4_filings_on_file": len(filed),

@@ -30,7 +30,8 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
 
 
 def _trading_days(start: str, n: int) -> list[str]:
-    out, day = [], dt.date.fromisoformat(start)
+    out: list[str] = []
+    day = dt.date.fromisoformat(start)
     while len(out) < n:
         if day.weekday() < 5:
             out.append(day.isoformat())
@@ -231,7 +232,7 @@ def test_book_style_loadings_are_stored_cited_and_reused(store: KernelStore) -> 
     base = [0.01 * math.sin(i * 0.7) + 0.002 * math.cos(i * 1.3) for i in range(len(days))]
 
     def path(rets: list[float]) -> dict[str, float]:
-        level, out = 100.0, {}
+        level, out = 100.0, dict[str, float]()
         for d, r in zip(days, rets, strict=True):
             level *= math.exp(r)
             out[d] = level
