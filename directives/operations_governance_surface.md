@@ -117,6 +117,17 @@ owner (updated July 14, 2025; checked November 12, 2026). The native checks must
 prove loopback access, immutable request ownership and child-process cleanup;
 documentation alone does not pass those gates.
 
+## Kernel monthly eval wrapper, dividends and style drift — November 29, 2026
+
+Disposition: **new wrapper, no task installed**. `src/kernel/schedule/run_kernel_eval.bat` is
+the command a day-1 20:00 host task will call at cutover (registered in
+`directives/llm_quota_scheduling.md` as `kernel_model_eval`); no host task is created here.
+`python -m kernel eval style [--grade]` is a new operator verb: the deterministic style-drift
+case set, and with `--grade` one judge call over the latest style-drift attack. Kernel schema
+v6 adds `series.dividend` and `series.adj_close`; `python -m kernel migrate --backup-to <dir>`
+applies it after a backup, and the next `kernel market` or `kernel risk sync` backfills them.
+Tested by `src/kernel/tests/test_prices.py` and `test_protect.py`.
+
 ## Kernel shadow loop stops reading the legacy database — November 29, 2026
 
 Disposition: **wrapper change, no new task or cadence**. `src/kernel/schedule/run_kernel_loop.bat`

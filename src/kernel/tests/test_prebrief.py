@@ -137,6 +137,9 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     rows = store.artifacts_for(1, prebrief.KIND)
     assert len(rows) == 2 and {str(r["period_end"]) for r in rows} == {"2026-12-31"}
     assert write("2027-01-29").status == "reused"  # past the estimate, but not yet filed
+    journal.add(store, body="Ask about churn", kind="question", ticker="ACME")
+    assert write("2027-01-30").status == "kept"  # one refresh per quarter, even when late
+    assert len(prompts) == 3
     store.begin()
     store.insert_rows(
         "documents",
