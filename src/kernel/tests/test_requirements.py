@@ -12,6 +12,7 @@ FIRST_PARTY = {"kernel", "ui"}  # ui: the shared design tokens in the same check
 PACKAGE = {  # import name -> distribution
     "googleapiclient": "google-api-python-client",
     "google": "google-auth",
+    "google_auth_oauthlib": "google-auth-oauthlib",
 }
 
 
