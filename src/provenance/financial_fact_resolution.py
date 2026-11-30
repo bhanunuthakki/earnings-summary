@@ -1115,11 +1115,26 @@ def _historical_derived_valid_ids(
         as_known=True,
         definition_available=_object_exists(conn, "kpi_definition_revisions", object_type="table"),
     )
+    # The graph reaches other facts only through declared lineage inputs, so the
+    # as-known history is rebuilt for those facts instead of for every fact.
+    lineage_input = "CASE WHEN input.type='object' THEN input.value ELSE '{}' END"
+    needed_links = (
+        "(link.fact_table,link.fact_row_id) IN (SELECT fact_table,fact_row_id FROM needed_facts)"
+    )
     rows = conn.execute(
-        "WITH historical_links AS MATERIALIZED ("  # nosec B608 -- fixed internal views and expressions; IDs and clocks remain bound
+        "WITH RECURSIVE needed_facts(fact_table,fact_row_id) AS ("  # nosec B608 -- fixed internal views and expressions; IDs and clocks remain bound
+        "SELECT 'kpi_facts',CAST(requested.value AS INTEGER) "
+        "FROM json_each(:fact_ids) AS requested "
+        f"UNION SELECT CAST(json_extract({lineage_input},'$.fact_table') AS TEXT),"
+        f"CAST(json_extract({lineage_input},'$.fact_id') AS INTEGER) "
+        "FROM needed_facts JOIN kpi_facts AS parent "
+        "ON needed_facts.fact_table='kpi_facts' AND parent.id=needed_facts.fact_row_id "
+        "JOIN json_each(CASE WHEN json_valid(parent.computed_from) THEN parent.computed_from "
+        "ELSE '{\"inputs\":[]}' END,'$.inputs') AS input"
+        "), historical_links AS MATERIALIZED ("
         "SELECT link.*,ROW_NUMBER() OVER (PARTITION BY link.fact_table,link.fact_row_id "
         "ORDER BY link.fact_revision DESC) AS row_rank "
-        "FROM fact_observation_revisions AS link WHERE "
+        f"FROM fact_observation_revisions AS link WHERE {needed_links} AND "
         + latest_link
         + "), historical_resolutions AS MATERIALIZED ("  # nosec B608 -- fixed internal views and expressions; IDs and clocks remain bound
         "SELECT resolution.*,outcome.resolution_status,"
@@ -1127,7 +1142,9 @@ def _historical_derived_valid_ids(
         "ORDER BY resolution.revision DESC) AS row_rank "
         "FROM observation_resolution_revisions AS resolution "
         "JOIN fact_resolution_outcomes AS outcome "
-        "ON outcome.resolution_id=resolution.resolution_id WHERE "
+        "ON outcome.resolution_id=resolution.resolution_id "
+        "WHERE resolution.logical_key IN (SELECT link.logical_key "
+        f"FROM fact_observation_revisions AS link WHERE {needed_links}) AND "
         + resolution_clocks
         + " AND "  # nosec B608 -- fixed internal views and expressions; IDs and clocks remain bound
         + latest_outcome
