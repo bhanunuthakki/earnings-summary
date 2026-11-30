@@ -474,7 +474,10 @@ def acquire_issuer(
 
     def filings() -> list[str]:
         shown: list[str] = []
-        for item in acquire.sec_filings(store, ticker=ticker, since=since):
+        filed = acquire.sec_filings(store, ticker=ticker, since=since)
+        # segment history wants 8 quarters of instances, more than the readout window
+        filed += acquire.sec_instances(store, ticker=ticker, since=quarter_before(since, 24))
+        for item in filed:
             said = item.reason or item.status
             if item.document_id is not None and not item.reused:
                 extracted = _extracted(store, item.document_id)

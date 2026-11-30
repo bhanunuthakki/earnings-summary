@@ -13,7 +13,10 @@ Two extractors, chosen by document kind:
   the same passage size, located by page.
 - An earnings release (SEC 8-K/6-K exhibit or issuer press release) also gets one ``table``
   passage per table, with ``cells_json``, and reported facts for the rows that
-  ``release_lines.json`` maps (``kernel.release``). Its page text leaves those tables out.
+  ``release_lines.json`` maps (``kernel.release``) and the segment tables ``issuers.json``
+  names (``kernel.segments``). Its page text leaves those tables out.
+- ``sec_xbrl_instance`` (a periodic report's XBRL instance): segment, product and area
+  facts, the quarters they imply and any change of members (``kernel.segments``).
 
 Coverage records acquisition and extraction as separate statuses.
 """
@@ -31,7 +34,7 @@ from html.parser import HTMLParser
 from importlib import resources
 from typing import Any, cast
 
-from kernel import release, tables
+from kernel import acquire, release, segments, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
@@ -666,6 +669,15 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
     derived = release.derive_quarters(store, issuer_id, fye_month)
+    split = segments.table_rows(
+        found, table_ids, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
+        captured_at=captured_at, fye_month=fye_month,
+    )  # fmt: skip
+    if split:
+        store.ensure_metrics(segments.METRIC_ROWS)
+        store.insert_rows("facts", split)
+        derived += len(split) + segments.derive(store, issuer_id)
+        segments.record_breaks(store, issuer_id)
     passages = len(page_ids) + len(table_ids)
     return Extracted(
         document_id,
@@ -820,6 +832,23 @@ def document(store: KernelStore, document_id: int) -> Extracted:
                 facts=len(facts),
                 reason=None if facts else "no_ladder_facts",
             )
+    elif doc["kind"] == acquire.INSTANCE_KIND:
+        issuer_id = int(doc["issuer_id"])
+        found = segments.instance_rows(
+            content, issuer_id=issuer_id, document_id=document_id,
+            fye_month=store.fiscal_year_end_month(issuer_id),
+            captured_at=str(doc["fetched_at"]), accession=doc["accession"],
+        )  # fmt: skip
+        store.ensure_metrics(segments.METRIC_ROWS)
+        store.insert_rows("facts", found)
+        derived = segments.derive(store, issuer_id)
+        segments.record_breaks(store, issuer_id)
+        result = Extracted(
+            document_id,
+            "extracted",
+            facts=len(found) + derived,
+            reason=None if found else "no_segment_figures",
+        )
     elif doc["kind"] in TRANSCRIPT_KINDS:
         if ROIC_TURN in content:  # an aggregator page: its turns are marked in the HTML
             marked = [_Turn(who, None, [said]) for who, said in html_turns(content)]

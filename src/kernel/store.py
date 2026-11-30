@@ -577,7 +577,11 @@ class KernelStore:
             "SELECT fiscal_year_end FROM issuers WHERE id = ?", (issuer_id,)
         ).fetchone()
         text = str(row["fiscal_year_end"] or "") if row else ""
-        return int(text[:2]) if text[:2].isdigit() and 1 <= int(text[:2]) <= 12 else 12
+        if not (text[:2].isdigit() and 1 <= int(text[:2]) <= 12):
+            return 12
+        # A 52/53-week year that ends in a month's first days (``1101``) closes the month before.
+        early = text[2:4].isdigit() and int(text[2:4]) < 10
+        return (int(text[:2]) - 2) % 12 + 1 if early else int(text[:2])
 
     def set_fiscal_year_end(self, issuer_id: int, mmdd: str) -> None:
         self.conn.execute("UPDATE issuers SET fiscal_year_end = ? WHERE id = ?", (mmdd, issuer_id))
