@@ -208,7 +208,9 @@ def _run(prompt: str, *, model: str, timeout_s: int, key: str | None) -> Complet
         elapsed = int((time.monotonic() - start) * 1000)
         return LLMError(reason, model=model, elapsed_ms=elapsed, transport=transport)
 
-    with tempfile.TemporaryDirectory(prefix="kernel_llm_") as cwd:  # no project MCP servers
+    with tempfile.TemporaryDirectory(
+        prefix="kernel_llm_", ignore_cleanup_errors=True
+    ) as cwd:  # no project MCP servers
         try:
             run = subprocess.run(
                 argv,

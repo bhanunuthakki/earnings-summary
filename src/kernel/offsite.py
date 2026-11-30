@@ -191,12 +191,18 @@ def _media(path: Path) -> Any:
     return http.MediaFileUpload(str(path), mimetype="application/octet-stream", resumable=True)
 
 
-def _put(client: Any, parent: str, path: Path, media: Media) -> None:
+def put(client: Any, parent: str, path: Path, media: Media) -> None:
     body = {"name": path.name, "parents": [parent], "appProperties": {"backup_owner": OWNER}}
-    request = client.files().create(body=body, media_body=media(path), fields="id,size,md5Checksum")
+    upload = media(path)
+    request = client.files().create(body=body, media_body=upload, fields="id,size,md5Checksum")
     done = None
-    while done is None:
-        _, done = request.next_chunk(num_retries=5)
+    try:
+        while done is None:
+            _, done = request.next_chunk(num_retries=5)
+    finally:  # release the file on Windows, so the sealed copy can be deleted
+        handle: Any = upload.stream() if hasattr(upload, "stream") else None
+        if handle is not None:
+            handle.close()
     if int(done.get("size", -1)) != path.stat().st_size or done.get("md5Checksum") != _md5(path):
         raise OffsiteError(f"Drive did not store {path.name} intact")
 
@@ -219,20 +225,20 @@ def upload(
     held_blobs = {f["name"] for f in _children(client, blobs)}
     sent: list[str] = []
     new_blobs = 0
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         for source in (backup, backup.with_suffix(".json"), backup.with_suffix(".owner.tar")):
             if not source.is_file():  # a backup made without the owner files
                 continue
             sealed = Path(tmp) / f"{source.name}.gz.enc"
             if sealed.name not in held:
-                _put(client, parent, encrypt(source, sealed, secret), media)
+                put(client, parent, encrypt(source, sealed, secret), media)
                 sent.append(sealed.name)
             sealed.unlink(missing_ok=True)
         folder = backup.with_name(backup.name + ".blobs")
         for blob in sorted(folder.iterdir()) if folder.is_dir() else []:
             sealed = Path(tmp) / f"{blob.name}.gz.enc"
             if sealed.name not in held_blobs:
-                _put(client, blobs, encrypt(blob, sealed, secret), media)
+                put(client, blobs, encrypt(blob, sealed, secret), media)
                 sealed.unlink()
                 new_blobs += 1
     named = re.compile(rf"^{re.escape(backup.stem.rsplit('-', 1)[0])}-\d{{8}}T\d{{6}}Z\.")
