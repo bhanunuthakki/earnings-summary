@@ -11,7 +11,8 @@ issuer's last quarters (8 by default, 4 at least) and classifies it:
   that is never there, a rule the kernel cannot evaluate (unit, comparator, predicate), or a
   series that is stored but never per quarter, or never on the judged quarter ends.
 - ``far_from_range``: the threshold lies farther outside the observed range than the range
-  is wide. A heuristic: far from the range, never impossible.
+  is wide. A heuristic: far from the range, never impossible. A ``universal_`` catastrophe
+  guard (revenue decline below 0, operating loss) is a deliberate tail tripwire: ``ok``.
 - ``always_breached``: every quarter with a value breaches, so it is probably mis-set.
 - ``ok``.
 
@@ -28,7 +29,7 @@ import math
 import operator
 import re
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
@@ -38,6 +39,7 @@ from kernel.store import KernelStore
 CLASSES = ("parse_gap", "not_disclosed", "unreachable", "far_from_range", "always_breached", "ok")
 MIN_QUARTERS = 4
 JOB = "guard_audit"  # the runs row the daily duty writes and the company page reads
+TAIL = "universal_"  # catastrophe floors (revenue below 0, operating loss): far by design
 _MERGE_DAYS = 20  # period ends this close are one fiscal quarter (52/53-week calendars)
 _STRUCTURAL = ("not_ported", "malformed", "unit_mismatch", "unknown_comparator")
 _NO_FORMULA = ("has no kernel formula", "no kernel formula for", " needs ")
@@ -202,6 +204,8 @@ def _simple(
         low, high, _ = observed
         span = high - low
         gap = low - rule.threshold if rule.threshold < low else rule.threshold - high
+        if gap > 0 and gap > span and rule.rule_id.startswith(TAIL):
+            return _set(got, "ok", "a universal tail guard: far from the range by design")
         if gap > 0 and gap > span:
             return _set(
                 got,
@@ -370,12 +374,38 @@ def audit_all(
     ]
 
 
+def naked(
+    store: KernelStore, tickers: Sequence[str], root: Path, audits: Sequence[Audit]
+) -> dict[str, str]:
+    """Legacy morning stage 0h, the naked-position gate (``src/position_guard.py`` check
+    (a)): a held name needs a downside guard on file. Legacy passed any non-empty rule list;
+    here a guard counts only when the audit classes it ``ok``. Returns each held
+    name of ``tickers`` with no such guard, and why. Legacy's bear-case and thesis-age
+    checks are not ported; every held stock counts (the kernel book keeps no weights)."""
+    held = set(store.portfolio_tickers())
+    out: dict[str, str] = {}
+    for ticker in [t.upper() for t in tickers if t.upper() in held]:
+        own = [a for a in audits if a.ticker == ticker]
+        if thesis.get(ticker, root) is None:
+            out[ticker] = "no thesis file"
+        elif not own:
+            out[ticker] = "the thesis file states no guard"
+        elif all(a.verdict != "ok" for a in own):
+            counts = Counter(a.verdict for a in own)
+            shown = ", ".join(f"{counts[name]} {name}" for name in CLASSES if counts[name])
+            out[ticker] = f"no guard is ok ({shown})"
+    return out
+
+
 def record(store: KernelStore, tickers: Sequence[str], root: Path) -> dict[str, str]:
-    """The loop's daily duty: audit ``tickers`` and keep the flagged rules as a ``JOB`` run.
-    Returns ``<ticker>:<rule>`` -> class for each flagged rule."""
-    found = [a for a in audit_all(store, tickers, root) if a.verdict != "ok"]
+    """The loop's daily duty: audit ``tickers`` and keep the flagged rules and the naked
+    held names as a ``JOB`` run. Returns ``<ticker>:<rule>`` -> class for each flagged rule
+    and ``<ticker>:naked`` -> why for each naked held name."""
+    audits = audit_all(store, tickers, root)
+    found = [a for a in audits if a.verdict != "ok"]
+    bare = naked(store, tickers, root, audits)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    detail = {"tickers": list(tickers), "flagged": [asdict(a) for a in found]}
+    detail = {"tickers": list(tickers), "flagged": [asdict(a) for a in found], "naked": bare}
     own = not store.in_transaction
     if own:
         store.begin()
@@ -386,15 +416,17 @@ def record(store: KernelStore, tickers: Sequence[str], root: Path) -> dict[str, 
     )  # fmt: skip
     if own:
         store.commit()
-    return {f"{a.ticker}:{a.rule_id}": a.verdict for a in found}
+    flagged = {f"{a.ticker}:{a.rule_id}": a.verdict for a in found}
+    return flagged | {f"{ticker}:naked": why for ticker, why in bare.items()}
 
 
 def _number(value: float | None) -> str:
     return "—" if value is None else f"{value:.4g}"
 
 
-def table(audits: Sequence[Audit]) -> str:
-    """A readable table: one line per rule, then the evidence of each flagged rule."""
+def table(audits: Sequence[Audit], bare: Mapping[str, str] | None = None) -> str:
+    """A readable table: one line per rule, then the evidence of each flagged rule; last,
+    the naked held names (``naked``)."""
     lines = [
         f"{'Ticker':<6} {'Rule':<44} {'Class':<15} {'Values':<7} {'Min/Max/Last vs threshold':<34} Why"
     ]
@@ -410,4 +442,5 @@ def table(audits: Sequence[Audit]) -> str:
             lines.append(f"{'':<6}   found {hit.ref} ({hit.where}): {hit.text[:160]}")
     counts = Counter(item.verdict for item in audits)
     lines.append("Totals: " + ", ".join(f"{name} {counts.get(name, 0)}" for name in CLASSES))
+    lines += [f"Naked position: {ticker}: {why}" for ticker, why in sorted((bare or {}).items())]
     return "\n".join(lines)

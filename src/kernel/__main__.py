@@ -721,9 +721,12 @@ def _command(argv: list[str] | None) -> int:
         store = KernelStore.open(args.db)
         names = [args.ticker.upper()] if args.ticker else loop.covered(store, args.root)
         found = guards.audit_all(store, names, args.root, max(args.quarters, guards.MIN_QUARTERS))
+        bare = guards.naked(store, names, args.root, found)
         store.close()
         print(
-            json.dumps([asdict(a) for a in found], indent=2) if args.json else guards.table(found)
+            json.dumps({"audits": [asdict(a) for a in found], "naked": bare}, indent=2)
+            if args.json
+            else guards.table(found, bare)
         )
         return 0
 

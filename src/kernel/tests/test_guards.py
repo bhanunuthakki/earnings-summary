@@ -208,3 +208,48 @@ def test_a_series_stored_only_with_dimensions_is_unreachable(store: KernelStore)
         'kpi:p is stored only with dimensions {"metric_nature": "qualitative"}; '
         "the rule reads the plain figure"
     )
+
+
+def test_a_universal_tail_guard_far_from_the_range_is_ok(store: KernelStore) -> None:
+    """A catastrophe floor (revenue below 0) is far from the range on purpose."""
+    got = _audit(store, _rule("universal_revenue_decline", "growth", "lt", -20.0))
+    assert (got["universal_revenue_decline"].verdict, got["universal_revenue_decline"].why) == (
+        "ok",
+        "a universal tail guard: far from the range by design",
+    )
+
+
+def test_a_held_name_with_no_guard_that_can_fire_is_naked(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """Legacy morning stage 0h (position_guard check a): a held name needs a downside
+    guard; here at least one guard must audit ok. A held name with no thesis file is naked too."""
+    store.begin()
+    store.ensure_issuer("ACME", list_type="portfolio")
+    store.ensure_issuer("ZETA", list_type="portfolio")
+    store.ensure_issuer("EVAL", list_type="evaluation")
+    store.commit()
+    rule = {"rule_id": "backlog", "kpi_name": "Widget backlog", "comparator": "lt",
+            "threshold": 1.0, "unit": "percent"}  # fmt: skip
+    (tmp_path / "ACME.json").write_text(json.dumps({"break_rules": [rule]}), encoding="utf-8")
+    (tmp_path / "EVAL.json").write_text(json.dumps({"break_rules": [rule]}), encoding="utf-8")
+    names = ["ACME", "ZETA", "EVAL"]
+    assert guards.record(store, names, tmp_path) == {
+        "ACME:backlog": "not_disclosed",
+        "ACME:naked": "no guard is ok (1 not_disclosed)",
+        "ZETA:naked": "no thesis file",
+        "EVAL:backlog": "not_disclosed",
+    }  # an evaluation name is not a position, so it is never naked
+    found = guards.audit_all(store, names, tmp_path)
+    bare = guards.naked(store, names, tmp_path, found)
+    assert guards.table(found, bare).splitlines()[-2:] == [
+        "Naked position: ACME: no guard is ok (1 not_disclosed)",
+        "Naked position: ZETA: no thesis file",
+    ]
+    assert "naked position" in reader.company(store, "ACME", tmp_path)
+    page = reader.company(store, "ZETA", tmp_path)
+    assert "naked position" in page and "no thesis file" in page
+    usable = {**rule, "kpi_name": "growth", "threshold": 12.25}  # inside the range: ok
+    (tmp_path / "ACME.json").write_text(json.dumps({"break_rules": [usable]}), encoding="utf-8")
+    found = guards.audit_all(store, ["ACME"], tmp_path)
+    assert guards.naked(store, ["ACME"], tmp_path, found) == {}

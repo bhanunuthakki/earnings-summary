@@ -73,6 +73,7 @@ _TONE = {
     "beat": "ok",
     "missed": "bad",
     "refused": "bad",
+    "naked_position": "bad",
 }
 _LOCAL_CSS = """
 body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }
@@ -707,8 +708,12 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
     guard audit (``guards.record``); the page never re-judges the quarters itself."""
     run = store.last_detail(guards.JOB)
     detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}")) if run else {}
+    bare = cast(dict[str, str], detail.get("naked") or {}).get(ticker.upper())
+    naked = (
+        f"<p>{_pill('naked_position')} <small>held, but {escape(bare)}</small></p>" if bare else ""
+    )
     if owner is None:
-        return ""
+        return _section("Guard check", naked) if naked else ""
     if ticker.upper() not in detail.get("tickers", []):
         return _section(
             "Guard check", _empty("Not audited yet: the loop audits the guards once a day.")
@@ -718,7 +723,7 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
     flagged = [a for a in rows if a.get("ticker") == ticker.upper()]
     if not flagged:
         return _section(
-            "Guard check", _empty(f"{when}: every rule can fire on the last 8 quarters.")
+            "Guard check", naked + _empty(f"{when}: every rule can fire on the last 8 quarters.")
         )
     items: list[str] = []
     for item in flagged:
@@ -745,7 +750,7 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
         )
     return _section(
         f"Guard check ({len(flagged)})",
-        f"<p class='k-label'>{escape(when)}</p><ul>{''.join(items)}</ul>",
+        f"<p class='k-label'>{escape(when)}</p>{naked}<ul>{''.join(items)}</ul>",
     )
 
 
