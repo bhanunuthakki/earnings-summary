@@ -22,7 +22,7 @@ through the kernel gate, and you report what it wrote.
   and on day 1 of the month from 19:55 to 23:35 (the eval owns that window and is refused
   only in the morning one). A refusal prints `refused: protected LLM window` and exits 4.
   Tell the owner when the window ends; do not retry inside it.
-- **Quota.** LLM calls use the membership pool (`claude -p`), shared with interactive
+- **Quota.** LLM calls use the membership pool (`src/kernel/llm.py`), shared with interactive
   sessions. Space a burst (many names, the eval) away from the windows in
   `directives/llm_quota_scheduling.md`. A call that fails on quota shows reason `quota` in
   `failures` or the `llm_call` row. Do not retry it in a loop. `--allow-api-key` (loop only)
@@ -107,8 +107,8 @@ through the kernel gate, and you report what it wrote.
 - Run: `python -m kernel eval capture --db <db> --cases <folder outside the repository>`,
   then `python -m kernel eval run --db <db> --cases <same folder> --candidate <model>`.
 - Preconditions: refused 03:55 to 05:05 PT. About 85 to 130 membership calls: run it in the
-  day-1 evening slot or with the owner's yes for another slot. A `gemini-*` candidate is
-  metered (capped by `--spend-cap`: CLI default 15 USD, the monthly task passes 25): ask the
+  day-1 evening slot or with the owner's yes for another slot. A candidate outside the
+  membership pool (the `--candidate` help names which) is metered (capped by `--spend-cap`: CLI default 15 USD, the monthly task passes 25): ask the
   owner first and pass the cap they approve.
 - Writes: frozen cases in the folder, `llm_call` rows and one `model_eval` verdict row per
   purpose.
