@@ -15,6 +15,7 @@ pre-earnings brief carries.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import sqlite3
 from collections.abc import Sequence
@@ -66,12 +67,16 @@ def sync_market(
     return done + [market.sync(store, t, source, today=today, peer=True) for t in others]
 
 
-def peers(ticker: str) -> list[str]:
-    loaded = cast(
+@functools.cache  # a packaged file: read once per process
+def _peer_file() -> dict[str, object]:
+    return cast(
         dict[str, object],
         json.loads(resources.files("kernel").joinpath("peers.json").read_text("utf-8")),
     )
-    found = loaded.get(ticker.upper())
+
+
+def peers(ticker: str) -> list[str]:
+    found = _peer_file().get(ticker.upper())
     return [str(p) for p in cast(list[object], found)] if isinstance(found, list) else []
 
 

@@ -1723,7 +1723,10 @@ def _why(record: object) -> str:
         f"<span class='k-label'>{escape(str(rec.get('confidence', '')))} confidence</span>"
     )
     if "withheld" in rec:
-        return head + f"<br><small class='k-label'>Withheld: {escape(_failures(rec['withheld']))}</small>"
+        return (
+            head
+            + f"<br><small class='k-label'>Withheld: {escape(_failures(rec['withheld']))}</small>"
+        )
     texts = (("anchor", "Anchor"), ("counter_argument", "Against"), ("observable", "Watch"))
     return head + "".join(
         f"<br><small><b>{label}:</b> {_cites(str(rec.get(k, '')))}</small>" for k, label in texts

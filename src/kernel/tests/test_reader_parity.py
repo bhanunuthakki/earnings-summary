@@ -235,17 +235,19 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
 ) -> None:
     from urllib.parse import urlencode
 
-    from kernel.tests.test_dcf_edges import _answer, _record, _revenue_cite
+    from kernel.tests.test_dcf_edges import assumption_answer, assumption_record, revenue_cite
 
     store = KernelStore.open(db)
     seedable(store, "ACME", 1, 2_400e6)
     dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
     store.commit()
-    cite = _revenue_cite(store)
+    cite = revenue_cite(store)
     store.close()
     answers = [
-        _answer(cite, tax_rate=0.9, reasoning="Margins reach 30% by the terminal year."),
-        _answer(cite, consensus_comparison="", assumption_records=[_record("beta", cite)]),
+        assumption_answer(cite, tax_rate=0.9, reasoning="Margins reach 30% by the terminal year."),
+        assumption_answer(
+            cite, consensus_comparison="", assumption_records=[assumption_record("beta", cite)]
+        ),
     ]
 
     def fake(prompt: str) -> llm.Completion:
@@ -270,7 +272,9 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
         form = urlencode({"action": "save", "proposal": reviewed}).encode()
         assert _call(base + "/dcf/ACME/assume", form, base)[0] == 303
         kept = json.loads(_runs(db)[-1]["detail_json"])["source"]["assumption_pass"]
-        assert kept["prose"]["narrative"].startswith("Revenue was") and "reasoning" in kept["withheld"]
+        assert (
+            kept["prose"]["narrative"].startswith("Revenue was") and "reasoning" in kept["withheld"]
+        )
         assert kept["why"]["exit_multiple"]["anchor_class"] == "reported_fact"
         assert _call(base + "/dcf/ACME/assume", form, base)[0] == 400  # the run moved on
         status, body, _ = _call(base + "/dcf/ACME/assume", b"x=1", base)

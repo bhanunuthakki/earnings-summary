@@ -17,6 +17,7 @@ directory. Every reader of thesis files defaults to ``DEFAULT_ROOT``, so one var
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -325,6 +326,7 @@ class Verdict:
         return [fact_id for *_, fact_id in self.quarters]
 
 
+@functools.cache  # a packaged file: read once per process; callers only read it
 def rule_map() -> dict[str, dict[str, dict[str, str]]]:
     text = resources.files("kernel").joinpath("thesis_rules.json").read_text("utf-8")
     loaded = cast(dict[str, Any], json.loads(text))

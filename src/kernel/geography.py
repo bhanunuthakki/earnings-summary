@@ -128,7 +128,9 @@ def _total(points: Sequence[dict[str, Any]], end: str) -> float | None:
 
 def _latest_fit(points: Sequence[dict[str, Any]]) -> tuple[dict[str, float], str | None]:
     end = max(p["end"] for p in points if p["member"])
-    values = {segments.label(p["member"]): p["value"] for p in points if p["end"] == end and p["member"]}
+    values = {
+        segments.label(p["member"]): p["value"] for p in points if p["end"] == end and p["member"]
+    }
     return fit(values, _total(points, end))
 
 

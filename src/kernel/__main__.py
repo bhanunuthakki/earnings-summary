@@ -496,7 +496,10 @@ def _command(argv: list[str] | None) -> int:
         store = KernelStore.open(args.db)
         try:
             if args.verb == "add" and args.kind == "intent":
-                values = {"target_weight_pct": args.target_weight_pct, "conviction": args.conviction}
+                values = {
+                    "target_weight_pct": args.target_weight_pct,
+                    "conviction": args.conviction,
+                }
                 made_ids = journal.intent(
                     store, ticker=args.ticker or "", values=values, body=args.body,
                     author=args.author,

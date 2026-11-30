@@ -340,7 +340,8 @@ def test_fiscal_year_end_month_of_a_52_53_week_year(tmp_path: Path) -> None:
     store.close()
 
 
-ANNUAL = [  # a 10-K: the year by segment and by area, and consolidated revenue
+# a 10-K: the year by segment and by area, and consolidated revenue
+ANNUAL: list[tuple[str, str, str, dict[str, str], float]] = [
     _seg("2025-01-01", "2025-12-31", "Alpha", 460 * M),
     _seg("2025-01-01", "2025-12-31", "Beta", 230 * M),
     ("Revenues", "2025-01-01", "2025-12-31", {GEO: "country:US"}, 500 * M),
@@ -375,10 +376,13 @@ def test_segments_and_geography_share_one_instance_in_either_order(
         assert got.document_id is not None
         return got.document_id
 
+    def fetched(url: str) -> bytes:
+        return content
+
     issuer = store.issuer_id("OMNI") or 0
     if first == "sync":
         store.commit()
-        assert geography.sync(store, ["OMNI"], get=lambda _: content)["facts"] == 2
+        assert geography.sync(store, ["OMNI"], get=fetched)["facts"] == 2
         store.begin()
     elif first == "extract":
         extract.document(store, keep())

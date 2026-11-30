@@ -812,7 +812,9 @@ def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted
             captured_at=str(doc["fetched_at"]), accession=doc["accession"],
         ))  # fmt: skip
     if not store.document_has_content(document_id, geography.EXTRACTOR):
-        areas = geography.rows(geography.parse(content), issuer_id=issuer_id, document_id=document_id)
+        areas = geography.rows(
+            geography.parse(content), issuer_id=issuer_id, document_id=document_id
+        )
         added += store.insert_rows("facts", areas)
     derived = segments.derive(store, issuer_id)
     segments.record_breaks(store, issuer_id)

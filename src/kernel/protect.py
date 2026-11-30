@@ -276,7 +276,9 @@ def restore(source: Path, target: Path, *, owner_to: Path | None = None) -> dict
     archive = source.with_suffix(OWNER_SUFFIX)
     wanted = cast(dict[str, str], manifest.get("owner_files") or {})
     held = _owner_hashes(archive) if archive.is_file() else {}
-    problems += [f"owner file differs or is missing: {n}" for n, h in wanted.items() if held.get(n) != h]
+    problems += [
+        f"owner file differs or is missing: {n}" for n, h in wanted.items() if held.get(n) != h
+    ]
     done: dict[str, Any] = {"restored": str(target), "counts": counts}
     if owner_to is not None and wanted and not problems:
         with tarfile.open(archive) as tar:

@@ -323,9 +323,10 @@ def test_backup_keeps_the_owner_files_and_restores_them_only_when_asked(tmp_path
         protect.restore(backup, tmp_path / "r3.db", owner_to=out)
     backup.with_suffix(protect.OWNER_SUFFIX).unlink()  # a lost owner archive fails the check
     lost = protect.restore(backup, tmp_path / "r4.db", owner_to=tmp_path / "o2")
-    assert not lost["ok"] and "owner file differs or is missing: data/tax_profile.json" in lost[
-        "problems"
-    ]
+    assert (
+        not lost["ok"]
+        and "owner file differs or is missing: data/tax_profile.json" in lost["problems"]
+    )
     assert not (tmp_path / "o2").exists()
     assert protect.prune(folder, 1) == []
 
@@ -338,7 +339,13 @@ def test_cli_backup_keep_and_drill(tmp_path: Path) -> None:
     argv = ["backup", "--db", str(db), "--to", str(folder), "--keep", "1", "--root", str(holdings)]
     assert cli.main(argv) == 0
     assert len(protect.backups(folder)) == 1
-    restored = ["restore", "--from", str(protect.backups(folder)[0]), "--db", str(tmp_path / "r.db")]
+    restored = [
+        "restore",
+        "--from",
+        str(protect.backups(folder)[0]),
+        "--db",
+        str(tmp_path / "r.db"),
+    ]
     assert cli.main([*restored, "--owner-to", str(tmp_path / "o")]) == 0
     assert (tmp_path / "o" / "thesis" / "ZZTA.json").is_file()
     scratch = tmp_path / "s"
