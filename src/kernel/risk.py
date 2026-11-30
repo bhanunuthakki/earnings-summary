@@ -1370,7 +1370,9 @@ def _band(value: float, bands: Sequence[tuple[float, float]], floor: float, le: 
 def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
     """How the name would sit in the book: marginal Sharpe, diversification, factor fit and
     sector fit, each a band multiplier around 1.0; a factor without inputs is a neutral 1.0
-    and marks the read partial. A held name is scored against the book without itself."""
+    and marks the read partial. A held name is scored against the book without itself.
+    Legacy's target factors read a positioning intent that was never set (its form is retired)
+    and its ETF-overlap factor had no caller, so both were always neutral and are not scored."""
     ticker = ticker.upper()
     held = portfolio.book(store, on)
     weights = {t: float(r["value"]) for t, r in held["weights"].items() if t != ticker}

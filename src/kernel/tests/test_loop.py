@@ -338,10 +338,10 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
 def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Risk sync, the book_cma.json export, decision drafts, decision-to-trade links and
-    prediction grades (legacy daily timers) run once per local date. An unreachable tracker, a grade pass in a protected window and a failing
+    """Risk sync, the book_cma.json export, decision drafts, decision-to-trade links,
+    prediction grades and position entries (legacy daily timers) run once per local date. An unreachable tracker, a grade pass in a protected window and a failing
     duty run again on the next pass; a finished duty waits for the next day."""
-    from kernel import drafts, executions, portfolio, predictions, risk
+    from kernel import drafts, executions, lifecycle, portfolio, predictions, risk
 
     store = KernelStore.create(tmp_path / "k.db")
     store.ensure_issuer("ACME", list_type="portfolio")
@@ -365,6 +365,10 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
         ok = tracker_up["up"]
         return {"status": "ok", "followed": 1} if ok else {"status": "tracker_unavailable"}
 
+    def positioned(store: KernelStore, base: str | None, today: dt.date) -> dict[str, Any]:
+        calls.append("positions")
+        return {"status": "ok" if tracker_up["up"] else "tracker_unavailable"}
+
     def simulated(store: KernelStore, *, on: str) -> dict[str, Any]:
         calls.append(f"cma:{on}")
         return {"schema_version": 1, "as_of": on}
@@ -377,6 +381,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     monkeypatch.setattr(portfolio, "save_vol", kept)
     monkeypatch.setattr(drafts, "sync", drafted)
     monkeypatch.setattr(executions, "sync", linked)
+    monkeypatch.setattr(lifecycle, "sync", positioned)
     graded: list[str] = []
 
     def grade(prompt: str) -> str:
@@ -405,13 +410,13 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert later["predictions"] == [{"id": made, "status": "resolved", "outcome": "met"}]
     assert len(graded) == 1
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
-        "done_earlier": ["book_cma", "drafts", "executions", "predictions", "risk"]
+        "done_earlier": ["book_cma", "drafts", "executions", "positions", "predictions", "risk"]
     }
     assert calls == [
         "risk:2026-11-30",
         "cma:2026-11-30",
         "vol",
-        *["drafts:http://127.0.0.1:8000", "executions"] * 2,
+        *["drafts:http://127.0.0.1:8000", "executions", "positions"] * 2,
     ]
 
     def broken(store: KernelStore, source: object, *, today: dt.date) -> dict[str, Any]:
@@ -423,8 +428,8 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
         ["risk", "book_cma"],
-        ["drafts", "executions", "predictions"],
-        ["book_cma", "drafts", "executions", "predictions"],  # a new day exports again
+        ["drafts", "executions", "predictions", "positions"],
+        ["book_cma", "drafts", "executions", "predictions", "positions"],  # a new day
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
