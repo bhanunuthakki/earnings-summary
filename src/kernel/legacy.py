@@ -12,7 +12,7 @@ import datetime as dt
 import json
 import re
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -184,8 +184,24 @@ WHERE fact.kpi_definition_id = ? ORDER BY fact.id
 """
 
 
+# Owner admissions of legacy KPI candidates, by ticker: who decided and when. The carry
+# admits such a candidate with reason ``owner_decision:<date>`` and one ``fact_decisions``
+# row per fact, so the admission is on record and never silent.
+OWNER_ADMITTED: dict[str, dict[str, str]] = {
+    "GOOGL": {
+        "decided_by": "owner",
+        "decided_at": "2026-11-29",
+        "rationale": "The owner admitted every legacy KPI candidate of this issuer at cutover.",
+    },
+}
+
+
 def copy_kpis(
-    store: KernelStore, legacy_db: Path, tickers: Sequence[str], root: Path
+    store: KernelStore,
+    legacy_db: Path,
+    tickers: Sequence[str],
+    root: Path,
+    owner_admitted: Mapping[str, Mapping[str, str]] = OWNER_ADMITTED,
 ) -> dict[str, dict[str, int]]:
     """Copy the KPI history of ``tickers`` (their thesis and tier-1 KPIs) as kernel facts.
 
@@ -193,7 +209,8 @@ def copy_kpis(
     its period, value, unit, currency, scale, basis, scope, dimensions, management label
     and value text, excerpt, locator, extractor and its source document. Legacy admission
     stays the admission (the current semantic context is ``admitted``); any other row is a
-    ``candidate`` with the legacy reason, and a superseded row stays ``superseded``.
+    ``candidate`` with the legacy reason, and a superseded row stays ``superseded``. For a
+    ticker in ``owner_admitted`` a candidate is admitted by that owner decision instead.
     """
     conn = open_legacy_read_only(legacy_db)
     report: dict[str, dict[str, int]] = {}
@@ -211,7 +228,10 @@ def copy_kpis(
                 )
                 if str(row["name"]).strip().lower() in wanted
             ]
-            counts = report.setdefault(ticker, {"metrics": 0, "facts": 0, "admitted": 0})
+            counts = report.setdefault(
+                ticker, {"metrics": 0, "facts": 0, "admitted": 0, "owner_admitted": 0}
+            )
+            decision = owner_admitted.get(ticker)
             issuer_id = store.ensure_issuer(ticker)
             labels: set[str] = set()
             for definition in definitions:
@@ -243,11 +263,20 @@ def copy_kpis(
                     if done is not None:
                         ids[int(row["id"])] = int(done["id"])
                         continue
-                    ids[int(row["id"])] = store.insert_one(
-                        "facts", _kpi_row(store, conn, row, issuer_id, key, ids)
-                    )
+                    fact = _kpi_row(store, conn, row, issuer_id, key, ids)
+                    admit = decision if fact["status"] == "candidate" else None
+                    legacy_reason = fact["reason_code"]
+                    if admit is not None:
+                        fact |= {
+                            "status": "admitted",
+                            "reason_code": f"owner_decision:{admit['decided_at']}",
+                        }
+                    ids[int(row["id"])] = store.insert_one("facts", fact)
                     counts["facts"] += 1
                     counts["admitted"] += _status(row)[0] == "admitted"
+                    if admit is not None:
+                        _record_admission(store, fact, ids[int(row["id"])], admit, legacy_reason)
+                        counts["owner_admitted"] += 1
     except Exception:
         if own:
             store.rollback()
@@ -257,6 +286,36 @@ def copy_kpis(
     if own:
         store.commit()
     return report
+
+
+def _record_admission(
+    store: KernelStore,
+    fact: Mapping[str, Any],
+    fact_id: int,
+    decision: Mapping[str, str],
+    legacy_reason: str | None,
+) -> None:
+    """One ``fact_decisions`` row: the owner admitted this carried candidate."""
+    store.insert_one(
+        "fact_decisions",
+        {
+            "issuer_id": fact["issuer_id"],
+            "metric_key": fact["metric_key"],
+            "period_end": fact["period_end"],
+            "period_type": fact["period_type"],
+            "action": "admit",
+            "value": fact["value"],
+            "unit": fact["unit"],
+            "rationale": decision["rationale"],
+            "status": "applied",
+            "decided_by": decision["decided_by"],
+            "decided_at": decision["decided_at"],
+            "payload_json": json.dumps(
+                {"fact_id": fact_id, "was": "candidate", "legacy_reason": legacy_reason}
+            ),
+            "legacy_ref": f"owner_admit:{fact['legacy_ref']}",
+        },
+    )
 
 
 def _status(row: sqlite3.Row) -> tuple[str, str | None]:
@@ -608,3 +667,226 @@ def copy_sweep(store: KernelStore, legacy_db: Path) -> dict[str, int]:
     if own:
         store.commit()
     return counts
+
+
+# --- items the owner keeps or discards on /review (review.py) -------------------------------
+# Each copy below runs only when the owner marks its item "keep" and presses apply. Discard
+# leaves the rows in the legacy file, which is kept for good.
+
+
+def owner_list_rows(legacy_db: Path) -> list[dict[str, Any]]:
+    """The active legacy evaluation and watchlist rows, oldest first."""
+    conn = open_legacy_read_only(legacy_db)
+    try:
+        return [
+            row
+            for row in legacy_rows(conn, "tracked_companies")
+            if row.get("list_type") in {"evaluation", "watchlist"}
+            and not row.get("archived_at")
+            and row.get("ticker")
+        ]
+    finally:
+        conn.close()
+
+
+_NOT_CARRIED = {
+    "consensus": "SELECT COUNT(*) AS n, COUNT(DISTINCT ticker) AS names, MIN(release_date) AS "
+    "first, MAX(release_date) AS last FROM earnings_surprises",
+    "peers": "SELECT COUNT(*) AS n, COUNT(DISTINCT scope_type || ':' || scope_key) AS names, "
+    "MIN(as_of_date) AS first, MAX(as_of_date) AS last FROM comp_set_metrics_daily",
+    "dcf_pre_0211": "SELECT COUNT(*) AS n, COUNT(DISTINCT ticker) AS names, MIN(valuation_date) "
+    "AS first, MAX(valuation_date) AS last FROM dcf_runs WHERE engine_version = "
+    "'legacy_pre_0211' AND is_latest = 1",
+}
+
+
+def not_carried(legacy_db: Path) -> dict[str, dict[str, Any]]:
+    """Row counts and date ranges of the legacy data no carry copies unasked. A table the
+    file lacks is left out."""
+    conn = open_legacy_read_only(legacy_db)
+    out: dict[str, dict[str, Any]] = {}
+    try:
+        for what, query in _NOT_CARRIED.items():
+            try:
+                row = conn.execute(query).fetchone()
+            except sqlite3.OperationalError:
+                continue
+            out[what] = dict(row)
+    finally:
+        conn.close()
+    return out
+
+
+def copy_consensus(store: KernelStore, legacy_db: Path) -> dict[str, int]:
+    """Legacy ``earnings_surprises`` as dated ``consensus`` series: per row, the EPS and the
+    revenue estimate at the release date, with the actual, surprise, analyst count, source
+    and legacy id. Keys ``legacy_consensus:<T>:eps_estimate`` and ``...:revenue_estimate``
+    sit apart from the kernel's own ``consensus:`` keys, so no reader takes one for the other.
+    """
+    conn = open_legacy_read_only(legacy_db)
+    rows: list[dict[str, Any]] = []
+    refs: set[str] = set()
+    try:
+        for r in legacy_rows(conn, "earnings_surprises"):
+            ticker = str(r["ticker"]).upper()
+            for measure, unit in (("eps", "per_share"), ("revenue", "amount")):
+                estimate = _number(r.get(f"{measure}_estimate"))
+                if estimate is None:
+                    continue
+                refs.add(f"earnings_surprises:{r['id']}")
+                detail = {
+                    "class": "third_party_consensus",
+                    "actual": _number(r.get(f"{measure}_actual")),
+                    "surprise_pct": _number(r.get(f"{measure}_surprise_pct")),
+                    "analysts": r.get(f"num_analysts_{measure}"),
+                    "source_url": r.get("source_url"),
+                    "fetched_at": r.get("fetched_at"),
+                    "ingested_at": r.get("ingested_at"),
+                    "source_observation_id": r.get("source_observation_id"),
+                    "legacy_ref": f"earnings_surprises:{r['id']}",
+                }
+                rows.append(
+                    {
+                        "series_key": f"legacy_consensus:{ticker}:{measure}_estimate",
+                        "ticker": ticker,
+                        "kind": "consensus",
+                        "observed_on": str(r["release_date"])[:10],
+                        "period_end": None,  # legacy kept the release date, not the quarter
+                        "value": estimate,
+                        "unit": unit,
+                        "currency": None,  # legacy did not record it
+                        "publisher": f"legacy:{r['source_name']}",
+                        "detail_json": json.dumps(detail, sort_keys=True, default=str),
+                        "captured_at": str(r.get("fetched_at") or r.get("ingested_at") or ""),
+                        "supersedes_id": None,
+                    }
+                )
+    finally:
+        conn.close()
+    ids = store.add_series(rows)
+    return {"legacy_rows": len(refs), "observations": len(rows), "series_ids": len(set(ids))}
+
+
+PEER_SCOPE = "PEERS"  # the series ticker of an industry or sector median (not one issuer)
+
+
+def copy_peers(store: KernelStore, legacy_db: Path) -> dict[str, int]:
+    """Legacy peer comps (``comp_set_metrics_daily``) as dated ``valuation`` series, one key
+    per scope, metric, statistic and method version, with member counts, coverage, flags and
+    the legacy locator. A comparable set's rows carry its issuer as ticker; industry and
+    sector rows carry ``PEERS``. The sets and their members are recorded once in a ``runs``
+    row (``carry_peer_sets``)."""
+    conn = open_legacy_read_only(legacy_db)
+    rows: list[dict[str, Any]] = []
+    try:
+        sets = {str(r["comparable_set_id"]): r for r in legacy_rows(conn, "comparable_sets")}
+        members: dict[str, list[dict[str, Any]]] = {}
+        for m in legacy_rows(conn, "comparable_set_members"):
+            members.setdefault(str(m.pop("comparable_set_id")), []).append(m)
+        for r in conn.execute("SELECT * FROM comp_set_metrics_daily ORDER BY id"):
+            scope, key, metric = str(r["scope_type"]), str(r["scope_key"]), str(r["metric"])
+            owner = sets.get(key) if scope == "comparable_set" else None
+            detail = {
+                "scope_type": scope,
+                "scope_key": key,
+                "metric": metric,
+                "stat_type": r["stat_type"],
+                "n_members": r["n_members"],
+                "n_valid": r["n_valid"],
+                "coverage_pct": r["coverage_pct"],
+                "method_version": r["method_version"],
+                "method_flags": _json(r["method_flags"]),
+                "locator": _json(r["locator"]),
+                "legacy_ref": f"comp_set_metrics_daily:{r['id']}",
+            }
+            rows.append(
+                {
+                    "series_key": f"legacy_peer:{scope}:{key}:{metric}:{r['stat_type']}"
+                    f":v{r['method_version']}",
+                    "ticker": str(owner["ticker"]).upper() if owner else PEER_SCOPE,
+                    "kind": "valuation",
+                    "observed_on": str(r["as_of_date"])[:10],
+                    "period_end": None,
+                    "value": _number(r["value"]),
+                    "unit": "ratio" if metric.endswith(("_yield_ttm", "_yoy")) else "multiple",
+                    "currency": None,
+                    "publisher": "legacy:comp_set_metrics_daily",
+                    "detail_json": json.dumps(detail, sort_keys=True, default=str),
+                    "captured_at": str(r["computed_at"]),
+                    "supersedes_id": None,
+                }
+            )
+    finally:
+        conn.close()
+    own = _own(store)
+    ids = store.add_series(rows)
+    if not any(run["status"] == "ok" for run in store.runs("carry_peer_sets")):
+        sets_detail = {k: dict(v) | {"members": members.get(k, [])} for k, v in sets.items()}
+        _record(store, "carry_peer_sets", {"comparable_sets": sets_detail})
+    if own:
+        store.commit()
+    return {"legacy_rows": len(rows), "series_ids": len(set(ids)), "comparable_sets": len(sets)}
+
+
+def copy_dcf_pre_0211(store: KernelStore, legacy_db: Path) -> dict[str, int]:
+    """The latest legacy runs of the retired ``legacy_pre_0211`` engine as dated ``valuation``
+    series (``legacy_dcf_pre_0211:<T>``): the stored value per share with the whole run row
+    and its recorded inputs. Not ``dcf`` rows: no kernel engine rebuilds them, so one never
+    stands as a name's current DCF."""
+    conn = open_legacy_read_only(legacy_db)
+    rows: list[dict[str, Any]] = []
+    try:
+        runs = conn.execute(
+            "SELECT * FROM dcf_runs WHERE engine_version = 'legacy_pre_0211' AND is_latest = 1 "
+            "ORDER BY ticker, id"
+        ).fetchall()
+        for r in runs:
+            run = dict(r)
+            for name in _DCF_JSON:
+                run[name] = _json(run.get(name))
+            inputs = [
+                dict(i)
+                for i in conn.execute(
+                    "SELECT * FROM dcf_run_inputs WHERE dcf_run_id = ? ORDER BY id", (r["id"],)
+                )
+            ]
+            ticker = str(r["ticker"]).upper()
+            detail = {"legacy_ref": f"dcf_runs:{r['id']}", "run": run, "inputs": inputs}
+            rows.append(
+                {
+                    "series_key": f"legacy_dcf_pre_0211:{ticker}",
+                    "ticker": ticker,
+                    "kind": "valuation",
+                    "observed_on": str(r["valuation_date"])[:10],
+                    "period_end": None,
+                    "value": _number(r["npv_per_share"]),
+                    "unit": "per_share",
+                    "currency": r["currency"],
+                    "publisher": "legacy:dcf_runs",
+                    "detail_json": json.dumps(detail, sort_keys=True, default=str),
+                    "captured_at": str(r["created_at"]),
+                    "supersedes_id": None,
+                }
+            )
+    finally:
+        conn.close()
+    ids = store.add_series(rows)
+    return {"legacy_runs": len(rows), "series_ids": len(set(ids))}
+
+
+_DCF_JSON = (
+    "assumption_snapshot_json",
+    "breakdown_json",
+    "provenance_json",
+    "revenue_growths_json",
+)
+
+
+def _json(text: Any) -> Any:
+    """A legacy JSON column, parsed; text that is not JSON stays text."""
+    if text in (None, ""):
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return text
