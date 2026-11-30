@@ -465,6 +465,9 @@ def _command(argv: list[str] | None) -> int:
             else _llm_writer(
                 store, allow_api_key=args.allow_api_key, purpose="transcript_qa_judgment"
             ),
+            kpi_writer=None  # membership only: metered spend is not approved for it
+            if args.no_llm
+            else _llm_writer(store, purpose="call_kpis"),
             risk_source=None if args.no_sec else market.Yahoo(),
             grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,

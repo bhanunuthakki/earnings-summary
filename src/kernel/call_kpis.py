@@ -7,7 +7,8 @@ a figure only when its quote is an exact substring of the cited passage and its 
 rule in ``directives/llm_calls.md``. An admitted figure is a fact for the transcript's
 quarter with the speaker, passage and quote. The model labels it ``reported`` (a figure
 stated for the quarter) or ``management_claim`` (a bound or an approximation: "over",
-"about"). A rerun on the same transcript text and prompt reuses the stored run.
+"about"). A transcript read once (same prompt version and KPI set) is never sent again;
+the loop runs this after each transcript fetch (``loop._pass``).
 """
 
 from __future__ import annotations
@@ -116,11 +117,23 @@ def parse(text: str) -> list[dict[str, Any]]:
 def extract(
     store: KernelStore, ticker: str, document: Any, writer: Writer, *, model: str | None
 ) -> dict[str, Any]:
-    """The configured KPIs from one transcript. Idempotent on its turns and the prompt."""
+    """The configured KPIs from one transcript, once per transcript, prompt version and KPI
+    set: a transcript already read is never sent again."""
     issuer_id = int(document["issuer_id"])
     end = str(document["period_end"])[:10]
     wanted = specs(ticker)
-    head = {"ticker": ticker, "period_end": end, "document_id": int(document["id"])}
+    metrics = sorted(str(s["metric"]) for s in wanted)
+    head = {"ticker": ticker, "period_end": end, "document_id": int(document["id"]),
+            "prompt": PROMPT_VERSION, "metrics": metrics}  # fmt: skip
+    if any(
+        {
+            k: json.loads(r["detail_json"] or "{}").get(k)
+            for k in ("document_id", "prompt", "metrics")
+        }
+        == {k: head[k] for k in ("document_id", "prompt", "metrics")}
+        for r in store.runs(JOB)
+    ):
+        return head | {"status": "reused"}
     texts = [
         p
         for p in passages.document(store, int(document["id"]))
@@ -131,10 +144,6 @@ def extract(
     asked = prompt(ticker, end, wanted, texts)
     key = artifacts.input_hash([PROMPT_VERSION, ticker, end, asked])
     head |= {"input_sha256": key}
-    if any(
-        json.loads(r["detail_json"] or "{}").get("input_sha256") == key for r in store.runs(JOB)
-    ):
-        return head | {"status": "reused"}
     returned = parse(writer(asked))
     by_id = {p.passage_id: p for p in texts}
     admitted: dict[str, dict[str, Any]] = {}
@@ -203,7 +212,13 @@ def extract(
 
 
 def run(
-    store: KernelStore, ticker: str, writer: Writer, *, quarters: int = 8, model: str | None
+    store: KernelStore,
+    ticker: str,
+    writer: Writer,
+    *,
+    quarters: int = 8,
+    model: str | None,
+    now: Callable[[], dt.datetime] = dt.datetime.now,
 ) -> list[dict[str, Any]]:
     """Each of the last ``quarters`` call transcripts; a failed call is recorded and skipped."""
     issuer_id = store.issuer_id(ticker)
@@ -211,7 +226,7 @@ def run(
         return [{"ticker": ticker, "status": "no_call_kpis"}]
     done: list[dict[str, Any]] = []
     for doc in transcripts(store, issuer_id, quarters):
-        if loop.protected(dt.datetime.now()):  # the protected windows, checked before each call
+        if loop.protected(now()):  # the protected windows, checked before each call
             done.append({"ticker": ticker, "period_end": str(doc["period_end"])[:10],
                          "status": "protected_window"})  # fmt: skip
             continue

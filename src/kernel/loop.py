@@ -7,7 +7,8 @@ One run, for every portfolio issuer:
    SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts), ``transcripts.sync``
    (the call transcript of each quarter with a release: issuer feed or page, else an
    aggregator page), ``insiders.sync`` (SEC Form 4), ``sweep.score_tone`` (one LLM tone
-   score per call on file not yet scored, with the tone writer) and ``sweep.run`` (disclosure changes).
+   score per call on file not yet scored, with the tone writer), ``call_kpis.run`` (one LLM call per
+   call transcript not yet read, for issuers with call-only KPIs) and ``sweep.run`` (disclosure changes).
    Once a local day each (``daily``): ``risk.sync`` (closes, macro series, ETF P/E; legacy
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
@@ -382,6 +383,7 @@ def run_once(
     sec: bool = True,
     tracker: str | None = None,
     tone_writer: Writer | None = None,
+    kpi_writer: Writer | None = None,
     root: Path = thesis.DEFAULT_ROOT,
     risk_source: market.Source | None = None,
     grade_writer: Callable[[str], str] | None = None,
@@ -402,6 +404,7 @@ def run_once(
         "transcripts": {},
         "insiders": {},
         "tone": {},
+        "call_kpis": {},
         "sweep": {},
         "sec": {},
         "filings": {},
@@ -411,7 +414,7 @@ def run_once(
     }
     try:
         _pass(store, detail, since=since, writer=writer, model=model, now=now, sec=sec,
-              tone_writer=tone_writer, root=root)  # fmt: skip
+              tone_writer=tone_writer, kpi_writer=kpi_writer, root=root)  # fmt: skip
         detail["daily"] = daily(
             store,
             now=now,
@@ -521,7 +524,10 @@ def _pass(
     sec: bool,
     tone_writer: Writer | None,
     root: Path,
+    kpi_writer: Writer | None = None,
 ) -> None:
+    from kernel import call_kpis  # it reads ``protected`` from this module
+
     names = covered(store, root)
     if sec:  # network sources: prices and consensus before readouts price their section
         with store.autocommit():
@@ -536,6 +542,15 @@ def _pass(
                 detail["tone"][ticker] = sweep.score_tone(
                     store, ticker, lambda asked, t=ticker, w=tone_writer: w(asked, t)
                 )
+            if kpi_writer is not None and call_kpis.specs(ticker):  # call-only KPIs, once each
+                read = call_kpis.run(  # checks the protected windows before each call
+                    store,
+                    ticker,
+                    lambda asked, t=ticker, w=kpi_writer: w(asked, t),
+                    model="purpose:call_kpis",
+                    now=now,
+                )
+                detail["call_kpis"][ticker] = [r for r in read if r["status"] != "reused"]
             with store.autocommit():  # it may fetch annual reports; its alerts are idempotent
                 try:
                     detail["sweep"][ticker] = sweep.run(store, ticker, root)

@@ -6,10 +6,11 @@ import datetime as dt
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from kernel import call_kpis, facts, loop
+from kernel import call_kpis, facts, loop, sweep, valuation
 from kernel.store import KernelStore
 
 SAID = "We continue to see a subscription net retention rate of over 121% this quarter."
@@ -20,6 +21,8 @@ SPEC = {
          "unit": "percent", "terms": ["retention"], "ask": "the subscription NRR, in percent"}
     ]
 }  # fmt: skip
+
+PROTECTED = loop.protected
 
 
 def _never(now: dt.datetime) -> bool:
@@ -111,3 +114,44 @@ def test_a_transcript_without_the_kpi_terms_costs_no_call(store: KernelStore) ->
         ]
     finally:
         SPEC["ACME"][0]["terms"] = ["retention"]
+
+
+def _only_acme(store: KernelStore, root: Path) -> list[str]:
+    return ["ACME"]
+
+
+def _nothing(*args: object, **kwargs: object) -> dict[str, Any]:
+    return {}
+
+
+def _none(*args: object, **kwargs: object) -> list[Any]:
+    return []
+
+
+def test_the_loop_reads_each_new_transcript_once_outside_the_protected_windows(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each pass reads only transcripts not yet read; a protected window defers the call."""
+    monkeypatch.setattr(loop, "protected", PROTECTED)
+    monkeypatch.setattr(loop, "covered", _only_acme)
+    monkeypatch.setattr(loop, "acquire_issuer", _nothing)
+    monkeypatch.setattr(valuation, "sync_market", _none)
+    monkeypatch.setattr(sweep, "run", _nothing)
+    calls: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        calls.append(ticker)
+        return "[]"
+
+    def run(at: dt.datetime) -> dict[str, Any]:
+        return loop.run_once(
+            store, tmp_path / "k.db", since="2026-06-30", writer=None, model=None,
+            now=lambda: at, kpi_writer=writer, root=tmp_path,
+        )  # fmt: skip
+
+    early = run(dt.datetime(2026, 11, 30, 4, 30))  # the morning pipeline window
+    assert early["call_kpis"]["ACME"][0]["status"] == "protected_window" and calls == []
+    later = run(dt.datetime(2026, 11, 30, 9, 20))
+    assert later["call_kpis"]["ACME"][0]["status"] == "extracted" and calls == ["ACME"]
+    assert run(dt.datetime(2026, 11, 30, 13, 20))["call_kpis"]["ACME"] == []  # read already
+    assert calls == ["ACME"]
