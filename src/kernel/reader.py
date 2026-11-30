@@ -3112,7 +3112,7 @@ def import_workbook(store: KernelStore, ticker: str, filename: str, data: bytes)
     from openpyxl import load_workbook
 
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:80] or "upload.xlsx"
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / safe
         path.write_bytes(data)
         try:
