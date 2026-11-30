@@ -36,6 +36,7 @@ from kernel import (
     extract,
     facts,
     insiders,
+    issuers,
     passages,
     portfolio,
     roster,
@@ -364,6 +365,7 @@ def run_once(
     sec: bool = True,
     tracker: str | None = None,
     tone_writer: Writer | None = None,
+    root: Path = thesis.DEFAULT_ROOT,
 ) -> dict[str, Any]:
     """One loop pass. Each step commits on its own, so a failure keeps earlier work."""
     started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
@@ -386,10 +388,11 @@ def run_once(
         "prebriefs": [],
         "commitments": [],
     }
+    names = covered(store, root)
     if sec:  # network sources: prices and consensus before readouts price their section
-        synced = valuation.sync_market(store, store.portfolio_tickers(), now().date())
+        synced = valuation.sync_market(store, names, now().date())
         detail["market"] = {s.ticker: s.status for s in synced if s.status != "ok"} or "ok"
-    for ticker in store.portfolio_tickers():
+    for ticker in names:
         if sec:
             store.begin()
             got = acquire.sec_sync(store, ticker=ticker, period_end=since)
@@ -513,12 +516,33 @@ def prebrief_step(
         return asdict(prebrief.BriefResult(ticker, "failed", reason=reason))
 
 
-def coverage(store: KernelStore, *, since: str) -> list[dict[str, Any]]:
-    """Per portfolio issuer and period: sources, readout, and hours from source to readout."""
+def covered(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[str]:
+    """Holdings, then kernel evaluation-list names with a thesis file: the names the loop
+    reads. A thesis file alone does not add a name (an owner decision is pending)."""
+    held = store.portfolio_tickers()
+    watched = {
+        str(row["ticker"])
+        for row in store.owner_list("evaluation")
+        if (root / f"{issuers.thesis_file(str(row['ticker']))}.json").is_file()
+    }
+    return held + sorted(watched - set(held))
+
+
+def uncovered(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[str]:
+    """Names with a readout that the loop no longer reads (a sale, or a tracker gap)."""
+    return sorted(set(store.artifact_tickers(KIND)) - set(covered(store, root)))
+
+
+def coverage(
+    store: KernelStore, *, since: str, root: Path = thesis.DEFAULT_ROOT
+) -> list[dict[str, Any]]:
+    """Per covered issuer and period: sources, readout, and hours from source to readout."""
     out: list[dict[str, Any]] = []
-    for ticker in store.portfolio_tickers():
+    for ticker in covered(store, root):
         issuer_id = store.issuer_id(ticker)
-        assert issuer_id is not None
+        if issuer_id is None:  # an evaluation-list name the loop has not reached yet
+            out.append({"ticker": ticker, "period_end": None, "status": "no_source_yet"})
+            continue
         readouts: dict[str, Any] = {}  # the first readout per period
         for artifact in store.artifacts_for(issuer_id, KIND):
             readouts.setdefault(str(artifact["period_end"])[:10], artifact)
