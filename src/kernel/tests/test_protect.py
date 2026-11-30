@@ -55,10 +55,31 @@ def test_migrations_bring_version_one_to_the_new_schema(tmp_path: Path) -> None:
     _version_one(old)
     with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
         KernelStore.open(old)
-    assert kernel_store.migrate(old) == [2, 3, 4, 5]
+    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6]
     assert _columns(old) == _columns(fresh)
     KernelStore.open(old).close()
     assert kernel_store.migrate(old) == []
+
+
+def test_v6_keeps_stored_closes_and_adds_dividend_columns(tmp_path: Path) -> None:
+    """A version 5 file with closes moves to v6 through ``kernel migrate``: the closes stay,
+    the new columns are empty until the next price sync backfills them."""
+    db = tmp_path / "k.db"
+    KernelStore.create(db).close()
+    conn = sqlite3.connect(db)
+    conn.executescript(kernel_store.MIGRATIONS[5] + ";\nPRAGMA user_version = 5;")  # v5 series
+    conn.execute(
+        "INSERT INTO series (series_key, ticker, kind, observed_on, value, publisher, captured_at)"
+        " VALUES ('price:AAA', 'AAA', 'price', '2026-11-27', 10.0, 'yahoo_finance', 't')"
+    )
+    conn.commit()
+    conn.close()
+    assert "dividend" not in dict(_columns(db)["series"])
+    assert cli.main(["migrate", "--db", str(db), "--backup-to", str(tmp_path / "b")]) == 0
+    store = KernelStore.open(db)
+    row = store.series("price:AAA")[0]
+    assert (row["value"], row["dividend"], row["adj_close"]) == (10.0, None, None)
+    store.close()
 
 
 def test_unknown_version_is_refused_and_the_loop_says_so(

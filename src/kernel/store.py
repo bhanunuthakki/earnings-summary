@@ -34,6 +34,8 @@ def _schema_statements(table: str) -> list[str]:
     return [s for s in _statements(_schema_sql()) if any(w in s for w in words)]
 
 
+_V6_SERIES_COLUMNS = "    dividend REAL,\n    adj_close REAL,\n"  # v5 lacked them
+
 # ``schema.sql`` creates the latest version. ``MIGRATIONS[n]`` moves a version n-1 file to
 # version n; they run in order, in one transaction, after a backup (``kernel migrate``).
 MIGRATIONS: dict[int, str] = {
@@ -64,7 +66,13 @@ MIGRATIONS: dict[int, str] = {
     """,
     # v5: `series` becomes the dated home of prices, consensus, FX, weights, valuation and DCF
     # runs. The v4 table was never written, so it is replaced, not copied.
-    5: "DROP TABLE series;\n" + "\n".join(_schema_statements("series")),
+    5: "DROP TABLE series;\n"
+    + "\n".join(_schema_statements("series")).replace(_V6_SERIES_COLUMNS, ""),
+    # v6: a daily close carries its ex-dividend amount and the publisher's adjusted close.
+    6: """
+        ALTER TABLE series ADD COLUMN dividend REAL;
+        ALTER TABLE series ADD COLUMN adj_close REAL;
+    """,
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 

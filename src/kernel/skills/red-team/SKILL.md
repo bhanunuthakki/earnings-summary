@@ -38,8 +38,12 @@ Write three attacks, one for each entry in `lenses`:
 
 - `factor_block`: names in `moved_together`, or names that share one driver, held as if they
   were separate bets. Say which names and why they are one bet.
-- `style_drift`: where the book's weights depart from `stated_strategy`. Judge it in words;
-  the evidence has no factor betas.
+- `style_drift`: the loading in `style_loadings` most inconsistent with `stated_strategy`,
+  and the unintended bet the book runs as a result (for example a value tilt hiding as GARP,
+  or momentum chasing beyond the stated sleeve). Each leg's `book_beta` is the book's beta to
+  its ETF spread on dividend-adjusted daily returns; state it only with the leg's `[s:id]`
+  cite, and name its `top` contributors in words. When `available` is false, say the betas are
+  missing and judge from the weights alone.
 - `human_capital`: the owner's income already depends on `owner_income_factor`, and the names
   in `income_linked` add to that exposure. Say what that means for sizing.
 

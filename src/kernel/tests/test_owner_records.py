@@ -125,24 +125,47 @@ def test_tenets_supersede_distill_approve_revert(store: KernelStore) -> None:
     assert [t["tenet"] for t in tenets.anchor(store)] == ["Size up after one confirming print"]
 
 
-def test_tenets_import_legacy(store: KernelStore, legacy: Path) -> None:
+def test_tenets_import_legacy_copies_only_current(store: KernelStore, tmp_path: Path) -> None:
+    """Owner decision 2026-11-29: the 6 current legacy tenets arrive current; the 5
+    superseded ones (and any rejected one) are not copied."""
+    legacy = tmp_path / "tenets_legacy.db"
+    conn = sqlite3.connect(legacy)
+    conn.execute(LEGACY.split(";")[0])
+
+    def note(n: int, kind: str, body: str, status: str, by: str, day: str) -> tuple[Any, ...]:
+        scope = f"tenet:t{n}" if kind == "tenet" else None
+        return (n, scope, kind, body, "[1, 99]", None, day, None, status, by, day, None)
+
+    rows = [
+        note(n, "tenet", f"old belief {n}", "superseded", "derived", "2026-05-01")
+        for n in range(1, 6)
+    ]
+    rows += [
+        note(n, "tenet", f"belief {n}", "current", "owner", "2026-07-01") for n in range(6, 12)
+    ]
+    rows += [
+        note(12, "tenet", "Ignore FX", "rejected", "derived", "2026-03-01"),
+        note(13, "summary", "Not a tenet", "current", "derived", "2026-03-01"),
+    ]
+    conn.executemany("INSERT INTO insight_notes VALUES (" + ",".join("?" * 12) + ")", rows)
+    conn.commit()
+    conn.close()
     store.insert_one(
         "journal",
         {"kind": "musing", "body": "old note", "created_at": "2025-12-01", "status": "open"}
         | {"author": "owner", "legacy_ref": "analyst_notes:1"},
     )
     store.commit()
-    assert tenets.import_legacy(store, legacy) == {"tenets": 3}
+    assert tenets.import_legacy(store, legacy) == {"tenets": 6}
     assert tenets.import_legacy(store, legacy) == {"tenets": 0}
-    rows = {r["legacy_ref"]: r for r in store.journal() if r["kind"] == "tenet"}
-    current = rows["insight_notes:2"]
-    assert (current["status"], current["ref_id"]) == ("open", rows["insight_notes:1"]["id"])
-    assert json.loads(current["detail_json"])["sources"] == [1]
-    assert json.loads(rows["insight_notes:1"]["detail_json"])["sources"] == [1]  # 99 unknown
-    assert (rows["insight_notes:3"]["status"], rows["insight_notes:3"]["author"]) == (
-        "archived",
-        "agent",
+    copied = [r for r in store.journal() if r["kind"] == "tenet"]
+    assert sorted(r["legacy_ref"] for r in copied) == sorted(
+        f"insight_notes:{n}" for n in range(6, 12)
     )
+    assert {(r["status"], r["author"], r["ref_id"]) for r in copied} == {("open", "owner", None)}
+    assert len(tenets.rows(store)) == 6 and not tenets.rows(store, "proposed")
+    assert json.loads(copied[0]["detail_json"])["sources"] == [1]  # 99 is unknown
+    assert [t["tenet"] for t in tenets.anchor(store)] == [f"belief {n}" for n in range(6, 12)]
 
 
 # --------------------------------------------------------------------------- predictions

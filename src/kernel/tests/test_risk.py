@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from kernel import portfolio, reader, risk
+from kernel import market, portfolio, reader, risk
 from kernel.store import KernelStore
 
 ON = "2026-11-27"
@@ -269,7 +269,10 @@ def test_sync_backfills_and_risk_page_renders(store: KernelStore, tmp_path: Path
             return {}
 
         def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
-            return [(d, 100.0 + i) for i, d in enumerate(_days(start, 5))]
+            return [(b.day, b.close) for b in self.bars(ticker, start)]
+
+        def bars(self, ticker: str, start: str) -> list[market.Bar]:
+            return [market.Bar(d, 100.0 + dt.date.fromisoformat(d).day) for d in _days(start, 5)]
 
         def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
             return {}
@@ -292,7 +295,8 @@ def test_sync_backfills_and_risk_page_renders(store: KernelStore, tmp_path: Path
         fred=lambda c, s: [],
         info=lambda t: {"trailingPE": 20.0, "yield": 0.04},
     )
-    assert again["rows"] == 14 * 4 and len(store.series("price:AAA")) == 9  # only new days
+    # 17 names (book, benchmarks, style ETFs) x 4 new days; the re-read last day is unchanged
+    assert again["rows"] == 17 * 4 and len(store.series("price:AAA")) == 9
     mos = risk.margin_of_safety(store, portfolio.book(store, ON)["weights"], "2026-11-29")
     spy = next(r for r in mos["passive"] if r["ticker"] == "SPY")
     assert spy["ey_pct"] == pytest.approx(5.0) and spy["erp_pct"] == pytest.approx(0.6)
