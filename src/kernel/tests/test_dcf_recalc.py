@@ -44,6 +44,11 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
         {**synthetic.FCFF, "terminal_basis": "EV/Sales", "wacc_override": 0.09},
         {"consensus_years": 1, "terminal_basis": "EV/FCF", "wacc_override": 0.1},
     ),
+    (  # a US depositary share of a foreign reporter: ADR ratio and FX are live cells
+        "fcff",
+        {**synthetic.FCFF, "adr_ratio": 2.0, "fx_to_usd": 0.15, "price": 9.0},
+        {"adr_ratio": 1.0, "fx_to_usd": 0.16, "price": 4.5, "exit_multiple": 10.0},
+    ),
     ("onon_economic_fcff", synthetic.ONON, {"wacc": 0.11, "base_growth_1": 0.2}),
     ("meli_sotp", synthetic.MELI, {"derive_capm": 1, "op_exit_ebitda_mult": 12.0}),
     ("platform_fcfe", synthetic.PLATFORM, {"derive_ke_capm": 1, "gpm_term": 0.55}),

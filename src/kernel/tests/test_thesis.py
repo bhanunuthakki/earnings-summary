@@ -540,3 +540,19 @@ def test_soft_yoy_pp_over_a_level_is_judged_and_over_a_ratio_is_not(
     assert verdicts["ratio_up"].reason.startswith("not_ported")
     assert "yoy_pp(ttm_ratio)" in verdicts["ratio_up"].reason
     assert verdicts["unknown_kpi"].reason == "not_reported: no kernel metric for no such kpi"
+
+
+def test_the_holdings_folder_comes_from_kernel_thesis_root(tmp_path: Path) -> None:
+    """The wrappers set ``KERNEL_THESIS_ROOT``; every module's default root follows it."""
+    import os
+    import subprocess
+    import sys
+
+    (tmp_path / "ZZZZ.json").write_text(json.dumps({"break_rules": []}))
+    probe = "from kernel import loop, thesis; print(thesis.DEFAULT_ROOT, thesis.get('ZZZZ') is not None)"
+    src = str(Path(thesis.__file__).parents[1])
+    env = {**os.environ, "KERNEL_THESIS_ROOT": str(tmp_path), "PYTHONPATH": src}
+    out = subprocess.run(
+        [sys.executable, "-c", probe], env=env, capture_output=True, text=True, check=True
+    ).stdout.split()
+    assert out == [str(tmp_path), "True"]

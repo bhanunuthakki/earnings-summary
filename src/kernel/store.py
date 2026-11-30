@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -81,10 +82,19 @@ class SchemaVersionError(RuntimeError):
     """The file's schema version is not the one this code runs."""
 
 
+BUSY_SECONDS = 30.0  # the loop, the reader and a CLI command may write the same file
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
+    conn = sqlite3.connect(path.resolve().as_uri(), uri=True, timeout=BUSY_SECONDS)
     conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {int(BUSY_SECONDS * 1000)}")
     return conn
+
+
+def _live(conn: sqlite3.Connection) -> None:
+    """Write-ahead logging, so readers never wait for the loop's writes (kept in the file)."""
+    conn.execute("PRAGMA journal_mode = WAL")
 
 
 def file_version(path: Path) -> int:
@@ -151,13 +161,15 @@ class KernelStore:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.commit()
+        _live(conn)
         return cls(conn, path)
 
     @classmethod
     def open(cls, path: Path, *, any_version: bool = False) -> KernelStore:
         """Open a file at exactly this code's schema version; any other version is refused.
 
-        ``any_version`` is for backup and restore only, which copy a file as it is.
+        ``any_version`` is for backup and restore only, which copy a file as it is (and leave
+        its journal mode alone, so a backup's bytes never change).
         """
         if not path.exists():
             raise FileNotFoundError(f"kernel database not found: {path}")
@@ -174,6 +186,8 @@ class KernelStore:
                 f"kernel schema version {version}, this code runs {SCHEMA_VERSION}: {hint}"
             )
         conn.execute("PRAGMA foreign_keys = ON")
+        if not any_version:
+            _live(conn)
         return cls(conn, path)
 
     @property
@@ -181,25 +195,32 @@ class KernelStore:
         return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
 
     def backup_to(self, target: Path) -> None:
-        """A consistent copy through the SQLite backup API (safe while others read)."""
+        """A consistent copy through the SQLite backup API (safe while others write). The copy
+        is one self-contained file: rollback journal, no ``-wal`` beside it."""
         out = sqlite3.connect(target.resolve().as_uri(), uri=True)
         try:
             self.conn.backup(out)
+            out.execute("PRAGMA journal_mode = DELETE")
         finally:
             out.close()
 
     def counts(self) -> dict[str, int]:
-        """Row counts of the tables a restore must reproduce."""
-        tables = (
-            "issuers",
-            "documents",
-            "passages",
-            "facts",
-            "artifacts",
-            "thesis_checks",
-            "runs",
-            "series",
-        )
+        """Row counts of every table a restore must reproduce. The full-text index is left out:
+        it is derived from ``passages``."""
+        virtual = [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL%'"
+            )
+        ]
+        tables = [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name"
+            )
+            if not any(str(row[0]).startswith(v) for v in virtual)
+        ]
         return {
             table: int(self.conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])  # nosec B608
             for table in tables
@@ -250,6 +271,21 @@ class KernelStore:
 
     def commit(self) -> None:
         self.conn.commit()
+
+    @contextlib.contextmanager
+    def autocommit(self) -> Generator[None]:
+        """Outside an explicit ``begin`` each statement commits at once, so a step that fetches
+        over the network between writes never holds the write lock across a fetch."""
+        if self.in_transaction:
+            raise RuntimeError("autocommit needs no open transaction")
+        previous = self.conn.isolation_level
+        self.conn.isolation_level = None
+        try:
+            yield
+        finally:
+            if self.conn.in_transaction:  # a failure inside an explicit begin
+                self.conn.rollback()
+            self.conn.isolation_level = previous
 
     def rollback(self) -> None:
         self.conn.rollback()
@@ -821,6 +857,14 @@ class KernelStore:
         by_date = {str(row["observed_on"]): row for row in rows}
         out = [by_date[day] for day in sorted(by_date)]
         return out[-1:] if latest_only else out
+
+    def newest_observed(self, prefix: str) -> str | None:
+        """The latest ``observed_on`` of any series whose key starts with ``prefix``."""
+        row = self.conn.execute(
+            "SELECT MAX(observed_on) FROM series WHERE series_key >= ? AND series_key < ?",
+            (prefix, prefix + "\uffff"),
+        ).fetchone()
+        return None if row[0] is None else str(row[0])
 
     def series_keys(self, ticker: str, kind: str) -> list[str]:
         return [

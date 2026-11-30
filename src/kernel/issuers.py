@@ -31,5 +31,14 @@ def results_exhibit(ticker: str, url: str) -> bool:
     return bool(pattern) and re.search(pattern, url.rsplit("/", 1)[-1], re.IGNORECASE) is not None
 
 
+def adr_ratio(ticker: str) -> float | None:
+    """Ordinary shares per share traded in USD: the depositary ratio, 1.0 when the issuer's
+    ordinary shares themselves trade in USD (``listing: ordinary``), else None (unknown)."""
+    held = profile(ticker)
+    if held.get("adr_ratio"):
+        return float(held["adr_ratio"])
+    return 1.0 if held.get("listing") == "ordinary" else None
+
+
 def thesis_file(ticker: str) -> str:
     return profile(ticker).get("thesis_file", ticker.upper())

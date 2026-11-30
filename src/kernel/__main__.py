@@ -3,7 +3,7 @@
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``carry``, ``backup``,
-``restore``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
+``restore``, ``drill``, ``offsite``, ``decrypt``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
 ``predictions``, ``tenets``, ``drafts``, ``eval``; and from ``review``: ``review``.
 """
 
@@ -39,6 +39,7 @@ from kernel import (
     llm,
     loop,
     market,
+    offsite,
     passages,
     portfolio,
     prebrief,
@@ -287,6 +288,10 @@ def _command(argv: list[str] | None) -> int:
         "or http://127.0.0.1:8000)",
     )
     cycle.add_argument("--no-tracker", action="store_true", help="keep the stored portfolio")
+    cycle.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    cycle.add_argument(
+        "--cma-out", type=Path, help="daily book_cma.json (default: beside the database)"
+    )
     cycle.add_argument(
         "--allow-api-key",
         action="store_true",
@@ -316,6 +321,17 @@ def _command(argv: list[str] | None) -> int:
     keep = commands.add_parser("backup", help="consistent copy of the database and its blobs")
     keep.add_argument("--db", type=Path, required=True)
     keep.add_argument("--to", type=Path, required=True, help="backup folder")
+    keep.add_argument("--keep", type=int, help="then delete all but the newest N backups")
+    drill = commands.add_parser("drill", help="restore the newest backup to scratch and check it")
+    drill.add_argument("--from", dest="source", type=Path, required=True, help="backup folder")
+    drill.add_argument("--scratch", type=Path, required=True, help="folder for the throwaway copy")
+    drill.add_argument("--force", action="store_true", help="run even if a drill is not due")
+    away = commands.add_parser("offsite", help="seal the newest backup and upload it to Drive")
+    away.add_argument("--from", dest="source", type=Path, required=True, help="backup folder")
+    away.add_argument("--keep", type=int, default=30, help="databases kept on Drive")
+    unseal = commands.add_parser("decrypt", help="open a downloaded .gz.enc file or blob folder")
+    unseal.add_argument("--from", dest="source", type=Path, required=True)
+    unseal.add_argument("--to", type=Path, required=True)
     back = commands.add_parser("restore", help="restore a backup to a new database path")
     back.add_argument("--from", dest="source", type=Path, required=True, help="backup .db file")
     back.add_argument("--db", type=Path, required=True, help="new database path")
@@ -326,6 +342,8 @@ def _command(argv: list[str] | None) -> int:
     check.add_argument("--db", type=Path, required=True)
     check.add_argument("--since", required=True, help="first period end to check, YYYY-MM-DD")
     check.add_argument("--no-cli", action="store_true", help="skip the claude sign-in check")
+    check.add_argument("--backups", type=Path, help="also fail on a stale backup or drill here")
+    check.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     lens_cli.register(commands)
     review.register(commands)
     args = parser.parse_args(argv)
@@ -343,8 +361,24 @@ def _command(argv: list[str] | None) -> int:
             return 1
         if args.command == "migrate":
             made = {"backup": made["backup"], "applied": kernel_store.migrate(args.db)}
+        elif args.keep is not None:
+            made["pruned"] = protect.prune(args.to, args.keep)
         print(json.dumps(made, indent=2))
         return 0
+
+    if args.command == "offsite":
+        sent = offsite.run(args.source, keep=args.keep)
+        print(json.dumps(sent, indent=2))
+        return 0 if sent["ok"] else 1
+
+    if args.command == "decrypt":
+        print(json.dumps(offsite.decrypt_all(args.source, args.to, offsite.key()), indent=2))
+        return 0
+
+    if args.command == "drill":
+        verdict = protect.drill(args.source, args.scratch, force=args.force)
+        print(json.dumps(verdict, indent=2))
+        return 0 if verdict["ok"] else 2 if verdict["status"] == "no_backup" else 1
 
     if args.command == "restore":
         done = protect.restore(args.source, args.db)
@@ -353,7 +387,13 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command == "doctor":
         store = KernelStore.open(args.db)
-        report = protect.doctor(store, since=args.since, cli=not args.no_cli)
+        report = protect.doctor(
+            store,
+            since=args.since,
+            cli=not args.no_cli,
+            backup_folder=args.backups,
+            root=args.root,
+        )
         store.close()
         print(json.dumps(report, indent=2, default=str))
         return 0 if report["ok"] else 1
@@ -361,6 +401,7 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "loop":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
         writer = None if args.no_llm else _llm_writer(store, allow_api_key=args.allow_api_key)
+        grade = None if args.no_llm else _llm_writer(store, purpose="prediction_grade")
         result = loop.run_once(
             store,
             args.db,
@@ -376,6 +417,10 @@ def _command(argv: list[str] | None) -> int:
             else _llm_writer(
                 store, allow_api_key=args.allow_api_key, purpose="transcript_qa_judgment"
             ),
+            risk_source=None if args.no_sec else market.Yahoo(),
+            grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
+            root=args.root,
+            cma_out=args.cma_out or args.db.with_name("book_cma.json"),
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
