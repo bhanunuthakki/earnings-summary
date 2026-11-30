@@ -186,7 +186,10 @@ CREATE TABLE runs (
 -- Dated market and model observations: prices, third-party consensus, FX, portfolio weights,
 -- valuation multiples and DCF runs. None of it is company-reported, so it never enters `facts`
 -- and cannot join a reported series. `kind` is the class and `publisher` the source; rows are
--- append-only and a correction supersedes.
+-- append-only and a correction supersedes. A daily close (`price:<T>`, `value` the plain close)
+-- also carries the cash dividend per share that went ex on that day (`dividend`, 0 when none)
+-- and the publisher's dividend-adjusted close as of the capture (`adj_close`); NULL means the
+-- capture predates schema v6 or the publisher gave none.
 CREATE TABLE series (
     id INTEGER PRIMARY KEY,
     series_key TEXT NOT NULL,
@@ -201,6 +204,8 @@ CREATE TABLE series (
     detail_json TEXT,
     captured_at TEXT NOT NULL,
     supersedes_id INTEGER REFERENCES series(id),
+    dividend REAL,
+    adj_close REAL,
     UNIQUE (series_key, observed_on, publisher, captured_at)
 );
 CREATE INDEX series_key_date ON series (series_key, observed_on);

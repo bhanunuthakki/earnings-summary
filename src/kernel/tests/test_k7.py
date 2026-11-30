@@ -278,6 +278,9 @@ class _Quotes:
     def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
         return [("2026-11-26", 99.0), ("2026-11-27", self.close)]
 
+    def bars(self, ticker: str, start: str) -> list[market.Bar]:
+        return [market.Bar(d, c) for d, c in self.history(ticker, start)]
+
     def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
         return {}
 

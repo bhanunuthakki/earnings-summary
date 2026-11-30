@@ -7,7 +7,8 @@ description: Write the executive-pay alignment memo for one issuer from its late
 
 Say whether management's pay design rewards what the owner's thesis tracks. The evidence JSON
 is all you have: `proxy` (the filing), `passages` (proxy text with `[p:id]` cites),
-`thesis_rules` (the owner's KPIs with `[t:rule]` cites) and `insider_activity`.
+`thesis_rules` (the owner's KPIs with `[t:rule]` cites) and `insider_activity` (the year's
+Form 4 lines from SEC, each with its `[p:id]` cite, `ranked` strongest first).
 
 ## Shape
 
@@ -19,7 +20,11 @@ Write 200 to 350 words of Markdown, argument first:
 2. **Realized versus granted**: when the proxy states both and they diverge, give the likely
    drivers (share-price gains, performance payout, grant timing). When the proxy does not
    state them, say so.
-3. **Insider activity**: say it is not in the evidence. Do not guess.
+3. **Insider activity**: what the year's Form 4 lines say about conviction. Lead with the
+   `signals` and the top of `ranked` (open-market buys by the CEO or CFO, clusters, sales
+   outside a 10b5-1 plan); state shares, prices and dates only with the line's `[p:id]` cite.
+   `signal_strength` is a ranking aid: do not state it. When `note` says no Form 4 filing is on
+   file, say so and do not guess.
 4. **What to watch**: one or two specific items (a say-on-pay vote, a peer-group change, a
    metric change in the next proxy) that would change this reading.
 

@@ -5,6 +5,12 @@ class (``kind``), publisher and date; none of it is company-reported, so it neve
 ``facts``. Each consensus row keeps the currency the publisher states for its own table: Yahoo
 gives NVO's estimates in DKK while the ADR trades in USD, so a multiple converts first.
 A failed name is reported and skipped; it never stops the others.
+
+A daily close row (``price:<T>``) keeps the plain close in ``value``, the cash dividend that
+went ex that day in ``dividend`` and the publisher's adjusted close as of the capture in
+``adj_close``. Return, volatility and correlation math reads ``adjusted``: the close rebased
+by every later dividend (the publisher's own rule), so the series stays consistent however the
+rows were captured. Multiples and DCF prices read the plain close.
 """
 
 from __future__ import annotations
@@ -14,7 +20,7 @@ import json
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Any, Protocol, cast
+from typing import Any, NamedTuple, Protocol, cast
 
 from kernel.store import KernelStore
 
@@ -24,9 +30,18 @@ PEER_HISTORY_DAYS = 120
 _TREND = {"current": 0, "7daysAgo": 7, "30daysAgo": 30, "60daysAgo": 60, "90daysAgo": 90}
 
 
+class Bar(NamedTuple):
+    day: str
+    close: float
+    dividend: float = 0.0  # cash dividend per share that went ex this day
+    adj_close: float | None = None  # the publisher's dividend-adjusted close, this capture
+    split: float = 0.0  # the split ratio that took effect this day, 0 when none
+
+
 class Source(Protocol):
     def quote(self, ticker: str) -> dict[str, Any]: ...
     def history(self, ticker: str, start: str) -> list[tuple[str, float]]: ...
+    def bars(self, ticker: str, start: str) -> list[Bar]: ...
     def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]: ...
 
 
@@ -70,6 +85,25 @@ class Yahoo:
         frame = self._ticker(ticker).history(start=start, auto_adjust=False)
         closes = cast(dict[Any, float], frame["Close"].to_dict()) if len(frame) else {}
         return [(str(day)[:10], float(close)) for day, close in closes.items()]
+
+    def bars(self, ticker: str, start: str) -> list[Bar]:
+        frame = self._ticker(ticker).history(start=start, auto_adjust=False, actions=True)
+        if not len(frame):
+            return []
+        columns = {
+            name: cast(dict[Any, float], frame[name].to_dict()) if name in frame.columns else {}
+            for name in ("Close", "Dividends", "Adj Close", "Stock Splits")
+        }
+        return [
+            Bar(
+                str(day)[:10],
+                float(close),
+                float(columns["Dividends"].get(day) or 0.0),
+                _number(columns["Adj Close"].get(day)),
+                float(columns["Stock Splits"].get(day) or 0.0),
+            )
+            for day, close in columns["Close"].items()
+        ]
 
     def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
         handle = self._ticker(ticker)
@@ -125,6 +159,8 @@ def _row(
         "detail_json": json.dumps(detail, sort_keys=True) if detail else None,
         "captured_at": extra.pop("captured_at"),
         "supersedes_id": None,
+        "dividend": extra.pop("dividend", None),
+        "adj_close": extra.pop("adj_close", None),
     }
 
 
@@ -215,32 +251,14 @@ def sync(
     try:
         quote = source.quote(ticker)
         estimates = source.estimates(ticker)
-        last = store.series(f"price:{ticker}", latest_only=True)
-        span = PEER_HISTORY_DAYS if peer else 366 * HISTORY_YEARS
-        start = max(
-            (today - dt.timedelta(days=span)).isoformat(),
-            str(last[0]["observed_on"]) if last else "0000",
-        )
-        closes = source.history(ticker, start)
+        floor = today - dt.timedelta(days=PEER_HISTORY_DAYS if peer else 366 * HISTORY_YEARS)
+        bars = fetch_bars(store, ticker, source, floor.isoformat())
     except Exception as error:  # an unofficial API: any failure is this name's alone
         return Synced(ticker, "failed", reasons=[f"fetch_failed:{type(error).__name__}"])
     currency = str(quote.get("currency") or "") or None
-    rows = [
-        _row(
-            f"price:{ticker}",
-            ticker,
-            "price",
-            day,
-            close,
-            "per_share",
-            currency=currency,
-            captured_at=captured,
-        )
-        for day, close in closes
-        if day >= (str(last[0]["observed_on"]) if last else "") and _number(close) is not None
-    ]
+    rows = bar_rows(store, ticker, bars, currency=currency, captured=captured)
     price = _number(quote.get("price"))
-    if price is not None and not any(r["observed_on"] == day0 for r in rows):
+    if price is not None and not any(b.day == day0 for b in bars):
         rows.append(
             _row(
                 f"price:{ticker}",
@@ -295,10 +313,108 @@ def sync(
     return result
 
 
+def fetch_bars(
+    store: KernelStore, ticker: str, source: Source, floor: str, need: str | None = None
+) -> list[Bar]:
+    """The publisher's bars from the last stored day (read again, so an intraday quote gives way
+    to the close). From ``floor`` instead when nothing is stored, when the first stored day is
+    later than ``need``, or when the stored closes carry no dividends yet (the schema v6
+    backfill). A new split re-bases every earlier close, so the window is fetched again."""
+    stored = store.series(f"price:{ticker}", start=floor)
+    if not stored:
+        return source.bars(ticker, floor)
+    filled = [str(r["observed_on"]) for r in stored if r["dividend"] is not None]
+    first = dt.date.fromisoformat(str(stored[0]["observed_on"]))
+    if (
+        (need is not None and first.isoformat() > need)
+        or not filled
+        or filled[0] > (first + dt.timedelta(days=7)).isoformat()
+    ):
+        return source.bars(ticker, floor)
+    start = str(stored[-1]["observed_on"])
+    split_days = {
+        str(r["observed_on"]) for r in stored if "split" in json.loads(r["detail_json"] or "{}")
+    }
+    bars = source.bars(ticker, start)
+    if any(b.split and b.day not in split_days for b in bars):
+        bars = source.bars(ticker, floor)
+    return bars
+
+
+def bar_rows(
+    store: KernelStore,
+    ticker: str,
+    bars: Sequence[Bar],
+    *,
+    currency: str | None,
+    captured: str,
+    publisher: str = PUBLISHER,
+) -> list[dict[str, Any]]:
+    """Rows for the bars whose close or dividend the store does not already hold."""
+    if not bars:
+        return []
+    held = {
+        str(r["observed_on"]): r
+        for r in store.series(f"price:{ticker}", start=min(b.day for b in bars))
+    }
+    rows: list[dict[str, Any]] = []
+    for bar in bars:
+        if _number(bar.close) is None or bar.close < 0:
+            continue
+        have = held.get(bar.day)
+        if have is not None and have["value"] == bar.close and have["dividend"] == bar.dividend:
+            continue
+        row = _row(
+            f"price:{ticker}",
+            ticker,
+            "price",
+            bar.day,
+            bar.close,
+            "per_share",
+            currency=currency,
+            captured_at=captured,
+            dividend=bar.dividend,
+            adj_close=bar.adj_close,
+            detail={"split": bar.split} if bar.split else None,
+        )
+        rows.append(row | {"publisher": publisher})
+    return rows
+
+
+def adjusted(store: KernelStore, ticker: str, on: str) -> list[tuple[str, float]]:
+    """Dividend-adjusted closes on or before ``on``, oldest first: each close times
+    (1 - D / previous close) for every later ex-dividend day, the publisher's rule. A row with
+    no dividend field is an intraday or non-trading-day quote: it is kept only when it is the
+    latest row and no close with dividends follows it, or when no close carries dividends."""
+    rows = [
+        r
+        for r in store.series(f"price:{ticker}", end=on)
+        if r["value"] is not None and float(r["value"]) > 0
+    ]
+    last_filled = max((i for i, r in enumerate(rows) if r["dividend"] is not None), default=-1)
+    points = [
+        (str(r["observed_on"]), float(r["value"]), float(r["dividend"] or 0.0))
+        for i, r in enumerate(rows)
+        if last_filled < 0 or r["dividend"] is not None or i == len(rows) - 1 > last_filled
+    ]
+    out: list[tuple[str, float]] = []
+    factor = 1.0
+    for i in range(len(points) - 1, -1, -1):
+        day, close, dividend = points[i]
+        out.append((day, close * factor))
+        if dividend > 0 and i > 0 and dividend < points[i - 1][1]:
+            factor *= 1.0 - dividend / points[i - 1][1]
+    return out[::-1]
+
+
 def _changed(store: KernelStore, row: dict[str, Any]) -> bool:
     day = str(row["observed_on"])
     stored = store.series(str(row["series_key"]), start=day, end=day, latest_only=True)
-    return not stored or stored[0]["value"] != row["value"]
+    return (
+        not stored
+        or stored[0]["value"] != row["value"]
+        or (row.get("dividend") is not None and stored[0]["dividend"] != row["dividend"])
+    )
 
 
 def fx_rate(source: Source, currency: str) -> float | None:
