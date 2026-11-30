@@ -131,7 +131,7 @@ def test_a_rename_continues_and_only_a_material_stop_is_found(
             "document_id": got.document_id,
         },
     )
-    assert sweep._tags(store, issuer_id, "ACME", tmp_path) == 2
+    assert sweep.stopped_tags(store, issuer_id, "ACME", tmp_path) == 2
     store.commit()
     bodies = sorted(str(a["body"]) for a in store.alerts())
     assert bodies[0].startswith("Gross profit (us-gaap:GrossProfit) stopped after the quarterly")
@@ -253,7 +253,6 @@ def test_guidance_cadence_outlook_phrases_and_overlap() -> None:
     assert sweep.outlooks(text) == {"Business Performance and Outlook"}
     assert sweep.overlap("a b c d", "a b c e") == 3 / 5
     assert sweep.bucket("2026-01-31") == sweep.bucket("2025-12-31") == "2025Q4"
-    assert sweep._quarter_end(sweep._quarter("2026-08-01")) == "2026-09-30"
     assert sweep.month("2026-09-30") == "Sep'26"
 
 
@@ -400,7 +399,7 @@ def test_non_answers_are_counted_in_code_and_a_rise_is_flagged(store: KernelStor
     calls["2026-09-30"] = _call(100, dodges)
     store.begin()
     issuer_id = store.ensure_issuer("ACME", list_type="portfolio")
-    assert sweep._non_answers(store, issuer_id, calls) == 1
+    assert sweep.non_answer_rises(store, issuer_id, calls) == 1
     store.commit()
     (alert,) = store.alerts()
     body = str(alert["body"])
@@ -431,8 +430,8 @@ def test_speaker_changes_need_complete_calls_and_an_established_executive(
     store.begin()
     issuer_id = store.ensure_issuer("ACME", list_type="portfolio")
     summary = {**calls, "2026-12-31": _call(400, ["An answer.", "Another."])}
-    assert sweep._speakers(store, issuer_id, summary) == 0  # the latest copy is a summary
-    assert sweep._speakers(store, issuer_id, calls) == 2
+    assert sweep.speaker_changes(store, issuer_id, summary) == 0  # the latest copy is a summary
+    assert sweep.speaker_changes(store, issuer_id, calls) == 2
     store.commit()
     bodies = sorted(str(r["body"]) for r in store.alerts())
     assert bodies[0].startswith("Sam New answered analysts on the 2026-09-30 call and spoke on")
@@ -480,7 +479,7 @@ def test_views_rank_cap_hide_cut_kinds_and_feed_the_readout(store: KernelStore) 
     first = groups[0][2]
     assert first[0]["id"] == top and first[-1]["id"] == old  # unmarked: dated by when found
     assert sweep.period(first[-1]) == "2026-09-30"
-    html = reader._alerts(store.alerts(), "/")
+    html = reader.today(store, "2026-09-30", Path("."))
     assert (
         "quarter ending 2026-09-30" in html and "<summary class='k-label'>3 more</summary>" in html
     )

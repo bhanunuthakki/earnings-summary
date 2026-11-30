@@ -437,7 +437,7 @@ def _amount(value: float, unit: str) -> str:
     return f"{shown} {unit}"
 
 
-def _tags(store: KernelStore, issuer_id: int, ticker: str, root: Path) -> int:
+def stopped_tags(store: KernelStore, issuer_id: int, ticker: str, root: Path) -> int:
     docs = store.documents(issuer_id=issuer_id, kinds=["sec_companyfacts_snapshot"])
     if not docs or not docs[0]["sha256"] or not store.blob(str(docs[0]["sha256"])).is_file():
         return 0
@@ -772,7 +772,7 @@ def complete(rows: list[Any]) -> bool:
     return len(rows) >= CALL_TURNS and bool(answer_rows(rows))
 
 
-def _speakers(store: KernelStore, issuer_id: int, calls: dict[str, list[Any]]) -> int:
+def speaker_changes(store: KernelStore, issuer_id: int, calls: dict[str, list[Any]]) -> int:
     """An executive who answered on each of the two complete calls before the latest and does
     not speak on it, or one who answers on the latest and spoke on neither before."""
     ends = [end for end, rows in calls.items() if complete(rows)]
@@ -816,8 +816,7 @@ def _speakers(store: KernelStore, issuer_id: int, calls: dict[str, list[Any]]) -
             issuer_id,
             "disclosure:executive_speaker_change",
             line,
-            f"[p:{pid}] An absence can be a schedule matter; a release or 8-K names a role "
-            "change.",
+            f"[p:{pid}] An absence can be a schedule matter; a release or 8-K names a role change.",
             latest,
         )
         for line, pid in changed
@@ -1396,7 +1395,7 @@ def tone_shift(
     return added
 
 
-def _non_answers(store: KernelStore, issuer_id: int, calls: dict[str, list[Any]]) -> int:
+def non_answer_rises(store: KernelStore, issuer_id: int, calls: dict[str, list[Any]]) -> int:
     """A rise in one executive's non-answers on the latest call against the earlier calls."""
     ends = list(calls)
     if len(ends) < 2:
@@ -1455,12 +1454,12 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
     issuer_id = store.ensure_issuer(ticker)
     calls = _calls(store, issuer_id)
     done: dict[str, int | str] = {
-        "tags": _tags(store, issuer_id, ticker, root),
-        "speakers": _speakers(store, issuer_id, calls),
+        "tags": stopped_tags(store, issuer_id, ticker, root),
+        "speakers": speaker_changes(store, issuer_id, calls),
         "topics": _topics(store, issuer_id, ticker, calls),
         "guidance": _guidance(store, issuer_id, ticker),
         "tone": tone_shift(store, issuer_id, ticker, calls),
-        "non_answers": _non_answers(store, issuer_id, calls),
+        "non_answers": non_answer_rises(store, issuer_id, calls),
     }
     try:
         _reports(store, ticker, issuer_id)
