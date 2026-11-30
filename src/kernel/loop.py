@@ -14,8 +14,11 @@ One run, for every portfolio issuer:
    ``export_book_cma.py``), ``drafts.sync`` (decision drafts for unexplained tracker
    fills, then stale kernel drafts expire; legacy morning stage 0c2), ``executions.sync``
    (each open decision linked to the tracker trades that followed it; legacy stage 0c2 and
-   ``reconcile-recorded-trades``) and ``predictions.judge`` (due predictions; one grade call
-   each outside the protected windows).
+   ``reconcile-recorded-trades``), ``predictions.judge`` (due predictions; one grade call
+   each outside the protected windows), ``lifecycle.sync`` (position entries and exits;
+   legacy stage 0c), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f) and
+   ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
+   stage 3).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -422,6 +425,7 @@ def run_once(
                 risk_source=risk_source,
                 grade_writer=grade_writer,
                 cma_out=cma_out,
+                root=root,
             )
         )
     except BaseException as error:  # never leave the run row at "running"
@@ -594,12 +598,13 @@ def daily(
     risk_source: market.Source | None,
     grade_writer: Callable[[str], str] | None,
     cma_out: Path | None = None,
+    root: Path = thesis.DEFAULT_ROOT,
 ) -> dict[str, Any]:
     """The duties legacy ran on daily timers, once per local date each. A duty is done when it
     finishes with what it needs; a failure, an unreachable tracker, or a grade pass with no
     model (``--no-llm``, or inside a protected window, when only figure predictions are judged
     in code) leaves it to the next pass. Each pass that runs one is a ``daily_duties`` run."""
-    from kernel import drafts, executions, predictions, risk  # they build on this module
+    from kernel import drafts, executions, lifecycle, predictions, risk, scale  # build on loop
 
     today = now().date()
     done = done_today(store, today)
@@ -644,6 +649,17 @@ def daily(
         got = executions.sync(store, tracker, today)
         return got, got["status"] == "ok"
 
+    def positioned() -> tuple[Any, bool]:
+        got = lifecycle.sync(store, tracker, today, root=root)
+        return got, got["status"] == "ok"
+
+    def fitted() -> tuple[Any, bool]:  # legacy stage 0f: after risk.sync's closes
+        names = [r["ticker"] for r in roster.owner_list(store, "evaluation", root)]
+        return risk.save_fits(store, names, today.isoformat()), True
+
+    def scanned() -> tuple[Any, bool]:  # legacy stage 3: scale errors marked suspect
+        return scale.scan(store, covered(store, root)), True
+
     def graded() -> tuple[Any, bool]:
         writer = None if protected(now()) else grade_writer
         got = predictions.judge(store, today, writer)
@@ -660,6 +676,12 @@ def daily(
         attempt("executions", linked)
     if "predictions" not in done:
         attempt("predictions", graded)
+    if "positions" not in done and tracker is not None:
+        attempt("positions", positioned)
+    if "fit" not in done:
+        attempt("fit", fitted)
+    if "scale" not in done:
+        attempt("scale", scanned)
     if results:
         stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
         store.begin()
