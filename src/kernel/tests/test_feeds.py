@@ -238,14 +238,20 @@ def test_a_restated_material_line_or_a_stated_redefinition_is_one_alert(
                     }
                 },
                 "IncomeTaxesPaidNet": {  # rounding noise and a return: neither is a finding
-                    "units": {"USD": [entry(1000, "2025-10-30"), entry(1004, "2026-10-30"),
-                                      entry(1000, "2026-11-20")]}  # fmt: skip
+                    "units": {
+                        "USD": [
+                            entry(1000, "2025-10-30"),
+                            entry(1004, "2026-10-30"),
+                            entry(1000, "2026-11-20"),
+                        ]
+                    }
                 },
                 "EarningsPerShareDiluted": {  # a 5-for-1 split is not a restatement
                     "units": {"USD/shares": [entry(6.85, "2025-10-30"), entry(1.37, "2026-10-30")]}
                 },
-                "SomethingNobodyReads": {"units": {"USD": [entry(5, "2025-10-30"),
-                                                           entry(9, "2026-10-30")]}},  # fmt: skip
+                "SomethingNobodyReads": {
+                    "units": {"USD": [entry(5, "2025-10-30"), entry(9, "2026-10-30")]}
+                },
             }
         }
     }

@@ -620,7 +620,11 @@ def definition_changes(store: KernelStore, issuer_id: int, ticker: str, root: Pa
                     f"{_amount(row['now'], row['unit'])} now {cite} ({why})"
                 )
             first = rows[0][0]
-            more = f" {len(rows) - RESTATED_SHOWN} more lines moved." if len(rows) > RESTATED_SHOWN else ""
+            more = (
+                f" {len(rows) - RESTATED_SHOWN} more lines moved."
+                if len(rows) > RESTATED_SHOWN
+                else ""
+            )
             added += _alert(
                 store,
                 issuer_id,
@@ -641,9 +645,7 @@ def definition_changes(store: KernelStore, issuer_id: int, ticker: str, root: Pa
             why = material_measure(measure, kpis, ladders)
             if why is None:
                 continue
-            said = next(
-                (s for s, _ in sentences([(text, 0)]) if hit.group(0) in s), hit.group(0)
-            )
+            said = next((s for s, _ in sentences([(text, 0)]) if hit.group(0) in s), hit.group(0))
             added += _alert(
                 store,
                 issuer_id,
