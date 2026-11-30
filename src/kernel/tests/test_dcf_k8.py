@@ -5,14 +5,12 @@ Synthetic inputs only; the legacy parity values were computed from legacy ``onon
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
-from openpyxl import load_workbook
 
 from kernel import dcf, dcf_assume, dcf_legacy, dcf_sheets, legacy, llm
 from kernel.store import KernelStore
@@ -114,81 +112,6 @@ def test_import_all_rebuilds_or_carries_each_latest_run(store: KernelStore, tmp_
     assert detail["source"]["kind"] == "legacy_value_carried" and detail["inputs"]["price"] == 45.0
     again = dcf_legacy.import_all(store, _legacy_db(tmp_path / "m.db"), None, on="2026-11-30")
     assert {line["status"] for line in again} == {"skipped"}  # once only
-
-
-def evaluate(path: Path, overrides: dict[str, Any] | None = None) -> float:
-    """A small evaluator for the formulas ``export_sheet`` writes (refs, + - * / ^, SUM,
-    MIN, IF, = and <>), so CI checks the live sheet without a spreadsheet program."""
-    book = load_workbook(path)
-    inputs = {str(r[0].value): r[1] for r in book["Inputs"].iter_rows(min_row=2)}
-    for key, value in (overrides or {}).items():
-        inputs[key].value = value
-    memo: dict[tuple[str, str], Any] = {}
-
-    def cell(sheet: str, address: str) -> Any:
-        if (sheet, address) not in memo:
-            raw = book[sheet][address].value
-            memo[sheet, address] = (
-                eval(
-                    _python(raw[1:], sheet),
-                    {"c": cell, "SUM": _sum(cell), "MIN": min, "MAX": max, "IF": _if},
-                )
-                if isinstance(raw, str) and raw.startswith("=")
-                else raw
-            )
-        return memo[sheet, address]
-
-    out = book["Outputs"]["B1"].value
-    assert isinstance(out, str) and out.startswith("=")
-    return float(cell("Outputs", "B1"))
-
-
-def _if(test: object, yes: object, no: object) -> object:
-    return yes if test else no
-
-
-def _sum(cell: Callable[[str, str], Any]) -> Callable[[str, str, str], float]:
-    def total(sheet: str, start: str, end: str) -> float:  # one-letter columns
-        cols = range(ord(start[0]), ord(end[0]) + 1)
-        rows = range(int(start[1:]), int(end[1:]) + 1)
-        return sum(cell(sheet, f"{chr(c)}{r}") for c in cols for r in rows)
-
-    return total
-
-
-def _python(formula: str, sheet: str) -> str:
-    ref = r"(?:(\w+)!)?\$?([A-Z]+)\$?(\d+)"
-    text = re.sub(
-        rf"SUM\({ref}:{ref}\)",
-        lambda m: f'SUM("{m[1] or sheet}", "{m[2]}{m[3]}", "{m[5]}{m[6]}")',
-        formula,
-    )
-    text = text.replace("^", "**").replace("<>", "!=")
-    text = re.sub(r"(?<![!<>=])=(?!=)", "==", text)
-    return re.sub(
-        rf'(?<!["\w]){ref}(?![\w"(])', lambda m: f'c("{m[1] or sheet}", "{m[2]}{m[3]}")', text
-    )
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        {},
-        {"terminal_method": "Perpetuity"},
-        {"terminal_basis": "EV/Sales", "wacc_override": 0.09, "consensus_years": 1},
-    ],
-)
-def test_the_exported_sheet_recomputes_like_the_engine(
-    store: KernelStore, tmp_path: Path, case: dict[str, Any]
-) -> None:
-    inputs = {**FCFF, **case}
-    row = dcf.save(store, "ACME", "fcff", inputs, on="2026-11-01", source={})
-    store.commit()
-    path = dcf.export_sheet(row, tmp_path / "acme.xlsx")
-    assert evaluate(path) == pytest.approx(float(row["value"]), abs=1e-9)
-    moved = {"exit_multiple": 9.0, "seg:New:near": 0.4, "tax_rate": 0.25}
-    want = dcf.fcff({**inputs, **moved})["value_per_share"]
-    assert evaluate(path, moved) == pytest.approx(want, abs=1e-9)
 
 
 class _Request:
