@@ -320,6 +320,12 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="owner permission for this run: on subscription quota, retry on CLAUDE_API_KEY (metered)",
     )
+    cycle.add_argument(
+        "--ticker",
+        action="append",
+        default=[],
+        help="refresh only this name now (repeatable); daily duties wait for a full pass",
+    )
     feed = commands.add_parser("feeds", help="one feed for some names: transcripts, insiders, ...")
     feed.add_argument(
         "feed", choices=["transcripts", "insiders", "sweep", "tone", "factors", "factor", "etf"]
@@ -446,6 +452,7 @@ def _command(argv: list[str] | None) -> int:
             grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,
             cma_out=args.cma_out or args.db.with_name("book_cma.json"),
+            only=args.ticker,
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
