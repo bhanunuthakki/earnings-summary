@@ -727,6 +727,15 @@ class KernelStore:
             is not None
         )
 
+    def fact_for_label(self, issuer_id: int, raw_label: str, period_end: str) -> int | None:
+        """The fact holding a source tag's value for one period, admitted rows first."""
+        row = self.conn.execute(
+            "SELECT id FROM facts WHERE issuer_id = ? AND raw_label = ? "
+            "AND substr(period_end, 1, 10) = ? ORDER BY status = 'admitted' DESC, id DESC LIMIT 1",
+            (issuer_id, raw_label, period_end[:10]),
+        ).fetchone()
+        return None if row is None else int(row["id"])
+
     def metric_labels(self, issuer_id: int, prefix: str) -> list[tuple[str, str]]:
         """(key, label) of the issuer's own metrics whose key starts with ``prefix``."""
         rows = self.conn.execute(

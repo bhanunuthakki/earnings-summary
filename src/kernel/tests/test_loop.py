@@ -154,6 +154,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
             "topics": 0,
             "guidance": 0,
             "tone": 0,
+            "non_answers": 0,
             "items": 0,
         },
         "book_similarity": {},
