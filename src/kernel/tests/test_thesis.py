@@ -811,3 +811,18 @@ def test_soft_leaves_resolve_like_break_rules_and_keep_populations() -> None:
     assert calc.formula("yoy_pp@1:free_cash_flow@1") is None  # a money amount has no points
     excluded = calc.formula("ex_items@1:yoy_decel_bps@1:fin:revenue")  # one-time items, too
     assert excluded is not None and excluded.inputs == ("ex_items:fin:revenue",)
+
+
+def test_amzn_na_segment_sales_growth_resolves_to_a_year_on_year_calc() -> None:
+    rule = thesis.Rule(
+        "na_segment_sales_growth_below_8",
+        "North America Segment Net Sales YoY Growth",
+        "lt",
+        8,
+        "percent",
+        2,
+        "",
+    )
+    spec = thesis.spec(rule, "AMZN", thesis.rule_map())
+    assert spec["calc"] == "yoy@1:kpi:AMZN:na_net_sales"
+    assert calc.formula(spec["calc"]) is not None
