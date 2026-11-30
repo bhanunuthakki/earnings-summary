@@ -129,9 +129,10 @@ AUDITED_LEGACY_FACT_READS = {
     "src/pipeline/validation_engine.py": 5,
     # Canonical cutover resolution inspects exact legacy candidates and
     # supersession links. Its historical selector also checks one exact KPI
-    # row's declared inputs before admitting the selected observation. These
-    # are resolver-boundary reads, not product-consumer fallbacks.
-    "src/provenance/financial_fact_resolution.py": 5,
+    # row's declared inputs before admitting the selected observation, and the
+    # as-known lineage check walks declared inputs to bound the history it
+    # rebuilds. These are resolver-boundary reads, not product-consumer fallbacks.
+    "src/provenance/financial_fact_resolution.py": 6,
     "src/synthesis/lenses/_shared.py": 1,
     # Admitted semantic persistence validates the exact legacy projection row's
     # stored unit before appending context. This is a write-boundary guard, not
