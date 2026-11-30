@@ -23,6 +23,7 @@ from kernel import (
     artifacts,
     ask,
     calc,
+    call_kpis,
     commitments,
     dcf,
     dcf_assume,
@@ -273,6 +274,10 @@ def _command(argv: list[str] | None) -> int:
     page.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     page.add_argument("--ticker", help="what-if: the candidate")
     page.add_argument("--weight", type=float, default=5.0, help="what-if: percent of the book")
+    heard = commands.add_parser("call-kpis", help="KPIs stated only on the call (membership LLM)")
+    heard.add_argument("--db", type=Path, required=True)
+    heard.add_argument("--ticker", required=True)
+    heard.add_argument("--quarters", type=int, default=8)
     said = commands.add_parser("commitments", help="management claims: list or extract")
     said.add_argument("verb", choices=["list", "extract", "import"])
     said.add_argument("--db", type=Path, required=True)
@@ -562,6 +567,23 @@ def _command(argv: list[str] | None) -> int:
             store.close()
         print(json.dumps(listed, indent=2, default=str))
         return 0
+
+    if args.command == "call-kpis":
+        if loop.protected(dt.datetime.now()):
+            print("kernel: refused: protected LLM window (03:55-05:05 PT; day 1 19:55-23:35)", file=sys.stderr)  # fmt: skip
+            return 4
+        store = KernelStore.open(args.db)
+        try:
+            ticker = args.ticker.upper()
+            written = _llm_writer(store, purpose="call_kpis")
+            done = call_kpis.run(
+                store, ticker, lambda asked: written(asked, ticker), quarters=args.quarters,
+                model=llm.MODEL,
+            )  # fmt: skip
+        finally:
+            store.close()
+        print(json.dumps(done, indent=2))
+        return 0 if all(d["status"] != "failed" for d in done) else 1
 
     if args.command == "commitments":
         store = KernelStore.open(args.db)

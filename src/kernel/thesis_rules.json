@@ -125,7 +125,8 @@
       "fact": "kpi:NOW:crpo_growth_cc"
     },
     "now assist >$1m acv yoy growth": {
-      "cannot": "the release states no Now Assist ACV growth for customers above $1M"
+      "fact": "kpi:NOW:now_assist_1m_acv_customers_growth",
+      "note": "stated on the call only; read by kernel call-kpis"
     },
     "customers >$5m acv yoy growth": {
       "fact": "kpi:NOW:customers_5m_acv_growth"
@@ -178,6 +179,10 @@
     },
     "customers >$100k arr yoy growth": {
       "fact": "kpi:RBRK:customers_100k_growth"
+    },
+    "net revenue retention rate (nrr)": {
+      "fact": "kpi:RBRK:subscription_nrr",
+      "note": "stated on the call only; read by kernel call-kpis"
     },
     "sbc / subscription revenue": {
       "calc": "ratio@1:fin:stock_based_compensation/segment:revenue[product=Subscription And Circulation]",
