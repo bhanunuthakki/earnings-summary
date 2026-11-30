@@ -338,10 +338,10 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
 def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Risk sync, the book_cma.json export, decision drafts, decision-to-trade links and
-    prediction grades (legacy daily timers) run once per local date. An unreachable tracker, a grade pass in a protected window and a failing
+    """Risk sync, the book_cma.json export, decision drafts, decision-to-trade links,
+    prediction grades and position entries (legacy daily timers) run once per local date. An unreachable tracker, a grade pass in a protected window and a failing
     duty run again on the next pass; a finished duty waits for the next day."""
-    from kernel import drafts, executions, portfolio, predictions, risk
+    from kernel import drafts, executions, lifecycle, portfolio, predictions, risk
 
     store = KernelStore.create(tmp_path / "k.db")
     store.ensure_issuer("ACME", list_type="portfolio")
@@ -365,6 +365,12 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
         ok = tracker_up["up"]
         return {"status": "ok", "followed": 1} if ok else {"status": "tracker_unavailable"}
 
+    def positioned(
+        store: KernelStore, base: str | None, today: dt.date, *, root: Path
+    ) -> dict[str, Any]:
+        calls.append("positions")
+        return {"status": "ok" if tracker_up["up"] else "tracker_unavailable"}
+
     def simulated(store: KernelStore, *, on: str) -> dict[str, Any]:
         calls.append(f"cma:{on}")
         return {"schema_version": 1, "as_of": on}
@@ -377,6 +383,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     monkeypatch.setattr(portfolio, "save_vol", kept)
     monkeypatch.setattr(drafts, "sync", drafted)
     monkeypatch.setattr(executions, "sync", linked)
+    monkeypatch.setattr(lifecycle, "sync", positioned)
     graded: list[str] = []
 
     def grade(prompt: str) -> str:
@@ -404,18 +411,24 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert json.loads((tmp_path / "book_cma.json").read_text())["as_of"] == "2026-11-30"
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))
-    assert later["done_earlier"] == ["book_cma", "guards", "risk"] and "risk" not in later
+    assert (
+        later["done_earlier"] == ["book_cma", "fit", "guards", "risk", "scale"]
+        and "risk" not in later
+    )
     assert later["drafts"]["drafted"] == 1
     assert later["predictions"] == [{"id": made, "status": "resolved", "outcome": "met"}]
     assert len(graded) == 1
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
-        "done_earlier": ["book_cma", "drafts", "executions", "guards", "predictions", "risk"]
+        "done_earlier": [
+            *["book_cma", "drafts", "executions", "fit", "guards", "positions"],
+            *["predictions", "risk", "scale"],
+        ]
     }
     assert calls == [
         "risk:2026-11-30",
         "cma:2026-11-30",
         "vol",
-        *["drafts:http://127.0.0.1:8000", "executions"] * 2,
+        *["drafts:http://127.0.0.1:8000", "executions", "positions"] * 2,
     ]
 
     def broken(store: KernelStore, source: object, *, today: dt.date) -> dict[str, Any]:
@@ -426,9 +439,9 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma", "guards"],
-        ["drafts", "executions", "predictions"],
-        ["book_cma", "drafts", "executions", "predictions", "guards"],  # a new day exports again
+        ["risk", "book_cma", "fit", "scale", "guards"],
+        ["drafts", "executions", "predictions", "positions"],
+        ["book_cma", "drafts", "executions", "predictions", "positions", "fit", "scale", "guards"],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -461,8 +474,19 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         sec=False,
         root=tmp_path,
     )
-    assert result["daily"] == {"done_earlier": [], "predictions": [], "guards": {}}  # no network
-    assert loop.done_today(store, dt.date(2026, 11, 30)) == {"predictions", "guards"}
+    assert result["daily"] == {  # no tracker or network
+        "done_earlier": [],
+        "predictions": [],
+        "fit": {"stored": []},
+        "scale": {"marked": [], "already_decided": 0},
+        "guards": {},
+    }
+    assert loop.done_today(store, dt.date(2026, 11, 30)) == {
+        "predictions",
+        "fit",
+        "scale",
+        "guards",
+    }
     store.close()
 
 

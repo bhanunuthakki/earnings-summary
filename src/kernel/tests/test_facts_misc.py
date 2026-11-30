@@ -195,7 +195,7 @@ def test_cli_override_and_the_fact_page_control(
         status, page, _ = _call(base + "/fact/2/override", urlencode({"action": "pick"}).encode())
         assert status == 400 and "reason" in page
         company = _call(base + "/c/ACME")[1]
-        assert "Owner fact decisions (2)" in company and "vendor rounding" in company
+        assert "Fact decisions (2)" in company and "vendor rounding" in company
     assert _resolved(db).fact_id == 1 and _resolved(db).rejected == (2,)
 
 
