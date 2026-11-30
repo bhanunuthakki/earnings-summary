@@ -635,7 +635,7 @@ class KernelStore:
 
     def fact_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
         return self.conn.execute(
-            "SELECT id FROM facts WHERE legacy_ref = ?", (legacy_ref,)
+            "SELECT id, unit, status, reason_code FROM facts WHERE legacy_ref = ?", (legacy_ref,)
         ).fetchone()
 
     def runs(self, job: str) -> list[sqlite3.Row]:

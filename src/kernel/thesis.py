@@ -299,7 +299,9 @@ def convert(value: float, value_unit: str | None, rule_unit: str) -> float | Non
     if rule_unit in _MAGNITUDE:
         if value_unit in _PROPORTION:
             return None
-        return value / _MAGNITUDE[rule_unit]
+        # A carried legacy figure can be stored in millions (unit "millions"); any other
+        # money or count unit (USD, count) is in units.
+        return value * _MAGNITUDE.get(value_unit or "", 1.0) / _MAGNITUDE[rule_unit]
     return None
 
 
