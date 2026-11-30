@@ -25,7 +25,9 @@ is four parents above the skill directory. Read the repository's current
 `AGENTS.md`. Use [routes](references/routes.md) for the smallest task owner.
 Select the relevant [analysis path](references/analysis-paths.md) from the request;
 valuation review, thesis revision and portfolio risk need no special tag.
-Combine paths when the request crosses them. A simple definition or grammar edit
+Combine paths when the request crosses them. For one on-demand kernel job (refresh a
+company now, a lens, predictions, tenets, factors, the model eval, re-pricing DCFs), follow
+[kernel operate](../../../kernel/skills/operate/SKILL.md). A simple definition or grammar edit
 does not require an investing workflow.
 For initiating coverage or upgrading an evaluation memo, use the explicit
 [new-company flow](references/analysis-paths.md#earnings-and-new-company-evaluation).

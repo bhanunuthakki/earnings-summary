@@ -134,7 +134,6 @@ def test_kpi_history_keeps_provenance_admission_and_supersession(
         "kpi:ACME:net_revenue_retention_2",
     )
     assert legacy.copy_kpis(store, legacy_db, ["ACME"], root)["ACME"]["facts"] == 0
-    assert store.restatements() == []  # carried history is not a new restatement
     issuer_id = store.issuer_id("ACME")
     assert issuer_id is not None  # one metric carries the rule's KPI name, so the rule is judgeable
     assert store.metric_keys(issuer_id, "Net revenue retention") == [

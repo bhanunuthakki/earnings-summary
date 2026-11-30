@@ -271,6 +271,38 @@ def expire(store: KernelStore, hours: float = EXPIRE_HOURS) -> int:
     return len(stale)
 
 
+def set_falsifier(store: KernelStore, decision_id: int, text: str | None) -> int:
+    """Set or drop (``text`` None) the falsifier on a decision: what would prove the call wrong
+    (legacy ``/api/reconcile/falsifier``). The replaced text stays in ``falsifier_history``
+    with the time it was replaced; the same text writes nothing."""
+    rows = store.journal(ids=[decision_id])
+    if not rows or rows[0]["kind"] != "decision" or _detail(rows[0]).get("draft") == WAITING:
+        raise ValueError(f"no decision {decision_id} (a draft is confirmed first)")
+    detail = _detail(rows[0])
+    was, now = detail.get("falsifier") or None, (text or "").strip() or None
+    if now == was:
+        return decision_id
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    history = list(detail.get("falsifier_history") or [])
+    if was:
+        history.append({"falsifier": was, "replaced_at": stamp})
+    detail = {k: v for k, v in detail.items() if k != "falsifier"}
+    detail |= {"falsifier": now} if now else {}
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    store.update_journal(
+        decision_id,
+        {
+            "detail_json": json.dumps(detail | {"falsifier_history": history}, sort_keys=True),
+            "updated_at": stamp,
+        },
+    )
+    if own:
+        store.commit()
+    return decision_id
+
+
 # --- one-time legacy copy ------------------------------------------------------------------
 
 _STATUS = {WAITING: "open", "confirmed": "superseded", "corrected": "superseded"}

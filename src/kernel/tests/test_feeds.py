@@ -5,10 +5,9 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import pytest
 
@@ -204,7 +203,7 @@ def test_form4_lines_become_cited_insider_trades(
     ]
 
 
-def test_a_later_snapshot_value_that_differs_is_a_restatement_on_today(
+def test_a_restated_material_line_or_a_stated_redefinition_is_one_alert(
     store: KernelStore, tmp_path: Path
 ) -> None:
     def entry(val: float, filed: str) -> dict[str, Any]:
@@ -233,13 +232,34 @@ def test_a_later_snapshot_value_that_differs_is_a_restatement_on_today(
                                 "fp": "FY",
                             },
                             entry(100, "2025-10-30"),
-                            entry(98, "2026-10-30"),
+                            entry(98, "2026-10-30"),  # restated by 2%: a finding
+                            entry(98, "2026-11-20"),  # the same value again: not another
                         ]
                     }
-                }
+                },
+                "IncomeTaxesPaidNet": {  # rounding noise and a return: neither is a finding
+                    "units": {
+                        "USD": [
+                            entry(1000, "2025-10-30"),
+                            entry(1004, "2026-10-30"),
+                            entry(1000, "2026-11-20"),
+                        ]
+                    }
+                },
+                "EarningsPerShareDiluted": {  # a 5-for-1 split is not a restatement
+                    "units": {"USD/shares": [entry(6.85, "2025-10-30"), entry(1.37, "2026-10-30")]}
+                },
+                "SomethingNobodyReads": {
+                    "units": {"USD": [entry(5, "2025-10-30"), entry(9, "2026-10-30")]}
+                },
             }
         }
     }
+    found = sweep.restated(payload)
+    assert [(r["tag"], r["was"], r["now"]) for r in found] == [
+        ("us-gaap:Revenues", 100.0, 98.0),
+        ("us-gaap:SomethingNobodyReads", 5.0, 9.0),
+    ]
     store.begin()
     got = acquire.store_bytes(
         store,
@@ -252,20 +272,41 @@ def test_a_later_snapshot_value_that_differs_is_a_restatement_on_today(
     )
     assert got.document_id is not None
     extract.document(store, got.document_id)
+    issuer_id = store.ensure_issuer("ACME")
+    doc = store.insert_one(
+        "documents",
+        {"issuer_id": issuer_id, "kind": "sec_earnings_filing", "period_end": "2026-09-30"},
+    )
+    said = (
+        "Effective Q1 2026, the definition of Free cash flow has been updated and comparative "
+        "figures have been restated accordingly. The definition of the weather was changed."
+    )
+    passage = store.insert_one(
+        "passages", {"document_id": doc, "kind": "page", "locator_json": "{}", "text": said}
+    )
+    store.index_passages(doc)
+    root = tmp_path / "holdings"
+    root.mkdir()
+    (root / "ACME.json").write_text(
+        json.dumps(
+            {"break_rules": [{"rule_id": "fcf", "kpi_name": "FCF Margin (GAAP)", "threshold": 5}]}
+        )
+    )
+    assert sweep.definition_changes(store, issuer_id, "ACME", root) == 2
+    assert sweep.definition_changes(store, issuer_id, "ACME", root) == 0  # found once
     store.commit()
-    (row,) = store.restatements()
-    assert (row["ticker"], row["metric_key"], row["old_value"], row["value"], row["filed"]) == (
-        "ACME",
-        "fin:revenue",
-        100.0,
-        98.0,
-        "2026-10-30",
+    bodies = sorted(str(r["body"]) for r in store.alerts(issuer_id=issuer_id, limit=10))
+    fact = store.fact_for_label(issuer_id, "us-gaap:Revenues", "2025-09-30")
+    assert bodies[0].startswith("A filing says the definition of free cash flow changed.")
+    assert f"[p:{passage}]" in bodies[0] and "an owner KPI (fcf margin)" in bodies[0]
+    assert bodies[1].startswith(
+        "The 10-Q filed 2026-10-30 restated 1 earlier figure of material lines by more than 1%."
+    )
+    assert f"100 USD before, 98 USD now [f:{fact}]" in bodies[1] and bodies[1].endswith(
+        "[q:2025-09-30]"
     )
     page = reader.today(store, "2026-06-30", tmp_path)
-    assert f"/s/f{row['old_id']}" in page and "2026-10-30" in page
-    split = {"old_value": 6.85, "value": 1.37, "metric_key": "fin:eps_diluted"}
-    assert reader.split_adjusted(cast(sqlite3.Row, split))  # a 5-for-1 split is not a restatement
-    assert not reader.split_adjusted(cast(sqlite3.Row, {**split, "metric_key": "fin:revenue"}))
+    assert "definition changed" in page and "Restatements" not in page
 
 
 def _weights(store: KernelStore, weights: dict[str, float]) -> None:

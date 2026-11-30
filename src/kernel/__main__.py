@@ -234,8 +234,11 @@ def _command(argv: list[str] | None) -> int:
             "pull",
             "assume",
             "auth",
+            "shared",
+            "reprice-all",
         ],
     )
+    model.add_argument("--note", help="shared: why the shared assumptions changed")
     model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
     model.add_argument("--ticker", default="", help="the issuer (all verbs but import-all)")
     model.add_argument("--share-with", help="push: the owner's Google account for a new Sheet")
@@ -246,7 +249,11 @@ def _command(argv: list[str] | None) -> int:
         "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
     )
     model.add_argument("--preview", action="store_true", help="new/edit: value it without saving")
-    model.add_argument("--save", action="store_true", help="assume: save the proposal in --path")
+    model.add_argument(
+        "--save",
+        action="store_true",
+        help="assume: save the proposal in --path; reprice-all: save the new runs",
+    )
     model.add_argument(
         "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
     )
@@ -328,6 +335,12 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="owner permission for this run: on subscription quota, retry on CLAUDE_API_KEY (metered)",
     )
+    cycle.add_argument(
+        "--ticker",
+        action="append",
+        default=[],
+        help="refresh only this name now (repeatable); daily duties wait for a full pass",
+    )
     feed = commands.add_parser("feeds", help="one feed for some names: transcripts, insiders, ...")
     feed.add_argument(
         "feed",
@@ -352,7 +365,7 @@ def _command(argv: list[str] | None) -> int:
     feed.add_argument("--note", help="factor: the owner's reason")
     move_in = commands.add_parser("carry", help="one-time cutover copy from legacy (read-only)")
     move_in.add_argument(
-        "what", choices=["kpis", "ask", "comments", "series", "sweep", "overrides"]
+        "what", choices=["kpis", "ask", "comments", "series", "sweep", "overrides", "dcf-shared"]
     )
     move_in.add_argument("--db", type=Path, required=True)
     move_in.add_argument("--legacy-db", type=Path, required=True, help="read-only")
@@ -477,6 +490,7 @@ def _command(argv: list[str] | None) -> int:
             grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,
             cma_out=args.cma_out or args.db.with_name("book_cma.json"),
+            only=args.ticker,
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
@@ -969,6 +983,8 @@ def _carry(store: KernelStore, args: argparse.Namespace) -> object:
         return legacy.copy_sweep(store, args.legacy_db)
     if args.what == "overrides":
         return legacy.copy_fact_overrides(store, args.legacy_db)
+    if args.what == "dcf-shared":
+        return legacy.copy_dcf_shared(store, args.legacy_db)
     if args.comments_dir is None:
         raise ValueError("comments needs --comments-dir")
     return legacy.copy_comments(store, args.comments_dir, args.legacy_db)
@@ -1070,6 +1086,20 @@ def _valuation_command(args: argparse.Namespace) -> int:
             )
             print(json.dumps(report, indent=2))
             return 0
+        if args.verb == "shared":
+            if args.changes:
+                store.begin()
+                values = {k: float(v) for k, v in (c.split("=", 1) for c in args.changes)}
+                dcf.set_shared(store, values, on=day, note=args.note)
+                store.commit()
+            print(json.dumps(dcf.shared_history(store), indent=2))
+            return 0
+        if args.verb == "reprice-all":
+            store.begin()
+            lines = dcf.reprice_all(store, on=day, save_runs=args.save)
+            store.commit()
+            print(json.dumps(lines, indent=2, default=str))
+            return 0 if all(line["status"] != "failed" for line in lines) else 1
         if not ticker:
             print("kernel: dcf needs --ticker", file=sys.stderr)
             return 2

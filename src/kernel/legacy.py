@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import facts, issuers, thesis
+from kernel import dcf, facts, issuers, thesis
 from kernel.store import KernelStore
 
 
@@ -1093,6 +1093,35 @@ def copy_dcf_pre_0211(store: KernelStore, legacy_db: Path) -> dict[str, int]:
         conn.close()
     ids = store.add_series(rows)
     return {"legacy_runs": len(rows), "series_ids": len(set(ids))}
+
+
+def copy_dcf_shared(store: KernelStore, legacy_db: Path) -> dict[str, Any]:
+    """Legacy ``global_dcf_assumptions`` (risk-free rate, equity premium, tax rate) as the
+    first version of the kernel's shared DCF set, dated when legacy last changed it. Once: a
+    database that already holds a shared set is left alone."""
+    if dcf.shared(store) is not None:
+        return {"copied": 0, "why": "a shared set is already stored"}
+    conn = open_legacy_read_only(legacy_db)
+    try:
+        rows = legacy_rows(conn, "global_dcf_assumptions")
+    finally:
+        conn.close()
+    values = {str(r["field"]): float(r["value"]) for r in rows if r["field"] in dcf.SHARED_KEYS}
+    if not values:
+        return {"copied": 0, "why": "legacy holds no global DCF assumptions"}
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    made = dcf.set_shared(
+        store,
+        values,
+        on=max(str(r["updated_at"] or "")[:10] for r in rows),
+        note="carried from legacy global_dcf_assumptions",
+        source="legacy",
+    )
+    if own:
+        store.commit()
+    return {"copied": 1, "version": made["version"], "set_on": made["set_on"]}
 
 
 _DCF_JSON = (

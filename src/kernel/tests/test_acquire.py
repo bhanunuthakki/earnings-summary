@@ -145,6 +145,35 @@ def test_transcript_turns_cover_three_speaker_layouts() -> None:
     assert roles["John Smith"] == "management" and roles["Operator"] == "operator"
 
 
+def test_a_rung_added_to_the_ladder_tops_up_a_stored_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    payload = _payload()
+    payload["facts"]["us-gaap"]["NetIncomeLossAvailableToCommonStockholdersBasic"] = {
+        "units": {"USD": [_entry("2026-07-01", "2026-09-30", 7, "10-Q", "2026-10-30")]}
+    }
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    got = acquire.store_bytes(
+        store, ticker="ACME", source="sec_xbrl", kind="sec_companyfacts_snapshot",
+        url="https://data.sec.gov/x", content=json.dumps(payload).encode(), period_end=None,
+    )  # fmt: skip
+    assert got.document_id is not None
+    ladders = extract.ladders()
+    for line in ladders:
+        line["rungs"] = [r for r in line["rungs"] if "AvailableToCommon" not in r[1]]
+    monkeypatch.setattr(extract, "ladders", lambda: ladders)
+    first = extract.document(store, got.document_id).facts
+    monkeypatch.undo()
+    assert facts.get(store, "ACME", ["fin:net_income"]).facts == []
+    added = extract.document(store, got.document_id)
+    assert (added.status, added.facts) == ("extracted", 1)  # only the new rung's line
+    assert extract.document(store, got.document_id).status == "reused"
+    (income,) = facts.get(store, "ACME", ["fin:net_income"]).facts
+    assert (income.value, income.period_end, first > 0) == (7.0, "2026-09-30", True)
+    store.close()
+
+
 def test_acquire_extract_calc_and_gate_without_network(tmp_path: Path) -> None:
     db = tmp_path / "k.db"
     store = KernelStore.create(db)

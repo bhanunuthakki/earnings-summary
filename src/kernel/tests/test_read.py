@@ -201,6 +201,27 @@ def test_formulas_name_their_inputs(store: KernelStore) -> None:
     )
 
 
+def test_trailing_roe_averages_opening_and_closing_equity(store: KernelStore) -> None:
+    store.insert_rows(
+        "facts",
+        _quarters(
+            "fin:net_income",
+            {"2025-12-31": 1, "2026-03-31": 2, "2026-06-30": 3, "2026-09-30": 4},
+            10,
+        )
+        + _quarters("fin:total_stockholders_equity", {"2025-09-30": 30, "2026-09-30": 50}, 20),
+    )
+    inputs = [
+        calc.series(store, "ACME", "fin:net_income"),
+        calc.series(store, "ACME", "fin:total_stockholders_equity"),
+    ]
+    roe = calc.run("roe_ttm_avg@1", inputs, "2026-09-30", "Q3")
+    assert isinstance(roe, calc.Derivation)
+    assert roe.value == pytest.approx(25.0)  # 10 / ((50 + 30) / 2)
+    assert [fact.fact_id for _, fact in roe.inputs] == [10, 11, 12, 13, 21, 20]
+    assert not isinstance(calc.run("roe_ttm_avg@1", inputs, "2025-09-30", "Q3"), calc.Derivation)
+
+
 def test_passage_search_quotes_user_text(store: KernelStore) -> None:
     turn: dict[str, Any] = {"document_id": 4, "kind": "transcript_turn", "cells_json": None}
     store.insert_rows(

@@ -62,16 +62,30 @@ def register(commands: Any) -> None:
     held.add_argument("--body", help="add: the tenet in your words")
     held.add_argument("--scope", help="add: tenet:<slug> or macro:<slug> to revise a belief")
     held.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
-    draft = commands.add_parser("drafts", help="decision drafts to confirm, correct or dismiss")
+    draft = commands.add_parser(
+        "drafts", help="decision drafts to confirm, correct, dismiss; set a falsifier"
+    )
     draft.add_argument(
         "verb",
-        choices=["list", "sync", "parse", "confirm", "correct", "dismiss", "expire", "import"],
+        choices=[
+            "list",
+            "sync",
+            "parse",
+            "confirm",
+            "correct",
+            "dismiss",
+            "expire",
+            "import",
+            "falsifier",
+        ],
     )
     draft.add_argument("--db", type=Path, required=True)
     draft.add_argument("--id", type=int, help="the draft, or parse: the journal note")
     draft.add_argument("--set", dest="changes", action="append", default=[], help="KEY=VALUE")
     draft.add_argument("--tracker", help="sync: tracker API base (default $PORTFOLIO_TRACKER_URL)")
     draft.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
+    draft.add_argument("--text", help="falsifier: what would prove the decision wrong")
+    draft.add_argument("--drop", action="store_true", help="falsifier: remove it")
     trial = commands.add_parser("eval", help="the model-eval procedure over frozen cases")
     trial.add_argument("verb", choices=["capture", "run", "status", "style"])
     trial.add_argument("--db", type=Path, required=True)
@@ -269,6 +283,12 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             return {"id": drafts.dismiss(store, args.id)}, True
         if args.verb == "expire":
             return {"expired": drafts.expire(store)}, True
+        if args.verb == "falsifier":
+            if args.id is None or bool(args.text) == args.drop:
+                raise ValueError("falsifier needs --id and one of --text or --drop")
+            return {
+                "id": drafts.set_falsifier(store, args.id, None if args.drop else args.text)
+            }, True
         return _rows(drafts.pending(store)), True
     if args.verb == "status":
         return modeleval.status(store), True
