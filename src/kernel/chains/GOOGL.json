@@ -1,0 +1,71 @@
+{
+  "ticker": "GOOGL",
+  "status": "proposed, not reviewed",
+  "basis": {"annual_report": null, "period_end": "2025-12-31"},
+  "note": "Hand-written for the value-chain first slice (2026-11-30). Names and bindings only; every line is the member label kernel.segments gives the filer's XBRL.",
+  "segments": [
+    {
+      "name": "Advertising",
+      "line": {"metric": "segment:revenue", "dims": {"product": "Google Advertising Revenue", "segment": "Google Services"}},
+      "links": [
+        {"name": "Meta Platforms", "ticker": "META", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"product": "Advertising", "segment": "Family Of Apps"}},
+         "reason": "advertising revenue of the Family of Apps segment", "by": "agent"},
+        {"name": "Pinterest", "ticker": "PINS", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "fin:revenue", "dims": {}},
+         "reason": "no product axis in XBRL; revenue is advertising", "by": "agent"},
+        {"name": "Reddit", "ticker": "RDDT", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"product": "Advertising"}},
+         "reason": "advertising product line", "by": "agent"},
+        {"name": "Snap", "ticker": "SNAP", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"product": "Advertising Revenue"}},
+         "reason": "advertising product line", "by": "agent"},
+        {"name": "Amazon advertising", "ticker": "AMZN", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"product": "Advertising Services"}},
+         "reason": "advertising services product line; its multiples are Amazon's whole company", "by": "agent"},
+        {"name": "TikTok (ByteDance)", "ticker": null, "role": "competitor", "comparable": "none",
+         "line": null, "reason": "private; no periodic filings", "by": "agent"}
+      ]
+    },
+    {
+      "name": "Google Cloud",
+      "line": {"metric": "segment:revenue", "dims": {"segment": "Google Cloud"},
+               "operating": {"metric": "segment:operating_income", "dims": {"segment": "Google Cloud"}}},
+      "links": [
+        {"name": "Amazon Web Services", "ticker": "AMZN", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"segment": "Amazon Web Services"},
+                  "operating": {"metric": "segment:operating_income", "dims": {"segment": "Amazon Web Services"}}},
+         "reason": "reportable segment; its multiples are Amazon's whole company", "by": "agent"},
+        {"name": "Microsoft Intelligent Cloud", "ticker": "MSFT", "role": "competitor", "comparable": "partial",
+         "line": {"metric": "segment:revenue", "dims": {"segment": "Intelligent Cloud"},
+                  "operating": {"metric": "segment:operating_income", "dims": {"segment": "Intelligent Cloud"}}},
+         "reason": "Intelligent Cloud is not Azure: it adds server products, GitHub, Nuance and enterprise services; Azure has no quarterly reported line, and Microsoft replaced the segment in fiscal 2027", "by": "agent"},
+        {"name": "Oracle cloud", "ticker": "ORCL", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"product": "Cloud Revenues"}},
+         "reason": "cloud revenues (OCI and cloud applications), as Google Cloud is GCP and Workspace; no operating income for the line", "by": "agent"},
+        {"name": "CoreWeave", "ticker": "CRWV", "role": "competitor", "comparable": "direct",
+         "line": {"metric": "fin:revenue", "dims": {}, "operating": {"metric": "fin:operating_income", "dims": {}}},
+         "reason": "a pure-play GPU cloud: the whole company", "by": "agent"},
+        {"name": "OpenAI", "ticker": null, "role": "customer+competitor", "comparable": "none",
+         "line": null, "reason": "private; announced run-rate revenue only, no audited revenue or margins", "by": "agent"},
+        {"name": "Anthropic", "ticker": null, "role": "customer+competitor", "comparable": "none",
+         "line": null, "reason": "private; announced run-rate revenue only, no audited revenue or margins", "by": "agent"}
+      ]
+    },
+    {
+      "name": "Technical infrastructure",
+      "line": {"metric": "fin:capital_expenditure", "dims": {}},
+      "links": [
+        {"name": "TSMC", "ticker": "TSM", "role": "supplier", "comparable": "direct",
+         "line": {"metric": "fin:revenue", "dims": {}},
+         "reason": "foundry for TPUs and the GPUs Google buys", "by": "agent"},
+        {"name": "NVIDIA data center", "ticker": "NVDA", "role": "supplier", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"product": "Data Center"}},
+         "reason": "data center product line", "by": "agent"},
+        {"name": "Broadcom semiconductors", "ticker": "AVGO", "role": "supplier", "comparable": "direct",
+         "line": {"metric": "segment:revenue", "dims": {"segment": "Semiconductor Solutions"}},
+         "reason": "TPU design partner; the semiconductor segment also holds networking and other chips", "by": "agent"}
+      ]
+    }
+  ]
+}
