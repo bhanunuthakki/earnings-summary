@@ -237,7 +237,12 @@ def write(
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     evidence = bundle(store, plan, as_of)
-    stable = {k: v for k, v in evidence.items() if k != "print"} | {"plan": asdict(plan)}
+    # A daily consensus sync stores a new row (new id and date) for the same number, so the
+    # hash sees each estimate's measure, value and currency only.
+    stable = {k: v for k, v in evidence.items() if k not in {"print", "consensus"}} | {
+        "plan": asdict(plan),
+        "consensus": [(c["measure"], c["value"], c["currency"]) for c in evidence["consensus"]],
+    }
     key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
     same = store.artifact(
         kind=KIND, issuer_id=issuer_id, period_end=plan.period_end, input_sha256=key
@@ -245,7 +250,11 @@ def write(
     if same is not None:
         return BriefResult(ticker, "reused", artifact_id=int(same["id"]), **head)
     earlier = store.artifact(kind=KIND, issuer_id=issuer_id, period_end=plan.period_end)
-    if earlier is not None and window and days > REFRESH_DAYS:
+    written = sum(
+        1 for a in store.artifacts_for(issuer_id, KIND) if str(a["period_end"]) == plan.period_end
+    )
+    # One brief, then at most one refresh in the last REFRESH_DAYS (a late print stays at 0).
+    if earlier is not None and window and (days > REFRESH_DAYS or written >= 2):
         return BriefResult(ticker, "kept", artifact_id=int(earlier["id"]), **head)
     gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}"
     if store.refused(KIND, key, gate):  # retry when the evidence, gate or prompt changes

@@ -431,6 +431,16 @@ class KernelStore:
             (issuer_id, kind),
         ).fetchall()
 
+    def artifact_tickers(self, kind: str) -> list[str]:
+        return [
+            str(row["ticker"])
+            for row in self.conn.execute(
+                "SELECT DISTINCT i.ticker FROM artifacts a JOIN issuers i ON i.id = a.issuer_id "
+                "WHERE a.kind = ? ORDER BY i.ticker",
+                (kind,),
+            )
+        ]
+
     def finish_run(self, run_id: int, *, status: str, ended_at: str, detail_json: str) -> None:
         self.conn.execute(
             "UPDATE runs SET status = ?, ended_at = ?, detail_json = ? WHERE id = ?",

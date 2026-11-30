@@ -141,7 +141,9 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         return f"## Quarter in one line\n\nRevenue grew 12% {said} to $50 million {cite}."
 
     noon = lambda: dt.datetime(2026, 10, 30, 12, 0)  # noqa: E731
-    result = loop.run_once(store, db, since="2026-06-30", writer=writer, model="fake", now=noon)
+    result = loop.run_once(
+        store, db, since="2026-06-30", writer=writer, model="fake", now=noon, root=tmp_path
+    )
     assert result["filings"] == {"ACME": ["acquired"]}
     assert result["transcripts"] == {"ACME": ["2026-09-30:roic:acquired"]}
     assert result["insiders"] == {"ACME": {"acquired": 0, "failed": 0}}
@@ -161,7 +163,9 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert "Jane Roe" in prompts[0]  # the call is evidence for the readout
     assert result["status"] == "ok"
 
-    again = loop.run_once(store, db, since="2026-06-30", writer=writer, model="fake", now=noon)
+    again = loop.run_once(
+        store, db, since="2026-06-30", writer=writer, model="fake", now=noon, root=tmp_path
+    )
     assert [r["status"] for r in again["readouts"]] == ["reused"]
     assert [c["status"] for c in result["commitments"]] == ["extracted"]
     assert [c["status"] for c in again["commitments"]] == ["reused"]
@@ -170,7 +174,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert fetched.count(f"{FOLDER}{ACCESSION}-index.htm") == 1
     assert sum("roic.ai" in url for url in fetched) == 1  # held, so not fetched again
 
-    (row,) = loop.coverage(store, since="2026-06-30")
+    (row,) = loop.coverage(store, since="2026-06-30", root=tmp_path)
     assert row["status"] == "readout"
     assert row["sources"] == ["earnings_call_transcript", "sec_earnings_filing"]
     assert row["arrived_at"] == "2026-10-29T20:05:00+00:00"  # SEC acceptance, not fetch time
@@ -209,11 +213,12 @@ def test_refused_twice_is_recorded_not_loosened(
         model="fake",
         now=lambda: dt.datetime(2026, 10, 30, 12, 0),
         sec=False,
+        root=tmp_path,
     )
     (readout,) = result["readouts"]
     assert readout["status"] == "refused" and readout["failures"]
     assert result["status"] == "failed"
-    assert loop.coverage(store, since="2026-06-30")[0]["status"] == "due"
+    assert loop.coverage(store, since="2026-06-30", root=tmp_path)[0]["status"] == "due"
     again = loop.write_readout(store, "ACME", "2026-09-30", lambda p, t: "x", model="fake")
     assert again.status == "refused_unchanged"  # no second spend on unchanged evidence
     store.close()
@@ -240,4 +245,46 @@ def test_a_holding_with_no_quarter_fetches_a_year_of_filings_to_date_its_print(
     _portfolio(store)  # a January fiscal year: no quarter on or after the loop's --since
     done = loop.prebrief_step(store, "ACME", lambda p, t: "", dt.date(2026, 11, 29), None, True)
     assert asked == ["2025-10-25"] and done["status"] == "no_schedule"
+    store.close()
+
+
+def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
+    tmp_path: Path,
+) -> None:
+    from kernel import reader
+
+    root = tmp_path / "holdings"
+    root.mkdir()
+    (root / "BETA.json").write_text('{"_status": "evaluation"}')  # a thesis file alone: not read
+    (root / "GAMA.json").write_text("{}")
+    store = KernelStore.create(tmp_path / "k.db")
+    _portfolio(store)
+    store.begin()
+    store.add_to_list("evaluation", "GAMA", added_at="2026-11-01")
+    store.add_to_list("evaluation", "NOTH", added_at="2026-11-01")  # no thesis file
+    (root / "GOOG.json").write_text("{}")
+    store.add_to_list("evaluation", "GOOGL", added_at="2026-11-01")  # reads GOOG.json
+    gone = store.ensure_issuer("META")  # sold, or missing from the tracker
+    store.insert_one(
+        "artifacts",
+        {
+            "issuer_id": gone,
+            "kind": loop.KIND,
+            "period_end": "2026-09-30",
+            "body_md": "x",
+            "citations_json": "[]",
+            "input_sha256": "h",
+            "verification": "passed",
+            "created_at": "2026-10-30T00:00:00+00:00",
+        },
+    )
+    store.commit()
+    assert loop.covered(store, root) == ["ACME", "GAMA", "GOOGL"]
+    assert loop.uncovered(store, root) == ["META"]
+    assert {r["ticker"] for r in loop.coverage(store, since="2026-06-30", root=root)} == {
+        "ACME",
+        "GAMA",
+        "GOOGL",
+    }
+    assert "no longer reads" in reader.today(store, "2026-06-30", root)
     store.close()

@@ -48,7 +48,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v8"  # v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v9"  # v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 _SCALE = {
@@ -172,7 +172,8 @@ def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -
         # may be the value in thousands, millions or billions, or part of the metric's name
         # (the 15 and 90 of ``kpi:NU:npl_15_90``).
         candidates += [abs(float(value)) / scale for scale in (1e3, 1e6, 1e9)]
-        candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
+        if name == "metric_key":  # a series key's digits are its dates, never a value
+            candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
     return any(abs(candidate - figure.value) <= figure.tolerance + 1e-9 for candidate in candidates)
 
 

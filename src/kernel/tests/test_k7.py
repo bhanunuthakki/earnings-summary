@@ -61,6 +61,9 @@ def test_series_are_append_only_and_cited_by_value(store: KernelStore) -> None:
     assert ok == []
     bad, _ = artifacts.check(store, f"Consensus EPS for fiscal 2026 is $6.10 [s:{sid}].")
     assert [f.reason for f in bad] and bad[0].figure
+    (vid,) = store.add_series([series_row("consensus:VEEV:eps_q:2026-10-31", 2.34, "2026-11-20")])
+    dated, _ = artifacts.check(store, f"Consensus EPS is 31 [s:{vid}].")
+    assert dated  # a date part of the series key is not the value
 
 
 def test_with_line_replaces_only_the_valuation_section() -> None:
