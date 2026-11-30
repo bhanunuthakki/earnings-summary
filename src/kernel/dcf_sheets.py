@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import datetime as dt
 import importlib
+import io
 import json
 import operator
 import os
@@ -123,9 +124,11 @@ def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
     return token
 
 
-def _media(path: Path) -> Any:
+def upload_body(path: Path) -> Any:
+    """The upload body from bytes in memory: ``MediaFileUpload`` keeps the file open, and on
+    Windows the open handle stopped the temporary folder's cleanup after the Sheet was made."""
     http = importlib.import_module("googleapiclient.http")
-    return http.MediaFileUpload(str(path), mimetype=XLSX, resumable=False)
+    return http.MediaIoBaseUpload(io.BytesIO(path.read_bytes()), mimetype=XLSX, resumable=False)
 
 
 class SheetEditedError(dcf.DcfError):
@@ -199,7 +202,7 @@ def push(
     *,
     share_with: str | None = None,
     overwrite: bool = False,
-    media: Any = _media,
+    media: Any = upload_body,
 ) -> dict[str, Any]:
     """Export the latest run (live formulas) and upload it; the first push creates the Sheet.
     Refuses when the owner edited the Sheet since the last push or pull, unless ``overwrite``."""
@@ -213,7 +216,7 @@ def push(
             f"{ticker}: the Sheet was edited at {edited}, after the last push or pull; "
             "pull first, or push with overwrite to replace those edits"
         )
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = dcf.export_sheet(row, Path(tmp) / f"{ticker}.xlsx")
         body = media(path)
         files = client.files()
@@ -256,7 +259,7 @@ def pull(store: KernelStore, ticker: str, client: Any, *, on: str) -> Any:
         raise dcf.DcfError(f"{ticker}: no kernel Sheet yet; push one first")
     modified = _modified(client, known)
     data = send(client.files().export(fileId=known, mimeType=XLSX))
-    with tempfile.TemporaryDirectory() as tmp:
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / f"{ticker}.xlsx"
         path.write_bytes(data)
         row = dcf.import_sheet(store, ticker, path, on=on)

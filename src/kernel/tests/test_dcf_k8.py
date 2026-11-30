@@ -373,3 +373,14 @@ def test_assumption_pass_previews_in_range_edits_only(store: KernelStore) -> Non
     assert got["preview"]["base"] > 0 and "Current model inputs" in seen[0]
     assert len(store.series("dcf:ACME:fcff")) == 1  # nothing saved
     assert [r["status"] for r in store.runs("llm_call")] == ["ok"]
+
+
+def test_the_upload_body_does_not_hold_the_workbook_open(tmp_path: Path) -> None:
+    """On Windows an open handle stopped the temporary folder's cleanup after the Sheet was
+    created, so the Sheet id was never recorded. The body is read into memory instead."""
+    pytest.importorskip("googleapiclient.http")
+    path = tmp_path / "ACME.xlsx"
+    path.write_bytes(b"PK workbook bytes")
+    body = dcf_sheets.upload_body(path)
+    path.unlink()
+    assert body.getbytes(0, 17) == b"PK workbook bytes"
