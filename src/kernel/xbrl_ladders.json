@@ -822,6 +822,10 @@
    [
     "ifrs-full",
     "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
+   ],
+   [
+    "us-gaap",
+    "PaymentsForSoftware"
    ]
   ]
  },

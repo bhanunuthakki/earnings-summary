@@ -245,3 +245,31 @@ def test_sec_contact_goes_only_to_sec(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv(acquire.SEC_CONTACT_ENV)
     with pytest.raises(acquire.SecContactMissing):
         acquire.user_agent("https://data.sec.gov/api/x")
+
+
+def test_capex_reported_only_as_software_payments_is_capital_expenditure() -> None:
+    """An issuer whose only investing capex line is PaymentsForSoftware still has capex, so
+    its free cash flow margin has a numerator; a PP&E line wins where both exist."""
+    usd = "USD"
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {usd: [
+                    _entry("2025-01-01", "2025-12-31", 400, "10-K", "2026-02-01", fp="FY")]}},
+                "PaymentsForSoftware": {"units": {usd: [
+                    _entry("2026-07-01", "2026-09-30", 7, "10-Q", "2026-10-30"),
+                    _entry("2025-07-01", "2025-09-30", 6, "10-Q", "2025-10-30")]}},
+                "PaymentsToAcquirePropertyPlantAndEquipment": {"units": {usd: [
+                    _entry("2025-07-01", "2025-09-30", 9, "10-Q", "2025-10-30")]}},
+            }
+        }
+    }  # fmt: skip
+    got = {
+        (row["period_end"], row["raw_label"]): row["value"]
+        for row in extract.companyfacts_rows(payload, issuer_id=1, document_id=1, captured_at="t")
+        if row["metric_key"] == "fin:capital_expenditure"
+    }
+    assert got == {
+        ("2026-09-30", "us-gaap:PaymentsForSoftware"): -7.0,
+        ("2025-09-30", "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"): -9.0,
+    }

@@ -401,6 +401,33 @@ class KernelStore:
             (match, issuer_id, issuer_id, limit),
         ).fetchall()
 
+    def search_issuer_passages(
+        self, match: str, issuer_id: int, first: str, last: str, limit: int = 3
+    ) -> list[sqlite3.Row]:
+        """FTS5 search in one issuer's documents for periods ending ``first``..``last``,
+        newest first. ``match`` must already be a safe FTS5 expression."""
+        return self.conn.execute(
+            "SELECT passage.*, doc.kind AS doc_kind, substr(doc.period_end, 1, 10) AS doc_period_end "
+            "FROM passages_fts JOIN passages AS passage ON passage.id = passages_fts.rowid "
+            "JOIN documents AS doc ON doc.id = passage.document_id "
+            "WHERE passages_fts MATCH ? AND doc.issuer_id = ? "
+            "AND substr(doc.period_end, 1, 10) BETWEEN ? AND ? "
+            "ORDER BY doc.period_end DESC, passages_fts.rank LIMIT ?",
+            (match, issuer_id, first, last, limit),
+        ).fetchall()
+
+    def quarter_ends(self, issuer_id: int) -> list[tuple[str, int]]:
+        """(period end, admitted fact count) of an issuer's single-quarter facts, newest first."""
+        return [
+            (str(row[0]), int(row[1]))
+            for row in self.conn.execute(
+                "SELECT substr(period_end, 1, 10) AS day, COUNT(*) FROM facts "
+                "WHERE issuer_id = ? AND status = 'admitted' AND period_type LIKE 'Q%' "
+                "AND period_end IS NOT NULL GROUP BY day ORDER BY day DESC",
+                (issuer_id,),
+            )
+        ]
+
     def passages(
         self, *, ids: Sequence[int] = (), document_id: int | None = None
     ) -> list[sqlite3.Row]:
@@ -547,6 +574,14 @@ class KernelStore:
         ).fetchone()
         return int(row[0])
 
+    def document_metric_keys(self, document_id: int) -> set[str]:
+        return {
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT metric_key FROM facts WHERE document_id = ?", (document_id,)
+            )
+        }
+
     def document_has_content(self, document_id: int, extractor: str | None = None) -> bool:
         """Any fact or passage of the document; with ``extractor``, a fact that one made."""
         if extractor is not None:
@@ -618,7 +653,7 @@ class KernelStore:
 
     def fact_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
         return self.conn.execute(
-            "SELECT id FROM facts WHERE legacy_ref = ?", (legacy_ref,)
+            "SELECT id, unit, status, reason_code FROM facts WHERE legacy_ref = ?", (legacy_ref,)
         ).fetchone()
 
     def runs(self, job: str) -> list[sqlite3.Row]:
@@ -634,6 +669,13 @@ class KernelStore:
         ).fetchone()
         return dict(row) if row else None
 
+    def last_detail(self, job: str) -> sqlite3.Row | None:
+        """The newest run of ``job`` with its detail."""
+        return self.conn.execute(
+            "SELECT id, started_at, detail_json FROM runs WHERE job = ? ORDER BY id DESC LIMIT 1",
+            (job,),
+        ).fetchone()
+
     def latest_thesis_check(
         self, issuer_id: int, line_key: str, period_end: str
     ) -> sqlite3.Row | None:
@@ -642,6 +684,13 @@ class KernelStore:
             "ORDER BY id DESC LIMIT 1",
             (issuer_id, line_key, period_end),
         ).fetchone()
+
+    def last_thesis_check(self, issuer_id: int) -> str | None:
+        """When the thesis was last judged: the newest stored verdict's time."""
+        row = self.conn.execute(
+            "SELECT MAX(checked_at) AS at FROM thesis_checks WHERE issuer_id = ?", (issuer_id,)
+        ).fetchone()
+        return str(row["at"]) if row and row["at"] else None
 
     def thesis_checks(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
         """The latest verdict per rule for one quarter."""

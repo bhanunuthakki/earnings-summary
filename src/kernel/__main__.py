@@ -24,6 +24,7 @@ from kernel import (
     artifacts,
     ask,
     calc,
+    call_kpis,
     chain,
     commitments,
     dcf,
@@ -34,6 +35,7 @@ from kernel import (
     extract,
     factors,
     facts,
+    guards,
     insiders,
     journal,
     legacy,
@@ -151,9 +153,14 @@ def _command(argv: list[str] | None) -> int:
     compute.add_argument("--period", required=True)
     compute.add_argument("--period-type", required=True)
     judge = commands.add_parser("thesis", help="judge every break rule and store the verdicts")
+    judge.add_argument(
+        "action", nargs="?", choices=["audit"], help="audit: can each guard fire (no writes)"
+    )
     judge.add_argument("--db", type=Path, required=True)
-    judge.add_argument("--ticker", required=True)
-    judge.add_argument("--period", required=True, help="quarter end, YYYY-MM-DD")
+    judge.add_argument("--ticker", help="required to judge; audit: default every covered name")
+    judge.add_argument("--period", help="quarter end to judge, YYYY-MM-DD")
+    judge.add_argument("--quarters", type=int, default=8, help="audit: quarters to look at (>= 4)")
+    judge.add_argument("--json", action="store_true", help="audit: JSON instead of a table")
     judge.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     notes = commands.add_parser("journal", help="the owner's notes, questions and decisions")
     notes.add_argument("--db", type=Path, required=True)
@@ -276,6 +283,10 @@ def _command(argv: list[str] | None) -> int:
     page.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     page.add_argument("--ticker", help="what-if: the candidate")
     page.add_argument("--weight", type=float, default=5.0, help="what-if: percent of the book")
+    heard = commands.add_parser("call-kpis", help="KPIs stated only on the call (membership LLM)")
+    heard.add_argument("--db", type=Path, required=True)
+    heard.add_argument("--ticker", required=True)
+    heard.add_argument("--quarters", type=int, default=8)
     said = commands.add_parser("commitments", help="management claims: list or extract")
     said.add_argument("verb", choices=["list", "extract", "import"])
     said.add_argument("--db", type=Path, required=True)
@@ -332,7 +343,18 @@ def _command(argv: list[str] | None) -> int:
     )
     feed = commands.add_parser("feeds", help="one feed for some names: transcripts, insiders, ...")
     feed.add_argument(
-        "feed", choices=["transcripts", "insiders", "sweep", "tone", "factors", "factor", "etf"]
+        "feed",
+        choices=[
+            "transcripts",
+            "insiders",
+            "sweep",
+            "tone",
+            "factors",
+            "factor",
+            "etf",
+            "releases",
+        ],
+        help="releases: read kept earnings releases again for release lines added since",
     )
     feed.add_argument("--db", type=Path, required=True)
     feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
@@ -461,6 +483,9 @@ def _command(argv: list[str] | None) -> int:
             else _llm_writer(
                 store, allow_api_key=args.allow_api_key, purpose="transcript_qa_judgment"
             ),
+            kpi_writer=None  # membership only: metered spend is not approved for it
+            if args.no_llm
+            else _llm_writer(store, purpose="call_kpis"),
             risk_source=None if args.no_sec else market.Yahoo(),
             grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,
@@ -564,6 +589,23 @@ def _command(argv: list[str] | None) -> int:
             store.close()
         print(json.dumps(listed, indent=2, default=str))
         return 0
+
+    if args.command == "call-kpis":
+        if loop.protected(dt.datetime.now()):
+            print("kernel: refused: protected LLM window (03:55-05:05 PT; day 1 19:55-23:35)", file=sys.stderr)  # fmt: skip
+            return 4
+        store = KernelStore.open(args.db)
+        try:
+            ticker = args.ticker.upper()
+            written = _llm_writer(store, purpose="call_kpis")
+            done = call_kpis.run(
+                store, ticker, lambda asked: written(asked, ticker), quarters=args.quarters,
+                model=llm.MODEL,
+            )  # fmt: skip
+        finally:
+            store.close()
+        print(json.dumps(done, indent=2))
+        return 0 if all(d["status"] != "failed" for d in done) else 1
 
     if args.command == "commitments":
         store = KernelStore.open(args.db)
@@ -730,7 +772,23 @@ def _command(argv: list[str] | None) -> int:
         reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
         return 0
 
+    if args.command == "thesis" and args.action == "audit":
+        store = KernelStore.open(args.db)
+        names = [args.ticker.upper()] if args.ticker else loop.covered(store, args.root)
+        found = guards.audit_all(store, names, args.root, max(args.quarters, guards.MIN_QUARTERS))
+        bare = guards.naked(store, names, args.root, found)
+        store.close()
+        print(
+            json.dumps({"audits": [asdict(a) for a in found], "naked": bare}, indent=2)
+            if args.json
+            else guards.table(found, bare)
+        )
+        return 0
+
     if args.command == "thesis":
+        if not (args.ticker and args.period):
+            print("kernel: thesis needs --ticker and --period", file=sys.stderr)
+            return 2
         store = KernelStore.open(args.db)
         owner = thesis.get(args.ticker, args.root)
         verdicts = thesis.check(store, args.ticker, args.period, owner)
@@ -892,6 +950,14 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
             out[ticker] = [asdict(f) for f in found]
         elif args.feed == "insiders":
             out[ticker] = insiders.sync(store, ticker, since=args.since)
+        elif args.feed == "releases":
+            issuer_id = store.issuer_id(ticker)
+            kept = (
+                store.documents(issuer_id=issuer_id, kinds=sorted(extract.RELEASE_KINDS))
+                if issuer_id is not None
+                else []
+            )
+            out[ticker] = sum(extract.reread_release(store, int(doc["id"])) for doc in kept)
         else:
             out[ticker] = sweep.run(store, ticker)
         store.commit()
