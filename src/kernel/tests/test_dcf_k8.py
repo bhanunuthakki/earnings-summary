@@ -128,6 +128,16 @@ class _Drive:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.data = b""
+        self.minute = 0  # Drive's modifiedTime, in minutes after 2026-11-01
+
+    def stamp(self) -> str:
+        return f"2026-11-01T{self.minute // 60:02d}:{self.minute % 60:02d}:00.000Z"
+
+    def owner_edits(self) -> None:
+        self.minute += 5
+
+    def get(self, **kw: Any) -> _Request:
+        return _Request({"modifiedTime": self.stamp()})
 
     def files(self) -> _Drive:
         return self
@@ -139,12 +149,14 @@ class _Drive:
         self.calls.append("create" if "media_body" in kw else "share")
         if "media_body" in kw:
             self.data = Path(kw["media_body"]).read_bytes()
-        return _Request({"id": "sheet-1"})
+            self.minute += 1
+        return _Request({"id": "sheet-1", "modifiedTime": self.stamp()})
 
     def update(self, **kw: Any) -> _Request:
         self.calls.append(f"update:{kw['fileId']}")
         self.data = Path(kw["media_body"]).read_bytes()
-        return _Request({})
+        self.minute += 1
+        return _Request({"id": kw["fileId"], "modifiedTime": self.stamp()})
 
     def export(self, **kw: Any) -> _Request:
         return _Request(self.data)
@@ -162,6 +174,51 @@ def test_sheets_push_creates_once_and_pull_imports_edits(store: KernelStore) -> 
         dcf_sheets.pull(store, "OTHER", fake, on="2026-11-02")
     back = dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
     assert json.loads(back["detail_json"])["source"]["kind"] == "sheet_import"
+
+
+def test_push_refuses_over_owner_edits_until_pulled_or_overwritten(store: KernelStore) -> None:
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
+    store.commit()
+    fake = _Drive()
+    dcf_sheets.push(store, "ACME", fake, media=str)
+    dcf_sheets.push(store, "ACME", fake, media=str)  # nobody edited: it updates in place
+    fake.owner_edits()
+    with pytest.raises(dcf_sheets.SheetEditedError, match="pull first"):
+        dcf_sheets.push(store, "ACME", fake, media=str)
+    assert fake.calls == ["create", "update:sheet-1"]  # the refused push sent nothing
+    dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
+    dcf_sheets.push(store, "ACME", fake, media=str)  # the pull recorded Drive's time
+    fake.owner_edits()
+    dcf_sheets.push(store, "ACME", fake, media=str, overwrite=True)
+    records = [json.loads(r["detail_json"]) for r in store.runs("dcf_sheet:ACME")]
+    assert [r["op"] for r in records] == ["push", "push", "pull", "push", "push"]
+    assert {r["sheet_id"] for r in records} == {"sheet-1"}  # one Sheet per company
+    assert records[-1]["overwrote"] and records[-1]["modified_time"] == fake.stamp()
+
+
+def test_auth_saves_the_token_owner_only_and_never_returns_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("DCF_GSHEETS_CREDENTIALS", raising=False)
+    monkeypatch.delenv("DCF_GSHEETS_TOKEN", raising=False)
+    monkeypatch.setenv("EARNINGS_SUMMARY_SECRETS_DIR", str(tmp_path))
+    with pytest.raises(dcf.DcfError, match="no Google OAuth client"):
+        dcf_sheets.authorize()
+    client = tmp_path / "gsheets_credentials.json"
+    client.write_text(json.dumps({"installed": {"client_id": "synthetic"}}))
+
+    class _Creds:
+        def to_json(self) -> str:
+            return '{"token": "synthetic-token"}'
+
+    seen: list[Path] = []
+    path = dcf_sheets.authorize(lambda secrets: seen.append(secrets) or _Creds())
+    assert seen == [client] and path == tmp_path / "gsheets_token.json"
+    assert path.read_text() == '{"token": "synthetic-token"}'
+    assert path.stat().st_mode & 0o777 == 0o600
+    client.write_text(json.dumps({"type": "service_account"}))
+    with pytest.raises(dcf.DcfError, match="service account"):
+        dcf_sheets.authorize(lambda secrets: _Creds())
 
 
 def test_credential_path_follows_the_legacy_order(

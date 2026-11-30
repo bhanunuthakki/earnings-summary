@@ -33,3 +33,11 @@ def results_exhibit(ticker: str, url: str) -> bool:
 
 def thesis_file(ticker: str) -> str:
     return profile(ticker).get("thesis_file", ticker.upper())
+
+
+def kernel_ticker(legacy_ticker: str) -> str:
+    """The kernel's ticker for a legacy one (legacy kept GOOGL as GOOG)."""
+    name = legacy_ticker.strip().upper()
+    if name in _all():
+        return name
+    return next((key for key, value in _all().items() if value.get("thesis_file") == name), name)

@@ -189,7 +189,13 @@ def test_ask_comments_and_series_copy_once(
         )
     )
     copied = legacy.copy_comments(store, comments.parent, legacy_db)
-    assert copied == {"copied": 1, "already_mirrored": 1}
+    assert copied == {
+        "files": 2,
+        "notes": 1,
+        "copied": 1,
+        "already_mirrored": 1,
+        "anchored": 0,
+    }
     assert legacy.copy_comments(store, comments.parent, legacy_db)["copied"] == 0
     row = store.journal_by_legacy_ref("report_comments:ACME/2026-08-01/c2")
     assert row is not None and (row["kind"], row["status"]) == ("question", "resolved")

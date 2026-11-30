@@ -17,7 +17,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import HTTP
@@ -29,11 +29,13 @@ from typing import Any, cast
 from urllib.parse import parse_qs, quote, urlsplit
 
 from kernel import (
+    acquire,
     commitments,
     dcf,
     dcf_sheets,
     drafts,
     etf,
+    extract,
     factors,
     facts,
     insiders,
@@ -123,6 +125,13 @@ form.draft-fix { display: grid; gap: var(--sp-1); grid-template-columns: repeat(
 form.draft-fix textarea, form.draft-fix button { grid-column: 1 / -1; font: inherit; }
 .arm { display: inline-flex; gap: var(--sp-1); align-items: center; flex-wrap: wrap; }
 .arm[hidden] { display: none; }
+form.add.anchor-add, form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
+form.add[hidden] { display: none; }
+.anchor-note { font-family: var(--sans); font-size: var(--fs-body); margin: var(--sp-1) 0 var(--sp-2);
+  padding: var(--sp-1) var(--sp-2); border-left: 3px solid var(--accent); background: var(--paper);
+  overflow-wrap: anywhere; }
+li.anchor-li { list-style: none; }
+form.upload input[type=file] { max-width: 100%; }
 @media (max-width: 720px) {
   .rv-row { grid-template-columns: auto minmax(0, 1fr); }
   .rv-pick { grid-column: 2; }
@@ -213,11 +222,12 @@ def _bold(text: str) -> str:
     return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escape(text))
 
 
-def markdown(body: str) -> str:
-    """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold."""
+def markdown(body: str, notes: Mapping[int, str] | None = None) -> str:
+    """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold.
+    ``notes`` puts HTML (anchored comments) after the element of that source line."""
     html: list[str] = []
     in_list = False
-    for line in body.splitlines():
+    for index, line in enumerate(body.splitlines()):
         stripped = line.strip()
         if stripped.startswith("- ") and not in_list:
             html.append("<ul>")
@@ -227,16 +237,82 @@ def markdown(body: str) -> str:
             in_list = False
         if not stripped:
             continue
+        note = (notes or {}).get(index, "")
         if stripped.startswith("#"):
             level = min(len(stripped) - len(stripped.lstrip("#")) + 1, 4)
             html.append(f"<h{level}>{_cites(stripped.lstrip('# '))}</h{level}>")
         elif stripped.startswith("- "):
             html.append(f"<li>{_cites(stripped[2:])}</li>")
+            note = note and f"<li class='anchor-li'>{note}</li>"
         else:
             html.append(f"<p>{_cites(stripped)}</p>")
+        html.append(note)
     if in_list:
         html.append("</ul>")
     return "".join(html)
+
+
+def plain_lines(body: str) -> list[tuple[str, bool]]:
+    """Each source line as the page shows its text (cites as ``f12``, no ``**``), and
+    whether it is a heading: what ``journal.attach`` matches a quote against."""
+    out: list[tuple[str, bool]] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        heading = stripped.startswith("#")
+        text = stripped.lstrip("# ") if heading else stripped.removeprefix("- ")
+        text = _CITE.sub(lambda m: m.group(1) + m.group(2), text)
+        out.append((re.sub(r"\*\*(.+?)\*\*", r"\1", text), heading))
+    return out
+
+
+def _note(row: sqlite3.Row, how: str) -> str:
+    placed = {"quote": "", "section": " · re-attached to its section"}.get(how, "")
+    return (
+        f"<aside class='anchor-note' id='c{row['id']}'><span class='k-label'>"
+        f"{escape(str(row['kind']))} · {escape(str(row['created_at'])[:10])}{placed} · "
+        f"<a href='/j#j{row['id']}'>journal</a></span> {escape(str(row['body']))}</aside>"
+    )
+
+
+def anchored_prose(store: KernelStore, artifact: sqlite3.Row) -> str:
+    """A readout or memo with the owner's comments beside their anchors, and a form that
+    takes a comment on selected text. A comment made on an earlier render re-attaches by
+    its quote and context, else to its section; a kernel comment that finds neither is
+    listed below. A carried legacy comment shows only where its quote or section is found."""
+    body = str(artifact["body_md"])
+    issuer = artifact["issuer_id"]
+    lines = plain_lines(body)
+    notes: dict[int, str] = {}
+    lost: list[str] = []
+    for row, at in journal.anchored(store, int(issuer)) if issuer is not None else []:
+        if at.get("artifact_kind") not in (None, artifact["kind"]):
+            continue
+        line, how = journal.attach(lines, at)
+        if line is not None:
+            notes[line] = notes.get(line, "") + _note(row, how)
+        elif at.get("artifact_kind"):
+            quoted = f"<q>{escape(str(at.get('quote') or at.get('section') or ''))}</q> "
+            lost.append(f"<li>{quoted}{_note(row, how)}</li>")
+    form = (
+        f"<form class='add anchor-add' method='post' action='/comment' hidden>"
+        f"<input type='hidden' name='artifact_id' value='{artifact['id']}'>"
+        "<input type='hidden' name='quote'><input type='hidden' name='before'>"
+        "<input type='hidden' name='after'><input type='hidden' name='section'>"
+        "<input type='hidden' name='next'>"
+        "<p class='k-label'>Comment on <q class='anchor-quote'></q></p>"
+        "<textarea name='body' rows='2' required aria-label='Comment'></textarea>"
+        "<div><button class='k-btn k-btn-primary k-btn-sm'>Save comment</button> "
+        "<button type='button' class='k-btn k-btn-quiet k-btn-sm' "
+        "onclick='this.form.hidden = true'>Cancel</button></div></form>"
+    )
+    missing = (
+        _section("Comments whose passage changed", f"<ul>{''.join(lost)}</ul>") if lost else ""
+    )
+    return (
+        f"<div class='prose' data-anchor-artifact='{artifact['id']}'>{markdown(body, notes)}</div>"
+        f"<p class='k-label'>Select text above to comment on it.</p>{form}{missing}"
+        f"<script>{_ANCHOR_JS}</script>"
+    )
 
 
 def _number(value: float | None, unit: str | None) -> str:
@@ -544,7 +620,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         body += (
             f"<p class='k-label'>Readout · {escape(str(readout['period_end'])[:10])} · "
             f"{escape(str(readout['verification']))} · {escape(str(readout['model'] or ''))}</p>"
-            f"<div class='prose'>{markdown(str(readout['body_md']))}</div>"
+            + anchored_prose(store, readout)
         )
     else:
         body += _empty("No readout yet.")
@@ -586,6 +662,8 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     body += _section(
         "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=20), here)
     )
+    body += _fact_decisions(store, issuer_id)
+    body += _section("Add an issuer document", _upload_form(ticker))
     body += _section("Valuation", _stored_valuation(store, issuer_id))
     body += _section("DCF", dcf_panel(store, ticker))
     body += _section("Journal", _journal_list(store.journal(issuer_id=issuer_id), here))
@@ -599,11 +677,7 @@ def artifact_page(store: KernelStore, artifact_id: int) -> str:
     if row is None:
         raise NotFoundError(str(artifact_id))
     title = f"{row['ticker'] or ''} {row['kind']} {str(row['period_end'])[:10]}"
-    return _page(
-        title,
-        _mast(title, str(row["verification"]))
-        + f"<div class='prose'>{markdown(str(row['body_md']))}</div>",
-    )
+    return _page(title, _mast(title, str(row["verification"])) + anchored_prose(store, row))
 
 
 def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
@@ -620,9 +694,15 @@ def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
         f"<dt>Period</dt><dd class='mono'>{escape(str(doc['period_end'] or '—'))}</dd>"
         f"<dt>Filed</dt><dd class='mono'>{escape(str(doc['filed_at'] or doc['fetched_at'] or '—'))}</dd>"
         f"<dt>Accession</dt><dd class='mono'>{escape(str(doc['accession'] or '—'))}</dd>"
-        f"<dt>Source</dt><dd><a href='{escape(str(doc['url'] or ''))}' rel='noreferrer'>"
-        f"{escape(str(doc['url'] or '—'))}</a></dd></dl><p>{link}</p>"
+        f"<dt>Source</dt><dd>{_source_link(str(doc['url'] or ''))}</dd></dl><p>{link}</p>"
     )
+
+
+def _source_link(url: str) -> str:
+    """A web source links out; a local file's locator (``file:<name>#sha256=``) is text."""
+    if url.startswith(("https://", "http://")):
+        return f"<a href='{escape(url)}' rel='noreferrer'>{escape(url)}</a>"
+    return f"<span class='mono wrap'>{escape(url or '—')}</span>"
 
 
 def _locator(locator: dict[str, Any]) -> str:
@@ -734,7 +814,11 @@ def source(store: KernelStore, token: str) -> str:
         store, ticker, [str(fact["metric_key"])], periods=[str(fact["period_end"])]
     )
     winner = next(
-        (f for f in resolved.facts if ident in {f.fact_id, *(a.fact_id for a in f.alternates)}),
+        (
+            f
+            for f in resolved.facts
+            if ident in {f.fact_id, *f.rejected, *(a.fact_id for a in f.alternates)}
+        ),
         None,
     )
     agreement = ""
@@ -750,7 +834,8 @@ def source(store: KernelStore, token: str) -> str:
         )
         agreement = (
             f"<dt>Resolver</dt><dd>{chosen} wins · {escape(str(winner.agreement))}"
-            f"{' · alternates ' + alternates if alternates else ''}</dd>"
+            f"{' · alternates ' + alternates if alternates else ''}"
+            f"{' · ' + escape(winner.override) if winner.override else ''}</dd>"
         )
     inputs = json.loads(fact["inputs_json"] or "{}")
     formula = ""
@@ -784,6 +869,7 @@ def source(store: KernelStore, token: str) -> str:
         f"<dt>Captured</dt><dd class='mono'>{escape(str(fact['captured_at'] or 'unknown'))}</dd>"
         f"{agreement}{formula}</dl>"
     )
+    body += _section("Owner decision", _fact_decision(store, fact))
     if fact["excerpt"]:
         body += _section("Excerpt", f"<pre class='passage'>{escape(str(fact['excerpt']))}</pre>")
     locator = json.loads(fact["locator_json"] or "{}")
@@ -796,6 +882,119 @@ def source(store: KernelStore, token: str) -> str:
         if doc:
             body += _section("Document", _document_block(doc[0], locator.get("page")))
     return _page(token, body)
+
+
+def _fact_decision(store: KernelStore, fact: sqlite3.Row) -> str:
+    """The owner's pick or reject on this fact, with its reason, and the form to change it.
+    Carried legacy overrides for the same metric and period are listed as records."""
+    ident = int(fact["id"])
+    picked, rejected = facts.owner_decisions(store, int(fact["issuer_id"]))
+    note = picked.get(ident) or rejected.get(ident)
+    state = (
+        f"<p><span class='k-pill k-pill-warn'>{'picked' if ident in picked else 'rejected'}"
+        f"</span> {escape(str(note))}</p>"
+        if note
+        else "<p class='k-empty'>No owner decision: the resolver policy chooses.</p>"
+    )
+    legacy = [
+        row
+        for row in store.fact_decisions(int(fact["issuer_id"]))
+        if str(row["action"]).startswith("legacy_")
+        and str(row["period_end"] or "")[:10] == str(fact["period_end"])[:10]
+        and row["metric_key"] in (None, fact["metric_key"])
+    ]
+    carried = "".join(
+        f"<p class='k-label'>Carried legacy override fd:{row['id']} · "
+        f"{escape(str(row['action']))} · {escape(str(row['status']))} · "
+        f"{escape(str(row['rationale'] or ''))}</p>"
+        for row in legacy
+    )
+    clear = (
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='clear'>"
+        "Clear the decision</button>"
+        if note
+        else ""
+    )
+    return (
+        state
+        + carried
+        + f"<form class='add fact-decide' method='post' action='/fact/{ident}/override'>"
+        "<textarea name='reason' rows='2' required aria-label='Reason' "
+        "placeholder='Why (kept on record)'></textarea><div>"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='pick'>"
+        "Pick this fact</button> "
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='reject'>"
+        f"Reject this fact</button> {clear}</div>"
+        "<p class='k-label'>A pick wins its metric and period for every reader; a reject "
+        "never competes. The fact itself is never changed.</p></form>"
+    )
+
+
+def _fact_decisions(store: KernelStore, issuer_id: int) -> str:
+    """The issuer's owner fact decisions (kernel picks and rejects, carried legacy rows)."""
+    rows = [r for r in store.fact_decisions(issuer_id) if r["action"] != "admit"]
+    if not rows:
+        return ""
+    cells: list[str] = []
+    for row in reversed(rows):
+        loaded: object = json.loads(row["payload_json"] or "{}")
+        target = cast(dict[str, Any], loaded).get("fact_id") if isinstance(loaded, dict) else None
+        link = f"<a href='/s/f{target}'>f{target}</a>" if isinstance(target, int) else "—"
+        cells.append(
+            f"<tr><td>{escape(str(row['action']))}</td><td>{link}</td>"
+            f"<td class='mono'>{escape(str(row['metric_key'] or '—'))} "
+            f"{escape(str(row['period_end'] or '')[:10])}</td>"
+            f"<td>{escape(str(row['rationale'] or ''))}</td><td>{_pill(row['status'])}</td>"
+            f"<td class='mono'>{escape(str(row['decided_at'] or '')[:10])}</td></tr>"
+        )
+    return _section(
+        f"Owner fact decisions ({len(rows)})",
+        _table(["Action", "Fact", "Metric", "Reason", "Status", "Decided"], cells),
+    )
+
+
+def _upload_form(ticker: str) -> str:
+    kinds = "".join(
+        f"<option value='{k}'>{escape(k.removeprefix('ir_').replace('_', ' '))}</option>"
+        for k in acquire.UPLOAD_KINDS
+    )
+    return (
+        f"<form class='inline upload' method='post' action='/c/{quote(ticker)}/upload' "
+        "enctype='multipart/form-data'>"
+        "<input type='file' name='document' required aria-label='Issuer document'>"
+        f"<select name='kind' aria-label='Document kind'>{kinds}</select>"
+        "<input type='date' name='period_end' required aria-label='Period end'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Add the document</button></form>"
+        "<p class='k-label'>For an issuer document with no fetchable link. It is stored by "
+        "its hash and extracted like a fetched one.</p>"
+    )
+
+
+def upload_document(
+    store: KernelStore, ticker: str, form: Mapping[str, str], upload: tuple[str, bytes] | None
+) -> int:
+    """Store and extract one uploaded issuer document; returns its document id."""
+    kind = form.get("kind", "")
+    period = form.get("period_end", "")
+    if upload is None or not upload[1]:
+        raise ValueError("choose the document first")
+    if kind not in acquire.UPLOAD_KINDS:
+        raise ValueError(f"unknown document kind {kind!r}")
+    try:
+        dt.date.fromisoformat(period)
+    except ValueError:
+        raise ValueError("give the period end as YYYY-MM-DD") from None
+    if store.issuer_id(ticker) is None:
+        raise ValueError(f"unknown issuer {ticker}")
+    store.begin()
+    got = acquire.local_file(
+        store, ticker=ticker, name=upload[0], content=upload[1], kind=kind, period_end=period
+    )
+    if got.document_id is None:
+        raise ValueError(f"not stored: {got.reason}")
+    extract.document(store, got.document_id)
+    store.commit()
+    return got.document_id
 
 
 _DECISION_FIELDS = (
@@ -1304,8 +1503,8 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
             + _armed(
                 f"{base}/push",
                 "Push to the Sheet",
-                f"This replaces the Sheet with run s{row['id']}; edits made in the Sheet since "
-                "the last pull are lost.",
+                f"This replaces the Sheet's contents with run s{row['id']}. If the Sheet was "
+                "edited since the last push or pull, the push stops and asks you to pull first.",
             )
         )
     else:
@@ -1330,6 +1529,24 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         + (f"<div class='dcf-tools'>{fcff}</div>" if fcff else "")
         + "<p class='k-label'>Rebuild and the assumption pass show a preview; nothing is saved "
         "until you press Save.</p>"
+    )
+
+
+def sheet_edited_page(ticker: str, reason: str) -> str:
+    """The push stopped because the owner edited the Sheet: pull those edits, or overwrite."""
+    base = f"/dcf/{quote(ticker)}"
+    return _page(
+        f"{ticker} Sheet edited",
+        _mast(f"{ticker} DCF", "Push stopped") + f"<p>{escape(reason)}</p><div class='dcf-tools'>"
+        f"<form class='inline' method='post' action='{base}/pull'>"
+        "<button class='k-btn k-btn-primary k-btn-sm'>Pull edits from the Sheet</button></form>"
+        + _armed(
+            f"{base}/push",
+            "Overwrite the Sheet's edits",
+            "The Sheet's current contents are replaced; Google's version history still has them.",
+            "<input type='hidden' name='overwrite' value='1'>",
+        )
+        + f"</div><p><a href='/c/{quote(ticker)}'>Back to {escape(ticker)}</a></p>",
     )
 
 
@@ -1803,7 +2020,8 @@ class Tools:
     fakes. A control whose tool is missing refuses with a reason."""
 
     ask: Asker | None = None
-    push: Callable[[KernelStore, str, str | None], dict[str, Any]] | None = None  # Sheets
+    # Sheets: (store, ticker, share_with, overwrite the owner's Sheet edits)
+    push: Callable[[KernelStore, str, str | None, bool], dict[str, Any]] | None = None
     pull: Callable[[KernelStore, str], object] | None = None
     assume: Callable[[KernelStore, str], dict[str, Any]] | None = None  # one LLM call
 
@@ -1857,6 +2075,50 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
 # --- review: keep or discard legacy data before cutover (review.py) -------------------------
 
 # Saves a mark without a page load and keeps the counts current. Without it the form posts.
+_ANCHOR_JS = r"""
+(function () {
+  var box = document.querySelector('[data-anchor-artifact]');
+  var form = document.querySelector('form.anchor-add');
+  if (!box || !form) return;
+  var field = function (name) { return form.elements.namedItem(name); };
+  var block = function (node) {
+    var el = node.nodeType === 1 ? node : node.parentElement;
+    return el && box.contains(el) ? el.closest('p,li,h1,h2,h3,h4') : null;
+  };
+  var timer = 0;
+  var grab = function () {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    var range = sel.getRangeAt(0);
+    if (!box.contains(range.commonAncestorContainer)) return;
+    var quote = sel.toString().replace(/\s+/g, ' ').trim();
+    var a = block(range.startContainer), b = block(range.endContainer);
+    if (!quote || !a || !b || a.closest('.anchor-note') || b.closest('.anchor-note')) return;
+    var pre = document.createRange();
+    pre.selectNodeContents(a);
+    pre.setEnd(range.startContainer, range.startOffset);
+    var post = document.createRange();
+    post.selectNodeContents(b);
+    post.setStart(range.endContainer, range.endOffset);
+    var heading = '';
+    for (var n = a.closest('ul') || a; n; n = n.previousElementSibling) {
+      if (/^H[1-4]$/.test(n.tagName)) { heading = n.textContent; break; }
+    }
+    field('quote').value = quote;
+    field('before').value = pre.toString().slice(-120);
+    field('after').value = post.toString().slice(0, 120);
+    field('section').value = heading;
+    field('next').value = location.pathname;
+    form.querySelector('.anchor-quote').textContent = quote.slice(0, 200);
+    form.hidden = false;
+  };
+  document.addEventListener('selectionchange', function () {
+    clearTimeout(timer);
+    timer = setTimeout(grab, 250);
+  });
+})();
+"""
+
 _REVIEW_JS = r"""
 (() => {
   const form = document.getElementById('rv'), say = document.getElementById('rv-say');
@@ -2298,6 +2560,34 @@ def make_handler(
                 elif path == ["review", "apply"]:
                     review.apply(store)
                     back = "/review"
+                elif path == ["comment"]:
+                    given = form.get("artifact_id", "")
+                    made_on = store.artifact_by_id(int(given)) if given.isdigit() else None
+                    if made_on is None:
+                        raise ValueError("comment on a readout or memo")
+                    journal.comment(
+                        store,
+                        ticker=made_on["ticker"],
+                        body=form.get("body", ""),
+                        at=journal.anchor(
+                            quote=form.get("quote"),
+                            before=form.get("before"),
+                            after=form.get("after"),
+                            section=form.get("section"),
+                            artifact_id=int(made_on["id"]),
+                            artifact_kind=str(made_on["kind"]),
+                        ),
+                    )
+                elif len(path) == 3 and path[0] == "fact" and path[1].isdigit():
+                    if path[2] != "override":
+                        raise ValueError(f"unknown fact action {path[2]!r}")
+                    facts.override(
+                        store, int(path[1]), form.get("action", ""), form.get("reason", "")
+                    )
+                    back = f"/s/f{path[1]}"
+                elif len(path) == 3 and path[0] == "c" and path[2] == "upload":
+                    doc_id = upload_document(store, path[1].upper(), form, files.get("document"))
+                    back = f"/s/d{doc_id}"
                 elif path == ["j"]:
                     journal.add(
                         store,
@@ -2427,7 +2717,15 @@ def make_handler(
             elif verb == "push":
                 if kit.push is None:
                     raise ValueError("Google Sheets is not wired in this reader")
-                kit.push(store, ticker, form.get("share_with", "").strip() or None)
+                try:
+                    kit.push(
+                        store,
+                        ticker,
+                        form.get("share_with", "").strip() or None,
+                        form.get("overwrite") == "1",
+                    )
+                except dcf_sheets.SheetEditedError as edited:
+                    return sheet_edited_page(ticker, str(edited))
             elif verb == "pull":
                 if kit.pull is None:
                     raise ValueError("Google Sheets is not wired in this reader")
