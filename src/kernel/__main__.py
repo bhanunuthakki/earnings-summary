@@ -4,7 +4,8 @@ Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``carry``, ``backup``,
 ``restore``, ``drill``, ``offsite``, ``decrypt``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
-``predictions``, ``tenets``, ``drafts``, ``eval``; and from ``review``: ``review``.
+``predictions``, ``tenets``, ``drafts``, ``eval``; from ``review``: ``review``; and from
+``chain``: ``chain``.
 """
 
 from __future__ import annotations
@@ -24,6 +25,7 @@ from kernel import (
     ask,
     calc,
     call_kpis,
+    chain,
     commitments,
     dcf,
     dcf_assume,
@@ -390,11 +392,14 @@ def _command(argv: list[str] | None) -> int:
     check.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     lens_cli.register(commands)
     review.register(commands)
+    chain.register(commands)
     args = parser.parse_args(argv)
     if args.command in lens_cli.COMMANDS:
         return lens_cli.run(args)
     if args.command == "review":
         return review.run(args)
+    if args.command == "chain":
+        return chain.run(args)
 
     if args.command in {"backup", "migrate"}:
         store = KernelStore.open(args.db, any_version=True)
