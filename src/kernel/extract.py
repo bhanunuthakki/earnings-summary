@@ -38,6 +38,7 @@ COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
 TRANSCRIPT_EXTRACTOR = "kernel.extract.transcript"
 TEXT_EXTRACTOR = "kernel.extract.page_text"
 SECTION_EXTRACTOR = "kernel.extract.filing_section"
+SECTION_VERSION = "2"  # 2: a short item past the body's Part I is kept
 EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
@@ -585,11 +586,14 @@ def section_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for label, lines in sections:
         body = " ".join(lines)
-        if len(body) < MIN_SECTION:
+        # Past the body's own Part I a short item is the filer's statement ("None.", one
+        # Rule 10b5-1 line), not a contents entry: kept, so the item is not read as removed.
+        body_item = bool(starts) and label.get("item") not in ("", "cover")
+        if not body or (len(body) < MIN_SECTION and not body_item):
             continue
         for number, chunk in enumerate(_chunks(body)):
             locator = {**label, "part_no": number, "current": True}
-            locator["extractor"] = f"{SECTION_EXTRACTOR}@{EXTRACTOR_VERSION}"
+            locator["extractor"] = f"{SECTION_EXTRACTOR}@{SECTION_VERSION}"
             rows.append(
                 {
                     "document_id": document_id,

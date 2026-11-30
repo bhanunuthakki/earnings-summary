@@ -7,7 +7,7 @@ One run, for every portfolio issuer:
    SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts), ``transcripts.sync``
    (the call transcript of each quarter with a release: issuer feed or page, else an
    aggregator page), ``insiders.sync`` (SEC Form 4), ``sweep.score_tone`` (one LLM tone
-   score per new call, with the tone writer) and ``sweep.run`` (disclosure changes).
+   score per call on file not yet scored, with the tone writer) and ``sweep.run`` (disclosure changes).
    Once a local day each (``daily``): ``risk.sync`` (closes, macro series, ETF P/E; legacy
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
@@ -59,7 +59,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@5"
+PROMPT_VERSION = "kernel-loop-readout@6"  # 6: disclosure changes in the evidence
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -227,6 +227,9 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     claims = commitments.evidence(commitments.judge(store, ticker, period_end))
     if claims:  # absent rather than empty, so an unchanged quarter keeps its input hash
         bundle["claims_due"] = claims
+    changes = sweep.for_period(store, issuer_id, period_end)
+    if changes:  # absent rather than empty, as claims_due
+        bundle["disclosure_changes"] = changes
     return bundle
 
 
@@ -529,7 +532,7 @@ def _pass(
                 )
             with store.autocommit():  # it may fetch annual reports; its alerts are idempotent
                 try:
-                    detail["sweep"][ticker] = sweep.run(store, ticker)
+                    detail["sweep"][ticker] = sweep.run(store, ticker, root)
                 except Exception as error:  # a detector fault must not stop the readouts
                     detail["sweep"][ticker] = _failure(store, error)
         for period_end in due_periods(store, ticker, since):

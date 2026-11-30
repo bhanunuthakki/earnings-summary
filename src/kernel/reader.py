@@ -47,6 +47,7 @@ from kernel import (
     review,
     risk,
     roster,
+    sweep,
     tenets,
     thesis,
     valuation,
@@ -371,19 +372,49 @@ def split_adjusted(row: sqlite3.Row) -> bool:
 
 
 def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
-    """Open disclosure changes (``sweep.run``), each with its source and a dismiss button."""
-    if not rows:
+    """Open disclosure changes (``sweep.run``) by name and quarter, newest first: the five
+    that matter most shown, the rest behind a fold, each kind defined on hover and below."""
+    groups = sweep.grouped(rows)
+    if not groups:
         return _empty("No open disclosure change.")
-    return _table(
-        ["Ticker", "Change", "What", ""],
-        [
-            f"<tr><td class='mono'>{escape(str(r['ticker'] or ''))}</td>"
-            f"<td>{escape(str(r['kind']).split(':', 1)[-1].replace('_', ' '))}</td>"
-            f"<td class='wrap'>{_cites(str(r['body']))}</td><td><form method='post' action='/alert/{r['id']}/dismiss'>"
+
+    def line(r: sqlite3.Row) -> str:
+        kind = str(r["kind"])
+        return (
+            f"<tr><td><span title='{escape(sweep.definition(kind))}'>"
+            f"{escape(sweep.label(kind))}</span></td>"
+            f"<td class='wrap'>{_cites(sweep.plain(str(r['body'])))}</td><td>"
+            f"<form method='post' action='/alert/{r['id']}/dismiss'>"
             f"<input type='hidden' name='next' value='{escape(back)}'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>dismiss</button></form></td></tr>"
-            for r in rows
-        ],
+        )
+
+    out: list[str] = []
+    kinds: set[str] = set()
+    head = ["Change", "What", ""]
+    for ticker, end, ranked in groups:
+        kinds |= {str(r["kind"]) for r in ranked}
+        top, rest = ranked[: sweep.VIEW_CAP], ranked[sweep.VIEW_CAP :]
+        out.append(
+            f"<h3 class='k-label'><a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a>"
+            f" · quarter ending {escape(end)}</h3>" + _table(head, [line(r) for r in top])
+        )
+        if rest:
+            out.append(
+                f"<details><summary class='k-label'>{len(rest)} more</summary>"
+                + _table(head, [line(r) for r in rest])
+                + "</details>"
+            )
+    meanings = "".join(
+        f"<dt>{escape(sweep.label(k))}</dt><dd>{escape(sweep.definition(k))}</dd>"
+        for k in sorted(kinds)
+        if sweep.definition(k)
+    )
+    return "".join(out) + (
+        "<details><summary class='k-label'>What these measure</summary>"
+        f"<dl class='kv'>{meanings}</dl></details>"
+        if meanings
+        else ""
     )
 
 
@@ -517,7 +548,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Restatements", restated_html)
-        + _section("Disclosure changes", _alerts(store.alerts(limit=30), "/"))
+        + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
         + _section("Evaluation list", _owner_list(store, "evaluation", root))
         + _section("Watchlist", _owner_list(store, "watchlist", root))
         + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
@@ -660,7 +691,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     body += _section("Insider trades", _insiders(store, ticker))
     body += _section("Business factors", _factors(store, ticker))
     body += _section(
-        "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=20), here)
+        "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=10_000), here)
     )
     body += _fact_decisions(store, issuer_id)
     body += _section("Add an issuer document", _upload_form(ticker))
