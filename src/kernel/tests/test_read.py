@@ -254,6 +254,9 @@ def test_gate_parses_figures_and_skips_years_and_quarters() -> None:
         ("920 billion", 920e9),
         ("13.8 billion", 13.8e9),
     ]
+    window = "Over 90 days that estimate rose 0.4% [s:1], and over the past 12 months it fell."
+    assert [f.text for f in artifacts.figures(window)] == ["0.4%"]
+    assert [f.text for f in artifacts.figures("DSO was 45 days [f:1].")] == ["45"]
 
 
 def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: KernelStore) -> None:
