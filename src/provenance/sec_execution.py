@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import sqlite3
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from typing import Literal
 
@@ -219,16 +220,61 @@ def finish_sec_execution(
         raise
 
 
+_LANES: tuple[ExecutionKind, ...] = ("native_capture", "inventory_sync")
+# Each attempt's latest receipt, once per named ticker, with the rowid of its sequence-0 start.
+_CURRENT_RECEIPTS = (
+    "SELECT receipt.*,json_extract(receipt.payload_json,'$.scope.kind'),lane.value,"
+    "(SELECT started.rowid FROM sec_execution_receipts AS started "
+    "WHERE started.attempt_id=receipt.attempt_id AND started.sequence=0) "
+    "FROM sec_execution_receipts AS receipt,"
+    "json_each(receipt.payload_json,'$.scope.tickers') AS lane "
+    "WHERE json_extract(receipt.payload_json,'$.scope.kind') IN ('native_capture','inventory_sync') "
+    "AND NOT EXISTS(SELECT 1 FROM sec_execution_receipts newer "
+    "WHERE newer.attempt_id=receipt.attempt_id AND newer.sequence>receipt.sequence)"
+)
+
+
+class SecExecutionIndex:
+    """Current attempt per lane and ticker, selected from one read of the receipts.
+
+    The attempt whose sequence-0 start was written last wins. Receipts load on demand, so a
+    damaged receipt fails only the tickers that select it.
+    """
+
+    def __init__(self, rows: Sequence[Sequence[object]]) -> None:
+        best: dict[tuple[str, str], tuple[tuple[bool, int], tuple[object, ...]]] = {}
+        for raw in rows:
+            row = tuple(raw)
+            started = row[9]
+            rank = (isinstance(started, int), started if isinstance(started, int) else 0)
+            key = (str(row[7]), str(row[8]))
+            if key not in best or rank > best[key][0]:
+                best[key] = (rank, row[:7])
+        self._selected = {key: value[1] for key, value in best.items()}
+        self._loaded: dict[tuple[str, str], SecExecutionReceipt] = {}
+
+    def for_ticker(self, ticker: str) -> tuple[SecExecutionReceipt, ...]:
+        """Current attempt per lane; raises ValueError when a selected receipt is damaged."""
+        selected: list[SecExecutionReceipt] = []
+        for kind in _LANES:
+            row = self._selected.get((kind, ticker))
+            if row is None:
+                continue
+            identity = (str(row[0]), str(row[2]))
+            if identity not in self._loaded:
+                self._loaded[identity] = _load(row)
+            selected.append(self._loaded[identity])
+        return tuple(selected)
+
+
+def read_sec_execution_index(conn: sqlite3.Connection) -> SecExecutionIndex:
+    """Every ticker's current attempts from one query; use it instead of a per-ticker loop."""
+    return SecExecutionIndex(conn.execute(_CURRENT_RECEIPTS).fetchall())
+
+
 def read_sec_executions(
     conn: sqlite3.Connection, *, ticker: str
 ) -> tuple[SecExecutionReceipt, ...]:
     """Current attempt per lane, preserving incomplete starts and exact terminal data."""
-    selected: list[SecExecutionReceipt] = []
-    for kind in ("native_capture", "inventory_sync"):
-        row = conn.execute(
-            "SELECT receipt.* FROM sec_execution_receipts AS receipt WHERE json_extract(receipt.payload_json,'$.scope.kind')=? AND EXISTS(SELECT 1 FROM json_each(receipt.payload_json,'$.scope.tickers') WHERE value=?) AND NOT EXISTS(SELECT 1 FROM sec_execution_receipts newer WHERE newer.attempt_id=receipt.attempt_id AND newer.sequence>receipt.sequence) ORDER BY (SELECT started.rowid FROM sec_execution_receipts AS started WHERE started.attempt_id=receipt.attempt_id AND started.sequence=0) DESC LIMIT 1",
-            (kind, ticker),
-        ).fetchone()
-        if row is not None:
-            selected.append(_load(row))
-    return tuple(selected)
+    rows = conn.execute(f"{_CURRENT_RECEIPTS} AND lane.value=?", (ticker,)).fetchall()
+    return SecExecutionIndex(rows).for_ticker(ticker)
