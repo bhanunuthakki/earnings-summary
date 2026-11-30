@@ -37,6 +37,10 @@
     "advertising revenue yoy growth": {
       "calc": "yoy@1:kpi:AMZN:advertising_revenue"
     },
+    "north america segment net sales yoy growth": {
+      "calc": "yoy@1:kpi:AMZN:na_net_sales",
+      "note": "North America segment sales include advertising; Amazon reports no retail-excluding-ads figure"
+    },
     "north america retail revenue ex-ads yoy growth": {
       "cannot": "the release states no North America retail revenue excluding advertising"
     }

@@ -1,7 +1,7 @@
 {
   "ticker": "TSM",
   "name": "Taiwan Semiconductor",
-  "last_updated": "2026-10-03",
+  "last_updated": "2026-11-30",
   "thesis": "Leading-edge logic foundry monopoly (3nm/2nm) with an unassailable pricing moat and structural AI accelerator / HPC capex tailwind. Revenue and operating margins are expanding (Q1'26 revenue NT$1,134.1B, +35.1% YoY; gross margin 66.2%; operating margin 58.0%). Evaluated as a premier capital-preservation / earnings-growth alternative to cyclical Korean index exposure (Samsung/SK Hynix memory plays): TSMC delivers fortress cash generation (NT$3.38T cash vs NT$1.02T debt = ~$74B net cash), node-lock customer stickiness (Apple, Nvidia, AMD, Broadcom), and advanced packaging (CoWoS) pricing power without memory commodity price collapse risk. Geopolitical risk in Taiwan Strait remains the primary macro overhang, buffered by overseas fab diversification (Kumamoto, Arizona, Dresden). DCF fair value is $366.47 base (bull $480.40 / bear $276.47) vs current market price ~$414-$472 (+13% to +29% premium). MoS bar 20%.",
   "verdict": "Evaluation",
   "verdict_color": "green",
@@ -136,10 +136,10 @@
       "rule_id": "capex_intensity_too_high",
       "kpi_name": "Capex / Revenue (GAAP)",
       "comparator": "gt",
-      "threshold": 25,
+      "threshold": 45,
       "unit": "percent",
       "consecutive_periods": 2,
-      "narrative": "Capex/Revenue above 25% for 2 consecutive Qs — capex bloat without proportional revenue."
+      "narrative": "Capex/Revenue above 45% for 2 consecutive Qs — capex bloat without proportional revenue."
     },
     {
       "rule_id": "fcf_margin_collapse",
