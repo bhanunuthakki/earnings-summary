@@ -1543,10 +1543,15 @@ def review_page(store: KernelStore) -> str:
         "id='rv-say'></span></div>"
     )
     apply = (
-        "<form method='post' action='/review/apply' onsubmit=\"return confirm('Apply every "
-        "marked item now? An applied item cannot change.')\"><button class='k-btn k-btn-primary' "
+        # An in-page confirm step: browser dialogs are not shown in every browser.
+        "<form method='post' action='/review/apply' onsubmit=\"if (this.dataset.armed) return "
+        "true; this.dataset.armed = '1'; this.querySelector('.rv-arm').hidden = false; return "
+        "false;\"><button class='k-btn k-btn-primary' "
         f"id='rv-apply'{'' if ready else ' disabled'}>Apply <span id='rv-apply-n'>{ready}</span>"
-        " marked</button></form>"
+        " marked</button> <span class='rv-arm k-label' role='alert' hidden>An applied item "
+        "cannot change. Press Apply again to confirm. <button type='button' class='k-chip "
+        "k-chip-btn' onclick=\"delete this.form.dataset.armed; this.parentElement.hidden = "
+        'true;">Cancel</button></span></form>'
     )
     return _page(
         "Review",
