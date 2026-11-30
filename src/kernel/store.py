@@ -831,5 +831,22 @@ class KernelStore:
             )
         ]
 
+    # --- settings: owner state by key (review.py keeps its items under ``review:``) ---------
+
+    def settings(self, prefix: str) -> list[sqlite3.Row]:
+        """Every setting whose key starts with ``prefix``, by key."""
+        return self.conn.execute(
+            "SELECT key, value_json FROM settings WHERE substr(key, 1, ?) = ? ORDER BY key",
+            (len(prefix), prefix),
+        ).fetchall()
+
+    def put_setting(self, key: str, value_json: str, *, replace: bool = True) -> bool:
+        """Write one setting; with ``replace`` False an existing key is kept. True when written."""
+        verb = "INSERT OR REPLACE" if replace else "INSERT OR IGNORE"
+        cursor = self.conn.execute(
+            f"{verb} INTO settings (key, value_json) VALUES (?, ?)", (key, value_json)
+        )
+        return cursor.rowcount == 1
+
     def close(self) -> None:
         self.conn.close()

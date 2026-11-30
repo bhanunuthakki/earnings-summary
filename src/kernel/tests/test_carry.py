@@ -96,7 +96,7 @@ def test_kpi_history_keeps_provenance_admission_and_supersession(
     assert legacy.kpi_names("ACME", root) == {"net revenue retention", "gross margin"}
     done = legacy.copy_kpis(store, legacy_db, ["ACME"], root)
     assert done == {
-        "ACME": {"metrics": 2, "facts": 4, "admitted": 2}
+        "ACME": {"metrics": 2, "facts": 4, "admitted": 2, "owner_admitted": 0}
     }  # Store count is not a thesis KPI
     rows = {
         str(r["legacy_ref"]): r
@@ -135,6 +135,28 @@ def test_kpi_history_keeps_provenance_admission_and_supersession(
     assert store.metric_keys(issuer_id, "Net revenue retention") == [
         "kpi:ACME:net_revenue_retention"
     ]
+
+
+def test_an_owner_admission_admits_carried_candidates_on_record(
+    store: KernelStore, legacy_db: Path, tmp_path: Path
+) -> None:
+    root = tmp_path / "holdings"
+    _thesis(root)
+    decision = {"decided_by": "owner", "decided_at": "2026-11-29", "rationale": "Owner said so."}
+    done = legacy.copy_kpis(store, legacy_db, ["ACME"], root, {"ACME": decision})
+    assert done["ACME"] == {"metrics": 2, "facts": 4, "admitted": 2, "owner_admitted": 1}
+    (fact,) = store.conn.execute("SELECT * FROM facts WHERE legacy_ref = 'kpi_facts:13'")
+    assert (fact["status"], fact["reason_code"]) == ("admitted", "owner_decision:2026-11-29")
+    (row,) = store.conn.execute("SELECT * FROM fact_decisions")
+    assert (row["action"], row["decided_by"], row["decided_at"]) == ("admit", "owner", "2026-11-29")
+    assert json.loads(row["payload_json"]) == {
+        "fact_id": fact["id"],
+        "was": "candidate",
+        "legacy_reason": "legacy_semantic_none",
+    }
+    superseded = store.conn.execute("SELECT status FROM facts WHERE legacy_ref = 'kpi_facts:11'")
+    assert superseded.fetchone()[0] == "superseded"  # only candidates are admitted
+    assert set(legacy.OWNER_ADMITTED) == {"GOOGL"}  # the owner's 2026-11-29 decision
 
 
 def test_ask_comments_and_series_copy_once(

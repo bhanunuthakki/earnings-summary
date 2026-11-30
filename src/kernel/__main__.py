@@ -4,7 +4,7 @@ Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``carry``, ``backup``,
 ``restore``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
-``predictions``, ``tenets``, ``drafts``, ``eval``.
+``predictions``, ``tenets``, ``drafts``, ``eval``; and from ``review``: ``review``.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from kernel import (
     prebrief,
     protect,
     research,
+    review,
     risk,
     roster,
     sweep,
@@ -171,8 +172,6 @@ def _command(argv: list[str] | None) -> int:
         edit.add_argument("ticker")
         edit.add_argument("--list", dest="name", default="evaluation", choices=roster.LISTS)
         edit.add_argument("--note")
-    carry = roster_verbs.add_parser("import", help="one-time copy of legacy owner lists")
-    carry.add_argument("--legacy-db", type=Path, required=True)
     question = commands.add_parser("ask", help="answer one question from kernel evidence (gated)")
     question.add_argument("--db", type=Path, required=True)
     question.add_argument(
@@ -328,9 +327,12 @@ def _command(argv: list[str] | None) -> int:
     check.add_argument("--since", required=True, help="first period end to check, YYYY-MM-DD")
     check.add_argument("--no-cli", action="store_true", help="skip the claude sign-in check")
     lens_cli.register(commands)
+    review.register(commands)
     args = parser.parse_args(argv)
     if args.command in lens_cli.COMMANDS:
         return lens_cli.run(args)
+    if args.command == "review":
+        return review.run(args)
 
     if args.command in {"backup", "migrate"}:
         store = KernelStore.open(args.db, any_version=True)
@@ -452,8 +454,6 @@ def _command(argv: list[str] | None) -> int:
                     "portfolio": store.portfolio_tickers(),
                     **{name: roster.owner_list(store, name, args.root) for name in roster.LISTS},
                 }
-            elif args.verb == "import":
-                listed = roster.import_legacy(store, args.legacy_db)
             else:
                 listed = {
                     "changed": roster.change(
