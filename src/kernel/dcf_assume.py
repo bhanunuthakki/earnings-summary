@@ -2,19 +2,27 @@
 
 One membership call through ``kernel.llm`` proposes the owner-set drivers (segment growth,
 margins, tax, capex, terminal method, basis, multiple, g) from the run's reported facts and
-stored consensus. The result is a preview: numbers in range become ``--set`` edits the owner
-reviews and saves with ``kernel dcf edit``; nothing is stored but the ``llm_call`` row. Only
-numbers and each field's anchor class come back; the model's prose is not shown, because
-an assumption proposal is analyst inference and the pass does not check prose against facts.
+stored consensus, with legacy's prose: the story (``narrative``), the key judgments
+(``reasoning``), the gap to consensus (``consensus_comparison``) and one record per driver
+(anchor class, anchor, counter-argument, confidence, observable; legacy
+``DcfAssumptionRecord``). The proposal is analyst inference. Numbers in range become ``--set``
+edits, each with its record beside it (``why``). Each prose piece passes the citation gate
+(``artifacts.check``) or is withheld with its failures. Only the ``llm_call`` row is stored
+until the owner saves the reviewed proposal (``save``): a new run whose source keeps the prose
+and the records. As legacy's guard did, a proposal with a missing record for a value-deciding
+driver, or an empty consensus comparison, cannot be saved.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Callable
+import sqlite3
+from collections.abc import Callable, Mapping
+from dataclasses import asdict
 from typing import Any, cast
 
-from kernel import dcf, facts, llm
+from kernel import artifacts, dcf, facts, llm
 from kernel.store import KernelStore
 
 PURPOSE = "dcf_assumptions"
@@ -40,6 +48,21 @@ BOUNDS = {  # a proposal outside these is refused, never clipped
     "terminal_growth_g": (-0.02, 0.06),
 }
 METHODS, BASES = ("Exit multiple", "Perpetuity"), ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
+CLASSES = ("reported_fact", "management_statement", "calculation", "external_estimate", "judgment")
+CONFIDENCE = ("high", "medium", "low")
+PROSE = {"narrative": 4_000, "reasoning": 4_000, "consensus_comparison": 1_500}  # legacy caps
+RECORD_TEXT = {"anchor": 800, "counter_argument": 600, "observable": 400}
+_FIELD = {  # a record's field (the response key) -> the run input it explains
+    "near_term_op_margin": "near_op_margin",
+    "terminal_op_margin": "terminal_op_margin",
+    "tax_rate": "tax_rate",
+    "capex_pct_revenue": "capex_y1_m",
+    "terminal_capex_da": "terminal_capex_da",
+    "terminal_method": "terminal_method",
+    "exit_basis": "terminal_basis",
+    "exit_multiple": "exit_multiple",
+    "terminal_growth_g": "terminal_growth_g",
+}
 
 
 def context(store: KernelStore, ticker: str, inputs: dict[str, Any]) -> str:
@@ -60,12 +83,33 @@ def context(store: KernelStore, ticker: str, inputs: dict[str, Any]) -> str:
 
 def prompt(ticker: str, text: str, names: list[str]) -> str:
     segs = ", ".join(f'"{s}": {{"near_term_growth": 0.10, "terminal_growth": 0.03}}' for s in names)
+    needed = ", ".join(f'"segments.{s}.near_term_growth"' for s in names)
+    record = (
+        '{"field": "near_term_op_margin", "anchor_class": "reported_fact", "anchor": "FY2025 '
+        'operating income [f:ID] over revenue [f:ID].", "counter_argument": "The strongest '
+        'reason it is wrong, and its direction.", "confidence": "medium", "observable": '
+        '"Quarterly release, segment table."}'
+    )
     return f"""You are a valuation analyst setting a 10-year FCFF DCF for {ticker} in the style \
 of Aswath Damodaran. Ground every driver in the reported data below. Fade growth toward a mature \
 terminal rate; let margins normalize through operating leverage; converge capex toward \
 maintenance (capex/D&A near 1.0x) by the terminal year. Margins exclude stock compensation \
-(the model subtracts it). Form your own view first, then compare with consensus; do not move \
-a value only to close a gap. Facts carry [f:ID] cites; consensus rows carry [s:ID].
+(the model subtracts it). Form your own view first, then compare with consensus in \
+"consensus_comparison": the gap and its reason. Do not move a value only to close a gap.
+
+Give one record in "assumption_records" for each of these fields: {needed}, \
+"near_term_op_margin", "terminal_op_margin", and "exit_multiple" (exit-multiple method) or \
+"terminal_growth_g" (perpetuity). You may add records for the other fields. anchor_class is \
+"reported_fact" or "calculation" only when the value or its inputs appear in the data below; \
+"management_statement" needs the speaker and date; "external_estimate" needs the publisher and \
+date; anything else is "judgment" and cannot have high confidence. "counter_argument" is the \
+strongest reason the value is wrong and its direction. "observable" is the disclosure that will \
+test it, or "none".
+
+Prose rules (narrative, reasoning, consensus_comparison and each record's text): a code gate \
+checks every figure. Cite each reported figure with the [f:ID] or [s:ID] shown beside it. Do not \
+restate a value you propose (the owner sees it beside your text): write "the proposed margin", \
+not a number. A text with an uncited figure is withheld.
 
 {text}
 
@@ -73,8 +117,9 @@ Return ONLY a JSON object with exactly these keys:
 {{"segments": {{{segs}}}, "near_term_op_margin": 0.20, "terminal_op_margin": 0.25,
 "tax_rate": 0.21, "capex_pct_revenue": 0.05, "terminal_capex_da": 1.05,
 "terminal_method": "Exit multiple", "exit_basis": "EV/EBITDA", "exit_multiple": 15.0,
-"terminal_growth_g": 0.03,
-"anchors": {{"<field>": "reported_fact | calculation | management_statement | external_estimate | judgment"}}}}
+"terminal_growth_g": 0.03, "narrative": "The story.", "reasoning": "The key judgments.",
+"consensus_comparison": "The gap to consensus and its reason.",
+"assumption_records": [{record}]}}
 terminal_method is "Exit multiple" or "Perpetuity"; exit_basis is one of {", ".join(BASES)}."""
 
 
@@ -96,6 +141,82 @@ def _num(value: object, bound: tuple[float, float]) -> float | None:
     return float(value) if bound[0] <= float(value) <= bound[1] else None
 
 
+def _gate(store: KernelStore, text: str) -> list[dict[str, str]]:
+    """The gate's failures, without the sentence: withheld prose is not shown or stored."""
+    failures, _ = artifacts.check(store, text, require_case=False)
+    return [{k: v for k, v in asdict(f).items() if k != "sentence"} for f in failures]
+
+
+def _key(field: str, names: list[str]) -> str | None:
+    if field in _FIELD:
+        return _FIELD[field]
+    part = field.split(".")
+    ends = {"near_term_growth": "near", "terminal_growth": "term"}
+    if len(part) == 3 and part[0] == "segments" and part[1] in names and part[2] in ends:
+        return f"seg:{part[1]}:{ends[part[2]]}"
+    return None
+
+
+def _records(
+    store: KernelStore, got: Mapping[str, Any], names: list[str], method: str
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Each valid record keyed by the input it explains (its text gated), and the issues."""
+    raw = got.get("assumption_records")
+    why: dict[str, dict[str, Any]] = {}
+    issues: list[str] = [] if isinstance(raw, list) else ["assumption_records is not a list"]
+    fields: list[str] = []
+    for item in cast(list[object], raw) if isinstance(raw, list) else []:
+        if not isinstance(item, dict):
+            issues.append("a record is not an object")
+            continue
+        rec = cast(dict[str, Any], item)
+        field = str(rec.get("field") or "")
+        key, bad = _key(field, names), []
+        if key is None:
+            bad.append(f"record for unknown field {field!r}")
+        elif field in fields:
+            bad.append(f"duplicate record for {field}")
+        if rec.get("anchor_class") not in CLASSES or rec.get("confidence") not in CONFIDENCE:
+            bad.append(f"{field}: anchor_class or confidence is not an allowed value")
+        elif rec["anchor_class"] == "judgment" and rec["confidence"] == "high":
+            bad.append(f"{field}: a judgment anchor cannot carry high confidence")
+        for name, cap in RECORD_TEXT.items():
+            text = rec.get(name)
+            if not isinstance(text, str) or not text.strip() or len(text) > cap:
+                bad.append(f"{field}: {name} is empty or longer than {cap} characters")
+        fields.append(field)
+        if bad or key is None:
+            issues += bad
+            continue
+        kept = {k: rec[k] for k in ("field", "anchor_class", "confidence")}
+        texts = {name: str(rec[name]).strip() for name in RECORD_TEXT}
+        failed = _gate(store, "\n".join(texts.values()))
+        why[key] = kept | ({"withheld": failed} if failed else texts)
+    terminal = "exit_multiple" if method == "Exit multiple" else "terminal_growth_g"
+    needed = [f"segments.{s}.near_term_growth" for s in names]
+    needed += ["near_term_op_margin", "terminal_op_margin", terminal]
+    issues += [f"missing record for {f}" for f in needed if f not in fields]
+    return why, issues
+
+
+def _prose(
+    store: KernelStore, got: Mapping[str, Any]
+) -> tuple[dict[str, str], dict[str, list[dict[str, str]]], list[str]]:
+    """The prose that passed the gate, the failures of what was withheld, and the issues."""
+    shown: dict[str, str] = {}
+    withheld: dict[str, list[dict[str, str]]] = {}
+    issues: list[str] = []
+    for name, cap in PROSE.items():
+        text = got.get(name)
+        if not isinstance(text, str) or not text.strip() or len(text) > cap:
+            issues.append(f"{name} is empty or longer than {cap} characters")
+        elif failed := _gate(store, text.strip()):
+            withheld[name] = failed
+        else:
+            shown[name] = text.strip()
+    return shown, withheld, issues
+
+
 def propose(
     store: KernelStore,
     ticker: str,
@@ -103,7 +224,8 @@ def propose(
     on: str,
     complete: Callable[[str], llm.Completion] = llm.complete,
 ) -> dict[str, Any]:
-    """One call: the proposed ``--set`` edits, the refused fields and a valued preview."""
+    """One call: the proposed ``--set`` edits with their records, the gated prose, the refused
+    fields and a valued preview."""
     base = dcf.latest(store, ticker)
     if base is None:
         raise dcf.DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -159,13 +281,45 @@ def propose(
                                   if isinstance(v, dict)}  # fmt: skip
     except dcf.DcfError as error:
         valued = {"error": str(error)}
-    anchors = got.get("anchors")
+    method = str(changes.get("terminal_method", inputs.get("terminal_method")))
+    why, issues = _records(store, got, names, method)
+    shown, withheld, prose_issues = _prose(store, got)
     return {
         "from_run": f"[s:{base['id']}]",
         "changes": changes,
+        "why": why,
         "refused": refused,
-        "anchors": anchors if isinstance(anchors, dict) else {},
+        "prose": shown,
+        "withheld": withheld,
+        "record_issues": prose_issues + issues,
         "preview": valued,
         "label": "analyst inference: a model proposal for the owner to review, not saved",
         "model": outcome.model,
+        "prompt_sha256": hashlib.sha256(asked.encode()).hexdigest(),
     }
+
+
+def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: str) -> sqlite3.Row:
+    """Store a reviewed proposal as a new run of the run it was made from. The run's source
+    keeps the prose and the records; the gate runs again on every released text."""
+    base = dcf.latest(store, ticker)
+    if base is None or proposal.get("from_run") != f"[s:{base['id']}]":
+        raise dcf.DcfError(f"{ticker}: the run changed since this proposal; run the pass again")
+    if proposal.get("record_issues"):
+        raise dcf.DcfError(f"{ticker}: the proposal cannot be saved: {proposal['record_issues']}")
+    edits = cast(dict[str, Any], proposal.get("changes") or {})
+    changes = {str(k): str(v) for k, v in edits.items()}
+    if not changes:
+        raise dcf.DcfError(f"{ticker}: the proposal changes no input")
+    prose = cast(dict[str, Any], proposal.get("prose") or {})
+    why = cast(dict[str, dict[str, Any]], proposal.get("why") or {})
+    texts = [str(v) for k, v in prose.items() if k in PROSE] + [
+        str(r[n]) for r in why.values() for n in RECORD_TEXT if n in r
+    ]
+    if any(_gate(store, text) for text in texts):
+        raise dcf.DcfError(f"{ticker}: a released text no longer passes the gate")
+    note = {k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")}
+    return cast(
+        sqlite3.Row,
+        dcf.edit(store, ticker, changes, on=on, note={"assumption_pass": note}),
+    )

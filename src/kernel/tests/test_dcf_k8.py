@@ -128,6 +128,16 @@ class _Drive:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.data = b""
+        self.minute = 0  # Drive's modifiedTime, in minutes after 2026-11-01
+
+    def stamp(self) -> str:
+        return f"2026-11-01T{self.minute // 60:02d}:{self.minute % 60:02d}:00.000Z"
+
+    def owner_edits(self) -> None:
+        self.minute += 5
+
+    def get(self, **kw: Any) -> _Request:
+        return _Request({"modifiedTime": self.stamp()})
 
     def files(self) -> _Drive:
         return self
@@ -139,12 +149,14 @@ class _Drive:
         self.calls.append("create" if "media_body" in kw else "share")
         if "media_body" in kw:
             self.data = Path(kw["media_body"]).read_bytes()
-        return _Request({"id": "sheet-1"})
+            self.minute += 1
+        return _Request({"id": "sheet-1", "modifiedTime": self.stamp()})
 
     def update(self, **kw: Any) -> _Request:
         self.calls.append(f"update:{kw['fileId']}")
         self.data = Path(kw["media_body"]).read_bytes()
-        return _Request({})
+        self.minute += 1
+        return _Request({"id": kw["fileId"], "modifiedTime": self.stamp()})
 
     def export(self, **kw: Any) -> _Request:
         return _Request(self.data)
@@ -162,6 +174,51 @@ def test_sheets_push_creates_once_and_pull_imports_edits(store: KernelStore) -> 
         dcf_sheets.pull(store, "OTHER", fake, on="2026-11-02")
     back = dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
     assert json.loads(back["detail_json"])["source"]["kind"] == "sheet_import"
+
+
+def test_push_refuses_over_owner_edits_until_pulled_or_overwritten(store: KernelStore) -> None:
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
+    store.commit()
+    fake = _Drive()
+    dcf_sheets.push(store, "ACME", fake, media=str)
+    dcf_sheets.push(store, "ACME", fake, media=str)  # nobody edited: it updates in place
+    fake.owner_edits()
+    with pytest.raises(dcf_sheets.SheetEditedError, match="pull first"):
+        dcf_sheets.push(store, "ACME", fake, media=str)
+    assert fake.calls == ["create", "update:sheet-1"]  # the refused push sent nothing
+    dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
+    dcf_sheets.push(store, "ACME", fake, media=str)  # the pull recorded Drive's time
+    fake.owner_edits()
+    dcf_sheets.push(store, "ACME", fake, media=str, overwrite=True)
+    records = [json.loads(r["detail_json"]) for r in store.runs("dcf_sheet:ACME")]
+    assert [r["op"] for r in records] == ["push", "push", "pull", "push", "push"]
+    assert {r["sheet_id"] for r in records} == {"sheet-1"}  # one Sheet per company
+    assert records[-1]["overwrote"] and records[-1]["modified_time"] == fake.stamp()
+
+
+def test_auth_saves_the_token_owner_only_and_never_returns_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.delenv("DCF_GSHEETS_CREDENTIALS", raising=False)
+    monkeypatch.delenv("DCF_GSHEETS_TOKEN", raising=False)
+    monkeypatch.setenv("EARNINGS_SUMMARY_SECRETS_DIR", str(tmp_path))
+    with pytest.raises(dcf.DcfError, match="no Google OAuth client"):
+        dcf_sheets.authorize()
+    client = tmp_path / "gsheets_credentials.json"
+    client.write_text(json.dumps({"installed": {"client_id": "synthetic"}}))
+
+    class _Creds:
+        def to_json(self) -> str:
+            return '{"token": "synthetic-token"}'
+
+    seen: list[Path] = []
+    path = dcf_sheets.authorize(lambda secrets: seen.append(secrets) or _Creds())
+    assert seen == [client] and path == tmp_path / "gsheets_token.json"
+    assert path.read_text() == '{"token": "synthetic-token"}'
+    assert path.stat().st_mode & 0o777 == 0o600
+    client.write_text(json.dumps({"type": "service_account"}))
+    with pytest.raises(dcf.DcfError, match="service account"):
+        dcf_sheets.authorize(lambda secrets: _Creds())
 
 
 def test_credential_path_follows_the_legacy_order(
@@ -202,6 +259,95 @@ def test_rebuild_takes_new_data_and_keeps_owner_assumptions(store: KernelStore) 
     assert detail["outputs"]["wacc"] != json.loads(saved["detail_json"])["outputs"]["wacc"]
 
 
+def _two(ticker: str) -> float:
+    return 2.0
+
+
+def _no_ratio(ticker: str) -> float | None:
+    return None
+
+
+def test_an_adr_is_valued_per_depositary_share_in_the_listing_currency() -> None:
+    """Value per ADR = value per ordinary share (reporting currency) x ADR ratio x FX, and the
+    WACC weights put the USD quote back in the reporting currency first."""
+    adr = {**FCFF, "adr_ratio": 2.0, "fx_to_usd": 0.15, "price": 9.0}
+    local = {**FCFF, "fx_to_usd": 0.15, "price": 9.0 / (2.0 * 0.15)}  # same cap, local quote
+    got, same_cap = dcf.fcff(adr), dcf.fcff(local)
+    assert got["wacc"] == pytest.approx(same_cap["wacc"], rel=1e-12)
+    assert got["value_per_share_reporting"] == pytest.approx(
+        same_cap["value_per_share_reporting"], rel=1e-12
+    )
+    assert got["value_per_share"] == pytest.approx(got["value_per_share_reporting"] * 0.3)
+    before = dcf.fcff(FCFF)  # a run without the ratio is unchanged
+    assert before["value_per_share"] == pytest.approx(before["value_per_share_reporting"])
+    priced = dcf.run("fcff", adr)
+    assert priced["outputs"]["value_per_share"] == pytest.approx(got["value_per_share"])
+    assert "solved" in {lever["status"] for lever in priced["levers"]}  # to the USD ADR price
+
+
+def test_dcf_new_seeds_an_adr_from_local_currency_facts(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seedable(store, "NVO", 2, 2_400e6, unit="DKK")  # a DKK reporter quoted as a USD ADR
+    with pytest.raises(dcf.DcfError, match="DKKUSD"):
+        dcf.new(store, "NVO", on="2026-11-20")
+    store.begin()
+    store.add_series([{**series_row("fx:DKKUSD", 0.15, "2026-11-19", "fx"), "unit": "rate"}])
+    store.commit()
+    seen = dcf.new(store, "NVO", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict)
+    inputs, source = seen["inputs"], seen["source"]
+    assert (inputs["adr_ratio"], inputs["fx_to_usd"], inputs["price"]) == (1.0, 0.15, 60.0)
+    assert inputs["seg:Total company:base"] == pytest.approx(12_000)  # DKK millions
+    assert source["listing"] == {"adr_ratio": 1.0, "from": "issuers.json"}
+    assert "adr_ratio" not in source["assumed"] and source["from_facts"]["fx_to_usd"]
+    outputs = seen["outputs"]
+    assert outputs["value_per_share"] == pytest.approx(outputs["value_per_share_reporting"] * 0.15)
+    monkeypatch.setattr(dcf.issuers, "adr_ratio", _two)
+    two = dcf.new(store, "NVO", on="2026-11-20")
+    assert not isinstance(two, dict)
+    detail = json.loads(two["detail_json"])
+    assert detail["inputs"]["adr_ratio"] == 2.0
+    assert detail["outputs"]["value_per_share"] == pytest.approx(
+        detail["outputs"]["value_per_share_reporting"] * 0.3
+    )
+    path = dcf.export_sheet(two, tmp_path / "nvo.xlsx")
+    from openpyxl import load_workbook
+
+    rows = {r[0].value: r[1] for r in load_workbook(path)["Inputs"].iter_rows(min_row=2)}
+    assert rows["adr_ratio"].value == 2.0 and rows["adr_ratio"].fill.fgColor.rgb.endswith("FFF2CC")
+    rebuilt = dcf.rebuild(store, "NVO", on="2026-11-21", preview=True)
+    assert isinstance(rebuilt, dict) and rebuilt["inputs"]["adr_ratio"] == 2.0  # owner's ratio kept
+    monkeypatch.setattr(dcf.issuers, "adr_ratio", _no_ratio)
+    with pytest.raises(dcf.DcfError, match="quoted in USD: set the ADR ratio"):
+        dcf.new(store, "NVO", on="2026-11-20")
+
+
+def _ordinary(ticker: str) -> dict[str, str]:
+    return {"currency": "EUR", "listing": "ordinary"} if ticker == "ORDN" else {}
+
+
+def test_ordinary_shares_quoted_in_usd_seed_one_to_one_and_others_must_set_a_ratio(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-USD reporter whose ordinary shares trade in USD needs no ADR ratio when its
+    listing is marked ordinary; with neither, the seed says to set the ratio."""
+    seedable(store, "ORDN", 2, 2_400e6, unit="EUR")
+    store.begin()
+    store.add_series([{**series_row("fx:EURUSD", 1.1, "2026-11-19", "fx"), "unit": "rate"}])
+    store.commit()
+    with pytest.raises(dcf.DcfError, match="set the ADR ratio"):
+        dcf.new(store, "ORDN", on="2026-11-20", preview=True)
+    monkeypatch.setattr(dcf.issuers, "profile", _ordinary)
+    seen = dcf.new(store, "ORDN", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict)
+    assert (seen["inputs"]["adr_ratio"], seen["inputs"]["fx_to_usd"]) == (1.0, 1.1)
+    assert seen["source"]["listing"] == {"adr_ratio": 1.0, "from": "issuers.json",
+                                         "shares": "ordinary"}  # fmt: skip
+    outputs = seen["outputs"]
+    assert outputs["value_per_share"] == pytest.approx(outputs["value_per_share_reporting"] * 1.1)
+
+
 def test_assumption_pass_previews_in_range_edits_only(store: KernelStore) -> None:
     dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
     store.commit()
@@ -211,7 +357,6 @@ def test_assumption_pass_previews_in_range_edits_only(store: KernelStore) -> Non
         "near_term_op_margin": 0.22, "terminal_op_margin": 0.28, "tax_rate": 0.21,
         "capex_pct_revenue": 0.05, "terminal_capex_da": 1.0, "terminal_method": "Exit multiple",
         "exit_basis": "EV/EBIT", "exit_multiple": 16.0, "terminal_growth_g": 0.03,
-        "anchors": {"near_term_op_margin": "reported_fact"},
     }  # fmt: skip
     seen: list[str] = []
 

@@ -295,8 +295,12 @@ def test_sync_backfills_and_risk_page_renders(store: KernelStore, tmp_path: Path
         fred=lambda c, s: [],
         info=lambda t: {"trailingPE": 20.0, "yield": 0.04},
     )
-    # 17 names (book, benchmarks, style ETFs) x 4 new days; the re-read last day is unchanged
-    assert again["rows"] == 17 * 4 and len(store.series("price:AAA")) == 9
+    # book (SGOV now priced), benchmarks, style and regime proxies and the Yahoo macro series
+    # x 4 new days; the re-read last day is unchanged
+    names = {"AAA", "SGOV", *risk.style.PROXIES, *risk.REGIME_PROXIES, *dict(risk.BENCHMARKS)}
+    yahoo = sum(publisher == "yahoo" for publisher, _, _ in risk.MACRO.values())
+    assert again["rows"] == (len(names) + yahoo) * 4 and len(store.series("price:AAA")) == 9
+    assert json.loads(store.series("multiples:AAA")[0]["detail_json"])["trailing_pe"] == 20.0
     mos = risk.margin_of_safety(store, portfolio.book(store, ON)["weights"], "2026-11-29")
     spy = next(r for r in mos["passive"] if r["ticker"] == "SPY")
     assert spy["ey_pct"] == pytest.approx(5.0) and spy["erp_pct"] == pytest.approx(0.6)

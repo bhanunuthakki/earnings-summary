@@ -9,15 +9,22 @@ Sections, each with its legacy owner:
   (nominal and real), cash yield, and the active book's weighted DCF expected upside;
 - crisis replays and down-day correlation (``crisis_lab``);
 - macro shocks (``macro_store`` weekly OLS, ``macro_scenarios``);
-- risk share (``book_risk``: Ledoit–Wolf shrunk covariance, Euler contributions);
+- risk share (``book_risk``: Ledoit-Wolf shrunk covariance, Euler contributions);
 - ETF look-through and revenue geography (``exposure``), when the data is stored;
 - the tax funding ladder (``advisor.tax_ladder``, ``advisor.position_tax``);
-- the rotation queue and what-if at a weight (``what_if``, ``candidate_fit``).
+- the rotation queue and what-if at a weight (``what_if``, ``candidate_fit``);
+- the tactical regime (``tactical_regime``): macro strip, VIX curve, credit regime, trend
+  reads and factor and sector leadership;
+- failure-mode clusters and the forward stress matrix (``crisis_lab``), merged with the macro
+  shocks into the hybrid stress table with stabilizer offsets (``positioning_report``);
+- equity duration and holding multiples (``index_valuation``), the holding triage with the
+  catalyst queue, and the PM triage queue (``positioning_report``);
+- revenue geography and currency (``exposure``) from the issuer's own XBRL (``geography``).
 
 ``sync`` adds what the page needs and the kernel lacks: closes, dividends and adjusted
-closes back to 2018 for the crisis windows (``price:<T>``), macro series (``macro:<id>``, publisher FRED or Yahoo) and ETF P/E
-and yield (``etf_pe:<T>``). Not ported: the tactical regime, failure-mode clusters, the forward
-stress matrix and the sector mix in what-if (they need business factors and sectors).
+closes back to 2018 for the crisis windows (``price:<T>``), macro series (``macro:<id>``,
+publisher FRED or Yahoo), ETF P/E and yield (``etf_pe:<T>``), each followed name's multiples,
+sector and next earnings date (``multiples:<T>``) and revenue-geography facts.
 """
 
 from __future__ import annotations
@@ -36,13 +43,14 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
-from kernel import dcf, market, portfolio, roster, style, thesis
+from kernel import dcf, etf, factors, geography, market, portfolio, prebrief, roster, style, thesis
 from kernel.store import KernelStore
 
 Arr = npt.NDArray[np.float64]
 TRADING_DAYS = 252
 HISTORY_START, HISTORY_NEED = "2018-01-02", "2018-09-10"
 CASH = frozenset({"SGOV", "FDRXX", "BIL", "SHV", "USD", "CASH", "CURRENCY", "CUR:USD"})
+UNPRICED = frozenset({"FDRXX", "USD", "CASH", "CURRENCY", "CUR:USD"})  # no daily close
 BENCHMARKS = (
     ("SPY", "S&P 500 (cap weight)"),
     ("QQQ", "Nasdaq 100 (growth)"),
@@ -82,6 +90,7 @@ MACRO = {
     "copper": ("yahoo", "HG=F", False),
     "gold": ("yahoo", "GC=F", False),
     "sox": ("yahoo", "^SOX", False),
+    "vix3m": ("fred", "VXVCLS", False),
 }
 RATES = frozenset({"fed_funds", "us_2y", "us_10y", "us_30y", "tips_10y", "hy_oas"})
 MIN_R2, MIN_N, MACRO_LOOKBACK_DAYS, MIN_WEEKS = 0.05, 30, 252, 12
@@ -109,6 +118,106 @@ SCENARIOS: tuple[tuple[str, str, tuple[tuple[str, float, str], ...]], ...] = (
      (("hy_oas", 150, "bps"), ("vix", 60.0, "pct"), ("us_10y", -40, "bps"),
       ("us_2y", -60, "bps"), ("dxy", 3.0, "pct"))),
 )  # fmt: skip
+ANALOGS = {  # legacy src/macro_scenarios.py historical_analog
+    "fed_cuts_50bps": "July 2019 mid-cycle cut + March 2020 emergency cut",
+    "fed_hikes_25bps": "May 2023 surprise pause-then-skip cycle",
+    "usd_brl_up_15pct": "2014-15 commodity collapse / 2020 COVID dislocation",
+    "oil_to_50": "2014-15 oil crash / Q1 2020 demand shock",
+    "copper_doubles": "2020-21 post-COVID demand snapback + grid-build cycles",
+    "recession_2026": "2008 broad credit / 2001 capex unwind",
+    "fiscal_term_premium_steepener": "Aug-Oct 2023 Treasury supply / term-premium repricing",
+    "credit_funding_stress": "March 2023 regional-bank / 2016 credit spread blowout",
+}
+# Tactical regime (legacy allocation.tactical_regime): (series, label, delta unit).
+STRIP = (
+    ("us_2y", "US 2Y", "bps"), ("us_10y", "US 10Y", "bps"), ("us_30y", "US 30Y", "bps"),
+    ("tips_10y", "10Y TIPS real", "bps"), ("hy_oas", "HY OAS", "bps"), ("dxy", "DXY", "%"),
+    ("brent", "Brent", "%"), ("gold", "Gold", "%"), ("vix", "VIX", "%"), ("vix3m", "VIX3M", "%"),
+)  # fmt: skip
+SPREADS = (
+    ("value_vs_growth", "Value vs growth (VTV - VUG)", "VTV", "VUG"),
+    ("equal_vs_cap", "Equal vs cap weight (RSP - SPY)", "RSP", "SPY"),
+    ("low_vol_vs_mkt", "Low vol vs market (USMV - SPY)", "USMV", "SPY"),
+    ("quality_vs_mkt", "Quality vs market (QUAL - SPY)", "QUAL", "SPY"),
+    ("momentum_vs_mkt", "Momentum vs market (MTUM - SPY)", "MTUM", "SPY"),
+    ("small_vs_large", "Small vs large (IWM - SPY)", "IWM", "SPY"),
+    ("long_treasury", "Long Treasuries (TLT)", "TLT", None),
+    ("high_yield_etf", "High yield credit (HYG)", "HYG", None),
+    ("t_bills", "0-3M T-bills (SGOV)", "SGOV", None),
+    ("staples_rs", "Staples (XLP - SPY)", "XLP", "SPY"),
+    ("utilities_rs", "Utilities (XLU - SPY)", "XLU", "SPY"),
+    ("healthcare_rs", "Health care (XLV - SPY)", "XLV", "SPY"),
+    ("financials_rs", "Financials (XLF - SPY)", "XLF", "SPY"),
+    ("energy_rs", "Energy (XLE - SPY)", "XLE", "SPY"),
+    ("tech_rs", "Technology (XLK - SPY)", "XLK", "SPY"),
+)
+REGIME_PROXIES = frozenset(t for _, _, a, b in SPREADS for t in (a, b) if t)
+# Failure-mode clusters (legacy crisis_lab): a business factor or a ticker -> (cluster, driver).
+LATAM, CLOUD, REAL = (
+    "LatAm Digital & Credit",
+    "High-Multiple Cloud / SW",
+    "Real Assets, Travel & Energy",
+)
+PHARMA, AI, ADS = (
+    "Healthcare / Pharma Single",
+    "AI / Foundry & Data Infra",
+    "Digital Ads & Platforms",
+)
+US_BETA, US_VALUE, EX_US = (
+    "US Broad & Cap-Weight Beta",
+    "US Equal-Wt & Cyclical Value",
+    "EM & Ex-US Value / Cyclicals",
+)
+FACTOR_CLUSTER = {
+    "Brazil consumer credit": (LATAM, "Brazil/LatAm credit cycle, Selic rates & local FX"),
+    "LatAm consumer/FX": (LATAM, "LatAm e-commerce/payments demand, local rates & FX"),
+    "Mexico expansion": (LATAM, "Mexico consumer lending & logistics expansion"),
+    "US enterprise IT budgets": (CLOUD, "Enterprise IT spend, seat growth & duration compression"),
+    "cybersecurity/data-resilience": (
+        CLOUD,
+        "Enterprise cyber/SaaS multiples, SBC & rate sensitivity",
+    ),
+    "life sciences cloud software": (CLOUD, "Pharma R&D IT budgets & SaaS multiple sensitivity"),
+    "alternative-asset fundraising": (REAL, "CRE/infra carry, fundraising & long-end rates"),
+    "global travel demand": (REAL, "Global leisure/mobility demand & take rates"),
+    "rides/delivery marketplace": (REAL, "Urban mobility, take rates & AV competition"),
+    "GLP-1/obesity reimbursement": (PHARMA, "GLP-1 volume/pricing, payer access & pipeline"),
+    "insulin/diabetes pricing": (PHARMA, "Diabetes care pricing & reimbursement policy"),
+    "AI capex/data-volume": (AI, "Global AI capex cycle & data-infrastructure demand"),
+    "digital ad spend": (ADS, "Digital ad budgets & platform engagement"),
+    "SMB web/e-commerce": (ADS, "SMB formation & commerce tooling spend"),
+    "rates/duration": (CLOUD, "Discount-rate duration sensitivity"),
+}
+TICKER_CLUSTER = {
+    "VTI": (US_BETA, "US nominal growth & cap-weighted beta"),
+    "SPY": (US_BETA, "US S&P 500 mega-cap concentration & ERP"),
+    "VOO": (US_BETA, "US S&P 500 mega-cap concentration & ERP"),
+    "QQQ": (US_BETA, "US mega-cap tech/growth multiple beta"),
+    "RSP": (US_VALUE, "US equal-weight industrial & mid-cap breadth"),
+    "AVUV": (US_VALUE, "US small-cap value & refinancing credit spreads"),
+    "IWM": (US_VALUE, "US small-cap cyclical & credit sensitivity"),
+    "AVDV": (EX_US, "Int'l developed small-cap value & EUR/JPY/GBP FX"),
+    "AVDE": (EX_US, "Int'l developed large-cap value & ex-US rates"),
+    "FLKR": (EX_US, "Korea semis/autos/chaebol export cycle & KRW"),
+    "VWO": (EX_US, "Broad emerging-market growth & USD cycle"),
+    "VDE": (REAL, "Crude/natgas curve & upstream energy capex"),
+    "XLE": (REAL, "Energy commodities & refining margins"),
+    "MELI": (LATAM, "LatAm e-commerce/payments & fintech credit"),
+    "NU": (LATAM, "Brazil/MX consumer credit, Selic & BRL FX"),
+    "BN": (REAL, "CRE/infra asset carry, fundraising & long yields"),
+    "BKNG": (REAL, "Global leisure travel & consumer discretionary"),
+    "UBER": (REAL, "Mobility/delivery demand & AV disintermediation"),
+    "RBRK": (CLOUD, "Enterprise cyber/SaaS multiples, SBC & rate sensitivity"),
+    "NOW": (CLOUD, "Enterprise IT spend & SaaS multiple compression"),
+    "VEEV": (CLOUD, "Life-sciences IT spend & multiple sensitivity"),
+    "NVO": (PHARMA, "GLP-1 volume/pricing & payer reimbursement"),
+    "TSM": (AI, "Global AI capex cycle & Taiwan Strait geopolitics"),
+}
+TRIM_PCT, BLIND_SPOT_PCT = 12.0, -8.0
+# Candidate fit (legacy candidate_fit): best-first (threshold, multiplier) bands.
+SHARPE_BANDS, SHARPE_FLOOR = ((0.30, 1.25), (0.10, 1.12), (-0.10, 1.0), (-0.30, 0.90)), 0.80
+DIVERS_BANDS, DIVERS_FLOOR = ((0.2, 1.20), (0.4, 1.10), (0.6, 1.0), (0.8, 0.92)), 0.85
+FIT_WEIGHT, CORR_TREND_OBS, CORR_TREND_DELTA = 0.03, 63, 0.10
 TAX_DEFAULT = {
     "federal_ordinary_rate": 0.32,
     "federal_lt_rate": 0.15,
@@ -148,6 +257,8 @@ def _row(
         "detail_json": json.dumps(dict(detail), sort_keys=True) if detail else None,
         "captured_at": _stamp(),
         "supersedes_id": None,
+        "dividend": None,  # schema v6 price columns: no non-price row carries them
+        "adj_close": None,
     }
 
 
@@ -179,12 +290,15 @@ def sync(
     today: dt.date,
     fred: Callable[[str, str], list[tuple[str, float]]] = _fred,
     info: Callable[[str], dict[str, Any]] = _etf_info,
+    sec: Callable[[str], bytes] | None = None,
 ) -> dict[str, Any]:
-    """Add closes back to 2018 for the book and benchmarks, macro series and ETF P/E. A failed
-    name or series is reported and skipped; stored days are never stored again."""
+    """Add closes back to 2018 for the book, benchmarks and regime proxies, macro series, ETF
+    P/E, each followed name's multiples and the revenue-geography facts. A failed name or
+    series is reported and skipped; stored days are never stored again."""
     weights = portfolio.book(store, today.isoformat())["weights"]
     listed = {str(r["ticker"]) for name in roster.LISTS for r in store.owner_list(name)}
-    names = sorted({*weights, *listed, *style.PROXIES, *(t for t, _ in BENCHMARKS)} - CASH)
+    proxies = {*style.PROXIES, *REGIME_PROXIES, *(t for t, _ in BENCHMARKS)}
+    names = sorted({*weights, *listed, *proxies} - UNPRICED)
     failed: list[str] = []
     added = 0
     for t in names:
@@ -252,7 +366,64 @@ def sync(
             detail,
         )
         added += len(store.add_series([row]))
-    return {"status": "ok" if not failed else "partial", "rows": added, "failed": failed}
+    followed = sorted({*weights, *listed} - set(proxies) - CASH - held_etfs)
+    for t in followed:
+        try:
+            got = info(t)
+        except Exception as error:  # an unofficial API
+            failed.append(f"multiples:{t}:{type(error).__name__}")
+            continue
+        detail = multiples_detail(got)
+        last = store.series(f"multiples:{t}", end=today.isoformat(), latest_only=True)
+        if not any(v is not None for v in detail.values()) or (
+            last and last[0]["detail_json"] == json.dumps(detail, sort_keys=True)
+        ):
+            continue
+        value = detail["forward_pe"] or detail["trailing_pe"]
+        row = _row(f"multiples:{t}", t, "valuation", today.isoformat(), value, "multiple",
+                   market.PUBLISHER, detail)  # fmt: skip
+        added += len(store.add_series([row]))
+    active = [t for t in followed if store.issuer_id(t) is not None]
+    geo = geography.sync(store, active, **({"get": sec} if sec else {}))
+    failed += [f"geography:{f}" for f in geo["failed"]]
+    return {
+        "status": "ok" if not failed else "partial",
+        "rows": added,
+        "facts": geo["facts"],
+        "failed": failed,
+    }
+
+
+def multiples_detail(got: Mapping[str, Any]) -> dict[str, Any]:
+    """The publisher fields legacy ``index_valuation`` kept per name, bounded as it bounded
+    them, plus the sector and the next earnings date (legacy ``earnings_calendar``)."""
+
+    def bounded(key: str, lo: float, hi: float) -> float | None:
+        v = _positive(got.get(key)) if lo > 0 else _num(got.get(key))
+        return v if v is not None and lo <= v <= hi else None
+
+    peg = bounded("pegRatio", 0.05, 20.0)
+    trailing_peg = bounded("trailingPegRatio", 0.05, 20.0) if peg is None else None
+    ev, fcf = _positive(got.get("enterpriseValue")), _positive(got.get("freeCashflow"))
+    growth = bounded("revenueGrowth", -1.0, 5.0)
+    raw_yield = _positive(got.get("yield")) or _positive(got.get("trailingAnnualDividendYield"))
+    stamp = _num(got.get("earningsTimestampStart")) or _num(got.get("earningsTimestamp"))
+    sector = got.get("sector")
+    return {
+        "forward_pe": _positive(got.get("forwardPE")),
+        "trailing_pe": _positive(got.get("trailingPE")),
+        "peg": peg or trailing_peg,
+        "peg_basis": "peg_ratio" if peg else "trailing_peg" if trailing_peg else None,
+        "price_to_sales": bounded("priceToSalesTrailing12Months", 0.05, 200.0),
+        "ev_to_fcf": round(ev / fcf, 1) if ev and fcf and 0.5 <= ev / fcf <= 300 else None,
+        "revenue_growth_pct": round(growth * 100, 1) if growth is not None else None,
+        "yield_pct": (raw_yield * 100 if raw_yield <= 0.25 else raw_yield) if raw_yield else None,
+        "sector": sector.strip() if isinstance(sector, str) and sector.strip() else None,
+        "next_earnings": dt.datetime.fromtimestamp(stamp, dt.UTC).date().isoformat()
+        if stamp
+        else None,
+        "earnings_confirmed": got.get("isEarningsDateEstimate") is False if stamp else None,
+    }
 
 
 def _positive(value: object) -> float | None:
@@ -321,7 +492,7 @@ def aligned(
 
 
 def ledoit_wolf(x: Arr) -> tuple[Arr, float]:
-    """Σ* = δ·μI + (1−δ)·S with the Ledoit–Wolf (2004) intensity δ."""
+    """Σ* = δ·μI + (1−δ)·S with the Ledoit-Wolf (2004) intensity δ."""
     t_obs, n = x.shape
     xc = x - x.mean(axis=0)
     s = (xc.T @ xc) / t_obs
@@ -748,17 +919,17 @@ def margin_of_safety(store: KernelStore, weights: Mapping[str, Any], on: str) ->
 
 
 def look_through(store: KernelStore, weights: Mapping[str, Any], on: str) -> dict[str, Any]:
-    """ETF look-through from stored constituent weights (``holding:<ETF>:<name>``), and the
-    revenue geography gap (kernel facts carry no geography dimension yet)."""
+    """ETF look-through from stored constituent weights (``holding:<ETF>:<name>``); revenue
+    geography is its own section (``revenue_geography``)."""
     direct = {t: float(r["value"]) for t, r in weights.items()}
     through: dict[str, float] = {}
     countries: dict[str, float] = {}
     covered: list[str] = []
-    for etf, w in direct.items():
-        keys = [k for k in store.series_keys(etf, "weight") if k.startswith(f"holding:{etf}:")]
+    for fund, w in direct.items():
+        keys = [k for k in store.series_keys(fund, "weight") if k.startswith(f"holding:{fund}:")]
         if not keys:
             continue
-        covered.append(etf)
+        covered.append(fund)
         rows = {key: _latest(store, key, on) for key in keys}
         # Only the ETF's latest snapshot counts: a holding absent from it has left the fund.
         snapshot = max((r["observed_on"] for r in rows.values() if r), default="")
@@ -778,26 +949,40 @@ def look_through(store: KernelStore, weights: Mapping[str, Any], on: str) -> dic
         "etfs_missing": sorted(set(passive) - set(covered)),
         "overlap": overlap,
         "countries_pct": {k: v * 100 for k, v in sorted(countries.items(), key=lambda kv: -kv[1])},
-        "revenue_geography": "not available: kernel facts carry no geography dimension",
     }
 
 
 # --- tax funding ladder ----------------------------------------------------------------------
 
 
-def tax_profile(root: Path | None) -> dict[str, Any]:
-    profile: dict[str, Any] = dict(TAX_DEFAULT) | {"source": "default"}
-    path = root / "data" / "tax_profile.json" if root else None
+TAX_FILE = Path("data") / "tax_profile.json"
+
+
+def tax_path(root: Path | None) -> Path | None:
+    """The owner's tax profile: ``data/tax_profile.json`` in the checkout that holds the
+    thesis root (``micro_thesis/holdings``), or in ``root`` itself when it has ``data/``."""
+    repo = _repo(root)
+    return repo / TAX_FILE if repo else None
+
+
+def tax_profile(root: Path | None, path: Path | None = None) -> dict[str, Any]:
+    """The rates from ``path`` (default ``tax_path(root)``); a missing or unreadable file
+    keeps the defaults and says so (``default`` true), never silently."""
+    path = path or tax_path(root)
+    profile: dict[str, Any] = dict(TAX_DEFAULT) | {
+        "source": f"default rates: no {TAX_FILE}",
+        "default": True,
+    }
     if path and path.is_file():
         try:
             raw = json.loads(path.read_text("utf-8"))
         except (OSError, ValueError):
-            return profile | {"source": "default (tax_profile.json unreadable)"}
+            return profile | {"source": f"default rates: {TAX_FILE} unreadable"}
         if isinstance(raw, dict):
             for key in TAX_DEFAULT:
                 value = _num(cast(dict[str, object], raw).get(key))
                 profile[key] = value if value is not None else profile[key]
-            profile["source"] = "data/tax_profile.json"
+            profile |= {"source": str(TAX_FILE), "default": False}
     profile["st"] = profile["federal_ordinary_rate"] + profile["niit_rate"] + profile["state_rate"]
     profile["lt"] = profile["federal_lt_rate"] + profile["niit_rate"] + profile["state_rate"]
     return profile
@@ -862,10 +1047,11 @@ def tax_ladder(
     *,
     today: dt.date,
     root: Path | None = None,
+    tax_file: Path | None = None,
 ) -> dict[str, Any]:
     """Rank each holding by tax per $1,000 raised from a standard trim. Amounts stay in memory;
     the result holds weights, fractions, days and tax per $1,000 only."""
-    profile = tax_profile(root)
+    profile = tax_profile(root, tax_file)
     tiers: dict[str, list[dict[str, Any]]] = {
         k: [] for k in ("cash", "sheltered", "tax_loss", "low_friction", "wait_for_lt")
     }
@@ -972,7 +1158,13 @@ def tax_ladder(
         f"ST {profile['st'] * 100:.1f}%, LT {profile['lt'] * 100:.1f}% ({profile['source']}); "
         "FIFO lots from the tracker; wash-sale window 30 days across accounts."
     )
-    return {"available": True, "tiers": tiers, "notes": notes, "profile": footnote}
+    return {
+        "available": True,
+        "tiers": tiers,
+        "notes": notes,
+        "profile": footnote,
+        "profile_default": profile["default"],
+    }
 
 
 def live_tax_ladder(
@@ -981,6 +1173,7 @@ def live_tax_ladder(
     today: dt.date,
     root: Path | None,
     get: Callable[[str], dict[str, Any]] | None = None,
+    tax_file: Path | None = None,
 ) -> dict[str, Any]:
     """The ladder from the tracker's live positions and full transaction history."""
     url = base or roster.TRACKER_URL
@@ -1002,7 +1195,7 @@ def live_tax_ladder(
             cursor = str(page["next_cursor"]) if page.get("next_cursor") else None
     except roster.TrackerError as error:
         return {"available": False, "reason": f"tracker unreachable: {error}"}
-    return tax_ladder(positions, fills, today=today, root=root)
+    return tax_ladder(positions, fills, today=today, root=root, tax_file=tax_file)
 
 
 # --- rotation queue and what-if --------------------------------------------------------------
@@ -1020,7 +1213,9 @@ def rotation(store: KernelStore, weights: Mapping[str, Any], on: str, root: Path
         issuer_id = cast(int, store.issuer_id(t))
         period = ask.latest_period(store, issuer_id)
         verdict = (
-            artifacts.stored_verdicts(store, issuer_id, period, thesis.get(t))[0].get(thesis.CASE)
+            artifacts.stored_verdicts(store, issuer_id, period, thesis.get(t, root))[0].get(
+                thesis.CASE
+            )
             if period
             else None
         )
@@ -1050,32 +1245,38 @@ def rotation(store: KernelStore, weights: Mapping[str, Any], on: str, root: Path
     return {"weakest": held[:5], "best_unheld": bench[:5]}
 
 
-def what_if(store: KernelStore, ticker: str, weight: float, on: str) -> dict[str, Any]:
-    """The book with ``ticker`` at ``weight`` of it, funded pro rata: volatility, Sharpe, the
-    top correlations, the resulting weight and zone and the growth tilt before and after."""
+def _posture(held: Mapping[str, Any], key: str) -> float | None:
+    row = held["posture"].get(key)
+    return float(row["value"]) if row and row["value"] is not None else None
+
+
+def what_if(
+    store: KernelStore, ticker: str, weight: float, on: str, funding: str = "new_cash"
+) -> dict[str, Any]:
+    """The book with ``ticker`` at ``weight`` of it: volatility, Sharpe, the top correlations,
+    the resulting weight and zone, the growth tilt, the sector mix and the business-factor
+    shifts before and after, and the candidate's fit. ``funding`` (new cash or pro-rata
+    reallocation) changes the framing only: the blend ``(1-w)·book + w·name`` is the same."""
     if not 0 < weight <= 0.25:
         raise ValueError("weight must be above 0 and at most 25%")
+    if funding not in FUNDING:
+        raise ValueError(f"funding must be one of {', '.join(FUNDING)}")
     ticker = ticker.upper()
     held = portfolio.book(store, on)
     weights = {t: float(r["value"]) for t, r in held["weights"].items()}
     w0 = weights.get(ticker, 0.0)
     resulting = w0 * (1 - weight) + weight
-    risk_free_row = held["posture"].get("book:risk_free")
-    risk_free = (
-        float(risk_free_row["value"])
-        if risk_free_row and risk_free_row["value"] is not None
-        else None
-    )
-    tilt_row = held["posture"].get("book:growth_tilt")
-    book_tilt = float(tilt_row["value"]) if tilt_row and tilt_row["value"] is not None else None
+    risk_free = _posture(held, "book:risk_free")
+    book_tilt = _posture(held, "book:growth_tilt")
     out: dict[str, Any] = {
         "ticker": ticker,
         "weight_pct": weight * 100,
         "resulting_pct": resulting * 100,
         "zone": portfolio.zone(resulting)[0],
+        "funding": FUNDING[funding],
         "degraded": [],
     }
-    risky = {t: w for t, w in weights.items() if t not in CASH and w > 0}
+    risky = {t: w for t, w in weights.items() if w > 0}  # legacy: every priced holding
     got = aligned({t: log_returns(closes(store, t, on)) for t in {*risky, ticker}})
     if got is None or ticker not in got[0] or len(got[0]) < 2:
         out["degraded"].append(f"no 120 shared days of closes for {ticker} against the book")
@@ -1115,7 +1316,865 @@ def what_if(store: KernelStore, ticker: str, weight: float, on: str) -> dict[str
         if book_tilt is not None and tilt is not None
         else None
     )
+    sectors, out["sector_mix_after"] = book_sectors(held), None  # tracker-only sector weights
+    if sectors:
+        mix = {s: (1 - weight) * v for s, v in sectors.items()}
+        label = _detail(store, ticker, on).get("sector") or "(unclassified)"
+        out["sector_mix_after"] = mix | {label: mix.get(label, 0.0) + weight}
+    vector = factors.book_vector(store)
+    mine = {f: float(r["value"]) for f, r in factors.current(store, ticker).items()}
+    if vector["vector"] and mine and vector["status"] == "full":
+        after = {f: (1 - weight) * v for f, v in vector["vector"].items()}
+        for f, v in mine.items():
+            after[f] = after.get(f, 0.0) + weight * v
+        shifts = ((f, after.get(f, 0.0) - vector["vector"].get(f, 0.0)) for f in after)
+        out["factor_shifts"] = sorted(shifts, key=lambda kv: -abs(kv[1]))[:3]
+    out["fit"] = fit(store, ticker, on)
     return out
+
+
+FUNDING = {
+    "new_cash": "funded by a new-cash deposit (no implied sales)",
+    "pro_rata": "funded by pro-rata reallocation (selling this fraction of every holding)",
+}
+
+
+def book_sectors(held: Mapping[str, Any]) -> dict[str, float]:
+    """The tracker's sector weights (fractions) stored with the book (``book:sector:<name>``),
+    from its latest snapshot only: a sector absent from it is no longer held."""
+    rows = {k: r for k, r in held["posture"].items() if k.startswith("book:sector:")}
+    day = max((str(r["observed_on"]) for r in rows.values()), default="")
+    return {
+        k.split(":", 2)[2]: float(r["value"])
+        for k, r in rows.items()
+        if r["value"] is not None and str(r["observed_on"]) == day
+    }
+
+
+def _detail(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
+    """The latest publisher multiples for a name (``multiples:``, else an ETF's ``etf_pe:``)."""
+    for key in (f"multiples:{ticker}", f"etf_pe:{ticker}"):
+        row = _latest(store, key, on)
+        if row is not None:
+            return cast(dict[str, Any], json.loads(row["detail_json"] or "{}")) | {"id": row["id"]}
+    return {}
+
+
+# --- candidate fit (legacy candidate_fit) ----------------------------------------------------
+
+
+def _band(value: float, bands: Sequence[tuple[float, float]], floor: float, le: bool) -> float:
+    return next((m for t, m in bands if (value <= t if le else value >= t)), floor)
+
+
+def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
+    """How the name would sit in the book: marginal Sharpe, diversification, factor fit and
+    sector fit, each a band multiplier around 1.0; a factor without inputs is a neutral 1.0
+    and marks the read partial. A held name is scored against the book without itself."""
+    ticker = ticker.upper()
+    held = portfolio.book(store, on)
+    weights = {t: float(r["value"]) for t, r in held["weights"].items() if t != ticker}
+    sharpe, rf, tilt = (
+        _posture(held, k) for k in ("book:sharpe", "book:risk_free", "book:growth_tilt")
+    )
+    sectors = book_sectors(held)
+    returns = {t: log_returns(closes(store, t, on)) for t in weights}
+    got = aligned({t: r for t, r in returns.items() if r})
+    book: dict[str, float] = {}
+    if got is not None:
+        tickers, dates, matrix, _ = got
+        w = np.array([max(weights.get(t, 0.0), 0.0) for t in tickers])
+        w = w / w.sum() if w.sum() > 0 else np.full(len(tickers), 1 / len(tickers))
+        book = dict(zip(dates, (float(x) for x in matrix @ w), strict=True))
+    cand = log_returns(closes(store, ticker, on))
+    days = sorted(set(cand) & set(book))
+    corr = mvol = cand_sharpe = recent = delta = None
+    if len(days) >= 120:
+        c, b = np.array([cand[d] for d in days]), np.array([book[d] for d in days])
+        cov = float(((c - c.mean()) * (b - b.mean())).mean())
+        corr = cov / (c.std() * b.std()) if c.std() > 0 and b.std() > 0 else None
+        mvol = cov / b.std() * math.sqrt(TRADING_DAYS) if b.std() > 0 else None
+        cand_sharpe = _stats(c, rf)[1]
+        if len(days) >= 120 + CORR_TREND_OBS // 2:
+            cr, br = c[-CORR_TREND_OBS:], b[-CORR_TREND_OBS:]
+            recent = float(np.corrcoef(cr, br)[0, 1]) if cr.std() > 0 and br.std() > 0 else None
+        before, after = _stats(b, rf)[1], _stats((1 - FIT_WEIGHT) * b + FIT_WEIGHT * c, rf)[1]
+        delta = (after - before) * 1e4 if before is not None and after is not None else None
+    cand_tilt = growth_tilt(store, ticker, on)
+    sector = _detail(store, ticker, on).get("sector")
+    rows: list[tuple[str, float, str | None]] = []
+    if cand_sharpe is not None and sharpe is not None and corr is not None:
+        margin = cand_sharpe - sharpe * corr
+        rows.append(("Marginal Sharpe", _band(margin, SHARPE_BANDS, SHARPE_FLOOR, False),
+                     f"SR {cand_sharpe:+.2f} vs book {sharpe:+.2f} x corr {corr:+.2f} -> {margin:+.2f}"))  # fmt: skip
+    else:
+        rows.append(("Marginal Sharpe", 1.0, None))
+    if corr is not None:
+        extra = f" · marg vol {mvol * 100:+.1f}%/yr" if mvol is not None else ""
+        rows.append(("Diversification", _band(corr, DIVERS_BANDS, DIVERS_FLOOR, True),
+                     f"corr to book {corr:+.2f}{extra}"))  # fmt: skip
+    else:
+        rows.append(("Diversification", 1.0, None))
+    if cand_tilt is not None and tilt is not None:
+        align = (1.0 if tilt > 0 else -1.0 if tilt < 0 else 0.0) * cand_tilt
+        mult, note = (0.88, "adds to crowding") if align >= 0.30 else (1.12, "balances the book") if align <= -0.30 else (1.0, "neutral")  # fmt: skip
+        rows.append(
+            ("Factor fit", mult, f"growth tilt {cand_tilt:+.2f} vs book {tilt:+.2f} ({note})")
+        )
+    else:
+        rows.append(("Factor fit", 1.0, None))
+    if sector and sectors:
+        sw = sectors.get(sector, 0.0)
+        mult, note = (0.88, "adds to a heavy sector") if sw >= 0.30 else (0.95, "adds to a warm sector") if sw >= 0.20 else (1.08, "under-represented sector") if sw <= 0.05 else (1.0, "balanced sector")  # fmt: skip
+        rows.append(("Sector fit", mult, f"{sector} = {sw * 100:.0f}% of book ({note})"))
+    else:
+        rows.append(("Sector fit", 1.0, None))
+    score = math.prod(m for _, m, _ in rows)
+    trend = None
+    if corr is not None and recent is not None:
+        trend = "rising" if recent - corr >= CORR_TREND_DELTA else "falling" if recent - corr <= -CORR_TREND_DELTA else "stable"  # fmt: skip
+    return {
+        "ticker": ticker,
+        "fit": score,
+        "tone": "accretive" if score >= 1.10 else "dilutive" if score <= 0.90 else "neutral",
+        "factors": [{"label": k, "multiplier": m, "detail": d or "n/a"} for k, m, d in rows],
+        "partial": any(d is None for _, _, d in rows),
+        "observations": len(days) if len(days) >= 120 else None,
+        "sharpe_delta_bps": delta,
+        "corr_trend": trend,
+        "held_weight": held["weights"][ticker]["value"] if ticker in held["weights"] else None,
+    }
+
+
+# --- tactical regime (legacy tactical_regime) ------------------------------------------------
+
+
+def _sma(xs: Sequence[float], n: int) -> float | None:
+    return math.fsum(xs[-n:]) / n if 0 < n <= len(xs) else None
+
+
+def _slope(xs: Sequence[float], n: int, back: int = 20) -> str:
+    now, then = _sma(xs, n), _sma(xs[:-back], n) if len(xs) >= n + back else None
+    if now is None or then is None or then <= 0:
+        return "unavailable"
+    move = (now - then) / then
+    return "flat" if abs(move) < 0.0025 else "rising" if move > 0 else "falling"
+
+
+def rsi(xs: Sequence[float], period: int = 14) -> float | None:
+    """Wilder's RSI."""
+    if len(xs) < period + 1:
+        return None
+    moves = [b - a for a, b in itertools.pairwise(xs)]
+    gain = math.fsum(max(d, 0.0) for d in moves[:period]) / period
+    loss = math.fsum(max(-d, 0.0) for d in moves[:period]) / period
+    for d in moves[period:]:
+        gain, loss = (
+            (gain * (period - 1) + max(d, 0.0)) / period,
+            (loss * (period - 1) + max(-d, 0.0)) / period,
+        )
+    return (100.0 if gain > 0 else 50.0) if loss == 0 else 100.0 - 100.0 / (1.0 + gain / loss)
+
+
+def _realized(xs: Sequence[float]) -> tuple[float | None, float | None]:
+    """20-day realized volatility (%, sample) and its percentile over the last year."""
+    rets = [math.log(b / a) for a, b in itertools.pairwise(xs) if a > 0 and b > 0]
+    if len(xs) < 22 or len(rets) < 20:
+        return None, None
+    rolling = [
+        float(np.std(rets[i - 20 : i], ddof=1)) * math.sqrt(TRADING_DAYS) * 100
+        for i in range(max(0, len(rets) - 252 - 19) + 20, len(rets) + 1)
+    ]
+    if not rolling:
+        return None, None
+    pctl = (
+        sum(v <= rolling[-1] for v in rolling) / len(rolling) * 100 if len(rolling) >= 20 else None
+    )
+    return rolling[-1], pctl
+
+
+def technical(store: KernelStore, ticker: str, on: str, held_pct: float = 0.0) -> dict[str, Any]:
+    """Trend read of one index or fund: moving averages, slopes, 52-week drawdown, RSI-14 and
+    realized volatility with its one-year percentile."""
+    points = closes(store, ticker, on)
+    out: dict[str, Any] = {"ticker": ticker, "held_pct": held_pct, "trend": "unavailable"}
+    if not points:
+        return out
+    xs = [c for _, c in points]
+    spot, s50, s200 = xs[-1], _sma(xs, 50), _sma(xs, 200)
+    high = max(xs[-252:])
+    slope200 = _slope(xs, 200)
+    trend = (
+        "unavailable" if s50 is None or s200 is None
+        else "uptrend" if spot >= s50 and spot >= s200 and s50 >= s200
+        else "pullback_in_uptrend" if spot < s50 and spot >= s200
+        else "uptrend_at_risk" if spot < s200 and slope200 == "rising"
+        else "downtrend"
+    )  # fmt: skip
+    vol, pctl = _realized(xs)
+    return out | {
+        "as_of": points[-1][0],
+        "spot": spot,
+        "sma_20": _sma(xs, 20),
+        "sma_50": s50,
+        "sma_200": s200,
+        "vs_50d_pct": (spot / s50 - 1) * 100 if s50 else None,
+        "vs_200d_pct": (spot / s200 - 1) * 100 if s200 else None,
+        "slope_50d": _slope(xs, 50),
+        "slope_200d": slope200,
+        "drawdown_52w_pct": (spot / high - 1) * 100 if high > 0 else None,
+        "rsi_14": rsi(xs),
+        "vol_20d_pct": vol,
+        "vol_1y_pctl": pctl,
+        "trend": trend,
+    }
+
+
+def _spread(
+    long: Sequence[tuple[str, float]], short: Sequence[tuple[str, float]] | None, n: int
+) -> float | None:
+    if short is None:
+        return (
+            (long[-1][1] / long[-1 - n][1] - 1) * 100
+            if len(long) > n and long[-1 - n][1] > 0
+            else None
+        )
+    a, b = dict(long), dict(short)
+    common = sorted(a.keys() & b.keys())
+    if len(common) <= n or a[common[-1 - n]] <= 0 or b[common[-1 - n]] <= 0:
+        return None
+    end, start = common[-1], common[-1 - n]
+    return (a[end] / a[start] - b[end] / b[start]) * 100
+
+
+def regime(store: KernelStore, weights: Mapping[str, Any], on: str) -> dict[str, Any]:
+    """The tactical market regime: the macro strip with 1-week, 1-month and 3-month moves, the
+    curve slopes, VIX term structure, the HY spread against its three-year range, trend reads
+    of the indexes and held funds, and the factor and sector leadership regime."""
+    day = dt.date.fromisoformat(on)
+    since = (day - dt.timedelta(days=1100)).isoformat()
+    strip: list[dict[str, Any]] = []
+    latest: dict[str, float] = {}
+    hy: list[float] = []
+    for sid, label, unit in STRIP:
+        pts = [
+            (str(r["observed_on"]), float(r["value"]))
+            for r in store.series(f"macro:{sid}", start=since, end=on)
+            if r["value"] is not None
+        ]
+        row: dict[str, Any] = {"id": sid, "label": label, "unit": unit, "value": None}
+        if pts:
+            end, value = pts[-1]
+            latest[sid], hy = value, [v for _, v in pts] if sid == "hy_oas" else hy
+
+            def move(
+                days: int,
+                end: str = end,
+                value: float = value,
+                pts: list[tuple[str, float]] = pts,
+                unit: str = unit,
+            ) -> float | None:
+                cut = (dt.date.fromisoformat(end) - dt.timedelta(days=days)).isoformat()
+                base = next((v for d, v in reversed(pts) if d <= cut), None)
+                if base is None:
+                    return None
+                return (
+                    (value - base) * 100
+                    if unit == "bps"
+                    else (value / base - 1) * 100
+                    if base > 0
+                    else None
+                )
+
+            row |= {"value": value, "as_of": end, "1w": move(7), "1m": move(30), "3m": move(90)}
+        strip.append(row)
+
+    def gap(a: str, b: str, scale: float = 100.0) -> float | None:
+        return (latest[a] - latest[b]) * scale if a in latest and b in latest else None
+
+    vix_slope, hy_now = gap("vix", "vix3m", 1.0), latest.get("hy_oas")
+    held = {t: float(r["value"]) * 100 for t, r in weights.items() if float(r["value"]) > 0}
+    funds = [
+        t
+        for t in sorted(held)
+        if is_etf(t, weights[t]) and t not in CASH and t not in dict(BENCHMARKS[:6])
+    ]
+    tech = [
+        technical(store, t, on, held.get(t, 0.0)) | {"label": dict(BENCHMARKS).get(t, t)}
+        for t in [t for t, _ in BENCHMARKS[:6]] + funds
+    ]
+    cache = {t: closes(store, t, on) for t in REGIME_PROXIES}
+    spreads: list[dict[str, Any]] = []
+    for key, label, long, short in SPREADS:
+        missing = [t for t in (long, short) if t and not cache.get(t)]
+        legs = {
+            f"{n}": None if missing else _spread(cache[long], cache[short] if short else None, d)
+            for n, d in (("1w", 5), ("1m", 21), ("3m", 63))
+        }
+        spreads.append({"key": key, "label": label, "missing": missing, **legs})
+    by = {s["key"]: s for s in spreads}
+    defensive = [
+        k
+        for k in ("value_vs_growth", "low_vol_vs_mkt", "staples_rs")
+        if (by[k]["1m"] or 0) > 0 and (by[k]["3m"] or 0) > 0
+    ]
+    mom, tech_rs = by["momentum_vs_mkt"], by["tech_rs"]
+    if not any(s["1m"] is not None for s in spreads):
+        factor, summary = (
+            "unavailable",
+            "Factor and sector proxy closes unavailable (run risk sync).",
+        )
+    elif len(defensive) >= 2 and (mom["1m"] is None or mom["1m"] < 0):
+        factor, summary = (
+            "defensive",
+            f"Defensive factor regime ({', '.join(defensive)} positive over 1M & 3M; momentum lagging).",
+        )
+    elif (mom["1m"] or 0) > 0 and (mom["3m"] or 0) > 0 and (tech_rs["1m"] or 0) > 0:
+        factor, summary = (
+            "risk_on",
+            "Risk-on / growth-led regime (momentum and technology leading over 1M & 3M).",
+        )
+    else:
+        factor, summary = (
+            "mixed",
+            "Mixed factor regime (rotational / non-uniform leadership across 1M & 3M).",
+        )
+    return {
+        "strip": strip,
+        "slope_2s10s_bps": gap("us_10y", "us_2y"),
+        "slope_2s30s_bps": gap("us_30y", "us_2y"),
+        "breakeven_10y_pct": gap("us_10y", "tips_10y", 1.0),
+        "vix_term_slope": vix_slope,
+        "vix_curve": "unavailable" if vix_slope is None else "inverted" if vix_slope > 0 else "contango",
+        "hy_oas_pct": hy_now,
+        "hy_oas_pctl_3y": sum(v <= hy_now for v in hy) / len(hy) * 100 if hy_now is not None and len(hy) >= 20 else None,
+        "credit": "unavailable" if hy_now is None else "funding_stress" if hy_now >= 4.0 else "widening" if hy_now >= 3.25 else "calm",
+        "technical": tech,
+        "spreads": spreads,
+        "factor_regime": factor,
+        "summary": summary,
+        "missing": [s["id"] for s in strip if s["value"] is None],
+    }  # fmt: skip
+
+
+# --- equity duration and holding multiples (legacy index_valuation) ---------------------------
+
+
+def _primary(
+    sleeve: str, d: Mapping[str, Any], override: str | None
+) -> tuple[str, float | None, str]:
+    fwd, trl, peg, evf, ps, yld = (
+        d.get(k)
+        for k in ("forward_pe", "trailing_pe", "peg", "ev_to_fcf", "price_to_sales", "yield_pct")
+    )
+    if sleeve == "cash":
+        return (
+            ("Yield", yld, "0-3M T-bill / MMF yield")
+            if yld is not None
+            else ("N/A", None, "cash proxy")
+        )
+    if sleeve == "passive":
+        return (
+            ("Fwd P/E", fwd, "ETF forward P/E")
+            if fwd
+            else ("Trl P/E", trl, "ETF trailing P/E")
+            if trl
+            else ("Yield", yld, "ETF distribution yield")
+            if yld
+            else ("N/A", None, "ETF valuation unavailable")
+        )
+    if override:
+        norm, why = override.upper(), f"thesis override ({override})"
+        for tag, name, value in (
+            ("EV/FCF", "EV/FCF", evf),
+            ("P/S", "P/S", ps),
+            ("PEG", "PEG", peg),
+        ):
+            if tag in norm and value is not None:
+                return name, value, why
+        if ("P/E" in norm or "PE" in norm) and (fwd or trl):
+            return ("Fwd P/E", fwd, why) if fwd else ("Trl P/E", trl, why)
+    if fwd is None or fwd > 60.0:
+        lead = "P/E >60x" if fwd is not None else "no Fwd P/E"
+        if evf is not None:
+            return "EV/FCF", evf, f"{lead}; EV/FCF primary"
+        if ps is not None:
+            return "P/S", ps, f"{lead}; P/S primary"
+    if fwd is not None:
+        return "Fwd P/E", fwd, "forward earnings multiple"
+    if trl is not None:
+        return "Trl P/E", trl, "trailing earnings multiple"
+    return ("PEG", peg, "PEG multiple") if peg is not None else ("N/A", None, "run risk sync")  # fmt: skip
+
+
+def duration(
+    store: KernelStore, weights: Mapping[str, Any], on: str, root: Path | None = None
+) -> dict[str, Any]:
+    """Each holding's multiples, primary multiple and DCF base and bear upside, and the book's
+    equity duration: harmonic P/E of the book and the active sleeve, the median active PEG, the
+    weight in >25x, 15-25x, <15x and cash, and the NAV hit of 5 turns off every >25x name."""
+    sleeve = {t: "active" if s == "unclassified" else s for t, s in sleeves(store, weights).items()}
+    rows: list[dict[str, Any]] = []
+    tiers = {"gt_25x": 0.0, "15_25x": 0.0, "lt_15x": 0.0, "cash": 0.0}
+    book_pe: list[tuple[float, float]] = []
+    active_pe: list[tuple[float, float]] = []
+    pegs: list[float] = []
+    shock = 0.0
+    for t, r in sorted(weights.items(), key=lambda kv: (-float(kv[1]["value"]), kv[0])):
+        w = float(r["value"]) * 100
+        if w <= 0:
+            continue
+        d, kind = _detail(store, t, on), sleeve[t]
+        owner = thesis.get(t, root) if kind == "active" and root is not None else None
+        override = owner.document.get("valuation_multiple_override") if owner else None
+        name, value, why = _primary(
+            kind, d, override if isinstance(override, str) and override.strip() else None
+        )
+        u = upside(store, t, on) if kind == "active" else None
+        rows.append({"ticker": t, "sleeve": kind, "weight_pct": w, "metric": name, "value": value,
+                     "reason": why, "forward_pe": d.get("forward_pe"), "trailing_pe": d.get("trailing_pe"),
+                     "peg": d.get("peg"), "peg_basis": d.get("peg_basis"), "ev_to_fcf": d.get("ev_to_fcf"),
+                     "price_to_sales": d.get("price_to_sales"), "revenue_growth_pct": d.get("revenue_growth_pct"),
+                     "base_pct": u["base_pct"] if u else None, "bear_pct": u["bear_pct"] if u else None,
+                     "cite": f"[s:{d['id']}]" if d else None})  # fmt: skip
+        if kind == "cash":
+            tiers["cash"] += w
+            continue
+        pe = d.get("forward_pe") or d.get("trailing_pe")
+        if pe:
+            book_pe.append((w, pe))
+            active_pe += [(w, pe)] if kind == "active" else []
+            tier = "gt_25x" if pe > 25 else "15_25x" if pe >= 15 else "lt_15x"
+            tiers[tier] += w
+            shock += w * (-5.0 / pe) if pe > 25 else 0.0
+        pegs += [d["peg"]] if kind == "active" and d.get("peg") is not None else []
+
+    def harmonic(pairs: Sequence[tuple[float, float]]) -> float | None:
+        return sum(w for w, _ in pairs) / sum(w / pe for w, pe in pairs) if pairs else None
+
+    return {
+        "rows": rows,
+        "book_pe": harmonic(book_pe),
+        "active_pe": harmonic(active_pe),
+        "median_peg": float(np.median(pegs)) if pegs else None,
+        "tiers_pct": tiers,
+        "pe_compression_pct": shock if book_pe else None,
+    }
+
+
+# --- failure-mode clusters and stresses (legacy crisis_lab, positioning_report) --------------
+
+
+def _repo(root: Path | None) -> Path | None:
+    """The checkout holding ``data/``: the holdings folder's grandparent, or ``root`` itself."""
+    if root is None:
+        return None
+    parents = root.resolve().parents
+    return root if (root / "data").is_dir() else parents[1] if len(parents) > 1 else None
+
+
+def _cluster_overrides(root: Path | None) -> dict[str, tuple[str, str]]:
+    """Owner cluster assignments: ``data/failure_clusters.json``, then a thesis file's
+    ``failure_cluster``."""
+    out: dict[str, tuple[str, str]] = {}
+    repo = _repo(root)
+    try:
+        raw: object = (
+            json.loads((repo / "data" / "failure_clusters.json").read_text("utf-8")) if repo else {}
+        )
+    except (OSError, ValueError):
+        raw = {}
+    for k, v in cast(dict[str, Any], raw if isinstance(raw, dict) else {}).items():
+        if isinstance(v, dict) and str(cast(dict[str, Any], v).get("cluster") or "").strip():
+            entry = cast(dict[str, Any], v)
+            out[k.upper()] = (str(entry["cluster"]).strip(), str(entry.get("driver") or ""))
+        elif isinstance(v, str) and v.strip():
+            out[k.upper()] = (v.strip(), "Owner-assigned cluster")
+    for path in sorted(root.glob("*.json")) if root is not None and root.is_dir() else []:
+        try:
+            doc: object = json.loads(path.read_text("utf-8"))
+        except (OSError, ValueError):
+            continue
+        cluster = (
+            cast(dict[str, Any], doc).get("failure_cluster") if isinstance(doc, dict) else None
+        )
+        if isinstance(cluster, str) and cluster.strip() and path.stem.upper() not in out:
+            driver = cast(dict[str, Any], doc).get("key_driver") or "Thesis cluster assignment"
+            out[path.stem.upper()] = (cluster.strip(), str(driver)[:140])
+    return out
+
+
+def max_drawdown_2y(store: KernelStore, ticker: str, on: str) -> float | None:
+    xs = np.array([c for _, c in closes(store, ticker, on)[-504:]])
+    if len(xs) < 20:
+        return None
+    return round(float(np.min(xs / np.maximum.accumulate(xs) - 1)) * 100, 1)
+
+
+def clusters(
+    store: KernelStore, weights: Mapping[str, Any], on: str, root: Path | None = None
+) -> list[dict[str, Any]]:
+    """Every holding in one primary failure-mode cluster (weights sum to 100%), with the NAV
+    hit if all its members fall to their DCF bear value (else their two-year maximum
+    drawdown, else -20%; cash 0%)."""
+    pos = {t: float(r["value"]) for t, r in weights.items() if float(r["value"]) > 0}
+    total = sum(pos.values())
+    overrides, sleeve = _cluster_overrides(root), sleeves(store, weights)
+    groups: dict[str, dict[str, Any]] = {}
+    for t, w in sorted(
+        ((t, w / total * 100) for t, w in pos.items()), key=lambda kv: (-kv[1], kv[0])
+    ):
+        loads = factors.current(store, t)
+        top = max(loads.items(), key=lambda kv: float(kv[1]["value"]), default=None)
+        cash = t in CASH or sleeve.get(t) == "cash"
+        cluster, driver = (
+            overrides[t] if t in overrides
+            else ("T-Bills & Liquidity", "Front-end Treasury / MMF carry (beta 0)") if cash
+            else FACTOR_CLUSTER.get(top[0]) or (top[0], str(json.loads(top[1]["detail_json"] or "{}").get("rationale") or top[0])[:120]) if top
+            else TICKER_CLUSTER[t] if t in TICKER_CLUSTER
+            else ("Broad Index & Factor ETFs", "Passive index/factor beta") if sleeve.get(t) == "passive"
+            else ("Other Single-Name", "Idiosyncratic equity risk")
+        )  # fmt: skip
+        u = None if cash else upside(store, t, on)
+        dd = None if cash or u else max_drawdown_2y(store, t, on)
+        bear = 0.0 if cash else u["bear_pct"] if u else dd if dd is not None else -20.0
+        g = groups.setdefault(
+            cluster,
+            {
+                "cluster": cluster,
+                "driver": driver,
+                "weight_pct": 0.0,
+                "bear_nav_pct": 0.0,
+                "members": [],
+                "dcf": 0,
+                "proxy": 0,
+            },
+        )
+        g["weight_pct"] += w
+        g["bear_nav_pct"] += w / 100 * bear
+        g["members"].append((t, round(w, 1)))
+        g["dcf" if u else "proxy"] += 0 if cash else 1
+    out = sorted(groups.values(), key=lambda g: (-g["weight_pct"], g["cluster"]))
+    for g in out:
+        g["basis"] = ("Cash (0% bear)" if "Liquidity" in g["cluster"] else "DCF Bear" if g["dcf"] and not g["proxy"]
+                      else "DCF Bear + 2Y DD Proxy" if g["dcf"] else "2Y Max DD Proxy")  # fmt: skip
+    return out
+
+
+def stresses(
+    weights: Mapping[str, Any],
+    mix: Mapping[str, float],
+    dur: Mapping[str, Any],
+    groups: Sequence[Mapping[str, Any]],
+    crises: Sequence[Mapping[str, Any]],
+    macro: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The forward stress matrix (all-bear floor, the 2022 replay, the top three active names
+    at their bear, the largest equity cluster -30%, 5 turns off >25x names) and the hybrid
+    table: those structural shocks plus a +100bp real-yield shock and the loss-making macro
+    scenarios, each with its cash and offset cushion; a hit of 8% or more with under 1%
+    cushion is a blind spot."""
+    forward: list[dict[str, Any]] = []
+    if groups:
+        forward.append({"id": "all_bear_floor", "name": "All-holdings bear floor", "nav_pct": sum(g["bear_nav_pct"] for g in groups),
+                        "basis": "DCF bear on active names + 2Y max DD proxy on ETFs; cash 0%"})  # fmt: skip
+    c22 = next((c for c in crises if c["id"] == "bear_2022" and c["available"]), None)
+    if c22:
+        forward.append({"id": "replay_2022", "name": "2022 rate bear replay", "nav_pct": c22["book_pct"],
+                        "basis": f"Actual {c22['start']}->{c22['end']} path (cov {c22['coverage_pct']:.1f}%)"})  # fmt: skip
+    top3 = sorted(
+        (r for r in dur["rows"] if r["sleeve"] == "active" and r["bear_pct"] is not None),
+        key=lambda r: -r["weight_pct"],
+    )[:3]
+    if top3:
+        forward.append({"id": "top3_active_bear", "name": "Top-3 active hit bear", "nav_pct": sum(r["weight_pct"] / 100 * r["bear_pct"] for r in top3),
+                        "basis": f"{'+'.join(r['ticker'] for r in top3)} ({sum(r['weight_pct'] for r in top3):.1f}% wt) hit DCF bear; rest flat"})  # fmt: skip
+    top = next((g for g in groups if "T-Bills" not in g["cluster"] and g["weight_pct"] > 0), None)
+    if top:
+        forward.append({"id": "top_cluster_30", "name": f"{top['cluster']} -30%", "nav_pct": -0.30 * top["weight_pct"],
+                        "basis": f"{top['weight_pct']:.1f}% cluster drops 30% on a shared factor shock"})  # fmt: skip
+    tiers = dur["tiers_pct"]
+    if dur["pe_compression_pct"] is not None and tiers["gt_25x"] > 0:
+        forward.append({"id": "pe_compression_5x", "name": "-5x P/E on >25x names", "nav_pct": dur["pe_compression_pct"],
+                        "basis": f"{tiers['gt_25x']:.1f}% of the book above 25x forward P/E de-rates by 5 turns"})  # fmt: skip
+    cash = max(0.0, mix.get("cash", 0.0))
+    risky = max(0.0, 100.0 - cash)
+
+    def ballast(hit: float) -> float:
+        return (
+            0.0
+            if hit >= 0 or cash <= 0 or risky <= 0
+            else round(cash / 100 * -(hit / (risky / 100)), 2)
+        )
+
+    rows: list[dict[str, Any]] = []
+    if sum(tiers.values()) > 0:
+        hit = round(-(tiers["gt_25x"] * 0.18 + tiers["15_25x"] * 0.08 + tiers["lt_15x"] * 0.04), 2)
+        rows.append({"id": "real_yield_plus_100bp", "name": "+100bp real yields / duration", "kind": "structural", "book_pct": hit,
+                     "offset_pct": ballast(hit), "hit": f">25x P/E tier ({tiers['gt_25x']:.1f}% wt)",
+                     "analog": "2022 rate bear / 2023 term-premium selloff", "modeled_pct": sum(tiers.values())})  # fmt: skip
+    for f in forward:
+        if f["id"] != "replay_2022":
+            rows.append({"id": f["id"], "name": f["name"], "kind": "structural", "book_pct": round(f["nav_pct"], 2),
+                         "offset_pct": ballast(f["nav_pct"]), "hit": f["basis"][:72],
+                         "analog": "Structural cluster / valuation shock", "modeled_pct": sum(g["weight_pct"] for g in groups)})  # fmt: skip
+    for s in macro["scenarios"]:
+        impact = s["book_pct"]
+        if impact is None or (impact >= 0 and s["id"] not in ("fed_hikes_25bps", "recession_2026")):
+            continue
+        offset = round(sum(max(0.0, o["book_pct"]) for o in s["offsets"]) + ballast(impact), 2)
+        rows.append({"id": s["id"], "name": s["title"], "kind": "empirical", "book_pct": round(impact, 2), "offset_pct": offset,
+                     "hit": "Drags: " + (", ".join(d["ticker"] for d in s["detractors"]) or "broad book"),
+                     "analog": ANALOGS.get(s["id"], ""), "modeled_pct": s["modeled_weight_pct"]})  # fmt: skip
+    for r in rows:
+        r["blind_spot"] = r["book_pct"] <= BLIND_SPOT_PCT and r["offset_pct"] < 1.0
+    rows.sort(key=lambda r: (not r["blind_spot"], r["book_pct"], r["id"]))
+    return {"forward": forward, "hybrid": rows[:8]}
+
+
+# --- revenue geography (legacy exposure) -----------------------------------------------------
+
+
+def revenue_geography(store: KernelStore, weights: Mapping[str, Any], on: str) -> dict[str, Any]:
+    """The active book's revenue by disclosed area and by currency, as % of the whole book
+    (weight x each name's latest annual mix); a name with no usable mix is unattributed with
+    its reason, never rescaled away. Each held fund's country basket from its snapshot."""
+    sleeve = sleeves(store, weights)
+    shares: dict[str, float] = {}
+    money: dict[str, float] = {}
+    names: dict[str, dict[str, Any]] = {}
+    unattributed: dict[str, str] = {}
+    for t, r in sorted(weights.items()):
+        w = float(r["value"])
+        if w <= 0 or sleeve[t] not in ("active", "unclassified"):
+            continue
+        got = geography.mix(store, t)
+        if got is None or not got["shares"]:
+            unattributed[t] = (
+                got["reason"] if got else "no revenue-by-geography facts (run risk sync)"
+            )
+            continue
+        names[t] = got
+        for area, share in got["shares"].items():
+            shares[area] = shares.get(area, 0.0) + w * share * 100
+        for ccy, share in geography.currencies(got["shares"]).items():
+            money[ccy] = money.get(ccy, 0.0) + w * share * 100
+    baskets = []
+    for t, r in sorted(weights.items()):
+        if sleeve[t] == "passive" and float(r["value"]) > 0:
+            got = etf.overlap(store, t)
+            baskets.append({"ticker": t, "held_pct": float(r["value"]) * 100, "as_of": got.get("as_of"),
+                            "covered_pct": got.get("observed_weight", 0.0) * 100, "status": got["status"],
+                            "countries": [(c, v * 100) for c, v in list(got.get("countries", {}).items())[:6]]})  # fmt: skip
+    return {
+        "shares_pct": dict(sorted(shares.items(), key=lambda kv: -kv[1])),
+        "currencies_pct": dict(sorted(money.items(), key=lambda kv: -kv[1])),
+        "unattributed": unattributed,
+        "unattributed_pct": sum(float(weights[t]["value"]) for t in unattributed) * 100,
+        "names": names,
+        "baskets": baskets,
+    }
+
+
+# --- holding triage, catalysts and the PM queue (legacy positioning_report) ------------------
+
+VERDICT = {"intact": "OK", "pressured": "WARN", "broken": "BREACH"}
+
+
+def priced_in(run: Any) -> str | None:
+    """The first market-implied lever against the DCF's own input."""
+    for lever in cast(
+        list[dict[str, Any]], json.loads(run["detail_json"] or "{}").get("levers") or []
+    ):
+        imp, base = _num(lever.get("implied_value")), _num(lever.get("base_value"))
+        if imp is not None and base is not None and str(lever.get("unit") or "").lower() == "pct":
+            return f"{(imp - base) * 100:+.1f}pp vs DCF ({imp * 100:.1f}% implied)"
+        if (
+            imp is not None
+            and base is not None
+            and str(lever.get("label") or lever.get("id") or "").strip()
+        ):
+            return f"{str(lever.get('label') or lever.get('id')).strip()}: {imp:.1f} vs {base:.1f}"
+    return None
+
+
+def catalyst(store: KernelStore, ticker: str, on: str) -> tuple[int, str] | None:
+    """The next earnings date within 90 days: the publisher's date, else the kernel's own
+    expected print (last year's same-quarter filing + 364 days)."""
+    d = _detail(store, ticker, on)
+    plan = prebrief.schedule(store, ticker)
+    for day, note in ((d.get("next_earnings"), " (conf)" if d.get("earnings_confirmed") else ""),
+                      (plan.expected_print if plan else None, " (est.)")):  # fmt: skip
+        if day:
+            delta = (dt.date.fromisoformat(str(day)) - dt.date.fromisoformat(on)).days
+            if 0 <= delta <= 90:
+                return delta, f"{delta}d · Earn{note}"
+    return None
+
+
+def targets(store: KernelStore) -> dict[str, float]:
+    """Open owner target weights in percent: journal ``intent`` rows whose detail has
+    ``intent_kind`` ``target_weight_pct`` (``journal.intent`` and the copied legacy intents,
+    both percent); the newest open one per ticker wins."""
+    out: dict[str, float] = {}
+    for row in reversed(store.journal(status="open")):
+        raw: object = json.loads((row["kind"] == "intent" and row["detail_json"]) or "{}")
+        detail = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+        value = _num(detail.get("intent_value"))
+        if detail.get("intent_kind") == "target_weight_pct" and value is not None and row["ticker"]:
+            out[str(row["ticker"])] = value
+    return out
+
+
+def triage(
+    store: KernelStore,
+    weights: Mapping[str, Any],
+    on: str,
+    *,
+    root: Path | None,
+    share: Mapping[str, Any],
+    dur: Mapping[str, Any],
+) -> list[dict[str, Any]]:
+    """Thesis, sizing, valuation-percentile and catalyst flags per active holding, sorted
+    breach first, then warn, then most flags."""
+    from kernel import artifacts, ask
+
+    risk_by = {r["ticker"]: r["risk_share_pct"] for r in share.get("rows", [])}
+    mult = {r["ticker"]: r for r in dur["rows"]}
+    via: dict[str, float] = {}
+    for t, r in weights.items():
+        if is_etf(t, r):
+            for s in etf.overlap(store, t).get("shared", []):
+                via[s["ticker"]] = (
+                    via.get(s["ticker"], 0.0) + float(r["value"]) * s["etf_weight"] * 100
+                )
+    wanted, out = targets(store), list[dict[str, Any]]()
+    for t, s in sleeves(store, weights).items():
+        w = float(weights[t]["value"]) * 100
+        if s not in ("active", "unclassified") or w <= 0:
+            continue
+        issuer_id = store.issuer_id(t)
+        period = ask.latest_period(store, issuer_id) if issuer_id is not None else None
+        lines = (
+            artifacts.stored_verdicts(
+                store, issuer_id, period, thesis.get(t, *([root] if root else []))
+            )[0]
+            if period and issuer_id is not None
+            else {}
+        )
+        verdict = VERDICT.get(lines.get(thesis.CASE, ""), "UNSCORED")
+        rules = {k: v for k, v in lines.items() if k != thesis.CASE}
+        look = w + via.get(t, 0.0)
+        target = wanted.get(t)
+        gap = w - target if target is not None else None
+        pct_row, trl_row = (
+            _latest(store, f"valuation:{t}:{k}", on)
+            for k in ("trailing_pe_percentile", "trailing_pe")
+        )
+        pctl = (
+            float(pct_row["value"]) * (100 if float(pct_row["value"]) <= 1 else 1)
+            if pct_row
+            else None
+        )
+        m = mult.get(t, {})
+        run = dcf.latest(store, t, on)
+        u = upside(store, t, on)
+        cat = catalyst(store, t, on)
+        reasons = [f"Thesis {verdict}"] if verdict in ("BREACH", "WARN") else []
+        reasons += [f"Concentrated ({look:.1f}% LT)"] if w >= TRIM_PCT or look >= TRIM_PCT else []
+        reasons += [f"{gap:+.1f}pp vs intent"] if gap is not None and abs(gap) > 1.5 else []
+        reasons += [f"{pctl:.0f}th pctl mult"] if pctl is not None and pctl >= 85 else []
+        reasons += [f"DCF {u['base_pct']:+.0f}%"] if u and u["base_pct"] < 0 else []
+        reasons += [f"Catalyst {cat[0]}d"] if cat and cat[0] <= 30 else []
+        out.append({"ticker": t, "weight_pct": w, "lookthrough_pct": look, "risk_share_pct": risk_by.get(t),
+                    "multiple": "Trl P/E" if trl_row and pct_row else m.get("metric"),
+                    "multiple_value": float(trl_row["value"]) if trl_row and pct_row else m.get("value"),
+                    "percentile": pctl, "base_pct": u["base_pct"] if u else None,
+                    "priced_in": priced_in(run) if run else None, "verdict": verdict,
+                    "broken": sum(v == "broken" for v in rules.values()), "watch": sum(v == "watch" for v in rules.values()),
+                    "target_pct": target, "gap_pp": gap, "zone": portfolio.zone(w / 100)[0],
+                    "catalyst_days": cat[0] if cat else None, "catalyst": cat[1] if cat else None, "reasons": reasons})  # fmt: skip
+    severity = {"BREACH": 0, "WARN": 1}
+    out.sort(
+        key=lambda r: (
+            severity.get(r["verdict"], 2 if r["reasons"] else 3),
+            -len(r["reasons"]),
+            -r["weight_pct"],
+            r["ticker"],
+        )
+    )
+    return out
+
+
+def queue(
+    rows: Sequence[Mapping[str, Any]],
+    hybrid: Sequence[Mapping[str, Any]],
+    weights: Mapping[str, Any],
+    tax: Mapping[str, Any],
+    store: KernelStore,
+) -> list[dict[str, str]]:
+    """Up to six immediate items: breaches, blind spots, expectation or thesis watches,
+    concentration, ETF overlap and unverified tax basis."""
+    items = [{"severity": "bad", "category": "Thesis breach", "headline": f"Resolve {r['ticker']} ({r['weight_pct']:.1f}% wt) BREACH",
+              "detail": f"{r['broken'] or 1} breached rule(s): explicit exit or re-underwrite review."} for r in rows if r["verdict"] == "BREACH"]  # fmt: skip
+    blind = [s for s in hybrid if s["blind_spot"]]
+    if blind:
+        items.append({"severity": "bad", "category": "Macro blind spot", "headline": f"{len(blind)} unhedged stress blind spot(s): {blind[0]['name']}",
+                      "detail": f"{blind[0]['book_pct']:+.1f}% NAV hit with only +{blind[0]['offset_pct']:.1f}% stabilizer offset."})  # fmt: skip
+    items += [{"severity": "warn", "category": "Expectation / thesis", "headline": f"Underwrite {r['ticker']} ({r['weight_pct']:.1f}% wt)",
+               "detail": " · ".join(r["reasons"][:3]) or "Flagged valuation or thesis watch."}
+              for r in rows if r["verdict"] == "WARN" or ((r["percentile"] or 0) >= 85 and (r["base_pct"] or 0) < 0)]  # fmt: skip
+    items += [{"severity": "warn", "category": "Concentration", "headline": f"Assess {r['ticker']} {r['lookthrough_pct']:.1f}% look-through vs 12% cap",
+               "detail": f"Direct {r['weight_pct']:.1f}% wt ({r['zone']}); confirm hold-vs-trim."}
+              for r in rows if r["lookthrough_pct"] >= TRIM_PCT and r["verdict"] != "BREACH"]  # fmt: skip
+    active = {r["ticker"] for r in rows}
+    for t, r in sorted(weights.items()):
+        if is_etf(t, r):
+            got = etf.overlap(store, t)
+            matched = (
+                sum(s["etf_weight"] for s in got.get("shared", []) if s["ticker"] in active) * 100
+            )
+            if matched >= 15.0:
+                items.append({"severity": "warn", "category": "ETF overlap", "headline": f"{t} carries {matched:.1f}% observed active overlap",
+                              "detail": "Verify whether the passive sleeve duplicates active bets."})  # fmt: skip
+    tiers = cast(dict[str, list[dict[str, Any]]], tax.get("tiers") or {})
+    loose = [i for tier in tiers.values() for i in tier if i.get("approximate")]
+    if loose:
+        items.append({"severity": "warn", "category": "Tax verification", "headline": f"Verify cost basis on {sum(i['weight_pct'] for i in loose):.1f}% of book",
+                      "detail": f"Approximate ({', '.join(i['ticker'] for i in loose[:3])}): never assume $0 tax before a taxable trim."})  # fmt: skip
+    return items[:6] or [{"severity": "ok", "category": "Posture", "headline": "No acute thesis breaches or unhedged blind spots flagged",
+                          "detail": "Check the partial or unavailable sections below."}]  # fmt: skip
+
+
+def band(mix: Mapping[str, float], share: Mapping[str, Any], cma: Mapping[str, Any] | None,
+         hybrid: Sequence[Mapping[str, Any]], tax: Mapping[str, Any], weights: Mapping[str, Any], store: KernelStore) -> dict[str, Any]:  # fmt: skip
+    """The four headline readings: active risk share against active weight, the fat-tail
+    one-year 5th percentile, the worst stress (blind spots first) and $0-tax dry powder."""
+    sleeve = sleeves(store, weights)
+    active = (
+        sum(
+            r["risk_share_pct"]
+            for r in share.get("rows", [])
+            if sleeve.get(r["ticker"]) == "active"
+        )
+        if share.get("available")
+        else None
+    )
+    tiers = cast(dict[str, list[dict[str, Any]]], tax.get("tiers") or {})
+    free = None
+    if tax.get("available"):
+        free = (sum(i["weight_pct"] for i in tiers.get("cash", [])) + sum(i["weight_pct"] * i["sheltered_share"] for i in tiers.get("sheltered", []))
+                + sum(i["weight_pct"] for i in tiers.get("tax_loss", [])))  # fmt: skip
+    return {
+        "active_risk_pct": active,
+        "active_weight_pct": mix.get("active", 0.0),
+        "tail_5th_pct": cma["student_t_tail"]["pct_5th"] if cma else None,
+        "tail_1st_pct": cma["student_t_tail"]["pct_1st"] if cma else None,
+        "normal_5th_pct": cma["normal_tail"]["pct_5th"] if cma else None,
+        "worst": hybrid[0] if hybrid else None,
+        "blind_spots": sum(1 for s in hybrid if s["blind_spot"]),
+        "dry_powder_pct": free,
+    }
 
 
 def report(
@@ -1125,8 +2184,10 @@ def report(
     *,
     tracker: str | None = None,
     get: Callable[[str], dict[str, Any]] | None = None,
+    tax_file: Path | None = None,
 ) -> dict[str, Any]:
-    """Every section of the page for the weights stored on or before ``on``."""
+    """Every section of the page for the weights stored on or before ``on``; ``tax_file``
+    overrides the tax profile path (default ``tax_path(root)``)."""
     held = portfolio.book(store, on)
     rows = held["weights"]
     weights = {t: float(r["value"]) for t, r in rows.items()}
@@ -1135,15 +2196,31 @@ def report(
         s: sum(weights[t] for t, k in sleeve.items() if k == s) * 100
         for s in ("passive", "active", "cash", "unclassified")
     }
+    crises, macro = crisis_replays(store, weights, on), macro_shocks(store, weights, on)
+    share = risk_share(store, weights, on)
+    today = dt.date.fromisoformat(on)
+    tax = live_tax_ladder(tracker, today=today, root=root, get=get, tax_file=tax_file)
+    dur, groups = duration(store, rows, on, root), clusters(store, rows, on, root)
+    stress = stresses(rows, mix, dur, groups, crises, macro)
+    holdings = triage(store, rows, on, root=root, share=share, dur=dur)
     return {
         "as_of": held["as_of"],
         "sleeves": mix,
+        "band": band(mix, share, portfolio.book_cma(store, on=on, n_paths=20_000), stress["hybrid"], tax, rows, store),
+        "queue": queue(holdings, stress["hybrid"], rows, tax, store),
+        "regime": regime(store, rows, on),
         "margin_of_safety": margin_of_safety(store, rows, on),
-        "crises": crisis_replays(store, weights, on),
+        "duration": dur,
+        "clusters": groups,
+        "stresses": stress,
+        "crises": crises,
         "down_days": down_days(store, weights, on),
-        "macro": macro_shocks(store, weights, on),
-        "risk_share": risk_share(store, weights, on),
+        "macro": macro,
+        "risk_share": share,
         "look_through": look_through(store, rows, on),
-        "tax": live_tax_ladder(tracker, today=dt.date.fromisoformat(on), root=root, get=get),
+        "geography": revenue_geography(store, rows, on),
+        "triage": holdings,
+        "catalysts": sorted((h for h in holdings if h["catalyst_days"] is not None), key=lambda h: (h["catalyst_days"], h["ticker"])),
+        "tax": tax,
         "rotation": rotation(store, rows, on, root),
-    }
+    }  # fmt: skip

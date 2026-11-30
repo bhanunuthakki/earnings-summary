@@ -13,7 +13,12 @@ Two extractors, chosen by document kind:
   the same passage size, located by page.
 - An earnings release (SEC 8-K/6-K exhibit or issuer press release) also gets one ``table``
   passage per table, with ``cells_json``, and reported facts for the rows that
-  ``release_lines.json`` maps (``kernel.release``). Its page text leaves those tables out.
+  ``release_lines.json`` maps (``kernel.release``) and the segment tables ``issuers.json``
+  names (``kernel.segments``). Its page text leaves those tables out.
+- ``sec_xbrl_instance`` (a periodic report's XBRL instance): segment, product and area
+  facts, the quarters they imply and any change of members (``kernel.segments``), and the
+  annual revenue-by-geography facts (``kernel.geography``). Each extractor runs once per
+  instance, whichever tool kept the document first.
 
 Coverage records acquisition and extraction as separate statuses.
 """
@@ -24,6 +29,7 @@ import datetime as dt
 import io
 import json
 import re
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from html import unescape
@@ -31,13 +37,14 @@ from html.parser import HTMLParser
 from importlib import resources
 from typing import Any, cast
 
-from kernel import release, tables
+from kernel import acquire, geography, release, segments, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
 TRANSCRIPT_EXTRACTOR = "kernel.extract.transcript"
 TEXT_EXTRACTOR = "kernel.extract.page_text"
 SECTION_EXTRACTOR = "kernel.extract.filing_section"
+SECTION_VERSION = "2"  # 2: a short item past the body's Part I is kept
 EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
@@ -585,11 +592,14 @@ def section_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
     for label, lines in sections:
         body = " ".join(lines)
-        if len(body) < MIN_SECTION:
+        # Past the body's own Part I a short item is the filer's statement ("None.", one
+        # Rule 10b5-1 line), not a contents entry: kept, so the item is not read as removed.
+        body_item = bool(starts) and label.get("item") not in ("", "cover")
+        if not body or (len(body) < MIN_SECTION and not body_item):
             continue
         for number, chunk in enumerate(_chunks(body)):
             locator = {**label, "part_no": number, "current": True}
-            locator["extractor"] = f"{SECTION_EXTRACTOR}@{EXTRACTOR_VERSION}"
+            locator["extractor"] = f"{SECTION_EXTRACTOR}@{SECTION_VERSION}"
             rows.append(
                 {
                     "document_id": document_id,
@@ -662,6 +672,15 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
     derived = release.derive_quarters(store, issuer_id, fye_month)
+    split = segments.table_rows(
+        found, table_ids, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
+        captured_at=captured_at, fye_month=fye_month,
+    )  # fmt: skip
+    if split:
+        store.ensure_metrics(segments.METRIC_ROWS)
+        store.insert_rows("facts", split)
+        derived += len(split) + segments.derive(store, issuer_id)
+        segments.record_breaks(store, issuer_id)
     passages = len(page_ids) + len(table_ids)
     return Extracted(
         document_id,
@@ -713,10 +732,15 @@ def form4_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
         return []
     owner = _xml_text(root, "reportingOwner/reportingOwnerId/rptOwnerName")
     title = _xml_text(root, "reportingOwner/reportingOwnerRelationship/officerTitle")
-    if title is None and _xml_text(
-        root, "reportingOwner/reportingOwnerRelationship/isDirector"
-    ) in {"1", "true"}:
-        title = "Director"
+    if title is None:  # no officer title: the relationship flags (legacy order)
+        roles = (("Officer", "isOfficer"), ("Director", "isDirector"))
+        roles += (("10% owner", "isTenPercentOwner"),)
+        flags = [
+            label
+            for label, tag in roles
+            if _xml_text(root, f"reportingOwner/reportingOwnerRelationship/{tag}") in {"1", "true"}
+        ]
+        title = ", ".join(flags) or None
     plan = _xml_text(root, "aff10b5One") in {"1", "true"}
     rows: list[dict[str, Any]] = []
     for table in (
@@ -772,13 +796,48 @@ def form4_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
 # ------------------------------------------------------------------ the tool
 
 
+INSTANCE_EXTRACTORS = (segments.EXTRACTOR, geography.EXTRACTOR)
+
+
+def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted:
+    """Segment and geography facts of one XBRL instance; an extractor whose facts the
+    document already has is skipped, so a re-run fills only the missing side."""
+    issuer_id, document_id = int(doc["issuer_id"]), int(doc["id"])
+    store.ensure_metrics([*segments.METRIC_ROWS, geography.METRIC_ROW])
+    added = 0
+    if not store.document_has_content(document_id, segments.EXTRACTOR):
+        added += store.insert_rows("facts", segments.instance_rows(
+            content, issuer_id=issuer_id, document_id=document_id,
+            fye_month=store.fiscal_year_end_month(issuer_id),
+            captured_at=str(doc["fetched_at"]), accession=doc["accession"],
+        ))  # fmt: skip
+    if not store.document_has_content(document_id, geography.EXTRACTOR):
+        areas = geography.rows(
+            geography.parse(content), issuer_id=issuer_id, document_id=document_id
+        )
+        added += store.insert_rows("facts", areas)
+    derived = segments.derive(store, issuer_id)
+    segments.record_breaks(store, issuer_id)
+    kept = store.document_has_content(document_id, segments.EXTRACTOR)
+    return Extracted(
+        document_id,
+        "extracted",
+        facts=added + derived,
+        reason=None if kept else "no_segment_figures",
+    )
+
+
 def document(store: KernelStore, document_id: int) -> Extracted:
     """``extract.document``: idempotent; a document with content is not re-extracted."""
     rows = store.documents_by_id([document_id])
     if not rows:
         return Extracted(document_id, "failed", reason="unknown_document")
     doc = rows[0]
-    if store.document_has_content(document_id):
+    if (
+        all(store.document_has_content(document_id, x) for x in INSTANCE_EXTRACTORS)
+        if doc["kind"] == acquire.INSTANCE_KIND
+        else store.document_has_content(document_id)
+    ):
         return Extracted(document_id, "reused")
     blob = store.blob(str(doc["sha256"]))
     if not doc["sha256"] or not blob.is_file():
@@ -811,6 +870,8 @@ def document(store: KernelStore, document_id: int) -> Extracted:
                 facts=len(facts),
                 reason=None if facts else "no_ladder_facts",
             )
+    elif doc["kind"] == acquire.INSTANCE_KIND:
+        result = _instance(store, doc, content)
     elif doc["kind"] in TRANSCRIPT_KINDS:
         if ROIC_TURN in content:  # an aggregator page: its turns are marked in the HTML
             marked = [_Turn(who, None, [said]) for who, said in html_turns(content)]

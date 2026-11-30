@@ -1,29 +1,30 @@
 @echo off
-rem Kernel monthly model eval (day 1, 20:00 PT; directives/llm_quota_scheduling.md).
-rem Usage: run_kernel_eval.bat RUNTIME_DIR CASES_DIR CANDIDATE_MODEL
-rem Freezes this month's cases into CASES_DIR (outside the repository: the prompts hold owner
-rem data), runs the incumbent against CANDIDATE_MODEL with the brand-blind judge, prints the
-rem verdict status, then runs the style-drift eval set and grades the latest style-drift
-rem attack against its rubric. All calls go through the membership CLI (src/kernel/llm.py);
-rem the kernel refuses LLM work in 03:55-05:05. It does not use run_python.bat: the kernel
-rem has no provider fallback to disable and imports nothing from the legacy job runtime.
+rem Counterread monthly model eval, day 1 20:00 PT (task counterread_eval;
+rem directives/llm_quota_scheduling.md). Usage:
+rem run_kernel_eval.bat RUNTIME_DIR CASES_DIR CANDIDATE_MODEL KERNEL_HOME ("" for a default:
+rem CASES_DIR KERNEL_HOME\eval_cases, CANDIDATE_MODEL gemini-4-neon)
+rem RUNTIME_DIR is accepted and not used; code, venv and thesis files come from this checkout
+rem (kernel_env.bat). Freezes this month's cases into CASES_DIR (outside the repository: the
+rem prompts hold owner data), runs the incumbent against CANDIDATE_MODEL with the brand-blind
+rem judge, prints the verdict status, then runs the style-drift eval set and grades the latest
+rem style-drift attack against its rubric. The incumbent and the judge go through the
+rem membership CLI (src/kernel/llm.py). A gemini-* candidate is metered: llm.gemini reads
+rem GEMINI_API_KEY from the secrets .env itself (never passed here) and the run stops its
+rem calls at the $25 --spend-cap. The kernel refuses LLM work in 03:55-05:05.
 setlocal
-set "SHADOW=%~dp0..\..\.."
-set "RUNTIME=%~1"
 set "CASES=%~2"
 set "CANDIDATE=%~3"
-if "%CANDIDATE%"=="" exit /b 2
-if not exist "%SHADOW%\data" mkdir "%SHADOW%\data"
-set "PATH=%APPDATA%\npm;%PATH%"
-set "PYTHONPATH=%SHADOW%\src"
-set "DB=%SHADOW%\data\counterread.db"
-set "LOG=%SHADOW%\data\eval.log"
-set "PY=%RUNTIME%\venv\Scripts\python.exe"
-cd /d "%RUNTIME%" || exit /b 2
+rem Owner decision 2026-11-29: gemini-4-neon (Gemini) is the candidate against
+rem claude-sonnet-5-5 (Claude), capped at $25 a run.
+if "%CANDIDATE%"=="" set "CANDIDATE=gemini-4-neon"
+call "%~dp0kernel_env.bat" "%~4" || exit /b 2
+if "%CASES%"=="" set "CASES=%KHOME%\eval_cases"
+set "DB=%KHOME%\counterread.db"
+set "LOG=%KHOME%\eval.log"
 for /f %%D in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM"') do set "MONTH=%%D"
 "%PY%" -m kernel eval capture --db "%DB%" --cases "%CASES%\%MONTH%" >> "%LOG%" 2>&1
 if errorlevel 2 exit /b %ERRORLEVEL%
-"%PY%" -m kernel eval run --db "%DB%" --cases "%CASES%\%MONTH%" --candidate "%CANDIDATE%" >> "%LOG%" 2>&1
+"%PY%" -m kernel eval run --db "%DB%" --cases "%CASES%\%MONTH%" --candidate "%CANDIDATE%" --spend-cap 25 >> "%LOG%" 2>&1
 set "RUN=%ERRORLEVEL%"
 "%PY%" -m kernel eval status --db "%DB%" >> "%LOG%" 2>&1
 "%PY%" -m kernel eval style --db "%DB%" --grade >> "%LOG%" 2>&1

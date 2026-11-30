@@ -1,7 +1,10 @@
 """``facts.get``: the one resolver. Resolution is computed on each read, never stored.
 
-Policy ``resolve-v1`` picks one admitted fact per (metric, period, period type, dims):
+Policy ``resolve-v2`` picks one admitted fact per (metric, period, period type, dims):
 
+0. An owner decision comes first (``fact_decisions``, ``kernel facts override``): a picked
+   fact wins its group, even one the extractor left out; a rejected fact never competes.
+   Each decision carries the owner's reason and stays until the owner clears it.
 1. Issuer documents (SEC, IR, transcripts) outrank vendor data, which outranks facts
    without a document. Kernel-derived facts compete only with other derived facts.
 2. Within a tier, the latest document wins, so a restatement replaces the original.
@@ -14,15 +17,17 @@ conflict, so a conflict stays visible instead of being merged away.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sqlite3
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal
+from typing import Any, Literal, cast
 
 from kernel.store import KernelStore
 
-POLICY_VERSION = "resolve-v1"
+POLICY_VERSION = "resolve-v2"
+ACTIONS = ("pick", "reject", "clear")
 AGREEMENT_TOLERANCE = 0.005
 _ISSUER_SOURCES = frozenset({"sec_xbrl", "sec_edgar", "ir_doc", "transcript_audio"})
 _VENDOR_SOURCES = frozenset({"fmp"})
@@ -69,6 +74,8 @@ class ResolvedFact:
     agreement: Agreement
     alternates: tuple[Alternate, ...] = ()
     policy_version: str = POLICY_VERSION
+    override: str | None = None  # "owner pick fd:<id>: <reason>" when the owner chose it
+    rejected: tuple[int, ...] = ()  # facts of this group the owner rejected
 
     @property
     def cite(self) -> str:
@@ -155,8 +162,17 @@ def _agreement(values: Sequence[float | None]) -> Agreement:
     return "conflict"
 
 
-def resolve(rows: Sequence[sqlite3.Row], ticker: str) -> list[ResolvedFact]:
-    """Pure resolution over admitted rows (``KernelStore.admitted_facts`` shape)."""
+def resolve(
+    rows: Sequence[sqlite3.Row],
+    ticker: str,
+    *,
+    picked: Mapping[int, str] | None = None,
+    rejected: Mapping[int, str] | None = None,
+) -> list[ResolvedFact]:
+    """Pure resolution over admitted rows (``KernelStore.admitted_facts`` shape). ``picked``
+    and ``rejected`` map a fact id to the owner's decision note."""
+    picked = picked or {}
+    rejected = rejected or {}
     groups: dict[tuple[str, str | None, str | None, str], list[sqlite3.Row]] = {}
     for row in rows:
         key = (
@@ -168,7 +184,12 @@ def resolve(rows: Sequence[sqlite3.Row], ticker: str) -> list[ResolvedFact]:
         groups.setdefault(key, []).append(row)
     resolved: list[ResolvedFact] = []
     for (metric_key, period_end, period_type, dims), group in groups.items():
-        ordered = _ordered(group)
+        out = tuple(int(row["id"]) for row in group if int(row["id"]) in rejected)
+        ordered = _ordered([row for row in group if int(row["id"]) not in rejected])
+        if not ordered:
+            continue  # the owner rejected every fact of this group: a gap, not a value
+        chosen = [row for row in ordered if int(row["id"]) in picked][:1]
+        ordered = chosen + [row for row in ordered if row not in chosen]
         winner = ordered[0]
         resolved.append(
             ResolvedFact(
@@ -200,6 +221,8 @@ def resolve(rows: Sequence[sqlite3.Row], ticker: str) -> list[ResolvedFact]:
                     Alternate(int(row["id"]), row["value"], row["document_id"], row["extractor"])
                     for row in ordered[1:]
                 ),
+                override=picked.get(int(winner["id"])),
+                rejected=out,
             )
         )
     resolved.sort(
@@ -233,16 +256,24 @@ def get(
         if not found:
             result.missing.append(Missing(metric, None, "unknown_metric"))
         keys += found
+    picked, rejected = owner_decisions(store, issuer_id, as_of=as_of)
+    found = store.admitted_facts(issuer_id, keys)
+    have = {int(row["id"]) for row in found}
+    found += [
+        row
+        for row in store.resolution_rows(sorted(set(picked) - have))
+        if row["metric_key"] in keys
+    ]
     rows = [
         row
-        for row in store.admitted_facts(issuer_id, keys)
+        for row in found
         if (period_type is None or row["period_type"] == period_type)
         and (as_of is None or not row["captured_at"] or str(row["captured_at"]) <= as_of)
     ]
     wanted = {iso_date(period) for period in periods} if periods else None
     if wanted is not None:
         rows = [row for row in rows if iso_date(row["period_end"]) in wanted]
-    result.facts = resolve(rows, ticker.upper())
+    result.facts = resolve(rows, ticker.upper(), picked=picked, rejected=rejected)
     if wanted is not None:
         for metric in metrics:
             metric_keys = set(store.metric_keys(issuer_id, metric))
@@ -253,3 +284,105 @@ def get(
                 ):
                     result.missing.append(Missing(metric, period, "no_admitted_fact"))
     return result
+
+
+def _fact_id(row: sqlite3.Row) -> int | None:
+    try:
+        loaded: object = json.loads(row["payload_json"] or "{}")
+    except json.JSONDecodeError:
+        return None
+    given = cast(dict[str, Any], loaded).get("fact_id") if isinstance(loaded, dict) else None
+    return given if isinstance(given, int) else None
+
+
+def active_decisions(store: KernelStore, issuer_id: int) -> list[sqlite3.Row]:
+    """The owner's live pick and reject decisions (carried legacy rows are records only)."""
+    return [
+        row
+        for row in store.fact_decisions(issuer_id)
+        if row["action"] in {"pick", "reject"} and row["retired_at"] is None
+    ]
+
+
+def owner_decisions(
+    store: KernelStore, issuer_id: int, *, as_of: str | None = None
+) -> tuple[dict[int, str], dict[int, str]]:
+    """(picked, rejected): fact id to "owner pick fd:<id>: <reason>". With ``as_of``, a
+    decision made after that instant is left out, as a later capture is."""
+    picked: dict[int, str] = {}
+    rejected: dict[int, str] = {}
+    for row in active_decisions(store, issuer_id):
+        fact_id = _fact_id(row)
+        if fact_id is None or (as_of is not None and str(row["decided_at"] or "") > as_of):
+            continue
+        note = f"owner {row['action']} fd:{row['id']}: {row['rationale']}"
+        (picked if row["action"] == "pick" else rejected)[fact_id] = note
+    return picked, rejected
+
+
+def _group(row: sqlite3.Row) -> tuple[object, ...]:
+    return (
+        row["metric_key"],
+        iso_date(row["period_end"]),
+        row["period_type"],
+        _dims(row["dims_json"]),
+    )
+
+
+def override(
+    store: KernelStore, fact_id: int, action: str, reason: str, *, by: str = "owner"
+) -> dict[str, Any]:
+    """Record the owner's decision on one fact: ``pick`` it to win its group, ``reject`` it,
+    or ``clear`` the decisions on it. One pick per group: a new pick retires the old one.
+    The fact itself never changes."""
+    if action not in ACTIONS:
+        raise ValueError(f"unknown override {action!r}; one of {', '.join(ACTIONS)}")
+    reason = reason.strip()
+    if not reason:
+        raise ValueError("an override needs the owner's reason")
+    found = store.facts_by_id([fact_id])
+    if not found:
+        raise ValueError(f"no fact {fact_id}")
+    fact = found[0]
+    issuer_id = int(fact["issuer_id"])
+    now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    live = active_decisions(store, issuer_id)
+    picks = [_fact_id(row) for row in live if row["action"] == "pick"]
+    same_group = {
+        int(row["id"])
+        for row in store.facts_by_id(sorted(i for i in picks if i is not None))
+        if _group(row) == _group(fact)
+    }
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    retired: list[int] = []
+    for row in live:
+        target = _fact_id(row)
+        if target == fact_id or (
+            action == "pick" and row["action"] == "pick" and target in same_group
+        ):
+            store.retire_fact_decision(int(row["id"]), now)
+            retired.append(int(row["id"]))
+    decision_id = None
+    if action != "clear":
+        decision_id = store.insert_one(
+            "fact_decisions",
+            {
+                "issuer_id": issuer_id,
+                "metric_key": fact["metric_key"],
+                "period_end": fact["period_end"],
+                "period_type": fact["period_type"],
+                "action": action,
+                "value": fact["value"],
+                "unit": fact["unit"],
+                "rationale": reason,
+                "status": "active",
+                "decided_by": by,
+                "decided_at": now,
+                "payload_json": json.dumps({"fact_id": fact_id, "fact_status": fact["status"]}),
+            },
+        )
+    if own:
+        store.commit()
+    return {"fact": f"[f:{fact_id}]", "action": action, "decision": decision_id, "retired": retired}

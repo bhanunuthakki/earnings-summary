@@ -20,6 +20,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -101,6 +102,7 @@ def store_bytes(
     period_end: str | None,
     filed_at: str | None = None,
     accession: str | None = None,
+    source_path: str | None = None,
 ) -> Acquired:
     """Keep ``content`` by hash and record one document row (idempotent on the hash)."""
     issuer_id = store.ensure_issuer(ticker)
@@ -126,11 +128,37 @@ def store_bytes(
             "fetch_status": "ok",
             "sha256": digest,
             "byte_size": len(content),
+            "source_path": source_path,
             "bytes_status": "copied",
             "quality_tier": "issuer" if source in ISSUER_SOURCES else None,
         },
     )
     return Acquired(document_id, False, "acquired")
+
+
+UPLOAD_KINDS = ("ir_press_release", "ir_transcript", "ir_presentation", "ir_other")
+
+
+def local_file(
+    store: KernelStore, *, ticker: str, name: str, content: bytes, kind: str, period_end: str
+) -> Acquired:
+    """An issuer document the owner holds as a file (legacy ``ir_uploads``): the same blob
+    store and extractor as a fetched one. Its locator is ``file:<name>#sha256=<hash>``; only
+    the file's base name is kept, never the folder it came from."""
+    base = Path(name).name.strip()
+    if not base or not content:
+        return _failed(store, ticker, period_end, kind, "empty_file")
+    digest = hashlib.sha256(content).hexdigest()
+    return store_bytes(
+        store,
+        ticker=ticker,
+        source="ir_doc",
+        kind=kind,
+        url=f"file:{base}#sha256={digest}",
+        content=content,
+        period_end=period_end,
+        source_path=base,
+    )
 
 
 def fetch(
@@ -339,6 +367,62 @@ def sec_reports(
     return out
 
 
+INSTANCE_KIND = "sec_xbrl_instance"
+INSTANCE_FORMS = {"10-Q", "10-K", "20-F", "40-F", "10-Q/A", "10-K/A", "20-F/A", "40-F/A"}
+
+
+def instance_url(report_url: str) -> str:
+    """EDGAR's extracted XBRL instance beside an inline-XBRL primary document."""
+    return re.sub(r"\.htm$", "_htm.xml", report_url)
+
+
+def sec_instances(
+    store: KernelStore, *, ticker: str, since: str, cik: str | None = None
+) -> list[Acquired]:
+    """``acquire.sec_instances``: the XBRL instance of every periodic report (10-Q, 10-K,
+    20-F, 40-F) whose report date is on or after ``since``, unless already kept. The
+    instance holds the filing's dimensioned figures (segments, products, areas)."""
+    loaded = _submissions(store, ticker, since, INSTANCE_KIND, cik)
+    if isinstance(loaded, Acquired):
+        return [loaded]
+    cik, submissions = loaded
+    recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
+    inline = recent.get("isInlineXBRL") or []
+    out: list[Acquired] = []
+    for i, form in enumerate(recent.get("form", [])):
+        period_end = recent["reportDate"][i]
+        if form not in INSTANCE_FORMS or not period_end or period_end < since:
+            continue
+        if not recent["primaryDocument"][i].endswith(".htm") or not (i < len(inline) and inline[i]):
+            continue  # EDGAR writes the instance beside an inline-XBRL primary document only
+        accession = recent["accessionNumber"][i]
+        folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=accession.replace("-", ""))
+        url = instance_url(folder + recent["primaryDocument"][i])
+        if store.document_by_url(url) is not None:
+            continue
+        try:
+            content = _get(url)
+        except requests.RequestException as error:
+            reason = f"fetch_failed:{type(error).__name__}"
+            out.append(_failed(store, ticker, period_end, INSTANCE_KIND, reason))
+            continue
+        accepted = recent["acceptanceDateTime"][i].replace(".000Z", "+00:00").replace("Z", "+00:00")
+        out.append(
+            store_bytes(
+                store,
+                ticker=ticker,
+                source="sec_edgar",
+                kind=INSTANCE_KIND,
+                url=url,
+                content=content,
+                period_end=period_end,
+                filed_at=accepted,
+                accession=accession,
+            )
+        )
+    return out
+
+
 def sec_filings(
     store: KernelStore, *, ticker: str, since: str, cik: str | None = None
 ) -> list[Acquired]:
@@ -364,6 +448,9 @@ def sec_filings(
             out.append(_failed(store, ticker, filing.period_end, EARNINGS_KIND, reason))
             continue
         kind = filing_kind(ticker, contents)
+        own = not store.in_transaction  # one filing's documents commit together
+        if own:
+            store.begin()
         for url, content in contents:
             out.append(
                 store_bytes(
@@ -378,6 +465,8 @@ def sec_filings(
                     accession=filing.accession,
                 )
             )
+        if own:
+            store.commit()
     return out
 
 

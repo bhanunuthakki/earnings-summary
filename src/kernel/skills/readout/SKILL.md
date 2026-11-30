@@ -75,6 +75,7 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 ## Quarter in one line
 ## What changed
 ## What management said
+## What changed in what they say
 ## Thesis check
 ## What to verify next quarter
 ```
@@ -87,6 +88,15 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
   When the evidence has `claims_due` (what management said earlier about this quarter),
   state each with its cite, the reported figure's cite and the code outcome (`met`,
   `beat`, `missed`, below or above the guided range, or `cannot be judged`); do not re-judge it.
+- **What changed in what they say:** only when the evidence has `disclosure_changes`.
+  They are ranked (`rank` 1 matters most). Pick the one to three that bear on the thesis
+  and say each in a plain sentence: what changed and why it matters for the case. Cite the
+  `[p:]` or `[f:]` the item cites, and quote only words that cited passage holds. Do not
+  restate a tone score, residual, count or percent: they are model judgments or code
+  counts, not reported figures, and the gate refuses an uncited figure. A tone or
+  non-answer item is a prompt to read the call, never proof of a result; a tone rise is a
+  caution, not good news. Never list them all. With no `disclosure_changes`, or none that
+  bears on the thesis, leave this heading out entirely.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
   quarter values and exactly one verdict word: `met`, `on watch`, `broken` or `cannot be judged`
   (with the reason). The gate refuses a sentence whose word differs from the code
