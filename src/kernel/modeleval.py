@@ -1,0 +1,437 @@
+"""``kernel eval``: the owner's model-eval procedure (``directives/model_eval_loop.md``) for the
+kernel's LLM purposes: readout, prebrief, research, ask and the lenses.
+
+- ``capture`` freezes the case set: for each purpose, the evidence of its newest saved artifacts
+  rebuilt into the exact writer prompt (Ask: questions from an Ask set), one JSON file per case
+  in a folder outside the repository (the prompts hold owner data).
+- ``run`` has the incumbent and the candidate write every case from the same prompt, with the
+  one gate-driven revision production gives. The gate comes first: a refused body is a
+  deterministic loss, judged by no model; a transport failure is an error, not a loss. Pairs
+  that both pass go brand-blind to the judge twice, in both orders. Each (purpose, candidate)
+  gets exactly one recommendation, ``SWITCH_DOWN``, ``KEEP_INCUMBENT`` or ``HOLD``, stored as a
+  ``runs`` row (job ``model_eval``) with its counts, error rates, agreement, latency and cost.
+- ``status`` lists the verdicts and whether a candidate is ready: three SWITCH_DOWN verdicts in
+  a row (no-evidence HOLDs are neutral) whose pooled parity has a 95% Wilson lower bound of at
+  least 0.70 (legacy ``apply_model_switches``). The kernel never switches its own model; the
+  owner changes the pin in ``llm.py``.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import re
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, cast
+
+from kernel import artifacts, ask, lenses, llm, loop, prebrief, research, thesis
+from kernel.store import KernelStore
+
+JOB = "model_eval"
+POLICY = "kernel-eval@1"
+KINDS = {
+    "readout": loop.KIND,
+    "prebrief": prebrief.KIND,
+    "research": research.KIND,
+    "ask": "ask",
+    **{kind: kind for kind in lenses.KINDS},
+}
+SWITCH, KEEP, HOLD = "SWITCH_DOWN", "KEEP_INCUMBENT", "HOLD"
+NEUTRAL = {"no_cases", "candidate_errored", "judge_degraded", "insufficient_data"}
+MIN_N, PARITY, AGREEMENT, ERROR_RATE = 4, 0.8, 0.6, 0.5
+STREAK, WILSON_LB = 3, 0.70
+JUDGE_MODEL = "claude-opus-5-5"
+TASK_CHARS = 30_000  # the judge sees the head of the task prompt
+Complete = Callable[[str, str, str], llm.Completion]  # (prompt, model, ticker); raises LLMError
+
+
+@dataclass
+class Written:
+    body: str = ""
+    error: str | None = None
+    refused: bool = False
+    calls: int = 0
+    elapsed_ms: int = 0
+    cost_usd: float = 0.0
+
+
+@dataclass
+class Tally:
+    attempted: int = 0
+    candidate_errors: int = 0
+    incumbent_errors: int = 0
+    both_refused: int = 0
+    candidate_refused: int = 0
+    incumbent_refused: int = 0
+    judgments: int = 0
+    judge_errors: int = 0
+    agreed: int = 0
+    judged: int = 0
+    orders: dict[str, list[int]] = field(
+        default_factory=lambda: {"ab": [0, 0, 0], "ba": [0, 0, 0]}
+    )  # [candidate wins, incumbent wins, ties]
+    cases: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
+    spend: dict[str, list[float]] = field(
+        default_factory=lambda: {"incumbent": [0, 0, 0], "candidate": [0, 0, 0]}
+    )  # [calls, elapsed ms, cost usd]
+
+
+# --------------------------------------------------------------------------- capture
+
+
+def _tickers(store: KernelStore) -> list[str]:
+    names = set(store.portfolio_tickers())
+    for name in ("evaluation", "watchlist"):
+        names |= {str(r["ticker"]) for r in store.owner_list(name)}
+    return sorted(names)
+
+
+def case_prompt(
+    store: KernelStore, purpose: str, ticker: str, period: str, made: dt.date
+) -> tuple[str, str] | None:
+    """The writer prompt for one saved artifact's inputs, and the verdict quarter it cites."""
+    if purpose == "readout":
+        return loop.prompt(loop.evidence(store, ticker, period)), period
+    if purpose == "prebrief":
+        plan = prebrief.schedule(store, ticker)
+        if plan is None or plan.period_end != period:
+            return None
+        return prebrief.prompt(prebrief.bundle(store, plan, made)), plan.last_period
+    if purpose == "research":
+        return research.prompt(research.evidence(store, ticker, made)), period
+    bundle = lenses.evidence(store, purpose, ticker, made)
+    return (lenses.prompt(purpose, bundle), period) if bundle else None
+
+
+def capture(
+    store: KernelStore,
+    folder: Path,
+    purposes: Sequence[str],
+    *,
+    per_purpose: int = 3,
+    ask_items: Sequence[Mapping[str, Any]] = (),
+) -> list[str]:
+    """Write one case file per frozen prompt; return the case ids."""
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    made: list[str] = []
+
+    def keep(case: dict[str, Any]) -> None:
+        case |= {"captured_at": stamp, "prompt_sha256": _sha(case["prompt"])}
+        name = re.sub(r"[^A-Za-z0-9_.-]", "_", case["id"]) + ".json"
+        (folder / name).write_text(json.dumps(case, indent=1), "utf-8")
+        made.append(case["id"])
+
+    for purpose in purposes:
+        if purpose == "ask":
+            for item in [i for i in ask_items if not i.get("expect", {}).get("refuse")][
+                :per_purpose
+            ]:
+                ticker = str(item["ticker"]).upper()
+                issuer_id = store.issuer_id(ticker)
+                period = item.get("period_end") or (
+                    ask.latest_period(store, issuer_id) if issuer_id else None
+                )
+                if issuer_id is None or period is None:
+                    continue
+                bundle = ask.bundle(store, ticker, str(item["question"]), period)
+                asked = ask.prompt(str(item["question"]), bundle)
+                keep(
+                    {"id": f"ask:{item['id']}", "purpose": purpose, "ticker": ticker}
+                    | {"period_end": period, "verdict_period": period, "require_case": False}
+                    | {"prompt": asked, "artifact_id": None}
+                )
+            continue
+        saved = [
+            (str(a["created_at"]), t, str(a["period_end"])[:10], int(a["id"]))
+            for t in _tickers(store)
+            if (issuer_id := store.issuer_id(t)) is not None
+            for a in store.artifacts_for(issuer_id, KINDS[purpose])
+        ]
+        for created, ticker, period, artifact_id in sorted(saved, reverse=True)[:per_purpose]:
+            got = case_prompt(store, purpose, ticker, period, dt.date.fromisoformat(created[:10]))
+            if got is not None:
+                keep(
+                    {"id": f"{purpose}:{ticker}:{period}", "purpose": purpose, "ticker": ticker}
+                    | {"period_end": period, "verdict_period": got[1], "require_case": True}
+                    | {"prompt": got[0], "artifact_id": artifact_id}
+                )
+    return made
+
+
+def load(folder: Path, purposes: Sequence[str] = ()) -> list[dict[str, Any]]:
+    cases: list[dict[str, Any]] = []
+    for path in sorted(folder.glob("*.json")):
+        loaded: object = json.loads(path.read_text("utf-8"))
+        if isinstance(loaded, dict) and (not purposes or loaded.get("purpose") in purposes):
+            cases.append(cast(dict[str, Any], loaded))
+    return cases
+
+
+def _sha(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+# --------------------------------------------------------------------------- run
+
+
+def gate(store: KernelStore, case: Mapping[str, Any], body: str) -> list[artifacts.GateFailure]:
+    """The production gate for this case's issuer, thesis and verdict quarter."""
+    ticker = str(case["ticker"])
+    owner = thesis.get(ticker)
+    issuer_id = store.issuer_id(ticker)
+    verdicts, unported = (
+        artifacts.stored_verdicts(store, issuer_id, str(case["verdict_period"]), owner)
+        if issuer_id is not None
+        else ({}, set[str]())
+    )
+    failures, _ = artifacts.check(
+        store, body, owner, verdicts, unported, require_case=bool(case.get("require_case"))
+    )
+    return failures
+
+
+def _body(text: str) -> str:
+    body = text.strip()
+    if body.startswith("```"):
+        body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return body
+
+
+def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Complete) -> Written:
+    """One contestant on one case: a draft and, when the gate refuses it, one revision."""
+    out = Written()
+    asked = str(case["prompt"])
+    for attempt in range(2):
+        try:
+            done = complete(asked, model, str(case["ticker"]))
+        except llm.LLMError as error:
+            out.error = error.reason
+            return out
+        out.calls += 1
+        out.elapsed_ms += done.elapsed_ms
+        out.cost_usd += done.cost_usd or 0.0
+        out.body = _body(done.text)
+        failures = gate(store, case, out.body)
+        out.refused = bool(failures)
+        if not failures or attempt:
+            return out
+        asked = loop.revision(out.body, failures, str(case["prompt"]))
+    return out
+
+
+def _judge(
+    case: Mapping[str, Any], first: str, second: str, model: str, complete: Complete
+) -> str | None:
+    """``A``, ``B`` or ``tie`` from one brand-blind judgment; ``None`` when the judge fails."""
+    asked = (
+        f"<skill>\n{loop.skill('eval-judge')}\n</skill>\n\n<task>\n{str(case['prompt'])[:TASK_CHARS]}"
+        f"\n</task>\n\n<response_a>\n{first}\n</response_a>\n\n<response_b>\n{second}\n"
+        "</response_b>\n\nReturn only the JSON object."
+    )
+    try:
+        text = _body(complete(asked, model, str(case["ticker"])).text)
+        loaded: object = json.loads(text[text.find("{") : text.rfind("}") + 1])
+    except (llm.LLMError, ValueError):
+        return None
+    winner = cast(dict[str, Any], loaded).get("winner") if isinstance(loaded, dict) else None
+    return winner if winner in {"A", "B", "tie"} else None
+
+
+def _score(tally: Tally, order: str, winner: str) -> None:
+    """``winner`` is candidate, incumbent or tie."""
+    tally.orders[order][{"candidate": 0, "incumbent": 1, "tie": 2}[winner]] += 1
+
+
+def contest(
+    store: KernelStore,
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    incumbent: str,
+    candidate: str,
+    judge: str,
+    complete: Complete,
+) -> Tally:
+    tally = Tally()
+    for case in cases:
+        tally.attempted += 1
+        inc = write(store, case, incumbent, complete)
+        cand = write(store, case, candidate, complete)
+        for side, got in (("incumbent", inc), ("candidate", cand)):
+            spent = tally.spend[side]
+            spent[0], spent[1], spent[2] = (
+                spent[0] + got.calls,
+                spent[1] + got.elapsed_ms,
+                spent[2] + got.cost_usd,
+            )
+        row: dict[str, Any] = {"id": case["id"], "prompt_sha256": case.get("prompt_sha256")}
+        if inc.error or cand.error:
+            tally.incumbent_errors += bool(inc.error)
+            tally.candidate_errors += bool(cand.error)
+            tally.cases.append(row | {"result": "error", "errors": [inc.error, cand.error]})
+            continue
+        if inc.refused and cand.refused:
+            tally.both_refused += 1
+            tally.cases.append(row | {"result": "both_refused"})
+            continue
+        if inc.refused or cand.refused:  # the gate decides: no judge call
+            tally.candidate_refused += cand.refused
+            tally.incumbent_refused += inc.refused
+            winner = "incumbent" if cand.refused else "candidate"
+            for order in ("ab", "ba"):
+                _score(tally, order, winner)
+            tally.judged += 1
+            tally.agreed += 1
+            tally.cases.append(row | {"result": f"gate:{winner}"})
+            continue
+        ab = _judge(case, inc.body, cand.body, judge, complete)  # A = incumbent
+        ba = _judge(case, cand.body, inc.body, judge, complete)  # A = candidate
+        tally.judgments += 2
+        tally.judge_errors += (ab is None) + (ba is None)
+        if ab is None or ba is None:
+            tally.cases.append(row | {"result": "judge_error"})
+            continue
+        mapped = {
+            "ab": {"A": "incumbent", "B": "candidate"}.get(ab, "tie"),
+            "ba": {"A": "candidate", "B": "incumbent"}.get(ba, "tie"),
+        }
+        for order, winner in mapped.items():
+            _score(tally, order, winner)
+        tally.judged += 1
+        tally.agreed += mapped["ab"] == mapped["ba"]
+        tally.cases.append(row | {"result": f"{mapped['ab']}/{mapped['ba']}"})
+    return tally
+
+
+def decide(tally: Tally, *, min_n: int = MIN_N, parity: float = PARITY) -> tuple[str, str, str]:
+    """(recommendation, label, reason). Infrastructure failure never becomes a quality result."""
+    if tally.attempted == 0:
+        return HOLD, "no_cases", "no cases attempted"
+    rate = tally.candidate_errors / tally.attempted
+    if rate >= ERROR_RATE:
+        return HOLD, "candidate_errored", f"candidate transport failed on {rate:.0%} of cases"
+    if tally.judgments and tally.judge_errors / tally.judgments >= ERROR_RATE:
+        return HOLD, "judge_degraded", "the judge failed on most judgments; nothing was measured"
+    n = tally.judged
+    if n < min_n:
+        return HOLD, "insufficient_data", f"only {n} judged case(s); need {min_n}"
+    if tally.candidate_refused / n >= ERROR_RATE:
+        return (
+            KEEP,
+            "gate_refused",
+            f"the gate refused the candidate on {tally.candidate_refused} of {n}",
+        )
+    if any(o[1] > o[0] for o in tally.orders.values()):
+        return KEEP, "incumbent_majority", "a judge order has the incumbent winning more cases"
+    rates = [(o[0] + o[2]) / sum(o) for o in tally.orders.values()]
+    if all(r >= parity for r in rates) and tally.agreed / n >= AGREEMENT:
+        return (
+            SWITCH,
+            "parity",
+            f"parity {min(rates):.0%} in both orders, agreement {tally.agreed / n:.0%}",
+        )
+    return HOLD, "mixed", f"parity {min(rates):.0%}, agreement {tally.agreed / n:.0%}"
+
+
+def run(
+    store: KernelStore,
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    candidate: str,
+    complete: Complete,
+    incumbent: str = llm.MODEL,
+    judge: str = JUDGE_MODEL,
+    min_n: int = MIN_N,
+    parity: float = PARITY,
+) -> list[dict[str, Any]]:
+    """Evaluate each purpose in the case set and record one verdict row per purpose."""
+    out: list[dict[str, Any]] = []
+    for purpose in sorted({str(c["purpose"]) for c in cases}):
+        group = [c for c in cases if c["purpose"] == purpose]
+        started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        tally = contest(
+            store, group, incumbent=incumbent, candidate=candidate, judge=judge, complete=complete
+        )
+        rec, label, reason = decide(tally, min_n=min_n, parity=parity)
+        detail = {
+            "purpose": purpose,
+            "incumbent": incumbent,
+            "candidate": candidate,
+            "judge": judge,
+            "policy": POLICY,
+            "gate": artifacts.GATE_VERSION,
+            "case_set_sha256": _sha("".join(sorted(str(c.get("prompt_sha256")) for c in group))),
+            "recommendation": rec,
+            "label": label,
+            "reason": reason,
+            "min_n": min_n,
+            "parity_threshold": parity,
+            "parity_cases": min(o[0] + o[2] for o in tally.orders.values()),
+        } | {k: v for k, v in vars(tally).items()}
+        own = not store.in_transaction
+        if own:
+            store.begin()
+        run_id = store.insert_one(
+            "runs",
+            {
+                "job": JOB,
+                "started_at": started,
+                "ended_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+                "status": "ok",
+                "reason_code": rec,
+                "detail_json": json.dumps(detail, default=str),
+            },
+        )
+        if own:
+            store.commit()
+        out.append({"run_id": run_id, "purpose": purpose, "recommendation": rec, "reason": reason})
+    return out
+
+
+# --------------------------------------------------------------------------- status
+
+
+def wilson_lower_bound(successes: int, n: int, z: float = 1.96) -> float:
+    if n == 0:
+        return 0.0
+    p = successes / n
+    denom = 1 + z * z / n
+    center = (p + z * z / (2 * n)) / denom
+    return center - z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / denom
+
+
+def status(store: KernelStore) -> list[dict[str, Any]]:
+    """Per (purpose, candidate): the verdict history (newest first) and promotion readiness."""
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for row in reversed(store.runs(JOB)):
+        detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+        if detail.get("incumbent") != llm.MODEL or detail.get("policy") != POLICY:
+            continue  # evidence for another incumbent or policy is not comparable
+        detail["run_id"] = int(row["id"])
+        groups.setdefault((str(detail["purpose"]), str(detail["candidate"])), []).append(detail)
+    out: list[dict[str, Any]] = []
+    for (purpose, candidate), rows in sorted(groups.items()):
+        streak: list[dict[str, Any]] = []
+        for row in rows:
+            if row["recommendation"] == SWITCH:
+                streak.append(row)
+            elif row["label"] not in NEUTRAL:
+                break
+        wins = sum(int(r["parity_cases"]) for r in streak)
+        n = sum(int(r["judged"]) for r in streak)
+        lower = wilson_lower_bound(wins, n)
+        out.append(
+            {
+                "purpose": purpose,
+                "candidate": candidate,
+                "incumbent": llm.MODEL,
+                "verdicts": [(r["run_id"], r["recommendation"], r["label"]) for r in rows[:6]],
+                "switch_streak": len(streak),
+                "pooled_parity_lower_bound": round(lower, 3),
+                "ready": len(streak) >= STREAK and lower >= WILSON_LB,
+            }
+        )
+    return out

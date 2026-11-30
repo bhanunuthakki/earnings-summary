@@ -29,6 +29,8 @@ KINDS = (
     "intent",
     "position",
     "thesis_change",
+    "tenet",  # tenets.py: an investing tenet, current or proposed
+    "prediction",  # predictions.py: a falsifiable prediction judged after its date
     "constraint",  # an affirmed owner limit (legacy owner_profile_facts), shown on /p
 )
 STATUSES = ("open", "resolved", "superseded", "archived")
