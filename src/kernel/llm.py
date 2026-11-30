@@ -1,9 +1,15 @@
-"""The kernel's one LLM transport: the membership ``claude -p`` CLI. No legacy imports.
+"""The kernel's LLM transports: the membership ``claude -p`` CLI, and (for the monthly
+model eval's candidate only) Gemini's REST ``generateContent``. No legacy imports.
 
-The subscription is the only automatic path. ``CLAUDE_API_KEY`` (metered billing) is read
+The subscription is the only automatic path for kernel work. ``CLAUDE_API_KEY`` (metered billing) is read
 only when the caller passes ``allow_api_key=True`` for one run and the subscription reports
 quota exhaustion. ``ANTHROPIC_API_KEY`` and ``ANTHROPIC_AUTH_TOKEN`` are never inherited, so
 an ambient key cannot switch a call to metered billing.
+
+``gemini`` is metered (the owner directed it for the monthly eval candidate, with a per-run
+spend cap). ``GEMINI_API_KEY`` comes from the app env file or the process and is sent only in
+the ``x-goog-api-key`` header: never in a URL, an argument or a log. Its errors carry a reason
+code only (HTTP status or exception class), never response text, so nothing echoes the key.
 """
 
 from __future__ import annotations
@@ -16,9 +22,12 @@ import shutil
 import subprocess
 import tempfile
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
+
+import requests
 
 from kernel.store import KernelStore
 
@@ -35,6 +44,11 @@ DROP_ENV: tuple[str, ...] = (
     "ANTHROPIC_AUTH_TOKEN",
     API_KEY_VAR,
 )
+GEMINI_TRANSPORT = "gemini_api"
+GEMINI_KEY_VAR = "GEMINI_API_KEY"  # pragma: allowlist secret
+GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+GEMINI_USD_PER_MILLION = (3.0, 15.0)  # input, output (thinking tokens are output)
+GEMINI_MAX_OUTPUT = 65_536  # thinking counts here: about 33k on a large prompt at "high"
 _QUOTA = ("usage limit", "limit will reset", "weekly limit", "5-hour limit", "out of extra usage")
 _AUTH = ("authentication", "oauth token", "token has expired", "invalid api key", "/login")
 _AUTH += ("not logged in", "credit balance")
@@ -44,11 +58,24 @@ class LLMError(Exception):
     """A failed call. ``reason`` is a short class name; the prompt and output never appear."""
 
     def __init__(
-        self, reason: str, *, model: str = MODEL, elapsed_ms: int = 0, transport: str = TRANSPORT
+        self,
+        reason: str,
+        *,
+        model: str = MODEL,
+        elapsed_ms: int = 0,
+        transport: str = TRANSPORT,
+        input_tokens: int | None = None,
+        output_tokens: int | None = None,
+        cost_usd: float | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason, self.model, self.elapsed_ms = reason, model, elapsed_ms
         self.transport = transport
+        self.input_tokens, self.output_tokens, self.cost_usd = (
+            input_tokens,
+            output_tokens,
+            cost_usd,
+        )  # a metered call that answered nothing still cost this
 
 
 @dataclass(frozen=True)
@@ -94,7 +121,16 @@ def _env_file() -> Path:
 
 def api_key() -> str | None:
     """``CLAUDE_API_KEY`` from the process, else from the app env file; never logged."""
-    value = os.environ.get(API_KEY_VAR, "").strip()
+    return _secret(API_KEY_VAR)
+
+
+def gemini_key() -> str | None:
+    """``GEMINI_API_KEY`` from the process, else from the app env file; never logged."""
+    return _secret(GEMINI_KEY_VAR)
+
+
+def _secret(name_wanted: str) -> str | None:
+    value = os.environ.get(name_wanted, "").strip()
     if value:
         return value
     try:
@@ -103,7 +139,7 @@ def api_key() -> str | None:
         return None
     for line in lines:
         name, sep, raw = line.strip().removeprefix("export ").partition("=")
-        if sep and name.strip() == API_KEY_VAR:
+        if sep and name.strip() == name_wanted:
             return raw.strip().strip("'\"") or None
     return None
 
@@ -219,6 +255,82 @@ def _run(prompt: str, *, model: str, timeout_s: int, key: str | None) -> Complet
     )
 
 
+def is_gemini(model: str) -> bool:
+    return model.startswith("gemini-")
+
+
+def gemini_cost(input_tokens: int, output_tokens: int) -> float:
+    per_in, per_out = GEMINI_USD_PER_MILLION
+    return round((input_tokens * per_in + output_tokens * per_out) / 1_000_000, 6)
+
+
+def gemini(
+    prompt: str,
+    *,
+    model: str,
+    key: str,
+    post: Callable[..., Any] = requests.post,
+    timeout_s: int = 1200,
+) -> Completion:
+    """One ``generateContent`` call. An empty answer fails as ``empty_answer`` with its cost."""
+    start = time.monotonic()
+    body = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "maxOutputTokens": GEMINI_MAX_OUTPUT,
+            "thinkingConfig": {"thinkingLevel": "high"},
+        },
+    }
+
+    def fail(reason: str, used: tuple[int, int] | None = None) -> LLMError:
+        elapsed = int((time.monotonic() - start) * 1000)
+        cost = gemini_cost(*used) if used else None
+        return LLMError(reason, model=model, elapsed_ms=elapsed, transport=GEMINI_TRANSPORT,
+                        input_tokens=used[0] if used else None,
+                        output_tokens=used[1] if used else None, cost_usd=cost)  # fmt: skip
+
+    try:
+        response = post(
+            GEMINI_URL.format(model=model),
+            headers={"x-goog-api-key": key, "Content-Type": "application/json"},
+            json=body,
+            timeout=timeout_s,
+        )
+    except requests.Timeout:
+        raise fail("timeout") from None
+    except requests.RequestException as error:
+        raise fail(f"transport_{type(error).__name__}") from None
+    status = int(response.status_code)
+    if status != 200:
+        named = {401: "auth", 403: "auth", 429: "quota"}.get(status, f"http_{status}")
+        raise fail(named)
+    try:
+        payload: object = response.json()
+    except ValueError:
+        raise fail("bad_output") from None
+    got = cast(dict[str, Any], payload) if isinstance(payload, dict) else {}
+    usage = cast(dict[str, Any], got.get("usageMetadata") or {})
+    used = (
+        _num(usage.get("promptTokenCount")) or 0,
+        (_num(usage.get("candidatesTokenCount")) or 0)
+        + (_num(usage.get("thoughtsTokenCount")) or 0),
+    )
+    candidates = cast(list[dict[str, Any]], got.get("candidates") or [{}])
+    parts = cast(list[dict[str, Any]], (candidates[0].get("content") or {}).get("parts") or [])
+    text = "".join(str(p.get("text") or "") for p in parts if not p.get("thought")).strip()
+    if not text:
+        raise fail("empty_answer", used)
+    return Completion(
+        text,
+        model,
+        transport=GEMINI_TRANSPORT,
+        elapsed_ms=int((time.monotonic() - start) * 1000),
+        input_tokens=used[0],
+        output_tokens=used[1],
+        cost_usd=gemini_cost(*used),
+    )
+
+
 def record(
     store: KernelStore, outcome: Completion | LLMError, *, ticker: str, purpose: str, prompt: str
 ) -> None:
@@ -230,9 +342,9 @@ def record(
         "model": outcome.model,
         "transport": outcome.transport,
         "elapsed_ms": outcome.elapsed_ms,
-        "input_tokens": outcome.input_tokens if ok else None,
-        "output_tokens": outcome.output_tokens if ok else None,
-        "cost_usd": outcome.cost_usd if ok else None,
+        "input_tokens": outcome.input_tokens,
+        "output_tokens": outcome.output_tokens,
+        "cost_usd": outcome.cost_usd,
         "prompt_sha256": hashlib.sha256(prompt.encode("utf-8")).hexdigest(),
     }
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")

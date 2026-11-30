@@ -3,7 +3,7 @@
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``carry``, ``backup``,
-``restore``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
+``restore``, ``drill``, ``offsite``, ``decrypt``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
 ``predictions``, ``tenets``, ``drafts``, ``eval``; and from ``review``: ``review``.
 """
 
@@ -39,6 +39,7 @@ from kernel import (
     llm,
     loop,
     market,
+    offsite,
     passages,
     portfolio,
     prebrief,
@@ -95,6 +96,12 @@ def _command(argv: list[str] | None) -> int:
     read.add_argument("--period", action="append", help="period end, YYYY-MM-DD")
     read.add_argument("--period-type")
     read.add_argument("--as-of")
+    decide = commands.add_parser("facts", help="owner decisions the resolver honours")
+    decide.add_argument("verb", choices=["override"])
+    decide.add_argument("--db", type=Path, required=True)
+    decide.add_argument("--fact", type=int, required=True, help="the fact id (f:<id>)")
+    decide.add_argument("--action", choices=list(facts.ACTIONS), required=True)
+    decide.add_argument("--reason", required=True, help="the owner's reason, kept on record")
     text = commands.add_parser("passages", help="search or list passages as JSON")
     text.add_argument("--db", type=Path, required=True)
     text.add_argument("--ticker")
@@ -126,11 +133,14 @@ def _command(argv: list[str] | None) -> int:
     fetch = commands.add_parser("acquire", help="fetch one source document and extract it")
     fetch.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
     fetch.add_argument("--ticker", required=True)
-    fetch.add_argument("--period", required=True, help="period end the document is for")
+    fetch.add_argument(
+        "--period", "--period-end", required=True, help="period end the document is for"
+    )
     source = fetch.add_mutually_exclusive_group(required=True)
     source.add_argument("--sec", action="store_true", help="the SEC companyfacts snapshot")
     source.add_argument("--url", help="an issuer document URL")
-    fetch.add_argument("--kind", default="ir_transcript", help="document kind for --url")
+    source.add_argument("--file", type=Path, help="a local issuer document with no URL")
+    fetch.add_argument("--kind", default="ir_transcript", help="document kind for --url/--file")
     fetch.add_argument("--cik", help="SEC CIK; looked up from the ticker when omitted")
     compute = commands.add_parser("calc", help="derive and store a registered formula")
     compute.add_argument("--db", type=Path, required=True)
@@ -147,9 +157,11 @@ def _command(argv: list[str] | None) -> int:
     notes.add_argument("--db", type=Path, required=True)
     verbs = notes.add_subparsers(dest="verb", required=True)
     entry = verbs.add_parser("add", help="add an entry")
-    entry.add_argument("body")
+    entry.add_argument("body", nargs="?", default="")
     entry.add_argument("--kind", default="observation", choices=journal.KINDS)
     entry.add_argument("--ticker")
+    entry.add_argument("--target-weight-pct", type=float, help="kind intent: 0-100")
+    entry.add_argument("--conviction", type=float, help="kind intent: 1-5")
     entry.add_argument("--author", default="owner", choices=("owner", "agent"))
     shown = verbs.add_parser("list", help="list entries as JSON")
     shown.add_argument("--ticker")
@@ -212,16 +224,23 @@ def _command(argv: list[str] | None) -> int:
             "push",
             "pull",
             "assume",
+            "auth",
         ],
     )
-    model.add_argument("--db", type=Path, required=True)
+    model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
     model.add_argument("--ticker", default="", help="the issuer (all verbs but import-all)")
     model.add_argument("--share-with", help="push: the owner's Google account for a new Sheet")
+    model.add_argument(
+        "--overwrite", action="store_true", help="push: replace edits made in the Sheet"
+    )
     model.add_argument(
         "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
     )
     model.add_argument("--preview", action="store_true", help="new/edit: value it without saving")
-    model.add_argument("--path", type=Path, help="export/import: the workbook")
+    model.add_argument("--save", action="store_true", help="assume: save the proposal in --path")
+    model.add_argument(
+        "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
+    )
     model.add_argument("--legacy-db", type=Path, help="legacy: database, read-only")
     model.add_argument("--run-id", type=int, help="legacy: the dcf_runs id")
     model.add_argument(
@@ -287,6 +306,10 @@ def _command(argv: list[str] | None) -> int:
         "or http://127.0.0.1:8000)",
     )
     cycle.add_argument("--no-tracker", action="store_true", help="keep the stored portfolio")
+    cycle.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    cycle.add_argument(
+        "--cma-out", type=Path, help="daily book_cma.json (default: beside the database)"
+    )
     cycle.add_argument(
         "--allow-api-key",
         action="store_true",
@@ -304,7 +327,9 @@ def _command(argv: list[str] | None) -> int:
     feed.add_argument("--loading", type=float, help="factor: the owner's loading, 0 to 1")
     feed.add_argument("--note", help="factor: the owner's reason")
     move_in = commands.add_parser("carry", help="one-time cutover copy from legacy (read-only)")
-    move_in.add_argument("what", choices=["kpis", "ask", "comments", "series", "sweep"])
+    move_in.add_argument(
+        "what", choices=["kpis", "ask", "comments", "series", "sweep", "overrides"]
+    )
     move_in.add_argument("--db", type=Path, required=True)
     move_in.add_argument("--legacy-db", type=Path, required=True, help="read-only")
     move_in.add_argument("--comments-dir", type=Path, help="comments: data/report_comments")
@@ -316,9 +341,22 @@ def _command(argv: list[str] | None) -> int:
     keep = commands.add_parser("backup", help="consistent copy of the database and its blobs")
     keep.add_argument("--db", type=Path, required=True)
     keep.add_argument("--to", type=Path, required=True, help="backup folder")
+    keep.add_argument("--keep", type=int, help="then delete all but the newest N backups")
+    keep.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    drill = commands.add_parser("drill", help="restore the newest backup to scratch and check it")
+    drill.add_argument("--from", dest="source", type=Path, required=True, help="backup folder")
+    drill.add_argument("--scratch", type=Path, required=True, help="folder for the throwaway copy")
+    drill.add_argument("--force", action="store_true", help="run even if a drill is not due")
+    away = commands.add_parser("offsite", help="seal the newest backup and upload it to Drive")
+    away.add_argument("--from", dest="source", type=Path, required=True, help="backup folder")
+    away.add_argument("--keep", type=int, default=30, help="databases kept on Drive")
+    unseal = commands.add_parser("decrypt", help="open a downloaded .gz.enc file or blob folder")
+    unseal.add_argument("--from", dest="source", type=Path, required=True)
+    unseal.add_argument("--to", type=Path, required=True)
     back = commands.add_parser("restore", help="restore a backup to a new database path")
     back.add_argument("--from", dest="source", type=Path, required=True, help="backup .db file")
     back.add_argument("--db", type=Path, required=True, help="new database path")
+    back.add_argument("--owner-to", type=Path, help="also write the thesis and owner files here")
     move = commands.add_parser("migrate", help="back up, then apply schema migrations in order")
     move.add_argument("--db", type=Path, required=True)
     move.add_argument("--backup-to", type=Path, required=True, help="backup folder")
@@ -326,6 +364,8 @@ def _command(argv: list[str] | None) -> int:
     check.add_argument("--db", type=Path, required=True)
     check.add_argument("--since", required=True, help="first period end to check, YYYY-MM-DD")
     check.add_argument("--no-cli", action="store_true", help="skip the claude sign-in check")
+    check.add_argument("--backups", type=Path, help="also fail on a stale backup or drill here")
+    check.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     lens_cli.register(commands)
     review.register(commands)
     args = parser.parse_args(argv)
@@ -336,24 +376,50 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command in {"backup", "migrate"}:
         store = KernelStore.open(args.db, any_version=True)
-        made = protect.backup(store, args.to if args.command == "backup" else args.backup_to)
+        made = protect.backup(
+            store,
+            args.to if args.command == "backup" else args.backup_to,
+            owner_root=args.root if args.command == "backup" else None,
+        )
         store.close()
         if made["integrity"]:
             print(json.dumps(made, indent=2))
             return 1
         if args.command == "migrate":
             made = {"backup": made["backup"], "applied": kernel_store.migrate(args.db)}
+        elif args.keep is not None:
+            made["pruned"] = protect.prune(args.to, args.keep)
         print(json.dumps(made, indent=2))
         return 0
 
+    if args.command == "offsite":
+        sent = offsite.run(args.source, keep=args.keep)
+        print(json.dumps(sent, indent=2))
+        return 0 if sent["ok"] else 1
+
+    if args.command == "decrypt":
+        print(json.dumps(offsite.decrypt_all(args.source, args.to, offsite.key()), indent=2))
+        return 0
+
+    if args.command == "drill":
+        verdict = protect.drill(args.source, args.scratch, force=args.force)
+        print(json.dumps(verdict, indent=2))
+        return 0 if verdict["ok"] else 2 if verdict["status"] == "no_backup" else 1
+
     if args.command == "restore":
-        done = protect.restore(args.source, args.db)
+        done = protect.restore(args.source, args.db, owner_to=args.owner_to)
         print(json.dumps(done, indent=2))
         return 0 if done["ok"] else 1
 
     if args.command == "doctor":
         store = KernelStore.open(args.db)
-        report = protect.doctor(store, since=args.since, cli=not args.no_cli)
+        report = protect.doctor(
+            store,
+            since=args.since,
+            cli=not args.no_cli,
+            backup_folder=args.backups,
+            root=args.root,
+        )
         store.close()
         print(json.dumps(report, indent=2, default=str))
         return 0 if report["ok"] else 1
@@ -361,6 +427,7 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "loop":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
         writer = None if args.no_llm else _llm_writer(store, allow_api_key=args.allow_api_key)
+        grade = None if args.no_llm else _llm_writer(store, purpose="prediction_grade")
         result = loop.run_once(
             store,
             args.db,
@@ -376,6 +443,10 @@ def _command(argv: list[str] | None) -> int:
             else _llm_writer(
                 store, allow_api_key=args.allow_api_key, purpose="transcript_qa_judgment"
             ),
+            risk_source=None if args.no_sec else market.Yahoo(),
+            grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
+            root=args.root,
+            cma_out=args.cma_out or args.db.with_name("book_cma.json"),
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
@@ -424,7 +495,17 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "journal":
         store = KernelStore.open(args.db)
         try:
-            if args.verb == "add":
+            if args.verb == "add" and args.kind == "intent":
+                values = {
+                    "target_weight_pct": args.target_weight_pct,
+                    "conviction": args.conviction,
+                }
+                made_ids = journal.intent(
+                    store, ticker=args.ticker or "", values=values, body=args.body,
+                    author=args.author,
+                )  # fmt: skip
+                print(json.dumps({"ids": made_ids}))
+            elif args.verb == "add":
                 made = journal.add(
                     store, body=args.body, kind=args.kind, ticker=args.ticker, author=args.author
                 )
@@ -582,13 +663,20 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "serve":
         from kernel import reader  # imports the shared UI kit only when serving
 
-        def asker(store: KernelStore, ticker: str, question: str) -> int | None:
+        def asker(
+            store: KernelStore, ticker: str, question: str, conversation: int | None
+        ) -> int | None:
             if loop.protected(dt.datetime.now()):
                 raise ValueError("protected LLM window (03:55-05:05 PT)")
             written = _llm_writer(store, purpose="ask")
             try:
                 got = ask.ask(
-                    store, ticker, question, lambda p: written(p, ticker), model=llm.MODEL
+                    store,
+                    ticker,
+                    question,
+                    lambda p: written(p, ticker or "ask"),
+                    model=llm.MODEL,
+                    conversation_id=conversation,
                 )
             except llm.LLMError as error:  # recorded in runs; the page gets the kind only
                 raise ValueError(f"the LLM call failed ({type(error).__name__})") from None
@@ -596,7 +684,31 @@ def _command(argv: list[str] | None) -> int:
                 raise ValueError(got.body)
             return got.conversation_id
 
-        reader.serve(args.db, root=args.root, since=args.since, port=args.port, asker=asker)
+        def sheets(
+            store: KernelStore, ticker: str, share: str | None, pull: bool, overwrite: bool
+        ) -> Any:
+            try:
+                client = dcf_sheets.drive()
+                if pull:
+                    return dcf_sheets.pull(store, ticker, client, on=dt.date.today().isoformat())
+                return dcf_sheets.push(store, ticker, client, share_with=share, overwrite=overwrite)
+            except dcf.DcfError:
+                raise
+            except Exception as error:  # a Google API failure: the page gets its kind only
+                raise dcf.DcfError(f"Google Sheets failed ({type(error).__name__})") from None
+
+        def assume(store: KernelStore, ticker: str) -> dict[str, Any]:
+            if loop.protected(dt.datetime.now()):
+                raise ValueError("protected LLM window (03:55-05:05 PT)")
+            return dcf_assume.propose(store, ticker, on=dt.date.today().isoformat())
+
+        tools = reader.Tools(
+            ask=asker,
+            push=lambda s, t, share, over: cast(dict[str, Any], sheets(s, t, share, False, over)),
+            pull=lambda s, t: sheets(s, t, None, True, False),
+            assume=assume,
+        )
+        reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
         return 0
 
     if args.command == "thesis":
@@ -613,6 +725,15 @@ def _command(argv: list[str] | None) -> int:
         got = (
             acquire.sec_sync(store, ticker=args.ticker, period_end=args.period, cik=args.cik)
             if args.sec
+            else acquire.local_file(
+                store,
+                ticker=args.ticker,
+                name=args.file.name,
+                content=args.file.read_bytes(),
+                kind=args.kind,
+                period_end=args.period,
+            )
+            if args.file
             else acquire.fetch(
                 store,
                 ticker=args.ticker,
@@ -668,6 +789,16 @@ def _command(argv: list[str] | None) -> int:
         store.close()
         print(json.dumps(asdict(result), indent=2, default=str))
         return 0
+    if args.command == "facts":
+        store = KernelStore.open(args.db)
+        try:
+            print(json.dumps(facts.override(store, args.fact, args.action, args.reason)))
+        except ValueError as error:
+            print(f"kernel: refused: {error}", file=sys.stderr)
+            return 4
+        finally:
+            store.close()
+        return 0
     if args.command == "risk":
         store = KernelStore.open(args.db)
         try:
@@ -682,7 +813,17 @@ def _command(argv: list[str] | None) -> int:
             store.close()
         print(json.dumps(got, indent=2, default=str))
         return 0
+    if args.command == "dcf" and args.verb == "auth":
+        try:  # prints the token's path only, never its contents
+            print(json.dumps({"status": "ok", "token_path": str(dcf_sheets.authorize())}))
+        except dcf.DcfError as error:
+            print(f"kernel: {error}", file=sys.stderr)
+            return 1
+        return 0
     if args.command in {"market", "value", "dcf", "portfolio"}:
+        if args.db is None:
+            print(f"kernel: {args.command} needs --db", file=sys.stderr)
+            return 2
         return _valuation_command(args)
     if args.command == "passages":
         if (args.q is None) == (args.document is None):
@@ -755,6 +896,8 @@ def _carry(store: KernelStore, args: argparse.Namespace) -> object:
         return legacy.copy_series(store, args.legacy_db)
     if args.what == "sweep":
         return legacy.copy_sweep(store, args.legacy_db)
+    if args.what == "overrides":
+        return legacy.copy_fact_overrides(store, args.legacy_db)
     if args.comments_dir is None:
         raise ValueError("comments needs --comments-dir")
     return legacy.copy_comments(store, args.comments_dir, args.legacy_db)
@@ -862,15 +1005,33 @@ def _valuation_command(args: argparse.Namespace) -> int:
         if args.verb in {"push", "pull"}:
             client = dcf_sheets.drive()
             if args.verb == "push":
-                print(
-                    json.dumps(dcf_sheets.push(store, ticker, client, share_with=args.share_with))
+                pushed = dcf_sheets.push(
+                    store, ticker, client, share_with=args.share_with, overwrite=args.overwrite
                 )
+                print(json.dumps(pushed))
                 return 0
             row = dcf_sheets.pull(store, ticker, client, on=day)
             print(json.dumps(dcf.as_dict(row), indent=2, default=str))
             return 0
+        if args.verb == "assume" and args.save:
+            if args.path is None:
+                print("kernel: assume --save needs --path (the reviewed proposal)", file=sys.stderr)
+                return 2
+            proposal: object = json.loads(args.path.read_text(encoding="utf-8"))
+            if not isinstance(proposal, dict):
+                print("kernel: the proposal file holds no JSON object", file=sys.stderr)
+                return 2
+            row = dcf_assume.save(store, ticker, cast(dict[str, Any], proposal), on=day)
+            print(json.dumps(dcf.as_dict(row), indent=2, default=str))
+            return 0
         if args.verb == "assume":
-            print(json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2))
+            if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
+                print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+                return 4
+            shown = json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2)
+            if args.path is not None:
+                args.path.write_text(shown, encoding="utf-8")
+            print(shown)
             return 0
         if args.verb == "legacy":
             run = legacy.legacy_dcf_run(legacy.open_legacy_read_only(args.legacy_db), args.run_id)
@@ -887,7 +1048,8 @@ def _valuation_command(args: argparse.Namespace) -> int:
                 print(
                     json.dumps(
                         {k: got[k] for k in ("scenarios", "levers")}
-                        | {"value": got["outputs"]["value_per_share"]},
+                        | {"value": got["outputs"]["value_per_share"]}
+                        | ({"source": got["source"]} if "source" in got else {}),
                         indent=2,
                     )
                 )

@@ -7,7 +7,15 @@ One run, for every portfolio issuer:
    SEC's acceptance time), ``acquire.sec_sync`` (kernel SEC facts), ``transcripts.sync``
    (the call transcript of each quarter with a release: issuer feed or page, else an
    aggregator page), ``insiders.sync`` (SEC Form 4), ``sweep.score_tone`` (one LLM tone
-   score per new call, with the tone writer) and ``sweep.run`` (disclosure changes).
+   score per call on file not yet scored, with the tone writer) and ``sweep.run`` (disclosure changes).
+   Once a local day each (``daily``): ``risk.sync`` (closes, macro series, ETF P/E; legacy
+   ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
+   as a series and written to ``book_cma.json`` beside the database; legacy
+   ``export_book_cma.py``), ``drafts.sync`` (decision drafts for unexplained tracker
+   fills, then stale kernel drafts expire; legacy morning stage 0c2), ``executions.sync``
+   (each open decision linked to the tracker trades that followed it; legacy stage 0c2 and
+   ``reconcile-recorded-trades``) and ``predictions.judge`` (due predictions; one grade call
+   each outside the protected windows).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -16,13 +24,15 @@ One run, for every portfolio issuer:
    list; a second refusal is recorded, never loosened.
 
 LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``. The schedule
-is ``kernel/schedule/kernel_shadow_loop.task.xml``.
+is ``kernel/schedule/counterread_loop.task.xml`` (every 4 hours from 01:20). Backup, doctor and the restore drill are
+not loop work: ``kernel/schedule/run_kernel_backup.bat`` runs them daily at 02:40.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import os
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from importlib import resources
@@ -37,6 +47,7 @@ from kernel import (
     facts,
     insiders,
     issuers,
+    market,
     passages,
     portfolio,
     roster,
@@ -48,7 +59,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@5"
+PROMPT_VERSION = "kernel-loop-readout@6"  # 6: disclosure changes in the evidence
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -77,6 +88,7 @@ FORMULAS = (
 )
 MAX_PASSAGE_CHARS = 120_000
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
+DAILY = "daily_duties"
 
 
 def protected(now: dt.datetime) -> bool:
@@ -215,6 +227,9 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     claims = commitments.evidence(commitments.judge(store, ticker, period_end))
     if claims:  # absent rather than empty, so an unchanged quarter keeps its input hash
         bundle["claims_due"] = claims
+    changes = sweep.for_period(store, issuer_id, period_end)
+    if changes:  # absent rather than empty, as claims_due
+        bundle["disclosure_changes"] = changes
     return bundle
 
 
@@ -366,8 +381,12 @@ def run_once(
     tracker: str | None = None,
     tone_writer: Writer | None = None,
     root: Path = thesis.DEFAULT_ROOT,
+    risk_source: market.Source | None = None,
+    grade_writer: Callable[[str], str] | None = None,
+    cma_out: Path | None = None,
 ) -> dict[str, Any]:
-    """One loop pass. Each step commits on its own, so a failure keeps earlier work."""
+    """One loop pass. Each step commits on its own, so a failure keeps earlier work. The
+    daily duties run last, so a prediction grade sees this pass's readouts."""
     started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     store.begin()
     run_id = store.insert_one(
@@ -388,42 +407,137 @@ def run_once(
         "prebriefs": [],
         "commitments": [],
     }
+    try:
+        _pass(store, detail, since=since, writer=writer, model=model, now=now, sec=sec,
+              tone_writer=tone_writer, root=root)  # fmt: skip
+        detail["daily"] = daily(
+            store,
+            now=now,
+            tracker=tracker,
+            risk_source=risk_source,
+            grade_writer=grade_writer,
+            cma_out=cma_out,
+        )
+    except BaseException as error:  # never leave the run row at "running"
+        if store.in_transaction:
+            store.rollback()
+        detail["error"] = f"{type(error).__name__}: {str(error)[:200]}"
+        store.begin()
+        store.finish_run(
+            run_id,
+            status="failed",
+            ended_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            detail_json=json.dumps(detail, sort_keys=True, default=str),
+        )
+        store.commit()
+        raise
+    status = (
+        "failed"
+        if any(
+            r["status"] in {"failed", "refused"}
+            for r in detail["readouts"] + detail["prebriefs"] + detail["commitments"]
+        )
+        else "ok"
+    )
+    store.begin()
+    store.finish_run(
+        run_id,
+        status=status,
+        ended_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        detail_json=json.dumps(detail, sort_keys=True, default=str),
+    )
+    store.commit()
+    return {"run_id": run_id, "status": status, **detail}
+
+
+def _failure(store: KernelStore, error: Exception) -> str:
+    if store.in_transaction:
+        store.rollback()
+    return f"failed: {type(error).__name__}: {str(error)[:200]}"
+
+
+def _extracted(store: KernelStore, document_id: int) -> str:
+    """Extract one document; a bad one is recorded and the pass goes on."""
+    try:
+        return extract.document(store, document_id).status
+    except Exception as error:
+        return _failure(store, error)
+
+
+def acquire_issuer(
+    store: KernelStore, ticker: str, *, since: str, today: dt.date
+) -> dict[str, Any]:
+    """One issuer's network steps. They run in autocommit, so no fetch holds the write lock
+    (a filing's documents and each extraction still commit together); a failed step or
+    document is recorded and the rest go on."""
+    out: dict[str, Any] = {}
+
+    def filings() -> list[str]:
+        shown: list[str] = []
+        filed = acquire.sec_filings(store, ticker=ticker, since=since)
+        # segment history wants 8 quarters of instances, more than the readout window
+        filed += acquire.sec_instances(store, ticker=ticker, since=quarter_before(since, 24))
+        for item in filed:
+            said = item.reason or item.status
+            if item.document_id is not None and not item.reused:
+                extracted = _extracted(store, item.document_id)
+                said = extracted if extracted.startswith("failed") else said
+            shown.append(said)
+        return shown
+
+    def companyfacts() -> str | None:
+        got = acquire.sec_sync(store, ticker=ticker, period_end=since)
+        return _extracted(store, got.document_id) if got.document_id else got.reason
+
+    steps: dict[str, Callable[[], Any]] = {
+        "sec": companyfacts,
+        "filings": filings,
+        "transcripts": lambda: [
+            f"{f.period_end}:{f.source}:{f.reason or f.status}"
+            for f in transcripts.sync(store, ticker, since=since, today=today)
+        ],
+        "insiders": lambda: insiders.sync(store, ticker, since=since),
+    }
+    with store.autocommit():
+        for name, step in steps.items():
+            try:
+                out[name] = step()
+            except Exception as error:
+                out[name] = _failure(store, error)
+    return out
+
+
+def _pass(
+    store: KernelStore,
+    detail: dict[str, Any],
+    *,
+    since: str,
+    writer: Writer | None,
+    model: str | None,
+    now: Callable[[], dt.datetime],
+    sec: bool,
+    tone_writer: Writer | None,
+    root: Path,
+) -> None:
     names = covered(store, root)
     if sec:  # network sources: prices and consensus before readouts price their section
-        synced = valuation.sync_market(store, names, now().date())
+        with store.autocommit():
+            synced = valuation.sync_market(store, names, now().date())
         detail["market"] = {s.ticker: s.status for s in synced if s.status != "ok"} or "ok"
     for ticker in names:
         if sec:
-            store.begin()
-            got = acquire.sec_sync(store, ticker=ticker, period_end=since)
-            done = extract.document(store, got.document_id) if got.document_id else None
-            store.commit()
-            detail["sec"][ticker] = done.status if done else got.reason
-            store.begin()
-            filed = acquire.sec_filings(store, ticker=ticker, since=since)
-            for item in filed:
-                if item.document_id is not None and not item.reused:
-                    extract.document(store, item.document_id)
-            store.commit()
-            detail["filings"][ticker] = [item.reason or item.status for item in filed]
-            store.begin()
-            found = transcripts.sync(store, ticker, since=since, today=now().date())
-            detail["transcripts"][ticker] = [
-                f"{f.period_end}:{f.source}:{f.reason or f.status}" for f in found
-            ]
-            detail["insiders"][ticker] = insiders.sync(store, ticker, since=since)
-            store.commit()
+            fetched = acquire_issuer(store, ticker, since=since, today=now().date())
+            for name, said in fetched.items():
+                detail[name][ticker] = said
             if tone_writer is not None and not protected(now()):  # outside a transaction
                 detail["tone"][ticker] = sweep.score_tone(
                     store, ticker, lambda asked, t=ticker, w=tone_writer: w(asked, t)
                 )
-            store.begin()
-            try:
-                detail["sweep"][ticker] = sweep.run(store, ticker)
-                store.commit()
-            except Exception as error:  # a detector fault must not stop the readouts
-                store.rollback()
-                detail["sweep"][ticker] = f"failed: {type(error).__name__}: {str(error)[:200]}"
+            with store.autocommit():  # it may fetch annual reports; its alerts are idempotent
+                try:
+                    detail["sweep"][ticker] = sweep.run(store, ticker, root)
+                except Exception as error:  # a detector fault must not stop the readouts
+                    detail["sweep"][ticker] = _failure(store, error)
         for period_end in due_periods(store, ticker, since):
             if writer is None:
                 continue
@@ -453,23 +567,111 @@ def run_once(
         store.begin()
         detail["sweep"]["book_similarity"] = sweep.similarity(store)
         store.commit()
-    status = (
-        "failed"
-        if any(
-            r["status"] in {"failed", "refused"}
-            for r in detail["readouts"] + detail["prebriefs"] + detail["commitments"]
+
+
+def done_today(store: KernelStore, today: dt.date) -> set[str]:
+    """The daily duties already finished on this local date."""
+    done: set[str] = set()
+    for row in store.runs(DAILY):
+        got = json.loads(row["detail_json"] or "{}")
+        if got.get("date") == today.isoformat():
+            done |= set(got.get("done", []))
+    return done
+
+
+def daily(
+    store: KernelStore,
+    *,
+    now: Callable[[], dt.datetime],
+    tracker: str | None,
+    risk_source: market.Source | None,
+    grade_writer: Callable[[str], str] | None,
+    cma_out: Path | None = None,
+) -> dict[str, Any]:
+    """The duties legacy ran on daily timers, once per local date each. A duty is done when it
+    finishes with what it needs; a failure, an unreachable tracker, or a grade pass with no
+    model (``--no-llm``, or inside a protected window, when only figure predictions are judged
+    in code) leaves it to the next pass. Each pass that runs one is a ``daily_duties`` run."""
+    from kernel import drafts, executions, predictions, risk  # they build on this module
+
+    today = now().date()
+    done = done_today(store, today)
+    results: dict[str, Any] = {}
+    finished: list[str] = []
+
+    def attempt(name: str, call: Callable[[], tuple[Any, bool]]) -> None:
+        try:
+            got, complete = call()
+        except Exception as error:  # one duty's failure must not stop the others
+            if store.in_transaction:
+                store.rollback()
+            results[name] = f"failed: {type(error).__name__}: {str(error)[:200]}"
+            return
+        results[name] = got
+        if complete:
+            finished.append(name)
+
+    def priced() -> tuple[Any, bool]:
+        assert risk_source is not None
+        with store.autocommit():  # it fetches closes and macro series between writes
+            got = risk.sync(store, risk_source, today=today)
+        # done when it stored something or nothing failed; every fetch failing retries next pass
+        return got, got["status"] == "ok" or bool(got.get("rows") or got.get("facts"))
+
+    def exported() -> tuple[Any, bool]:
+        assert cma_out is not None
+        export = portfolio.book_cma(store, on=today.isoformat())
+        if export is None:  # waits for history, not for another pass today
+            return "too little shared daily price history", True
+        portfolio.save_vol(store, export, today.isoformat())
+        partial = cma_out.with_name(cma_out.name + ".partial")
+        partial.write_text(json.dumps(export, indent=2), encoding="utf-8")
+        os.replace(partial, cma_out)
+        return {"written": cma_out.name}, True
+
+    def drafted() -> tuple[Any, bool]:
+        got = drafts.sync(store, tracker, today)
+        return got, got["status"] == "ok"
+
+    def linked() -> tuple[Any, bool]:
+        got = executions.sync(store, tracker, today)
+        return got, got["status"] == "ok"
+
+    def graded() -> tuple[Any, bool]:
+        writer = None if protected(now()) else grade_writer
+        got = predictions.judge(store, today, writer)
+        waiting = any(r.get("reason") == "needs an LLM grade" for r in got)
+        return got, writer is not None or not waiting
+
+    if "risk" not in done and risk_source is not None:
+        attempt("risk", priced)
+    if "book_cma" not in done and cma_out is not None:
+        attempt("book_cma", exported)
+    if "drafts" not in done and tracker is not None:
+        attempt("drafts", drafted)
+    if "executions" not in done and tracker is not None:
+        attempt("executions", linked)
+    if "predictions" not in done:
+        attempt("predictions", graded)
+    if results:
+        stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        store.begin()
+        store.insert_one(
+            "runs",
+            {
+                "job": DAILY,
+                "started_at": stamp,
+                "ended_at": stamp,
+                "status": "ok" if len(finished) == len(results) else "partial",
+                "detail_json": json.dumps(
+                    {"date": today.isoformat(), "done": finished, "results": results},
+                    sort_keys=True,
+                    default=str,
+                ),
+            },
         )
-        else "ok"
-    )
-    store.begin()
-    store.finish_run(
-        run_id,
-        status=status,
-        ended_at=dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
-        detail_json=json.dumps(detail, sort_keys=True, default=str),
-    )
-    store.commit()
-    return {"run_id": run_id, "status": status, **detail}
+        store.commit()
+    return {"done_earlier": sorted(done), **results}
 
 
 def _commitments(
@@ -503,11 +705,10 @@ def prebrief_step(
             # With no quarter yet (a January fiscal year leaves the last quarter before the
             # loop's --since), a year and a month of filings gives both quarter and year-ago.
             since = found[2] if found else (today - dt.timedelta(days=400)).isoformat()
-            store.begin()
-            for item in acquire.sec_filings(store, ticker=ticker, since=since):
-                if item.document_id is not None and not item.reused:
-                    extract.document(store, item.document_id)
-            store.commit()
+            with store.autocommit():
+                for item in acquire.sec_filings(store, ticker=ticker, since=since):
+                    if item.document_id is not None and not item.reused:
+                        _extracted(store, item.document_id)
         return asdict(prebrief.write(store, ticker, writer, as_of=today, model=model))
     except Exception as error:
         if store.in_transaction:

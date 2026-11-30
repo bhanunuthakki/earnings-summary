@@ -2,8 +2,10 @@
 
 Today lists each portfolio issuer with its case and what changed; Company shows the readout
 with every cite linked, the code verdicts and the journal; ``/s/<f|p|d><id>`` is the one
-source panel; ``/b/<sha>`` serves stored bytes. The only writes are journal actions (POST,
-same origin). Ask runs from the CLI (``kernel ask``); its history is listed here.
+source panel; ``/b/<sha>`` serves stored bytes. Writes are owner actions only (POST, same
+origin, loopback): journal, lists, decision drafts, red-team responses, tenets, the DCF
+editor and its workbook (download, upload, Google Sheets push and pull, rebuild, assumption
+pass), and Ask with follow-up turns. Calls outside the database come in as ``Tools``.
 """
 
 from __future__ import annotations
@@ -14,7 +16,11 @@ import mimetypes
 import os
 import re
 import sqlite3
-from collections.abc import Callable, Iterable, Sequence
+import tempfile
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass
+from email.parser import BytesParser
+from email.policy import HTTP
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -23,23 +29,33 @@ from typing import Any, cast
 from urllib.parse import parse_qs, quote, urlsplit
 
 from kernel import (
+    acquire,
     commitments,
     dcf,
+    dcf_assume,
+    dcf_sheets,
+    drafts,
     etf,
+    extract,
     factors,
     facts,
     insiders,
     journal,
+    lenses,
     loop,
     portfolio,
     prebrief,
     review,
     risk,
     roster,
+    segments,
+    sweep,
+    tenets,
     thesis,
     valuation,
 )
-from kernel.store import KernelStore
+from kernel.artifacts import GATE_VERSION
+from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
 from ui.controls import controls_css, controls_js
 from ui.tokens import palette_css
 
@@ -100,6 +116,29 @@ pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(
 .rv-what p { margin: 2px 0 0; color: var(--fg-soft); overflow-wrap: anywhere; }
 .rv-head { display: flex; gap: var(--sp-2); align-items: baseline; flex-wrap: wrap; }
 .rv-only .rv-row:not([data-mark='']) { display: none; }
+.rt-act, .dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
+  margin-top: var(--sp-2); }
+.rt-act input, .dcf-tools input { min-width: 0; max-width: 100%; }
+form.inline { flex-wrap: wrap; max-width: 100%; }
+form.draft-fix > * { min-width: 0; width: 100%; box-sizing: border-box; }
+form.add.tenet { grid-template-columns: 1fr 14rem auto; }
+form.add.ask-more { grid-template-columns: 1fr auto; }
+form.draft-fix { display: grid; gap: var(--sp-1); grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: var(--sp-1); }
+form.draft-fix textarea, form.draft-fix button { grid-column: 1 / -1; font: inherit; }
+.arm { display: inline-flex; gap: var(--sp-1); align-items: center; flex-wrap: wrap; }
+.arm[hidden] { display: none; }
+form.add.anchor-add, form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
+form.add[hidden] { display: none; }
+form.add .intent-fields { display: none; grid-column: 1 / -1; gap: var(--sp-3); flex-wrap: wrap; align-items: center; }
+form.add:has(option[value='intent']:checked) .intent-fields { display: flex; }
+form.add .intent-fields input { width: 6rem; }
+tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
+.anchor-note { font-family: var(--sans); font-size: var(--fs-body); margin: var(--sp-1) 0 var(--sp-2);
+  padding: var(--sp-1) var(--sp-2); border-left: 3px solid var(--accent); background: var(--paper);
+  overflow-wrap: anywhere; }
+li.anchor-li { list-style: none; }
+form.upload input[type=file] { max-width: 100%; }
 @media (max-width: 720px) {
   .rv-row { grid-template-columns: auto minmax(0, 1fr); }
   .rv-pick { grid-column: 2; }
@@ -108,6 +147,9 @@ pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(
   main { padding: var(--sp-3); }
   form.add { grid-template-columns: 1fr 1fr; }
   form.add textarea, form.add button { grid-column: 1 / -1; }
+  form.add:has(.intent-fields) > button { order: 1; }
+  form.add.tenet, form.add.ask-more { grid-template-columns: 1fr; }
+  form.draft-fix { grid-template-columns: 1fr 1fr; }
   .hide-narrow { display: none; }
 }
 """
@@ -188,11 +230,12 @@ def _bold(text: str) -> str:
     return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escape(text))
 
 
-def markdown(body: str) -> str:
-    """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold."""
+def markdown(body: str, notes: Mapping[int, str] | None = None) -> str:
+    """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold.
+    ``notes`` puts HTML (anchored comments) after the element of that source line."""
     html: list[str] = []
     in_list = False
-    for line in body.splitlines():
+    for index, line in enumerate(body.splitlines()):
         stripped = line.strip()
         if stripped.startswith("- ") and not in_list:
             html.append("<ul>")
@@ -202,16 +245,82 @@ def markdown(body: str) -> str:
             in_list = False
         if not stripped:
             continue
+        note = (notes or {}).get(index, "")
         if stripped.startswith("#"):
             level = min(len(stripped) - len(stripped.lstrip("#")) + 1, 4)
             html.append(f"<h{level}>{_cites(stripped.lstrip('# '))}</h{level}>")
         elif stripped.startswith("- "):
             html.append(f"<li>{_cites(stripped[2:])}</li>")
+            note = note and f"<li class='anchor-li'>{note}</li>"
         else:
             html.append(f"<p>{_cites(stripped)}</p>")
+        html.append(note)
     if in_list:
         html.append("</ul>")
     return "".join(html)
+
+
+def plain_lines(body: str) -> list[tuple[str, bool]]:
+    """Each source line as the page shows its text (cites as ``f12``, no ``**``), and
+    whether it is a heading: what ``journal.attach`` matches a quote against."""
+    out: list[tuple[str, bool]] = []
+    for line in body.splitlines():
+        stripped = line.strip()
+        heading = stripped.startswith("#")
+        text = stripped.lstrip("# ") if heading else stripped.removeprefix("- ")
+        text = _CITE.sub(lambda m: m.group(1) + m.group(2), text)
+        out.append((re.sub(r"\*\*(.+?)\*\*", r"\1", text), heading))
+    return out
+
+
+def _note(row: sqlite3.Row, how: str) -> str:
+    placed = {"quote": "", "section": " · re-attached to its section"}.get(how, "")
+    return (
+        f"<aside class='anchor-note' id='c{row['id']}'><span class='k-label'>"
+        f"{escape(str(row['kind']))} · {escape(str(row['created_at'])[:10])}{placed} · "
+        f"<a href='/j#j{row['id']}'>journal</a></span> {escape(str(row['body']))}</aside>"
+    )
+
+
+def anchored_prose(store: KernelStore, artifact: sqlite3.Row) -> str:
+    """A readout or memo with the owner's comments beside their anchors, and a form that
+    takes a comment on selected text. A comment made on an earlier render re-attaches by
+    its quote and context, else to its section; a kernel comment that finds neither is
+    listed below. A carried legacy comment shows only where its quote or section is found."""
+    body = str(artifact["body_md"])
+    issuer = artifact["issuer_id"]
+    lines = plain_lines(body)
+    notes: dict[int, str] = {}
+    lost: list[str] = []
+    for row, at in journal.anchored(store, int(issuer)) if issuer is not None else []:
+        if at.get("artifact_kind") not in (None, artifact["kind"]):
+            continue
+        line, how = journal.attach(lines, at)
+        if line is not None:
+            notes[line] = notes.get(line, "") + _note(row, how)
+        elif at.get("artifact_kind"):
+            quoted = f"<q>{escape(str(at.get('quote') or at.get('section') or ''))}</q> "
+            lost.append(f"<li>{quoted}{_note(row, how)}</li>")
+    form = (
+        f"<form class='add anchor-add' method='post' action='/comment' hidden>"
+        f"<input type='hidden' name='artifact_id' value='{artifact['id']}'>"
+        "<input type='hidden' name='quote'><input type='hidden' name='before'>"
+        "<input type='hidden' name='after'><input type='hidden' name='section'>"
+        "<input type='hidden' name='next'>"
+        "<p class='k-label'>Comment on <q class='anchor-quote'></q></p>"
+        "<textarea name='body' rows='2' required aria-label='Comment'></textarea>"
+        "<div><button class='k-btn k-btn-primary k-btn-sm'>Save comment</button> "
+        "<button type='button' class='k-btn k-btn-quiet k-btn-sm' "
+        "onclick='this.form.hidden = true'>Cancel</button></div></form>"
+    )
+    missing = (
+        _section("Comments whose passage changed", f"<ul>{''.join(lost)}</ul>") if lost else ""
+    )
+    return (
+        f"<div class='prose' data-anchor-artifact='{artifact['id']}'>{markdown(body, notes)}</div>"
+        f"<p class='k-label'>Select text above to comment on it.</p>{form}{missing}"
+        f"<script>{_ANCHOR_JS}</script>"
+    )
 
 
 def _number(value: float | None, unit: str | None) -> str:
@@ -270,19 +379,49 @@ def split_adjusted(row: sqlite3.Row) -> bool:
 
 
 def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
-    """Open disclosure changes (``sweep.run``), each with its source and a dismiss button."""
-    if not rows:
+    """Open disclosure changes (``sweep.run``) by name and quarter, newest first: the five
+    that matter most shown, the rest behind a fold, each kind defined on hover and below."""
+    groups = sweep.grouped(rows)
+    if not groups:
         return _empty("No open disclosure change.")
-    return _table(
-        ["Ticker", "Change", "What", ""],
-        [
-            f"<tr><td class='mono'>{escape(str(r['ticker'] or ''))}</td>"
-            f"<td>{escape(str(r['kind']).split(':', 1)[-1].replace('_', ' '))}</td>"
-            f"<td class='wrap'>{_cites(str(r['body']))}</td><td><form method='post' action='/alert/{r['id']}/dismiss'>"
+
+    def line(r: sqlite3.Row) -> str:
+        kind = str(r["kind"])
+        return (
+            f"<tr><td><span title='{escape(sweep.definition(kind))}'>"
+            f"{escape(sweep.label(kind))}</span></td>"
+            f"<td class='wrap'>{_cites(sweep.plain(str(r['body'])))}</td><td>"
+            f"<form method='post' action='/alert/{r['id']}/dismiss'>"
             f"<input type='hidden' name='next' value='{escape(back)}'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>dismiss</button></form></td></tr>"
-            for r in rows
-        ],
+        )
+
+    out: list[str] = []
+    kinds: set[str] = set()
+    head = ["Change", "What", ""]
+    for ticker, end, ranked in groups:
+        kinds |= {str(r["kind"]) for r in ranked}
+        top, rest = ranked[: sweep.VIEW_CAP], ranked[sweep.VIEW_CAP :]
+        out.append(
+            f"<h3 class='k-label'><a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a>"
+            f" · quarter ending {escape(end)}</h3>" + _table(head, [line(r) for r in top])
+        )
+        if rest:
+            out.append(
+                f"<details><summary class='k-label'>{len(rest)} more</summary>"
+                + _table(head, [line(r) for r in rest])
+                + "</details>"
+            )
+    meanings = "".join(
+        f"<dt>{escape(sweep.label(k))}</dt><dd>{escape(sweep.definition(k))}</dd>"
+        for k in sorted(kinds)
+        if sweep.definition(k)
+    )
+    return "".join(out) + (
+        "<details><summary class='k-label'>What these measure</summary>"
+        f"<dl class='kv'>{meanings}</dl></details>"
+        if meanings
+        else ""
     )
 
 
@@ -317,6 +456,62 @@ def _factors(store: KernelStore, ticker: str) -> str:
         )
     ]
     return _table(["Factor", "Loading", "By"], rows) if rows else _empty("No factor loadings.")
+
+
+_SEGMENT_NOTES = {"derived": "d", "restated": "r", "earlier basis": "e"}
+_SEGMENT_TITLES = {
+    ("segment", segments.REVENUE): "Revenue by segment",
+    ("segment", segments.OPERATING): "Operating income by segment",
+    ("product", segments.REVENUE): "Revenue by product or service",
+    ("geography", segments.REVENUE): "Revenue by geography",
+}
+
+
+def _segment_cell(cell: segments.Cell) -> str:
+    note = cell.note or ""
+    mark = _SEGMENT_NOTES.get(note, "n" if note.startswith("as ") else "")
+    tip = f" title='{escape(note)}'" if note else ""
+    if cell.value is None:
+        return f"<td class='num k-label'{tip}>unavailable</td>"
+    shown = escape(_number(cell.value, None))
+    if cell.cite:
+        shown = f"<a href='/s/f{escape(cell.cite.strip('[]').partition(':')[2])}'>{shown}</a>"
+    return f"<td class='num'{tip}>{shown}{f'<sup>{mark}</sup>' if mark else ''}</td>"
+
+
+def _segment_history(store: KernelStore, ticker: str) -> str:
+    """Quarterly segment tables: each value links to its fact; breaks mark their quarter."""
+    out: list[str] = []
+    for table in segments.history(store, ticker):
+        if len(table.rows) < 2:
+            continue
+        heads = [
+            f"{end[:7]} {kind}{' · break' if end in table.breaks else ''}"
+            for end, kind in table.periods
+        ]
+        rows = [
+            f"<tr><td>{escape(name)}</td>{''.join(_segment_cell(c) for c in cells)}</tr>"
+            for name, cells in table.rows
+        ]
+        notes = [
+            f"<li>{escape(end[:10])} {escape(str(b.get('kind')))}: "
+            f"{escape(', '.join(b.get('before') or []) or 'none')} → "
+            f"{escape(', '.join(b.get('after') or []) or 'none')} {_cites(str(b.get('cite') or ''))}</li>"
+            for end, b in sorted(table.breaks.items())
+        ]
+        title = _SEGMENT_TITLES.get((table.axis, table.metric), f"{table.metric} by {table.axis}")
+        out.append(
+            f"<p class='k-label'>{escape(title)} · {escape(table.currency or 'currency unknown')}</p>"
+            + _table(["Member", *heads], rows)
+            + (f"<ul>{''.join(notes)}</ul>" if notes else "")
+        )
+    if not out:
+        return _empty("No segment figures in the filings read so far.")
+    legend = (
+        "d derived from year-to-date figures · r restated by a later filing · "
+        "e an earlier basis the latest filing recast · n shown under its earlier name"
+    )
+    return "".join(out) + f"<p class='k-label'>{escape(legend)}</p>"
 
 
 def _book_factors(store: KernelStore) -> str:
@@ -412,10 +607,11 @@ def today(store: KernelStore, since: str, root: Path) -> str:
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
         + dropped_html
+        + _section(f"Decision drafts ({len(_draft_groups(store)[0])})", _drafts(store))
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Restatements", restated_html)
-        + _section("Disclosure changes", _alerts(store.alerts(limit=30), "/"))
+        + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
         + _section("Evaluation list", _owner_list(store, "evaluation", root))
         + _section("Watchlist", _owner_list(store, "watchlist", root))
         + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
@@ -518,7 +714,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         body += (
             f"<p class='k-label'>Readout · {escape(str(readout['period_end'])[:10])} · "
             f"{escape(str(readout['verification']))} · {escape(str(readout['model'] or ''))}</p>"
-            f"<div class='prose'>{markdown(str(readout['body_md']))}</div>"
+            + anchored_prose(store, readout)
         )
     else:
         body += _empty("No readout yet.")
@@ -557,9 +753,12 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     here = f"/c/{quote(ticker)}"
     body += _section("Insider trades", _insiders(store, ticker))
     body += _section("Business factors", _factors(store, ticker))
+    body += _section("Segment history", _segment_history(store, ticker))
     body += _section(
-        "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=20), here)
+        "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=10_000), here)
     )
+    body += _fact_decisions(store, issuer_id)
+    body += _section("Add an issuer document", _upload_form(ticker))
     body += _section("Valuation", _stored_valuation(store, issuer_id))
     body += _section("DCF", dcf_panel(store, ticker))
     body += _section("Journal", _journal_list(store.journal(issuer_id=issuer_id), here))
@@ -573,11 +772,7 @@ def artifact_page(store: KernelStore, artifact_id: int) -> str:
     if row is None:
         raise NotFoundError(str(artifact_id))
     title = f"{row['ticker'] or ''} {row['kind']} {str(row['period_end'])[:10]}"
-    return _page(
-        title,
-        _mast(title, str(row["verification"]))
-        + f"<div class='prose'>{markdown(str(row['body_md']))}</div>",
-    )
+    return _page(title, _mast(title, str(row["verification"])) + anchored_prose(store, row))
 
 
 def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
@@ -594,9 +789,15 @@ def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
         f"<dt>Period</dt><dd class='mono'>{escape(str(doc['period_end'] or '—'))}</dd>"
         f"<dt>Filed</dt><dd class='mono'>{escape(str(doc['filed_at'] or doc['fetched_at'] or '—'))}</dd>"
         f"<dt>Accession</dt><dd class='mono'>{escape(str(doc['accession'] or '—'))}</dd>"
-        f"<dt>Source</dt><dd><a href='{escape(str(doc['url'] or ''))}' rel='noreferrer'>"
-        f"{escape(str(doc['url'] or '—'))}</a></dd></dl><p>{link}</p>"
+        f"<dt>Source</dt><dd>{_source_link(str(doc['url'] or ''))}</dd></dl><p>{link}</p>"
     )
+
+
+def _source_link(url: str) -> str:
+    """A web source links out; a local file's locator (``file:<name>#sha256=``) is text."""
+    if url.startswith(("https://", "http://")):
+        return f"<a href='{escape(url)}' rel='noreferrer'>{escape(url)}</a>"
+    return f"<span class='mono wrap'>{escape(url or '—')}</span>"
 
 
 def _locator(locator: dict[str, Any]) -> str:
@@ -708,7 +909,11 @@ def source(store: KernelStore, token: str) -> str:
         store, ticker, [str(fact["metric_key"])], periods=[str(fact["period_end"])]
     )
     winner = next(
-        (f for f in resolved.facts if ident in {f.fact_id, *(a.fact_id for a in f.alternates)}),
+        (
+            f
+            for f in resolved.facts
+            if ident in {f.fact_id, *f.rejected, *(a.fact_id for a in f.alternates)}
+        ),
         None,
     )
     agreement = ""
@@ -724,7 +929,8 @@ def source(store: KernelStore, token: str) -> str:
         )
         agreement = (
             f"<dt>Resolver</dt><dd>{chosen} wins · {escape(str(winner.agreement))}"
-            f"{' · alternates ' + alternates if alternates else ''}</dd>"
+            f"{' · alternates ' + alternates if alternates else ''}"
+            f"{' · ' + escape(winner.override) if winner.override else ''}</dd>"
         )
     inputs = json.loads(fact["inputs_json"] or "{}")
     formula = ""
@@ -758,6 +964,7 @@ def source(store: KernelStore, token: str) -> str:
         f"<dt>Captured</dt><dd class='mono'>{escape(str(fact['captured_at'] or 'unknown'))}</dd>"
         f"{agreement}{formula}</dl>"
     )
+    body += _section("Owner decision", _fact_decision(store, fact))
     if fact["excerpt"]:
         body += _section("Excerpt", f"<pre class='passage'>{escape(str(fact['excerpt']))}</pre>")
     locator = json.loads(fact["locator_json"] or "{}")
@@ -772,6 +979,119 @@ def source(store: KernelStore, token: str) -> str:
     return _page(token, body)
 
 
+def _fact_decision(store: KernelStore, fact: sqlite3.Row) -> str:
+    """The owner's pick or reject on this fact, with its reason, and the form to change it.
+    Carried legacy overrides for the same metric and period are listed as records."""
+    ident = int(fact["id"])
+    picked, rejected = facts.owner_decisions(store, int(fact["issuer_id"]))
+    note = picked.get(ident) or rejected.get(ident)
+    state = (
+        f"<p><span class='k-pill k-pill-warn'>{'picked' if ident in picked else 'rejected'}"
+        f"</span> {escape(str(note))}</p>"
+        if note
+        else "<p class='k-empty'>No owner decision: the resolver policy chooses.</p>"
+    )
+    legacy = [
+        row
+        for row in store.fact_decisions(int(fact["issuer_id"]))
+        if str(row["action"]).startswith("legacy_")
+        and str(row["period_end"] or "")[:10] == str(fact["period_end"])[:10]
+        and row["metric_key"] in (None, fact["metric_key"])
+    ]
+    carried = "".join(
+        f"<p class='k-label'>Carried legacy override fd:{row['id']} · "
+        f"{escape(str(row['action']))} · {escape(str(row['status']))} · "
+        f"{escape(str(row['rationale'] or ''))}</p>"
+        for row in legacy
+    )
+    clear = (
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='clear'>"
+        "Clear the decision</button>"
+        if note
+        else ""
+    )
+    return (
+        state
+        + carried
+        + f"<form class='add fact-decide' method='post' action='/fact/{ident}/override'>"
+        "<textarea name='reason' rows='2' required aria-label='Reason' "
+        "placeholder='Why (kept on record)'></textarea><div>"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='pick'>"
+        "Pick this fact</button> "
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='reject'>"
+        f"Reject this fact</button> {clear}</div>"
+        "<p class='k-label'>A pick wins its metric and period for every reader; a reject "
+        "never competes. The fact itself is never changed.</p></form>"
+    )
+
+
+def _fact_decisions(store: KernelStore, issuer_id: int) -> str:
+    """The issuer's owner fact decisions (kernel picks and rejects, carried legacy rows)."""
+    rows = [r for r in store.fact_decisions(issuer_id) if r["action"] != "admit"]
+    if not rows:
+        return ""
+    cells: list[str] = []
+    for row in reversed(rows):
+        loaded: object = json.loads(row["payload_json"] or "{}")
+        target = cast(dict[str, Any], loaded).get("fact_id") if isinstance(loaded, dict) else None
+        link = f"<a href='/s/f{target}'>f{target}</a>" if isinstance(target, int) else "—"
+        cells.append(
+            f"<tr><td>{escape(str(row['action']))}</td><td>{link}</td>"
+            f"<td class='mono'>{escape(str(row['metric_key'] or '—'))} "
+            f"{escape(str(row['period_end'] or '')[:10])}</td>"
+            f"<td>{escape(str(row['rationale'] or ''))}</td><td>{_pill(row['status'])}</td>"
+            f"<td class='mono'>{escape(str(row['decided_at'] or '')[:10])}</td></tr>"
+        )
+    return _section(
+        f"Owner fact decisions ({len(rows)})",
+        _table(["Action", "Fact", "Metric", "Reason", "Status", "Decided"], cells),
+    )
+
+
+def _upload_form(ticker: str) -> str:
+    kinds = "".join(
+        f"<option value='{k}'>{escape(k.removeprefix('ir_').replace('_', ' '))}</option>"
+        for k in acquire.UPLOAD_KINDS
+    )
+    return (
+        f"<form class='inline upload' method='post' action='/c/{quote(ticker)}/upload' "
+        "enctype='multipart/form-data'>"
+        "<input type='file' name='document' required aria-label='Issuer document'>"
+        f"<select name='kind' aria-label='Document kind'>{kinds}</select>"
+        "<input type='date' name='period_end' required aria-label='Period end'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Add the document</button></form>"
+        "<p class='k-label'>For an issuer document with no fetchable link. It is stored by "
+        "its hash and extracted like a fetched one.</p>"
+    )
+
+
+def upload_document(
+    store: KernelStore, ticker: str, form: Mapping[str, str], upload: tuple[str, bytes] | None
+) -> int:
+    """Store and extract one uploaded issuer document; returns its document id."""
+    kind = form.get("kind", "")
+    period = form.get("period_end", "")
+    if upload is None or not upload[1]:
+        raise ValueError("choose the document first")
+    if kind not in acquire.UPLOAD_KINDS:
+        raise ValueError(f"unknown document kind {kind!r}")
+    try:
+        dt.date.fromisoformat(period)
+    except ValueError:
+        raise ValueError("give the period end as YYYY-MM-DD") from None
+    if store.issuer_id(ticker) is None:
+        raise ValueError(f"unknown issuer {ticker}")
+    store.begin()
+    got = acquire.local_file(
+        store, ticker=ticker, name=upload[0], content=upload[1], kind=kind, period_end=period
+    )
+    if got.document_id is None:
+        raise ValueError(f"not stored: {got.reason}")
+    extract.document(store, got.document_id)
+    store.commit()
+    return got.document_id
+
+
 _DECISION_FIELDS = (
     ("recommendation_kind", ""),
     ("recommendation_value", ""),
@@ -783,17 +1103,68 @@ _DECISION_FIELDS = (
 )
 
 
+_INTENT_FIELDS = (("intent_kind", ""), ("intent_value", ""))
+
+
 def _decision(row: sqlite3.Row) -> str:
-    """A decision's structured fields; legacy kept the call there, not in the note."""
-    if row["kind"] != "decision" or not row["detail_json"]:
+    """A decision's or sizing intent's structured fields; legacy kept the call there, not in
+    the note. A decision checkpoint names how many records it made."""
+    fields = {"decision": _DECISION_FIELDS, "intent": _INTENT_FIELDS}.get(str(row["kind"]))
+    if fields is None or not row["detail_json"]:
         return ""
     detail = json.loads(str(row["detail_json"]))
     parts = [
         f"{label}{f'{v:.3g}' if isinstance(v := detail[k], float) else v}"
-        for k, label in _DECISION_FIELDS
+        for k, label in fields
         if detail.get(k) not in (None, "")
     ]
+    made = cast(dict[str, list[object]], detail.get("journal_ids") or {})
+    if "checkpoint" in detail:
+        parts.append(
+            "checkpoint: "
+            + ", ".join(f"{len(v)} {k.replace('_', ' ')}" for k, v in sorted(made.items()))
+        )
     return f"<br><small>{escape(' · '.join(parts))}</small>" if parts else ""
+
+
+def _red_team(row: sqlite3.Row, back: str) -> str:
+    """Legacy forced response on an open red-team item: refute (with a reason), accept or
+    defer (once). Shown in the entry cell, so it stays on a narrow screen."""
+    detail = json.loads(str(row["detail_json"] or "{}"))
+    if row["kind"] != "question" or detail.get("source") != "red_team":
+        return ""
+    said = " · ".join(
+        str(detail[k])
+        for k in ("lens", "severity", "title")
+        if detail.get(k) not in (None, "", "red_team")
+    )
+    head = f"<br><small class='k-label'>red team · {escape(said)}</small>" if said else ""
+    if detail.get("attack"):
+        head += f"<br><small>Attack: {escape(str(detail['attack']))}</small>"
+    if detail.get("response"):
+        note = f": {detail['response_note']}" if detail.get("response_note") else ""
+        return head + f"<br><small>You answered {escape(str(detail['response']) + note)}</small>"
+    if row["status"] != "open":
+        return head
+    hidden = f"<input type='hidden' name='next' value='{escape(back)}'>"
+    act = f"/rt/{row['id']}"
+    defer = (
+        "<span class='k-label'>deferred once: refute or accept now</span>"
+        if detail.get("defer_count", 0) >= 1
+        else f"<form class='inline' method='post' action='{act}'>{hidden}"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='defer'>Defer</button></form>"
+    )
+    return (
+        head
+        + "<div class='rt-act'>"
+        + f"<form class='inline' method='post' action='{act}'>{hidden}"
+        "<input name='note' required placeholder='Your reason' aria-label='Reason to refute'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='refute'>Refute</button></form>"
+        f"<form class='inline' method='post' action='{act}'>{hidden}"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='accept'>Accept</button></form>"
+        + defer
+        + "</div>"
+    )
 
 
 def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
@@ -813,8 +1184,9 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
             else ""
         )
         out.append(
-            f"<tr><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
-            f"<td>{escape(str(row['body']))}{_decision(row)}<br><small class='k-label'>{escape(str(row['author']))} · "
+            f"<tr id='j{row['id']}'><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
+            f"<td>{escape(str(row['body']))}{_decision(row)}{_red_team(row, back)}"
+            f"<br><small class='k-label'>{escape(str(row['author']))} · "
             f"{escape(str(row['created_at'])[:10])} · {escape(str(row['status']))}</small></td>"
             f"<td class='hide-narrow'>{actions}</td></tr>"
         )
@@ -860,8 +1232,210 @@ def journal_page(store: KernelStore) -> str:
     return _page(
         "Journal",
         _mast("Journal", f"{len(rows)} entries")
+        + _section("Tenets", _tenets(store))
         + _section("Add", _journal_form(None, "/j"))
         + _journal_list(rows, "/j"),
+    )
+
+
+def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
+    """A form that asks again in the page before it posts (browser dialogs are not shown in
+    every browser). The first press shows ``warning``; the second press posts."""
+    return (
+        f"<form class='inline' method='post' action='{escape(action)}' onsubmit=\"if "
+        "(this.dataset.armed) return true; this.dataset.armed = '1'; "
+        "this.querySelector('.arm').hidden = false; return false;\">"
+        f"{hidden}<button class='k-btn k-btn-quiet k-btn-sm'>{escape(button)}</button>"
+        f"<span class='arm k-label' role='alert' hidden>{escape(warning)} Press "
+        f"{escape(button)} again to confirm. <button type='button' class='k-chip k-chip-btn' "
+        'onclick="delete this.form.dataset.armed; this.parentElement.hidden = true;">'
+        "Cancel</button></span></form>"
+    )
+
+
+def _draft_groups(store: KernelStore) -> tuple[list[list[sqlite3.Row]], int]:
+    """Waiting kernel drafts by tracker fill group (a draft with no group stands alone), and
+    how many drafts copied from legacy wait on ``/review`` instead."""
+    groups: dict[str, list[sqlite3.Row]] = {}
+    legacy = 0
+    for row in sorted(drafts.pending(store), key=lambda r: int(r["id"])):
+        if row["legacy_ref"] is not None:
+            legacy += 1
+            continue
+        group = json.loads(str(row["detail_json"] or "{}")).get("group")
+        groups.setdefault(str(group or f"draft:{row['id']}"), []).append(row)
+    return list(groups.values()), legacy
+
+
+def _drafts(store: KernelStore) -> str:
+    """Legacy decision-draft actions: confirm a fill group as one decision, correct it, or
+    dismiss it. Only confirm and correct make a decision."""
+    groups, legacy = _draft_groups(store)
+    hidden = "<input type='hidden' name='next' value='/'>"
+    rows: list[str] = []
+    for group in groups:
+        first = group[0]
+        detail = json.loads(str(first["detail_json"] or "{}"))
+        amounts = [
+            float(d["amount_usd"])
+            for d in (json.loads(str(r["detail_json"] or "{}")) for r in group)
+            if d.get("amount_usd") is not None
+        ]
+        amount = f"${sum(amounts):,.0f}" if amounts else ""
+        asks = cast(list[object], detail.get("ambiguity") or [])
+        notes = " · ".join(
+            x
+            for x in (
+                f"{len(group)} fills" if len(group) > 1 else "",
+                f"from {detail.get('source')}" if detail.get("source") else "",
+                "unclear: " + "; ".join(map(str, asks)) if asks else "",
+            )
+            if x
+        )
+        act = f"/draft/{first['id']}"
+        actions = "".join(
+            f"<option{' selected' if a == detail.get('action') else ''}>{a}</option>"
+            for a in drafts.ACTIONS
+        )
+        correct = (
+            f"<details><summary class='k-label'>correct</summary><form class='draft-fix' "
+            f"method='post' action='{act}/correct'>{hidden}"
+            + _field("ticker", "Ticker", detail.get("ticker") or first["ticker"])
+            + f"<select name='action' aria-label='Action'>{actions}</select>"
+            + _field("amount_usd", "Amount USD", sum(amounts) if amounts else None)
+            + _field("amount_pct", "Amount % of book", detail.get("amount_pct"))
+            + "<textarea name='rationale' aria-label='Rationale' placeholder='Rationale'>"
+            + escape(str(detail.get("rationale") or ""))
+            + "</textarea><button class='k-btn k-btn-quiet k-btn-sm'>Save the corrected "
+            "decision</button></form></details>"
+        )
+        rows.append(
+            f"<tr><td class='mono'>{escape(str(detail.get('ticker') or first['ticker'] or '—'))}</td>"
+            f"<td>{escape(str(detail.get('action') or '—'))} <span class='num mono'>{amount}</span></td>"
+            f"<td>{escape(str(first['body']))}<br><small class='k-label'>"
+            f"{escape(str(detail.get('made_at') or str(first['created_at'])[:10]))}"
+            f"{' · ' + escape(notes) if notes else ''}</small>"
+            f"<div class='rt-act'><form class='inline' method='post' action='{act}/confirm'>{hidden}"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Confirm</button></form>"
+            + _armed(
+                f"{act}/dismiss",
+                "Dismiss",
+                "It is archived and makes no decision.",
+                hidden,
+            )
+            + f"</div>{correct}</td></tr>"
+        )
+    waiting = (
+        f"<p class='k-label'>{legacy} drafts copied from legacy wait on "
+        "<a href='/review'>Review</a>.</p>"
+        if legacy
+        else ""
+    )
+    shown = (
+        _table(["Ticker", "Call", "Draft"], rows) if rows else _empty("No decision draft waits.")
+    )
+    return shown + waiting
+
+
+def _field(name: str, label: str, value: object) -> str:
+    shown = "" if value is None else str(value)
+    return (
+        f"<input name='{name}' aria-label='{escape(label)}' placeholder='{escape(label)}' "
+        f"value='{escape(shown)}'>"
+    )
+
+
+def draft_action(store: KernelStore, draft_id: int, action: str, form: dict[str, str]) -> int:
+    """Confirm, correct or dismiss the fill group whose first draft is ``draft_id``."""
+    group = next((g for g in _draft_groups(store)[0] if int(g[0]["id"]) == draft_id), None)
+    if group is None:
+        raise ValueError(f"no draft awaiting confirmation with id {draft_id}")
+    ids = [int(r["id"]) for r in group]
+    if action == "dismiss":
+        store.begin()
+        for one in ids:
+            drafts.dismiss(store, one)
+        store.commit()
+        return draft_id
+    changes: dict[str, Any] = {}
+    if action == "correct":
+        detail = json.loads(str(group[0]["detail_json"] or "{}"))
+        if len(ids) > 1:
+            totals = [json.loads(str(r["detail_json"] or "{}")).get("amount_usd") for r in group]
+            detail["amount_usd"] = sum(float(t) for t in totals if t is not None)
+        for key in drafts.FIELDS:
+            if key not in form:
+                continue
+            text = form[key].strip()
+            value: object = text or None
+            if key in {"amount_usd", "amount_pct"} and text:
+                try:
+                    value = float(text.replace(",", "").lstrip("$"))
+                except ValueError:
+                    raise ValueError(f"{key} must be a number") from None
+            if key == "ticker" and text:
+                value = text.upper()
+            old = detail.get(key)  # a ticker shown from the row but not in the draft is new
+            if value != old and not (isinstance(old, (int, float)) and value == float(old)):
+                changes[key] = value
+    elif action != "confirm":
+        raise ValueError(f"unknown draft action {action!r}")
+    return drafts.confirm(store, ids[0], changes or None, siblings=ids[1:])
+
+
+def _tenets(store: KernelStore) -> str:
+    """Legacy Worldview: add a tenet, approve or reject a distilled one, revert a current one."""
+    back = "<input type='hidden' name='next' value='/j'>"
+
+    def card(row: sqlite3.Row, controls: str) -> str:
+        detail = json.loads(str(row["detail_json"] or "{}"))
+        sources = cast(list[object], detail.get("sources") or [])
+        meta = f"{detail.get('scope')} · {'you' if row['author'] == 'owner' else 'distilled'}"
+        meta += f" · from {len(sources)} notes" if sources else ""
+        return (
+            f"<tr><td>{escape(str(row['body']))}<br><small class='k-label'>{escape(meta)} · "
+            f"{escape(str(row['created_at'])[:10])}</small></td><td>{controls}</td></tr>"
+        )
+
+    proposed = [
+        card(
+            r,
+            f"<form class='inline' method='post' action='/tenet/{r['id']}/approve'>{back}"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Approve</button></form>"
+            + _armed(f"/tenet/{r['id']}/reject", "Reject", "It is retired, not adopted.", back),
+        )
+        for r in tenets.rows(store, "proposed")
+    ]
+    current = [
+        card(
+            r,
+            _armed(
+                f"/tenet/{r['id']}/revert",
+                "Revert",
+                "The tenet it replaced is current again; with none, it is retired.",
+                back,
+            ),
+        )
+        for r in tenets.rows(store, "current")
+    ]
+    add = (
+        "<form class='add tenet' method='post' action='/tenet'>"
+        "<textarea name='body' required aria-label='Tenet' placeholder='A belief about how you "
+        "invest'></textarea><input name='scope' aria-label='Topic' placeholder='Topic (optional; "
+        f"reuse one to revise)'>{back}<button class='k-btn k-btn-quiet'>Add tenet</button></form>"
+    )
+    return (
+        "<p class='k-label'>Current tenets go into Ask and the lenses as soft priors, never "
+        "as rules.</p>"
+        + (
+            _section("Proposed: approve to adopt", _table(["Tenet", ""], proposed))
+            if proposed
+            else ""
+        )
+        + _section(
+            "Current", _table(["Tenet", ""], current) if current else _empty("No current tenet.")
+        )
+        + add
     )
 
 
@@ -991,6 +1565,263 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         + implied
         + shown
         + editor
+        + _dcf_tools(store, ticker, row, str(detail.get("engine")))
+    )
+
+
+def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -> str:
+    """Legacy's workbook actions: download, upload an edited copy, push to and pull from the
+    Google Sheet, rebuild after a print and the assumption pass (both shown for review)."""
+    base = f"/dcf/{quote(ticker)}"
+    download = (
+        f"<a class='k-btn k-btn-quiet k-btn-sm' href='{base}/workbook' download>"
+        "Download workbook</a>"
+    )
+    if engine == "legacy_value":
+        return (
+            f"<div class='dcf-tools'>{download}<span class='k-label'>A carried legacy value: "
+            "no model to edit, upload or rebuild.</span></div>"
+        )
+    upload = (
+        f"<form class='inline' method='post' action='{base}/import' enctype='multipart/form-data'>"
+        "<input type='file' name='workbook' accept='.xlsx' required aria-label='Edited workbook'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Upload and revalue</button></form>"
+    )
+    sheet = dcf_sheets.sheet_id(store, ticker)
+    if sheet:
+        url = f"https://docs.google.com/spreadsheets/d/{quote(sheet)}/edit"
+        sheets = (
+            f"<a class='k-btn k-btn-quiet k-btn-sm' href='{escape(url)}' target='_blank' "
+            "rel='noopener noreferrer'>Open the Sheet</a>"
+            f"<form class='inline' method='post' action='{base}/pull'>"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
+            + _armed(
+                f"{base}/push",
+                "Push to the Sheet",
+                f"This replaces the Sheet's contents with run s{row['id']}. If the Sheet was "
+                "edited since the last push or pull, the push stops and asks you to pull first.",
+            )
+        )
+    else:
+        sheets = (
+            f"<form class='inline' method='post' action='{base}/push'>"
+            "<input name='share_with' type='email' placeholder='Share with (optional)' "
+            "aria-label='Google account to share the new Sheet with'>"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Create the Google Sheet</button></form>"
+        )
+    refresh = (  # every engine but legacy_value rebuilds; the assumption pass is FCFF's
+        f"<form class='inline' method='post' action='{base}/rebuild'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='preview'>"
+        "Rebuild from the latest print</button></form>"
+    ) + (
+        f"<form class='inline' method='post' action='{base}/assume'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (about a minute)"
+        "</button></form>"
+        if engine == "fcff"
+        else ""
+    )
+    return (
+        f"<div class='dcf-tools'>{download}{upload}</div><div class='dcf-tools'>{sheets}</div>"
+        + f"<div class='dcf-tools'>{refresh}</div>"
+        + "<p class='k-label'>Rebuild and the assumption pass show a preview; nothing is saved "
+        "until you press Save.</p>"
+    )
+
+
+def sheet_edited_page(ticker: str, reason: str) -> str:
+    """The push stopped because the owner edited the Sheet: pull those edits, or overwrite."""
+    base = f"/dcf/{quote(ticker)}"
+    return _page(
+        f"{ticker} Sheet edited",
+        _mast(f"{ticker} DCF", "Push stopped") + f"<p>{escape(reason)}</p><div class='dcf-tools'>"
+        f"<form class='inline' method='post' action='{base}/pull'>"
+        "<button class='k-btn k-btn-primary k-btn-sm'>Pull edits from the Sheet</button></form>"
+        + _armed(
+            f"{base}/push",
+            "Overwrite the Sheet's edits",
+            "The Sheet's current contents are replaced; Google's version history still has them.",
+            "<input type='hidden' name='overwrite' value='1'>",
+        )
+        + f"</div><p><a href='/c/{quote(ticker)}'>Back to {escape(ticker)}</a></p>",
+    )
+
+
+def _ratio(value: object) -> str:
+    return f"{value * 100:+.1f}%" if isinstance(value, (int, float)) else "—"
+
+
+def _source_lines(source: dict[str, Any]) -> str:
+    refreshed = cast(dict[str, object], source.get("refreshed") or {})
+    kept = cast(list[str], source.get("kept") or [])
+    lines = [
+        (
+            f"From the {source['facts_period_end']} reported facts; "
+            if source.get("facts_period_end")
+            else "From the stored price; "
+        )
+        + f"assumptions set {source.get('inputs_as_of')} are kept.",
+        "Refreshed: " + (", ".join(f"{k} {v}" for k, v in refreshed.items()) or "nothing") + ".",
+        f"Kept: {', '.join(kept) or 'nothing'}.",
+        *(f"Not refreshed: {n}." for n in cast(list[str], source.get("not_refreshed") or [])),
+    ]
+    return "<div class='prose'>" + "".join(f"<p>{_cites(x)}</p>" for x in lines) + "</div>"
+
+
+def rebuild_page(ticker: str, preview: dict[str, Any]) -> str:
+    """``dcf rebuild`` as a preview with a Save button (the full refresh after a print)."""
+    source = cast(dict[str, Any], preview.get("source") or {})
+    check = cast(list[dict[str, Any]], source.get("consensus_check") or [])
+    checked = (
+        _section(
+            "Model revenue against consensus (compared, never forced)",
+            _table(
+                ["Forecast year", "Consensus", "Model over consensus"],
+                [
+                    f"<tr><td class='num'>{c.get('year')}</td><td>{_cites(str(c.get('consensus')))}</td>"
+                    f"<td class='num'>{_ratio(c.get('model_over_consensus'))}</td></tr>"
+                    for c in check
+                ],
+            ),
+        )
+        if check
+        else ""
+    )
+    save = (
+        f"<form method='post' action='/dcf/{quote(ticker)}/rebuild'>"
+        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button> "
+        f"<a class='k-btn k-btn-quiet' href='/c/{quote(ticker)}'>Back</a></form>"
+    )
+    scen = cast(dict[str, Any], preview.get("scenarios") or {})
+    return _page(
+        f"{ticker} DCF rebuild",
+        _mast(f"{ticker} DCF rebuild", "Preview (not saved)")
+        + _source_lines(source)
+        + _table(["Scenario", "Per share"], _scenario_rows(scen))
+        + checked
+        + save,
+    )
+
+
+_PROSE_TITLES = {
+    "narrative": "The story",
+    "reasoning": "Key judgments",
+    "consensus_comparison": "Against consensus",
+}
+
+
+def _failures(found: object) -> str:
+    items = cast(list[dict[str, object]], found if isinstance(found, list) else [])
+    return "; ".join(f"{f.get('figure', '')} {f.get('reason', '')}".strip() for f in items)
+
+
+def _why(record: object) -> str:
+    """One driver's record (``dcf_assume`` ``why``): class, confidence and its three texts,
+    or the gate failures that withheld them."""
+    if not isinstance(record, dict):
+        return "<span class='k-label'>no record</span>"
+    rec = cast(dict[str, object], record)
+    head = (
+        f"<span class='k-chip'>{escape(str(rec.get('anchor_class', '')))}</span> "
+        f"<span class='k-label'>{escape(str(rec.get('confidence', '')))} confidence</span>"
+    )
+    if "withheld" in rec:
+        return (
+            head
+            + f"<br><small class='k-label'>Withheld: {escape(_failures(rec['withheld']))}</small>"
+        )
+    texts = (("anchor", "Anchor"), ("counter_argument", "Against"), ("observable", "Watch"))
+    return head + "".join(
+        f"<br><small><b>{label}:</b> {_cites(str(rec.get(k, '')))}</small>" for k, label in texts
+    )
+
+
+def _rounded(value: str) -> str:
+    """A proposed number as shown (the saved edit keeps every digit)."""
+    try:
+        return str(round(float(value), 6))
+    except ValueError:
+        return value
+
+
+def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> str:
+    """The assumption pass for review: each proposed edit next to the model's with its record,
+    the gated prose, what was withheld or refused, and Save. Save sends the reviewed proposal
+    to ``dcf_assume.save``, which checks it again; a proposal with issues cannot be saved."""
+    row = dcf.latest(store, ticker)
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}") if row else {})
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    changes = cast(dict[str, str], proposal.get("changes") or {})
+    why = cast(dict[str, object], proposal.get("why") or {})
+    prose = cast(dict[str, object], proposal.get("prose") or {})
+    withheld = cast(dict[str, object], proposal.get("withheld") or {})
+    issues = cast(list[object], proposal.get("record_issues") or [])
+    refused = cast(dict[str, object], proposal.get("refused") or {})
+    valued = cast(dict[str, object], proposal.get("preview") or {})
+    rows = [
+        f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
+        f"<td class='num'>{escape(_rounded(v))}</td></tr><tr class='why'><td colspan='3'>{_why(why.get(k))}</td></tr>"
+        for k, v in sorted(changes.items())
+    ]
+    values = [
+        f"<tr><td>{escape(k)}</td><td class='num'>"
+        f"{_number(v, 'per_share') if isinstance(v, (int, float)) else escape(str(v))}</td></tr>"
+        for k, v in valued.items()
+    ]
+    told = "".join(
+        _section(title, f"<div class='prose'><p>{_cites(str(prose[k]))}</p></div>")
+        for k, title in _PROSE_TITLES.items()
+        if k in prose
+    )
+    held = [
+        f"<li>{escape(_PROSE_TITLES.get(k, k))}: {escape(_failures(v))}</li>"
+        for k, v in withheld.items()
+    ]
+    save = (
+        f"<form method='post' action='/dcf/{quote(ticker)}/assume'>"
+        "<input type='hidden' name='action' value='save'>"
+        f"<input type='hidden' name='proposal' value='{escape(json.dumps(proposal))}'>"
+        "<button class='k-btn k-btn-primary'>Save as a new run</button> "
+        f"<a class='k-btn k-btn-quiet' href='/c/{quote(ticker)}'>Back</a></form>"
+        if not issues and changes
+        else f"<p><a class='k-btn k-btn-quiet' href='/c/{quote(ticker)}'>Back</a></p>"
+    )
+    return _page(
+        f"{ticker} DCF assumptions",
+        _mast(f"{ticker} DCF assumptions", "Proposal (not saved)")
+        + f"<p class='k-label'>{escape(str(proposal.get('label') or ''))} · from "
+        f"{_cites(str(proposal.get('from_run') or ''))} · {escape(str(proposal.get('model') or ''))}</p>"
+        + (
+            _section(
+                "Cannot be saved",
+                "<ul>" + "".join(f"<li>{escape(str(i))}</li>" for i in issues) + "</ul>"
+                "<p class='k-label'>Run the pass again, or edit the inputs on the company page.</p>",
+            )
+            if issues
+            else ""
+        )
+        + (
+            _table(["Input", "Model", "Proposed"], rows)
+            if rows
+            else _empty("The pass proposes no change.")
+        )
+        + (
+            f"<p class='k-label'>Refused (out of range, never clipped): "
+            f"{escape(', '.join(f'{k} {v}' for k, v in sorted(refused.items())))}</p>"
+            if refused
+            else ""
+        )
+        + told
+        + (
+            _section("Withheld by the citation gate", "<ul>" + "".join(held) + "</ul>")
+            if held
+            else ""
+        )
+        + (
+            _section("Value with the proposal", _table(["Scenario", "Per share"], values))
+            if values
+            else ""
+        )
+        + save,
     )
 
 
@@ -1074,9 +1905,11 @@ def _grid(headers: Sequence[str], cells: Iterable[Sequence[str]]) -> str:
     return _table(headers, rows) if rows else _empty("None.")
 
 
-def _what_if(store: KernelStore, ticker: str, raw_weight: str, day: str) -> str:
+def _what_if(
+    store: KernelStore, ticker: str, raw_weight: str, day: str, funding: str = "new_cash"
+) -> str:
     try:
-        w = risk.what_if(store, ticker, float(raw_weight) / 100, day)
+        w = risk.what_if(store, ticker, float(raw_weight) / 100, day, funding)
     except ValueError as error:
         return _empty(str(error))
 
@@ -1097,12 +1930,354 @@ def _what_if(store: KernelStore, ticker: str, raw_weight: str, day: str) -> str:
             f"(the name {tilt(w['tilt_candidate'])})",
         ),
         ("Top correlations", ", ".join(f"{t} {c:+.2f}" for t, c in w.get("top_correlations", []))),
+        (
+            "Business-factor shifts",
+            ", ".join(f"{f} {d:+.3f}" for f, d in w.get("factor_shifts", [])),
+        ),
+        (
+            "Sector mix after",
+            ", ".join(
+                f"{k} {v * 100:.0f}%"
+                for k, v in sorted(
+                    cast(dict[str, float], w["sector_mix_after"] or {}).items(),
+                    key=lambda kv: -kv[1],
+                )[:6]
+            ),
+        ),
+        ("Funding", w["funding"]),
         ("Limits", "; ".join(w["degraded"]) or "none"),
     )
+    fit = w["fit"]
+    table = _grid(
+        ["Fit factor", "Multiplier", "Basis"],
+        (
+            [escape(f["label"]), f"#{f['multiplier']:.2f}", escape(f["detail"])]
+            for f in fit["factors"]
+        ),
+    )
+    trend = f", correlation {fit['corr_trend']}" if fit["corr_trend"] else ""
+    partial = ", partial" if fit["partial"] else ""
     return (
         "<dl class='kv'>"
         + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v or '—')}</dd>" for k, v in pairs)
         + "</dl>"
+        + _empty(f"Portfolio fit {fit['fit']:.2f} ({fit['tone']}{partial}{trend}).")
+        + table
+    )
+
+
+_SEVERITY = {"bad": "bad", "warn": "warn", "ok": "ok", "BREACH": "bad", "WARN": "warn", "OK": "ok"}
+
+
+def _tone(label: str, tone: str) -> str:
+    cls = f" k-pill-{_SEVERITY[tone]}" if tone in _SEVERITY else ""
+    return f"<span class='k-pill{cls}'>{escape(label)}</span>"
+
+
+def _risk_band(band: dict[str, Any]) -> str:
+    worst = band["worst"]
+    powder = band["dry_powder_pct"]
+    cells = (
+        (
+            "Active risk share",
+            _pct(band["active_risk_pct"], False),
+            f"vs {_pct(band['active_weight_pct'], False)} of weight",
+        ),
+        (
+            "1-yr 5th pct (fat tail)",
+            _pct(band["tail_5th_pct"]),
+            f"1st {_pct(band['tail_1st_pct'])}; normal 5th {_pct(band['normal_5th_pct'])}",
+        ),
+        (
+            "Worst stress",
+            _pct(worst["book_pct"]) if worst else "—",
+            f"{worst['name']}; {band['blind_spots']} blind spot(s)" if worst else "none modeled",
+        ),
+        (
+            "$0-tax dry powder",
+            _pct(powder, False),
+            "cash, sheltered and tax-loss weight" if powder is not None else "tracker unreachable",
+        ),
+    )
+    inner = "".join(
+        f"<div class='k-stat-cell'><span class='k-label'>{escape(k)}</span>"
+        f"<span class='k-band-v'>{escape(v)}</span><span class='k-band-x'>{escape(x)}</span></div>"
+        for k, v, x in cells
+    )
+    return f"<div class='k-stat-grid'>{inner}</div>"
+
+
+def _risk_queue(items: Sequence[dict[str, str]]) -> str:
+    rows = [
+        [_tone(i["category"], i["severity"]), escape(i["headline"]), escape(i["detail"])]
+        for i in items
+    ]
+    return _grid(["", "Action", "Why"], rows)
+
+
+def _risk_triage(rows: Sequence[dict[str, Any]]) -> str:
+    def mult(r: dict[str, Any]) -> str:
+        if r["multiple_value"] is None:
+            return "—"
+        pctl = f" ({r['percentile']:.0f}th)" if r["percentile"] is not None else ""
+        return f"{r['multiple']} {r['multiple_value']:.1f}x{pctl}"
+
+    def rules(r: dict[str, Any]) -> str:
+        return f" {r['broken']} broken, {r['watch']} watch" if r["broken"] or r["watch"] else ""
+
+    cells = [
+        [
+            f"<a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a>",
+            "#" + _pct(r["weight_pct"], False),
+            "#" + _pct(r["lookthrough_pct"], False),
+            "#" + _pct(r["risk_share_pct"], False),
+            "#" + escape(mult(r)),
+            "#" + _pct(r["base_pct"], True, 0),
+            escape(r["priced_in"] or "—"),
+            _tone(r["verdict"], r["verdict"]) + escape(rules(r)),
+            escape(r["zone"].replace("_", " ")),
+            "#" + (f"{r['gap_pp']:+.1f}pp" if r["gap_pp"] is not None else "—"),
+            escape(r["catalyst"] or "—"),
+            escape("; ".join(r["reasons"]) or "—"),
+        ]
+        for r in rows
+    ]
+    headers = ["Name", "Weight", "Look-through", "Risk share", "Multiple", "DCF base",
+               "Priced in", "Thesis", "Zone", "vs intent", "Catalyst", "Flags"]  # fmt: skip
+    return _grid(headers, cells) + _empty(
+        "vs intent reads the open target-weight sizing intent (journal kind intent); a dash means "
+        "none is stored."
+    )
+
+
+def _risk_catalysts(rows: Sequence[dict[str, Any]]) -> str:
+    if not rows:
+        return _empty("No earnings date within 90 days for an active holding.")
+    cells = [
+        [
+            escape(r["ticker"]),
+            "#" + str(r["catalyst_days"]),
+            escape(r["catalyst"]),
+            "#" + _pct(r["weight_pct"], False),
+            _tone(r["verdict"], r["verdict"]),
+        ]
+        for r in rows
+    ]
+    return _grid(["Name", "Days", "Event", "Weight", "Thesis"], cells)
+
+
+def _num_fmt(value: object, spec: str) -> str:
+    return format(value, spec) if isinstance(value, (int, float)) else "—"
+
+
+def _move(value: object, unit: str) -> str:
+    if not isinstance(value, (int, float)):
+        return "—"
+    return f"{value:+.0f} bps" if unit == "bps" else f"{value:+.1f}%"
+
+
+_REGIME_TONE = {
+    "defensive": "warn",
+    "risk_on": "ok",
+    "inverted": "bad",
+    "contango": "ok",
+    "funding_stress": "bad",
+    "widening": "warn",
+    "calm": "ok",
+}
+
+
+def _risk_regime(reg: dict[str, Any]) -> str:
+    strip = _grid(
+        ["Series", "Level", "1W", "1M", "3M", "As of"],
+        (
+            [
+                escape(r["label"]),
+                "#" + (f"{r['value']:.2f}" if r["value"] is not None else "unavailable"),
+                *("#" + _move(r.get(k), r["unit"]) for k in ("1w", "1m", "3m")),
+                escape(str(r.get("as_of") or "—")),
+            ]
+            for r in reg["strip"]
+        ),
+    )
+    pills = " ".join(
+        _tone(f"{label}: {value.replace('_', ' ')}", _REGIME_TONE.get(value, ""))
+        for label, value in (
+            ("Factor regime", reg["factor_regime"]),
+            ("VIX curve", reg["vix_curve"]),
+            ("Credit", reg["credit"]),
+        )
+    )
+    curve = (
+        f"2s10s {_num_fmt(reg['slope_2s10s_bps'], '+.0f')} bps, "
+        f"2s30s {_num_fmt(reg['slope_2s30s_bps'], '+.0f')} bps, "
+        f"10y breakeven {_num_fmt(reg['breakeven_10y_pct'], '.2f')}%, "
+        f"VIX less VIX3M {_num_fmt(reg['vix_term_slope'], '+.2f')}, "
+        f"HY OAS {_num_fmt(reg['hy_oas_pct'], '.2f')}% "
+        f"({_num_fmt(reg['hy_oas_pctl_3y'], '.0f')}th percentile of 3 years)."
+    )
+    tech = _grid(
+        [
+            "Index / fund",
+            "Held",
+            "Trend",
+            "vs 50d",
+            "vs 200d",
+            "200d slope",
+            "52w DD",
+            "RSI 14",
+            "20d vol (1y pct)",
+        ],
+        (
+            [
+                escape(
+                    t["ticker"] if t["label"] == t["ticker"] else f"{t['ticker']} · {t['label']}"
+                ),
+                "#" + (_pct(t["held_pct"], False) if t["held_pct"] else "—"),
+                escape(t["trend"].replace("_", " ")),
+                "#" + _pct(t.get("vs_50d_pct")),
+                "#" + _pct(t.get("vs_200d_pct")),
+                escape(str(t.get("slope_200d") or "—")),
+                "#" + _pct(t.get("drawdown_52w_pct")),
+                "#" + _num_fmt(t.get("rsi_14"), ".0f"),
+                "#"
+                + f"{_pct(t.get('vol_20d_pct'), False)} ({_num_fmt(t.get('vol_1y_pctl'), '.0f')})",
+            ]
+            for t in reg["technical"]
+        ),
+    )
+    spreads = _grid(
+        ["Spread", "1W", "1M", "3M"],
+        (
+            [escape(r["label"]), *("#" + _move(r[k], "pct") for k in ("1w", "1m", "3m"))]
+            if not r["missing"]
+            else [escape(r["label"]), escape(f"no closes for {', '.join(r['missing'])}"), "", ""]
+            for r in reg["spreads"]
+        ),
+    )
+    return f"<p>{pills}</p>" + _empty(f"{reg['summary']} {curve}") + strip + tech + spreads
+
+
+def _x(value: object) -> str:
+    return f"{value:.1f}x" if isinstance(value, (int, float)) else "—"
+
+
+def _risk_duration(dur: dict[str, Any]) -> str:
+    t = dur["tiers_pct"]
+    summary = (
+        f"Book harmonic P/E {_x(dur['book_pe'])}, active {_x(dur['active_pe'])}, median active "
+        f"PEG {_x(dur['median_peg'])}. Weight >25x {t['gt_25x']:.1f}%, 15-25x {t['15_25x']:.1f}%, "
+        f"<15x {t['lt_15x']:.1f}%, cash {t['cash']:.1f}% (zero duration). "
+        f"Five turns off every >25x name: {_pct(dur['pe_compression_pct'])} of NAV."
+    )
+    cells = [
+        [
+            escape(r["ticker"]),
+            escape(r["sleeve"]),
+            "#" + _pct(r["weight_pct"], False),
+            "#" + escape(f"{r['metric']} {_x(r['value'])}" if r["value"] is not None else r["metric"]),
+            *("#" + _x(r[k]) for k in ("forward_pe", "trailing_pe", "peg", "ev_to_fcf", "price_to_sales")),
+            "#" + _pct(r["revenue_growth_pct"], True, 0),
+            "#" + _pct(r["base_pct"], True, 0),
+            "#" + _pct(r["bear_pct"], True, 0),
+            escape(r["reason"]),
+            _cites(r["cite"] or ""),
+        ]
+        for r in dur["rows"]
+    ]  # fmt: skip
+    headers = ["Name", "Sleeve", "Weight", "Primary", "Fwd P/E", "Trl P/E", "PEG", "EV/FCF",
+               "P/S", "Rev growth", "DCF base", "DCF bear", "Why", ""]  # fmt: skip
+    return _empty(summary) + _grid(headers, cells)
+
+
+def _risk_clusters(groups: Sequence[dict[str, Any]]) -> str:
+    cells = [
+        [
+            escape(g["cluster"]),
+            escape(g["driver"]),
+            "#" + _pct(g["weight_pct"], False),
+            "#" + _pct(g["bear_nav_pct"]),
+            escape(g["basis"]),
+            escape(", ".join(t for t, _ in g["members"])),
+        ]
+        for g in groups
+    ]
+    return _grid(["Cluster", "Driver", "Weight", "Bear NAV hit", "Basis", "Members"], cells)
+
+
+def _risk_stresses(stress: dict[str, Any]) -> str:
+    forward = _grid(
+        ["Stress", "NAV", "Basis"],
+        (
+            [escape(f["name"]), "#" + _pct(f["nav_pct"]), escape(f["basis"])]
+            for f in stress["forward"]
+        ),
+    )
+    hybrid = _grid(
+        ["Stress", "Kind", "Book", "Offset", "Hit", "Analog", "Modeled", ""],
+        (
+            [
+                escape(r["name"]),
+                escape(r["kind"]),
+                "#" + _pct(r["book_pct"], True, 2),
+                "#" + _pct(r["offset_pct"], True, 2),
+                escape(r["hit"]),
+                escape(r["analog"]),
+                "#" + _pct(r["modeled_pct"], False),
+                _tone("blind spot", "bad") if r["blind_spot"] else "",
+            ]
+            for r in stress["hybrid"]
+        ),
+    )
+    return (
+        "<h3 class='k-label'>Forward stress matrix</h3>"
+        + forward
+        + "<h3 class='k-label'>Structural and macro stresses with offsets</h3>"
+        + hybrid
+        + _empty("Blind spot: a hit of 8% of NAV or more with under 1% of stabilizer offset.")
+    )
+
+
+def _risk_geography(geo: dict[str, Any]) -> str:
+    def shares(items: dict[str, float]) -> str:
+        return ", ".join(f"{k} {v:.1f}%" for k, v in items.items()) or "none"
+
+    names = _grid(
+        ["Name", "Fiscal year", "Currency", "Mix", ""],
+        (
+            [
+                escape(t),
+                escape(str(m["period_end"])),
+                escape(m["currency"] or "—"),
+                escape(", ".join(f"{a} {v * 100:.0f}%" for a, v in m["shares"].items())),
+                _cites(" ".join(m["cites"])),
+            ]
+            for t, m in sorted(geo["names"].items())
+        ),
+    )
+    baskets = _grid(
+        ["Fund", "Held", "Snapshot", "Covered", "Top countries"],
+        (
+            [
+                escape(b["ticker"]),
+                "#" + _pct(b["held_pct"], False),
+                escape(str(b["as_of"] or "none stored")),
+                "#" + _pct(b["covered_pct"], False),
+                escape(", ".join(f"{c} {v:.0f}%" for c, v in b["countries"]) or "—"),
+            ]
+            for b in geo["baskets"]
+        ),
+    )
+    gap = "; ".join(f"{t}: {why}" for t, why in sorted(geo["unattributed"].items()))
+    return (
+        _empty(
+            f"Active book by revenue area (% of the whole book): {shares(geo['shares_pct'])}. "
+            f"By currency: {shares(geo['currencies_pct'])}. "
+            f"Unattributed active weight {geo['unattributed_pct']:.1f}%"
+            + (f" ({gap})." if gap else ".")
+        )
+        + names
+        + baskets
     )
 
 
@@ -1128,12 +2303,15 @@ def _tax_ladder(tax: dict[str, Any]) -> str:
         ]
         headers = ["Name", "Weight", "Trim", "Tax per $1k raised", "Days to LT", "Notes"]
         out += f"<h3 class='k-label'>{escape(tier.replace('_', ' '))}</h3>" + _grid(headers, cells)
-    return out + _empty(tax["profile"] + " " + " ".join(tax["notes"]))
+    warn = _tone("default tax rates", "warn") if tax.get("profile_default") else ""
+    return out + f"<p>{warn}</p>" + _empty(tax["profile"] + " " + " ".join(tax["notes"]))
 
 
 def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
-    """Positioning & Risk: margin of safety, crises, macro shocks, risk share, look-through,
-    the tax funding ladder, the rotation queue and what-if at a weight. Ratios only."""
+    """Positioning & Risk: the headline band, triage and catalyst queues, the tactical regime,
+    margin of safety, equity duration, failure-mode clusters and stresses, crises, macro
+    shocks, risk share, look-through, revenue geography, the tax funding ladder, the rotation
+    queue and what-if at a weight with its fit. Ratios only."""
     day = dt.date.today().isoformat()
     got = risk.report(store, day, root, tracker=os.environ.get("PORTFOLIO_TRACKER_URL"))
     mos, dd, macro = got["margin_of_safety"], got["down_days"], got["macro"]
@@ -1247,10 +2425,7 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
             ]
             for r in look["overlap"]
         ),
-    ) + _empty(
-        f"ETFs without stored constituents: {', '.join(look['etfs_missing']) or 'none'}. "
-        f"Revenue geography: {look['revenue_geography']}."
-    )
+    ) + _empty(f"ETFs without stored constituents: {', '.join(look['etfs_missing']) or 'none'}.")
     weak = [
         [
             escape(r["ticker"]),
@@ -1272,6 +2447,11 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
         for r in rot["best_unheld"]
     ]
     ticker, raw_weight = query.get("t", "").strip().upper(), query.get("w", "5")
+    funding = query.get("f", "new_cash") if query.get("f") in risk.FUNDING else "new_cash"
+    funds = "".join(
+        f"<option value='{k}'{' selected' if k == funding else ''}>{k.replace('_', ' ')}</option>"
+        for k in risk.FUNDING
+    )
     options = "".join(
         f"<option value='{w}'{' selected' if str(w) == raw_weight else ''}>{w}%</option>"
         for w in risk.WHAT_IF_PRESETS
@@ -1280,13 +2460,19 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
         "<form class='inline' method='get' action='/risk'>"
         f"<input name='t' placeholder='Ticker' aria-label='Ticker' value='{escape(ticker)}' required>"
         f"<select name='w' aria-label='Weight'>{options}</select>"
+        f"<select name='f' aria-label='Funding'>{funds}</select>"
         "<button class='k-btn k-btn-quiet k-btn-sm'>What if</button></form>"
-    ) + (_what_if(store, ticker, raw_weight, day) if ticker else "")
+    ) + (_what_if(store, ticker, raw_weight, day, funding) if ticker else "")
     series = ", ".join(macro["series_stored"]) or "none"
     return _page(
         "Risk",
         _mast("Positioning & risk", f"weights as of {got['as_of'] or 'none'}")
         + f"<p>{chips}</p>"
+        + _risk_band(got["band"])
+        + _section("Triage queue", _risk_queue(got["queue"]))
+        + _section("Holding triage", _risk_triage(got["triage"]))
+        + _section("Catalyst queue (90 days)", _risk_catalysts(got["catalysts"]))
+        + _section("Tactical regime", _risk_regime(got["regime"]))
         + _section(
             "Margin of safety",
             _empty(rates)
@@ -1294,6 +2480,9 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
                 ["Sleeve", "Held", "P/E", "Earnings yield", "ERP vs 10y", "Real ERP", ""], passive
             ),
         )
+        + _section("Equity duration and multiples", _risk_duration(got["duration"]))
+        + _section("Failure-mode clusters", _risk_clusters(got["clusters"]))
+        + _section("Stress tests", _risk_stresses(got["stresses"]))
         + _section(
             "Crisis replays",
             _grid(["Window", "Dates", "Book", "SPY", "QQQ", "Spread", "Covered", "Worst"], crises),
@@ -1307,7 +2496,8 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
             ),
         )
         + _section("Risk share", shares)
-        + _section("ETF look-through and geography", through)
+        + _section("ETF look-through", through)
+        + _section("Revenue geography and currency", _risk_geography(got["geography"]))
         + _section("Tax funding ladder", _tax_ladder(got["tax"]))
         + _section(
             "Rotation queue",
@@ -1346,25 +2536,44 @@ def _owner_list(store: KernelStore, name: str, root: Path) -> str:
 
 
 def _journal_form(ticker: str | None, back: str) -> str:
-    kinds = "".join(f"<option>{k}</option>" for k in journal.KINDS)
+    """A note, question or decision; kind ``intent`` also takes legacy's sizing fields."""
+    kinds = "".join(f"<option value='{k}'>{k}</option>" for k in journal.KINDS)
     return (
         "<form class='add' method='post' action='/j'>"
         f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' aria-label='Ticker'>"
         f"<select name='kind' aria-label='Kind'>{kinds}</select>"
-        "<textarea name='body' required placeholder='Note, question or decision' aria-label='Entry'></textarea>"
+        "<textarea name='body' placeholder='Note, question or decision' aria-label='Entry'></textarea>"
         f"<input type='hidden' name='next' value='{escape(back)}'>"
-        "<button class='k-btn k-btn-primary'>Add</button></form>"
+        "<button class='k-btn k-btn-primary'>Add</button>"
+        "<div class='intent-fields'><label class='k-label'>Target weight % <input "
+        "name='target_weight_pct' type='number' min='0' max='100' step='0.01'></label>"
+        "<label class='k-label'>Conviction 1-5 <input name='conviction' type='number' min='1' "
+        "max='5' step='1'></label><span class='k-label'>A new intent supersedes the open one "
+        "of the same kind.</span></div></form>"
     )
 
 
-# Answers one question and returns its conversation id; __main__ wires the LLM writer.
-Asker = Callable[[KernelStore, str, str], int | None]
+# Answers one question (ticker, question, follow-up conversation id or None) and returns its
+# conversation id; __main__ wires the LLM writer. A follow-up keeps the conversation's scope.
+Asker = Callable[[KernelStore, str, str, int | None], int | None]
+
+
+@dataclass(frozen=True)
+class Tools:
+    """Calls the reader makes outside its database, wired by ``kernel serve``; tests pass
+    fakes. A control whose tool is missing refuses with a reason."""
+
+    ask: Asker | None = None
+    # Sheets: (store, ticker, share_with, overwrite the owner's Sheet edits)
+    push: Callable[[KernelStore, str, str | None, bool], dict[str, Any]] | None = None
+    pull: Callable[[KernelStore, str], object] | None = None
+    assume: Callable[[KernelStore, str], dict[str, Any]] | None = None  # one LLM call
 
 
 def _ask_form(ticker: str | None) -> str:
     return (
         "<form class='add' method='post' action='/a'>"
-        f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' required aria-label='Ticker'>"
+        f"<input name='ticker' placeholder='Ticker or PORTFOLIO' value='{escape(ticker or '')}' required aria-label='Ticker or PORTFOLIO'>"
         "<textarea name='question' required placeholder='Question' aria-label='Question'></textarea>"
         "<button class='k-btn k-btn-primary'>Ask (about a minute)</button></form>"
     )
@@ -1383,17 +2592,77 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
     messages = store.messages(conversation_id)
     if not messages:
         raise NotFoundError(str(conversation_id))
+    scope = next(
+        (str(c["scope"] or "") for c in store.conversations() if c["id"] == conversation_id), ""
+    )
     body = "".join(
         f"<div class='k-well'><p class='k-label'>{escape(str(m['role']))}</p>"
         f"<div class='prose'>{markdown(str(m['body']))}</div></div>"
         for m in messages
     )
-    return _page("Ask", _mast(f"Conversation {conversation_id}", "Ask") + body)
+    more = (
+        "<form class='add ask-more' method='post' action='/a'>"
+        f"<input type='hidden' name='conversation' value='{conversation_id}'>"
+        "<textarea name='question' required placeholder='Follow-up question' "
+        "aria-label='Follow-up question'></textarea>"
+        "<button class='k-btn k-btn-primary'>Ask a follow-up (about a minute)</button></form>"
+    )
+    meta = f"Ask · {scope}" if scope else "Ask"
+    return _page(
+        "Ask",
+        _mast(f"Conversation {conversation_id}", meta)
+        + body
+        + _section(f"Follow up ({scope or 'same scope'})", more),
+    )
 
 
 # --- review: keep or discard legacy data before cutover (review.py) -------------------------
 
 # Saves a mark without a page load and keeps the counts current. Without it the form posts.
+_ANCHOR_JS = r"""
+(function () {
+  var box = document.querySelector('[data-anchor-artifact]');
+  var form = document.querySelector('form.anchor-add');
+  if (!box || !form) return;
+  var field = function (name) { return form.elements.namedItem(name); };
+  var block = function (node) {
+    var el = node.nodeType === 1 ? node : node.parentElement;
+    return el && box.contains(el) ? el.closest('p,li,h1,h2,h3,h4') : null;
+  };
+  var timer = 0;
+  var grab = function () {
+    var sel = window.getSelection();
+    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
+    var range = sel.getRangeAt(0);
+    if (!box.contains(range.commonAncestorContainer)) return;
+    var quote = sel.toString().replace(/\s+/g, ' ').trim();
+    var a = block(range.startContainer), b = block(range.endContainer);
+    if (!quote || !a || !b || a.closest('.anchor-note') || b.closest('.anchor-note')) return;
+    var pre = document.createRange();
+    pre.selectNodeContents(a);
+    pre.setEnd(range.startContainer, range.startOffset);
+    var post = document.createRange();
+    post.selectNodeContents(b);
+    post.setStart(range.endContainer, range.endOffset);
+    var heading = '';
+    for (var n = a.closest('ul') || a; n; n = n.previousElementSibling) {
+      if (/^H[1-4]$/.test(n.tagName)) { heading = n.textContent; break; }
+    }
+    field('quote').value = quote;
+    field('before').value = pre.toString().slice(-120);
+    field('after').value = post.toString().slice(0, 120);
+    field('section').value = heading;
+    field('next').value = location.pathname;
+    form.querySelector('.anchor-quote').textContent = quote.slice(0, 200);
+    form.hidden = false;
+  };
+  document.addEventListener('selectionchange', function () {
+    clearTimeout(timer);
+    timer = setTimeout(grab, 250);
+  });
+})();
+"""
+
 _REVIEW_JS = r"""
 (() => {
   const form = document.getElementById('rv'), say = document.getElementById('rv-say');
@@ -1591,10 +2860,115 @@ def review_mark(store: KernelStore, form: dict[str, str]) -> dict[str, Any]:
 # --- server ----------------------------------------------------------------------------------
 
 
+_FORM_LIMIT = 64_000
+_UPLOAD_LIMIT = 25_000_000  # an edited workbook
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _multipart(
+    content_type: str, raw: bytes
+) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+    """A ``multipart/form-data`` body: its text fields, and its files as (name, bytes)."""
+    head = f"Content-Type: {content_type}\r\n\r\n".encode()
+    message = BytesParser(policy=HTTP).parsebytes(head + raw)
+    if not message.is_multipart():
+        raise ValueError("not a multipart form")
+    form: dict[str, str] = {}
+    files: dict[str, tuple[str, bytes]] = {}
+    for part in message.iter_parts():
+        name = str(part.get_param("name", header="content-disposition") or "")
+        payload = part.get_payload(decode=True)
+        data = payload if isinstance(payload, bytes) else b""
+        filename = part.get_filename()
+        if filename is not None:
+            files[name] = (filename, data)
+        elif name:
+            form[name] = data.decode("utf-8", "replace")
+    return form, files
+
+
+def workbook(store: KernelStore, ticker: str) -> tuple[str, bytes]:
+    """The latest run's live workbook as (file name, bytes); nothing is stored."""
+    row = dcf.latest(store, ticker)
+    if row is None:
+        raise NotFoundError(f"no DCF for {ticker}")
+    name = f"{ticker}_dcf_s{row['id']}_{row['observed_on']}.xlsx"
+    with tempfile.TemporaryDirectory() as tmp:
+        return name, dcf.export_sheet(row, Path(tmp) / name).read_bytes()
+
+
+def import_workbook(store: KernelStore, ticker: str, filename: str, data: bytes) -> object:
+    """Save an uploaded workbook's Inputs as a new run, once its header names ``ticker``."""
+    from openpyxl import load_workbook
+
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:80] or "upload.xlsx"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / safe
+        path.write_bytes(data)
+        try:
+            book = load_workbook(path, read_only=True)
+            header = str(book["Inputs"].cell(1, 3).value or "")
+            book.close()
+        except Exception as error:  # not an xlsx, or no Inputs sheet
+            raise ValueError(f"not a kernel DCF workbook ({type(error).__name__})") from None
+        if header.split(" ", 1)[0] != ticker:
+            raise ValueError(
+                f"this workbook is for {header.split(' ', 1)[0] or 'no ticker'}, not {ticker}"
+            )
+        row = dcf.import_sheet(store, ticker, path, on=dt.date.today().isoformat())
+    store.commit()
+    return row
+
+
+PRIVATE_ORIGIN_ENV = "EARNINGS_SUMMARY_PRIVATE_BASE_URL"
+
+
+def private_origin(raw: str | None = None) -> str | None:
+    """The one extra origin allowed to write: the host's private HTTPS name (a Tailscale serve
+    proxy to this loopback port), set outside the repository. Only a bare ``scheme://host[:port]``
+    counts; a path, query, user or another scheme is ignored, never widened."""
+    value = (os.environ.get(PRIVATE_ORIGIN_ENV, "") if raw is None else raw).strip().rstrip("/")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    host = parts.hostname.lower()
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+def health(db: Path) -> tuple[int, dict[str, object]]:
+    """``/healthz``: whether the database opens at this code's schema (no data is read)."""
+    out: dict[str, object] = {"service": "kernel-reader", "schema": SCHEMA_VERSION}
+    out["gate"] = GATE_VERSION
+    try:
+        KernelStore.open(db).close()
+    except (OSError, sqlite3.Error, SchemaVersionError) as error:
+        return HTTPStatus.SERVICE_UNAVAILABLE, out | {
+            "db": "unavailable",
+            "reason": type(error).__name__,
+        }
+    return HTTPStatus.OK, out | {"db": "ok", "status": "ok"}
+
+
 def make_handler(
-    db: Path, root: Path, since: str, port: int, asker: Asker | None = None
+    db: Path, root: Path, since: str, port: int, tools: Tools | None = None
 ) -> type[BaseHTTPRequestHandler]:
     origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    extra_origin = private_origin()
+    if extra_origin:
+        origins.add(extra_origin)
+    kit = tools or Tools()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "kernel-reader"
@@ -1657,8 +3031,25 @@ def make_handler(
                 self._with_store(lambda s: ask_history(s, cid))
             elif parts[0] == "b" and len(parts) == 2 and _SHA.fullmatch(parts[1]):
                 self._bytes(parts[1])
+            elif len(parts) == 3 and parts[0] == "dcf" and parts[2] == "workbook":
+                self._workbook(parts[1].upper())
+            elif path == "/healthz":
+                status, said = health(db)
+                self._send(status, json.dumps(said).encode(), "application/json")
             else:
                 self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+        def _workbook(self, ticker: str) -> None:
+            store = KernelStore.open(db)
+            try:
+                name, data = workbook(store, ticker)
+            except NotFoundError as missing:
+                self._send(HTTPStatus.NOT_FOUND, str(missing).encode(), "text/plain")
+                return
+            finally:
+                store.close()
+            disposition = f'attachment; filename="{name}"'
+            self._send(HTTPStatus.OK, data, _XLSX, {"Content-Disposition": disposition})
 
         def _bytes(self, sha: str) -> None:
             store = KernelStore.open(db)
@@ -1682,8 +3073,22 @@ def make_handler(
             ) == "cross-site":
                 self._send(HTTPStatus.FORBIDDEN, b"cross-origin write refused", "text/plain")
                 return
-            length = min(int(self.headers.get("Content-Length") or 0), 64_000)
-            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+            content_type = self.headers.get("Content-Type") or ""
+            upload = content_type.startswith("multipart/form-data")
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > (_UPLOAD_LIMIT if upload else _FORM_LIMIT):
+                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, b"too large", "text/plain")
+                return
+            raw = self.rfile.read(length)
+            files: dict[str, tuple[str, bytes]] = {}
+            try:
+                if upload:
+                    form, files = _multipart(content_type, raw)
+                else:
+                    form = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+            except (ValueError, UnicodeDecodeError):
+                self._send(HTTPStatus.BAD_REQUEST, b"unreadable form", "text/plain")
+                return
             back = form.get("next", "/")
             if not back.startswith("/") or back.startswith("//"):
                 back = "/"
@@ -1699,6 +3104,44 @@ def make_handler(
                 elif path == ["review", "apply"]:
                     review.apply(store)
                     back = "/review"
+                elif path == ["comment"]:
+                    given = form.get("artifact_id", "")
+                    made_on = store.artifact_by_id(int(given)) if given.isdigit() else None
+                    if made_on is None:
+                        raise ValueError("comment on a readout or memo")
+                    journal.comment(
+                        store,
+                        ticker=made_on["ticker"],
+                        body=form.get("body", ""),
+                        at=journal.anchor(
+                            quote=form.get("quote"),
+                            before=form.get("before"),
+                            after=form.get("after"),
+                            section=form.get("section"),
+                            artifact_id=int(made_on["id"]),
+                            artifact_kind=str(made_on["kind"]),
+                        ),
+                    )
+                elif len(path) == 3 and path[0] == "fact" and path[1].isdigit():
+                    if path[2] != "override":
+                        raise ValueError(f"unknown fact action {path[2]!r}")
+                    facts.override(
+                        store, int(path[1]), form.get("action", ""), form.get("reason", "")
+                    )
+                    back = f"/s/f{path[1]}"
+                elif len(path) == 3 and path[0] == "c" and path[2] == "upload":
+                    doc_id = upload_document(store, path[1].upper(), form, files.get("document"))
+                    back = f"/s/d{doc_id}"
+                elif path == ["j"] and form.get("kind") == "intent":
+                    journal.intent(
+                        store,
+                        ticker=form.get("ticker", ""),
+                        values={
+                            k: float(form[k]) if form.get(k) else None
+                            for k in journal.INTENT_FIELDS
+                        },
+                        body=form.get("body", ""),
+                    )
                 elif path == ["j"]:
                     journal.add(
                         store,
@@ -1721,13 +3164,40 @@ def make_handler(
                     )
                     store.commit()
                 elif path == ["a"]:
-                    if asker is None:
+                    if kit.ask is None:
                         raise ValueError("Ask is not available: the reader runs without a writer")
                     question = form.get("question", "").strip()
                     if not question:
                         raise ValueError("empty question")
-                    cid = asker(store, form.get("ticker", "").strip().upper(), question)
+                    given = form.get("conversation", "")
+                    follow = int(given) if given.isdigit() else None
+                    if follow is not None and not store.messages(follow):
+                        raise ValueError(f"no conversation {follow}")
+                    ticker = form.get("ticker", "").strip().upper()
+                    if follow is None and not ticker:
+                        raise ValueError("name a ticker or PORTFOLIO")
+                    cid = kit.ask(store, ticker, question, follow)
                     back = f"/a/{cid}" if cid is not None else "/a"
+                elif len(path) == 3 and path[0] == "draft" and path[1].isdigit():
+                    draft_action(store, int(path[1]), path[2], form)
+                elif len(path) == 2 and path[0] == "rt" and path[1].isdigit():
+                    lenses.respond(
+                        store, int(path[1]), form.get("action", ""), form.get("note") or None
+                    )
+                elif path == ["tenet"]:
+                    tenets.add(store, form.get("body", "").strip(), form.get("scope") or None)
+                elif len(path) == 3 and path[0] == "tenet" and path[1].isdigit():
+                    act = {"approve": tenets.approve, "reject": tenets.reject}
+                    act["revert"] = tenets.revert
+                    if path[2] not in act:
+                        raise ValueError(f"unknown tenet action {path[2]!r}")
+                    act[path[2]](store, int(path[1]))
+                elif len(path) == 3 and path[0] == "dcf":
+                    page = self._dcf_tool(store, path[1].upper(), path[2], form, files)
+                    if page is not None:
+                        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+                        return
+                    back = f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "dcf":
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
                     base = dcf.latest(store, path[1].upper())
@@ -1770,23 +3240,81 @@ def make_handler(
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return
             except ValueError as refused:
-                self._send(
-                    HTTPStatus.BAD_REQUEST, str(refused).encode(), "text/plain; charset=utf-8"
+                if store.in_transaction:
+                    store.rollback()
+                page = _page(
+                    "Refused",
+                    _mast("Not done", "Refused")
+                    + f"<p>{escape(str(refused))}</p><p><a href='{escape(back)}'>Back</a></p>",
                 )
+                self._send(HTTPStatus.BAD_REQUEST, page.encode(), "text/html; charset=utf-8")
                 return
             finally:
                 store.close()
             self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": back})
 
+        def _dcf_tool(
+            self,
+            store: KernelStore,
+            ticker: str,
+            verb: str,
+            form: dict[str, str],
+            files: dict[str, tuple[str, bytes]],
+        ) -> str | None:
+            """One workbook action; a page to show (rebuild preview, the assumption pass) or
+            None to go back to the company page."""
+            day = dt.date.today().isoformat()
+            if verb == "import":
+                if "workbook" not in files or not files["workbook"][1]:
+                    raise ValueError("choose the edited workbook first")
+                import_workbook(store, ticker, *files["workbook"])
+            elif verb == "push":
+                if kit.push is None:
+                    raise ValueError("Google Sheets is not wired in this reader")
+                try:
+                    kit.push(
+                        store,
+                        ticker,
+                        form.get("share_with", "").strip() or None,
+                        form.get("overwrite") == "1",
+                    )
+                except dcf_sheets.SheetEditedError as edited:
+                    return sheet_edited_page(ticker, str(edited))
+            elif verb == "pull":
+                if kit.pull is None:
+                    raise ValueError("Google Sheets is not wired in this reader")
+                kit.pull(store, ticker)
+                store.commit()
+            elif verb == "rebuild":
+                saving = form.get("action") == "save"
+                done = dcf.rebuild(store, ticker, on=day, preview=not saving)
+                if isinstance(done, dict):
+                    return rebuild_page(ticker, done)
+                store.commit()
+            elif verb == "assume" and form.get("action") == "save":
+                loaded: object = json.loads(form.get("proposal") or "{}")
+                if not isinstance(loaded, dict):
+                    raise ValueError("the reviewed proposal is missing")
+                dcf_assume.save(store, ticker, cast(dict[str, Any], loaded), on=day)
+                store.commit()
+            elif verb == "assume":
+                if kit.assume is None:
+                    raise ValueError("the assumption pass needs the LLM writer (kernel serve)")
+                proposal = kit.assume(store, ticker)
+                return assume_page(store, ticker, proposal)
+            else:
+                raise ValueError(f"unknown DCF action {verb!r}")
+            return None
+
     return Handler
 
 
 def serve(
-    db: Path, *, root: Path, since: str, port: int = PORT, asker: Asker | None = None
+    db: Path, *, root: Path, since: str, port: int = PORT, tools: Tools | None = None
 ) -> None:
     """Serve on loopback only until interrupted."""
     KernelStore.open(db).close()  # refuse early on a wrong schema version
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port, asker))
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port, tools))
     print(f"kernel reader on http://127.0.0.1:{port}/", flush=True)
     try:
         server.serve_forever()

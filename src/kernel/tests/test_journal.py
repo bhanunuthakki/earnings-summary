@@ -39,6 +39,36 @@ INSERT INTO decisions VALUES
 INSERT INTO position_entries VALUES
     (1, 'ACME', 'Durable moat', NULL, NULL, 'manual', '2026-03-01', NULL, '2025-01-01');
 INSERT INTO thesis_ledger_entries VALUES (1, 'ACME', 'Raised margin floor', '2026-04-01');
+CREATE TABLE position_sizing_intent (id INTEGER PRIMARY KEY, user_id TEXT, ticker TEXT,
+    intent_kind TEXT, intent_value REAL, narrative TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE position_sizing_intent_withdrawals (id INTEGER PRIMARY KEY, user_id TEXT,
+    sizing_intent_id INTEGER, reason TEXT, created_at TEXT);
+CREATE TABLE position_sizing_intent_supersessions (id INTEGER PRIMARY KEY, user_id TEXT,
+    superseded_intent_id INTEGER, superseding_intent_id INTEGER, reason TEXT, created_at TEXT);
+CREATE TABLE owner_decision_checkpoints (id INTEGER PRIMARY KEY, user_id TEXT,
+    source_channel TEXT, source_event_id TEXT, checkpoint_schema_version TEXT,
+    payload_sha256 TEXT, payload_json TEXT, retrospective INTEGER, created_at TEXT,
+    confirmed_at TEXT);
+CREATE TABLE owner_decision_checkpoint_decisions (checkpoint_id INTEGER, leg_id TEXT,
+    leg_ordinal INTEGER, decision_id INTEGER, recorded_at TEXT);
+CREATE TABLE owner_decision_checkpoint_sizing_intents (checkpoint_id INTEGER, leg_id TEXT,
+    leg_ordinal INTEGER, sizing_intent_id INTEGER, recorded_at TEXT);
+CREATE TABLE owner_decision_checkpoint_ledger_entries (checkpoint_id INTEGER,
+    ledger_entry_id INTEGER, recorded_at TEXT);
+INSERT INTO position_sizing_intent VALUES
+    (1, 'u', 'ACME', 'target_weight_pct', 4.0, 'Cap at 4%', '2026-05-01', '2026-05-01'),
+    (2, 'u', 'ACME', 'add_rung', 50.0, 'Add below 50', '2026-05-02', '2026-05-02'),
+    (3, 'u', 'ACME', 'target_weight_pct', 5.0, NULL, '2026-05-03', '2026-05-03'),
+    (4, 'u', 'ACME', 'covered_call_written', 80.0, 'Call at 80', '2026-05-04', '2026-05-04');
+INSERT INTO position_sizing_intent_withdrawals VALUES (1, 'u', 2, 'Price ran', '2026-05-05');
+INSERT INTO position_sizing_intent_supersessions VALUES
+    (1, 'u', 1, 3, 'Raised the cap', '2026-05-03');
+INSERT INTO owner_decision_checkpoints VALUES (1, 'u', 'session', 'e1', 'v1', 'abc',
+    '{"legs": [{"action": "add", "ticker": "ACME", "why_now": "Margin held"}]}', 1,
+    '2026-05-03', '2026-05-03');
+INSERT INTO owner_decision_checkpoint_decisions VALUES (1, 'acme_add', 0, 2, '2026-05-03');
+INSERT INTO owner_decision_checkpoint_sizing_intents VALUES (1, 'acme_add', 0, 3, '2026-05-03');
+INSERT INTO owner_decision_checkpoint_ledger_entries VALUES (1, 1, '2026-05-03');
 """
 
 
@@ -88,6 +118,8 @@ def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
         "position_entries": 1,
         "thesis_ledger_entries": 1,
         "owner_profile_facts": 2,
+        "position_sizing_intent": 4,
+        "owner_decision_checkpoints": 1,
     }
     assert legacy.read_bytes() == before  # read-only source
     rows = {r["legacy_ref"]: r for r in store.journal()}
@@ -109,4 +141,71 @@ def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
     assert rows["owner_profile_facts:1"]["status"] == "archived"
     assert rows["owner_profile_facts:1"]["body"] == "human_capital.max_drawdown: 0.35"
     assert "user_id" not in json.loads(rows["analyst_notes:1"]["detail_json"])
+    cap, rung, raised = (rows[f"position_sizing_intent:{i}"] for i in (1, 2, 3))
+    assert (cap["kind"], cap["status"], cap["author"]) == ("intent", "superseded", "owner")
+    assert (rung["status"], json.loads(rung["detail_json"])["withdrawal"]["reason"]) == (
+        "archived",
+        "Price ran",
+    )
+    raised_detail = json.loads(raised["detail_json"])
+    assert raised["ref_id"] == cap["id"] and raised["body"] == "target_weight_pct 5.0"
+    assert (raised_detail["intent_kind"], raised_detail["intent_value"]) == ("target_weight_pct", 5)
+    assert raised_detail["supersedes"] == ["position_sizing_intent:1"]
+    point = rows["owner_decision_checkpoints:1"]
+    assert (point["kind"], point["author"], point["ticker"]) == ("decision", "owner", "ACME")
+    assert point["body"] == "Decision checkpoint: add ACME: Margin held"
+    point_detail = json.loads(point["detail_json"])
+    assert point_detail["journal_ids"] == {
+        "decisions": [rows["decisions:2"]["id"]],
+        "position_sizing_intent": [raised["id"]],
+        "thesis_ledger_entries": [rows["thesis_ledger_entries:1"]["id"]],
+    }
+    assert point_detail["checkpoint"]["legs"][0]["why_now"] == "Margin held"
+    assert "user_id" not in point_detail and "payload_json" not in point_detail
     assert journal.import_legacy(store, legacy) == dict.fromkeys(copied, 0)
+
+
+def test_a_new_sizing_intent_supersedes_the_copied_one_and_feeds_vs_intent(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """Legacy POST /api/sizing-intents: target weight % and conviction, each its own row in
+    the copied rows' shape; risk.targets reads both."""
+    from kernel import risk
+
+    legacy = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy)
+    conn.executescript(LEGACY)
+    conn.close()
+    journal.import_legacy(store, legacy)
+    assert risk.targets(store) == {"ACME": 5.0}  # the copied open target, in percent
+    made = journal.intent(
+        store, ticker="acme", values={"target_weight_pct": 0.5, "conviction": 4}, body="Trim"
+    )
+    rows = {r["id"]: r for r in store.journal()}
+    weight, conviction = (json.loads(rows[i]["detail_json"]) for i in made)
+    copied = store.journal_by_legacy_ref("position_sizing_intent:3")
+    assert copied is not None and rows[int(copied["id"])]["status"] == "superseded"
+    assert weight == {"intent_kind": "target_weight_pct", "intent_value": 0.5,
+                      "supersedes": [copied["id"]]}  # fmt: skip
+    assert rows[made[0]]["ref_id"] == copied["id"] and rows[made[0]]["body"] == "Trim"
+    assert conviction["supersedes"] == [] and rows[made[1]]["ticker"] == "ACME"
+    assert risk.targets(store) == {"ACME": 0.5}  # 0.5% stays 0.5%, never rescaled
+    covered = store.journal_by_legacy_ref("position_sizing_intent:4")
+    assert covered is not None and covered["status"] == "open"  # another kind: untouched
+    for values, match in (({}, "target weight"), ({"conviction": 6.0}, "between 1 and 5"),
+                          ({"add_rung": 3.0}, "unknown intent field")):  # fmt: skip
+        with pytest.raises(ValueError, match=match):
+            journal.intent(store, ticker="ACME", values=values)
+
+
+def test_journal_add_intent_from_the_cli(tmp_path: Path) -> None:
+    from kernel import __main__ as cli
+    from kernel import risk
+
+    db = tmp_path / "k.db"
+    KernelStore.create(db).close()
+    argv = ["journal", "--db", str(db), "add", "--kind", "intent", "--ticker", "ACME"]
+    assert cli.main([*argv, "--target-weight-pct", "3.5"]) == 0
+    store = KernelStore.open(db)
+    assert risk.targets(store) == {"ACME": 3.5}
+    store.close()

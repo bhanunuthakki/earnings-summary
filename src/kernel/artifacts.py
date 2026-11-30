@@ -244,8 +244,9 @@ def _ids(body: str, kind: str) -> list[int]:
 
 
 def _rule_supports(figure: Figure, rule: Rule) -> bool:
-    """The rule's threshold, or a number in its KPI label (the 90 in "NPL 90d+")."""
-    values = [abs(rule.threshold), *(float(n) for n in _LABEL_NUMBER.findall(rule.kpi_name))]
+    """The rule's (or a compound's children's) threshold, or a number in its KPI label."""
+    values = [abs(r.threshold) for r in (rule, *rule.children)]
+    values += [float(n) for n in _LABEL_NUMBER.findall(rule.kpi_name)]
     return any(abs(value - figure.value) <= figure.tolerance + 1e-9 for value in values)
 
 

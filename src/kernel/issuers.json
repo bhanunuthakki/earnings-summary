@@ -1,5 +1,5 @@
 {
- "_doc": "Issuer facts legacy learned, ported as data. currency: the reporting currency for a table that states none (legacy src/sources/foreign_filers.py and sec_fpi_ingest._ISSUER_FALLBACK_CURRENCY). results_exhibit: a 6-K exhibit filename that holds quarterly results even when its text does not announce them (legacy sec_fpi_ingest._TICKER_EXHIBIT_HINT). thesis_file: the holdings file of another share class (legacy home_authority_registry ticker_aliases). q4_feed: the host of the issuer's Q4 results feed, read for transcripts and prepared remarks (transcripts.py). transcript_page: a static results page whose links name the transcript and its quarter.",
+ "_doc": "Issuer facts legacy learned, ported as data. currency: the reporting currency for a table that states none (legacy src/sources/foreign_filers.py and sec_fpi_ingest._ISSUER_FALLBACK_CURRENCY). results_exhibit: a 6-K exhibit filename that holds quarterly results even when its text does not announce them (legacy sec_fpi_ingest._TICKER_EXHIBIT_HINT). thesis_file: the holdings file of another share class (legacy home_authority_registry ticker_aliases). q4_feed: the host of the issuer's Q4 results feed, read for transcripts and prepared remarks (transcripts.py). transcript_page: a static results page whose links name the transcript and its quarter. segment_tables: 6-K release tables with quarterly segment figures (segments.table_rows; legacy read them with an LLM, compute/segment_quarterly_6k.py): axis, a section pattern searched in the table heading and row section, metric (revenue unless operating_income), skip (row labels left out) and basis. adr_ratio: ordinary shares per traded US depositary share, from the 20-F cover (NVO: one ADS represents one B share); a DCF of a foreign reporter quoted in USD seeds only with it (dcf.seed). listing: \"ordinary\" when the issuer's ordinary shares themselves trade in USD (no depositary): the ratio is then 1.",
  "AMZN": {"q4_feed": "ir.aboutamazon.com"},
  "ASML": {"currency": "EUR", "results_exhibit": "financialstatements|pressrelease"},
  "BHP": {"currency": "USD"},
@@ -9,7 +9,9 @@
  "META": {"q4_feed": "investor.atmeta.com"},
  "NOW": {"q4_feed": "investor.servicenow.com"},
  "NU": {"currency": "USD", "results_exhibit": "^nufs\\d.*_6k\\.htm$"},
- "NVO": {"currency": "DKK", "results_exhibit": "^caq?\\d[\\dA-Za-z]*\\.htm$"},
+ "NVO": {"currency": "DKK", "adr_ratio": "1", "results_exhibit": "^caq?\\d[\\dA-Za-z]*\\.htm$", "segment_tables": [
+  {"axis": "product", "section": "ifrs reconciliation.*segment$|^(?!.*adjusted).*(?:diabetes and obesity care|rare disease) segment$", "skip": "^total (?:adjusted )?sales$", "basis": "IFRS"},
+  {"axis": "geography", "section": "^(?!.*adjusted).*reported sales per geographical area$", "skip": "^total (?:adjusted )?sales$", "basis": "IFRS"}]},
  "RBRK": {"q4_feed": "ir.rubrik.com"},
  "TSM": {"currency": "TWD", "results_exhibit": "^a20\\d{2}q[1-4]consolidatedreport.*\\.htm$", "transcript_page": "https://investor.tsmc.com/english/quarterly-results"},
  "UBER": {"q4_feed": "investor.uber.com"},

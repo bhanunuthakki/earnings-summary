@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
 from typing import Any
@@ -81,10 +82,19 @@ class SchemaVersionError(RuntimeError):
     """The file's schema version is not the one this code runs."""
 
 
+BUSY_SECONDS = 30.0  # the loop, the reader and a CLI command may write the same file
+
+
 def _connect(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path.resolve().as_uri(), uri=True)
+    conn = sqlite3.connect(path.resolve().as_uri(), uri=True, timeout=BUSY_SECONDS)
     conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {int(BUSY_SECONDS * 1000)}")
     return conn
+
+
+def _live(conn: sqlite3.Connection) -> None:
+    """Write-ahead logging, so readers never wait for the loop's writes (kept in the file)."""
+    conn.execute("PRAGMA journal_mode = WAL")
 
 
 def file_version(path: Path) -> int:
@@ -124,6 +134,14 @@ def migrate(path: Path) -> list[int]:
     return pending
 
 
+_RESOLVE_SELECT = (
+    "SELECT fact.*, metric.label AS metric_label, doc.source AS doc_source, "
+    "doc.kind AS doc_kind, doc.filed_at AS doc_filed_at, doc.fetched_at AS doc_fetched_at "
+    "FROM facts AS fact JOIN metrics AS metric ON metric.key = fact.metric_key "
+    "LEFT JOIN documents AS doc ON doc.id = fact.document_id "
+)
+
+
 class KernelStore:
     """A single-writer handle on one kernel database file."""
 
@@ -151,13 +169,15 @@ class KernelStore:
         conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.execute("PRAGMA foreign_keys = ON")
         conn.commit()
+        _live(conn)
         return cls(conn, path)
 
     @classmethod
     def open(cls, path: Path, *, any_version: bool = False) -> KernelStore:
         """Open a file at exactly this code's schema version; any other version is refused.
 
-        ``any_version`` is for backup and restore only, which copy a file as it is.
+        ``any_version`` is for backup and restore only, which copy a file as it is (and leave
+        its journal mode alone, so a backup's bytes never change).
         """
         if not path.exists():
             raise FileNotFoundError(f"kernel database not found: {path}")
@@ -174,6 +194,8 @@ class KernelStore:
                 f"kernel schema version {version}, this code runs {SCHEMA_VERSION}: {hint}"
             )
         conn.execute("PRAGMA foreign_keys = ON")
+        if not any_version:
+            _live(conn)
         return cls(conn, path)
 
     @property
@@ -181,25 +203,32 @@ class KernelStore:
         return int(self.conn.execute("PRAGMA user_version").fetchone()[0])
 
     def backup_to(self, target: Path) -> None:
-        """A consistent copy through the SQLite backup API (safe while others read)."""
+        """A consistent copy through the SQLite backup API (safe while others write). The copy
+        is one self-contained file: rollback journal, no ``-wal`` beside it."""
         out = sqlite3.connect(target.resolve().as_uri(), uri=True)
         try:
             self.conn.backup(out)
+            out.execute("PRAGMA journal_mode = DELETE")
         finally:
             out.close()
 
     def counts(self) -> dict[str, int]:
-        """Row counts of the tables a restore must reproduce."""
-        tables = (
-            "issuers",
-            "documents",
-            "passages",
-            "facts",
-            "artifacts",
-            "thesis_checks",
-            "runs",
-            "series",
-        )
+        """Row counts of every table a restore must reproduce. The full-text index is left out:
+        it is derived from ``passages``."""
+        virtual = [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND sql LIKE 'CREATE VIRTUAL%'"
+            )
+        ]
+        tables = [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' "
+                "ORDER BY name"
+            )
+            if not any(str(row[0]).startswith(v) for v in virtual)
+        ]
         return {
             table: int(self.conn.execute(f'SELECT COUNT(*) FROM "{table}"').fetchone()[0])  # nosec B608
             for table in tables
@@ -251,6 +280,21 @@ class KernelStore:
     def commit(self) -> None:
         self.conn.commit()
 
+    @contextlib.contextmanager
+    def autocommit(self) -> Generator[None]:
+        """Outside an explicit ``begin`` each statement commits at once, so a step that fetches
+        over the network between writes never holds the write lock across a fetch."""
+        if self.in_transaction:
+            raise RuntimeError("autocommit needs no open transaction")
+        previous = self.conn.isolation_level
+        self.conn.isolation_level = None
+        try:
+            yield
+        finally:
+            if self.conn.in_transaction:  # a failure inside an explicit begin
+                self.conn.rollback()
+            self.conn.isolation_level = previous
+
     def rollback(self) -> None:
         self.conn.rollback()
 
@@ -294,14 +338,39 @@ class KernelStore:
             return []
         marks = ", ".join("?" for _ in metric_keys)
         return self.conn.execute(
-            "SELECT fact.*, metric.label AS metric_label, doc.source AS doc_source, "  # nosec B608
-            "doc.kind AS doc_kind, doc.filed_at AS doc_filed_at, doc.fetched_at AS doc_fetched_at "
-            "FROM facts AS fact JOIN metrics AS metric ON metric.key = fact.metric_key "
-            "LEFT JOIN documents AS doc ON doc.id = fact.document_id "
-            f"WHERE fact.issuer_id = ? AND fact.metric_key IN ({marks}) "
+            _RESOLVE_SELECT  # nosec B608
+            + f"WHERE fact.issuer_id = ? AND fact.metric_key IN ({marks}) "
             "AND fact.status = 'admitted' ORDER BY fact.id",
             (issuer_id, *metric_keys),
         ).fetchall()
+
+    def resolution_rows(self, ids: Sequence[int]) -> list[sqlite3.Row]:
+        """Facts by id in the ``admitted_facts`` shape, whatever their status (an owner pick)."""
+        if not ids:
+            return []
+        marks = ", ".join("?" for _ in ids)
+        return self.conn.execute(
+            _RESOLVE_SELECT + f"WHERE fact.id IN ({marks}) ORDER BY fact.id",  # nosec B608
+            list(ids),
+        ).fetchall()
+
+    def fact_decisions(self, issuer_id: int) -> list[sqlite3.Row]:
+        """Every owner fact decision of an issuer (kernel and carried), oldest first."""
+        return self.conn.execute(
+            "SELECT * FROM fact_decisions WHERE issuer_id = ? ORDER BY id", (issuer_id,)
+        ).fetchall()
+
+    def fact_decision_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM fact_decisions WHERE legacy_ref = ?", (legacy_ref,)
+        ).fetchone()
+
+    def retire_fact_decision(self, decision_id: int, at: str) -> None:
+        self.conn.execute(
+            "UPDATE fact_decisions SET status = 'retired', retired_at = ? "
+            "WHERE id = ? AND retired_at IS NULL",
+            (at, decision_id),
+        )
 
     def index_passages(self, document_id: int | None = None) -> int:
         """Add passages to the search index: all of them, or one document's."""
@@ -471,7 +540,17 @@ class KernelStore:
                 tuple(row[key] for key in keys),
             )
 
-    def document_has_content(self, document_id: int) -> bool:
+    def fact_count(self, document_id: int, extractor: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE document_id = ? AND extractor = ?",
+            (document_id, extractor),
+        ).fetchone()
+        return int(row[0])
+
+    def document_has_content(self, document_id: int, extractor: str | None = None) -> bool:
+        """Any fact or passage of the document; with ``extractor``, a fact that one made."""
+        if extractor is not None:
+            return self.fact_count(document_id, extractor) > 0
         row = self.conn.execute(
             "SELECT EXISTS (SELECT 1 FROM facts WHERE document_id = ?) "
             "OR EXISTS (SELECT 1 FROM passages WHERE document_id = ?)",
@@ -508,7 +587,11 @@ class KernelStore:
             "SELECT fiscal_year_end FROM issuers WHERE id = ?", (issuer_id,)
         ).fetchone()
         text = str(row["fiscal_year_end"] or "") if row else ""
-        return int(text[:2]) if text[:2].isdigit() and 1 <= int(text[:2]) <= 12 else 12
+        if not (text[:2].isdigit() and 1 <= int(text[:2]) <= 12):
+            return 12
+        # A 52/53-week year that ends in a month's first days (``1101``) closes the month before.
+        early = text[2:4].isdigit() and int(text[2:4]) < 10
+        return (int(text[:2]) - 2) % 12 + 1 if early else int(text[:2])
 
     def set_fiscal_year_end(self, issuer_id: int, mmdd: str) -> None:
         self.conn.execute("UPDATE issuers SET fiscal_year_end = ? WHERE id = ?", (mmdd, issuer_id))
@@ -727,6 +810,15 @@ class KernelStore:
             is not None
         )
 
+    def fact_for_label(self, issuer_id: int, raw_label: str, period_end: str) -> int | None:
+        """The fact holding a source tag's value for one period, admitted rows first."""
+        row = self.conn.execute(
+            "SELECT id FROM facts WHERE issuer_id = ? AND raw_label = ? "
+            "AND substr(period_end, 1, 10) = ? ORDER BY status = 'admitted' DESC, id DESC LIMIT 1",
+            (issuer_id, raw_label, period_end[:10]),
+        ).fetchone()
+        return None if row is None else int(row["id"])
+
     def metric_labels(self, issuer_id: int, prefix: str) -> list[tuple[str, str]]:
         """(key, label) of the issuer's own metrics whose key starts with ``prefix``."""
         rows = self.conn.execute(
@@ -821,6 +913,14 @@ class KernelStore:
         by_date = {str(row["observed_on"]): row for row in rows}
         out = [by_date[day] for day in sorted(by_date)]
         return out[-1:] if latest_only else out
+
+    def newest_observed(self, prefix: str) -> str | None:
+        """The latest ``observed_on`` of any series whose key starts with ``prefix``."""
+        row = self.conn.execute(
+            "SELECT MAX(observed_on) FROM series WHERE series_key >= ? AND series_key < ?",
+            (prefix, prefix + "\uffff"),
+        ).fetchone()
+        return None if row[0] is None else str(row[0])
 
     def series_keys(self, ticker: str, kind: str) -> list[str]:
         return [

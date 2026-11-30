@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from kernel import llm
 from kernel.store import KernelStore
@@ -180,3 +182,99 @@ def test_permission_does_not_spend_on_non_quota_failure(
     with pytest.raises(llm.LLMError) as caught:
         llm.complete("p", allow_api_key=True)
     assert caught.value.reason == "bad_output" and len(envs) == 1
+
+
+# --- the Gemini candidate transport (monthly model eval only) ------------------------------
+
+FAKE_KEY = "AIza-FAKE-KEY-0123456789"  # pragma: allowlist secret
+
+
+class _Response:
+    def __init__(self, status: int, payload: object) -> None:
+        self.status_code, self.payload = status, payload
+
+    def json(self) -> object:
+        return self.payload
+
+
+def _post(seen: list[dict[str, Any]], *answers: _Response) -> Callable[..., _Response]:
+    queue = list(answers)
+
+    def post(url: str, **kwargs: Any) -> _Response:
+        seen.append({"url": url, **kwargs})
+        return queue.pop(0)
+
+    return post
+
+
+def _answer(text: str, thought: str = "thinking...") -> _Response:
+    parts = [{"text": thought, "thought": True}, {"text": text}]
+    usage = {"promptTokenCount": 100_000, "candidatesTokenCount": 2_000,
+             "thoughtsTokenCount": 32_700}  # fmt: skip
+    return _Response(200, {"candidates": [{"content": {"parts": parts}}], "usageMetadata": usage})
+
+
+def test_gemini_sends_the_key_in_a_header_only_and_counts_thinking_as_output() -> None:
+    seen: list[dict[str, Any]] = []
+    done = llm.gemini(PRIVATE_PROMPT, model="gemini-4-neon", key=FAKE_KEY,
+                      post=_post(seen, _answer("The answer.")))  # fmt: skip
+    assert done.text == "The answer." and done.transport == llm.GEMINI_TRANSPORT
+    (call,) = seen
+    assert FAKE_KEY not in call["url"] and call["url"].endswith("gemini-4-neon:generateContent")
+    assert call["headers"]["x-goog-api-key"] == FAKE_KEY
+    assert FAKE_KEY not in json.dumps(call["json"])
+    assert call["json"]["generationConfig"]["maxOutputTokens"] == 65_536
+    assert (done.input_tokens, done.output_tokens) == (100_000, 34_700)
+    assert done.cost_usd == pytest.approx(0.3 + 34_700 * 15 / 1e6)
+
+
+def test_gemini_failures_carry_a_reason_code_and_the_cost_of_an_empty_answer() -> None:
+    seen: list[dict[str, Any]] = []
+    with pytest.raises(llm.LLMError) as empty:
+        llm.gemini(PRIVATE_PROMPT, model="gemini-4-neon", key=FAKE_KEY,
+                   post=_post(seen, _answer("", thought="all budget spent thinking")))  # fmt: skip
+    assert empty.value.reason == "empty_answer" and (empty.value.cost_usd or 0) > 0
+    for status, reason in ((403, "auth"), (429, "quota"), (500, "http_500")):
+        echoed = _Response(status, {"error": {"message": f"bad key {FAKE_KEY}"}})
+        with pytest.raises(llm.LLMError) as failed:
+            llm.gemini(
+                PRIVATE_PROMPT, model="gemini-4-neon", key=FAKE_KEY, post=_post(seen, echoed)
+            )
+        assert failed.value.reason == reason
+        assert FAKE_KEY not in str(failed.value) and PRIVATE_PROMPT not in str(failed.value)
+
+    def down(url: str, **kwargs: Any) -> _Response:
+        raise requests.ConnectionError(f"{url} refused, key {FAKE_KEY}")
+
+    with pytest.raises(llm.LLMError) as broken:
+        llm.gemini(PRIVATE_PROMPT, model="gemini-4-neon", key=FAKE_KEY, post=down)
+    assert broken.value.reason == "transport_ConnectionError" and FAKE_KEY not in str(broken.value)
+
+
+def test_the_eval_candidate_stops_at_the_spend_cap_and_its_cost_is_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kernel import lens_cli
+
+    seen: list[str] = []
+
+    def gemini(prompt: str, *, model: str, key: str) -> llm.Completion:
+        seen.append(prompt)
+        return llm.Completion("answer", model, transport=llm.GEMINI_TRANSPORT,
+                              input_tokens=100_000, output_tokens=20_000, cost_usd=0.6)  # fmt: skip
+
+    monkeypatch.setenv("GEMINI_API_KEY", FAKE_KEY)
+    monkeypatch.setattr(llm, "gemini", gemini)
+    store = KernelStore.create(tmp_path / "k.db")
+    complete = lens_cli.recorded(store, "model_eval", spend_cap_usd=1.0)
+    assert complete("p1", "gemini-4-neon", "ACME").cost_usd == 0.6
+    assert complete("p2", "gemini-4-neon", "ACME").cost_usd == 0.6  # 1.2 spent: over the cap
+    with pytest.raises(llm.LLMError, match="spend_cap"):
+        complete("p3", "gemini-4-neon", "ACME")
+    assert seen == ["p1", "p2"]  # the capped call was never sent
+    rows = [json.loads(r["detail_json"]) for r in store.runs("llm_call")]
+    assert [r["cost_usd"] for r in rows] == [0.6, 0.6, None]
+    assert all(FAKE_KEY not in json.dumps(r) for r in rows)
+    with pytest.raises(llm.LLMError, match="gemini_not_enabled"):
+        lens_cli.recorded(store, "lens")("p", "gemini-4-neon", "ACME")  # only the eval run spends
+    store.close()

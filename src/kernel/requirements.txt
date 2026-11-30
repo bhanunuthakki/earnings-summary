@@ -1,0 +1,17 @@
+# Every third-party package the kernel imports (src/kernel, tests excluded), and nothing else.
+# The kernel's own venv: python -m venv .venv, then
+#   .venv\Scripts\python.exe -m pip install -r src\kernel\requirements.txt
+# in the kernel checkout. The wrappers (src/kernel/schedule/kernel_env.bat) use that venv, never
+# the legacy runtime's. Pins follow requirements.lock; the Google client floors follow the
+# pyproject `gsheets` extra. test_requirements.py keeps this list equal to the imports.
+# Tests also need: pytest, and formulas==1.3.4 for `pytest -m recalc`.
+cryptography==50.0.0
+defusedxml==0.7.1
+google-api-python-client>=2.100
+google-auth>=2.30
+google-auth-oauthlib>=1.2
+numpy==2.5.1
+openpyxl==3.1.5
+pypdf==6.21.4
+requests==2.34.2
+yfinance==1.5.2

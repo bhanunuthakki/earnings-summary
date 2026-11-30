@@ -16,7 +16,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import issuers, thesis
+from kernel import facts, issuers, thesis
 from kernel.store import KernelStore
 
 
@@ -318,6 +318,138 @@ def _record_admission(
     )
 
 
+def _segment_name(text: str) -> str:
+    name = re.sub(r"\s+", " ", text.strip().lower())
+    return re.sub(r" (revenues?|sales)$", "", name)
+
+
+def _same_value(legacy_value: float, kernel_value: float) -> bool:
+    """Equal within 0.5% at some power-of-1000 scale (legacy values were often in millions)."""
+    return any(
+        abs(a * scale - b) <= 0.005 * max(abs(b), 1e-12)
+        for a, b in ((legacy_value, kernel_value), (kernel_value, legacy_value))
+        for scale in (1.0, 1e3, 1e6, 1e9)
+    )
+
+
+def _compare_segments(
+    store: KernelStore, ticker: str, row: Mapping[str, Any]
+) -> list[dict[str, Any]]:
+    """Each value of a legacy ``replace`` override against the kernel's own resolved fact."""
+
+    loaded = _json(row.get("value_json"))
+    values = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+    if not values and row.get("fact_key") is not None:
+        values = {str(row["fact_key"]): row.get("value")}
+    issuer_id = store.ensure_issuer(ticker)
+    names = {_segment_name(label): key for key, label in store.metric_labels(issuer_id, "kpi:")}
+    period = _iso(row.get("period_end"))
+    wanted = row.get("fiscal_period_type")
+    out: list[dict[str, Any]] = []
+    for segment, raw in values.items():
+        given = _number(cast(dict[str, Any], raw).get("value") if isinstance(raw, dict) else raw)
+        key = names.get(_segment_name(segment))
+        found = (
+            facts.get(store, ticker, [key], periods=[period] if period else None) if key else None
+        )
+        match = [f for f in found.facts if f.period_type == wanted] if found else []
+        match = match or [
+            f for f in (found.facts if found else []) if (f.period_type or "")[:1] == "Q"
+        ]
+        kernel = match[0] if match else None
+        result = (
+            "no_kernel_fact"
+            if kernel is None or kernel.value is None or given is None
+            else "agree"
+            if _same_value(given, kernel.value)
+            else "differ"
+        )
+        out.append(
+            {
+                "segment": segment,
+                "legacy_value": given,
+                "metric_key": key,
+                "kernel_fact": kernel.cite if kernel else None,
+                "kernel_value": kernel.value if kernel else None,
+                "result": result,
+            }
+        )
+    return out
+
+
+def copy_fact_overrides(store: KernelStore, legacy_db: Path) -> dict[str, int]:
+    """Legacy ``fact_overrides`` as ``fact_decisions`` records (``legacy_ref``
+    ``fact_overrides:<id>``, action ``legacy_<replace|drop|qualify>``, the legacy row in the
+    payload). The ticker maps to the kernel's (GOOG to GOOGL).
+
+    A retired override is retired history. An active ``replace`` is compared value by value
+    with the kernel's own resolved facts for that period (``payload.compare``): when every
+    value agrees it is recorded as ``satisfied``; otherwise it stays an ``active`` owner
+    decision naming the values that differ or have no kernel fact. A carried record never
+    changes resolution by itself: the resolver applies ``pick`` and ``reject``, which the
+    owner sets on the fact's page."""
+    conn = open_legacy_read_only(legacy_db)
+    counts = {"carried": 0, "active": 0, "satisfied": 0, "retired": 0, "already": 0}
+    own = _own(store)
+    try:
+        for row in legacy_rows(conn, "fact_overrides"):
+            ref = f"fact_overrides:{row['id']}"
+            if store.fact_decision_by_legacy_ref(ref) is not None:
+                counts["already"] += 1
+                continue
+            ticker = issuers.kernel_ticker(str(row["ticker"]))
+            kind = str(row.get("fact_kind") or "")
+            key = row.get("fact_key")
+            metric = f"kpi:{ticker}:{_slug(str(key))}" if kind == "kpi" and key else None
+            live = row.get("status") == "active" and not row.get("retired_at")
+            compare = (
+                _compare_segments(store, ticker, row)
+                if live and row.get("action") == "replace"
+                else []
+            )
+            status = "retired"
+            if live:
+                agreed = compare and all(c["result"] == "agree" for c in compare)
+                status = "satisfied" if agreed else "active"
+            store.insert_one(
+                "fact_decisions",
+                {
+                    "issuer_id": store.ensure_issuer(ticker),
+                    "metric_key": metric,
+                    "period_end": _iso(row.get("period_end")),
+                    "period_type": row.get("fiscal_period_type"),
+                    "action": f"legacy_{row.get('action')}",
+                    "value": _number(row.get("value")),
+                    "unit": row.get("unit"),
+                    "rationale": row.get("rationale"),
+                    "status": status,
+                    "decided_by": row.get("created_by") or "owner",
+                    "decided_at": row.get("created_at"),
+                    "retired_at": None
+                    if status == "active"
+                    else (row.get("retired_at") or _stamp()),
+                    "payload_json": json.dumps(
+                        {"legacy": {k: v for k, v in row.items() if k != "user_id"}}
+                        | {"legacy_ticker": row["ticker"], "compare": compare},
+                        sort_keys=True,
+                        default=str,
+                    ),
+                    "legacy_ref": ref,
+                },
+            )
+            counts["carried"] += 1
+            counts[status] += 1
+    except Exception:
+        if own:
+            store.rollback()
+        raise
+    finally:
+        conn.close()
+    if own:
+        store.commit()
+    return counts
+
+
 def _status(row: sqlite3.Row) -> tuple[str, str | None]:
     if row["superseded"]:
         return "superseded", "legacy_superseded"
@@ -458,34 +590,94 @@ def _record(store: KernelStore, job: str, detail: dict[str, Any]) -> None:
 _COMMENT_STATUS = {"open": "open", "addressed": "resolved", "dismissed": "archived"}
 
 
+def legacy_anchor(raw: object, selected: object = None) -> dict[str, Any] | None:
+    """A legacy ``comments.Anchor`` in the kernel's anchor shape (``journal.anchor``): a
+    free-text anchor quotes its text within its landmark; a KPI anchor names the KPI; any
+    other structured anchor falls back to its section."""
+    found = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+    kind = str(found.get("type") or "")
+    key = " ".join(str(found.get("key") or "").split()) or None
+    quote = " ".join(str(selected or "").split()) or None
+    landmark = found.get("parent_landmark") or found.get("tab")
+    if kind == "free_text":
+        shape = {"kind": "text", "quote": key or quote, "section": landmark}
+    elif found.get("fact_ref") or "kpi" in kind:
+        shape = {"kind": "kpi", "kpi": key, "quote": quote, "section": landmark}
+    else:
+        shape = {"kind": "section", "section": landmark or key, "quote": quote}
+    shape |= {
+        "legacy_type": kind or None,
+        "occurrence": found.get("occurrence_index"),
+        "fact_ref": found.get("fact_ref"),
+    }
+    if not (shape.get("quote") or shape.get("section") or shape.get("kpi")):
+        return None
+    return {k: v for k, v in shape.items() if v is not None}
+
+
+def _set_anchor(store: KernelStore, row: sqlite3.Row, shape: dict[str, Any] | None) -> bool:
+    loaded = _json(row["detail_json"])
+    detail = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+    if shape is None or detail.get("anchor") == shape:
+        return False
+    old = detail.get("anchor")
+    if isinstance(old, dict) and "type" in old and "legacy_anchor" not in detail:
+        detail["legacy_anchor"] = old  # the raw legacy anchor, kept beside the kernel one
+    detail["anchor"] = shape
+    store.update_journal(
+        int(row["id"]), {"detail_json": json.dumps(detail, sort_keys=True, default=str)}
+    )
+    return True
+
+
 def copy_comments(store: KernelStore, comments_dir: Path, legacy_db: Path | None) -> dict[str, int]:
-    """Report comments (``data/report_comments/<TICKER>/<date>.json``) as journal rows. A
-    comment legacy already mirrored into ``analyst_notes`` comes with the journal import."""
-    mirrored: set[str] = set()
+    """Report comments with their anchors: the JSON files under ``data/report_comments/
+    <TICKER>/<date>.json`` and the ``analyst_notes`` rows where ``source = 'comment'``. A
+    file comment legacy mirrored into ``analyst_notes`` comes with the journal import (run it
+    first); this copy gives that row the file's full anchor. Safe to run again."""
+    notes: dict[str, dict[str, Any]] = {}
     if legacy_db is not None:
         conn = open_legacy_read_only(legacy_db)
         try:
-            mirrored = {
-                str(r[0])
-                for r in conn.execute(
-                    "SELECT source_ref FROM analyst_notes WHERE source = 'comment'"
-                )
+            notes = {
+                str(r["source_ref"]): dict(r)
+                for r in conn.execute("SELECT * FROM analyst_notes WHERE source = 'comment'")
             }
         finally:
             conn.close()
-    counts = {"copied": 0, "already_mirrored": 0}
+    counts = {"files": 0, "notes": len(notes), "copied": 0, "already_mirrored": 0, "anchored": 0}
     own = _own(store)
+    from_files: set[str] = set()
     for path in sorted(comments_dir.glob("*/*.json")):
         loaded: object = json.loads(path.read_text("utf-8"))
         payload = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
-        ticker = str(payload.get("ticker") or path.parent.name).upper()
+        raw_ticker = str(payload.get("ticker") or path.parent.name).upper()
+        ticker = issuers.kernel_ticker(raw_ticker)
         for comment in cast(list[dict[str, Any]], payload.get("comments") or []):
-            ref = f"{ticker}/{payload.get('report_date') or path.stem}/{comment.get('id')}"
-            if ref in mirrored:
+            counts["files"] += 1
+            ref = f"{raw_ticker}/{payload.get('report_date') or path.stem}/{comment.get('id')}"
+            shape = legacy_anchor(comment.get("anchor"), comment.get("selected_text"))
+            if ref in notes:
                 counts["already_mirrored"] += 1
+                from_files.add(ref)
+                mirror = store.journal_by_legacy_ref(f"analyst_notes:{notes[ref]['id']}")
+                counts["anchored"] += mirror is not None and _set_anchor(store, mirror, shape)
                 continue
-            if store.journal_by_legacy_ref(f"report_comments:{ref}") is not None:
+            done = store.journal_by_legacy_ref(f"report_comments:{ref}")
+            if done is not None:
+                counts["anchored"] += _set_anchor(store, done, shape)
                 continue
+            detail = {
+                k: comment.get(k)
+                for k in ("selected_text", "intent", "resolution_note", "follow_up_thread")
+            } | {
+                "report_date": payload.get("report_date"),
+                "source": "report_comment",
+                "legacy_anchor": comment.get("anchor"),
+            }
+            if shape is not None:
+                detail["anchor"] = shape
+                counts["anchored"] += 1
             store.insert_one(
                 "journal",
                 {
@@ -498,28 +690,33 @@ def copy_comments(store: KernelStore, comments_dir: Path, legacy_db: Path | None
                     "updated_at": comment.get("addressed_at"),
                     "status": _COMMENT_STATUS.get(str(comment.get("status")), "open"),
                     "author": "owner",
-                    "detail_json": json.dumps(
-                        {
-                            k: comment.get(k)
-                            for k in (
-                                "anchor",
-                                "selected_text",
-                                "intent",
-                                "resolution_note",
-                                "follow_up_thread",
-                            )
-                        }
-                        | {"report_date": payload.get("report_date"), "source": "report_comment"},
-                        sort_keys=True,
-                        default=str,
-                    ),
+                    "detail_json": json.dumps(detail, sort_keys=True, default=str),
                     "legacy_ref": f"report_comments:{ref}",
                 },
             )
             counts["copied"] += 1
+    for ref, note in notes.items():  # a note whose report file is gone: its own columns
+        if ref in from_files:
+            continue
+        mirror = store.journal_by_legacy_ref(f"analyst_notes:{note['id']}")
+        if mirror is not None:
+            counts["anchored"] += _set_anchor(store, mirror, note_anchor(note))
     if own:
         store.commit()
     return counts
+
+
+def note_anchor(note: Mapping[str, Any]) -> dict[str, Any] | None:
+    """The anchor of a legacy ``analyst_notes`` comment row (its anchor columns)."""
+    context = _json(note.get("context_json"))
+    extra = cast(dict[str, Any], context) if isinstance(context, dict) else {}
+    raw = {
+        "type": note.get("anchor_type"),
+        "key": note.get("anchor_key"),
+        "fact_ref": note.get("fact_ref"),
+        "tab": extra.get("tab"),
+    }
+    return legacy_anchor(raw, extra.get("selected_text")) if note.get("anchor_type") else None
 
 
 _HOLDINGS = """

@@ -33,7 +33,7 @@ PROSE_EXTRACTOR = "kernel.extract.release_prose"
 EXTRACTOR_VERSION = "1"
 DERIVE_FORMULA = "quarter_from_ytd@1"
 _QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
-_CURRENCIES = {"NT$": "TWD", "NTD": "TWD", "US$": "USD", "R$": "BRL", "DKK": "DKK", "EUR": "EUR"}
+CURRENCIES = {"NT$": "TWD", "NTD": "TWD", "US$": "USD", "R$": "BRL", "DKK": "DKK", "EUR": "EUR"}
 _FOOTNOTE = re.compile(r"\s*\((?:\d{1,2}|[a-z])\)|\*+")
 # A generic (all-issuer) line reads consolidated statement rows only.
 _NOT_CONSOLIDATED = re.compile(
@@ -245,7 +245,7 @@ def facts_from_tables(
         tables, passage_ids, table_scales(tables), strict=True
     ):
         stated = table.currency or ""
-        currency = _CURRENCIES.get(stated, stated) or issuers.currency(ticker)
+        currency = CURRENCIES.get(stated, stated) or issuers.currency(ticker)
         for _, _, row in table.rows:
             for cell in row:
                 line = next(
@@ -395,7 +395,7 @@ def metric_rows(ticker: str, issuer_id: int, keys: set[str]) -> list[dict[str, A
     return out
 
 
-def _months_back(end: str, months: int) -> str:
+def months_back(end: str, months: int) -> str:
     day = dt.date.fromisoformat(end)
     month = (day.month - months - 1) % 12 + 1
     year = day.year + (day.month - months - 1) // 12
@@ -426,7 +426,7 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
     for (metric, end, months), later in sorted(spans.items()):
         if months == 3:
             continue
-        earlier = spans.get((metric, _months_back(end, 3), months - 3))
+        earlier = spans.get((metric, months_back(end, 3), months - 3))
         quarter = period_type(3, end, fye_month)
         if earlier is None or quarter is None or (metric, end, quarter) in reported:
             continue

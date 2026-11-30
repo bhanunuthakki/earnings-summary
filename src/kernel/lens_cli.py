@@ -78,8 +78,19 @@ def register(commands: Any) -> None:
     trial.add_argument("--cases", type=Path, help="the case folder (outside the repository)")
     trial.add_argument("--purpose", action="append", choices=sorted(modeleval.KINDS))
     trial.add_argument("--per-purpose", type=int, default=3)
-    trial.add_argument("--ask-set", type=Path, help="capture: the Ask question set for ask cases")
-    trial.add_argument("--candidate", help="run: the cheaper model to test")
+    trial.add_argument(
+        "--ask-set",
+        type=Path,
+        default=ASK_SET,
+        help="capture: the Ask question set for ask cases (default: kernel/evals/ask_set.json)",
+    )
+    trial.add_argument("--candidate", help="run: the model to test (gemini-* is metered)")
+    trial.add_argument(
+        "--spend-cap",
+        type=float,
+        default=SPEND_CAP_USD,
+        help="run: stop a metered candidate's calls once they cost this many USD (default 15)",
+    )
     trial.add_argument("--incumbent", default=llm.MODEL)
     trial.add_argument("--judge", default=modeleval.JUDGE_MODEL)
     trial.add_argument("--min-n", type=int, default=modeleval.MIN_N)
@@ -89,11 +100,15 @@ def register(commands: Any) -> None:
     )
 
 
+ASK_SET = Path(__file__).with_name("evals") / "ask_set.json"
+SPEND_CAP_USD = 15.0  # the owner's per-run cap on a metered eval candidate
+
+
 def _writer(store: KernelStore, purpose: str, model: str = llm.MODEL) -> Callable[[str, str], str]:
     """One membership call per prompt, each recorded as a ``runs`` row."""
 
     def write(prompt: str, ticker: str) -> str:
-        done = _complete(store, purpose)(prompt, model, ticker)
+        done = recorded(store, purpose)(prompt, model, ticker)
         body = done.text.strip()
         if body.startswith("```"):
             body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
@@ -102,10 +117,37 @@ def _writer(store: KernelStore, purpose: str, model: str = llm.MODEL) -> Callabl
     return write
 
 
-def _complete(store: KernelStore, purpose: str) -> modeleval.Complete:
+def recorded(
+    store: KernelStore, purpose: str, *, spend_cap_usd: float | None = None
+) -> modeleval.Complete:
+    """Membership calls, recorded. Only the eval run passes ``spend_cap_usd``: a ``gemini-*``
+    candidate then goes through ``llm.gemini`` (metered), and its calls stop once their cost
+    in this run reaches the cap (``spend_cap``, counted as candidate errors)."""
+    spent = [0.0]
+
+    def metered(prompt: str, model: str) -> llm.Completion:
+        if spend_cap_usd is None:
+            raise llm.LLMError("gemini_not_enabled", model=model, transport=llm.GEMINI_TRANSPORT)
+        if spent[0] >= spend_cap_usd:
+            raise llm.LLMError("spend_cap", model=model, transport=llm.GEMINI_TRANSPORT)
+        key = llm.gemini_key()
+        if key is None:
+            raise llm.LLMError("no_gemini_key", model=model, transport=llm.GEMINI_TRANSPORT)
+        try:
+            done = llm.gemini(prompt, model=model, key=key)
+        except llm.LLMError as error:
+            spent[0] += error.cost_usd or 0.0
+            raise
+        spent[0] += done.cost_usd or 0.0
+        return done
+
     def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
         try:
-            done = llm.complete(prompt, model=model)
+            done = (
+                metered(prompt, model)
+                if llm.is_gemini(model)
+                else llm.complete(prompt, model=model)
+            )
         except llm.LLMError as error:
             llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
             raise
@@ -234,7 +276,7 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         out: dict[str, Any] = {"cases": style.run_cases()}
         ok = out["cases"]["passed"] == out["cases"]["cases"]
         if args.grade:
-            complete = _complete(store, "style_drift_grade")
+            complete = recorded(store, "style_drift_grade")
             out["grade"] = style.grade(store, lambda p: complete(p, args.judge, "BOOK").text)
             ok = ok and out["grade"]["status"] in {"graded", "no_attack"}
         return out, ok
@@ -256,10 +298,16 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         store,
         cases,
         candidate=args.candidate,
-        complete=_complete(store, "model_eval"),
+        complete=recorded(store, "model_eval", spend_cap_usd=args.spend_cap),
         incumbent=args.incumbent,
         judge=args.judge,
         min_n=args.min_n,
         parity=args.parity,
+        note={"candidate_spend_cap_usd": args.spend_cap}
+        | (
+            {"candidate_usd_per_million": list(llm.GEMINI_USD_PER_MILLION)}
+            if llm.is_gemini(args.candidate)
+            else {}
+        ),
     )
     return verdicts, bool(verdicts)

@@ -5,12 +5,12 @@ from __future__ import annotations
 import datetime as dt
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 import requests
 
-from kernel import acquire, extract, loop, passages
+from kernel import acquire, extract, loop, market, passages, valuation
 from kernel.store import KernelStore
 
 
@@ -154,6 +154,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
             "topics": 0,
             "guidance": 0,
             "tone": 0,
+            "non_answers": 0,
             "items": 0,
         },
         "book_similarity": {},
@@ -179,6 +180,49 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert row["sources"] == ["earnings_call_transcript", "sec_earnings_filing"]
     assert row["arrived_at"] == "2026-10-29T20:05:00+00:00"  # SEC acceptance, not fetch time
     assert row["hours_to_readout"] is not None
+    store.close()
+
+
+def test_no_fetch_holds_the_write_lock_and_a_bad_document_does_not_stop_the_pass(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = tmp_path / "kernel.db"
+    store = KernelStore.create(db)
+    _portfolio(store)
+    held: list[bool] = []
+
+    def fake_get(url: str) -> bytes:
+        held.append(store.in_transaction)
+        return SEC[url]
+
+    def bad(store: KernelStore, document_id: int) -> extract.Extracted:
+        raise ValueError("unreadable")
+
+    def no_quotes(*args: Any, **kwargs: Any) -> list[market.Synced]:
+        held.append(store.in_transaction)
+        return []
+
+    monkeypatch.setattr(valuation, "sync_market", no_quotes)
+    monkeypatch.setattr(acquire, "_get", fake_get)
+    monkeypatch.setattr(acquire, "cik_for", _cik)
+    monkeypatch.setattr(extract, "document", bad)
+    noon = lambda: dt.datetime(2026, 10, 30, 12, 0)  # noqa: E731
+    result = loop.run_once(
+        store, db, since="2026-06-30", writer=None, model=None, now=noon, root=tmp_path
+    )
+    assert held and not any(held)  # every fetch ran outside a transaction
+    assert result["filings"] == {"ACME": ["failed: ValueError: unreadable"]}
+    assert result["transcripts"]["ACME"].startswith("failed: ValueError")  # the step, not the pass
+    assert result["status"] == "ok" and store.document_by_accession(ACCESSION) is not None
+
+    def crash(*args: Any, **kwargs: Any) -> list[str]:
+        raise RuntimeError("disk")
+
+    monkeypatch.setattr(loop, "covered", crash)
+    with pytest.raises(RuntimeError):
+        loop.run_once(store, db, since="2026-06-30", writer=None, model=None, now=noon)
+    last = store.last_run("earnings_loop")
+    assert last is not None and last["status"] == "failed"  # not left at "running"
     store.close()
 
 
@@ -287,4 +331,131 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
         "GOOGL",
     }
     assert "no longer reads" in reader.today(store, "2026-06-30", root)
+    store.close()
+
+
+def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Risk sync, the book_cma.json export, decision drafts, decision-to-trade links and
+    prediction grades (legacy daily timers) run once per local date. An unreachable tracker, a grade pass in a protected window and a failing
+    duty run again on the next pass; a finished duty waits for the next day."""
+    from kernel import drafts, executions, portfolio, predictions, risk
+
+    store = KernelStore.create(tmp_path / "k.db")
+    store.ensure_issuer("ACME", list_type="portfolio")
+    store.commit()
+    made = predictions.add(store, "ACME", "Churn stays low through the year.", due="2026-10-01")
+    calls: list[str] = []
+    tracker_up = {"up": False}
+
+    def synced(store: KernelStore, source: object, *, today: dt.date) -> dict[str, Any]:
+        calls.append(f"risk:{today}")
+        return {"status": "ok", "rows": 3, "failed": []}
+
+    def drafted(store: KernelStore, base: str | None, today: dt.date) -> dict[str, Any]:
+        calls.append(f"drafts:{base}")
+        if not tracker_up["up"]:
+            return {"status": "tracker_unavailable", "reason": "refused"}
+        return {"status": "ok", "matched": 0, "drafted": 1, "known": 0, "expired": 0}
+
+    def linked(store: KernelStore, base: str | None, today: dt.date) -> dict[str, Any]:
+        calls.append("executions")
+        ok = tracker_up["up"]
+        return {"status": "ok", "followed": 1} if ok else {"status": "tracker_unavailable"}
+
+    def simulated(store: KernelStore, *, on: str) -> dict[str, Any]:
+        calls.append(f"cma:{on}")
+        return {"schema_version": 1, "as_of": on}
+
+    def kept(store: KernelStore, export: dict[str, Any], day: str) -> None:
+        calls.append("vol")
+
+    monkeypatch.setattr(risk, "sync", synced)
+    monkeypatch.setattr(portfolio, "book_cma", simulated)
+    monkeypatch.setattr(portfolio, "save_vol", kept)
+    monkeypatch.setattr(drafts, "sync", drafted)
+    monkeypatch.setattr(executions, "sync", linked)
+    graded: list[str] = []
+
+    def grade(prompt: str) -> str:
+        graded.append(prompt)
+        return "Outcome: met\nChurn stayed low in the next quarter's readout."
+
+    def daily(at: dt.datetime) -> dict[str, Any]:
+        return loop.daily(
+            store,
+            now=lambda: at,
+            tracker="http://127.0.0.1:8000",
+            risk_source=cast(market.Source, object()),
+            grade_writer=grade,
+            cma_out=tmp_path / "book_cma.json",
+        )
+
+    early = daily(dt.datetime(2026, 11, 30, 4, 30))  # the morning window: no grade call
+    assert early["risk"]["status"] == "ok" and early["drafts"]["status"] == "tracker_unavailable"
+    assert early["predictions"] == [{"id": made, "status": "open", "reason": "needs an LLM grade"}]
+    assert graded == [] and early["book_cma"] == {"written": "book_cma.json"}
+    assert json.loads((tmp_path / "book_cma.json").read_text())["as_of"] == "2026-11-30"
+    tracker_up["up"] = True
+    later = daily(dt.datetime(2026, 11, 30, 9, 20))
+    assert later["done_earlier"] == ["book_cma", "risk"] and "risk" not in later
+    assert later["drafts"]["drafted"] == 1
+    assert later["predictions"] == [{"id": made, "status": "resolved", "outcome": "met"}]
+    assert len(graded) == 1
+    assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
+        "done_earlier": ["book_cma", "drafts", "executions", "predictions", "risk"]
+    }
+    assert calls == [
+        "risk:2026-11-30",
+        "cma:2026-11-30",
+        "vol",
+        *["drafts:http://127.0.0.1:8000", "executions"] * 2,
+    ]
+
+    def broken(store: KernelStore, source: object, *, today: dt.date) -> dict[str, Any]:
+        raise ZeroDivisionError("feed down")
+
+    monkeypatch.setattr(risk, "sync", broken)
+    tomorrow = daily(dt.datetime(2026, 12, 1, 1, 20))
+    assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
+    runs = store.runs(loop.DAILY)
+    assert [json.loads(r["detail_json"])["done"] for r in runs] == [
+        ["risk", "book_cma"],
+        ["drafts", "executions", "predictions"],
+        ["book_cma", "drafts", "executions", "predictions"],  # a new day exports again
+    ]
+    assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
+
+    def unreachable(store: KernelStore, source: object, *, today: dt.date) -> dict[str, Any]:
+        calls.append(f"risk-down:{today}")  # every fetch failed: nothing stored
+        return {"status": "partial", "rows": 0, "facts": 0, "failed": ["price:SPY:Timeout"]}
+
+    monkeypatch.setattr(risk, "sync", unreachable)
+    assert "risk" not in daily(dt.datetime(2026, 12, 2, 1, 20))["done_earlier"]
+    monkeypatch.setattr(risk, "sync", synced)
+    retried = daily(dt.datetime(2026, 12, 2, 5, 20))  # the next 4-hour pass tries again
+    assert retried["risk"]["status"] == "ok" and "risk" not in retried["done_earlier"]
+    assert "risk" in daily(dt.datetime(2026, 12, 2, 9, 20))["done_earlier"]
+    assert [c for c in calls if c.startswith("risk")][-2:] == [
+        "risk-down:2026-12-02",
+        "risk:2026-12-02",
+    ]
+    store.close()
+
+
+def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    result = loop.run_once(
+        store,
+        tmp_path / "k.db",
+        since="2026-06-30",
+        writer=None,
+        model=None,
+        now=lambda: dt.datetime(2026, 11, 30, 12, 0),
+        sec=False,
+        root=tmp_path,
+    )
+    assert result["daily"] == {"done_earlier": [], "predictions": []}  # no tracker or network
+    assert loop.done_today(store, dt.date(2026, 11, 30)) == {"predictions"}
     store.close()

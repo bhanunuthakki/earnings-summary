@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 import sqlite3
 from pathlib import Path
 
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, protect
+from kernel import acquire, offsite, protect
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -131,6 +133,87 @@ def test_backup_restores_with_equal_counts_and_blobs(tmp_path: Path) -> None:
     store.close()
 
 
+def test_counts_cover_every_table_and_a_backup_is_one_file_of_a_wal_database(
+    tmp_path: Path,
+) -> None:
+    store = _filled(tmp_path)
+    assert store.conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert int(store.conn.execute("PRAGMA busy_timeout").fetchone()[0]) == 30_000
+    names = {
+        str(r[0])
+        for r in store.conn.execute(
+            "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE '%fts%'"
+        )
+    }
+    assert set(store.counts()) == names and {"journal", "settings", "metrics"} <= names
+    store.begin()
+    store.insert_one("settings", {"key": "k", "value_json": "1"})
+    store.commit()
+    made = protect.backup(store, tmp_path / "backups")
+    backup = Path(made["backup"])
+    assert made["counts"]["settings"] == 1
+    assert not backup.with_name(backup.name + "-wal").exists()
+    conn = sqlite3.connect(backup)
+    assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "delete"
+    conn.execute("DELETE FROM settings")  # a restore that lost a small table fails
+    conn.commit()
+    conn.close()
+    manifest = backup.with_suffix(".json")
+    recorded = json.loads(manifest.read_text())
+    recorded["db_sha256"] = hashlib.sha256(backup.read_bytes()).hexdigest()
+    recorded["counts"]["settings"] = 1
+    manifest.write_text(json.dumps(recorded))
+    done = protect.restore(backup, tmp_path / "r.db")
+    assert not done["ok"] and "counts differ" in done["problems"][0]
+    store.close()
+
+
+def test_the_doctor_reports_stale_series_and_daily_duties(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    clock = dt.datetime(2026, 12, 2, 12, 0, tzinfo=dt.UTC)
+    assert protect.freshness(store, clock)[1] == []  # a new database is not failed
+    store.begin()
+    store.insert_one("runs", {"job": "earnings_loop", "started_at": "2026-12-02T09:20:00+00:00",
+                              "status": "ok"})  # fmt: skip
+    store.commit()
+    assert protect.freshness(store, clock)[1] == [
+        "no closes series stored",
+        "no macro series stored",
+        "no book series stored",
+        "no daily-duty pass recorded",
+    ]
+    rows = [
+        {
+            "series_key": key,
+            "ticker": "X",
+            "kind": "price",
+            "observed_on": day,
+            "value": 1.0,
+            "publisher": "test",
+            "captured_at": "2026-12-02T00:00:00+00:00",
+        }
+        for key, day in (
+            ("price:SPY", "2026-12-01"),
+            ("macro:dgs10", "2026-11-20"),
+            ("book:hhi", "2026-12-02"),
+        )
+    ]
+    store.add_series(rows)
+    store.begin()
+    store.insert_one("runs", {"job": "daily_duties", "started_at": "2026-11-30T09:20:00+00:00",
+                              "status": "ok"})  # fmt: skip
+    store.commit()
+    shown, problems = protect.freshness(store, clock)
+    assert shown["newest"] == {"closes": "2026-12-01", "macro": "2026-11-20", "book": "2026-12-02"}
+    assert problems == [
+        "macro series stale: newest 2026-11-20",
+        "daily duties stale: last 2026-11-30T09:20:00+00:00",
+    ]
+    report = protect.doctor(store, since="2026-06-30", now=clock, cli=False)
+    assert not report["ok"] and report["freshness"]["newest"]["book"] == "2026-12-02"
+    store.close()
+
+
 def test_doctor_reports_an_overdue_readout(tmp_path: Path) -> None:
     store = _filled(tmp_path)
     store.begin()
@@ -145,3 +228,130 @@ def test_doctor_reports_an_overdue_readout(tmp_path: Path) -> None:
     )
     assert not late["ok"] and late["problems"] == ["readout overdue: ACME 2026-09-30"]
     store.close()
+
+
+def _sent(folder: Path, when: dt.datetime) -> None:
+    verdict = {"ok": True, "created_at": when.isoformat(timespec="seconds")}
+    (folder / offsite.RECORD).write_text(json.dumps(verdict), encoding="utf-8")
+
+
+def test_daily_backups_are_pruned_drilled_monthly_and_checked_by_the_doctor(
+    tmp_path: Path,
+) -> None:
+    """The 02:40 wrapper's local steps: back up and keep the newest N, a monthly restore
+    drill into scratch that leaves nothing behind, and a doctor that fails when a backup,
+    the off-host copy or the drill is overdue (legacy ``backup_db`` and ``restore_drill``)."""
+    store = _filled(tmp_path)
+    folder, scratch = tmp_path / "backups", tmp_path / "scratch"
+    day = dt.datetime(2026, 12, 1, 10, 45, tzinfo=dt.UTC)
+    assert protect.drill(folder, scratch, now=day)["status"] == "no_backup"
+    assert protect.backup_problems(folder, day) == [
+        f"no backup in {folder}",
+        "no restore drill recorded",
+        "no off-host backup recorded",
+    ]
+    for n in range(3):
+        protect.backup(store, folder, now=day + dt.timedelta(days=n))
+    assert protect.prune(folder, 2) == ["k-20261201T104500Z.db"]
+    assert [p.name for p in protect.backups(folder)] == [
+        "k-20261202T104500Z.db",
+        "k-20261203T104500Z.db",
+    ]
+    assert not (folder / "k-20261201T104500Z.db.blobs").exists()
+    assert not (folder / "k-20261201T104500Z.json").exists()
+    with pytest.raises(ValueError):
+        protect.prune(folder, 0)
+    later = day + dt.timedelta(days=2, hours=1)
+    drilled = protect.drill(folder, scratch, now=later)
+    assert drilled["ok"] and drilled["backup"] == "k-20261203T104500Z.db"
+    assert drilled["counts"] == store.counts()
+    assert list(scratch.iterdir()) == []  # the throwaway copy is gone
+    assert protect.drill(folder, scratch, now=later + dt.timedelta(days=29))["status"] == "not_due"
+    _sent(folder, later)  # the off-host step's verdict (test_offsite covers the upload)
+    assert protect.backup_problems(folder, later) == []
+    report = protect.doctor(store, since="2026-12-01", now=later, cli=False, backup_folder=folder)
+    assert report["ok"], report["problems"]
+    stale = later + dt.timedelta(days=41)
+    assert protect.backup_problems(folder, stale) == [
+        "backup stale: newest is 985 hours old",
+        f"restore drill stale: last {later.isoformat(timespec='seconds')}",
+        f"off-host backup stale: last {later.isoformat(timespec='seconds')}",
+    ]
+    newest = protect.backups(folder)[-1]
+    newest.write_bytes(newest.read_bytes() + b"x")  # a damaged backup fails the next drill
+    failed = protect.drill(folder, scratch, now=stale, force=True)
+    assert not failed["ok"] and "manifest hash" in failed["problems"][0]
+    assert "restore drill failed" in protect.backup_problems(folder, stale)[1]
+    store.close()
+
+
+def owner_checkout(tmp_path: Path) -> Path:
+    """A synthetic checkout: thesis files and the two owner files risk reads."""
+    holdings = tmp_path / "repo" / "micro_thesis" / "holdings"
+    (holdings / "notes").mkdir(parents=True)
+    (holdings / "ZZTA.json").write_text('{"ticker": "ZZTA"}', encoding="utf-8")
+    (holdings / "notes" / "ZZTA.md").write_text("why we own it", encoding="utf-8")
+    (holdings / ".DS_Store").write_bytes(b"x")
+    data = tmp_path / "repo" / "data"
+    data.mkdir()
+    (data / "tax_profile.json").write_text('{"federal": 0.2}', encoding="utf-8")
+    (data / "failure_clusters.json").write_text('{"ZZTA": {"cluster": "rates"}}', "utf-8")
+    return holdings
+
+
+def test_backup_keeps_the_owner_files_and_restores_them_only_when_asked(tmp_path: Path) -> None:
+    store = _filled(tmp_path)
+    holdings = owner_checkout(tmp_path)
+    folder = tmp_path / "backups"
+    made = protect.backup(store, folder, owner_root=holdings)
+    store.close()
+    names = {"thesis/ZZTA.json", "thesis/notes/ZZTA.md", "data/tax_profile.json",
+             "data/failure_clusters.json"}  # fmt: skip
+    assert set(made["owner_files"]) == names  # hidden files left out
+    want = hashlib.sha256((holdings / "ZZTA.json").read_bytes()).hexdigest()
+    assert made["owner_files"]["thesis/ZZTA.json"] == want
+    backup = Path(made["backup"])
+    assert json.loads(backup.with_suffix(".json").read_text())["owner_files"] == made["owner_files"]
+    plain = protect.restore(backup, tmp_path / "r1.db")  # a drill: checked, nothing written
+    assert plain["ok"] and "owner_files" not in plain
+    out = tmp_path / "owner"
+    done = protect.restore(backup, tmp_path / "r2.db", owner_to=out)
+    assert done["ok"], done["problems"]
+    assert (out / "thesis" / "notes" / "ZZTA.md").read_text() == "why we own it"
+    assert (out / "data" / "tax_profile.json").read_text() == '{"federal": 0.2}'
+    with pytest.raises(FileExistsError):
+        protect.restore(backup, tmp_path / "r3.db", owner_to=out)
+    backup.with_suffix(protect.OWNER_SUFFIX).unlink()  # a lost owner archive fails the check
+    lost = protect.restore(backup, tmp_path / "r4.db", owner_to=tmp_path / "o2")
+    assert (
+        not lost["ok"]
+        and "owner file differs or is missing: data/tax_profile.json" in lost["problems"]
+    )
+    assert not (tmp_path / "o2").exists()
+    assert protect.prune(folder, 1) == []
+
+
+def test_cli_backup_keep_and_drill(tmp_path: Path) -> None:
+    store = _filled(tmp_path)
+    store.close()
+    db, folder = tmp_path / "live" / "k.db", tmp_path / "b"
+    holdings = owner_checkout(tmp_path)
+    argv = ["backup", "--db", str(db), "--to", str(folder), "--keep", "1", "--root", str(holdings)]
+    assert cli.main(argv) == 0
+    assert len(protect.backups(folder)) == 1
+    restored = [
+        "restore",
+        "--from",
+        str(protect.backups(folder)[0]),
+        "--db",
+        str(tmp_path / "r.db"),
+    ]
+    assert cli.main([*restored, "--owner-to", str(tmp_path / "o")]) == 0
+    assert (tmp_path / "o" / "thesis" / "ZZTA.json").is_file()
+    scratch = tmp_path / "s"
+    assert cli.main(["drill", "--from", str(tmp_path / "none"), "--scratch", str(scratch)]) == 2
+    assert cli.main(["drill", "--from", str(folder), "--scratch", str(scratch)]) == 0
+    assert (folder / protect.DRILL_RECORD).is_file()
+    _sent(folder, dt.datetime.now(dt.UTC))
+    assert cli.main(["doctor", "--db", str(db), "--since", "2026-12-01", "--no-cli",
+                     "--backups", str(folder)]) == 0  # fmt: skip
