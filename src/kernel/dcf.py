@@ -1135,9 +1135,16 @@ def new(
 
 
 def edit(
-    store: KernelStore, ticker: str, changes: Mapping[str, str], *, on: str, preview: bool = False
+    store: KernelStore,
+    ticker: str,
+    changes: Mapping[str, str],
+    *,
+    on: str,
+    preview: bool = False,
+    note: Mapping[str, Any] | None = None,
 ) -> dict[str, Any] | sqlite3.Row:
-    """The editor: apply owner field edits to the latest run and save (or only preview) it."""
+    """The editor: apply owner field edits to the latest run and save (or only preview) it.
+    ``note`` joins the run's source (the assumption pass keeps its prose and records there)."""
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -1160,6 +1167,7 @@ def edit(
             "edited": sorted(changes),
             "from_run": f"[s:{base['id']}]",
             "inputs_as_of": on,
+            **(note or {}),
         },
     )
 
@@ -1190,6 +1198,101 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
 
 
 _DATA = ("price", "fx_to_usd", "cash_m", "total_debt_m", "diluted_shares_m", "da_ratio")
+# Inputs a rebuild cannot take from reported facts, per engine, and why. Legacy's builders
+# re-read only the price for the first five (their other inputs were owner files or an
+# owner-reviewed period); the bank builder also re-read the credit book from FMP, which the
+# kernel facts have no line for. The rebuild keeps them and says so.
+NOT_REFRESHED = {
+    "platform_fcfe": "every input but the price is owner-entered (legacy "
+    "<T>_platform.json); legacy refreshed only the price",
+    "holdco_sotp": "every mark is owner-entered with its note (legacy sotp marks); legacy "
+    "refreshed only the price",
+    "fintech_sotp": "segment contribution profits, multiples and corporate costs are "
+    "owner-entered (legacy <T>_sotp.json); legacy refreshed only the price",
+    "meli_sotp": "segment revenue, the credit book, net cash and shares come from an "
+    "owner-reviewed period (legacy input recipe); a new period needs a new review: set them "
+    "with kernel dcf edit",
+    "onon_economic_fcff": "the reported drivers and the CHF rate come from an owner-reviewed "
+    "period (legacy input recipe); a new period needs a new review: set them with kernel dcf edit",
+    "bank_excess_return": "the credit book and earning assets have no reported line in the "
+    "kernel facts (legacy read them from FMP); set them with kernel dcf edit",
+}
+_BANK = {"equity": "fin:total_stockholders_equity", "shares": "fin:weighted_avg_shares_diluted"}
+
+
+def _bank_facts(
+    store: KernelStore, ticker: str, old: Inputs, on: str
+) -> tuple[dict[str, tuple[float, str]], list[str], str | None]:
+    """Legacy ``load_actuals``' reported lines that the kernel holds: the latest fiscal year's
+    book equity and diluted shares (millions), with the FX rate of a non-USD reporter."""
+    from kernel import facts  # facts does not import dcf; kept local, as in seed
+
+    found = [
+        f
+        for f in facts.get(store, ticker, list(_BANK.values())).facts
+        if f.dims == "{}" and f.value is not None and f.period_type == "FY"
+    ]
+    if not found:
+        return {}, ["no annual reported equity or shares: both kept"], None
+    end = max(f.period_end for f in found)
+    year = {f.metric_key: f for f in found if f.period_end == end}
+    got: dict[str, tuple[float, str]] = {}
+    notes: list[str] = []
+    if (shares := year.get(_BANK["shares"])) is not None and shares.value:
+        got["shares"] = (float(shares.value) / 1e6, shares.cite)
+    if (equity := year.get(_BANK["equity"])) is not None:
+        unit = equity.unit or "USD"
+        if (unit == "USD") != (float(old.get("fx_to_usd", 1.0)) == 1.0):
+            notes.append(f"equity is reported in {unit} and the run is not: equity kept")
+        else:
+            got["equity"] = (float(equity.value or 0.0) / 1e6, equity.cite)
+            fx = None if unit == "USD" else market.to_currency(store, 1.0, unit, "USD", on)
+            if fx is not None:
+                got["fx_to_usd"] = (fx[0], f"[s:{fx[1]}]" if fx[1] is not None else equity.cite)
+            elif unit != "USD":
+                notes.append(f"no stored {unit}USD rate: fx_to_usd kept")
+    return got, notes, end
+
+
+def _rebuild_other(
+    store: KernelStore,
+    ticker: str,
+    base: sqlite3.Row,
+    changes: Mapping[str, str],
+    *,
+    on: str,
+    preview: bool,
+) -> dict[str, Any] | sqlite3.Row:
+    """A rebuild of a non-FCFF engine: what legacy re-read after a print (the price; a bank's
+    equity and shares too), every other input kept and named in ``not_refreshed``."""
+    detail = json.loads(base["detail_json"])
+    engine, old = str(detail["engine"]), cast(Inputs, dict(detail["inputs"]))
+    quote = store.series(f"price:{ticker}", end=on, latest_only=True)
+    if not quote or quote[0]["value"] is None:
+        raise DcfError(f"{ticker}: a rebuild needs a stored price (run kernel market first)")
+    got: dict[str, tuple[float, str]] = {
+        "price": (float(quote[0]["value"]), f"[s:{quote[0]['id']}]")
+    }
+    notes, end = [NOT_REFRESHED[engine]], None
+    if engine == "bank_excess_return":
+        reported, more, end = _bank_facts(store, ticker, old, on)
+        got, notes = got | reported, notes + more
+    got = {k: v for k, v in got.items() if k in old}
+    inputs = _apply({**old, **{k: v for k, (v, _) in got.items()}}, changes)
+    result = run(engine, inputs)
+    source = {
+        "kind": "full_refresh",
+        "from_run": f"[s:{base['id']}]",
+        "refreshed": {k: cite for k, (_, cite) in got.items()},
+        "kept": sorted(k for k in old if k not in got),
+        "not_refreshed": notes,
+        "facts_period_end": end,
+        "edited": sorted(changes),
+        "inputs_as_of": inputs_as_of(base),
+    }
+    if preview:
+        return {**result, "source": source}
+    return save(store, ticker, engine, inputs, on=on, source=source, price_cite=got["price"][1])
 
 
 def rebuild(
@@ -1203,19 +1306,31 @@ def rebuild(
     """The full refresh after a print (legacy ``refresh_dcf``): the latest reported facts and
     price replace the run's data inputs, the WACC weights follow the new price, shares and
     debt, and the owner's assumptions stay. Consensus revenue is compared with the first two
-    forecast years, never forced. A one-segment run also takes the new reported revenue."""
+    forecast years, never forced. A one-segment run also takes the new reported revenue; a
+    multi-segment run keeps its segment bases and says so. Other engines: ``_rebuild_other``."""
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
     detail = json.loads(base["detail_json"])
+    if detail["engine"] == "legacy_value":
+        raise DcfError(f"{ticker}: a carried-over legacy value has no model to rebuild")
     if detail["engine"] != "fcff":
-        raise DcfError(f"{ticker}: rebuild covers FCFF runs; reprice a {detail['engine']} run")
+        return _rebuild_other(store, ticker, base, changes or {}, on=on, preview=preview)
     fresh, meta = seed(store, ticker, on=on)
     cites = cast(dict[str, str], meta["source"]["from_facts"])
     old: Inputs = dict(detail["inputs"])
     keys = [k for k in _DATA if k in cites and k in old]
+    notes: list[str] = []
     if segments(old) == ["Total company"]:
         keys.append("seg:Total company:base")
+    else:
+        bases = sum(float(old[f"seg:{s}:base"]) for s in segments(old))
+        notes.append(
+            f"segment revenue bases kept (sum {bases:,.0f}m; reported revenue "
+            f"{fresh['seg:Total company:base']:,.0f}m {cites['seg:Total company:base']}): the "
+            "kernel has no segment facts mapped to this run's segments (legacy read FMP "
+            "segment revenue); set each with --set seg:<name>:base=<millions>"
+        )
     inputs = _apply({**old, **{k: fresh[k] for k in keys}}, changes or {})
     result = run("fcff", inputs)
     year = int(str(meta["source"]["facts_period_end"])[:4])
@@ -1236,7 +1351,7 @@ def rebuild(
         "from_run": f"[s:{base['id']}]",
         "refreshed": {k: cites.get(k, cites.get("seg:Total company:base")) for k in keys},
         "kept": sorted(k for k in old if k not in keys),
-        "segment_bases_kept": len(segments(old)) > 1,
+        "not_refreshed": notes,
         "consensus_check": check,
         "facts_period_end": meta["source"]["facts_period_end"],
         "edited": sorted(changes or {}),

@@ -211,7 +211,6 @@ def test_assumption_pass_previews_in_range_edits_only(store: KernelStore) -> Non
         "near_term_op_margin": 0.22, "terminal_op_margin": 0.28, "tax_rate": 0.21,
         "capex_pct_revenue": 0.05, "terminal_capex_da": 1.0, "terminal_method": "Exit multiple",
         "exit_basis": "EV/EBIT", "exit_multiple": 16.0, "terminal_growth_g": 0.03,
-        "anchors": {"near_term_op_margin": "reported_fact"},
     }  # fmt: skip
     seen: list[str] = []
 

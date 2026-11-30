@@ -1,0 +1,254 @@
+"""DCF edges against legacy: the assumption pass keeps legacy's prose and per-driver records
+(gated, stored with the saved run), and a full rebuild works on every engine, refreshing what
+legacy's builders re-read after a print and naming every input it keeps. Synthetic data only."""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import __main__ as cli
+from kernel import dcf, dcf_assume, facts, llm
+from kernel.store import KernelStore
+from kernel.tests.dcf_synthetic import BANK, FCFF, FINTECH, HOLDCO, MELI, ONON, PLATFORM
+from kernel.tests.test_k7 import seedable, series_row
+
+DRIVERS = (
+    "segments.Core.near_term_growth",
+    "segments.New.near_term_growth",
+    "near_term_op_margin",
+    "terminal_op_margin",
+    "exit_multiple",
+)
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME", "list_type": "portfolio"}])
+    kernel.commit()
+    yield kernel
+    kernel.close()
+
+
+def _revenue_cite(store: KernelStore) -> str:
+    found = facts.get(store, "ACME", ["fin:revenue"]).facts
+    return max((f for f in found if f.period_type == "FY"), key=lambda f: f.period_end).cite
+
+
+def _record(field: str, cite: str, **over: Any) -> dict[str, Any]:
+    return {
+        "field": field,
+        "anchor_class": "reported_fact",
+        "anchor": f"FY2025 revenue was $12.0 billion {cite}.",
+        "counter_argument": "Competition could slow growth below the proposal.",
+        "confidence": "medium",
+        "observable": "The quarterly release.",
+    } | over
+
+
+def _answer(cite: str, **over: Any) -> dict[str, Any]:
+    return {
+        "segments": {"Core": {"near_term_growth": 0.10, "terminal_growth": 0.03},
+                     "New": {"near_term_growth": 0.25, "terminal_growth": 0.05}},
+        "near_term_op_margin": 0.22, "terminal_op_margin": 0.28, "tax_rate": 0.21,
+        "capex_pct_revenue": 0.05, "terminal_capex_da": 1.0, "terminal_method": "Exit multiple",
+        "exit_basis": "EV/EBIT", "exit_multiple": 16.0, "terminal_growth_g": 0.03,
+        "narrative": f"Revenue was $12.0 billion {cite}. Growth fades as the base gets larger.",
+        "reasoning": "Margins expand through operating leverage.",
+        "consensus_comparison": "No consensus revenue is stored, so no gap is measured.",
+        "assumption_records": [_record(f, cite) for f in DRIVERS],
+    } | over  # fmt: skip
+
+
+def _propose(store: KernelStore, answer: dict[str, Any]) -> tuple[dict[str, Any], list[str]]:
+    seen: list[str] = []
+
+    def fake(prompt: str) -> llm.Completion:
+        seen.append(prompt)
+        return llm.Completion(text=json.dumps(answer), model="test")
+
+    return dcf_assume.propose(store, "ACME", on="2026-11-29", complete=fake), seen
+
+
+def _fcff(store: KernelStore) -> str:
+    seedable(store, "ACME", 1, 2_400e6)
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
+    store.commit()
+    return _revenue_cite(store)
+
+
+def test_the_assumption_pass_keeps_legacy_prose_and_a_record_beside_each_edit(
+    store: KernelStore,
+) -> None:
+    cite = _fcff(store)
+    answer = _answer(cite, reasoning="Margins reach 30% by the terminal year.")
+    got, seen = _propose(store, answer)
+    assert "assumption_records" in seen[0] and "consensus_comparison" in seen[0]
+    assert got["changes"]["near_op_margin"] == "0.22" and got["record_issues"] == []
+    assert got["why"]["near_op_margin"]["anchor"].endswith(f"{cite}.")
+    assert set(got["why"]) == {"seg:Core:near", "seg:New:near", "near_op_margin",
+                               "terminal_op_margin", "exit_multiple"}  # fmt: skip
+    assert set(got["prose"]) == {"narrative", "consensus_comparison"}
+    assert got["withheld"]["reasoning"][0]["reason"] == "uncited_figure"  # the gate held it
+    assert len(store.series("dcf:ACME:fcff")) == 1  # a preview stores no run
+
+    row = dcf_assume.save(store, "ACME", got, on="2026-11-29")
+    store.commit()
+    detail = json.loads(row["detail_json"])
+    kept = detail["source"]["assumption_pass"]
+    assert detail["inputs"]["near_op_margin"] == 0.22 and detail["source"]["kind"] == "owner_edit"
+    assert kept["prose"]["narrative"] == answer["narrative"]
+    assert kept["why"]["exit_multiple"]["counter_argument"].startswith("Competition")
+    assert kept["model"] == "test" and len(kept["prompt_sha256"]) == 64
+    assert answer["reasoning"] not in row["detail_json"]  # withheld: only its failures stay
+    with pytest.raises(dcf.DcfError, match="run changed"):
+        dcf_assume.save(store, "ACME", got, on="2026-11-29")
+
+
+def test_an_incomplete_or_ungrounded_proposal_previews_but_cannot_be_saved(
+    store: KernelStore,
+) -> None:
+    cite = _fcff(store)
+    records = [_record(f, cite) for f in DRIVERS[:-1]]  # no exit_multiple record
+    records[0] |= {"anchor_class": "judgment", "confidence": "high"}
+    records[1] |= {"anchor": "Growth was 40% last year."}  # an uncited figure
+    records.append(_record("beta", cite))
+    got, _ = _propose(store, _answer(cite, consensus_comparison="", assumption_records=records))
+    issues = " | ".join(got["record_issues"])
+    for expected in (
+        "consensus_comparison is empty",
+        "a judgment anchor cannot carry high confidence",
+        "record for unknown field 'beta'",
+        "missing record for exit_multiple",
+    ):
+        assert expected in issues
+    assert "anchor" not in got["why"]["seg:New:near"]
+    assert got["why"]["seg:New:near"]["withheld"][0]["reason"] == "uncited_figure"
+    assert got["changes"] and got["preview"]["base"] > 0  # the numbers still preview
+    with pytest.raises(dcf.DcfError, match="cannot be saved"):
+        dcf_assume.save(store, "ACME", got, on="2026-11-29")
+
+
+def _price(store: KernelStore, value: float) -> str:
+    store.begin()
+    (sid,) = store.add_series(
+        [{**series_row("price:ACME", value, "2026-11-28", "price"), "unit": "USD"}]
+    )
+    store.commit()
+    return f"[s:{sid}]"
+
+
+@pytest.mark.parametrize(
+    ("engine", "inputs"),
+    [
+        ("meli_sotp", MELI),
+        ("platform_fcfe", PLATFORM),
+        ("holdco_sotp", HOLDCO),
+        ("fintech_sotp", FINTECH),
+        ("onon_economic_fcff", ONON),
+        ("bank_excess_return", BANK),
+    ],
+)
+def test_a_rebuild_works_on_every_engine_and_names_what_it_keeps(
+    store: KernelStore, engine: str, inputs: dict[str, Any]
+) -> None:
+    dcf.save(store, "ACME", engine, inputs, on="2026-11-01", source={})
+    store.commit()
+    cite = _price(store, inputs["price"] * 1.1)
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict)
+    source = seen["source"]
+    assert source["refreshed"] == {"price": cite}  # no reported facts stored: only the price
+    assert source["not_refreshed"][0] == dcf.NOT_REFRESHED[engine]
+    assert {k: v for k, v in seen["inputs"].items() if k != "price"} == {
+        k: v for k, v in inputs.items() if k != "price"
+    }
+    row = dcf.rebuild(store, "ACME", on="2026-11-29")
+    assert not isinstance(row, dict)
+    detail = json.loads(row["detail_json"])
+    assert detail["engine"] == engine and detail["source"]["kind"] == "full_refresh"
+    assert detail["inputs"]["price"] == pytest.approx(inputs["price"] * 1.1)
+
+
+def _bank_facts(store: KernelStore, unit: str) -> None:
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [{"id": 1, "issuer_id": 1, "kind": "sec_annual_report", "source": "sec_edgar"}],
+    )
+    values = {
+        "fin:total_stockholders_equity": (15_000e6, unit),
+        "fin:weighted_avg_shares_diluted": (4_900e6, "shares"),
+    }
+    store.insert_rows(
+        "metrics", [{"key": k, "family": "financial", "label": k[4:]} for k in values]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {"issuer_id": 1, "metric_key": key, "period_end": "2025-12-31", "period_type": "FY",
+             "dims_json": "{}", "value": value, "unit": u, "raw_value_text": str(value),
+             "kind": "reported", "document_id": 1, "extractor": "kernel.extract.test",
+             "status": "admitted"}
+            for key, (value, u) in values.items()
+        ],
+    )  # fmt: skip
+    store.commit()
+
+
+def test_a_bank_rebuild_takes_reported_equity_and_shares_like_legacy_load_actuals(
+    store: KernelStore,
+) -> None:
+    _bank_facts(store, "USD")
+    _price(store, 16.0)
+    dcf.save(store, "ACME", "bank_excess_return", BANK, on="2026-11-01", source={})
+    store.commit()
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict)
+    inputs, source = seen["inputs"], seen["source"]
+    assert (inputs["equity"], inputs["shares"], inputs["price"]) == (15_000.0, 4_900.0, 16.0)
+    assert set(source["refreshed"]) == {"equity", "shares", "price"}
+    assert inputs["book"] == BANK["book"] and "book" in source["kept"]
+    assert source["facts_period_end"] == "2025-12-31"
+    # A non-USD run is not mixed with USD-reported equity: kept, and said so.
+    dcf.save(
+        store, "ACME", "bank_excess_return", {**BANK, "fx_to_usd": 0.2}, on="2026-11-02", source={}
+    )
+    store.commit()
+    other = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(other, dict)
+    assert other["inputs"]["equity"] == BANK["equity"]
+    assert "equity is reported in USD and the run is not" in " ".join(
+        other["source"]["not_refreshed"]
+    )
+
+
+def test_a_multi_segment_rebuild_says_it_keeps_the_segment_bases(store: KernelStore) -> None:
+    cite = _fcff(store)
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict)
+    (note,) = seen["source"]["not_refreshed"]
+    assert note.startswith("segment revenue bases kept") and cite in note
+    assert seen["inputs"]["seg:Core:base"] == FCFF["seg:Core:base"]
+    dcf.save(store, "ACME", "legacy_value", {"value_per_share": 5.0}, on="2026-11-30", source={})
+    store.commit()
+    with pytest.raises(dcf.DcfError, match="no model to rebuild"):
+        dcf.rebuild(store, "ACME", on="2026-11-30")
+
+
+def test_the_cli_saves_the_reviewed_proposal_file(store: KernelStore, tmp_path: Path) -> None:
+    cite = _fcff(store)
+    got, _ = _propose(store, _answer(cite))
+    store.commit()
+    path = tmp_path / "proposal.json"
+    path.write_text(json.dumps(got), encoding="utf-8")
+    argv = ["dcf", "assume", "--db", str(tmp_path / "k.db"), "--ticker", "ACME", "--save"]
+    assert cli.main([*argv, "--as-of", "2026-11-29"]) == 2  # no --path
+    assert cli.main([*argv, "--path", str(path), "--as-of", "2026-11-29"]) == 0
+    (row,) = store.series("dcf:ACME:fcff", latest_only=True)
+    assert json.loads(row["detail_json"])["source"]["assumption_pass"]["prose"]["reasoning"]
