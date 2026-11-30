@@ -11,8 +11,8 @@ so one key and one sign-in serve both until K9:
 - envelope: the legacy format (``ESDB\\0``, a JSON header with the key id, a 12-byte nonce, the
   ciphertext of a gzip stream, the 16-byte tag), so legacy ``decrypt_file`` reads it too.
 - sign-in: ``dcf_sheets.drive()`` (scope ``drive.file``: the app sees only its own files).
-- layout: ``Windows headless backups/counterread-db-backups/`` holds ``<backup>.db.gz.enc`` and
-  ``<backup>.json.gz.enc``; its ``blobs/`` holds ``<sha256>.gz.enc``, each uploaded once (a
+- layout: ``Windows headless backups/counterread-db-backups/`` holds ``<backup>.db.gz.enc``,
+  ``<backup>.json.gz.enc`` and ``<backup>.owner.tar.gz.enc`` (the thesis and owner files); its ``blobs/`` holds ``<sha256>.gz.enc``, each uploaded once (a
   blob never changes). The newest ``keep`` databases stay (owner: 30 daily); older ones go to
   the Drive trash, and only files with the kernel backup's own name and owner tag are touched.
   Every upload is checked against the size and MD5 that Drive reports.
@@ -220,7 +220,9 @@ def upload(
     sent: list[str] = []
     new_blobs = 0
     with tempfile.TemporaryDirectory() as tmp:
-        for source in (backup, backup.with_suffix(".json")):
+        for source in (backup, backup.with_suffix(".json"), backup.with_suffix(".owner.tar")):
+            if not source.is_file():  # a backup made without the owner files
+                continue
             sealed = Path(tmp) / f"{source.name}.gz.enc"
             if sealed.name not in held:
                 _put(client, parent, encrypt(source, sealed, secret), media)
@@ -242,7 +244,7 @@ def upload(
     databases = sorted((n for n in files if n.endswith(".db.gz.enc")), key=_stamp)
     trashed: list[str] = []
     for name in databases[:-keep]:
-        for old in (name, name.replace(".db.gz.enc", ".json.gz.enc")):
+        for old in (name, *(name.replace(".db.", f".{x}.") for x in ("json", "owner.tar"))):
             if old in files:
                 gone = client.files().update(fileId=files[old]["id"], body={"trashed": True})
                 dcf_sheets.send(gone)

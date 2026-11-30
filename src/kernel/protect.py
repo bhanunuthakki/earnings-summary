@@ -1,9 +1,12 @@
 """``kernel backup``, ``kernel restore`` and ``kernel doctor``: keep the kernel database safe.
 
-A backup is three siblings in one folder: ``<name>.db`` (SQLite backup API, consistent while
-the loop reads), ``<name>.db.blobs/`` (the source bytes, by sha256) and ``<name>.json`` (row
-counts and hashes). A restore writes a new database only, then checks it against that
-manifest. The doctor reports integrity, blob hashes, the CLI sign-in and overdue readouts,
+A backup is siblings in one folder: ``<name>.db`` (SQLite backup API, consistent while the
+loop reads), ``<name>.db.blobs/`` (the source bytes, by sha256), ``<name>.owner.tar`` (the
+owner's files the database does not hold: every file under the thesis root as ``thesis/...``,
+and ``data/tax_profile.json`` and ``data/failure_clusters.json`` when they exist) and
+``<name>.json`` (row counts and hashes, one per owner file). A restore writes a new database
+only and checks it and the owner files against that manifest; it writes the owner files to a
+new folder only when asked (``owner_to``). The doctor reports integrity, blob hashes, the CLI sign-in and overdue readouts,
 and, given the backup folder, a stale backup or restore drill.
 
 Schedule (``schedule/run_kernel_backup.bat``, daily 02:40; legacy ``backup_db`` 02:45 and
@@ -19,10 +22,11 @@ import datetime as dt
 import hashlib
 import json
 import shutil
+import tarfile
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
-from kernel import llm, loop, offsite, thesis
+from kernel import llm, loop, offsite, risk, thesis
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -34,6 +38,7 @@ DRILL_RECORD = "drill-latest.json"
 SERIES_STALE_DAYS = 5  # daily closes, macro series and book measures, across a long weekend
 DUTIES_STALE_HOURS = 36.0
 FRESH = {"closes": "price:", "macro": "macro:", "book": "book:"}
+OWNER_SUFFIX = ".owner.tar"
 
 
 def _sha256(path: Path) -> str:
@@ -57,6 +62,31 @@ def _copy_blobs(store: KernelStore, target: Path) -> list[str]:
     return missing
 
 
+def owner_files(root: Path) -> dict[str, Path]:
+    """The owner's files a backup keeps, by archive name: every file under the thesis root
+    (``thesis/<relative path>``, hidden files left out) and the files ``risk`` reads from the
+    checkout's ``data/`` (``data/<name>``), when they exist."""
+    found = {
+        f"thesis/{path.relative_to(root).as_posix()}": path
+        for path in (sorted(root.rglob("*")) if root.is_dir() else [])
+        if path.is_file() and not any(part.startswith(".") for part in path.relative_to(root).parts)
+    }
+    tax = risk.tax_path(root)
+    for path in (tax, tax.with_name("failure_clusters.json")) if tax else ():
+        if path.is_file():
+            found[f"data/{path.name}"] = path
+    return found
+
+
+def _owner_hashes(archive: Path) -> dict[str, str]:
+    with tarfile.open(archive) as tar:
+        return {
+            m.name: hashlib.sha256(handle.read()).hexdigest()
+            for m in tar.getmembers()
+            if m.isfile() and (handle := tar.extractfile(m)) is not None
+        }
+
+
 def blob_problems(store: KernelStore) -> dict[str, list[str]]:
     """Blobs that are missing or whose bytes no longer hash to their name."""
     missing: list[str] = []
@@ -70,7 +100,15 @@ def blob_problems(store: KernelStore) -> dict[str, list[str]]:
     return {"missing": missing, "hash_mismatch": mismatch}
 
 
-def backup(store: KernelStore, folder: Path, *, now: dt.datetime | None = None) -> dict[str, Any]:
+def backup(
+    store: KernelStore,
+    folder: Path,
+    *,
+    now: dt.datetime | None = None,
+    owner_root: Path | None = None,
+) -> dict[str, Any]:
+    """Back up the database and its blobs, and with ``owner_root`` (the thesis root) the
+    owner's files (``owner_files``)."""
     clock = now or dt.datetime.now(dt.UTC)
     stamp = clock.strftime("%Y%m%dT%H%M%SZ")
     folder.mkdir(parents=True, exist_ok=True)
@@ -86,6 +124,11 @@ def backup(store: KernelStore, folder: Path, *, now: dt.datetime | None = None) 
         blobs = len(store.blob_hashes())
     finally:
         copy.close()
+    kept = owner_files(owner_root) if owner_root is not None else {}
+    if kept:
+        with tarfile.open(target.with_suffix(OWNER_SUFFIX), "w") as tar:
+            for name, path in kept.items():
+                tar.add(path, arcname=name, recursive=False)
     manifest = {
         "created_at": clock.isoformat(timespec="seconds"),
         "source": str(store.path),
@@ -96,6 +139,8 @@ def backup(store: KernelStore, folder: Path, *, now: dt.datetime | None = None) 
         "blobs": blobs,
         "blobs_missing_at_source": missing,
         "integrity": problems,
+        "owner_root": str(owner_root) if owner_root is not None else None,
+        "owner_files": _owner_hashes(target.with_suffix(OWNER_SUFFIX)) if kept else {},
     }
     target.with_suffix(".json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     return {"backup": str(target), **manifest}
@@ -117,6 +162,7 @@ def prune(folder: Path, keep: int) -> list[str]:
         if blobs.is_dir():
             shutil.rmtree(blobs)
         old.with_suffix(".json").unlink()
+        old.with_suffix(OWNER_SUFFIX).unlink(missing_ok=True)
         old.unlink()
         removed.append(old.name)
     return removed
@@ -194,10 +240,13 @@ def backup_problems(folder: Path, clock: dt.datetime) -> list[str]:
     return problems
 
 
-def restore(source: Path, target: Path) -> dict[str, Any]:
-    """Restore a backup to a new path and check it equals the backup's manifest."""
+def restore(source: Path, target: Path, *, owner_to: Path | None = None) -> dict[str, Any]:
+    """Restore a backup to a new path and check it, and the owner files, against the backup's
+    manifest. With ``owner_to`` (a new folder) the owner files are written there too."""
     if target.exists():
         raise FileExistsError(f"refusing to overwrite {target}; restore to a new path")
+    if owner_to is not None and owner_to.exists():
+        raise FileExistsError(f"refusing to overwrite {owner_to}; restore to a new folder")
     manifest_path = source.with_suffix(".json")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     if _sha256(source) != manifest["db_sha256"]:
@@ -224,7 +273,16 @@ def restore(source: Path, target: Path) -> dict[str, Any]:
         problems.append(f"counts differ: restored {counts}, backup {recorded}")
     expected_missing = set(manifest.get("blobs_missing_at_source", []))
     problems += [f"blob not in backup: {sha}" for sha in missing if sha not in expected_missing]
-    return {"restored": str(target), "counts": counts, "ok": not problems, "problems": problems}
+    archive = source.with_suffix(OWNER_SUFFIX)
+    wanted = cast(dict[str, str], manifest.get("owner_files") or {})
+    held = _owner_hashes(archive) if archive.is_file() else {}
+    problems += [f"owner file differs or is missing: {n}" for n, h in wanted.items() if held.get(n) != h]
+    done: dict[str, Any] = {"restored": str(target), "counts": counts}
+    if owner_to is not None and wanted and not problems:
+        with tarfile.open(archive) as tar:
+            tar.extractall(owner_to, members=[tar.getmember(n) for n in wanted], filter="data")
+        done["owner_files"] = sorted(str(owner_to / n) for n in wanted)
+    return done | {"ok": not problems, "problems": problems}
 
 
 def freshness(store: KernelStore, clock: dt.datetime) -> tuple[dict[str, Any], list[str]]:
