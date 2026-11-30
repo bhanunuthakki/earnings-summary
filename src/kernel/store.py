@@ -706,6 +706,14 @@ class KernelStore:
             self.conn.execute("UPDATE issuers SET list_type = NULL WHERE ticker = ?", (ticker,))
         return sorted(wanted - before), sorted(before - wanted)
 
+    def mark_peer(self, ticker: str) -> int:
+        """Follow ``ticker`` as a value-chain peer; a name with a list keeps it."""
+        issuer_id = self.ensure_issuer(ticker)
+        self.conn.execute(
+            "UPDATE issuers SET list_type = 'peer' WHERE id = ? AND list_type IS NULL", (issuer_id,)
+        )
+        return issuer_id
+
     def owner_list(self, name: str) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT o.*, i.ticker FROM owner_lists o JOIN issuers i ON i.id = o.issuer_id "

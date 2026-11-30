@@ -254,6 +254,51 @@ def fcf_yield(
     return None, None, "no_ttm_free_cash_flow"
 
 
+def price_to_sales(
+    store: KernelStore, ticker: str, as_of: dt.date
+) -> tuple[sqlite3.Row | None, str | None]:
+    """Market capitalization / trailing four-quarter revenue (a reported-fact calculation)."""
+    day = as_of.isoformat()
+    cap = _latest(store, f"market_cap:{ticker}", day)
+    if cap is None:
+        return None, "no_market_cap"
+    quarters = sorted(
+        {
+            f.period_end
+            for f in calc.series(store, ticker, "fin:revenue").values()
+            if (f.period_type or "").startswith("Q") and f.period_end <= day
+        },
+        reverse=True,
+    )
+    for period in quarters[:2]:
+        derived = calc.derive(store, ticker, "ttm_revenue@1", period, None)
+        if isinstance(derived, calc.Failure) or derived[1].value <= 0:
+            continue
+        fact_id, outcome = derived
+        converted = market.to_currency(
+            store, outcome.value, outcome.unit, str(cap["currency"] or "USD"), day
+        )
+        if converted is None:
+            return None, "no_fx_for_revenue"
+        inputs = [_cite(cap), f"[f:{fact_id}]"] + ([f"[s:{converted[1]}]"] if converted[1] else [])
+        row = _save(
+            store,
+            ticker,
+            "price_to_sales",
+            day,
+            float(cap["value"]) / converted[0],
+            "x",
+            inputs,
+            "market capitalization / trailing four-quarter revenue",
+            period,
+        )
+        return row, None
+    return None, "no_ttm_revenue"
+
+
+save = _save  # kernel.chain stores its group figures the same way
+
+
 def _month_ends(prices: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
     by_month: dict[str, sqlite3.Row] = {}
     for row in prices:
