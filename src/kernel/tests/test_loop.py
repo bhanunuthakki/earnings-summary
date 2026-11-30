@@ -397,7 +397,9 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert early["risk"]["status"] == "ok" and early["drafts"]["status"] == "tracker_unavailable"
     assert early["predictions"] == [{"id": made, "status": "open", "reason": "needs an LLM grade"}]
     assert graded == [] and early["book_cma"] == {"written": "book_cma.json"}
-    assert early["guards"] == {"ACME:naked": "no thesis file"}  # held, no thesis file
+    assert early["guards"] == {  # held, with no thesis file and no DCF run
+        "ACME:naked": "no thesis file; no bear case: no DCF run on file; no thesis date on file"
+    }
     assert json.loads((tmp_path / "book_cma.json").read_text())["as_of"] == "2026-11-30"
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))

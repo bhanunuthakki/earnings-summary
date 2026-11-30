@@ -675,6 +675,13 @@ class KernelStore:
             (issuer_id, line_key, period_end),
         ).fetchone()
 
+    def last_thesis_check(self, issuer_id: int) -> str | None:
+        """When the thesis was last judged: the newest stored verdict's time."""
+        row = self.conn.execute(
+            "SELECT MAX(checked_at) AS at FROM thesis_checks WHERE issuer_id = ?", (issuer_id,)
+        ).fetchone()
+        return str(row["at"]) if row and row["at"] else None
+
     def thesis_checks(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
         """The latest verdict per rule for one quarter."""
         return self.conn.execute(

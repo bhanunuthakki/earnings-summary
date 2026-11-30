@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Iterator
 from dataclasses import replace
@@ -8,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from kernel import guards, reader, thesis
+from kernel import dcf, guards, reader, thesis
 from kernel.store import KernelStore
 
 # Eight synthetic quarters, newest first, and a slowly rising growth series (10 to 13.5).
@@ -219,37 +220,116 @@ def test_a_universal_tail_guard_far_from_the_range_is_ok(store: KernelStore) -> 
     )
 
 
+GUARD = {"rule_id": "backlog", "kpi_name": "Widget backlog", "comparator": "lt",
+         "threshold": 1.0, "unit": "percent"}  # fmt: skip
+USABLE = {**GUARD, "kpi_name": "growth", "threshold": 12.25}  # inside the range: ok
+TODAY = dt.date(2026, 11, 30)
+NO_BEAR = "no bear case: no DCF run on file"
+
+
+def _thesis(root: Path, ticker: str, rule: dict[str, Any], updated: str | None) -> None:
+    body: dict[str, Any] = {"break_rules": [rule]} | ({"last_updated": updated} if updated else {})
+    (root / f"{ticker}.json").write_text(json.dumps(body), encoding="utf-8")
+
+
+def _bear(store: KernelStore, ticker: str, bear: float, price: float) -> None:
+    carried = {"value_per_share": price * 1.2, "bear": bear, "bull": price * 1.5, "price": price}
+    dcf.save(store, ticker, "legacy_value", carried, on="2026-11-01", source={})
+
+
+def _naked(store: KernelStore, names: list[str], root: Path) -> dict[str, str]:
+    return guards.naked(store, names, root, guards.audit_all(store, names, root), today=TODAY)
+
+
 def test_a_held_name_with_no_guard_that_can_fire_is_naked(
     store: KernelStore, tmp_path: Path
 ) -> None:
-    """Legacy morning stage 0h (position_guard check a): a held name needs a downside
-    guard; here at least one guard must audit ok. A held name with no thesis file is naked too."""
+    """Legacy morning stage 0h, check (a): a held name needs a downside guard; here at least
+    one guard must audit ok. A held name with no thesis file fails all three checks."""
     store.begin()
     store.ensure_issuer("ACME", list_type="portfolio")
     store.ensure_issuer("ZETA", list_type="portfolio")
     store.ensure_issuer("EVAL", list_type="evaluation")
     store.commit()
-    rule = {"rule_id": "backlog", "kpi_name": "Widget backlog", "comparator": "lt",
-            "threshold": 1.0, "unit": "percent"}  # fmt: skip
-    (tmp_path / "ACME.json").write_text(json.dumps({"break_rules": [rule]}), encoding="utf-8")
-    (tmp_path / "EVAL.json").write_text(json.dumps({"break_rules": [rule]}), encoding="utf-8")
+    _thesis(tmp_path, "ACME", GUARD, dt.date.today().isoformat())
+    _thesis(tmp_path, "EVAL", GUARD, None)
+    _bear(store, "ACME", 50.0, 100.0)
     names = ["ACME", "ZETA", "EVAL"]
     assert guards.record(store, names, tmp_path) == {
         "ACME:backlog": "not_disclosed",
         "ACME:naked": "no guard is ok (1 not_disclosed)",
-        "ZETA:naked": "no thesis file",
+        "ZETA:naked": f"no thesis file; {NO_BEAR}; no thesis date on file",
         "EVAL:backlog": "not_disclosed",
     }  # an evaluation name is not a position, so it is never naked
     found = guards.audit_all(store, names, tmp_path)
     bare = guards.naked(store, names, tmp_path, found)
     assert guards.table(found, bare).splitlines()[-2:] == [
         "Naked position: ACME: no guard is ok (1 not_disclosed)",
-        "Naked position: ZETA: no thesis file",
+        f"Naked position: ZETA: no thesis file; {NO_BEAR}; no thesis date on file",
     ]
     assert "naked position" in reader.company(store, "ACME", tmp_path)
     page = reader.company(store, "ZETA", tmp_path)
     assert "naked position" in page and "no thesis file" in page
-    usable = {**rule, "kpi_name": "growth", "threshold": 12.25}  # inside the range: ok
-    (tmp_path / "ACME.json").write_text(json.dumps({"break_rules": [usable]}), encoding="utf-8")
+    _thesis(tmp_path, "ACME", USABLE, dt.date.today().isoformat())
     found = guards.audit_all(store, ["ACME"], tmp_path)
     assert guards.naked(store, ["ACME"], tmp_path, found) == {}
+
+
+def test_a_held_name_needs_a_bear_case_below_the_price(store: KernelStore, tmp_path: Path) -> None:
+    """Check (b), legacy bear_lint: missing or not-a-bear fails; a shallow bear passes."""
+    store.begin()
+    store.ensure_issuer("ACME", list_type="portfolio")
+    store.commit()
+    _thesis(tmp_path, "ACME", USABLE, "2026-11-01")
+    assert _naked(store, ["ACME"], tmp_path) == {"ACME": NO_BEAR}
+    _bear(store, "ACME", 100.0, 100.0)  # the run's own price: no stored quote
+    got = _naked(store, ["ACME"], tmp_path)["ACME"]
+    assert got.startswith("bear case 100.00 is at or above the price 100.00 [s:")
+    _bear(store, "ACME", 95.0, 100.0)  # 5% below: shallow, which legacy passed
+    assert _naked(store, ["ACME"], tmp_path) == {}
+
+
+def test_a_held_name_needs_a_thesis_updated_within_90_days(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """Check (c), legacy thesis freshness: over 90 days, or no date, fails. A verdict the
+    kernel stored later than the file's date counts, as legacy read its evaluator's stamp."""
+    store.begin()
+    store.ensure_issuer("ACME", list_type="portfolio")
+    store.commit()
+    _bear(store, "ACME", 50.0, 100.0)
+    _thesis(tmp_path, "ACME", USABLE, "2026-09-01")  # exactly 90 days
+    assert _naked(store, ["ACME"], tmp_path) == {}
+    _thesis(tmp_path, "ACME", USABLE, "2026-08-31")
+    assert _naked(store, ["ACME"], tmp_path) == {
+        "ACME": "thesis stale: last updated or judged 2026-08-31, 91 days ago"
+    }
+    issuer = store.issuer_id("ACME")
+    assert issuer is not None
+    verdict = thesis.Verdict(
+        rule_id="growth", status="intact", reason="ok", period_end="2026-09-30",
+        period_type="quarter", value=12.0, unit="percent", source="",
+    )  # fmt: skip
+    thesis.record(store, issuer, [verdict], "sha")
+    assert _naked(store, ["ACME"], tmp_path) == {}  # judged today (the real clock)
+
+
+def test_the_gate_skips_small_positions_cash_and_index_funds(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """Legacy scope: under 0.5% of the book, cash-like and index funds are not naked bets."""
+    store.begin()
+    for ticker in ("ACME", "TINY", "SPY", "SGOV"):
+        store.ensure_issuer(ticker, list_type="portfolio")
+    store.commit()
+    weights = {"ACME": 0.2, "TINY": 0.004, "SPY": 0.3, "SGOV": 0.1}
+    store.add_series(
+        [
+            {"series_key": f"weight:{t}", "ticker": "BOOK", "kind": "weight",
+             "observed_on": "2026-11-30", "period_end": None, "value": w, "unit": "ratio",
+             "currency": None, "publisher": "test", "detail_json": "{}",
+             "captured_at": "2026-11-30T00:00:00+00:00", "supersedes_id": None}
+            for t, w in weights.items()
+        ]
+    )  # fmt: skip
+    assert list(_naked(store, list(weights), tmp_path)) == ["ACME"]

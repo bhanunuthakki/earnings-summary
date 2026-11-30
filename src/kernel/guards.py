@@ -32,13 +32,18 @@ from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
+from typing import Any, cast
 
-from kernel import calc, facts, thesis
+from kernel import calc, dcf, facts, portfolio, thesis
 from kernel.store import KernelStore
 
 CLASSES = ("parse_gap", "not_disclosed", "unreachable", "far_from_range", "always_breached", "ok")
 MIN_QUARTERS = 4
 JOB = "guard_audit"  # the runs row the daily duty writes and the company page reads
+MIN_WEIGHT_PCT = 0.5  # legacy position_guard: a smaller position is a rounding error
+INDEX_FUNDS = frozenset({"VTI", "SPY", "VOO"})  # legacy: the passive sleeve is not a bet
+SHALLOW_BEAR_PCT = 15.0  # legacy bear_lint: a shallower bear is listed there, not failed here
+THESIS_DAYS = 90  # legacy THESIS_FRESHNESS_DAYS
 TAIL = "universal_"  # catastrophe floors (revenue below 0, operating loss): far by design
 _MERGE_DAYS = 20  # period ends this close are one fiscal quarter (52/53-week calendars)
 _STRUCTURAL = ("not_ported", "malformed", "unit_mismatch", "unknown_comparator")
@@ -375,26 +380,90 @@ def audit_all(
 
 
 def naked(
-    store: KernelStore, tickers: Sequence[str], root: Path, audits: Sequence[Audit]
+    store: KernelStore,
+    tickers: Sequence[str],
+    root: Path,
+    audits: Sequence[Audit],
+    today: dt.date | None = None,
 ) -> dict[str, str]:
-    """Legacy morning stage 0h, the naked-position gate (``src/position_guard.py`` check
-    (a)): a held name needs a downside guard on file. Legacy passed any non-empty rule list;
-    here a guard counts only when the audit classes it ``ok``. Returns each held
-    name of ``tickers`` with no such guard, and why. Legacy's bear-case and thesis-age
-    checks are not ported; every held stock counts (the kernel book keeps no weights)."""
-    held = set(store.portfolio_tickers())
+    """Legacy morning stage 0h, the naked-position gate (``src/position_guard.py``). Each
+    held name of ``tickers`` (at least ``MIN_WEIGHT_PCT`` of the book when the book has
+    weights; never cash or an index fund) needs all three; the result names each failure:
+
+    (a) a downside guard. Legacy passed any non-empty rule list; here a guard counts only
+        when the audit classes it ``ok``.
+    (b) a realistic bear (legacy ``bear_lint``): the latest DCF run's bear value is below the
+        price. Less than ``SHALLOW_BEAR_PCT`` below still passes, as in legacy.
+    (c) a thesis updated or judged within ``THESIS_DAYS``: the newer of the thesis file's
+        ``last_updated`` and the latest stored thesis verdict (legacy read its evaluator's
+        stamp)."""
+    today = today or dt.date.today()
+    weights = portfolio.book(store)["weights"]
+    held = (
+        (
+            {t for t, r in weights.items() if float(r["value"] or 0.0) * 100 >= MIN_WEIGHT_PCT}
+            if weights
+            else set(store.portfolio_tickers())
+        )
+        - portfolio.CASH_LIKE
+        - INDEX_FUNDS
+    )
     out: dict[str, str] = {}
     for ticker in [t.upper() for t in tickers if t.upper() in held]:
-        own = [a for a in audits if a.ticker == ticker]
-        if thesis.get(ticker, root) is None:
-            out[ticker] = "no thesis file"
-        elif not own:
-            out[ticker] = "the thesis file states no guard"
-        elif all(a.verdict != "ok" for a in own):
-            counts = Counter(a.verdict for a in own)
-            shown = ", ".join(f"{counts[name]} {name}" for name in CLASSES if counts[name])
-            out[ticker] = f"no guard is ok ({shown})"
+        checks = (
+            _downside(ticker, root, audits),
+            _bear(store, ticker),
+            _age(store, ticker, root, today),
+        )
+        if failed := [why for why in checks if why]:
+            out[ticker] = "; ".join(failed)
     return out
+
+
+def _downside(ticker: str, root: Path, audits: Sequence[Audit]) -> str | None:
+    own = [a for a in audits if a.ticker == ticker]
+    if thesis.get(ticker, root) is None:
+        return "no thesis file"
+    if not own:
+        return "the thesis file states no guard"
+    if all(a.verdict != "ok" for a in own):
+        counts = Counter(a.verdict for a in own)
+        shown = ", ".join(f"{counts[name]} {name}" for name in CLASSES if counts[name])
+        return f"no guard is ok ({shown})"
+    return None
+
+
+def _bear(store: KernelStore, ticker: str) -> str | None:
+    run = dcf.latest(store, ticker)
+    if run is None:
+        return "no bear case: no DCF run on file"
+    detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
+    scenarios = cast(dict[str, dict[str, object]], detail.get("scenarios") or {})
+    bear = scenarios.get("bear", {}).get("value_per_share")
+    if not isinstance(bear, int | float):
+        return f"no bear case in DCF run [s:{run['id']}]"
+    quote = store.series(f"price:{ticker}", latest_only=True)
+    inputs = cast(dict[str, object], detail.get("inputs") or {})
+    price: object = quote[0]["value"] if quote else inputs.get("price")
+    if not isinstance(price, int | float) or price <= 0:
+        return f"no price to test the bear case of DCF run [s:{run['id']}]"
+    if bear >= price:
+        return f"bear case {bear:,.2f} is at or above the price {price:,.2f} [s:{run['id']}]"
+    return None  # a shallow bear (less than SHALLOW_BEAR_PCT below) passes, as in legacy
+
+
+def _age(store: KernelStore, ticker: str, root: Path, today: dt.date) -> str | None:
+    found = thesis.get(ticker, root)
+    stated = str(found.document.get("last_updated") or "")[:10] if found else ""
+    issuer = store.issuer_id(ticker)
+    judged = (store.last_thesis_check(issuer) or "")[:10] if issuer is not None else ""
+    dates = [d for d in (stated, judged) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d)]
+    if not dates:
+        return "no thesis date on file"
+    days = (today - dt.date.fromisoformat(max(dates))).days
+    if days > THESIS_DAYS:
+        return f"thesis stale: last updated or judged {max(dates)}, {days} days ago"
+    return None
 
 
 def record(store: KernelStore, tickers: Sequence[str], root: Path) -> dict[str, str]:
