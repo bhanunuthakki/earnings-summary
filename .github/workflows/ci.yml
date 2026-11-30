@@ -119,6 +119,8 @@ jobs:
           pip install -e .[dev]
       - name: Run pytest
         run: python -m pytest -q -n 2 --dist=loadfile --ignore=tests/test_browser_security_canary.py
+      - name: Run kernel DCF workbook recalculation tests
+        run: python -m pytest -q -n 2 --dist=load -m recalc src/kernel/tests
 
   browser-security:
     name: Browser Security

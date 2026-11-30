@@ -4,28 +4,43 @@ Delete at K9 with the legacy system: it reads the legacy redesign workbook, NU's
 inputs, MELI's seed constants (legacy FY2025 values) with the global CAPM, and BN's marks,
 and compares a legacy ``dcf_runs`` value (via ``legacy.legacy_dcf_run``) with the
 kernel's (``kernel dcf legacy``). ``import_all`` imports every latest legacy run once: the
-engine run when it rebuilds the legacy value to 1e-9, else the stored values carried over.
+engine run when it rebuilds the legacy value, bull and bear to 1e-9, else the stored values
+carried over with the reason. An FCFF run whose workbook has moved since the run is rebuilt
+from the run's own record: its owner-assumption file (matched by the sha256 the run kept),
+then the growth-fade curvature and the four data-derived cash-flow inputs solved so the
+model reproduces the run's recorded revenue and free-cash-flow paths and its value.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
+
+import numpy as np
 
 from kernel import legacy
 from kernel.dcf import (
     BEAR_SEED,
     BULL_SEED,
     ENGINES,
+    FINTECH_CASES,
+    FINTECH_SEGMENTS,
     LEVERS,
     MC_SD,
     YEARS,
     DcfError,
     Inputs,
+    fcff,
     latest,
     save,
+    shift,
+)
+from kernel.dcf import (
+    run as value_run,
 )
 from kernel.store import KernelStore
 
@@ -36,6 +51,7 @@ LEGACY_ENGINE = {
     "holdco_sotp_v1": "holdco_sotp",
     "bank_excess_return_v1": "bank_excess_return",
     "onon_economic_fcff_v1": "onon_economic_fcff",
+    "fintech_sotp_v1": "fintech_sotp",
 }
 _SNAPSHOT_FCFF = {  # the run's own bridge, which the workbook may have moved since
     "cash_m": "cash_M",
@@ -228,6 +244,8 @@ def legacy_inputs(
             "country_risk_premium": float(snap["country_risk_premium"]),
             "price": float(price) if price else None,
         }
+    elif engine == "fintech_sotp":
+        inputs = _fintech(snap)
     elif engine == "onon_economic_fcff":
         model = cast(dict[str, float], snap["effective_model_inputs"])
         inputs = {("price" if k == "price_usd" else k): v for k, v in model.items()}
@@ -246,7 +264,153 @@ def legacy_inputs(
         deltas = cast(dict[str, float], scenarios.get(which, {}).get("deltas") or {})
         for lever, delta in deltas.items():
             inputs[f"{which}:{lever}"] = float(delta)
+    prior: Any = cast(dict[str, Any], snap.get("scenario_prior") or {}).get("weights")
+    if isinstance(prior, dict):  # the owner's scenario weights
+        weights = cast(dict[str, Any], prior)
+        if {"bull", "base", "bear"} <= weights.keys():
+            inputs |= {f"weight:{k}": float(weights[k]) for k in ("bull", "base", "bear")}
     return engine, inputs
+
+
+_FINTECH_PARTS = {
+    "lending": "lending_value_m",
+    "fs": "financial_services_value_m",
+    "tech": "technology_platform_value_m",
+}
+
+
+def _fintech(snap: Mapping[str, Any]) -> Inputs:
+    """A legacy ``fintech_sotp`` run from its record: each segment's contribution profit is
+    its recorded value over its multiple; net corporate debt and shares follow from the
+    recorded equity and value per share. The corporate drag is recomputed, so a rebuild
+    that matches the recorded value checks the overhead DCF. Legacy kept no price."""
+    mults, corp = cast(dict[str, Any], snap["multiples"]), cast(dict[str, Any], snap["corp_dcf"])
+    i: Inputs = {f"{s}_mult": float(mults[s]) for s in FINTECH_SEGMENTS}
+    i |= {f"{s}_cp": float(snap[k]) / i[f"{s}_mult"] for s, k in _FINTECH_PARTS.items()}
+    for case, seeds in FINTECH_CASES.items():
+        i |= {f"{case}:{s}_mult": m for s, m in zip(FINTECH_SEGMENTS, seeds, strict=True)}
+    i |= {
+        "corp_cost": float(corp["y0"]),
+        "corp_growth": float(corp["growth"]),
+        "corp_years": int(corp["years"]),
+        "corp_terminal_mult": float(corp["terminal_mult"]),
+        "derive_ke_capm": 0,
+        "ke": float(corp["ke"]),
+    }
+    equity, parts = (
+        float(snap["sotp_equity_m"]),
+        sum(float(snap[k]) for k in _FINTECH_PARTS.values()),
+    )
+    i["net_corp_debt"] = parts + float(snap["corporate_drag_m"]) - equity  # drag kept negative
+    i["shares_m"] = equity / float(snap["value_per_share_usd"])
+    return i
+
+
+_OWNER = {  # owner-assumption file key -> FCFF input
+    "near_term_op_margin": "near_op_margin",
+    "terminal_op_margin": "terminal_op_margin",
+    "tax_rate": "tax_rate",
+    "terminal_capex_da": "terminal_capex_da",
+    "exit_multiple": "exit_multiple",
+    "terminal_growth_g": "terminal_growth_g",
+    "beta": "beta",
+    "cost_of_debt": "cost_of_debt",
+    "sbc_pct_near": "near_sbc_pct",
+    "sbc_pct_terminal": "terminal_sbc_pct",
+    "growth_fade_curvature": "growth_fade_curvature",
+    "country_risk_premium": "country_risk_premium",
+}
+FITTED = ("capex_y1_m", "near_sbc_pct", "terminal_sbc_pct", "da_ratio")
+lstsq: Any = np.linalg.lstsq  # Any: the fit arrays come from untyped engine rows
+
+
+def owner_assumptions(run: Mapping[str, Any], folders: Sequence[Path]) -> dict[str, Any]:
+    """The run's owner-assumption block: ``<TICKER>.json`` from a folder whose bytes hash to
+    the sha256 the run recorded (any other version of the file is not the run's)."""
+    role: Any = cast(dict[str, Any], run["inputs"]).get("owner_assumptions")
+    want = cast(dict[str, Any], role).get("sha256") if isinstance(role, dict) else None
+    for folder in folders:
+        path = folder / f"{run['ticker']}.json"
+        if want and path.is_file() and hashlib.sha256(path.read_bytes()).hexdigest() == want:
+            block = json.loads(path.read_text("utf-8")).get("redesign")
+            return cast(dict[str, Any], block) if isinstance(block, dict) else {}
+    return {}
+
+
+def _overlay(i: Inputs, owner: Mapping[str, Any]) -> Inputs:
+    out = dict(i)
+    segs = cast(dict[str, dict[str, Any]], owner.get("segments") or {})
+    for name, g in segs.items():
+        if f"seg:{name}:base" in out:
+            out[f"seg:{name}:near"] = float(g["near_term_growth"])
+            out[f"seg:{name}:term"] = float(g["terminal_growth"])
+    out |= {k: float(owner[o]) for o, k in _OWNER.items() if isinstance(owner.get(o), (int, float))}
+    if owner.get("terminal_method"):
+        out["terminal_method"] = str(owner["terminal_method"])
+    if owner.get("exit_basis"):
+        out["terminal_basis"] = str(owner["exit_basis"])
+    return out
+
+
+def _path(i: Inputs, key: str) -> Any:
+    return np.array([float(r[key]) for r in fcff(i)["rows"]])
+
+
+def fit_fcff(run: Mapping[str, Any], i: Inputs) -> Inputs:
+    """The FCFF inputs that reproduce what the run recorded: the growth-fade curvature from
+    its revenue path, then capex, SBC and D&A (the cash flows are linear in them) from its
+    ten cash flows, its value and its bull and bear values. Thirteen equations, four
+    unknowns: an exact fit is evidence these were the run's inputs, not a curve fit."""
+    snap = cast(dict[str, Any], run["snapshot"])
+    revenue = np.array(snap.get("forecast_revenue_M") or [], dtype=float)
+    cash = np.array(snap.get("valuation_fcf_M") or [], dtype=float)
+    if len(revenue) != YEARS or len(cash) != YEARS:
+        raise DcfError("the run recorded no full revenue and cash-flow paths")
+
+    def off(j: Inputs) -> float:
+        return float(np.max(np.abs(_path(j, "revenue") - revenue)) / np.max(np.abs(revenue)))
+
+    if off(i) > 1e-12:
+        best = min(range(100, 8001), key=lambda c: off({**i, "growth_fade_curvature": c / 1000}))
+        i = {**i, "growth_fade_curvature": best / 1000}
+        if off(i) > 1e-12:
+            raise DcfError(f"no growth fade reproduces the recorded revenue (off {off(i):.2e})")
+    scenarios = cast(dict[str, dict[str, Any]], snap.get("scenarios") or {})
+    cases = {
+        k: float(v)
+        for k in ("bull", "bear")
+        if isinstance(v := scenarios.get(k, {}).get("fair_value_per_share_usd"), (int, float))
+    }
+    target = np.array([*cash, float(run["npv_per_share"]), *cases.values()])
+
+    def vec(j: Inputs) -> Any:
+        seeds = {"bull": BULL_SEED, "bear": BEAR_SEED}
+        moved = [
+            fcff(shift("fcff", j, k, {x: j.get(f"{k}:{x}", seeds[k][x]) for x in LEVERS}))
+            for k in cases
+        ]
+        values = [float(fcff(j)["value_per_share"]), *(float(m["value_per_share"]) for m in moved)]
+        return np.append(_path(j, "fcf"), values)
+
+    recorded = int(i["consensus_years"])
+    for years in [recorded, *(n for n in range(2, YEARS + 1) if n != recorded)]:
+        j = {**i, "consensus_years": years}
+        for _ in range(3):  # linear in these inputs: one step lands, two confirm
+            base = vec(j)
+            cols = [vec({**j, k: float(j[k]) + 1.0}) - base for k in FITTED]
+            solved = lstsq(np.array(cols).T, target - base, rcond=None)
+            step = [float(d) for d in solved[0]]
+            j |= {k: float(j[k]) + d for k, d in zip(FITTED, step, strict=True)}
+        if float(np.max(np.abs(vec(j) - target) / np.maximum(np.abs(target), 1.0))) <= 1e-10:
+            return j
+    raise DcfError("no capex, SBC and D&A reproduce the recorded cash flows")
+
+
+def _fitted(run: Mapping[str, Any], book: Path, owner: Mapping[str, Any]) -> tuple[str, Inputs]:
+    engine, got = legacy_inputs(run, book, bridge=True)
+    if engine != "fcff":
+        raise DcfError("only an FCFF run is fitted")
+    return engine, fit_fcff(run, _overlay(got, owner))
 
 
 def parity(
@@ -301,48 +465,116 @@ def _carried(run: Mapping[str, Any]) -> Inputs:
     }
 
 
+def _attempts(
+    run: Mapping[str, Any], books: list[Path], owner: Mapping[str, Any]
+) -> list[tuple[Path | None, str, Callable[[], tuple[str, Inputs]]]]:
+    """Ways to rebuild a run, in order. A non-FCFF run rebuilds from its record alone. An
+    FCFF run tries each workbook as it stands, with the run's own bridge, then fitted to the
+    run's recorded paths."""
+    out: list[tuple[Path | None, str, Callable[[], tuple[str, Inputs]]]] = []
+    if LEGACY_ENGINE.get(str(run["engine_version"])) != "fcff":
+        return [(None, "recorded", partial(legacy_inputs, run, None))]
+    for book in books or [None]:
+        out += [
+            (book, "workbook", partial(legacy_inputs, run, book, bridge=False)),
+            (book, "bridged", partial(legacy_inputs, run, book, bridge=True)),
+        ]
+        if book is not None:
+            out.append((book, "fitted", partial(_fitted, run, book, owner)))
+    return out
+
+
+def _gaps(run: Mapping[str, Any], engine: str, inputs: Inputs) -> dict[str, float]:
+    """Kernel minus legacy per share: the value, and bull and bear where legacy kept them."""
+    out = ENGINES[engine](inputs)
+    gaps = {"value": float(out["value_per_share"]) - float(run["npv_per_share"])}
+    recorded = cast(dict[str, dict[str, Any]], run["snapshot"].get("scenarios") or {})
+    wanted = {k: recorded.get(k, {}).get("fair_value_per_share_usd") for k in ("bull", "bear")}
+    if any(isinstance(v, (int, float)) for v in wanted.values()):
+        scen = cast(dict[str, dict[str, Any]], value_run(engine, inputs)["scenarios"])
+        for k, v in wanted.items():
+            if isinstance(v, (int, float)) and scen.get(k, {}).get("value_per_share") is not None:
+                gaps[k] = float(scen[k]["value_per_share"]) - float(v)
+    return gaps
+
+
+def _engine(row: Any) -> str:
+    return str(json.loads(row["detail_json"])["engine"])
+
+
 def import_all(
-    store: KernelStore, conn: Any, workbooks: Path | None, *, on: str, tolerance: float = 1e-9
+    store: KernelStore,
+    conn: Any,
+    workbooks: Path | Sequence[Path] | None,
+    *,
+    on: str,
+    tolerance: float = 1e-9,
+    assumptions: Sequence[Path] = (),
 ) -> list[dict[str, Any]]:
-    """Import each latest legacy run once (a ticker with a kernel DCF is left alone): the
-    engine run when it rebuilds the legacy value per share within ``tolerance``, else a
-    ``legacy_value`` carry-over that says why. Returns one line per legacy run."""
+    """Import each latest legacy run once: the engine run when it rebuilds the legacy
+    value, bull and bear per share within ``tolerance``, else a ``legacy_value`` carry-over
+    that says why. A ticker with a kernel model run is left alone; one whose latest run is a
+    carry-over is tried again, and a rebuild then supersedes it. ``workbooks`` are the
+    folders searched for ``<TICKER>.xlsx`` (and ``redesign/<TICKER>.xlsx``), first match
+    first; ``assumptions`` the folders holding the owner-assumption JSON files."""
+    folders = [workbooks] if isinstance(workbooks, Path) else list(workbooks or [])
     report: list[dict[str, Any]] = []
     for run_id in legacy.legacy_dcf_latest(conn):
         run = cast(dict[str, Any], legacy.legacy_dcf_run(conn, run_id))
         ticker, version = str(run["ticker"]), run["engine_version"]
         line: dict[str, Any] = {"ticker": ticker, "legacy_run_id": run_id, "version": version}
-        if version in SKIP or run["npv_per_share"] is None or latest(store, ticker):
+        existing = latest(store, ticker)
+        carried = existing is not None and _engine(existing) == "legacy_value"
+        if version in SKIP or run["npv_per_share"] is None or (existing and not carried):
             why = SKIP.get(version) or ("no value" if run["npv_per_share"] is None else "")
             report.append(line | {"status": "skipped", "reason": why or "kernel run exists"})
             continue
-        if version in (None, "None") and "cash_M" in run["snapshot"]:  # an unversioned redesign run
+        snap = cast(dict[str, Any], run["snapshot"])
+        if version in (None, "None") and "cash_M" in snap:  # an unversioned redesign run
             run |= {"engine_version": "redesign_fcff_v1"}
-        books = (
-            [workbooks / f"{ticker}.xlsx", workbooks / "redesign" / f"{ticker}.xlsx"]
-            if workbooks
-            else []
-        )
-        found: list[Path | None] = [b for b in books if b.is_file()]
-        engine, why, inputs = "legacy_value", "", _carried(run)
-        for book, bridge in [(b, x) for b in found or [None] for x in (False, True)]:
+        if version in (None, "None") and snap.get("model") == "fintech_sotp":
+            run |= {"engine_version": "fintech_sotp_v1"}
+        names = (f"{ticker}.xlsx", f"redesign/{ticker}.xlsx")
+        found = [f / n for f in folders for n in names if (f / n).is_file()]
+        owner = owner_assumptions(run, assumptions)
+        engine, why, inputs, how = "legacy_value", "", _carried(run), ""
+        for book, method, build in _attempts(run, found, owner):
             try:
-                tried, got = legacy_inputs(run, book, bridge=bridge)
-                gap = float(ENGINES[tried](got)["value_per_share"]) - float(run["npv_per_share"])
-            except (DcfError, KeyError, ValueError, ZeroDivisionError) as error:
+                tried, got = build()
+                gaps = _gaps(run, tried, got)
+            except (DcfError, KeyError, ValueError, ZeroDivisionError, TypeError) as error:
                 why = f"{type(error).__name__}: {error}"
                 continue
-            if abs(gap) <= tolerance:
+            if all(
+                abs(g) <= tolerance * max(1.0, abs(float(run["npv_per_share"])))
+                for g in gaps.values()
+            ):
                 engine, inputs, why = tried, got, ""
+                how = method + (f" from {book}" if book else "")
                 break
-            why = f"rebuilt value differs by {gap:+.6f} per share"
-        source = {
-            "kind": "legacy_dcf_run" if engine != "legacy_value" else "legacy_value_carried",
-            "legacy_run_id": run_id,
-            "legacy_engine": version,
-            "inputs_as_of": run.get("valuation_date") or on,
-        } | ({"why": why} if why else {})
+            worst = max(gaps, key=lambda k: abs(gaps[k]))
+            why = f"rebuilt {worst} differs by {gaps[worst]:+.3g} per share"
+        if engine == "legacy_value" and not found and snap.get("cash_M") is not None:
+            why = f"no {ticker}.xlsx workbook in the folders given"
+        source = (
+            {
+                "kind": "legacy_dcf_run" if engine != "legacy_value" else "legacy_value_carried",
+                "legacy_run_id": run_id,
+                "legacy_engine": version,
+                "inputs_as_of": run.get("valuation_date") or on,
+            }
+            | ({"why": why} if why else {})
+            | ({"rebuilt": how} if how else {})
+        )
+        if how.startswith("fitted"):
+            source["fitted"] = {
+                k: inputs[k] for k in (*FITTED, "growth_fade_curvature", "consensus_years")
+            }
+            source["owner_assumptions_used"] = bool(owner)
+        if carried and engine == "legacy_value":  # still no rebuild: keep the one carry-over
+            report.append(line | {"status": "skipped", "reason": f"still carried: {why}"})
+            continue
         row = save(store, ticker, engine, inputs, on=on, source=source)
-        report.append(line | {"status": engine, "kernel": f"[s:{row['id']}]", "reason": why})
+        report.append(line | {"status": engine, "kernel": f"[s:{row['id']}]", "reason": why or how})
     store.commit()
     return report
