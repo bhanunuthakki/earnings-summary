@@ -56,6 +56,8 @@ class Written:
     calls: int = 0
     elapsed_ms: int = 0
     cost_usd: float = 0.0
+    input_tokens: int = 0
+    output_tokens: int = 0
 
 
 @dataclass
@@ -75,8 +77,8 @@ class Tally:
     )  # [candidate wins, incumbent wins, ties]
     cases: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
     spend: dict[str, list[float]] = field(
-        default_factory=lambda: {"incumbent": [0, 0, 0], "candidate": [0, 0, 0]}
-    )  # [calls, elapsed ms, cost usd]
+        default_factory=lambda: {"incumbent": [0, 0, 0, 0, 0], "candidate": [0, 0, 0, 0, 0]}
+    )  # [calls, elapsed ms, cost usd, input tokens, output tokens (thinking included)]
 
 
 # --------------------------------------------------------------------------- capture
@@ -210,10 +212,15 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
             done = complete(asked, model, str(case["ticker"]))
         except llm.LLMError as error:
             out.error = error.reason
+            out.cost_usd += error.cost_usd or 0.0  # a metered empty answer still cost this
+            out.input_tokens += error.input_tokens or 0
+            out.output_tokens += error.output_tokens or 0
             return out
         out.calls += 1
         out.elapsed_ms += done.elapsed_ms
         out.cost_usd += done.cost_usd or 0.0
+        out.input_tokens += done.input_tokens or 0
+        out.output_tokens += done.output_tokens or 0
         out.body = _body(done.text)
         failures = gate(store, case, out.body)
         out.refused = bool(failures)
@@ -262,11 +269,10 @@ def contest(
         cand = write(store, case, candidate, complete)
         for side, got in (("incumbent", inc), ("candidate", cand)):
             spent = tally.spend[side]
-            spent[0], spent[1], spent[2] = (
-                spent[0] + got.calls,
-                spent[1] + got.elapsed_ms,
-                spent[2] + got.cost_usd,
-            )
+            for i, used in enumerate(
+                (got.calls, got.elapsed_ms, got.cost_usd, got.input_tokens, got.output_tokens)
+            ):
+                spent[i] += used
         row: dict[str, Any] = {"id": case["id"], "prompt_sha256": case.get("prompt_sha256")}
         if inc.error or cand.error:
             tally.incumbent_errors += bool(inc.error)
@@ -346,8 +352,10 @@ def run(
     judge: str = JUDGE_MODEL,
     min_n: int = MIN_N,
     parity: float = PARITY,
+    note: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate each purpose in the case set and record one verdict row per purpose."""
+    """Evaluate each purpose in the case set and record one verdict row per purpose. ``note``
+    (the candidate's price and spend cap) is kept in each verdict's detail."""
     out: list[dict[str, Any]] = []
     for purpose in sorted({str(c["purpose"]) for c in cases}):
         group = [c for c in cases if c["purpose"] == purpose]
@@ -356,21 +364,27 @@ def run(
             store, group, incumbent=incumbent, candidate=candidate, judge=judge, complete=complete
         )
         rec, label, reason = decide(tally, min_n=min_n, parity=parity)
-        detail = {
-            "purpose": purpose,
-            "incumbent": incumbent,
-            "candidate": candidate,
-            "judge": judge,
-            "policy": POLICY,
-            "gate": artifacts.GATE_VERSION,
-            "case_set_sha256": _sha("".join(sorted(str(c.get("prompt_sha256")) for c in group))),
-            "recommendation": rec,
-            "label": label,
-            "reason": reason,
-            "min_n": min_n,
-            "parity_threshold": parity,
-            "parity_cases": min(o[0] + o[2] for o in tally.orders.values()),
-        } | {k: v for k, v in vars(tally).items()}
+        detail = (
+            {
+                "purpose": purpose,
+                "incumbent": incumbent,
+                "candidate": candidate,
+                "judge": judge,
+                "policy": POLICY,
+                "gate": artifacts.GATE_VERSION,
+                "case_set_sha256": _sha(
+                    "".join(sorted(str(c.get("prompt_sha256")) for c in group))
+                ),
+                "recommendation": rec,
+                "label": label,
+                "reason": reason,
+                "min_n": min_n,
+                "parity_threshold": parity,
+                "parity_cases": min(o[0] + o[2] for o in tally.orders.values()),
+            }
+            | dict(note or {})
+            | {k: v for k, v in vars(tally).items()}
+        )
         own = not store.in_transaction
         if own:
             store.begin()

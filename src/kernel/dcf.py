@@ -11,7 +11,9 @@ bridge in ``dcf_legacy`` (deleted at K9).
 Engines (legacy name):
 - ``fcff`` (``redesign_fcff_v1``): segment revenue with a convex growth fade, margin ramp over
   the consensus window, D&A and capex ratios, 0.5% working capital, after-tax SBC, an exit
-  multiple or perpetuity terminal, CAPM WACC with market-value weights, FX to USD.
+  multiple or perpetuity terminal, CAPM WACC with market-value weights, FX to USD. A US
+  depositary share (NVO) adds ``adr_ratio``: value per ADR = value per ordinary share in the
+  reporting currency x ADR ratio x FX, as legacy's bank model did (legacy FCFF had none).
 - ``meli_sotp`` (``meli_platform_sotp_v1``): Commerce + Fintech-payments FCFF plus the credit
   book's FCFE with a Gordon terminal.
 - ``platform_fcfe`` (``nu_platform_fcfe_v1``): customers x ARPAC, credit-book capital, FCFE.
@@ -37,7 +39,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf_montecarlo, dcf_onon, market
+from kernel import dcf_montecarlo, dcf_onon, issuers, market
 from kernel.dcf_cells import (
     X,
     both,
@@ -114,8 +116,13 @@ def segments(i: Mapping[str, Any]) -> list[str]:
 
 
 def fcff_wacc(i: Mapping[str, Any]) -> Any:
+    """CAPM WACC with market-value weights. With ``adr_ratio`` the price is the US listing's
+    quote per depositary share, so the market cap is put in the reporting currency first
+    (price / (ADR ratio x FX) per ordinary share); without it the legacy rule stands."""
     f = _nums(i)
     cap = f["price"] * f["diluted_shares_m"]
+    if "adr_ratio" in f:
+        cap = cap / (f["adr_ratio"] * f.get("fx_to_usd", 1.0))
     weight = iff(cap + f["total_debt_m"] > 0, lambda: cap / (cap + f["total_debt_m"]), 1.0)
     return weight * capm(f) + (1 - weight) * f["cost_of_debt"] * (1 - f["tax_rate"])
 
@@ -206,7 +213,11 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     per_share = line("value_per_share_reporting", None, equity / f["diluted_shares_m"])
     operating = pv + pv_tv
     return {
-        "value_per_share": line("value_per_share", None, per_share * f.get("fx_to_usd", 1.0)),
+        "value_per_share": line(  # per traded share: ADR ratio x FX (as bank_excess_return)
+            "value_per_share",
+            None,
+            per_share * f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0),
+        ),
         "value_per_share_reporting": per_share,
         "wacc": wacc,
         "operating_value_m": operating,
@@ -1014,6 +1025,11 @@ _BALANCE = {
 }
 
 
+def _listing(ticker: str, adr: float) -> dict[str, Any]:
+    shares = issuers.profile(ticker).get("listing")
+    return {"adr_ratio": adr, "from": "issuers.json"} | ({"shares": shares} if shares else {})
+
+
 def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str, Any]]:
     """A starting FCFF input set: the latest fiscal year's reported facts and the stored price,
     with ``SEED_ASSUMED`` for the rest. The source names each input's cite or marks it assumed."""
@@ -1036,8 +1052,15 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     if revenue is None or not revenue.value:
         raise DcfError(f"{ticker}: no reported revenue for {annual[-1]}")
     reported = revenue.unit or "USD"
-    if reported != str(quote[0]["currency"] or "USD"):
+    adr = issuers.adr_ratio(ticker)
+    quoted = str(quote[0]["currency"] or "USD")
+    if reported != quoted and quoted != "USD":
         raise DcfError(f"{ticker}: reported_currency_differs_from_quote; start it from a sheet")
+    if reported != quoted and adr is None:
+        raise DcfError(
+            f"{ticker}: reports in {reported} but is quoted in USD: set the ADR ratio "
+            '(issuers.json adr_ratio), or listing "ordinary" if its ordinary shares trade in USD'
+        )
     rev = float(revenue.value)
     price_cite = f"[s:{quote[0]['id']}]"
     cites: dict[str, str] = {"seg:Total company:base": revenue.cite, "price": price_cite}
@@ -1104,14 +1127,16 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         "diluted_shares_m": float(shares.value) / 1e6,
         "price": float(quote[0]["value"]),
         "fx_to_usd": fx[0],
+        **({} if adr is None else {"adr_ratio": adr}),
         **balance,
     }
     source = {
         "kind": "seeded",
+        **({} if adr is None else {"listing": _listing(ticker, adr)}),
         "facts_period_end": annual[-1],
         "balance_as_of": latest_end,
         "from_facts": cites,
-        "assumed": sorted(k for k in inputs if k not in cites),
+        "assumed": sorted(k for k in inputs if k not in cites and k != "adr_ratio"),
         "inputs_as_of": on,
     }
     return inputs, {"source": source, "price_cite": price_cite}

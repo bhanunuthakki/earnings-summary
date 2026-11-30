@@ -364,6 +364,9 @@ def sec_filings(
             out.append(_failed(store, ticker, filing.period_end, EARNINGS_KIND, reason))
             continue
         kind = filing_kind(ticker, contents)
+        own = not store.in_transaction  # one filing's documents commit together
+        if own:
+            store.begin()
         for url, content in contents:
             out.append(
                 store_bytes(
@@ -378,6 +381,8 @@ def sec_filings(
                     accession=filing.accession,
                 )
             )
+        if own:
+            store.commit()
     return out
 
 

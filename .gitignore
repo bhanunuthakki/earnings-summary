@@ -112,3 +112,4 @@ _inbox/
 Thumbs.db
 .DS_Store
 
+.venv/

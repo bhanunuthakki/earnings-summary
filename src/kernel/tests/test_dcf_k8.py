@@ -202,6 +202,95 @@ def test_rebuild_takes_new_data_and_keeps_owner_assumptions(store: KernelStore) 
     assert detail["outputs"]["wacc"] != json.loads(saved["detail_json"])["outputs"]["wacc"]
 
 
+def _two(ticker: str) -> float:
+    return 2.0
+
+
+def _no_ratio(ticker: str) -> float | None:
+    return None
+
+
+def test_an_adr_is_valued_per_depositary_share_in_the_listing_currency() -> None:
+    """Value per ADR = value per ordinary share (reporting currency) x ADR ratio x FX, and the
+    WACC weights put the USD quote back in the reporting currency first."""
+    adr = {**FCFF, "adr_ratio": 2.0, "fx_to_usd": 0.15, "price": 9.0}
+    local = {**FCFF, "fx_to_usd": 0.15, "price": 9.0 / (2.0 * 0.15)}  # same cap, local quote
+    got, same_cap = dcf.fcff(adr), dcf.fcff(local)
+    assert got["wacc"] == pytest.approx(same_cap["wacc"], rel=1e-12)
+    assert got["value_per_share_reporting"] == pytest.approx(
+        same_cap["value_per_share_reporting"], rel=1e-12
+    )
+    assert got["value_per_share"] == pytest.approx(got["value_per_share_reporting"] * 0.3)
+    before = dcf.fcff(FCFF)  # a run without the ratio is unchanged
+    assert before["value_per_share"] == pytest.approx(before["value_per_share_reporting"])
+    priced = dcf.run("fcff", adr)
+    assert priced["outputs"]["value_per_share"] == pytest.approx(got["value_per_share"])
+    assert "solved" in {lever["status"] for lever in priced["levers"]}  # to the USD ADR price
+
+
+def test_dcf_new_seeds_an_adr_from_local_currency_facts(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seedable(store, "NVO", 2, 2_400e6, unit="DKK")  # a DKK reporter quoted as a USD ADR
+    with pytest.raises(dcf.DcfError, match="DKKUSD"):
+        dcf.new(store, "NVO", on="2026-11-20")
+    store.begin()
+    store.add_series([{**series_row("fx:DKKUSD", 0.15, "2026-11-19", "fx"), "unit": "rate"}])
+    store.commit()
+    seen = dcf.new(store, "NVO", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict)
+    inputs, source = seen["inputs"], seen["source"]
+    assert (inputs["adr_ratio"], inputs["fx_to_usd"], inputs["price"]) == (1.0, 0.15, 60.0)
+    assert inputs["seg:Total company:base"] == pytest.approx(12_000)  # DKK millions
+    assert source["listing"] == {"adr_ratio": 1.0, "from": "issuers.json"}
+    assert "adr_ratio" not in source["assumed"] and source["from_facts"]["fx_to_usd"]
+    outputs = seen["outputs"]
+    assert outputs["value_per_share"] == pytest.approx(outputs["value_per_share_reporting"] * 0.15)
+    monkeypatch.setattr(dcf.issuers, "adr_ratio", _two)
+    two = dcf.new(store, "NVO", on="2026-11-20")
+    assert not isinstance(two, dict)
+    detail = json.loads(two["detail_json"])
+    assert detail["inputs"]["adr_ratio"] == 2.0
+    assert detail["outputs"]["value_per_share"] == pytest.approx(
+        detail["outputs"]["value_per_share_reporting"] * 0.3
+    )
+    path = dcf.export_sheet(two, tmp_path / "nvo.xlsx")
+    from openpyxl import load_workbook
+
+    rows = {r[0].value: r[1] for r in load_workbook(path)["Inputs"].iter_rows(min_row=2)}
+    assert rows["adr_ratio"].value == 2.0 and rows["adr_ratio"].fill.fgColor.rgb.endswith("FFF2CC")
+    rebuilt = dcf.rebuild(store, "NVO", on="2026-11-21", preview=True)
+    assert isinstance(rebuilt, dict) and rebuilt["inputs"]["adr_ratio"] == 2.0  # owner's ratio kept
+    monkeypatch.setattr(dcf.issuers, "adr_ratio", _no_ratio)
+    with pytest.raises(dcf.DcfError, match="quoted in USD: set the ADR ratio"):
+        dcf.new(store, "NVO", on="2026-11-20")
+
+
+def _ordinary(ticker: str) -> dict[str, str]:
+    return {"currency": "EUR", "listing": "ordinary"} if ticker == "ORDN" else {}
+
+
+def test_ordinary_shares_quoted_in_usd_seed_one_to_one_and_others_must_set_a_ratio(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A non-USD reporter whose ordinary shares trade in USD needs no ADR ratio when its
+    listing is marked ordinary; with neither, the seed says to set the ratio."""
+    seedable(store, "ORDN", 2, 2_400e6, unit="EUR")
+    store.begin()
+    store.add_series([{**series_row("fx:EURUSD", 1.1, "2026-11-19", "fx"), "unit": "rate"}])
+    store.commit()
+    with pytest.raises(dcf.DcfError, match="set the ADR ratio"):
+        dcf.new(store, "ORDN", on="2026-11-20", preview=True)
+    monkeypatch.setattr(dcf.issuers, "profile", _ordinary)
+    seen = dcf.new(store, "ORDN", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict)
+    assert (seen["inputs"]["adr_ratio"], seen["inputs"]["fx_to_usd"]) == (1.0, 1.1)
+    assert seen["source"]["listing"] == {"adr_ratio": 1.0, "from": "issuers.json",
+                                         "shares": "ordinary"}  # fmt: skip
+    outputs = seen["outputs"]
+    assert outputs["value_per_share"] == pytest.approx(outputs["value_per_share_reporting"] * 1.1)
+
+
 def test_assumption_pass_previews_in_range_edits_only(store: KernelStore) -> None:
     dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
     store.commit()

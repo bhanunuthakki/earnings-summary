@@ -302,7 +302,9 @@ def test_a_later_close_replaces_the_intraday_quote(store: KernelStore) -> None:
     assert (last["observed_on"], last["value"]) == ("2026-11-27", 101.5)
 
 
-def seedable(store: KernelStore, ticker: str, issuer_id: int, operating: float) -> None:
+def seedable(
+    store: KernelStore, ticker: str, issuer_id: int, operating: float, unit: str = "USD"
+) -> None:
     store.begin()
     if issuer_id != 1:
         store.insert_rows("issuers", [{"id": issuer_id, "ticker": ticker}])
@@ -342,7 +344,7 @@ def seedable(store: KernelStore, ticker: str, issuer_id: int, operating: float) 
                 "period_type": "FY",
                 "dims_json": "{}",
                 "value": value,
-                "unit": "shares" if "shares" in key else "USD",
+                "unit": "shares" if "shares" in key else unit,
                 "raw_value_text": str(value),
                 "kind": "reported",
                 "document_id": issuer_id,

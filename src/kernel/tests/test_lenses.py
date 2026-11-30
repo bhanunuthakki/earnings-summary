@@ -231,6 +231,23 @@ def test_eval_gate_loss_needs_no_judge_and_ties_switch_down(store: KernelStore) 
     assert errored[0]["recommendation"] == modeleval.HOLD
 
 
+def test_a_metered_candidate_records_tokens_cost_and_the_cap(store: KernelStore) -> None:
+    store.ensure_issuer("ACME")
+    store.commit()
+
+    def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
+        if model == "gemini-4-neon":  # an empty answer: an error that still cost tokens
+            raise llm.LLMError("empty_answer", model=model, input_tokens=1000,
+                               output_tokens=40_000, cost_usd=0.603)  # fmt: skip
+        return llm.Completion(text="The pay design rewards the thesis.", model=model)
+
+    modeleval.run(store, [_case(1)], candidate="gemini-4-neon", complete=complete,
+                  incumbent="big", judge="j", note={"candidate_spend_cap_usd": 15.0})  # fmt: skip
+    detail = json.loads(store.runs(modeleval.JOB)[-1]["detail_json"])
+    assert detail["candidate_errors"] == 1 and detail["candidate_spend_cap_usd"] == 15.0
+    assert detail["spend"]["candidate"] == [0, 0, 0.603, 1000, 40_000]
+
+
 def test_eval_decide_labels() -> None:
     def tally(**kw: object) -> modeleval.Tally:
         t = modeleval.Tally()
@@ -287,3 +304,16 @@ def test_eval_capture_freezes_lens_prompts_and_status_streak(
         > modeleval.WILSON_LB
         > modeleval.wilson_lower_bound(3, 4)
     )
+
+
+def test_eval_capture_reads_the_kernel_ask_set_by_default() -> None:
+    import argparse
+
+    from kernel import lens_cli
+
+    parser = argparse.ArgumentParser()
+    lens_cli.register(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(["eval", "capture", "--db", "k.db", "--cases", "c"])
+    assert args.ask_set == lens_cli.ASK_SET
+    held = json.loads(lens_cli.ASK_SET.read_text(encoding="utf-8"))
+    assert len(held["questions"]) >= 30  # the K6 exit-check questions become ask cases

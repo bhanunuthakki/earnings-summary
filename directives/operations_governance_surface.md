@@ -117,6 +117,53 @@ owner (updated July 14, 2025; checked November 12, 2026). The native checks must
 prove loopback access, immutable request ownership and child-process cleanup;
 documentation alone does not pass those gates.
 
+## Kernel timed duties and backups — November 29, 2026
+
+Disposition: **new wrappers and task definitions, no task installed; the loop pass gains
+daily duties**. Legacy ran these duties on timers that the kernel did not schedule (Fable K8
+review F7, and the Gemini K8 review). The kernel cadence is:
+
+| Legacy timer | What it did | Kernel owner | Cadence |
+|---|---|---|---|
+| `backup_db` (daily 02:45) | verified encrypted snapshot, uploaded to Google Drive | `kernel backup --keep 14`, then `kernel offsite --keep 30`, in `run_kernel_backup.bat` | daily 02:40 |
+| `restore_drill` (15th, 09:00) | restore the newest snapshot to a throwaway path and verify it | `kernel drill` in the same wrapper | when the last drill is 30 days old |
+| (none) | | `kernel doctor --backups` in the same wrapper | daily 02:40 |
+| `fetch_macro_series` (daily 05:35) | closes, macro series, index valuations | `risk.sync` in the loop's daily duties | first loop pass of the day |
+| `execution/export_book_cma.py` (manual) | `book_cma.json`, the wealthplan hand-off | `portfolio.book_cma` in the daily duties, written beside the kernel database | first loop pass of the day |
+| morning stage 0c2 (`reconcile_decision_actions.py`) | decision drafts for unmatched fills; `user_action_kind` on decisions | `drafts.sync` (then the 72-hour expiry; copied legacy drafts never expire) and `executions.sync` in the daily duties | first pass that reaches the tracker |
+| `reconcile-recorded-trades` (daily 12:12) | confirms the execution legs of an owner reconciliation request against tracker fills | `executions.sync`: each open decision is linked to the fills that followed it | same |
+| (none; manual) | | `predictions.judge`: code for figure predictions, one `prediction_grade` call each otherwise, never in a protected window | first pass outside a protected window |
+
+Task definitions (S4U, IgnoreNew, no end date), registered at the K8 cutover when the legacy
+timers above are disabled: `counterread_loop.task.xml` (01:20, every 4 hours, PT60M) runs
+`run_kernel_loop.bat`; `counterread_backup.task.xml` (daily 02:40, PT1H) runs
+`run_kernel_backup.bat`; `counterread_eval.task.xml` (day 1 20:00, PT3H30M) runs
+`run_kernel_eval.bat`. Each passes `%COUNTERREAD_HOME%`, the data folder outside the
+checkout; the cutover script sets the private path. `kernel_env.bat` resolves the clone, the
+data folder, the venv (`COUNTERREAD_PYTHON`, else the clone's `.venv`, built from
+`src/kernel/requirements.txt`) and the thesis root (the clone's `micro_thesis\holdings`, set as
+`KERNEL_THESIS_ROOT`). A missing folder or venv exits 2 before any write. The 06:40 slot is not
+used: the daily duties ride the loop.
+
+Operator verbs: `kernel backup --keep N`, `kernel drill --from <folder> --scratch <dir>
+[--force]` (exit 2 when no backup exists), `kernel offsite --from <folder> --keep N`,
+`kernel decrypt --from <file|folder> --to <dir>`, `kernel doctor --backups <folder>`, and
+`kernel loop --cma-out <path>`. The off-host copy uses the legacy envelope
+(`ES_DB_BACKUP_KEY_FILE` or `backup_encryption.key`), the legacy Google credential files and the
+Drive folder `Windows headless backups/counterread-db-backups`. Blobs go up once. Only files the
+kernel named and tagged are trashed past 30. The doctor also fails on stale closes, macro or book
+series (5 days) or daily duties (36 hours). It also fails on a backup older than 36 hours, an
+off-host copy older than 36 hours or failed, or a drill older than 40 days. The kernel database
+runs in WAL mode with a 30-second busy timeout. A loop pass never holds a write transaction
+across a fetch. A backup is one self-contained file. Each daily-duty pass writes a
+`daily_duties` row in the kernel `runs` table. No schema change.
+
+`reconcile-recorded-trades` belongs to this repository, not to the Portfolio Tracker. Its latest
+receipt (2026-11-29) shows no decision changed. The kernel keeps no copy of the private request
+file; `executions.sync` records the same link on the decision, and the reader shows it. The
+wealthplan checkout has no reader of `book_cma.json` today. Tested by
+`src/kernel/tests/test_loop.py`, `test_protect.py`, `test_offsite.py` and `test_executions.py`.
+
 ## Kernel keep-or-discard review before cutover — November 29, 2026
 
 Disposition: **new owner page and operator verb; no task, cadence or service changed**. The
@@ -136,7 +183,8 @@ schema change. Tested by `src/kernel/tests/test_review.py` and `test_carry.py`.
 
 Disposition: **new wrapper, no task installed**. `src/kernel/schedule/run_kernel_eval.bat` is
 the command a day-1 20:00 host task will call at cutover (registered in
-`directives/llm_quota_scheduling.md` as `kernel_model_eval`); no host task is created here.
+`directives/llm_quota_scheduling.md` as `counterread_eval`: `gemini-4-neon` against
+`claude-sonnet-5-5`, metered, $15 cap a run); no host task is created here.
 `python -m kernel eval style [--grade]` is a new operator verb: the deterministic style-drift
 case set, and with `--grade` one judge call over the latest style-drift attack. Kernel schema
 v6 adds `series.dividend` and `series.adj_close`; `python -m kernel migrate --backup-to <dir>`
