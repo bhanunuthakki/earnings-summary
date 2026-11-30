@@ -222,7 +222,10 @@ def _command(argv: list[str] | None) -> int:
         "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
     )
     model.add_argument("--preview", action="store_true", help="new/edit: value it without saving")
-    model.add_argument("--path", type=Path, help="export/import: the workbook")
+    model.add_argument("--save", action="store_true", help="assume: save the proposal in --path")
+    model.add_argument(
+        "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
+    )
     model.add_argument("--legacy-db", type=Path, help="legacy: database, read-only")
     model.add_argument("--run-id", type=int, help="legacy: the dcf_runs id")
     model.add_argument(
@@ -869,8 +872,22 @@ def _valuation_command(args: argparse.Namespace) -> int:
             row = dcf_sheets.pull(store, ticker, client, on=day)
             print(json.dumps(dcf.as_dict(row), indent=2, default=str))
             return 0
+        if args.verb == "assume" and args.save:
+            if args.path is None:
+                print("kernel: assume --save needs --path (the reviewed proposal)", file=sys.stderr)
+                return 2
+            proposal: object = json.loads(args.path.read_text(encoding="utf-8"))
+            if not isinstance(proposal, dict):
+                print("kernel: the proposal file holds no JSON object", file=sys.stderr)
+                return 2
+            row = dcf_assume.save(store, ticker, cast(dict[str, Any], proposal), on=day)
+            print(json.dumps(dcf.as_dict(row), indent=2, default=str))
+            return 0
         if args.verb == "assume":
-            print(json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2))
+            shown = json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2)
+            if args.path is not None:
+                args.path.write_text(shown, encoding="utf-8")
+            print(shown)
             return 0
         if args.verb == "legacy":
             run = legacy.legacy_dcf_run(legacy.open_legacy_read_only(args.legacy_db), args.run_id)
@@ -887,7 +904,8 @@ def _valuation_command(args: argparse.Namespace) -> int:
                 print(
                     json.dumps(
                         {k: got[k] for k in ("scenarios", "levers")}
-                        | {"value": got["outputs"]["value_per_share"]},
+                        | {"value": got["outputs"]["value_per_share"]}
+                        | ({"source": got["source"]} if "source" in got else {}),
                         indent=2,
                     )
                 )
