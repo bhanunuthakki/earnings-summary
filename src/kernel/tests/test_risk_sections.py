@@ -78,9 +78,15 @@ def _context(cid: str, member: str | None) -> str:
     ).replace("'", '"')
 
 
+XBRL_OPEN = (
+    '<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance" '
+    'xmlns:xbrldi="http://xbrl.org/2006/xbrldi" xmlns:us-gaap="http://fasb.org/us-gaap/2025" '
+    'xmlns:ifrs-full="https://xbrl.ifrs.org/taxonomy/2025-03-27/ifrs-full">'
+)
+
 # A nested disclosure: US + Non-US = revenue, the Netherlands sits inside Non-US.
 INSTANCE = (
-    "<xbrli:xbrl>"
+    XBRL_OPEN
     + _context("c0", None)
     + _context("c1", "country:US")
     + _context("c2", "us-gaap:NonUsMember")
@@ -158,7 +164,7 @@ def test_geography_fits_members_to_their_own_scoped_total() -> None:
 
     facts = [("all", None, False, 130), ("seg", None, True, 100), ("br", "nu:CountryOfBrazilMember", True, 90),
              ("mx", "nu:CountryOfMexicoMember", True, 10)]  # fmt: skip
-    xml = "<xbrli:xbrl>" + "".join(ctx(c, m, s) for c, m, s, _ in facts)
+    xml = XBRL_OPEN + "".join(ctx(c, m, s) for c, m, s, _ in facts)
     xml += "".join(
         f'<ifrs-full:Revenue contextRef="{c}" unitRef="usd">{v}</ifrs-full:Revenue>'
         for c, _, _, v in facts

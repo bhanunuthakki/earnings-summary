@@ -8,7 +8,9 @@ rem         checkout's data\, as the shadow loop always used. Any other value is
 rem         task whose home did not expand never writes a database in the wrong place.
 rem PY      %COUNTERREAD_PYTHON% when set, else CLONE\.venv\Scripts\python.exe (install it from
 rem         src\kernel\requirements.txt). The kernel never uses the legacy runtime's venv.
-rem ROOT    CLONE\micro_thesis\holdings, the owner's thesis files (git-ignored; copied in),
+rem ROOT    KHOME\holdings when it exists (production: outside the clone, so a re-clone or
+rem         git clean cannot delete it), else CLONE\micro_thesis\holdings (shadow, development).
+rem         The owner's thesis files, with data\ for the tax and cluster files,
 rem         also set as KERNEL_THESIS_ROOT so every kernel module reads them from there.
 set "CLONE=%~dp0..\..\.."
 for %%I in ("%CLONE%") do set "CLONE=%%~fI"
@@ -36,6 +38,7 @@ echo kernel: no kernel Python at "%PY%" (create CLONE\.venv from src\kernel\requ
 exit /b 2
 :ready
 set "ROOT=%CLONE%\micro_thesis\holdings"
+if exist "%KHOME%\holdings\" set "ROOT=%KHOME%\holdings"
 set "KERNEL_THESIS_ROOT=%ROOT%"
 set "PYTHONPATH=%CLONE%\src"
 set "PATH=%APPDATA%\npm;%PATH%"

@@ -9,14 +9,15 @@ When a judged quarter's release discloses one-time items (an ``ex_items:`` figur
 is judged twice: as reported (``<rule_id>``) and excluding the items (``<rule_id>@ex_items``).
 The owner wants both bases stated; neither is picked.
 
-The holdings folder is ``$KERNEL_THESIS_ROOT`` when set (the scheduled wrappers set it to the
-clone's own ``micro_thesis/holdings``), else ``micro_thesis/holdings`` under the working
+The holdings folder is ``$KERNEL_THESIS_ROOT`` when set (the scheduled wrappers set it to
+``<kernel home>/holdings`` when that exists, else the clone's ``micro_thesis/holdings``), else ``micro_thesis/holdings`` under the working
 directory. Every reader of thesis files defaults to ``DEFAULT_ROOT``, so one variable moves all.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import json
 import os
@@ -325,6 +326,7 @@ class Verdict:
         return [fact_id for *_, fact_id in self.quarters]
 
 
+@functools.cache  # a packaged file: read once per process; callers only read it
 def rule_map() -> dict[str, dict[str, dict[str, str]]]:
     text = resources.files("kernel").joinpath("thesis_rules.json").read_text("utf-8")
     loaded = cast(dict[str, Any], json.loads(text))

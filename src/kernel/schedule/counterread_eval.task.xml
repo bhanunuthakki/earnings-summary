@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Counterread monthly model eval, day 1 20:00, candidate gemini-4-neon (metered, $15 cap a run) against claude-sonnet-5-5 (directives/llm_quota_scheduling.md: counterread_eval). The data folder is the argument %COUNTERREAD_HOME%: the cutover script registers the private path there, and a folder that does not exist makes the wrapper exit 2. No end date.</Description>
+    <Description>Counterread monthly model eval, day 1 20:00, candidate gemini-4-neon (metered, $25 cap a run) against claude-sonnet-5-5 (directives/llm_quota_scheduling.md: counterread_eval). The data folder is the argument %COUNTERREAD_HOME%: the cutover script registers the private path there, and a folder that does not exist makes the wrapper exit 2. No end date.</Description>
     <URI>\earnings-summary\counterread_eval</URI>
   </RegistrationInfo>
   <Triggers>

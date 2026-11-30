@@ -35,12 +35,12 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
     kernel.close()
 
 
-def _revenue_cite(store: KernelStore) -> str:
+def revenue_cite(store: KernelStore) -> str:
     found = facts.get(store, "ACME", ["fin:revenue"]).facts
     return max((f for f in found if f.period_type == "FY"), key=lambda f: f.period_end).cite
 
 
-def _record(field: str, cite: str, **over: Any) -> dict[str, Any]:
+def assumption_record(field: str, cite: str, **over: Any) -> dict[str, Any]:
     return {
         "field": field,
         "anchor_class": "reported_fact",
@@ -51,7 +51,7 @@ def _record(field: str, cite: str, **over: Any) -> dict[str, Any]:
     } | over
 
 
-def _answer(cite: str, **over: Any) -> dict[str, Any]:
+def assumption_answer(cite: str, **over: Any) -> dict[str, Any]:
     return {
         "segments": {"Core": {"near_term_growth": 0.10, "terminal_growth": 0.03},
                      "New": {"near_term_growth": 0.25, "terminal_growth": 0.05}},
@@ -61,7 +61,7 @@ def _answer(cite: str, **over: Any) -> dict[str, Any]:
         "narrative": f"Revenue was $12.0 billion {cite}. Growth fades as the base gets larger.",
         "reasoning": "Margins expand through operating leverage.",
         "consensus_comparison": "No consensus revenue is stored, so no gap is measured.",
-        "assumption_records": [_record(f, cite) for f in DRIVERS],
+        "assumption_records": [assumption_record(f, cite) for f in DRIVERS],
     } | over  # fmt: skip
 
 
@@ -79,14 +79,14 @@ def _fcff(store: KernelStore) -> str:
     seedable(store, "ACME", 1, 2_400e6)
     dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
     store.commit()
-    return _revenue_cite(store)
+    return revenue_cite(store)
 
 
 def test_the_assumption_pass_keeps_legacy_prose_and_a_record_beside_each_edit(
     store: KernelStore,
 ) -> None:
     cite = _fcff(store)
-    answer = _answer(cite, reasoning="Margins reach 30% by the terminal year.")
+    answer = assumption_answer(cite, reasoning="Margins reach 30% by the terminal year.")
     got, seen = _propose(store, answer)
     assert "assumption_records" in seen[0] and "consensus_comparison" in seen[0]
     assert got["changes"]["near_op_margin"] == "0.22" and got["record_issues"] == []
@@ -114,11 +114,13 @@ def test_an_incomplete_or_ungrounded_proposal_previews_but_cannot_be_saved(
     store: KernelStore,
 ) -> None:
     cite = _fcff(store)
-    records = [_record(f, cite) for f in DRIVERS[:-1]]  # no exit_multiple record
+    records = [assumption_record(f, cite) for f in DRIVERS[:-1]]  # no exit_multiple record
     records[0] |= {"anchor_class": "judgment", "confidence": "high"}
     records[1] |= {"anchor": "Growth was 40% last year."}  # an uncited figure
-    records.append(_record("beta", cite))
-    got, _ = _propose(store, _answer(cite, consensus_comparison="", assumption_records=records))
+    records.append(assumption_record("beta", cite))
+    got, _ = _propose(
+        store, assumption_answer(cite, consensus_comparison="", assumption_records=records)
+    )
     issues = " | ".join(got["record_issues"])
     for expected in (
         "consensus_comparison is empty",
@@ -243,7 +245,7 @@ def test_a_multi_segment_rebuild_says_it_keeps_the_segment_bases(store: KernelSt
 
 def test_the_cli_saves_the_reviewed_proposal_file(store: KernelStore, tmp_path: Path) -> None:
     cite = _fcff(store)
-    got, _ = _propose(store, _answer(cite))
+    got, _ = _propose(store, assumption_answer(cite))
     store.commit()
     path = tmp_path / "proposal.json"
     path.write_text(json.dumps(got), encoding="utf-8")

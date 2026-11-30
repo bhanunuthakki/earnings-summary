@@ -80,6 +80,74 @@ def add(
     return journal_id
 
 
+# Legacy ``POST /api/sizing-intents``: the fields it took and their bounds. The copied legacy
+# intents (``_copy_intents``) carry the same ``intent_kind`` / ``intent_value`` detail.
+INTENT_FIELDS = {"target_weight_pct": (0.0, 100.0), "conviction": (1.0, 5.0)}
+
+
+def _detail(row: sqlite3.Row) -> dict[str, Any]:
+    loaded: object = json.loads(row["detail_json"] or "{}")
+    return cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+
+
+def intent(
+    store: KernelStore,
+    *,
+    ticker: str,
+    values: Mapping[str, float | None],
+    body: str = "",
+    author: str = "owner",
+) -> list[int]:
+    """Record a sizing intent as legacy did: each given field (``INTENT_FIELDS``) is its own
+    ``intent`` row and supersedes the open intent of that kind for the ticker (the old row
+    stays, ``superseded``; the new one links to it)."""
+    given = {k: float(v) for k, v in values.items() if v is not None}
+    if not ticker.strip():
+        raise ValueError("a sizing intent needs a ticker")
+    if not given:
+        raise ValueError("a sizing intent needs a target weight % or a conviction (1-5)")
+    for name, value in given.items():
+        low, high = INTENT_FIELDS.get(name, (None, None))
+        if low is None or high is None:
+            raise ValueError(f"unknown intent field {name!r}; one of {', '.join(INTENT_FIELDS)}")
+        if not low <= value <= high:
+            raise ValueError(f"{name} must be between {low:g} and {high:g}")
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    issuer_id = store.ensure_issuer(ticker.strip().upper())
+    made: list[int] = []
+    for name, value in given.items():
+        older = [
+            int(r["id"])
+            for r in store.journal(issuer_id=issuer_id, status="open")
+            if r["kind"] == "intent" and _detail(r).get("intent_kind") == name
+        ]
+        made.append(
+            store.insert_one(
+                "journal",
+                {
+                    "issuer_id": issuer_id,
+                    "kind": "intent",
+                    "body": body.strip() or f"{name} {value:g}",
+                    "created_at": _now(),
+                    "status": "open",
+                    "author": author,
+                    "detail_json": json.dumps(
+                        {"intent_kind": name, "intent_value": value, "supersedes": older},
+                        sort_keys=True,
+                    ),
+                    "ref_id": older[0] if older else None,
+                },
+            )
+        )
+        for old in older:
+            store.update_journal(old, {"status": "superseded", "updated_at": _now()})
+    if own:
+        store.commit()
+    return made
+
+
 # --- anchored report comments (legacy ``comments.Anchor``) ---------------------------------
 # A comment's anchor lives in ``detail.anchor``: ``kind`` (text, section or kpi), the quoted
 # ``quote`` with ``before`` and ``after`` context, its ``section`` heading or ``kpi``, and the

@@ -285,12 +285,69 @@ def test_daily_backups_are_pruned_drilled_monthly_and_checked_by_the_doctor(
     store.close()
 
 
+def owner_checkout(tmp_path: Path) -> Path:
+    """A synthetic checkout: thesis files and the two owner files risk reads."""
+    holdings = tmp_path / "repo" / "micro_thesis" / "holdings"
+    (holdings / "notes").mkdir(parents=True)
+    (holdings / "ZZTA.json").write_text('{"ticker": "ZZTA"}', encoding="utf-8")
+    (holdings / "notes" / "ZZTA.md").write_text("why we own it", encoding="utf-8")
+    (holdings / ".DS_Store").write_bytes(b"x")
+    data = tmp_path / "repo" / "data"
+    data.mkdir()
+    (data / "tax_profile.json").write_text('{"federal": 0.2}', encoding="utf-8")
+    (data / "failure_clusters.json").write_text('{"ZZTA": {"cluster": "rates"}}', "utf-8")
+    return holdings
+
+
+def test_backup_keeps_the_owner_files_and_restores_them_only_when_asked(tmp_path: Path) -> None:
+    store = _filled(tmp_path)
+    holdings = owner_checkout(tmp_path)
+    folder = tmp_path / "backups"
+    made = protect.backup(store, folder, owner_root=holdings)
+    store.close()
+    names = {"thesis/ZZTA.json", "thesis/notes/ZZTA.md", "data/tax_profile.json",
+             "data/failure_clusters.json"}  # fmt: skip
+    assert set(made["owner_files"]) == names  # hidden files left out
+    want = hashlib.sha256((holdings / "ZZTA.json").read_bytes()).hexdigest()
+    assert made["owner_files"]["thesis/ZZTA.json"] == want
+    backup = Path(made["backup"])
+    assert json.loads(backup.with_suffix(".json").read_text())["owner_files"] == made["owner_files"]
+    plain = protect.restore(backup, tmp_path / "r1.db")  # a drill: checked, nothing written
+    assert plain["ok"] and "owner_files" not in plain
+    out = tmp_path / "owner"
+    done = protect.restore(backup, tmp_path / "r2.db", owner_to=out)
+    assert done["ok"], done["problems"]
+    assert (out / "thesis" / "notes" / "ZZTA.md").read_text() == "why we own it"
+    assert (out / "data" / "tax_profile.json").read_text() == '{"federal": 0.2}'
+    with pytest.raises(FileExistsError):
+        protect.restore(backup, tmp_path / "r3.db", owner_to=out)
+    backup.with_suffix(protect.OWNER_SUFFIX).unlink()  # a lost owner archive fails the check
+    lost = protect.restore(backup, tmp_path / "r4.db", owner_to=tmp_path / "o2")
+    assert (
+        not lost["ok"]
+        and "owner file differs or is missing: data/tax_profile.json" in lost["problems"]
+    )
+    assert not (tmp_path / "o2").exists()
+    assert protect.prune(folder, 1) == []
+
+
 def test_cli_backup_keep_and_drill(tmp_path: Path) -> None:
     store = _filled(tmp_path)
     store.close()
     db, folder = tmp_path / "live" / "k.db", tmp_path / "b"
-    assert cli.main(["backup", "--db", str(db), "--to", str(folder), "--keep", "1"]) == 0
+    holdings = owner_checkout(tmp_path)
+    argv = ["backup", "--db", str(db), "--to", str(folder), "--keep", "1", "--root", str(holdings)]
+    assert cli.main(argv) == 0
     assert len(protect.backups(folder)) == 1
+    restored = [
+        "restore",
+        "--from",
+        str(protect.backups(folder)[0]),
+        "--db",
+        str(tmp_path / "r.db"),
+    ]
+    assert cli.main([*restored, "--owner-to", str(tmp_path / "o")]) == 0
+    assert (tmp_path / "o" / "thesis" / "ZZTA.json").is_file()
     scratch = tmp_path / "s"
     assert cli.main(["drill", "--from", str(tmp_path / "none"), "--scratch", str(scratch)]) == 2
     assert cli.main(["drill", "--from", str(folder), "--scratch", str(scratch)]) == 0

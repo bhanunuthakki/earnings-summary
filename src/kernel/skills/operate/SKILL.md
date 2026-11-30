@@ -108,7 +108,8 @@ through the kernel gate, and you report what it wrote.
   then `python -m kernel eval run --db <db> --cases <same folder> --candidate <model>`.
 - Preconditions: refused 03:55 to 05:05 PT. About 85 to 130 membership calls: run it in the
   day-1 evening slot or with the owner's yes for another slot. A `gemini-*` candidate is
-  metered (capped by `--spend-cap`, default 15 USD): ask the owner first.
+  metered (capped by `--spend-cap`: CLI default 15 USD, the monthly task passes 25): ask the
+  owner first and pass the cap they approve.
 - Writes: frozen cases in the folder, `llm_call` rows and one `model_eval` verdict row per
   purpose.
 - Report: per purpose, the verdict (`SWITCH_DOWN`, `KEEP_INCUMBENT` or `HOLD`), its

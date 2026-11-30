@@ -13,6 +13,7 @@ from __future__ import annotations
 import math
 from collections.abc import Generator
 from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 FOLD = 160  # longer formulas are written to their own cell
@@ -154,7 +155,8 @@ def flag(f: dict[str, Any], key: str) -> Any:
 
 # --- the tape --------------------------------------------------------------------------------
 
-_TAPES: list[Tape] = []
+# the open recordings, innermost last; per thread and task, so concurrent builds never mix
+_TAPES: ContextVar[tuple[Tape, ...]] = ContextVar("dcf_cells_tapes", default=())
 
 
 class Tape:
@@ -218,22 +220,25 @@ class Tape:
 
 
 def _fold(x: X) -> X:
-    return _TAPES[-1].anon(x) if _TAPES and len(x.f) > FOLD else x
+    tapes = _TAPES.get()
+    return tapes[-1].anon(x) if tapes and len(x.f) > FOLD else x
 
 
 def line(label: str, col: int | None, v: Any) -> Any:
     """A labelled model value (``col`` is the forecast year; ``None`` a scalar)."""
-    return _TAPES[-1].line(label, col, v) if _TAPES and sym(v) else v
+    tapes = _TAPES.get()
+    return tapes[-1].line(label, col, v) if tapes and sym(v) else v
 
 
 @contextmanager
 def section(title: str, *, labelled: bool = True) -> Generator[None]:
     """Model lines written meanwhile go to sheet ``title``; an unlabelled section keeps only
     the cells its formulas need (a no-op without a tape)."""
-    if not _TAPES:
+    tapes = _TAPES.get()
+    if not tapes:
         yield
         return
-    tape, before = _TAPES[-1], _TAPES[-1].sheet
+    tape, before = tapes[-1], tapes[-1].sheet
     tape.sheet = title[:31] if labelled and before is not None else None  # nested stays off
     try:
         yield
@@ -244,8 +249,8 @@ def section(title: str, *, labelled: bool = True) -> Generator[None]:
 @contextmanager
 def recording(book: Any) -> Generator[Tape]:
     tape = Tape(book)
-    _TAPES.append(tape)
+    token = _TAPES.set((*_TAPES.get(), tape))
     try:
         yield tape
     finally:
-        _TAPES.pop()
+        _TAPES.reset(token)

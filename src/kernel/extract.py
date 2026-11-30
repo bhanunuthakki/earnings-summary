@@ -16,7 +16,9 @@ Two extractors, chosen by document kind:
   ``release_lines.json`` maps (``kernel.release``) and the segment tables ``issuers.json``
   names (``kernel.segments``). Its page text leaves those tables out.
 - ``sec_xbrl_instance`` (a periodic report's XBRL instance): segment, product and area
-  facts, the quarters they imply and any change of members (``kernel.segments``).
+  facts, the quarters they imply and any change of members (``kernel.segments``), and the
+  annual revenue-by-geography facts (``kernel.geography``). Each extractor runs once per
+  instance, whichever tool kept the document first.
 
 Coverage records acquisition and extraction as separate statuses.
 """
@@ -27,6 +29,7 @@ import datetime as dt
 import io
 import json
 import re
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from html import unescape
@@ -34,7 +37,7 @@ from html.parser import HTMLParser
 from importlib import resources
 from typing import Any, cast
 
-from kernel import acquire, release, segments, tables
+from kernel import acquire, geography, release, segments, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
@@ -793,6 +796,37 @@ def form4_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
 # ------------------------------------------------------------------ the tool
 
 
+INSTANCE_EXTRACTORS = (segments.EXTRACTOR, geography.EXTRACTOR)
+
+
+def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted:
+    """Segment and geography facts of one XBRL instance; an extractor whose facts the
+    document already has is skipped, so a re-run fills only the missing side."""
+    issuer_id, document_id = int(doc["issuer_id"]), int(doc["id"])
+    store.ensure_metrics([*segments.METRIC_ROWS, geography.METRIC_ROW])
+    added = 0
+    if not store.document_has_content(document_id, segments.EXTRACTOR):
+        added += store.insert_rows("facts", segments.instance_rows(
+            content, issuer_id=issuer_id, document_id=document_id,
+            fye_month=store.fiscal_year_end_month(issuer_id),
+            captured_at=str(doc["fetched_at"]), accession=doc["accession"],
+        ))  # fmt: skip
+    if not store.document_has_content(document_id, geography.EXTRACTOR):
+        areas = geography.rows(
+            geography.parse(content), issuer_id=issuer_id, document_id=document_id
+        )
+        added += store.insert_rows("facts", areas)
+    derived = segments.derive(store, issuer_id)
+    segments.record_breaks(store, issuer_id)
+    kept = store.document_has_content(document_id, segments.EXTRACTOR)
+    return Extracted(
+        document_id,
+        "extracted",
+        facts=added + derived,
+        reason=None if kept else "no_segment_figures",
+    )
+
+
 def document(store: KernelStore, document_id: int) -> Extracted:
     """``extract.document``: idempotent; a document with content is not re-extracted. A
     companyfacts snapshot gains only the lines of a ladder rung added since (new rows, never
@@ -802,8 +836,11 @@ def document(store: KernelStore, document_id: int) -> Extracted:
         return Extracted(document_id, "failed", reason="unknown_document")
     doc = rows[0]
     held = store.document_lines(document_id)
-    if store.document_has_content(document_id) and (
-        doc["kind"] != "sec_companyfacts_snapshot" or not held
+    if (
+        all(store.document_has_content(document_id, x) for x in INSTANCE_EXTRACTORS)
+        if doc["kind"] == acquire.INSTANCE_KIND
+        else store.document_has_content(document_id)
+        and (doc["kind"] != "sec_companyfacts_snapshot" or not held)
     ):
         return Extracted(document_id, "reused")
     blob = store.blob(str(doc["sha256"]))
@@ -846,22 +883,7 @@ def document(store: KernelStore, document_id: int) -> Extracted:
                 reason=None if facts else "no_ladder_facts",
             )
     elif doc["kind"] == acquire.INSTANCE_KIND:
-        issuer_id = int(doc["issuer_id"])
-        found = segments.instance_rows(
-            content, issuer_id=issuer_id, document_id=document_id,
-            fye_month=store.fiscal_year_end_month(issuer_id),
-            captured_at=str(doc["fetched_at"]), accession=doc["accession"],
-        )  # fmt: skip
-        store.ensure_metrics(segments.METRIC_ROWS)
-        store.insert_rows("facts", found)
-        derived = segments.derive(store, issuer_id)
-        segments.record_breaks(store, issuer_id)
-        result = Extracted(
-            document_id,
-            "extracted",
-            facts=len(found) + derived,
-            reason=None if found else "no_segment_figures",
-        )
+        result = _instance(store, doc, content)
     elif doc["kind"] in TRANSCRIPT_KINDS:
         if ROIC_TURN in content:  # an aggregator page: its turns are marked in the HTML
             marked = [_Turn(who, None, [said]) for who, said in html_turns(content)]

@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from kernel import acquire, extract, facts, issuers, reader, segments, tables
+from kernel import acquire, extract, facts, geography, issuers, reader, segments, tables
 from kernel.store import KernelStore
 
 SEG = "us-gaap:StatementBusinessSegmentsAxis"
@@ -337,4 +337,77 @@ def test_fiscal_year_end_month_of_a_52_53_week_year(tmp_path: Path) -> None:
     store.commit()
     assert store.fiscal_year_end_month(early) == 10
     assert store.fiscal_year_end_month(late) == 1
+    store.close()
+
+
+# a 10-K: the year by segment and by area, and consolidated revenue
+ANNUAL: list[tuple[str, str, str, dict[str, str], float]] = [
+    _seg("2025-01-01", "2025-12-31", "Alpha", 460 * M),
+    _seg("2025-01-01", "2025-12-31", "Beta", 230 * M),
+    ("Revenues", "2025-01-01", "2025-12-31", {GEO: "country:US"}, 500 * M),
+    ("Revenues", "2025-01-01", "2025-12-31", {GEO: "country:BR"}, 190 * M),
+    ("Revenues", "2025-01-01", "2025-12-31", {}, 690 * M),
+]
+
+
+@pytest.mark.parametrize("first", ["extract", "sync", "segments_only", "geography_only"])
+def test_segments_and_geography_share_one_instance_in_either_order(
+    tmp_path: Path, first: str
+) -> None:
+    """``acquire.sec_instances`` + ``extract.document`` and ``geography.sync`` keep the same
+    instance; whichever runs first, the other's facts still arrive. ``*_only`` is a document
+    stored with one side missing (the earlier extractors): the next pass fills the gap."""
+    store = KernelStore.create(tmp_path / "k.db")
+    _load(store, "OMNI", FILINGS[:3])  # Q1-Q3, so the 10-K's year gives Q4
+    report = "https://www.sec.gov/Archives/OMNI/9/omni-20251231.htm"
+    content = _instance(ANNUAL)
+    store.begin()
+    acquire.store_bytes(
+        store, ticker="OMNI", source="sec_edgar", kind="sec_annual_report", url=report,
+        content=b"10-K", period_end="2025-12-31", filed_at="2026-02-10", accession="0000-9",
+    )  # fmt: skip
+
+    def keep() -> int:
+        got = acquire.store_bytes(
+            store, ticker="OMNI", source="sec_edgar", kind=acquire.INSTANCE_KIND,
+            url=acquire.instance_url(report), content=content, period_end="2025-12-31",
+            filed_at="2026-02-10", accession="0000-9",
+        )  # fmt: skip
+        assert got.document_id is not None
+        return got.document_id
+
+    def fetched(url: str) -> bytes:
+        return content
+
+    issuer = store.issuer_id("OMNI") or 0
+    if first == "sync":
+        store.commit()
+        assert geography.sync(store, ["OMNI"], get=fetched)["facts"] == 2
+        store.begin()
+    elif first == "extract":
+        extract.document(store, keep())
+    elif first == "segments_only":
+        store.insert_rows("facts", segments.instance_rows(
+            content, issuer_id=issuer, document_id=keep(), fye_month=12, captured_at="t",
+        ))  # fmt: skip
+    else:
+        store.insert_rows(
+            "facts", geography.rows(geography.parse(content), issuer_id=issuer, document_id=keep())
+        )
+    store.commit()
+
+    def never(url: str) -> bytes:
+        raise AssertionError(f"fetched {url} again")
+
+    geography.sync(store, ["OMNI"], get=never)  # the daily pass fills either missing side
+    doc = store.document_by_url(acquire.instance_url(report))
+    assert doc is not None and extract.document(store, int(doc["id"])).status == "reused"
+    mix = geography.mix(store, "OMNI")
+    assert mix is not None and mix["shares"] == {
+        "United States": pytest.approx(500 / 690),
+        "Brazil": pytest.approx(190 / 690),
+    }
+    q4 = _by(store, "OMNI")["2025-12-31", "Q4", "Alpha"]
+    assert (q4.value, q4.kind) == (130 * M, "derived")  # 460 - 330
+    assert len(store.admitted_facts(issuer, [geography.METRIC])) == 2  # never twice
     store.close()

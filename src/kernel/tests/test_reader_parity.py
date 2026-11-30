@@ -3,6 +3,7 @@ responses and tenets work from the page, as legacy's controls did. Synthetic dat
 
 from __future__ import annotations
 
+import html
 import io
 import json
 import threading
@@ -17,7 +18,7 @@ from typing import Any
 import pytest
 from openpyxl import load_workbook
 
-from kernel import dcf, dcf_assume, dcf_sheets, drafts, journal, lenses, llm, reader, tenets
+from kernel import dcf, dcf_assume, dcf_sheets, drafts, journal, lenses, llm, reader, risk, tenets
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_k7 import seedable
@@ -229,15 +230,28 @@ def test_rebuild_previews_then_saves(db: Path, tmp_path: Path) -> None:
     assert detail["source"]["kind"] == "full_refresh" and detail["inputs"]["exit_multiple"] == 15
 
 
-def test_the_assumption_pass_is_shown_for_review_and_saves_nothing(
+def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
     db: Path, tmp_path: Path
 ) -> None:
-    _save_run(db)
-    answer = {"near_term_op_margin": 0.22, "exit_multiple": 16.0, "terminal_method": "Exit multiple",
-              "exit_basis": "EV/EBIT", "tax_rate": 0.9, "anchors": {"exit_multiple": "peer"}}  # fmt: skip
+    from urllib.parse import urlencode
+
+    from kernel.tests.test_dcf_edges import assumption_answer, assumption_record, revenue_cite
+
+    store = KernelStore.open(db)
+    seedable(store, "ACME", 1, 2_400e6)
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
+    store.commit()
+    cite = revenue_cite(store)
+    store.close()
+    answers = [
+        assumption_answer(cite, tax_rate=0.9, reasoning="Margins reach 30% by the terminal year."),
+        assumption_answer(
+            cite, consensus_comparison="", assumption_records=[assumption_record("beta", cite)]
+        ),
+    ]
 
     def fake(prompt: str) -> llm.Completion:
-        return llm.Completion(text=json.dumps(answer), model="test")
+        return llm.Completion(text=json.dumps(answers.pop(0)), model="test")
 
     tools = reader.Tools(
         assume=lambda s, t: dcf_assume.propose(s, t, on="2026-11-29", complete=fake)
@@ -246,14 +260,74 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_nothing(
         status, body, _ = _call(base + "/dcf/ACME/assume", b"x=1", base)
         page = body.decode()
         assert status == 200 and "Proposal (not saved)" in page and "analyst inference" in page
-        assert "name='in:exit_multiple' value='16.0'" in page and "EV/EBIT" in page
         assert "Refused (out of range, never clipped)" in page and "tax_rate 0.9" in page
+        assert "The story" in page and "Growth fades" in page  # narrative, gated and shown
+        assert "Against consensus" in page and "Competition could slow growth" in page
+        assert "Withheld by the citation gate" in page and "uncited_figure" in page
+        assert "reported_fact" in page and "medium confidence" in page
+        assert "name='in:" not in page and "Cannot be saved" not in page
         assert len(_runs(db)) == 1
-        form = b"action=save&in:exit_multiple=16.0&in:terminal_basis=EV%2FEBIT"
-        assert _call(base + "/dcf/ACME", form, base)[0] == 303
-    assert json.loads(_runs(db)[-1]["detail_json"])["inputs"]["exit_multiple"] == 16
+        start = page.index("name='proposal' value='") + len("name='proposal' value='")
+        reviewed = html.unescape(page[start : page.index("'", start)])
+        form = urlencode({"action": "save", "proposal": reviewed}).encode()
+        assert _call(base + "/dcf/ACME/assume", form, base)[0] == 303
+        kept = json.loads(_runs(db)[-1]["detail_json"])["source"]["assumption_pass"]
+        assert (
+            kept["prose"]["narrative"].startswith("Revenue was") and "reasoning" in kept["withheld"]
+        )
+        assert kept["why"]["exit_multiple"]["anchor_class"] == "reported_fact"
+        assert _call(base + "/dcf/ACME/assume", form, base)[0] == 400  # the run moved on
+        status, body, _ = _call(base + "/dcf/ACME/assume", b"x=1", base)
+        page = body.decode()  # incomplete records: shown, with no Save
+        assert "Cannot be saved" in page and "missing record for exit_multiple" in page
+        assert "consensus_comparison is empty" in page and "name='proposal'" not in page
+    assert len(_runs(db)) == 2
     with _serve(db, tmp_path) as base:
         assert _call(base + "/dcf/ACME/assume", b"x=1", base)[0] == 400
+
+
+def test_the_journal_form_records_a_sizing_intent_and_rows_carry_their_anchor_id(
+    db: Path, tmp_path: Path
+) -> None:
+    with _serve(db, tmp_path) as base:
+        page = _page(base + "/j")
+        assert "name='target_weight_pct'" in page and "name='conviction'" in page
+        form = b"kind=intent&ticker=acme&target_weight_pct=6&conviction=&body=Room+to+add&next=/j"
+        assert _call(base + "/j", form, base)[0] == 303
+        assert _call(base + "/j", b"kind=intent&ticker=ACME&target_weight_pct=7", base)[0] == 303
+        assert _call(base + "/j", b"kind=intent&ticker=ACME&conviction=9", base)[0] == 400
+        assert _call(base + "/j", b"kind=observation&ticker=ACME&body=", base)[0] == 400
+        page = _page(base + "/j")
+    store = KernelStore.open(db)
+    try:
+        rows = [r for r in store.journal() if r["kind"] == "intent"]
+        assert [r["status"] for r in rows] == ["open", "superseded"]  # newest first
+        assert risk.targets(store) == {"ACME": 7.0}
+        assert all(f"<tr id='j{r['id']}'>" in page for r in rows)  # /j#j<id> lands on the row
+    finally:
+        store.close()
+
+
+@pytest.mark.parametrize("engine", ["platform_fcfe", "bank_excess_return"])
+def test_rebuild_is_offered_for_every_engine_and_names_what_it_did_not_refresh(
+    db: Path, tmp_path: Path, engine: str
+) -> None:
+    from kernel.tests.dcf_synthetic import BANK, PLATFORM
+    from kernel.tests.test_k7 import series_row
+
+    inputs = PLATFORM if engine == "platform_fcfe" else BANK
+    store = KernelStore.open(db)
+    dcf.save(store, "ACME", engine, inputs, on="2026-11-01", source={})
+    store.add_series([{**series_row("price:ACME", inputs["price"], "2026-11-28", "price"),
+                       "unit": "USD"}])  # fmt: skip
+    store.commit()
+    store.close()
+    with _serve(db, tmp_path) as base:
+        company = _page(base + "/c/ACME")
+        assert "Rebuild from the latest print" in company and "Propose assumptions" not in company
+        status, body, _ = _call(base + "/dcf/ACME/rebuild", b"action=preview", base)
+        assert status == 200 and "Not refreshed: " in body.decode()
+        assert dcf.NOT_REFRESHED[engine][:40] in html.unescape(body.decode())
 
 
 def test_ask_follow_up_continues_the_same_conversation(db: Path, tmp_path: Path) -> None:
