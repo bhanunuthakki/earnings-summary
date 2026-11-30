@@ -134,6 +134,14 @@ def migrate(path: Path) -> list[int]:
     return pending
 
 
+_RESOLVE_SELECT = (
+    "SELECT fact.*, metric.label AS metric_label, doc.source AS doc_source, "
+    "doc.kind AS doc_kind, doc.filed_at AS doc_filed_at, doc.fetched_at AS doc_fetched_at "
+    "FROM facts AS fact JOIN metrics AS metric ON metric.key = fact.metric_key "
+    "LEFT JOIN documents AS doc ON doc.id = fact.document_id "
+)
+
+
 class KernelStore:
     """A single-writer handle on one kernel database file."""
 
@@ -330,14 +338,39 @@ class KernelStore:
             return []
         marks = ", ".join("?" for _ in metric_keys)
         return self.conn.execute(
-            "SELECT fact.*, metric.label AS metric_label, doc.source AS doc_source, "  # nosec B608
-            "doc.kind AS doc_kind, doc.filed_at AS doc_filed_at, doc.fetched_at AS doc_fetched_at "
-            "FROM facts AS fact JOIN metrics AS metric ON metric.key = fact.metric_key "
-            "LEFT JOIN documents AS doc ON doc.id = fact.document_id "
-            f"WHERE fact.issuer_id = ? AND fact.metric_key IN ({marks}) "
+            _RESOLVE_SELECT  # nosec B608
+            + f"WHERE fact.issuer_id = ? AND fact.metric_key IN ({marks}) "
             "AND fact.status = 'admitted' ORDER BY fact.id",
             (issuer_id, *metric_keys),
         ).fetchall()
+
+    def resolution_rows(self, ids: Sequence[int]) -> list[sqlite3.Row]:
+        """Facts by id in the ``admitted_facts`` shape, whatever their status (an owner pick)."""
+        if not ids:
+            return []
+        marks = ", ".join("?" for _ in ids)
+        return self.conn.execute(
+            _RESOLVE_SELECT + f"WHERE fact.id IN ({marks}) ORDER BY fact.id",  # nosec B608
+            list(ids),
+        ).fetchall()
+
+    def fact_decisions(self, issuer_id: int) -> list[sqlite3.Row]:
+        """Every owner fact decision of an issuer (kernel and carried), oldest first."""
+        return self.conn.execute(
+            "SELECT * FROM fact_decisions WHERE issuer_id = ? ORDER BY id", (issuer_id,)
+        ).fetchall()
+
+    def fact_decision_by_legacy_ref(self, legacy_ref: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT * FROM fact_decisions WHERE legacy_ref = ?", (legacy_ref,)
+        ).fetchone()
+
+    def retire_fact_decision(self, decision_id: int, at: str) -> None:
+        self.conn.execute(
+            "UPDATE fact_decisions SET status = 'retired', retired_at = ? "
+            "WHERE id = ? AND retired_at IS NULL",
+            (at, decision_id),
+        )
 
     def index_passages(self, document_id: int | None = None) -> int:
         """Add passages to the search index: all of them, or one document's."""

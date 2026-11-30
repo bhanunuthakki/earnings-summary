@@ -20,6 +20,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urlparse
 
@@ -101,6 +102,7 @@ def store_bytes(
     period_end: str | None,
     filed_at: str | None = None,
     accession: str | None = None,
+    source_path: str | None = None,
 ) -> Acquired:
     """Keep ``content`` by hash and record one document row (idempotent on the hash)."""
     issuer_id = store.ensure_issuer(ticker)
@@ -126,11 +128,37 @@ def store_bytes(
             "fetch_status": "ok",
             "sha256": digest,
             "byte_size": len(content),
+            "source_path": source_path,
             "bytes_status": "copied",
             "quality_tier": "issuer" if source in ISSUER_SOURCES else None,
         },
     )
     return Acquired(document_id, False, "acquired")
+
+
+UPLOAD_KINDS = ("ir_press_release", "ir_transcript", "ir_presentation", "ir_other")
+
+
+def local_file(
+    store: KernelStore, *, ticker: str, name: str, content: bytes, kind: str, period_end: str
+) -> Acquired:
+    """An issuer document the owner holds as a file (legacy ``ir_uploads``): the same blob
+    store and extractor as a fetched one. Its locator is ``file:<name>#sha256=<hash>``; only
+    the file's base name is kept, never the folder it came from."""
+    base = Path(name).name.strip()
+    if not base or not content:
+        return _failed(store, ticker, period_end, kind, "empty_file")
+    digest = hashlib.sha256(content).hexdigest()
+    return store_bytes(
+        store,
+        ticker=ticker,
+        source="ir_doc",
+        kind=kind,
+        url=f"file:{base}#sha256={digest}",
+        content=content,
+        period_end=period_end,
+        source_path=base,
+    )
 
 
 def fetch(

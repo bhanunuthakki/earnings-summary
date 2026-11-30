@@ -96,6 +96,12 @@ def _command(argv: list[str] | None) -> int:
     read.add_argument("--period", action="append", help="period end, YYYY-MM-DD")
     read.add_argument("--period-type")
     read.add_argument("--as-of")
+    decide = commands.add_parser("facts", help="owner decisions the resolver honours")
+    decide.add_argument("verb", choices=["override"])
+    decide.add_argument("--db", type=Path, required=True)
+    decide.add_argument("--fact", type=int, required=True, help="the fact id (f:<id>)")
+    decide.add_argument("--action", choices=list(facts.ACTIONS), required=True)
+    decide.add_argument("--reason", required=True, help="the owner's reason, kept on record")
     text = commands.add_parser("passages", help="search or list passages as JSON")
     text.add_argument("--db", type=Path, required=True)
     text.add_argument("--ticker")
@@ -127,11 +133,14 @@ def _command(argv: list[str] | None) -> int:
     fetch = commands.add_parser("acquire", help="fetch one source document and extract it")
     fetch.add_argument("--db", type=Path, required=True, help="kernel database; created if new")
     fetch.add_argument("--ticker", required=True)
-    fetch.add_argument("--period", required=True, help="period end the document is for")
+    fetch.add_argument(
+        "--period", "--period-end", required=True, help="period end the document is for"
+    )
     source = fetch.add_mutually_exclusive_group(required=True)
     source.add_argument("--sec", action="store_true", help="the SEC companyfacts snapshot")
     source.add_argument("--url", help="an issuer document URL")
-    fetch.add_argument("--kind", default="ir_transcript", help="document kind for --url")
+    source.add_argument("--file", type=Path, help="a local issuer document with no URL")
+    fetch.add_argument("--kind", default="ir_transcript", help="document kind for --url/--file")
     fetch.add_argument("--cik", help="SEC CIK; looked up from the ticker when omitted")
     compute = commands.add_parser("calc", help="derive and store a registered formula")
     compute.add_argument("--db", type=Path, required=True)
@@ -213,11 +222,15 @@ def _command(argv: list[str] | None) -> int:
             "push",
             "pull",
             "assume",
+            "auth",
         ],
     )
-    model.add_argument("--db", type=Path, required=True)
+    model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
     model.add_argument("--ticker", default="", help="the issuer (all verbs but import-all)")
     model.add_argument("--share-with", help="push: the owner's Google account for a new Sheet")
+    model.add_argument(
+        "--overwrite", action="store_true", help="push: replace edits made in the Sheet"
+    )
     model.add_argument(
         "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
     )
@@ -312,7 +325,9 @@ def _command(argv: list[str] | None) -> int:
     feed.add_argument("--loading", type=float, help="factor: the owner's loading, 0 to 1")
     feed.add_argument("--note", help="factor: the owner's reason")
     move_in = commands.add_parser("carry", help="one-time cutover copy from legacy (read-only)")
-    move_in.add_argument("what", choices=["kpis", "ask", "comments", "series", "sweep"])
+    move_in.add_argument(
+        "what", choices=["kpis", "ask", "comments", "series", "sweep", "overrides"]
+    )
     move_in.add_argument("--db", type=Path, required=True)
     move_in.add_argument("--legacy-db", type=Path, required=True, help="read-only")
     move_in.add_argument("--comments-dir", type=Path, help="comments: data/report_comments")
@@ -651,12 +666,14 @@ def _command(argv: list[str] | None) -> int:
                 raise ValueError(got.body)
             return got.conversation_id
 
-        def sheets(store: KernelStore, ticker: str, share: str | None, pull: bool) -> Any:
+        def sheets(
+            store: KernelStore, ticker: str, share: str | None, pull: bool, overwrite: bool
+        ) -> Any:
             try:
                 client = dcf_sheets.drive()
                 if pull:
                     return dcf_sheets.pull(store, ticker, client, on=dt.date.today().isoformat())
-                return dcf_sheets.push(store, ticker, client, share_with=share)
+                return dcf_sheets.push(store, ticker, client, share_with=share, overwrite=overwrite)
             except dcf.DcfError:
                 raise
             except Exception as error:  # a Google API failure: the page gets its kind only
@@ -669,8 +686,8 @@ def _command(argv: list[str] | None) -> int:
 
         tools = reader.Tools(
             ask=asker,
-            push=lambda s, t, share: cast(dict[str, Any], sheets(s, t, share, False)),
-            pull=lambda s, t: sheets(s, t, None, True),
+            push=lambda s, t, share, over: cast(dict[str, Any], sheets(s, t, share, False, over)),
+            pull=lambda s, t: sheets(s, t, None, True, False),
             assume=assume,
         )
         reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
@@ -690,6 +707,15 @@ def _command(argv: list[str] | None) -> int:
         got = (
             acquire.sec_sync(store, ticker=args.ticker, period_end=args.period, cik=args.cik)
             if args.sec
+            else acquire.local_file(
+                store,
+                ticker=args.ticker,
+                name=args.file.name,
+                content=args.file.read_bytes(),
+                kind=args.kind,
+                period_end=args.period,
+            )
+            if args.file
             else acquire.fetch(
                 store,
                 ticker=args.ticker,
@@ -745,6 +771,16 @@ def _command(argv: list[str] | None) -> int:
         store.close()
         print(json.dumps(asdict(result), indent=2, default=str))
         return 0
+    if args.command == "facts":
+        store = KernelStore.open(args.db)
+        try:
+            print(json.dumps(facts.override(store, args.fact, args.action, args.reason)))
+        except ValueError as error:
+            print(f"kernel: refused: {error}", file=sys.stderr)
+            return 4
+        finally:
+            store.close()
+        return 0
     if args.command == "risk":
         store = KernelStore.open(args.db)
         try:
@@ -759,7 +795,17 @@ def _command(argv: list[str] | None) -> int:
             store.close()
         print(json.dumps(got, indent=2, default=str))
         return 0
+    if args.command == "dcf" and args.verb == "auth":
+        try:  # prints the token's path only, never its contents
+            print(json.dumps({"status": "ok", "token_path": str(dcf_sheets.authorize())}))
+        except dcf.DcfError as error:
+            print(f"kernel: {error}", file=sys.stderr)
+            return 1
+        return 0
     if args.command in {"market", "value", "dcf", "portfolio"}:
+        if args.db is None:
+            print(f"kernel: {args.command} needs --db", file=sys.stderr)
+            return 2
         return _valuation_command(args)
     if args.command == "passages":
         if (args.q is None) == (args.document is None):
@@ -832,6 +878,8 @@ def _carry(store: KernelStore, args: argparse.Namespace) -> object:
         return legacy.copy_series(store, args.legacy_db)
     if args.what == "sweep":
         return legacy.copy_sweep(store, args.legacy_db)
+    if args.what == "overrides":
+        return legacy.copy_fact_overrides(store, args.legacy_db)
     if args.comments_dir is None:
         raise ValueError("comments needs --comments-dir")
     return legacy.copy_comments(store, args.comments_dir, args.legacy_db)
@@ -939,9 +987,10 @@ def _valuation_command(args: argparse.Namespace) -> int:
         if args.verb in {"push", "pull"}:
             client = dcf_sheets.drive()
             if args.verb == "push":
-                print(
-                    json.dumps(dcf_sheets.push(store, ticker, client, share_with=args.share_with))
+                pushed = dcf_sheets.push(
+                    store, ticker, client, share_with=args.share_with, overwrite=args.overwrite
                 )
+                print(json.dumps(pushed))
                 return 0
             row = dcf_sheets.pull(store, ticker, client, on=day)
             print(json.dumps(dcf.as_dict(row), indent=2, default=str))
@@ -958,6 +1007,9 @@ def _valuation_command(args: argparse.Namespace) -> int:
             print(json.dumps(dcf.as_dict(row), indent=2, default=str))
             return 0
         if args.verb == "assume":
+            if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
+                print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+                return 4
             shown = json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2)
             if args.path is not None:
                 args.path.write_text(shown, encoding="utf-8")

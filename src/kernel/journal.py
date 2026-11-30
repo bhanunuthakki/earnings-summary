@@ -20,7 +20,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any, cast
 
-from kernel.legacy import legacy_rows, open_legacy_read_only
+from kernel.legacy import legacy_rows, note_anchor, open_legacy_read_only
 from kernel.store import KernelStore
 
 KINDS = (
@@ -78,6 +78,111 @@ def add(
     if own:
         store.commit()
     return journal_id
+
+
+# --- anchored report comments (legacy ``comments.Anchor``) ---------------------------------
+# A comment's anchor lives in ``detail.anchor``: ``kind`` (text, section or kpi), the quoted
+# ``quote`` with ``before`` and ``after`` context, its ``section`` heading or ``kpi``, and the
+# ``artifact_id`` / ``artifact_kind`` (or ``passage_id``) it was made on. A re-rendered
+# readout re-attaches it by quote plus context, else to its section.
+
+ANCHOR_KINDS = ("text", "section", "kpi")
+_CONTEXT = 120
+
+
+def _norm(text: str | None) -> str:
+    return " ".join(str(text or "").split())
+
+
+def anchor(
+    *,
+    kind: str = "text",
+    quote: str | None = None,
+    before: str | None = None,
+    after: str | None = None,
+    section: str | None = None,
+    kpi: str | None = None,
+    artifact_id: int | None = None,
+    artifact_kind: str | None = None,
+    passage_id: int | None = None,
+) -> dict[str, Any]:
+    if kind not in ANCHOR_KINDS:
+        raise ValueError(f"unknown anchor kind {kind!r}; one of {', '.join(ANCHOR_KINDS)}")
+    found: dict[str, Any] = {
+        "kind": kind,
+        "quote": _norm(quote)[:500] or None,
+        "before": _norm(before)[-_CONTEXT:] or None,
+        "after": _norm(after)[:_CONTEXT] or None,
+        "section": _norm(section)[:200] or None,
+        "kpi": _norm(kpi)[:200] or None,
+        "artifact_id": artifact_id,
+        "artifact_kind": artifact_kind,
+        "passage_id": passage_id,
+    }
+    if not (found["quote"] or found["section"] or found["kpi"]):
+        raise ValueError("an anchor needs a quote, a section or a KPI")
+    return {k: v for k, v in found.items() if v is not None}
+
+
+def comment(store: KernelStore, *, ticker: str | None, body: str, at: Mapping[str, Any]) -> int:
+    """One anchored comment as a journal row (a question when it ends with '?')."""
+    kind = "question" if body.rstrip().endswith("?") else "observation"
+    detail = {"anchor": dict(at), "source": "report_comment"}
+    return add(store, body=body, kind=kind, ticker=ticker, detail=detail)
+
+
+def anchored(store: KernelStore, issuer_id: int) -> list[tuple[sqlite3.Row, dict[str, Any]]]:
+    """The issuer's comments that carry an anchor, oldest first; archived ones are left out."""
+    out: list[tuple[sqlite3.Row, dict[str, Any]]] = []
+    for row in reversed(store.journal(issuer_id=issuer_id)):
+        if row["status"] == "archived" or not row["detail_json"]:
+            continue
+        loaded: object = json.loads(row["detail_json"])
+        found = cast(dict[str, Any], loaded).get("anchor") if isinstance(loaded, dict) else None
+        if isinstance(found, dict) and found.get("kind") in ANCHOR_KINDS:
+            out.append((row, cast(dict[str, Any], found)))
+    return out
+
+
+def _shared(a: str, b: str, *, suffix: bool) -> int:
+    count = 0
+    for x, y in zip(reversed(a) if suffix else a, reversed(b) if suffix else b, strict=False):
+        if x != y:
+            break
+        count += 1
+    return count
+
+
+def attach(lines: list[tuple[str, bool]], at: Mapping[str, Any]) -> tuple[int | None, str]:
+    """Where an anchor sits in a rendered document: ``lines`` are (plain text, is heading).
+    Returns (line index, "quote") for the occurrence whose context matches best, else
+    (heading index, "section"), else (None, "unplaced")."""
+    starts: list[int] = []
+    joined = ""
+    for text, _ in lines:
+        starts.append(len(joined))
+        joined += _norm(text) + " "
+    for needle in (_norm(at.get("quote")), _norm(at.get("kpi"))):
+        if not needle:
+            continue
+        best: tuple[int, int] | None = None
+        position = joined.find(needle)
+        while position >= 0:
+            score = _shared(joined[:position].rstrip(), _norm(at.get("before")), suffix=True)
+            score += _shared(
+                joined[position + len(needle) :].lstrip(), _norm(at.get("after")), suffix=False
+            )
+            if best is None or score > best[0]:
+                best = (score, position)
+            position = joined.find(needle, position + 1)
+        if best is not None:
+            line = max(i for i, start in enumerate(starts) if start <= best[1])
+            return line, "quote"
+    section = _norm(at.get("section")).lower()
+    for index, (text, heading) in enumerate(lines):
+        if heading and section and _norm(text).lower() == section:
+            return index, "section"
+    return None, "unplaced"
 
 
 def act(store: KernelStore, journal_id: int, action: str, value: str | None = None) -> int:
@@ -175,6 +280,10 @@ def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
                     body = f"{row.get('key')}: {row.get('value_json')}"
                 ticker = row.get("ticker")
                 detail = {k: v for k, v in row.items() if k not in {*body_columns, "user_id"}}
+                if table == "analyst_notes" and row.get("source") == "comment":
+                    shape = note_anchor(row)
+                    if shape is not None:
+                        detail["anchor"] = shape
                 journal_id = store.insert_one(
                     "journal",
                     {

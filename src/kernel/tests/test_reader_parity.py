@@ -100,6 +100,16 @@ class _Drive:
     def __init__(self) -> None:
         self.calls: list[str] = []
         self.data = b""
+        self.minute = 0  # Drive's modifiedTime, in minutes after 2026-11-01
+
+    def stamp(self) -> str:
+        return f"2026-11-01T{self.minute // 60:02d}:{self.minute % 60:02d}:00.000Z"
+
+    def owner_edits(self) -> None:
+        self.minute += 5
+
+    def get(self, **kw: Any) -> _Request:
+        return _Request({"modifiedTime": self.stamp()})
 
     def files(self) -> _Drive:
         return self
@@ -111,12 +121,14 @@ class _Drive:
         self.calls.append("create" if "media_body" in kw else "share")
         if "media_body" in kw:
             self.data = Path(kw["media_body"]).read_bytes()
-        return _Request({"id": "sheet-1"})
+            self.minute += 1
+        return _Request({"id": "sheet-1", "modifiedTime": self.stamp()})
 
     def update(self, **kw: Any) -> _Request:
         self.calls.append(f"update:{kw['fileId']}")
         self.data = Path(kw["media_body"]).read_bytes()
-        return _Request({})
+        self.minute += 1
+        return _Request({"id": kw["fileId"], "modifiedTime": self.stamp()})
 
     def export(self, **kw: Any) -> _Request:
         return _Request(self.data)
@@ -141,7 +153,9 @@ def test_workbook_download_upload_and_the_sheet_round_trip(db: Path, tmp_path: P
     _save_run(db)
     drive = _Drive()
     tools = reader.Tools(
-        push=lambda s, t, share: dcf_sheets.push(s, t, drive, share_with=share, media=str),
+        push=lambda s, t, share, over: dcf_sheets.push(
+            s, t, drive, share_with=share, overwrite=over, media=str
+        ),
         pull=lambda s, t: dcf_sheets.pull(s, t, drive, on="2026-11-03"),
     )
     with _serve(db, tmp_path, tools) as base:
@@ -185,7 +199,15 @@ def test_workbook_download_upload_and_the_sheet_round_trip(db: Path, tmp_path: P
         assert "Pull edits from the Sheet" in company and "Press Push to the Sheet again" in company
         assert _call(base + "/dcf/ACME/push", b"x=1", base)[0] == 303
         assert drive.calls[-1] == "update:sheet-1"
+        drive.owner_edits()  # the owner changes the Sheet: the next push stops
+        status, page, _ = _call(base + "/dcf/ACME/push", b"x=1", base)
+        assert status == 200 and b"pull first" in page and b"Overwrite the Sheet" in page
+        assert drive.calls[-1] == "update:sheet-1" and drive.calls.count("update:sheet-1") == 1
+        assert _call(base + "/dcf/ACME/push", b"overwrite=1", base)[0] == 303
+        assert drive.calls.count("update:sheet-1") == 2
+        drive.owner_edits()
         assert _call(base + "/dcf/ACME/pull", b"x=1", base)[0] == 303
+        assert _call(base + "/dcf/ACME/push", b"x=1", base)[0] == 303  # pulled: pushes again
     assert len(_runs(db)) == 3
     with _serve(db, tmp_path) as base:  # no Sheets tool wired: refused, said plainly
         status, page, _ = _call(base + "/dcf/ACME/push", b"x=1", base)

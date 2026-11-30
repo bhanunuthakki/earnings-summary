@@ -713,10 +713,15 @@ def form4_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
         return []
     owner = _xml_text(root, "reportingOwner/reportingOwnerId/rptOwnerName")
     title = _xml_text(root, "reportingOwner/reportingOwnerRelationship/officerTitle")
-    if title is None and _xml_text(
-        root, "reportingOwner/reportingOwnerRelationship/isDirector"
-    ) in {"1", "true"}:
-        title = "Director"
+    if title is None:  # no officer title: the relationship flags (legacy order)
+        roles = (("Officer", "isOfficer"), ("Director", "isDirector"))
+        roles += (("10% owner", "isTenPercentOwner"),)
+        flags = [
+            label
+            for label, tag in roles
+            if _xml_text(root, f"reportingOwner/reportingOwnerRelationship/{tag}") in {"1", "true"}
+        ]
+        title = ", ".join(flags) or None
     plan = _xml_text(root, "aff10b5One") in {"1", "true"}
     rows: list[dict[str, Any]] = []
     for table in (
