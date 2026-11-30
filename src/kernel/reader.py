@@ -133,6 +133,7 @@ form.add[hidden] { display: none; }
 form.add .intent-fields { display: none; grid-column: 1 / -1; gap: var(--sp-3); flex-wrap: wrap; align-items: center; }
 form.add:has(option[value='intent']:checked) .intent-fields { display: flex; }
 form.add .intent-fields input { width: 6rem; }
+tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
 .anchor-note { font-family: var(--sans); font-size: var(--fs-body); margin: var(--sp-1) 0 var(--sp-2);
   padding: var(--sp-1) var(--sp-2); border-left: 3px solid var(--accent); background: var(--paper);
   overflow-wrap: anywhere; }
@@ -146,6 +147,7 @@ form.upload input[type=file] { max-width: 100%; }
   main { padding: var(--sp-3); }
   form.add { grid-template-columns: 1fr 1fr; }
   form.add textarea, form.add button { grid-column: 1 / -1; }
+  form.add:has(.intent-fields) > button { order: 1; }
   form.add.tenet, form.add.ask-more { grid-template-columns: 1fr; }
   form.draft-fix { grid-template-columns: 1fr 1fr; }
   .hide-narrow { display: none; }
@@ -1733,6 +1735,14 @@ def _why(record: object) -> str:
     )
 
 
+def _rounded(value: str) -> str:
+    """A proposed number as shown (the saved edit keeps every digit)."""
+    try:
+        return str(round(float(value), 6))
+    except ValueError:
+        return value
+
+
 def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> str:
     """The assumption pass for review: each proposed edit next to the model's with its record,
     the gated prose, what was withheld or refused, and Save. Save sends the reviewed proposal
@@ -1749,7 +1759,7 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
     valued = cast(dict[str, object], proposal.get("preview") or {})
     rows = [
         f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
-        f"<td class='num'>{escape(v)}</td><td>{_why(why.get(k))}</td></tr>"
+        f"<td class='num'>{escape(_rounded(v))}</td></tr><tr class='why'><td colspan='3'>{_why(why.get(k))}</td></tr>"
         for k, v in sorted(changes.items())
     ]
     values = [
@@ -1790,7 +1800,7 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
             else ""
         )
         + (
-            _table(["Input", "Model", "Proposed", "Why"], rows)
+            _table(["Input", "Model", "Proposed"], rows)
             if rows
             else _empty("The pass proposes no change.")
         )
