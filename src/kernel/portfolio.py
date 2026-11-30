@@ -173,6 +173,16 @@ def sync(
         if tilt is not None:
             detail = {"source": path, "field": "correlations[].beta_qqq - beta_spy"}
             rows.append(_row("book:growth_tilt", day, tilt, "coefficient", CALC, detail))
+        for bucket in (
+            roster.records(cast(dict[str, Any], nested), "by_sector")
+            if isinstance(nested, dict)
+            else []
+        ):
+            pct = _num(bucket.get("weight_pct"))
+            if bucket.get("label") and pct is not None:  # the candidate-fit sector weights
+                detail = {"source": path, "field": "positioning.by_sector[].weight_pct"}
+                key = f"book:sector:{bucket['label']}"
+                rows.append(_row(key, day, pct / 100.0, "ratio", PUBLISHER, detail))
         for dotted, (key, unit, scale) in picks.items():
             node: object = payload
             parent: object = None  # the leaf's section, which carries its reason codes
