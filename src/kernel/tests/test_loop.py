@@ -150,6 +150,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert result["sweep"] == {
         "ACME": {
             "tags": 0,
+            "definitions": 0,
             "speakers": 0,
             "topics": 0,
             "guidance": 0,
@@ -458,4 +459,37 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
     )
     assert result["daily"] == {"done_earlier": [], "predictions": []}  # no tracker or network
     assert loop.done_today(store, dt.date(2026, 11, 30)) == {"predictions"}
+    store.close()
+
+
+def test_a_one_name_refresh_skips_the_roster_scan_and_the_daily_duties(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    _portfolio(store)
+    walked: list[str] = []
+
+    def readouts_due(store: KernelStore, ticker: str, since: str) -> list[str]:
+        walked.append(ticker)
+        return []
+
+    def crash(*args: Any, **kwargs: Any) -> list[str]:
+        raise RuntimeError("the roster is not read for a one-name refresh")
+
+    monkeypatch.setattr(loop, "covered", crash)
+    monkeypatch.setattr(loop, "due_periods", readouts_due)
+    result = loop.run_once(
+        store,
+        tmp_path / "k.db",
+        since="2026-06-30",
+        writer=None,
+        model=None,
+        now=lambda: dt.datetime(2026, 11, 30, 12, 0),
+        sec=False,
+        root=tmp_path,
+        only=["acme"],
+    )
+    assert walked == ["ACME"] and result["status"] == "ok"
+    assert result["daily"] == "skipped: one-name refresh"
+    assert loop.done_today(store, dt.date(2026, 11, 30)) == set()
     store.close()

@@ -71,7 +71,7 @@ class Extracted:
     reason: str | None = None
 
 
-def _ladders() -> list[dict[str, Any]]:
+def ladders() -> list[dict[str, Any]]:
     text = resources.files("kernel").joinpath("xbrl_ladders.json").read_text(encoding="utf-8")
     return cast(list[dict[str, Any]], json.loads(text))
 
@@ -126,7 +126,7 @@ def companyfacts_rows(
     if fye_month is None:
         return []
     rows: list[dict[str, Any]] = []
-    for ladder in _ladders():
+    for ladder in ladders():
         claimed: set[tuple[str, str]] = set()
         for taxonomy, tag in ladder["rungs"]:
             concept = tagged.get(taxonomy, {}).get(tag)
@@ -828,15 +828,19 @@ def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted
 
 
 def document(store: KernelStore, document_id: int) -> Extracted:
-    """``extract.document``: idempotent; a document with content is not re-extracted."""
+    """``extract.document``: idempotent; a document with content is not re-extracted. A
+    companyfacts snapshot gains only the lines of a ladder rung added since (new rows, never
+    a changed one)."""
     rows = store.documents_by_id([document_id])
     if not rows:
         return Extracted(document_id, "failed", reason="unknown_document")
     doc = rows[0]
+    held = store.document_lines(document_id)
     if (
         all(store.document_has_content(document_id, x) for x in INSTANCE_EXTRACTORS)
         if doc["kind"] == acquire.INSTANCE_KIND
         else store.document_has_content(document_id)
+        and (doc["kind"] != "sec_companyfacts_snapshot" or not held)
     ):
         return Extracted(document_id, "reused")
     blob = store.blob(str(doc["sha256"]))
@@ -851,12 +855,20 @@ def document(store: KernelStore, document_id: int) -> Extracted:
         if not isinstance(loaded, dict):
             result = Extracted(document_id, "failed", reason="companyfacts_not_object")
         else:
-            facts = companyfacts_rows(
-                cast(dict[str, Any], loaded),
-                issuer_id=int(doc["issuer_id"]),
-                document_id=document_id,
-                captured_at=str(doc["fetched_at"]),
-            )
+            facts = [
+                row
+                for row in companyfacts_rows(
+                    cast(dict[str, Any], loaded),
+                    issuer_id=int(doc["issuer_id"]),
+                    document_id=document_id,
+                    captured_at=str(doc["fetched_at"]),
+                )
+                if (row["metric_key"], row["raw_label"]) not in held
+            ]
+            if held and not facts:
+                if own:
+                    store.rollback()
+                return Extracted(document_id, "reused")
             store.ensure_metrics(
                 [
                     {"key": key, "family": "financial", "label": key[4:], "origin": "xbrl_ladder"}

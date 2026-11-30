@@ -34,7 +34,7 @@ import json
 import math
 import random
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -1025,6 +1025,139 @@ _BALANCE = {
 }
 
 
+# --- shared assumptions (legacy global_dcf_assumptions) ----------------------------------
+# One owner-set risk-free rate, equity risk premium and tax rate that every model starts from.
+# Each change is a new ``settings`` row ``dcf:shared:<version>``; no version is overwritten.
+SHARED_PREFIX = "dcf:shared:"
+SHARED_KEYS = ("risk_free_rate", "equity_risk_premium", "tax_rate")
+# The input that carries the shared tax rate, per engine that reads the set (legacy builders):
+# holdco_sotp recorded the set without using it; ON's model and carried values have none.
+SHARED_TAX = {
+    "fcff": "tax_rate",
+    "bank_excess_return": "tax",
+    "platform_fcfe": "tax",
+    "meli_sotp": "tax",
+    "fintech_sotp": None,
+}
+
+
+def shared_history(store: KernelStore) -> list[dict[str, Any]]:
+    """Every version of the shared set, oldest first."""
+    return [
+        {"version": int(str(row["key"])[len(SHARED_PREFIX) :]), **json.loads(row["value_json"])}
+        for row in store.settings(SHARED_PREFIX)
+    ]
+
+
+def shared(store: KernelStore) -> dict[str, Any] | None:
+    """The current shared set (``version``, ``values``, ``set_on``, ``note``), or None."""
+    history = shared_history(store)
+    return history[-1] if history else None
+
+
+def set_shared(
+    store: KernelStore,
+    changes: Mapping[str, float],
+    *,
+    on: str,
+    note: str | None = None,
+    source: str = "owner",
+) -> dict[str, Any]:
+    """Write a new version of the shared set: ``changes`` over the current values. A change
+    that moves nothing writes nothing. Rates are decimals (0.043 is 4.3%)."""
+    unknown = sorted(set(changes) - set(SHARED_KEYS))
+    if unknown:
+        raise DcfError(f"unknown shared assumption {unknown[0]!r}; one of {', '.join(SHARED_KEYS)}")
+    for key, value in changes.items():
+        if not 0.0 <= float(value) < 1.0:
+            raise DcfError(f"{key} must be a decimal rate from 0 to 1 (0.043 is 4.3%)")
+    current = shared(store)
+    held = cast(dict[str, float], current["values"]) if current else {}
+    values: dict[str, float] = {**held, **{k: float(v) for k, v in changes.items()}}
+    missing = [k for k in SHARED_KEYS if k not in values]
+    if missing:
+        raise DcfError(f"the first shared set needs every value; missing {', '.join(missing)}")
+    if current is not None and values == current["values"]:
+        return current
+    version = (current["version"] if current else 0) + 1
+    body = {"values": values, "set_on": on, "note": note, "source": source}
+    store.put_setting(f"{SHARED_PREFIX}{version:04d}", json.dumps(body), replace=False)
+    return {"version": version, **body}
+
+
+def shared_inputs(engine: str, inputs: Mapping[str, Any], values: Mapping[str, float]) -> Inputs:
+    """The shared values this engine's run reads: CAPM rates it holds, and its tax input."""
+    if engine not in SHARED_TAX:
+        return {}
+    names = {"risk_free_rate": "risk_free_rate", "equity_risk_premium": "equity_risk_premium"}
+    if SHARED_TAX[engine]:
+        names["tax_rate"] = str(SHARED_TAX[engine])
+    return {names[k]: values[k] for k in names if names[k] in inputs}
+
+
+def _shared_from(detail: Mapping[str, Any], changed: Iterable[str] = ()) -> dict[str, Any]:
+    """The base run's shared-set version, carried to a run made from it; an edit of a shared
+    input is named as the owner's override of that version."""
+    held = cast(dict[str, Any], detail.get("source") or {}).get("shared")
+    if not held:
+        return {}
+    every: dict[str, float] = dict.fromkeys(SHARED_KEYS, 0.0)
+    names = set(shared_inputs(str(detail.get("engine")), detail.get("inputs") or {}, every))
+    over = sorted(names & set(changed))
+    return {"shared": {**held, "overridden": over} if over else held}
+
+
+def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list[dict[str, Any]]:
+    """Every name's latest run with the current shared set: one line each with the value per
+    share before and after and the inputs that moved. ``save_runs`` stores each moved run as a
+    new run that records the shared-set version; without it nothing is written."""
+    current = shared(store)
+    if current is None:
+        raise DcfError("no shared assumptions set: kernel dcf shared --set KEY=VALUE")
+    out: list[dict[str, Any]] = []
+    for ticker in store.series_tickers("dcf"):
+        base = latest(store, ticker)
+        if base is None:
+            continue
+        detail = json.loads(base["detail_json"])
+        engine, inputs = str(detail["engine"]), cast(Inputs, dict(detail["inputs"]))
+        line: dict[str, Any] = {"ticker": ticker, "engine": engine, "from_run": f"[s:{base['id']}]"}
+        wanted = shared_inputs(engine, inputs, current["values"])
+        moved = {k: [inputs[k], v] for k, v in wanted.items() if float(inputs[k]) != v}
+        if engine not in SHARED_TAX:
+            out.append(line | {"status": "not_shared", "why": "this model reads no shared input"})
+            continue
+        if not moved:
+            out.append(line | {"status": "current"})
+            continue
+        new_inputs = {**inputs, **wanted}
+        try:
+            result = run(engine, new_inputs)
+        except DcfError as error:
+            out.append(line | {"status": "failed", "why": str(error), "moved": moved})
+            continue
+        line |= {
+            "moved": moved,
+            "before": base["value"],
+            "after": result["outputs"]["value_per_share"],
+        }
+        if save_runs:
+            source = {
+                "kind": "shared_reprice",
+                "from_run": line["from_run"],
+                "shared": {"version": current["version"]},
+                "edited": sorted(moved),
+                "inputs_as_of": inputs_as_of(base),
+            }
+            row = save(
+                store, ticker, engine, new_inputs, on=on, source=source,
+                price_cite=detail.get("price_cite"),
+            )  # fmt: skip
+            line["run"] = f"[s:{row['id']}]"
+        out.append(line | {"status": "saved" if save_runs else "preview"})
+    return out
+
+
 def _listing(ticker: str, adr: float) -> dict[str, Any]:
     shares = issuers.profile(ticker).get("listing")
     return {"adr_ratio": adr, "from": "issuers.json"} | ({"shares": shares} if shares else {})
@@ -1130,13 +1263,23 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         **({} if adr is None else {"adr_ratio": adr}),
         **balance,
     }
+    common = shared(store)
+    held: dict[str, Any] = {}
+    if common is not None:  # the shared set replaces the seed rates; the reported rate is kept
+        if "tax_rate" in cites:
+            held["reported_tax_rate"] = {"value": tax_rate, "cite": cites.pop("tax_rate")}
+        inputs |= shared_inputs("fcff", inputs, common["values"])
+        held["shared"] = {"version": common["version"]}
     source = {
         "kind": "seeded",
         **({} if adr is None else {"listing": _listing(ticker, adr)}),
         "facts_period_end": annual[-1],
         "balance_as_of": latest_end,
         "from_facts": cites,
-        "assumed": sorted(k for k in inputs if k not in cites and k != "adr_ratio"),
+        "assumed": sorted(
+            k for k in inputs if k not in {*cites, "adr_ratio", *(SHARED_KEYS if common else ())}
+        ),
+        **held,
         "inputs_as_of": on,
     }
     return inputs, {"source": source, "price_cite": price_cite}
@@ -1155,7 +1298,12 @@ def new(
     inputs = _apply(inputs, changes or {})
     if preview:
         return {**run("fcff", inputs), "source": meta["source"]}
-    source = {**meta["source"], "edited": sorted(changes or {})}
+    seeded = {"engine": "fcff", "inputs": inputs, "source": meta["source"]}
+    source = {
+        **meta["source"],
+        "edited": sorted(changes or {}),
+        **_shared_from(seeded, changes or {}),
+    }
     return save(store, ticker, "fcff", inputs, on=on, source=source, price_cite=meta["price_cite"])
 
 
@@ -1192,6 +1340,7 @@ def edit(
             "edited": sorted(changes),
             "from_run": f"[s:{base['id']}]",
             "inputs_as_of": on,
+            **_shared_from(detail, changes),
             **(note or {}),
         },
     )
@@ -1218,6 +1367,7 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
             "from_run": f"[s:{base['id']}]",
             "inputs_from": detail.get("source"),
             "inputs_as_of": inputs_as_of(base),
+            **_shared_from(detail),
         },
     )
 
@@ -1240,7 +1390,8 @@ NOT_REFRESHED = {
     "onon_economic_fcff": "the reported drivers and the CHF rate come from an owner-reviewed "
     "period (legacy input recipe); a new period needs a new review: set them with kernel dcf edit",
     "bank_excess_return": "the credit book and earning assets have no reported line in the "
-    "kernel facts (legacy read them from FMP); set them with kernel dcf edit",
+    "kernel facts (legacy read them from FMP), so they are kept from the last run; set them by "
+    "hand: kernel dcf edit --set book=<millions> --set earning_assets=<millions>",
 }
 _BANK = {"equity": "fin:total_stockholders_equity", "shares": "fin:weighted_avg_shares_diluted"}
 
@@ -1314,6 +1465,7 @@ def _rebuild_other(
         "facts_period_end": end,
         "edited": sorted(changes),
         "inputs_as_of": inputs_as_of(base),
+        **_shared_from(detail, changes),
     }
     if preview:
         return {**result, "source": source}
@@ -1381,6 +1533,7 @@ def rebuild(
         "facts_period_end": meta["source"]["facts_period_end"],
         "edited": sorted(changes or {}),
         "inputs_as_of": inputs_as_of(base),
+        **_shared_from(detail, changes or {}),
     }
     if preview:
         return {**result, "source": source}

@@ -558,6 +558,16 @@ class KernelStore:
         ).fetchone()
         return bool(row[0])
 
+    def document_lines(self, document_id: int) -> set[tuple[str, str]]:
+        """(metric key, source tag) pairs a document already holds facts for."""
+        return {
+            (str(r[0]), str(r[1]))
+            for r in self.conn.execute(
+                "SELECT DISTINCT metric_key, raw_label FROM facts WHERE document_id = ?",
+                (document_id,),
+            )
+        }
+
     def set_coverage(self, row: Mapping[str, Any]) -> None:
         """One acquisition and extraction status per issuer, period and document kind."""
         keys = tuple(row)
@@ -783,30 +793,6 @@ class KernelStore:
             )
         ]
 
-    def restatements(self, limit: int = 50) -> list[sqlite3.Row]:
-        """Facts whose value replaced a different earlier value, newest filing first: a
-        superseding row, or an issuer's latest SEC snapshot value whose earlier filing
-        (kept ``superseded``, reason ``restated_in_later_filing``) said otherwise."""
-        return self.conn.execute(
-            "SELECT * FROM (SELECT f.id, f.value, f.unit, f.metric_key, f.period_end, "
-            "f.period_type, i.ticker, o.id AS old_id, o.value AS old_value, "
-            "json_extract(f.locator_json, '$.filed') AS filed FROM facts f "
-            "JOIN facts o ON o.document_id = f.document_id AND o.issuer_id = f.issuer_id "
-            "AND o.metric_key = f.metric_key AND o.period_end = f.period_end "
-            "AND o.period_type IS f.period_type AND o.dims_json IS f.dims_json "
-            "AND o.status = 'superseded' AND o.reason_code = 'restated_in_later_filing' "
-            "JOIN issuers i ON i.id = f.issuer_id "
-            "WHERE f.status = 'admitted' AND f.value IS NOT o.value AND f.document_id = "
-            "(SELECT MAX(d.id) FROM documents d WHERE d.issuer_id = f.issuer_id "
-            "AND d.kind = 'sec_companyfacts_snapshot') "
-            "UNION ALL SELECT f.id, f.value, f.unit, f.metric_key, f.period_end, f.period_type, "
-            "i.ticker, o.id, o.value, substr(f.captured_at, 1, 10) FROM facts f "
-            "JOIN facts o ON o.id = f.supersedes_id JOIN issuers i ON i.id = f.issuer_id "
-            "WHERE f.value IS NOT o.value AND f.legacy_ref IS NULL) "
-            "ORDER BY filed DESC, id DESC LIMIT ?",
-            (limit,),
-        ).fetchall()
-
     def alert_exists(self, issuer_id: int, kind: str, key: str) -> bool:
         """An alert of this kind whose body starts with ``key`` (its stable first sentence)."""
         return (
@@ -936,6 +922,17 @@ class KernelStore:
             for row in self.conn.execute(
                 "SELECT DISTINCT series_key FROM series WHERE ticker = ? AND kind = ? ORDER BY 1",
                 (ticker, kind),
+            )
+        ]
+
+    def series_tickers(self, kind: str) -> list[str]:
+        """Every ticker with a series of this kind."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT ticker FROM series WHERE kind = ? AND ticker IS NOT NULL "
+                "ORDER BY 1",
+                (kind,),
             )
         ]
 
