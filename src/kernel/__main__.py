@@ -3,7 +3,8 @@
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``backup``, ``restore``, ``migrate``,
-``doctor``.
+``doctor``; and from ``lens_cli``: ``lens``, ``respond``, ``predictions``, ``tenets``, ``drafts``,
+``eval``.
 """
 
 from __future__ import annotations
@@ -31,6 +32,7 @@ from kernel import (
     facts,
     journal,
     legacy_sync,
+    lens_cli,
     llm,
     loop,
     market,
@@ -297,7 +299,10 @@ def _command(argv: list[str] | None) -> int:
     check.add_argument("--db", type=Path, required=True)
     check.add_argument("--since", required=True, help="first period end to check, YYYY-MM-DD")
     check.add_argument("--no-cli", action="store_true", help="skip the claude sign-in check")
+    lens_cli.register(commands)
     args = parser.parse_args(argv)
+    if args.command in lens_cli.COMMANDS:
+        return lens_cli.run(args)
 
     if args.command in {"backup", "migrate"}:
         store = KernelStore.open(args.db, any_version=True)
