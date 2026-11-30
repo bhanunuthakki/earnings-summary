@@ -251,6 +251,248 @@ def _ttm_sum(
     return sum(float(fact.value or 0.0) for _, fact in used), used
 
 
+# --- Soft-rule operations (legacy src/compute/soft_rule_evaluator.py and thesis_metric_series.py).
+# Each wraps an operand: a bare metric key read as stated, or another formula id.
+
+SAME = "same"  # a formula unit: the unit its inputs share
+_PROPORTIONS = frozenset({"percent", "ratio", "pp", "bps"})
+_UNIT_JUMP = 1000.0  # legacy: a larger step between adjacent prints is a scale error
+Key = tuple[str, str | None]
+
+
+def _quarter_before(level: Series, period_end: str) -> Key | None:
+    """The adjacent earlier fiscal quarter (80-100 days before) on file."""
+    day = _date(period_end)
+    for key in sorted(level, reverse=True):
+        if (key[1] or "").startswith("Q") and 80 <= (day - _date(key[0])).days <= 100:
+            return key
+    return None
+
+
+def _year_before(level: Series, period_end: str, period_type: str | None) -> Key | None:
+    fact = _year_ago(level, period_end, period_type)
+    return None if fact is None else (fact.period_end, fact.period_type)
+
+
+def _level(series: Sequence[Series], period_end: str, period_type: str | None):
+    fact = series[0].get((period_end, period_type))
+    if fact is None or fact.value is None:
+        return "no_value"
+    return float(fact.value), [("value", fact)]
+
+
+def _tagged(role: str, used: Inputs) -> Inputs:
+    return [(f"{role}:{name}", fact) for name, fact in used]
+
+
+def _pair(
+    inner: Compute, series: Sequence[Series], now: Key, before: Key | None, missing: str
+) -> tuple[float, float, Inputs, Inputs] | str:
+    """The operand at ``now`` and at ``before``."""
+    if before is None:
+        return missing
+    current, earlier = inner(series, *now), inner(series, *before)
+    if isinstance(current, str):
+        return current
+    if isinstance(earlier, str):
+        return f"{missing.removeprefix('no_')}_{earlier}"
+    return current[0], earlier[0], current[1], earlier[1]
+
+
+def _delta(inner: Compute) -> Compute:
+    """The change from the adjacent earlier quarter (legacy ``derived: "delta"``, net adds).
+
+    Legacy guards a delta over a cumulative series: a fall, or a step of more than 1000x,
+    is a data error, so no delta is computed. The kernel checks the two quarters it uses.
+    """
+
+    def compute(series: Sequence[Series], period_end: str, period_type: str | None):
+        got = _pair(
+            inner,
+            series,
+            (period_end, period_type),
+            _quarter_before(series[0], period_end),
+            "no_prior_quarter",
+        )
+        if isinstance(got, str):
+            return got
+        now, before, used, earlier = got
+        low, high = sorted((abs(now), abs(before)))
+        if (high > _UNIT_JUMP) if low == 0 else high / low > _UNIT_JUMP:
+            return "unit_discontinuity"
+        if now < before:
+            return "cumulative_level_fell"
+        return now - before, used + _tagged("prior_quarter", earlier)
+
+    return compute
+
+
+def _yoy_pp(inner: Compute, check_units: bool) -> Compute:
+    """A percentage's change from a year earlier, in points (legacy ``yoy_pp``)."""
+
+    def compute(series: Sequence[Series], period_end: str, period_type: str | None):
+        got = _pair(
+            inner,
+            series,
+            (period_end, period_type),
+            _year_before(series[0], period_end, period_type),
+            "no_year_ago_value",
+        )
+        if isinstance(got, str):
+            return got
+        now, before, used, earlier = got
+        if check_units and any(fact.unit not in _PROPORTIONS for _, fact in used + earlier):
+            return "yoy_pp_requires_percentage_input"
+        return now - before, used + _tagged("year_ago", earlier)
+
+    return compute
+
+
+def _growth(inner: Compute, series: Sequence[Series], key: Key) -> tuple[float, Inputs] | str:
+    got = _pair(inner, series, key, _year_before(series[0], *key), "no_year_ago_value")
+    if isinstance(got, str):
+        return got
+    now, before, used, earlier = got
+    if not before:
+        return "zero_year_ago_value"
+    return (now / before - 1.0) * 100.0, used + _tagged("year_ago", earlier)
+
+
+def _decel_bps(inner: Compute) -> Compute:
+    """How much year-over-year growth slowed from the quarter before, in basis points
+    (legacy ``series_decel``: positive means growth slowed)."""
+
+    def compute(series: Sequence[Series], period_end: str, period_type: str | None):
+        before = _quarter_before(series[0], period_end)
+        if before is None:
+            return "no_prior_quarter"
+        now, earlier = (
+            _growth(inner, series, (period_end, period_type)),
+            _growth(inner, series, before),
+        )
+        if isinstance(now, str):
+            return now
+        if isinstance(earlier, str):
+            return f"prior_quarter_{earlier}"
+        return (earlier[0] - now[0]) * 100.0, now[1] + _tagged("prior_quarter", earlier[1])
+
+    return compute
+
+
+def _trend(inner: Compute, lookback: int, horizon: int, high: bool) -> Compute:
+    """Legacy ``trajectory``: a least-squares line through the last ``lookback`` adjacent
+    quarters, projected 1..``horizon`` quarters ahead. The value is the lowest projection
+    (``high``: the highest), so a comparator against it asks whether any projection trips."""
+
+    def compute(series: Sequence[Series], period_end: str, period_type: str | None):
+        keys: list[Key] = [(period_end, period_type)]
+        while len(keys) < lookback:
+            before = _quarter_before(series[0], keys[-1][0])
+            if before is None:
+                return "no_lookback_window"
+            keys.append(before)
+        values: list[float] = []
+        used: Inputs = []
+        for index, key in enumerate(reversed(keys)):
+            got = inner(series, *key)
+            if isinstance(got, str):
+                return f"lookback_{got}"
+            values.append(got[0])
+            used += _tagged(f"print{index + 1}", got[1])
+        mean_x, mean_y = (lookback - 1) / 2.0, sum(values) / lookback
+        spread = sum((x - mean_x) ** 2 for x in range(lookback))
+        slope = sum((x - mean_x) * (y - mean_y) for x, y in enumerate(values)) / spread
+        projected = [mean_y + slope * (lookback - 1 + h - mean_x) for h in range(1, horizon + 1)]
+        return (max(projected) if high else min(projected)), used
+
+    return compute
+
+
+def _ttm_ratio(mixed_basis: bool) -> Compute:
+    """Legacy ``ttm_ratio``: four adjacent quarters of a money numerator over the same
+    four quarters of a money denominator, x 100. Bases must agree unless the owner allows
+    a mixed basis (a reconciled non-GAAP figure over GAAP revenue)."""
+
+    def compute(series: Sequence[Series], period_end: str, period_type: str | None):
+        numerator, denominator = (ttm_window(part, period_end) for part in series)
+        if numerator is None or denominator is None:
+            return "no_ttm_window"
+        if [f.period_end[:10] for f in numerator] != [f.period_end[:10] for f in denominator]:
+            return "expression_exact_period_mismatch"
+        both = numerator + denominator
+        if len({f.currency or f.unit for f in both}) != 1 or not all(
+            _ISO_CURRENCY.fullmatch(f.currency or f.unit or "") for f in both
+        ):
+            return "ttm_ratio_requires_monetary_inputs"
+        if not mixed_basis and len({f.basis for f in both}) != 1:
+            return "expression_accounting_basis_mismatch"
+        total = sum(float(f.value or 0.0) for f in denominator)
+        if total <= 0:
+            return "nonpositive_ttm_denominator"
+        value = sum(float(f.value or 0.0) for f in numerator) / total * 100.0
+        return value, [("numerator", f) for f in numerator] + [
+            ("denominator", f) for f in denominator
+        ]
+
+    return compute
+
+
+def _difference(series: Sequence[Series], period_end: str, period_type: str | None):
+    left, right = (part.get((period_end, period_type)) for part in series)
+    if left is None or left.value is None:
+        return "no_left_value"
+    if right is None or right.value is None:
+        return "no_right_value"
+    return float(left.value) - float(right.value), [("left", left), ("right", right)]
+
+
+def _operand(formula_id: str) -> Formula | None:
+    """A formula, or a bare metric key read as stated."""
+    if "@" not in formula_id:
+        return Formula((formula_id,), SAME, formula_id, _level) if formula_id else None
+    return formula(formula_id)
+
+
+def _wrapped(formula_id: str) -> Formula | None:
+    """``delta@1:``, ``yoy_pp@1:``, ``yoy_decel_bps@1:`` or ``trend_low@1:<L>:<H>:``
+    (``trend_high``) over an operand."""
+    family, _, rest = formula_id.partition(":")
+    lookback = horizon = 0
+    if family in ("trend_low@1", "trend_high@1"):
+        parts = rest.split(":", 2)
+        if len(parts) != 3 or not (parts[0].isdigit() and parts[1].isdigit()):
+            return None
+        lookback, horizon, rest = int(parts[0]), int(parts[1]), parts[2]
+        if lookback < 3 or horizon < 1:
+            return None
+    inner = _operand(rest)
+    if inner is None:
+        return None
+    if family == "delta@1":
+        display = f"({inner.display}) less the quarter before"
+        return Formula(inner.inputs, inner.unit, display, _delta(inner.compute))
+    if family == "yoy_pp@1":
+        if inner.unit not in (SAME, *_PROPORTIONS):
+            return None
+        unit = "pp" if inner.unit == "percent" else inner.unit
+        display = f"({inner.display}) less the same a year earlier"
+        return Formula(inner.inputs, unit, display, _yoy_pp(inner.compute, inner.unit == SAME))
+    if family == "yoy_decel_bps@1":
+        display = f"year-over-year growth of ({inner.display}) a quarter earlier less now, in bps"
+        return Formula(inner.inputs, "bps", display, _decel_bps(inner.compute))
+    high = family == "trend_high@1"
+    display = (
+        f"{'highest' if high else 'lowest'} of the next {horizon} quarters on a straight line "
+        f"through the last {lookback} quarters of ({inner.display})"
+    )
+    return Formula(
+        inner.inputs, inner.unit, display, _trend(inner.compute, lookback, horizon, high)
+    )
+
+
+_WRAPPERS = ("delta@1", "yoy_pp@1", "yoy_decel_bps@1", "trend_low@1", "trend_high@1")
+
+
 FORMULAS: dict[str, Formula] = {
     "revenue_yoy@1": Formula(
         ("fin:revenue",), "percent", "(revenue / revenue a year earlier - 1) x 100", _yoy
@@ -335,7 +577,21 @@ _FAMILIES: dict[str, tuple[str, str, str, Compute]] = {
         _decel,
     ),
     "sum_change_pp@1": ("+", "pp", "({0}) - (the same sum a year earlier)", _sum_change),
+    "ttm_ratio@1": (
+        "/",
+        "percent",
+        "trailing four quarters of {0} / the same four quarters of {1} x 100",
+        _ttm_ratio(False),
+    ),
+    "ttm_ratio_mixed@1": (
+        "/",
+        "percent",
+        "trailing four quarters of {0} / the same four quarters of {1} x 100 (mixed basis)",
+        _ttm_ratio(True),
+    ),
+    "difference@1": (",", SAME, "{0} - {1}", _difference),
 }
+_TWO_INPUTS = ("ttm_ratio@1", "ttm_ratio_mixed@1", "difference@1")
 
 
 EX_ITEMS_FORMULA = "ex_items@1:"
@@ -358,12 +614,16 @@ def formula(formula_id: str) -> Formula | None:
         display = f"{inner.display}, excluding the one-time items the release discloses"
         return Formula(inputs, inner.unit, display, inner.compute)
     family, _, args = formula_id.partition(":")
+    if family in _WRAPPERS:
+        return _wrapped(formula_id)
     spec = _FAMILIES.get(family)
     if spec is None or not args:
         return None
     separator, unit, display, compute = spec
     inputs = tuple(args.split(separator)) if separator != ":" else (args,)
     if any(not part for part in inputs) or len(inputs) > 3:
+        return None
+    if family in _TWO_INPUTS and len(inputs) != 2:
         return None
     text = display.format(*inputs) if separator != "+" else display.format(" + ".join(inputs))
     return Formula(inputs, unit, text, compute)
@@ -408,6 +668,11 @@ def run(
         if len(currencies) != 1 or None in currencies:
             return Failure(formula_id, period_end, "mixed_or_unknown_currency")
         unit = str(currencies.pop())
+    if unit == SAME:  # a level, change or trend is in its inputs' shared unit
+        units = {fact.unit for _, fact in used}
+        if len(units) != 1 or None in units:
+            return Failure(formula_id, period_end, "mixed_or_unknown_unit")
+        unit = str(units.pop())
     return Derivation(formula_id, period_end, period_type, value, unit, found.display, tuple(used))
 
 
@@ -489,7 +754,7 @@ def derive(
                 "key": key,
                 "family": "financial",
                 "label": key[5:],
-                "unit": found.unit,
+                "unit": outcome.unit if found.unit == SAME else found.unit,
                 "origin": "kernel.calc",
                 "notes": found.display,
             }
