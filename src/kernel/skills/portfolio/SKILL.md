@@ -20,6 +20,10 @@ lay out what the evidence says for each choice.
   to SPY, drawdown, beta, realized volatility and the wealthplan CMA volatility.
 - `cash_need`: the wealthplan cash-need band (`normal` or `elevated`, with label reasons).
 - `cma_chip`: the realized-versus-plan volatility line, shown as written.
+- `tenets`: the owner's current investing tenets, dated. They are soft priors about how the
+  owner invests, not rules and not facts: weigh them where they bear on the choice, say so
+  when the evidence argues against one, and never use a tenet as the source of a figure or a
+  verdict (a tenet has no cite token).
 
 ## How to answer
 

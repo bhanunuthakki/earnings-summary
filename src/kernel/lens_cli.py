@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import drafts, lenses, llm, loop, modeleval, predictions, tenets
+from kernel import drafts, lenses, llm, loop, modeleval, predictions, style, tenets
 from kernel.store import KernelStore
 
 COMMANDS = ("lens", "respond", "predictions", "tenets", "drafts", "eval")
@@ -22,7 +22,7 @@ _LLM = {
     "predictions": {"judge"},
     "tenets": {"distill"},
     "drafts": {"parse"},
-    "eval": {"run"},
+    "eval": {"run", "style"},
 }
 
 
@@ -73,7 +73,7 @@ def register(commands: Any) -> None:
     draft.add_argument("--tracker", help="sync: tracker API base (default $PORTFOLIO_TRACKER_URL)")
     draft.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
     trial = commands.add_parser("eval", help="the model-eval procedure over frozen cases")
-    trial.add_argument("verb", choices=["capture", "run", "status"])
+    trial.add_argument("verb", choices=["capture", "run", "status", "style"])
     trial.add_argument("--db", type=Path, required=True)
     trial.add_argument("--cases", type=Path, help="the case folder (outside the repository)")
     trial.add_argument("--purpose", action="append", choices=sorted(modeleval.KINDS))
@@ -84,6 +84,9 @@ def register(commands: Any) -> None:
     trial.add_argument("--judge", default=modeleval.JUDGE_MODEL)
     trial.add_argument("--min-n", type=int, default=modeleval.MIN_N)
     trial.add_argument("--parity", type=float, default=modeleval.PARITY)
+    trial.add_argument(
+        "--grade", action="store_true", help="style: also grade the latest style-drift attack"
+    )
 
 
 def _writer(store: KernelStore, purpose: str, model: str = llm.MODEL) -> Callable[[str, str], str]:
@@ -117,7 +120,9 @@ def _blocked(args: argparse.Namespace) -> bool:
     verbs = _LLM.get(args.command, set())
     if verbs is not None and getattr(args, "verb", None) not in verbs:
         return False
-    if args.command == "predictions" and args.no_llm:
+    if (args.command == "predictions" and args.no_llm) or (
+        args.command == "eval" and args.verb == "style" and not args.grade
+    ):
         return False
     now = dt.datetime.now()
     morning = 3 * 60 + 55 <= now.hour * 60 + now.minute < 5 * 60 + 5
@@ -225,6 +230,14 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         return _rows(drafts.pending(store)), True
     if args.verb == "status":
         return modeleval.status(store), True
+    if args.verb == "style":
+        out: dict[str, Any] = {"cases": style.run_cases()}
+        ok = out["cases"]["passed"] == out["cases"]["cases"]
+        if args.grade:
+            complete = _complete(store, "style_drift_grade")
+            out["grade"] = style.grade(store, lambda p: complete(p, args.judge, "BOOK").text)
+            ok = ok and out["grade"]["status"] in {"graded", "no_attack"}
+        return out, ok
     if args.cases is None:
         raise ValueError("pass --cases")
     purposes = args.purpose or sorted(modeleval.KINDS)

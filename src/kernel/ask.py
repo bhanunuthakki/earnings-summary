@@ -6,7 +6,9 @@ words. One membership call writes the answer; ``artifacts.check`` verifies every
 verdict; a refused answer gets one revision, then the failures are shown instead of the text.
 Each exchange is stored in ``conversations``/``messages``; a follow-up turn names its
 conversation and sees the earlier turns. The ``PORTFOLIO`` scope answers next-dollar and swap
-questions from ``portfolio.evidence`` (weights, posture, valuation and case verdicts).
+questions from ``portfolio.evidence`` (weights, posture, valuation and case verdicts) plus the
+owner's current tenets as soft priors, never cited as facts (legacy Ask's Worldview anchor rode
+the portfolio scope only).
 """
 
 from __future__ import annotations
@@ -17,10 +19,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from kernel import artifacts, facts, loop, passages, portfolio, thesis
+from kernel import artifacts, facts, loop, passages, portfolio, tenets, thesis
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-ask@3"
+PROMPT_VERSION = "kernel-ask@4"
 PORTFOLIO = "PORTFOLIO"
 HISTORY_TURNS = 6  # earlier messages a follow-up shows the writer
 NO_EVIDENCE = "Not in the evidence:"
@@ -184,6 +186,7 @@ def ask(
     owner: thesis.Thesis | None = None
     if ticker == PORTFOLIO:
         evidence, verdicts, unported = portfolio.evidence(store, on=today or dt.date.today())
+        evidence["tenets"] = tenets.anchor(store)
         period = evidence["as_of"]
         if period is None:
             return Answer(

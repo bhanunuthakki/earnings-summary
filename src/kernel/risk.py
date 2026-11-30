@@ -14,8 +14,8 @@ Sections, each with its legacy owner:
 - the tax funding ladder (``advisor.tax_ladder``, ``advisor.position_tax``);
 - the rotation queue and what-if at a weight (``what_if``, ``candidate_fit``).
 
-``sync`` adds what the page needs and the kernel lacks: closes back to 2018 for the crisis
-windows (``price:<T>``), macro series (``macro:<id>``, publisher FRED or Yahoo) and ETF P/E
+``sync`` adds what the page needs and the kernel lacks: closes, dividends and adjusted
+closes back to 2018 for the crisis windows (``price:<T>``), macro series (``macro:<id>``, publisher FRED or Yahoo) and ETF P/E
 and yield (``etf_pe:<T>``). Not ported: the tactical regime, failure-mode clusters, the forward
 stress matrix and the sector mix in what-if (they need business factors and sectors).
 """
@@ -36,7 +36,7 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
-from kernel import dcf, market, portfolio, roster, thesis
+from kernel import dcf, market, portfolio, roster, style, thesis
 from kernel.store import KernelStore
 
 Arr = npt.NDArray[np.float64]
@@ -184,25 +184,19 @@ def sync(
     name or series is reported and skipped; stored days are never stored again."""
     weights = portfolio.book(store, today.isoformat())["weights"]
     listed = {str(r["ticker"]) for name in roster.LISTS for r in store.owner_list(name)}
-    names = sorted({*weights, *listed, "SPY", "QQQ", *(t for t, _ in BENCHMARKS)} - CASH)
+    names = sorted({*weights, *listed, *style.PROXIES, *(t for t, _ in BENCHMARKS)} - CASH)
     failed: list[str] = []
     added = 0
     for t in names:
-        stored = store.series(f"price:{t}")
-        days = {str(r["observed_on"]) for r in stored}
-        start = HISTORY_START if not days or min(days) > HISTORY_NEED else max(days)
-        currency = str(stored[-1]["currency"]) if stored and stored[-1]["currency"] else None
+        last = store.series(f"price:{t}", latest_only=True)
+        currency = str(last[0]["currency"]) if last and last[0]["currency"] else None
         try:
-            closes = source.history(t, start)
+            bars = market.fetch_bars(store, t, source, HISTORY_START, HISTORY_NEED)
         except Exception as error:  # an unofficial API: the failure is this name's alone
             failed.append(f"price:{t}:{type(error).__name__}")
             continue
-        rows = [
-            _row(f"price:{t}", t, "price", d, c, "per_share", market.PUBLISHER, None, currency)
-            for d, c in closes
-            if d not in days and math.isfinite(c) and c > 0
-        ]
-        added += len(store.add_series(rows))
+        rows = market.bar_rows(store, t, bars, currency=currency, captured=_stamp())
+        added += len(store.add_series([r for r in rows if r["value"] > 0]))
     start = (today - dt.timedelta(days=3 * 366)).isoformat()
     for sid, (publisher, code, invert) in MACRO.items():
         last = store.series(f"macro:{sid}", latest_only=True)
@@ -293,11 +287,9 @@ def sleeves(store: KernelStore, weights: Mapping[str, Any]) -> dict[str, str]:
 
 
 def closes(store: KernelStore, ticker: str, on: str) -> list[tuple[str, float]]:
-    return [
-        (str(r["observed_on"]), float(r["value"]))
-        for r in store.series(f"price:{ticker}", end=on)
-        if r["value"] is not None and float(r["value"]) > 0
-    ]
+    """Dividend-adjusted closes: every return, volatility, beta and replay on this page uses
+    them, as legacy did (FMP ``adjClose``). Prices for multiples and DCF stay plain."""
+    return market.adjusted(store, ticker, on)
 
 
 def log_returns(points: Sequence[tuple[str, float]]) -> dict[str, float]:

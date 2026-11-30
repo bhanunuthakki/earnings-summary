@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, dcf, roster, thesis, valuation
+from kernel import artifacts, dcf, market, roster, thesis, valuation
 from kernel.store import KernelStore
 
 PUBLISHER = "portfolio_tracker"
@@ -290,11 +290,7 @@ def cash_need(root: Path | None = None, today: dt.date | None = None) -> dict[st
 
 
 def _returns(store: KernelStore, ticker: str, on: str) -> dict[str, float]:
-    closes = [
-        (str(r["observed_on"]), float(r["value"]))
-        for r in store.series(f"price:{ticker}", end=on)
-        if r["value"] is not None and float(r["value"]) > 0
-    ]
+    closes = market.adjusted(store, ticker, on)  # legacy portfolio_montecarlo: FMP adjClose
     return {d: math.log(c / p) for (_, p), (d, c) in itertools.pairwise(closes)}
 
 

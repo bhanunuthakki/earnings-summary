@@ -366,7 +366,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
             f"<td class='num'>{escape(period)}</td><td>{_pill(case)}</td>"
             f"<td>{escape('; '.join(moved)) or '<span class=k-empty>no change</span>'}</td></tr>"
         )
-    due = [r for r in loop.coverage(store, since=since) if r.get("status") == "due"]
+    due = [r for r in loop.coverage(store, since=since, root=root) if r.get("status") == "due"]
     due_html = (
         _table(
             ["Ticker", "Quarter", "Sources", "Arrived"],
@@ -397,13 +397,22 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         else _empty("No restated fact.")
     )
     open_items = store.journal(status="open")
+    dropped = loop.uncovered(store, root)
+    dropped_html = (
+        "<p>The loop no longer reads these names (sold, or missing from the tracker): "
+        + ", ".join(f"<a class='mono' href='/c/{quote(t)}'>{escape(t)}</a>" for t in dropped)
+        + ".</p>"
+        if dropped
+        else ""
+    )
     return _page(
         "Today",
         _mast("Today", dt.date.today().isoformat())
         + _section(
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
-        + _section("Coming prints", _coming(store))
+        + dropped_html
+        + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Restatements", restated_html)
         + _section("Disclosure changes", _alerts(store.alerts(limit=30), "/"))
@@ -432,15 +441,15 @@ def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) ->
     )
 
 
-def _coming(store: KernelStore) -> str:
-    """Each portfolio name's expected print (an estimate) and its pre-earnings brief."""
+def _coming(store: KernelStore, root: Path) -> str:
+    """Each covered name's expected print (an estimate) and its pre-earnings brief."""
     rows: list[tuple[str, str]] = []
     refused: dict[tuple[str, str], list[dict[str, str]]] = {}
     for run in store.runs(prebrief.KIND):  # the latest refusal per print wins
         detail = json.loads(run["detail_json"] or "{}")
         if run["status"] == "refused":
             refused[(detail.get("ticker"), detail.get("period_end"))] = detail.get("failures", [])
-    for ticker in store.portfolio_tickers():
+    for ticker in loop.covered(store, root):
         plan = prebrief.schedule(store, ticker)
         issuer_id = store.issuer_id(ticker)
         if plan is None or issuer_id is None or prebrief.printed(store, plan):

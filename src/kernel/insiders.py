@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import math
 from typing import Any, cast
 
 import requests
@@ -134,3 +135,59 @@ def activity(store: KernelStore, ticker: str, *, today: dt.date, days: int = 90)
         "signals": signals,
         "lines": rows,
     }
+
+
+# Legacy ``insider_transactions.conviction_signals``: role floor x type weight x size, plus a
+# same-day cluster bonus; grants, vesting and other codes are noise, a 10b5-1 sale is scheduled.
+ROLE_FLOOR = (
+    ("chief executive officer", 1.0), ("ceo", 1.0), ("chief financial officer", 0.9),
+    ("cfo", 0.9), ("chief operating officer", 0.7), ("coo", 0.7), ("president", 0.85),
+    ("chairman", 0.7), ("director", 0.4), ("officer", 0.5), ("10% owner", 0.6),
+)  # fmt: skip
+TYPE_WEIGHT = {"buy": 1.0, "sell": 0.6, "exercise": 0.15, "gift": 0.05}
+_TYPES = {"P": "buy", "S": "sell", "V": "sell", "M": "exercise", "X": "exercise", "G": "gift"}
+
+
+def _number(text: object) -> float | None:
+    try:
+        return float(str(text)) if text not in (None, "") else None
+    except ValueError:
+        return None
+
+
+def signals(
+    store: KernelStore, ticker: str, *, today: dt.date, days: int = 365, top: int = 30
+) -> list[dict[str, Any]]:
+    """Non-derivative insider lines over ``days`` scored 0 to 1 by conviction, strongest first
+    (legacy executive-pay section: a 365-day window and the top 30)."""
+    since = (today - dt.timedelta(days=days)).isoformat()
+    rows = [
+        r
+        for r in transactions(store, ticker, since=since)
+        if not r.get("derivative") and shares(r) > 0
+    ]
+    by_day: dict[str, int] = {}
+    for r in rows:
+        code = str(r.get("code") or "").upper()
+        if code == "I":
+            r["type"] = "buy" if r.get("acquired_disposed") == "A" else "sell"
+        else:
+            r["type"] = _TYPES.get(code, "other")
+        day = str(r.get("date"))[:10]
+        by_day[day] = by_day.get(day, 0) + 1
+    out: list[dict[str, Any]] = []
+    for r in rows:
+        if r["type"] == "other" or (r["type"] == "sell" and r.get("plan_10b5_1")):
+            continue
+        title = str(r.get("title") or "").lower()
+        floor = next((w for key, w in ROLE_FLOOR if key in title), 0.3)
+        price = _number(r.get("price"))
+        value = shares(r) * price if price is not None else None
+        size = min(1.0, math.log10(max(value, 1e3)) / 8.0) if value and value > 0 else 0.5
+        cluster = by_day[str(r.get("date"))[:10]]
+        strength = min(1.0, floor * TYPE_WEIGHT[r["type"]] * size + min(0.2, (cluster - 1) * 0.05))
+        out.append(
+            {k: r.get(k) for k in ("owner", "title", "date", "type", "shares", "price", "cite")}
+            | {"signal_strength": round(strength, 4), "same_day": cluster}
+        )
+    return sorted(out, key=lambda s: -float(s["signal_strength"]))[:top]

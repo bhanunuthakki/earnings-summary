@@ -193,57 +193,52 @@ def _json_list(text: str) -> list[dict[str, Any]]:
 
 # --- one-time legacy copy ------------------------------------------------------------------
 
-_STATUS = {"current": ("open", "current"), "proposed": ("open", "proposed")}
-
 
 def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
-    """Copy legacy ``insight_notes`` tenets once (read-only source), keyed by ``legacy_ref``.
-    Source note ids map to the journal rows copied from ``analyst_notes``."""
+    """Copy the legacy ``insight_notes`` tenets that are current, once (read-only source),
+    keyed by ``legacy_ref``. The owner approved those (2026-11-29), so each arrives current
+    and owner-authored; a superseded, proposed or rejected legacy tenet is not copied. Source
+    note ids map to the journal rows copied from ``analyst_notes``."""
     source = open_legacy_read_only(legacy_db)
     copied = 0
-    links: list[tuple[int, str]] = []
     own = not store.in_transaction
     if own:
         store.begin()
     try:
         for row in legacy_rows(source, "insight_notes"):
             ref = f"insight_notes:{row['id']}"
-            if row.get("kind") != KIND or store.journal_by_legacy_ref(ref) is not None:
+            if (
+                row.get("kind") != KIND
+                or row.get("status") != "current"
+                or store.journal_by_legacy_ref(ref) is not None
+            ):
                 continue
-            status, state = _STATUS.get(str(row.get("status")), ("superseded", "current"))
-            if row.get("status") == "rejected":
-                status, state = "archived", "proposed"
             notes = [
                 store.journal_by_legacy_ref(f"analyst_notes:{n}")
                 for n in json.loads(row.get("source_note_ids") or "[]")
             ]
             detail = {
-                "scope": row.get("scope_key"),
-                "state": state,
+                "scope": row.get("scope_key") or scope_for(str(row.get("body_md") or "")),
+                "state": "current",
                 "sources": sorted(int(n["id"]) for n in notes if n is not None),
                 "provenance": row.get("provenance"),
                 "legacy_meta": row.get("meta_json"),
+                "approved": "owner, 2026-11-29 (latest legacy tenets kept, older ones discarded)",
             }
-            made = store.insert_one(
+            store.insert_one(
                 "journal",
                 {
                     "kind": KIND,
                     "body": str(row.get("body_md") or "").strip() or f"({ref} has no text)",
                     "created_at": str(row.get("as_of") or row.get("created_at") or ""),
                     "updated_at": row.get("updated_at"),
-                    "status": status,
-                    "author": "owner" if row.get("provenance") == "owner" else "agent",
+                    "status": "open",
+                    "author": "owner",
                     "detail_json": json.dumps(detail, sort_keys=True),
                     "legacy_ref": ref,
                 },
             )
             copied += 1
-            if row.get("supersedes_id"):
-                links.append((made, f"insight_notes:{row['supersedes_id']}"))
-        for made, previous in links:
-            target = store.journal_by_legacy_ref(previous)
-            if target is not None:
-                store.update_journal(made, {"ref_id": int(target["id"])})
     except Exception:
         if own:
             store.rollback()

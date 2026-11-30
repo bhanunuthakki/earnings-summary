@@ -8,8 +8,8 @@
   (factor block, style drift, human capital). Each attack is an open journal ``question`` the
   owner answers with ``respond``: refute (a reason), accept (an open follow-up) or defer (once).
 - ``exec_pay`` (legacy ``exec_comp_alignment``): does pay reward what the thesis tracks? From
-  the latest DEF 14A (``acquire.sec_proxy``) and the thesis rules. The kernel holds no Form 4
-  data, so the memo says insider activity is not in its evidence.
+  the latest DEF 14A (``acquire.sec_proxy``), the thesis rules and the year's insider Form 4
+  lines (``insiders``), ranked by the legacy conviction score.
 
 Evidence is assembled in code; the LLM only judges. ``artifacts.save`` gates every body (one
 revision); a lens is never scheduled (owner decision: on request only).
@@ -33,12 +33,15 @@ from kernel import (
     artifacts,
     ask,
     extract,
+    insiders,
     journal,
     loop,
+    market,
     passages,
     portfolio,
     predictions,
     research,
+    style,
     tenets,
     thesis,
     valuation,
@@ -118,7 +121,7 @@ def _quarter(store: KernelStore, ticker: str) -> tuple[str | None, dict[str, Any
     return period, keep | {"claims_due": got.get("claims_due", []), "said": calls[:CALL_PASSAGES]}
 
 
-def _proxy(store: KernelStore, ticker: str) -> dict[str, Any] | None:
+def _proxy(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any] | None:
     issuer_id = store.issuer_id(ticker)
     docs = store.documents(issuer_id=issuer_id, kinds=[acquire.PROXY_KIND]) if issuer_id else []
     if not docs:
@@ -149,14 +152,32 @@ def _proxy(store: KernelStore, ticker: str) -> dict[str, Any] | None:
             | {"threshold": r.threshold, "unit": r.unit}
             for r in rules
         ],
-        "insider_activity": "not in the kernel's evidence (no Form 4 feed)",
+        "insider_activity": _insiders(store, ticker, today),
+    }
+
+
+def _insiders(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
+    """Legacy executive-pay evidence: the year's Form 4 lines ranked by conviction, plus the
+    open-market tallies and signals, each line with its passage cite."""
+    year = insiders.activity(store, ticker, today=today, days=365)
+    ranked = insiders.signals(store, ticker, today=today)
+    issuer_id = store.issuer_id(ticker)
+    filed = store.documents(issuer_id=issuer_id, kinds=[extract.FORM4_KIND]) if issuer_id else []
+    return {
+        "window_days": 365,
+        "form4_filings_on_file": len(filed),
+        "open_market_buys": year["buys"],
+        "open_market_sells": year["sells"],
+        "signals": year["signals"],
+        "ranked": ranked,
+        "note": None if filed else "no Form 4 or 5 filing is on file for this issuer",
     }
 
 
 def evidence(store: KernelStore, kind: str, ticker: str, today: dt.date) -> dict[str, Any]:
     ticker = ticker.upper()
     if kind == "exec_pay":
-        got = _proxy(store, ticker)
+        got = _proxy(store, ticker, today)
         return {} if got is None else {"ticker": ticker, "as_of": today.isoformat()} | got
     _, quarter = _quarter(store, ticker)
     out: dict[str, Any] = {"ticker": ticker, "as_of": today.isoformat()}
@@ -188,11 +209,7 @@ def _correlated(store: KernelStore, names: list[str], day: str) -> list[list[str
     ``portfolio_correlation`` crowding clusters). Names only: the writer states no figure."""
     returns: dict[str, dict[str, float]] = {}
     for name in names:
-        closes = [
-            (str(r["observed_on"]), float(r["value"]))
-            for r in store.series(f"price:{name}", end=day)
-            if r["value"] is not None and float(r["value"]) > 0
-        ]
+        closes = market.adjusted(store, name, day)  # legacy: FMP dividend-adjusted closes
         returns[name] = {d: math.log(c / p) for (_, p), (d, c) in itertools.pairwise(closes)}
     links: dict[str, set[str]] = {n: set() for n in names}
     for i, a in enumerate(names):
@@ -232,12 +249,14 @@ def _corr(xs: list[float], ys: list[float]) -> float:
 def book_evidence(
     store: KernelStore, today: dt.date
 ) -> tuple[dict[str, Any], dict[str, str], set[str]]:
-    """``portfolio.evidence`` plus correlated groups, the stated strategy, the income factor."""
+    """``portfolio.evidence`` plus correlated groups, the style loadings, the stated strategy
+    and the income factor."""
     bundle, verdicts, unported = portfolio.evidence(store, on=today)
     names = [h["ticker"] for h in bundle["holdings"] if h["ticker"] not in portfolio.CASH_LIKE]
     bundle |= {
         "lenses": list(BOOK_LENSES),
         "moved_together": _correlated(store, names, today.isoformat()),
+        "style_loadings": style.book(store, today.isoformat()),
         "stated_strategy": STRATEGY,
         "owner_income_factor": OWNER_INCOME_FACTOR,
         "income_linked": [h for h in bundle["holdings"] if h["ticker"] in AI_LINKED],
@@ -281,7 +300,10 @@ def record_items(
     found: list[dict[str, str]],
     artifact_id: int | None,
     month: str,
+    extra: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[int]:
+    """One open journal question per attack; ``extra`` adds detail per lens (the style
+    loadings the style-drift attack was judged from)."""
     return [
         journal.add(
             store,
@@ -291,7 +313,8 @@ def record_items(
             author="agent",
             detail=item
             | {"source": "red_team", "run_key": f"red_team_{month.replace('-', '_')}"}
-            | {"artifact_id": artifact_id, "defer_count": 0},
+            | {"artifact_id": artifact_id, "defer_count": 0}
+            | dict((extra or {}).get(item["lens"], {})),
         )
         for item in found
     ]
@@ -403,7 +426,8 @@ def write_book(
         return Lensed("red_team", "BOOK", "refused", period_end=bundle["as_of"], failures=shown)
     found = items(body)
     done = Lensed("red_team", "BOOK", "saved", period_end=bundle["as_of"], lens="book")
-    done.items = record_items(store, None, found, None, month)
+    style_read = {"style": bundle["style_loadings"]}
+    done.items = record_items(store, None, found, None, month, {"style_drift": style_read})
     return done
 
 
