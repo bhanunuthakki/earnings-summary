@@ -117,11 +117,9 @@ owner (updated July 14, 2025; checked November 12, 2026). The native checks must
 prove loopback access, immutable request ownership and child-process cleanup;
 documentation alone does not pass those gates.
 
-## Kernel timed duties and backups — November 29, 2026
+## Kernel timed duties and backups
 
-Disposition: **new wrappers and task definitions, no task installed; the loop pass gains
-daily duties**. Legacy ran these duties on timers that the kernel did not schedule (Fable K8
-review F7, and the Gemini K8 review). The kernel cadence is:
+The kernel owns the duties that legacy ran on its own timers:
 
 | Legacy timer | What it did | Kernel owner | Cadence |
 |---|---|---|---|
@@ -134,8 +132,8 @@ review F7, and the Gemini K8 review). The kernel cadence is:
 | `reconcile-recorded-trades` (daily 12:12) | confirms the execution legs of an owner reconciliation request against tracker fills | `executions.sync`: each open decision is linked to the fills that followed it | same |
 | (none; manual) | | `predictions.judge`: code for figure predictions, one `prediction_grade` call each otherwise, never in a protected window | first pass outside a protected window |
 
-Task definitions (S4U, IgnoreNew, no end date), registered at the K8 cutover when the legacy
-timers above are disabled: `counterread_loop.task.xml` (01:20, every 4 hours, PT60M) runs
+Task definitions (S4U, IgnoreNew, no end date), registered at the K8 cutover in place of the
+legacy timers above: `counterread_loop.task.xml` (01:20, every 4 hours, PT60M) runs
 `run_kernel_loop.bat`; `counterread_backup.task.xml` (daily 02:40, PT1H) runs
 `run_kernel_backup.bat`; `counterread_eval.task.xml` (day 1 20:00, PT3H30M) runs
 `run_kernel_eval.bat`. Each passes `%COUNTERREAD_HOME%`, the data folder outside the
@@ -156,13 +154,11 @@ series (5 days) or daily duties (36 hours). It also fails on a backup older than
 off-host copy older than 36 hours or failed, or a drill older than 40 days. The kernel database
 runs in WAL mode with a 30-second busy timeout. A loop pass never holds a write transaction
 across a fetch. A backup is one self-contained file. Each daily-duty pass writes a
-`daily_duties` row in the kernel `runs` table. No schema change.
+`daily_duties` row in the kernel `runs` table.
 
-`reconcile-recorded-trades` belongs to this repository, not to the Portfolio Tracker. Its latest
-receipt (2026-11-29) shows no decision changed. The kernel keeps no copy of the private request
-file; `executions.sync` records the same link on the decision, and the reader shows it. The
-wealthplan checkout has no reader of `book_cma.json` today. Tested by
-`src/kernel/tests/test_loop.py`, `test_protect.py`, `test_offsite.py` and `test_executions.py`.
+`reconcile-recorded-trades` belongs to this repository, not to the Portfolio Tracker. The
+kernel keeps no copy of the private request file; `executions.sync` records the same link
+on the decision, and the reader shows it.
 
 ## Kernel keep-or-discard review before cutover — November 29, 2026
 

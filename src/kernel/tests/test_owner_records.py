@@ -343,3 +343,25 @@ def test_cli_tenets_and_drafts_without_llm(
     assert cli.main(["drafts", "list", "--db", db]) == 0
     assert cli.main(["drafts", "confirm", "--db", db, "--id", "999"]) == 2
     assert cli.main(["predictions", "judge", "--db", db, "--no-llm"]) == 0
+
+
+def test_a_decision_falsifier_is_set_replaced_and_dropped_with_history(
+    store: KernelStore, capsys: pytest.CaptureFixture[str]
+) -> None:
+    decision = journal.add(store, body="buy ACME", kind="decision", ticker="ACME")
+    note = journal.add(store, body="a thought", ticker="ACME")
+    store.commit()
+    with pytest.raises(ValueError, match="no decision"):
+        drafts.set_falsifier(store, note, "x")
+    drafts.set_falsifier(store, decision, "Net adds turn negative")
+    drafts.set_falsifier(store, decision, "Net adds turn negative")  # same text: no history
+    drafts.set_falsifier(store, decision, "Churn above 3%")
+    detail = _detail(store, decision)
+    assert detail["falsifier"] == "Churn above 3%"
+    assert [h["falsifier"] for h in detail["falsifier_history"]] == ["Net adds turn negative"]
+    db = str(store.path)
+    assert cli.main(["drafts", "falsifier", "--db", db, "--id", str(decision)]) == 2
+    assert cli.main(["drafts", "falsifier", "--db", db, "--id", str(decision), "--drop"]) == 0
+    assert json.loads(capsys.readouterr().out) == {"id": decision}
+    detail = _detail(store, decision)
+    assert "falsifier" not in detail and len(detail["falsifier_history"]) == 2

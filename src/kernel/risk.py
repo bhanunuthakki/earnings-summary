@@ -1370,7 +1370,9 @@ def _band(value: float, bands: Sequence[tuple[float, float]], floor: float, le: 
 def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
     """How the name would sit in the book: marginal Sharpe, diversification, factor fit and
     sector fit, each a band multiplier around 1.0; a factor without inputs is a neutral 1.0
-    and marks the read partial. A held name is scored against the book without itself."""
+    and marks the read partial. A held name is scored against the book without itself.
+    Legacy's target factors read a positioning intent that was never set (its form is retired)
+    and its ETF-overlap factor had no caller, so both were always neutral and are not scored."""
     ticker = ticker.upper()
     held = portfolio.book(store, on)
     weights = {t: float(r["value"]) for t, r in held["weights"].items() if t != ticker}
@@ -1444,6 +1446,23 @@ def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
         "corr_trend": trend,
         "held_weight": held["weights"][ticker]["value"] if ticker in held["weights"] else None,
     }
+
+
+FIT = "fit:"  # series key prefix of a stored evaluation-name fit
+
+
+def save_fits(store: KernelStore, tickers: Sequence[str], on: str) -> dict[str, Any]:
+    """Legacy stage 0f: each evaluation name's fit, stored once a day (``fit:<T>``, kind
+    ``weight``) so the list reads it without a covariance pass per name. Funds are left out,
+    as legacy left out ETF candidates."""
+    rows = [
+        _row(f"{FIT}{t}", t, "weight", on, got["fit"], "multiplier", "kernel.risk", got)
+        for t in sorted({t.upper() for t in tickers})
+        if not is_etf(t)
+        for got in [fit(store, t, on)]
+    ]
+    store.add_series(rows)
+    return {"stored": [r["ticker"] for r in rows]}
 
 
 # --- tactical regime (legacy tactical_regime) ------------------------------------------------
