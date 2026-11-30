@@ -907,6 +907,17 @@ class KernelStore:
             )
         ]
 
+    def series_tickers(self, kind: str) -> list[str]:
+        """Every ticker with a series of this kind."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT ticker FROM series WHERE kind = ? AND ticker IS NOT NULL "
+                "ORDER BY 1",
+                (kind,),
+            )
+        ]
+
     # --- settings: owner state by key (review.py keeps its items under ``review:``) ---------
 
     def settings(self, prefix: str) -> list[sqlite3.Row]:

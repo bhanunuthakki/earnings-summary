@@ -150,6 +150,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert result["sweep"] == {
         "ACME": {
             "tags": 0,
+            "definitions": 0,
             "speakers": 0,
             "topics": 0,
             "guidance": 0,

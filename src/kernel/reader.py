@@ -1525,8 +1525,13 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         if levers
         else ""
     )
+    common = cast(dict[str, Any], detail.get("source") or {}).get("shared")
     return (
         f"<div class='prose'>{markdown(head)}</div>"
+        + "<p class='k-label'><a href='/dcf/assumptions'>Shared assumptions</a> (risk-free rate, "
+        "equity premium, tax rate)"
+        + (f": this run used version {escape(str(common['version']))}" if common else "")
+        + "</p>"
         + _table(["Scenario", "Per share"], values)
         + (f"<p class='k-label'>Expected value weights: {escape(weighted)}</p>" if weighted else "")
         + implied
@@ -1626,6 +1631,103 @@ def _source_lines(source: dict[str, Any]) -> str:
         f"Kept: {', '.join(kept) or 'nothing'}.",
     ]
     return "<div class='prose'>" + "".join(f"<p>{_cites(x)}</p>" for x in lines) + "</div>"
+
+
+_SHARED_LABELS = {
+    "risk_free_rate": "Risk-free rate",
+    "equity_risk_premium": "Equity risk premium",
+    "tax_rate": "Tax rate",
+}
+
+
+def shared_page(store: KernelStore, preview: Sequence[dict[str, Any]] | None = None) -> str:
+    """The shared DCF assumptions every model starts from: the current set with a form for a
+    new version, its history, and a re-price of every model (a preview first, then Save)."""
+    current = dcf.shared(store)
+    values = cast(dict[str, float], current["values"]) if current else {}
+    fields = "".join(
+        f"<label class='k-label'>{escape(label)} (%) <input name='{key}' type='number' "
+        f"step='0.01' min='0' max='99.99' required value='{values[key] * 100:.2f}'></label> "
+        if key in values
+        else f"<label class='k-label'>{escape(label)} (%) <input name='{key}' type='number' "
+        "step='0.01' min='0' max='99.99' required></label> "
+        for key, label in _SHARED_LABELS.items()
+    )
+    form = (
+        "<form method='post' action='/dcf/assumptions'>"
+        f"{fields}<input name='note' placeholder='Why (optional)' aria-label='Why'> "
+        "<button class='k-btn k-btn-primary' name='action' value='set'>Save a new version"
+        "</button></form>"
+    )
+    history = [
+        f"<tr><td class='num'>{h['version']}</td><td class='num'>{escape(str(h['set_on']))}</td>"
+        + "".join(
+            f"<td class='num'>{float(h['values'][k]) * 100:.2f}%</td>" for k in _SHARED_LABELS
+        )
+        + f"<td>{escape(str(h.get('note') or ''))}</td></tr>"
+        for h in reversed(dcf.shared_history(store))
+    ]
+    head = (
+        f"Version {current['version']}, set {current['set_on']}. A new DCF starts from these "
+        "values; a model keeps its own until it is re-priced or edited."
+        if current
+        else "No shared set is stored yet."
+    )
+    reprice = (
+        "<form method='post' action='/dcf/assumptions'><button class='k-btn k-btn-quiet' "
+        "name='action' value='preview'>Preview re-pricing every model</button></form>"
+    )
+    if preview is not None:
+        moved = [p for p in preview if p["status"] == "preview"]
+        rows = [
+            f"<tr><td class='mono'>{escape(str(p['ticker']))}</td><td>{escape(str(p['engine']))}</td>"
+            f"<td>{escape(str(p['status']).replace('_', ' '))}</td>"
+            f"<td class='num'>{_number(p.get('before'), 'per_share')}</td>"
+            f"<td class='num'>{_number(p.get('after'), 'per_share')}</td>"
+            f"<td>{escape(', '.join(cast(dict[str, Any], p.get('moved') or {})))}"
+            f"{escape(' ' + str(p['why'])) if p.get('why') else ''}</td></tr>"
+            for p in preview
+        ]
+        reprice = _table(["Ticker", "Model", "Status", "Before", "After", "Moved"], rows) + (
+            "<form method='post' action='/dcf/assumptions'><button class='k-btn k-btn-primary' "
+            f"name='action' value='save'>Save {len(moved)} new runs</button></form>"
+            if moved
+            else _empty("No model moves.")
+        )
+    return _page(
+        "Shared DCF assumptions",
+        _mast("Shared DCF assumptions", "Valuation")
+        + f"<p>{escape(head)}</p>"
+        + form
+        + _section(
+            "History",
+            _table(["Version", "Set", *_SHARED_LABELS.values(), "Note"], history)
+            if history
+            else _empty("No version yet."),
+        )
+        + _section("Re-price every model", reprice),
+    )
+
+
+def shared_post(store: KernelStore, form: Mapping[str, str]) -> list[dict[str, Any]] | None:
+    """One action from the shared-assumptions page; the preview lines, or None when done."""
+    day = dt.date.today().isoformat()
+    action = form.get("action", "")
+    if action == "set":
+        try:
+            values = {k: float(form.get(k, "")) / 100 for k in _SHARED_LABELS}
+        except ValueError:
+            raise ValueError("enter each rate as a percent, for example 4.3") from None
+        store.begin()
+        dcf.set_shared(store, values, on=day, note=form.get("note") or None)
+        store.commit()
+        return None
+    if action not in {"preview", "save"}:
+        raise ValueError(f"unknown action {action!r}")
+    store.begin()
+    lines = dcf.reprice_all(store, on=day, save_runs=action == "save")
+    store.commit()
+    return lines if action == "preview" else None
 
 
 def rebuild_page(ticker: str, preview: dict[str, Any]) -> str:
@@ -2908,6 +3010,8 @@ def make_handler(
                 self._with_store(lambda s: ask_history(s, cid))
             elif parts[0] == "b" and len(parts) == 2 and _SHA.fullmatch(parts[1]):
                 self._bytes(parts[1])
+            elif path == "/dcf/assumptions":
+                self._with_store(shared_page)
             elif len(parts) == 3 and parts[0] == "dcf" and parts[2] == "workbook":
                 self._workbook(parts[1].upper())
             elif path == "/healthz":
@@ -3059,6 +3163,13 @@ def make_handler(
                     if path[2] not in act:
                         raise ValueError(f"unknown tenet action {path[2]!r}")
                     act[path[2]](store, int(path[1]))
+                elif path == ["dcf", "assumptions"]:
+                    lines = shared_post(store, form)
+                    if lines is not None:
+                        page = shared_page(store, lines)
+                        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+                        return
+                    back = "/dcf/assumptions"
                 elif len(path) == 3 and path[0] == "dcf":
                     page = self._dcf_tool(store, path[1].upper(), path[2], form, files)
                     if page is not None:
