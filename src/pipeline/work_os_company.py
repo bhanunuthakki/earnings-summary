@@ -898,7 +898,8 @@ def _thesis_projections(
 ) -> tuple[ThesisRiskProjection, KpiSummaryProjection, list[str]]:
     """Project the canonical thesis section without inventing live facts."""
 
-    thesis = thesis_section.build(ticker, repo_root, conn=conn)
+    # The desk reads only each KPI's latest value; comparability alignment stays in the report.
+    thesis = thesis_section.build(ticker, repo_root, conn=conn, ledger_comparability=False)
     kpi_summary = _tier_one_evidence(thesis, ticker, as_of=as_of)
     break_rules = _break_rule_evidence(thesis.break_rule_evaluations, ticker)
     evaluation_is_fresh = _is_fresh_thesis_timestamp(thesis.last_evaluated_at, as_of=as_of)
