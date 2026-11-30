@@ -839,8 +839,18 @@ def _locator(locator: dict[str, Any]) -> str:
 
 def _passage_block(passage: sqlite3.Row, highlight: dict[str, Any] | None = None) -> str:
     locator = json.loads(passage["locator_json"] or "{}")
-    if passage["cells_json"]:
-        cells = json.loads(passage["cells_json"])
+    loaded: object = json.loads(passage["cells_json"]) if passage["cells_json"] else None
+    if isinstance(loaded, dict):  # one record (an insider transaction): field and value rows
+        record = cast(dict[str, Any], loaded)
+        inner = _table(
+            ["Field", "Value"],
+            [
+                f"<tr><td>{escape(k.replace('_', ' '))}</td><td>{escape(str(v))}</td></tr>"
+                for k, v in record.items()
+            ],
+        )
+    elif isinstance(loaded, list) and loaded:
+        cells = [cast(dict[str, Any], c) for c in cast(list[object], loaded) if isinstance(c, dict)]
         rows: dict[int, dict[int, Any]] = {}
         labels: dict[int, str] = {}
         headers: dict[int, str] = {}
@@ -868,6 +878,42 @@ def _passage_block(passage: sqlite3.Row, highlight: dict[str, Any] | None = None
         f"<p class='k-label'><a href='/s/p{passage['id']}'>p{passage['id']}</a> · "
         f"{escape(str(passage['kind']))}{speaker} · {escape(_locator(locator))}</p>{inner}"
     )
+
+
+def _formula(fact: sqlite3.Row) -> str:
+    """A derived fact's formula and inputs. Registered formulas store an object with ``inputs``;
+    the year-to-date differencing formulas store a bare list of input facts or SEC rows."""
+    loaded: object = json.loads(fact["inputs_json"] or "{}")
+    if not loaded:
+        return ""
+    if isinstance(loaded, dict):
+        spec = cast(dict[str, Any], loaded)
+        display, given = spec.get("display"), spec.get("inputs", [])
+    else:
+        display, given = None, loaded
+    items = [cast(dict[str, Any], i) for i in cast(list[object], given) if isinstance(i, dict)]
+    lines: list[str] = []
+    for i in items:
+        if i.get("fact_id"):
+            lines.append(
+                f"<dt>{escape(str(i.get('role') or 'input'))}</dt><dd>"
+                f"<a href='/s/f{i['fact_id']}'>f{i['fact_id']}</a> "
+                + (
+                    f"{escape(str(i.get('metric_key')))} {escape(str(i.get('period_end')))} "
+                    f"<span class='mono'>{_number(i.get('value'), None)}</span>"
+                    if i.get("metric_key")
+                    else ""
+                )
+                + "</dd>"
+            )
+        elif i.get("accn"):  # an SEC companyfacts row: form, accession, span, value
+            lines.append(
+                f"<dt>{escape(str(i.get('form') or 'filing'))}</dt><dd class='mono'>"
+                f"{escape(str(i['accn']))} {escape(str(i.get('start') or ''))} to "
+                f"{escape(str(i.get('end') or ''))} {_number(i.get('val'), None)}</dd>"
+            )
+    name = escape(str(display or fact["formula_id"]))
+    return f"<dt>Formula</dt><dd class='mono'>{name}</dd>" + "".join(lines)
 
 
 def source(store: KernelStore, token: str) -> str:
@@ -963,19 +1009,7 @@ def source(store: KernelStore, token: str) -> str:
             f"{' · alternates ' + alternates if alternates else ''}"
             f"{' · ' + escape(winner.override) if winner.override else ''}</dd>"
         )
-    inputs = json.loads(fact["inputs_json"] or "{}")
-    formula = ""
-    if inputs:
-        formula = (
-            f"<dt>Formula</dt><dd class='mono'>{escape(str(inputs.get('display') or fact['formula_id']))}</dd>"
-            + "".join(
-                f"<dt>{escape(str(i.get('role')))}</dt><dd><a href='/s/f{i['fact_id']}'>f{i['fact_id']}</a> "
-                f"{escape(str(i.get('metric_key')))} {escape(str(i.get('period_end')))} "
-                f"<span class='mono'>{_number(i.get('value'), None)}</span></dd>"
-                for i in inputs.get("inputs", [])
-                if i.get("fact_id")
-            )
-        )
+    formula = _formula(fact)
     value = (
         _number(fact["value"], fact["unit"])
         if fact["value"] is not None
@@ -1982,12 +2016,19 @@ def _weight(row: sqlite3.Row) -> str:
     return f"{float(row['value']) * 100:.1f}% [s:{row['id']}]"
 
 
+def holding_link(ticker: str) -> str:
+    """A holding's name, linked to its company page; cash and currency rows have no page."""
+    if ticker in risk.CASH:
+        return f"<span class='mono'>{escape(ticker)}</span>"
+    return f"<a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a>"
+
+
 def portfolio_page(store: KernelStore) -> str:
     """Weights, zones and posture as ratios (never market values), the chip and the cash band."""
     day = dt.date.today()
     held = portfolio.book(store, day.isoformat())
     rows = [
-        f"<tr><td><a class='mono' href='/c/{quote(t)}'>{escape(t)}</a></td>"
+        f"<tr><td>{holding_link(t)}</td>"
         f"<td class='num'>{_cites(_weight(w))}</td>"
         f"<td>{escape(portfolio.zone(float(w['value']))[0].replace('_', ' '))}</td></tr>"
         for t, w in sorted(held["weights"].items(), key=lambda kv: -float(kv[1]["value"]))
@@ -2177,7 +2218,7 @@ def _risk_triage(rows: Sequence[dict[str, Any]]) -> str:
 
     cells = [
         [
-            f"<a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a>",
+            holding_link(r["ticker"]),
             "#" + _pct(r["weight_pct"], False),
             "#" + _pct(r["lookthrough_pct"], False),
             "#" + _pct(r["risk_share_pct"], False),

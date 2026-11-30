@@ -134,7 +134,7 @@ def _secret(name_wanted: str) -> str | None:
     if value:
         return value
     try:
-        lines = _env_file().read_text(encoding="utf-8").splitlines()
+        lines = _env_file().read_text(encoding="utf-8-sig").splitlines()  # BOM-safe
     except OSError:
         return None
     for line in lines:

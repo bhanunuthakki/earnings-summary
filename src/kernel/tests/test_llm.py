@@ -278,3 +278,12 @@ def test_the_eval_candidate_stops_at_the_spend_cap_and_its_cost_is_recorded(
     with pytest.raises(llm.LLMError, match="gemini_not_enabled"):
         lens_cli.recorded(store, "lens")("p", "gemini-4-neon", "ACME")  # only the eval run spends
     store.close()
+
+
+def test_a_byte_order_mark_does_not_hide_the_first_key(
+    monkeypatch: pytest.MonkeyPatch, key_file: Path
+) -> None:
+    """The host's secrets file starts with a UTF-8 BOM and the Gemini key on line one."""
+    monkeypatch.delenv(llm.GEMINI_KEY_VAR, raising=False)
+    key_file.write_bytes(b"\xef\xbb\xbf" + f"GEMINI_API_KEY={FAKE_KEY}\r\nOTHER=1\r\n".encode())
+    assert llm.gemini_key() == FAKE_KEY

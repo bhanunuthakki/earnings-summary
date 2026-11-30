@@ -291,3 +291,59 @@ def test_k7_pages_journal_edits_and_the_dcf_editor(base: str, db: Path) -> None:
     assert _post(f"{base}/j/{entry}", b"action=supersede&value=New", base) == 303
     assert {r["body"]: r["status"] for r in store.journal()} == {"Old": "superseded", "New": "open"}
     store.close()
+
+
+def test_source_pages_render_list_inputs_and_record_cells(db: Path, tmp_path: Path) -> None:
+    """Year-to-date derived facts keep a bare list of inputs, and an insider transaction keeps
+    one record as its cells; both source pages render (a host smoke test found them crashing)."""
+    store = KernelStore.open(db)
+    store.begin()
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 2,
+                "document_id": 1,
+                "kind": "insider_transaction",
+                "locator_json": "{}",
+                "text": "Form 4",
+                "cells_json": json.dumps({"code": "S", "shares": "600", "owner": "A <b>"}),
+            }
+        ],
+    )
+    sec_rows = [{"accn": "0001-26-9", "end": "2026-09-30", "form": "10-Q", "val": 3e9}]
+    for ident, formula, inputs in [
+        (2, "quarter_from_ytd@1", sec_rows),
+        (3, "segment_quarter_from_ytd@1", [{"fact_id": 1}, {"fact_id": 2}]),
+    ]:
+        store.insert_rows(
+            "facts",
+            [
+                {
+                    "id": ident,
+                    "issuer_id": 1,
+                    "metric_key": "fin:revenue",
+                    "period_end": "2026-06-30",
+                    "period_type": "Q2",
+                    "value": 1.0e9,
+                    "unit": "USD",
+                    "kind": "derived",
+                    "status": "admitted",
+                    "formula_id": formula,
+                    "inputs_json": json.dumps(inputs),
+                }
+            ],
+        )
+    store.commit()
+    store.close()
+    html = reader.source(KernelStore.open(db), "f2")
+    assert "quarter_from_ytd@1" in html and "0001-26-9" in html
+    html = reader.source(KernelStore.open(db), "f3")
+    assert "href='/s/f1'" in html and "href='/s/f2'" in html
+    html = reader.source(KernelStore.open(db), "p2")
+    assert "shares" in html and "600" in html and "A &lt;b&gt;" in html
+
+
+def test_cash_rows_have_no_company_link() -> None:
+    assert "href" not in reader.holding_link("CUR:USD")
+    assert "href='/c/ACME'" in reader.holding_link("ACME")
