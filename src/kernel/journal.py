@@ -5,16 +5,20 @@ Superseding keeps the old row and links the new one to it (``ref_id``). ``author
 owner's own words from agent and machine rows (legacy advisor decisions, reconciler entries).
 
 ``import_legacy`` copies the legacy owner rows once, read-only, keyed by ``legacy_ref``
-(owner decision 2026-11-29: run it on the host at K8 cutover, after a backup).
+(owner decision 2026-11-29: run it on the host at K8 cutover, after a backup). The owner's
+sizing intents (target weights, add rungs, covered calls) become ``intent`` rows, and each
+decision checkpoint a ``decision`` row that names the decisions, intents and ledger entries
+it recorded.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import json
+import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
@@ -189,6 +193,8 @@ def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
                 previous = row.get("supersedes_id")
                 if previous:
                     links.append((journal_id, f"{table}:{previous}"))
+        copied |= _copy_intents(store, source, links)
+        copied |= _copy_checkpoints(store, source)
         for journal_id, previous_ref in links:
             target = store.journal_by_legacy_ref(previous_ref)
             if target is not None:
@@ -215,3 +221,116 @@ def _status(table: str, row: Mapping[str, Any]) -> str:
     if table == "owner_profile_facts":
         return "open" if row.get("status") == "affirmed" and row.get("is_latest") else "archived"
     return "open"
+
+
+def _copy_intents(
+    store: KernelStore, source: sqlite3.Connection, links: list[tuple[int, str]]
+) -> dict[str, int]:
+    """Legacy ``position_sizing_intent`` with its withdrawal and supersessions in the detail.
+    A withdrawn intent is archived; a superseded one is superseded, and the newer intent links
+    to it (``ref_id``; ``detail.supersedes`` names every intent it replaced)."""
+    table = "position_sizing_intent"
+    withdrawn = {
+        int(r["sizing_intent_id"]): {k: v for k, v in r.items() if k != "user_id"}
+        for r in legacy_rows(source, "position_sizing_intent_withdrawals")
+    }
+    replaced: dict[int, list[dict[str, Any]]] = {}
+    replaces: dict[int, list[dict[str, Any]]] = {}
+    for r in legacy_rows(source, "position_sizing_intent_supersessions"):
+        kept = {k: v for k, v in r.items() if k != "user_id"}
+        replaced.setdefault(int(r["superseded_intent_id"]), []).append(kept)
+        replaces.setdefault(int(r["superseding_intent_id"]), []).append(kept)
+    copied = 0
+    for row in legacy_rows(source, table):
+        ref, legacy_id = f"{table}:{row['id']}", int(row["id"])
+        if store.journal_by_legacy_ref(ref) is not None:
+            continue
+        older = sorted(f"{table}:{r['superseded_intent_id']}" for r in replaces.get(legacy_id, []))
+        detail = {k: v for k, v in row.items() if k not in {"narrative", "user_id"}} | {
+            "withdrawal": withdrawn.get(legacy_id),
+            "superseded_by": replaced.get(legacy_id, []),
+            "supersedes": older,
+        }
+        status = "superseded" if legacy_id in replaced else "open"
+        journal_id = store.insert_one(
+            "journal",
+            {
+                "issuer_id": store.ensure_issuer(str(row["ticker"])) if row.get("ticker") else None,
+                "kind": "intent",
+                "body": str(row.get("narrative") or "").strip()
+                or f"{row.get('intent_kind')} {row.get('intent_value')}",
+                "created_at": str(row.get("created_at") or ""),
+                "updated_at": row.get("updated_at"),
+                "status": "archived" if legacy_id in withdrawn else status,
+                "author": "owner",
+                "detail_json": json.dumps(detail, sort_keys=True, default=str),
+                "legacy_ref": ref,
+            },
+        )
+        copied += 1
+        if older:
+            links.append((journal_id, older[0]))
+    return {table: copied}
+
+
+_CHECKPOINT_LINKS = (
+    ("owner_decision_checkpoint_decisions", "decision_id", "decisions"),
+    ("owner_decision_checkpoint_sizing_intents", "sizing_intent_id", "position_sizing_intent"),
+    ("owner_decision_checkpoint_ledger_entries", "ledger_entry_id", "thesis_ledger_entries"),
+)
+
+
+def _copy_checkpoints(store: KernelStore, source: sqlite3.Connection) -> dict[str, int]:
+    """Legacy ``owner_decision_checkpoints``: one owner ``decision`` row per checkpoint. Its
+    detail keeps the full payload and the journal rows of the decisions, sizing intents and
+    ledger entries it recorded, so it runs after those are copied (``import_legacy`` does)."""
+    table = "owner_decision_checkpoints"
+    named: dict[int, dict[str, list[str]]] = {}
+    for link, column, target in _CHECKPOINT_LINKS:
+        for r in legacy_rows(source, link):
+            refs = named.setdefault(int(r["checkpoint_id"]), {}).setdefault(target, [])
+            refs.append(f"{target}:{r[column]}")
+    copied = 0
+    for row in legacy_rows(source, table):
+        ref = f"{table}:{row['id']}"
+        if store.journal_by_legacy_ref(ref) is not None:
+            continue
+        loaded: object = json.loads(str(row.get("payload_json") or "{}"))
+        payload = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+        legs = [
+            cast(dict[str, Any], leg)
+            for leg in cast(list[object], payload.get("legs") or [])
+            if isinstance(leg, dict)
+        ]
+        said = "; ".join(
+            f"{leg.get('action')} {leg.get('ticker')}"
+            + (f": {leg['why_now']}" if leg.get("why_now") else "")
+            for leg in legs
+        )
+        tickers = {str(leg["ticker"]) for leg in legs if leg.get("ticker")}
+        refs = named.get(int(row["id"]), {})
+        found = {
+            target: [int(hit["id"]) for r in items if (hit := store.journal_by_legacy_ref(r))]
+            for target, items in refs.items()
+        }
+        detail = {k: v for k, v in row.items() if k not in {"payload_json", "user_id"}} | {
+            "checkpoint": payload,
+            "records": refs,
+            "journal_ids": found,
+        }
+        store.insert_one(
+            "journal",
+            {
+                "issuer_id": store.ensure_issuer(tickers.pop()) if len(tickers) == 1 else None,
+                "kind": "decision",
+                "body": f"Decision checkpoint: {said}" if said else f"({ref} has no legs)",
+                "created_at": str(row.get("created_at") or ""),
+                "updated_at": row.get("confirmed_at"),
+                "status": "open",
+                "author": "owner",
+                "detail_json": json.dumps(detail, sort_keys=True, default=str),
+                "legacy_ref": ref,
+            },
+        )
+        copied += 1
+    return {table: copied}

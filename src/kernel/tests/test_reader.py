@@ -188,13 +188,15 @@ def test_journal_writes_are_same_origin(base: str, db: Path) -> None:
 def test_ask_form_answers_through_the_asker(db: Path, tmp_path: Path) -> None:
     asked: list[tuple[str, str]] = []
 
-    def asker(store: KernelStore, ticker: str, question: str) -> int | None:
+    def asker(store: KernelStore, ticker: str, question: str, follow: int | None) -> int | None:
         asked.append((ticker, question))
         return 7
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
     port = server.server_address[1]
-    server.RequestHandlerClass = reader.make_handler(db, tmp_path, "2026-09-30", port, asker)
+    server.RequestHandlerClass = reader.make_handler(
+        db, tmp_path, "2026-09-30", port, reader.Tools(ask=asker)
+    )
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{port}"

@@ -582,13 +582,20 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "serve":
         from kernel import reader  # imports the shared UI kit only when serving
 
-        def asker(store: KernelStore, ticker: str, question: str) -> int | None:
+        def asker(
+            store: KernelStore, ticker: str, question: str, conversation: int | None
+        ) -> int | None:
             if loop.protected(dt.datetime.now()):
                 raise ValueError("protected LLM window (03:55-05:05 PT)")
             written = _llm_writer(store, purpose="ask")
             try:
                 got = ask.ask(
-                    store, ticker, question, lambda p: written(p, ticker), model=llm.MODEL
+                    store,
+                    ticker,
+                    question,
+                    lambda p: written(p, ticker or "ask"),
+                    model=llm.MODEL,
+                    conversation_id=conversation,
                 )
             except llm.LLMError as error:  # recorded in runs; the page gets the kind only
                 raise ValueError(f"the LLM call failed ({type(error).__name__})") from None
@@ -596,7 +603,29 @@ def _command(argv: list[str] | None) -> int:
                 raise ValueError(got.body)
             return got.conversation_id
 
-        reader.serve(args.db, root=args.root, since=args.since, port=args.port, asker=asker)
+        def sheets(store: KernelStore, ticker: str, share: str | None, pull: bool) -> Any:
+            try:
+                client = dcf_sheets.drive()
+                if pull:
+                    return dcf_sheets.pull(store, ticker, client, on=dt.date.today().isoformat())
+                return dcf_sheets.push(store, ticker, client, share_with=share)
+            except dcf.DcfError:
+                raise
+            except Exception as error:  # a Google API failure: the page gets its kind only
+                raise dcf.DcfError(f"Google Sheets failed ({type(error).__name__})") from None
+
+        def assume(store: KernelStore, ticker: str) -> dict[str, Any]:
+            if loop.protected(dt.datetime.now()):
+                raise ValueError("protected LLM window (03:55-05:05 PT)")
+            return dcf_assume.propose(store, ticker, on=dt.date.today().isoformat())
+
+        tools = reader.Tools(
+            ask=asker,
+            push=lambda s, t, share: cast(dict[str, Any], sheets(s, t, share, False)),
+            pull=lambda s, t: sheets(s, t, None, True),
+            assume=assume,
+        )
+        reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
         return 0
 
     if args.command == "thesis":

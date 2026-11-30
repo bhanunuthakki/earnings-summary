@@ -39,6 +39,36 @@ INSERT INTO decisions VALUES
 INSERT INTO position_entries VALUES
     (1, 'ACME', 'Durable moat', NULL, NULL, 'manual', '2026-03-01', NULL, '2025-01-01');
 INSERT INTO thesis_ledger_entries VALUES (1, 'ACME', 'Raised margin floor', '2026-04-01');
+CREATE TABLE position_sizing_intent (id INTEGER PRIMARY KEY, user_id TEXT, ticker TEXT,
+    intent_kind TEXT, intent_value REAL, narrative TEXT, created_at TEXT, updated_at TEXT);
+CREATE TABLE position_sizing_intent_withdrawals (id INTEGER PRIMARY KEY, user_id TEXT,
+    sizing_intent_id INTEGER, reason TEXT, created_at TEXT);
+CREATE TABLE position_sizing_intent_supersessions (id INTEGER PRIMARY KEY, user_id TEXT,
+    superseded_intent_id INTEGER, superseding_intent_id INTEGER, reason TEXT, created_at TEXT);
+CREATE TABLE owner_decision_checkpoints (id INTEGER PRIMARY KEY, user_id TEXT,
+    source_channel TEXT, source_event_id TEXT, checkpoint_schema_version TEXT,
+    payload_sha256 TEXT, payload_json TEXT, retrospective INTEGER, created_at TEXT,
+    confirmed_at TEXT);
+CREATE TABLE owner_decision_checkpoint_decisions (checkpoint_id INTEGER, leg_id TEXT,
+    leg_ordinal INTEGER, decision_id INTEGER, recorded_at TEXT);
+CREATE TABLE owner_decision_checkpoint_sizing_intents (checkpoint_id INTEGER, leg_id TEXT,
+    leg_ordinal INTEGER, sizing_intent_id INTEGER, recorded_at TEXT);
+CREATE TABLE owner_decision_checkpoint_ledger_entries (checkpoint_id INTEGER,
+    ledger_entry_id INTEGER, recorded_at TEXT);
+INSERT INTO position_sizing_intent VALUES
+    (1, 'u', 'ACME', 'target_weight_pct', 4.0, 'Cap at 4%', '2026-05-01', '2026-05-01'),
+    (2, 'u', 'ACME', 'add_rung', 50.0, 'Add below 50', '2026-05-02', '2026-05-02'),
+    (3, 'u', 'ACME', 'target_weight_pct', 5.0, NULL, '2026-05-03', '2026-05-03'),
+    (4, 'u', 'ACME', 'covered_call_written', 80.0, 'Call at 80', '2026-05-04', '2026-05-04');
+INSERT INTO position_sizing_intent_withdrawals VALUES (1, 'u', 2, 'Price ran', '2026-05-05');
+INSERT INTO position_sizing_intent_supersessions VALUES
+    (1, 'u', 1, 3, 'Raised the cap', '2026-05-03');
+INSERT INTO owner_decision_checkpoints VALUES (1, 'u', 'session', 'e1', 'v1', 'abc',
+    '{"legs": [{"action": "add", "ticker": "ACME", "why_now": "Margin held"}]}', 1,
+    '2026-05-03', '2026-05-03');
+INSERT INTO owner_decision_checkpoint_decisions VALUES (1, 'acme_add', 0, 2, '2026-05-03');
+INSERT INTO owner_decision_checkpoint_sizing_intents VALUES (1, 'acme_add', 0, 3, '2026-05-03');
+INSERT INTO owner_decision_checkpoint_ledger_entries VALUES (1, 1, '2026-05-03');
 """
 
 
@@ -88,6 +118,8 @@ def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
         "position_entries": 1,
         "thesis_ledger_entries": 1,
         "owner_profile_facts": 2,
+        "position_sizing_intent": 4,
+        "owner_decision_checkpoints": 1,
     }
     assert legacy.read_bytes() == before  # read-only source
     rows = {r["legacy_ref"]: r for r in store.journal()}
@@ -109,4 +141,25 @@ def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
     assert rows["owner_profile_facts:1"]["status"] == "archived"
     assert rows["owner_profile_facts:1"]["body"] == "human_capital.max_drawdown: 0.35"
     assert "user_id" not in json.loads(rows["analyst_notes:1"]["detail_json"])
+    cap, rung, raised = (rows[f"position_sizing_intent:{i}"] for i in (1, 2, 3))
+    assert (cap["kind"], cap["status"], cap["author"]) == ("intent", "superseded", "owner")
+    assert (rung["status"], json.loads(rung["detail_json"])["withdrawal"]["reason"]) == (
+        "archived",
+        "Price ran",
+    )
+    raised_detail = json.loads(raised["detail_json"])
+    assert raised["ref_id"] == cap["id"] and raised["body"] == "target_weight_pct 5.0"
+    assert (raised_detail["intent_kind"], raised_detail["intent_value"]) == ("target_weight_pct", 5)
+    assert raised_detail["supersedes"] == ["position_sizing_intent:1"]
+    point = rows["owner_decision_checkpoints:1"]
+    assert (point["kind"], point["author"], point["ticker"]) == ("decision", "owner", "ACME")
+    assert point["body"] == "Decision checkpoint: add ACME: Margin held"
+    point_detail = json.loads(point["detail_json"])
+    assert point_detail["journal_ids"] == {
+        "decisions": [rows["decisions:2"]["id"]],
+        "position_sizing_intent": [raised["id"]],
+        "thesis_ledger_entries": [rows["thesis_ledger_entries:1"]["id"]],
+    }
+    assert point_detail["checkpoint"]["legs"][0]["why_now"] == "Margin held"
+    assert "user_id" not in point_detail and "payload_json" not in point_detail
     assert journal.import_legacy(store, legacy) == dict.fromkeys(copied, 0)

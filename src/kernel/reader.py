@@ -2,8 +2,10 @@
 
 Today lists each portfolio issuer with its case and what changed; Company shows the readout
 with every cite linked, the code verdicts and the journal; ``/s/<f|p|d><id>`` is the one
-source panel; ``/b/<sha>`` serves stored bytes. The only writes are journal actions (POST,
-same origin). Ask runs from the CLI (``kernel ask``); its history is listed here.
+source panel; ``/b/<sha>`` serves stored bytes. Writes are owner actions only (POST, same
+origin, loopback): journal, lists, decision drafts, red-team responses, tenets, the DCF
+editor and its workbook (download, upload, Google Sheets push and pull, rebuild, assumption
+pass), and Ask with follow-up turns. Calls outside the database come in as ``Tools``.
 """
 
 from __future__ import annotations
@@ -14,7 +16,11 @@ import mimetypes
 import os
 import re
 import sqlite3
+import tempfile
 from collections.abc import Callable, Iterable, Sequence
+from dataclasses import dataclass
+from email.parser import BytesParser
+from email.policy import HTTP
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,21 +31,26 @@ from urllib.parse import parse_qs, quote, urlsplit
 from kernel import (
     commitments,
     dcf,
+    dcf_sheets,
+    drafts,
     etf,
     factors,
     facts,
     insiders,
     journal,
+    lenses,
     loop,
     portfolio,
     prebrief,
     review,
     risk,
     roster,
+    tenets,
     thesis,
     valuation,
 )
-from kernel.store import KernelStore
+from kernel.artifacts import GATE_VERSION
+from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
 from ui.controls import controls_css, controls_js
 from ui.tokens import palette_css
 
@@ -100,6 +111,18 @@ pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(
 .rv-what p { margin: 2px 0 0; color: var(--fg-soft); overflow-wrap: anywhere; }
 .rv-head { display: flex; gap: var(--sp-2); align-items: baseline; flex-wrap: wrap; }
 .rv-only .rv-row:not([data-mark='']) { display: none; }
+.rt-act, .dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
+  margin-top: var(--sp-2); }
+.rt-act input, .dcf-tools input { min-width: 0; max-width: 100%; }
+form.inline { flex-wrap: wrap; max-width: 100%; }
+form.draft-fix > * { min-width: 0; width: 100%; box-sizing: border-box; }
+form.add.tenet { grid-template-columns: 1fr 14rem auto; }
+form.add.ask-more { grid-template-columns: 1fr auto; }
+form.draft-fix { display: grid; gap: var(--sp-1); grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: var(--sp-1); }
+form.draft-fix textarea, form.draft-fix button { grid-column: 1 / -1; font: inherit; }
+.arm { display: inline-flex; gap: var(--sp-1); align-items: center; flex-wrap: wrap; }
+.arm[hidden] { display: none; }
 @media (max-width: 720px) {
   .rv-row { grid-template-columns: auto minmax(0, 1fr); }
   .rv-pick { grid-column: 2; }
@@ -108,6 +131,8 @@ pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(
   main { padding: var(--sp-3); }
   form.add { grid-template-columns: 1fr 1fr; }
   form.add textarea, form.add button { grid-column: 1 / -1; }
+  form.add.tenet, form.add.ask-more { grid-template-columns: 1fr; }
+  form.draft-fix { grid-template-columns: 1fr 1fr; }
   .hide-narrow { display: none; }
 }
 """
@@ -412,6 +437,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
         + dropped_html
+        + _section(f"Decision drafts ({len(_draft_groups(store)[0])})", _drafts(store))
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Restatements", restated_html)
@@ -783,17 +809,68 @@ _DECISION_FIELDS = (
 )
 
 
+_INTENT_FIELDS = (("intent_kind", ""), ("intent_value", ""))
+
+
 def _decision(row: sqlite3.Row) -> str:
-    """A decision's structured fields; legacy kept the call there, not in the note."""
-    if row["kind"] != "decision" or not row["detail_json"]:
+    """A decision's or sizing intent's structured fields; legacy kept the call there, not in
+    the note. A decision checkpoint names how many records it made."""
+    fields = {"decision": _DECISION_FIELDS, "intent": _INTENT_FIELDS}.get(str(row["kind"]))
+    if fields is None or not row["detail_json"]:
         return ""
     detail = json.loads(str(row["detail_json"]))
     parts = [
         f"{label}{f'{v:.3g}' if isinstance(v := detail[k], float) else v}"
-        for k, label in _DECISION_FIELDS
+        for k, label in fields
         if detail.get(k) not in (None, "")
     ]
+    made = cast(dict[str, list[object]], detail.get("journal_ids") or {})
+    if "checkpoint" in detail:
+        parts.append(
+            "checkpoint: "
+            + ", ".join(f"{len(v)} {k.replace('_', ' ')}" for k, v in sorted(made.items()))
+        )
     return f"<br><small>{escape(' · '.join(parts))}</small>" if parts else ""
+
+
+def _red_team(row: sqlite3.Row, back: str) -> str:
+    """Legacy forced response on an open red-team item: refute (with a reason), accept or
+    defer (once). Shown in the entry cell, so it stays on a narrow screen."""
+    detail = json.loads(str(row["detail_json"] or "{}"))
+    if row["kind"] != "question" or detail.get("source") != "red_team":
+        return ""
+    said = " · ".join(
+        str(detail[k])
+        for k in ("lens", "severity", "title")
+        if detail.get(k) not in (None, "", "red_team")
+    )
+    head = f"<br><small class='k-label'>red team · {escape(said)}</small>" if said else ""
+    if detail.get("attack"):
+        head += f"<br><small>Attack: {escape(str(detail['attack']))}</small>"
+    if detail.get("response"):
+        note = f": {detail['response_note']}" if detail.get("response_note") else ""
+        return head + f"<br><small>You answered {escape(str(detail['response']) + note)}</small>"
+    if row["status"] != "open":
+        return head
+    hidden = f"<input type='hidden' name='next' value='{escape(back)}'>"
+    act = f"/rt/{row['id']}"
+    defer = (
+        "<span class='k-label'>deferred once: refute or accept now</span>"
+        if detail.get("defer_count", 0) >= 1
+        else f"<form class='inline' method='post' action='{act}'>{hidden}"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='defer'>Defer</button></form>"
+    )
+    return (
+        head
+        + "<div class='rt-act'>"
+        + f"<form class='inline' method='post' action='{act}'>{hidden}"
+        "<input name='note' required placeholder='Your reason' aria-label='Reason to refute'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='refute'>Refute</button></form>"
+        f"<form class='inline' method='post' action='{act}'>{hidden}"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='accept'>Accept</button></form>"
+        + defer
+        + "</div>"
+    )
 
 
 def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
@@ -814,7 +891,8 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
         )
         out.append(
             f"<tr><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
-            f"<td>{escape(str(row['body']))}{_decision(row)}<br><small class='k-label'>{escape(str(row['author']))} · "
+            f"<td>{escape(str(row['body']))}{_decision(row)}{_red_team(row, back)}"
+            f"<br><small class='k-label'>{escape(str(row['author']))} · "
             f"{escape(str(row['created_at'])[:10])} · {escape(str(row['status']))}</small></td>"
             f"<td class='hide-narrow'>{actions}</td></tr>"
         )
@@ -860,8 +938,210 @@ def journal_page(store: KernelStore) -> str:
     return _page(
         "Journal",
         _mast("Journal", f"{len(rows)} entries")
+        + _section("Tenets", _tenets(store))
         + _section("Add", _journal_form(None, "/j"))
         + _journal_list(rows, "/j"),
+    )
+
+
+def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
+    """A form that asks again in the page before it posts (browser dialogs are not shown in
+    every browser). The first press shows ``warning``; the second press posts."""
+    return (
+        f"<form class='inline' method='post' action='{escape(action)}' onsubmit=\"if "
+        "(this.dataset.armed) return true; this.dataset.armed = '1'; "
+        "this.querySelector('.arm').hidden = false; return false;\">"
+        f"{hidden}<button class='k-btn k-btn-quiet k-btn-sm'>{escape(button)}</button>"
+        f"<span class='arm k-label' role='alert' hidden>{escape(warning)} Press "
+        f"{escape(button)} again to confirm. <button type='button' class='k-chip k-chip-btn' "
+        'onclick="delete this.form.dataset.armed; this.parentElement.hidden = true;">'
+        "Cancel</button></span></form>"
+    )
+
+
+def _draft_groups(store: KernelStore) -> tuple[list[list[sqlite3.Row]], int]:
+    """Waiting kernel drafts by tracker fill group (a draft with no group stands alone), and
+    how many drafts copied from legacy wait on ``/review`` instead."""
+    groups: dict[str, list[sqlite3.Row]] = {}
+    legacy = 0
+    for row in sorted(drafts.pending(store), key=lambda r: int(r["id"])):
+        if row["legacy_ref"] is not None:
+            legacy += 1
+            continue
+        group = json.loads(str(row["detail_json"] or "{}")).get("group")
+        groups.setdefault(str(group or f"draft:{row['id']}"), []).append(row)
+    return list(groups.values()), legacy
+
+
+def _drafts(store: KernelStore) -> str:
+    """Legacy decision-draft actions: confirm a fill group as one decision, correct it, or
+    dismiss it. Only confirm and correct make a decision."""
+    groups, legacy = _draft_groups(store)
+    hidden = "<input type='hidden' name='next' value='/'>"
+    rows: list[str] = []
+    for group in groups:
+        first = group[0]
+        detail = json.loads(str(first["detail_json"] or "{}"))
+        amounts = [
+            float(d["amount_usd"])
+            for d in (json.loads(str(r["detail_json"] or "{}")) for r in group)
+            if d.get("amount_usd") is not None
+        ]
+        amount = f"${sum(amounts):,.0f}" if amounts else ""
+        asks = cast(list[object], detail.get("ambiguity") or [])
+        notes = " · ".join(
+            x
+            for x in (
+                f"{len(group)} fills" if len(group) > 1 else "",
+                f"from {detail.get('source')}" if detail.get("source") else "",
+                "unclear: " + "; ".join(map(str, asks)) if asks else "",
+            )
+            if x
+        )
+        act = f"/draft/{first['id']}"
+        actions = "".join(
+            f"<option{' selected' if a == detail.get('action') else ''}>{a}</option>"
+            for a in drafts.ACTIONS
+        )
+        correct = (
+            f"<details><summary class='k-label'>correct</summary><form class='draft-fix' "
+            f"method='post' action='{act}/correct'>{hidden}"
+            + _field("ticker", "Ticker", detail.get("ticker") or first["ticker"])
+            + f"<select name='action' aria-label='Action'>{actions}</select>"
+            + _field("amount_usd", "Amount USD", sum(amounts) if amounts else None)
+            + _field("amount_pct", "Amount % of book", detail.get("amount_pct"))
+            + "<textarea name='rationale' aria-label='Rationale' placeholder='Rationale'>"
+            + escape(str(detail.get("rationale") or ""))
+            + "</textarea><button class='k-btn k-btn-quiet k-btn-sm'>Save the corrected "
+            "decision</button></form></details>"
+        )
+        rows.append(
+            f"<tr><td class='mono'>{escape(str(detail.get('ticker') or first['ticker'] or '—'))}</td>"
+            f"<td>{escape(str(detail.get('action') or '—'))} <span class='num mono'>{amount}</span></td>"
+            f"<td>{escape(str(first['body']))}<br><small class='k-label'>"
+            f"{escape(str(detail.get('made_at') or str(first['created_at'])[:10]))}"
+            f"{' · ' + escape(notes) if notes else ''}</small>"
+            f"<div class='rt-act'><form class='inline' method='post' action='{act}/confirm'>{hidden}"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Confirm</button></form>"
+            + _armed(
+                f"{act}/dismiss",
+                "Dismiss",
+                "It is archived and makes no decision.",
+                hidden,
+            )
+            + f"</div>{correct}</td></tr>"
+        )
+    waiting = (
+        f"<p class='k-label'>{legacy} drafts copied from legacy wait on "
+        "<a href='/review'>Review</a>.</p>"
+        if legacy
+        else ""
+    )
+    shown = (
+        _table(["Ticker", "Call", "Draft"], rows) if rows else _empty("No decision draft waits.")
+    )
+    return shown + waiting
+
+
+def _field(name: str, label: str, value: object) -> str:
+    shown = "" if value is None else str(value)
+    return (
+        f"<input name='{name}' aria-label='{escape(label)}' placeholder='{escape(label)}' "
+        f"value='{escape(shown)}'>"
+    )
+
+
+def draft_action(store: KernelStore, draft_id: int, action: str, form: dict[str, str]) -> int:
+    """Confirm, correct or dismiss the fill group whose first draft is ``draft_id``."""
+    group = next((g for g in _draft_groups(store)[0] if int(g[0]["id"]) == draft_id), None)
+    if group is None:
+        raise ValueError(f"no draft awaiting confirmation with id {draft_id}")
+    ids = [int(r["id"]) for r in group]
+    if action == "dismiss":
+        store.begin()
+        for one in ids:
+            drafts.dismiss(store, one)
+        store.commit()
+        return draft_id
+    changes: dict[str, Any] = {}
+    if action == "correct":
+        detail = json.loads(str(group[0]["detail_json"] or "{}"))
+        if len(ids) > 1:
+            totals = [json.loads(str(r["detail_json"] or "{}")).get("amount_usd") for r in group]
+            detail["amount_usd"] = sum(float(t) for t in totals if t is not None)
+        for key in drafts.FIELDS:
+            if key not in form:
+                continue
+            text = form[key].strip()
+            value: object = text or None
+            if key in {"amount_usd", "amount_pct"} and text:
+                try:
+                    value = float(text.replace(",", "").lstrip("$"))
+                except ValueError:
+                    raise ValueError(f"{key} must be a number") from None
+            if key == "ticker" and text:
+                value = text.upper()
+            old = detail.get(key)  # a ticker shown from the row but not in the draft is new
+            if value != old and not (isinstance(old, (int, float)) and value == float(old)):
+                changes[key] = value
+    elif action != "confirm":
+        raise ValueError(f"unknown draft action {action!r}")
+    return drafts.confirm(store, ids[0], changes or None, siblings=ids[1:])
+
+
+def _tenets(store: KernelStore) -> str:
+    """Legacy Worldview: add a tenet, approve or reject a distilled one, revert a current one."""
+    back = "<input type='hidden' name='next' value='/j'>"
+
+    def card(row: sqlite3.Row, controls: str) -> str:
+        detail = json.loads(str(row["detail_json"] or "{}"))
+        sources = cast(list[object], detail.get("sources") or [])
+        meta = f"{detail.get('scope')} · {'you' if row['author'] == 'owner' else 'distilled'}"
+        meta += f" · from {len(sources)} notes" if sources else ""
+        return (
+            f"<tr><td>{escape(str(row['body']))}<br><small class='k-label'>{escape(meta)} · "
+            f"{escape(str(row['created_at'])[:10])}</small></td><td>{controls}</td></tr>"
+        )
+
+    proposed = [
+        card(
+            r,
+            f"<form class='inline' method='post' action='/tenet/{r['id']}/approve'>{back}"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Approve</button></form>"
+            + _armed(f"/tenet/{r['id']}/reject", "Reject", "It is retired, not adopted.", back),
+        )
+        for r in tenets.rows(store, "proposed")
+    ]
+    current = [
+        card(
+            r,
+            _armed(
+                f"/tenet/{r['id']}/revert",
+                "Revert",
+                "The tenet it replaced is current again; with none, it is retired.",
+                back,
+            ),
+        )
+        for r in tenets.rows(store, "current")
+    ]
+    add = (
+        "<form class='add tenet' method='post' action='/tenet'>"
+        "<textarea name='body' required aria-label='Tenet' placeholder='A belief about how you "
+        "invest'></textarea><input name='scope' aria-label='Topic' placeholder='Topic (optional; "
+        f"reuse one to revise)'>{back}<button class='k-btn k-btn-quiet'>Add tenet</button></form>"
+    )
+    return (
+        "<p class='k-label'>Current tenets go into Ask and the lenses as soft priors, never "
+        "as rules.</p>"
+        + (
+            _section("Proposed: approve to adopt", _table(["Tenet", ""], proposed))
+            if proposed
+            else ""
+        )
+        + _section(
+            "Current", _table(["Tenet", ""], current) if current else _empty("No current tenet.")
+        )
+        + add
     )
 
 
@@ -991,6 +1271,161 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         + implied
         + shown
         + editor
+        + _dcf_tools(store, ticker, row, str(detail.get("engine")))
+    )
+
+
+def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -> str:
+    """Legacy's workbook actions: download, upload an edited copy, push to and pull from the
+    Google Sheet, rebuild after a print and the assumption pass (both shown for review)."""
+    base = f"/dcf/{quote(ticker)}"
+    download = (
+        f"<a class='k-btn k-btn-quiet k-btn-sm' href='{base}/workbook' download>"
+        "Download workbook</a>"
+    )
+    if engine == "legacy_value":
+        return (
+            f"<div class='dcf-tools'>{download}<span class='k-label'>A carried legacy value: "
+            "no model to edit, upload or rebuild.</span></div>"
+        )
+    upload = (
+        f"<form class='inline' method='post' action='{base}/import' enctype='multipart/form-data'>"
+        "<input type='file' name='workbook' accept='.xlsx' required aria-label='Edited workbook'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Upload and revalue</button></form>"
+    )
+    sheet = dcf_sheets.sheet_id(store, ticker)
+    if sheet:
+        url = f"https://docs.google.com/spreadsheets/d/{quote(sheet)}/edit"
+        sheets = (
+            f"<a class='k-btn k-btn-quiet k-btn-sm' href='{escape(url)}' target='_blank' "
+            "rel='noopener noreferrer'>Open the Sheet</a>"
+            f"<form class='inline' method='post' action='{base}/pull'>"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
+            + _armed(
+                f"{base}/push",
+                "Push to the Sheet",
+                f"This replaces the Sheet with run s{row['id']}; edits made in the Sheet since "
+                "the last pull are lost.",
+            )
+        )
+    else:
+        sheets = (
+            f"<form class='inline' method='post' action='{base}/push'>"
+            "<input name='share_with' type='email' placeholder='Share with (optional)' "
+            "aria-label='Google account to share the new Sheet with'>"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>Create the Google Sheet</button></form>"
+        )
+    fcff = (
+        f"<form class='inline' method='post' action='{base}/rebuild'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='preview'>"
+        "Rebuild from the latest print</button></form>"
+        f"<form class='inline' method='post' action='{base}/assume'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (about a minute)"
+        "</button></form>"
+        if engine == "fcff"
+        else ""
+    )
+    return (
+        f"<div class='dcf-tools'>{download}{upload}</div><div class='dcf-tools'>{sheets}</div>"
+        + (f"<div class='dcf-tools'>{fcff}</div>" if fcff else "")
+        + "<p class='k-label'>Rebuild and the assumption pass show a preview; nothing is saved "
+        "until you press Save.</p>"
+    )
+
+
+def _ratio(value: object) -> str:
+    return f"{value * 100:+.1f}%" if isinstance(value, (int, float)) else "—"
+
+
+def _source_lines(source: dict[str, Any]) -> str:
+    refreshed = cast(dict[str, object], source.get("refreshed") or {})
+    kept = cast(list[str], source.get("kept") or [])
+    lines = [
+        f"From the {source.get('facts_period_end')} reported facts; "
+        f"assumptions set {source.get('inputs_as_of')} are kept.",
+        "Refreshed: " + (", ".join(f"{k} {v}" for k, v in refreshed.items()) or "nothing") + ".",
+        f"Kept: {', '.join(kept) or 'nothing'}.",
+    ]
+    return "<div class='prose'>" + "".join(f"<p>{_cites(x)}</p>" for x in lines) + "</div>"
+
+
+def rebuild_page(ticker: str, preview: dict[str, Any]) -> str:
+    """``dcf rebuild`` as a preview with a Save button (the full refresh after a print)."""
+    source = cast(dict[str, Any], preview.get("source") or {})
+    check = cast(list[dict[str, Any]], source.get("consensus_check") or [])
+    checked = (
+        _section(
+            "Model revenue against consensus (compared, never forced)",
+            _table(
+                ["Forecast year", "Consensus", "Model over consensus"],
+                [
+                    f"<tr><td class='num'>{c.get('year')}</td><td>{_cites(str(c.get('consensus')))}</td>"
+                    f"<td class='num'>{_ratio(c.get('model_over_consensus'))}</td></tr>"
+                    for c in check
+                ],
+            ),
+        )
+        if check
+        else ""
+    )
+    save = (
+        f"<form method='post' action='/dcf/{quote(ticker)}/rebuild'>"
+        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button> "
+        f"<a class='k-btn k-btn-quiet' href='/c/{quote(ticker)}'>Back</a></form>"
+    )
+    scen = cast(dict[str, Any], preview.get("scenarios") or {})
+    return _page(
+        f"{ticker} DCF rebuild",
+        _mast(f"{ticker} DCF rebuild", "Preview (not saved)")
+        + _source_lines(source)
+        + _table(["Scenario", "Per share"], _scenario_rows(scen))
+        + checked
+        + save,
+    )
+
+
+def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> str:
+    """The assumption pass for review: proposed edits next to the model's, refused fields,
+    and the editor filled with the proposal. Nothing is saved until the owner saves."""
+    row = dcf.latest(store, ticker)
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}") if row else {})
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    changes = cast(dict[str, str], proposal.get("changes") or {})
+    anchors = cast(dict[str, object], proposal.get("anchors") or {})
+    refused = cast(dict[str, object], proposal.get("refused") or {})
+    valued = cast(dict[str, object], proposal.get("preview") or {})
+    rows = [
+        f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
+        f"<td class='num'>{escape(v)}</td><td>{escape(str(anchors.get(k, '')))}</td></tr>"
+        for k, v in sorted(changes.items())
+    ]
+    values = [
+        f"<tr><td>{escape(k)}</td><td class='num'>"
+        f"{_number(v, 'per_share') if isinstance(v, (int, float)) else escape(str(v))}</td></tr>"
+        for k, v in valued.items()
+    ]
+    return _page(
+        f"{ticker} DCF assumptions",
+        _mast(f"{ticker} DCF assumptions", "Proposal (not saved)")
+        + f"<p class='k-label'>{escape(str(proposal.get('label') or ''))} · from "
+        f"{_cites(str(proposal.get('from_run') or ''))} · {escape(str(proposal.get('model') or ''))}</p>"
+        + (
+            _table(["Input", "Model", "Proposed", "Anchor"], rows)
+            if rows
+            else _empty("The pass proposes no change.")
+        )
+        + (
+            f"<p class='k-label'>Refused (out of range, never clipped): "
+            f"{escape(', '.join(f'{k} {v}' for k, v in sorted(refused.items())))}</p>"
+            if refused
+            else ""
+        )
+        + (
+            _section("Value with the proposal", _table(["Scenario", "Per share"], values))
+            if values
+            else ""
+        )
+        + _editor(ticker, inputs | changes, open_=True),
     )
 
 
@@ -1357,14 +1792,26 @@ def _journal_form(ticker: str | None, back: str) -> str:
     )
 
 
-# Answers one question and returns its conversation id; __main__ wires the LLM writer.
-Asker = Callable[[KernelStore, str, str], int | None]
+# Answers one question (ticker, question, follow-up conversation id or None) and returns its
+# conversation id; __main__ wires the LLM writer. A follow-up keeps the conversation's scope.
+Asker = Callable[[KernelStore, str, str, int | None], int | None]
+
+
+@dataclass(frozen=True)
+class Tools:
+    """Calls the reader makes outside its database, wired by ``kernel serve``; tests pass
+    fakes. A control whose tool is missing refuses with a reason."""
+
+    ask: Asker | None = None
+    push: Callable[[KernelStore, str, str | None], dict[str, Any]] | None = None  # Sheets
+    pull: Callable[[KernelStore, str], object] | None = None
+    assume: Callable[[KernelStore, str], dict[str, Any]] | None = None  # one LLM call
 
 
 def _ask_form(ticker: str | None) -> str:
     return (
         "<form class='add' method='post' action='/a'>"
-        f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' required aria-label='Ticker'>"
+        f"<input name='ticker' placeholder='Ticker or PORTFOLIO' value='{escape(ticker or '')}' required aria-label='Ticker or PORTFOLIO'>"
         "<textarea name='question' required placeholder='Question' aria-label='Question'></textarea>"
         "<button class='k-btn k-btn-primary'>Ask (about a minute)</button></form>"
     )
@@ -1383,12 +1830,28 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
     messages = store.messages(conversation_id)
     if not messages:
         raise NotFoundError(str(conversation_id))
+    scope = next(
+        (str(c["scope"] or "") for c in store.conversations() if c["id"] == conversation_id), ""
+    )
     body = "".join(
         f"<div class='k-well'><p class='k-label'>{escape(str(m['role']))}</p>"
         f"<div class='prose'>{markdown(str(m['body']))}</div></div>"
         for m in messages
     )
-    return _page("Ask", _mast(f"Conversation {conversation_id}", "Ask") + body)
+    more = (
+        "<form class='add ask-more' method='post' action='/a'>"
+        f"<input type='hidden' name='conversation' value='{conversation_id}'>"
+        "<textarea name='question' required placeholder='Follow-up question' "
+        "aria-label='Follow-up question'></textarea>"
+        "<button class='k-btn k-btn-primary'>Ask a follow-up (about a minute)</button></form>"
+    )
+    meta = f"Ask · {scope}" if scope else "Ask"
+    return _page(
+        "Ask",
+        _mast(f"Conversation {conversation_id}", meta)
+        + body
+        + _section(f"Follow up ({scope or 'same scope'})", more),
+    )
 
 
 # --- review: keep or discard legacy data before cutover (review.py) -------------------------
@@ -1591,10 +2054,115 @@ def review_mark(store: KernelStore, form: dict[str, str]) -> dict[str, Any]:
 # --- server ----------------------------------------------------------------------------------
 
 
+_FORM_LIMIT = 64_000
+_UPLOAD_LIMIT = 25_000_000  # an edited workbook
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+
+def _multipart(
+    content_type: str, raw: bytes
+) -> tuple[dict[str, str], dict[str, tuple[str, bytes]]]:
+    """A ``multipart/form-data`` body: its text fields, and its files as (name, bytes)."""
+    head = f"Content-Type: {content_type}\r\n\r\n".encode()
+    message = BytesParser(policy=HTTP).parsebytes(head + raw)
+    if not message.is_multipart():
+        raise ValueError("not a multipart form")
+    form: dict[str, str] = {}
+    files: dict[str, tuple[str, bytes]] = {}
+    for part in message.iter_parts():
+        name = str(part.get_param("name", header="content-disposition") or "")
+        payload = part.get_payload(decode=True)
+        data = payload if isinstance(payload, bytes) else b""
+        filename = part.get_filename()
+        if filename is not None:
+            files[name] = (filename, data)
+        elif name:
+            form[name] = data.decode("utf-8", "replace")
+    return form, files
+
+
+def workbook(store: KernelStore, ticker: str) -> tuple[str, bytes]:
+    """The latest run's live workbook as (file name, bytes); nothing is stored."""
+    row = dcf.latest(store, ticker)
+    if row is None:
+        raise NotFoundError(f"no DCF for {ticker}")
+    name = f"{ticker}_dcf_s{row['id']}_{row['observed_on']}.xlsx"
+    with tempfile.TemporaryDirectory() as tmp:
+        return name, dcf.export_sheet(row, Path(tmp) / name).read_bytes()
+
+
+def import_workbook(store: KernelStore, ticker: str, filename: str, data: bytes) -> object:
+    """Save an uploaded workbook's Inputs as a new run, once its header names ``ticker``."""
+    from openpyxl import load_workbook
+
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:80] or "upload.xlsx"
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / safe
+        path.write_bytes(data)
+        try:
+            book = load_workbook(path, read_only=True)
+            header = str(book["Inputs"].cell(1, 3).value or "")
+            book.close()
+        except Exception as error:  # not an xlsx, or no Inputs sheet
+            raise ValueError(f"not a kernel DCF workbook ({type(error).__name__})") from None
+        if header.split(" ", 1)[0] != ticker:
+            raise ValueError(
+                f"this workbook is for {header.split(' ', 1)[0] or 'no ticker'}, not {ticker}"
+            )
+        row = dcf.import_sheet(store, ticker, path, on=dt.date.today().isoformat())
+    store.commit()
+    return row
+
+
+PRIVATE_ORIGIN_ENV = "EARNINGS_SUMMARY_PRIVATE_BASE_URL"
+
+
+def private_origin(raw: str | None = None) -> str | None:
+    """The one extra origin allowed to write: the host's private HTTPS name (a Tailscale serve
+    proxy to this loopback port), set outside the repository. Only a bare ``scheme://host[:port]``
+    counts; a path, query, user or another scheme is ignored, never widened."""
+    value = (os.environ.get(PRIVATE_ORIGIN_ENV, "") if raw is None else raw).strip().rstrip("/")
+    try:
+        parts = urlsplit(value)
+        port = parts.port
+    except ValueError:
+        return None
+    if (
+        parts.scheme not in {"http", "https"}
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.path
+        or parts.query
+        or parts.fragment
+    ):
+        return None
+    host = parts.hostname.lower()
+    return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
+
+
+def health(db: Path) -> tuple[int, dict[str, object]]:
+    """``/healthz``: whether the database opens at this code's schema (no data is read)."""
+    out: dict[str, object] = {"service": "kernel-reader", "schema": SCHEMA_VERSION}
+    out["gate"] = GATE_VERSION
+    try:
+        KernelStore.open(db).close()
+    except (OSError, sqlite3.Error, SchemaVersionError) as error:
+        return HTTPStatus.SERVICE_UNAVAILABLE, out | {
+            "db": "unavailable",
+            "reason": type(error).__name__,
+        }
+    return HTTPStatus.OK, out | {"db": "ok", "status": "ok"}
+
+
 def make_handler(
-    db: Path, root: Path, since: str, port: int, asker: Asker | None = None
+    db: Path, root: Path, since: str, port: int, tools: Tools | None = None
 ) -> type[BaseHTTPRequestHandler]:
     origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    extra_origin = private_origin()
+    if extra_origin:
+        origins.add(extra_origin)
+    kit = tools or Tools()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "kernel-reader"
@@ -1657,8 +2225,25 @@ def make_handler(
                 self._with_store(lambda s: ask_history(s, cid))
             elif parts[0] == "b" and len(parts) == 2 and _SHA.fullmatch(parts[1]):
                 self._bytes(parts[1])
+            elif len(parts) == 3 and parts[0] == "dcf" and parts[2] == "workbook":
+                self._workbook(parts[1].upper())
+            elif path == "/healthz":
+                status, said = health(db)
+                self._send(status, json.dumps(said).encode(), "application/json")
             else:
                 self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+        def _workbook(self, ticker: str) -> None:
+            store = KernelStore.open(db)
+            try:
+                name, data = workbook(store, ticker)
+            except NotFoundError as missing:
+                self._send(HTTPStatus.NOT_FOUND, str(missing).encode(), "text/plain")
+                return
+            finally:
+                store.close()
+            disposition = f'attachment; filename="{name}"'
+            self._send(HTTPStatus.OK, data, _XLSX, {"Content-Disposition": disposition})
 
         def _bytes(self, sha: str) -> None:
             store = KernelStore.open(db)
@@ -1682,8 +2267,22 @@ def make_handler(
             ) == "cross-site":
                 self._send(HTTPStatus.FORBIDDEN, b"cross-origin write refused", "text/plain")
                 return
-            length = min(int(self.headers.get("Content-Length") or 0), 64_000)
-            form = {k: v[0] for k, v in parse_qs(self.rfile.read(length).decode()).items()}
+            content_type = self.headers.get("Content-Type") or ""
+            upload = content_type.startswith("multipart/form-data")
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > (_UPLOAD_LIMIT if upload else _FORM_LIMIT):
+                self._send(HTTPStatus.REQUEST_ENTITY_TOO_LARGE, b"too large", "text/plain")
+                return
+            raw = self.rfile.read(length)
+            files: dict[str, tuple[str, bytes]] = {}
+            try:
+                if upload:
+                    form, files = _multipart(content_type, raw)
+                else:
+                    form = {k: v[0] for k, v in parse_qs(raw.decode()).items()}
+            except (ValueError, UnicodeDecodeError):
+                self._send(HTTPStatus.BAD_REQUEST, b"unreadable form", "text/plain")
+                return
             back = form.get("next", "/")
             if not back.startswith("/") or back.startswith("//"):
                 back = "/"
@@ -1721,13 +2320,40 @@ def make_handler(
                     )
                     store.commit()
                 elif path == ["a"]:
-                    if asker is None:
+                    if kit.ask is None:
                         raise ValueError("Ask is not available: the reader runs without a writer")
                     question = form.get("question", "").strip()
                     if not question:
                         raise ValueError("empty question")
-                    cid = asker(store, form.get("ticker", "").strip().upper(), question)
+                    given = form.get("conversation", "")
+                    follow = int(given) if given.isdigit() else None
+                    if follow is not None and not store.messages(follow):
+                        raise ValueError(f"no conversation {follow}")
+                    ticker = form.get("ticker", "").strip().upper()
+                    if follow is None and not ticker:
+                        raise ValueError("name a ticker or PORTFOLIO")
+                    cid = kit.ask(store, ticker, question, follow)
                     back = f"/a/{cid}" if cid is not None else "/a"
+                elif len(path) == 3 and path[0] == "draft" and path[1].isdigit():
+                    draft_action(store, int(path[1]), path[2], form)
+                elif len(path) == 2 and path[0] == "rt" and path[1].isdigit():
+                    lenses.respond(
+                        store, int(path[1]), form.get("action", ""), form.get("note") or None
+                    )
+                elif path == ["tenet"]:
+                    tenets.add(store, form.get("body", "").strip(), form.get("scope") or None)
+                elif len(path) == 3 and path[0] == "tenet" and path[1].isdigit():
+                    act = {"approve": tenets.approve, "reject": tenets.reject}
+                    act["revert"] = tenets.revert
+                    if path[2] not in act:
+                        raise ValueError(f"unknown tenet action {path[2]!r}")
+                    act[path[2]](store, int(path[1]))
+                elif len(path) == 3 and path[0] == "dcf":
+                    page = self._dcf_tool(store, path[1].upper(), path[2], form, files)
+                    if page is not None:
+                        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+                        return
+                    back = f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "dcf":
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
                     base = dcf.latest(store, path[1].upper())
@@ -1770,23 +2396,67 @@ def make_handler(
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return
             except ValueError as refused:
-                self._send(
-                    HTTPStatus.BAD_REQUEST, str(refused).encode(), "text/plain; charset=utf-8"
+                if store.in_transaction:
+                    store.rollback()
+                page = _page(
+                    "Refused",
+                    _mast("Not done", "Refused")
+                    + f"<p>{escape(str(refused))}</p><p><a href='{escape(back)}'>Back</a></p>",
                 )
+                self._send(HTTPStatus.BAD_REQUEST, page.encode(), "text/html; charset=utf-8")
                 return
             finally:
                 store.close()
             self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": back})
 
+        def _dcf_tool(
+            self,
+            store: KernelStore,
+            ticker: str,
+            verb: str,
+            form: dict[str, str],
+            files: dict[str, tuple[str, bytes]],
+        ) -> str | None:
+            """One workbook action; a page to show (rebuild preview, the assumption pass) or
+            None to go back to the company page."""
+            day = dt.date.today().isoformat()
+            if verb == "import":
+                if "workbook" not in files or not files["workbook"][1]:
+                    raise ValueError("choose the edited workbook first")
+                import_workbook(store, ticker, *files["workbook"])
+            elif verb == "push":
+                if kit.push is None:
+                    raise ValueError("Google Sheets is not wired in this reader")
+                kit.push(store, ticker, form.get("share_with", "").strip() or None)
+            elif verb == "pull":
+                if kit.pull is None:
+                    raise ValueError("Google Sheets is not wired in this reader")
+                kit.pull(store, ticker)
+                store.commit()
+            elif verb == "rebuild":
+                saving = form.get("action") == "save"
+                done = dcf.rebuild(store, ticker, on=day, preview=not saving)
+                if isinstance(done, dict):
+                    return rebuild_page(ticker, done)
+                store.commit()
+            elif verb == "assume":
+                if kit.assume is None:
+                    raise ValueError("the assumption pass needs the LLM writer (kernel serve)")
+                proposal = kit.assume(store, ticker)
+                return assume_page(store, ticker, proposal)
+            else:
+                raise ValueError(f"unknown DCF action {verb!r}")
+            return None
+
     return Handler
 
 
 def serve(
-    db: Path, *, root: Path, since: str, port: int = PORT, asker: Asker | None = None
+    db: Path, *, root: Path, since: str, port: int = PORT, tools: Tools | None = None
 ) -> None:
     """Serve on loopback only until interrupted."""
     KernelStore.open(db).close()  # refuse early on a wrong schema version
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port, asker))
+    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port, tools))
     print(f"kernel reader on http://127.0.0.1:{port}/", flush=True)
     try:
         server.serve_forever()
