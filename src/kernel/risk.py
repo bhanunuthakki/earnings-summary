@@ -2013,15 +2013,16 @@ def catalyst(store: KernelStore, ticker: str, on: str) -> tuple[int, str] | None
 
 
 def targets(store: KernelStore) -> dict[str, float]:
-    """Open owner sizing intents with a target weight (journal ``intent`` rows whose detail
-    carries ``target_weight_pct``), in percent."""
+    """Open owner target weights in percent: journal ``intent`` rows whose detail has
+    ``intent_kind`` ``target_weight_pct`` (``journal.intent`` and the copied legacy intents,
+    both percent); the newest open one per ticker wins."""
     out: dict[str, float] = {}
     for row in reversed(store.journal(status="open")):
         raw: object = json.loads((row["kind"] == "intent" and row["detail_json"]) or "{}")
         detail = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
-        value = _num(detail.get("target_weight_pct"))
-        if value is not None and row["ticker"]:
-            out[str(row["ticker"])] = value * 100 if value <= 1 else value
+        value = _num(detail.get("intent_value"))
+        if detail.get("intent_kind") == "target_weight_pct" and value is not None and row["ticker"]:
+            out[str(row["ticker"])] = value
     return out
 
 

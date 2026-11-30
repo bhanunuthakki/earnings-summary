@@ -540,7 +540,17 @@ class KernelStore:
                 tuple(row[key] for key in keys),
             )
 
-    def document_has_content(self, document_id: int) -> bool:
+    def fact_count(self, document_id: int, extractor: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) FROM facts WHERE document_id = ? AND extractor = ?",
+            (document_id, extractor),
+        ).fetchone()
+        return int(row[0])
+
+    def document_has_content(self, document_id: int, extractor: str | None = None) -> bool:
+        """Any fact or passage of the document; with ``extractor``, a fact that one made."""
+        if extractor is not None:
+            return self.fact_count(document_id, extractor) > 0
         row = self.conn.execute(
             "SELECT EXISTS (SELECT 1 FROM facts WHERE document_id = ?) "
             "OR EXISTS (SELECT 1 FROM passages WHERE document_id = ?)",

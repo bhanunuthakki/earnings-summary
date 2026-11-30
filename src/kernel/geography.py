@@ -3,12 +3,14 @@
 Legacy ``allocation.exposure`` read segment tables filled from a paid segmentation feed and
 10-K table extraction. The kernel keeps each issuer's latest 10-K or 20-F
 (``acquire.sec_reports``). EDGAR publishes that filing's XBRL instance beside it
-(``<primary>_htm.xml``, every inline document of the filing in one file), so ``sync`` keeps
-those bytes as a document and adds one reported fact per revenue figure on an area
-(metric ``seg:revenue``, ``dims_json`` ``{"geography": label}``). The axis is the geographic
-one (``srt:StatementGeographicalAxis``, ``ifrs-full:GeographicalAreasAxis``); a filer that
+(``<primary>_htm.xml``, every inline document of the filing in one file), the same document
+``acquire.sec_instances`` keeps for segment history. ``extract.document`` reads it with
+``segments.instance`` and adds one reported fact per annual revenue figure on an area
+(metric ``seg:revenue``, ``dims_json`` ``{"geography": segments.label}``); ``sync`` keeps
+the newest annual instance when the loop has not. The axis is the geographic one
+(``srt:StatementGeographicalAxis``, ``ifrs-full:GeographicalAreasAxis``); a filer that
 reports revenue by country segments instead (every member an area or "Other ...") is read
-from its segment axis, as legacy read "Brazil Segment".
+from its segment axis (legacy's "Brazil Segment" is "Brazil").
 
 ``mix`` reads the facts back through the shared resolver (``facts.resolve``). Areas often
 nest (US, Non-US and the Netherlands inside Non-US): the mix is the largest set of members
@@ -21,30 +23,21 @@ from __future__ import annotations
 import datetime as dt
 import itertools
 import json
-import re
 from collections.abc import Sequence
 from typing import Any
 
-from kernel import acquire, facts
+from kernel import acquire, facts, segments
 from kernel.store import KernelStore
 
 METRIC = "seg:revenue"
-EXTRACTOR, VERSION = "kernel.geography", "1"
-KIND = "sec_xbrl_instance"
-GEO_AXES = frozenset({"StatementGeographicalAxis", "GeographicalAreasAxis"})
-SEGMENT_AXES = frozenset({"StatementBusinessSegmentsAxis", "SegmentsAxis"})
+EXTRACTOR, VERSION = "kernel.geography", "2"
+METRIC_ROW = {"key": METRIC, "family": "financial", "label": "revenue by geography",
+              "origin": EXTRACTOR}  # fmt: skip
+GEO_AXES = frozenset(a for a, kind in segments.AXES.items() if kind == "geography")
+SEGMENT_AXES = frozenset(a for a, kind in segments.AXES.items() if kind == "segment")
 # A second member is allowed only when it means "all of them" (NU tags area x reportable).
-TOTAL_MEMBERS = frozenset(
-    {"ReportableSegmentsMember", "OperatingSegmentsMember", "ConsolidatedEntitiesMember"}
-)
-CONCEPTS = (  # the first concept with members on an axis wins
-    "Revenues",
-    "RevenueFromContractWithCustomerExcludingAssessedTax",
-    "RevenueFromContractWithCustomerIncludingAssessedTax",
-    "Revenue",
-    "RevenueFromContractsWithCustomers",
-    "RevenuesNetOfInterestExpense",
-)
+TOTAL_MEMBERS = segments.TOTAL_MEMBERS
+CONCEPTS = segments.CONCEPTS[segments.REVENUE]  # the first concept with members on an axis wins
 FIT, MAX_MEMBERS = 0.01, 14
 # A disclosed area -> its currency (legacy exposure.GEOGRAPHY_CURRENCY plus the ISO names);
 # regions with no single currency stay UNMAPPED, never guessed.
@@ -60,37 +53,7 @@ CURRENCY = {
     "australia": "AUD", "switzerland": "CHF", "spain": "EUR", "italy": "EUR",
     "singapore": "SGD", "hong kong": "HKD",
 }  # fmt: skip
-COUNTRY = {
-    "US": "United States", "BR": "Brazil", "MX": "Mexico", "AR": "Argentina", "CO": "Colombia",
-    "CL": "Chile", "UY": "Uruguay", "CA": "Canada", "GB": "United Kingdom", "CN": "China",
-    "JP": "Japan", "DE": "Germany", "FR": "France", "NL": "Netherlands", "IE": "Ireland",
-    "DK": "Denmark", "IL": "Israel", "TW": "Taiwan", "KR": "South Korea", "IN": "India",
-    "AU": "Australia", "CH": "Switzerland", "ES": "Spain", "IT": "Italy", "SG": "Singapore",
-    "HK": "Hong Kong",
-}  # fmt: skip
 UNMAPPED = "UNMAPPED"
-
-_CONTEXT = re.compile(
-    r"(?s)<(?:\w+:)?context\b[^>]*\bid=\"([^\"]+)\"[^>]*>(.*?)</(?:\w+:)?context>"
-)
-_MEMBER = re.compile(r"(?s)<(?:\w+:)?explicitMember\b[^>]*dimension=\"([^\"]+)\"[^>]*>\s*([^<\s]+)")
-_DATE = re.compile(r"(?s)<(?:\w+:)?(startDate|endDate)>\s*([\d-]{10})")
-_UNIT = re.compile(r"(?s)<(?:\w+:)?unit\b[^>]*\bid=\"([^\"]+)\"[^>]*>(.*?)</(?:\w+:)?unit>")
-_MEASURE = re.compile(r"<(?:\w+:)?measure>\s*iso4217:([A-Z]{3})\s*<")
-_FACT = re.compile(
-    rf"<((?:us-gaap|ifrs-full):(?:{'|'.join(CONCEPTS)}))\b([^>]*)>\s*(-?[\d.]+)\s*</\1>"
-)
-_ATTR = re.compile(r"(\w+)=\"([^\"]*)\"")
-
-
-def label(member: str) -> str:
-    """``country:BR`` -> Brazil; ``meli:BrazilSegmentMember`` -> Brazil Segment;
-    ``nu:CountryOfMexicoMember`` -> Mexico."""
-    prefix, _, local = member.rpartition(":")
-    if prefix == "country":
-        return COUNTRY.get(local, local)
-    words = re.sub(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])", " ", local)
-    return words.removesuffix(" Member").removeprefix("Country Of ").strip()
 
 
 def currency_of(name: str) -> str:
@@ -105,18 +68,13 @@ def _area_like(name: str) -> bool:
 def parse(content: bytes) -> dict[tuple[str, str], list[dict[str, Any]]]:
     """Annual (330 to 380 days) revenue points grouped by (axis kind, concept); each group
     also holds the concept's undimensioned totals (``member`` None)."""
-    text = content.decode("utf-8", "replace")
-    contexts: dict[str, tuple[str, str, str | None, str | None, str | None]] = {}
-    for cid, body in _CONTEXT.findall(text):
-        dates = dict(_DATE.findall(body))
-        if "startDate" not in dates or "typedMember" in body:
+    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    totals: list[dict[str, Any]] = []
+    for p in segments.instance(content, frozenset(CONCEPTS)):
+        if p.start is None:
             continue
-        days = (
-            dt.date.fromisoformat(dates["endDate"]) - dt.date.fromisoformat(dates["startDate"])
-        ).days
-        if not 330 <= days <= 380:
-            continue
-        members = [(d.rpartition(":")[2], m) for d, m in _MEMBER.findall(body)]
+        days = (dt.date.fromisoformat(p.end) - dt.date.fromisoformat(p.start)).days
+        members = [(d.rpartition(":")[2], m) for d, m in p.members]
         area = [(d, m) for d, m in members if m.rpartition(":")[2] not in TOTAL_MEMBERS]
         kind = (
             None
@@ -127,30 +85,17 @@ def parse(content: bytes) -> dict[tuple[str, str], list[dict[str, Any]]]:
             if area[0][0] in SEGMENT_AXES
             else "other"
         )
-        if len(area) <= 1 and kind != "other":
-            contexts[cid] = (
-                dates["startDate"],
-                dates["endDate"],
-                kind,
-                area[0][1] if area else None,
-                next((m for _, m in members if m.rpartition(":")[2] in TOTAL_MEMBERS), None),
-            )
-    units = {u: m.group(1) for u, body in _UNIT.findall(text) if (m := _MEASURE.search(body))}
-    groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
-    totals: list[dict[str, Any]] = []
-    for concept, attrs, raw in _FACT.findall(text):
-        a = dict(_ATTR.findall(attrs))
-        found = contexts.get(a.get("contextRef", ""))
-        if found is None:
+        if not 330 <= days <= 380 or len(area) > 1 or kind == "other":
             continue
-        start, end, kind, member, scope = found
-        point = {"concept": concept, "start": start, "end": end, "member": member,
-                 "scope": scope, "value": float(raw), "raw": raw, "currency": units.get(a.get("unitRef", "")),
-                 "context": a.get("contextRef"), "fact": a.get("id")}  # fmt: skip
+        point = {"concept": p.concept, "start": p.start, "end": p.end,
+                 "member": area[0][1] if area else None,
+                 "scope": next((m for _, m in members if m.rpartition(":")[2] in TOTAL_MEMBERS), None),
+                 "value": p.value, "raw": p.raw, "currency": p.unit, "context": p.context,
+                 "fact": p.fact}  # fmt: skip
         if kind is None:
             totals.append(point)
         else:
-            groups.setdefault((kind, concept), []).append(point)
+            groups.setdefault((kind, p.concept), []).append(point)
     for (_, concept), points in groups.items():
         points += [t for t in totals if t["concept"] == concept]
     return groups
@@ -183,7 +128,9 @@ def _total(points: Sequence[dict[str, Any]], end: str) -> float | None:
 
 def _latest_fit(points: Sequence[dict[str, Any]]) -> tuple[dict[str, float], str | None]:
     end = max(p["end"] for p in points if p["member"])
-    values = {label(p["member"]): p["value"] for p in points if p["end"] == end and p["member"]}
+    values = {
+        segments.label(p["member"]): p["value"] for p in points if p["end"] == end and p["member"]
+    }
     return fit(values, _total(points, end))
 
 
@@ -197,7 +144,7 @@ def rows(
     chosen: list[dict[str, Any]] = []
     for key in order:
         points = groups.get(key, [])
-        members = {label(p["member"]) for p in points if p["member"]}
+        members = {segments.label(p["member"]) for p in points if p["member"]}
         if not members or (key[0] == "segment" and not all(map(_area_like, members))):
             continue
         if _latest_fit(points)[0]:
@@ -218,7 +165,7 @@ def rows(
                 "period_start": p["start"],
                 "period_end": p["end"],
                 "period_type": "FY",
-                "dims_json": json.dumps({"geography": label(p["member"])}),
+                "dims_json": json.dumps({"geography": segments.label(p["member"])}),
                 "value": p["value"],
                 "unit": p["currency"],
                 "currency": p["currency"],
@@ -241,31 +188,15 @@ def rows(
     return out
 
 
-def instance_url(report_url: str) -> str:
-    """EDGAR's extracted XBRL instance beside a primary document."""
-    return re.sub(r"\.htm$", "_htm.xml", report_url)
-
-
 def sync(store: KernelStore, tickers: Sequence[str], *, get: Any = acquire.get) -> dict[str, Any]:
-    """Geography facts from each name's newest annual report that has none yet. Each
-    name's instance document and facts commit together (inside a caller's transaction, the
-    caller commits)."""
+    """Geography facts from each name's newest annual report. Its XBRL
+    instance is the document ``acquire.sec_instances`` keeps, and ``extract.document`` reads
+    the segment and the geography facts from it, each extractor once, so neither order loses
+    the other's facts. Each name's document and its facts commit together (inside a
+    caller's transaction, the caller commits)."""
+    from kernel import extract  # extract reads this module's rows
+
     added, failed = 0, list[str]()
-    own = not store.in_transaction
-    if own:
-        store.begin()
-    store.ensure_metrics(
-        [
-            {
-                "key": METRIC,
-                "family": "financial",
-                "label": "revenue by geography",
-                "origin": EXTRACTOR,
-            }
-        ]
-    )
-    if own:
-        store.commit()
     for t in tickers:
         issuer_id = store.issuer_id(t)
         reports = (
@@ -274,31 +205,38 @@ def sync(store: KernelStore, tickers: Sequence[str], *, get: Any = acquire.get) 
         if issuer_id is None or not reports:
             continue
         report = max(reports, key=lambda d: (str(d["filed_at"] or ""), int(d["id"])))
-        url = instance_url(str(report["url"] or ""))
+        url = acquire.instance_url(str(report["url"] or ""))
         known = store.document_by_url(url)
-        if known is not None and store.document_has_content(int(known["id"])):
+        if known is not None and all(
+            store.document_has_content(int(known["id"]), x) for x in extract.INSTANCE_EXTRACTORS
+        ):
             continue
         blob = store.blob(str(known["sha256"])) if known is not None and known["sha256"] else None
-        try:  # an instance kept without facts is parsed again, not fetched again
-            content = blob.read_bytes() if blob is not None and blob.exists() else get(url)
-        except Exception as error:  # one filing's failure is that name's alone
-            failed.append(f"{t}:fetch_failed:{type(error).__name__}")
+        document_id = int(known["id"]) if known is not None else None
+        if blob is None or not blob.is_file():  # kept bytes are parsed again, not fetched
+            try:
+                content = get(url)
+            except Exception as error:  # one filing's failure is that name's alone
+                failed.append(f"{t}:fetch_failed:{type(error).__name__}")
+                continue
+            own = not store.in_transaction
+            if own:
+                store.begin()
+            document_id = acquire.store_bytes(
+                store, ticker=t, source="sec_edgar", kind=acquire.INSTANCE_KIND, url=url,
+                content=content, period_end=report["period_end"], filed_at=report["filed_at"],
+                accession=report["accession"],
+            ).document_id  # fmt: skip
+            if own:
+                store.commit()
+        if document_id is None:
+            failed.append(f"{t}:not_stored")
             continue
-        if own:
-            store.begin()
-        doc = acquire.store_bytes(
-            store, ticker=t, source="sec_edgar", kind=KIND, url=url, content=content,
-            period_end=report["period_end"], filed_at=report["filed_at"], accession=report["accession"],
-        )  # fmt: skip
-        found = (
-            rows(parse(content), issuer_id=issuer_id, document_id=doc.document_id)
-            if doc.document_id is not None
-            else []
-        )
-        added += store.insert_rows("facts", found) if found else 0
-        if own:
-            store.commit()
-        failed += [] if found else [f"{t}:no_geographic_revenue"]
+        before = store.fact_count(document_id, EXTRACTOR)
+        extract.document(store, document_id)
+        after = store.fact_count(document_id, EXTRACTOR)
+        added += after - before
+        failed += [] if after else [f"{t}:no_geographic_revenue"]
     return {"facts": added, "failed": failed}
 
 

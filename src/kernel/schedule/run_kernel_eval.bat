@@ -10,12 +10,12 @@ rem judge, prints the verdict status, then runs the style-drift eval set and gra
 rem style-drift attack against its rubric. The incumbent and the judge go through the
 rem membership CLI (src/kernel/llm.py). A gemini-* candidate is metered: llm.gemini reads
 rem GEMINI_API_KEY from the secrets .env itself (never passed here) and the run stops its
-rem calls at the $15 --spend-cap. The kernel refuses LLM work in 03:55-05:05.
+rem calls at the $25 --spend-cap. The kernel refuses LLM work in 03:55-05:05.
 setlocal
 set "CASES=%~2"
 set "CANDIDATE=%~3"
 rem Owner decision 2026-11-29: gemini-4-neon (Gemini) is the candidate against
-rem claude-sonnet-5-5 (Claude), capped at $15 a run.
+rem claude-sonnet-5-5 (Claude), capped at $25 a run.
 if "%CANDIDATE%"=="" set "CANDIDATE=gemini-4-neon"
 call "%~dp0kernel_env.bat" "%~4" || exit /b 2
 if "%CASES%"=="" set "CASES=%KHOME%\eval_cases"
@@ -24,7 +24,7 @@ set "LOG=%KHOME%\eval.log"
 for /f %%D in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM"') do set "MONTH=%%D"
 "%PY%" -m kernel eval capture --db "%DB%" --cases "%CASES%\%MONTH%" >> "%LOG%" 2>&1
 if errorlevel 2 exit /b %ERRORLEVEL%
-"%PY%" -m kernel eval run --db "%DB%" --cases "%CASES%\%MONTH%" --candidate "%CANDIDATE%" --spend-cap 15 >> "%LOG%" 2>&1
+"%PY%" -m kernel eval run --db "%DB%" --cases "%CASES%\%MONTH%" --candidate "%CANDIDATE%" --spend-cap 25 >> "%LOG%" 2>&1
 set "RUN=%ERRORLEVEL%"
 "%PY%" -m kernel eval status --db "%DB%" >> "%LOG%" 2>&1
 "%PY%" -m kernel eval style --db "%DB%" --grade >> "%LOG%" 2>&1

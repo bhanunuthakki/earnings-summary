@@ -32,6 +32,7 @@ from kernel import (
     acquire,
     commitments,
     dcf,
+    dcf_assume,
     dcf_sheets,
     drafts,
     etf,
@@ -129,6 +130,10 @@ form.draft-fix textarea, form.draft-fix button { grid-column: 1 / -1; font: inhe
 .arm[hidden] { display: none; }
 form.add.anchor-add, form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
 form.add[hidden] { display: none; }
+form.add .intent-fields { display: none; grid-column: 1 / -1; gap: var(--sp-3); flex-wrap: wrap; align-items: center; }
+form.add:has(option[value='intent']:checked) .intent-fields { display: flex; }
+form.add .intent-fields input { width: 6rem; }
+tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
 .anchor-note { font-family: var(--sans); font-size: var(--fs-body); margin: var(--sp-1) 0 var(--sp-2);
   padding: var(--sp-1) var(--sp-2); border-left: 3px solid var(--accent); background: var(--paper);
   overflow-wrap: anywhere; }
@@ -142,6 +147,7 @@ form.upload input[type=file] { max-width: 100%; }
   main { padding: var(--sp-3); }
   form.add { grid-template-columns: 1fr 1fr; }
   form.add textarea, form.add button { grid-column: 1 / -1; }
+  form.add:has(.intent-fields) > button { order: 1; }
   form.add.tenet, form.add.ask-more { grid-template-columns: 1fr; }
   form.draft-fix { grid-template-columns: 1fr 1fr; }
   .hide-narrow { display: none; }
@@ -1178,7 +1184,7 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
             else ""
         )
         out.append(
-            f"<tr><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
+            f"<tr id='j{row['id']}'><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
             f"<td>{escape(str(row['body']))}{_decision(row)}{_red_team(row, back)}"
             f"<br><small class='k-label'>{escape(str(row['author']))} · "
             f"{escape(str(row['created_at'])[:10])} · {escape(str(row['status']))}</small></td>"
@@ -1603,10 +1609,11 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
             "aria-label='Google account to share the new Sheet with'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>Create the Google Sheet</button></form>"
         )
-    fcff = (
+    refresh = (  # every engine but legacy_value rebuilds; the assumption pass is FCFF's
         f"<form class='inline' method='post' action='{base}/rebuild'>"
         "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='preview'>"
         "Rebuild from the latest print</button></form>"
+    ) + (
         f"<form class='inline' method='post' action='{base}/assume'>"
         "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (about a minute)"
         "</button></form>"
@@ -1615,7 +1622,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
     )
     return (
         f"<div class='dcf-tools'>{download}{upload}</div><div class='dcf-tools'>{sheets}</div>"
-        + (f"<div class='dcf-tools'>{fcff}</div>" if fcff else "")
+        + f"<div class='dcf-tools'>{refresh}</div>"
         + "<p class='k-label'>Rebuild and the assumption pass show a preview; nothing is saved "
         "until you press Save.</p>"
     )
@@ -1647,10 +1654,15 @@ def _source_lines(source: dict[str, Any]) -> str:
     refreshed = cast(dict[str, object], source.get("refreshed") or {})
     kept = cast(list[str], source.get("kept") or [])
     lines = [
-        f"From the {source.get('facts_period_end')} reported facts; "
-        f"assumptions set {source.get('inputs_as_of')} are kept.",
+        (
+            f"From the {source['facts_period_end']} reported facts; "
+            if source.get("facts_period_end")
+            else "From the stored price; "
+        )
+        + f"assumptions set {source.get('inputs_as_of')} are kept.",
         "Refreshed: " + (", ".join(f"{k} {v}" for k, v in refreshed.items()) or "nothing") + ".",
         f"Kept: {', '.join(kept) or 'nothing'}.",
+        *(f"Not refreshed: {n}." for n in cast(list[str], source.get("not_refreshed") or [])),
     ]
     return "<div class='prose'>" + "".join(f"<p>{_cites(x)}</p>" for x in lines) + "</div>"
 
@@ -1690,19 +1702,64 @@ def rebuild_page(ticker: str, preview: dict[str, Any]) -> str:
     )
 
 
+_PROSE_TITLES = {
+    "narrative": "The story",
+    "reasoning": "Key judgments",
+    "consensus_comparison": "Against consensus",
+}
+
+
+def _failures(found: object) -> str:
+    items = cast(list[dict[str, object]], found if isinstance(found, list) else [])
+    return "; ".join(f"{f.get('figure', '')} {f.get('reason', '')}".strip() for f in items)
+
+
+def _why(record: object) -> str:
+    """One driver's record (``dcf_assume`` ``why``): class, confidence and its three texts,
+    or the gate failures that withheld them."""
+    if not isinstance(record, dict):
+        return "<span class='k-label'>no record</span>"
+    rec = cast(dict[str, object], record)
+    head = (
+        f"<span class='k-chip'>{escape(str(rec.get('anchor_class', '')))}</span> "
+        f"<span class='k-label'>{escape(str(rec.get('confidence', '')))} confidence</span>"
+    )
+    if "withheld" in rec:
+        return (
+            head
+            + f"<br><small class='k-label'>Withheld: {escape(_failures(rec['withheld']))}</small>"
+        )
+    texts = (("anchor", "Anchor"), ("counter_argument", "Against"), ("observable", "Watch"))
+    return head + "".join(
+        f"<br><small><b>{label}:</b> {_cites(str(rec.get(k, '')))}</small>" for k, label in texts
+    )
+
+
+def _rounded(value: str) -> str:
+    """A proposed number as shown (the saved edit keeps every digit)."""
+    try:
+        return str(round(float(value), 6))
+    except ValueError:
+        return value
+
+
 def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> str:
-    """The assumption pass for review: proposed edits next to the model's, refused fields,
-    and the editor filled with the proposal. Nothing is saved until the owner saves."""
+    """The assumption pass for review: each proposed edit next to the model's with its record,
+    the gated prose, what was withheld or refused, and Save. Save sends the reviewed proposal
+    to ``dcf_assume.save``, which checks it again; a proposal with issues cannot be saved."""
     row = dcf.latest(store, ticker)
     detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}") if row else {})
     inputs = cast(dict[str, Any], detail.get("inputs") or {})
     changes = cast(dict[str, str], proposal.get("changes") or {})
-    anchors = cast(dict[str, object], proposal.get("anchors") or {})
+    why = cast(dict[str, object], proposal.get("why") or {})
+    prose = cast(dict[str, object], proposal.get("prose") or {})
+    withheld = cast(dict[str, object], proposal.get("withheld") or {})
+    issues = cast(list[object], proposal.get("record_issues") or [])
     refused = cast(dict[str, object], proposal.get("refused") or {})
     valued = cast(dict[str, object], proposal.get("preview") or {})
     rows = [
         f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
-        f"<td class='num'>{escape(v)}</td><td>{escape(str(anchors.get(k, '')))}</td></tr>"
+        f"<td class='num'>{escape(_rounded(v))}</td></tr><tr class='why'><td colspan='3'>{_why(why.get(k))}</td></tr>"
         for k, v in sorted(changes.items())
     ]
     values = [
@@ -1710,13 +1767,40 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
         f"{_number(v, 'per_share') if isinstance(v, (int, float)) else escape(str(v))}</td></tr>"
         for k, v in valued.items()
     ]
+    told = "".join(
+        _section(title, f"<div class='prose'><p>{_cites(str(prose[k]))}</p></div>")
+        for k, title in _PROSE_TITLES.items()
+        if k in prose
+    )
+    held = [
+        f"<li>{escape(_PROSE_TITLES.get(k, k))}: {escape(_failures(v))}</li>"
+        for k, v in withheld.items()
+    ]
+    save = (
+        f"<form method='post' action='/dcf/{quote(ticker)}/assume'>"
+        "<input type='hidden' name='action' value='save'>"
+        f"<input type='hidden' name='proposal' value='{escape(json.dumps(proposal))}'>"
+        "<button class='k-btn k-btn-primary'>Save as a new run</button> "
+        f"<a class='k-btn k-btn-quiet' href='/c/{quote(ticker)}'>Back</a></form>"
+        if not issues and changes
+        else f"<p><a class='k-btn k-btn-quiet' href='/c/{quote(ticker)}'>Back</a></p>"
+    )
     return _page(
         f"{ticker} DCF assumptions",
         _mast(f"{ticker} DCF assumptions", "Proposal (not saved)")
         + f"<p class='k-label'>{escape(str(proposal.get('label') or ''))} · from "
         f"{_cites(str(proposal.get('from_run') or ''))} · {escape(str(proposal.get('model') or ''))}</p>"
         + (
-            _table(["Input", "Model", "Proposed", "Anchor"], rows)
+            _section(
+                "Cannot be saved",
+                "<ul>" + "".join(f"<li>{escape(str(i))}</li>" for i in issues) + "</ul>"
+                "<p class='k-label'>Run the pass again, or edit the inputs on the company page.</p>",
+            )
+            if issues
+            else ""
+        )
+        + (
+            _table(["Input", "Model", "Proposed"], rows)
             if rows
             else _empty("The pass proposes no change.")
         )
@@ -1726,12 +1810,18 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
             if refused
             else ""
         )
+        + told
+        + (
+            _section("Withheld by the citation gate", "<ul>" + "".join(held) + "</ul>")
+            if held
+            else ""
+        )
         + (
             _section("Value with the proposal", _table(["Scenario", "Per share"], values))
             if values
             else ""
         )
-        + _editor(ticker, inputs | changes, open_=True),
+        + save,
     )
 
 
@@ -1955,7 +2045,7 @@ def _risk_triage(rows: Sequence[dict[str, Any]]) -> str:
     headers = ["Name", "Weight", "Look-through", "Risk share", "Multiple", "DCF base",
                "Priced in", "Thesis", "Zone", "vs intent", "Catalyst", "Flags"]  # fmt: skip
     return _grid(headers, cells) + _empty(
-        "vs intent reads an open journal sizing intent with target_weight_pct; a dash means "
+        "vs intent reads the open target-weight sizing intent (journal kind intent); a dash means "
         "none is stored."
     )
 
@@ -2446,14 +2536,20 @@ def _owner_list(store: KernelStore, name: str, root: Path) -> str:
 
 
 def _journal_form(ticker: str | None, back: str) -> str:
-    kinds = "".join(f"<option>{k}</option>" for k in journal.KINDS)
+    """A note, question or decision; kind ``intent`` also takes legacy's sizing fields."""
+    kinds = "".join(f"<option value='{k}'>{k}</option>" for k in journal.KINDS)
     return (
         "<form class='add' method='post' action='/j'>"
         f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' aria-label='Ticker'>"
         f"<select name='kind' aria-label='Kind'>{kinds}</select>"
-        "<textarea name='body' required placeholder='Note, question or decision' aria-label='Entry'></textarea>"
+        "<textarea name='body' placeholder='Note, question or decision' aria-label='Entry'></textarea>"
         f"<input type='hidden' name='next' value='{escape(back)}'>"
-        "<button class='k-btn k-btn-primary'>Add</button></form>"
+        "<button class='k-btn k-btn-primary'>Add</button>"
+        "<div class='intent-fields'><label class='k-label'>Target weight % <input "
+        "name='target_weight_pct' type='number' min='0' max='100' step='0.01'></label>"
+        "<label class='k-label'>Conviction 1-5 <input name='conviction' type='number' min='1' "
+        "max='5' step='1'></label><span class='k-label'>A new intent supersedes the open one "
+        "of the same kind.</span></div></form>"
     )
 
 
@@ -3036,6 +3132,16 @@ def make_handler(
                 elif len(path) == 3 and path[0] == "c" and path[2] == "upload":
                     doc_id = upload_document(store, path[1].upper(), form, files.get("document"))
                     back = f"/s/d{doc_id}"
+                elif path == ["j"] and form.get("kind") == "intent":
+                    journal.intent(
+                        store,
+                        ticker=form.get("ticker", ""),
+                        values={
+                            k: float(form[k]) if form.get(k) else None
+                            for k in journal.INTENT_FIELDS
+                        },
+                        body=form.get("body", ""),
+                    )
                 elif path == ["j"]:
                     journal.add(
                         store,
@@ -3184,6 +3290,12 @@ def make_handler(
                 done = dcf.rebuild(store, ticker, on=day, preview=not saving)
                 if isinstance(done, dict):
                     return rebuild_page(ticker, done)
+                store.commit()
+            elif verb == "assume" and form.get("action") == "save":
+                loaded: object = json.loads(form.get("proposal") or "{}")
+                if not isinstance(loaded, dict):
+                    raise ValueError("the reviewed proposal is missing")
+                dcf_assume.save(store, ticker, cast(dict[str, Any], loaded), on=day)
                 store.commit()
             elif verb == "assume":
                 if kit.assume is None:

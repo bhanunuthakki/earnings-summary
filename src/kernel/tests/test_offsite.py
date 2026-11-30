@@ -156,6 +156,26 @@ def test_upload_sends_each_blob_once_keeps_the_newest_and_records_the_verdict(
     assert record["ok"] and record["backup"] == "counterread-20261204T104000Z.db"
 
 
+def test_the_owner_files_go_off_host_with_their_backup(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kernel.tests.test_protect import owner_checkout
+
+    folder, drive = tmp_path / "backups", FakeDrive()
+    monkeypatch.setattr(offsite, "key", lambda: SECRET)
+    day = dt.datetime(2026, 12, 1, 10, 40, tzinfo=dt.UTC)
+    holdings = owner_checkout(tmp_path)
+    for n in range(2):
+        protect.backup(store, folder, now=day + dt.timedelta(days=n), owner_root=holdings)
+        got = offsite.run(folder, keep=1, client=drive, media=lambda p: p)
+        assert got["ok"], got
+    assert drive.live(".owner.tar.gz.enc") == ["counterread-20261202T104000Z.owner.tar.gz.enc"]
+    sent = next(i for i, f in drive.items.items() if f["name"].endswith(".owner.tar.gz.enc"))
+    (tmp_path / "owner.enc").write_bytes(drive.data[sent])
+    opened = offsite.decrypt(tmp_path / "owner.enc", tmp_path / "owner.tar", SECRET)
+    assert opened.read_bytes() == (folder / "counterread-20261202T104000Z.owner.tar").read_bytes()
+
+
 def test_a_failed_upload_is_recorded_and_the_doctor_reports_it(
     store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

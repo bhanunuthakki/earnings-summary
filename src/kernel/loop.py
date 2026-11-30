@@ -614,7 +614,9 @@ def daily(
     def priced() -> tuple[Any, bool]:
         assert risk_source is not None
         with store.autocommit():  # it fetches closes and macro series between writes
-            return risk.sync(store, risk_source, today=today), True
+            got = risk.sync(store, risk_source, today=today)
+        # done when it stored something or nothing failed; every fetch failing retries next pass
+        return got, got["status"] == "ok" or bool(got.get("rows") or got.get("facts"))
 
     def exported() -> tuple[Any, bool]:
         assert cma_out is not None

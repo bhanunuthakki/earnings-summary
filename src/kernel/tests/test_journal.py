@@ -163,3 +163,49 @@ def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
     assert point_detail["checkpoint"]["legs"][0]["why_now"] == "Margin held"
     assert "user_id" not in point_detail and "payload_json" not in point_detail
     assert journal.import_legacy(store, legacy) == dict.fromkeys(copied, 0)
+
+
+def test_a_new_sizing_intent_supersedes_the_copied_one_and_feeds_vs_intent(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """Legacy POST /api/sizing-intents: target weight % and conviction, each its own row in
+    the copied rows' shape; risk.targets reads both."""
+    from kernel import risk
+
+    legacy = tmp_path / "legacy.db"
+    conn = sqlite3.connect(legacy)
+    conn.executescript(LEGACY)
+    conn.close()
+    journal.import_legacy(store, legacy)
+    assert risk.targets(store) == {"ACME": 5.0}  # the copied open target, in percent
+    made = journal.intent(
+        store, ticker="acme", values={"target_weight_pct": 0.5, "conviction": 4}, body="Trim"
+    )
+    rows = {r["id"]: r for r in store.journal()}
+    weight, conviction = (json.loads(rows[i]["detail_json"]) for i in made)
+    copied = store.journal_by_legacy_ref("position_sizing_intent:3")
+    assert copied is not None and rows[int(copied["id"])]["status"] == "superseded"
+    assert weight == {"intent_kind": "target_weight_pct", "intent_value": 0.5,
+                      "supersedes": [copied["id"]]}  # fmt: skip
+    assert rows[made[0]]["ref_id"] == copied["id"] and rows[made[0]]["body"] == "Trim"
+    assert conviction["supersedes"] == [] and rows[made[1]]["ticker"] == "ACME"
+    assert risk.targets(store) == {"ACME": 0.5}  # 0.5% stays 0.5%, never rescaled
+    covered = store.journal_by_legacy_ref("position_sizing_intent:4")
+    assert covered is not None and covered["status"] == "open"  # another kind: untouched
+    for values, match in (({}, "target weight"), ({"conviction": 6.0}, "between 1 and 5"),
+                          ({"add_rung": 3.0}, "unknown intent field")):  # fmt: skip
+        with pytest.raises(ValueError, match=match):
+            journal.intent(store, ticker="ACME", values=values)
+
+
+def test_journal_add_intent_from_the_cli(tmp_path: Path) -> None:
+    from kernel import __main__ as cli
+    from kernel import risk
+
+    db = tmp_path / "k.db"
+    KernelStore.create(db).close()
+    argv = ["journal", "--db", str(db), "add", "--kind", "intent", "--ticker", "ACME"]
+    assert cli.main([*argv, "--target-weight-pct", "3.5"]) == 0
+    store = KernelStore.open(db)
+    assert risk.targets(store) == {"ACME": 3.5}
+    store.close()

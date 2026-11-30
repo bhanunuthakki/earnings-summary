@@ -159,9 +159,11 @@ def _command(argv: list[str] | None) -> int:
     notes.add_argument("--db", type=Path, required=True)
     verbs = notes.add_subparsers(dest="verb", required=True)
     entry = verbs.add_parser("add", help="add an entry")
-    entry.add_argument("body")
+    entry.add_argument("body", nargs="?", default="")
     entry.add_argument("--kind", default="observation", choices=journal.KINDS)
     entry.add_argument("--ticker")
+    entry.add_argument("--target-weight-pct", type=float, help="kind intent: 0-100")
+    entry.add_argument("--conviction", type=float, help="kind intent: 1-5")
     entry.add_argument("--author", default="owner", choices=("owner", "agent"))
     shown = verbs.add_parser("list", help="list entries as JSON")
     shown.add_argument("--ticker")
@@ -342,6 +344,7 @@ def _command(argv: list[str] | None) -> int:
     keep.add_argument("--db", type=Path, required=True)
     keep.add_argument("--to", type=Path, required=True, help="backup folder")
     keep.add_argument("--keep", type=int, help="then delete all but the newest N backups")
+    keep.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     drill = commands.add_parser("drill", help="restore the newest backup to scratch and check it")
     drill.add_argument("--from", dest="source", type=Path, required=True, help="backup folder")
     drill.add_argument("--scratch", type=Path, required=True, help="folder for the throwaway copy")
@@ -355,6 +358,7 @@ def _command(argv: list[str] | None) -> int:
     back = commands.add_parser("restore", help="restore a backup to a new database path")
     back.add_argument("--from", dest="source", type=Path, required=True, help="backup .db file")
     back.add_argument("--db", type=Path, required=True, help="new database path")
+    back.add_argument("--owner-to", type=Path, help="also write the thesis and owner files here")
     move = commands.add_parser("migrate", help="back up, then apply schema migrations in order")
     move.add_argument("--db", type=Path, required=True)
     move.add_argument("--backup-to", type=Path, required=True, help="backup folder")
@@ -377,7 +381,11 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command in {"backup", "migrate"}:
         store = KernelStore.open(args.db, any_version=True)
-        made = protect.backup(store, args.to if args.command == "backup" else args.backup_to)
+        made = protect.backup(
+            store,
+            args.to if args.command == "backup" else args.backup_to,
+            owner_root=args.root if args.command == "backup" else None,
+        )
         store.close()
         if made["integrity"]:
             print(json.dumps(made, indent=2))
@@ -404,7 +412,7 @@ def _command(argv: list[str] | None) -> int:
         return 0 if verdict["ok"] else 2 if verdict["status"] == "no_backup" else 1
 
     if args.command == "restore":
-        done = protect.restore(args.source, args.db)
+        done = protect.restore(args.source, args.db, owner_to=args.owner_to)
         print(json.dumps(done, indent=2))
         return 0 if done["ok"] else 1
 
@@ -492,7 +500,17 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "journal":
         store = KernelStore.open(args.db)
         try:
-            if args.verb == "add":
+            if args.verb == "add" and args.kind == "intent":
+                values = {
+                    "target_weight_pct": args.target_weight_pct,
+                    "conviction": args.conviction,
+                }
+                made_ids = journal.intent(
+                    store, ticker=args.ticker or "", values=values, body=args.body,
+                    author=args.author,
+                )  # fmt: skip
+                print(json.dumps({"ids": made_ids}))
+            elif args.verb == "add":
                 made = journal.add(
                     store, body=args.body, kind=args.kind, ticker=args.ticker, author=args.author
                 )
