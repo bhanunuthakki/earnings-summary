@@ -42,6 +42,7 @@ from kernel import (
     insiders,
     journal,
     lenses,
+    lifecycle,
     loop,
     portfolio,
     prebrief,
@@ -734,7 +735,10 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     body += _section("Add an issuer document", _upload_form(ticker))
     body += _section("Valuation", _stored_valuation(store, issuer_id))
     body += _section("DCF", dcf_panel(store, ticker))
-    body += _section("Journal", _journal_list(store.journal(issuer_id=issuer_id), here))
+    body += _section(
+        "Journal",
+        _tracker_gap(store, ticker) + _journal_list(store.journal(issuer_id=issuer_id), here),
+    )
     body += _section("Ask", _ask_form(ticker))
     body += _section("Add to the journal", _journal_form(ticker, here))
     return _page(ticker.upper(), body)
@@ -998,8 +1002,14 @@ def _fact_decision(store: KernelStore, fact: sqlite3.Row) -> str:
     )
 
 
+def _by(row: sqlite3.Row) -> str:
+    who = str(row["decided_by"] or "owner")
+    return "" if who == "owner" else f" <small class='k-label'>{escape(who)}</small>"
+
+
 def _fact_decisions(store: KernelStore, issuer_id: int) -> str:
-    """The issuer's owner fact decisions (kernel picks and rejects, carried legacy rows)."""
+    """The issuer's fact decisions: owner picks and rejects, carried legacy rows, and the
+    kernel's suspect-scale marks (``scale.scan``, labelled with who decided)."""
     rows = [r for r in store.fact_decisions(issuer_id) if r["action"] != "admit"]
     if not rows:
         return ""
@@ -1009,14 +1019,14 @@ def _fact_decisions(store: KernelStore, issuer_id: int) -> str:
         target = cast(dict[str, Any], loaded).get("fact_id") if isinstance(loaded, dict) else None
         link = f"<a href='/s/f{target}'>f{target}</a>" if isinstance(target, int) else "—"
         cells.append(
-            f"<tr><td>{escape(str(row['action']))}</td><td>{link}</td>"
+            f"<tr><td>{escape(str(row['action']))}{_by(row)}</td><td>{link}</td>"
             f"<td class='mono'>{escape(str(row['metric_key'] or '—'))} "
             f"{escape(str(row['period_end'] or '')[:10])}</td>"
             f"<td>{escape(str(row['rationale'] or ''))}</td><td>{_pill(row['status'])}</td>"
             f"<td class='mono'>{escape(str(row['decided_at'] or '')[:10])}</td></tr>"
         )
     return _section(
-        f"Owner fact decisions ({len(rows)})",
+        f"Fact decisions ({len(rows)})",
         _table(["Action", "Fact", "Metric", "Reason", "Status", "Decided"], cells),
     )
 
@@ -1166,6 +1176,16 @@ def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
     return _table(["Ticker", "Kind", "Entry", ""], out)
 
 
+def _tracker_gap(store: KernelStore, ticker: str | None = None) -> str:
+    """One line per open position the tracker does not hold (``lifecycle.gaps``)."""
+    found = {t: d for t, d in lifecycle.gaps(store).items() if ticker in (None, t)}
+    return "".join(
+        f"<p class='k-label'>Tracker coverage gap: the open {escape(t)} position is not in the "
+        f"Portfolio Tracker (since {escape(d)}); it stays open until a recorded sale.</p>"
+        for t, d in found.items()
+    )
+
+
 def _journal_edit(row: sqlite3.Row, back: str) -> str:
     """Reclassify, set ticker and supersede (a new entry replaces this one; the old stays)."""
     if row["status"] in {"archived", "superseded"}:
@@ -1207,6 +1227,7 @@ def journal_page(store: KernelStore) -> str:
         _mast("Journal", f"{len(rows)} entries")
         + _section("Tenets", _tenets(store))
         + _section("Add", _journal_form(None, "/j"))
+        + _tracker_gap(store)
         + _journal_list(rows, "/j"),
     )
 
@@ -2586,9 +2607,11 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
 def _owner_list(store: KernelStore, name: str, root: Path) -> str:
     rows = roster.owner_list(store, name, root)
     hidden = f"<input type='hidden' name='list' value='{name}'><input type='hidden' name='next' value='/'>"
+    fits = name == "evaluation"
     body = [
         f"<tr><td><a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a></td>"
         f"<td>{escape(str(r['note'] or ''))}</td><td class='num'>{escape(str(r['added_at'] or '')[:10])}</td>"
+        + (_fit_cell(store, r["ticker"]) if fits else "")
         + (
             f"<td><form class='inline' method='post' action='/l/remove'>{hidden}"
             f"<input type='hidden' name='ticker' value='{escape(r['ticker'])}'>"
@@ -2605,9 +2628,26 @@ def _owner_list(store: KernelStore, name: str, root: Path) -> str:
         "<input name='note' placeholder='Note' aria-label='Note'>"
         "<button class='k-btn k-btn-quiet k-btn-sm'>Add</button></form>"
     )
+    heads = ["Ticker", "Note", "Added", *(["Fit"] if fits else []), ""]
+    return (_table(heads, body) if body else _empty("The list is empty.")) + add
+
+
+def _fit_cell(store: KernelStore, ticker: str) -> str:
+    """The stored daily fit (``risk.save_fits``; legacy cockpit Fit column), factors on hover."""
+    found = store.series(f"{risk.FIT}{ticker.upper()}", latest_only=True)
+    if not found or found[-1]["value"] is None:
+        return "<td class='num'>—</td>"
+    row = found[-1]
+    got = json.loads(row["detail_json"] or "{}")
+    why = " x ".join(
+        f"{f['label']} {f['multiplier']:.2f} ({f['detail']})" for f in got.get("factors", [])
+    )
+    partial = " partial" if got.get("partial") else ""
     return (
-        _table(["Ticker", "Note", "Added", ""], body) if body else _empty("The list is empty.")
-    ) + add
+        f"<td class='num' title='{escape(why)} · {escape(str(row['observed_on']))}'>"
+        f"{float(row['value']):.2f} <small class='k-label'>{escape(str(got.get('tone', '')))}"
+        f"{partial}</small></td>"
+    )
 
 
 def _journal_form(ticker: str | None, back: str) -> str:

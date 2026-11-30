@@ -1448,6 +1448,23 @@ def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
     }
 
 
+FIT = "fit:"  # series key prefix of a stored evaluation-name fit
+
+
+def save_fits(store: KernelStore, tickers: Sequence[str], on: str) -> dict[str, Any]:
+    """Legacy stage 0f: each evaluation name's fit, stored once a day (``fit:<T>``, kind
+    ``weight``) so the list reads it without a covariance pass per name. Funds are left out,
+    as legacy left out ETF candidates."""
+    rows = [
+        _row(f"{FIT}{t}", t, "weight", on, got["fit"], "multiplier", "kernel.risk", got)
+        for t in sorted({t.upper() for t in tickers})
+        if not is_etf(t)
+        for got in [fit(store, t, on)]
+    ]
+    store.add_series(rows)
+    return {"stored": [r["ticker"] for r in rows]}
+
+
 # --- tactical regime (legacy tactical_regime) ------------------------------------------------
 
 

@@ -101,7 +101,7 @@ def test_a_new_portfolio_name_opens_an_entry_with_its_buy_and_context(tmp_path: 
         ],
     )
     got = lifecycle.sync(store, None, DAY, root=root, get=tracker)
-    assert got == {"status": "ok", "opened": ["ACME", "BETA"], "closed": [], "unchanged": 0}
+    assert got["opened"] == ["ACME", "BETA"] and got["closed"] == []
     assert tracker.paths[1] == "/api/v1/transactions?start_date=2026-10-31&limit=500"
     acme, beta = _positions(store)
     assert acme["body"] == "x" * 600 and acme["author"] == "machine" and acme["status"] == "open"
@@ -125,7 +125,13 @@ def test_a_new_portfolio_name_opens_an_entry_with_its_buy_and_context(tmp_path: 
     )
     assert beta["body"] == "Position in BETA opened 2026-11-30."
     again = lifecycle.sync(store, None, DAY, root=root, get=tracker)
-    assert again == {"status": "ok", "opened": [], "closed": [], "unchanged": 2}
+    assert again == {
+        "status": "ok",
+        "opened": [],
+        "closed": [],
+        "unchanged": 2,
+        "coverage_gap": [],
+    }
     assert len(_positions(store)) == 2
     store.close()
 
@@ -146,7 +152,7 @@ def test_a_sold_name_closes_by_superseding_with_its_sell_and_outcome(tmp_path: P
         {"ticker": "ACME", "date": "2026-11-09", "type": "sell", "quantity": -6, "amount": 840.0},
     ]
     got = lifecycle.sync(store, None, DAY, root=tmp_path, get=tracker)
-    assert got == {"status": "ok", "opened": [], "closed": ["ACME"], "unchanged": 1}
+    assert (got["closed"], got["unchanged"], got["coverage_gap"]) == (["ACME"], 1, [])
     opened, fund, closed = _positions(store)
     assert opened["status"] == "superseded" and fund["status"] == "open"
     assert closed["status"] == "resolved" and closed["ref_id"] is not None
@@ -154,14 +160,12 @@ def test_a_sold_name_closes_by_superseding_with_its_sell_and_outcome(tmp_path: P
     assert (closed["exit_date"], closed["exit_price"]) == ("2026-11-09", 140.0)
     assert closed["outcome_vs_thesis"] == "mixed"
     assert lifecycle.sync(store, None, DAY, root=tmp_path, get=tracker)["closed"] == []
-    # sold with no sell in the window: today; then re-bought, a new entry after the exit
-    tracker.held = {}
-    tracker.fills = []
-    assert lifecycle.sync(store, None, DAY, root=tmp_path, get=tracker)["status"] == "tracker_empty"
+    # re-bought: a new entry after the exit; FUND sold out in the window closes on its sale
     tracker.held = {"ACME": (2, 300.0)}
     tracker.fills = [
         {"ticker": "ACME", "date": "2026-11-05", "type": "buy", "quantity": 1, "amount": -90.0},
         {"ticker": "ACME", "date": "2026-11-28", "type": "buy", "quantity": 2, "amount": -300.0},
+        {"ticker": "FUND", "date": "2026-11-30", "type": "sell", "quantity": -5, "amount": 550.0},
     ]
     store.begin()
     store.set_portfolio(["ACME"])
@@ -181,9 +185,7 @@ def test_a_sold_name_closes_by_superseding_with_its_sell_and_outcome(tmp_path: P
     store.close()
 
 
-def test_an_imported_legacy_entry_is_kept_open_or_closed_in_its_own_shape(
-    tmp_path: Path,
-) -> None:
+def test_an_imported_legacy_entry_closes_in_its_own_shape(tmp_path: Path) -> None:
     store = _store(tmp_path, ["ACME"])
     for ref, ticker in (("position_entries:1", "ACME"), ("position_entries:2", "GONE")):
         store.begin()
@@ -203,12 +205,13 @@ def test_an_imported_legacy_entry_is_kept_open_or_closed_in_its_own_shape(
             },
         )
         store.commit()
-    tracker = Tracker({"ACME": (1, 1.0)}, [])
+    sold = {"ticker": "GONE", "date": "2026-11-20", "type": "sell", "quantity": -1, "amount": 9}
+    tracker = Tracker({"ACME": (1, 1.0)}, [sold])
     got = lifecycle.sync(store, None, DAY, root=tmp_path, get=tracker)
-    assert got == {"status": "ok", "opened": [], "closed": ["GONE"], "unchanged": 1}
+    assert (got["opened"], got["closed"], got["unchanged"]) == ([], ["GONE"], 1)
     closed = _positions(store)[-1]
     assert closed["source"] == "backfill" and closed["key"] == "GONE:unknown"
-    assert closed["entry_date"] is None and closed["exit_date"] == "2026-11-30"
+    assert closed["entry_date"] is None and closed["exit_date"] == "2026-11-20"
     assert "id" not in closed and closed["closed_by"] == "reconciler"
     store.close()
 
@@ -225,4 +228,42 @@ def test_a_tracker_fault_changes_nothing(tmp_path: Path, fault: str) -> None:
     got = lifecycle.sync(store, None, DAY, root=tmp_path, get=tracker)
     assert got["status"] == ("tracker_empty" if fault == "empty" else "tracker_unavailable")
     assert [r["status"] for r in _positions(store)] == ["open"]
+    store.close()
+
+
+def test_a_name_missing_from_the_tracker_without_a_sale_stays_open_as_a_gap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Owner rule (2026-11-30): a position closes only on a recorded sale. A name the tracker
+    stops showing with no sale stays open and is reported, on the duty result and the page."""
+    from kernel import loop, reader
+
+    store = _store(tmp_path, ["ACME", "MISS"])
+    tracker = Tracker({"ACME": (1, 1.0), "MISS": (1, 1.0)}, [])
+
+    def fetch(base: str, path: str) -> dict[str, Any]:
+        return tracker(path)
+
+    monkeypatch.setattr(roster, "fetch", fetch)
+    for day, held in ((dt.date(2026, 11, 28), ["ACME", "MISS"]), (dt.date(2026, 11, 29), ["ACME"])):
+        tracker.held = {t: (1, 1.0) for t in held}
+        store.begin()
+        store.set_portfolio(held)  # the roster follows the tracker
+        store.commit()
+        got = loop.daily(
+            store,
+            now=lambda day=day: dt.datetime.combine(day, dt.time(9)),
+            tracker="http://127.0.0.1:8000",
+            risk_source=None,
+            grade_writer=None,
+            root=tmp_path,
+        )
+    assert got["positions"]["coverage_gap"] == ["MISS"]
+    assert got["positions"]["closed"] == []
+    assert [r["status"] for r in _positions(store)] == ["open", "open"]
+    assert lifecycle.gaps(store) == {"MISS": "2026-11-29"}
+    page = reader.company(store, "MISS", tmp_path)
+    assert "Tracker coverage gap: the open MISS position is not in the Portfolio Tracker" in page
+    assert "Tracker coverage gap" not in reader.company(store, "ACME", tmp_path)
+    assert "MISS position" in reader.journal_page(store)
     store.close()

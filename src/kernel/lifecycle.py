@@ -14,9 +14,11 @@ fills of the last ``days`` days (read-only API):
   from the earliest buy in the window, else today's date and the tracker's average cost; the
   conviction from the newest open conviction intent, else the newest decision with one; the
   excerpt from the thesis file; the conditions from the open decisions' falsifiers.
-- an open entry whose name is neither a portfolio name nor held (a held fund stays open) is
-  closed. Exit date and price come from the latest sell in the window, else today. The close is
-  a new ``resolved`` row that supersedes the open one (``ref_id``); the open row is kept.
+- an open entry closes only on evidence of an exit (owner, 2026-11-30): the tracker no longer
+  holds the name and its fills hold a sell after the entry date. Exit date and price come from
+  the latest such sell. The close is a new ``resolved`` row that supersedes the open one
+  (``ref_id``); the open row is kept. An open entry whose name is missing from the tracker with
+  no sell stays open and is reported as a tracker coverage gap (``coverage_gap``; ``gaps``).
   ``outcome_vs_thesis`` is a prefill from the code verdicts of the quarters ended by the exit:
   a broken case gives ``broke``, a pressured one ``mixed``, an intact one ``played_out``.
 
@@ -32,7 +34,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import journal, roster, thesis
+from kernel import journal, loop, roster, thesis
 from kernel.store import KernelStore
 
 KIND = "position"
@@ -154,7 +156,7 @@ def sync(
     days: int = 30,
     get: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """Open entries for new portfolio names and close the entries of names no longer held."""
+    """Open entries for new portfolio names; close the entries of names sold out of."""
     url = base or roster.TRACKER_URL
 
     def tracker(path: str) -> dict[str, Any]:
@@ -224,12 +226,15 @@ def sync(
             },
         )
         opened.append(ticker)
-    for ticker in sorted(set(open_rows) - portfolio - set(held)):
+    gap: list[str] = []
+    for ticker in sorted(set(open_rows) - set(held)):
         row = open_rows[ticker]
         detail = _detail(row)
         entered = str(detail.get("entry_date") or "")
         day, price = _fill(by_ticker.get(ticker, []), "sell", entered, earliest=False)
-        day = day or today_iso
+        if day is None:  # absent from the tracker, but no recorded exit: keep it open
+            gap.append(ticker)
+            continue
         kept = {k: v for k, v in detail.items() if k not in {"id", "created_at", "updated_at"}}
         closing = journal.add(
             store,
@@ -258,4 +263,25 @@ def sync(
         "opened": opened,
         "closed": closed,
         "unchanged": len(set(open_rows) - set(closed)),
+        "coverage_gap": gap,
     }
+
+
+def gaps(store: KernelStore) -> dict[str, str]:
+    """Open entries the tracker does not hold, from the newest positions duty, each with the
+    first date of its unbroken run of gap reports."""
+    reports: list[tuple[str, set[str]]] = []  # newest first
+    for row in reversed(store.runs(loop.DAILY)):
+        got = json.loads(row["detail_json"] or "{}")
+        result = got.get("results", {}).get("positions")
+        if isinstance(result, dict) and result.get("status") == "ok":
+            listed = cast(list[str], result.get("coverage_gap") or [])
+            reports.append((str(got.get("date")), set(listed)))
+    out: dict[str, str] = {}
+    for ticker in sorted(reports[0][1] if reports else ()):
+        out[ticker] = reports[0][0]
+        for day, listed in reports[1:]:
+            if ticker not in listed:
+                break
+            out[ticker] = day
+    return out
