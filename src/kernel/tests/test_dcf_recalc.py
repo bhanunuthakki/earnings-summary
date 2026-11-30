@@ -3,6 +3,10 @@
 ``formulas`` (a dev-only dependency) loads the workbook ``export_sheet`` writes and
 recalculates every formula. Each live output must equal the kernel's to 1e-9, before and
 after an input edit, and an edited workbook imported back must value as it recalculates.
+The live Monte Carlo sheet is checked for its links and its shape, not its random draws.
+
+These tests take minutes, so the kernel run skips them unless ``-m recalc`` selects them
+(CI does) or ``KERNEL_RECALC=1`` is set.
 """
 
 from __future__ import annotations
@@ -22,6 +26,7 @@ from kernel.tests import dcf_synthetic as synthetic
 from kernel.tests.test_k7 import PARITY
 
 formulas = pytest.importorskip("formulas")
+pytestmark = pytest.mark.recalc
 
 CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
     (
@@ -81,20 +86,24 @@ class Sheet:
     def _ref(self, sheet: str, cell: str) -> str:
         return f"'[{self.name}]{sheet}'!{cell}"
 
+    def calculate(self, edits: dict[str, Any] | None = None) -> Any:
+        """Recalculate after optional Inputs edits; read cells with ``cell``."""
+        edits = {self._ref("INPUTS", f"B{self.inputs[k]}"): v for k, v in (edits or {}).items()}
+        return self.model.calculate(inputs=edits)
+
+    def cell(self, solution: Any, sheet: str, address: str) -> Any:
+        got = solution.get(self._ref(sheet.upper(), address))
+        value = got.value[0, 0] if got is not None else None
+        return None if re.match(r"^#", str(value)) else value
+
     def live(self, edits: dict[str, Any] | None = None) -> dict[str, Any]:
         """Every Outputs row's recalculated value, after optional Inputs edits."""
-        edits = {self._ref("INPUTS", f"B{self.inputs[k]}"): v for k, v in (edits or {}).items()}
-        solution = self.model.calculate(inputs=edits)
-        out: dict[str, Any] = {}
-        for key, row in self.outputs.items():
-            got = solution.get(self._ref("OUTPUTS", f"B{row}"))
-            value = got.value[0, 0] if got is not None else None
-            out[key] = None if re.match(r"^#", str(value)) else value
-        return out
+        solution = self.calculate(edits)
+        return {k: self.cell(solution, "Outputs", f"B{r}") for k, r in self.outputs.items()}
 
 
 def _expected(engine: str, inputs: dict[str, Any]) -> dict[str, Any]:
-    flat = dcf._flat(dcf.run(engine, inputs))  # pyright: ignore[reportPrivateUsage]
+    flat = dcf.flatten(dcf.run(engine, inputs))
     return {k: v for k, v in flat.items() if not k.startswith("monte_carlo:")}
 
 
@@ -149,6 +158,46 @@ def test_every_formula_reads_only_cells_the_workbook_has(
     inputs = {str(r[0].value): r[1] for r in book["Inputs"].iter_rows(min_row=2)}
     assert inputs["years"].fill.fgColor.rgb.endswith("E7E6E6")  # structural: grey
     assert inputs["tax"].fill.fgColor.rgb.endswith("FFF2CC")  # live input: yellow
+
+
+def test_the_live_monte_carlo_is_linked_and_well_formed(store: KernelStore, tmp_path: Path) -> None:
+    """Legacy's in-sheet simulation: RAND() draws around means that follow the model and
+    inputs, sds from the mc_sd inputs, and a live calibration to the full model's value."""
+    path = _export(store, "fcff", synthetic.FCFF, tmp_path / "acme.xlsx")
+    book = load_workbook(path)
+    mc, row = book["Monte Carlo"], dcf.latest(store, "ACME")
+    assert row is not None
+    inputs = {str(r[0].value): r[0].row for r in book["Inputs"].iter_rows(min_row=2)}
+    for n, key in enumerate(("mc_sd:cagr", "mc_sd:margin", "mc_sd:wacc", "mc_sd:exit"), 5):
+        assert mc.cell(n, 4).value == f"=Inputs!$B${inputs[key]}"
+    assert mc["C6"].value == f"=Inputs!$B${inputs['terminal_op_margin']}"
+    assert mc["C8"].value == f"=Inputs!$B${inputs['exit_multiple']}"
+    for r in (2, 501, 1001):
+        draws = [str(mc.cell(r, c).value) for c in range(11, 15)]
+        assert all("NORMINV(RAND()" in d for d in draws)
+        assert str(mc.cell(r, 15).value).startswith("=$I$16*") and f"K{r}" in str(
+            mc.cell(r, 15).value
+        )
+    sheet = Sheet(path)
+    solution = sheet.calculate()
+    base = sheet.cell(solution, "Monte Carlo", "B18")
+    assert base == pytest.approx(float(row["value"]), rel=1e-12)
+    trials = [sheet.cell(solution, "Monte Carlo", f"O{r}") for r in range(2, 1002)]
+    assert all(isinstance(v, float) and v == v for v in trials)  # finite, no #NUM!
+    stats = [sheet.cell(solution, "Monte Carlo", f"B{r}") for r in range(12, 29)]
+    low, high = stats[3], stats[4]
+    percentiles = stats[9:16]
+    assert low <= percentiles[0] and percentiles == sorted(percentiles) and percentiles[-1] <= high
+    assert 0.0 <= stats[7] <= 1.0 and 0.0 <= stats[8] <= 1.0
+    assert sum(sheet.cell(solution, "Monte Carlo", f"B{r}") for r in range(33, 48)) == 1000
+    seeded = json.loads(row["detail_json"])["monte_carlo"]
+    assert mc["C12"].value == pytest.approx(seeded["mean"], rel=1e-12)  # the seeded record
+    assert mc["C19"].value == pytest.approx(seeded["p_undervalued"])
+    moved = sheet.calculate({"exit_multiple": 9.0, "mc_sd:exit": 3.0})
+    assert sheet.cell(moved, "Monte Carlo", "C8") == 9.0
+    assert sheet.cell(moved, "Monte Carlo", "D8") == 3.0
+    want = dcf.fcff({**synthetic.FCFF, "exit_multiple": 9.0})["value_per_share"]
+    assert sheet.cell(moved, "Monte Carlo", "B18") == pytest.approx(want, rel=1e-9)
 
 
 @pytest.mark.skipif(not PARITY, reason="private legacy parity fixture not present")

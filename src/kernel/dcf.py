@@ -37,7 +37,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf_onon, market
+from kernel import dcf_montecarlo, dcf_onon, market
 from kernel.dcf_cells import (
     X,
     both,
@@ -1253,7 +1253,7 @@ _YELLOW, _GREY = "FFF2CC", "E7E6E6"
 STRUCTURAL = ("years", "corp_years")  # they set the sheet's row and column layout
 
 
-def _flat(result: Mapping[str, Any]) -> dict[str, Any]:
+def flatten(result: Mapping[str, Any]) -> dict[str, Any]:
     """The outputs, scenarios, weights and levers of a run, one key per cell."""
     out: dict[str, Any] = {}
     for key, value in cast(dict[str, Any], result["outputs"]).items():
@@ -1293,6 +1293,8 @@ def _scenario_controls(engine: str) -> Inputs:
     if engine == "fintech_sotp":
         for case, seeds in FINTECH_CASES.items():
             out |= {f"{case}:{s}_mult": m for s, m in zip(FINTECH_SEGMENTS, seeds, strict=True)}
+    if engine == "fcff":  # the live Monte Carlo's standard deviations
+        out |= {f"mc_sd:{k}": v for k, v in MC_SD.items()}
     return out
 
 
@@ -1326,16 +1328,16 @@ def export_sheet(row: sqlite3.Row, path: Path) -> Path:
             sheet.cell(sheet.max_row, 3, "sets the layout: change it with kernel dcf edit")
     outputs = book.create_sheet("Outputs")
     outputs.append(["output", "live", "kernel at export"])
-    stored = _flat(detail)
+    stored = flatten(detail)
     if engine == "legacy_value":  # no model: the carried values only
         for key, value in stored.items():
             outputs.append([key, value, value])
     else:
         with recording(book):
             live = run(engine, refs)
-            for key, value in _flat(live).items():
+            for key, value in flatten(live).items():
                 outputs.append([key, _cell(value), stored.get(key)])
-            for key in sorted(stored.keys() - _flat(live).keys()):  # the seeded Monte Carlo
+            for key in sorted(stored.keys() - flatten(live).keys()):  # the seeded Monte Carlo
                 outputs.append([key, None, stored[key]])
             if sens := cast(dict[str, Any] | None, live.get("grid")):
                 wacc = "wacc_axis" in sens
@@ -1344,7 +1346,9 @@ def export_sheet(row: sqlite3.Row, path: Path) -> Path:
                 grid_sheet.append([f"{rows} by {cols}", *map(_cell, sens[cols])])
                 for head, values in zip(sens[rows], sens["values"], strict=True):
                     grid_sheet.append([_cell(head), *map(_cell, values)])
-    order = ["Inputs", "Outputs", "Model", "Bull", "Bear", "Sensitivity", "Calc"]
+            if engine == "fcff":
+                dcf_montecarlo.write(book, refs, live, stored, NWC_PCT)
+    order = ["Inputs", "Outputs", "Model", "Bull", "Bear", "Sensitivity", "Monte Carlo", "Calc"]
     for position, name in enumerate(n for n in order if n in book.sheetnames):
         book.move_sheet(name, position - book.sheetnames.index(name))
     book.save(path)

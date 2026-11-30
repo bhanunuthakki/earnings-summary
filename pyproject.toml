@@ -144,4 +144,5 @@ markers = [
     "slow: Heavy end-to-end pipelines, vector search, or benchmark tests",
     "golden: HTML/CSS golden rendering and triage snapshot tests",
     "db: Tests executing database migrations or transactions",
+    "recalc: Kernel DCF workbook recalculation (minutes); run with -m recalc",
 ]
