@@ -25,7 +25,10 @@ from urllib.parse import parse_qs, quote, urlsplit
 from kernel import (
     commitments,
     dcf,
+    etf,
+    factors,
     facts,
+    insiders,
     journal,
     loop,
     portfolio,
@@ -40,7 +43,7 @@ from ui.controls import controls_css, controls_js
 from ui.tokens import palette_css
 
 PORT = 7431
-_CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
+_CITE = re.compile(r"\[(f|p|t|s|d):([A-Za-z0-9_.@-]+)\]")
 _SHA = re.compile(r"[0-9a-f]{64}")
 _TONE = {
     "met": "ok",
@@ -64,6 +67,7 @@ main { padding: var(--sp-4); }
 .prose { font-family: var(--serif); line-height: 1.6; }
 .prose h2 { font-family: var(--sans); font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
 .nowrap { white-space: nowrap; }
+.wrap { overflow-wrap: anywhere; }
 .mono, td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
 td.num { white-space: nowrap; }
 a.k-fn { text-decoration: none; }
@@ -241,6 +245,100 @@ def _changes(store: KernelStore, issuer_id: int) -> tuple[str | None, list[str]]
     return latest.get(thesis.CASE), moved
 
 
+def split_adjusted(row: sqlite3.Row) -> bool:
+    """A share count or per-share value moved by a whole-number ratio: a stock split
+    restates the history, not the business."""
+    old, new = row["old_value"], row["value"]
+    if not old or not new or not re.search(r"share|eps", str(row["metric_key"])):
+        return False
+    ratio = max(abs(old / new), abs(new / old))
+    return ratio >= 2 and abs(ratio - round(ratio)) <= 0.02 * round(ratio)
+
+
+def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
+    """Open disclosure changes (``sweep.run``), each with its source and a dismiss button."""
+    if not rows:
+        return _empty("No open disclosure change.")
+    return _table(
+        ["Ticker", "Change", "What", ""],
+        [
+            f"<tr><td class='mono'>{escape(str(r['ticker'] or ''))}</td>"
+            f"<td>{escape(str(r['kind']).split(':', 1)[-1].replace('_', ' '))}</td>"
+            f"<td class='wrap'>{_cites(str(r['body']))}</td><td><form method='post' action='/alert/{r['id']}/dismiss'>"
+            f"<input type='hidden' name='next' value='{escape(back)}'>"
+            "<button class='k-btn k-btn-quiet k-btn-sm'>dismiss</button></form></td></tr>"
+            for r in rows
+        ],
+    )
+
+
+def _insiders(store: KernelStore, ticker: str) -> str:
+    """Open-market insider buying and selling over 90 days (SEC Form 4)."""
+    seen = insiders.activity(store, ticker, today=dt.date.today())
+    lines = [r for r in seen["lines"] if r.get("code") in {"P", "S"}][:12]
+    head = (
+        f"<p class='k-label'>Since {escape(seen['since'])}: {seen['buys']} buys "
+        f"({seen['bought_shares']:,.0f} shares), {seen['sells']} sells ({seen['sold_shares']:,.0f} shares)</p>"
+        + "".join(f"<p>{_cites(line)}</p>" for line in seen["signals"])
+    )
+    rows = [
+        f"<tr><td class='num'>{escape(str(r.get('date') or ''))}</td><td>{escape(str(r.get('owner') or ''))}</td>"
+        f"<td>{escape(str(r.get('title') or ''))}</td><td>{'bought' if r.get('code') == 'P' else 'sold'}</td>"
+        f"<td class='num'>{_cites(f'{insiders.shares(r):,.0f} ' + str(r['cite']))}</td></tr>"
+        for r in lines
+    ]
+    return head + (_table(["Date", "Insider", "Title", "Trade", "Shares"], rows) if rows else "")
+
+
+def _loading(row: sqlite3.Row) -> str:
+    return f"{float(row['value']):.2f} [s:{row['id']}]"
+
+
+def _factors(store: KernelStore, ticker: str) -> str:
+    rows = [
+        f"<tr><td>{escape(str(f))}</td><td class='num'>{_cites(_loading(r))}</td>"
+        f"<td>{escape(str(r['publisher']))}</td></tr>"
+        for f, r in sorted(
+            factors.current(store, ticker).items(), key=lambda kv: -float(kv[1]["value"])
+        )
+    ]
+    return _table(["Factor", "Loading", "By"], rows) if rows else _empty("No factor loadings.")
+
+
+def _book_factors(store: KernelStore) -> str:
+    got = factors.book_vector(store)
+    rows = [
+        f"<tr><td>{escape(f)}</td><td class='num'>{v * 100:.1f}%</td>"
+        f"<td>{escape(', '.join(t for t, _ in got['top'][f]))}</td></tr>"
+        for f, v in got["vector"].items()
+    ]
+    note = (
+        f"<p class='k-label'>{escape(got['status'])}: loadings cover "
+        f"{got['covered_weight'] * 100:.0f}% of a {got['total_weight'] * 100:.0f}% book</p>"
+    )
+    return note + (
+        _table(["Factor", "Book weight x loading", "Largest names"], rows) if rows else ""
+    )
+
+
+def _etfs(store: KernelStore, tickers: Sequence[str]) -> str:
+    out = ""
+    for ticker in tickers:
+        got = etf.overlap(store, ticker)
+        if got["status"] == "no_holdings":
+            continue
+        shared = ", ".join(
+            f"{s['ticker']} {s['etf_weight'] * 100:.2f}% [s:{s['series_id']}]"
+            for s in got["shared"]
+        )
+        out += (
+            f"<p><span class='mono'>{escape(ticker)}</span> holdings {escape(got['as_of'])} "
+            f"({escape(got['status'])}, {got['observed_weight'] * 100:.0f}% observed): "
+            f"{got['matched_weight'] * 100:.2f}% in names the book holds. {_cites(shared)}</p>"
+        )
+    return out or _empty("No ETF holdings stored.")
+
+
 def today(store: KernelStore, since: str, root: Path) -> str:
     rows: list[str] = []
     for ticker in store.portfolio_tickers():
@@ -268,13 +366,14 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         if due
         else _empty("No readout is due.")
     )
-    restated = store.restatements()
+    restated = [r for r in store.restatements(limit=200) if not split_adjusted(r)][:50]
     restated_html = (
         _table(
-            ["Ticker", "Metric", "Period", "Was", "Now"],
+            ["Ticker", "Metric", "Period", "Filed", "Was", "Now"],
             [
                 f"<tr><td class='mono'>{escape(r['ticker'])}</td><td>{escape(r['metric_key'])}</td>"
-                f"<td class='num'>{escape(str(r['period_end']))}</td>"
+                f"<td class='num'>{escape(str(r['period_type'] or ''))} {escape(str(r['period_end']))}</td>"
+                f"<td class='num'>{escape(str(r['filed'] or '-'))}</td>"
                 f"<td class='num'><a href='/s/f{r['old_id']}'>{_number(r['old_value'], r['unit'])}</a></td>"
                 f"<td class='num'><a href='/s/f{r['id']}'>{_number(r['value'], r['unit'])}</a></td></tr>"
                 for r in restated
@@ -302,6 +401,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Restatements", restated_html)
+        + _section("Disclosure changes", _alerts(store.alerts(limit=30), "/"))
         + _section("Evaluation list", _owner_list(store, "evaluation", root))
         + _section("Watchlist", _owner_list(store, "watchlist", root))
         + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
@@ -441,6 +541,11 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
             + "</ul>",
         )
     here = f"/c/{quote(ticker)}"
+    body += _section("Insider trades", _insiders(store, ticker))
+    body += _section("Business factors", _factors(store, ticker))
+    body += _section(
+        "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=20), here)
+    )
     body += _section("Valuation", _stored_valuation(store, issuer_id))
     body += _section("DCF", dcf_panel(store, ticker))
     body += _section("Journal", _journal_list(store.journal(issuer_id=issuer_id), here))
@@ -794,11 +899,46 @@ def _lever_rows(levers: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+def _editor(ticker: str, inputs: dict[str, Any], *, open_: bool = False) -> str:
+    fields = "".join(
+        f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
+        for k, v in sorted(inputs.items())
+        if isinstance(v, (int, float, str)) and not isinstance(v, bool)
+    )
+    return (
+        f"<details{' open' if open_ else ''}><summary class='k-label'>Edit inputs</summary><form method='post' action='/dcf/{quote(ticker)}'>"
+        f"{_table(['Input', 'Value'], [fields])}"
+        "<button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
+        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form></details>"
+    )
+
+
+def _seed_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None) -> str:
+    """No run yet: a seeded FCFF preview (nothing saved) and the editor that starts one."""
+    try:
+        shown = preview or dcf.new(store, ticker, on=dt.date.today().isoformat(), preview=True)
+    except dcf.DcfError as error:
+        return _empty(f"No DCF stored. {error}")
+    seeded = cast(dict[str, Any], shown)
+    source = cast(dict[str, Any], seeded.get("source") or {})
+    head = (
+        f"No DCF stored. Preview of a new FCFF run (not saved), seeded from the "
+        f"{source.get('facts_period_end')} reported facts and the stored price. Assumed inputs, "
+        f"to check before saving: {', '.join(cast(list[str], source.get('assumed') or []))}."
+    )
+    scen = cast(dict[str, Any], seeded.get("scenarios") or {})
+    return (
+        f"<div class='prose'>{markdown(head)}</div>"
+        + _table(["Scenario", "Per share"], _scenario_rows(scen))
+        + _editor(ticker, cast(dict[str, Any], seeded.get("inputs") or {}), open_=True)
+    )
+
+
 def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = None) -> str:
     """The latest dated DCF and its editor: change yellow inputs, preview, then save a run."""
     row = dcf.latest(store, ticker)
     if row is None:
-        return _empty("No DCF stored (no portable inputs).")
+        return _seed_panel(store, ticker, preview)
     detail = json.loads(row["detail_json"] or "{}")
     source = preview if preview is not None else detail  # a preview keeps the edited inputs
     inputs = cast(dict[str, Any], source.get("inputs") or {})
@@ -814,17 +954,7 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
                 [*_scenario_rows(out)],
             ),
         )
-    fields = "".join(
-        f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
-        for k, v in sorted(inputs.items())
-        if isinstance(v, (int, float, str)) and not isinstance(v, bool)
-    )
-    editor = (
-        f"<details><summary class='k-label'>Edit inputs</summary><form method='post' action='/dcf/{quote(ticker)}'>"
-        f"{_table(['Input', 'Value'], [fields])}"
-        "<button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
-        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form></details>"
-    )
+    editor = _editor(ticker, inputs)
     head = (
         f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
         f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
@@ -903,6 +1033,8 @@ def portfolio_page(store: KernelStore) -> str:
             "Posture",
             _table(["Reading", "Value"], posture) if posture else _empty("No posture stored."),
         )
+        + _section("Business factors", _book_factors(store))
+        + _section("ETF look-through", _etfs(store, sorted(held["weights"])))
         + _section(
             "Affirmed limits",
             f"<ul>{''.join(limits)}</ul>" if limits else _empty("No affirmed owner limits stored."),
@@ -1360,6 +1492,12 @@ def make_handler(
                         add=path[1] == "add",
                         note=form.get("note") or None,
                     )
+                elif len(path) == 3 and path[0] == "alert" and path[1].isdigit():
+                    store.begin()
+                    store.resolve_alert(
+                        int(path[1]), dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+                    )
+                    store.commit()
                 elif path == ["a"]:
                     if asker is None:
                         raise ValueError("Ask is not available: the reader runs without a writer")
@@ -1371,16 +1509,21 @@ def make_handler(
                 elif len(path) == 2 and path[0] == "dcf":
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
                     base = dcf.latest(store, path[1].upper())
+                    today = dt.date.today().isoformat()
                     loaded: object = json.loads(base["detail_json"] or "{}") if base else {}
                     stored = (
                         cast(dict[str, object], loaded).get("inputs")
                         if isinstance(loaded, dict)
                         else None
                     )
-                    known = cast(dict[str, object], stored) if isinstance(stored, dict) else {}
+                    known = (
+                        cast(dict[str, object], stored)
+                        if isinstance(stored, dict)
+                        else dict(dcf.seed(store, path[1].upper(), on=today)[0])
+                    )
                     changes = {k: v for k, v in changes.items() if str(known.get(k)) != v}
                     preview = form.get("action") != "save"
-                    done = dcf.edit(
+                    done = (dcf.edit if base else dcf.new)(
                         store,
                         path[1].upper(),
                         changes,

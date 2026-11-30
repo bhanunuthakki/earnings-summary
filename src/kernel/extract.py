@@ -27,6 +27,7 @@ import re
 from collections.abc import Iterator
 from dataclasses import dataclass
 from html import unescape
+from html.parser import HTMLParser
 from importlib import resources
 from typing import Any, cast
 
@@ -42,6 +43,8 @@ FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
 RELEASE_KINDS = {"sec_earnings_filing", "ir_press_release"}
 REPORT_KINDS = {"sec_annual_report", "sec_quarterly_report"}
+FORM4_KIND = "sec_insider_filing"  # SEC Form 4 or 5 ownership XML
+FORM4_EXTRACTOR = "kernel.extract.form4"
 _HEADING = re.compile(
     r"(?i)^(?:part\s+(?P<part>iv|i{1,3})\b.{0,80}|item\s+(?P<item>\d{1,2}[a-d]?)\b\s*[.:\u2014-]?\s*(?P<title>.{0,180}))$"
 )
@@ -320,6 +323,8 @@ _CAPS_INLINE = re.compile(
 )
 _HEADER = re.compile(rf"^\s*({_NAME}(?:\s+{_NAME}){{1,4}}),\s+(.{{2,90}}?)\s*$")
 _NAME_LINE = re.compile(rf"^\s*{_NAME}(?:\s+{_NAME}){{1,5}}\s*$")
+# "Name - Firm - Title" on its own line (wire-service transcripts an issuer reposts).
+_DASHED = re.compile(rf"^\s*({_NAME}(?:\s+{_NAME}){{1,4}}) - (.{{2,80}}?) - (.{{2,80}}?)\s*$")
 _ROLE = re.compile(
     r"\b(CEO|CFO|COO|CTO|Officer|President|Director|Relations|Chairman|Founder|Head|"
     r"VP|Vice|Treasurer|Analyst|Partner|Managing)\b"
@@ -380,6 +385,15 @@ def turns(text: str) -> list[_Turn]:
                 continue
             index += 1
             continue
+        dashed = _DASHED.match(line)
+        if dashed and _ROLE.search(dashed.group(3)):
+            found.append(_Turn(dashed.group(1), f"{dashed.group(3)}, {dashed.group(2)}", []))
+            index += 1
+            continue
+        if line.strip() == "Operator":
+            found.append(_Turn("Operator", None, []))
+            index += 1
+            continue
         header = _HEADER.match(line)
         if header and previous_blank and _ROLE.search(header.group(2)):
             found.append(_Turn(header.group(1), header.group(2), []))
@@ -399,6 +413,63 @@ def turns(text: str) -> list[_Turn]:
     return [turn for turn in found if " ".join(turn.lines).strip()]
 
 
+ROIC_TURN = b'data-cy="transcripts_call_message"'
+
+
+class _TurnParser(HTMLParser):
+    """(speaker, words) per turn block of an aggregator page: the block is a ``div`` with
+    ``data-cy="transcripts_call_message"``, the name a ``p`` marked speaker-name, and the
+    avatar initial (a ``div`` marked avatar) is dropped."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.turns: list[tuple[str, str]] = []
+        self._depth = 0  # div depth inside a turn block; 0 outside
+        self._skip = 0  # div depth inside the avatar
+        self._in_name = False
+        self._name: list[str] = []
+        self._words: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        marks = dict(attrs)
+        if self._depth == 0:
+            if tag == "div" and marks.get("data-cy") == "transcripts_call_message":
+                self._depth, self._name, self._words = 1, [], []
+            return
+        if tag == "div":
+            self._depth += 1
+            if self._skip or marks.get("data-transcript-avatar") == "true":
+                self._skip += 1
+        elif tag == "p" and marks.get("data-transcript-speaker-name") == "true":
+            self._in_name = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._depth == 0:
+            return
+        if tag == "p":
+            self._in_name = False
+        elif tag == "div":
+            self._skip = max(0, self._skip - 1)
+            self._depth -= 1
+            if self._depth == 0:
+                name, words = (
+                    " ".join("".join(self._name).split()),
+                    " ".join("".join(self._words).split()),
+                )
+                if name and words:
+                    self.turns.append((name, words))
+
+    def handle_data(self, data: str) -> None:
+        if self._depth and not self._skip:
+            (self._name if self._in_name else self._words).append(data)
+
+
+def html_turns(content: bytes) -> list[tuple[str, str]]:
+    parser = _TurnParser()
+    parser.feed(content.decode("utf-8", "replace"))
+    return parser.turns
+
+
 def _chunks(text: str, limit: int = 1500) -> Iterator[str]:
     piece = ""
     for sentence in _SENTENCE_END.split(text):
@@ -411,9 +482,12 @@ def _chunks(text: str, limit: int = 1500) -> Iterator[str]:
         yield piece
 
 
-def transcript_rows(text: str, *, document_id: int) -> list[dict[str, Any]]:
+def transcript_rows(
+    text: str, *, document_id: int, found: list[_Turn] | None = None
+) -> list[dict[str, Any]]:
+    """Passages of a transcript's turns: split from ``text``, or the turns ``found``."""
     rows: list[dict[str, Any]] = []
-    for number, turn in enumerate(turns(text)):
+    for number, turn in enumerate(turns(text) if found is None else found):
         body = re.sub(r"\s+", " ", " ".join(turn.lines)).strip()
         for part, chunk in enumerate(_chunks(body)):
             rows.append(
@@ -598,6 +672,103 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     )
 
 
+# ------------------------------------------------------------------ insider filings
+
+_CODES = {
+    "P": "bought",
+    "S": "sold",
+    "M": "exercised",
+    "X": "exercised",
+    "A": "was granted",
+    "F": "had withheld for tax",
+    "G": "gave",
+    "C": "converted",
+}
+
+
+def _xml_text(node: Any, path: str) -> str | None:
+    found = node.find(path)
+    text = (found.text or "").strip() if found is not None else ""
+    return text or None
+
+
+def form4_issuer(content: bytes) -> str | None:
+    """The issuer CIK a Form 4 or 5 reports on, without leading zeros (None if unreadable)."""
+    from defusedxml import ElementTree
+
+    try:
+        found = _xml_text(ElementTree.fromstring(content), "issuer/issuerCik")
+    except ElementTree.ParseError:
+        return None
+    return found.lstrip("0") if found else None
+
+
+def form4_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
+    """One passage per transaction line of a Form 4 or 5, its fields in ``cells_json``."""
+    from defusedxml import ElementTree
+
+    try:
+        root = ElementTree.fromstring(content)
+    except ElementTree.ParseError:
+        return []
+    owner = _xml_text(root, "reportingOwner/reportingOwnerId/rptOwnerName")
+    title = _xml_text(root, "reportingOwner/reportingOwnerRelationship/officerTitle")
+    if title is None and _xml_text(
+        root, "reportingOwner/reportingOwnerRelationship/isDirector"
+    ) in {"1", "true"}:
+        title = "Director"
+    plan = _xml_text(root, "aff10b5One") in {"1", "true"}
+    rows: list[dict[str, Any]] = []
+    for table in (
+        "nonDerivativeTable/nonDerivativeTransaction",
+        "derivativeTable/derivativeTransaction",
+    ):
+        for index, line in enumerate(root.findall(table)):
+            cells: dict[str, Any] = {
+                "owner": owner,
+                "title": title,
+                "security": _xml_text(line, "securityTitle/value"),
+                "date": _xml_text(line, "transactionDate/value"),
+                "code": _xml_text(line, "transactionCoding/transactionCode"),
+                "shares": _xml_text(line, "transactionAmounts/transactionShares/value"),
+                "price": _xml_text(line, "transactionAmounts/transactionPricePerShare/value"),
+                "acquired_disposed": _xml_text(
+                    line, "transactionAmounts/transactionAcquiredDisposedCode/value"
+                ),
+                "held_after": _xml_text(
+                    line, "postTransactionAmounts/sharesOwnedFollowingTransaction/value"
+                ),
+                "direct": _xml_text(line, "ownershipNature/directOrIndirectOwnership/value"),
+                "plan_10b5_1": plan,
+                "derivative": table.startswith("derivative"),
+            }
+            verb = _CODES.get(str(cells["code"]), f"reported code {cells['code']} for")
+            price = f" at {cells['price']}" if cells["price"] else ""
+            text = (
+                f"{owner} ({title or 'insider'}) {verb} {cells['shares']} {cells['security'] or 'shares'}"
+                f"{price} on {cells['date']}; {cells['held_after']} held after"
+                f"{' (10b5-1 plan)' if plan else ''}."
+            )
+            rows.append(
+                {
+                    "document_id": document_id,
+                    "kind": "insider_transaction",
+                    "locator_json": json.dumps(
+                        {
+                            "table": table.split("/")[0],
+                            "line": index,
+                            "extractor": f"{FORM4_EXTRACTOR}@{EXTRACTOR_VERSION}",
+                        },
+                        sort_keys=True,
+                    ),
+                    "speaker": owner,
+                    "text": text,
+                    "cells_json": json.dumps(cells, sort_keys=True),
+                }
+            )
+    return rows
+
+
 # ------------------------------------------------------------------ the tool
 
 
@@ -641,14 +812,31 @@ def document(store: KernelStore, document_id: int) -> Extracted:
                 reason=None if facts else "no_ladder_facts",
             )
     elif doc["kind"] in TRANSCRIPT_KINDS:
-        text = _pdf_text(content) if content[:5] == b"%PDF-" else content.decode("utf-8", "replace")
-        passages = transcript_rows(text, document_id=document_id)
+        if ROIC_TURN in content:  # an aggregator page: its turns are marked in the HTML
+            marked = [_Turn(who, None, [said]) for who, said in html_turns(content)]
+            passages = transcript_rows("", document_id=document_id, found=marked)
+        else:
+            text = (
+                _pdf_text(content)
+                if content[:5] == b"%PDF-"
+                else content.decode("utf-8", "replace")
+            )
+            passages = transcript_rows(text, document_id=document_id)
         store.insert_rows("passages", passages)
         result = Extracted(
             document_id,
             "extracted" if passages else "failed",
             passages=len(passages),
             reason=None if passages else "no_text",
+        )
+    elif doc["kind"] == FORM4_KIND:
+        passages = form4_rows(content, document_id=document_id)
+        store.insert_rows("passages", passages)
+        result = Extracted(
+            document_id,
+            "extracted" if passages else "failed",
+            passages=len(passages),
+            reason=None if passages else "no_transactions",
         )
     elif doc["kind"] in REPORT_KINDS:
         passages = section_rows(content, document_id=document_id)

@@ -767,9 +767,11 @@ def look_through(store: KernelStore, weights: Mapping[str, Any], on: str) -> dic
         if not keys:
             continue
         covered.append(etf)
-        for key in keys:
-            row = _latest(store, key, on)
-            if row and row["value"]:
+        rows = {key: _latest(store, key, on) for key in keys}
+        # Only the ETF's latest snapshot counts: a holding absent from it has left the fund.
+        snapshot = max((r["observed_on"] for r in rows.values() if r), default="")
+        for key, row in rows.items():
+            if row and row["value"] and row["observed_on"] == snapshot:
                 name = key.split(":", 2)[2]
                 through[name] = through.get(name, 0.0) + w * float(row["value"])
                 country = str(json.loads(row["detail_json"] or "{}").get("country") or "unknown")

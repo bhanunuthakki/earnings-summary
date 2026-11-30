@@ -301,3 +301,18 @@ def test_sync_backfills_and_risk_page_renders(store: KernelStore, tmp_path: Path
     page = reader.risk_page(store, tmp_path, {"t": "AAA", "w": "5"})
     assert "Margin of safety" in page and "Tax funding ladder unavailable" in page
     assert "Resulting weight" in page
+
+
+def test_look_through_uses_only_the_etfs_latest_snapshot(store: KernelStore) -> None:
+    old, new = "2026-10-31", "2026-11-26"
+    store.add_series(
+        [
+            _row("holding:VXUS:AAA", "VXUS", old, 0.30, "weight"),
+            _row("holding:VXUS:BBB", "VXUS", old, 0.20, "weight"),
+            _row("holding:VXUS:AAA", "VXUS", new, 0.40, "weight"),
+        ]
+    )
+    weights = {"VXUS": {"value": 0.5, "detail_json": None}}
+    got = risk.look_through(store, weights, ON)
+    via = {row["ticker"]: row["via_etf_pct"] for row in got["overlap"]}
+    assert via == {"AAA": pytest.approx(20.0)}  # BBB left the fund in the newer snapshot

@@ -85,6 +85,11 @@ def _get(url: str) -> bytes:
     return response.content
 
 
+def get(url: str) -> bytes:
+    """One URL's bytes, for a discovery page or feed the caller reads before keeping bytes."""
+    return _get(url)
+
+
 def store_bytes(
     store: KernelStore,
     *,
@@ -400,6 +405,11 @@ def sec_sync(
     )
 
 
+def failed(store: KernelStore, ticker: str, period_end: str, kind: str, reason: str) -> Acquired:
+    """Record a failed acquisition on ``coverage``; nothing is stored as a document."""
+    return _failed(store, ticker, period_end, kind, reason)
+
+
 def _failed(store: KernelStore, ticker: str, period_end: str, kind: str, reason: str) -> Acquired:
     store.set_coverage(
         {
@@ -414,3 +424,41 @@ def _failed(store: KernelStore, ticker: str, period_end: str, kind: str, reason:
         }
     )
     return Acquired(None, False, "failed", reason)
+
+
+PROXY_KIND = "sec_proxy_statement"
+
+
+def sec_proxy(
+    store: KernelStore, *, ticker: str, today: dt.date, cik: str | None = None
+) -> Acquired:
+    """``acquire.sec_proxy``: the latest DEF 14A primary document (executive pay, for the
+    exec-pay lens). A foreign private issuer files none: that is a recorded ``no_proxy``."""
+    loaded = _submissions(store, ticker, today.isoformat(), PROXY_KIND, cik)
+    if isinstance(loaded, Acquired):
+        return loaded
+    cik, submissions = loaded
+    recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
+    found = [i for i, form in enumerate(recent.get("form", [])) if form == "DEF 14A"]
+    if not found or not recent["primaryDocument"][found[0]]:
+        return _failed(store, ticker, today.isoformat(), PROXY_KIND, "no_proxy")
+    i = found[0]
+    accession, filed = recent["accessionNumber"][i], recent["filingDate"][i]
+    folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=accession.replace("-", ""))
+    url = folder + recent["primaryDocument"][i]
+    try:
+        content = _get(url)
+    except requests.RequestException as error:
+        return _failed(store, ticker, filed, PROXY_KIND, f"fetch_failed:{type(error).__name__}")
+    accepted = recent["acceptanceDateTime"][i].replace(".000Z", "+00:00").replace("Z", "+00:00")
+    return store_bytes(
+        store,
+        ticker=ticker,
+        source="sec_edgar",
+        kind=PROXY_KIND,
+        url=url,
+        content=content,
+        period_end=filed,
+        filed_at=accepted,
+        accession=accession,
+    )

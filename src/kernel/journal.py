@@ -16,7 +16,7 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
-from kernel.legacy_sync import legacy_rows, open_legacy_read_only
+from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
 
 KINDS = (
@@ -29,6 +29,8 @@ KINDS = (
     "intent",
     "position",
     "thesis_change",
+    "tenet",  # tenets.py: an investing tenet, current or proposed
+    "prediction",  # predictions.py: a falsifiable prediction judged after its date
     "constraint",  # an affirmed owner limit (legacy owner_profile_facts), shown on /p
 )
 STATUSES = ("open", "resolved", "superseded", "archived")

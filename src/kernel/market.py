@@ -77,6 +77,7 @@ class Yahoo:
             "eps": _records(handle.earnings_estimate),
             "eps_trend": _records(handle.eps_trend),
             "revenue": _records(handle.revenue_estimate),
+            "surprise": _records(handle.earnings_history),
         }
 
 
@@ -166,6 +167,29 @@ def consensus_rows(
                     "per_share" if measure == "eps" else "amount",
                     currency=record.get("currency"),
                     period_end=ends[label],
+                    detail=detail,
+                    captured_at=captured,
+                )
+            )
+    for record in estimates.get("surprise", []):  # the last four reported quarters
+        share = record.get("surprisePercent")
+        if isinstance(share, float) and math.isfinite(share):
+            quarter = str(record["period"])[:10]
+            detail = {
+                "class": "third_party_consensus",
+                "actual": _number(record.get("epsActual")),
+                "estimate": _number(record.get("epsEstimate")),
+                "basis": "as published (often adjusted, not GAAP)",
+            }
+            rows.append(
+                _row(
+                    f"surprise:{ticker}:eps_pct:{quarter}",
+                    ticker,
+                    "consensus",
+                    day,
+                    share * 100,
+                    "percent",
+                    period_end=quarter,
                     detail=detail,
                     captured_at=captured,
                 )

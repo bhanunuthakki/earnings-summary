@@ -1,4 +1,4 @@
-"""Kernel P4: one earnings-loop pass, offline, over a small legacy database."""
+"""Kernel P4: one earnings-loop pass, offline, over faked SEC and transcript pages."""
 
 from __future__ import annotations
 
@@ -10,45 +10,14 @@ from typing import Any
 import pytest
 import requests
 
-from kernel import acquire, loop, passages
+from kernel import acquire, extract, loop, passages
 from kernel.store import KernelStore
-from kernel.tests import legacy_schema
 
 
 def _portfolio(store: KernelStore) -> None:
     store.begin()
     store.set_portfolio(["ACME"])
     store.commit()
-
-
-def _legacy(tmp_path: Path) -> Path:
-    path = tmp_path / "legacy.db"
-    conn = legacy_schema.create(path)
-    conn.execute(
-        "INSERT INTO tracked_companies (ticker, name, list_type) VALUES ('ACME', 'Acme', 'portfolio')"
-    )
-    doc = (
-        "INSERT INTO documents (id, ticker, source_type, doc_type, period_end, source_url, "
-        "file_path, sha256, raw_bytes_size, fetched_at, fetch_status) VALUES (?, 'ACME', ?, ?, '2026-09-30', ?, "
-        "'docs/x', 'sha' || ?, 5, '2026-10-30T20:00:00+00:00', 'ok')"
-    )
-    conn.execute(
-        doc, (1, "ir_doc", "earnings_call_transcript", "https://www.google.com/finance/x", 1)
-    )
-    conn.execute(doc, (2, "ir_doc", "ir_transcript", "https://ir.acme.example/call.txt", 2))
-    conn.execute(doc, (3, "ir_doc", "ir_transcript", "https://ir.acme.example/old.txt", 3))
-    conn.execute("UPDATE documents SET period_end = '2025-12-31' WHERE id = 3")  # before --since
-    conn.execute(doc, (4, "ir_doc", "ir_press_release", "https://ir.acme.example/q3.html", 4))
-    conn.execute(
-        "INSERT INTO transcripts (id, document_id, ticker, is_current) VALUES (1, 1, 'ACME', 1)"
-    )
-    conn.execute(
-        "INSERT INTO transcript_segments (id, transcript_id, seq, speaker, speaker_role, text) "
-        "VALUES (1, 1, 1, 'CFO', 'executive', 'Revenue grew 12% this quarter.')"
-    )
-    conn.commit()
-    conn.close()
-    return path
 
 
 ACCESSION = "0000000001-26-000010"
@@ -84,7 +53,10 @@ SEC = {
     "https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json": b'{"facts": {}}',
     f"{FOLDER}{ACCESSION}-index.htm": INDEX.encode(),
     f"{FOLDER}ex99.htm": b"<html><p>Acme Reports Third Quarter Results. Revenue was $50 million.</p></html>",
-    "https://ir.acme.example/call.txt": b"Acme call.\n\nJane Roe, CFO\n\nWe had a good quarter.\n",
+    "https://www.roic.ai/quote/ACME/transcripts/2026-year/3-quarter": (
+        b'<div data-cy="transcripts_call_message"><div data-transcript-avatar="true">J</div>'
+        b'<p data-transcript-speaker-name="true">Jane Roe</p><p>Revenue grew 12% this quarter.</p></div>'
+    ),
 }
 
 
@@ -140,7 +112,6 @@ def test_partial_filing_fetch_stores_nothing_and_retries(
 def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    legacy = _legacy(tmp_path)
     fetched: list[str] = []
 
     def fake_get(url: str) -> bytes:
@@ -159,51 +130,53 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         release = store.document_by_accession(ACCESSION)
         assert release is not None
         cite = passages.document(store, int(release["id"]))[0].cite
+        acme = store.issuer_id("ACME")
+        assert acme is not None
+        (call,) = store.documents(issuer_id=acme, kinds=["earnings_call_transcript"])
+        said = passages.document(store, int(call["id"]))[0].cite
         if "forward-looking numeric guidance" in prompt:  # the commitments extraction
             return "[]"
         if len(prompts) == 1:  # the first body has an uncited figure
-            return "Revenue grew 12% [p:1]. Margin was 30%."
-        return f"## Quarter in one line\n\nRevenue grew 12% [p:1] to $50 million {cite}."
+            return f"Revenue grew 12% {said}. Margin was 30%."
+        return f"## Quarter in one line\n\nRevenue grew 12% {said} to $50 million {cite}."
 
     noon = lambda: dt.datetime(2026, 10, 30, 12, 0)  # noqa: E731
     result = loop.run_once(
-        store,
-        db,
-        legacy_db=legacy,
-        since="2026-06-30",
-        writer=writer,
-        model="fake",
-        now=noon,
-        root=tmp_path,
+        store, db, since="2026-06-30", writer=writer, model="fake", now=noon, root=tmp_path
     )
-    assert [f["url"] for f in result["fetched"]] == ["https://ir.acme.example/call.txt"]
-    assert "https://ir.acme.example/q3.html" not in fetched  # releases come from SEC
     assert result["filings"] == {"ACME": ["acquired"]}
-    assert result["sync"] == {"issuers": 1, "copied_documents": 1, "copied_passages": 1}
+    assert result["transcripts"] == {"ACME": ["2026-09-30:roic:acquired"]}
+    assert result["insiders"] == {"ACME": {"acquired": 0, "failed": 0}}
+    assert result["sweep"] == {
+        "ACME": {
+            "tags": 0,
+            "speakers": 0,
+            "topics": 0,
+            "guidance": 0,
+            "tone": 0,
+            "items": 0,
+        },
+        "book_similarity": {},
+    }
     assert [(r["status"], r["revisions"]) for r in result["readouts"]] == [("saved", 1)]
     assert "uncited_figure" in prompts[1] and "<evidence>" in prompts[0]
+    assert "Jane Roe" in prompts[0]  # the call is evidence for the readout
     assert result["status"] == "ok"
 
     again = loop.run_once(
-        store,
-        db,
-        legacy_db=legacy,
-        since="2026-06-30",
-        writer=writer,
-        model="fake",
-        now=noon,
-        root=tmp_path,
+        store, db, since="2026-06-30", writer=writer, model="fake", now=noon, root=tmp_path
     )
     assert [r["status"] for r in again["readouts"]] == ["reused"]
     assert [c["status"] for c in result["commitments"]] == ["extracted"]
     assert [c["status"] for c in again["commitments"]] == ["reused"]
-    assert len(prompts) == 3 and again["sync"]["copied_documents"] == 0
-    assert again["fetched"] == [] and again["filings"] == {"ACME": []}
+    assert len(prompts) == 3 and again["filings"] == {"ACME": []}
+    assert again["transcripts"] == {"ACME": ["2026-09-30:roic:have"]}
     assert fetched.count(f"{FOLDER}{ACCESSION}-index.htm") == 1
+    assert sum("roic.ai" in url for url in fetched) == 1  # held, so not fetched again
 
     (row,) = loop.coverage(store, since="2026-06-30", root=tmp_path)
     assert row["status"] == "readout"
-    assert row["sources"] == ["earnings_call_transcript", "ir_transcript", "sec_earnings_filing"]
+    assert row["sources"] == ["earnings_call_transcript", "sec_earnings_filing"]
     assert row["arrived_at"] == "2026-10-29T20:05:00+00:00"  # SEC acceptance, not fetch time
     assert row["hours_to_readout"] is not None
     store.close()
@@ -212,8 +185,6 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
 def test_refused_twice_is_recorded_not_loosened(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    legacy = _legacy(tmp_path)
-
     def fake_get(url: str) -> bytes:
         return b"<html><p>Nothing.</p></html>"
 
@@ -221,10 +192,22 @@ def test_refused_twice_is_recorded_not_loosened(
     db = tmp_path / "kernel.db"
     store = KernelStore.create(db)
     _portfolio(store)  # the tracker sets it in production (roster.sync_portfolio)
+    store.begin()
+    release = acquire.store_bytes(
+        store,
+        ticker="ACME",
+        source="ir_doc",
+        kind="ir_transcript",
+        url="https://ir.acme.example/call.txt",
+        content=b"Acme call.\n\nJane Roe, CFO\n\nWe had a good quarter.\n",
+        period_end="2026-09-30",
+    )
+    assert release.document_id is not None
+    extract.document(store, release.document_id)
+    store.commit()
     result = loop.run_once(
         store,
         db,
-        legacy_db=legacy,
         since="2026-06-30",
         writer=lambda prompt, ticker: "Margin was 30%.",
         model="fake",
