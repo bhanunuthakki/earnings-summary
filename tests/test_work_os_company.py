@@ -523,9 +523,13 @@ def test_company_desk_projects_only_fresh_canonical_thesis_evidence(
     )
 
     def build_canonical_thesis(
-        _ticker: str, _repo_root: Path, *, conn: sqlite3.Connection | None = None
+        _ticker: str,
+        _repo_root: Path,
+        *,
+        conn: sqlite3.Connection | None = None,
+        ledger_comparability: bool = True,
     ) -> ThesisSection:
-        del conn
+        del conn, ledger_comparability
         return canonical_thesis
 
     monkeypatch.setattr(work_os_company.thesis_section, "build", build_canonical_thesis)
@@ -574,9 +578,13 @@ def test_company_desk_withholds_stale_or_noncanonical_thesis_facts(
     )
 
     def build_stale_thesis(
-        _ticker: str, _repo_root: Path, *, conn: sqlite3.Connection | None = None
+        _ticker: str,
+        _repo_root: Path,
+        *,
+        conn: sqlite3.Connection | None = None,
+        ledger_comparability: bool = True,
     ) -> ThesisSection:
-        del conn
+        del conn, ledger_comparability
         return stale_thesis
 
     monkeypatch.setattr(work_os_company.thesis_section, "build", build_stale_thesis)
@@ -673,9 +681,13 @@ def test_company_desk_projects_partial_kpi_states_and_rejects_future_facts(
     )
 
     def build_partial_thesis(
-        _ticker: str, _repo_root: Path, *, conn: sqlite3.Connection | None = None
+        _ticker: str,
+        _repo_root: Path,
+        *,
+        conn: sqlite3.Connection | None = None,
+        ledger_comparability: bool = True,
     ) -> ThesisSection:
-        del conn
+        del conn, ledger_comparability
         return partial_thesis
 
     monkeypatch.setattr(work_os_company.thesis_section, "build", build_partial_thesis)
@@ -744,9 +756,13 @@ def test_company_desk_thesis_projection_is_ticker_scoped_for_portfolio_and_spars
     )
 
     def build_thesis(
-        _ticker: str, _repo_root: Path, *, conn: sqlite3.Connection | None = None
+        _ticker: str,
+        _repo_root: Path,
+        *,
+        conn: sqlite3.Connection | None = None,
+        ledger_comparability: bool = True,
     ) -> ThesisSection:
-        del conn
+        del conn, ledger_comparability
         return thesis
 
     monkeypatch.setattr(work_os_company.thesis_section, "build", build_thesis)
