@@ -10,6 +10,13 @@ Each alert says what changed with the source's own words and cites it, so it rea
   carries it on; that is a rename, not a finding. A stop is kept only for a material tag: an
   owner KPI, a facts-ladder or release line, or a segment or revenue line. The alert gives the
   label, the last value and period (``[f:]`` when the kernel holds it) and how long it ran.
+- ``definition_changed``: a material line (an owner KPI, a thesis-rule input, a facts-ladder
+  or release line, a segment or revenue line) whose earlier figure one of the issuer's last
+  eight filings restates by more than 1% (``restated``: one alert per filing, the largest
+  moves quoted; a share split or a return to the first value is not one), or a filing
+  sentence saying a material measure was redefined ("the definition of free cash flow has
+  been updated"). It replaces the reader's unfiltered same-tag restatement table. Segment
+  recasts stay with ``segments.record_breaks``.
 - ``item_added`` / ``item_removed`` / ``item_reworded``: an annual-report item new, gone or cut
   to a short statement, or a quarter or more of its wording new, against the prior annual
   report. Each names the item's title and quotes the source: a removed item's opening
@@ -78,6 +85,8 @@ from kernel.store import KernelStore
 ANNUAL_FORMS = {"10-K", "20-F", "40-F", "10-K/A", "20-F/A"}
 QUARTERLY_FORMS = {"10-Q", "10-Q/A", "6-K"}
 RECENT_FILINGS = 8  # a stop older than two years of filings is history, not news
+RESTATED_SHARE = 0.01  # a restated comparative past 1% (backtest 2026-11-30, PR body)
+RESTATED_SHOWN = 3  # restated lines quoted in one alert, largest change first
 MIN_APPEARANCES = 6
 SAME_LABEL, SAME_VALUE = 0.6, 0.001  # label-word overlap and relative value gap of a rename
 SHINGLE = 8
@@ -123,6 +132,10 @@ DEFINITIONS = {
     "line, or a segment or revenue line) that stopped being filed for longer than its own "
     "longest earlier gap, with no renamed tag carrying it on. Renames and label edits are "
     "not shown.",
+    "definition_changed": "A material line (an owner KPI, a thesis-rule input, a facts-ladder "
+    "or release line, or a segment or revenue line) whose earlier figure a newer filing "
+    "restates by more than 1%, or that a filing says has a new definition. Comparisons across "
+    "the change are not like for like.",
     "item_added": "An annual-report item that is new against the prior annual report, "
     "quoted from its opening.",
     "item_removed": "An annual-report item that is gone, or cut to a short statement, "
@@ -154,6 +167,7 @@ DEFINITIONS = {
     "2010; Gow, Larcker and Zakolyukina 2021)." + _LIMIT,
 }
 _RANK = {
+    "disclosure:definition_changed": 2,
     "disclosure:guidance_withdrawn": 2,
     "disclosure:abnormal_tone_shift": 3,
     "disclosure:non_answer_rise": 3,
@@ -210,6 +224,15 @@ _NOT_PERSON = re.compile(
     r"(?i)transcript|operator|analyst|unidentified|participant|corporate|company|moderator"
 )
 _MARK = re.compile(r"\s*\[q:(\d{4}-\d{2}-\d{2})\]\s*$")
+_MEASURE = r"([A-Za-z][\w&'/ -]{2,60}?)"
+_REDEFINED = re.compile(
+    rf"(?i)\bdefinitions? of {_MEASURE},? (?:has|have|was|were|is|are) (?:been )?"
+    r"(?:updated|changed|revised|modified|amended)\b"
+    rf"|\b(?:updated|changed|revised|modified|amended) (?:the|our|its) definitions? of {_MEASURE}"
+    r"(?=[,.;:(]| to | for | and | in |$)"
+)
+_ABBREVIATED = {"free cash flow": "fcf", "earnings per share": "eps"}
+FILING_KINDS = ("sec_earnings_filing", "sec_filing_other", *sorted(extract.REPORT_KINDS))
 
 
 def _alert(
@@ -437,24 +460,35 @@ def _amount(value: float, unit: str) -> str:
     return f"{shown} {unit}"
 
 
-def stopped_tags(store: KernelStore, issuer_id: int, ticker: str, root: Path) -> int:
+def _snapshot(store: KernelStore, issuer_id: int) -> tuple[sqlite3.Row, dict[str, Any]] | None:
+    """The issuer's latest companyfacts snapshot document and its parsed bytes."""
     docs = store.documents(issuer_id=issuer_id, kinds=["sec_companyfacts_snapshot"])
     if not docs or not docs[0]["sha256"] or not store.blob(str(docs[0]["sha256"])).is_file():
-        return 0
+        return None
     loaded: object = json.loads(store.blob(str(docs[0]["sha256"])).read_bytes())
-    if not isinstance(loaded, dict):
-        return 0
-    ladders = ladder_lines()
+    return (docs[0], cast(dict[str, Any], loaded)) if isinstance(loaded, dict) else None
+
+
+def _release_labels(ticker: str) -> list[str]:
     lines = cast(dict[str, list[dict[str, Any]]], _resource("release_lines.json"))
-    release = [str(r["label"]) for r in [*lines["*"], *lines.get(ticker, [])] if r.get("label")]
+    return [str(r["label"]) for r in [*lines["*"], *lines.get(ticker, [])] if r.get("label")]
+
+
+def stopped_tags(store: KernelStore, issuer_id: int, ticker: str, root: Path) -> int:
+    held = _snapshot(store, issuer_id)
+    if held is None:
+        return 0
+    doc, loaded = held
+    ladders = ladder_lines()
+    release = _release_labels(ticker)
     kpis = owner_phrases(store, ticker, root)
     added = 0
-    for item in lifecycle(cast(dict[str, Any], loaded), ladders):
+    for item in lifecycle(loaded, ladders):
         why = materiality(item["tag"], item["label"], ladders=ladders, release=release, kpis=kpis)
         if item["continued_by"] or why is None:
             continue  # a rename, or a line nobody reads: not a finding
         fact = store.fact_for_label(issuer_id, item["tag"], item["last_end"])
-        cite = f"[f:{fact}]" if fact is not None else f"[d:{docs[0]['id']}]"
+        cite = f"[f:{fact}]" if fact is not None else f"[d:{doc['id']}]"
         added += _alert(
             store,
             issuer_id,
@@ -467,6 +501,157 @@ def stopped_tags(store: KernelStore, issuer_id: int, ticker: str, root: Path) ->
             f"value continues it. It is {why}.",
             item["as_of"] or item["last_end"],
         )
+    return added
+
+
+# --- definition changes: restated comparatives and stated redefinitions ---------------------
+
+
+def split(was: float, now: float, unit: str) -> bool:
+    """A share count or per-share value moved by a whole-number ratio: a stock split restates
+    the history, not the business."""
+    if not was or not now or not (unit == "shares" or unit.endswith("/shares")):
+        return False
+    ratio = max(abs(was / now), abs(now / was))
+    return ratio >= 2 and abs(ratio - round(ratio)) <= 0.02 * round(ratio)
+
+
+def restated(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
+    """Earlier figures a later filing restated (pure). Per tag, unit and period, each filing's
+    value against the one before it, past ``RESTATED_SHARE``. A return to the first reported
+    value, a value already flagged and a share split are not findings."""
+    out: list[dict[str, Any]] = []
+    periodic = ANNUAL_FORMS | QUARTERLY_FORMS
+    for taxonomy, concepts in cast(dict[str, dict[str, Any]], payload.get("facts") or {}).items():
+        for tag, concept in concepts.items():
+            units = cast(dict[str, list[dict[str, Any]]], concept.get("units", {}))
+            for unit, entries in units.items():
+                spans: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+                for e in entries:
+                    if e.get("form") in periodic and e.get("filed") and e.get("accn"):
+                        spans[(str(e.get("start") or ""), str(e["end"]))].append(e)
+                for (start, end), filed in spans.items():
+                    filed.sort(key=lambda e: (str(e["filed"]), str(e["accn"])))
+                    first = filed[0]
+                    was, said = float(first["val"]), {float(first["val"])}
+                    for e in filed[1:]:
+                        now = float(e["val"])
+                        moved = abs(now - was) > RESTATED_SHARE * abs(was)
+                        if moved and now not in said and not split(was, now, unit):
+                            said.add(now)
+                            out.append(
+                                {"tag": f"{taxonomy}:{tag}", "unit": unit, "start": start,
+                                 "end": end, "was": was, "now": now, "filed": str(e["filed"]),
+                                 "accn": str(e["accn"]), "form": str(e["form"])}
+                            )  # fmt: skip
+                        was = now
+    return out
+
+
+def filings(payload: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+    """Periodic filings in a companyfacts payload: accession -> (filed, latest period end)."""
+    out: dict[str, tuple[str, str]] = {}
+    periodic = ANNUAL_FORMS | QUARTERLY_FORMS
+    for concepts in cast(dict[str, dict[str, Any]], payload.get("facts") or {}).values():
+        for concept in concepts.values():
+            for entries in cast(dict[str, list[dict[str, Any]]], concept.get("units", {})).values():
+                for e in entries:
+                    if e.get("form") in periodic and e.get("filed") and e.get("accn"):
+                        held = out.get(str(e["accn"]), (str(e["filed"]), ""))
+                        out[str(e["accn"])] = (held[0], max(held[1], str(e["end"])[:10]))
+    return out
+
+
+def measure_words(text: str) -> set[str]:
+    lowered = text.lower()
+    for long, short in _ABBREVIATED.items():
+        lowered = lowered.replace(long, short)
+    return label_words(lowered if " " in lowered else f"{lowered} ")
+
+
+def material_measure(measure: str, kpis: Sequence[str], ladders: Mapping[str, str]) -> str | None:
+    """Why a measure a filing redefines matters: an owner KPI or thesis-rule input whose words
+    hold it (or it holds theirs), or a facts-ladder line of the same words."""
+    words = measure_words(measure)
+    if not words:
+        return None
+    for phrase in kpis:
+        theirs = measure_words(phrase)
+        if theirs and (words <= theirs or theirs <= words):
+            return f"an owner KPI ({phrase})"
+    for line in sorted(set(ladders.values())):
+        if measure_words(line.replace("_", " ")) == words:
+            return f"the {line.replace('_', ' ')} line the facts ladders use"
+    return None
+
+
+def definition_changes(store: KernelStore, issuer_id: int, ticker: str, root: Path) -> int:
+    """``definition_changed``: one alert per recent filing that restates earlier figures of
+    material lines, and one per material measure a filing says it redefined."""
+    kpis, ladders = owner_phrases(store, ticker, root), ladder_lines()
+    added = 0
+    held = _snapshot(store, issuer_id)
+    if held is not None:
+        doc, payload = held
+        concepts = cast(dict[str, dict[str, Any]], payload.get("facts") or {})
+        labels = {
+            f"{taxonomy}:{tag}": str(concept.get("label") or tag)
+            for taxonomy, tags in concepts.items()
+            for tag, concept in tags.items()
+        }
+        release = _release_labels(ticker)
+        known = filings(payload)
+        recent = set(sorted(known, key=lambda a: known[a][0])[-RECENT_FILINGS:])
+        groups: dict[str, list[tuple[dict[str, Any], str]]] = defaultdict(list)
+        for row in restated(payload):
+            label = labels[row["tag"]]
+            why = materiality(row["tag"], label, ladders=ladders, release=release, kpis=kpis)
+            if row["accn"] in recent and why is not None:
+                groups[row["accn"]].append(({**row, "label": label}, why))
+        for accn, rows in groups.items():
+            rows.sort(key=lambda r: -abs(r[0]["now"] - r[0]["was"]) / abs(r[0]["was"] or 1.0))
+            lines: list[str] = []
+            for row, why in rows[:RESTATED_SHOWN]:
+                fact = store.fact_for_label(issuer_id, row["tag"], row["end"])
+                cite = f"[f:{fact}]" if fact is not None else f"[d:{doc['id']}]"
+                span = f"{row['start']} to {row['end']}" if row["start"] else row["end"]
+                lines.append(
+                    f"{row['label']} for {span}: {_amount(row['was'], row['unit'])} before, "
+                    f"{_amount(row['now'], row['unit'])} now {cite} ({why})"
+                )
+            first = rows[0][0]
+            more = f" {len(rows) - RESTATED_SHOWN} more lines moved." if len(rows) > RESTATED_SHOWN else ""
+            added += _alert(
+                store,
+                issuer_id,
+                "disclosure:definition_changed",
+                f"The {first['form']} filed {first['filed']} restated {len(rows)} earlier "
+                f"figure{'s' if len(rows) > 1 else ''} of material lines by more than "
+                f"{RESTATED_SHARE:.0%}.",
+                "; ".join(lines) + "." + more,
+                known[accn][1] or first["end"],
+            )
+    found = store.search_passages("definition OR definitions", issuer_id=issuer_id, limit=500)
+    for passage in sorted(found, key=lambda p: (str(p["doc_period_end"] or ""), int(p["id"]))):
+        if passage["doc_kind"] not in FILING_KINDS or not passage["doc_period_end"]:
+            continue
+        text = " ".join(str(passage["text"]).split())
+        for hit in _REDEFINED.finditer(text):
+            measure = " ".join(str(hit.group(1) or hit.group(2)).split())
+            why = material_measure(measure, kpis, ladders)
+            if why is None:
+                continue
+            said = next(
+                (s for s, _ in sentences([(text, 0)]) if hit.group(0) in s), hit.group(0)
+            )
+            added += _alert(
+                store,
+                issuer_id,
+                "disclosure:definition_changed",
+                f"A filing says the definition of {measure.lower()} changed.",
+                f'"{quote(said)}" [p:{passage["id"]}]. It is {why}.',
+                str(passage["doc_period_end"]),
+            )
     return added
 
 
@@ -1455,6 +1640,7 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
     calls = _calls(store, issuer_id)
     done: dict[str, int | str] = {
         "tags": stopped_tags(store, issuer_id, ticker, root),
+        "definitions": definition_changes(store, issuer_id, ticker, root),
         "speakers": speaker_changes(store, issuer_id, calls),
         "topics": _topics(store, issuer_id, ticker, calls),
         "guidance": _guidance(store, issuer_id, ticker),

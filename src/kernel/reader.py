@@ -362,16 +362,6 @@ def _changes(store: KernelStore, issuer_id: int) -> tuple[str | None, list[str]]
     return latest.get(thesis.CASE), moved
 
 
-def split_adjusted(row: sqlite3.Row) -> bool:
-    """A share count or per-share value moved by a whole-number ratio: a stock split
-    restates the history, not the business."""
-    old, new = row["old_value"], row["value"]
-    if not old or not new or not re.search(r"share|eps", str(row["metric_key"])):
-        return False
-    ratio = max(abs(old / new), abs(new / old))
-    return ratio >= 2 and abs(ratio - round(ratio)) <= 0.02 * round(ratio)
-
-
 def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
     """Open disclosure changes (``sweep.run``) by name and quarter, newest first: the five
     that matter most shown, the rest behind a fold, each kind defined on hover and below."""
@@ -569,22 +559,6 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         if due
         else _empty("No readout is due.")
     )
-    restated = [r for r in store.restatements(limit=200) if not split_adjusted(r)][:50]
-    restated_html = (
-        _table(
-            ["Ticker", "Metric", "Period", "Filed", "Was", "Now"],
-            [
-                f"<tr><td class='mono'>{escape(r['ticker'])}</td><td>{escape(r['metric_key'])}</td>"
-                f"<td class='num'>{escape(str(r['period_type'] or ''))} {escape(str(r['period_end']))}</td>"
-                f"<td class='num'>{escape(str(r['filed'] or '-'))}</td>"
-                f"<td class='num'><a href='/s/f{r['old_id']}'>{_number(r['old_value'], r['unit'])}</a></td>"
-                f"<td class='num'><a href='/s/f{r['id']}'>{_number(r['value'], r['unit'])}</a></td></tr>"
-                for r in restated
-            ],
-        )
-        if restated
-        else _empty("No restated fact.")
-    )
     open_items = store.journal(status="open")
     dropped = loop.uncovered(store, root)
     dropped_html = (
@@ -604,7 +578,6 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section(f"Decision drafts ({len(_draft_groups(store)[0])})", _drafts(store))
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
-        + _section("Restatements", restated_html)
         + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
         + _section("Evaluation list", _owner_list(store, "evaluation", root))
         + _section("Watchlist", _owner_list(store, "watchlist", root))
