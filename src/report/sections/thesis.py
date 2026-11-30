@@ -71,7 +71,14 @@ def build(
     repo_root: Path,
     *,
     conn: sqlite3.Connection | None = None,
+    ledger_comparability: bool = True,
 ) -> ThesisSection:
+    """Build the thesis section.
+
+    ``ledger_comparability=False`` skips the comparability-aligned KPI history and leaves
+    the plain resolved history. Only the Company Desk passes it: the as-known lineage read
+    behind comparability costs seconds per KPI, and the desk shows the latest value only.
+    """
     holdings_path = repo_root / "micro_thesis" / "holdings" / f"{ticker.upper()}.json"
     try:
         raw_text = read_captured_text(repo_root, holdings_path)
@@ -97,7 +104,14 @@ def build(
     overall, evaluations, soft_evaluations, evaluated_at = _load_break_rule_state(
         ticker, repo_root, conn=conn
     )
-    ledger = _build_ledger(ticker, repo_root, holdings, evaluations, conn=conn)
+    ledger = _build_ledger(
+        ticker,
+        repo_root,
+        holdings,
+        evaluations,
+        conn=conn,
+        ledger_comparability=ledger_comparability,
+    )
     thesis_text, stub_warning = _split_stub_warning(holdings)
 
     return ThesisSection(
@@ -225,6 +239,7 @@ def _build_ledger(
     evaluations: list[BreakRuleEvaluation],
     *,
     conn: sqlite3.Connection | None = None,
+    ledger_comparability: bool = True,
 ) -> list[KpiLedgerRow]:
     """Tier order preserved (1 → 2 → 3); within each tier sorted alphabetically.
 
@@ -306,7 +321,7 @@ def _build_ledger(
                             name,
                             resolved_name,
                         )
-                        if def_id is not None:
+                        if def_id is not None and ledger_comparability:
                             is_annual = (
                                 reporting_cadence_for(db_conn, ticker, resolved_name) == "annual"
                             )

@@ -17,7 +17,11 @@ from pipeline.source_policy import (
     decision_for,
     instrument_allows_artifact,
 )
-from provenance.sec_execution import SecExecutionReceipt, read_sec_executions
+from provenance.sec_execution import (
+    SecExecutionIndex,
+    SecExecutionReceipt,
+    read_sec_execution_index,
+)
 from sqlite_runtime import SQLiteConnectionRole, connect_sqlite
 
 
@@ -333,6 +337,13 @@ def read_sec_coverage_state(
             if not rows:
                 return SecCoverageSummaryView(state="empty")
             wired = tables >= _EVIDENCE_TABLES
+            execution_index: SecExecutionIndex | None = None
+            execution_index_failed = False
+            if "sec_execution_receipts" in tables:
+                try:
+                    execution_index = read_sec_execution_index(conn)
+                except (sqlite3.Error, ValueError):
+                    execution_index_failed = True
             companies: list[SecCoverageCompanyView] = []
             for row in rows:
                 role = str(row["list_type"])
@@ -394,9 +405,11 @@ def read_sec_coverage_state(
                     "not_yet_wired"
                 )
                 executions: tuple[SecExecutionView, ...] = ()
-                if "sec_execution_receipts" in tables:
+                if execution_index_failed:
+                    execution_state = "unavailable"
+                elif execution_index is not None:
                     try:
-                        receipts = read_sec_executions(conn, ticker=ticker)
+                        receipts = execution_index.for_ticker(ticker)
                         execution_state = "available" if receipts else "empty"
                         population = {doc.record_id for doc in native}
                         current_snapshot = (
