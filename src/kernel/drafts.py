@@ -11,7 +11,9 @@ A draft is a journal row of kind ``decision`` by ``agent`` whose ``detail.draft`
 
 Confirm writes the owner's decision (author ``owner``, ``ref_id`` = the draft) and supersedes
 the draft; correct does the same with the owner's changed fields; dismiss archives it; a draft
-left 72 hours expires (archived). Only confirm and correct make a decision.
+left 72 hours expires (archived). Only confirm and correct make a decision. A draft copied from
+legacy never expires: it waits for the owner's mark on ``/review`` (review.py), which confirms
+a tracker fill group as one decision, as legacy confirm did.
 """
 
 from __future__ import annotations
@@ -20,7 +22,7 @@ import datetime as dt
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
@@ -179,10 +181,28 @@ def _waiting(store: KernelStore, draft_id: int) -> sqlite3.Row:
     return rows[0]
 
 
-def confirm(store: KernelStore, draft_id: int, changes: Mapping[str, Any] | None = None) -> int:
-    """Write the owner's decision from the draft (with ``changes``, a correction)."""
+def confirm(
+    store: KernelStore,
+    draft_id: int,
+    changes: Mapping[str, Any] | None = None,
+    *,
+    siblings: Sequence[int] = (),
+) -> int:
+    """Write the owner's decision from the draft (with ``changes``, a correction).
+
+    ``siblings`` are the other waiting drafts of one tracker fill group: like legacy confirm,
+    the group makes one decision whose amounts are the sum of its drafts', and every draft
+    in it links to that decision."""
     row = _waiting(store, draft_id)
     detail = _detail(row)
+    group = [row, *(_waiting(store, i) for i in siblings)]
+    if any(
+        not detail.get("group") or _detail(r).get("group") != detail["group"] for r in group[1:]
+    ):
+        raise ValueError(f"drafts {list(siblings)} are not in the fill group of draft {draft_id}")
+    for field in ("amount_usd", "amount_pct") if siblings else ():
+        values = [float(_detail(r)[field]) for r in group if _detail(r).get(field) is not None]
+        detail = detail | {field: sum(values) if values else None}
     unknown = set(changes or {}) - set(FIELDS)
     if unknown:
         raise ValueError(f"cannot correct {sorted(unknown)}; fields: {', '.join(FIELDS)}")
@@ -214,14 +234,17 @@ def confirm(store: KernelStore, draft_id: int, changes: Mapping[str, Any] | None
         ref_id=draft_id,
     )
     state = "corrected" if changes else "confirmed"
-    store.update_journal(
-        draft_id,
-        {
-            "status": "superseded",
-            "detail_json": json.dumps(detail | {"draft": state, "decision_id": decision}),
-            "updated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
-        },
-    )
+    for member in group:
+        store.update_journal(
+            int(member["id"]),
+            {
+                "status": "superseded",
+                "detail_json": json.dumps(
+                    _detail(member) | {"draft": state, "decision_id": decision}
+                ),
+                "updated_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            },
+        )
     if own:
         store.commit()
     return decision
@@ -238,8 +261,11 @@ def dismiss(store: KernelStore, draft_id: int, state: str = "dismissed") -> int:
 
 
 def expire(store: KernelStore, hours: float = EXPIRE_HOURS) -> int:
+    """Archive kernel drafts older than ``hours``. A legacy draft waits for the owner's mark."""
     cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=hours)).isoformat(timespec="seconds")
-    stale = [r for r in pending(store) if str(r["created_at"]) <= cutoff]
+    stale = [
+        r for r in pending(store) if str(r["created_at"]) <= cutoff and r["legacy_ref"] is None
+    ]
     for row in stale:
         dismiss(store, int(row["id"]), "expired")
     return len(stale)

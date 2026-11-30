@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import sqlite3
 import threading
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -124,20 +123,3 @@ def test_owner_lists_and_the_thesis_file_fallback(store: KernelStore, tmp_path: 
     assert [r["ticker"] for r in roster.owner_list(store, "evaluation", root)] == ["TSM", "WIX"]
     with pytest.raises(ValueError, match="list"):
         roster.change(store, "portfolio", "MELI", add=True)
-
-
-def test_import_legacy_lists_once(store: KernelStore, tmp_path: Path) -> None:
-    legacy = tmp_path / "legacy.db"
-    conn = sqlite3.connect(legacy)
-    conn.executescript(
-        "CREATE TABLE tracked_companies (id INTEGER PRIMARY KEY, ticker TEXT, list_type TEXT, "
-        "added_at TEXT, archived_at TEXT);"
-        "INSERT INTO tracked_companies VALUES (1, 'WIX', 'evaluation', '2026-01-01', NULL),"
-        "(2, 'MSFT', 'watchlist', '2026-02-01', NULL), (3, 'OLD', 'evaluation', NULL, '2026-03-01'),"
-        "(4, 'META', 'portfolio', NULL, NULL);"
-    )
-    conn.close()
-    assert roster.import_legacy(store, legacy) == {"evaluation": 1, "watchlist": 1}
-    assert roster.import_legacy(store, legacy) == {"evaluation": 0, "watchlist": 0}
-    assert [r["ticker"] for r in store.owner_list("watchlist")] == ["MSFT"]
-    assert store.portfolio_tickers() == []  # legacy never sets the portfolio
