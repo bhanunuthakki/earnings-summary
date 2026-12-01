@@ -30,27 +30,22 @@ apply. Source retirement and actual canonical data deletion are separate states.
 ```json
 {
   "required_source_directories": [
-    "alembic",
-    "config",
-    "cron",
-    "dcf",
     "directives",
     "docs",
     "evals",
-    "examples",
     "execution",
     "instruction_tests",
     "micro_thesis",
     "scripts",
     "src",
-    "templates",
     "vendor"
   ],
-  "required_state_directories": ["data"],
+  "required_state_directories": [],
   "optional_runtime_directories": [
     ".cache",
     ".tmp",
     "_inbox",
+    "data",
     "ir_documents",
     "output",
     "transcripts"
@@ -81,10 +76,9 @@ tool/runtime directories such as `.git`, `.venv`, and caches.
 | Root | Authority and lifecycle |
 |---|---|
 | `src/` | Importable business logic, application services, schemas, and UI masters. |
-| `execution/` | Thin deterministic CLI entry points. No ad-hoc scripts. |
+| `execution/` | Repository gate scripts (directive manifest, folder contract, public tree). No ad-hoc scripts. |
 | `directives/` | Canonical contracts, runbooks, drafts, and history classified by `directive_manifest.json`. |
 | `instruction_tests/` | Standalone instruction and hook tests; never imports kernel test fixtures or opens the app DB. |
-| `alembic/` | Append-only migrations governing the configured canonical Windows database authority and explicit disposable migrated test databases. |
 | `data/` | Durable source caches and host-owned application state. The production database location is resolved from approved Windows runtime configuration, not inferred from this checkout. In particular, a Mac checkout-local `data/portfolio.db` is an invalid artifact, not a replica or fallback; explicitly named disposable test databases and approved snapshot restores have separate authority. Preserve legitimate source caches unless a specific recovery or deletion workflow authorizes mutation. |
 | `.tmp/` | Resumable intermediates, checkpoints, and disposable task state. Safe to clear only when no active run or recovery path depends on it. |
 | `.cache/` | Optional reproducible cache with an explicit TTL or invalidation rule. |
@@ -92,8 +86,6 @@ tool/runtime directories such as `.git`, `.venv`, and caches.
 | `_inbox/` | Optional user drop zone. Successful intake moves content into a canonical source store. |
 | `ir_documents/` | Optional durable issuer-document store, organized by ticker and period/event. |
 | `transcripts/` | Optional raw/processed transcript source store. |
-| `dcf/` | User-editable canonical per-ticker DCF workbooks. |
-| `cron/` | Windows Task Scheduler manifests and wrappers. |
 | `evals/` | LLM evaluation cases, rubrics, and versioned fixtures. |
 | `scratch/` | Registered compatibility exception for still-referenced one-offs and historical plans. New durable product logic is prohibited here. |
 | `outputs/` | Registered artifact-tool output. It is not the application `output/` destination and must not be read by product code. |

@@ -103,7 +103,7 @@ Load `src/kernel/skills/counterread-design/SKILL.md` for any task that changes r
 
 ## Tests and merge gates
 
-- Keep PRs small enough to review migrations and golden changes together; long Alembic history makes migration-head collisions costly.
+- Keep PRs small enough to review schema and reader changes together.
 - Use `make check-fast` (format, lint, typecheck, and changed test files) during iteration. The pre-push hook checks changed tests and leaves the full matrix to CI; `FULL_PUSH=1 git push` runs the complete suite locally.
 - **Bounded Test Execution:** Direct and targeted `pytest` runs are serial so they do not fan out across every local CPU. `make test` caps distribution at `PYTEST_WORKERS=2` with `--dist=loadfile` (override only after measuring the machine); CI also passes its worker count explicitly. Keep tests hermetic: each test builds its own temporary kernel database.
 - **Lint and types:** `make check-fast` runs Ruff and strict Pyright. Changed code must be clean.

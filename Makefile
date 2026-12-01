@@ -30,11 +30,11 @@ install:  ## Install dev + runtime deps
 hooks:  ## Install pre-commit hooks (commit + pre-push)
 	pre-commit install && pre-commit install --hook-type pre-push
 
-format:  ## Auto-format active source; preserve historical migrations
-	$(PY) -m ruff format --extend-exclude alembic/versions_archived .
+format:  ## Auto-format active source
+	$(PY) -m ruff format .
 
 format-check:  ## Check formatting on active source
-	$(PY) -m ruff format --check --extend-exclude alembic/versions_archived .
+	$(PY) -m ruff format --check .
 
 lint:  ## Lint active source with Ruff
 	$(PY) -m ruff check .

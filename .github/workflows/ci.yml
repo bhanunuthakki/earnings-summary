@@ -53,7 +53,7 @@ jobs:
           pip install -e .[dev]
       - name: Check formatting and lint
         run: |
-          python -m ruff format --check --extend-exclude alembic/versions_archived .
+          python -m ruff format --check .
           python -m ruff check .
       - name: Typecheck changed Python files
         shell: bash
