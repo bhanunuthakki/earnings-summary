@@ -3,7 +3,9 @@
 - **Portfolio**: the stocks the Portfolio Tracker holds now, read from its read-only API
   (``/api/v1/portfolio/positions`` and ``/api/v1/securities``). Funds, cash and option legs
   are not issuers to read out. When the tracker cannot be read, the last list stands and the
-  failure is recorded; a partial answer never empties the portfolio.
+  failure is recorded; a partial answer never empties the portfolio. When the tracker says
+  its snapshot is partial (an account lags its provider sync) or its account coverage cannot
+  be read, new names are added but no name is removed: a lagging account looks like a sale.
 - **Evaluation list and watchlist**: owned here and edited by the owner (reader or CLI).
   A legacy row joins a list only when the owner marks it "keep" on ``/review`` (review.py).
   A thesis file's ``"_status": "evaluation"`` stays behind the kernel list as a fallback:
@@ -82,12 +84,14 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
     base = base or os.environ.get("PORTFOLIO_TRACKER_URL") or TRACKER_URL
     started = _now()
     detail: dict[str, Any] = {"source": "portfolio_tracker"}
+    lagging: list[str] = []
     try:
         positions = fetch(base, "/api/v1/portfolio/positions")
         tickers = held_stocks(positions, fetch(base, "/api/v1/securities"))
         if not tickers:
             raise TrackerError("the tracker returned no held stock")
         detail["snapshot_date"] = positions.get("snapshot_date")
+        lagging = coverage_gap(base)
         status, reason = "ok", None
     except TrackerError as error:
         tickers, status, reason = [], "failed", str(error)
@@ -95,6 +99,10 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
     if own:
         store.begin()
     if status == "ok":
+        if lagging:
+            deferred = sorted(set(store.portfolio_tickers()) - set(tickers))
+            tickers = sorted(set(tickers) | set(deferred))
+            detail |= {"partial": lagging, "removal_deferred": deferred}
         added, removed = store.set_portfolio(tickers)
         detail |= {"portfolio": tickers, "added": added, "removed": removed}
     else:
@@ -113,6 +121,26 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
     if own:
         store.commit()
     return {"status": status, "reason": reason, **detail}
+
+
+def coverage_gap(base: str) -> list[str]:
+    """Why the tracker's snapshot may miss holdings: lagging account ids, or [] when complete."""
+    try:
+        meta = fetch(base, "/api/v1/accounts").get("meta")
+    except TrackerError as error:
+        return [f"accounts unreadable: {error}"]
+    if not isinstance(meta, dict):
+        return ["accounts unreadable: no meta"]
+    meta = cast(dict[str, Any], meta)
+    coverage = meta.get("account_coverage")
+    lagging: list[object] = []
+    if isinstance(coverage, dict):
+        ids = cast(dict[str, Any], coverage).get("lagging_account_ids")
+        if isinstance(ids, list):
+            lagging = cast(list[object], ids)
+    if lagging:
+        return [f"account {a}" for a in lagging]
+    return ["snapshot marked partial"] if meta.get("is_partial") else []
 
 
 def owner_list(store: KernelStore, name: str) -> list[dict[str, Any]]:

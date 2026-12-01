@@ -55,14 +55,18 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
 
 @pytest.fixture
 def tracker() -> Iterator[dict[str, Any]]:
-    state: dict[str, Any] = {"up": True}
+    state: dict[str, Any] = {"up": True, "accounts": {"meta": {"is_partial": False}}}
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
         def do_GET(self) -> None:
-            body = {"/api/v1/portfolio/positions": POSITIONS, "/api/v1/securities": SECURITIES}
+            body = {
+                "/api/v1/portfolio/positions": POSITIONS,
+                "/api/v1/securities": SECURITIES,
+                "/api/v1/accounts": state["accounts"],
+            }
             if not state["up"] or self.path not in body:
                 self.send_response(503)
                 self.end_headers()
@@ -100,6 +104,25 @@ def test_sync_sets_the_portfolio_and_a_failure_keeps_it(
     assert store.portfolio_tickers() == ["MELI", "NOW"]
     last = store.last_run("roster")
     assert last is not None and last["status"] == "failed"
+
+
+def test_a_partial_snapshot_adds_but_never_removes(
+    store: KernelStore, tracker: dict[str, Any]
+) -> None:
+    store.begin()
+    store.set_portfolio(["META", "MELI"])
+    store.commit()
+    tracker["accounts"] = {
+        "meta": {"is_partial": True, "account_coverage": {"lagging_account_ids": [6, 8]}}
+    }
+    done = roster.sync_portfolio(store, tracker["url"])
+    assert done["status"] == "ok" and done["added"] == ["NOW"] and done["removed"] == []
+    assert done["partial"] == ["account 6", "account 8"]
+    assert done["removal_deferred"] == ["META"]
+    assert store.portfolio_tickers() == ["MELI", "META", "NOW"]
+    tracker["accounts"] = {"meta": {"is_partial": False, "account_coverage": {}}}
+    whole = roster.sync_portfolio(store, tracker["url"])
+    assert whole["removed"] == ["META"] and "partial" not in whole
 
 
 def test_sync_refuses_a_non_loopback_http_address(store: KernelStore) -> None:
