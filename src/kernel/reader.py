@@ -1629,6 +1629,8 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
         f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
     )
+    if why := loop.dcf_review(store).get(ticker):
+        head += f" Needs review since the last print: {why}."
     weights = cast(dict[str, float], detail.get("weights") or {})
     weighted = ", ".join(f"{k} {w * 100:.0f}%" for k, w in weights.items())
     levers = cast(list[dict[str, Any]], detail.get("levers") or [])

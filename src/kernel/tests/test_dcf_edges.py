@@ -284,10 +284,14 @@ def test_the_loop_rebuilds_a_model_once_after_a_new_print_and_flags_the_rest(
     _price(store, PLATFORM["price"] * 1.05)
     day = dt.date(2026, 11, 29)
     first = loop.dcf_after_print(store, ["ACME", "BETA"], day)
-    assert list(first["rebuilt"]) == ["ACME"] and first["current"] == 0
-    assert first["needs_review"]["ACME"].startswith("price only")
+    first = loop.dcf_after_print(store, ["ACME", "BETA"], day)
+    assert first["rebuilt"] == {} and first["current"] == 0  # neither is saved over
+    assert "owner-entered" in first["needs_review"]["ACME"]
     assert "no model to rebuild" in first["needs_review"]["BETA"]
+    assert not store.in_transaction
+    manual = dcf.rebuild(store, "ACME", on=day.isoformat())  # the owner's own rebuild settles it
+    store.commit()
     again = loop.dcf_after_print(store, ["ACME", "BETA"], day)
-    assert again["rebuilt"] == {} and again["current"] == 1  # BETA stays flagged, never rebuilt
+    assert again["current"] == 1 and list(again["needs_review"]) == ["BETA"]
     latest = dcf.latest(store, "ACME")
-    assert latest is not None and latest["id"] == int(first["rebuilt"]["ACME"][3:-1])
+    assert latest is not None and latest["id"] == manual["id"]

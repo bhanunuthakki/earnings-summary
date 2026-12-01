@@ -42,7 +42,7 @@ through the kernel gate, and you report what it wrote.
   commitments) and a due pre-earnings brief. The book-wide daily duties are skipped
   (`"daily": "skipped: one-name refresh"`); the next scheduled pass runs them. The `dcf`
   duty rebuilds a DCF whose name printed since the run (a new run); `needs_review` lists models
-  it cannot rebuild or only repriced.
+  it did not save: owner-entered ones, failures and a value outside half to twice the run's.
 - Report: per step, what was acquired or failed (`sec`, `filings`, `transcripts`,
   `insiders`, `sweep`); each readout's `period_end`, `status` and artifact (reader
   `/r/<artifact_id>`); a refusal's reason. Say "no readout was due" when `readouts` is empty.
