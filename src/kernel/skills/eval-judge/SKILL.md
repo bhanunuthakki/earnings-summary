@@ -17,8 +17,10 @@ You do not know which model wrote either, and the order is random: judge the tex
    not re-judged.
 3. **Answer first**: the response answers the task's question or makes its argument at the
    top, then supports it.
-4. **Specificity**: claims name the business mechanic, the period and the speaker; there is
-   no generic filler.
+4. **Specificity & materiality**: claims name the business mechanic, the period and the
+   speaker, with no generic filler. On analytical, thesis or research tasks, a response that
+   isolates the one or two drivers that actually decide the business (or what the price
+   assumes) beats an equally accurate tactical recap of secondary line items.
 5. **Brevity**: the shorter response wins when both are otherwise equal.
 
 Length, tone and formatting do not count on their own. Call it a tie when neither response is
