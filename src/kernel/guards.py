@@ -44,6 +44,13 @@ MIN_WEIGHT_PCT = 0.5  # legacy position_guard: a smaller position is a rounding 
 INDEX_FUNDS = frozenset({"VTI", "SPY", "VOO"})  # legacy: the passive sleeve is not a bet
 SHALLOW_BEAR_PCT = 15.0  # legacy bear_lint: a shallower bear is listed there, not failed here
 THESIS_DAYS = 90  # legacy THESIS_FRESHNESS_DAYS
+# Legacy position_guard's advisory add_trigger: an add rung is a below-price rung near a buy
+# verb in an open sizing intent, or an intent of an add kind. It never makes a name naked.
+ADD_KINDS = frozenset({"add_rung", "buy_rung", "add_trigger"})
+_RUNG = re.compile(r"(?:<=|<|≤|\bbelow\b)\s*\$\s*\d[\d,]*(?:\.\d+)?", re.IGNORECASE)
+_BUY = re.compile(r"\b(?:add|buy|accumulate|scale)\b", re.IGNORECASE)
+_NEAR = 80  # legacy _PROXIMITY_CHARS
+NO_ADD_RUNG = "no add rung on file: a high-conviction position with no encoded buy pre-commitment"
 TAIL = "universal_"  # catastrophe floors (revenue below 0, operating loss): far by design
 _MERGE_DAYS = 20  # period ends this close are one fiscal quarter (52/53-week calendars)
 _STRUCTURAL = ("not_ported", "malformed", "unit_mismatch", "unknown_comparator")
@@ -398,16 +405,7 @@ def naked(
         ``last_updated`` and the latest stored thesis verdict (legacy read its evaluator's
         stamp)."""
     today = today or dt.date.today()
-    weights = portfolio.book(store)["weights"]
-    held = (
-        (
-            {t for t, r in weights.items() if float(r["value"] or 0.0) * 100 >= MIN_WEIGHT_PCT}
-            if weights
-            else set(store.portfolio_tickers())
-        )
-        - portfolio.CASH_LIKE
-        - INDEX_FUNDS
-    )
+    held = _held(store)
     out: dict[str, str] = {}
     for ticker in [t.upper() for t in tickers if t.upper() in held]:
         checks = (
@@ -418,6 +416,50 @@ def naked(
         if failed := [why for why in checks if why]:
             out[ticker] = "; ".join(failed)
     return out
+
+
+def _held(store: KernelStore) -> set[str]:
+    """Held names of at least ``MIN_WEIGHT_PCT`` of the book (every portfolio name when the
+    book has no weights), never cash or an index fund."""
+    weights = portfolio.book(store)["weights"]
+    held = (
+        {t for t, r in weights.items() if float(r["value"] or 0.0) * 100 >= MIN_WEIGHT_PCT}
+        if weights
+        else set(store.portfolio_tickers())
+    )
+    return held - portfolio.CASH_LIKE - INDEX_FUNDS
+
+
+def no_add_rung(store: KernelStore, tickers: Sequence[str]) -> dict[str, str]:
+    """Legacy ``position_guard`` advisory ``add_trigger``: each held name of ``tickers`` whose
+    open position entry has high conviction (``high``, or 4 or 5 on the 1-5 intent scale) and
+    no open add rung. Advisory only: it is never a naked-position failure."""
+    held, out = _held(store), dict[str, str]()
+    for ticker in [t.upper() for t in tickers if t.upper() in held]:
+        issuer = store.issuer_id(ticker)
+        rows = store.journal(issuer_id=issuer, status="open") if issuer is not None else []
+        details = [(r, cast(dict[str, Any], json.loads(r["detail_json"] or "{}"))) for r in rows]
+        level = next((str(d.get("entry_conviction") or "") for r, d in details
+                      if r["kind"] == "position"), "").strip().lower()  # fmt: skip
+        if level != "high" and not (_float(level) or 0.0) >= 4:
+            continue
+        intents = [(str(r["body"] or ""), d) for r, d in details if r["kind"] == "intent"]
+        if not any(d.get("intent_kind") in ADD_KINDS or _rung(body) for body, d in intents):
+            out[ticker] = NO_ADD_RUNG
+    return out
+
+
+def _float(text: str) -> float | None:
+    try:
+        return float(text)
+    except ValueError:
+        return None
+
+
+def _rung(text: str) -> bool:
+    """A below-price rung within ``_NEAR`` characters of a buy verb, as legacy parsed it."""
+    buys = [m.start() for m in _BUY.finditer(text)]
+    return any(abs(r.start() - b) <= _NEAR for r in _RUNG.finditer(text) for b in buys)
 
 
 def _downside(ticker: str, root: Path, audits: Sequence[Audit]) -> str | None:
@@ -468,13 +510,16 @@ def _age(store: KernelStore, ticker: str, root: Path, today: dt.date) -> str | N
 
 def record(store: KernelStore, tickers: Sequence[str], root: Path) -> dict[str, str]:
     """The loop's daily duty: audit ``tickers`` and keep the flagged rules and the naked
-    held names as a ``JOB`` run. Returns ``<ticker>:<rule>`` -> class for each flagged rule
-    and ``<ticker>:naked`` -> why for each naked held name."""
+    held names (and the advisory ``no_add_rung`` names) as a ``JOB`` run. Returns
+    ``<ticker>:<rule>`` -> class for each flagged rule, ``<ticker>:naked`` -> why for each naked
+    held name and ``<ticker>:add_rung`` -> the advisory."""
     audits = audit_all(store, tickers, root)
     found = [a for a in audits if a.verdict != "ok"]
     bare = naked(store, tickers, root, audits)
+    advisory = no_add_rung(store, tickers)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     detail = {"tickers": list(tickers), "flagged": [asdict(a) for a in found], "naked": bare}
+    detail["no_add_rung"] = advisory
     own = not store.in_transaction
     if own:
         store.begin()
@@ -486,16 +531,24 @@ def record(store: KernelStore, tickers: Sequence[str], root: Path) -> dict[str, 
     if own:
         store.commit()
     flagged = {f"{a.ticker}:{a.rule_id}": a.verdict for a in found}
-    return flagged | {f"{ticker}:naked": why for ticker, why in bare.items()}
+    return (
+        flagged
+        | {f"{ticker}:naked": why for ticker, why in bare.items()}
+        | {f"{ticker}:add_rung": why for ticker, why in advisory.items()}
+    )
 
 
 def _number(value: float | None) -> str:
     return "—" if value is None else f"{value:.4g}"
 
 
-def table(audits: Sequence[Audit], bare: Mapping[str, str] | None = None) -> str:
+def table(
+    audits: Sequence[Audit],
+    bare: Mapping[str, str] | None = None,
+    advisory: Mapping[str, str] | None = None,
+) -> str:
     """A readable table: one line per rule, then the evidence of each flagged rule; last,
-    the naked held names (``naked``)."""
+    the naked held names (``naked``) and the advisory ones (``no_add_rung``)."""
     lines = [
         f"{'Ticker':<6} {'Rule':<44} {'Class':<15} {'Values':<7} {'Min/Max/Last vs threshold':<34} Why"
     ]
@@ -512,4 +565,5 @@ def table(audits: Sequence[Audit], bare: Mapping[str, str] | None = None) -> str
     counts = Counter(item.verdict for item in audits)
     lines.append("Totals: " + ", ".join(f"{name} {counts.get(name, 0)}" for name in CLASSES))
     lines += [f"Naked position: {ticker}: {why}" for ticker, why in sorted((bare or {}).items())]
+    lines += [f"Advisory: {ticker}: {why}" for ticker, why in sorted((advisory or {}).items())]
     return "\n".join(lines)

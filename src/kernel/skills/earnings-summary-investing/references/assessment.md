@@ -48,8 +48,8 @@ Keep executable source references in prose outside fenced illustrative examples.
 
 | Input | Existing owner and receipt | Interpretation |
 | --- | --- | --- |
-| Weekly evaluation | `src/evals/coverage.py` latest/immutable run receipts; `execution/run_weekly_model_eval.py` is the producer | Keep attempted, graded, insufficient and errors distinct; sweep success is not skill quality |
-| Prompt outcomes | `src/llm/calibration.py` read-only summaries by purpose and prompt version | Preserve count and dates; pooled unrelated purposes do not assess this skill |
+| Model evaluation | `python -m kernel eval status` (writes nothing): the latest `model_eval` verdict per purpose; the monthly eval is the producer | Keep attempted, graded, insufficient and errors distinct; an eval pass is not skill quality |
+| Prompt outcomes | `llm_call` rows by purpose, read with `python -m kernel.host sql` (read-only); `python -m kernel ask-eval` scores an Ask question set | Preserve count and dates; pooled unrelated purposes do not assess this skill |
 | Decision and process evidence | Existing governed decision and run receipts, read through their owning paths | Preserve record identity, status and date. Do not infer quality from prose, missing records or a single process result |
 
 Do not call writer helpers to collect evidence. Read only existing outcomes

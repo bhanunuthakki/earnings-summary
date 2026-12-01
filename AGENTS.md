@@ -40,24 +40,21 @@ soft rules (owner-consented) and the legacy `ratio_breach` soft predicate, which
 
 ## Investing task routing
 
-Use [earnings-summary-investing](src/advisor/skills/earnings-summary-investing/SKILL.md)
+Use [earnings-summary-investing](src/kernel/skills/earnings-summary-investing/SKILL.md)
 as the primary workflow for this project's company research, earnings briefs,
 thesis checks, valuation, evaluation-list review, and portfolio research. It routes
-to the repository's research paths and existing specialist skills. Do not load the
+to kernel verbs (`python -m kernel <verb>`) and the specialist skills beside it. Do not load the
 generic Public Equity Investing plugin for these tasks unless the user explicitly
 requests it. The project workflow does not change source, production, or publication
 authority.
 
-- **K8/K9 skill-routing cutover:** Keep `earnings-summary-investing` as the primary route
-  during the K5–K8 parallel run (it already delegates on-demand kernel jobs to
-  `src/kernel/skills/operate/SKILL.md`). At K8 cutover (once the kernel owns live state and
-  scheduled tasks), flip this section's primary route directly to `src/kernel/skills/`
+- **K9 skill location:** The investing skills moved under `src/kernel/skills/`
+  (`earnings-summary-investing` with its `references/`, `next-dollar-allocation`,
+  `ownership-disclosure-scan` and `counterread-design`), beside the kernel's own skills
   (`operate`, `readout`, `prebrief`, `research`, `ask`, `portfolio`, `bear-case`, `red-team`,
-  `exec-pay`). At K9 legacy deletion (behind `legacy-final`, with owner consent on the
-  removal list), retire `src/advisor/skills/earnings-summary-investing/` (along with
-  `scripts/check_investing_skill.py`, `tests/test_skill_map.py`, and
-  `instruction_tests/test_investing_skill_maintenance.py`), leaving `src/kernel/skills/` as
-  the sole investing-skill surface.
+  `exec-pay`). `src/kernel/skills/` is the sole skill surface. `scripts/check_investing_skill.py`
+  checks the investing skill's references and its routing graph (the skills with routing
+  metadata under `agents/`).
 
 ## Production and test boundary
 
@@ -97,13 +94,13 @@ Company-reported financial data is the core of the product. Keep it accurate and
 ## Interface
 
 - Profile: dense-desktop
-- Skill: [counterread-design](src/ui/skills/counterread-design/SKILL.md)
+- Skill: [counterread-design](src/kernel/skills/counterread-design/SKILL.md)
 - Contract: directives/design_language.md
 - Executable authority: src/ui/tokens.py, src/ui/controls.py, src/ui/app_styles.py, src/ui/source_chip.py, src/report/renderers/workspace_styles.py
 - Render: `python execution/sqlite_bootstrap.py execution/comments_server.py --port 7421`, then exercise the affected primary task at desktop and narrow widths
 - Gate: report-renderer changes require `python -m pytest tests/test_workspace_golden.py` (comparison mode) plus diff review.
 
-Load `src/ui/skills/counterread-design/SKILL.md` for any task that changes rendered HTML, CSS, panels, or report layouts. `GOLDEN_REGEN=1` updates the expectation; it is not the check. Verify material frontend changes in a browser and name any unverified state.
+Load `src/kernel/skills/counterread-design/SKILL.md` for any task that changes rendered HTML, CSS, panels, or report layouts. `GOLDEN_REGEN=1` updates the expectation; it is not the check. Verify material frontend changes in a browser and name any unverified state.
 
 ## Tests and merge gates
 

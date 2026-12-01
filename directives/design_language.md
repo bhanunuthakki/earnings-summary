@@ -3,7 +3,7 @@
 **Status:** canonical visual contract (**Editorial Ledger** — warm paper light default + warm
 charcoal ink dark mode, flat `1px` hairline planes, zero glassmorphism or card drop shadows).
 Day-to-day UI guidance lives in
-[`src/ui/skills/counterread-design/SKILL.md`](../src/ui/skills/counterread-design/SKILL.md).
+[`src/kernel/skills/counterread-design/SKILL.md`](../src/kernel/skills/counterread-design/SKILL.md).
 
 ## 1. Visual authorities
 

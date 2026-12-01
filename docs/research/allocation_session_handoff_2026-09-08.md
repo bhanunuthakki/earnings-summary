@@ -2,7 +2,7 @@
 
 ## Delivered scope
 
-The [next-dollar-allocation skill](../../src/advisor/skills/next-dollar-allocation/SKILL.md)
+The [next-dollar-allocation skill](../../src/kernel/skills/next-dollar-allocation/SKILL.md)
 packages the existing analyst sequence: current holdings, goals, account taxes,
 permitted funding actions, deterministic arithmetic and one preferred plan with
 explicit evidence limits. A new optimizer is not a prerequisite; app routing and

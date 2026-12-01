@@ -17,12 +17,12 @@ from typing import cast
 
 import yaml
 
-SKILL = "src/advisor/skills/earnings-summary-investing"
-SKILLS_DIR = "src/advisor/skills"
+SKILL = "src/kernel/skills/earnings-summary-investing"
+SKILLS_DIR = "src/kernel/skills"
 ROUTES_PATH = f"{SKILL}/references/routes.md"
 SKILL_MAP_PATH = f"{SKILL}/references/skill-map.md"
 _LINK = re.compile(r"\[[^\]]*\]\(([^\s)]+)(?:\s+[^)]*)?\)")
-_SKILL_PATH_RX = re.compile(r"^src/advisor/skills/([a-z0-9-]+)/SKILL\.md$")
+_SKILL_PATH_RX = re.compile(r"^src/kernel/skills/([a-z0-9-]+)/SKILL\.md$")
 _CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
 _ROOT_FILES = {"AGENTS.md", "DEFINITIONS.md", "reconstruction_manifest.json"}
 _SOURCE_DIRS = {"directives", "execution", "src", "scripts"}
@@ -41,7 +41,7 @@ class SkillHandoff:
 
 @dataclass(frozen=True)
 class SkillNode:
-    """Validated metadata node for one skill under src/advisor/skills/."""
+    """Validated metadata node for one routed skill under src/kernel/skills/."""
 
     slug: str
     display_name: str
@@ -293,8 +293,12 @@ def load_skill_graph(root: Path) -> tuple[list[SkillNode], set[str], list[str]]:
     if not skills_root.is_dir():
         return [], set(), [f"missing skills directory: {SKILLS_DIR}"]
 
+    # The routing graph is the skills with routing metadata (agents/openai.yaml). A kernel
+    # prompt skill (SKILL.md only) is read by kernel code and sits outside the graph.
     skill_dirs = sorted(
-        p for p in skills_root.iterdir() if p.is_dir() and not p.name.startswith((".", "_"))
+        p
+        for p in skills_root.iterdir()
+        if p.is_dir() and not p.name.startswith((".", "_")) and (p / "agents").is_dir()
     )
     if not skill_dirs:
         return [], set(), [f"no skills found under {SKILLS_DIR}"]
@@ -320,7 +324,7 @@ def load_skill_graph(root: Path) -> tuple[list[SkillNode], set[str], list[str]]:
     router = routers[0]
 
     for slug in sorted(route_refs):
-        if slug not in by_slug:
+        if slug not in by_slug and not (skills_root / slug / "SKILL.md").is_file():
             errors.append(f"route entry references unknown skill without a matching node: {slug}")
 
     for node in nodes:

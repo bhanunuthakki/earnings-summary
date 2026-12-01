@@ -12,7 +12,7 @@ from typing import Literal
 ResearchMode = Literal["company", "earnings", "thesis", "language"]
 _SOURCE = (
     Path(__file__).resolve().parents[2]
-    / "src/advisor/skills/earnings-summary-investing/references/research-method.md"
+    / "src/kernel/skills/earnings-summary-investing/references/research-method.md"
 )
 _SECTIONS = (
     "Evidence to judgment",

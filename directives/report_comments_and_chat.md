@@ -29,4 +29,4 @@ are enabled.
 This contract owns comment/Copilot semantics and proposal approval. `interaction_contract.md` owns
 shared doorway and overlay laws; `data_provenance.md` owns provenance meaning; and
 `operations_governance_surface.md` owns supported operator actions. UI composition follows
-`design_language.md` and `src/ui/skills/counterread-design/SKILL.md`.
+`design_language.md` and `src/kernel/skills/counterread-design/SKILL.md`.

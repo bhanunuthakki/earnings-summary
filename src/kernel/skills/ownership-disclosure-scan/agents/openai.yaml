@@ -13,8 +13,8 @@ routing:
   outputs:
     - "Amendment-aware diff, claim-level official links, and per-target/chamber coverage receipts"
   entrypoints:
-    - "src/advisor/skills/ownership-disclosure-scan/SKILL.md"
-    - "src/advisor/skills/ownership-disclosure-scan/references/methodology.md"
+    - "src/kernel/skills/ownership-disclosure-scan/SKILL.md"
+    - "src/kernel/skills/ownership-disclosure-scan/references/methodology.md"
   handoffs:
     - to: "earnings-summary-investing"
       condition: "Disclosed holding or manager activity warrants full company research or new-company evaluation"
