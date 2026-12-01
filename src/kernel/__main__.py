@@ -282,10 +282,15 @@ def _command(argv: list[str] | None) -> int:
     page.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     page.add_argument("--ticker", help="what-if: the candidate")
     page.add_argument("--weight", type=float, default=5.0, help="what-if: percent of the book")
-    heard = commands.add_parser("call-kpis", help="KPIs stated only on the call (membership LLM)")
+    heard = commands.add_parser(
+        "call-kpis",
+        help="thesis figures no extractor stored, read from source text (membership LLM)",
+    )
     heard.add_argument("--db", type=Path, required=True)
-    heard.add_argument("--ticker", required=True)
-    heard.add_argument("--quarters", type=int, default=8)
+    heard.add_argument("--ticker", action="append", help="default: every covered name")
+    heard.add_argument("--quarters", type=int, default=1, help="newest quarters to fill")
+    heard.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    heard.add_argument("--plan", action="store_true", help="list the calls; make none")
     said = commands.add_parser("commitments", help="management claims: list or extract")
     said.add_argument("verb", choices=["list", "extract", "import"])
     said.add_argument("--db", type=Path, required=True)
@@ -592,17 +597,20 @@ def _command(argv: list[str] | None) -> int:
         return 0
 
     if args.command == "call-kpis":
-        if loop.protected(dt.datetime.now()):
+        if not args.plan and loop.protected(dt.datetime.now()):
             print("kernel: refused: protected LLM window (03:55-05:05 PT; day 1 19:55-23:35)", file=sys.stderr)  # fmt: skip
             return 4
         store = KernelStore.open(args.db)
         try:
-            ticker = args.ticker.upper()
             written = _llm_writer(store, purpose="call_kpis")
-            done = call_kpis.run(
-                store, ticker, lambda asked: written(asked, ticker), quarters=args.quarters,
-                model=llm.MODEL,
-            )  # fmt: skip
+            done = [
+                read
+                for name in [t.upper() for t in args.ticker or ()] or loop.covered(store)
+                for read in call_kpis.run(
+                    store, name, None if args.plan else lambda asked, t=name: written(asked, t),
+                    quarters=args.quarters, model=llm.MODEL, root=args.root,
+                )
+            ]  # fmt: skip
         finally:
             store.close()
         print(json.dumps(done, indent=2))

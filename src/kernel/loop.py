@@ -8,7 +8,7 @@ One run, for every portfolio issuer:
    (the call transcript of each quarter with a release: issuer feed or page, else an
    aggregator page), ``insiders.sync`` (SEC Form 4), ``sweep.score_tone`` (one LLM tone
    score per call on file not yet scored, with the tone writer), ``call_kpis.run`` (one LLM call per
-   call transcript not yet read, for issuers with call-only KPIs) and ``sweep.run`` (disclosure changes).
+   newest quarter whose thesis figures no extractor stored) and ``sweep.run`` (disclosure changes).
    Once a local day each (``daily``): ``risk.sync`` (closes, macro series, ETF P/E; legacy
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
@@ -591,15 +591,17 @@ def _pass(
                 detail["tone"][ticker] = sweep.score_tone(
                     store, ticker, lambda asked, t=ticker, w=tone_writer: w(asked, t)
                 )
-            if kpi_writer is not None and call_kpis.specs(ticker):  # call-only KPIs, once each
+            if kpi_writer is not None:  # unfilled thesis figures of the newest quarter
                 read = call_kpis.run(  # checks the protected windows before each call
                     store,
                     ticker,
                     lambda asked, t=ticker, w=kpi_writer: w(asked, t),
                     model="purpose:call_kpis",
+                    root=root,
                     now=now,
                 )
-                detail["call_kpis"][ticker] = [r for r in read if r["status"] != "reused"]
+                quiet = ("reused", "nothing_unfilled", "no_passage")
+                detail["call_kpis"][ticker] = [r for r in read if r["status"] not in quiet]
             with store.autocommit():  # it may fetch annual reports; its alerts are idempotent
                 try:
                     detail["sweep"][ticker] = sweep.run(store, ticker, root)
