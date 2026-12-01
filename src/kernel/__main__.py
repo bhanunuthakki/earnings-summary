@@ -23,6 +23,7 @@ from kernel import (
     acquire,
     artifacts,
     ask,
+    audit,
     calc,
     call_kpis,
     chain,
@@ -276,12 +277,37 @@ def _command(argv: list[str] | None) -> int:
     book.add_argument("--n-paths", type=int, default=50_000)
     book.add_argument("--seed", type=int, default=42)
     book.add_argument("--t-df", type=int, default=4)
-    page = commands.add_parser("risk", help="positioning and risk data and what-if (ratios only)")
-    page.add_argument("verb", choices=["sync", "show", "what-if"])
+    page = commands.add_parser(
+        "risk", help="positioning and risk data, what-if, and ex-post audit (ratios only)"
+    )
+    page.add_argument("verb", choices=["sync", "show", "what-if", "audit"])
     page.add_argument("--db", type=Path, required=True)
     page.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
-    page.add_argument("--ticker", help="what-if: the candidate")
-    page.add_argument("--weight", type=float, default=5.0, help="what-if: percent of the book")
+    page.add_argument("--as-of", default=None, help="as-of date YYYY-MM-DD (default today)")
+    page.add_argument("--lookback", type=int, default=365, help="audit: lookback window in days")
+    page.add_argument("--ticker", help="what-if: the candidate to add")
+    page.add_argument("--weight", type=float, default=None, help="what-if: percent of the book")
+    page.add_argument("--funding", choices=sorted(risk.ALL_FUNDING), default=None)
+    page.add_argument(
+        "--from",
+        dest="from_sleeve",
+        choices=["cash", "etf"],
+        default=None,
+        help="what-if: fund from cash or passive ETF sleeve",
+    )
+    page.add_argument(
+        "--trim",
+        action="append",
+        default=[],
+        help="what-if: TICKER:PCT to trim (repeatable, e.g. --trim VTI:5)",
+    )
+    page.add_argument(
+        "--tracker", default=None, help="Portfolio Tracker API base for live tax lots"
+    )
+    page.add_argument("--tax-file", type=Path, default=None, help="tax profile JSON path")
+    page.add_argument(
+        "--with-tax", action="store_true", help="what-if: fetch live tax ladder from tracker"
+    )
     heard = commands.add_parser("call-kpis", help="KPIs stated only on the call (membership LLM)")
     heard.add_argument("--db", type=Path, required=True)
     heard.add_argument("--ticker", required=True)
@@ -880,13 +906,51 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "risk":
         store = KernelStore.open(args.db)
         try:
-            day = dt.date.today()
+            day = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
             if args.verb == "sync":
                 got: object = risk.sync(store, market.Yahoo(), today=day)
+            elif args.verb == "audit":
+                got = audit.audit(
+                    store, day.isoformat(), root=args.root, lookback_days=args.lookback
+                )
             elif args.verb == "what-if":
-                got = risk.what_if(store, str(args.ticker), args.weight / 100, day.isoformat())
+                trims: dict[str, float] = {}
+                for spec in args.trim:
+                    if ":" not in spec:
+                        print(f"kernel: --trim must be TICKER:PCT, got {spec!r}", file=sys.stderr)
+                        return 2
+                    t_part, w_part = spec.split(":", 1)
+                    trims[t_part.strip().upper()] = float(w_part) / 100
+                weight_pct = (
+                    args.weight
+                    if args.weight is not None
+                    else (sum(trims.values()) * 100 if trims else 5.0)
+                )
+                funding = args.from_sleeve or args.funding or ("swap" if trims else "new_cash")
+                tax = (
+                    risk.live_tax_ladder(
+                        args.tracker, today=day, root=args.root, tax_file=args.tax_file
+                    )
+                    if funding != "new_cash" and (args.with_tax or args.tracker)
+                    else None
+                )
+                got = risk.what_if(
+                    store,
+                    str(args.ticker),
+                    weight_pct / 100,
+                    day.isoformat(),
+                    funding,
+                    trim=trims or None,
+                    root=args.root,
+                    tax=tax,
+                )
             else:
-                got = risk.report(store, day.isoformat(), args.root)
+                got = risk.report(
+                    store, day.isoformat(), args.root, tracker=args.tracker, tax_file=args.tax_file
+                )
+        except ValueError as error:
+            print(f"kernel: {error}", file=sys.stderr)
+            return 2
         finally:
             store.close()
         print(json.dumps(got, indent=2, default=str))

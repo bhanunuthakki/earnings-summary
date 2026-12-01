@@ -58,3 +58,8 @@ lay out what the evidence says for each choice.
   `Not in the evidence:` and say what is missing in one sentence, with no figures.
 - This is research support, not personalized financial advice; do not tell the owner to
   trade. Write "the evidence favours", not "buy" or "sell".
+
+## Headless positioning tools (CLI)
+
+- **Marginal swap / rotation what-if:** `python -m kernel risk what-if --db <DB> --ticker <ADD> --trim <TRIM>:<PCT>` (or `--from cash|etf`, optionally `--with-tax` / `--tracker <URL>`) returns before/after volatility, Sharpe, growth tilt, Euler active-risk-share delta, hybrid stress blind-spot & stabilizer-cushion delta, crisis drawdown delta, and normalized `$/1k` funding tax friction (quarantining unverified basis instead of assuming `$0`).
+- **Ex-post positioning accountability:** `python -m kernel risk audit --db <DB> [--lookback 365]` audits realized book drawdowns and holding pain vs. prior modeled envelopes, plus follow-through and hit rates across `journal` sizing intents/decisions, unlogged rotations (`>= 2pp`), and `predictions`.
