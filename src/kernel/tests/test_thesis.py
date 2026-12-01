@@ -828,3 +828,45 @@ def test_amzn_na_segment_sales_growth_resolves_to_a_year_on_year_calc() -> None:
     spec = thesis.spec(rule, "AMZN", thesis.rule_map())
     assert spec["calc"] == "yoy@1:kpi:AMZN:na_net_sales"
     assert calc.formula(spec["calc"]) is not None
+
+
+def test_the_gate_reads_a_52_week_filers_own_quarter_end(store: KernelStore) -> None:
+    store.begin()
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": "kpi:g",
+                "period_end": end,
+                "period_type": kind,
+                "dims_json": "{}",
+                "value": 8.0,
+                "unit": "percent",
+                "raw_value_text": "8",
+                "kind": "reported",
+                "document_id": 1,
+                "extractor": "kernel.extract.release_table",
+                "status": "admitted",
+            }
+            for end, kind in (("2026-09-27", "Q3"), ("2026-06-28", "Q2"))
+        ],
+    )
+    store.commit()
+    verdict = thesis.judge(store, "ACME", _rule(), "2026-09-27", {"fact": "kpi:g"})
+    assert verdict.status == "broken"
+    stale = thesis.judge(store, "ACME", _rule(), "2026-09-30", {"fact": "kpi:g"})
+    assert stale.status == "cannot_judge"  # an earlier pass judged the calendar end: no facts
+    thesis.record(store, 1, [stale, verdict], "sha")
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
+    fact_id = store.release_facts(1, ["kernel.extract.release_table"])[0]["id"]
+    saved = artifacts.save(
+        store,
+        kind="post_earnings_readout",
+        ticker="ACME",
+        period_end="2026-09-30",  # the calendar quarter the readout is filed under
+        body_md=f"Growth was 8% [f:{fact_id}], so the rule [t:r] is broken.",
+        input_sha256="x",
+        thesis=owner,
+    )
+    assert saved.saved, saved.failures

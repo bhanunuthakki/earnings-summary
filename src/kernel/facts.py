@@ -386,3 +386,19 @@ def override(
     if own:
         store.commit()
     return {"fact": f"[f:{fact_id}]", "action": action, "decision": decision_id, "retired": retired}
+
+
+FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
+
+
+def fact_end(store: KernelStore, issuer_id: int, wanted: str) -> str:
+    """The stored quarter end that stands for a calendar quarter end: a 52/53-week filer's
+    September quarter can end on the 27th. Of the ends within ``FISCAL_WEEK_DAYS``, the one
+    most facts use wins; with none, the wanted end stands."""
+    day = dt.date.fromisoformat(wanted)
+    near = [
+        (used, end)
+        for end, used in store.quarter_ends(issuer_id)
+        if abs((dt.date.fromisoformat(end) - day).days) <= FISCAL_WEEK_DAYS
+    ]
+    return max(near)[1] if near else wanted
