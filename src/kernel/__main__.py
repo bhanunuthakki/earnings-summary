@@ -38,6 +38,7 @@ from kernel import (
     facts,
     guards,
     insiders,
+    ir_docs,
     journal,
     legacy,
     lens_cli,
@@ -377,6 +378,7 @@ def _command(argv: list[str] | None) -> int:
             "factors",
             "factor",
             "etf",
+            "ir-docs",
             "releases",
             "sections",
         ],
@@ -1008,6 +1010,9 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
             out[ticker] = factors.refresh(
                 store, ticker, lambda p, t=ticker: written(p, t), root=args.root, model=llm.MODEL
             )
+            continue
+        if args.feed == "ir-docs":
+            out[ticker] = [asdict(item) for item in ir_docs.sync(store, ticker, since=args.since)]
             continue
         store.begin()
         if args.feed == "transcripts":
