@@ -44,7 +44,8 @@ COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
 TRANSCRIPT_EXTRACTOR = "kernel.extract.transcript"
 TEXT_EXTRACTOR = "kernel.extract.page_text"
 SECTION_EXTRACTOR = "kernel.extract.filing_section"
-SECTION_VERSION = "2"  # 2: a short item past the body's Part I is kept
+# 3: "I tem" drop-cap headings, page-header "Part" lines skipped; 2: a short body item is kept
+SECTION_VERSION = "3"
 EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
@@ -53,7 +54,7 @@ REPORT_KINDS = {"sec_annual_report", "sec_quarterly_report"}
 FORM4_KIND = "sec_insider_filing"  # SEC Form 4 or 5 ownership XML
 FORM4_EXTRACTOR = "kernel.extract.form4"
 _HEADING = re.compile(
-    r"(?i)^(?:part\s+(?P<part>iv|i{1,3})\b.{0,80}|item\s+(?P<item>\d{1,2}[a-d]?)\b\s*[.:\u2014-]?\s*(?P<title>.{0,180}))$"
+    r"(?i)^(?:p\s?art\s+(?P<part>iv|i{1,3})\b.{0,80}|i\s?tem\s+(?P<item>\d{1,2}[a-d]?)\b\s*[.:\u2014-]?\s*(?P<title>.{0,180}))$"
 )
 _BLOCK_END = re.compile(r"(?i)<(?:br|/p|/div|/tr|/h\d|/li|/table)\b[^>]*>")
 MIN_SECTION = 300  # characters; a table-of-contents entry is shorter
@@ -572,6 +573,8 @@ def section_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
     part = ""
     for line in (re.sub(r"\s+", " ", raw).strip() for raw in text.splitlines()):
         heading = _HEADING.match(line) if line and len(line) < 200 else None
+        if heading and heading["part"] and heading["part"].upper() == part:
+            continue  # a running page header ("Part II") inside the part, not a new section
         if heading and heading["part"]:
             part = heading["part"].upper()
             sections.append(({"part": part, "item": "", "title": ""}, []))

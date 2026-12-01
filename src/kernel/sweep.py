@@ -219,7 +219,15 @@ _REFUSALS = re.compile(
     r"|we(?:'ll| will) (?:share|say|talk about) more (?:on that |about that )?"
     r"(?:at|when|later|in the future|next))"
 )
-_CALLING = re.compile(r"(?i)question\w*\b.{0,60}\b(?:from|line of)\b")
+_CALLING = re.compile(
+    r"(?i)question\w*\b.{0,60}\b(?:from|line of)\b|\bgo ahead\b"
+    r"|\bopen the line\b|\bnext (?:question|participant|caller)\b"
+)
+_SENTENCE_END = re.compile(r"(?<!\bMr\.)(?<!\bMs\.)(?<!\bMrs\.)(?<!\bDr\.)(?<=[.!?])\s+")
+_TO_OPERATOR = re.compile(r"(?i)(?:^|[,.!?]\s*)operator\b")
+_QA_START = re.compile(
+    r"(?i)\bq&a (?:session|portion)|question[- ]and[- ]answer|first question|open the (?:floor|line)"
+)
 _NOT_PERSON = re.compile(
     r"(?i)transcript|operator|analyst|unidentified|participant|corporate|company|moderator"
 )
@@ -896,16 +904,26 @@ def _annual(store: KernelStore, ticker: str, issuer_id: int) -> int | str:
 # --- call speakers --------------------------------------------------------------------------
 
 
-def _calls(store: KernelStore, issuer_id: int) -> dict[str, list[Any]]:
+def calls_held(store: KernelStore, issuer_id: int) -> dict[str, list[Any]]:
     """Period end -> passages of each full call held, oldest first. Prepared remarks are left
     out: they name only the speakers who read them."""
     calls: dict[str, list[Any]] = {}
     for doc in store.documents(issuer_id=issuer_id, kinds=sorted(extract.TRANSCRIPT_KINDS)):
         rows = store.passages(document_id=int(doc["id"]))
         end = str(doc["period_end"] or "")[:10]
-        if rows and end and end not in calls and "remarks" not in str(doc["url"] or "").lower():
+        # of several copies of one call, the one whose speakers were parsed best
+        if (
+            rows
+            and end
+            and "remarks" not in str(doc["url"] or "").lower()
+            and (end not in calls or _named(rows) > _named(calls[end]))
+        ):
             calls[end] = rows
     return dict(sorted(calls.items()))
+
+
+def _named(rows: list[Any]) -> int:
+    return len({str(r["speaker"]) for r in rows if r["speaker"]})
 
 
 def names(name: str) -> set[str]:
@@ -927,18 +945,20 @@ def same_person(a: str, b: str) -> bool:
 
 
 def analysts(rows: list[Any]) -> dict[str, int]:
-    """Analysts of one call -> their first passage id: titled analysts, else the speakers
-    whose surname an operator sentence names while it calls a question."""
+    """Analysts of one call -> their first passage id: titled analysts, else the speakers a
+    host (the operator or an investor-relations officer) names while calling a question, else
+    the speakers who first appear after the operator opens the question session."""
     asked = [
         r for r in rows if json.loads(r["locator_json"] or "{}").get("speaker_role") == "analyst"
     ]
-    if not asked:
+    for operator_only in (True, False):
+        if asked:
+            break
         calling = {
             person(word)
             for r in rows
-            if str(r["speaker"] or "").lower() == "operator"
-            for sentence in re.split(r"(?<=[.!?])\s+", str(r["text"]))
-            if _CALLING.search(sentence)
+            if str(r["speaker"] or "").lower() == "operator" or (r["speaker"] and not operator_only)
+            for sentence in _calls_in(str(r["text"]))
             for word in sentence.split()
         }
         asked = [
@@ -947,10 +967,35 @@ def analysts(rows: list[Any]) -> dict[str, int]:
             if str(r["speaker"] or "").lower() not in {"operator", ""}
             and (person(str(r["speaker"])) in calling or "analyst" in str(r["speaker"]).lower())
         ]
+    if not asked:
+        start = next(
+            (
+                i
+                for i, r in enumerate(rows)
+                if str(r["speaker"] or "").lower() == "operator" and _QA_START.search(r["text"])
+            ),
+            None,
+        )
+        if start is not None:
+            before = {str(r["speaker"]) for r in rows[:start]}
+            asked = [
+                r
+                for r in rows[start:]
+                if str(r["speaker"] or "").lower() not in {"operator", ""}
+                and str(r["speaker"]) not in before
+            ]
     out: dict[str, int] = {}
     for row in asked:
         out.setdefault(str(row["speaker"]), int(row["id"]))
     return out
+
+
+def _calls_in(text: str) -> list[str]:
+    """The sentences of one turn that name who asks next: those that call a question, or the
+    whole of a short turn that says "go ahead" ("Next one, Laura Chen, Citi. Go ahead.")."""
+    if len(text) < 200 and re.search(r"(?i)\bgo ahead\b", text):
+        return [text]
+    return [s for s in _SENTENCE_END.split(text) if _CALLING.search(s)]
 
 
 def complete(rows: list[Any]) -> bool:
@@ -1311,7 +1356,10 @@ def answer_rows(rows: list[Any]) -> dict[str, list[Any]]:
 
 
 def _moderates(said: list[Any]) -> bool:
-    return sum(bool(_CALLING.search(str(r["text"]))) for r in said) * 2 >= len(said)
+    """Most of the speaker's turns call a question, or one of them addresses the operator."""
+    return sum(bool(_CALLING.search(str(r["text"]))) for r in said) * 2 >= len(said) or any(
+        _TO_OPERATOR.search(str(r["text"])) for r in said
+    )
 
 
 def answers(rows: list[Any]) -> dict[str, tuple[str, int]]:
@@ -1393,7 +1441,7 @@ def score_tone(store: KernelStore, ticker: str, writer: Callable[[str], str]) ->
         return {}
     done = {json.loads(r["detail_json"] or "{}").get("input_sha256") for r in store.runs("tone")}
     out: dict[str, str] = {}
-    for end, rows in _calls(store, issuer_id).items():
+    for end, rows in calls_held(store, issuer_id).items():
         turns = answer_rows(rows)
         said = answers(rows)
         asked = tone_prompt(ticker, end, said)
@@ -1639,7 +1687,7 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
     """Every code detector for one issuer (tone uses stored scores only); a fetch failure
     stops only the filing detectors."""
     issuer_id = store.ensure_issuer(ticker)
-    calls = _calls(store, issuer_id)
+    calls = calls_held(store, issuer_id)
     done: dict[str, int | str] = {
         "tags": stopped_tags(store, issuer_id, ticker, root),
         "definitions": definition_changes(store, issuer_id, ticker, root),
