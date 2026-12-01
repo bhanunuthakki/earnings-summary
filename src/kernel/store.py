@@ -10,6 +10,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from kernel.issuers import kernel_ticker
+
 
 def _schema_sql() -> str:
     return resources.files("kernel").joinpath("schema.sql").read_text(encoding="utf-8")
@@ -323,8 +325,9 @@ class KernelStore:
     # ------------------------------------------------------------ read queries
 
     def issuer_id(self, ticker: str) -> int | None:
+        """The issuer's id; a share-class alias (GOOG) reads as the kernel's ticker (GOOGL)."""
         row = self.conn.execute(
-            "SELECT id FROM issuers WHERE ticker = ?", (ticker.upper(),)
+            "SELECT id FROM issuers WHERE ticker = ?", (kernel_ticker(ticker),)
         ).fetchone()
         return int(row["id"]) if row else None
 
@@ -487,10 +490,12 @@ class KernelStore:
     # ---------------------------------------------------------- acquire writes
 
     def ensure_issuer(self, ticker: str, *, list_type: str | None = None) -> int:
-        self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker.upper(),))
+        """The issuer's id, created when new; a share-class alias lands on the kernel's ticker."""
+        ticker = kernel_ticker(ticker)
+        self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker,))
         if list_type is not None:
             self.conn.execute(
-                "UPDATE issuers SET list_type = ? WHERE ticker = ?", (list_type, ticker.upper())
+                "UPDATE issuers SET list_type = ? WHERE ticker = ?", (list_type, ticker)
             )
         issuer_id = self.issuer_id(ticker)
         assert issuer_id is not None
