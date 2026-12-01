@@ -58,9 +58,8 @@ from kernel import (
     valuation,
 )
 from kernel.artifacts import GATE_VERSION
+from kernel.reader_style import controls_css, controls_js, palette_css
 from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
-from ui.controls import controls_css, controls_js
-from ui.tokens import palette_css
 
 PORT = 7431
 _CITE = re.compile(r"\[(f|p|t|s|d):([A-Za-z0-9_.@-]+)\]")

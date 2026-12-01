@@ -765,7 +765,7 @@ def _command(argv: list[str] | None) -> int:
             store.close()
 
     if args.command == "serve":
-        from kernel import reader  # imports the shared UI kit only when serving
+        from kernel import reader  # the page code loads only when serving
 
         def asker(
             store: KernelStore, ticker: str, question: str, conversation: int | None
