@@ -618,3 +618,24 @@ def test_a_52_week_quarter_end_stands_for_the_calendar_end(tmp_path: Path) -> No
     assert facts.fact_end(store, issuer, "2025-09-30") == "2025-09-28"
     assert facts.fact_end(store, issuer, "2025-12-31") == "2025-12-31"  # nothing near: unchanged
     store.close()
+
+
+def test_a_second_pass_skips_while_one_is_running(tmp_path: Path) -> None:
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    store.begin()
+    now = dt.datetime.now(dt.UTC)
+    for hours in (8, 1):  # an old killed pass, then a live one
+        store.insert_one(
+            "runs",
+            {
+                "job": "earnings_loop",
+                "started_at": (now - dt.timedelta(hours=hours)).isoformat(timespec="seconds"),
+                "status": "running",
+            },
+        )
+    store.commit()
+    skipped = loop.run_once(store, db, since="2026-06-30", writer=None, model=None, sec=False)
+    assert skipped["status"] == "skipped" and "still running" in skipped["reason"]
+    assert len(store.runs("earnings_loop")) == 2
+    store.close()

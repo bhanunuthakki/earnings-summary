@@ -531,7 +531,7 @@ def _command(argv: list[str] | None) -> int:
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
-        return 0 if result["status"] == "ok" else 1
+        return 0 if result["status"] in {"ok", "skipped"} else 1
 
     if args.command in {"feeds", "carry"}:
         store = KernelStore.open(args.db)

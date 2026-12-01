@@ -417,6 +417,13 @@ def due_periods(store: KernelStore, ticker: str, since: str) -> list[str]:
     return sorted(ends)
 
 
+BUSY_HOURS = 6  # a "running" row older than this is a killed pass, not a live one
+
+
+def _hours_since(stamp: str) -> float:
+    return (dt.datetime.now(dt.UTC) - dt.datetime.fromisoformat(stamp)).total_seconds() / 3600
+
+
 def run_once(
     store: KernelStore,
     db: Path,
@@ -440,6 +447,10 @@ def run_once(
     those names now (an owner request); the book-wide daily duties then wait for a full pass."""
     started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     store.begin()
+    busy = store.last_run("earnings_loop")
+    if busy and busy["status"] == "running" and _hours_since(str(busy["started_at"])) < BUSY_HOURS:
+        store.rollback()  # another pass is writing: the task limit can end Windows' task early
+        return {"status": "skipped", "reason": f"loop run {busy['id']} is still running"}
     run_id = store.insert_one(
         "runs", {"job": "earnings_loop", "started_at": started, "status": "running"}
     )
