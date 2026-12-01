@@ -117,3 +117,16 @@ def test_the_kernel_list_is_the_only_source(store: KernelStore, tmp_path: Path) 
     assert roster.owner_list(store, "evaluation") == []
     with pytest.raises(ValueError, match="list"):
         roster.change(store, "portfolio", "MELI", add=True)
+
+
+def test_a_share_class_alias_is_one_issuer(tmp_path: Path) -> None:
+    """GOOG is the kernel's GOOGL: no write path makes a second issuer row for it."""
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    held = store.ensure_issuer("GOOGL")
+    assert store.ensure_issuer("goog") == held
+    assert store.issuer_id("GOOG") == held
+    assert store.add_to_list("evaluation", "GOOG", added_at="2026-11-01")
+    store.commit()
+    assert [r["ticker"] for r in store.owner_list("evaluation")] == ["GOOGL"]
+    assert store.conn.execute("SELECT COUNT(*) FROM issuers").fetchone()[0] == 1

@@ -322,3 +322,27 @@ def test_a_formula_reads_one_member_of_a_dimensioned_series(tmp_path: Path) -> N
     )
     assert not isinstance(got, calc.Failure) and got.value == pytest.approx(20.0)
     store.close()
+
+
+def test_a_labelled_quarter_takes_the_dated_end_of_a_52_53_week_filer() -> None:
+    """``Q3 26`` alone places the quarter at a month end; the same release's dated column wins."""
+    html = (
+        "<html><body><p>(in millions)</p><table>"
+        "<tr><td></td><td>Q3 26</td><td>Q3 25</td></tr>"
+        "<tr><td>Net revenue</td><td>29,591</td><td>15,952</td></tr></table>"
+        "<table>"
+        "<tr><td></td><td>Fiscal Quarter Ended August 2, 2026</td>"
+        "<td>Fiscal Quarter Ended August 3, 2025</td></tr>"
+        "<tr><td>Net revenue</td><td>29,591</td><td>15,952</td></tr></table></body></html>"
+    )
+    rows = release.facts_from_tables(
+        tables.parse(html, fye_month=10),
+        [1, 2],
+        ticker="ZZZ",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-09-02T00:00:00+00:00",
+        fye_month=10,
+    )
+    ends = {(r["period_end"], r["period_type"]) for r in rows if r["metric_key"] == "fin:revenue"}
+    assert ends == {("2026-08-02", "Q3"), ("2025-08-03", "Q3")}
