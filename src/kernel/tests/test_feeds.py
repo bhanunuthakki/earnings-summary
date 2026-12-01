@@ -428,3 +428,77 @@ def test_call_checks_find_analysts_answers_and_kpi_mentions() -> None:
     assert sweep.kpi_phrases("GMV; take rate (net); Revenue [legacy 9]") == ["GMV", "take rate"]
     assert sweep.mention(call, ["take rate"]) == 2
     assert sweep.mention(call, ["GMV"]) is None
+
+
+def test_a_host_who_names_each_analyst_is_not_an_executive() -> None:
+    """An investor-relations officer opens the line for each analyst ("Mr. A from Firm")."""
+    call = [
+        _turn(1, "Operator", "Welcome to the call. You may submit questions in the Q&A box."),
+        _turn(2, "Ivy Host", "Thank you, operator. Here is our team."),
+        _turn(3, "Jane Roe", "Revenue grew."),
+        _turn(4, "Operator", "We will now start the Q&A session for analysts."),
+        _turn(
+            5, "Ivy Host", "Operator, could you please open the line for Mr. Bob Ray from Firm A?"
+        ),
+        _turn(6, "Bob Ray", "How is demand?"),
+        _turn(7, "Jane Roe", "Demand is strong."),
+        _turn(8, "Ivy Host", "Operator, could you please open the line for Cy Dee from Firm B?"),
+        _turn(9, "Cy Dee", "And costs?"),
+        _turn(10, "Jane Roe", "Costs fell."),
+    ]
+    assert sweep.analysts(call) == {"Bob Ray": 6, "Cy Dee": 9}
+    assert list(sweep.answers(call)) == ["Jane Roe"]
+
+
+def test_an_operator_who_names_the_next_one_and_a_host_who_relays_are_not_executives() -> None:
+    call = [
+        _turn(1, "Ivy Host", "Welcome."),
+        _turn(2, "Jane Roe", "Prepared remarks."),
+        _turn(3, "Operator", "Yes. First one, Bob Ray, Firm A. Go ahead, please."),
+        _turn(4, "Bob Ray", "How is demand?"),
+        _turn(5, "Ivy Host", "Bob asks about demand."),
+        _turn(6, "Jane Roe", "Demand is strong."),
+        _turn(7, "Ivy Host", "Operator, can we move on to the next participant, please?"),
+        _turn(8, "Operator", "Next one, Cy Dee, Firm B. Go ahead, please."),
+        _turn(9, "Cy Dee", "And costs?"),
+        _turn(10, "Ivy Host", "Cy asks about costs."),
+        _turn(11, "Jane Roe", "Costs fell."),
+    ]
+    assert sweep.analysts(call) == {"Bob Ray": 4, "Cy Dee": 9}
+    assert list(sweep.answers(call)) == ["Jane Roe"]
+
+
+def test_a_host_names_the_next_question_without_an_operator_line() -> None:
+    call = [
+        _turn(1, "Operator", "Good afternoon."),
+        _turn(2, "Ivy Host", "Welcome. Next question comes from Bob Ray with Firm A."),
+        _turn(3, "Bob Ray", "How is demand?"),
+        _turn(4, "Jane Roe", "Demand is strong."),
+        _turn(5, "Ivy Host", "Next question comes from Cy Dee with Firm B."),
+        _turn(6, "Cy Dee", "And costs?"),
+        _turn(7, "Jane Roe", "Costs fell."),
+    ]
+    assert sweep.analysts(call) == {"Bob Ray": 3, "Cy Dee": 6}
+    assert list(sweep.answers(call)) == ["Jane Roe"]
+
+
+def test_a_call_copy_with_parsed_speakers_is_read_over_one_with_none(store: KernelStore) -> None:
+    issuer = store.ensure_issuer("ZZZ")
+    ids = {
+        kind: store.insert_one(
+            "documents",
+            {"issuer_id": issuer, "kind": kind, "period_end": "2026-09-30", "url": url},
+        )
+        for kind, url in (
+            ("ir_transcript", "https://x/a.pdf"),
+            ("earnings_call_transcript", "https://x/b"),
+        )
+    }
+    turn = {"kind": "transcript_turn", "locator_json": "{}", "text": "words"}
+    store.insert_rows(
+        "passages",
+        [{"document_id": ids["ir_transcript"], "speaker": None, **turn}]
+        + [{"document_id": ids["earnings_call_transcript"], "speaker": s, **turn} for s in "AB"],
+    )
+    (rows,) = sweep.calls_held(store, issuer).values()
+    assert {r["document_id"] for r in rows} == {ids["earnings_call_transcript"]}

@@ -76,6 +76,15 @@ MIGRATIONS: dict[int, str] = {
     """,
 }
 SCHEMA_VERSION = max(MIGRATIONS)
+# A filing split again by a newer section parser keeps its earlier ``filing_section``
+# passages (readouts cite them by id); a read by document or a search sees only the newest
+# split: the extractor of the document's last section passage.
+CURRENT = (
+    "(passage.kind != 'filing_section' OR json_extract(passage.locator_json, '$.extractor') IS "
+    "(SELECT json_extract(s.locator_json, '$.extractor') FROM passages AS s "
+    "WHERE s.document_id = passage.document_id AND s.kind = 'filing_section' "
+    "ORDER BY s.id DESC LIMIT 1))"
+)
 
 
 class SchemaVersionError(RuntimeError):
@@ -372,12 +381,12 @@ class KernelStore:
             (at, decision_id),
         )
 
-    def index_passages(self, document_id: int | None = None) -> int:
-        """Add passages to the search index: all of them, or one document's."""
+    def index_passages(self, document_id: int | None = None, *, after: int = 0) -> int:
+        """Add passages to the search index: all of them, or one document's (past ``after``)."""
         self.conn.execute(
             "INSERT INTO passages_fts (rowid, text) SELECT id, text FROM passages "
-            "WHERE ? IS NULL OR document_id = ?",
-            (document_id, document_id),
+            "WHERE (? IS NULL OR document_id = ?) AND id > ?",
+            (document_id, document_id, after),
         )
         return int(self.conn.execute("SELECT COUNT(*) FROM passages").fetchone()[0])
 
@@ -396,7 +405,7 @@ class KernelStore:
             "SELECT passage.*, doc.issuer_id, doc.kind AS doc_kind, doc.period_end AS doc_period_end "
             "FROM passages_fts JOIN passages AS passage ON passage.id = passages_fts.rowid "
             "JOIN documents AS doc ON doc.id = passage.document_id "
-            "WHERE passages_fts MATCH ? AND (? IS NULL OR doc.issuer_id = ?) "
+            f"WHERE passages_fts MATCH ? AND (? IS NULL OR doc.issuer_id = ?) AND {CURRENT} "
             "ORDER BY passages_fts.rank LIMIT ?",
             (match, issuer_id, issuer_id, limit),
         ).fetchall()
@@ -410,7 +419,7 @@ class KernelStore:
             "SELECT passage.*, doc.kind AS doc_kind, substr(doc.period_end, 1, 10) AS doc_period_end "
             "FROM passages_fts JOIN passages AS passage ON passage.id = passages_fts.rowid "
             "JOIN documents AS doc ON doc.id = passage.document_id "
-            "WHERE passages_fts MATCH ? AND doc.issuer_id = ? "
+            f"WHERE passages_fts MATCH ? AND doc.issuer_id = ? AND {CURRENT} "
             "AND substr(doc.period_end, 1, 10) BETWEEN ? AND ? "
             "ORDER BY doc.period_end DESC, passages_fts.rank LIMIT ?",
             (match, issuer_id, first, last, limit),
@@ -431,9 +440,12 @@ class KernelStore:
     def passages(
         self, *, ids: Sequence[int] = (), document_id: int | None = None
     ) -> list[sqlite3.Row]:
+        """By ``ids``, any passage; by document, its current ones (see ``CURRENT``)."""
         if document_id is not None:
             return self.conn.execute(
-                "SELECT * FROM passages WHERE document_id = ? ORDER BY id", (document_id,)
+                f"SELECT * FROM passages AS passage WHERE document_id = ? AND {CURRENT} "  # nosec B608
+                "ORDER BY id",
+                (document_id,),
             ).fetchall()
         if not ids:
             return []

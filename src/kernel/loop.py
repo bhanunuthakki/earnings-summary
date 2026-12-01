@@ -19,8 +19,9 @@ One run, for every portfolio issuer:
    each outside the protected windows), ``lifecycle.sync`` (position entries and exits;
    legacy stage 0c), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
-   stage 3) and ``guards.record`` (thesis guards that cannot fire on the last 8 quarters; in
-   code).
+   stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
+   newer section parser would split them differently) and ``guards.record`` (thesis guards
+   that cannot fire on the last 8 quarters; in code).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -65,7 +66,9 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@6"  # 6: disclosure changes in the evidence
+PROMPT_VERSION = (
+    "kernel-loop-readout@7"  # 7: a cite shares the figure's sentence; 6: disclosure changes
+)
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -113,11 +116,29 @@ def quarter_before(period_end: str, months: int) -> str:
     return (following - dt.timedelta(days=1)).isoformat()
 
 
+FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
+
+
+def fact_end(store: KernelStore, issuer_id: int, wanted: str) -> str:
+    """The stored quarter end that stands for a calendar quarter end: a 52/53-week filer's
+    September quarter can end on the 27th. Of the ends within ``FISCAL_WEEK_DAYS``, the one
+    most facts use wins; with none, the wanted end stands."""
+    day = dt.date.fromisoformat(wanted)
+    near = [
+        (used, end)
+        for end, used in store.quarter_ends(issuer_id)
+        if abs((dt.date.fromisoformat(end) - day).days) <= FISCAL_WEEK_DAYS
+    ]
+    return max(near)[1] if near else wanted
+
+
 def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]:
-    """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive."""
+    """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive.
+    Facts and rule verdicts use the issuer's own quarter ends (``fact_end``)."""
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
-    periods = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
+    wanted = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
+    periods = [fact_end(store, issuer_id, end) for end in wanted]
     found = facts.get(store, ticker, [f"fin:{line}" for line in LINES], periods=periods)
     rows = [
         {
@@ -181,7 +202,7 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
                 }
             )
     owner = thesis.get(ticker)
-    verdicts = {v.rule_id: v for v in thesis.check(store, ticker, period_end, owner)}
+    verdicts = {v.rule_id: v for v in thesis.check(store, ticker, periods[0], owner)}
     rules: list[dict[str, Any]] = []
     owned: list[thesis.Rule] = list(owner.rules.values()) if owner else []
 
@@ -253,12 +274,37 @@ def prompt(bundle: dict[str, Any]) -> str:
         "judged: report it, do not re-judge it. A rule with excluding_one_time_items has a second "
         "verdict on figures excluding disclosed one-time items: state both. State the case verdict "
         "with its [t:case] cite, and in that sentence say the soft rules were not judged when "
-        "its reason lists soft rules not ported (write it without a count). Return only the Markdown body.\n\n"
+        "its reason lists soft rules not ported (write it without a count). Put each figure and its "
+        "cite in one sentence, before the full stop: a cite in the next sentence does not count. "
+        "Return only the Markdown body.\n\n"
         f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
     )
 
 
-def revision(first: str, failures: list[artifacts.GateFailure], original: str) -> str:
+def candidates(failures: list[artifacts.GateFailure], passages: Sequence[dict[str, Any]]) -> str:
+    """For each uncited figure, the evidence passages whose sentences state it."""
+    lines: list[str] = []
+    for failure in failures:
+        wanted = next(artifacts.figures(failure.figure), None)
+        if failure.reason != "uncited_figure" or wanted is None:
+            continue
+        for passage in passages:
+            for sentence in artifacts.sentences(str(passage["text"])):
+                if any(
+                    abs(f.value - wanted.value) <= max(f.tolerance, wanted.tolerance) + 1e-9
+                    for f in artifacts.figures(sentence)
+                ):
+                    lines.append(f"- {failure.figure} is in {passage['cite']}: {sentence[:200]}")
+                    break
+    return "\n".join(lines[:6])
+
+
+def revision(
+    first: str,
+    failures: list[artifacts.GateFailure],
+    original: str,
+    passages: Sequence[dict[str, Any]] = (),
+) -> str:
     listed = "\n".join(f"- {f.reason}: {f.figure!r} in: {f.sentence[:200]}" for f in failures)
     if any(f.reason.startswith("verdict_mismatch") for f in failures):
         listed += (
@@ -276,6 +322,14 @@ def revision(first: str, failures: list[artifacts.GateFailure], original: str) -
             "\nThe sentence that states the case verdict must also say, in the same sentence, "
             "that the soft rules were not judged (no count)."
         )
+    if any(f.reason == "uncited_figure" for f in failures):
+        listed += (
+            "\nAn uncited_figure needs a cite token inside the same sentence as the figure, "
+            "before its full stop. A cite in the next sentence does not count: put the cite "
+            "after the figure in that sentence, or split the sentence so each figure has its own."
+        )
+        if found := candidates(failures, passages):
+            listed += f"\nEvidence passages that state these figures (cite one):\n{found}"
     return (
         f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
         f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
@@ -309,7 +363,8 @@ def write_readout(
     )
     if existing is not None:
         return ReadoutResult(ticker, period_end, "reused", int(existing["id"]))
-    if store.refused("readout", key, artifacts.GATE_VERSION):  # retry when evidence or gate change
+    gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}"
+    if store.refused("readout", key, gate):  # retry when the evidence, gate or prompt changes
         return ReadoutResult(ticker, period_end, "refused_unchanged")
     owner = thesis.get(ticker)
     asked = prompt(bundle)
@@ -332,14 +387,14 @@ def write_readout(
             return ReadoutResult(ticker, period_end, "saved", result.artifact_id, attempt)
         if attempt == 0:
             body = valuation.with_line(
-                writer(revision(body, result.failures, asked), ticker), priced
+                writer(revision(body, result.failures, asked, bundle["passages"]), ticker), priced
             )
     failures = [asdict(f) for f in result.failures][:20]
     detail = {
         "ticker": ticker,
         "period_end": period_end,
         "input_sha256": key,
-        "gate": artifacts.GATE_VERSION,
+        "gate": gate,
         "failures": failures,
         "body_md": body,
     }
@@ -671,7 +726,7 @@ def daily(
         return got, got["status"] == "ok"
 
     def fitted() -> tuple[Any, bool]:  # legacy stage 0f: after risk.sync's closes
-        names = [r["ticker"] for r in roster.owner_list(store, "evaluation", root)]
+        names = [r["ticker"] for r in roster.owner_list(store, "evaluation")]
         return risk.save_fits(store, names, today.isoformat()), True
 
     def scanned() -> tuple[Any, bool]:  # legacy stage 3: scale errors marked suspect
@@ -682,6 +737,12 @@ def daily(
         got = predictions.judge(store, today, writer)
         waiting = any(r.get("reason") == "needs an LLM grade" for r in got)
         return got, writer is not None or not waiting
+
+    def sectioned() -> tuple[Any, bool]:
+        since = quarter_before(today.isoformat(), 24)
+        ids = {t: store.issuer_id(t) for t in covered(store, root)}
+        got = {t: extract.resection_issuer(store, i, since=since) for t, i in ids.items() if i}
+        return {t: n for t, n in got.items() if n}, True
 
     if "risk" not in done and risk_source is not None:
         attempt("risk", priced)
@@ -699,6 +760,8 @@ def daily(
         attempt("fit", fitted)
     if "scale" not in done:
         attempt("scale", scanned)
+    if "sections" not in done:  # a newer section parser reaches the window's kept reports
+        attempt("sections", sectioned)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
     if results:

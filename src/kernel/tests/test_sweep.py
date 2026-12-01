@@ -225,7 +225,24 @@ def test_a_short_item_past_part_one_is_kept_by_the_parser() -> None:
     rows = extract.section_rows(html, document_id=1)
     kept = {json.loads(r["locator_json"])["item"]: r["text"] for r in rows}
     assert kept["9B"] == "None." and kept["9C"] == "Not applicable."
-    assert json.loads(rows[-1]["locator_json"])["extractor"].endswith("@2")
+    assert json.loads(rows[-1]["locator_json"])["extractor"].endswith("@3")
+
+
+def test_drop_cap_headings_and_running_page_headers_do_not_lose_items() -> None:
+    filler = "Words of the business section that run on. " * 10
+    html = (
+        "<p>Part I</p><p>Item 1. Business 3</p><p>Item 7. Other 9</p>"
+        f"<p>PART I</p><p>I tem 1. Business</p><p>{filler}</p>"
+        f"<p>Part I</p><p>{filler}</p>"  # a running page header inside Part I
+        f"<p>P art II</p><p>I tem 7. Other</p><p>{filler}</p><p>Part II</p><p>{filler}</p>"
+    ).encode()
+    rows = extract.section_rows(html, document_id=1)
+    places = [
+        (json.loads(r["locator_json"]).get("part"), json.loads(r["locator_json"])["item"])
+        for r in rows
+    ]
+    assert [p for p in places if p[1] not in ("", "cover")] == [("I", "1"), ("II", "7")]
+    assert ("I", "") not in places[2:]  # the running header made no item-less section
 
 
 def test_picks_take_the_longest_novel_consequential_sentences() -> None:

@@ -269,6 +269,61 @@ def test_refused_twice_is_recorded_not_loosened(
     store.close()
 
 
+def test_revision_names_the_passage_and_the_same_sentence_rule() -> None:
+    body = (
+        "The release discloses a charge of $900 million and a loss of $100 million. "
+        "Both are excluded [p:7]."
+    )
+    failures = [
+        loop.artifacts.GateFailure("$900 million", body.split(". ")[0] + ".", "uncited_figure"),
+        loop.artifacts.GateFailure("$100 million", body.split(". ")[0] + ".", "uncited_figure"),
+    ]
+    passages = [
+        {"cite": "[p:3]", "text": "Revenue was $5 billion."},
+        {"cite": "[p:7]", "text": "A charge of $900 million and a loss of $100 million."},
+    ]
+    asked = loop.revision(body, failures, "ORIGINAL", passages)
+    assert "same sentence as the figure" in asked
+    assert "$900 million is in [p:7]" in asked and "$100 million is in [p:7]" in asked
+    assert "[p:3]" not in asked.split("Evidence passages")[1]
+    assert "Evidence passages" not in loop.revision(body, failures[:0], "ORIGINAL", passages)
+
+
+def test_a_prompt_change_retries_a_refused_readout_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    _portfolio(store)
+    store.begin()
+    release = acquire.store_bytes(
+        store,
+        ticker="ACME",
+        source="ir_doc",
+        kind="ir_transcript",
+        url="https://ir.acme.example/call.txt",
+        content=b"Acme call.\n\nJane Roe, CFO\n\nWe had a good quarter.\n",
+        period_end="2026-09-30",
+    )
+    assert release.document_id is not None
+    extract.document(store, release.document_id)
+    store.commit()
+    calls: list[str] = []
+
+    def writer(asked: str, ticker: str) -> str:
+        calls.append(asked)
+        return "Margin was 30%."
+
+    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == "refused"
+    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == (
+        "refused_unchanged"
+    )
+    spent = len(calls)
+    monkeypatch.setattr(loop, "PROMPT_VERSION", "kernel-loop-readout@next")
+    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == "refused"
+    assert len(calls) > spent  # the new prompt version tried again
+    store.close()
+
+
 def test_protected_windows() -> None:
     assert loop.protected(dt.datetime(2026, 11, 2, 4, 30))
     assert loop.protected(dt.datetime(2026, 12, 1, 21, 0))
@@ -414,7 +469,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))
     assert (
-        later["done_earlier"] == ["book_cma", "fit", "guards", "risk", "scale"]
+        later["done_earlier"] == ["book_cma", "fit", "guards", "risk", "scale", "sections"]
         and "risk" not in later
     )
     assert later["drafts"]["drafted"] == 1
@@ -423,7 +478,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
         "done_earlier": [
             *["book_cma", "drafts", "executions", "fit", "guards", "positions"],
-            *["predictions", "risk", "scale"],
+            *["predictions", "risk", "scale", "sections"],
         ]
     }
     assert calls == [
@@ -441,9 +496,12 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma", "fit", "scale", "guards"],
+        ["risk", "book_cma", "fit", "scale", "sections", "guards"],
         ["drafts", "executions", "predictions", "positions"],
-        ["book_cma", "drafts", "executions", "predictions", "positions", "fit", "scale", "guards"],
+        [
+            *["book_cma", "drafts", "executions", "predictions", "positions", "fit"],
+            *["scale", "sections", "guards"],
+        ],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -481,12 +539,14 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "predictions": [],
         "fit": {"stored": []},
         "scale": {"marked": [], "already_decided": 0},
+        "sections": {},
         "guards": {},
     }
     assert loop.done_today(store, dt.date(2026, 11, 30)) == {
         "predictions",
         "fit",
         "scale",
+        "sections",
         "guards",
     }
     store.close()
@@ -522,4 +582,37 @@ def test_a_one_name_refresh_skips_the_roster_scan_and_the_daily_duties(
     assert walked == ["ACME"] and result["status"] == "ok"
     assert result["daily"] == "skipped: one-name refresh"
     assert loop.done_today(store, dt.date(2026, 11, 30)) == set()
+    store.close()
+
+
+def test_a_52_week_quarter_end_stands_for_the_calendar_end(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer = store.ensure_issuer("ACME")
+    store.insert_rows(
+        "metrics",
+        [{"key": "fin:revenue", "issuer_id": issuer, "family": "financial", "label": "r"}],
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": issuer,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": "Q3",
+                "dims_json": "{}",
+                "value": 1.0,
+                "unit": "USD",
+                "kind": "reported",
+                "status": "admitted",
+            }
+            for end in ("2026-09-27", "2026-09-27", "2026-09-30", "2026-06-28", "2025-09-28")
+        ],
+    )
+    store.commit()
+    assert loop.fact_end(store, issuer, "2026-09-30") == "2026-09-27"  # most facts win
+    assert loop.fact_end(store, issuer, "2026-06-30") == "2026-06-28"
+    assert loop.fact_end(store, issuer, "2025-09-30") == "2025-09-28"
+    assert loop.fact_end(store, issuer, "2025-12-31") == "2025-12-31"  # nothing near: unchanged
     store.close()

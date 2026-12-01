@@ -106,20 +106,14 @@ def test_sync_refuses_a_non_loopback_http_address(store: KernelStore) -> None:
     assert roster.sync_portfolio(store, "http://example.com")["status"] == "failed"
 
 
-def test_owner_lists_and_the_thesis_file_fallback(store: KernelStore, tmp_path: Path) -> None:
+def test_the_kernel_list_is_the_only_source(store: KernelStore, tmp_path: Path) -> None:
     root = tmp_path / "holdings"
     root.mkdir()
-    (root / "TSM.json").write_text(json.dumps({"_status": "evaluation"}))
-    (root / "WIX.json").write_text(json.dumps({"_status": "evaluation"}))
-    (root / "MELI.json").write_text(json.dumps({}))
+    (root / "TSM.json").write_text(json.dumps({"_status": "evaluation"}))  # a file adds nothing
     assert roster.change(store, "evaluation", "wix", add=True, note="margin story")
     assert not roster.change(store, "evaluation", "WIX", add=True)
-    listed = roster.owner_list(store, "evaluation", root)
-    assert [(r["ticker"], r["source"]) for r in listed] == [
-        ("WIX", "kernel"),
-        ("TSM", "thesis_file"),
-    ]
+    assert [r["ticker"] for r in roster.owner_list(store, "evaluation")] == ["WIX"]
     assert roster.change(store, "evaluation", "WIX", add=False)
-    assert [r["ticker"] for r in roster.owner_list(store, "evaluation", root)] == ["TSM", "WIX"]
+    assert roster.owner_list(store, "evaluation") == []
     with pytest.raises(ValueError, match="list"):
         roster.change(store, "portfolio", "MELI", add=True)

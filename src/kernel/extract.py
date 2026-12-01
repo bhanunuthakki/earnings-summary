@@ -44,7 +44,8 @@ COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
 TRANSCRIPT_EXTRACTOR = "kernel.extract.transcript"
 TEXT_EXTRACTOR = "kernel.extract.page_text"
 SECTION_EXTRACTOR = "kernel.extract.filing_section"
-SECTION_VERSION = "2"  # 2: a short item past the body's Part I is kept
+# 3: "I tem" drop-cap headings, page-header "Part" lines skipped; 2: a short body item is kept
+SECTION_VERSION = "3"
 EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
@@ -53,7 +54,7 @@ REPORT_KINDS = {"sec_annual_report", "sec_quarterly_report"}
 FORM4_KIND = "sec_insider_filing"  # SEC Form 4 or 5 ownership XML
 FORM4_EXTRACTOR = "kernel.extract.form4"
 _HEADING = re.compile(
-    r"(?i)^(?:part\s+(?P<part>iv|i{1,3})\b.{0,80}|item\s+(?P<item>\d{1,2}[a-d]?)\b\s*[.:\u2014-]?\s*(?P<title>.{0,180}))$"
+    r"(?i)^(?:p\s?art\s+(?P<part>iv|i{1,3})\b.{0,80}|i\s?tem\s+(?P<item>\d{1,2}[a-d]?)\b\s*[.:\u2014-]?\s*(?P<title>.{0,180}))$"
 )
 _BLOCK_END = re.compile(r"(?i)<(?:br|/p|/div|/tr|/h\d|/li|/table)\b[^>]*>")
 MIN_SECTION = 300  # characters; a table-of-contents entry is shorter
@@ -572,6 +573,8 @@ def section_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
     part = ""
     for line in (re.sub(r"\s+", " ", raw).strip() for raw in text.splitlines()):
         heading = _HEADING.match(line) if line and len(line) < 200 else None
+        if heading and heading["part"] and heading["part"].upper() == part:
+            continue  # a running page header ("Part II") inside the part, not a new section
         if heading and heading["part"]:
             part = heading["part"].upper()
             sections.append(({"part": part, "item": "", "title": ""}, []))
@@ -610,6 +613,47 @@ def section_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
                 }
             )
     return rows
+
+
+def resection(store: KernelStore, document_id: int) -> int:
+    """Split a kept report again when an older section parser split it. The new passages are
+    added only when the part/item labels differ, so an unchanged split adds no text. The old
+    passages stay (readouts cite them by id); ``store.passages`` reads the newest split.
+    Returns how many passages were added."""
+    doc = next(iter(store.documents_by_id([document_id])), None)
+    if doc is None or doc["kind"] not in REPORT_KINDS or not doc["sha256"]:
+        return 0
+    held = store.passages(document_id=document_id)
+    kept = [r for r in held if r["kind"] == "filing_section"]
+    found = [json.loads(r["locator_json"]) for r in kept]
+    made = str(found[-1].get("extractor") or "@0").rpartition("@")[2] if found else SECTION_VERSION
+    blob = store.blob(str(doc["sha256"]))
+    if not (made.isdigit() and int(made) < int(SECTION_VERSION)) or not blob.is_file():
+        return 0
+    fresh = section_rows(blob.read_bytes(), document_id=document_id)
+
+    def labels(locators: list[dict[str, Any]]) -> set[tuple[str, str]]:
+        return {(str(x.get("part") or ""), str(x.get("item") or "")) for x in locators}
+
+    if not fresh or labels(found) == labels([json.loads(r["locator_json"]) for r in fresh]):
+        return 0
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    store.insert_rows("passages", fresh)
+    store.index_passages(document_id, after=max(int(r["id"]) for r in held))
+    if own:
+        store.commit()
+    return len(fresh)
+
+
+def resection_issuer(store: KernelStore, issuer_id: int, *, since: str) -> int:
+    """``resection`` for each kept annual and quarterly report ending on or after ``since``."""
+    return sum(
+        resection(store, int(doc["id"]))
+        for doc in store.documents(issuer_id=issuer_id, kinds=sorted(REPORT_KINDS))
+        if str(doc["period_end"] or "")[:10] >= since
+    )
 
 
 # ------------------------------------------------------------------ releases

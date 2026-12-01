@@ -186,8 +186,7 @@ def _command(argv: list[str] | None) -> int:
     roster_verbs = lists.add_subparsers(dest="verb", required=True)
     pull = roster_verbs.add_parser("sync", help="set the portfolio from the Portfolio Tracker")
     pull.add_argument("--tracker", help="tracker API base (default $PORTFOLIO_TRACKER_URL)")
-    show = roster_verbs.add_parser("list", help="the portfolio, evaluation list and watchlist")
-    show.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    roster_verbs.add_parser("list", help="the portfolio, evaluation list and watchlist")
     for verb in ("add", "remove"):
         edit = roster_verbs.add_parser(verb, help=f"{verb} a ticker on an owner list")
         edit.add_argument("ticker")
@@ -353,8 +352,10 @@ def _command(argv: list[str] | None) -> int:
             "factor",
             "etf",
             "releases",
+            "sections",
         ],
-        help="releases: read kept earnings releases again for release lines added since",
+        help="releases: read kept earnings releases again for release lines added since; "
+        "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
     feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
@@ -577,7 +578,7 @@ def _command(argv: list[str] | None) -> int:
             elif args.verb == "list":
                 listed = {
                     "portfolio": store.portfolio_tickers(),
-                    **{name: roster.owner_list(store, name, args.root) for name in roster.LISTS},
+                    **{name: roster.owner_list(store, name) for name in roster.LISTS},
                 }
             else:
                 listed = {
@@ -958,6 +959,11 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
                 else []
             )
             out[ticker] = sum(extract.reread_release(store, int(doc["id"])) for doc in kept)
+        elif args.feed == "sections":
+            issuer_id = store.issuer_id(ticker)
+            out[ticker] = (
+                extract.resection_issuer(store, issuer_id, since=args.since) if issuer_id else 0
+            )
         else:
             out[ticker] = sweep.run(store, ticker)
         store.commit()

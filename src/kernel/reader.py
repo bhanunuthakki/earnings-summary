@@ -588,8 +588,8 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
-        + _section("Evaluation list", _owner_list(store, "evaluation", root))
-        + _section("Watchlist", _owner_list(store, "watchlist", root))
+        + _section("Evaluation list", _owner_list(store, "evaluation"))
+        + _section("Watchlist", _owner_list(store, "watchlist"))
         + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
         + _section("Add to the journal", _journal_form(None, "/")),
     )
@@ -2699,22 +2699,17 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
     )
 
 
-def _owner_list(store: KernelStore, name: str, root: Path) -> str:
-    rows = roster.owner_list(store, name, root)
+def _owner_list(store: KernelStore, name: str) -> str:
+    rows = roster.owner_list(store, name)
     hidden = f"<input type='hidden' name='list' value='{name}'><input type='hidden' name='next' value='/'>"
     fits = name == "evaluation"
     body = [
         f"<tr><td><a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a></td>"
         f"<td>{escape(str(r['note'] or ''))}</td><td class='num'>{escape(str(r['added_at'] or '')[:10])}</td>"
         + (_fit_cell(store, r["ticker"]) if fits else "")
-        + (
-            f"<td><form class='inline' method='post' action='/l/remove'>{hidden}"
-            f"<input type='hidden' name='ticker' value='{escape(r['ticker'])}'>"
-            "<button class='k-btn k-btn-quiet k-btn-sm'>remove</button></form></td>"
-            if r["source"] == "kernel"
-            else "<td><span class='k-chip'>thesis file</span></td>"
-        )
-        + "</tr>"
+        + f"<td><form class='inline' method='post' action='/l/remove'>{hidden}"
+        f"<input type='hidden' name='ticker' value='{escape(r['ticker'])}'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>remove</button></form></td>" + "</tr>"
         for r in rows
     ]
     add = (
