@@ -11,7 +11,19 @@ from typing import Any
 
 import pytest
 
-from kernel import acquire, artifacts, ask, dcf, extract, market, portfolio, reader, valuation
+from kernel import (
+    acquire,
+    artifacts,
+    ask,
+    dcf,
+    extract,
+    loop,
+    market,
+    portfolio,
+    reader,
+    research,
+    valuation,
+)
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF
 
@@ -409,3 +421,72 @@ def test_an_operating_loss_seeds_a_negative_margin(store: KernelStore) -> None:
     seen = dcf.new(store, "LOSS", on="2026-11-20", preview=True)
     assert isinstance(seen, dict)
     assert seen["inputs"]["near_op_margin"] == pytest.approx(-0.1)  # -15% + 5% compensation
+
+
+def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
+    store: KernelStore,
+) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    store.begin()
+    store.conn.execute(
+        "UPDATE documents SET period_end = ?, filed_at = ? WHERE id = 1",
+        ("2025-12-31", "2026-02-12"),
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "document_id": 1,
+                "kind": "filing_section",
+                "locator_json": json.dumps({"part": "I", "item": "1"}),
+                "text": "ACME sells subscription software to hospitals.",
+            }
+        ],
+    )
+    store.commit()
+    store.add_series(
+        [
+            {
+                **series_row("consensus:ACME:eps:2027-12-31", 4.0, "2026-11-19", "consensus"),
+                "period_end": "2027-12-31",
+            }
+        ]
+    )
+    dcf.new(store, "ACME", on="2026-11-20")
+    day = dt.date(2026, 11, 20)
+    bundle = research.evidence(store, "ACME", day)
+    assert {"price", "eps", "forward_pe", "dcf", "dcf_gap"} <= set(bundle["valuation"])
+    pe = bundle["valuation"]["forward_pe"]
+    gap = bundle["valuation"]["dcf_gap"]
+    gap_pct = abs(float(gap["value"])) * 100.0
+    side = "above" if float(gap["value"]) >= 0 else "below"
+    seen_prompts: list[str] = []
+
+    def writer(asked: str, ticker: str) -> str:
+        assert ticker == "ACME"
+        seen_prompts.append(asked)
+        return (
+            "## The case in brief\n"
+            "ACME sells hospital software [p:1]; inference: the key question is margin durability.\n\n"
+            "## What is in the price\n"
+            f"At {pe['value']:.1f}x forward earnings {pe['cite']}, the share price sits "
+            f"{gap_pct:.1f}% {side} the stored DCF {gap['cite']}. Inference: that price assumes "
+            "hospital software demand holds without margin erosion; terminal-margin durability is "
+            "the lowest-confidence assumption.\n"
+        )
+
+    memo = research.write(store, "ACME", writer, today=day, model="test-model")
+    assert memo.status == "saved" and memo.artifact_id is not None
+    assert "## What is in the price" in seen_prompts[0]
+    saved = store.artifact_by_id(memo.artifact_id)
+    assert saved is not None
+    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@2"
+    assert "## Valuation" in str(saved["body_md"])
+
+    # Prose-computed valuation spread (not a stored [s:] value) is refused by the gate.
+    bad, _ = artifacts.check(store, f"The forward multiple is 7.5x above peers {pe['cite']}.")
+    assert [f.reason for f in bad] == ["figure_not_in_cited_source"]
+
+    # Readout evidence intentionally omits [s:] valuation rows (appended post-generation).
+    readout_bundle = loop.evidence(store, "ACME", "2025-12-31")
+    assert "valuation" not in readout_bundle

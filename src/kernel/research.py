@@ -18,7 +18,7 @@ from kernel import acquire, artifacts, extract, facts, loop, market, thesis, val
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-PROMPT_VERSION = "kernel-research@1"
+PROMPT_VERSION = "kernel-research@2"  # 2: connect operating drivers to price/DCF gap
 # (report kind, part, item) -> evidence key and the passages it keeps (first N of the item).
 SECTIONS = {
     ("sec_annual_report", "I", "1"): ("business", 10),
