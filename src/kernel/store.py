@@ -640,12 +640,16 @@ class KernelStore:
 
     def fiscal_year_end_month(self, issuer_id: int) -> int:
         """Month the fiscal year ends (``fiscal_year_end`` is SEC's ``MMDD``); December if unknown."""
+        return self.stated_fiscal_year_end_month(issuer_id) or 12
+
+    def stated_fiscal_year_end_month(self, issuer_id: int) -> int | None:
+        """Month the fiscal year ends, or None when no source has stated it."""
         row = self.conn.execute(
             "SELECT fiscal_year_end FROM issuers WHERE id = ?", (issuer_id,)
         ).fetchone()
         text = str(row["fiscal_year_end"] or "") if row else ""
         if not (text[:2].isdigit() and 1 <= int(text[:2]) <= 12):
-            return 12
+            return None
         # A 52/53-week year that ends in a month's first days (``1101``) closes the month before.
         early = text[2:4].isdigit() and int(text[2:4]) < 10
         return (int(text[:2]) - 2) % 12 + 1 if early else int(text[:2])

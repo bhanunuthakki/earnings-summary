@@ -174,6 +174,41 @@ def test_a_rung_added_to_the_ladder_tops_up_a_stored_snapshot(
     store.close()
 
 
+def test_a_filer_without_an_annual_report_uses_its_stated_fiscal_year_end(
+    tmp_path: Path,
+) -> None:
+    quarterly = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {"units": {"USD": [
+                    _entry("2026-07-01", "2026-09-30", 120, "10-Q", "2026-11-10", fp="Q3"),
+                    _entry("2025-07-01", "2025-09-30", 110, "10-Q", "2026-11-10", fp="Q3"),
+                    _entry("2025-01-01", "2025-12-31", 430, "S-4", "2026-03-01")]}},
+            }
+        }
+    }  # fmt: skip
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    got = acquire.store_bytes(
+        store, ticker="NEWCO", source="sec_xbrl", kind="sec_companyfacts_snapshot",
+        url="https://data.sec.gov/x", content=json.dumps(quarterly).encode(),
+        period_end="2026-09-30",
+    )  # fmt: skip
+    assert got.document_id is not None
+    unknown = extract.document(store, got.document_id)
+    assert (unknown.status, unknown.reason) == ("failed", "no_ladder_facts")
+    store.set_fiscal_year_end(store.ensure_issuer("NEWCO"), "1231")
+    stated = extract.document(store, got.document_id)
+    assert (stated.status, stated.facts) == ("extracted", 2)
+    store.commit()
+    revenue = facts.get(store, "NEWCO", ["fin:revenue"]).facts
+    assert sorted((f.period_end, f.value) for f in revenue) == [
+        ("2025-09-30", 110.0),
+        ("2026-09-30", 120.0),
+    ]
+    store.close()
+
+
 def test_acquire_extract_calc_and_gate_without_network(tmp_path: Path) -> None:
     db = tmp_path / "k.db"
     store = KernelStore.create(db)
