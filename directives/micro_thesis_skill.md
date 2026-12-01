@@ -9,8 +9,8 @@ description: Micro-thesis monitoring mechanics for holdings in the canonical por
 Monitor the Tier-1 KPIs for each concentrated satellite holding against the pre-defined micro-thesis. Output a Red/Yellow/Green verdict per holding, diff vs. prior period, and trigger Hold/Sell matrix review when a T1 metric breaks.
 
 This runbook supplies mechanics under the approved holdings schema. Use the
-project-owned [investing skill](../src/advisor/skills/earnings-summary-investing/SKILL.md)
-for routing and its [research method](../src/advisor/skills/earnings-summary-investing/references/research-method.md)
+project-owned [investing skill](../src/kernel/skills/earnings-summary-investing/SKILL.md)
+for routing and its [research method](../src/kernel/skills/earnings-summary-investing/references/research-method.md)
 for public moat checks, transcript analysis and investment implications.
 The method does not replace accepted KPI rules or the deterministic evaluator.
 

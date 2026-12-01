@@ -333,3 +333,45 @@ def test_the_gate_skips_small_positions_cash_and_index_funds(
         ]
     )  # fmt: skip
     assert list(_naked(store, list(weights), tmp_path)) == ["ACME"]
+
+
+def _entry(store: KernelStore, ticker: str, kind: str, body: str, detail: dict[str, Any]) -> None:
+    store.begin()
+    store.insert_one(
+        "journal",
+        {"issuer_id": store.ensure_issuer(ticker), "kind": kind, "body": body,
+         "created_at": "2026-11-01T00:00:00+00:00", "detail_json": json.dumps(detail)},
+    )  # fmt: skip
+    store.commit()
+
+
+def test_a_high_conviction_name_with_no_add_rung_gets_an_advisory_only(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """Legacy position_guard add_trigger: a high-conviction held name needs an add rung (an
+    add-kind intent, or a below-price rung near a buy verb). It is advisory: never naked."""
+    store.begin()
+    for ticker in ("ACME", "BETA", "GAMA", "DELT", "LOWC"):
+        store.ensure_issuer(ticker, list_type="portfolio")
+    store.commit()
+    for ticker, level in (("ACME", "high"), ("BETA", "5"), ("GAMA", "high"), ("DELT", "high")):
+        _entry(store, ticker, "position", "excerpt", {"entry_conviction": level})
+    _entry(store, "LOWC", "position", "excerpt", {"entry_conviction": "medium"})
+    _entry(store, "ACME", "intent", "close <$50 -> cut to 2%", {"intent_kind": "target_weight_pct"})
+    _entry(store, "BETA", "intent", "hold at 4%", {"intent_kind": "target_weight_pct"})
+    _entry(store, "GAMA", "intent", "re-add below $40 if intact", {"intent_kind": "x"})
+    _entry(store, "DELT", "intent", "rung", {"intent_kind": "add_rung"})
+    _thesis(tmp_path, "ACME", USABLE, TODAY.isoformat())
+    _bear(store, "ACME", 50.0, 100.0)
+    names = ["ACME", "BETA", "GAMA", "DELT", "LOWC"]
+    advisory = {"ACME": guards.NO_ADD_RUNG}  # a cut rung is not an add rung
+    advisory["BETA"] = guards.NO_ADD_RUNG  # 5 on the 1-5 scale is high; no rung in the intent
+    assert guards.no_add_rung(store, names) == advisory
+    assert "ACME" not in _naked(store, names, tmp_path)  # the advisory never makes a name naked
+    recorded = guards.record(store, names, tmp_path)
+    assert recorded["ACME:add_rung"] == recorded["BETA:add_rung"] == guards.NO_ADD_RUNG
+    assert "GAMA:add_rung" not in recorded and "LOWC:add_rung" not in recorded
+    found = guards.audit_all(store, ["ACME"], tmp_path)
+    last = guards.table(found, {}, advisory).splitlines()[-1]
+    assert last == f"Advisory: BETA: {guards.NO_ADD_RUNG}"
+    assert f"Advisory: {guards.NO_ADD_RUNG}" in reader.company(store, "ACME", tmp_path)

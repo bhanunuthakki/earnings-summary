@@ -1,13 +1,14 @@
 ---
 name: earnings-summary-investing
-description: Use the earnings-summary project's existing sources and tools for public-company research, limited ETF portfolio context, earnings previews and readouts, valuation and thesis review, thesis revision from notes or articles, investment decision cards, evaluation-list review, full-book portfolio risk, and investment memos. Prefer this workflow for research in earnings-summary and its portfolio or evaluation names. Route next-dollar allocation to the existing next-dollar-allocation skill. Does not execute trades or authorize publication.
+description: Use the earnings-summary project's kernel sources and tools for public-company research, limited ETF portfolio context, earnings previews and readouts, valuation and thesis review, thesis revision from notes or articles, investment decisions, evaluation-list review, full-book portfolio risk, and investment memos. Prefer this workflow for research in earnings-summary and its portfolio or evaluation names. Route next-dollar allocation to the next-dollar-allocation skill. Does not execute trades or authorize publication.
 ---
 
 # Earnings-summary investing
 
 Help the owner decide what changed, whether it changes the investment case, and
-what evidence supports the conclusion. Use this project's workflow directly.
-Do not load the generic Public Equity Investing plugin as a routine dependency.
+what evidence supports the conclusion. Use this project's kernel (`src/kernel/`,
+run as `python -m kernel <verb>`) directly. Do not load the generic Public Equity
+Investing plugin as a routine dependency.
 
 ## Procedure maintenance
 
@@ -26,28 +27,29 @@ is four parents above the skill directory. Read the repository's current
 Select the relevant [analysis path](references/analysis-paths.md) from the request;
 valuation review, thesis revision and portfolio risk need no special tag.
 Combine paths when the request crosses them. For one on-demand kernel job (refresh a
-company now, a lens, predictions, tenets, factors, the model eval, re-pricing DCFs), follow
-[kernel operate](../../../kernel/skills/operate/SKILL.md). A simple definition or grammar edit
-does not require an investing workflow.
+company now, a research memo, a lens, predictions, tenets, factors, the model eval,
+re-pricing DCFs), follow [kernel operate](../operate/SKILL.md). A simple definition
+or grammar edit does not require an investing workflow.
 For initiating coverage or upgrading an evaluation memo, use the explicit
 [new-company flow](references/analysis-paths.md#earnings-and-new-company-evaluation).
 Continue through authorized source acquisition and repairable intake failures.
-FMP availability and an approved owner thesis are not prerequisites for SEC
-research or an analyst memo. They remain separate provider and owner decisions.
+An approved owner thesis is not a prerequisite for SEC research or an analyst memo.
 Read `directives/directive_manifest.json` before treating a directive as policy:
 canonical files own policy, runbooks supply mechanics, drafts remain proposals.
 
 Carry forward the owner's named scope, current preferences and authorization.
-Read the canonical roster for portfolio and evaluation membership and levels.
-Do not infer the roster from thesis files, a static ticker list or a prior brief.
-For allocation, use the full account book through `next-dollar-allocation`.
+Read the roster (`python -m kernel roster --db <db> list`) for portfolio,
+evaluation-list and watchlist membership. Do not infer the roster from thesis files,
+a static ticker list or a prior brief. For allocation, use the full account book
+through `next-dollar-allocation`.
 
 Read live host state with `python -m kernel.host <action>` (`status`, `tasks`,
 `sql`, `ls`, `read`, `procs`); it is read-only and uses the configured host and
 database. Before a host write, follow `directives/agent_host_operations.md` and the
-machine operations procedure. Use an explicit approved database path for local
-database commands. A development checkout is not a
-live database, fallback host or place for duplicate background services.
+machine operations procedure. A kernel command takes an explicit `--db`: the host's
+kernel database, or a scratch copy under `.tmp/` for a Mac test. A development
+checkout is not a live database, fallback host or place for duplicate background
+services, and its `data/portfolio.db` must not exist.
 
 ## Establish the evidence
 
@@ -60,12 +62,14 @@ scope. A bounded request needs accurate facts within that window; it does not
 require an unrequested full-history ingestion. Open-ended reasoning may use
 explicit assumptions, but its factual anchors still require source support.
 
-Start with `micro_thesis/holdings/<TICKER>.json`, canonical database evidence,
-`transcripts/`, `ir_documents/` and existing research artifacts. Thesis thresholds
-and owner assumptions come from their recorded authority. A draft or stub does
-not become approved because it is present. Use issuer filings and investor
-relations sources for missing company evidence through the typed acquisition
-and intake routes. Generic search can discover a source; it cannot replace it.
+Start with `micro_thesis/holdings/<TICKER>.json`, the kernel's admitted facts
+(`python -m kernel get`), stored passages (`python -m kernel passages`), stored
+artifacts (reader `/c/<TICKER>`, `/r/<id>`) and source coverage
+(`python -m kernel coverage`). Thesis thresholds and owner assumptions come from
+their recorded authority. A draft or stub does not become approved because it is
+present. Acquire missing company evidence from issuer filings and investor-relations
+sources with `python -m kernel acquire` (`--sec`, `--url` or `--file`) and
+`python -m kernel feeds`. Generic search can discover a source; it cannot replace it.
 
 Resolve issuer identity and the exact fiscal year, quarter, period end and release
 date for every earnings request. A fiscal Q2 can precede another issuer's Q2 by
@@ -76,7 +80,8 @@ cannot have a post-earnings readout. Mark earnings dates as confirmed, estimated
 or unannounced. Check
 currency, unit, scope, accounting basis, segment changes and comparative recasts.
 
-Use the shared provenance-aware readers. Preserve source wording and raw bytes.
+Read facts through the kernel resolver (`kernel get`, `src/kernel/facts.py`).
+Preserve source wording and raw bytes (reader `/s/<token>`, `/b/<sha256>`).
 A URL, captured document or generated report alone does not establish complete
 evidence. Name the missing documents, sections and facts in the output.
 
@@ -100,9 +105,9 @@ The owner's analysis bar applies to every brief, readout, valuation and memo:
   finance commentary.
 
 For company reports, earnings preparation/readouts and thesis work, follow the
-[research method](references/research-method.md) and its shared application adapter
-`src/research/method_contract.py`. It supplies the analytical
-steps and placement within existing artifacts; it does not replace their schemas.
+[research method](references/research-method.md). It supplies the analytical
+steps for the agent's own analysis. The kernel's generated briefs, readouts and
+memos follow their own kernel skills and gate; the method does not replace them.
 
 For an earnings preview, state the expectation bar, evidence that would confirm
 or weaken the thesis, key questions and the likely decision after each outcome.
@@ -131,21 +136,26 @@ actual/forecast qualifications as well as values and calculations. Retain the
 claim/source evidence and verification disposition. A citation, successful
 render or model self-check is not a passing factual verification gate.
 
-Use the route's existing schema and report family. Keep a quick answer concise;
-do not impose a model, deck, memo or intake form on every question. Save durable
-research in the configured private output authority. Repository-generated
-deliverables use `output/research/<TICKER>/`; `.tmp/` holds intermediate receipts.
-Retain a source/context manifest or claim-level citations with the output.
+Use the route's existing artifact kind. Keep a quick answer concise; do not
+impose a model, deck, memo or intake form on every question. A kernel artifact
+(brief, readout, memo, lens) is saved through the kernel gate
+(`python -m kernel save`, or the generating verb) and read at `/r/<id>`. Other
+durable research goes to the configured private output authority;
+repository-generated deliverables use `output/research/<TICKER>/`; `.tmp/` holds
+intermediate files. Retain a source/context manifest or claim-level citations
+with the output.
 
-Check the route's actual scope before a bulk run. The pre-earnings CLI filters an
-eligible roster and date window; `--ticker` does not opt in an evaluation name.
-The post-earnings CLI covers portfolio names; explicit evaluation generation uses
-the supported cockpit route. Generation can spend LLM quota and write artifacts.
-Use existing cache and resumption rules rather than forcing unchanged reruns.
+Check the route's actual scope before a bulk run. The loop (`python -m kernel loop`)
+writes due readouts and pre-earnings briefs for holdings and the evaluation list;
+`--ticker` narrows it to named names. Generation can spend LLM quota and write
+artifacts; the kernel refuses LLM work in the protected windows (see
+[kernel operate](../operate/SKILL.md)). Use existing reuse rules rather than forcing
+unchanged reruns.
 
 Report generated, validated, committed, deployed and live-verified separately.
-Check the live runtime revision and selected artifact identity when verifying
-the front end; a local commit does not prove the live host runs that revision.
-Keep private availability distinct from public disclosure. Publication requires
-authorization for the concrete artifact, destination and disclosure effect.
-Do not execute trades or change owner constraints from an analyst recommendation.
+Check the live runtime revision (`python -m kernel.host status`) and the selected
+artifact when verifying the reader; a local commit does not prove the live host
+runs that revision. Keep private availability distinct from public disclosure.
+Publication requires authorization for the concrete artifact, destination and
+disclosure effect. Do not execute trades or change owner constraints from an
+analyst recommendation.

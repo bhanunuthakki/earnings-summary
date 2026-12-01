@@ -1,7 +1,7 @@
 # Review Runbook Template
 
 Use this exact structure when producing output. One block per holding.
-Apply the [research method](../src/advisor/skills/earnings-summary-investing/references/research-method.md)
+Apply the [research method](../src/kernel/skills/earnings-summary-investing/references/research-method.md)
 within these sections. The accepted rules and deterministic evaluator remain
 the threshold authority.
 

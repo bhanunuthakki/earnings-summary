@@ -58,9 +58,8 @@ from kernel import (
     valuation,
 )
 from kernel.artifacts import GATE_VERSION
+from kernel.reader_style import controls_css, controls_js, palette_css
 from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
-from ui.controls import controls_css, controls_js
-from ui.tokens import palette_css
 
 PORT = 7431
 _CITE = re.compile(r"\[(f|p|t|s|d):([A-Za-z0-9_.@-]+)\]")
@@ -688,6 +687,8 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
     naked = (
         f"<p>{_pill('naked_position')} <small>held, but {escape(bare)}</small></p>" if bare else ""
     )
+    if add := cast(dict[str, str], detail.get("no_add_rung") or {}).get(ticker.upper()):
+        naked += f"<p><small>Advisory: {escape(add)}</small></p>"
     if owner is None:
         return _section("Guard check", naked) if naked else ""
     if ticker.upper() not in detail.get("tickers", []):

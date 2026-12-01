@@ -7,7 +7,7 @@ standalone recommendation. The former `IncrementalDollarRecommendation`
 artifact, frontier, UI, actions, and delivery surfaces have been removed.
 
 **September 8, 2026 owner correction — skill first, frontend later:**
-[Next-dollar-allocation](../src/advisor/skills/next-dollar-allocation/SKILL.md) packages
+[Next-dollar-allocation](../src/kernel/skills/next-dollar-allocation/SKILL.md) packages
 the existing analyst workflow and is installed locally for agent invocation via
 `$next-dollar-allocation` or “Run my next-dollar allocation.” It reuses current goals,
 accounts, tax review and comparisons to give one preferred plan, with evidence

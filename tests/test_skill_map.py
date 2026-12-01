@@ -12,7 +12,7 @@ import yaml
 from scripts import check_investing_skill
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-SKILLS_REL = Path("src/advisor/skills")
+SKILLS_REL = Path("src/kernel/skills")
 
 
 def _stage_clean_skill_repo(dst: Path) -> None:
@@ -47,7 +47,7 @@ def _add_specialist_skill(
     *,
     to_target: str = "earnings-summary-investing",
     approval: str = "Owner request required before full evaluation",
-    entrypoint: str = "execution/review_position.py",
+    entrypoint: str = "src/kernel/risk.py",
 ) -> None:
     skill_dir = root / SKILLS_REL / slug
     (skill_dir / "agents").mkdir(parents=True, exist_ok=True)
@@ -140,7 +140,10 @@ def test_fails_when_skill_added_without_routing_metadata_file(tmp_path: Path) ->
     bare = tmp_path / SKILLS_REL / "bare-skill"
     bare.mkdir(parents=True)
     (bare / "SKILL.md").write_text("---\nname: bare-skill\ndescription: x\n---\n", encoding="utf-8")
+    # A SKILL.md-only directory is a kernel prompt skill, outside the routing graph.
+    assert check_investing_skill.check_skill_map(tmp_path)["status"] == "clean"
 
+    (bare / "agents").mkdir()  # a routed skill whose agents/openai.yaml is missing
     report = check_investing_skill.check_skill_map(tmp_path)
     assert report["status"] == "invalid"
     assert check_investing_skill.main(["check-skill-map", "--repo-root", str(tmp_path)]) == 2
@@ -151,7 +154,7 @@ def test_fails_when_route_added_without_matching_node_or_edge(tmp_path: Path) ->
     routes = tmp_path / check_investing_skill.ROUTES_PATH
     routes.write_text(
         routes.read_text(encoding="utf-8")
-        + "\n| Synthetic route | `src/advisor/skills/ghost-skill/SKILL.md` | None |\n",
+        + "\n| Synthetic route | `src/kernel/skills/ghost-skill/SKILL.md` | None |\n",
         encoding="utf-8",
     )
 
@@ -173,7 +176,7 @@ def test_fails_on_orphan_handoff_missing_approval_missing_entrypoint_and_stale_m
     routes1 = repo1 / check_investing_skill.ROUTES_PATH
     routes1.write_text(
         routes1.read_text(encoding="utf-8")
-        + "\n| Screen A | `src/advisor/skills/screen-a/SKILL.md` | Run screen |\n",
+        + "\n| Screen A | `src/kernel/skills/screen-a/SKILL.md` | Run screen |\n",
         encoding="utf-8",
     )
     assert check_investing_skill.main(["check-skill-map", "--repo-root", str(repo1)]) == 2

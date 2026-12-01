@@ -50,7 +50,7 @@ the selected transcript document ID in `source_doc_ids`.
 ## Analytical procedure within the five sections
 
 Follow the project skill's
-[research method](../src/advisor/skills/earnings-summary-investing/references/research-method.md).
+[research method](../src/kernel/skills/earnings-summary-investing/references/research-method.md).
 Use its working evidence record; do not add sections or change persistence schema.
 
 | Existing section | Procedure |

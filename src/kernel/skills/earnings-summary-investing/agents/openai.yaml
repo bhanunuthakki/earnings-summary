@@ -1,0 +1,37 @@
+interface:
+  display_name: "Earnings Summary Investing"
+  short_description: "Investing research through this project's own routes"
+  default_prompt: "Use $earnings-summary-investing to research this company through the project's sources, thesis, earnings, and valuation routes."
+
+policy:
+  allow_implicit_invocation: true
+
+routing:
+  role: router
+  trigger: "Company research, earnings previews/readouts, thesis review/revision, valuation, investment decisions, ETF context, or portfolio risk"
+  inputs:
+    - "Approved theses (micro_thesis/holdings/<TICKER>.json)"
+    - "Kernel database: admitted facts, passages, artifacts and coverage"
+    - "Transcripts, issuer documents, and SEC filings acquired by the kernel"
+    - "Roster (python -m kernel roster list)"
+  outputs:
+    - "Gated research memos, pre-earnings briefs, post-earnings readouts, lenses, thesis verdicts, thesis amendment proposals, and DCF runs"
+  entrypoints:
+    - "src/kernel/__main__.py"
+    - "src/kernel/research.py"
+    - "src/kernel/prebrief.py"
+    - "src/kernel/loop.py"
+    - "src/kernel/thesis.py"
+    - "src/kernel/lenses.py"
+    - "src/kernel/valuation.py"
+    - "src/kernel/dcf.py"
+    - "src/kernel/acquire.py"
+    - "src/kernel/transcripts.py"
+    - "src/kernel/ask.py"
+  handoffs:
+    - to: "next-dollar-allocation"
+      condition: "Capital allocation, cash deployment, sizing, tax-aware funding, or buy/add/trim/sell trade-offs"
+      approval: "Owner approval required for target sizing changes, permitted sales, and trade execution"
+    - to: "ownership-disclosure-scan"
+      condition: "13F institutional holdings changes or congressional PTR disclosure research"
+      approval: "Foreground on-demand owner request; read-only scan with no DB writes or trade inference"

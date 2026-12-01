@@ -1,7 +1,7 @@
 # Whole-portfolio capital allocation
 
 Status: skill-first scope corrected by the owner, September 8, 2026.
-The reusable [next-dollar-allocation skill](../../src/advisor/skills/next-dollar-allocation/SKILL.md)
+The reusable [next-dollar-allocation skill](../../src/kernel/skills/next-dollar-allocation/SKILL.md)
 packages the demonstrated analyst sequence using existing readers and calculations.
 It is installed locally for agent invocation. No new optimizer or frontend is needed
 to use it. App routing and frontend integration remain later roadmap work.

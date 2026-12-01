@@ -207,7 +207,7 @@ method changes the analysis inside sections; it does not require new sections.
 | Valuation | Apply the draft valuation sense checks at the decision’s depth, identify affected assumptions and use existing calculations; if evidence is missing, state its effect on the valuation conclusion |
 | Signals; recent developments; filing intelligence; executive compensation | Material supporting/contrary evidence, time relevance and incentive implications; a signal is not proof of cause |
 | IR documents; provenance; supplementary data | Source access, coverage, missing/stale inputs and lineage; context panels stay available without forced investment claims |
-| Synthesis and Investment Decision Card | What changed, why it matters, strongest counter, confidence limits and next public proof; distinguish company quality, security value and portfolio action |
+| Synthesis and decision | What changed, why it matters, strongest counter, confidence limits and next public proof; distinguish company quality, security value and portfolio action |
 
 Pre-earnings retains its four sections:
 
@@ -248,11 +248,12 @@ when needed, a substantive counter and a public next check. Avoid filler, forced
 precision and repeated passages across sections. If an analysis does not change
 the view, say that briefly. A simple factual answer does not need every test.
 
-The application adapter in `src/research/method_contract.py` loads this source
-for the affected brief, readout, company, thesis, bear, language and five-minute
-prompts. The pre/post generators bind the rendered prompt and method identity,
-check their section inventory, and reject oversize complete inputs. Inspect the
-actual route and installed revision before claiming enforcement. Missing prior
+No kernel code loads this file. The kernel's generated outputs follow their own
+prompt skills (`src/kernel/skills/readout/SKILL.md`, `src/kernel/skills/prebrief/SKILL.md`,
+`src/kernel/skills/research/SKILL.md`, `src/kernel/skills/bear-case/SKILL.md`) and
+pass the kernel citation gate. This method governs the agent's own analysis; to
+change a generated output, change its kernel skill and run the model eval
+(`python -m kernel eval`). Missing prior
 briefs, absent model assumptions or unsupported comparisons can prevent analysis. Deliver a bounded cited assessment or unresolved finding
 and identify the owning capability gap. Do not mark a cached artifact as improved
 because this file changed, or bypass schema/provenance gates with a prose overlay.

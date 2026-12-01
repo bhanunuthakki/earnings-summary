@@ -4,8 +4,12 @@ Use when a task builds or revises the forecast assumptions of a valuation model
 or a multi-year estimate. This method owns how an assumption is derived, recorded
 and tested. [Analysis paths](analysis-paths.md) own the valuation mode and the
 [research method](research-method.md) owns evidence and judgment mechanics.
-The shared calculator `src/dcf/driver_model.py` owns the record fields, the
-ranking, the joint stress and the identity check. This method adds no database
+The kernel DCF (`src/kernel/dcf.py`, run with `python -m kernel dcf`) stores each
+run with its scenarios, market-implied levers and sensitivity grid. `python -m kernel
+dcf assume` (`src/kernel/dcf_assume.py`) proposes one record per driver: anchor class,
+anchor, counter-argument, confidence and observable. The legacy shared calculator
+(driver ranking, joint stress, identity check) has no kernel equivalent: do those
+steps in a scratch script under `.tmp/` and keep it with the output. This method adds no database
 table, acquisition route or write permission. It does not change the owner's
 model inputs; a proposed assumption stays a proposal until the owner or the
 model's existing review path accepts it.
@@ -76,8 +80,8 @@ do not call the output decision-grade.
 
 ## Record each material assumption
 
-Keep one record for each driver that can move the result. Use the
-`DriverAssumption` record of the shared calculator. An empty field, an external
+Keep one record for each driver that can move the result, with the fields of a
+`kernel dcf assume` record (the table below). An empty field, an external
 estimate without publisher, measure and error, or a one-sided shock range stops
 the calculation. Cited prose is sufficient only for a quick answer with no model.
 
@@ -123,16 +127,16 @@ and the value-chain cross-check. This method does not repeat them.
 ## Rank the drivers and stress them together
 
 Write the model as one pure function from a parameter set to the decision
-output. Give that function and the records to `rank_drivers` in the shared
-calculator. It shocks one driver at a time across its recorded range, ranks the
-drivers, marks those that move the output by at least 3% as material and moves
-the material drivers together in each direction. Report each effect in currency
+output. Shock one driver at a time across its recorded range, rank the
+drivers, mark those that move the output by at least 3% as material and move
+the material drivers together in each direction (a scratch script; the kernel
+run's sensitivity grid covers only its own two axes). Report each effect in currency
 and percent, for both directions; effects can be asymmetric. Say which lines do
-not matter. For a model with a price output, use `solve_monotonic` in
-`src/dcf/reverse_valuation.py` to find the value of the top driver that the
-market price implies.
+not matter. For a model with a price output, read the run's market-implied levers
+(`python -m kernel dcf show`) for the value of a driver that the market price implies.
 
-`grade_blockers` lists the reasons that the result is not decision-grade: a
+List the reasons that the result is not decision-grade (no kernel check computes
+this list): a
 reported fact read outside the resolver, a material driver that rests on an
 external estimate or on judgment, a material driver with no public observable,
 a model older than the latest report, and a consensus-fitted path. Show the
@@ -149,8 +153,7 @@ report is stale for the drivers that the report tested; say which ones.
 ## Delivery
 
 Lead with the question, the conclusion, the ranked drivers and the joint
-stress. Keep the records and source detail behind them; `render_markdown` in
-the shared calculator gives this order. State the confidence of the conclusion
+stress. Keep the records and source detail behind them. State the confidence of the conclusion
 in plain words. If the main driver has low confidence, say that the result is
 one reasonable path and not a point estimate. Keep the model script, its
 parameter set and the report together under `output/research/<TICKER>/`. Separate reported fact, management claim,
