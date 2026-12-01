@@ -1232,7 +1232,7 @@ def rotation(store: KernelStore, weights: Mapping[str, Any], on: str, root: Path
     )
     bench: list[dict[str, Any]] = []
     for name in roster.LISTS:
-        for r in roster.owner_list(store, name, root):
+        for r in roster.owner_list(store, name):
             t = str(r["ticker"]).upper()
             got = (
                 upside(store, t, on)
