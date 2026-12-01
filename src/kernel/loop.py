@@ -592,16 +592,19 @@ def _pass(
                     store, ticker, lambda asked, t=ticker, w=tone_writer: w(asked, t)
                 )
             if kpi_writer is not None:  # unfilled thesis figures of the newest quarter
-                read = call_kpis.run(  # checks the protected windows before each call
-                    store,
-                    ticker,
-                    lambda asked, t=ticker, w=kpi_writer: w(asked, t),
-                    model="purpose:call_kpis",
-                    root=root,
-                    now=now,
-                )
-                quiet = ("reused", "nothing_unfilled", "no_passage")
-                detail["call_kpis"][ticker] = [r for r in read if r["status"] not in quiet]
+                try:
+                    read = call_kpis.run(  # checks the protected windows before each call
+                        store,
+                        ticker,
+                        lambda asked, t=ticker, w=kpi_writer: w(asked, t),
+                        model="purpose:call_kpis",
+                        root=root,
+                        now=now,
+                    )
+                    quiet = ("reused", "nothing_unfilled", "no_passage")
+                    detail["call_kpis"][ticker] = [r for r in read if r["status"] not in quiet]
+                except Exception as error:  # one issuer's fault must not stop the pass
+                    detail["call_kpis"][ticker] = [{"status": _failure(store, error)}]
             with store.autocommit():  # it may fetch annual reports; its alerts are idempotent
                 try:
                     detail["sweep"][ticker] = sweep.run(store, ticker, root)

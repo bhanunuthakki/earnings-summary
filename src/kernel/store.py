@@ -638,6 +638,17 @@ class KernelStore:
             (issuer_id, *extractors),
         ).fetchall()
 
+    def has_quarterly_facts(self, issuer_id: int, extractor: str) -> bool:
+        """An admitted single-quarter fact of ``extractor`` exists for the issuer."""
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM facts WHERE issuer_id = ? AND extractor = ? AND status = 'admitted' "
+                "AND period_type LIKE 'Q%' LIMIT 1",
+                (issuer_id, extractor),
+            ).fetchone()
+            is not None
+        )
+
     def fiscal_year_end_month(self, issuer_id: int) -> int:
         """Month the fiscal year ends (``fiscal_year_end`` is SEC's ``MMDD``); December if unknown."""
         return self.stated_fiscal_year_end_month(issuer_id) or 12
