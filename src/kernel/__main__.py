@@ -179,6 +179,11 @@ def _command(argv: list[str] | None) -> int:
     change.add_argument("id", type=int)
     change.add_argument("action", choices=journal.ACTIONS)
     change.add_argument("value", nargs="?", help="note, kind, ticker or the new body")
+    marks = verbs.add_parser("grade", help="grade a closed position (a superseding row)")
+    marks.add_argument("id", type=int)
+    marks.add_argument("--exit-reason")
+    marks.add_argument("--lessons")
+    marks.add_argument("--outcome", choices=journal.OUTCOMES, help="outcome against the thesis")
     copy = verbs.add_parser("import", help="one-time copy of legacy owner rows (read-only)")
     copy.add_argument("--legacy-db", type=Path, required=True)
     lists = commands.add_parser("roster", help="portfolio (from the tracker) and owner lists")
@@ -557,6 +562,12 @@ def _command(argv: list[str] | None) -> int:
                 print(json.dumps({"id": made}))
             elif args.verb == "act":
                 print(json.dumps({"id": journal.act(store, args.id, args.action, args.value)}))
+            elif args.verb == "grade":
+                graded = journal.grade(
+                    store, args.id, exit_reason=args.exit_reason, lessons=args.lessons,
+                    outcome=args.outcome,
+                )  # fmt: skip
+                print(json.dumps({"id": graded}))
             elif args.verb == "import":
                 print(json.dumps(journal.import_legacy(store, args.legacy_db), indent=2))
             else:

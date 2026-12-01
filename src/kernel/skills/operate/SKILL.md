@@ -140,3 +140,14 @@ through the kernel gate, and you report what it wrote.
 - Writes: the falsifier in the decision row; the replaced text goes to
   `falsifier_history` with the time.
 - Report: the decision id and the falsifier as now stored.
+
+## Grade a closed position
+
+`python -m kernel journal --db <db> grade <position id> [--exit-reason "<why>"] [--lessons
+"<text>"] [--outcome played_out|broke|mixed|unrelated]`
+
+- Preconditions: the id is a closed `position` row (`kernel journal --db <db> list --status
+  resolved`); the words are the owner's. No LLM.
+- Writes: a new `position` row with the grading that supersedes the closed one; the old row
+  stays.
+- Report: the new row's id and the fields as stored.

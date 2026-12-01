@@ -105,6 +105,34 @@ def test_supersede_keeps_the_old_row(store: KernelStore) -> None:
     assert rows[new]["ref_id"] == old and rows[new]["kind"] == "assumption"
 
 
+def test_grade_a_closed_position_is_a_superseding_row(store: KernelStore) -> None:
+    held = journal.add(store, body="Entry thesis", kind="position", ticker="ACME")
+    with pytest.raises(ValueError, match="closed position"):
+        journal.grade(store, held, lessons="x")
+    closed = journal.add(
+        store, body="Entry thesis", kind="position", ticker="ACME",
+        detail={"exit_date": "2026-03-02", "outcome_vs_thesis": "mixed"}, ref_id=held,
+    )  # fmt: skip
+    with pytest.raises(ValueError, match="outcome"):
+        journal.grade(store, closed, outcome="won")
+    with pytest.raises(ValueError, match="needs"):
+        journal.grade(store, closed, lessons=" ")
+    new = journal.grade(store, closed, exit_reason=" Thesis broke ", outcome="broke")
+    rows = {r["id"]: r for r in store.journal()}
+    assert rows[closed]["status"] == "superseded"
+    assert json.loads(rows[closed]["detail_json"])["outcome_vs_thesis"] == "mixed"
+    assert (rows[new]["status"], rows[new]["ref_id"], rows[new]["body"]) == (
+        "resolved", closed, "Entry thesis",
+    )  # fmt: skip
+    assert json.loads(rows[new]["detail_json"]) == {
+        "exit_date": "2026-03-02", "exit_reason": "Thesis broke", "graded_by": "owner",
+        "outcome_vs_thesis": "broke",
+    }  # fmt: skip
+    with pytest.raises(ValueError, match="superseded"):
+        journal.grade(store, closed, lessons="late")
+    assert journal.grade(store, new, lessons="Size smaller") != new
+
+
 def test_import_legacy_once(store: KernelStore, tmp_path: Path) -> None:
     legacy = tmp_path / "legacy.db"
     conn = sqlite3.connect(legacy)
