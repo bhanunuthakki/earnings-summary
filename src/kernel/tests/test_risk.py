@@ -492,7 +492,8 @@ def test_risk_page_4act_presentation_parity_and_tax_quarantine(
         [
             _row("multiples:AAA", "AAA", ON, 28.0, "valuation")
             | {"detail_json": json.dumps({"forward_pe": 28.0, "peg": 1.6, "ev_to_fcf": 24.0})},
-            _row("etf_pe:VTI", "VTI", ON, 21.0, "valuation") | {"detail_json": json.dumps({"forward_pe": 21.0})},
+            _row("etf_pe:VTI", "VTI", ON, 21.0, "valuation")
+            | {"detail_json": json.dumps({"forward_pe": 21.0})},
         ]
     )
     tax = risk.tax_ladder(
@@ -519,6 +520,7 @@ def test_risk_page_4act_presentation_parity_and_tax_quarantine(
         today=dt.date(2026, 11, 29),
         root=tmp_path,
     )
+
     def _fake_tax(*_a: object, **_k: object) -> dict[str, Any]:
         return tax
 
