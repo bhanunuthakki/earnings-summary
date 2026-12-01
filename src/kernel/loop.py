@@ -21,7 +21,9 @@ One run, for every portfolio issuer:
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
    stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
    newer section parser would split them differently) and ``guards.record`` (thesis guards
-   that cannot fire on the last 8 quarters; in code).
+   that cannot fire on the last 8 quarters; in code) and ``dcf_after_print`` (a name whose
+   newest quarter was filed after its DCF run's basis is rebuilt, a new run; a model that
+   cannot be rebuilt is named in the result for the owner's review).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -43,7 +45,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kernel import (
     acquire,
@@ -646,6 +648,59 @@ def done_today(store: KernelStore, today: dt.date) -> set[str]:
     return done
 
 
+def dcf_after_print(store: KernelStore, tickers: Sequence[str], today: dt.date) -> dict[str, Any]:
+    """Rebuild each name's DCF when its newest reported quarter was filed after the run's basis
+    (its capture, for a rebuilt run; else the date its assumptions were set). An owner-entered
+    model, one with nothing to rebuild from, a failure and a rebuilt value outside half to
+    twice the run's are not saved: ``needs_review`` names each until the owner sets it."""
+    from kernel import dcf  # build on loop
+
+    rebuilt: dict[str, str] = {}
+    review: dict[str, str] = {}
+    current = 0
+    for ticker in tickers:
+        issuer_id, row = store.issuer_id(ticker), dcf.latest(store, ticker)
+        quarters = store.quarter_ends(issuer_id) if issuer_id and row else []
+        if not quarters:
+            continue
+        assert issuer_id is not None and row is not None
+        detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+        source = cast(dict[str, Any], detail.get("source") or {})
+        refreshed = source.get("kind") == "full_refresh"
+        basis = str(row["captured_at"] if refreshed else dcf.inputs_as_of(row))
+        filed = [
+            str(d["filed_at"])
+            for d in store.documents(issuer_id=issuer_id)
+            if d["filed_at"] and str(d["period_end"])[:10] == quarters[0][0]
+        ]
+        if max(filed, default=quarters[0][0]) <= basis:
+            current += 1
+        elif (engine := detail.get("engine")) in dcf.NOT_REFRESHED:
+            review[ticker] = dcf.NOT_REFRESHED[engine]
+        else:
+            store.begin()
+            try:
+                new = dcf.rebuild(store, ticker, on=today.isoformat())
+                ratio = new["value"] / row["value"]
+                if not 0.5 <= ratio <= 2.0:
+                    raise dcf.DcfError(f"rebuilt value is {ratio:.2f}x the run's; check its inputs")
+                store.commit()
+                rebuilt[ticker] = f"[s:{new['id']}]"
+            except Exception as error:  # one name's failure must not stop the others
+                store.rollback()
+                review[ticker] = f"{type(error).__name__}: {str(error)[:200]}"
+    return {"rebuilt": rebuilt, "needs_review": review, "current": current}
+
+
+def dcf_review(store: KernelStore) -> dict[str, str]:
+    """The models the newest ``dcf`` duty could not rebuild after a print, each with why."""
+    for row in reversed(store.runs(DAILY)):
+        result = json.loads(row["detail_json"] or "{}").get("results", {}).get("dcf")
+        if isinstance(result, dict):
+            return cast(dict[str, str], result.get("needs_review") or {})
+    return {}
+
+
 def daily(
     store: KernelStore,
     *,
@@ -748,6 +803,8 @@ def daily(
         attempt("sections", sectioned)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
+    if "dcf" not in done:  # a print newer than the run: rebuild it, the owner's assumptions kept
+        attempt("dcf", lambda: (dcf_after_print(store, covered(store, root), today), True))
     if results:
         stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
         store.begin()

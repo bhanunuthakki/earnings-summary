@@ -4,6 +4,7 @@ legacy's builders re-read after a print and naming every input it keeps. Synthet
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,7 +13,7 @@ from typing import Any
 import pytest
 
 from kernel import __main__ as cli
-from kernel import dcf, dcf_assume, facts, llm
+from kernel import dcf, dcf_assume, facts, llm, loop
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import BANK, FCFF, FINTECH, HOLDCO, MELI, ONON, PLATFORM
 from kernel.tests.test_k7 import seedable, series_row
@@ -254,3 +255,43 @@ def test_the_cli_saves_the_reviewed_proposal_file(store: KernelStore, tmp_path: 
     assert cli.main([*argv, "--path", str(path), "--as-of", "2026-11-29"]) == 0
     (row,) = store.series("dcf:ACME:fcff", latest_only=True)
     assert json.loads(row["detail_json"])["source"]["assumption_pass"]["prose"]["reasoning"]
+
+
+def test_the_loop_rebuilds_a_model_once_after_a_new_print_and_flags_the_rest(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    store.insert_rows("issuers", [{"id": 2, "ticker": "BETA", "list_type": "portfolio"}])
+    store.insert_rows("metrics", [{"key": "fin:revenue", "family": "financial", "label": "rev"}])
+    for n in (1, 2):  # one quarter, filed on 2026-11-05
+        store.insert_rows(
+            "documents",
+            [{"id": n, "issuer_id": n, "kind": "sec_earnings_filing", "source": "sec_edgar",
+              "period_end": "2026-09-30", "filed_at": "2026-11-05T21:00:00+00:00"}],
+        )  # fmt: skip
+        store.insert_rows(
+            "facts",
+            [{"issuer_id": n, "metric_key": "fin:revenue", "period_end": "2026-09-30",
+              "period_type": "Q3", "dims_json": "{}", "value": 1e9, "unit": "USD",
+              "raw_value_text": "1", "kind": "reported", "document_id": n,
+              "extractor": "kernel.extract.test", "status": "admitted"}],
+        )  # fmt: skip
+    store.commit()
+    old = {"inputs_as_of": "2026-08-01"}
+    dcf.save(store, "ACME", "platform_fcfe", PLATFORM, on="2026-08-01", source=old)
+    dcf.save(store, "BETA", "legacy_value", {"value_per_share": 5.0}, on="2026-08-01", source=old)
+    store.commit()
+    _price(store, PLATFORM["price"] * 1.05)
+    day = dt.date(2026, 11, 29)
+    first = loop.dcf_after_print(store, ["ACME", "BETA"], day)
+    first = loop.dcf_after_print(store, ["ACME", "BETA"], day)
+    assert first["rebuilt"] == {} and first["current"] == 0  # neither is saved over
+    assert "owner-entered" in first["needs_review"]["ACME"]
+    assert "no model to rebuild" in first["needs_review"]["BETA"]
+    assert not store.in_transaction
+    manual = dcf.rebuild(store, "ACME", on=day.isoformat())  # the owner's own rebuild settles it
+    store.commit()
+    again = loop.dcf_after_print(store, ["ACME", "BETA"], day)
+    assert again["current"] == 1 and list(again["needs_review"]) == ["BETA"]
+    latest = dcf.latest(store, "ACME")
+    assert latest is not None and latest["id"] == manual["id"]
