@@ -112,9 +112,16 @@ def _period_type(entry: dict[str, Any], fye_month: int) -> str | None:
 
 
 def companyfacts_rows(
-    payload: dict[str, Any], *, issuer_id: int, document_id: int, captured_at: str
+    payload: dict[str, Any],
+    *,
+    issuer_id: int,
+    document_id: int,
+    captured_at: str,
+    stated_fye_month: int | None = None,
 ) -> list[dict[str, Any]]:
-    """Reported fact rows from one companyfacts payload (pure)."""
+    """Reported fact rows from one companyfacts payload (pure). A filer with no annual report
+    yet (a new registrant's first 10-Qs) gets its fiscal year end from ``stated_fye_month``
+    (SEC's submissions index); with neither, nothing is placed in a quarter."""
     tagged = cast(dict[str, dict[str, Any]], payload.get("facts") or {})
     every = [
         entry
@@ -123,7 +130,7 @@ def companyfacts_rows(
         for entries in cast(dict[str, list[dict[str, Any]]], concept.get("units", {})).values()
         for entry in entries
     ]
-    fye_month = _fiscal_year_end_month(every)
+    fye_month = _fiscal_year_end_month(every) or stated_fye_month
     if fye_month is None:
         return []
     rows: list[dict[str, Any]] = []
@@ -955,6 +962,7 @@ def document(store: KernelStore, document_id: int) -> Extracted:
                     issuer_id=int(doc["issuer_id"]),
                     document_id=document_id,
                     captured_at=str(doc["fetched_at"]),
+                    stated_fye_month=store.stated_fiscal_year_end_month(int(doc["issuer_id"])),
                 )
                 if (row["metric_key"], row["raw_label"]) not in held
             ]

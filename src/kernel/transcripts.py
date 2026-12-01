@@ -98,8 +98,15 @@ def _page(url: str, year: int, quarter: int) -> list[str]:
 
 
 def _roic(ticker: str, year: int, quarter: int) -> tuple[str, bytes] | None:
+    """The aggregator's call page, or None when it holds no call for the quarter (it answers
+    404 for a call not posted yet and for an issuer it never covers)."""
     url = ROIC_URL.format(ticker=ticker.upper(), year=year, quarter=quarter)
-    content = acquire.get(url)
+    try:
+        content = acquire.get(url)
+    except requests.HTTPError as error:
+        if error.response is not None and error.response.status_code == 404:
+            return None
+        raise
     return (url, content) if extract.ROIC_TURN in content else None
 
 
