@@ -23,6 +23,7 @@ from kernel import (
     acquire,
     artifacts,
     ask,
+    audit,
     calc,
     call_kpis,
     chain,
@@ -276,10 +277,14 @@ def _command(argv: list[str] | None) -> int:
     book.add_argument("--n-paths", type=int, default=50_000)
     book.add_argument("--seed", type=int, default=42)
     book.add_argument("--t-df", type=int, default=4)
-    page = commands.add_parser("risk", help="positioning and risk data and what-if (ratios only)")
-    page.add_argument("verb", choices=["sync", "show", "what-if"])
+    page = commands.add_parser(
+        "risk", help="positioning and risk data, what-if, and ex-post audit (ratios only)"
+    )
+    page.add_argument("verb", choices=["sync", "show", "what-if", "audit"])
     page.add_argument("--db", type=Path, required=True)
     page.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    page.add_argument("--as-of", default=None, help="as-of date YYYY-MM-DD (default today)")
+    page.add_argument("--lookback", type=int, default=365, help="audit: lookback window in days")
     page.add_argument("--ticker", help="what-if: the candidate to add")
     page.add_argument("--weight", type=float, default=None, help="what-if: percent of the book")
     page.add_argument("--funding", choices=sorted(risk.ALL_FUNDING), default=None)
@@ -901,9 +906,13 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "risk":
         store = KernelStore.open(args.db)
         try:
-            day = dt.date.today()
+            day = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
             if args.verb == "sync":
                 got: object = risk.sync(store, market.Yahoo(), today=day)
+            elif args.verb == "audit":
+                got = audit.audit(
+                    store, day.isoformat(), root=args.root, lookback_days=args.lookback
+                )
             elif args.verb == "what-if":
                 trims: dict[str, float] = {}
                 for spec in args.trim:
