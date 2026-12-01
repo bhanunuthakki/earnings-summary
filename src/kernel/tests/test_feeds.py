@@ -128,6 +128,28 @@ def test_issuer_feed_wins_and_the_aggregator_is_only_a_fallback(
     store.commit()
 
 
+def test_an_aggregator_404_is_no_transcript_yet_and_other_errors_stay_failures(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def get(url: str) -> bytes:
+        answer = acquire.requests.Response()
+        answer.status_code = 404 if "NADA" in url else 503
+        raise acquire.requests.HTTPError(str(answer.status_code), response=answer)
+
+    def profile(ticker: str) -> dict[str, str]:
+        return {}
+
+    monkeypatch.setattr(acquire, "_get", get)
+    monkeypatch.setattr(issuers, "profile", profile)
+    today = dt.date(2026, 11, 5)
+    store.begin()
+    absent = transcripts.find(store, "NADA", "2026-09-30", today)
+    assert (absent.status, absent.reason) == ("failed", "no_transcript_yet")
+    down = transcripts.find(store, "BUSY", "2026-09-30", today)
+    assert (down.status, down.reason) == ("failed", "fetch_failed:HTTPError")
+    store.commit()
+
+
 FORM4 = b"""<?xml version="1.0"?>
 <ownershipDocument>
   <issuer><issuerCik>0000000001</issuerCik></issuer>

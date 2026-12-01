@@ -48,7 +48,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v10"  # v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v11"  # v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 # A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
@@ -442,7 +442,9 @@ def save(
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
-    verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
+    # A 52/53-week filer's verdicts are stored at its own quarter end (thesis.check runs there)
+    judged = facts.fact_end(store, issuer_id, verdict_period or period_end)
+    verdicts, unported = stored_verdicts(store, issuer_id, judged, thesis)
     failures, citations = check(store, body_md, thesis, verdicts, unported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)

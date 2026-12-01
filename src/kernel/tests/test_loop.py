@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 import requests
 
-from kernel import acquire, extract, loop, market, passages, valuation
+from kernel import acquire, extract, facts, loop, market, passages, valuation
 from kernel.store import KernelStore
 
 
@@ -611,8 +611,8 @@ def test_a_52_week_quarter_end_stands_for_the_calendar_end(tmp_path: Path) -> No
         ],
     )
     store.commit()
-    assert loop.fact_end(store, issuer, "2026-09-30") == "2026-09-27"  # most facts win
-    assert loop.fact_end(store, issuer, "2026-06-30") == "2026-06-28"
-    assert loop.fact_end(store, issuer, "2025-09-30") == "2025-09-28"
-    assert loop.fact_end(store, issuer, "2025-12-31") == "2025-12-31"  # nothing near: unchanged
+    assert facts.fact_end(store, issuer, "2026-09-30") == "2026-09-27"  # most facts win
+    assert facts.fact_end(store, issuer, "2026-06-30") == "2026-06-28"
+    assert facts.fact_end(store, issuer, "2025-09-30") == "2025-09-28"
+    assert facts.fact_end(store, issuer, "2025-12-31") == "2025-12-31"  # nothing near: unchanged
     store.close()
