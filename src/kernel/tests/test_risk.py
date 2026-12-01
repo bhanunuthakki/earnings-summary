@@ -324,3 +324,232 @@ def test_look_through_uses_only_the_etfs_latest_snapshot(store: KernelStore) -> 
     got = risk.look_through(store, weights, ON)
     via = {row["ticker"]: row["via_etf_pct"] for row in got["overlap"]}
     assert via == {"AAA": pytest.approx(20.0)}  # BBB left the fund in the newer snapshot
+
+
+def test_tax_ladder_quarantines_missing_basis_and_excludes_from_dry_powder(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    positions = {
+        "positions": [
+            {"ticker": "SGOV", "market_value": 5000, "percent_of_portfolio": 5},
+            {
+                "ticker": "MISS",
+                "market_value": 15000,
+                "percent_of_portfolio": 15,
+                "accounts": [
+                    {
+                        "account_id": 1,
+                        "quantity": 100,
+                        "market_value": 15000,
+                        "tax_treatment": "taxable",
+                    }
+                ],
+            },
+        ]
+    }
+    out = risk.tax_ladder(positions, [], today=dt.date(2026, 11, 29), root=tmp_path)
+    tiers = out["tiers"]
+    assert tiers["low_friction"] == [] and tiers["tax_loss"] == []
+    assert len(tiers["unverified"]) == 1
+    miss = tiers["unverified"][0]
+    assert miss["ticker"] == "MISS" and miss["unverified"] is True and miss["per_1k"] is None
+    assert "missing cost basis" in miss["reasons"]
+    _weights(store, {"SGOV": 0.05, "MISS": 0.15})
+    rows = portfolio.book(store, ON)["weights"]
+    bd = risk.band({"active": 15.0, "cash": 5.0}, {"available": False}, None, [], out, rows, store)
+    assert bd["dry_powder_pct"] == pytest.approx(5.0)  # never counts unverified MISS as $0 tax
+    q = risk.queue([], [], rows, out, store)
+    assert any(i["category"] == "Tax verification" and i["severity"] == "bad" for i in q)
+
+
+def test_what_if_targeted_swap_and_sleeve_funding_deltas(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    store.ensure_issuer("AAA", list_type="portfolio")
+    store.ensure_issuer("NEW", list_type="evaluation")
+    rows: list[dict[str, Any]] = []
+    rng = np.random.default_rng(7)
+    for t, drift, vol in (
+        ("AAA", 0.0004, 0.015),
+        ("VTI", 0.0003, 0.010),
+        ("NEW", 0.0006, 0.022),
+        ("SPY", 0.0003, 0.010),
+    ):
+        price = 100.0
+        for day in _days("2022-01-01", 260) + _days("2026-01-01", 200):
+            price *= math.exp(float(rng.normal(drift, vol)))
+            rows.append(_row(f"price:{t}", t, day, price))
+    store.add_series(rows)
+    _weights(store, {"AAA": 0.40, "VTI": 0.40, "SGOV": 0.20})
+    store.add_series(
+        [
+            _row("book:risk_free", "BOOK", ON, 0.04, "weight"),
+            _row("multiples:AAA", "AAA", ON, 30.0, "valuation")
+            | {"detail_json": json.dumps({"forward_pe": 30.0, "sector": "Technology"})},
+            _row("multiples:NEW", "NEW", ON, 18.0, "valuation")
+            | {"detail_json": json.dumps({"forward_pe": 18.0, "sector": "Industrials"})},
+            _row("etf_pe:VTI", "VTI", ON, 22.0, "valuation")
+            | {"detail_json": json.dumps({"forward_pe": 22.0})},
+        ]
+    )
+    tax = risk.tax_ladder(
+        {
+            "positions": [
+                {"ticker": "SGOV", "market_value": 20000, "percent_of_portfolio": 20},
+                {
+                    "ticker": "AAA",
+                    "market_value": 40000,
+                    "percent_of_portfolio": 40,
+                    "accounts": [
+                        {
+                            "account_id": 1,
+                            "quantity": 100,
+                            "market_value": 40000,
+                            "tax_treatment": "taxable",
+                        }
+                    ],
+                },
+                {
+                    "ticker": "VTI",
+                    "market_value": 40000,
+                    "percent_of_portfolio": 40,
+                    "accounts": [
+                        {
+                            "account_id": 1,
+                            "quantity": 100,
+                            "market_value": 40000,
+                            "tax_treatment": "taxable",
+                        }
+                    ],
+                },
+            ]
+        },
+        [
+            {
+                "ticker": "AAA",
+                "account_id": 1,
+                "type": "buy",
+                "date": "2024-01-02",
+                "quantity": 100,
+                "price": 200,
+            }
+        ],
+        today=dt.date(2026, 11, 29),
+        root=tmp_path,
+    )
+    # 1) Targeted swap trimming verified AAA (10%) -> NEW (10%)
+    swap = risk.what_if(store, "NEW", 0.10, ON, trim={"AAA": 0.10}, root=tmp_path, tax=tax)
+    assert swap["funding_mode"] == "swap" and swap["trims_pct"] == {"AAA": 10.0}
+    assert swap["resulting_pct"] == pytest.approx(10.0)
+    assert swap["risk_share_delta"]["available"] is True
+    assert any(
+        m["ticker"] == "NEW" and m["delta_pp"] > 0 for m in swap["risk_share_delta"]["movers"]
+    )
+    assert swap["stress_delta"]["scenarios"] and swap["crisis_delta"]["crises"]
+    assert (
+        swap["tax_friction"]["status"] == "verified" and not swap["tax_friction"]["has_unverified"]
+    )
+    assert swap["tax_friction"]["per_1k"] == pytest.approx((140.5, 140.5))
+    assert "40000" not in json.dumps(swap)
+
+    # 2) Swap funded from unverified VTI (missing basis) flags unverified, never $0
+    unv_swap = risk.what_if(store, "NEW", 0.10, ON, funding="etf", root=tmp_path, tax=tax)
+    assert unv_swap["trims_pct"] == {"VTI": 10.0}
+    assert unv_swap["tax_friction"]["has_unverified"] is True
+    assert unv_swap["tax_friction"]["per_1k"] is None
+    assert unv_swap["tax_friction"]["unverified_tickers"] == ["VTI"]
+
+    # 3) Cash-funded swap lowers cash stabilizer offset and increases vol with $0 tax
+    cash_swap = risk.what_if(store, "NEW", 0.10, ON, funding="cash", root=tmp_path, tax=tax)
+    assert cash_swap["trims_pct"] == {"SGOV": 10.0}
+    assert cash_swap["vol_after_pct"] > cash_swap["vol_before_pct"]
+    assert cash_swap["tax_friction"]["per_1k"] == (0.0, 0.0)
+    assert any(s["offset_delta_pp"] < 0 for s in cash_swap["stress_delta"]["scenarios"])
+
+    # 4) Validation guards
+    with pytest.raises(ValueError, match=r"only 40\.0% held"):
+        risk.what_if(store, "NEW", 0.25, ON, trim={"AAA": 0.50})
+    with pytest.raises(ValueError, match="must sum"):
+        risk.what_if(store, "NEW", 0.10, ON, trim={"AAA": 0.05})
+    with pytest.raises(ValueError, match="cash sleeve"):
+        risk.what_if(store, "NEW", 0.25, ON, funding="cash")
+
+
+def test_risk_page_4act_presentation_parity_and_tax_quarantine(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.ensure_issuer("AAA", list_type="portfolio")
+    rows: list[dict[str, Any]] = []
+    rng = np.random.default_rng(19)
+    for t in ("AAA", "VTI", "SPY", "QQQ"):
+        price = 100.0
+        for day in _days("2022-01-01", 260) + _days("2026-01-01", 200):
+            price *= math.exp(float(rng.normal(0.0002, 0.012)))
+            rows.append(_row(f"price:{t}", t, day, price))
+    store.add_series(rows)
+    _weights(store, {"AAA": 0.45, "VTI": 0.40, "SGOV": 0.15})
+    store.add_series(
+        [
+            _row("multiples:AAA", "AAA", ON, 28.0, "valuation")
+            | {"detail_json": json.dumps({"forward_pe": 28.0, "peg": 1.6, "ev_to_fcf": 24.0})},
+            _row("etf_pe:VTI", "VTI", ON, 21.0, "valuation")
+            | {"detail_json": json.dumps({"forward_pe": 21.0})},
+        ]
+    )
+    tax = risk.tax_ladder(
+        {
+            "positions": [
+                {"ticker": "SGOV", "market_value": 154321, "percent_of_portfolio": 15},
+                {
+                    "ticker": "AAA",
+                    "market_value": 456789,
+                    "percent_of_portfolio": 45,
+                    "accounts": [
+                        {
+                            "account_id": 1,
+                            "account_name": "Fidelity Brokerage 9988",
+                            "quantity": 100,
+                            "market_value": 456789,
+                            "tax_treatment": "taxable",
+                        }
+                    ],
+                },
+            ]
+        },
+        [],
+        today=dt.date(2026, 11, 29),
+        root=tmp_path,
+    )
+
+    def _fake_tax(*_a: object, **_k: object) -> dict[str, Any]:
+        return tax
+
+    monkeypatch.setattr(risk, "live_tax_ladder", _fake_tax)
+    html = reader.risk_page(store, tmp_path, {})
+    for token in (
+        "id='act-1'",
+        "id='act-2'",
+        "id='act-3'",
+        "id='act-4'",
+        "PM Triage Queue",
+        "Act I →",
+        "Act IV →",
+        "STRUCTURAL",
+        "Historical Crisis Reality Check (Book vs SPY)",
+        "data-crisis-tab='bear_2022'",
+        "<svg class='rk-svg'",
+        "Crisis drawdown breakdown by holding",
+        "interestfor=",
+        "popovertargetaction='show'",
+        "popover='hint'",
+        "Equity Duration Mix",
+        "All Portfolio Holdings",
+        "data-hold-filter='active'",
+        "data-hold-filter='passive'",
+        "data-hold-filter='cash'",
+        "Normalized Tax Funding Order",
+        "<details class='rk-details'><summary>Per-holding tax friction details",
+        "TAX UNVERIFIED",
+    ):
+        assert token in html, f"missing {token!r}"
+    assert "456789" not in html and "154321" not in html and "Fidelity Brokerage" not in html
