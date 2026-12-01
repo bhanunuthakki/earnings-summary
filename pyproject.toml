@@ -88,7 +88,6 @@ ignore = [
 [tool.pyright]
 include = [
     ".github/scripts",
-    "evals",
     "execution",
     "instruction_tests",
     "scripts",

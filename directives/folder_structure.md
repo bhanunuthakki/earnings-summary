@@ -32,7 +32,6 @@ apply. Source retirement and actual canonical data deletion are separate states.
   "required_source_directories": [
     "directives",
     "docs",
-    "evals",
     "execution",
     "instruction_tests",
     "micro_thesis",
@@ -86,7 +85,6 @@ tool/runtime directories such as `.git`, `.venv`, and caches.
 | `_inbox/` | Optional user drop zone. Successful intake moves content into a canonical source store. |
 | `ir_documents/` | Optional durable issuer-document store, organized by ticker and period/event. |
 | `transcripts/` | Optional raw/processed transcript source store. |
-| `evals/` | LLM evaluation cases, rubrics, and versioned fixtures. |
 | `scratch/` | Registered compatibility exception for still-referenced one-offs and historical plans. New durable product logic is prohibited here. |
 | `outputs/` | Registered artifact-tool output. It is not the application `output/` destination and must not be read by product code. |
 

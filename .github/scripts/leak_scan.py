@@ -29,9 +29,8 @@ SCHEMA = "secret-scan-clean-blobs/v3"
 # Generated evidence-hash files are excluded by exact path. Every other file is
 # scanned with the unchanged detector set.
 EXCLUDE_FILES = (
-    r"^(?:evals[\\/]receipts[\\/].*|docs[\\/]hardening[\\/].*"
-    r"|docs[\\/]design[\\/]deletion_catalog_2026_08\.json"
-    r"|evals[\\/]golden[\\/]metric_lifecycle_triage\.json)$"
+    r"^(?:docs[\\/]hardening[\\/].*"
+    r"|docs[\\/]design[\\/]deletion_catalog_2026_08\.json)$"
 )
 HOOK_ARGUMENTS = (
     "--exclude-files",

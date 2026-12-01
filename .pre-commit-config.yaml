@@ -7,7 +7,7 @@ repos:
       - id: detect-secrets
         args:
           - --exclude-files
-          - '^(?:docs[\\/]design[\\/]deletion_catalog_2026_08\.json|docs[\\/]hardening[\\/]L1[\\/]deletion_recovery_receipt_2026_08_08\.json|evals[\\/]golden[\\/]metric_lifecycle_triage\.json)$'
+          - '^(?:docs[\\/]design[\\/]deletion_catalog_2026_08\.json|docs[\\/]hardening[\\/]L1[\\/]deletion_recovery_receipt_2026_08_08\.json)$'
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.15.12
