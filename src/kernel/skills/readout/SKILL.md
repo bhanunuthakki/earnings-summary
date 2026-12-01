@@ -115,6 +115,8 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 
 - Put the cite token in the same sentence as the figure, before the full stop:
   `Revenue was $64.6 billion [f:522657].`
+  A cite in the next sentence does not count: a sentence with two figures needs a cite
+  that supports both, or split it.
 - `[f:<id>]` cites a fact. `[p:<id>]` cites a transcript turn or a release page or
   table. The number must match: a fact at the precision you show (`$64.6 billion`
   matches 64,601,000,000), or a number that appears in the cited passage. For a release
