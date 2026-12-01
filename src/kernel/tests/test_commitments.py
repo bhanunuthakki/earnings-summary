@@ -672,3 +672,128 @@ def test_judge_handles_outflows_dimensioned_metrics_calc_inputs_and_unscaled_gua
         )
     finally:
         store.close()
+
+
+def test_import_legacy_guards_foreign_currencies_bare_numbers_and_spans(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    try:
+        legacy = _legacy_commitments_db(
+            tmp_path / "legacy.db",
+            [
+                (
+                    1,
+                    "TSM",
+                    "2025-09-30",
+                    "2025-12-31",
+                    "Revenue",
+                    "ge",
+                    900,
+                    "actual",
+                    "Fourth quarter revenue of NT$900 billion.",
+                ),
+                (
+                    2,
+                    "NU",
+                    "2025-09-30",
+                    "2025-12-31",
+                    "Revenue",
+                    "ge",
+                    5,
+                    "actual",
+                    "Local revenue of R$5 billion.",
+                ),
+                (
+                    3,
+                    "TSM",
+                    "2025-09-30",
+                    "2025-12-31",
+                    "Revenue",
+                    "ge",
+                    32.2,
+                    "actual",
+                    "TWD 1,030 billion ($32.2 billion) in revenue.",
+                ),
+                (
+                    4,
+                    "GOOG",
+                    "2025-12-31",
+                    "2026-12-31",
+                    "Capital Expenditures",
+                    "ge",
+                    195,
+                    "actual",
+                    "CapEx between $195 and roughly $205 billion.",
+                ),
+                (
+                    5,
+                    "AMZN",
+                    "2025-09-30",
+                    "2025-12-31",
+                    "Operating Income",
+                    "ge",
+                    20,
+                    "actual",
+                    "20% margin and $20.5 billion operating income.",
+                ),
+                (
+                    6,
+                    "TSM",
+                    "2025-09-30",
+                    "2025-12-31",
+                    "Capex (USD bn annualized)",
+                    "ge",
+                    38,
+                    "actual",
+                    "Capital budget between USD38 billion and USD42 billion.",
+                ),
+                (
+                    7,
+                    "AMZN",
+                    "2025-09-30",
+                    "2026-12-31",
+                    "Revenue (FY2026)",
+                    "ge",
+                    700,
+                    "actual",
+                    "Expected revenue of $700 billion.",
+                ),
+                (
+                    8,
+                    "AMZN",
+                    "2024-12-31",
+                    "2025-03-31",
+                    "Quarterly capex",
+                    "eq",
+                    26.3,
+                    "actual",
+                    "We spent $26.3 billion, representative for full-year 2025.",
+                ),
+            ],
+        )
+        done = commitments.import_legacy(store, legacy)
+        assert done == {"copied": 8, "kept_legacy_metric": 1}
+
+        tsm = {(c.metric_key, c.unit): c for c in commitments.claims(store, "TSM")}
+        assert tsm[("fin:revenue", "TWD")].low == 900e9
+        assert tsm[("fin:revenue", "actual")].low == 32.2  # multi-currency fails closed
+        assert ("legacy:TSM:capex_usd_bn_annualized", "USD") in tsm
+
+        (nu_rev,) = commitments.claims(store, "NU")
+        assert (nu_rev.unit, nu_rev.low) == ("BRL", 5e9)
+
+        (goog_capex,) = commitments.claims(store, "GOOGL")
+        assert (goog_capex.unit, goog_capex.low) == ("actual", 195.0)  # bare 195 fails closed
+
+        amzn = {c.metric_key: c for c in commitments.claims(store, "AMZN")}
+        assert (amzn["fin:operating_income"].unit, amzn["fin:operating_income"].low) == (
+            "actual",
+            20.0,
+        )
+        assert (amzn["fin:revenue"].span, amzn["fin:revenue"].low) == ("year", 700e9)
+        assert (
+            amzn["fin:capital_expenditure"].span,
+            amzn["fin:capital_expenditure"].low,
+            amzn["fin:capital_expenditure"].unit,
+        ) == ("quarter", 26.3e9, "USD")
+    finally:
+        store.close()

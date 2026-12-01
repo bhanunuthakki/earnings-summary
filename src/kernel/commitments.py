@@ -65,7 +65,6 @@ _LEGACY_METRICS: dict[str, dict[str, dict[str, str]]] = {
         "fcf margin": {"calc": "fcf_margin@1"},
         "capital expenditures": {"fact": "fin:capital_expenditure"},
         "quarterly capex": {"fact": "fin:capital_expenditure"},
-        "capex (usd bn annualized)": {"fact": "fin:capital_expenditure"},
         "depreciation expense yoy growth": {"calc": "yoy@1:fin:depreciation_and_amortization"},
     },
     "AMZN": {
@@ -109,29 +108,38 @@ _LEGACY_METRICS: dict[str, dict[str, dict[str, str]]] = {
     },
 }
 _PERIOD_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"\s*\((?:fy|full[- ]year|q[1-4])(?:\s+20\d{2})?\)\s*$", re.I), ""),
-    (re.compile(r",\s*(?:fy|full[- ]year|q[1-4])(?:\s+20\d{2})?\s*\)\s*$", re.I), ")"),
-    (re.compile(r",\s*(?:fy|full[- ]year|q[1-4])(?:\s+20\d{2})?\s*$", re.I), ""),
+    (re.compile(r"\s*\((?:fy|full[- ]year|q[1-4])(?:\s*20\d{2})?\)\s*$", re.I), ""),
+    (re.compile(r",\s*(?:fy|full[- ]year|q[1-4])(?:\s*20\d{2})?\s*\)\s*$", re.I), ")"),
+    (re.compile(r",\s*(?:fy|full[- ]year|q[1-4])(?:\s*20\d{2})?\s*$", re.I), ""),
 )
-_ANNUAL_TAG = re.compile(r"\b(?:fy|full[- ]year)\b", re.I)
-_QUARTER_TAG = re.compile(r"\bq[1-4]\b", re.I)
+_ANNUAL_TAG = re.compile(r"\b(?:fy(?:\s*20\d{2})?|full[- ]year)\b", re.I)
+_QUARTER_TAG = re.compile(r"\b(?:q[1-4](?:\s*20\d{2})?|quarterly)\b", re.I)
 _ANNUAL_NARRATIVE = re.compile(
     r"\b(?:full[- ]year|fiscal(?:\s+year)?\s+20\d{2}|fy\s*20\d{2})\b", re.I
 )
 _QUARTER_NARRATIVE = re.compile(r"\b(?:q[1-4]|(?:first|second|third|fourth)[- ]quarter)\b", re.I)
+# Non-USD dollar prefixes (NT$, R$, MX$, CA$, HK$) must match before bare `$`,
+# and bare `$` excludes any letter prefix so foreign currencies never misclassify as USD.
 _CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
-    ("USD", re.compile(r"\b(?:USD|US\$)(?=\b|\d)|\$")),
+    ("TWD", re.compile(r"\bTWD(?=\b|\d)|\bNT\$")),
+    ("BRL", re.compile(r"\bBRL(?=\b|\d)|\bR\$")),
+    ("MXN", re.compile(r"\bMXN(?=\b|\d)|\bMX\$")),
+    ("CAD", re.compile(r"\bCAD(?=\b|\d)|\bCA\$")),
+    ("HKD", re.compile(r"\bHKD(?=\b|\d)|\bHK\$")),
     ("EUR", re.compile(r"\bEUR(?=\b|\d)|€")),
     ("DKK", re.compile(r"\bDKK(?=\b|\d)")),
-    ("TWD", re.compile(r"\bTWD(?=\b|\d)|NT\$")),
+    ("USD", re.compile(r"\b(?:USD|US\$)(?=\b|\d)|(?<![A-Za-z])\$")),
 )
 _SHARED_SCALE_RANGE = re.compile(
-    r"(?:USD|US\$|EUR|DKK|TWD|NT\$|\$|€)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*"
-    r"(?:to|and|-|\u2013)\s*(?:USD|US\$|EUR|DKK|TWD|NT\$|\$|€)?\s*"
+    r"(?:USD|US\$|EUR|DKK|TWD|NT\$|BRL|R\$|MXN|MX\$|CAD|CA\$|HKD|HK\$|(?<![A-Za-z])\$|€)\s*"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+    r"(?:to|and|-|\u2013)\s*"
+    r"(?:USD|US\$|EUR|DKK|TWD|NT\$|BRL|R\$|MXN|MX\$|CAD|CA\$|HKD|HK\$|(?<![A-Za-z])\$|€)?\s*"
     r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(billion|million|bn|mn|b|m)\b",
     re.I,
 )
 _SCALE_WORD = {"million": 1e6, "mn": 1e6, "m": 1e6, "billion": 1e9, "bn": 1e9, "b": 1e9}
+_MIN_FULL_UNIT_MONETARY = 1e6
 Writer = Callable[[str], str]
 
 
@@ -538,16 +546,18 @@ def _legacy_span(name: str, narrative: str) -> str:
     _, hint = _strip_period_tag(name)
     if hint is not None:
         return hint
+    if _QUARTER_TAG.search(name):
+        return "quarter"
+    if _ANNUAL_TAG.search(name):
+        return "year"
     if _ANNUAL_NARRATIVE.search(narrative) and not _QUARTER_NARRATIVE.search(narrative):
         return "year"
     return "quarter"
 
 
 def _detect_currency(text: str) -> str | None:
-    for code, pattern in _CURRENCY_PATTERNS:
-        if pattern.search(text):
-            return code
-    return None
+    found = [code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text)]
+    return found[0] if len(found) == 1 else None
 
 
 def _legacy_scale_and_unit(
@@ -563,14 +573,21 @@ def _legacy_scale_and_unit(
     amount = abs(target_value)
     if amount == 0:
         return 1.0, currency
-    figure_values = [figure.value for figure in artifacts.figures(narrative)]
+    # Only match against non-percent, million/billion-scale figures so bare numbers like "195"
+    # or "20%" never fall through to scale=1.0 and misgrade against full-unit reported USD.
+    figure_values = [
+        figure.value
+        for figure in artifacts.figures(narrative)
+        if not figure.percent_like and figure.value >= _MIN_FULL_UNIT_MONETARY
+    ]
     for match in _SHARED_SCALE_RANGE.finditer(narrative):
         factor = _SCALE_WORD[match.group(3).lower()]
         figure_values.append(float(match.group(1).replace(",", "")) * factor)
         figure_values.append(float(match.group(2).replace(",", "")) * factor)
-    # Try largest scale first so "$902 and $905 million" resolves to 902e6, not bare 902.
     for scale in (1e9, 1e6, 1.0):
         scaled = amount * scale
+        if scaled < _MIN_FULL_UNIT_MONETARY:
+            continue
         if any(abs(fv - scaled) <= max(1e-6, 0.005 * max(fv, scaled)) for fv in figure_values):
             return scale, currency
     return 1.0, "actual"
