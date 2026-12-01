@@ -623,7 +623,8 @@ def resection(store: KernelStore, document_id: int) -> int:
     doc = next(iter(store.documents_by_id([document_id])), None)
     if doc is None or doc["kind"] not in REPORT_KINDS or not doc["sha256"]:
         return 0
-    kept = [r for r in store.passages(document_id=document_id) if r["kind"] == "filing_section"]
+    held = store.passages(document_id=document_id)
+    kept = [r for r in held if r["kind"] == "filing_section"]
     found = [json.loads(r["locator_json"]) for r in kept]
     made = str(found[-1].get("extractor") or "@0").rpartition("@")[2] if found else SECTION_VERSION
     blob = store.blob(str(doc["sha256"]))
@@ -640,7 +641,7 @@ def resection(store: KernelStore, document_id: int) -> int:
     if own:
         store.begin()
     store.insert_rows("passages", fresh)
-    store.index_passages(document_id, after=max(int(r["id"]) for r in kept))
+    store.index_passages(document_id, after=max(int(r["id"]) for r in held))
     if own:
         store.commit()
     return len(fresh)
