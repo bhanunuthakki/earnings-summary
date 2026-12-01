@@ -473,3 +473,81 @@ def test_what_if_targeted_swap_and_sleeve_funding_deltas(
         risk.what_if(store, "NEW", 0.10, ON, trim={"AAA": 0.05})
     with pytest.raises(ValueError, match="cash sleeve"):
         risk.what_if(store, "NEW", 0.25, ON, funding="cash")
+
+
+def test_risk_page_4act_presentation_parity_and_tax_quarantine(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.ensure_issuer("AAA", list_type="portfolio")
+    rows: list[dict[str, Any]] = []
+    rng = np.random.default_rng(19)
+    for t in ("AAA", "VTI", "SPY", "QQQ"):
+        price = 100.0
+        for day in _days("2022-01-01", 260) + _days("2026-01-01", 200):
+            price *= math.exp(float(rng.normal(0.0002, 0.012)))
+            rows.append(_row(f"price:{t}", t, day, price))
+    store.add_series(rows)
+    _weights(store, {"AAA": 0.45, "VTI": 0.40, "SGOV": 0.15})
+    store.add_series(
+        [
+            _row("multiples:AAA", "AAA", ON, 28.0, "valuation")
+            | {"detail_json": json.dumps({"forward_pe": 28.0, "peg": 1.6, "ev_to_fcf": 24.0})},
+            _row("etf_pe:VTI", "VTI", ON, 21.0, "valuation") | {"detail_json": json.dumps({"forward_pe": 21.0})},
+        ]
+    )
+    tax = risk.tax_ladder(
+        {
+            "positions": [
+                {"ticker": "SGOV", "market_value": 154321, "percent_of_portfolio": 15},
+                {
+                    "ticker": "AAA",
+                    "market_value": 456789,
+                    "percent_of_portfolio": 45,
+                    "accounts": [
+                        {
+                            "account_id": 1,
+                            "account_name": "Fidelity Brokerage 9988",
+                            "quantity": 100,
+                            "market_value": 456789,
+                            "tax_treatment": "taxable",
+                        }
+                    ],
+                },
+            ]
+        },
+        [],
+        today=dt.date(2026, 11, 29),
+        root=tmp_path,
+    )
+    def _fake_tax(*_a: object, **_k: object) -> dict[str, Any]:
+        return tax
+
+    monkeypatch.setattr(risk, "live_tax_ladder", _fake_tax)
+    html = reader.risk_page(store, tmp_path, {})
+    for token in (
+        "id='act-1'",
+        "id='act-2'",
+        "id='act-3'",
+        "id='act-4'",
+        "PM Triage Queue",
+        "Act I →",
+        "Act IV →",
+        "STRUCTURAL",
+        "Historical Crisis Reality Check (Book vs SPY)",
+        "data-crisis-tab='bear_2022'",
+        "<svg class='rk-svg'",
+        "Crisis drawdown breakdown by holding",
+        "interestfor=",
+        "popovertargetaction='show'",
+        "popover='hint'",
+        "Equity Duration Mix",
+        "All Portfolio Holdings",
+        "data-hold-filter='active'",
+        "data-hold-filter='passive'",
+        "data-hold-filter='cash'",
+        "Normalized Tax Funding Order",
+        "<details class='rk-details'><summary>Per-holding tax friction details",
+        "TAX UNVERIFIED",
+    ):
+        assert token in html, f"missing {token!r}"
+    assert "456789" not in html and "154321" not in html and "Fidelity Brokerage" not in html
