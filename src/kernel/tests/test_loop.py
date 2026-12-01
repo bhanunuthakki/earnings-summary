@@ -269,6 +269,61 @@ def test_refused_twice_is_recorded_not_loosened(
     store.close()
 
 
+def test_revision_names_the_passage_and_the_same_sentence_rule() -> None:
+    body = (
+        "The release discloses a charge of $900 million and a loss of $100 million. "
+        "Both are excluded [p:7]."
+    )
+    failures = [
+        loop.artifacts.GateFailure("$900 million", body.split(". ")[0] + ".", "uncited_figure"),
+        loop.artifacts.GateFailure("$100 million", body.split(". ")[0] + ".", "uncited_figure"),
+    ]
+    passages = [
+        {"cite": "[p:3]", "text": "Revenue was $5 billion."},
+        {"cite": "[p:7]", "text": "A charge of $900 million and a loss of $100 million."},
+    ]
+    asked = loop.revision(body, failures, "ORIGINAL", passages)
+    assert "same sentence as the figure" in asked
+    assert "$900 million is in [p:7]" in asked and "$100 million is in [p:7]" in asked
+    assert "[p:3]" not in asked.split("Evidence passages")[1]
+    assert "Evidence passages" not in loop.revision(body, failures[:0], "ORIGINAL", passages)
+
+
+def test_a_prompt_change_retries_a_refused_readout_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    _portfolio(store)
+    store.begin()
+    release = acquire.store_bytes(
+        store,
+        ticker="ACME",
+        source="ir_doc",
+        kind="ir_transcript",
+        url="https://ir.acme.example/call.txt",
+        content=b"Acme call.\n\nJane Roe, CFO\n\nWe had a good quarter.\n",
+        period_end="2026-09-30",
+    )
+    assert release.document_id is not None
+    extract.document(store, release.document_id)
+    store.commit()
+    calls: list[str] = []
+
+    def writer(asked: str, ticker: str) -> str:
+        calls.append(asked)
+        return "Margin was 30%."
+
+    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == "refused"
+    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == (
+        "refused_unchanged"
+    )
+    spent = len(calls)
+    monkeypatch.setattr(loop, "PROMPT_VERSION", "kernel-loop-readout@next")
+    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == "refused"
+    assert len(calls) > spent  # the new prompt version tried again
+    store.close()
+
+
 def test_protected_windows() -> None:
     assert loop.protected(dt.datetime(2026, 11, 2, 4, 30))
     assert loop.protected(dt.datetime(2026, 12, 1, 21, 0))
