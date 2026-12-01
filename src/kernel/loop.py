@@ -550,7 +550,7 @@ def acquire_issuer(
         "filings": filings,
         "ir_docs": lambda: [
             f"{item.period_end}:{item.kind}:{item.reason or item.status}"
-            for item in ir_docs.sync(store, ticker, since=since)
+            for item in ir_docs.sync(store, ticker, since=since, optional_browser=True)
         ],
         "transcripts": lambda: [
             f"{f.period_end}:{f.source}:{f.reason or f.status}"

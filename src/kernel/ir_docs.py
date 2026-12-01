@@ -137,7 +137,15 @@ def _ensure_global_address(address: str, *, url: str) -> None:
         ip = ipaddress.ip_address(address)
     except ValueError as exc:
         raise UnsafeURLError(f"unparseable resolved address blocked: {url!r}") from exc
-    if not ip.is_global:
+    if (
+        not ip.is_global
+        or ip.is_multicast
+        or ip.is_reserved
+        or ip.is_private
+        or ip.is_loopback
+        or ip.is_link_local
+        or ip.is_unspecified
+    ):
         raise UnsafeURLError(f"non-public host blocked: {url!r}")
 
 
@@ -278,7 +286,25 @@ def safe_redirect_url(current_url: str, location: str) -> str:
     return ensure_safe_public_url(urllib.parse.urljoin(current_url, location))
 
 
+_MAX_REDIRECT_BODY_BYTES = 64 * 1024
+
+
 class _GuardedHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def http_error_302(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+    ) -> Any:
+        # Drain at most 64 KiB before delegating so an unbounded redirect body cannot OOM.
+        fp.read(_MAX_REDIRECT_BODY_BYTES)
+        fp.close()
+        return super().http_error_302(req, fp, code, msg, headers)
+
+    http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
+
     def redirect_request(
         self,
         req: urllib.request.Request,
@@ -354,22 +380,25 @@ def install_public_only_routing(
                 }
                 route.fulfill(status=response.status, headers=resp_headers, body=body)
         except urllib.error.HTTPError as exc:
-            if 300 <= exc.code < 400 and exc.code != http.client.NOT_MODIFIED:
-                try:
-                    safe_redirect_url(url, exc.headers.get("Location", ""))
-                except UnsafeURLError:
+            try:
+                if 300 <= exc.code < 400 and exc.code != http.client.NOT_MODIFIED:
+                    try:
+                        safe_redirect_url(url, exc.headers.get("Location", ""))
+                    except UnsafeURLError:
+                        route.abort("blockedbyclient")
+                        return
+                body = exc.read(_MAX_RESOURCE_BYTES + 1)
+                if len(body) > _MAX_RESOURCE_BYTES:
                     route.abort("blockedbyclient")
                     return
-            body = exc.read(_MAX_RESOURCE_BYTES + 1)
-            if len(body) > _MAX_RESOURCE_BYTES:
-                route.abort("blockedbyclient")
-                return
-            resp_headers = {
-                str(key): str(value)
-                for key, value in exc.headers.items()
-                if str(key).lower() not in {"content-length", "transfer-encoding"}
-            }
-            route.fulfill(status=exc.code, headers=resp_headers, body=body)
+                resp_headers = {
+                    str(key): str(value)
+                    for key, value in exc.headers.items()
+                    if str(key).lower() not in {"content-length", "transfer-encoding"}
+                }
+                route.fulfill(status=exc.code, headers=resp_headers, body=body)
+            finally:
+                exc.close()
         except (UnsafeURLError, urllib.error.URLError, OSError, ValueError):
             route.abort("blockedbyclient")
 
@@ -426,7 +455,7 @@ def _parse_quarter_label(label: str) -> tuple[int | None, int | None]:
 def _is_quartr_pdf_url(url: str) -> bool:
     try:
         ensure_safe_public_url(url)
-    except UnsafeURLError:
+    except (UnsafeURLError, ValueError):
         return False
     parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
@@ -475,7 +504,6 @@ class _SyncPlaywrightFactory(Protocol):
 
 def _playwright_fetch_rows(url: str, timeout_ms: int) -> list[QuarterRow]:
     """Render Google Finance Beta's Earnings tab headlessly and read Previous reports rows."""
-    ensure_safe_public_url(url)
     try:
         module = importlib.import_module("playwright.sync_api")
     except ImportError as exc:
@@ -483,6 +511,7 @@ def _playwright_fetch_rows(url: str, timeout_ms: int) -> list[QuarterRow]:
     factory_value = getattr(module, "sync_playwright", None)
     if not callable(factory_value):
         raise RuntimeError("playwright_unavailable")
+    ensure_safe_public_url(url)
     sync_playwright = cast(_SyncPlaywrightFactory, factory_value)
 
     with sync_playwright() as pw:
@@ -609,6 +638,28 @@ def discover(
     )
 
 
+def _commit_if_own(store: KernelStore, own: bool) -> None:
+    if own and store.in_transaction:
+        store.commit()
+
+
+def _presentations_covered(store: KernelStore, issuer_id: int, since: str) -> bool:
+    """True when at least one release since ``since`` is on file and each already has slides."""
+    release_periods = {
+        str(d["period_end"])[:10]
+        for d in store.documents(issuer_id=issuer_id, kinds=[acquire.EARNINGS_KIND, RELEASE_KIND])
+        if d["period_end"] and str(d["period_end"])[:10] >= since
+    }
+    if not release_periods:
+        return False
+    slide_periods = {
+        str(d["period_end"])[:10]
+        for d in store.documents(issuer_id=issuer_id, kinds=[PRESENTATION_KIND])
+        if d["period_end"] and str(d["period_end"])[:10] >= since
+    }
+    return release_periods <= slide_periods
+
+
 def sync(
     store: KernelStore,
     ticker: str,
@@ -617,16 +668,26 @@ def sync(
     exchange: str | None = None,
     include_filings: bool = False,
     timeout_ms: int = 30_000,
+    optional_browser: bool = False,
     fetch_rows: RowFetcher | None = None,
     fetch_bytes: BytesFetcher | None = None,
 ) -> list[Synced]:
-    """Discover and fetch ``files.quartr.com`` presentations and missing releases since ``since``."""
+    """Discover and fetch ``files.quartr.com`` presentations and missing releases since ``since``.
+
+    When ``optional_browser`` is True (used by ``loop.acquire_issuer``), skips launching Chromium
+    once every quarter with a release since ``since`` already holds a presentation, and treats a
+    missing Playwright runtime as ``skipped`` rather than recording a ``coverage`` failure.
+    """
     symbol = ticker.strip().upper()
     page_url = earnings_url(symbol, exchange=exchange)
     if page_url is None:
         return []
+    own = not store.in_transaction
     issuer_id = store.ensure_issuer(symbol)
     fye_month = store.fiscal_year_end_month(issuer_id)
+    _commit_if_own(store, own)
+    if optional_browser and _presentations_covered(store, issuer_id, since):
+        return []
     found = discover(
         earnings_url=page_url,
         include_filings=include_filings,
@@ -635,7 +696,10 @@ def sync(
     )
     if not found.ok:
         reason = found.failure_reason or "google_finance_error"
+        if optional_browser and reason == "playwright_unavailable":
+            return [Synced(symbol, since, PRESENTATION_KIND, "skipped", reason=reason)]
         acquire.failed(store, symbol, since, PRESENTATION_KIND, reason)
+        _commit_if_own(store, own)
         return [Synced(symbol, since, PRESENTATION_KIND, "failed", reason=reason)]
 
     downloader = fetch_bytes or fetch_public_bytes
@@ -648,10 +712,21 @@ def sync(
         if period_end < since:
             continue
         existing = store.document_by_url(cand.url)
-        if existing is not None:
-            results.append(
-                Synced(symbol, period_end, cand.kind, "reused", int(existing["id"]), cand.url)
-            )
+        if existing is not None and int(existing["issuer_id"]) == issuer_id:
+            doc_id = int(existing["id"])
+            if not store.document_has_content(doc_id):
+                try:
+                    extract.document(store, doc_id)
+                    _commit_if_own(store, own)
+                except Exception as exc:
+                    if own and store.in_transaction:
+                        store.rollback()
+                    reason = f"extract_failed:{type(exc).__name__}"
+                    results.append(
+                        Synced(symbol, period_end, cand.kind, "failed", doc_id, cand.url, reason)
+                    )
+                    continue
+            results.append(Synced(symbol, period_end, cand.kind, "reused", doc_id, cand.url))
             continue
         held_kinds = {str(d["kind"]) for d in store.period_documents(issuer_id, period_end)}
         if cand.kind == RELEASE_KIND and (held_kinds & {acquire.EARNINGS_KIND, RELEASE_KIND}):
@@ -665,8 +740,16 @@ def sync(
         except Exception as exc:
             reason = f"fetch_failed:{type(exc).__name__}"
             acquire.failed(store, symbol, period_end, cand.kind, reason)
+            _commit_if_own(store, own)
             results.append(
                 Synced(symbol, period_end, cand.kind, "failed", url=cand.url, reason=reason)
+            )
+            continue
+        if not content.startswith(b"%PDF-"):
+            acquire.failed(store, symbol, period_end, cand.kind, "not_a_pdf")
+            _commit_if_own(store, own)
+            results.append(
+                Synced(symbol, period_end, cand.kind, "failed", url=cand.url, reason="not_a_pdf")
             )
             continue
         got = acquire.store_bytes(
@@ -679,9 +762,17 @@ def sync(
             period_end=period_end,
             source_path=cand.source_page,
         )
+        _commit_if_own(store, own)
+        status, reason = got.status, got.reason
         if got.document_id is not None and not got.reused:
-            extract.document(store, got.document_id)
+            try:
+                extract.document(store, got.document_id)
+                _commit_if_own(store, own)
+            except Exception as exc:
+                if own and store.in_transaction:
+                    store.rollback()
+                status, reason = "failed", f"extract_failed:{type(exc).__name__}"
         results.append(
-            Synced(symbol, period_end, cand.kind, got.status, got.document_id, cand.url, got.reason)
+            Synced(symbol, period_end, cand.kind, status, got.document_id, cand.url, reason)
         )
     return results

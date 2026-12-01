@@ -411,3 +411,130 @@ def test_feeds_cli_dispatches_ir_docs(
     payload = json.loads(capsys.readouterr().out)
     assert payload["META"][0]["status"] == "acquired"
     assert payload["META"][0]["document_id"] == 42
+
+
+def test_security_guards_reject_multicast_nat64_and_malformed_urls(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch)
+    for bad in (
+        "http://224.0.0.1/files.quartr.com/a.pdf",
+        "http://[ff02::1]/a.pdf",
+        "http://[64:ff9b::127.0.0.1]/a.pdf",
+    ):
+        with pytest.raises(ir_docs.UnsafeURLError):
+            ir_docs.ensure_safe_public_url(bad)
+
+    rows = [
+        ir_docs.QuarterRow(
+            quarter_label="Q3 2026",
+            links=(
+                ir_docs.QuarterLink(
+                    "slide_libraryPresentation Slides", "https://files.quartr.com:abc/slides.pdf"
+                ),
+                ir_docs.QuarterLink(
+                    "slide_libraryPresentation Slides",
+                    "https://files.quartr.com/conference-calls/ok.pdf",
+                ),
+            ),
+        )
+    ]
+    found = ir_docs.discover(
+        earnings_url="https://www.google.com/finance/beta/quote/META:NASDAQ?tab=earnings",
+        fetch_rows=lambda _u, _t: rows,
+    )
+    assert found.ok is True
+    assert [c.url for c in found.candidates] == ["https://files.quartr.com/conference-calls/ok.pdf"]
+
+
+def test_sync_rejects_non_pdf_commits_directly_and_skips_when_covered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_public_dns(monkeypatch)
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    try:
+        store.begin()
+        acquire.store_bytes(
+            store,
+            ticker="META",
+            source="sec_edgar",
+            kind=acquire.EARNINGS_KIND,
+            url="https://www.sec.gov/meta-q3-2026-ex99.htm",
+            content=b"<html><p>Meta Q3 2026 results.</p></html>",
+            period_end="2026-09-30",
+        )
+        store.commit()
+
+        bad_url = "https://files.quartr.com/conference-calls/bad.pdf"
+        ok_url = "https://files.quartr.com/conference-calls/ok.pdf"
+        rows = [
+            ir_docs.QuarterRow(
+                quarter_label="Q2 2026",
+                links=(ir_docs.QuarterLink("Presentation Slides", bad_url),),
+            ),
+            ir_docs.QuarterRow(
+                quarter_label="Q3 2026",
+                links=(ir_docs.QuarterLink("Presentation Slides", ok_url),),
+            ),
+        ]
+        blobs = {
+            bad_url: b"<html>Access Denied</html>",
+            ok_url: _minimal_pdf("Meta Q3 2026 Slides."),
+        }
+        got = ir_docs.sync(
+            store,
+            "META",
+            since="2026-01-01",
+            fetch_rows=lambda _u, _t: rows,
+            fetch_bytes=lambda u, _t: blobs[u],
+        )
+        assert [(r.period_end, r.status, r.reason) for r in got] == [
+            ("2026-06-30", "failed", "not_a_pdf"),
+            ("2026-09-30", "acquired", None),
+        ]
+        assert store.document_by_url(bad_url) is None
+
+        # Covered release quarters skip launching Chromium when optional_browser=True.
+        def _must_not_fetch(_u: str, _t: int) -> list[ir_docs.QuarterRow]:
+            raise AssertionError("browser should not launch when all release quarters have slides")
+
+        assert (
+            ir_docs.sync(
+                store,
+                "META",
+                since="2026-01-01",
+                optional_browser=True,
+                fetch_rows=_must_not_fetch,
+            )
+            == []
+        )
+    finally:
+        store.close()
+
+    # Reopen to verify direct caller commits persisted without an explicit outer commit.
+    reopened = KernelStore.open(db)
+    try:
+        doc = reopened.document_by_url(ok_url)
+        assert doc is not None and reopened.document_has_content(int(doc["id"])) is True
+    finally:
+        reopened.close()
+
+
+def test_sync_optional_browser_skips_missing_playwright_without_failed_coverage(
+    tmp_path: Path,
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    try:
+
+        def _missing(_u: str, _t: int) -> list[ir_docs.QuarterRow]:
+            raise RuntimeError("playwright_unavailable")
+
+        got = ir_docs.sync(
+            store, "META", since="2026-01-01", optional_browser=True, fetch_rows=_missing
+        )
+        assert [(r.status, r.reason) for r in got] == [("skipped", "playwright_unavailable")]
+        rows = store.conn.execute("SELECT * FROM coverage").fetchall()
+        assert rows == []
+    finally:
+        store.close()
