@@ -469,7 +469,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))
     assert (
-        later["done_earlier"] == ["book_cma", "fit", "guards", "risk", "scale"]
+        later["done_earlier"] == ["book_cma", "fit", "guards", "risk", "scale", "sections"]
         and "risk" not in later
     )
     assert later["drafts"]["drafted"] == 1
@@ -478,7 +478,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
         "done_earlier": [
             *["book_cma", "drafts", "executions", "fit", "guards", "positions"],
-            *["predictions", "risk", "scale"],
+            *["predictions", "risk", "scale", "sections"],
         ]
     }
     assert calls == [
@@ -496,9 +496,12 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma", "fit", "scale", "guards"],
+        ["risk", "book_cma", "fit", "scale", "sections", "guards"],
         ["drafts", "executions", "predictions", "positions"],
-        ["book_cma", "drafts", "executions", "predictions", "positions", "fit", "scale", "guards"],
+        [
+            *["book_cma", "drafts", "executions", "predictions", "positions", "fit"],
+            *["scale", "sections", "guards"],
+        ],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -536,12 +539,14 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "predictions": [],
         "fit": {"stored": []},
         "scale": {"marked": [], "already_decided": 0},
+        "sections": {},
         "guards": {},
     }
     assert loop.done_today(store, dt.date(2026, 11, 30)) == {
         "predictions",
         "fit",
         "scale",
+        "sections",
         "guards",
     }
     store.close()

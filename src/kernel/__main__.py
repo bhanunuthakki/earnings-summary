@@ -353,8 +353,10 @@ def _command(argv: list[str] | None) -> int:
             "factor",
             "etf",
             "releases",
+            "sections",
         ],
-        help="releases: read kept earnings releases again for release lines added since",
+        help="releases: read kept earnings releases again for release lines added since; "
+        "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
     feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
@@ -958,6 +960,11 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
                 else []
             )
             out[ticker] = sum(extract.reread_release(store, int(doc["id"])) for doc in kept)
+        elif args.feed == "sections":
+            issuer_id = store.issuer_id(ticker)
+            out[ticker] = (
+                extract.resection_issuer(store, issuer_id, since=args.since) if issuer_id else 0
+            )
         else:
             out[ticker] = sweep.run(store, ticker)
         store.commit()

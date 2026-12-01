@@ -19,8 +19,9 @@ One run, for every portfolio issuer:
    each outside the protected windows), ``lifecycle.sync`` (position entries and exits;
    legacy stage 0c), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
-   stage 3) and ``guards.record`` (thesis guards that cannot fire on the last 8 quarters; in
-   code).
+   stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
+   newer section parser would split them differently) and ``guards.record`` (thesis guards
+   that cannot fire on the last 8 quarters; in code).
 2. A period is due when it has a release or transcript and no readout built from the
    current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
    a second readout.
@@ -737,6 +738,12 @@ def daily(
         waiting = any(r.get("reason") == "needs an LLM grade" for r in got)
         return got, writer is not None or not waiting
 
+    def sectioned() -> tuple[Any, bool]:
+        since = quarter_before(today.isoformat(), 24)
+        ids = {t: store.issuer_id(t) for t in covered(store, root)}
+        got = {t: extract.resection_issuer(store, i, since=since) for t, i in ids.items() if i}
+        return {t: n for t, n in got.items() if n}, True
+
     if "risk" not in done and risk_source is not None:
         attempt("risk", priced)
     if "book_cma" not in done and cma_out is not None:
@@ -753,6 +760,8 @@ def daily(
         attempt("fit", fitted)
     if "scale" not in done:
         attempt("scale", scanned)
+    if "sections" not in done:  # a newer section parser reaches the window's kept reports
+        attempt("sections", sectioned)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
     if results:
