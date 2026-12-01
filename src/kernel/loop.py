@@ -12,8 +12,8 @@ One run, for every portfolio issuer:
    Once a local day each (``daily``): ``risk.sync`` (closes, macro series, ETF P/E; legacy
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
-   ``export_book_cma.py``), ``drafts.sync`` (decision drafts for unexplained tracker
-   fills, then stale kernel drafts expire; legacy morning stage 0c2), ``executions.sync``
+   ``export_book_cma.py``), ``drafts.sync`` (decisions for unexplained tracker
+   fills, kept at once; then stale note drafts expire; legacy morning stage 0c2), ``executions.sync``
    (each open decision linked to the tracker trades that followed it; legacy stage 0c2 and
    ``reconcile-recorded-trades``), ``predictions.judge`` (due predictions; one grade call
    each outside the protected windows), ``lifecycle.sync`` (position entries and exits;

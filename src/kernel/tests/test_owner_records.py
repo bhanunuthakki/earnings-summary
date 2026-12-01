@@ -232,7 +232,7 @@ def test_predictions_import_skips_management_claims(store: KernelStore, legacy: 
 # --------------------------------------------------------------------------- drafts
 
 
-def test_drafts_from_fills_confirm_correct_dismiss_expire(store: KernelStore) -> None:
+def test_detected_fills_are_kept_at_once_by_the_tracker(store: KernelStore) -> None:
     journal.add(
         store,
         body="Bought BETA",
@@ -255,33 +255,72 @@ def test_drafts_from_fills_confirm_correct_dismiss_expire(store: KernelStore) ->
     ]
     assert drafts.from_fills(store, fills) == {"matched": 1, "drafted": 2, "known": 0}
     assert drafts.from_fills(store, fills) == {"matched": 1, "drafted": 0, "known": 2}
-    buy, sell = sorted((r for r in drafts.pending(store)), key=lambda r: str(r["body"]))
+    assert drafts.pending(store) == []  # nothing waits for the owner
+    made = {
+        r["body"]: r
+        for r in store.journal()
+        if r["kind"] == "decision" and r["author"] == "machine"
+    }
+    assert sorted(made) == ["buy ACME ($500)", "sell ACME ($100)"]  # one decision per group
+    buy = made["buy ACME ($500)"]
     detail = json.loads(buy["detail_json"])
-    assert (detail["amount_usd"], len(detail["fills"])) == (500.0, 2)
-    assert detail["fills"][0].startswith("tracker-id:")
-    decision = drafts.confirm(store, int(buy["id"]))
+    assert (detail["decided_by"], detail["size_usd"], detail["made_at"]) == (
+        "tracker",
+        500.0,
+        "2026-11-02",
+    )
+    draft = store.journal(ids=[buy["ref_id"]])[0]
+    assert (draft["status"], json.loads(draft["detail_json"])["fills"][0][:11]) == (
+        "superseded",
+        "tracker-id:",
+    )
+
+
+def _waiting(store: KernelStore, body: str, **fields: object) -> int:
+    return journal.add(
+        store,
+        body=body,
+        kind="decision",
+        ticker=str(fields["ticker"]),
+        author="agent",
+        detail={"draft": drafts.WAITING, **fields},
+    )
+
+
+def test_a_waiting_tracker_draft_is_kept_by_the_next_sync(store: KernelStore) -> None:
+    waiting = _waiting(  # a draft written before this rule, or by a failed run
+        store,
+        "Tracker-detected buy fill: ACME",
+        ticker="ACME",
+        action="buy",
+        amount_usd=40.0,
+        source="tracker",
+        group="g",
+    )
+    assert drafts.keep_detected(store) == 1 and drafts.pending(store) == []
+    assert _detail(store, waiting)["draft"] == "confirmed"
+    assert drafts.keep_detected(store) == 0
+
+
+def test_note_drafts_still_wait_confirm_correct_dismiss_expire(store: KernelStore) -> None:
+    ids = [
+        _waiting(store, f"Note {name}", ticker=name, action="buy", source="note")
+        for name in ("ACME", "BETA", "GAMMA", "DELTA")
+    ]
+    assert drafts.keep_detected(store) == 0 and len(drafts.pending(store)) == 4
+    decision = drafts.confirm(store, ids[0])
     made = store.journal(ids=[decision])[0]
-    assert (made["author"], made["ref_id"], made["body"]) == ("owner", buy["id"], "buy ACME ($500)")
-    assert _detail(store, int(buy["id"]))["draft"] == "confirmed"
+    assert (made["author"], made["ref_id"], made["body"]) == ("owner", ids[0], "buy ACME")
+    assert json.loads(made["detail_json"])["decided_by"] == "owner"
+    assert _detail(store, ids[0])["draft"] == "confirmed"
     with pytest.raises(ValueError, match="cannot correct"):
-        drafts.confirm(store, int(sell["id"]), {"price": "1"})
-    corrected = drafts.confirm(
-        store, int(sell["id"]), {"action": "trim", "rationale": "Sized down"}
-    )
+        drafts.confirm(store, ids[1], {"price": "1"})
+    corrected = drafts.confirm(store, ids[1], {"action": "trim", "rationale": "Sized down"})
     assert _detail(store, corrected)["recommendation_kind"] == "trim"
-    assert _detail(store, int(sell["id"]))["draft"] == "corrected"
-    note = drafts.from_fills(
-        store, [{"ticker": "DELTA", "date": "2026-11-04", "type": "buy", "amount": 9}]
-    )
-    assert note["drafted"] == 1
-    other = drafts.from_fills(
-        store, [{"ticker": "EPS", "date": "2026-11-04", "type": "buy", "amount": 9}]
-    )
-    assert other["drafted"] == 1
-    first, second = (int(r["id"]) for r in drafts.pending(store))
-    drafts.dismiss(store, first)
-    assert _status(store, first) == "archived"
-    assert drafts.expire(store, hours=0) == 1 and _detail(store, second)["draft"] == "expired"
+    assert _detail(store, ids[1])["draft"] == "corrected"
+    drafts.dismiss(store, ids[2])
+    assert _status(store, ids[2]) == "archived"
+    assert drafts.expire(store, hours=0) == 1 and _detail(store, ids[3])["draft"] == "expired"
     assert drafts.pending(store) == []
 
 

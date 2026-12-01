@@ -7,7 +7,8 @@ records on the item what it did; an unmarked item stays open, and an applied one
 
 Categories: the legacy evaluation list and watchlist (keep adds the name to the kernel list),
 the legacy decision drafts still waiting (keep confirms a tracker fill group as one decision,
-as legacy confirm did; discard dismisses it), the legacy data no carry copies (keep imports it
+as legacy confirm did; discard dismisses it; ``apply`` keeps a tracker fill group the owner
+did not mark, as a decision by the tracker, since a detected trade is never put to the owner), the legacy data no carry copies (keep imports it
 once with its source; discard leaves it in the legacy file, which is kept for good), and open
 questions any agent adds with ``kernel review add`` (the answer is recorded, nothing runs).
 
@@ -43,7 +44,7 @@ CATEGORIES: dict[str, tuple[str, str, str]] = {
     ),
     "drafts": (
         "Decision drafts",
-        "Confirm records your decision, as legacy confirm did (one decision per fill group).",
+        "Confirm records your decision, as legacy confirm did (one decision per fill group); a detected tracker trade is kept without a mark.",
         "Discard dismisses the draft.",
     ),
     "data": (
@@ -278,6 +279,12 @@ def _waiting_group(store: KernelStore, group: str) -> list[int]:
     return [int(r["id"]) for r in _legacy_drafts(store).get(group, [])]
 
 
+def _tracker_fills(store: KernelStore, item: dict[str, Any]) -> bool:
+    """True when every waiting draft of the item's group is a detected tracker fill."""
+    rows = _legacy_drafts(store).get(str(item["target"]["group"]), [])
+    return bool(rows) and all(json.loads(r["detail_json"]).get("source") == "tracker" for r in rows)
+
+
 def _execute(store: KernelStore, item: dict[str, Any], legacy_db: Path | None) -> dict[str, Any]:
     category, choice = str(item["category"]), str(item["mark"])
     target = cast(dict[str, Any], item.get("target") or {})
@@ -298,7 +305,8 @@ def _execute(store: KernelStore, item: dict[str, Any], legacy_db: Path | None) -
         if not ids:
             return {"done": "no draft waits any more"}
         if choice == "keep":
-            decision = drafts.confirm(store, ids[0], siblings=ids[1:])
+            by = str(item.get("marked_by") or "owner")
+            decision = drafts.confirm(store, ids[0], siblings=ids[1:], decided_by=by)
             return {"done": f"decision {decision} recorded", "decision_id": decision, "drafts": ids}
         for draft_id in ids:
             drafts.dismiss(store, draft_id)
@@ -323,6 +331,8 @@ def apply(store: KernelStore, legacy_db: Path | None = None) -> dict[str, Any]:
     for item in items(store):
         if item.get("applied_at"):
             continue
+        if not item.get("mark") and item["category"] == "drafts" and _tracker_fills(store, item):
+            item |= {"mark": "keep", "marked_at": _now(), "marked_by": "tracker"}
         if not item.get("mark"):
             report["undecided"] += 1
             continue

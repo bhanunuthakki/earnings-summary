@@ -586,7 +586,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
         + dropped_html
-        + _section(f"Decision drafts ({len(_draft_groups(store)[0])})", _drafts(store))
+        + _section(f"Decision drafts ({len(_waiting_drafts(store)[0])})", _drafts(store))
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
@@ -1337,40 +1337,29 @@ def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
     )
 
 
-def _draft_groups(store: KernelStore) -> tuple[list[list[sqlite3.Row]], int]:
-    """Waiting kernel drafts by tracker fill group (a draft with no group stands alone), and
+def _waiting_drafts(store: KernelStore) -> tuple[list[sqlite3.Row], int]:
+    """Waiting kernel drafts (owner notes; a detected trade is kept by ``drafts.sync``), and
     how many drafts copied from legacy wait on ``/review`` instead."""
-    groups: dict[str, list[sqlite3.Row]] = {}
-    legacy = 0
-    for row in sorted(drafts.pending(store), key=lambda r: int(r["id"])):
-        if row["legacy_ref"] is not None:
-            legacy += 1
-            continue
-        group = json.loads(str(row["detail_json"] or "{}")).get("group")
-        groups.setdefault(str(group or f"draft:{row['id']}"), []).append(row)
-    return list(groups.values()), legacy
+    found = sorted(drafts.pending(store), key=lambda r: int(r["id"]))
+    return [r for r in found if r["legacy_ref"] is None], sum(
+        r["legacy_ref"] is not None for r in found
+    )
 
 
 def _drafts(store: KernelStore) -> str:
-    """Legacy decision-draft actions: confirm a fill group as one decision, correct it, or
+    """Legacy decision-draft actions: confirm a note draft as a decision, correct it, or
     dismiss it. Only confirm and correct make a decision."""
-    groups, legacy = _draft_groups(store)
+    found, legacy = _waiting_drafts(store)
     hidden = "<input type='hidden' name='next' value='/'>"
     rows: list[str] = []
-    for group in groups:
-        first = group[0]
+    for first in found:
         detail = json.loads(str(first["detail_json"] or "{}"))
-        amounts = [
-            float(d["amount_usd"])
-            for d in (json.loads(str(r["detail_json"] or "{}")) for r in group)
-            if d.get("amount_usd") is not None
-        ]
-        amount = f"${sum(amounts):,.0f}" if amounts else ""
+        total = detail.get("amount_usd")
+        amount = f"${float(total):,.0f}" if total is not None else ""
         asks = cast(list[object], detail.get("ambiguity") or [])
         notes = " · ".join(
             x
             for x in (
-                f"{len(group)} fills" if len(group) > 1 else "",
                 f"from {detail.get('source')}" if detail.get("source") else "",
                 "unclear: " + "; ".join(map(str, asks)) if asks else "",
             )
@@ -1386,7 +1375,7 @@ def _drafts(store: KernelStore) -> str:
             f"method='post' action='{act}/correct'>{hidden}"
             + _field("ticker", "Ticker", detail.get("ticker") or first["ticker"])
             + f"<select name='action' aria-label='Action'>{actions}</select>"
-            + _field("amount_usd", "Amount USD", sum(amounts) if amounts else None)
+            + _field("amount_usd", "Amount USD", total)
             + _field("amount_pct", "Amount % of book", detail.get("amount_pct"))
             + "<textarea name='rationale' aria-label='Rationale' placeholder='Rationale'>"
             + escape(str(detail.get("rationale") or ""))
@@ -1430,23 +1419,15 @@ def _field(name: str, label: str, value: object) -> str:
 
 
 def draft_action(store: KernelStore, draft_id: int, action: str, form: dict[str, str]) -> int:
-    """Confirm, correct or dismiss the fill group whose first draft is ``draft_id``."""
-    group = next((g for g in _draft_groups(store)[0] if int(g[0]["id"]) == draft_id), None)
-    if group is None:
+    """Confirm, correct or dismiss the waiting kernel draft ``draft_id``."""
+    row = next((r for r in _waiting_drafts(store)[0] if int(r["id"]) == draft_id), None)
+    if row is None:
         raise ValueError(f"no draft awaiting confirmation with id {draft_id}")
-    ids = [int(r["id"]) for r in group]
     if action == "dismiss":
-        store.begin()
-        for one in ids:
-            drafts.dismiss(store, one)
-        store.commit()
-        return draft_id
+        return drafts.dismiss(store, draft_id)
     changes: dict[str, Any] = {}
     if action == "correct":
-        detail = json.loads(str(group[0]["detail_json"] or "{}"))
-        if len(ids) > 1:
-            totals = [json.loads(str(r["detail_json"] or "{}")).get("amount_usd") for r in group]
-            detail["amount_usd"] = sum(float(t) for t in totals if t is not None)
+        detail = json.loads(str(row["detail_json"] or "{}"))
         for key in drafts.FIELDS:
             if key not in form:
                 continue
@@ -1464,7 +1445,7 @@ def draft_action(store: KernelStore, draft_id: int, action: str, form: dict[str,
                 changes[key] = value
     elif action != "confirm":
         raise ValueError(f"unknown draft action {action!r}")
-    return drafts.confirm(store, ids[0], changes or None, siblings=ids[1:])
+    return drafts.confirm(store, draft_id, changes or None)
 
 
 def _tenets(store: KernelStore) -> str:

@@ -384,12 +384,15 @@ def _command(argv: list[str] | None) -> int:
             "etf",
             "releases",
             "sections",
+            "bytes",
         ],
-        help="releases: read kept earnings releases again for release lines added since; "
+        help="bytes: fetch carried legacy documents again and keep a file only if it hashes to "
+        "the stored sha256 (--ticker, --limit); releases: read kept earnings releases again for release lines added since; "
         "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
     feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
+    feed.add_argument("--limit", type=int, help="bytes: at most this many documents")
     feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
     feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     feed.add_argument("--factor", help="factor: the taxonomy label the owner sets")
@@ -996,6 +999,8 @@ def _command(argv: list[str] | None) -> int:
 
 def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
     """Run one feed for each named ticker (default: the portfolio)."""
+    if args.feed == "bytes":  # default: every carried document, not only the portfolio
+        return acquire.restore_bytes(store, tickers=args.ticker, limit=args.limit)
     names = [t.upper() for t in args.ticker or store.portfolio_tickers()]
     today = dt.date.today()
     if args.feed == "etf":
