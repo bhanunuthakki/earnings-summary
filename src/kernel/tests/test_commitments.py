@@ -433,7 +433,7 @@ def test_import_legacy_normalizes_portfolio_metrics_aliases_spans_and_scale(
         assert commitments.import_legacy(store, legacy) == {"copied": 0, "kept_legacy_metric": 0}
         assert legacy.read_bytes() == before
 
-        assert store.issuer_id("GOOG") is None
+        assert store.issuer_id("GOOG") == store.issuer_id("GOOGL")  # one issuer, no GOOG row
         (goog_capex,) = commitments.claims(store, "GOOGL")
         assert (goog_capex.metric_key, goog_capex.low, goog_capex.unit, goog_capex.span) == (
             "fin:capital_expenditure",

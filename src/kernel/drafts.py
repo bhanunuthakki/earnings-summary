@@ -5,15 +5,18 @@ A draft is a journal row of kind ``decision`` by ``agent`` whose ``detail.draft`
 
 - a Portfolio Tracker buy or sell with no decision on that ticker in the 30 days up to it
   (code, no LLM; legacy ``decision_extractor._draft_unmatched_fills``). Fills of one ticker,
-  day and direction make one draft;
+  day and direction make one draft. A detected trade is kept at once, never put to the owner:
+  ``from_fills`` confirms the draft it writes (decision ``decided_by`` ``tracker``, author
+  ``machine``), and the next ``sync`` confirms any tracker draft still waiting;
 - an owner note, parsed by one membership call (skill ``decision-draft``; legacy
   ``decision_draft_parse``). A plain musing makes no draft.
 
-Confirm writes the owner's decision (author ``owner``, ``ref_id`` = the draft) and supersedes
-the draft; correct does the same with the owner's changed fields; dismiss archives it; a draft
-left 72 hours expires (archived). Only confirm and correct make a decision. A draft copied from
-legacy never expires: it waits for the owner's mark on ``/review`` (review.py), which confirms
-a tracker fill group as one decision, as legacy confirm did.
+Confirm writes the decision (``ref_id`` = the draft; by the owner unless ``decided_by`` says
+otherwise) and supersedes the draft; correct does the same with the owner's changed fields;
+dismiss archives it; a note draft left 72 hours expires (archived). Only confirm and correct
+make a decision. A draft copied from legacy never expires: it waits for the owner's mark on
+``/review`` (review.py), which confirms a legacy tracker fill group as one decision (kept by
+``review.apply`` without a mark), as legacy confirm did.
 """
 
 from __future__ import annotations
@@ -75,7 +78,8 @@ def fill_key(fill: Mapping[str, Any]) -> str:
 
 
 def from_fills(store: KernelStore, fills: list[dict[str, Any]]) -> dict[str, int]:
-    """Draft every buy or sell group that no decision explains. Idempotent per group."""
+    """Record every buy or sell group that no decision explains, as one decision by the tracker
+    (through a draft, then confirmed). Idempotent per group."""
     counts = {"matched": 0, "drafted": 0, "known": 0}
     groups: dict[str, list[dict[str, Any]]] = {}
     for fill in fills:
@@ -115,12 +119,25 @@ def from_fills(store: KernelStore, fills: list[dict[str, Any]]) -> dict[str, int
             },
         )
         counts["drafted"] += 1
+    keep_detected(store)
     return counts
 
 
+def keep_detected(store: KernelStore) -> int:
+    """Confirm every waiting kernel tracker draft: a detected trade is never put to the owner."""
+    kept = [
+        r
+        for r in pending(store)
+        if r["legacy_ref"] is None and _detail(r).get("source") == "tracker"
+    ]
+    for row in kept:
+        confirm(store, int(row["id"]), decided_by="tracker")
+    return len(kept)
+
+
 def sync(store: KernelStore, base: str | None, today: dt.date, days: int = 30) -> dict[str, Any]:
-    """Read recent fills from the tracker (read-only API), draft the unexplained ones and
-    expire stale drafts."""
+    """Read recent fills from the tracker (read-only API), record the unexplained ones as
+    decisions and expire stale note drafts."""
     start = (today - dt.timedelta(days=days)).isoformat()
     url = base or roster.TRACKER_URL
     try:
@@ -187,8 +204,10 @@ def confirm(
     changes: Mapping[str, Any] | None = None,
     *,
     siblings: Sequence[int] = (),
+    decided_by: str = "owner",
 ) -> int:
-    """Write the owner's decision from the draft (with ``changes``, a correction).
+    """Write the decision from the draft (with ``changes``, a correction), by the owner unless
+    ``decided_by`` names who kept it (``tracker``: a detected trade kept without a prompt).
 
     ``siblings`` are the other waiting drafts of one tracker fill group: like legacy confirm,
     the group makes one decision whose amounts are the sum of its drafts', and every draft
@@ -223,11 +242,12 @@ def confirm(
         body=body,
         kind="decision",
         ticker=ticker,
+        author="owner" if decided_by == "owner" else "machine",
         detail={
             "recommendation_kind": merged["action"],
             "size_usd": merged.get("amount_usd"),
             "size_pct": merged.get("amount_pct"),
-            "decided_by": "owner",
+            "decided_by": decided_by,
             "made_at": detail.get("made_at") or str(row["created_at"])[:10],
             "draft_id": draft_id,
         },
@@ -261,7 +281,7 @@ def dismiss(store: KernelStore, draft_id: int, state: str = "dismissed") -> int:
 
 
 def expire(store: KernelStore, hours: float = EXPIRE_HOURS) -> int:
-    """Archive kernel drafts older than ``hours``. A legacy draft waits for the owner's mark."""
+    """Archive kernel note drafts older than ``hours``. A legacy draft waits for the owner's mark."""
     cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=hours)).isoformat(timespec="seconds")
     stale = [
         r for r in pending(store) if str(r["created_at"]) <= cutoff and r["legacy_ref"] is None

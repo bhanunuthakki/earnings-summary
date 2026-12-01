@@ -10,6 +10,8 @@ from importlib import resources
 from pathlib import Path
 from typing import Any
 
+from kernel.issuers import kernel_ticker
+
 
 def _schema_sql() -> str:
     return resources.files("kernel").joinpath("schema.sql").read_text(encoding="utf-8")
@@ -323,8 +325,9 @@ class KernelStore:
     # ------------------------------------------------------------ read queries
 
     def issuer_id(self, ticker: str) -> int | None:
+        """The issuer's id; a share-class alias (GOOG) reads as the kernel's ticker (GOOGL)."""
         row = self.conn.execute(
-            "SELECT id FROM issuers WHERE ticker = ?", (ticker.upper(),)
+            "SELECT id FROM issuers WHERE ticker = ?", (kernel_ticker(ticker),)
         ).fetchone()
         return int(row["id"]) if row else None
 
@@ -487,10 +490,12 @@ class KernelStore:
     # ---------------------------------------------------------- acquire writes
 
     def ensure_issuer(self, ticker: str, *, list_type: str | None = None) -> int:
-        self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker.upper(),))
+        """The issuer's id, created when new; a share-class alias lands on the kernel's ticker."""
+        ticker = kernel_ticker(ticker)
+        self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker,))
         if list_type is not None:
             self.conn.execute(
-                "UPDATE issuers SET list_type = ? WHERE ticker = ?", (list_type, ticker.upper())
+                "UPDATE issuers SET list_type = ? WHERE ticker = ?", (list_type, ticker)
             )
         issuer_id = self.issuer_id(ticker)
         assert issuer_id is not None
@@ -914,6 +919,28 @@ class KernelStore:
             "WHERE a.id = ?",
             (artifact_id,),
         ).fetchone()
+
+    def documents_missing_bytes(
+        self, tickers: Sequence[str] | None = None, limit: int | None = None
+    ) -> list[sqlite3.Row]:
+        """Carried documents with a URL and a hash whose bytes were never kept."""
+        names = [t.upper() for t in tickers or []]
+        return self.conn.execute(
+            "SELECT d.id, i.ticker, d.url, d.sha256 FROM documents AS d "
+            "JOIN issuers AS i ON i.id = d.issuer_id "
+            "WHERE d.bytes_status = 'not_attempted' AND d.url LIKE 'http%' "
+            "AND d.sha256 IS NOT NULL "
+            f"AND (? = 0 OR i.ticker IN ({', '.join('?' for _ in names) or 'NULL'})) "  # nosec B608
+            "ORDER BY d.id LIMIT ?",
+            (len(names), *names, -1 if limit is None else limit),
+        ).fetchall()
+
+    def mark_bytes_kept(self, document_id: int, size: int) -> None:
+        """The only change to a carried document row: its bytes are now in the blob store."""
+        self.conn.execute(
+            "UPDATE documents SET bytes_status = 'copied', byte_size = ? WHERE id = ?",
+            (size, document_id),
+        )
 
     def blob_document(self, sha256: str) -> sqlite3.Row | None:
         """The first document whose stored bytes have this hash."""

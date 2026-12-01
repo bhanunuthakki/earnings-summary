@@ -123,6 +123,18 @@ def period_type(months: int | None, end: str, fye_month: int) -> str | None:
     return None
 
 
+def _week_end(end: str, dated: Sequence[str]) -> str:
+    """A quarter a release labels only ``Q3 26`` is placed at a month end; a 52/53-week filer's
+    own dated column (``Fiscal Quarter Ended August 2, 2026``) in the same document names the
+    true end, up to ten days away, and wins."""
+    day = dt.date.fromisoformat(end)
+    if (day + dt.timedelta(days=1)).day != 1:
+        return end  # not a month end: the release dated it
+    return next(
+        (d for d in dated if d != end and abs((dt.date.fromisoformat(d) - day).days) <= 10), end
+    )
+
+
 def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
     if cell.forecast or (cell.change and not line.change):
         return False
@@ -247,6 +259,16 @@ def facts_from_tables(
     table_lines, _ = lines_for(ticker)
     rows: list[dict[str, Any]] = []
     first: dict[tuple[str, str, str], tuple[float, str]] = {}
+    dated = sorted(
+        {
+            cell.period_end
+            for table in tables
+            for _, _, row in table.rows
+            for cell in row
+            if cell.period_end
+            and (dt.date.fromisoformat(cell.period_end) + dt.timedelta(1)).day > 1
+        }
+    )
     for table, passage_id, table_scale in zip(
         tables, passage_ids, table_scales(tables), strict=True
     ):
@@ -266,6 +288,7 @@ def facts_from_tables(
                     continue
                 at_end = line.instant or (line.at_end and not cell.change)
                 months, end = (3, cell.period_end) if at_end else _cell_period(cell, row)
+                end = _week_end(end, dated) if end else None
                 kind = period_type(months, end, fye_month) if end else None
                 if kind is None or end is None:
                     continue

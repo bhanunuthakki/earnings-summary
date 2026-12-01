@@ -40,7 +40,9 @@ through the kernel gate, and you report what it wrote.
 - Writes: the SEC companyfacts and filings, transcripts, Form 4 filings, prices and
   consensus for the name, the disclosure sweep's alerts, then each due readout (and its
   commitments) and a due pre-earnings brief. The book-wide daily duties are skipped
-  (`"daily": "skipped: one-name refresh"`); the next scheduled pass runs them.
+  (`"daily": "skipped: one-name refresh"`); the next scheduled pass runs them. The `dcf`
+  duty rebuilds a DCF whose name printed since the run (a new run); `needs_review` lists models
+  it did not save: owner-entered ones, failures and a value outside half to twice the run's.
 - Report: per step, what was acquired or failed (`sec`, `filings`, `transcripts`,
   `insiders`, `sweep`); each readout's `period_end`, `status` and artifact (reader
   `/r/<artifact_id>`); a refusal's reason. Say "no readout was due" when `readouts` is empty.
@@ -101,6 +103,17 @@ through the kernel gate, and you report what it wrote.
   replaces it.
 - Report: per name, `status`, and the book's largest factor loadings as written.
 
+## Restore carried source bytes
+
+`python -m kernel feeds bytes --db <db> [--ticker <T>] [--limit <N>]`
+
+- Writes: fetches again each carried document that has a URL and no bytes, one at a time, and
+  keeps the file only when it hashes to the stored `sha256`. Nothing else changes; a rerun
+  skips kept files.
+- Report: `candidates`, `stored`, `bytes`, and `failed` with a reason per document
+  (`sha_mismatch` with the fetched hash, `http_<code>`, `timeout`, `private_address`).
+  Say which documents the issuer replaced; do not loosen the hash rule.
+
 ## Model eval
 
 - Status: `python -m kernel eval status --db <db>`. Writes nothing. Report each verdict.
@@ -140,3 +153,14 @@ through the kernel gate, and you report what it wrote.
 - Writes: the falsifier in the decision row; the replaced text goes to
   `falsifier_history` with the time.
 - Report: the decision id and the falsifier as now stored.
+
+## Grade a closed position
+
+`python -m kernel journal --db <db> grade <position id> [--exit-reason "<why>"] [--lessons
+"<text>"] [--outcome played_out|broke|mixed|unrelated]`
+
+- Preconditions: the id is a closed `position` row (`kernel journal --db <db> list --status
+  resolved`); the words are the owner's. No LLM.
+- Writes: a new `position` row with the grading that supersedes the closed one; the old row
+  stays.
+- Report: the new row's id and the fields as stored.

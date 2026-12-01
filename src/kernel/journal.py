@@ -305,6 +305,53 @@ def act(store: KernelStore, journal_id: int, action: str, value: str | None = No
     return result
 
 
+OUTCOMES = ("played_out", "broke", "mixed", "unrelated")  # legacy OUTCOME_VOCAB
+
+
+def grade(
+    store: KernelStore,
+    journal_id: int,
+    *,
+    exit_reason: str | None = None,
+    lessons: str | None = None,
+    outcome: str | None = None,
+) -> int:
+    """The owner's grading of a closed position, as a superseding row; return its id."""
+    rows = store.journal(ids=[journal_id])
+    detail = _detail(rows[0]) if rows else {}
+    if not rows or rows[0]["kind"] != "position" or not detail.get("exit_date"):
+        raise ValueError(f"journal entry {journal_id} is not a closed position")
+    if rows[0]["status"] == "superseded":
+        raise ValueError(f"journal entry {journal_id} is superseded; grade its newest row")
+    if outcome is not None and outcome not in OUTCOMES:
+        raise ValueError(f"unknown outcome {outcome!r}; one of {', '.join(OUTCOMES)}")
+    given = {"exit_reason": exit_reason, "lessons": lessons, "outcome_vs_thesis": outcome}
+    marks = {key: value.strip() for key, value in given.items() if value and value.strip()}
+    if not marks:
+        raise ValueError("grade needs an exit reason, lessons or an outcome")
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    row = rows[0]
+    new = store.insert_one(
+        "journal",
+        {
+            "issuer_id": row["issuer_id"],
+            "kind": row["kind"],
+            "body": row["body"],
+            "created_at": _now(),
+            "status": "resolved",
+            "author": "owner",
+            "detail_json": json.dumps(detail | marks | {"graded_by": "owner"}, sort_keys=True),
+            "ref_id": journal_id,
+        },
+    )
+    store.update_journal(journal_id, {"status": "superseded", "updated_at": _now()})
+    if own:
+        store.commit()
+    return new
+
+
 # --- one-time legacy copy ------------------------------------------------------------------
 
 _NOTE_AUTHOR = {"manual": "owner", "comment": "owner", "capture": "owner", "chat": "agent"}

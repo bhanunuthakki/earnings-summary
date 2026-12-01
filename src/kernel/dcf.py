@@ -1453,6 +1453,7 @@ def _rebuild_other(
     if engine == "bank_excess_return":
         reported, more, end = _bank_facts(store, ticker, old, on)
         got, notes = got | reported, notes + more
+    price_cite = got["price"][1]  # kept when the engine has no price input
     got = {k: v for k, v in got.items() if k in old}
     inputs = _apply({**old, **{k: v for k, (v, _) in got.items()}}, changes)
     result = run(engine, inputs)
@@ -1469,7 +1470,7 @@ def _rebuild_other(
     }
     if preview:
         return {**result, "source": source}
-    return save(store, ticker, engine, inputs, on=on, source=source, price_cite=got["price"][1])
+    return save(store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite)
 
 
 def rebuild(

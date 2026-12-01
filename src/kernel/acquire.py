@@ -17,10 +17,12 @@ import datetime as dt
 import functools
 import hashlib
 import html
+import ipaddress
 import json
 import os
 import re
-from collections.abc import Sequence
+import socket
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -93,6 +95,13 @@ def get(url: str) -> bytes:
     return _get(url)
 
 
+def _write_blob(store: KernelStore, digest: str, content: bytes) -> None:
+    blob = store.blob(digest)
+    blob.parent.mkdir(parents=True, exist_ok=True)
+    if not blob.exists():
+        blob.write_bytes(content)
+
+
 def store_bytes(
     store: KernelStore,
     *,
@@ -112,10 +121,7 @@ def store_bytes(
     existing = store.document_by_sha(issuer_id, digest)
     if existing is not None:
         return Acquired(int(existing["id"]), True, "reused")
-    blob = store.blob(digest)
-    blob.parent.mkdir(parents=True, exist_ok=True)
-    if not blob.exists():
-        blob.write_bytes(content)
+    _write_blob(store, digest, content)
     document_id = store.insert_one(
         "documents",
         {
@@ -186,6 +192,89 @@ def fetch(
         content=content,
         period_end=period_end,
     )
+
+
+MAX_BYTES = 200_000_000
+
+
+def _fetch_public(url: str) -> bytes:
+    """One http(s) file, refusing a loopback or private address at every redirect hop."""
+    for _ in range(5):
+        parts = urlparse(url)
+        if parts.scheme not in {"http", "https"} or not parts.hostname:
+            raise ValueError("not_http")
+        for info in socket.getaddrinfo(parts.hostname, parts.port or 443):
+            if not ipaddress.ip_address(str(info[4][0])).is_global:
+                raise ValueError("private_address")
+        with requests.get(
+            url,
+            headers={"User-Agent": user_agent(url)},
+            timeout=60,
+            stream=True,
+            allow_redirects=False,
+        ) as response:
+            if response.is_redirect:
+                url = urljoin(url, response.headers.get("Location", ""))
+                continue
+            response.raise_for_status()
+            body = bytearray()
+            for chunk in response.iter_content(1 << 20):
+                body += chunk
+                if len(body) > MAX_BYTES:
+                    raise ValueError("too_large")
+            return bytes(body)
+    raise ValueError("too_many_redirects")
+
+
+def restore_bytes(
+    store: KernelStore,
+    *,
+    tickers: Sequence[str] | None = None,
+    limit: int | None = None,
+    fetch: Callable[[str], bytes] = _fetch_public,
+) -> dict[str, Any]:
+    """Fetch again the carried documents that kept a URL but no bytes, one at a time. The bytes
+    are kept only when they hash to the stored ``sha256`` (the file is what the facts cite);
+    nothing else on any row changes. Each refusal is reported with its reason."""
+    rows = store.documents_missing_bytes(tickers, limit)
+    failed: list[dict[str, Any]] = []
+    stored = size = 0
+    with store.autocommit():
+        for row in rows:
+            who: dict[str, Any] = {
+                "document_id": row["id"],
+                "ticker": row["ticker"],
+                "url": row["url"],
+            }
+            try:
+                content = fetch(row["url"])
+            except requests.HTTPError as error:
+                code = error.response.status_code if error.response is not None else 0
+                failed.append({**who, "reason": f"http_{code}"})
+                continue
+            except requests.Timeout:
+                failed.append({**who, "reason": "timeout"})
+                continue
+            except (ValueError, OSError) as error:  # OSError covers requests and DNS failures
+                reason = str(error) if isinstance(error, ValueError) else type(error).__name__
+                failed.append({**who, "reason": reason})
+                continue
+            digest = hashlib.sha256(content).hexdigest()
+            if digest != row["sha256"]:
+                failed.append(
+                    {
+                        **who,
+                        "reason": "sha_mismatch",
+                        "fetched_sha256": digest,
+                        "bytes": len(content),
+                    }
+                )
+                continue
+            _write_blob(store, digest, content)
+            store.mark_bytes_kept(int(row["id"]), len(content))
+            stored += 1
+            size += len(content)
+    return {"candidates": len(rows), "stored": stored, "bytes": size, "failed": failed}
 
 
 @functools.cache
