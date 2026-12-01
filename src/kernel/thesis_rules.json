@@ -1,5 +1,15 @@
 {
-  "_doc": "How code judges a thesis rule, keyed by the rule's kpi_name (case-insensitive): 'fact' reads a metric as stated, 'calc' derives it with a registered or parametric calc formula, 'cannot' names why no reported figure fits. An issuer section wins over '*'. A kpi_name with no entry resolves to a kernel metric whose label equals it. 'note' is shown with the verdict. A metric key ending in [dim=value] reads one member of a dimensioned series (segment:revenue[product=...]).",
+  "_doc": "How code judges a thesis rule, keyed by the rule's kpi_name (case-insensitive): 'fact' reads a metric as stated, 'calc' derives it with a registered or parametric calc formula, 'cannot' names why no reported figure fits. An issuer section wins over '*'. A kpi_name with no entry resolves to a kernel metric whose label equals it. 'note' is shown with the verdict. A metric key ending in [dim=value] reads one member of a dimensioned series (segment:revenue[product=...]). For a quarter the mapped figure has no value for, thesis.judge reads the same figure from another stored source that agrees with it in every quarter both state: with each metric key swapped for its '_same' equivalent, or the metric labelled with the rule's kpi_name.",
+  "_same": {
+    "kpi:AMZN:aws_net_sales": "segment:revenue[segment=Amazon Web Services]",
+    "kpi:AMZN:aws_operating_income": "segment:operating_income[segment=Amazon Web Services]",
+    "kpi:AMZN:na_net_sales": "segment:revenue[segment=North America]",
+    "kpi:AMZN:na_operating_income": "segment:operating_income[segment=North America]",
+    "kpi:AMZN:advertising_revenue": "segment:revenue[product=Advertising Services]",
+    "kpi:GOOGL:cloud_revenue": "segment:revenue[segment=Google Cloud]",
+    "kpi:GOOGL:cloud_operating_income": "segment:operating_income[segment=Google Cloud]",
+    "kpi:GOOGL:search_revenue": "segment:revenue[product=Google Search Other;segment=Google Services]"
+  },
   "*": {
     "revenue yoy growth (usd)": {
       "calc": "revenue_yoy@1"
@@ -57,9 +67,6 @@
     },
     "adjusted_ebitda": {
       "fact": "kpi:BKNG:adjusted_ebitda"
-    },
-    "revenue": {
-      "fact": "fin:revenue"
     },
     "marketing_expense": {
       "fact": "kpi:BKNG:marketing_expense"
@@ -161,9 +168,6 @@
     "monthly arpac (usd)": {
       "fact": "kpi:NU:arpac"
     },
-    "activity rate": {
-      "fact": "kpi:NU:activity_rate"
-    },
     "npl 15-90d": {
       "fact": "kpi:NU:npl_15_90"
     }
@@ -218,9 +222,6 @@
     "r&d solutions revenue yoy growth": {
       "calc": "yoy@1:kpi:VEEV:rd_quality_subscription_revenue",
       "note": "subscription revenue of R&D and Quality Solutions, the product area the release states since fiscal 2026"
-    },
-    "non-gaap operating margin": {
-      "fact": "kpi:VEEV:non_gaap_operating_margin"
     }
   }
 }

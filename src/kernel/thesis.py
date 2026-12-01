@@ -329,13 +329,17 @@ class Verdict:
 
 
 @functools.cache  # a packaged file: read once per process; callers only read it
-def rule_map() -> dict[str, dict[str, dict[str, str]]]:
+def _rules_file() -> dict[str, Any]:
     text = resources.files("kernel").joinpath("thesis_rules.json").read_text("utf-8")
-    loaded = cast(dict[str, Any], json.loads(text))
+    return cast(dict[str, Any], json.loads(text))
+
+
+@functools.cache
+def rule_map() -> dict[str, dict[str, dict[str, str]]]:
     return {
         key: cast(dict[str, dict[str, str]], value)
-        for key, value in loaded.items()
-        if key != "_doc"
+        for key, value in _rules_file().items()
+        if not key.startswith("_")
     }
 
 
@@ -351,7 +355,12 @@ def spec(
 ) -> dict[str, str]:
     """How to judge ``rule``: its kpi_name in the issuer section, then in '*', then a kernel
     metric whose label is the kpi_name (``labels`` looks it up), else nothing. A soft rule's
-    expression resolves each metric name it reads the same way, then becomes a formula."""
+    expression resolves each metric name it reads the same way, then becomes a formula.
+
+    ``also`` lists other stored sources of the same figure, one per line: the figure with each
+    metric key swapped for its equivalent in ``_same`` (a release line's SEC segment member),
+    then with each mapped metric swapped for the stored metric labelled with the rule's name.
+    ``judge`` reads one only for a quarter the first source has no value for."""
     if rule.soft and rule.expression is not None:  # a legacy soft predicate's calculation
         compiled = _compile(rule.expression, ticker, mapping, labels)
         if isinstance(compiled, str):
@@ -360,14 +369,51 @@ def spec(
         if kind == "calc" and calc.formula(target) is None:
             return {"cannot": f"no kernel formula for {target}"}
         note = _NOTES.get(str(rule.expression.get("operation", "")))
-        return {kind: target, "note": note} if note else {kind: target}
+        names = [name.strip() for name in _leaf_names(rule.expression).split(",")]
+        swaps = {
+            mapped["fact"]: name
+            for name in names
+            if "fact" in (mapped := _mapped(name, ticker, mapping, labels))
+        }
+        found = {kind: target, "note": note} if note else {kind: target}
+        return _also(found, swaps, labels)
     mapped = _mapped(rule.kpi_name, ticker, mapping, labels)
     operation = str((rule.expression or {}).get("operation", ""))
     if operation in _EXPRESSIONS:
         return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
     if rule.expression is not None and operation != "level":
         return {"cannot": f"owner metric_expression {operation} has no kernel formula yet"}
-    return mapped
+    target = mapped.get("fact") or mapped.get("calc")
+    return _also(mapped, {target: rule.kpi_name} if target else {}, labels)
+
+
+def _swap(target: str, table: dict[str, str]) -> str:
+    """``target`` with every whole metric key (or formula) of ``table`` replaced."""
+    if not table:
+        return target
+    keys = "|".join(
+        rf"(?<!\w){re.escape(key)}(?![\w\[])" for key in sorted(table, key=len, reverse=True)
+    )
+    return re.sub(keys, lambda match: table[match.group(0)], target)
+
+
+def _also(
+    found: dict[str, str], names: dict[str, str], labels: Callable[[str], Sequence[str]]
+) -> dict[str, str]:
+    """``found`` with ``also``: the same figure from other stored sources (see ``spec``).
+    ``names`` maps each metric key or formula the figure reads to the name the rule gives it."""
+    target = found.get("fact") or found.get("calc")
+    if not target:
+        return found
+    labelled = {
+        key: other
+        for key, name in names.items()
+        if (other := next((k for k in labels(name) if k not in names), None))
+    }
+    same = cast(dict[str, str], _rules_file().get("_same", {}))
+    others = [_swap(target, same), _swap(target, labelled)]
+    also = [o for o in dict.fromkeys(others) if o != target and ("@" not in o or calc.formula(o))]
+    return {**found, "also": "\n".join(also)} if also else found
 
 
 _NOTES = {
@@ -464,7 +510,8 @@ def _half_digit(row: Any) -> float:
     digits = re.search(r"\d[\d,]*(?:\.(\d+))?", str(row["raw_value_text"] or ""))
     if digits is None:
         return 0.0
-    scale = float(row["scale"]) if row["scale"] not in (None, "") else 1.0
+    word = str(row["scale"] or "none")  # carried legacy facts name it: none, millions
+    scale = float(word) if word[0].isdigit() else _MAGNITUDE.get(word, 1.0)
     return 0.5 * 10 ** (-len(digits.group(1) or "")) * scale
 
 
@@ -485,10 +532,16 @@ def _previous(keys: set[tuple[str, str]], end: str) -> tuple[str, str] | None:
     return None
 
 
-def _reader(
-    store: KernelStore, ticker: str, spec: dict[str, str]
-) -> tuple[set[tuple[str, str]], Callable[[str, str], Reading | str], str, str | None]:
-    """Quarters on offer, a reader for one quarter, the source name and the value unit."""
+@dataclass(frozen=True)
+class _Source:
+    name: str  # "fact:<key>" or "calc:<formula>"
+    unit: str | None
+    keys: set[tuple[str, str]]  # quarters on offer
+    read: Callable[[str, str], Reading | str]  # one quarter, cited (a calc stores its result)
+    peek: Callable[[str, str], float | None]  # one quarter's value, nothing stored
+
+
+def _reader(store: KernelStore, ticker: str, spec: dict[str, str]) -> _Source:
     if "fact" in spec:
         metric = spec["fact"]
         values = calc.series(store, ticker, metric)
@@ -502,12 +555,23 @@ def _reader(
                 return "no_fact"
             return fact.value, fact.fact_id, _half_digit(rows.get(fact.fact_id))
 
+        def peek_fact(end: str, kind: str) -> float | None:
+            fact = values.get((end, kind))
+            return None if fact is None else fact.value
+
         unit = next((f.unit for f in values.values()), None)
-        return _quarter_keys(store, ticker, [metric]), read_fact, f"fact:{metric}", unit
+        keys = _quarter_keys(store, ticker, [metric])
+        return _Source(f"fact:{metric}", unit, keys, read_fact, peek_fact)
     formula_id = spec["calc"]
     formula = calc.formula(formula_id)
     if formula is None:
-        return set(), lambda end, kind: "unknown_formula", f"calc:{formula_id}", None
+        return _Source(
+            f"calc:{formula_id}",
+            None,
+            set(),
+            lambda end, kind: "unknown_formula",
+            lambda e, k: None,
+        )
 
     def read_calc(end: str, kind: str) -> Reading | str:
         got = calc.derive(store, ticker, formula_id, end, kind)
@@ -516,10 +580,45 @@ def _reader(
         fact_id, derivation = got
         return derivation.value, fact_id, 0.0
 
+    @functools.cache
+    def inputs() -> list[calc.Series]:
+        return [calc.series(store, ticker, metric) for metric in formula.inputs]
+
+    def peek_calc(end: str, kind: str) -> float | None:
+        got = calc.run(formula_id, inputs(), end, kind)
+        return None if isinstance(got, calc.Failure) else got.value
+
     unit = formula.unit
     if unit == calc.SAME:  # a level, change or trend keeps its input's unit
         unit = next((f.unit for f in calc.series(store, ticker, formula.inputs[0]).values()), None)
-    return _quarter_keys(store, ticker, formula.inputs), read_calc, f"calc:{formula_id}", unit
+    keys = _quarter_keys(store, ticker, formula.inputs)
+    return _Source(f"calc:{formula_id}", unit, keys, read_calc, peek_calc)
+
+
+def _shown(value: float) -> float:
+    """Half of the last digit ``value`` shows (a stated 18% may be 17.5% to 18.5%)."""
+    text = f"{value:.10g}"
+    return 0.5 * 10 ** -len(text.partition(".")[2]) if "e" not in text else 0.0
+
+
+def _agrees(first: _Source, other: _Source, rule_unit: str) -> bool:
+    """``other`` holds the figure ``first`` holds: its unit converts to the rule's and is
+    ``first``'s own (any proportion; a money figure only in the same currency), and in every
+    quarter both state, at least one, the two agree to the digits shown or within the
+    resolver's tolerance."""
+    scale = [convert(1.0, s.unit, rule_unit) for s in (first, other)]
+    if None in scale or (other.unit != first.unit and other.unit not in _PROPORTION):
+        return False
+    pairs = [(first.peek(*key), other.peek(*key)) for key in first.keys & other.keys]
+    shared = [(a, b) for a, b in pairs if a is not None and b is not None]
+    a_scale, b_scale = cast(list[float], scale)
+    return bool(shared) and all(
+        abs(a * a_scale - b * b_scale)
+        <= max(
+            _shown(a) * a_scale, _shown(b) * b_scale, facts.AGREEMENT_TOLERANCE * abs(a * a_scale)
+        )
+        for a, b in shared
+    )
 
 
 def judge(
@@ -550,9 +649,27 @@ def judge(
         return Verdict(
             rule.rule_id, "cannot_judge", reason, period_end, None, None, None, "none", note
         )
-    keys, read, source, unit = _reader(store, ticker, spec)
+    first = _reader(store, ticker, spec)
+    unit, sources = first.unit, [first]
+    for other in spec.get("also", "").splitlines():
+        found = _reader(store, ticker, {"calc" if "@" in other else "fact": other})
+        sources += [found] if _agrees(first, found, rule.unit) else []
+    keys = set[tuple[str, str]]().union(*(s.keys for s in sources))
+    used = [first.name]
     compare = _COMPARE.get(rule.comparator)
     target = next((key for key in sorted(keys) if key[0][:10] == period_end[:10]), None)
+
+    def read(end: str, kind: str) -> tuple[Reading, float] | str:
+        """The first source with a value for the quarter, and its scale to the rule's unit."""
+        reasons: list[str] = []
+        for source in (s for s in sources if (end, kind) in s.keys):
+            got = source.read(end, kind)
+            if not isinstance(got, str):
+                used.append(source.name)
+                scale = convert(1.0, source.unit, rule.unit) if source.unit else 1.0
+                return got, scale or 1.0
+            reasons.append(got)
+        return reasons[0] if reasons else "quarter_missing"
 
     def verdict(status: str, reason: str, seen: list[tuple[str, str, float, int]]) -> Verdict:
         return Verdict(
@@ -563,15 +680,14 @@ def judge(
             target[1] if target else None,
             seen[0][2] if seen else None,
             unit,
-            source,
+            "; ".join(dict.fromkeys(used)),
             note,
             tuple(seen),
         )
 
     if compare is None:
         return verdict("cannot_judge", f"unknown_comparator: {rule.comparator}", [])
-    factor = convert(1.0, unit, rule.unit) if unit is not None else 1.0
-    if factor is None:
+    if unit is not None and convert(1.0, unit, rule.unit) is None:
         return verdict("cannot_judge", f"unit_mismatch: rule {rule.unit}, value {unit}", [])
     unit = rule.unit  # every value below is converted to the rule's unit
     seen: list[tuple[str, str, float, int]] = []
@@ -588,7 +704,7 @@ def judge(
             if breaches == index:  # every quarter so far breaches: the missing one decides
                 return verdict("cannot_judge", f"quarter_{index + 1}_of_{periods}: {got}", seen)
             break
-        raw_value, fact_id, raw_half = got
+        (raw_value, fact_id, raw_half), factor = got
         assert cursor is not None
         value, half = raw_value * factor, raw_half * factor
         seen.append((cursor[0], cursor[1], value, fact_id))
