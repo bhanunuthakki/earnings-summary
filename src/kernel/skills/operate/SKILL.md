@@ -101,6 +101,17 @@ through the kernel gate, and you report what it wrote.
   replaces it.
 - Report: per name, `status`, and the book's largest factor loadings as written.
 
+## Restore carried source bytes
+
+`python -m kernel feeds bytes --db <db> [--ticker <T>] [--limit <N>]`
+
+- Writes: fetches again each carried document that has a URL and no bytes, one at a time, and
+  keeps the file only when it hashes to the stored `sha256`. Nothing else changes; a rerun
+  skips kept files.
+- Report: `candidates`, `stored`, `bytes`, and `failed` with a reason per document
+  (`sha_mismatch` with the fetched hash, `http_<code>`, `timeout`, `private_address`).
+  Say which documents the issuer replaced; do not loosen the hash rule.
+
 ## Model eval
 
 - Status: `python -m kernel eval status --db <db>`. Writes nothing. Report each verdict.

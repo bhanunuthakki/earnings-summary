@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from kernel import acquire, artifacts, calc, extract, facts
 from kernel.store import KernelStore
@@ -308,3 +310,75 @@ def test_capex_reported_only_as_software_payments_is_capital_expenditure() -> No
         ("2026-09-30", "us-gaap:PaymentsForSoftware"): -7.0,
         ("2025-09-30", "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment"): -9.0,
     }
+
+
+def _carried(store: KernelStore, ticker: str, body: bytes, url: str) -> int:
+    """A legacy-style row: hash and URL on record, bytes never kept."""
+    made = store.insert_one(
+        "documents",
+        {
+            "issuer_id": store.ensure_issuer(ticker),
+            "source": "ir_doc",
+            "kind": "legacy:ir_pdf",
+            "url": url,
+            "sha256": hashlib.sha256(body).hexdigest(),
+            "byte_size": 1,
+            "fetch_status": "ok",
+        },
+    )
+    store.commit()
+    return made
+
+
+def test_restore_bytes_keeps_only_a_file_that_hashes_to_the_stored_sha(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    good, replaced, down = b"the original file", b"the issuer swapped it", b"never served"
+    ids = {
+        "good": _carried(store, "AAA", good, "https://ir.example.com/good.pdf"),
+        "swapped": _carried(store, "AAA", good + b"!", "https://ir.example.com/swapped.pdf"),
+        "down": _carried(store, "BBB", down, "https://ir.example.com/down.pdf"),
+    }
+    served = {
+        "https://ir.example.com/good.pdf": good,
+        "https://ir.example.com/swapped.pdf": replaced,
+    }
+
+    def fetch(url: str) -> bytes:
+        if url not in served:
+            response = requests.Response()
+            response.status_code = 404
+            raise requests.HTTPError(response=response)
+        return served[url]
+
+    before = [dict(r) for r in store.conn.execute("SELECT * FROM documents ORDER BY id")]
+    done = acquire.restore_bytes(store, fetch=fetch)
+    assert (done["candidates"], done["stored"], done["bytes"]) == (3, 1, len(good))
+    reasons = {f["document_id"]: f for f in done["failed"]}
+    assert reasons[ids["swapped"]]["reason"] == "sha_mismatch"
+    assert reasons[ids["swapped"]]["fetched_sha256"] == hashlib.sha256(replaced).hexdigest()
+    assert reasons[ids["down"]]["reason"] == "http_404"
+    assert store.blob(hashlib.sha256(good).hexdigest()).read_bytes() == good
+    assert not store.blob(hashlib.sha256(replaced).hexdigest()).exists()
+    after = [dict(r) for r in store.conn.execute("SELECT * FROM documents ORDER BY id")]
+    changed = {a["id"]: {k for k in a if a[k] != b[k]} for a, b in zip(after, before, strict=True)}
+    assert changed == {
+        ids["good"]: {"bytes_status", "byte_size"},
+        ids["swapped"]: set(),
+        ids["down"]: set(),
+    }
+    again = acquire.restore_bytes(store, fetch=fetch)  # kept files are skipped
+    assert (again["candidates"], again["stored"]) == (2, 0)
+    store.close()
+
+
+def test_restore_bytes_refuses_non_http_and_private_addresses(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    _carried(store, "AAA", b"a", "http://127.0.0.1:7421/secret")
+    _carried(store, "AAA", b"b", "http://localhost/secret")
+    _carried(store, "AAA", b"c", "http://10.0.0.5/secret")
+    done = acquire.restore_bytes(store)  # the real fetcher refuses before any request is sent
+    assert done["stored"] == 0
+    assert [f["reason"] for f in done["failed"]] == ["private_address"] * 3
+    with pytest.raises(ValueError, match="not_http"):
+        acquire._fetch_public("file:///etc/passwd")  # pyright: ignore[reportPrivateUsage]
+    store.close()

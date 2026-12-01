@@ -915,6 +915,28 @@ class KernelStore:
             (artifact_id,),
         ).fetchone()
 
+    def documents_missing_bytes(
+        self, tickers: Sequence[str] | None = None, limit: int | None = None
+    ) -> list[sqlite3.Row]:
+        """Carried documents with a URL and a hash whose bytes were never kept."""
+        names = [t.upper() for t in tickers or []]
+        return self.conn.execute(
+            "SELECT d.id, i.ticker, d.url, d.sha256 FROM documents AS d "
+            "JOIN issuers AS i ON i.id = d.issuer_id "
+            "WHERE d.bytes_status = 'not_attempted' AND d.url LIKE 'http%' "
+            "AND d.sha256 IS NOT NULL "
+            f"AND (? = 0 OR i.ticker IN ({', '.join('?' for _ in names) or 'NULL'})) "  # nosec B608
+            "ORDER BY d.id LIMIT ?",
+            (len(names), *names, -1 if limit is None else limit),
+        ).fetchall()
+
+    def mark_bytes_kept(self, document_id: int, size: int) -> None:
+        """The only change to a carried document row: its bytes are now in the blob store."""
+        self.conn.execute(
+            "UPDATE documents SET bytes_status = 'copied', byte_size = ? WHERE id = ?",
+            (size, document_id),
+        )
+
     def blob_document(self, sha256: str) -> sqlite3.Row | None:
         """The first document whose stored bytes have this hash."""
         return self.conn.execute(
