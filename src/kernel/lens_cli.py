@@ -41,7 +41,7 @@ def register(commands: Any) -> None:
     answer.add_argument("action", choices=lenses.RESPONSES)
     answer.add_argument("note", nargs="?", help="refute: your reason")
     told = commands.add_parser("predictions", help="record predictions and judge due ones")
-    told.add_argument("verb", choices=["list", "add", "judge", "import"])
+    told.add_argument("verb", choices=["list", "add", "judge"])
     told.add_argument("--db", type=Path, required=True)
     told.add_argument("--ticker")
     told.add_argument("--body", help="add: the prediction")
@@ -52,16 +52,12 @@ def register(commands: Any) -> None:
     told.add_argument("--high", type=float)
     told.add_argument("--target", help="add: the quarter end the figure is for")
     told.add_argument("--no-llm", action="store_true", help="judge: figure predictions only")
-    told.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
     held = commands.add_parser("tenets", help="the owner's investing tenets")
-    held.add_argument(
-        "verb", choices=["list", "add", "approve", "reject", "revert", "distill", "import"]
-    )
+    held.add_argument("verb", choices=["list", "add", "approve", "reject", "revert", "distill"])
     held.add_argument("--db", type=Path, required=True)
     held.add_argument("--id", type=int)
     held.add_argument("--body", help="add: the tenet in your words")
     held.add_argument("--scope", help="add: tenet:<slug> or macro:<slug> to revise a belief")
-    held.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
     draft = commands.add_parser(
         "drafts", help="decision drafts to confirm, correct, dismiss; set a falsifier"
     )
@@ -75,7 +71,6 @@ def register(commands: Any) -> None:
             "correct",
             "dismiss",
             "expire",
-            "import",
             "falsifier",
         ],
     )
@@ -83,7 +78,6 @@ def register(commands: Any) -> None:
     draft.add_argument("--id", type=int, help="the draft, or parse: the journal note")
     draft.add_argument("--set", dest="changes", action="append", default=[], help="KEY=VALUE")
     draft.add_argument("--tracker", help="sync: tracker API base (default $PORTFOLIO_TRACKER_URL)")
-    draft.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
     draft.add_argument("--text", help="falsifier: what would prove the decision wrong")
     draft.add_argument("--drop", action="store_true", help="falsifier: remove it")
     trial = commands.add_parser("eval", help="the model-eval procedure over frozen cases")
@@ -232,8 +226,6 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
     if args.command == "respond":
         return lenses.respond(store, args.id, args.action, args.note), True
     if args.command == "predictions":
-        if args.verb == "import":
-            return predictions.import_legacy(store, args.legacy_db), True
         if args.verb == "add":
             figure = (
                 {k: getattr(args, k) for k in ("metric", "comparator", "low", "high", "target")}
@@ -256,8 +248,6 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         rows = [r for r in store.journal(issuer_id=issuer) if r["kind"] == predictions.KIND]
         return _rows(rows), True
     if args.command == "tenets":
-        if args.verb == "import":
-            return tenets.import_legacy(store, args.legacy_db), True
         if args.verb == "add":
             return {"id": tenets.add(store, args.body, args.scope)}, True
         if args.verb == "distill":
@@ -268,8 +258,6 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             return {"id": act[args.verb](store, args.id)}, True
         return {s: _rows(tenets.rows(store, s)) for s in ("current", "proposed")}, True
     if args.command == "drafts":
-        if args.verb == "import":
-            return drafts.import_legacy(store, args.legacy_db), True
         if args.verb == "sync":
             got = drafts.sync(store, args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL"), today)
             return got, got["status"] == "ok"

@@ -47,7 +47,6 @@ from kernel import (
     loop,
     portfolio,
     prebrief,
-    review,
     risk,
     risk_view,
     roster,
@@ -110,15 +109,6 @@ dl.kv dt { color: var(--muted); font-size: var(--fs-caption); }
 dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(--paper);
   padding: var(--sp-3); border-radius: var(--radius); max-height: 32rem; overflow: auto; }
-.rv-bar { position: sticky; top: 0; z-index: 5; background: var(--bg); padding: var(--sp-2) 0;
-  border-bottom: 1px solid var(--border); }
-.rv-row { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: var(--sp-1) var(--sp-3);
-  align-items: start; padding: var(--sp-2) 0; border-bottom: 1px solid var(--hairline); }
-.rv-row input[type=checkbox] { margin-top: 3px; }
-.rv-pick { display: flex; gap: var(--sp-1); }
-.rv-what p { margin: 2px 0 0; color: var(--fg-soft); overflow-wrap: anywhere; }
-.rv-head { display: flex; gap: var(--sp-2); align-items: baseline; flex-wrap: wrap; }
-.rv-only .rv-row:not([data-mark='']) { display: none; }
 .rt-act, .dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
   margin-top: var(--sp-2); }
 .rt-act input, .dcf-tools input { min-width: 0; max-width: 100%; }
@@ -142,10 +132,6 @@ tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
   overflow-wrap: anywhere; }
 li.anchor-li { list-style: none; }
 form.upload input[type=file] { max-width: 100%; }
-@media (max-width: 720px) {
-  .rv-row { grid-template-columns: auto minmax(0, 1fr); }
-  .rv-pick { grid-column: 2; }
-}
 @media (max-width: 720px) {
   main { padding: var(--sp-3); }
   form.add { grid-template-columns: 1fr 1fr; }
@@ -177,7 +163,7 @@ def _page(title: str, body: str, *, fluid: bool = False) -> str:
         f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
         f"{_LOCAL_CSS}</style></head><body><header class='top'>"
         "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/risk'>Risk</a><a href='/j'>Journal</a>"
-        "<a href='/a'>Ask history</a><a href='/review'>Review</a></header>"
+        "<a href='/a'>Ask history</a></header>"
         f"<main><div class='{cls}'>{body}</div></main>"
         f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
     )
@@ -585,7 +571,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
         + dropped_html
-        + _section(f"Decision drafts ({len(_waiting_drafts(store)[0])})", _drafts(store))
+        + _section(f"Decision drafts ({len(_waiting_drafts(store))})", _drafts(store))
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
@@ -1338,19 +1324,15 @@ def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
     )
 
 
-def _waiting_drafts(store: KernelStore) -> tuple[list[sqlite3.Row], int]:
-    """Waiting kernel drafts (owner notes; a detected trade is kept by ``drafts.sync``), and
-    how many drafts copied from legacy wait on ``/review`` instead."""
-    found = sorted(drafts.pending(store), key=lambda r: int(r["id"]))
-    return [r for r in found if r["legacy_ref"] is None], sum(
-        r["legacy_ref"] is not None for r in found
-    )
+def _waiting_drafts(store: KernelStore) -> list[sqlite3.Row]:
+    """Waiting drafts, oldest first (owner notes; a detected trade is kept by ``drafts.sync``)."""
+    return sorted(drafts.pending(store), key=lambda r: int(r["id"]))
 
 
 def _drafts(store: KernelStore) -> str:
     """Legacy decision-draft actions: confirm a note draft as a decision, correct it, or
     dismiss it. Only confirm and correct make a decision."""
-    found, legacy = _waiting_drafts(store)
+    found = _waiting_drafts(store)
     hidden = "<input type='hidden' name='next' value='/'>"
     rows: list[str] = []
     for first in found:
@@ -1399,16 +1381,7 @@ def _drafts(store: KernelStore) -> str:
             )
             + f"</div>{correct}</td></tr>"
         )
-    waiting = (
-        f"<p class='k-label'>{legacy} drafts copied from legacy wait on "
-        "<a href='/review'>Review</a>.</p>"
-        if legacy
-        else ""
-    )
-    shown = (
-        _table(["Ticker", "Call", "Draft"], rows) if rows else _empty("No decision draft waits.")
-    )
-    return shown + waiting
+    return _table(["Ticker", "Call", "Draft"], rows) if rows else _empty("No decision draft waits.")
 
 
 def _field(name: str, label: str, value: object) -> str:
@@ -1420,8 +1393,8 @@ def _field(name: str, label: str, value: object) -> str:
 
 
 def draft_action(store: KernelStore, draft_id: int, action: str, form: dict[str, str]) -> int:
-    """Confirm, correct or dismiss the waiting kernel draft ``draft_id``."""
-    row = next((r for r in _waiting_drafts(store)[0] if int(r["id"]) == draft_id), None)
+    """Confirm, correct or dismiss the waiting draft ``draft_id``."""
+    row = next((r for r in _waiting_drafts(store) if int(r["id"]) == draft_id), None)
     if row is None:
         raise ValueError(f"no draft awaiting confirmation with id {draft_id}")
     if action == "dismiss":
@@ -2279,9 +2252,8 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
     )
 
 
-# --- review: keep or discard legacy data before cutover (review.py) -------------------------
+# --- comment anchors: select text in a readout to comment on it ---------------------------
 
-# Saves a mark without a page load and keeps the counts current. Without it the form posts.
 _ANCHOR_JS = r"""
 (function () {
   var box = document.querySelector('[data-anchor-artifact]');
@@ -2325,200 +2297,6 @@ _ANCHOR_JS = r"""
   });
 })();
 """
-
-_REVIEW_JS = r"""
-(() => {
-  const form = document.getElementById('rv'), say = document.getElementById('rv-say');
-  if (!form || !window.fetch) return;
-  const boxes = () => form.querySelectorAll('.rv-row input[type=checkbox]:not(:disabled)');
-  const count = () => {
-    for (const out of document.querySelectorAll('[data-count]')) {
-      const scope = out.dataset.count ? `section[data-category='${out.dataset.count}'] ` : '';
-      const rows = [...document.querySelectorAll(scope + '.rv-row')];
-      out.textContent = `${rows.filter(r => r.dataset.mark).length} of ${rows.length} decided`;
-    }
-    const ready = document.querySelectorAll('.rv-row:not([data-mark=""]):not([data-locked])');
-    document.getElementById('rv-apply-n').textContent = ready.length;
-    document.getElementById('rv-apply').disabled = !ready.length;
-    const picked = [...boxes()].filter(b => b.checked).length;
-    document.getElementById('rv-sel').textContent = `${picked} selected`;
-  };
-  form.addEventListener('change', count);
-  form.addEventListener('submit', async (event) => {
-    const button = event.submitter;
-    if (!button) return;
-    event.preventDefault();
-    const body = new URLSearchParams();
-    body.set(button.name, button.value);
-    if (button.name === 'choice') {
-      for (const box of boxes()) if (box.checked) body.set(box.name, '1');
-    }
-    say.textContent = 'Saving...';
-    try {
-      const answer = await fetch(form.action, {method: 'POST', body, headers: {'X-Review': 'fetch'}});
-      if (!answer.ok) throw new Error(await answer.text());
-      const done = await answer.json();
-      for (const [key, choice] of Object.entries(done.marks)) {
-        const row = form.querySelector(`.rv-row[data-key="${CSS.escape(key)}"]`);
-        if (!row) continue;
-        row.dataset.mark = choice || '';
-        for (const pick of row.querySelectorAll('.rv-pick button')) {
-          const on = pick.value.endsWith('|' + choice);
-          pick.classList.toggle('is-on', on);
-          pick.setAttribute('aria-pressed', String(on));
-        }
-        row.querySelector('input[type=checkbox]').checked = false;
-      }
-      for (const all of form.querySelectorAll('[data-select-all]')) all.checked = false;
-      const n = Object.keys(done.marks).length, locked = done.locked.length;
-      say.textContent = `Saved ${n} mark${n === 1 ? '' : 's'}.` +
-        (locked ? ` ${locked} already applied, not changed.` : '');
-    } catch (error) {
-      say.textContent = 'Not saved: ' + error.message;
-    }
-    count();
-  });
-  for (const all of form.querySelectorAll('[data-select-all]')) {
-    all.addEventListener('change', () => {
-      const scope = `section[data-category='${all.dataset.selectAll}'] `;
-      for (const box of form.querySelectorAll(scope + '.rv-row input[type=checkbox]:not(:disabled)')) {
-        box.checked = all.checked;
-      }
-      count();
-    });
-  }
-  const only = document.getElementById('rv-only');
-  only.addEventListener('click', () => {
-    const on = document.getElementById('rv-list').classList.toggle('rv-only');
-    only.classList.toggle('is-on', on);
-    only.setAttribute('aria-pressed', String(on));
-  });
-  count();
-})();
-"""
-
-
-def _review_row(item: dict[str, Any]) -> str:
-    key, mark = str(item["key"]), str(item.get("mark") or "")
-    applied = bool(item.get("applied_at"))
-    labels = {"keep": "Confirm" if item["category"] == "drafts" else "Keep", "discard": "Discard"}
-    name = escape(str(item["title"]))
-    link = str(item.get("link") or "")
-    title = (
-        f"<a href='{escape(link)}'>{name}</a>"
-        if (link.startswith("/") and not link.startswith("//")) or link.startswith("https://")
-        else name
-    )
-    tags = cast(list[str], item.get("flags") or [])
-    flags = "".join(f"<span class='k-chip'>{escape(str(f))}</span>" for f in tags)
-    outcome = cast(dict[str, Any], item.get("outcome") or {})
-    if applied:
-        pick = (
-            f"<span class='k-pill k-pill-accent'>{escape(labels.get(mark, mark))}: applied</span>"
-        )
-    else:
-        pick = "".join(
-            f"<button class='k-chip k-chip-btn{' is-on' if mark == c else ''}' name='pick' "
-            f"value='{escape(key)}|{c}' aria-pressed='{str(mark == c).lower()}'>{labels[c]}</button>"
-            for c in review.CHOICES
-        )
-    note = (
-        f"<p class='k-label'>Apply failed: {escape(str(outcome['error']))}</p>"
-        if outcome.get("error")
-        else f"<p class='k-label'>{escape(str(outcome.get('done') or ''))}</p>"
-        if applied
-        else ""
-    )
-    return (
-        f"<div class='rv-row' data-key='{escape(key)}' data-mark='{escape(mark)}'"
-        f"{' data-locked' if applied else ''}><input type='checkbox' name='sel:{escape(key)}' "
-        f"value='1' aria-label='Select {name}'{' disabled' if applied else ''}>"
-        f"<div class='rv-what'><div class='rv-head'><strong class='mono'>{title}</strong>{flags}"
-        f"<span class='k-label mono'>{escape(str(item.get('date') or ''))}</span></div>"
-        f"<p>{escape(str(item.get('summary') or ''))}</p>{note}</div>"
-        f"<div class='rv-pick'>{pick}</div></div>"
-    )
-
-
-def review_page(store: KernelStore) -> str:
-    """Every item to keep or discard, by category, with one-click and batch marks."""
-    found = review.items(store)
-    if not found:
-        return _page(
-            "Review",
-            _mast("Keep or discard", "Review")
-            + _empty("Nothing to review yet. Run kernel review load --legacy-db <path> first."),
-        )
-    decided, total = review.progress(found)
-    ready = sum(1 for i in found if i.get("mark") and not i.get("applied_at"))
-    sections: list[str] = []
-    for category, (heading, keep, discard) in review.CATEGORIES.items():
-        rows = [i for i in found if i["category"] == category]
-        done, count = review.progress(rows)
-        select = (
-            f"<label class='k-label'><input type='checkbox' data-select-all='{category}'> "
-            "Select all</label>"
-            if rows
-            else ""
-        )
-        sections.append(
-            f"<section data-category='{category}'><div class='rv-head'>"
-            f"<h2 class='k-section-title'>{escape(heading)}</h2>"
-            f"<span class='k-label' data-count='{category}'>{done} of {count} decided</span>"
-            f"{select}</div><p class='k-label'>{escape(keep)} {escape(discard)}</p>"
-            + ("".join(_review_row(i) for i in rows) or _empty("Nothing here."))
-            + "</section>"
-        )
-    bar = (
-        "<div class='rv-bar k-toolbar'><span class='k-label' id='rv-sel'>0 selected</span>"
-        + "".join(
-            f"<button class='k-btn k-btn-quiet k-btn-sm' name='choice' value='{v}'>{label}</button>"
-            for v, label in (
-                ("keep", "Keep selected"),
-                ("discard", "Discard selected"),
-                ("clear", "Clear selected"),
-            )
-        )
-        + "<button type='button' class='k-chip k-chip-btn' id='rv-only' aria-pressed='false'>"
-        "Undecided only</button><span class='k-label' role='status' aria-live='polite' "
-        "id='rv-say'></span></div>"
-    )
-    apply = (
-        # An in-page confirm step: browser dialogs are not shown in every browser.
-        "<form method='post' action='/review/apply' onsubmit=\"if (this.dataset.armed) return "
-        "true; this.dataset.armed = '1'; this.querySelector('.rv-arm').hidden = false; return "
-        "false;\"><button class='k-btn k-btn-primary' "
-        f"id='rv-apply'{'' if ready else ' disabled'}>Apply <span id='rv-apply-n'>{ready}</span>"
-        " marked</button> <span class='rv-arm k-label' role='alert' hidden>An applied item "
-        "cannot change. Press Apply again to confirm. <button type='button' class='k-chip "
-        "k-chip-btn' onclick=\"delete this.form.dataset.armed; this.parentElement.hidden = "
-        'true;">Cancel</button></span></form>'
-    )
-    return _page(
-        "Review",
-        _mast("Keep or discard", "Review")
-        + f"<div class='rv-head'><span class='k-label' data-count=''>{decided} of {total} "
-        "decided</span></div><p>Mark each item. A mark saves at once, and you can change it "
-        "until you press Apply. Apply runs the marked items only; unmarked items stay open.</p>"
-        + apply
-        + f"<form id='rv' method='post' action='/review/mark'>{bar}<div id='rv-list'>"
-        + "".join(sections)
-        + f"</div></form><script>{_REVIEW_JS}</script>",
-    )
-
-
-def review_mark(store: KernelStore, form: dict[str, str]) -> dict[str, Any]:
-    """One row's pick (``pick=<key>|<choice>``) or a batch (``choice`` and ``sel:<key>``)."""
-    if "pick" in form:
-        key, _, choice = form["pick"].rpartition("|")
-        keys = [key]
-    else:
-        choice = form.get("choice", "")
-        keys = [k[4:] for k in form if k.startswith("sel:")]
-        if not keys:
-            raise ValueError("select at least one item")
-    return review.mark(store, keys, None if choice == "clear" else choice)
-
 
 # --- server ----------------------------------------------------------------------------------
 
@@ -2682,8 +2460,6 @@ def make_handler(
                 self._with_store(lambda s: artifact_page(s, int(parts[1])))
             elif path == "/j":
                 self._with_store(journal_page)
-            elif path == "/review":
-                self._with_store(review_page)
             elif path == "/p":
                 self._with_store(portfolio_page)
             elif path == "/risk":
@@ -2760,16 +2536,7 @@ def make_handler(
             path = urlsplit(self.path).path.strip("/").split("/")
             store = KernelStore.open(db)
             try:
-                if path == ["review", "mark"]:
-                    done = review_mark(store, form)
-                    if self.headers.get("X-Review") == "fetch":
-                        self._send(HTTPStatus.OK, json.dumps(done).encode(), "application/json")
-                        return
-                    back = "/review"
-                elif path == ["review", "apply"]:
-                    review.apply(store)
-                    back = "/review"
-                elif path == ["comment"]:
+                if path == ["comment"]:
                     given = form.get("artifact_id", "")
                     made_on = store.artifact_by_id(int(given)) if given.isdigit() else None
                     if made_on is None:

@@ -1,8 +1,8 @@
 """``lifecycle.sync``: open and close position entries as the book changes (legacy
 ``position_lifecycle.sync_position_lifecycle``, morning stage 0c; a daily duty of the loop).
 
-A position entry is a journal row of kind ``position``, in the shape ``journal.import_legacy``
-gives the copied legacy ``position_entries``: the body is the thesis excerpt at entry and the
+A position entry is a journal row of kind ``position``, in the shape of the legacy
+``position_entries`` copied at K8: the body is the thesis excerpt at entry and the
 detail holds ``entry_date``, ``entry_price``, ``entry_conviction``, ``entry_conditions``,
 ``exit_date``, ``exit_price``, ``outcome_vs_thesis`` and ``source``. Its natural key is the
 ticker and entry date (``detail.key``).

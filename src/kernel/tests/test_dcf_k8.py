@@ -1,18 +1,17 @@
-"""K8 DCF remainder: the ONON engine, carried-over legacy runs, the one-time import, live
-sheet formulas, the Google Sheets round trip, the full refresh and the assumption pass.
+"""K8 DCF remainder: the ONON engine, carried-over legacy runs, live sheet formulas, the
+Google Sheets round trip, the full refresh and the assumption pass.
 Synthetic inputs only; the legacy parity values were computed from legacy ``onon_model``."""
 
 from __future__ import annotations
 
 import json
-import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kernel import dcf, dcf_assume, dcf_legacy, dcf_sheets, legacy, llm
+from kernel import dcf, dcf_assume, dcf_sheets, llm
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF, ONON
 from kernel.tests.test_k7 import seedable, series_row
@@ -68,50 +67,6 @@ def test_a_carried_legacy_value_has_no_model(store: KernelStore) -> None:
     store.commit()
     with pytest.raises(dcf.DcfError, match="dcf new"):
         dcf.edit(store, "ACME", {"value_per_share": "60"}, on="2026-11-29")
-
-
-def _legacy_db(path: Path) -> sqlite3.Connection:
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        "CREATE TABLE dcf_runs (id INTEGER PRIMARY KEY, ticker TEXT, engine_version TEXT,"
-        " npv_per_share REAL, valuation_date TEXT, assumption_snapshot_json TEXT, is_latest INT);"
-        "CREATE TABLE dcf_run_inputs (dcf_run_id INT, role TEXT, detail_json TEXT);"
-    )
-    onon = {("price_usd" if k == "price" else k): v for k, v in ONON.items()}
-    scenarios = {"bull": {"fair_value_per_share_usd": 70.0}}
-    rows: list[tuple[int, str, str, float, dict[str, Any]]] = [
-        (1, "ONX", "onon_economic_fcff_v1", 27.005111054101636, {"effective_model_inputs": onon}),
-        (2, "NOWB", "redesign_fcff_v1", 50.0, {"cash_M": 1.0, "scenarios": scenarios}),
-        (3, "OLD", "legacy_pre_0211", 10.0, {}),
-        (4, "ACME", "redesign_fcff_v1", 20.0, {}),
-    ]
-    conn.executemany(
-        "INSERT INTO dcf_runs VALUES (?, ?, ?, ?, '2026-11-01', ?, 1)",
-        [(i, t, v, n, json.dumps(s)) for i, t, v, n, s in rows],
-    )
-    conn.execute("INSERT INTO dcf_run_inputs VALUES (2, 'market_price', '{\"price\": 45.0}')")
-    conn.commit()
-    conn.close()
-    return legacy.open_legacy_read_only(path)
-
-
-def test_import_all_rebuilds_or_carries_each_latest_run(store: KernelStore, tmp_path: Path) -> None:
-    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
-    store.commit()
-    report = dcf_legacy.import_all(store, _legacy_db(tmp_path / "l.db"), None, on="2026-11-29")
-    status = {line["ticker"]: line["status"] for line in report}
-    assert status == {
-        "ACME": "skipped",  # a kernel run exists
-        "NOWB": "legacy_value",  # no workbook to rebuild from
-        "OLD": "skipped",
-        "ONX": "onon_economic_fcff",
-    }
-    carried = dcf.latest(store, "NOWB")
-    assert carried is not None and carried["value"] == 50.0
-    detail = json.loads(carried["detail_json"])
-    assert detail["source"]["kind"] == "legacy_value_carried" and detail["inputs"]["price"] == 45.0
-    again = dcf_legacy.import_all(store, _legacy_db(tmp_path / "m.db"), None, on="2026-11-30")
-    assert {line["status"] for line in again} == {"skipped"}  # once only
 
 
 class _Request:

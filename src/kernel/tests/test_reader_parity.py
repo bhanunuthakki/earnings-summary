@@ -387,15 +387,15 @@ def test_new_decision_drafts_confirm_correct_and_dismiss_from_today(
     store.close()
     with _serve(db, tmp_path) as base:
         today = _page(base + "/")
-        assert "Decision drafts (3)" in today and "$150" in today
-        assert "1 drafts copied from legacy wait on" in today
+        assert "Decision drafts (4)" in today and "$150" in today
+        assert "Old legacy draft" in today  # a carried draft waits on Today like any other
         assert "Press Dismiss again to confirm" in today
         assert _call(f"{base}/draft/{first}/confirm", b"next=/", base)[0] == 303
         fix = b"ticker=acme&action=trim&amount_usd=%24200&amount_pct=&rationale=Too+big"
         assert _call(f"{base}/draft/{note}/correct", fix, base)[0] == 303
         assert _call(f"{base}/draft/{stale}/correct", b"amount_usd=lots", base)[0] == 400
         assert _call(f"{base}/draft/{stale}/dismiss", b"next=/", base)[0] == 303
-        assert _call(f"{base}/draft/{legacy}/confirm", b"next=/", base)[0] == 400  # on /review
+        assert _call(f"{base}/draft/{legacy}/dismiss", b"next=/", base)[0] == 303
         assert "Decision drafts (0)" in _page(base + "/")
     store = KernelStore.open(db)
     made = {
@@ -412,7 +412,7 @@ def test_new_decision_drafts_confirm_correct_and_dismiss_from_today(
     }
     assert states[first] == ("superseded", "confirmed")
     assert states[note] == ("superseded", "corrected")
-    assert states[stale] == ("archived", "dismissed") and states[legacy][1] == drafts.WAITING
+    assert states[stale] == ("archived", "dismissed") == states[legacy]
     store.close()
 
 

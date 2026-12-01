@@ -3,8 +3,8 @@ rem Shared by the kernel wrappers: `call kernel_env.bat HOME_ARG` sets CLONE, KH
 rem and PYTHONPATH, and changes to CLONE. Exit 2 (nothing set) when a path is wrong.
 rem CLONE   the kernel checkout (three levels up). Code, thesis files and the venv come from it.
 rem KHOME   the data folder: HOME_ARG when it is a folder. HOME_ARG empty: %COUNTERREAD_HOME%.
-rem         HOME_ARG an existing file (the shadow task passes the legacy DB path there): this
-rem         checkout's data\, as the shadow loop always used. Any other value is refused, so a
+rem         HOME_ARG an existing file (an older task passed a database path there): this
+rem         checkout's data\ (development). Any other value is refused, so a
 rem         task whose home did not expand never writes a database in the wrong place.
 rem PY      %COUNTERREAD_PYTHON% when set, else CLONE\.venv\Scripts\python.exe (install it from
 rem         src\kernel\requirements.lock). The kernel never uses the legacy runtime's venv.

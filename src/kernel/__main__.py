@@ -2,10 +2,9 @@
 
 Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
-``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``carry``, ``backup``,
+``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``backup``,
 ``restore``, ``drill``, ``offsite``, ``decrypt``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
-``predictions``, ``tenets``, ``drafts``, ``eval``; from ``review``: ``review``; and from
-``chain``: ``chain``.
+``predictions``, ``tenets``, ``drafts``, ``eval``; and from ``chain``: ``chain``.
 """
 
 from __future__ import annotations
@@ -30,7 +29,6 @@ from kernel import (
     commitments,
     dcf,
     dcf_assume,
-    dcf_legacy,
     dcf_sheets,
     etf,
     extract,
@@ -40,7 +38,6 @@ from kernel import (
     insiders,
     ir_docs,
     journal,
-    legacy,
     lens_cli,
     llm,
     loop,
@@ -51,7 +48,6 @@ from kernel import (
     prebrief,
     protect,
     research,
-    review,
     risk,
     roster,
     sweep,
@@ -186,8 +182,6 @@ def _command(argv: list[str] | None) -> int:
     marks.add_argument("--exit-reason")
     marks.add_argument("--lessons")
     marks.add_argument("--outcome", choices=journal.OUTCOMES, help="outcome against the thesis")
-    copy = verbs.add_parser("import", help="one-time copy of legacy owner rows (read-only)")
-    copy.add_argument("--legacy-db", type=Path, required=True)
     lists = commands.add_parser("roster", help="portfolio (from the tracker) and owner lists")
     lists.add_argument("--db", type=Path, required=True)
     roster_verbs = lists.add_subparsers(dest="verb", required=True)
@@ -221,9 +215,7 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="re-issue the latest readout and brief with the line (gated)",
     )
-    model = commands.add_parser(
-        "dcf", help="dated DCF runs: show, new, edit, refresh, sheets, legacy"
-    )
+    model = commands.add_parser("dcf", help="dated DCF runs: show, new, edit, refresh, sheets")
     model.add_argument(
         "verb",
         choices=[
@@ -234,8 +226,6 @@ def _command(argv: list[str] | None) -> int:
             "rebuild",
             "export",
             "import",
-            "legacy",
-            "import-all",
             "push",
             "pull",
             "assume",
@@ -246,7 +236,7 @@ def _command(argv: list[str] | None) -> int:
     )
     model.add_argument("--note", help="shared: why the shared assumptions changed")
     model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
-    model.add_argument("--ticker", default="", help="the issuer (all verbs but import-all)")
+    model.add_argument("--ticker", default="", help="the issuer (the per-issuer verbs)")
     model.add_argument("--share-with", help="push: the owner's Google account for a new Sheet")
     model.add_argument(
         "--overwrite", action="store_true", help="push: replace edits made in the Sheet"
@@ -262,17 +252,6 @@ def _command(argv: list[str] | None) -> int:
     )
     model.add_argument(
         "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
-    )
-    model.add_argument("--legacy-db", type=Path, help="legacy: database, read-only")
-    model.add_argument("--run-id", type=int, help="legacy: the dcf_runs id")
-    model.add_argument(
-        "--workbook", type=Path, help="legacy: the run's FCFF workbook; import-all: their folder"
-    )
-    model.add_argument(
-        "--workbook-dir", type=Path, action="append", default=[], help="import-all: more folders"
-    )
-    model.add_argument(
-        "--assumptions", type=Path, action="append", default=[], help="import-all: owner JSONs"
     )
     model.add_argument("--as-of", default=None, help="the run date, YYYY-MM-DD (default today)")
     book = commands.add_parser("portfolio", help="book weights and posture (never market values)")
@@ -319,10 +298,9 @@ def _command(argv: list[str] | None) -> int:
     heard.add_argument("--ticker", required=True)
     heard.add_argument("--quarters", type=int, default=8)
     said = commands.add_parser("commitments", help="management claims: list or extract")
-    said.add_argument("verb", choices=["list", "extract", "import"])
+    said.add_argument("verb", choices=["list", "extract"])
     said.add_argument("--db", type=Path, required=True)
     said.add_argument("--ticker", help="list and extract: the issuer")
-    said.add_argument("--legacy-db", type=Path, help="import: legacy database, read-only")
     said.add_argument("--period", help="extract: the quarter whose sources made the claims")
     brief = commands.add_parser("prebrief", help="write pre-earnings briefs that are due (gated)")
     brief.add_argument("--db", type=Path, required=True)
@@ -400,15 +378,6 @@ def _command(argv: list[str] | None) -> int:
     feed.add_argument("--factor", help="factor: the taxonomy label the owner sets")
     feed.add_argument("--loading", type=float, help="factor: the owner's loading, 0 to 1")
     feed.add_argument("--note", help="factor: the owner's reason")
-    move_in = commands.add_parser("carry", help="one-time cutover copy from legacy (read-only)")
-    move_in.add_argument(
-        "what", choices=["kpis", "ask", "comments", "series", "sweep", "overrides", "dcf-shared"]
-    )
-    move_in.add_argument("--db", type=Path, required=True)
-    move_in.add_argument("--legacy-db", type=Path, required=True, help="read-only")
-    move_in.add_argument("--comments-dir", type=Path, help="comments: data/report_comments")
-    move_in.add_argument("--ticker", action="append", help="kpis: default the portfolio")
-    move_in.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     report = commands.add_parser("coverage", help="sources and readouts per portfolio issuer")
     report.add_argument("--db", type=Path, required=True)
     report.add_argument("--since", required=True)
@@ -441,13 +410,10 @@ def _command(argv: list[str] | None) -> int:
     check.add_argument("--backups", type=Path, help="also fail on a stale backup or drill here")
     check.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     lens_cli.register(commands)
-    review.register(commands)
     chain.register(commands)
     args = parser.parse_args(argv)
     if args.command in lens_cli.COMMANDS:
         return lens_cli.run(args)
-    if args.command == "review":
-        return review.run(args)
     if args.command == "chain":
         return chain.run(args)
 
@@ -533,10 +499,10 @@ def _command(argv: list[str] | None) -> int:
         print(json.dumps(result, indent=2, default=str))
         return 0 if result["status"] in {"ok", "skipped"} else 1
 
-    if args.command in {"feeds", "carry"}:
+    if args.command == "feeds":
         store = KernelStore.open(args.db)
         try:
-            done = _feeds(store, args) if args.command == "feeds" else _carry(store, args)
+            done = _feeds(store, args)
         except ValueError as error:
             print(f"kernel: refused: {error}", file=sys.stderr)
             return 4
@@ -599,8 +565,6 @@ def _command(argv: list[str] | None) -> int:
                     outcome=args.outcome,
                 )  # fmt: skip
                 print(json.dumps({"id": graded}))
-            elif args.verb == "import":
-                print(json.dumps(journal.import_legacy(store, args.legacy_db), indent=2))
             else:
                 issuer = store.issuer_id(args.ticker) if args.ticker else None
                 rows = store.journal(issuer_id=issuer, status=args.status)
@@ -653,9 +617,6 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "commitments":
         store = KernelStore.open(args.db)
         try:
-            if args.verb == "import":
-                print(json.dumps(commitments.import_legacy(store, args.legacy_db), indent=2))
-                return 0
             if not args.ticker:
                 print("kernel: refused: --ticker is required", file=sys.stderr)
                 return 4
@@ -1065,26 +1026,6 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
     return out
 
 
-def _carry(store: KernelStore, args: argparse.Namespace) -> object:
-    """The one-time cutover copies; each is safe to run again."""
-    if args.what == "kpis":
-        names = args.ticker or store.portfolio_tickers()
-        return legacy.copy_kpis(store, args.legacy_db, names, args.root)
-    if args.what == "ask":
-        return legacy.copy_ask(store, args.legacy_db)
-    if args.what == "series":
-        return legacy.copy_series(store, args.legacy_db)
-    if args.what == "sweep":
-        return legacy.copy_sweep(store, args.legacy_db)
-    if args.what == "overrides":
-        return legacy.copy_fact_overrides(store, args.legacy_db)
-    if args.what == "dcf-shared":
-        return legacy.copy_dcf_shared(store, args.legacy_db)
-    if args.comments_dir is None:
-        raise ValueError("comments needs --comments-dir")
-    return legacy.copy_comments(store, args.comments_dir, args.legacy_db)
-
-
 def _day(text: str | None) -> dt.date:
     return dt.date.fromisoformat(text) if text else dt.date.today()
 
@@ -1173,14 +1114,6 @@ def _valuation_command(args: argparse.Namespace) -> int:
             return 0
         day = _day(args.as_of).isoformat()
         ticker = args.ticker.upper()
-        if args.verb == "import-all":
-            legacy_db = legacy.open_legacy_read_only(args.legacy_db)
-            folders = [p for p in (args.workbook, *args.workbook_dir) if p]
-            report = dcf_legacy.import_all(
-                store, legacy_db, folders, on=day, assumptions=args.assumptions
-            )
-            print(json.dumps(report, indent=2))
-            return 0
         if args.verb == "shared":
             if args.changes:
                 store.begin()
@@ -1228,13 +1161,6 @@ def _valuation_command(args: argparse.Namespace) -> int:
             if args.path is not None:
                 args.path.write_text(shown, encoding="utf-8")
             print(shown)
-            return 0
-        if args.verb == "legacy":
-            run = legacy.legacy_dcf_run(legacy.open_legacy_read_only(args.legacy_db), args.run_id)
-            if run is None:
-                print(f"kernel: no legacy run {args.run_id}", file=sys.stderr)
-                return 1
-            print(json.dumps(dcf_legacy.parity(store, run, args.workbook, on=day), indent=2))
             return 0
         if args.verb in {"new", "edit", "rebuild"}:
             changes = dict(c.split("=", 1) for c in args.changes)

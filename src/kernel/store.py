@@ -1028,7 +1028,7 @@ class KernelStore:
             )
         ]
 
-    # --- settings: owner state by key (review.py keeps its items under ``review:``) ---------
+    # --- settings: owner state by key (the shared DCF set keeps its versions here) ------------
 
     def settings(self, prefix: str) -> list[sqlite3.Row]:
         """Every setting whose key starts with ``prefix``, by key."""
