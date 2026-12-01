@@ -1,0 +1,413 @@
+"""Unit tests for Google Finance Beta (files.quartr.com) kernel IR discovery and sync."""
+
+from __future__ import annotations
+
+import json
+import socket
+import urllib.request
+from pathlib import Path
+from typing import Any, ClassVar
+
+import pytest
+
+from kernel import __main__ as kernel_cli
+from kernel import acquire, ir_docs, transcripts
+from kernel.store import KernelStore
+
+
+def _minimal_pdf(text: str) -> bytes:
+    """Valid minimal single-page PDF that pypdf extracts ``text`` from."""
+    escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+    stream = f"BT /F1 12 Tf 72 720 Td ({escaped}) Tj ET".encode("latin-1")
+    parts: list[bytes] = [b"%PDF-1.4\n"]
+    offsets: list[int] = [0]
+
+    def add(obj: bytes) -> None:
+        offsets.append(sum(len(p) for p in parts))
+        parts.append(obj)
+
+    add(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    add(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+    add(
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
+    )
+    add(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    add(
+        f"5 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
+        + stream
+        + b"\nendstream\nendobj\n"
+    )
+    xref_pos = sum(len(p) for p in parts)
+    parts.append(f"xref\n0 {len(offsets)}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        parts.append(f"{off:010d} 00000 n \n".encode("ascii"))
+    parts.append(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode(
+            "ascii"
+        )
+    )
+    return b"".join(parts)
+
+
+def _mock_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
+    def _fake_getaddrinfo(
+        host: str, port: int, *_args: object, **_kwargs: object
+    ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        if host in {"files.quartr.com", "www.google.com", "example.com"}:
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", int(port)))]
+        if host == "private.internal":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("10.0.0.5", int(port)))]
+        raise socket.gaierror("unknown host")
+
+    monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
+
+
+def test_earnings_url_resolves_verified_exchanges_and_never_guesses() -> None:
+    assert (
+        ir_docs.earnings_url("AMZN")
+        == "https://www.google.com/finance/beta/quote/AMZN:NASDAQ?tab=earnings"
+    )
+    assert (
+        ir_docs.earnings_url("UBER")
+        == "https://www.google.com/finance/beta/quote/UBER:NYSE?tab=earnings"
+    )
+    assert (
+        ir_docs.earnings_url("BRK-B", exchange="nyse")
+        == "https://www.google.com/finance/beta/quote/BRK.B:NYSE?tab=earnings"
+    )
+    assert ir_docs.earnings_url("NTDOY") is None
+    assert ir_docs.earnings_url("LVMUY") is None
+    assert ir_docs.earnings_url("1548.HK") is None
+    assert ir_docs.earnings_url("ACME") is None
+    assert ir_docs.earnings_url("NTDOY", exchange="OTCMKTS") is None
+
+
+@pytest.mark.parametrize(
+    ("year", "quarter", "fye_month", "expected"),
+    [
+        (2026, 1, 12, "2026-03-31"),
+        (2026, 3, 12, "2026-09-30"),
+        (2026, 4, 12, "2026-12-31"),
+        (2027, 1, 1, "2026-04-30"),
+        (2027, 2, 1, "2026-07-31"),
+        (2027, 3, 1, "2026-10-31"),
+        (2027, 4, 1, "2027-01-31"),
+    ],
+)
+def test_quarter_period_end_inverts_fiscal_quarter(
+    year: int, quarter: int, fye_month: int, expected: str
+) -> None:
+    period_end = ir_docs.quarter_period_end(year, quarter, fye_month)
+    assert period_end == expected
+    assert transcripts.fiscal_quarter(period_end, fye_month) == (year, quarter)
+
+
+def test_discover_filters_quartr_pdfs_and_classifies_slides_and_releases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch)
+    gf_url = "https://www.google.com/finance/beta/quote/META:NASDAQ?tab=earnings"
+    rows = [
+        ir_docs.QuarterRow(
+            quarter_label="Q3 2026",
+            links=(
+                ir_docs.QuarterLink(
+                    label="account_balanceQuarterly Report (10-Q)",
+                    href="https://files.quartr.com/reports/10q-2026-10-22.pdf?ref=R29vZ2xl",
+                ),
+                ir_docs.QuarterLink(
+                    label="monitoringEarnings Release (8-K)",
+                    href="https://files.quartr.com/reports/pr-2026-10-21.pdf?ref=R29vZ2xl",
+                ),
+                ir_docs.QuarterLink(
+                    label="slide_libraryPresentation Slides",
+                    href="https://files.quartr.com/conference-calls/slides-2026-10-21.pdf?ref=R29vZ2xl",
+                ),
+                ir_docs.QuarterLink(
+                    label="slide_libraryPresentation Slides",
+                    href="https://files.quartr.com/conference-calls/slides-2026-10-21.pdf?ref=R29vZ2xl",
+                ),
+                ir_docs.QuarterLink(
+                    label="External blog",
+                    href="https://example.com/not-quartr.pdf",
+                ),
+                ir_docs.QuarterLink(
+                    label="Loopback blocked",
+                    href="http://127.0.0.1/files.quartr.com/bad.pdf",
+                ),
+                ir_docs.QuarterLink(
+                    label="Non-PDF Quartr link",
+                    href="https://files.quartr.com/conference-calls/audio.mp3",
+                ),
+            ),
+        ),
+        ir_docs.QuarterRow(
+            quarter_label="Q2 2026",
+            links=(
+                ir_docs.QuarterLink(
+                    label="slide_libraryPresentation Slides",
+                    href="https://files.quartr.com/conference-calls/slides-2026-07-29.pdf?ref=R29vZ2xl",
+                ),
+            ),
+        ),
+    ]
+
+    found = ir_docs.discover(earnings_url=gf_url, fetch_rows=lambda _u, _t: rows)
+    assert found.ok is True
+    assert len(found.candidates) == 3
+    by_url = {c.url: c for c in found.candidates}
+    pr = by_url["https://files.quartr.com/reports/pr-2026-10-21.pdf?ref=R29vZ2xl"]
+    assert (pr.kind, pr.year, pr.quarter, pr.label) == (
+        "ir_press_release",
+        2026,
+        3,
+        "Q3 2026 Earnings Release (8-K)",
+    )
+    slides = by_url["https://files.quartr.com/conference-calls/slides-2026-10-21.pdf?ref=R29vZ2xl"]
+    assert (slides.kind, slides.year, slides.quarter) == ("ir_presentation", 2026, 3)
+    assert "https://files.quartr.com/reports/10q-2026-10-22.pdf?ref=R29vZ2xl" not in by_url
+    assert "https://example.com/not-quartr.pdf" not in by_url
+
+    with_filings = ir_docs.discover(
+        earnings_url=gf_url, include_filings=True, fetch_rows=lambda _u, _t: rows
+    )
+    assert len(with_filings.candidates) == 4
+
+
+def test_discover_failure_returns_unhealthy_discovery() -> None:
+    def _boom(_u: str, _t: int) -> list[ir_docs.QuarterRow]:
+        raise RuntimeError("browser timeout")
+
+    found = ir_docs.discover(
+        earnings_url="https://www.google.com/finance/beta/quote/META:NASDAQ?tab=earnings",
+        fetch_rows=_boom,
+    )
+    assert found.ok is False
+    assert found.candidates == ()
+    assert found.failure_reason == "google_finance_error:RuntimeError"
+
+
+def test_pinned_playwright_routing_allows_only_prefixed_public_post_and_blocks_ws(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _mock_public_dns(monkeypatch)
+
+    class _FakeResp:
+        status = 200
+        headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json"}
+
+        def __enter__(self) -> _FakeResp:
+            return self
+
+        def __exit__(self, *_args: object) -> None:
+            return None
+
+        def read(self, _limit: int) -> bytes:
+            return b"[]"
+
+    class _FakeOpener:
+        def __init__(self) -> None:
+            self.requests: list[urllib.request.Request] = []
+
+        def open(self, req: urllib.request.Request, **_kw: object) -> _FakeResp:
+            self.requests.append(req)
+            return _FakeResp()
+
+    class _FakeReq:
+        def __init__(self, url: str, method: str, body: bytes | None = None) -> None:
+            self.url = url
+            self.method = method
+            self.headers = {
+                "Accept": "*/*",
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Cookie": "secret=1",
+                "Authorization": "Bearer secret",
+            }
+            self.post_data_buffer = body
+
+    class _FakeRoute:
+        def __init__(self, request: _FakeReq) -> None:
+            self.request = request
+            self.aborted = False
+            self.fulfilled: dict[str, Any] | None = None
+
+        def abort(self, _reason: str) -> None:
+            self.aborted = True
+
+        def fulfill(self, **kwargs: Any) -> None:
+            self.fulfilled = kwargs
+
+    class _FakeWs:
+        def __init__(self) -> None:
+            self.closed: tuple[int, str] | None = None
+
+        def close(self, *, code: int, reason: str) -> None:
+            self.closed = (code, reason)
+
+    class _FakeContext:
+        def __init__(self) -> None:
+            self.handler: Any = None
+            self.ws_handler: Any = None
+
+        def route(self, _pattern: str, handler: Any) -> None:
+            self.handler = handler
+
+        def route_web_socket(self, _pattern: str, handler: Any) -> None:
+            self.ws_handler = handler
+
+    opener = _FakeOpener()
+    monkeypatch.setattr(ir_docs, "build_public_opener", lambda: opener)
+    ctx = _FakeContext()
+    ir_docs.install_public_only_routing(
+        ctx,
+        timeout_s=5.0,
+        allow_post_prefixes=(ir_docs.GOOGLE_FINANCE_POST_PREFIX,),
+    )
+
+    allowed_post = _FakeRoute(
+        _FakeReq(
+            "https://www.google.com/finance/beta/_/FinHubUi/data/batchexecute",
+            "POST",
+            b"f.req=[]",
+        )
+    )
+    blocked_post = _FakeRoute(_FakeReq("https://example.com/api", "POST", b"{}"))
+    blocked_private = _FakeRoute(_FakeReq("http://private.internal/secret", "GET"))
+    blocked_loopback = _FakeRoute(_FakeReq("http://127.0.0.1:7421/", "GET"))
+
+    for route in (allowed_post, blocked_post, blocked_private, blocked_loopback):
+        ctx.handler(route)
+
+    assert allowed_post.aborted is False and allowed_post.fulfilled is not None
+    assert blocked_post.aborted is True
+    assert blocked_private.aborted is True
+    assert blocked_loopback.aborted is True
+    assert len(opener.requests) == 1
+    assert opener.requests[0].data == b"f.req=[]"
+    assert "Cookie" not in opener.requests[0].headers
+    assert "Authorization" not in opener.requests[0].headers
+
+    ws = _FakeWs()
+    ctx.ws_handler(ws)
+    assert ws.closed == (1008, "blocked")
+
+
+def test_sync_stores_presentations_fills_missing_releases_and_is_idempotent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _mock_public_dns(monkeypatch)
+    store = KernelStore.create(tmp_path / "k.db")
+    try:
+        store.begin()
+        acquire.store_bytes(
+            store,
+            ticker="META",
+            source="sec_edgar",
+            kind=acquire.EARNINGS_KIND,
+            url="https://www.sec.gov/meta-q3-2026-ex99.htm",
+            content=b"<html><p>Meta Q3 2026 results.</p></html>",
+            period_end="2026-09-30",
+        )
+        store.commit()
+
+        q3_slides = "https://files.quartr.com/conference-calls/meta-q3-2026-slides.pdf"
+        q3_pr = "https://files.quartr.com/reports/meta-q3-2026-release.pdf"
+        q2_pr = "https://files.quartr.com/reports/meta-q2-2026-release.pdf"
+        old_slides = "https://files.quartr.com/conference-calls/meta-q4-2024-slides.pdf"
+        rows = [
+            ir_docs.QuarterRow(
+                quarter_label="Q3 2026",
+                links=(
+                    ir_docs.QuarterLink("slide_libraryPresentation Slides", q3_slides),
+                    ir_docs.QuarterLink("monitoringEarnings Release (8-K)", q3_pr),
+                ),
+            ),
+            ir_docs.QuarterRow(
+                quarter_label="Q2 2026",
+                links=(ir_docs.QuarterLink("monitoringEarnings Release (8-K)", q2_pr),),
+            ),
+            ir_docs.QuarterRow(
+                quarter_label="Q4 2024",
+                links=(ir_docs.QuarterLink("slide_libraryPresentation Slides", old_slides),),
+            ),
+        ]
+        blobs = {
+            q3_slides: _minimal_pdf("Meta Q3 2026 Investor Presentation Revenue grew 18 percent."),
+            q2_pr: _minimal_pdf("Meta Reports Second Quarter 2026 Results."),
+        }
+        fetched_urls: list[str] = []
+
+        def _fake_bytes(url: str, _timeout: float) -> bytes:
+            fetched_urls.append(url)
+            return blobs[url]
+
+        first = ir_docs.sync(
+            store,
+            "META",
+            since="2026-01-01",
+            fetch_rows=lambda _u, _t: rows,
+            fetch_bytes=_fake_bytes,
+        )
+        assert [(r.period_end, r.kind, r.status) for r in first] == [
+            ("2026-09-30", "ir_presentation", "acquired"),
+            ("2026-09-30", "ir_press_release", "have"),
+            ("2026-06-30", "ir_press_release", "acquired"),
+        ]
+        assert fetched_urls == [q3_slides, q2_pr]
+
+        slide_doc = store.document_by_url(q3_slides)
+        assert slide_doc is not None
+        assert slide_doc["source"] == ir_docs.SOURCE
+        assert slide_doc["source_path"] == ir_docs.earnings_url("META")
+        assert store.document_has_content(int(slide_doc["id"])) is True
+
+        # Second run fetches nothing and reuses stored URLs.
+        second = ir_docs.sync(
+            store,
+            "META",
+            since="2026-01-01",
+            fetch_rows=lambda _u, _t: rows,
+            fetch_bytes=_fake_bytes,
+        )
+        assert [(r.period_end, r.kind, r.status) for r in second] == [
+            ("2026-09-30", "ir_presentation", "reused"),
+            ("2026-09-30", "ir_press_release", "have"),
+            ("2026-06-30", "ir_press_release", "reused"),
+        ]
+        assert len(fetched_urls) == 2
+    finally:
+        store.close()
+
+
+def test_feeds_cli_dispatches_ir_docs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    store.begin()
+    store.ensure_issuer("META", list_type="portfolio")
+    store.commit()
+    store.close()
+
+    def _fake_sync(_s: KernelStore, ticker: str, *, since: str) -> list[ir_docs.Synced]:
+        assert since == "2026-01-01"
+        return [
+            ir_docs.Synced(
+                ticker,
+                "2026-09-30",
+                ir_docs.PRESENTATION_KIND,
+                "acquired",
+                document_id=42,
+                url="https://files.quartr.com/conference-calls/meta.pdf",
+            )
+        ]
+
+    monkeypatch.setattr(ir_docs, "sync", _fake_sync)
+    rc = kernel_cli.main(
+        ["feeds", "ir-docs", "--db", str(db), "--ticker", "META", "--since", "2026-01-01"]
+    )
+    assert rc == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["META"][0]["status"] == "acquired"
+    assert payload["META"][0]["document_id"] == 42

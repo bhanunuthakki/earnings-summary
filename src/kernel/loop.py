@@ -53,6 +53,7 @@ from kernel import (
     facts,
     guards,
     insiders,
+    ir_docs,
     issuers,
     market,
     passages,
@@ -452,6 +453,7 @@ def run_once(
         "sweep": {},
         "sec": {},
         "filings": {},
+        "ir_docs": {},
         "readouts": [],
         "prebriefs": [],
         "commitments": [],
@@ -546,6 +548,10 @@ def acquire_issuer(
     steps: dict[str, Callable[[], Any]] = {
         "sec": companyfacts,
         "filings": filings,
+        "ir_docs": lambda: [
+            f"{item.period_end}:{item.kind}:{item.reason or item.status}"
+            for item in ir_docs.sync(store, ticker, since=since)
+        ],
         "transcripts": lambda: [
             f"{f.period_end}:{f.source}:{f.reason or f.status}"
             for f in transcripts.sync(store, ticker, since=since, today=today)
