@@ -113,11 +113,29 @@ def quarter_before(period_end: str, months: int) -> str:
     return (following - dt.timedelta(days=1)).isoformat()
 
 
+FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
+
+
+def fact_end(store: KernelStore, issuer_id: int, wanted: str) -> str:
+    """The stored quarter end that stands for a calendar quarter end: a 52/53-week filer's
+    September quarter can end on the 27th. Of the ends within ``FISCAL_WEEK_DAYS``, the one
+    most facts use wins; with none, the wanted end stands."""
+    day = dt.date.fromisoformat(wanted)
+    near = [
+        (used, end)
+        for end, used in store.quarter_ends(issuer_id)
+        if abs((dt.date.fromisoformat(end) - day).days) <= FISCAL_WEEK_DAYS
+    ]
+    return max(near)[1] if near else wanted
+
+
 def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]:
-    """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive."""
+    """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive.
+    Facts and rule verdicts use the issuer's own quarter ends (``fact_end``)."""
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
-    periods = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
+    wanted = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
+    periods = [fact_end(store, issuer_id, end) for end in wanted]
     found = facts.get(store, ticker, [f"fin:{line}" for line in LINES], periods=periods)
     rows = [
         {
@@ -181,7 +199,7 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
                 }
             )
     owner = thesis.get(ticker)
-    verdicts = {v.rule_id: v for v in thesis.check(store, ticker, period_end, owner)}
+    verdicts = {v.rule_id: v for v in thesis.check(store, ticker, periods[0], owner)}
     rules: list[dict[str, Any]] = []
     owned: list[thesis.Rule] = list(owner.rules.values()) if owner else []
 
