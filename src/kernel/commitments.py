@@ -23,7 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, calc, facts, loop, passages
+from kernel import artifacts, calc, facts, issuers, loop, passages
 from kernel.store import KernelStore
 
 PROMPT_VERSION = "kernel-commitments@2"
@@ -36,6 +36,110 @@ BEAT_MARGIN = 0.10  # legacy say_do: a beat clears the target by 10% of it
 MAX_CLAIMS = 25
 _LEGACY_OUTCOME = {"hit": "met", "beat": "beat", "miss": "missed"}
 _LEGACY_SCALE = {"millions": 1e6, "billions": 1e9}
+# Cash-flow outflows are stored negative in `facts`, while guidance states spend positively.
+_OUTFLOW_METRICS = frozenset({"fin:capital_expenditure", "fin:common_stock_repurchased"})
+_LEGACY_METRICS: dict[str, dict[str, dict[str, str]]] = {
+    "*": {
+        "revenue": {"fact": "fin:revenue"},
+        "total revenue": {"fact": "fin:revenue"},
+        "total revenues": {"fact": "fin:revenue"},
+        "revenue (gaap)": {"fact": "fin:revenue"},
+        "total net sales": {"fact": "fin:revenue"},
+        "net sales": {"fact": "fin:revenue"},
+        "revenue growth": {"calc": "revenue_yoy@1"},
+        "revenue growth year-over-year": {"calc": "revenue_yoy@1"},
+        "revenue growth yoy": {"calc": "revenue_yoy@1"},
+        "revenue yoy growth": {"calc": "revenue_yoy@1"},
+        "total revenue growth": {"calc": "revenue_yoy@1"},
+        "total revenue yoy growth": {"calc": "revenue_yoy@1"},
+        "gross margin": {"calc": "gross_margin@1"},
+        "operating income": {"fact": "fin:operating_income"},
+        "operating profit": {"fact": "fin:operating_income"},
+        "operating income growth": {"calc": "operating_income_yoy@1"},
+        "operating income growth (reported)": {"calc": "operating_income_yoy@1"},
+        "operating income yoy growth": {"calc": "operating_income_yoy@1"},
+        "operating margin": {"calc": "operating_margin@1"},
+        "free cash flow": {"calc": "free_cash_flow@1"},
+        "free cash flow (usd)": {"calc": "free_cash_flow@1"},
+        "free cash flow margin": {"calc": "fcf_margin@1"},
+        "fcf margin": {"calc": "fcf_margin@1"},
+        "capital expenditures": {"fact": "fin:capital_expenditure"},
+        "quarterly capex": {"fact": "fin:capital_expenditure"},
+        "depreciation expense yoy growth": {"calc": "yoy@1:fin:depreciation_and_amortization"},
+    },
+    "AMZN": {
+        "aws revenue growth (yoy)": {"calc": "yoy@1:kpi:AMZN:aws_net_sales"},
+        "advertising services revenue growth (yoy)": {"calc": "yoy@1:kpi:AMZN:advertising_revenue"},
+    },
+    "BKNG": {
+        "room nights growth": {"fact": "kpi:BKNG:room_nights_growth"},
+        "room night growth": {"fact": "kpi:BKNG:room_nights_growth"},
+        "room nights growth year-over-year": {"fact": "kpi:BKNG:room_nights_growth"},
+        "room night growth year-over-year": {"fact": "kpi:BKNG:room_nights_growth"},
+        "gross bookings growth (constant currency)": {"fact": "kpi:BKNG:gross_bookings_growth_cc"},
+        "gross bookings growth constant currency": {"fact": "kpi:BKNG:gross_bookings_growth_cc"},
+        "gross bookings growth": {"calc": "yoy@1:kpi:BKNG:gross_bookings"},
+        "gross bookings growth year-over-year": {"calc": "yoy@1:kpi:BKNG:gross_bookings"},
+        "adjusted ebitda": {"fact": "kpi:BKNG:adjusted_ebitda"},
+        "adjusted ebitda growth": {"calc": "yoy@1:kpi:BKNG:adjusted_ebitda"},
+        "adjusted ebitda growth year-over-year": {"calc": "yoy@1:kpi:BKNG:adjusted_ebitda"},
+    },
+    "NU": {
+        "risk-adjusted net interest margin": {"fact": "kpi:NU:risk_adjusted_nim"},
+    },
+    "RBRK": {
+        "subscription arr": {"fact": "kpi:RBRK:subscription_arr"},
+    },
+    "UBER": {
+        "constant currency gross bookings growth": {"fact": "kpi:UBER:gross_bookings_growth_cc"},
+        "gross bookings growth": {"calc": "yoy@1:kpi:UBER:gross_bookings"},
+        "gross bookings year-over-year growth": {"calc": "yoy@1:kpi:UBER:gross_bookings"},
+        "adjusted ebitda growth": {"calc": "yoy@1:kpi:UBER:adjusted_ebitda"},
+        "trips growth": {"calc": "yoy@1:kpi:UBER:trips"},
+        "trips year-over-year growth": {"calc": "yoy@1:kpi:UBER:trips"},
+    },
+    "VEEV": {
+        "r&d and quality solutions subscription revenue": {
+            "fact": "kpi:VEEV:rd_quality_subscription_revenue"
+        },
+        "subscription services revenue": {
+            "fact": "segment:revenue[product=Subscription And Circulation]"
+        },
+    },
+}
+_PERIOD_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\s*\((?:fy|full[- ]year|q[1-4])(?:\s*20\d{2})?\)\s*$", re.I), ""),
+    (re.compile(r",\s*(?:fy|full[- ]year|q[1-4])(?:\s*20\d{2})?\s*\)\s*$", re.I), ")"),
+    (re.compile(r",\s*(?:fy|full[- ]year|q[1-4])(?:\s*20\d{2})?\s*$", re.I), ""),
+)
+_ANNUAL_TAG = re.compile(r"\b(?:fy(?:\s*20\d{2})?|full[- ]year)\b", re.I)
+_QUARTER_TAG = re.compile(r"\b(?:q[1-4](?:\s*20\d{2})?|quarterly)\b", re.I)
+_ANNUAL_NARRATIVE = re.compile(
+    r"\b(?:full[- ]year|fiscal(?:\s+year)?\s+20\d{2}|fy\s*20\d{2})\b", re.I
+)
+_QUARTER_NARRATIVE = re.compile(r"\b(?:q[1-4]|(?:first|second|third|fourth)[- ]quarter)\b", re.I)
+# Non-USD dollar prefixes (NT$, R$, MX$, CA$, HK$) must match before bare `$`,
+# and bare `$` excludes any letter prefix so foreign currencies never misclassify as USD.
+_CURRENCY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("TWD", re.compile(r"\bTWD(?=\b|\d)|\bNT\$")),
+    ("BRL", re.compile(r"\bBRL(?=\b|\d)|\bR\$")),
+    ("MXN", re.compile(r"\bMXN(?=\b|\d)|\bMX\$")),
+    ("CAD", re.compile(r"\bCAD(?=\b|\d)|\bCA\$")),
+    ("HKD", re.compile(r"\bHKD(?=\b|\d)|\bHK\$")),
+    ("EUR", re.compile(r"\bEUR(?=\b|\d)|€")),
+    ("DKK", re.compile(r"\bDKK(?=\b|\d)")),
+    ("USD", re.compile(r"\b(?:USD|US\$)(?=\b|\d)|(?<![A-Za-z])\$")),
+)
+_SHARED_SCALE_RANGE = re.compile(
+    r"(?:USD|US\$|EUR|DKK|TWD|NT\$|BRL|R\$|MXN|MX\$|CAD|CA\$|HKD|HK\$|(?<![A-Za-z])\$|€)\s*"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*"
+    r"(?:to|and|-|\u2013)\s*"
+    r"(?:USD|US\$|EUR|DKK|TWD|NT\$|BRL|R\$|MXN|MX\$|CAD|CA\$|HKD|HK\$|(?<![A-Za-z])\$|€)?\s*"
+    r"(\d+(?:,\d{3})*(?:\.\d+)?)\s*(billion|million|bn|mn|b|m)\b",
+    re.I,
+)
+_SCALE_WORD = {"million": 1e6, "mn": 1e6, "m": 1e6, "billion": 1e9, "bn": 1e9, "b": 1e9}
+_MIN_FULL_UNIT_MONETARY = 1e6
 Writer = Callable[[str], str]
 
 
@@ -349,12 +453,15 @@ def _reported(store: KernelStore, ticker: str, claim: Claim) -> tuple[float, int
     prefix = SPANS.get(claim.span, "Q")
     if claim.metric_key.startswith("calc:"):
         formula = claim.formula or next(
-            (f for f in loop.FORMULAS if calc.metric_key(f) == claim.metric_key), None
+            (f for f in (*loop.FORMULAS, *calc.FORMULAS) if calc.metric_key(f) == claim.metric_key),
+            None,
         )
+        spec = calc.formula(formula) if formula else None
+        probe_key, probe_dims = calc.member(spec.inputs[0]) if spec else ("fin:revenue", "{}")
         spans = [
             f.period_type
-            for f in facts.get(store, ticker, ["fin:revenue"], periods=[claim.target]).facts
-            if (f.period_type or "").startswith(prefix)
+            for f in facts.get(store, ticker, [probe_key], periods=[claim.target]).facts
+            if f.dims == probe_dims and (f.period_type or "").startswith(prefix)
         ]
         if formula is None or not spans:
             return f"no reported {claim.span} for the period"
@@ -363,15 +470,18 @@ def _reported(store: KernelStore, ticker: str, claim: Claim) -> tuple[float, int
             return f"no reported figure: {got.reason}"
         found_unit, value, fact_id = got[1].unit, got[1].value, got[0]
     else:
+        key, dims = calc.member(claim.metric_key)
         found = [
             f
-            for f in facts.get(store, ticker, [claim.metric_key], periods=[claim.target]).facts
-            if f.dims == "{}" and f.value is not None and (f.period_type or "").startswith(prefix)
+            for f in facts.get(store, ticker, [key], periods=[claim.target]).facts
+            if f.dims == dims and f.value is not None and (f.period_type or "").startswith(prefix)
         ]
         if not found:
             return f"no reported {claim.span} figure for the period"
         found_unit = found[0].currency or found[0].unit
         value, fact_id = float(found[0].value or 0.0), found[0].fact_id
+        if key in _OUTFLOW_METRICS and claim.low > 0 and value < 0:
+            value = -value
     if claim.unit and found_unit and _unit(claim.unit) != _unit(found_unit):
         return f"guided in {claim.unit}, reported in {found_unit}"
     return value, fact_id
@@ -415,21 +525,96 @@ def open_claims(store: KernelStore, ticker: str, target: str) -> list[dict[str, 
     ]
 
 
+def _strip_period_tag(name: str) -> tuple[str, str | None]:
+    raw = name.strip()
+    for pattern, replacement in _PERIOD_PATTERNS:
+        match = pattern.search(raw)
+        if match:
+            tag = match.group(0)
+            span = (
+                "year"
+                if _ANNUAL_TAG.search(tag)
+                else "quarter"
+                if _QUARTER_TAG.search(tag)
+                else None
+            )
+            return pattern.sub(replacement, raw).strip(), span
+    return raw, None
+
+
+def _legacy_span(name: str, narrative: str) -> str:
+    _, hint = _strip_period_tag(name)
+    if hint is not None:
+        return hint
+    if _QUARTER_TAG.search(name):
+        return "quarter"
+    if _ANNUAL_TAG.search(name):
+        return "year"
+    if _ANNUAL_NARRATIVE.search(narrative) and not _QUARTER_NARRATIVE.search(narrative):
+        return "year"
+    return "quarter"
+
+
+def _detect_currency(text: str) -> str | None:
+    found = [code for code, pattern in _CURRENCY_PATTERNS if pattern.search(text)]
+    return found[0] if len(found) == 1 else None
+
+
+def _legacy_scale_and_unit(
+    raw_unit: str, target_value: float, name: str, narrative: str
+) -> tuple[float, str]:
+    currency = _detect_currency(narrative) or _detect_currency(name)
+    if raw_unit in _LEGACY_SCALE:
+        return _LEGACY_SCALE[raw_unit], currency or "actual"
+    if raw_unit != "actual":
+        return 1.0, raw_unit
+    if currency is None:
+        return 1.0, "actual"
+    amount = abs(target_value)
+    if amount == 0:
+        return 1.0, currency
+    # Only match against non-percent, million/billion-scale figures so bare numbers like "195"
+    # or "20%" never fall through to scale=1.0 and misgrade against full-unit reported USD.
+    figure_values = [
+        figure.value
+        for figure in artifacts.figures(narrative)
+        if not figure.percent_like and figure.value >= _MIN_FULL_UNIT_MONETARY
+    ]
+    for match in _SHARED_SCALE_RANGE.finditer(narrative):
+        factor = _SCALE_WORD[match.group(3).lower()]
+        figure_values.append(float(match.group(1).replace(",", "")) * factor)
+        figure_values.append(float(match.group(2).replace(",", "")) * factor)
+    for scale in (1e9, 1e6, 1.0):
+        scaled = amount * scale
+        if scaled < _MIN_FULL_UNIT_MONETARY:
+            continue
+        if any(abs(fv - scaled) <= max(1e-6, 0.005 * max(fv, scaled)) for fv in figure_values):
+            return scale, currency
+    return 1.0, "actual"
+
+
 def _legacy_metric(
     store: KernelStore, issuer_id: int, ticker: str, name: str, mapping: Mapping[str, Any]
 ) -> tuple[str, str | None]:
     """(kernel metric key, calc formula) for a legacy KPI name, as thesis rules resolve it."""
     lowered = name.strip().lower()
-    issuer = cast(dict[str, dict[str, str]], mapping.get(ticker, {}))
-    common = cast(dict[str, dict[str, str]], mapping.get("*", {}))
-    mapped = issuer.get(lowered) or common.get(lowered) or {}
-    if "calc" in mapped:
-        return calc.metric_key(mapped["calc"]), mapped["calc"]
-    if "fact" in mapped:
-        return mapped["fact"], None
-    keys = store.metric_keys(issuer_id, name)
-    if len(keys) == 1:
-        return keys[0], None
+    stripped, _ = _strip_period_tag(name)
+    candidates = [lowered]
+    if stripped.lower() != lowered:
+        candidates.append(stripped.lower())
+    for table in (mapping, _LEGACY_METRICS):
+        issuer = cast(dict[str, dict[str, str]], table.get(ticker, {}))
+        common = cast(dict[str, dict[str, str]], table.get("*", {}))
+        for candidate in candidates:
+            mapped = issuer.get(candidate) or common.get(candidate) or {}
+            if "calc" in mapped:
+                return calc.metric_key(mapped["calc"]), mapped["calc"]
+            if "fact" in mapped:
+                return mapped["fact"], None
+    for candidate in candidates:
+        keys = store.metric_keys(issuer_id, candidate)
+        if len(keys) == 1:
+            return keys[0], None
     slug = re.sub(r"[^a-z0-9]+", "_", lowered).strip("_")
     return f"legacy:{ticker}:{slug}", None
 
@@ -456,20 +641,23 @@ def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
             ref = f"management_commitments:{row['id']}"
             if store.fact_by_legacy_ref(ref) is not None:
                 continue
-            ticker = str(row["ticker"]).upper()
+            ticker = issuers.kernel_ticker(str(row["ticker"]))
             issuer_id = store.ensure_issuer(ticker)
             name = str(row["kpi_name"])
+            narrative = str(row["narrative"] or "")
             metric, formula = _legacy_metric(store, issuer_id, ticker, name, mapping)
             copied["kept_legacy_metric"] += metric.startswith("legacy:")
-            scale = _LEGACY_SCALE.get(str(row["unit"]), 1.0)
-            unit = "actual" if str(row["unit"]) in _LEGACY_SCALE else str(row["unit"])
+            target_value = float(row["target_value"])
+            scale, unit = _legacy_scale_and_unit(str(row["unit"]), target_value, name, narrative)
+            span = _legacy_span(name, narrative)
             segment = segments.get(int(row["transcript_segment_id"]), {})
             realized = row["realized_value"]
             bounds = {
                 "comparator": str(row["comparator"]),
-                "low": float(row["target_value"]) * scale,
+                "low": target_value * scale,
                 "high": None,
                 "formula": formula,
+                "span": span,
                 "legacy": {
                     "outcome": row["outcome"],
                     "realized": None if realized is None else float(realized) * scale,
@@ -487,7 +675,11 @@ def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
                     "metric_key": CLAIM + metric,
                     "period_end": str(row["period_target"])[:10],
                     "dims_json": json.dumps(
-                        {"made": str(row["period_made"])[:10], "legacy": int(row["id"])}
+                        {
+                            "made": str(row["period_made"])[:10],
+                            "legacy": int(row["id"]),
+                            "span": span,
+                        }
                     ),
                     "value": bounds["low"],
                     "text_value": json.dumps(bounds, sort_keys=True),
