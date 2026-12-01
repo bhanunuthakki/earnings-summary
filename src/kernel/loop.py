@@ -766,14 +766,13 @@ def prebrief_step(
 
 
 def covered(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[str]:
-    """Holdings, then kernel evaluation-list names with a thesis file: the names the loop
-    reads. A thesis file alone does not add a name (an owner decision is pending)."""
+    """Holdings, then every name on the kernel evaluation list: the names the loop reads
+    (owner, 2026-11-29: evaluation-list names get readouts and briefs automatically). A name
+    with no thesis file gets a readout with no rule verdicts. A thesis file alone does not add
+    a name. A legacy share-class ticker (GOOG) reads as the kernel's (GOOGL)."""
+    del root  # the list alone decides; kept so callers need not change
     held = store.portfolio_tickers()
-    watched = {
-        str(row["ticker"])
-        for row in store.owner_list("evaluation")
-        if (root / f"{issuers.thesis_file(str(row['ticker']))}.json").is_file()
-    }
+    watched = {issuers.kernel_ticker(str(row["ticker"])) for row in store.owner_list("evaluation")}
     return held + sorted(watched - set(held))
 
 
