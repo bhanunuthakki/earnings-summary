@@ -59,6 +59,8 @@ _STOP = frozenset(
      "neutral", "of", "on", "or", "over", "per", "pp", "quarterly", "the", "to", "total", "ttm",
      "usd", "vs", "yoy")
 )  # fmt: skip
+_BULLET = re.compile(r"[•●▪◦‣■]")
+_ALIAS = {"growth": r"\b(?:grew|growth|increase|up\b)"}
 _MONTHS = ("jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec")
 _FILLER = frozenset(("a", "an", "and", "as", "at", "by", "for", "in", "of", "on", "or", "over", "per", "the", "to", "vs"))  # fmt: skip
 _MONTH = re.compile(
@@ -452,7 +454,8 @@ def admit(
     phrase = quote[:inside] + said + _cut(quote[inside + len(said) :])
     if _ROW.search(sentence) or _ROW.search(phrase):
         return None, "ambiguous_column"
-    if not when or when not in sentence:
+    heading = _BULLET.search(before) and quarter.named_by(text)  # a bulleted list under a heading
+    if not when or (when not in sentence and not heading):
         return None, "period_not_in_sentence"
     if (
         quarter.other(sentence.replace(said, " "))
@@ -460,9 +463,10 @@ def admit(
         or not quarter.named_by(when)
     ):
         return None, "period_not_this_quarter"
-    if not any(_named(t.lower(), quote[:inside].lower()) for t in spec["terms"]):
+    spoken = _norm(sentence)
+    if not any(_named(t.lower(), spoken) for t in spec["terms"]):
         return None, "metric_not_named"
-    if any(not re.search(rf"\b{re.escape(w)}", _norm(before)) for w in spec["strict"]):
+    if any(not re.search(_ALIAS.get(w) or rf"\b{re.escape(w)}", spoken) for w in spec["strict"]):
         return None, "metric_not_named"
     if _basis(spec["label"]) != _basis(sentence):
         return None, "basis_mismatch"

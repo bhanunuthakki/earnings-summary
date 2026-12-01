@@ -395,6 +395,39 @@ def test_admit_still_admits_stated_figures(
     assert _admit(text, quote, said, value, when, **kw) == result
 
 
+_HEAD = "ACME third quarter 2026 highlights\n• Subscription ARR contribution margin was 16.4%\n• Revenue grew 40% to $5 million"
+_CM: dict[str, Any] = {"metric": "kpi:ACME:cm", "unit": "percent", "label": "Subscription ARR contribution margin",
+       "strict": ["subscription", "arr", "contribution", "margin"], "raw": {"unit": "percent"}}  # fmt: skip
+
+
+def test_a_bulleted_list_under_a_heading_that_names_the_quarter_is_admitted() -> None:
+    quote = "Subscription ARR contribution margin was 16.4%"
+    assert _admit(_HEAD, quote, "16.4%", 16.4, "third quarter 2026", **_CM) == "ok:reported:16.4"
+    other = _HEAD + "\n• Revenue for the second quarter of 2026 was $4 million"
+    assert _admit(other, quote, "16.4%", 16.4, "third quarter 2026", **_CM) == (
+        "period_not_in_sentence"
+    )  # a second period anywhere in the passage: the heading no longer names this quarter alone
+    versus = _HEAD.replace("was 16.4%", "was 16.4%, up from 10.3%")
+    assert _admit(versus, "up from 10.3%", "10.3%", 10.3, "third quarter 2026", **_CM) == (
+        "comparison_figure"
+    )
+
+
+def test_the_metric_words_may_follow_the_figure_in_its_sentence() -> None:
+    text = "In the third quarter, 16.4% was the Subscription ARR contribution margin."
+    assert _admit(text, "16.4% was the Subscription ARR contribution margin", "16.4%", 16.4, "third quarter", **_CM) == "ok:reported:16.4"  # fmt: skip
+    text = "In the third quarter, take rate was 2.9% of TPV."
+    gp: dict[str, Any] = {"metric": "kpi:ACME:gp", "unit": "percent", "label": "Gross profit over TPV (take rate)",
+          "strict": ["gross", "profit", "tpv", "take", "rate"], "raw": {"unit": "percent"}}  # fmt: skip
+    assert _admit(text, "take rate was 2.9%", "2.9%", 2.9, "third quarter", **gp) == "metric_not_named"  # fmt: skip
+
+
+def test_a_growth_figure_names_its_year_over_year_metric_with_any_growth_word() -> None:
+    kw: dict[str, Any] = {"metric": "kpi:ACME:tpv", "unit": "percent", "label": "TPV", "strict": ["tpv", "yoy", "growth"], "raw": {"unit": "percent"}}  # fmt: skip
+    text = "In the third quarter, TPV reached $18 billion, up 77% year-over-year compared to $10 billion."
+    assert _admit(text, "TPV reached $18 billion, up 77% year-over-year", "77%", 77, "third quarter", **kw) == "ok:reported:77"  # fmt: skip
+
+
 def test_a_change_rule_does_not_name_a_level_metric() -> None:
     for unit in ("pp", "bps", "percent_decel"):
         assert call_kpis._unit(None, "kpi:A:x", unit, None) is None  # pyright: ignore[reportPrivateUsage]
