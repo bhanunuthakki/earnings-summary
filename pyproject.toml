@@ -5,45 +5,24 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "earnings-summary"
 version = "0.1.0"
-description = "Portfolio earnings-summary data pipeline"
+description = "Equity-research kernel: company facts, reader, portfolio and valuation"
 requires-python = ">=3.11.5"
 
 [project.optional-dependencies]
+# Gate and test tools. The hashed install is src/kernel/requirements-dev.lock, compiled from
+# src/kernel/requirements.txt and this extra (command in that file's header).
 dev = [
     "pytest>=8",
     "pytest-xdist>=3.5",
     "detect-secrets==1.5.0",
-    "alembic>=1.13",
-    "sqlalchemy>=2.0",
     "ruff>=0.5",
     "pyright==1.1.414",
+    # scripts/check_investing_skill.py reads skill metadata.
+    "pyyaml>=6",
     # Test-only spreadsheet engine: recalculates the exported DCF workbook
     # (src/kernel/tests/test_dcf_recalc.py). Never imported by the app.
     "formulas==1.3.4",
 ]
-# IR-document discovery (execution/refresh_ir_kpis.py --discover): a headless
-# browser renders the JS results-center to resolve hash-keyed document URLs.
-# Install with `pip install -e .[ir] && playwright install chromium`.
-ir = [
-    "playwright>=1.48",
-    # curl_cffi replays a real Chrome TLS/HTTP2 fingerprint for the document
-    # downloader — some issuer hosts (e.g. investor.lilly.com) tarpit any client
-    # whose fingerprint isn't a browser's. See fetch_ir_documents._fetch_curl_cffi.
-    "curl_cffi>=0.7",
-]
-# DCF <-> Google Sheets round-trip (execution/dcf_sheets.py export/import): pushes
-# the DCF workbook to a Google Sheet and pulls the edited Sheet back to recompute.
-# Imported lazily in src/integrations/gsheets.py, so the credential-free re-ingest
-# `--file` path never needs these. Install with `pip install -e .[gsheets]`.
-# See directives/dcf_gsheets_setup.md for the credential setup.
-gsheets = [
-    "google-api-python-client>=2.100",
-    "google-auth>=2.30",
-    "google-auth-oauthlib>=1.2",
-]
-
-[tool.setuptools.package-data]
-"src.pipeline" = ["*.js"]
 
 [tool.setuptools.packages.find]
 where = ["."]
@@ -73,18 +52,6 @@ ignore = [
     "RUF002", # ambiguous unicode in docstrings — × is fine
 ]
 
-[tool.ruff.lint.per-file-ignores]
-# fmp_payloads + the Protocol in compute/_common.py mirror FMP's exact JSON
-# keys (camelCase); aliasing every field would add boilerplate.
-"src/models/fmp_payloads.py" = ["N815"]
-# yf_payloads mirrors yfinance's exact column names (camelCase + vendor quirks).
-"src/models/yf_payloads.py" = ["N815"]
-"src/compute/_common.py" = ["N815"]
-# DCF forecast/valuation use the `_M` (USD millions) units convention on fields +
-# the `diluted_shares_M` argument.
-"src/dcf/forecast.py" = ["N815"]
-"src/dcf/valuation.py" = ["N815", "N803"]
-
 [tool.pyright]
 include = [
     ".github/scripts",
@@ -99,19 +66,8 @@ pythonVersion = "3.11"
 typeCheckingMode = "strict"
 reportMissingTypeStubs = false
 reportUnknownMemberType = false
-# Flask registers route handlers via the @app.route decorator as a side effect,
-# so pyright sees every nested route function as "never accessed" — ~30 false
-# positives across execution/comments_server.py alone. The rule is pure noise for
-# this codebase's decorator-driven web layer, so disable it (same spirit as the
-# two report* relaxations above). Genuinely-dead module-level code is still
-# caught by ruff's F401/F811.
-reportUnusedFunction = false
-# Uppercase module-level paths (db.DB_PATH/DATA_DIR/FMP_DIR, registry._DB_PATH, …)
-# are intentionally MUTABLE — re-pointed by setter functions (db.set_db_path,
-# sources.registry.set_db_path) so a CLI's --db-path/--repo-root reaches writers
-# that resolve from the global. pyright's "all-caps == constant" heuristic
-# false-flags every such setter (12 instances repo-wide). Disable it (same spirit
-# as the relaxations above); accidental redefinition is still caught in review.
+# Some module-level uppercase tables are built in two statements (a literal, then an
+# in-place update); pyright's "all-caps == constant" heuristic flags the second one.
 reportConstantRedefinition = false
 
 [tool.pytest.ini_options]
@@ -119,10 +75,5 @@ testpaths = ["src/kernel/tests", "instruction_tests"]
 addopts = "-ra --strict-markers"
 pythonpath = ["src"]
 markers = [
-    "unit: Fast unit tests with no DB or network dependency",
-    "integration: Subsystem integration tests using SQLite or disk",
-    "slow: Heavy end-to-end pipelines, vector search, or benchmark tests",
-    "golden: HTML/CSS golden rendering and triage snapshot tests",
-    "db: Tests executing database migrations or transactions",
     "recalc: Kernel DCF workbook recalculation (minutes); run with -m recalc",
 ]

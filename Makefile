@@ -24,8 +24,8 @@ PYTEST_XDIST_ARGS := $(if $(filter 0,$(PYTEST_WORKERS)),,-n $(PYTEST_WORKERS) --
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
 
-install:  ## Install dev + runtime deps
-	$(PY) -m pip install --require-hashes -r requirements.lock && $(PY) -m pip install -e .[dev]
+install:  ## Install kernel runtime and gate tools from the hashed lock
+	$(PY) -m pip install --require-hashes -r src/kernel/requirements-dev.lock && $(PY) -m pip install --no-deps -e .
 
 hooks:  ## Install pre-commit hooks (commit + pre-push)
 	pre-commit install && pre-commit install --hook-type pre-push
@@ -39,8 +39,8 @@ format-check:  ## Check formatting on active source
 lint:  ## Lint active source with Ruff
 	$(PY) -m ruff check .
 
-typecheck:  ## Strict Pyright typecheck on src/
-	$(PY) -m pyright --pythonpath $(PY) src/
+typecheck:  ## Strict Pyright typecheck on the pyproject include
+	$(PY) -m pyright --pythonpath $(PY)
 
 test:  ## Run the full test suite
 	$(PY) -m pytest -q $(PYTEST_XDIST_ARGS)

@@ -36,8 +36,7 @@ apply. Source retirement and actual canonical data deletion are separate states.
     "instruction_tests",
     "micro_thesis",
     "scripts",
-    "src",
-    "vendor"
+    "src"
   ],
   "required_state_directories": [],
   "optional_runtime_directories": [
