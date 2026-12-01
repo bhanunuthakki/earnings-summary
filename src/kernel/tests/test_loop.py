@@ -578,3 +578,36 @@ def test_a_one_name_refresh_skips_the_roster_scan_and_the_daily_duties(
     assert result["daily"] == "skipped: one-name refresh"
     assert loop.done_today(store, dt.date(2026, 11, 30)) == set()
     store.close()
+
+
+def test_a_52_week_quarter_end_stands_for_the_calendar_end(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer = store.ensure_issuer("ACME")
+    store.insert_rows(
+        "metrics",
+        [{"key": "fin:revenue", "issuer_id": issuer, "family": "financial", "label": "r"}],
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": issuer,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": "Q3",
+                "dims_json": "{}",
+                "value": 1.0,
+                "unit": "USD",
+                "kind": "reported",
+                "status": "admitted",
+            }
+            for end in ("2026-09-27", "2026-09-27", "2026-09-30", "2026-06-28", "2025-09-28")
+        ],
+    )
+    store.commit()
+    assert loop.fact_end(store, issuer, "2026-09-30") == "2026-09-27"  # most facts win
+    assert loop.fact_end(store, issuer, "2026-06-30") == "2026-06-28"
+    assert loop.fact_end(store, issuer, "2025-09-30") == "2025-09-28"
+    assert loop.fact_end(store, issuer, "2025-12-31") == "2025-12-31"  # nothing near: unchanged
+    store.close()
