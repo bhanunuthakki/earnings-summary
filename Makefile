@@ -19,7 +19,7 @@ endif
 PYTEST_WORKERS ?= 2
 PYTEST_XDIST_ARGS := $(if $(filter 0,$(PYTEST_WORKERS)),,-n $(PYTEST_WORKERS) --dist=loadfile)
 
-.PHONY: help install hooks format format-check lint typecheck test test-serial instruction-check public-boundary-check public-ref-check check check-fast manifest-check calendar-check drill
+.PHONY: help install hooks format format-check lint typecheck test test-serial instruction-check public-boundary-check public-ref-check check check-fast
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
@@ -63,11 +63,3 @@ public-ref-check:  ## Audit fetched origin branches by private path category
 check-fast: format-check lint public-boundary-check instruction-check  ## Fast inner-loop gate
 
 check: format-check lint typecheck public-boundary-check instruction-check test  ## Complete verification gate
-
-manifest-check:  ## Validate reconstruction inventory
-	$(PY) execution/verify_reconstruction_inventory.py
-
-calendar-check:  ## Validate earnings and research calendars end-to-end
-	$(PY) execution/verify_calendars.py
-
-drill: manifest-check calendar-check check-fast  ## Reconstruction drill

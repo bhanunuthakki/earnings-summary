@@ -24,7 +24,7 @@ SKILL_MAP_PATH = f"{SKILL}/references/skill-map.md"
 _LINK = re.compile(r"\[[^\]]*\]\(([^\s)]+)(?:\s+[^)]*)?\)")
 _SKILL_PATH_RX = re.compile(r"^src/kernel/skills/([a-z0-9-]+)/SKILL\.md$")
 _CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
-_ROOT_FILES = {"AGENTS.md", "DEFINITIONS.md", "reconstruction_manifest.json"}
+_ROOT_FILES = {"AGENTS.md", "DEFINITIONS.md"}
 _SOURCE_DIRS = {"directives", "execution", "src", "scripts"}
 _FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 

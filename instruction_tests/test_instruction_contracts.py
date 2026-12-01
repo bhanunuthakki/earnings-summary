@@ -1,7 +1,7 @@
 """Standalone semantic checks for the project instruction authority graph.
 
 These tests deliberately use only the standard library and repository text. They
-must remain runnable without importing ``tests/conftest.py`` or opening the app DB.
+must remain runnable without kernel test fixtures or opening the app DB.
 """
 
 from __future__ import annotations
@@ -130,35 +130,6 @@ def test_manifest_validator_rejects_runbook_links_to_noncanonical_files() -> Non
         errors = validate_directive_manifest.validate()
 
     assert any("governed_by target must be a canonical directive" in error for error in errors)
-
-
-def test_retention_decisions_live_with_canonical_owners_and_existing_writers() -> None:
-    entries = _entries()
-    dag = _read("directives/data_pipeline_dag.md")
-    calls = _read("directives/llm_calls.md")
-    db_gc = _read("execution/db_gc.py")
-    weekly_cleanup = _read("execution/run_weekly_cleanup.py")
-
-    assert entries["db_garbage_collection.md"]["governed_by"] == [
-        "data_pipeline_dag.md",
-        "data_provenance.md",
-        "llm_calls.md",
-        "operations_governance_surface.md",
-    ]
-    assert entries["weekly_cleanup.md"]["governed_by"] == [
-        "data_pipeline_dag.md",
-        "operations_governance_surface.md",
-    ]
-    assert "## Intermediate and telemetry lifecycle" in dag
-    assert "## LLM artifact lifecycle" in calls
-    assert "DEFAULT_TELEMETRY_RETENTION_DAYS = 90" in db_gc
-    assert "DEFAULT_ARTIFACT_RETENTION_DAYS = 180" in db_gc
-    assert "DEFAULT_DISPOSABLE_RETENTION_DAYS = 30" in weekly_cleanup
-    assert "DEFAULT_CACHE_RETENTION_DAYS = 7" in weekly_cleanup
-    agents = _read("AGENTS.md")
-    folder_structure = _read("directives/folder_structure.md")
-    assert "Safe to wipe." not in agents
-    assert "no active run or recovery path depends on it" in " ".join(folder_structure.split())
 
 
 def test_semantic_manifest_edges_match_current_directive_status_and_state_owner() -> None:
@@ -320,55 +291,6 @@ def test_llm_documents_have_non_overlapping_live_owners() -> None:
         assert "forced" in normalized.lower() and "silently switching" in normalized
 
 
-def test_identity_vocabulary_separates_repeat_safety_from_attempts() -> None:
-    definitions = _read("DEFINITIONS.md")
-    dag = _read("directives/data_pipeline_dag.md")
-    provenance = _read("directives/data_provenance.md")
-    documents = _read("src/models/documents.py")
-
-    for term in (
-        "Logical Idempotency Key",
-        "Content Identity",
-        "Observation Version",
-        "Attempt Identity",
-    ):
-        assert f"## {term}" in definitions
-    assert "Attempt Identity" in dag
-    assert "Logical Idempotency Key" in dag
-    assert "Content Identity" in provenance
-    assert "content identity" in documents.lower()
-
-    assert "New domain terms must be added here before being used" not in definitions
-    assert "before it crosses one of those durable boundaries" in definitions
-
-    manifest = _entries()
-    identity_signals = re.compile(
-        r"Logical Idempotency Key|Attempt Identity|\brun_id\b|"
-        r"\bidempotency_key\b|sha256-keyed",
-        re.IGNORECASE,
-    )
-    identity_terms = (
-        "Logical Idempotency Key",
-        "Content Identity",
-        "Observation Version",
-        "Attempt Identity",
-    )
-    for name, entry in manifest.items():
-        if entry["class"] not in {"canonical", "runbook"}:
-            continue
-        text = _read(f"directives/{name}")
-        if identity_signals.search(text):
-            assert all(term in text for term in identity_terms), name
-
-    active_text = "\n".join(
-        _read(f"directives/{name}")
-        for name, entry in manifest.items()
-        if entry["class"] in {"canonical", "runbook"}
-    )
-    assert not re.search(r"(?im)^#{1,6}\s+Idempotency key\s*$", active_text)
-    assert "sha256-keyed unique constraint" not in active_text.lower()
-
-
 def test_design_behavior_uses_the_live_interaction_contract_only() -> None:
     design = _read("directives/design_language.md")
     assert "all active interaction, doorway, overlay, and dismissal behavior" in design
@@ -377,12 +299,3 @@ def test_design_behavior_uses_the_live_interaction_contract_only() -> None:
         "`directives/interaction_paradigm_2026_06.md` is record-only history and never an input"
         in design
     )
-
-
-def test_project_rulebook_delegates_subscription_order_to_fleet_policy() -> None:
-    calls = _read("directives/llm_calls.md")
-    cli = _read("src/llm/cli.py")
-    assert "shared fleet policy" in calls
-    assert "without restating a project default" in calls
-    assert "from llm.fleet_policy import" in cli
-    assert "subscription_route" in cli

@@ -58,7 +58,7 @@ fi
 if [ "${FULL_PUSH:-0}" = "1" ]; then
   run "$python_bin" -m pytest -q
 else
-  changed_tests=$(git diff --name-only --diff-filter=ACMR "$base"...HEAD -- 'tests/test_*.py' 'instruction_tests/test_*.py' || true)
+  changed_tests=$(git diff --name-only --diff-filter=ACMR "$base"...HEAD -- 'src/kernel/tests/test_*.py' 'instruction_tests/test_*.py' || true)
   if [ -n "$changed_tests" ]; then
     # shellcheck disable=SC2086
     run "$python_bin" -m pytest -q $changed_tests

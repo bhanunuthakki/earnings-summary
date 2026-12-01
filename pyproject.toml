@@ -74,7 +74,6 @@ ignore = [
 ]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["B", "N802"]
 "alembic/**" = ["N999"]
 # fmp_payloads + the Protocol in compute/_common.py mirror FMP's exact JSON
 # keys (camelCase); aliasing every field would add boilerplate.
@@ -106,7 +105,6 @@ include = [
     "instruction_tests",
     "scripts",
     "src",
-    "tests",
 ]
 exclude = ["venv", ".tmp", ".cache", "data", "transcripts", "ir_documents", "alembic/versions", "alembic/versions_archived"]
 # `execution` is an import root too: its CLIs import each other as top-level
@@ -135,7 +133,7 @@ reportUnusedFunction = false
 reportConstantRedefinition = false
 
 [tool.pytest.ini_options]
-testpaths = ["tests", "src/kernel/tests"]
+testpaths = ["src/kernel/tests", "instruction_tests"]
 addopts = "-ra --strict-markers"
 pythonpath = ["src", "execution"]
 markers = [

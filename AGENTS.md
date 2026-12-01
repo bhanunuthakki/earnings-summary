@@ -89,7 +89,7 @@ Company-reported financial data is the core of the product. Keep it accurate and
 - `directives/folder_structure.md` owns repository topology and artifact lifecycle. `directives/data_pipeline_dag.md` owns pipeline stages, identity, resumption, retries, and intermediate retention. `directives/data_provenance.md` owns fact and document lineage. `directives/operations_governance_surface.md` owns operator actions and operational truth; do not append change entries to it, because Git history records changes. Use `DEFINITIONS.md` for the four pipeline identities and domain terms.
 - Reusable business logic and schemas live in typed modules under `src/`; `execution/` contains single-purpose CLI entrypoints and the provider mechanics assigned there by canonical runbooks. Orchestration selects and sequences those interfaces; it does not reproduce transformations in agent reasoning.
 - One process owns each mutable database write set, cursor, checkpoint, or output artifact. Resume an exact checkpoint when safe; do not restart merely because a later stage failed. Schema, auth, and validation failures fail closed rather than entering an unchanged retry loop.
-- The locally owned models, schemas, formulas, prompts, evals, and deterministic entrypoints are the durable product. `reconstruction_manifest.json` and `execution/verify_reconstruction_inventory.py` own reconstruction coverage; provider SDKs, hosted services, and model IDs remain replaceable adapters.
+- The durable product is `src/kernel/`: its schema, typed tools, skills, evals and data files. Provider SDKs, hosted services, and model IDs remain replaceable adapters.
 
 ## Interface
 
@@ -98,15 +98,14 @@ Company-reported financial data is the core of the product. Keep it accurate and
 - Contract: directives/design_language.md
 - Executable authority: src/kernel/reader_style.py (kernel reader); legacy src/ui/* and src/report/renderers/workspace_styles.py until K9 deletes them
 - Render: `python execution/sqlite_bootstrap.py execution/comments_server.py --port 7421`, then exercise the affected primary task at desktop and narrow widths
-- Gate: report-renderer changes require `python -m pytest tests/test_workspace_golden.py` (comparison mode) plus diff review.
 
-Load `src/kernel/skills/counterread-design/SKILL.md` for any task that changes rendered HTML, CSS, panels, or report layouts. `GOLDEN_REGEN=1` updates the expectation; it is not the check. Verify material frontend changes in a browser and name any unverified state.
+Load `src/kernel/skills/counterread-design/SKILL.md` for any task that changes rendered HTML, CSS, panels, or report layouts. Verify material frontend changes in a browser and name any unverified state.
 
 ## Tests and merge gates
 
 - Keep PRs small enough to review migrations and golden changes together; long Alembic history makes migration-head collisions costly.
 - Use `make check-fast` (format, lint, typecheck, and changed test files) during iteration. The pre-push hook checks changed tests and leaves the full matrix to CI; `FULL_PUSH=1 git push` runs the complete suite locally.
-- **Bounded Test Execution:** Direct and targeted `pytest` runs are serial so they do not fan out across every local CPU. `make test` caps distribution at `PYTEST_WORKERS=2` with `--dist=loadfile` (override only after measuring the machine); CI also passes its worker count explicitly. Keep tests hermetic; use session-scoped `migrated_db` in `tests/conftest.py` rather than re-running Alembic migrations from scratch inside test functions.
+- **Bounded Test Execution:** Direct and targeted `pytest` runs are serial so they do not fan out across every local CPU. `make test` caps distribution at `PYTEST_WORKERS=2` with `--dist=loadfile` (override only after measuring the machine); CI also passes its worker count explicitly. Keep tests hermetic: each test builds its own temporary kernel database.
 - **Lint and types:** `make check-fast` runs Ruff and strict Pyright. Changed code must be clean.
 
 ## Security
