@@ -46,6 +46,13 @@ def segment_tables(ticker: str) -> list[dict[str, str]]:
     return cast(list[dict[str, str]], found) if isinstance(found, list) else []
 
 
+def results_pages(ticker: str) -> list[dict[str, str]]:
+    """An issuer outside SEC: per fiscal quarter, its results page and the link to keep
+    (``acquire.ir_releases``)."""
+    found: object = cast(dict[str, object], profile(ticker)).get("results_pages")
+    return cast(list[dict[str, str]], found) if isinstance(found, list) else []
+
+
 def thesis_file(ticker: str) -> str:
     return profile(ticker).get("thesis_file", ticker.upper())
 

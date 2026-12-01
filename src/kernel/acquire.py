@@ -2,9 +2,11 @@
 
 The caller names the source: a URL (an IR press release, slide deck or transcript), the
 issuer's SEC companyfacts snapshot, or its SEC earnings filings (``sec_filings``: 8-K item
-2.02 exhibits and quarter-end 6-Ks, discovered from the submissions index, with SEC's
+2.02 exhibits and quarter 6-Ks, discovered from the submissions index, with SEC's
 acceptance time as the arrival time), or its latest periodic reports (``sec_reports``: the
-primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction). Other URL discovery is the skill's job.
+primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction). An
+issuer outside SEC names its own results pages in ``issuers.json`` (``ir_releases``).
+Other URL discovery is the skill's job.
 The same bytes fetched twice give one document. A failed fetch is recorded on
 ``coverage`` with a reason, never as an empty document.
 """
@@ -22,11 +24,11 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 
-from kernel import issuers
+from kernel import issuers, tables
 from kernel.store import KernelStore
 
 DEFAULT_USER_AGENT = "counterread-kernel/0.1 (+https://github.com/bhanunuthakki/earnings-summary)"
@@ -211,6 +213,7 @@ class Filing:
     form: str
     accepted_at: str
     period_end: str
+    inferred: bool = False  # the period comes from the filing date; a results table confirms it
 
 
 def _month_end(year: int, month: int) -> dt.date:
@@ -218,38 +221,62 @@ def _month_end(year: int, month: int) -> dt.date:
     return following - dt.timedelta(days=1)
 
 
+def fiscal_month(mmdd: str) -> int:
+    """The month a fiscal year closes, from SEC's ``MMDD``. A 52/53-week year that ends in a
+    month's first days (TJX ``0201``) closes the month before (as ``store.fiscal_year_end_month``)."""
+    month = int(mmdd[:2]) if mmdd[:2].isdigit() and 1 <= int(mmdd[:2]) <= 12 else 12
+    early = mmdd[2:4].isdigit() and int(mmdd[2:4]) < 10
+    return (month - 2) % 12 + 1 if early else month
+
+
+def quarter_months(fye_month: int) -> set[int]:
+    return {(fye_month + 3 * k - 1) % 12 + 1 for k in range(4)}
+
+
+def last_quarter_end(day: dt.date, fye_month: int, *, inclusive: bool = False) -> dt.date:
+    """The latest fiscal quarter end before ``day`` (or on it, when ``inclusive``)."""
+    months = quarter_months(fye_month)
+    year, month = day.year, day.month
+    while True:
+        end = _month_end(year, month)
+        if month in months and (end <= day if inclusive else end < day):
+            return end
+        year, month = (year, month - 1) if month > 1 else (year - 1, 12)
+
+
 def earnings_filings(submissions: dict[str, Any], *, since: str) -> list[Filing]:
     """Earnings filings in an SEC submissions index, each with the fiscal quarter it reports.
 
     An 8-K with item 2.02 reports the latest fiscal quarter ended before it was filed. A
     6-K (foreign issuer, no item codes) counts when its report date is a fiscal quarter end
-    within 100 days of filing.
+    within 100 days of filing. A 6-K whose report date is only its filing date (FNV's Q3
+    2026 release) names no period: it is read as the latest quarter ended before filing,
+    and ``sec_filings`` keeps it as an earnings filing only when a table confirms it.
     """
     recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
-    fye_month = int(str(submissions.get("fiscalYearEnd") or "1231")[:2])
-    quarter_months = {(fye_month + 3 * k - 1) % 12 + 1 for k in range(4)}
+    fye_month = fiscal_month(str(submissions.get("fiscalYearEnd") or "1231"))
+    months = quarter_months(fye_month)
     out: list[Filing] = []
     for i, form in enumerate(recent.get("form", [])):
         filed = dt.date.fromisoformat(recent["filingDate"][i])
+        reported = recent["reportDate"][i]
+        inferred = False
         if form == "8-K" and "2.02" in recent["items"][i].split(","):
-            year, month = filed.year, filed.month
-            while True:
-                end = _month_end(year, month)
-                if month in quarter_months and end < filed:
-                    break
-                year, month = (year, month - 1) if month > 1 else (year - 1, 12)
-        elif form == "6-K" and recent["reportDate"][i]:
-            end = dt.date.fromisoformat(recent["reportDate"][i])
-            if end.month not in quarter_months or end != _month_end(end.year, end.month):
+            end = last_quarter_end(filed, fye_month)
+        elif form == "6-K" and reported and reported != recent["filingDate"][i]:
+            end = dt.date.fromisoformat(reported)
+            if end.month not in months or end != _month_end(end.year, end.month):
                 continue
             if not 0 <= (filed - end).days <= 100:
                 continue
+        elif form == "6-K":
+            end, inferred = last_quarter_end(filed, fye_month), True
         else:
             continue
         if end.isoformat() < since:
             continue
         accepted = recent["acceptanceDateTime"][i].replace(".000Z", "+00:00").replace("Z", "+00:00")
-        out.append(Filing(recent["accessionNumber"][i], form, accepted, end.isoformat()))
+        out.append(Filing(recent["accessionNumber"][i], form, accepted, end.isoformat(), inferred))
     return out
 
 
@@ -265,15 +292,41 @@ def announces_results(content: bytes) -> bool:
     return RESULTS.search(" ".join(text.split())) is not None
 
 
-def filing_kind(ticker: str, contents: Sequence[tuple[str, bytes]]) -> str:
+def reports_period(content: bytes, period_end: str, fye_month: int) -> bool:
+    """True when a table in the document has a column for the period ending at
+    ``period_end`` (within 10 days, for a 52/53-week year). A notice of a coming release
+    ("to release third quarter results") has none."""
+    end = dt.date.fromisoformat(period_end)
+    return any(
+        cell.months is not None
+        and cell.period_end is not None
+        and not cell.forecast
+        and abs((dt.date.fromisoformat(cell.period_end) - end).days) <= 10
+        for table in tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
+        for cell in table.cells
+    )
+
+
+def filing_kind(
+    ticker: str,
+    contents: Sequence[tuple[str, bytes]],
+    *,
+    confirm: str | None = None,
+    fye_month: int = 12,
+) -> str:
     """A filing is an earnings filing when a document announces results or is a results
-    exhibit by the issuer's own filename (NU ``nufs3q26_6k.htm`` states no headline)."""
-    if any(
+    exhibit by the issuer's own filename (NU ``nufs3q26_6k.htm`` states no headline). With
+    ``confirm`` (a period inferred from the filing date), a table must also report it."""
+    if not any(
         issuers.results_exhibit(ticker, url) or announces_results(content)
         for url, content in contents
     ):
-        return EARNINGS_KIND
-    return OTHER_FILING_KIND
+        return OTHER_FILING_KIND
+    if confirm is not None and not any(
+        reports_period(content, confirm, fye_month) for _, content in contents
+    ):
+        return OTHER_FILING_KIND
+    return EARNINGS_KIND
 
 
 def exhibit_urls(index_html: str) -> list[str]:
@@ -429,12 +482,17 @@ def sec_filings(
     """``acquire.sec_filings``: earnings filings since ``since`` that the kernel lacks.
 
     A filing is kept whole or not at all, so a partial fetch is retried next run. Its kind
-    is ``sec_earnings_filing`` only when a document in it announces quarterly results.
+    is ``sec_earnings_filing`` only when a document in it announces quarterly results. An
+    issuer with results pages in ``issuers.json`` files nothing with SEC: those pages stand
+    in (``ir_releases``).
     """
+    if issuers.results_pages(ticker):
+        return ir_releases(store, ticker=ticker, since=since, today=dt.date.today())
     loaded = _submissions(store, ticker, since, EARNINGS_KIND, cik)
     if isinstance(loaded, Acquired):
         return [loaded]
     cik, submissions = loaded
+    fye_month = fiscal_month(str(submissions.get("fiscalYearEnd") or "1231"))
     out: list[Acquired] = []
     for filing in earnings_filings(submissions, since=since):
         if store.document_by_accession(filing.accession) is not None:
@@ -447,7 +505,8 @@ def sec_filings(
             reason = f"fetch_failed:{type(error).__name__}"
             out.append(_failed(store, ticker, filing.period_end, EARNINGS_KIND, reason))
             continue
-        kind = filing_kind(ticker, contents)
+        confirm = filing.period_end if filing.inferred else None
+        kind = filing_kind(ticker, contents, confirm=confirm, fye_month=fye_month)
         own = not store.in_transaction  # one filing's documents commit together
         if own:
             store.begin()
@@ -467,6 +526,60 @@ def sec_filings(
             )
         if own:
             store.commit()
+    return out
+
+
+_ANCHOR = re.compile(r"<a\b[^>]*?href=[\"']([^\"'#]+)[\"'][^>]*>(.*?)</a>", re.S | re.I)
+
+
+def page_links(page_html: str, base: str, pattern: str) -> list[str]:
+    """Absolute URLs of the page's links whose visible text matches ``pattern``."""
+    wanted = re.compile(pattern, re.IGNORECASE)
+    found: list[str] = []
+    for href, text in _ANCHOR.findall(page_html):
+        label = " ".join(html.unescape(_TAG.sub(" ", text)).split())
+        url = urljoin(base, html.unescape(href))
+        if wanted.search(label) and url not in found:
+            found.append(url)
+    return found
+
+
+def ir_releases(store: KernelStore, *, ticker: str, since: str, today: dt.date) -> list[Acquired]:
+    """``acquire.ir_releases``: the release of the issuer's latest ended fiscal quarter from
+    its own results page (``issuers.json`` ``results_pages``: per fiscal quarter, a page URL
+    with ``{year}``, the link text to keep, and the document kind). Only the latest quarter
+    is read, so a page that shows one release at a time is never filed under another quarter;
+    a quarter already held is not fetched again. No matching link is a recorded failure."""
+    issuer_id = store.ensure_issuer(ticker)
+    stated = issuers.profile(ticker).get("fiscal_year_end")
+    if stated:
+        store.set_fiscal_year_end(issuer_id, stated)
+    fye_month = store.fiscal_year_end_month(issuer_id)
+    end = last_quarter_end(today, fye_month, inclusive=True)
+    period_end = end.isoformat()
+    if period_end < since:
+        return []
+    quarter = ((end.month - fye_month - 1) % 12) // 3 + 1
+    entries = [e for e in issuers.results_pages(ticker) if e.get("quarter") == str(quarter)]
+    out: list[Acquired] = []
+    for entry in entries:
+        kind = entry.get("kind", "ir_press_release")
+        held = store.period_documents(issuer_id, period_end)
+        if any(d["kind"] == kind and d["source"] == "ir_doc" for d in held):
+            continue
+        page = entry["page"].format(year=end.year)
+        try:
+            urls = page_links(get(page).decode("utf-8", "replace"), page, entry["link"])
+        except requests.RequestException as error:
+            out.append(
+                _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
+            )
+            continue
+        if not urls:
+            out.append(_failed(store, ticker, period_end, kind, "no_results_link"))
+        out += [
+            fetch(store, ticker=ticker, url=url, kind=kind, period_end=period_end) for url in urls
+        ]
     return out
 
 
