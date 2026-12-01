@@ -25,6 +25,12 @@ def currency(ticker: str) -> str:
     return profile(ticker).get("currency", "USD")
 
 
+def exchange(ticker: str) -> str | None:
+    """Verified US listing exchange (NASDAQ/NYSE) when known, else None."""
+    value = profile(ticker).get("exchange")
+    return value.strip().upper() if isinstance(value, str) and value.strip() else None
+
+
 def results_exhibit(ticker: str, url: str) -> bool:
     """True when the exhibit filename is one the issuer uses for quarterly results."""
     pattern = profile(ticker).get("results_exhibit")
