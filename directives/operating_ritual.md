@@ -16,7 +16,7 @@ confirmation and correction writers. Do not infer an owner commitment from a
 model recommendation.
 
 Ask targeted company, thesis, valuation or portfolio questions through Copilot or
-a project agent using `src/advisor/skills/earnings-summary-investing/SKILL.md`.
+a project agent using `src/kernel/skills/earnings-summary-investing/SKILL.md`.
 Use existing verified facts and source manifests. A research request does not
 silently authorize new collection or generation beyond its approved scope.
 

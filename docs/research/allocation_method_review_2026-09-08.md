@@ -4,7 +4,7 @@
 
 The owner clarified that immediate delivery is a reusable analyst skill using the
 existing components, with frontend integration later. The
-[installed skill](../../src/advisor/skills/next-dollar-allocation/SKILL.md) applies the
+[installed skill](../../src/kernel/skills/next-dollar-allocation/SKILL.md) applies the
 review's tax, uncertainty, funding and exposure checks without requiring a new engine.
 If a quantitative optimizer is later justified, constrained tax-aware construction
 with explicit forecast uncertainty and reproducible account-funded trades is a

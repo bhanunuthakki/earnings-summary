@@ -531,7 +531,7 @@ def _command(argv: list[str] | None) -> int:
         )
         store.close()
         print(json.dumps(result, indent=2, default=str))
-        return 0 if result["status"] == "ok" else 1
+        return 0 if result["status"] in {"ok", "skipped"} else 1
 
     if args.command in {"feeds", "carry"}:
         store = KernelStore.open(args.db)
@@ -820,11 +820,15 @@ def _command(argv: list[str] | None) -> int:
         names = [args.ticker.upper()] if args.ticker else loop.covered(store, args.root)
         found = guards.audit_all(store, names, args.root, max(args.quarters, guards.MIN_QUARTERS))
         bare = guards.naked(store, names, args.root, found)
+        advisory = guards.no_add_rung(store, names)
         store.close()
         print(
-            json.dumps({"audits": [asdict(a) for a in found], "naked": bare}, indent=2)
+            json.dumps(
+                {"audits": [asdict(a) for a in found], "naked": bare, "no_add_rung": advisory},
+                indent=2,
+            )
             if args.json
-            else guards.table(found, bare)
+            else guards.table(found, bare, advisory)
         )
         return 0
 

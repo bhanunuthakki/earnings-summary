@@ -1,7 +1,7 @@
 """Assumption records, driver ranking and joint stress for a driver-tree forecast.
 
 The forecast-assumption method
-(``src/advisor/skills/earnings-summary-investing/references/forecast-assumptions.md``)
+(``src/kernel/skills/earnings-summary-investing/references/forecast-assumptions.md``)
 owns the analytical steps. This module makes its record and its arithmetic
 executable, so a model cannot report a result while a material assumption has no
 anchor, counter-argument, shock range or public observable.

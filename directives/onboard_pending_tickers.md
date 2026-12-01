@@ -20,7 +20,7 @@ memo. A ticker without retained owner valuation inputs does not re-enter the hea
 catch-up chain solely because `dcf_runs` is empty.
 
 For an authorized full evaluation request, use the investing skill's
-[new-company flow](../src/advisor/skills/earnings-summary-investing/references/analysis-paths.md#earnings-and-new-company-evaluation)
+[new-company flow](../src/kernel/skills/earnings-summary-investing/references/analysis-paths.md#earnings-and-new-company-evaluation)
 and `execution/prepare_decision_brief.py`. That coordinator retains stage-specific
 receipts and exact artifact readiness. Catch-up does not certify a decision-grade
 memo. Schedule definitions are unchanged by these repairs.

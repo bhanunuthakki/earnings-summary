@@ -69,7 +69,7 @@ the documented `NO_SEC_FILERS` disposition; do not infer it from a stale map.
 
 ## Initiating evaluation coverage without FMP
 
-Use the investing skill's [new-company flow](../src/advisor/skills/earnings-summary-investing/references/analysis-paths.md#earnings-and-new-company-evaluation)
+Use the investing skill's [new-company flow](../src/kernel/skills/earnings-summary-investing/references/analysis-paths.md#earnings-and-new-company-evaluation)
 for a preliminary report or full memo. An active evaluation equity/ADR has the
 same automatic SEC acquisition scope as a portfolio company. Missing owner thesis,
 industry template, FMP access or native archive completeness does not block the

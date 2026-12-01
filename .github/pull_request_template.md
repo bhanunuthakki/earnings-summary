@@ -6,7 +6,7 @@
 
 ## Frontend / visual check (delete if this PR renders nothing)
 
-Follow `src/ui/skills/counterread-design/SKILL.md` and `directives/design_language.md`:
+Follow `src/kernel/skills/counterread-design/SKILL.md` and `directives/design_language.md`:
 
 - [ ] Uses shared tokens (`src/ui/tokens.py`) and kit primitives (`.k-btn`, `.k-pill`, `.k-chip`, `.k-well`, `.k-card`, `ticker_label`, `render_prose`) without re-defining or shadowing `.k-*` classes.
 - [ ] Verified rendered appearance in a browser (desktop + narrow): box edges align, borders/radii/typography match surrounding surfaces, and states/provenance are explicit.

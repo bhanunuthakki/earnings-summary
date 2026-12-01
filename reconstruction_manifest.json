@@ -366,7 +366,7 @@
       ],
       "documentation": [
         "HOW_TO_USE_REPORTS.md",
-        "src/advisor/skills/earnings-summary-investing/references/analysis-paths.md"
+        "src/kernel/skills/earnings-summary-investing/references/analysis-paths.md"
       ],
       "version_ownership": "Playbook revision & research lens template versioning",
       "backup_ownership": "Git version control (lens logic, report generators) plus cron/backup_db.py and execution/restore_drill.py for research artifacts",
@@ -420,7 +420,7 @@
       "documentation": [
         "directives/cheapest_model_routing.md",
         "directives/model_eval_loop.md",
-        "src/advisor/skills/earnings-summary-investing/references/research-method.md",
+        "src/kernel/skills/earnings-summary-investing/references/research-method.md",
         "directives/llm_quota_scheduling.md"
       ],
       "version_ownership": "Model ladder configuration version & eval dataset SHA-256 hashes",

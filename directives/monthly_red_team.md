@@ -28,7 +28,7 @@ failure mode.
 ## On-demand adversarial review
 
 - **Invocation**: the scheduled task is retired. The owner can request a manual review through
-  the [earnings-summary investing workflow](../src/advisor/skills/earnings-summary-investing/SKILL.md)
+  the [earnings-summary investing workflow](../src/kernel/skills/earnings-summary-investing/SKILL.md)
   and run `python execution/run_red_team.py --skip-first-saturday-guard`.
 - **Identity:** Logical Idempotency Key `red_team_{YYYY_MM}`; Content Identity is
   the digest of the canonical book snapshot, lens configuration, and generated

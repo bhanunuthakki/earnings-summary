@@ -687,6 +687,8 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
     naked = (
         f"<p>{_pill('naked_position')} <small>held, but {escape(bare)}</small></p>" if bare else ""
     )
+    if add := cast(dict[str, str], detail.get("no_add_rung") or {}).get(ticker.upper()):
+        naked += f"<p><small>Advisory: {escape(add)}</small></p>"
     if owner is None:
         return _section("Guard check", naked) if naked else ""
     if ticker.upper() not in detail.get("tickers", []):
