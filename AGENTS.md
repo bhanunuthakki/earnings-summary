@@ -96,7 +96,7 @@ Company-reported financial data is the core of the product. Keep it accurate and
 - Profile: dense-desktop
 - Skill: [counterread-design](src/kernel/skills/counterread-design/SKILL.md)
 - Contract: directives/design_language.md
-- Executable authority: src/ui/tokens.py, src/ui/controls.py, src/ui/app_styles.py, src/ui/source_chip.py, src/report/renderers/workspace_styles.py
+- Executable authority: src/kernel/reader_style.py (kernel reader); legacy src/ui/* and src/report/renderers/workspace_styles.py until K9 deletes them
 - Render: `python execution/sqlite_bootstrap.py execution/comments_server.py --port 7421`, then exercise the affected primary task at desktop and narrow widths
 - Gate: report-renderer changes require `python -m pytest tests/test_workspace_golden.py` (comparison mode) plus diff review.
 

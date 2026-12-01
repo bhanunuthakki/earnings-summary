@@ -11,20 +11,20 @@ Visual identity: **Editorial Ledger** — warm institutional paper (`#f6f4ee` li
 
 The kernel reader (`python -m kernel serve`) is the only rendered surface. Read the relevant owner before styling:
 
-- **Palette, fonts, spacing, radii:** `src/ui/tokens.py` (`palette_css`). The kernel reader imports it; K9 moves the reader styles into `src/kernel/`, and this list follows that move.
-- **Shared controls & primitives:** `src/ui/controls.py` (`controls_css`, `controls_js`), imported by the reader.
+- **Palette, fonts, spacing, radii:** `src/kernel/reader_style.py` (`palette_css`).
+- **Shared controls & primitives:** `src/kernel/reader_style.py` (`controls_css`, `controls_js`).
 - **Page shell and page styles:** `src/kernel/reader.py` (`_page`, `_LOCAL_CSS`, `_section`, `_table`, `_pill`, `_empty`, `markdown`). The risk page adds `_RISK_CSS` in `src/kernel/risk_view.py`.
 - **Provenance:** cite tokens (`[f:id]`, `[p:id]`, `[s:id]`, `[t:...]`, `[d:id]`) become links to the reader's source page `/s/<token>` (`_cites` in `src/kernel/reader.py`); stored document bytes open at `/b/<sha256>`.
 - **Interaction behavior (overlays, keyboard, selects):** `directives/interaction_contract.md`.
 
 No kernel equivalent: the legacy cockpit application styles, Work OS shell template, source-chip module and offline research-brief styles. The kernel has no offline brief renderer; a brief, readout or memo is an artifact page `/r/<id>`.
 
-Never re-define or shadow `.k-*` classes or `:root` palette tokens inside one page. If a shared primitive needs improvement, change it once in `src/ui/controls.py` or `src/ui/tokens.py`.
+Never re-define or shadow `.k-*` classes or `:root` palette tokens inside one page. If a shared primitive needs improvement, change it once in `src/kernel/reader_style.py`.
 
 ## The 6 consistency rules
 
 1. **Color has meaning—never decorate with status colors.**
-   - Use palette variables (`--bg`, `--surface`, `--paper`, `--fg`, `--fg-soft`, `--muted`, `--border`, `--border-2`, `--hairline`). Avoid raw `#hex` / `rgb()` outside `src/ui/tokens.py` and chart series.
+   - Use palette variables (`--bg`, `--surface`, `--paper`, `--fg`, `--fg-soft`, `--muted`, `--border`, `--border-2`, `--hairline`). Avoid raw `#hex` / `rgb()` outside the palette in `src/kernel/reader_style.py` and chart series.
    - `--ok` / `--warn` / `--bad` mean financial direction or data/thesis health only, always paired with text or a non-color cue.
    - `--accent` marks interactive controls, active navigation, selection, and focus only.
    - `--mark` is for document furniture (section labels, masthead rules, footnote markers), never button/control fills.
@@ -53,7 +53,7 @@ Never re-define or shadow `.k-*` classes or `:root` palette tokens inside one pa
 
 6. **Layout CSS is free.**
    - Write normal local layout CSS (`display: grid`, `grid-template-columns`, `flex`, `gap`, `max-width`, media queries) where a surface lives.
-   - Do **not** stuff one-off component dimensions or magic pixels into `src/ui/tokens.py`.
+   - Do **not** stuff one-off component dimensions or magic pixels into the shared tokens in `src/kernel/reader_style.py`.
 
 ## Before building a new page or a redesign
 

@@ -213,10 +213,10 @@ def test_frontend_continuity_has_one_project_owner_and_browser_proof() -> None:
     skill = _read("src/kernel/skills/counterread-design/SKILL.md")
 
     assert "src/kernel/skills/counterread-design/SKILL.md" in agents
-    assert "src/ui/tokens.py" in agents
+    assert "src/kernel/reader_style.py" in agents
     assert "browser" in agents.lower()
     assert "src/kernel/skills/counterread-design/SKILL.md" in design
-    assert "src/ui/tokens.py" in skill
+    assert "src/kernel/reader_style.py" in skill
     assert "browser" in skill.lower()
 
 
