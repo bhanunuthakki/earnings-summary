@@ -46,6 +46,17 @@ generic Public Equity Investing plugin for these tasks unless the user explicitl
 requests it. The project workflow does not change source, production, or publication
 authority.
 
+- **K8/K9 skill-routing cutover:** Keep `earnings-summary-investing` as the primary route
+  during the K5–K8 parallel run (it already delegates on-demand kernel jobs to
+  `src/kernel/skills/operate/SKILL.md`). At K8 cutover (once the kernel owns live state and
+  scheduled tasks), flip this section's primary route directly to `src/kernel/skills/`
+  (`operate`, `readout`, `prebrief`, `research`, `ask`, `portfolio`, `bear-case`, `red-team`,
+  `exec-pay`). At K9 legacy deletion (behind `legacy-final`, with owner consent on the
+  removal list), retire `src/advisor/skills/earnings-summary-investing/` (along with
+  `scripts/check_investing_skill.py`, `tests/test_skill_map.py`, and
+  `instruction_tests/test_investing_skill_maintenance.py`), leaving `src/kernel/skills/` as
+  the sole investing-skill surface.
+
 ## Production and test boundary
 
 The production database authority is configured outside this repository; the canonical Windows host

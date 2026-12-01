@@ -31,7 +31,7 @@ from kernel import artifacts, ask, lenses, llm, loop, prebrief, research, thesis
 from kernel.store import KernelStore
 
 JOB = "model_eval"
-POLICY = "kernel-eval@1"
+POLICY = "kernel-eval@2"  # 2: materiality in eval-judge rubric
 KINDS = {
     "readout": loop.KIND,
     "prebrief": prebrief.KIND,
