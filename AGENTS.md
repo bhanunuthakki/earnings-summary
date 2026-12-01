@@ -18,7 +18,7 @@ unless the owner explicitly changes them.
 The application is a small kernel in `src/kernel/`: one append-only fact table, 17 tables in
 all (`schema.sql`), and typed tools that skills call. The legacy system was deleted at K9 (2026-12-01,
 owner-approved); the tag `legacy-final` keeps it. K10 is the live-season proof. The kernel is
-33,532 non-test Python lines after K9 (`git ls-files 'src/kernel/*.py' | grep -v /tests/ |
+33,685 non-test Python lines after K9 (`git ls-files 'src/kernel/*.py' | grep -v /tests/ |
 xargs wc -l`). The owner accepted that size; a trim pass follows K9. Growth needs function,
 not machinery. Not yet ported, and shown as `cannot_judge` with a `not_ported` reason rather
 than dropped: prose-only soft rules (owner-consented) and the former `ratio_breach` soft
@@ -95,9 +95,9 @@ Load `src/kernel/skills/counterread-design/SKILL.md` for any task that changes r
 ## Tests and merge gates
 
 - Keep PRs small enough to review schema and reader changes together.
-- Use `make check-fast` (format, lint, typecheck, and changed test files) during iteration. The pre-push hook checks changed tests and leaves the full matrix to CI; `FULL_PUSH=1 git push` runs the complete suite locally.
+- Use `make check-fast` (format check, Ruff lint, public-tree check and instruction checks) during iteration. The pre-push hook checks changed tests and leaves the full matrix to CI; `FULL_PUSH=1 git push` runs the complete suite locally.
 - **Bounded Test Execution:** Direct and targeted `pytest` runs are serial so they do not fan out across every local CPU. `make test` caps distribution at `PYTEST_WORKERS=2` with `--dist=loadfile` (override only after measuring the machine); CI also passes its worker count explicitly. Keep tests hermetic: each test builds its own temporary kernel database.
-- **Lint and types:** `make check-fast` runs Ruff and strict Pyright. Changed code must be clean.
+- **Lint and types:** `make check-fast` runs Ruff; strict Pyright is `make typecheck` (also in `make check`), and CI runs it on changed Python. Changed code must be clean.
 
 ## Security
 

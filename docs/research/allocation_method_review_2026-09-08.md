@@ -51,7 +51,7 @@ June 30, 2026](https://res.avantisinvestors.com/docs/avantis-international-small
 Boyd and coauthors' practical framework explicitly incorporates trading constraints,
 costs and uncertain expected returns/covariance. Its uncertainty penalties reduce
 the incentive to exploit small, fragile estimated advantages. Apply this principle
-at `allocation/recommendation.py`: version the objective and uncertainty set,
+in a future allocation builder (not ported; no kernel module owns selection): version the objective and uncertainty set,
 retain hard liquidity/account constraints, and compare feasible outcomes. Require
 stability to plausible forecast changes, realistic cost assumptions and different
 historical windows. A risk-only or simple target-band portfolio is a useful
@@ -66,7 +66,7 @@ especially sections 3.5 and 4.4 of the author's current PDF.
 Moehle and coauthors model expected return, risk, transaction costs and tax liability
 together, producing asset buys and individual tax-lot sales. Their tax-aware problem
 can be nonconvex, so an implementation must distinguish a feasible heuristic from
-a proved optimum. For this project, `advisor/position_tax.py` supplies existing
+a proved optimum. For this project, `kernel risk what-if --with-tax` (`src/kernel/risk.py`) supplies existing
 tax evidence, while the allocation builder owns funding and selection. Prefer
 economically equivalent sheltered rebalances without treating every taxable sale
 as prohibited. Model near-term tax drag and the value of deferral; do not subtract
@@ -112,10 +112,10 @@ webpage crawl dates are not treated as new research publication dates.
 
 | Area / owning seam | Decision | Evidence status / remaining limit |
 | --- | --- | --- |
-| Selection / `allocation/recommendation.py` | One deterministic winner under an explicit robust objective | Supported methodology; objective calibration and representative results still required |
+| Selection / future allocation builder (not ported) | One deterministic winner under an explicit robust objective | Supported methodology; objective calibration and representative results still required |
 | Return inputs / factor model and ETF workups | Common horizon, benchmark, currency and total-return convention; separate forecasts from evidence | No approved complete same-snapshot current return/covariance input set yet |
 | Funding / next-dollar frontier | Distinguish existing cash, external contribution and sale proceeds | Deterministic arithmetic specified; implementation and regression tests pending |
-| Taxes / `advisor/position_tax.py` | Account and supported lot selection, deferral sensitivity, no assumed loss benefit | Existing capabilities inspected; per-run account coverage and current tax assumptions require verification |
+| Taxes / `src/kernel/risk.py` (`what-if --with-tax`) | Account and supported lot selection, deferral sensitivity, no assumed loss benefit | Existing capabilities inspected; per-run account coverage and current tax assumptions require verification |
 | Exposure / tracker securities and ETF profiles | Economic look-through plus gross NAV and tax-adjusted wealth views clearly labeled | AVDV example verified against issuer sheet; whole-book classification remains BHA-149 |
 | Owner criteria / positioning and capacity | Load current participation, risk, liquidity and sale permissions from private context | Do not infer a new beta target, risk-aversion coefficient or cash floor |
 | Trading policy / artifact and frontend | No-trade region, partial correction, same result in Ask/UI | Supported principle; individual thresholds require calibrated policy, not copied institutional constants |

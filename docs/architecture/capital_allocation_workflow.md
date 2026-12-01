@@ -42,21 +42,21 @@ partial position reads cannot establish a complete same-snapshot full-book model
 
 ### Reusable implementation
 
-| Existing owner | What is reusable | What is missing for this question |
+| Kernel owner (K9 removed the legacy module named in brackets) | What is reusable | What is missing for this question |
 | --- | --- | --- |
-| `allocation/model.py` | Return, marginal-risk and macro factor calculations | Relative cross-sectional scores and softmax shares are not optimized portfolio weights; the documented book excludes funds/cash |
-| `allocation/what_if.py` | Portfolio risk comparison and new-cash/pro-rata scenarios | Pro-rata reallocation is not an implementable account/lot-specific funding plan |
-| `advisor/context.py::screen_swap_candidates` | Existing holding-versus-candidate valuation screen | DCF-margin screen selects the highest-upside candidate, not a joint after-tax portfolio plan |
-| `advisor/position_tax.py` | Sheltered/taxable separation, validated reconstructed lots, approximate tax range, holding-period and wash-sale checks | Not integrated into next-dollar plan construction or ranking |
-| `integrations/portfolio_tracker_v1.py` | Stable security and account identity, positions, tax treatment, coverage and freshness | Allocation consumer must retain all positions and same-snapshot joins |
-| `integrations/portfolio_allocation.py` | Reconciled typed allocation projection | BHA-149: known fund/cash metadata gaps and aggregate unexplained remainder |
-| `positioning/target.py`, `owner_profile/store.py`, sizing intents | Existing versioned goals, constraints, targets and provenance | Resolve these once into a typed decision request; preserve explicit owner vs analyst-assumption distinction |
-| `ask/packs.py` | Holdings/tax context | Whole-book holdings pack truncates to ten rows; a future allocation result must not rely on that partial projection |
-| Work OS thresholds and Copilot | Existing research conversation | A future integration must invoke/read one allocation result, with full-book coverage rather than research-roster-only hydration |
+| `kernel risk show` in `src/kernel/risk.py`; book return assumptions in `src/kernel/portfolio.py` (legacy allocation model) | Euler risk share, macro shocks, crisis replays, return assumptions | Not ported: cross-sectional scores and softmax shares. Neither gives optimized portfolio weights |
+| `kernel risk what-if` in `src/kernel/risk.py` (legacy what-if) | Before/after risk at a weight, funded from cash, an ETF or a trim | A trim is not an implementable account/lot-specific funding plan |
+| `kernel ask --ticker PORTFOLIO` in `src/kernel/ask.py` (legacy swap screen) | One argued next-dollar or swap answer from book evidence | Not ported: the DCF-margin swap screen. Ask argues one answer; it is not a joint after-tax portfolio plan |
+| `kernel risk what-if --with-tax` and the `/risk` funding ladder in `src/kernel/risk.py` (legacy position tax) | Tax per $1,000 raised from tracker lots, long-term dates, wash-sale flag; unverified basis quarantined | Not integrated into next-dollar plan construction or ranking |
+| `kernel portfolio sync` and `show` in `src/kernel/portfolio.py` (legacy tracker client) | Tracker weights and posture ratios per snapshot date; no values, costs or quantities | Allocation consumer must retain all positions and same-snapshot joins |
+| Not ported (legacy allocation projection) | None in the kernel | BHA-149: known fund/cash metadata gaps and aggregate unexplained remainder |
+| `kernel journal list` in `src/kernel/journal.py`: `intent` and `constraint` rows (legacy positioning targets and owner profile) | Recorded targets, conviction and affirmed owner limits with provenance | Resolve these once into a typed decision request; preserve explicit owner vs analyst-assumption distinction |
+| `kernel ask --ticker PORTFOLIO` evidence in `src/kernel/portfolio.py` (legacy Ask packs) | Holdings and tax context for one answer | A future allocation result must read the full book, not a prompt's evidence |
+| Reader `/p` and `/risk` (legacy thresholds and Copilot) | Existing portfolio and risk pages | A future integration must invoke/read one allocation result, with full-book coverage |
 
 The prior Performance redesign deliberately removed the Next Dollar card from that
-page (BHA-79). Keep its accepted information hierarchy. Add a compact doorway in the
-existing Portfolio Copilot/threshold workflow; do not restore a duplicate dashboard.
+page (BHA-79). Keep its accepted information hierarchy. Add a compact doorway on the
+reader's `/p` or `/risk` page; do not restore a duplicate dashboard.
 
 ## Possible future engine contract and execution path
 

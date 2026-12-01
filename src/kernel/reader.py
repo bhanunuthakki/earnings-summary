@@ -5,7 +5,7 @@ with every cite linked, the code verdicts and the journal; ``/s/<f|p|d><id>`` is
 source panel; ``/b/<sha>`` serves stored bytes. Writes are owner actions only (POST, same
 origin, loopback): journal, lists, decision drafts, red-team responses, tenets, the DCF
 editor and its workbook (download, upload, Google Sheets push and pull, rebuild, assumption
-pass), and Ask with follow-up turns. Calls outside the database come in as ``Tools``.
+pass), Ask with follow-up turns, and answers to agents' open questions (``/review``). Calls outside the database come in as ``Tools``.
 """
 
 from __future__ import annotations
@@ -47,6 +47,7 @@ from kernel import (
     loop,
     portfolio,
     prebrief,
+    review,
     risk,
     risk_view,
     roster,
@@ -163,7 +164,7 @@ def _page(title: str, body: str, *, fluid: bool = False) -> str:
         f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
         f"{_LOCAL_CSS}</style></head><body><header class='top'>"
         "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/risk'>Risk</a><a href='/j'>Journal</a>"
-        "<a href='/a'>Ask history</a></header>"
+        "<a href='/a'>Ask history</a><a href='/review'>Questions</a></header>"
         f"<main><div class='{cls}'>{body}</div></main>"
         f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
     )
@@ -564,9 +565,12 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         if dropped
         else ""
     )
+    asked = sum(q["answer"] is None for q in review.questions(store))
+    asked_html = f"<p><a href='/review'>Open questions for you: {asked}</a></p>" if asked else ""
     return _page(
         "Today",
         _mast("Today", dt.date.today().isoformat())
+        + asked_html
         + _section(
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
@@ -579,6 +583,36 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section("Watchlist", _owner_list(store, "watchlist"))
         + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
         + _section("Add to the journal", _journal_form(None, "/")),
+    )
+
+
+def review_page(store: KernelStore) -> str:
+    """Open questions an agent put to the owner, each with an answer form; answered ones after."""
+    found = review.questions(store)
+    rows: list[str] = []
+    for q in found:
+        link = str(q.get("link") or "")
+        title = escape(str(q["title"]))
+        if (link.startswith("/") and not link.startswith("//")) or link.startswith("https://"):
+            title = f"<a href='{escape(link)}'>{title}</a>"
+        said = (
+            f"<p><span class='k-pill k-pill-ok'>answered</span> {escape(str(q['answer']))}</p>"
+            if q["answer"] is not None
+            else "<form class='add' method='post' action='/review'>"
+            f"<input type='hidden' name='key' value='{escape(q['key'])}'>"
+            "<textarea name='answer' required aria-label='Answer' placeholder='Answer'></textarea>"
+            "<button class='k-btn k-btn-primary'>Answer</button></form>"
+        )
+        rows.append(
+            f"<tr><td><strong>{title}</strong><p>{escape(str(q.get('summary') or ''))}</p>"
+            f"{said}</td><td class='num mono'>{escape(str(q.get('date') or ''))}</td></tr>"
+        )
+    asked = sum(q["answer"] is None for q in found)
+    return _page(
+        "Questions",
+        _mast("Questions from agents", f"{asked} open")
+        + "<p class='k-label'>Your answer is recorded for the agent that asked; nothing runs.</p>"
+        + (_table(["Question", "Asked"], rows) if rows else _empty("No question is waiting.")),
     )
 
 
@@ -2472,6 +2506,8 @@ def make_handler(
                 self._bytes(parts[1])
             elif path == "/dcf/assumptions":
                 self._with_store(shared_page)
+            elif path == "/review":
+                self._with_store(review_page)
             elif len(parts) == 3 and parts[0] == "dcf" and parts[2] == "workbook":
                 self._workbook(parts[1].upper())
             elif path == "/healthz":
@@ -2616,6 +2652,9 @@ def make_handler(
                     lenses.respond(
                         store, int(path[1]), form.get("action", ""), form.get("note") or None
                     )
+                elif path == ["review"]:
+                    review.answer(store, form.get("key", ""), form.get("answer", ""))
+                    back = "/review"
                 elif path == ["tenet"]:
                     tenets.add(store, form.get("body", "").strip(), form.get("scope") or None)
                 elif len(path) == 3 and path[0] == "tenet" and path[1].isdigit():
