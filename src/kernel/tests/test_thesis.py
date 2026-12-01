@@ -828,6 +828,7 @@ def test_amzn_na_segment_sales_growth_resolves_to_a_year_on_year_calc() -> None:
     spec = thesis.spec(rule, "AMZN", thesis.rule_map())
     assert spec["calc"] == "yoy@1:kpi:AMZN:na_net_sales"
     assert calc.formula(spec["calc"]) is not None
+    assert spec["also"] == "yoy@1:segment:revenue[segment=North America]"  # the SEC member
 
 
 def test_the_gate_reads_a_52_week_filers_own_quarter_end(store: KernelStore) -> None:
@@ -870,3 +871,75 @@ def test_the_gate_reads_a_52_week_filers_own_quarter_end(store: KernelStore) -> 
         thesis=owner,
     )
     assert saved.saved, saved.failures
+
+
+def _stated(store: KernelStore, metric: str, unit: str, values: dict[str, float]) -> list[int]:
+    store.begin()
+    store.ensure_metrics([{"key": metric, "family": "kpi", "label": metric, "unit": unit}])
+    ids = [
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": 1,
+                "metric_key": metric,
+                "period_end": end,
+                "period_type": _QUARTER[end[5:]],
+                "dims_json": "{}",
+                "value": value,
+                "unit": unit,
+                "scale": "none",  # carried legacy facts name the scale in words
+                "raw_value_text": f"{value:g}",
+                "kind": "reported",
+                "document_id": 1,
+                "status": "admitted",
+            },
+        )
+        for end, value in values.items()
+    ]
+    store.commit()
+    return ids
+
+
+def _with_also(store: KernelStore, primary: str, rule: thesis.Rule) -> dict[str, str]:
+    """The spec of ``rule`` mapped to ``primary``; its kpi_name labels ``kpi:g``."""
+    mapping = {"*": {}, "ACME": {rule.kpi_name.lower(): {"fact": primary}}}
+    return thesis.spec(rule, "ACME", mapping, lambda name: store.metric_keys(1, name))
+
+
+def test_a_quarter_the_mapped_series_lacks_is_read_from_another_stored_source(
+    store: KernelStore,
+) -> None:
+    """The release series stops a quarter early; the metric labelled with the rule's name
+    states the same figure (agreeing where both state it), so its newer quarter is judged."""
+    release = _stated(store, "kpi:a", "percent", {"2026-03-31": 11.0, "2026-06-30": 12.0})
+    carried = _stated(
+        store, "kpi:g", "percent", {"2026-03-31": 11.0, "2026-06-30": 12.04, "2026-09-30": 8.0}
+    )
+    found = _with_also(store, "kpi:a", _rule())
+    assert found == {"fact": "kpi:a", "also": "kpi:g"}
+    verdict = thesis.judge(store, "ACME", _rule(), "2026-09-30", found)
+    assert (verdict.status, verdict.reason) == ("watch", "1_of_2_quarters_breach")
+    assert verdict.fact_ids == [carried[2], release[1]]  # the mapped series keeps its quarters
+    assert verdict.source == "fact:kpi:a; fact:kpi:g"
+    held = thesis.judge(store, "ACME", _rule(), "2026-06-30", found)
+    assert held.fact_ids == [release[1], release[0]] and held.source == "fact:kpi:a"
+
+
+def test_a_source_that_disagrees_in_any_shared_quarter_is_never_read(store: KernelStore) -> None:
+    _stated(store, "kpi:a", "percent", {"2026-03-31": 11.0, "2026-06-30": 12.0})
+    _stated(store, "kpi:g", "percent", {"2026-06-30": 30.0, "2026-09-30": 8.0})
+    verdict = thesis.judge(
+        store, "ACME", _rule(), "2026-09-30", _with_also(store, "kpi:a", _rule())
+    )
+    assert (verdict.status, verdict.reason) == ("cannot_judge", "no_value_for_quarter")
+
+
+@pytest.mark.parametrize(("primary", "other"), [("USD", "EUR"), ("USD", "percent")])
+def test_a_figure_in_another_currency_or_unit_is_not_the_same_figure(
+    store: KernelStore, primary: str, other: str
+) -> None:
+    rule = thesis.Rule("r", "Growth", "lt", 10.0, "millions", 1, "")
+    _stated(store, "kpi:a", primary, {"2026-06-30": 12e6})
+    _stated(store, "kpi:g", other, {"2026-06-30": 12e6, "2026-09-30": 8e6})
+    verdict = thesis.judge(store, "ACME", rule, "2026-09-30", _with_also(store, "kpi:a", rule))
+    assert (verdict.status, verdict.reason) == ("cannot_judge", "no_value_for_quarter")
