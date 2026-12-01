@@ -293,7 +293,7 @@ def test_a_holding_with_no_quarter_fetches_a_year_of_filings_to_date_its_print(
     store.close()
 
 
-def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
+def test_every_evaluation_name_is_covered_and_dropped_names_shown(
     tmp_path: Path,
 ) -> None:
     from kernel import reader
@@ -306,9 +306,10 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
     _portfolio(store)
     store.begin()
     store.add_to_list("evaluation", "GAMA", added_at="2026-11-01")
-    store.add_to_list("evaluation", "NOTH", added_at="2026-11-01")  # no thesis file
+    store.add_to_list("evaluation", "NOTH", added_at="2026-11-01")  # no thesis file: still read
     (root / "GOOG.json").write_text("{}")
     store.add_to_list("evaluation", "GOOGL", added_at="2026-11-01")  # reads GOOG.json
+    store.add_to_list("evaluation", "GOOG", added_at="2026-11-01")  # legacy ticker for GOOGL
     gone = store.ensure_issuer("META")  # sold, or missing from the tracker
     store.insert_one(
         "artifacts",
@@ -324,12 +325,13 @@ def test_evaluation_names_with_a_thesis_are_covered_and_dropped_names_shown(
         },
     )
     store.commit()
-    assert loop.covered(store, root) == ["ACME", "GAMA", "GOOGL"]
+    assert loop.covered(store, root) == ["ACME", "GAMA", "GOOGL", "NOTH"]
     assert loop.uncovered(store, root) == ["META"]
     assert {r["ticker"] for r in loop.coverage(store, since="2026-06-30", root=root)} == {
         "ACME",
         "GAMA",
         "GOOGL",
+        "NOTH",
     }
     assert "no longer reads" in reader.today(store, "2026-06-30", root)
     store.close()
