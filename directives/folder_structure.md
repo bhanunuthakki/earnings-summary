@@ -76,7 +76,7 @@ tool/runtime directories such as `.git`, `.venv`, and caches.
 | `src/` | The kernel (`src/kernel/`): schema, store, typed tools, skills, reader, schedules and evals. |
 | `execution/` | Repository gate scripts (directive manifest, folder contract, public tree). No ad-hoc scripts. |
 | `directives/` | Canonical contracts, runbooks, drafts, and history classified by `directive_manifest.json`. |
-| `instruction_tests/` | Standalone instruction and hook tests; never imports kernel test fixtures or opens the app DB. |
+| `instruction_tests/` | Standalone instruction, hook and gate-script tests; never imports kernel test fixtures or opens the app DB. |
 | `data/` | Durable source caches and host-owned application state. The production database location is resolved from approved Windows runtime configuration, not inferred from this checkout. In particular, a Mac checkout-local `data/portfolio.db` is an invalid artifact, not a replica or fallback; explicitly named disposable test databases and approved snapshot restores have separate authority. Preserve legitimate source caches unless a specific recovery or deletion workflow authorizes mutation. |
 | `.tmp/` | Resumable intermediates, checkpoints, and disposable task state. Safe to clear only when no active run or recovery path depends on it. |
 | `.cache/` | Optional reproducible cache with an explicit TTL or invalidation rule. |

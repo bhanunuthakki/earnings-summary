@@ -15,7 +15,7 @@ from scripts.check_investing_skill import SKILL, main
 
 @pytest.fixture(autouse=True)
 def _no_skill_graph(monkeypatch: pytest.MonkeyPatch) -> None:
-    """These fixtures hold one bare skill. tests/test_skill_map.py covers the graph."""
+    """These fixtures hold one bare skill. test_skill_map.py covers the graph."""
     monkeypatch.setattr(checker, "SKILLS_DIR", "no-skills-dir")
 
 

@@ -22,59 +22,20 @@ logs/
 # Private/generated runtime material. These directories may exist in a local
 # checkout, but they are never part of the public source tree.
 /scratch/*
-!/scratch/seed_kpi_registry.py
 /outputs/
 /output/
 /.harden/state.json
-/cron/*.generated.md
-!/cron/TASKS.generated.md
+/cron/
 /docs/hardening/**/evidence/
 /docs/design/
 /docs/hardening/
 /mockups/*
-!/mockups/company_desk_mockup.html
-!/mockups/company_research_experience.html
-!/mockups/copilot_conversation_prototype.html
-!/mockups/evaluation_investment_profile_mockup.html
-!/mockups/harvey_sidebar_flow.html
-!/mockups/performance_risk_mockup.html
-!/mockups/portfolio_copilot_mockup.html
-!/mockups/explore_concepts.css
-!/mockups/explore_metric_catalog.js
-!/mockups/explore_hybrid_2_workbench_interactive.html
-!/mockups/explore_hybrid_2_analysis_sheet.html
-!/mockups/explore_hybrid_2_fullscreen_workbench.html
-!/mockups/explore_hybrid_1_conversational_pivot.html
-!/mockups/explore_hybrid_3_metric_story.html
-!/mockups/explore_guided_demo.html
-!/mockups/explore_analysis_notebook.html
-!/mockups/explore_pivot_studio.html
-!/mockups/explore_query_canvas.html
-!/mockups/explore_readonly_dcf.css
-!/mockups/explore_readonly_dcf_1_peek.html
-!/mockups/explore_readonly_dcf_2_modes.html
-!/mockups/explore_readonly_dcf_3_overlay.html
-!/mockups/explore_readonly_dcf_3_rich.html
-!/mockups/explore_emergent_1_artifact.html
-!/mockups/explore_emergent_2_spotlight.html
-!/mockups/explore_emergent_3_trail.html
-!/mockups/explore_dcf_linking_proposal.md
 /HOW_TO_USE_REPORTS.html
 /directives/self_host*.md
 
-# Generated data — DB, FMP JSON cache, snapshots (1+ GB; reproducible
-# from execution/save_fmp_data.py and alembic migrations). Ignore the CONTENTS
-# (data/*) rather than the dir itself so specific durable files can be
-# re-included below (git won't descend into a fully-ignored `data/`).
+# Runtime data: databases, caches and snapshots. Nothing under data/ is tracked.
 data/*
 *.db.bak.*
-# ...but the deferred-FMP-task backlog is a durable, self-populating record of
-# work blocked on FMP access (it is NOT reproducible from a cache re-pull), so it
-# is tracked. Mirrors the tracked data/ledger_seed/ precedent.
-!data/deferred_fmp/
-data/deferred_fmp/*
-!data/deferred_fmp/*.jsonl
-!data/fmp_canary_manifest.json
 
 # IDE / agent state
 .claude/
@@ -82,11 +43,8 @@ data/deferred_fmp/*
 # Transcript data (user-specific, not checked in). Anchored to the repo root.
 /transcripts/
 
-# Newly generated DCF workbooks are runtime artifacts. Historical workbooks
-# already tracked by Git remain tracked; this prevents scheduled onboarding
-# from dirtying the immutable runtime checkout when it creates a new ticker.
-/dcf/**/*.xlsx
-/dcf/*.xlsx
+# Former DCF workbook folder: runtime artifacts only.
+/dcf/
 
 # Per-account/per-portfolio thesis snapshots are private runtime inputs. The
 # public tree may retain anonymized research fixtures elsewhere in this area.

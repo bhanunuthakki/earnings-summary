@@ -118,6 +118,6 @@ jobs:
           pip install --require-hashes -r src/kernel/requirements-dev.lock
           pip install --no-deps -e .
       - name: Run pytest
-        run: python -m pytest -q -n 2 --dist=loadfile src/kernel/tests
+        run: python -m pytest -q -n 2 --dist=loadfile
       - name: Run kernel DCF workbook recalculation tests
         run: python -m pytest -q -n 2 --dist=load -m recalc src/kernel/tests
