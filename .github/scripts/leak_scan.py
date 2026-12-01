@@ -26,16 +26,8 @@ from pathlib import Path
 from typing import cast
 
 SCHEMA = "secret-scan-clean-blobs/v3"
-# Generated evidence-hash files are excluded by exact path. Every other file is
-# scanned with the unchanged detector set.
-EXCLUDE_FILES = (
-    r"^(?:docs[\\/]hardening[\\/].*"
-    r"|docs[\\/]design[\\/]deletion_catalog_2026_08\.json)$"
-)
-HOOK_ARGUMENTS = (
-    "--exclude-files",
-    EXCLUDE_FILES,
-)
+# Every tracked file is scanned with the unchanged detector set.
+HOOK_ARGUMENTS: tuple[str, ...] = ()
 BATCH_SIZE = 32
 
 

@@ -50,9 +50,8 @@ fact or provenance chain. A source file alone does not make a retired research
 artifact current advice. Supported point-in-time P/E evidence keeps its source,
 period and reported basis wherever it is used in retained portfolio context.
 
-## Operations boundary
+## Executable owners
 
-This is a local source change. Canonical Windows state, policy, services and
-schedulers are unchanged. The AVUV witness and temporary FMP exception were
-canceled by the owner. The configured FMP owner policy remains disabled.
-Deployment and any live scheduler retirement require their existing authority.
+`src/kernel/etf.py` (`etf.overlap`, look-through over stored holdings snapshots, which no
+fetcher refreshes) and `risk.sync` in `src/kernel/risk.py` (closes and the dated ETF P/E).
+No ETF collector exists; the configured FMP owner policy remains disabled.

@@ -1,9 +1,17 @@
 # Holdings JSON schema (v2)
 
 Each `micro_thesis/holdings/<TICKER>.json` is the single source of truth for
-that name's thesis, KPIs, hard break rules, and soft watch signals. The
-file lives in source control; the evaluator + report renderers consume it
-through `src/compute/thesis_evaluator.py` and `src/report/sections/thesis.py`.
+that name's thesis, KPIs, hard break rules, and soft watch signals. The kernel
+reads it through `src/kernel/thesis.py` (`thesis.get`, `thesis.check`; each rule's
+fact or formula mapping is in `src/kernel/thesis_rules.json`) and audits each rule with
+`src/kernel/guards.py` (`thesis audit`). The lenses and factors read `key_driver` and
+`competitive_watchlist`.
+
+**Kernel status.** The kernel judges hard rules and soft rules whose predicate is a
+`metric_threshold` over a `level`. Other soft predicates show `cannot_judge` with reason
+`not_ported`. The kernel does not read the recently-IPO'd fields, the peer-curation
+fields other than `competitive_watchlist`, or `bear_deltas`; they stay in the file as
+owner records until a kernel consumer is ported.
 
 This doc pins the shape so authors don't need to read code to know what fields
 mean. When a field's semantics change, edit here in the same PR.
@@ -61,20 +69,8 @@ mean. When a field's semantics change, edit here in the same PR.
 For tickers added inside their first ~12 months of public-company status, the
 10-K narrative source-of-truth doesn't exist yet — there's only the S-1 (and
 its amendments) and possibly a single 10-Q. Setting `recently_ipod: true` plus
-`data_anchor: "s1"` tells the consumers that anchor on 10-K narrative
-(`src/compute/company_description.py`, the bear-case anchor, TAM/risk
-extractors) to fall back to `data/sec_text/<TICKER>_s1_<FY>.txt`.
-
-Authoring workflow for a fresh IPO:
-
-1. Add the ticker to `tracked_companies` with `list_type='evaluation'`.
-2. Author `micro_thesis/holdings/<TICKER>.json` with the IPO fields set.
-3. Run `python execution/fetch_sec_s1.py --ticker <TICKER>` to populate the
-   `data/sec_text/<TICKER>_s1_<FY>.txt` cache.
-4. Onboard normally: `python execution/onboard_ticker.py --ticker <TICKER>`.
-   FMP fundamental coverage will be sparse but the script tolerates it; the
-   narrative layer reads from the S-1 cache instead via
-   `filing_text_fetcher.load_canonical_narrative`.
+`data_anchor: "s1"` records that the 10-K narrative anchor is the S-1. The kernel
+does not read these fields yet.
 
 The flag is informational — it doesn't change rule evaluation or DCF math.
 It only switches the narrative source. Once a 10-K is filed, flip
@@ -82,9 +78,9 @@ It only switches the narrative source. Once a 10-K is filed, flip
 
 ## Peer-curation fields (S5)
 
-The comparable-company panel is owner-steerable through the `curate_peers`
-comment intent (see `directives/report_comments_and_chat.md`). Three fields
-feed `src/report/sections/p3_data.py::load_peer_comp`:
+These fields record the owner's peer curation. The kernel's peer sets live in
+`src/kernel/peers.json`; of these fields it reads only `competitive_watchlist` (in the
+lenses).
 
 - `competitive_watchlist` — pinned rival names (existing). Each name gives a
   matching pool peer a +3 "named rival" score. A pin written as a bare
@@ -113,13 +109,12 @@ feed `src/report/sections/p3_data.py::load_peer_comp`:
 
 ## `bear_deltas` — thesis-calibrated DCF bear scenario (Monthly Red Team Phase 1)
 
-The DCF's bear scenario defaults to `BEAR_SEED` (`src/dcf/redesign.py`) — a
+The former DCF's bear scenario defaulted to a seed — a
 generic -3pt near-term growth / -1pt margin / -2x exit-multiple offset applied
 to EVERY name, regardless of what would actually break its thesis. The
 2026-07 adversarial review found this produces bear cases that sit AT or
-ABOVE the live price for several names (a "bear" with no downside) — the
-`bear_lint` module (`src/bear_lint.py`) flags these as `not_a_bear` /
-`shallow`.
+ABOVE the live price for several names (a "bear" with no downside). The kernel
+DCF does not read `bear_deltas` yet.
 
 `bear_deltas` lets the analyst name a thesis-specific bear instead of the
 generic seed. It is a fallback default only — an owner's workbook Dashboard
@@ -162,7 +157,7 @@ Both arrays carry the same shape; the array placement decides the **tier**:
 ```jsonc
 {
   "rule_id": "veev_total_rev_below_12",   // unique within file, snake_case
-  "kpi_name": "Total revenue YoY growth", // must match kpi_definitions.name
+  "kpi_name": "Total revenue YoY growth", // display label; thesis_rules.json maps the rule
   "comparator": "lt|le|gt|ge|eq",
   "threshold": 12,
   "unit": "percent|ratio|bps|actual|count|...",
@@ -171,14 +166,15 @@ Both arrays carry the same shape; the array placement decides the **tier**:
 }
 ```
 
-Status semantics:
+Kernel verdicts (`thesis.check`, one per rule and quarter):
 
-- **BREACH** — all of the last `consecutive_periods` observations match the rule.
-- **WARN**   — some but not all of the last `consecutive_periods` match.
-- **OK**     — none match.
+- **broken** — every one of the last `consecutive_periods` quarters breaches the rule.
+- **met** — otherwise (the reason names how many quarters breach).
+- **cannot_judge** — a quarter has no value, the unit or comparator does not fit, or a
+  rounded value straddles the threshold. Never shown as met or broken.
 
-Rollup: holding-level status is the worst rule status across both arrays.
-`BREACH` wins. See `src/compute/thesis_evaluator.py:_rollup_status`.
+The case verdict is `broken` when any chosen rule is broken, `pressured` when a soft rule
+watches or cannot be judged, else `intact`.
 
 ## Soft rules — `break_rules_soft`
 
@@ -188,10 +184,10 @@ Predicate-style watch signals. Each rule evaluates to one of three statuses:
 - **YELLOW** — evaluated, fired.
 - **UNRESOLVED** — couldn't be evaluated (insufficient data, a malformed
   predicate, or a data-quality guard tripped on a `derived: "delta"` metric).
-  Never collapsed into GREEN — `directives/monthly_red_team.md` Phase 1's
-  "Prose-rule encoding" contract requires a rule leg with no data to stay
-  visible, not silently read as "checked, all clear". The §2 renderer shows
-  UNRESOLVED in the same amber tone as YELLOW, labeled distinctly.
+  Never collapsed into GREEN: a rule leg with no data stays visible, not
+  silently read as "checked, all clear".
+
+The kernel names these `met`, `watch` and `cannot_judge`.
 
 Soft rules never escalate the holding to BREACH on their own. When any soft
 rule is YELLOW **or** UNRESOLVED, and no hard rule breaches, the rollup goes
@@ -229,8 +225,7 @@ prints (a raw-count row landing inside a millions-scale series — the exact
 "Total customers" def-641 corruption the 2026-07 red-team audit found) means
 the delta would be garbage. Either condition trips a data-quality guard and
 the rule reports **UNRESOLVED** with the reason named, rather than compute a
-nonsense delta. See `execution/fix_kpi_series.py` for the persist-time
-counterpart that catches this at the source.
+nonsense delta.
 
 ### Predicate types
 
@@ -382,11 +377,9 @@ call still evaluate.
 
 ## Persistence
 
-The evaluator writes hard-rule results to `thesis_evaluations.rule_evaluations_json`
-and soft-rule results to `thesis_evaluations.soft_rule_results_json` (added
-in alembic migration `0053_thesis_evaluations_soft_rules`). Older rows
-without the soft column read as no soft rules evaluated, which the §2
-renderer treats as a silent default rather than a missing-data warning.
+`thesis.check` stores one verdict per rule and quarter in the kernel `thesis_checks`
+table, with its reason and the quarters it saw. A readout cites a rule as
+`[t:<rule_id>]` and states the stored verdict; it never decides one.
 
 ## Source-bound calculated review rules
 

@@ -13,8 +13,8 @@ second scheduler or rerun production jobs. Read the quota registry before dispat
 2. Read available authorized weekly model/prompt evaluation receipts,
    prompt-quality summaries by purpose and version, explicit owner decisions,
    and deterministic process/run receipts relevant to this skill. Use
-   `directives/llm_evals.md` and `directives/model_eval_loop.md` for evaluation
-   and promotion authority. Missing, thin or inaccessible inputs stay explicit.
+   `directives/model_eval_loop.md` for evaluation and qualification
+   authority. Missing, thin or inaccessible inputs stay explicit.
    Read existing outputs; do not run their jobs or open a live DB without
    separately resolved host authority. Record output identity and date.
 3. Assess invocation using [synthetic cases](invocation-cases.json). Give independent

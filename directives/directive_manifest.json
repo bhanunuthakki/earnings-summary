@@ -18,77 +18,7 @@
       "class": "runbook",
       "summary": "Host, listener, snapshot and handoff mechanics under configured production authority.",
       "governed_by": [
-        "folder_structure.md",
-        "operations_governance_surface.md"
-      ]
-    },
-    "agent_implementation_traps.md": {
-      "class": "runbook",
-      "summary": "Migration, connection, lineage and resumption failure-prevention mechanics.",
-      "governed_by": [
-        "folder_structure.md",
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
-    "annual_kpi_cadence_design.md": {
-      "class": "canonical",
-      "summary": "Annual-cadence KPI behavior and data contract.",
-      "authority_domains": [
-        "annual_kpi_cadence"
-      ]
-    },
-    "backfill_transcripts.md": {
-      "class": "runbook",
-      "summary": "Transcript and commitment backfill procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
-    "cheapest_model_routing.md": {
-      "class": "canonical",
-      "summary": "Cheapest-at-parity economic routing policy.",
-      "authority_domains": [
-        "model_economics"
-      ]
-    },
-    "claude_session_bridge.md": {
-      "class": "canonical",
-      "summary": "Deep-session bridge state and persistence boundary.",
-      "authority_domains": [
-        "session_bridge"
-      ]
-    },
-    "data_fixes.md": {
-      "class": "runbook",
-      "summary": "Single-ticker data-correction intake log.",
-      "governed_by": [
-        "data_provenance.md"
-      ]
-    },
-    "data_pipeline_dag.md": {
-      "class": "canonical",
-      "summary": "Pipeline stages, identities, resumption, and intermediate-lifecycle contract.",
-      "authority_domains": [
-        "pipeline_orchestration"
-      ]
-    },
-    "data_provenance.md": {
-      "class": "canonical",
-      "summary": "Fact and document provenance contract.",
-      "authority_domains": [
-        "data_provenance"
-      ]
-    },
-    "db_garbage_collection.md": {
-      "class": "runbook",
-      "summary": "Guarded database garbage-collection procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md",
-        "llm_calls.md",
-        "operations_governance_surface.md"
+        "folder_structure.md"
       ]
     },
     "dcf_gsheets_setup.md": {
@@ -105,51 +35,11 @@
         "visual_design"
       ]
     },
-    "edgar_pipeline.md": {
-      "class": "runbook",
-      "summary": "Continuous EDGAR statement ingestion procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
     "etf_data.md": {
       "class": "canonical",
       "summary": "ETF data-source and persistence contract.",
       "authority_domains": [
         "etf_data"
-      ]
-    },
-    "fetch_ir_documents.md": {
-      "class": "runbook",
-      "summary": "Investor-relations document fetch procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
-    "fetch_qa_transcript.md": {
-      "class": "runbook",
-      "summary": "Q-and-A transcript fetch procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
-    "fetch_transcripts.md": {
-      "class": "runbook",
-      "summary": "Authorized transcript acquisition procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
-    "fmp_backpop.md": {
-      "class": "runbook",
-      "summary": "Paid FMP backpopulation procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
       ]
     },
     "folder_structure.md": {
@@ -161,7 +51,7 @@
     },
     "gemini_backend.md": {
       "class": "runbook",
-      "summary": "Gemini adapter setup and failure mechanics.",
+      "summary": "Gemini eval-candidate setup and failure mechanics.",
       "governed_by": [
         "llm_calls.md"
       ]
@@ -173,14 +63,6 @@
         "holdings_schema"
       ]
     },
-    "intake_documents.md": {
-      "class": "runbook",
-      "summary": "User-dropped document intake procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
     "interaction_contract.md": {
       "class": "canonical",
       "summary": "Current interaction behavior boundary.",
@@ -188,41 +70,18 @@
         "interaction_behavior"
       ]
     },
-    "ir_browser_assisted_fetch.md": {
-      "class": "runbook",
-      "summary": "Browser-assisted IR fallback procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
     "llm_calls.md": {
       "class": "canonical",
-      "summary": "Live LLM call, transport, ledger, and artifact-lifecycle contract.",
+      "summary": "Live LLM call, transport, grounding gate and call-record contract.",
       "authority_domains": [
         "llm_runtime"
-      ]
-    },
-    "llm_evals.md": {
-      "class": "canonical",
-      "summary": "Stage-calibrated LLM quality and failure contract.",
-      "authority_domains": [
-        "llm_quality"
-      ]
-    },
-    "llm_injection_threat_model.md": {
-      "class": "canonical",
-      "summary": "Prompt-injection threat and mitigation contract.",
-      "authority_domains": [
-        "prompt_injection_security"
       ]
     },
     "llm_quota_scheduling.md": {
       "class": "runbook",
       "summary": "Current LLM quota and protected-window registry.",
       "governed_by": [
-        "llm_calls.md",
-        "operations_governance_surface.md"
+        "llm_calls.md"
       ]
     },
     "micro_thesis_runbook.md": {
@@ -241,140 +100,18 @@
     },
     "model_eval_loop.md": {
       "class": "canonical",
-      "summary": "Candidate qualification and model promotion contract.",
+      "summary": "LLM quality evidence, cheapest-at-parity eligibility and model qualification.",
       "authority_domains": [
-        "model_qualification"
-      ]
-    },
-    "monthly_red_team.md": {
-      "class": "canonical",
-      "summary": "On-demand adversarial portfolio review and response-record contract.",
-      "authority_domains": [
-        "portfolio_red_team"
-      ]
-    },
-    "next_dollar_model.md": {
-      "class": "canonical",
-      "summary": "Current next-dollar factor-library contract.",
-      "authority_domains": [
-        "capital_allocation"
-      ]
-    },
-    "nvo_external_sources.md": {
-      "class": "runbook",
-      "summary": "NVO external signal ingestion procedure.",
-      "governed_by": [
-        "per_ticker_enhancements.md",
-        "data_provenance.md"
-      ]
-    },
-    "onboard_pending_tickers.md": {
-      "class": "runbook",
-      "summary": "Pending-ticker catch-up procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "operations_governance_surface.md"
-      ]
-    },
-    "openrouter_backend.md": {
-      "class": "runbook",
-      "summary": "OpenRouter adapter setup and identity mechanics.",
-      "governed_by": [
-        "llm_calls.md"
-      ]
-    },
-    "operating_ritual.md": {
-      "class": "runbook",
-      "summary": "Owner's recurring operating loop.",
-      "governed_by": [
-        "interaction_contract.md"
-      ]
-    },
-    "operations_governance_surface.md": {
-      "class": "canonical",
-      "summary": "Operations and operator-surface change contract.",
-      "authority_domains": [
-        "operations_surface"
-      ]
-    },
-    "per_ticker_enhancements.md": {
-      "class": "canonical",
-      "summary": "Per-ticker extension boundary.",
-      "authority_domains": [
-        "ticker_extensions"
-      ]
-    },
-    "per_ticker_segment_extraction_notes.md": {
-      "class": "runbook",
-      "summary": "Ticker-specific segment extraction field notes.",
-      "governed_by": [
-        "per_ticker_enhancements.md",
-        "data_provenance.md"
-      ]
-    },
-    "post_earnings_readout.md": {
-      "class": "runbook",
-      "summary": "Post-earnings readout procedure.",
-      "governed_by": [
-        "llm_calls.md",
-        "data_provenance.md"
-      ]
-    },
-    "provenance_override_2026_06.md": {
-      "class": "canonical",
-      "summary": "Company-document fact override contract.",
-      "authority_domains": [
-        "document_fact_override"
-      ]
-    },
-    "qa_transcripts.md": {
-      "class": "runbook",
-      "summary": "Transcript validation and cleanup procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md"
-      ]
-    },
-    "quarterly_refresh.md": {
-      "class": "runbook",
-      "summary": "Quarterly multi-source refresh procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md",
-        "operations_governance_surface.md"
+        "model_qualification",
+        "llm_quality",
+        "model_economics"
       ]
     },
     "report_comments_and_chat.md": {
       "class": "canonical",
-      "summary": "Current report comments and chat behavior.",
+      "summary": "Reader comments and Ask behavior.",
       "authority_domains": [
         "report_collaboration"
-      ]
-    },
-    "scenario_prior_cadence.md": {
-      "class": "runbook",
-      "summary": "Scenario-prior refresh cadence procedure.",
-      "governed_by": [
-        "next_dollar_model.md",
-        "llm_calls.md",
-        "operations_governance_surface.md"
-      ]
-    },
-    "sec_issuer_identity_reconciliation.md": {
-      "class": "runbook",
-      "summary": "SEC historical and former-ticker identity reconciliation procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "data_provenance.md",
-        "operations_governance_surface.md"
-      ]
-    },
-    "weekly_cleanup.md": {
-      "class": "runbook",
-      "summary": "Weekly repository and state cleanup procedure.",
-      "governed_by": [
-        "data_pipeline_dag.md",
-        "operations_governance_surface.md"
       ]
     }
   }

@@ -1,6 +1,6 @@
 # Personal-use information boundaries
 
-The application trusts the owner's devices and private network. It does not require a separate application login. Keep the dashboard behind private Tailscale Serve, keep backends on loopback, and limit network access to trusted devices. Remote desktop, device accounts, and provider accounts are separate access boundaries.
+The application trusts the owner's devices and private network. It does not require a separate application login. Keep the reader behind private Tailscale Serve, keep backends on loopback, and limit network access to trusted devices. Remote desktop, device accounts, and provider accounts are separate access boundaries.
 
 ## Public source
 
@@ -14,15 +14,10 @@ Hosted AI features receive the portfolio and research context required for their
 
 ## Reports
 
-Interactive standalone reports are private application artifacts. They include stored comments and a capability used to connect to the local application. Do not publish those files.
-
-To create a separate offline reading copy:
-
-```sh
-python execution/sqlite_bootstrap.py execution/export_shareable_report.py private-report.html reading-copy.html
-```
-
-The destination must be new. Export removes hidden comment payloads, application capabilities and connections. It retains report reading/navigation and public citation links. The visible analysis can still contain sensitive notes or financial information: review it before sharing. Existing private reports retain their interactions.
+Readouts, memos and lenses are pages of the private reader, not standalone files. The
+kernel has no offline export. A copy shared outside the owner's devices is a manual
+publication: review the visible analysis for sensitive notes or financial information
+first.
 
 ## Device protection
 

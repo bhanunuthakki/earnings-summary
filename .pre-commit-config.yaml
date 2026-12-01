@@ -5,9 +5,6 @@ repos:
     rev: 68e8b45440415753fff70a312ece8da92ba85b4a # v1.5.0  # pragma: allowlist secret
     hooks:
       - id: detect-secrets
-        args:
-          - --exclude-files
-          - '^(?:docs[\\/]design[\\/]deletion_catalog_2026_08\.json|docs[\\/]hardening[\\/]L1[\\/]deletion_recovery_receipt_2026_08_08\.json)$'
 
   - repo: https://github.com/astral-sh/ruff-pre-commit
     rev: v0.15.12

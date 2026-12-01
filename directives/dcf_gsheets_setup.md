@@ -1,123 +1,89 @@
-# DCF ⇄ Google Sheets round-trip
+# DCF ⇄ Google Sheets round trip
 
-Push a ticker's DCF workbook (`dcf/<TICKER>.xlsx`) to a Google Sheet so you can
-edit the Forecast INPUTS in the browser, then pull the edited Sheet back to
-recompute the fair value into `dcf_runs` (the table briefs read from).
+Push an issuer's latest kernel DCF workbook to a Google Sheet so the owner can edit the
+Forecast inputs in the browser, then pull the edited Sheet back as a new dated DCF run.
 
-The Sheet is **purely an input editor**. Just like the Excel loop, the recompute
-always happens in Python — `import` pulls the Sheet down, places it at
-`dcf/<TICKER>.xlsx`, and runs `refresh_dcf.refresh_one` (read edited INPUTS →
-recompute Forecast PROJECTED + Valuation → upsert `dcf_runs`). Pushing/pulling
-only moves the workbook to/from the browser.
+The Sheet is **purely an input editor**. The recompute always happens in Python: `pull`
+exports the Sheet as xlsx and imports its Inputs as a run (`dcf.import_sheet`), exactly as
+a local workbook import does.
 
 ```
- export ─►  Google Sheet  ─► (you edit Forecast INPUTS in the browser) ─►  import
-   ▲              │                                                          │
- dcf/<T>.xlsx ────┘                                          dcf/<T>.xlsx ◄──┘  → refresh_dcf → dcf_runs
+ push ─►  Google Sheet  ─► (owner edits Forecast inputs) ─►  pull ─► new DCF run
 ```
 
-- Code: `src/integrations/gsheets.py` (the Google Drive seam) + `execution/dcf_sheets.py` (CLI).
-- Dashboard: the Holding tab's **DCF ⇄ Google Sheets** panel ("Push to Sheets" /
-  "Re-ingest from Sheets"), backed by `POST /actions/dcf-export` and
-  `POST /actions/dcf-import`.
+- Code: `src/kernel/dcf_sheets.py` (Drive client, push, pull) and `src/kernel/dcf.py`
+  (`export_sheet`, `import_sheet`).
+- Reader: the DCF editor's Google Sheets push and pull buttons call the same functions.
+- The credential-free path, `kernel dcf export --path <xlsx>` then `kernel dcf import
+  --path <xlsx>`, needs **none** of the setup below.
 
-The credential-free `import --file <path>` mode recomputes from an
-already-downloaded `.xlsx` and needs **none** of the setup below.
+## 1. Dependencies
 
----
-
-## 1. Install the optional dependency
-
-The Google client libraries are an optional extra (like `[ir]`/playwright), not a
-base requirement:
-
-```bash
-pip install -e .[gsheets]
-```
-
-This pulls `google-api-python-client`, `google-auth`, and `google-auth-oauthlib`.
-They are imported lazily, so the rest of the pipeline runs without them.
+`google-api-python-client`, `google-auth` and `google-auth-oauthlib` are in
+`src/kernel/requirements.txt` and its hashed lock.
 
 ## 2. Provide credentials
 
-Credentials are **not** in the repo. Drop a credential JSON at
-`data/secrets/gsheets_credentials.json` (under the git-ignored `data/` tree), or
-point `$DCF_GSHEETS_CREDENTIALS` at it elsewhere. Two shapes are auto-detected:
+Credentials are **not** in the repo. Put a credential JSON at `gsheets_credentials.json` in
+the app's secrets directory, or point `DCF_GSHEETS_CREDENTIALS` at it. The token is
+`gsheets_token.json` beside it, or `DCF_GSHEETS_TOKEN`. Credentials are never printed,
+logged or stored elsewhere; errors name the file path only. Two shapes are detected:
 
 ### Option A — User OAuth (recommended)
 
-The Sheet is created in **your** Google Drive (owned by you, appears natively).
-Costs a one-time browser consent.
+The Sheet is created in the owner's Google Drive. It costs a one-time browser consent.
 
-1. In the [Google Cloud console](https://console.cloud.google.com/): create a
-   project, **enable the Google Drive API**, and configure the OAuth consent
-   screen (External; add your own Google account as a test user).
-2. Create an **OAuth client ID** of type **Desktop app**. Download the JSON
-   (it looks like `{"installed": {...}}`) to
-   `data/secrets/gsheets_credentials.json`.
-3. Authorize once — this opens a browser, and caches the token at
-   `data/secrets/gsheets_token.json` (override with `$DCF_GSHEETS_TOKEN`):
+1. In the Google Cloud console: create a project, **enable the Google Drive API**, and
+   configure the OAuth consent screen (External; add the owner's account as a test user).
+2. Create an **OAuth client ID** of type **Desktop app** and save its JSON (it looks like
+   `{"installed": {...}}`) as the credential file.
+3. Authorize once. This opens a browser and saves the token (mode 0600):
 
    ```bash
-   python execution/dcf_sheets.py auth
+   python -m kernel dcf auth
    ```
 
-   After this, `export`/`import` (and the dashboard buttons, which run as a
-   headless server subprocess) work without further prompts; the token
-   auto-refreshes.
+   After this, push and pull (and the reader buttons) work without further prompts; the
+   token refreshes itself.
 
 ### Option B — Service account (headless, no consent flow)
 
-The Sheet is owned by the service account, so you must share it to your email to
-open it. Best when you never want an interactive step.
+The Sheet is owned by the service account, so it must be shared with the owner.
 
-1. Create a **service account** in the Cloud console, **enable the Drive API**,
-   and download its **JSON key** (`{"type": "service_account", ...}`) to
-   `data/secrets/gsheets_credentials.json`. No `auth` step is needed.
-2. On `export`, pass the email to share with:
+1. Create a **service account**, **enable the Drive API**, and save its **JSON key**
+   (`{"type": "service_account", ...}`) as the credential file. No `auth` step is needed.
+2. On the first push, pass the account to share with:
 
    ```bash
-   python execution/dcf_sheets.py export --ticker NU --share-with you@example.com
+   python -m kernel dcf push --db <db> --ticker <T> --share-with <owner account>
    ```
-
-   The dashboard's "Push to Sheets" button sends no `share_with`, so for a
-   service account run the first `export` from the CLI to create + share the
-   Sheet; later re-exports/imports update it in place.
 
 ### Scope
 
-Only `https://www.googleapis.com/auth/drive.file` is requested — per-file access
-to files this tool creates. It cannot see Sheets you made by hand; always
-`export` first so the app owns the file it later imports.
+Only `https://www.googleapis.com/auth/drive.file` is requested: per-file access to files
+this tool creates. It cannot see Sheets made by hand; always push first so the kernel owns
+the file it later pulls.
 
 ## 3. Use it
 
 ```bash
-# Push the workbook to a Sheet (creates + links one on first run, updates it after).
-python execution/dcf_sheets.py export --ticker NU
+# Push the latest DCF workbook (creates the Sheet on the first push, updates it after).
+python -m kernel dcf push --db <db> --ticker <T>
 
-# ...edit the Forecast INPUTS in the browser...
+# ...edit the Forecast inputs in the browser...
 
-# Pull the edited Sheet back and recompute dcf_runs.
-python execution/dcf_sheets.py import --ticker NU
-
-# Or recompute from a local .xlsx with no Google call at all:
-python execution/dcf_sheets.py import --ticker NU --file dcf/NU.xlsx
+# Pull the edited Sheet back as a new dated DCF run.
+python -m kernel dcf pull --db <db> --ticker <T>
 ```
 
-The per-ticker Sheet id is stored at `dcf_defaults.gsheet_id` in
-`micro_thesis/holdings/<TICKER>.json` (written by `export`, read by `import` and
-by `GET /api/dcf-sheet/<ticker>`, which the dashboard uses to surface the
-"Open in Google Sheets" link). Pass `--sheet-id <id|url>` to override.
+Each push and pull is a `runs` row (job `dcf_sheet:<T>`) with the Sheet id and Drive's
+`modifiedTime`. The kernel uses its own Sheet per company, never a Sheet id from the
+thesis file.
 
 ## Caveats
 
-- **`export` overwrites the Sheet's contents** with the local workbook — any
-  edits made in the browser since the last export are lost. Pull edits back with
-  `import` before re-exporting. Conversely, `import` overwrites
-  `dcf/<TICKER>.xlsx` with the pulled Sheet.
-- **Edit the Forecast INPUTS, not the Valuation sheet.** The Valuation sheet
-  holds literal values that the Python refresher rewrites on every `import`; only
-  Forecast INPUT edits propagate into the recomputed fair value.
-- The xlsx↔Sheets conversion preserves sheet names and cell values (what
-  `workbook_reader` reads), so the round-trip is lossless for the DCF math.
+- **A push refuses when the Sheet changed after the last push or pull** (the owner edited
+  it). Pull those edits first, or pass `--overwrite`; Google's version history keeps every
+  state.
+- **Edit the Forecast inputs, not the Valuation sheet.** Only input edits reach the
+  recomputed fair value.
