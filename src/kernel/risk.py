@@ -664,6 +664,7 @@ def crisis_replays(
                 "book_pct": book_dd,
                 "spread_bps": round((book_dd - spy_dd) * 100),
                 "worst": sorted(legs, key=lambda leg: leg["nav_pct"])[:5],
+                "legs": sorted(legs, key=lambda leg: leg["nav_pct"]),
                 "path": path,
             }
         )
@@ -1053,7 +1054,8 @@ def tax_ladder(
     the result holds weights, fractions, days and tax per $1,000 only."""
     profile = tax_profile(root, tax_file)
     tiers: dict[str, list[dict[str, Any]]] = {
-        k: [] for k in ("cash", "sheltered", "tax_loss", "low_friction", "wait_for_lt")
+        k: []
+        for k in ("cash", "sheltered", "tax_loss", "low_friction", "wait_for_lt", "unverified")
     }
     notes = (
         []
@@ -1111,6 +1113,8 @@ def tax_ladder(
             "weight_pct": weight,
             "trim_fraction": fraction,
             "approximate": bool(reasons),
+            "unverified": False,
+            "tax_status": "verified" if not reasons else "approximate",
             "reasons": sorted(set(reasons)),
         }
         if not reasons:
@@ -1132,7 +1136,22 @@ def tax_ladder(
             high = tax
             savings = st_pos * (profile["st"] - profile["lt"]) if st_pos > 0 else None
         else:
-            basis = sum(_num(a.get("cost_basis")) or 0.0 for a in taxable)
+            active_taxable = [a for a in taxable if (_num(a.get("quantity")) or 0.0) > 0]
+            bases = [_num(a.get("cost_basis")) for a in active_taxable]
+            if any(b is None or b <= 0 for b in bases):
+                item |= {
+                    "unverified": True,
+                    "tax_status": "unverified",
+                    "reasons": sorted({*reasons, "missing cost basis"}),
+                    "per_1k": None,
+                    "wash_sale_risk": False,
+                    "gain_share": None,
+                    "days_until_lt": None,
+                    "wait_savings_per_1k": None,
+                }
+                tiers["unverified"].append(item)
+                continue
+            basis = sum(b for b in bases if b is not None)
             realized = (shares * price - basis) * fraction
             low, high = max(realized, 0.0) * profile["lt"], max(realized, 0.0) * profile["st"]
             savings, days = None, None
@@ -1154,6 +1173,7 @@ def tax_ladder(
     tiers["tax_loss"].sort(key=lambda i: i["gain_share"])
     tiers["low_friction"].sort(key=lambda i: i["per_1k"])
     tiers["wait_for_lt"].sort(key=lambda i: -(i["wait_savings_per_1k"] or 0))
+    tiers["unverified"].sort(key=lambda i: -i["weight_pct"])
     footnote = (
         f"ST {profile['st'] * 100:.1f}%, LT {profile['lt'] * 100:.1f}% ({profile['source']}); "
         "FIFO lots from the tracker; wash-sale window 30 days across accounts."
@@ -1250,22 +1270,390 @@ def _posture(held: Mapping[str, Any], key: str) -> float | None:
     return float(row["value"]) if row and row["value"] is not None else None
 
 
-def what_if(
-    store: KernelStore, ticker: str, weight: float, on: str, funding: str = "new_cash"
+FUNDING = {
+    "new_cash": "funded by a new-cash deposit (no implied sales)",
+    "pro_rata": "funded by pro-rata reallocation (selling this fraction of every holding)",
+}
+SWAP_FUNDING = {
+    "cash": "funded from the cash sleeve",
+    "etf": "funded from the passive ETF sleeve",
+    "swap": "funded by targeted trim(s)",
+}
+ALL_FUNDING = FUNDING | SWAP_FUNDING
+
+
+def _weight_rows(
+    existing: Mapping[str, Any], weights: Mapping[str, float]
+) -> dict[str, dict[str, Any]]:
+    return {
+        t: {"value": w, "detail_json": existing[t]["detail_json"] if t in existing else None}
+        for t, w in weights.items()
+        if w > 0
+    }
+
+
+def _funding_tax(
+    trims: Mapping[str, float],
+    weights: Mapping[str, float],
+    tax: Mapping[str, Any] | None,
+    funding: str,
 ) -> dict[str, Any]:
-    """The book with ``ticker`` at ``weight`` of it: volatility, Sharpe, the top correlations,
-    the resulting weight and zone, the growth tilt, the sector mix and the business-factor
-    shifts before and after, and the candidate's fit. ``funding`` (new cash or pro-rata
-    reallocation) changes the framing only: the blend ``(1-w)·book + w·name`` is the same."""
+    """Normalized $/1k and breakeven hurdle bps for implied trims; unverified basis never reads $0."""
+    if funding == "new_cash" or not trims:
+        return {
+            "available": True,
+            "status": "no_sale",
+            "per_1k": (0.0, 0.0),
+            "hurdle_bps": (0.0, 0.0),
+            "has_unverified": False,
+            "unverified_tickers": [],
+            "legs": [],
+        }
+    if not tax or not tax.get("available"):
+        return {
+            "available": False,
+            "status": "tax_unavailable",
+            "reason": str((tax or {}).get("reason") or "tax ladder not supplied"),
+            "per_1k": None,
+            "hurdle_bps": None,
+            "has_unverified": True,
+            "unverified_tickers": sorted(trims),
+            "legs": [],
+        }
+    tiers = cast(dict[str, list[dict[str, Any]]], tax.get("tiers") or {})
+    cash_set = {i["ticker"] for i in tiers.get("cash", [])} | set(CASH)
+    sheltered_map = {
+        i["ticker"]: float(i.get("sheltered_share") or 0.0) for i in tiers.get("sheltered", [])
+    }
+    unv_map = {i["ticker"]: i for i in tiers.get("unverified", [])}
+    tx_map = {i["ticker"]: i for k in ("tax_loss", "low_friction") for i in tiers.get(k, [])}
+    legs: list[dict[str, Any]] = []
+    unverified: list[str] = []
+    v_wt, v_lo, v_hi = 0.0, 0.0, 0.0
+    for t, dw in sorted(trims.items()):
+        if t in cash_set:
+            legs.append(
+                {
+                    "ticker": t,
+                    "trim_pct": round(dw * 100, 2),
+                    "status": "verified",
+                    "per_1k": (0.0, 0.0),
+                    "wash_sale_risk": False,
+                    "days_until_lt": None,
+                    "reasons": [],
+                }
+            )
+            v_wt += dw
+            continue
+        sh_cap = weights.get(t, 0.0) * sheltered_map.get(t, 0.0)
+        tx_take = max(0.0, dw - sh_cap)
+        if tx_take <= 1e-9:
+            legs.append(
+                {
+                    "ticker": t,
+                    "trim_pct": round(dw * 100, 2),
+                    "status": "verified",
+                    "per_1k": (0.0, 0.0),
+                    "wash_sale_risk": False,
+                    "days_until_lt": None,
+                    "reasons": ["sheltered sleeve"],
+                }
+            )
+            v_wt += dw
+            continue
+        if t in unv_map or t not in tx_map:
+            why = list(unv_map[t]["reasons"]) if t in unv_map else ["missing tax lot / basis data"]
+            unverified.append(t)
+            legs.append(
+                {
+                    "ticker": t,
+                    "trim_pct": round(dw * 100, 2),
+                    "status": "unverified",
+                    "per_1k": None,
+                    "wash_sale_risk": False,
+                    "days_until_lt": None,
+                    "reasons": why,
+                }
+            )
+            continue
+        row = tx_map[t]
+        lo, hi = row["per_1k"]
+        share = tx_take / dw
+        leg_lo, leg_hi = round(lo * share, 2), round(hi * share, 2)
+        v_wt, v_lo, v_hi = v_wt + dw, v_lo + dw * leg_lo, v_hi + dw * leg_hi
+        legs.append(
+            {
+                "ticker": t,
+                "trim_pct": round(dw * 100, 2),
+                "status": str(
+                    row.get("tax_status")
+                    or ("approximate" if row.get("approximate") else "verified")
+                ),
+                "per_1k": (leg_lo, leg_hi),
+                "wash_sale_risk": bool(row.get("wash_sale_risk")),
+                "days_until_lt": row.get("days_until_lt"),
+                "reasons": list(row.get("reasons") or []),
+            }
+        )
+    if unverified:
+        return {
+            "available": True,
+            "status": "unverified",
+            "per_1k": None,
+            "hurdle_bps": None,
+            "has_unverified": True,
+            "unverified_tickers": unverified,
+            "verified_only_per_1k": (round(v_lo / v_wt, 2), round(v_hi / v_wt, 2))
+            if v_wt > 0
+            else None,
+            "legs": legs,
+        }
+    total_w = sum(trims.values())
+    lo, hi = (round(v_lo / total_w, 2), round(v_hi / total_w, 2)) if total_w > 0 else (0.0, 0.0)
+    status = "approximate" if any(leg["status"] == "approximate" for leg in legs) else "verified"
+    return {
+        "available": True,
+        "status": status,
+        "per_1k": (lo, hi),
+        "hurdle_bps": (round(lo * 10, 1), round(hi * 10, 1)),
+        "has_unverified": False,
+        "unverified_tickers": [],
+        "legs": legs,
+    }
+
+
+def _swap_deltas(
+    store: KernelStore,
+    held_rows: Mapping[str, Any],
+    weights: Mapping[str, float],
+    weights_after: Mapping[str, float],
+    on: str,
+    root: Path | None,
+) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+    """Before/after Euler active-risk-share, hybrid stresses, and crisis replays."""
+    rows0, rows1 = _weight_rows(held_rows, weights), _weight_rows(held_rows, weights_after)
+    sl0, sl1 = sleeves(store, rows0), sleeves(store, rows1)
+    sh0, sh1 = risk_share(store, weights, on), risk_share(store, weights_after, on)
+    if sh0.get("available") and sh1.get("available"):
+        m0 = {r["ticker"]: r["risk_share_pct"] for r in sh0["rows"]}
+        m1 = {r["ticker"]: r["risk_share_pct"] for r in sh1["rows"]}
+        act0 = sum(
+            r["risk_share_pct"]
+            for r in sh0["rows"]
+            if sl0.get(r["ticker"]) in ("active", "unclassified")
+        )
+        act1 = sum(
+            r["risk_share_pct"]
+            for r in sh1["rows"]
+            if sl1.get(r["ticker"]) in ("active", "unclassified")
+        )
+        movers = sorted(
+            (
+                {
+                    "ticker": t,
+                    "before_pct": round(m0.get(t, 0.0), 2),
+                    "after_pct": round(m1.get(t, 0.0), 2),
+                    "delta_pp": round(m1.get(t, 0.0) - m0.get(t, 0.0), 2),
+                }
+                for t in {*m0, *m1}
+            ),
+            key=lambda r: -abs(r["delta_pp"]),
+        )[:5]
+        rs_delta: dict[str, Any] = {
+            "available": True,
+            "book_vol_before_pct": round(sh0["book_vol_pct"], 2),
+            "book_vol_after_pct": round(sh1["book_vol_pct"], 2),
+            "book_vol_delta_pp": round(sh1["book_vol_pct"] - sh0["book_vol_pct"], 2),
+            "active_risk_before_pct": round(act0, 2),
+            "active_risk_after_pct": round(act1, 2),
+            "active_risk_delta_pp": round(act1 - act0, 2),
+            "top_before": [
+                {
+                    "ticker": r["ticker"],
+                    "weight_pct": round(r["weight_pct"], 2),
+                    "risk_share_pct": round(r["risk_share_pct"], 2),
+                }
+                for r in sh0["rows"][:5]
+            ],
+            "top_after": [
+                {
+                    "ticker": r["ticker"],
+                    "weight_pct": round(r["weight_pct"], 2),
+                    "risk_share_pct": round(r["risk_share_pct"], 2),
+                }
+                for r in sh1["rows"][:5]
+            ],
+            "movers": movers,
+        }
+    else:
+        rs_delta = {
+            "available": False,
+            "reason": sh1.get("reason") or sh0.get("reason") or "insufficient price history",
+        }
+
+    cr0, cr1 = crisis_replays(store, weights, on), crisis_replays(store, weights_after, on)
+    cr_rows: list[dict[str, Any]] = []
+    for a, b in zip(cr0, cr1, strict=True):
+        if a.get("available") and b.get("available"):
+            cr_rows.append(
+                {
+                    "id": a["id"],
+                    "label": a["label"],
+                    "available": True,
+                    "book_before_pct": a["book_pct"],
+                    "book_after_pct": b["book_pct"],
+                    "delta_pp": round(b["book_pct"] - a["book_pct"], 2),
+                    "spy_pct": a["spy_pct"],
+                }
+            )
+        else:
+            cr_rows.append(
+                {
+                    "id": a["id"],
+                    "label": a["label"],
+                    "available": False,
+                    "reason": b.get("reason") or a.get("reason"),
+                }
+            )
+    av_cr = [r for r in cr_rows if r["available"]]
+    worst_cr0 = min((r["book_before_pct"] for r in av_cr), default=None)
+    worst_cr1 = min((r["book_after_pct"] for r in av_cr), default=None)
+    crisis_delta: dict[str, Any] = {
+        "worst_before_pct": worst_cr0,
+        "worst_after_pct": worst_cr1,
+        "worst_delta_pp": round(worst_cr1 - worst_cr0, 2)
+        if worst_cr0 is not None and worst_cr1 is not None
+        else None,
+        "crises": cr_rows,
+    }
+
+    def _hybrid(
+        rows: Mapping[str, Any],
+        sl: Mapping[str, str],
+        w: Mapping[str, float],
+        cr: Sequence[Mapping[str, Any]],
+    ) -> list[dict[str, Any]]:
+        mix = {
+            s: sum(w[t] for t, k in sl.items() if k == s) * 100
+            for s in ("passive", "active", "cash", "unclassified")
+        }
+        dur, grps = duration(store, rows, on, root), clusters(store, rows, on, root)
+        return stresses(rows, mix, dur, grps, cr, macro_shocks(store, w, on))["hybrid"]
+
+    hy0, hy1 = _hybrid(rows0, sl0, weights, cr0), _hybrid(rows1, sl1, weights_after, cr1)
+    by0, by1 = {r["id"]: r for r in hy0}, {r["id"]: r for r in hy1}
+    sc_deltas: list[dict[str, Any]] = []
+    for sid in list(dict.fromkeys([*(r["id"] for r in hy0), *(r["id"] for r in hy1)])):
+        a, b = by0.get(sid), by1.get(sid)
+        if a and b:
+            sc_deltas.append(
+                {
+                    "id": sid,
+                    "name": b["name"],
+                    "kind": b["kind"],
+                    "book_before_pct": a["book_pct"],
+                    "book_after_pct": b["book_pct"],
+                    "book_delta_pp": round(b["book_pct"] - a["book_pct"], 2),
+                    "offset_before_pct": a["offset_pct"],
+                    "offset_after_pct": b["offset_pct"],
+                    "offset_delta_pp": round(b["offset_pct"] - a["offset_pct"], 2),
+                    "blind_spot_before": a["blind_spot"],
+                    "blind_spot_after": b["blind_spot"],
+                }
+            )
+    bs0, bs1 = sum(1 for r in hy0 if r["blind_spot"]), sum(1 for r in hy1 if r["blind_spot"])
+    stress_delta: dict[str, Any] = {
+        "blind_spots_before": bs0,
+        "blind_spots_after": bs1,
+        "blind_spot_delta": bs1 - bs0,
+        "worst_before": {
+            k: hy0[0][k] for k in ("id", "name", "book_pct", "offset_pct", "blind_spot")
+        }
+        if hy0
+        else None,
+        "worst_after": {
+            k: hy1[0][k] for k in ("id", "name", "book_pct", "offset_pct", "blind_spot")
+        }
+        if hy1
+        else None,
+        "scenarios": sc_deltas,
+    }
+    return rs_delta, stress_delta, crisis_delta
+
+
+def what_if(
+    store: KernelStore,
+    ticker: str,
+    weight: float,
+    on: str,
+    funding: str = "new_cash",
+    *,
+    trim: Mapping[str, float] | None = None,
+    root: Path | None = None,
+    tax: Mapping[str, Any] | None = None,
+) -> dict[str, Any]:
+    """The book with ``ticker`` added by ``weight``: supports ``new_cash``, ``pro_rata``,
+    sleeve funding (``cash``, ``etf``), and targeted swaps (``trim={X: w}``). Returns
+    before/after volatility, Sharpe, correlations, growth tilt, sector mix, business-factor
+    shifts, Euler active-risk-share delta, hybrid stress & crisis drawdown deltas, and
+    normalized funding tax friction ($/1k raised, flagging unverified basis)."""
     if not 0 < weight <= 0.25:
         raise ValueError("weight must be above 0 and at most 25%")
-    if funding not in FUNDING:
-        raise ValueError(f"funding must be one of {', '.join(FUNDING)}")
+    if trim is not None and funding == "new_cash":
+        funding = "swap"
+    if funding not in ALL_FUNDING:
+        raise ValueError(f"funding must be one of {', '.join(ALL_FUNDING)}")
     ticker = ticker.upper()
     held = portfolio.book(store, on)
-    weights = {t: float(r["value"]) for t, r in held["weights"].items()}
-    w0 = weights.get(ticker, 0.0)
-    resulting = w0 * (1 - weight) + weight
+    weights = {t: float(r["value"]) for t, r in held["weights"].items() if float(r["value"]) > 0}
+    trims: dict[str, float] = {}
+    if funding == "swap":
+        if not trim:
+            raise ValueError("swap funding requires at least one trim target")
+        for raw_t, dw in trim.items():
+            t = raw_t.upper()
+            if dw <= 0:
+                raise ValueError(f"trim weight for {t} must be positive")
+            if t == ticker:
+                raise ValueError(f"cannot trim and add the same ticker ({t})")
+            avail = weights.get(t, 0.0)
+            if dw > avail + 1e-9:
+                raise ValueError(
+                    f"cannot trim {dw * 100:.1f}% of {t}; only {avail * 100:.1f}% held"
+                )
+            trims[t] = trims.get(t, 0.0) + dw
+        if abs(sum(trims.values()) - weight) > 1e-4:
+            raise ValueError(
+                f"trim weights ({sum(trims.values()) * 100:.2f}%) must sum to add weight ({weight * 100:.2f}%)"
+            )
+    elif funding in ("cash", "etf"):
+        target = "cash" if funding == "cash" else "passive"
+        sl = sleeves(store, held["weights"])
+        pool = {t: w for t, w in weights.items() if sl.get(t) == target and t != ticker}
+        avail = sum(pool.values())
+        if avail + 1e-9 < weight:
+            raise ValueError(
+                f"{funding} sleeve has only {avail * 100:.1f}% available (need {weight * 100:.1f}%)"
+            )
+        trims = {t: weight * (w / avail) for t, w in pool.items()}
+    elif funding == "pro_rata":
+        trims = {t: w * weight for t, w in weights.items() if t != ticker}
+
+    is_swap = funding in ("swap", "cash", "etf")
+    if is_swap:
+        weights_after = dict(weights)
+        for t, dw in trims.items():
+            rem = weights_after.get(t, 0.0) - dw
+            if rem <= 1e-9:
+                weights_after.pop(t, None)
+            else:
+                weights_after[t] = rem
+        weights_after[ticker] = weights_after.get(ticker, 0.0) + weight
+    else:
+        weights_after = {t: w * (1 - weight) for t, w in weights.items()}
+        weights_after[ticker] = weights_after.get(ticker, 0.0) + weight
+
+    resulting = weights_after.get(ticker, 0.0)
     risk_free = _posture(held, "book:risk_free")
     book_tilt = _posture(held, "book:growth_tilt")
     out: dict[str, Any] = {
@@ -1273,21 +1661,35 @@ def what_if(
         "weight_pct": weight * 100,
         "resulting_pct": resulting * 100,
         "zone": portfolio.zone(resulting)[0],
-        "funding": FUNDING[funding],
+        "funding": ALL_FUNDING[funding],
+        "funding_mode": funding,
+        "trims_pct": {t: round(dw * 100, 2) for t, dw in sorted(trims.items())},
         "degraded": [],
     }
-    risky = {t: w for t, w in weights.items() if w > 0}  # legacy: every priced holding
+    risky = {t: w for t, w in weights.items() if w > 0}
     got = aligned({t: log_returns(closes(store, t, on)) for t in {*risky, ticker}})
     if got is None or ticker not in got[0] or len(got[0]) < 2:
         out["degraded"].append(f"no 120 shared days of closes for {ticker} against the book")
     else:
         tickers, dates, matrix, _ = got
         cols = [i for i, t in enumerate(tickers) if t != ticker]
-        bw = np.array([risky.get(tickers[i], 0.0) for i in cols])
-        book_r = matrix[:, cols] @ (bw / bw.sum())
+        if is_swap:
+            # Treat unpriced CASH tickers as 0.0 return so cash-funded swaps reflect true equity beta increase.
+            w0_vec = np.array([weights.get(t, 0.0) for t in tickers])
+            w1_vec = np.array([weights_after.get(t, 0.0) for t in tickers])
+            cash0 = sum(w for t, w in weights.items() if t in CASH and t not in tickers)
+            cash1 = sum(w for t, w in weights_after.items() if t in CASH and t not in tickers)
+            d0, d1 = float(w0_vec.sum()) + cash0, float(w1_vec.sum()) + cash1
+            book_r = matrix @ (w0_vec / d0) if d0 > 0 else np.zeros(len(dates))
+            after_r = matrix @ (w1_vec / d1) if d1 > 0 else np.zeros(len(dates))
+        else:
+            bw = np.array([risky.get(tickers[i], 0.0) for i in cols])
+            book_r = matrix[:, cols] @ (bw / bw.sum())
+            cand = matrix[:, tickers.index(ticker)]
+            after_r = (1 - weight) * book_r + weight * cand
         cand = matrix[:, tickers.index(ticker)]
         vol0, sharpe0 = _stats(book_r, risk_free)
-        vol1, sharpe1 = _stats((1 - weight) * book_r + weight * cand, risk_free)
+        vol1, sharpe1 = _stats(after_r, risk_free)
         corrs = sorted(
             (
                 (tickers[i], float(np.corrcoef(cand, matrix[:, i])[0, 1]))
@@ -1309,34 +1711,77 @@ def what_if(
         }
         if risk_free is None:
             out["degraded"].append("risk-free rate not stored: Sharpe not scored")
+
     tilt = growth_tilt(store, ticker, on)
     out["tilt_before"], out["tilt_candidate"] = book_tilt, tilt
-    out["tilt_after"] = (
-        (1 - weight) * book_tilt + weight * tilt
-        if book_tilt is not None and tilt is not None
-        else None
-    )
-    sectors, out["sector_mix_after"] = book_sectors(held), None  # tracker-only sector weights
+    if book_tilt is not None and tilt is not None:
+        if is_swap:
+            trim_tilts = {t: (0.0 if t in CASH else growth_tilt(store, t, on)) for t in trims}
+            if all(v is not None for v in trim_tilts.values()):
+                out["tilt_after"] = (
+                    book_tilt
+                    + weight * tilt
+                    - sum(dw * float(cast(float, trim_tilts[t])) for t, dw in trims.items())
+                )
+            else:
+                out["tilt_after"] = None
+                out["degraded"].append("growth tilt missing for trimmed holding")
+        else:
+            out["tilt_after"] = (1 - weight) * book_tilt + weight * tilt
+    else:
+        out["tilt_after"] = None
+
+    sectors, out["sector_mix_after"] = book_sectors(held), None
     if sectors:
-        mix = {s: (1 - weight) * v for s, v in sectors.items()}
-        label = _detail(store, ticker, on).get("sector") or "(unclassified)"
-        out["sector_mix_after"] = mix | {label: mix.get(label, 0.0) + weight}
+        if is_swap:
+            mix = dict(sectors)
+            for t, dw in trims.items():
+                sec = (
+                    "Cash"
+                    if t in CASH
+                    else (_detail(store, t, on).get("sector") or "(unclassified)")
+                )
+                if sec in mix:
+                    mix[sec] = max(0.0, mix[sec] - dw)
+            label = (
+                "Cash"
+                if ticker in CASH
+                else (_detail(store, ticker, on).get("sector") or "(unclassified)")
+            )
+            out["sector_mix_after"] = mix | {label: mix.get(label, 0.0) + weight}
+        else:
+            mix = {s: (1 - weight) * v for s, v in sectors.items()}
+            label = _detail(store, ticker, on).get("sector") or "(unclassified)"
+            out["sector_mix_after"] = mix | {label: mix.get(label, 0.0) + weight}
+
     vector = factors.book_vector(store)
     mine = {f: float(r["value"]) for f, r in factors.current(store, ticker).items()}
     if vector["vector"] and mine and vector["status"] == "full":
-        after = {f: (1 - weight) * v for f, v in vector["vector"].items()}
-        for f, v in mine.items():
-            after[f] = after.get(f, 0.0) + weight * v
+        if is_swap:
+            after = dict(vector["vector"])
+            for t, dw in trims.items():
+                for f, r in factors.current(store, t).items():
+                    after[f] = max(0.0, after.get(f, 0.0) - dw * float(r["value"]))
+            for f, v in mine.items():
+                after[f] = after.get(f, 0.0) + weight * v
+        else:
+            after = {f: (1 - weight) * v for f, v in vector["vector"].items()}
+            for f, v in mine.items():
+                after[f] = after.get(f, 0.0) + weight * v
         shifts = ((f, after.get(f, 0.0) - vector["vector"].get(f, 0.0)) for f in after)
         out["factor_shifts"] = sorted(shifts, key=lambda kv: -abs(kv[1]))[:3]
-    out["fit"] = fit(store, ticker, on)
+
+    rs_delta, stress_delta, crisis_delta = _swap_deltas(
+        store, held["weights"], weights, weights_after, on, root
+    )
+    out |= {
+        "risk_share_delta": rs_delta,
+        "stress_delta": stress_delta,
+        "crisis_delta": crisis_delta,
+        "tax_friction": _funding_tax(trims, weights, tax, funding),
+        "fit": fit(store, ticker, on),
+    }
     return out
-
-
-FUNDING = {
-    "new_cash": "funded by a new-cash deposit (no implied sales)",
-    "pro_rata": "funded by pro-rata reallocation (selling this fraction of every holding)",
-}
 
 
 def book_sectors(held: Mapping[str, Any]) -> dict[str, float]:
@@ -2157,10 +2602,16 @@ def queue(
                 items.append({"severity": "warn", "category": "ETF overlap", "headline": f"{t} carries {matched:.1f}% observed active overlap",
                               "detail": "Verify whether the passive sleeve duplicates active bets."})  # fmt: skip
     tiers = cast(dict[str, list[dict[str, Any]]], tax.get("tiers") or {})
-    loose = [i for tier in tiers.values() for i in tier if i.get("approximate")]
-    if loose:
-        items.append({"severity": "warn", "category": "Tax verification", "headline": f"Verify cost basis on {sum(i['weight_pct'] for i in loose):.1f}% of book",
-                      "detail": f"Approximate ({', '.join(i['ticker'] for i in loose[:3])}): never assume $0 tax before a taxable trim."})  # fmt: skip
+    unv = tiers.get("unverified", [])
+    loose = [
+        i for k, tier in tiers.items() if k != "unverified" for i in tier if i.get("approximate")
+    ]
+    flagged = [*unv, *loose]
+    if flagged:
+        tag = "Quarantined unverified" if unv else "Approximate"
+        items.append({"severity": "bad" if unv else "warn", "category": "Tax verification",
+                      "headline": f"Verify cost basis on {sum(i['weight_pct'] for i in flagged):.1f}% of book",
+                      "detail": f"{tag} ({', '.join(i['ticker'] for i in flagged[:3])}): never assume $0 tax before a taxable trim."})  # fmt: skip
     return items[:6] or [{"severity": "ok", "category": "Posture", "headline": "No acute thesis breaches or unhedged blind spots flagged",
                           "detail": "Check the partial or unavailable sections below."}]  # fmt: skip
 
