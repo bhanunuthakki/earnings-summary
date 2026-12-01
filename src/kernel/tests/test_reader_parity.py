@@ -374,9 +374,7 @@ def test_new_decision_drafts_confirm_correct_and_dismiss_from_today(
     db: Path, tmp_path: Path
 ) -> None:
     store = KernelStore.open(db)
-    group = {"ticker": "ACME", "action": "buy", "group": "ACME:2026-11-20:buy"}
-    first = _waiting(store, "Tracker buy fill", amount_usd=100.0, **group)
-    _waiting(store, "Tracker buy fill", amount_usd=50.0, **group)
+    first = _waiting(store, "Note buy", ticker="ACME", action="buy", amount_usd=150.0)
     note = _waiting(store, "Thinking of trimming", ticker="ACME", action="sell", source="note")
     stale = _waiting(store, "Musing on a sale", ticker="ACME", action="sell")
     legacy = store.insert_one(
@@ -389,7 +387,7 @@ def test_new_decision_drafts_confirm_correct_and_dismiss_from_today(
     store.close()
     with _serve(db, tmp_path) as base:
         today = _page(base + "/")
-        assert "Decision drafts (3)" in today and "2 fills" in today and "$150" in today
+        assert "Decision drafts (3)" in today and "$150" in today
         assert "1 drafts copied from legacy wait on" in today
         assert "Press Dismiss again to confirm" in today
         assert _call(f"{base}/draft/{first}/confirm", b"next=/", base)[0] == 303
@@ -412,7 +410,7 @@ def test_new_decision_drafts_confirm_correct_and_dismiss_from_today(
         for r in store.journal()
         if r["author"] == "agent"
     }
-    assert states[first] == ("superseded", "confirmed") and states[first + 1][1] == "confirmed"
+    assert states[first] == ("superseded", "confirmed")
     assert states[note] == ("superseded", "corrected")
     assert states[stale] == ("archived", "dismissed") and states[legacy][1] == drafts.WAITING
     store.close()

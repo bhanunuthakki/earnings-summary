@@ -13,6 +13,7 @@ import urllib.request
 from collections.abc import Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any, cast
 
 import pytest
 
@@ -206,6 +207,45 @@ def test_apply_runs_marked_items_once_and_records_each(
     assert [r["status"] for r in store.runs("review_apply")] == ["ok", "ok"]
 
 
+def test_apply_keeps_an_unmarked_tracker_fill_and_leaves_a_note_draft_waiting(
+    store: KernelStore, legacy: Path, tmp_path: Path
+) -> None:
+    review.load(store, legacy, tmp_path)
+    note = store.insert_one(
+        "journal",
+        {"kind": "decision", "body": "Note draft", "created_at": "2026-10-01", "status": "open",
+         "author": "agent", "legacy_ref": "decision_drafts:9",
+         "detail_json": json.dumps({"draft": drafts.WAITING, "action": "buy", "source": "note",
+                                    "group": "note-group"})},
+    )  # fmt: skip
+    store.put_setting(
+        "review:drafts:draft_group:note-group",
+        json.dumps({"category": "drafts", "ref": "draft_group:note-group", "title": "buy",
+                    "mark": None, "applied_at": None, "target": {"group": "note-group"}}),
+        replace=False,
+    )  # fmt: skip
+    store.commit()
+    keys = _keys(store)
+    review.mark(store, [keys["drafts:sell BETA"]], "discard")  # an owner mark still wins
+    report = review.apply(store)
+    assert report["failed"] == []
+    kept = [
+        a
+        for a in report["applied"]
+        if a["key"].startswith("review:drafts:") and a["mark"] == "keep"
+    ]
+    assert [a["key"] for a in kept] == [keys["drafts:buy ACME"]]
+    (decision,) = [
+        r for r in store.journal() if r["kind"] == "decision" and r["author"] == "machine"
+    ]
+    detail = json.loads(decision["detail_json"])
+    assert (detail["decided_by"], detail["size_usd"]) == ("tracker", 750.0)
+    by_key = {i["key"]: i for i in review.items(store)}
+    assert by_key[keys["drafts:buy ACME"]]["marked_by"] == "tracker"
+    assert by_key["review:drafts:draft_group:note-group"]["mark"] is None
+    assert [int(r["id"]) for r in drafts.pending(store)] == [note]
+
+
 def test_kept_pre_redesign_dcf_runs_never_become_the_current_dcf(
     store: KernelStore, legacy: Path, tmp_path: Path
 ) -> None:
@@ -259,8 +299,9 @@ def test_cli_load_list_mark_add_apply(
     key = "review:questions:drop-the-old-lens"
     run("mark", "--key", key, "--choice", "discard")
     applied = run("apply")
-    assert isinstance(applied, dict) and applied["applied"][0]["key"] == key
-    assert applied["undecided"] == 8
+    assert isinstance(applied, dict)
+    assert key in [a["key"] for a in cast(list[dict[str, Any]], applied["applied"])]
+    assert applied["undecided"] == 6  # the two tracker fill groups were kept without a mark
     assert cli.main(["review", "mark", "--db", db]) == 4  # needs --key and --choice
 
 
