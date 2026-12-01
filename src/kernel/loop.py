@@ -726,7 +726,7 @@ def daily(
         return got, got["status"] == "ok"
 
     def fitted() -> tuple[Any, bool]:  # legacy stage 0f: after risk.sync's closes
-        names = [r["ticker"] for r in roster.owner_list(store, "evaluation", root)]
+        names = [r["ticker"] for r in roster.owner_list(store, "evaluation")]
         return risk.save_fits(store, names, today.isoformat()), True
 
     def scanned() -> tuple[Any, bool]:  # legacy stage 3: scale errors marked suspect

@@ -17,10 +17,8 @@ import json
 import os
 import urllib.request
 from collections.abc import Mapping
-from pathlib import Path
 from typing import Any, cast
 
-from kernel import thesis
 from kernel.store import KernelStore
 
 TRACKER_URL = "http://127.0.0.1:8000"  # the tracker API's loopback address on the host
@@ -117,38 +115,18 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
     return {"status": status, "reason": reason, **detail}
 
 
-def owner_list(
-    store: KernelStore, name: str, root: Path = thesis.DEFAULT_ROOT
-) -> list[dict[str, Any]]:
-    """The kernel list, then (evaluation only) thesis-file names the list does not have."""
-    rows = [
+def owner_list(store: KernelStore, name: str) -> list[dict[str, Any]]:
+    """The kernel list: the one source the loop, the reader and the risk page read. A thesis
+    file's ``_status`` does not add a name (owner, 2026-11-30)."""
+    return [
         {
             "ticker": str(r["ticker"]),
             "added_at": r["added_at"],
             "note": r["note"],
             "author": r["author"],
-            "source": "kernel",
         }
         for r in store.owner_list(name)
     ]
-    if name == "evaluation" and root.is_dir():
-        listed = {row["ticker"] for row in rows} | set(store.portfolio_tickers())
-        for path in sorted(root.glob("*.json")):
-            try:
-                status = json.loads(path.read_text()).get("_status")
-            except (OSError, ValueError, AttributeError):
-                continue
-            if status == "evaluation" and path.stem.upper() not in listed:
-                rows.append(
-                    {
-                        "ticker": path.stem.upper(),
-                        "added_at": None,
-                        "note": None,
-                        "author": "owner",
-                        "source": "thesis_file",
-                    }
-                )
-    return rows
 
 
 def change(

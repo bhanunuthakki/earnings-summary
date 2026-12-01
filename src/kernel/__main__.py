@@ -186,8 +186,7 @@ def _command(argv: list[str] | None) -> int:
     roster_verbs = lists.add_subparsers(dest="verb", required=True)
     pull = roster_verbs.add_parser("sync", help="set the portfolio from the Portfolio Tracker")
     pull.add_argument("--tracker", help="tracker API base (default $PORTFOLIO_TRACKER_URL)")
-    show = roster_verbs.add_parser("list", help="the portfolio, evaluation list and watchlist")
-    show.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    roster_verbs.add_parser("list", help="the portfolio, evaluation list and watchlist")
     for verb in ("add", "remove"):
         edit = roster_verbs.add_parser(verb, help=f"{verb} a ticker on an owner list")
         edit.add_argument("ticker")
@@ -579,7 +578,7 @@ def _command(argv: list[str] | None) -> int:
             elif args.verb == "list":
                 listed = {
                     "portfolio": store.portfolio_tickers(),
-                    **{name: roster.owner_list(store, name, args.root) for name in roster.LISTS},
+                    **{name: roster.owner_list(store, name) for name in roster.LISTS},
                 }
             else:
                 listed = {
