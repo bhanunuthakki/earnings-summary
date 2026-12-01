@@ -639,11 +639,12 @@ class KernelStore:
         ).fetchall()
 
     def has_quarterly_facts(self, issuer_id: int, extractor: str) -> bool:
-        """An admitted single-quarter fact of ``extractor`` exists for the issuer."""
+        """An admitted 10-Q quarter (Q1-Q3) fact of ``extractor`` exists for the issuer; a 20-F filer's
+        companyfacts carry year-end instants labelled Q4, which are not quarterly statements."""
         return (
             self.conn.execute(
                 "SELECT 1 FROM facts WHERE issuer_id = ? AND extractor = ? AND status = 'admitted' "
-                "AND period_type LIKE 'Q%' LIMIT 1",
+                "AND period_type IN ('Q1', 'Q2', 'Q3') LIMIT 1",
                 (issuer_id, extractor),
             ).fetchone()
             is not None

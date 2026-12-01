@@ -409,11 +409,14 @@ def test_a_statement_line_is_asked_only_of_an_issuer_without_quarterly_xbrl(
 ) -> None:
     asked = {s["metric"] for s in call_kpis.wanted(store, "ACME", 1, "2026-09-30", _owner(root))}
     assert "fin:gross_profit" in asked  # no companyfacts: the release and filing are the source
+    year_end = {**_revenue("2025-12-31", 1.0e6, "Q4"), "extractor": extract.COMPANYFACTS_EXTRACTOR}
     store.begin()
-    store.insert_rows(
-        "facts",
-        [{**_revenue("2026-06-30", 1.0e6, "Q2"), "extractor": extract.COMPANYFACTS_EXTRACTOR}],
-    )
+    store.insert_rows("facts", [year_end | {"metric_key": "fin:gross_profit"}])
+    store.commit()  # a 20-F filer's companyfacts: a year-end instant labelled Q4
+    asked = {s["metric"] for s in call_kpis.wanted(store, "ACME", 1, "2026-09-30", _owner(root))}
+    assert "fin:gross_profit" in asked
+    store.begin()
+    store.insert_rows("facts", [{**year_end, "period_end": "2026-06-30", "period_type": "Q2"}])
     store.commit()
     asked = {s["metric"] for s in call_kpis.wanted(store, "ACME", 1, "2026-09-30", _owner(root))}
     assert asked == {NRR}  # XBRL quarters exist: statement lines come from XBRL, not text

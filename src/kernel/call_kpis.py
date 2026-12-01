@@ -31,7 +31,7 @@ from kernel import artifacts, calc, facts, loop, passages, release, thesis
 from kernel import extract as extraction
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-call-kpis@3"
+PROMPT_VERSION = "kernel-call-kpis@4"
 EXTRACTOR = "kernel.call_kpis"
 JOB = "call_kpis"
 TRANSCRIPTS = ("earnings_call_transcript", "ir_transcript", "legacy:ir_transcript")
@@ -378,7 +378,7 @@ def prompt(
         "figures, year-to-date, annual and trailing figures, guidance, forecasts and targets. "
         "Never compute a figure: one counts only when words in a passage state it. Return only "
         'a JSON array, at most one item per metric: {"metric": key, "passage_id": int, '
-        '"quote": exact words copied from that passage, "value_text": the exact words in the '
+        '"quote": exact words copied from that passage, starting at the words that name the metric, "value_text": the exact words in the '
         'quote that state the figure, such as "$1,234.5" or "over 119%", "value": the number in '
         'value_text (negative for a loss or a decline), "period_text": exact words in the same '
         'passage that name the period of the figure, such as "third quarter" or "Three Months '
