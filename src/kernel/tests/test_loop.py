@@ -469,7 +469,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))
     assert (
-        later["done_earlier"] == ["book_cma", "fit", "guards", "risk", "scale", "sections"]
+        later["done_earlier"] == ["book_cma", "dcf", "fit", "guards", "risk", "scale", "sections"]
         and "risk" not in later
     )
     assert later["drafts"]["drafted"] == 1
@@ -477,7 +477,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert len(graded) == 1
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
         "done_earlier": [
-            *["book_cma", "drafts", "executions", "fit", "guards", "positions"],
+            *["book_cma", "dcf", "drafts", "executions", "fit", "guards", "positions"],
             *["predictions", "risk", "scale", "sections"],
         ]
     }
@@ -496,11 +496,11 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma", "fit", "scale", "sections", "guards"],
+        ["risk", "book_cma", "fit", "scale", "sections", "guards", "dcf"],
         ["drafts", "executions", "predictions", "positions"],
         [
             *["book_cma", "drafts", "executions", "predictions", "positions", "fit"],
-            *["scale", "sections", "guards"],
+            *["scale", "sections", "guards", "dcf"],
         ],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
@@ -541,6 +541,7 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "scale": {"marked": [], "already_decided": 0},
         "sections": {},
         "guards": {},
+        "dcf": {"rebuilt": {}, "needs_review": {}, "current": 0},
     }
     assert loop.done_today(store, dt.date(2026, 11, 30)) == {
         "predictions",
@@ -548,6 +549,7 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "scale",
         "sections",
         "guards",
+        "dcf",
     }
     store.close()
 
