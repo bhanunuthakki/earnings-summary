@@ -21,12 +21,13 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import artifacts, loop, passages, release
+from kernel.extract import TRANSCRIPT_KINDS
 from kernel.store import KernelStore
+from kernel.transcripts import is_call
 
 PROMPT_VERSION = "kernel-call-kpis@1"
 EXTRACTOR = "kernel.call_kpis"
 JOB = "call_kpis"
-TRANSCRIPT = "earnings_call_transcript"
 KINDS = ("reported", "management_claim")
 SPECS = Path(__file__).with_name("call_kpis.json")
 _NUMBER = re.compile(r"\d[\d,]*(?:\.\d+)?")
@@ -39,11 +40,18 @@ def specs(ticker: str) -> list[dict[str, Any]]:
 
 
 def transcripts(store: KernelStore, issuer_id: int, quarters: int) -> list[Any]:
-    """The newest call transcript per quarter, issuer copies before aggregator copies."""
+    """The newest call transcript per quarter: full calls before prepared remarks, copied
+    bytes before uncopied stubs, issuer copies before aggregator copies."""
     best: dict[str, Any] = {}
-    for doc in store.documents(issuer_id=issuer_id, kinds=[TRANSCRIPT]):
+    for doc in store.documents(issuer_id=issuer_id, kinds=sorted(TRANSCRIPT_KINDS)):
         end = str(doc["period_end"] or "")[:10]
-        rank = (not str(doc["source"] or "").startswith("aggregator"), int(doc["id"]))
+        full = is_call(str(doc["url"] or ""))
+        copied = doc["bytes_status"] == "copied"
+        issuer = not str(doc["source"] or "").startswith("aggregator") and doc["quality_tier"] in (
+            None,
+            "issuer",
+        )
+        rank = (full, copied, issuer, int(doc["id"]))
         if end and (end not in best or rank > best[end][0]):
             best[end] = (rank, doc)
     return [best[end][1] for end in sorted(best, reverse=True)[:quarters]]

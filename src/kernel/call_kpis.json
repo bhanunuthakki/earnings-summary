@@ -5,8 +5,8 @@
       "metric": "kpi:NOW:now_assist_1m_acv_customers_growth",
       "label": "Now Assist customers above $1M ACV, year-over-year growth",
       "unit": "percent",
-      "terms": ["Now Assist"],
-      "ask": "the year-over-year growth, in percent, of the number of customers with more than $1 million in Now Assist annual contract value (ACV)"
+      "terms": ["Now Assist", "AI ACV"],
+      "ask": "the year-over-year growth, in percent, of the number of customers with more than $1 million in Now Assist or AI annual contract value (ACV; from Q2 2026 management shifted wording from Now Assist to AI ACV)"
     }
   ],
   "RBRK": [
