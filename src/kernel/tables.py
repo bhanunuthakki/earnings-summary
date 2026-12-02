@@ -12,9 +12,12 @@ from __future__ import annotations
 import calendar
 import datetime as dt
 import html
+import io
 import re
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
+from typing import Protocol
 
 _MONTHS = {
     name: number
@@ -88,7 +91,9 @@ _YTD_LABEL = re.compile(r"(?i)(?<![\w])(?:(6|9|12)M|H([12]))\s*'?\s*(\d{4}|\d{2}
 _FIRST_MONTHS = re.compile(
     r"(?i)\bfirst\s+(three|six|nine|twelve|3|6|9|12)[- ]months?\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b"
 )
-_HALF_LABEL = re.compile(r"(?i)\b(first|second)\s+half\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b")
+_HALF_LABEL = re.compile(r"(?i)\b(first|1st|second|2nd)[-\s]+half\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b")
+_DUAL_REPORTED_ORGANIC = re.compile(r"(?i)^(?:(.*?)\s+)?(Reported)\s+(Organic\*?)$")
+_YEAR_PAIR_CHANGE = re.compile(r"(?i)\bchange[:\s]+((?:19|20)\d{2})\s*/\s*((?:19|20)\d{2})\b")
 _FULL_YEAR = re.compile(r"(?i)\bfull[- ]year\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b")
 _FY_LABEL = re.compile(r"(?i)(?<![\w])FY\s*'?(\d{4}|\d{2})(?![\w])")
 _SCALE = re.compile(
@@ -99,8 +104,25 @@ _PAREN_SCALE = re.compile(
     r"(?i)\(\s*(?:(?:[A-Z]{0,3}\$|USD|US\$|CAD|C\$|EUR|DKK|GBP|JPY|NT\$|R\$)\s*)?"
     r"(thousand|million|billion)s?(?=\s*(?:[,;)]|of\b))"
 )
+_YEN_SCALE = re.compile(r"(?i)\b(thousand|million|billion)s?\s+yen\b")
+_THOUSANDS_APOS = re.compile(
+    r"(?i)(?:\b(US\$|USD|HK\$|HKD|RMB|CNY|EUR|GBP|JPY|CAD|C\$|NT\$|R\$|DKK)\s*['\u2019]000\b"
+    r"|[$€£]\s*['\u2019]000\b)"
+)
 _SCALES = {"thousand": 1e3, "million": 1e6, "billion": 1e9}
-_CURRENCY = re.compile(r"(?i)\b(?:NT\$|R\$|US\$|DKK|EUR|BRL|MXN|NTD|TWD|USD)")
+_CURRENCY = re.compile(r"(?i)\b(?:NT\$|R\$|US\$|DKK|EUR|BRL|MXN|NTD|TWD|USD|JPY|HK\$|HKD|CNY|RMB)")
+_CURRENCY_NORM = {
+    "US$": "USD",
+    "USD": "USD",
+    "HK$": "HKD",
+    "HKD": "HKD",
+    "RMB": "CNY",
+    "CNY": "CNY",
+    "JPY": "JPY",
+    "C$": "CAD",
+    "CAD": "CAD",
+    "NTD": "NT$",
+}
 _NUMBER = re.compile(
     r"^\(?\s*[+-]?\s*[$€£]?\s*\(?\s*(?:\d{1,3}(?: \d{3})+|\d[\d,]*)(?:\.\d+)?\s*\)?\s*%?\s*\)?$"
 )
@@ -301,6 +323,13 @@ def _value(raw: str) -> tuple[float, bool] | None:
 def _header_columns(row: list[tuple[int, str]]) -> list[str]:
     out: list[str] = []
     for span, text in row:
+        if span == 2:
+            dual = _DUAL_REPORTED_ORGANIC.match(text)
+            if dual:
+                prefix = dual.group(1) or ""
+                out.append(f"{prefix} {dual.group(2)}".strip())
+                out.append(f"{prefix} {dual.group(3)}".strip())
+                continue
         out += [text] * span
     return out
 
@@ -415,7 +444,7 @@ def period(header: str, fye_month: int) -> Period:
         return Period(months, end.isoformat(), False)
     half = _HALF_LABEL.search(header)
     if half:
-        quarter = 2 if half.group(1).lower() == "first" else 4
+        quarter = 2 if half.group(1).lower() in {"first", "1st"} else 4
         end = _quarter_end(quarter, int(half.group(2)), fye_month)
         return Period(6, end.isoformat(), False)
     full_y = _FULL_YEAR.search(header)
@@ -545,102 +574,133 @@ def _resolve_inherited_periods(
     col_periods: dict[int, Period],
     col_flags: dict[int, tuple[bool, bool]],
     hints: list[_PeriodHint],
+    fye_month: int,
 ) -> None:
     """Fill partial or bare-year column periods from table-level hints in place."""
-    if not hints:
-        return
+    if hints:
+        # 1. Duration + year without month/day ("Three Months Ended 2026")
+        for col in cols:
+            if col_periods[col].end is not None or any(col_flags[col]):
+                continue
+            header = col_headers[col]
+            months = _header_months(header)
+            years = _YEAR.findall(header)
+            if months is None or not years:
+                continue
+            year = int(years[-1])
+            for hint in hints:
+                md = hint.ended_md or hint.dated_by_year.get(year) or hint.sole_md
+                if md is not None:
+                    end = _safe_date(year, md[0], md[1])
+                    if end is not None:
+                        col_periods[col] = Period(months, end.isoformat(), False)
+                        break
 
-    # 1. Duration + year without month/day ("Three Months Ended 2026")
-    for col in cols:
-        if col_periods[col].end is not None or any(col_flags[col]):
-            continue
-        header = col_headers[col]
-        months = _header_months(header)
-        years = _YEAR.findall(header)
-        if months is None or not years:
-            continue
-        year = int(years[-1])
-        for hint in hints:
-            md = hint.ended_md or hint.dated_by_year.get(year) or hint.sole_md
-            if md is not None:
-                end = _safe_date(year, md[0], md[1])
-                if end is not None:
-                    col_periods[col] = Period(months, end.isoformat(), False)
+        # 2. Bare-year columns ("2026", "2025")
+        bare_cols = [
+            (col, int(_YEAR.findall(col_headers[col])[-1]))
+            for col in cols
+            if col_periods[col].end is None
+            and not any(col_flags[col])
+            and _YEAR_CELL.fullmatch(col_headers[col].strip())
+        ]
+        if bare_cols:
+            years_only = [year for _, year in bare_cols]
+            distinct_years = len(set(years_only)) == len(years_only)
+            for hint in hints:
+                # Explicit dated balance-sheet / instant columns (e.g. Sep 30, 2026 and Dec 31, 2025)
+                if (
+                    not hint.spans
+                    and distinct_years
+                    and hint.dated_by_year
+                    and all(year in hint.dated_by_year for year in years_only)
+                ):
+                    for col, year in bare_cols:
+                        md = hint.dated_by_year[year]
+                        end = _safe_date(year, md[0], md[1])
+                        if end is not None:
+                            col_periods[col] = Period(None, end.isoformat(), True)
                     break
+                md = hint.ended_md or hint.sole_md
+                if md is None or not hint.spans:
+                    continue
+                if len(hint.spans) == 1 and distinct_years:
+                    for col, year in bare_cols:
+                        end = _safe_date(year, md[0], md[1])
+                        if end is not None:
+                            col_periods[col] = Period(hint.spans[0], end.isoformat(), False)
+                    break
+                if len(hint.spans) >= 2 and len(bare_cols) % len(hint.spans) == 0:
+                    per = len(bare_cols) // len(hint.spans)
+                    groups = [bare_cols[i * per : (i + 1) * per] for i in range(len(hint.spans))]
+                    if all(len({y for _, y in g}) == per for g in groups):
+                        for months, group in zip(hint.spans, groups, strict=True):
+                            for col, year in group:
+                                end = _safe_date(year, md[0], md[1])
+                                if end is not None:
+                                    col_periods[col] = Period(months, end.isoformat(), False)
+                        break
 
-    # 2. Bare-year columns ("2026", "2025")
-    bare_cols = [
+        # 3. Unique yearless duration column ("Three Months Ended") when title states one full date
+        yearless: list[tuple[int, int]] = []
+        for col in cols:
+            if col_periods[col].end is not None or any(col_flags[col]):
+                continue
+            header = col_headers[col]
+            months = _header_months(header)
+            if months is not None and not _YEAR.findall(header):
+                yearless.append((col, months))
+        if yearless:
+            counts: dict[int, int] = {}
+            for _, months in yearless:
+                counts[months] = counts.get(months, 0) + 1
+            for col, months in yearless:
+                if counts[months] != 1:
+                    continue  # never assign one date to multiple ambiguous columns
+                for hint in hints:
+                    if hint.ended_md is not None and hint.ended_year is not None:
+                        end = _safe_date(hint.ended_year, hint.ended_md[0], hint.ended_md[1])
+                        if end is not None:
+                            col_periods[col] = Period(months, end.isoformat(), False)
+                            break
+                    if len(hint.dated_by_year) == 1:
+                        year, md = next(iter(hint.dated_by_year.items()))
+                        end = _safe_date(year, md[0], md[1])
+                        if end is not None:
+                            col_periods[col] = Period(months, end.isoformat(), False)
+                            break
+
+    # 4. Bare-year FY columns paired with an unresolved "Change YYYY/YYYY" column
+    unresolved_bare = [
         (col, int(_YEAR.findall(col_headers[col])[-1]))
         for col in cols
         if col_periods[col].end is None
         and not any(col_flags[col])
         and _YEAR_CELL.fullmatch(col_headers[col].strip())
     ]
-    if bare_cols:
-        years_only = [year for _, year in bare_cols]
-        distinct_years = len(set(years_only)) == len(years_only)
-        for hint in hints:
-            # Explicit dated balance-sheet / instant columns (e.g. Sep 30, 2026 and Dec 31, 2025)
-            if (
-                not hint.spans
-                and distinct_years
-                and hint.dated_by_year
-                and all(year in hint.dated_by_year for year in years_only)
-            ):
-                for col, year in bare_cols:
-                    md = hint.dated_by_year[year]
-                    end = _safe_date(year, md[0], md[1])
-                    if end is not None:
-                        col_periods[col] = Period(None, end.isoformat(), True)
-                break
-            md = hint.ended_md or hint.sole_md
-            if md is None or not hint.spans:
+    bare_years = {year for _, year in unresolved_bare}
+    if (
+        len(bare_years) >= 2
+        and len(bare_years) == len(unresolved_bare)
+        and not any(col_periods[c].months in {3, 6, 9} for c in cols)
+    ):
+        change_matches: list[tuple[int, int]] = []
+        for col in cols:
+            change, forecast = col_flags[col]
+            if not change or forecast or col_periods[col].end is not None:
                 continue
-            if len(hint.spans) == 1 and distinct_years:
-                for col, year in bare_cols:
-                    end = _safe_date(year, md[0], md[1])
-                    if end is not None:
-                        col_periods[col] = Period(hint.spans[0], end.isoformat(), False)
-                break
-            if len(hint.spans) >= 2 and len(bare_cols) % len(hint.spans) == 0:
-                per = len(bare_cols) // len(hint.spans)
-                groups = [bare_cols[i * per : (i + 1) * per] for i in range(len(hint.spans))]
-                if all(len({y for _, y in g}) == per for g in groups):
-                    for months, group in zip(hint.spans, groups, strict=True):
-                        for col, year in group:
-                            end = _safe_date(year, md[0], md[1])
-                            if end is not None:
-                                col_periods[col] = Period(months, end.isoformat(), False)
-                    break
-
-    # 3. Unique yearless duration column ("Three Months Ended") when title states one full date
-    yearless: list[tuple[int, int]] = []
-    for col in cols:
-        if col_periods[col].end is not None or any(col_flags[col]):
-            continue
-        header = col_headers[col]
-        months = _header_months(header)
-        if months is not None and not _YEAR.findall(header):
-            yearless.append((col, months))
-    if yearless:
-        counts: dict[int, int] = {}
-        for _, months in yearless:
-            counts[months] = counts.get(months, 0) + 1
-        for col, months in yearless:
-            if counts[months] != 1:
-                continue  # never assign one date to multiple ambiguous columns
-            for hint in hints:
-                if hint.ended_md is not None and hint.ended_year is not None:
-                    end = _safe_date(hint.ended_year, hint.ended_md[0], hint.ended_md[1])
-                    if end is not None:
-                        col_periods[col] = Period(months, end.isoformat(), False)
-                        break
-                if len(hint.dated_by_year) == 1:
-                    year, md = next(iter(hint.dated_by_year.items()))
-                    end = _safe_date(year, md[0], md[1])
-                    if end is not None:
-                        col_periods[col] = Period(months, end.isoformat(), False)
-                        break
+            matched = _YEAR_PAIR_CHANGE.search(col_headers[col])
+            if matched:
+                y1, y2 = int(matched.group(1)), int(matched.group(2))
+                if y1 in bare_years and y2 in bare_years and y1 != y2:
+                    change_matches.append((col, max(y1, y2)))
+        if change_matches:
+            for col, year in unresolved_bare:
+                end = _quarter_end(4, year, fye_month)
+                col_periods[col] = Period(12, end.isoformat(), False)
+            for col, year in change_matches:
+                end = _quarter_end(4, year, fye_month)
+                col_periods[col] = Period(12, end.isoformat(), False)
 
 
 def _is_header_token(text: str, fye_month: int) -> bool:
@@ -702,7 +762,9 @@ def _emit_block(
             hints.append(_extract_hint(caption, fye_month, strict=False))
         if table.context:
             hints.append(_extract_hint(table.context[-400:], fye_month, strict=True))
-        _resolve_inherited_periods(value_cols, col_headers, col_periods, col_flags, hints)
+        _resolve_inherited_periods(
+            value_cols, col_headers, col_periods, col_flags, hints, fye_month
+        )
 
     for number, label, section, values in block_rows:
         cells: list[Cell] = []
@@ -731,6 +793,30 @@ def _emit_block(
         table.rows.append((label, section, cells))
 
 
+def _find_scale(text: str) -> float | None:
+    for pattern in (_SCALE, _PAREN_SCALE, _YEN_SCALE):
+        found = pattern.search(text)
+        if found:
+            return _SCALES[found.group(1).lower()]
+    if _THOUSANDS_APOS.search(text):
+        return 1e3
+    return None
+
+
+def _find_currency(text: str) -> str | None:
+    apos = _THOUSANDS_APOS.search(text)
+    if apos and apos.group(1):
+        code = apos.group(1).upper()
+        return _CURRENCY_NORM.get(code, code)
+    if _YEN_SCALE.search(text):
+        return "JPY"
+    found = _CURRENCY.search(text)
+    if found:
+        code = found.group(0).upper()
+        return _CURRENCY_NORM.get(code, code)
+    return None
+
+
 def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     """Tables with at least one number, in document order."""
     grid = _Grid()
@@ -741,19 +827,13 @@ def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     ):
         rows = [row for row in rows if any(text for _, text in row)]
         body_text = " ".join(text for row in rows for _, text in row)
-        scale_match = (
-            _SCALE.search(body_text[:600])
-            or _PAREN_SCALE.search(body_text[:600])
-            or _SCALE.search(context[-600:])
-            or _PAREN_SCALE.search(context[-600:])
-        )
-        scale = _SCALES[scale_match.group(1).lower()] if scale_match else 1.0
-        currency = _CURRENCY.search(body_text[:600]) or _CURRENCY.search(context[-600:])
+        scale = _find_scale(body_text[:600]) or _find_scale(context[-600:]) or 1.0
+        currency = _find_currency(body_text[:600]) or _find_currency(context[-600:])
         table = Table(
             index,
             "html",
             scale,
-            currency.group(0).upper().replace("NTD", "NT$") if currency else None,
+            currency,
             context,
         )
         headers: list[list[str]] = []
@@ -792,18 +872,124 @@ def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     return tables
 
 
+# ------------------------------------------------------- PDF visual-row text extraction
+
+
+class _PdfPage(Protocol):
+    def extract_text(
+        self,
+        *,
+        visitor_text: Callable[[str, Sequence[float], Sequence[float], object, float], None]
+        | None = None,
+    ) -> str: ...
+
+
+def _pdf_page_visual(page: _PdfPage, *, y_tol: float = 3.0) -> str:
+    """Reconstruct visual reading lines on one pypdf page by grouping text on ``y`` (±3pt)."""
+    frags: list[tuple[float, float, float, str]] = []
+
+    def _visitor(
+        text: str,
+        cm: Sequence[float],
+        tm: Sequence[float],
+        _font_dict: object,
+        font_size: float,
+    ) -> None:
+        if not text:
+            return
+        cleaned = text.replace("\r", "").replace("\n", "")
+        if not cleaned or len(cm) < 6 or len(tm) < 6:
+            return
+        x = float(cm[0]) * float(tm[4]) + float(cm[2]) * float(tm[5]) + float(cm[4])
+        y = float(cm[1]) * float(tm[4]) + float(cm[3]) * float(tm[5]) + float(cm[5])
+        sx = abs(float(cm[0]) * float(tm[0]) + float(cm[2]) * float(tm[1])) or 1.0
+        eff_size = float(font_size or 10.0) * sx
+        if eff_size <= 0 or eff_size > 100:
+            eff_size = 10.0
+        frags.append((y, x, eff_size, cleaned))
+
+    fallback = page.extract_text(visitor_text=_visitor) or ""
+    if not frags:
+        return fallback
+
+    frags.sort(key=lambda item: (-item[0], item[1]))
+    rows: list[tuple[float, list[tuple[float, float, str]]]] = []
+    for y, x, sz, txt in frags:
+        if rows and abs(rows[-1][0] - y) <= y_tol:
+            rows[-1][1].append((x, sz, txt))
+        else:
+            rows.append((y, [(x, sz, txt)]))
+
+    lines: list[str] = []
+    for _y, items in rows:
+        items.sort(key=lambda item: item[0])
+        parts: list[str] = []
+        prev_end: float | None = None
+        for x, sz, txt in items:
+            if parts and prev_end is not None:
+                prev_txt = parts[-1]
+                if not prev_txt[-1].isspace() and not txt[0].isspace() and x - prev_end > sz * 0.25:
+                    parts.append(" ")
+            parts.append(txt)
+            width = (
+                sum(
+                    0.25
+                    if c in ".,;:!|ilIfrtj'\u2019`()[] "
+                    else (0.58 if c.isupper() else (0.50 if c.isdigit() else 0.44))
+                    for c in txt
+                )
+                * sz
+            )
+            prev_end = x + width
+        line = " ".join("".join(parts).split())
+        if line:
+            lines.append(line)
+    return "\n".join(lines) if lines else fallback
+
+
+def pdf_pages(content: bytes) -> list[str]:
+    """Text per PDF page, reconstructing visual rows so detached table labels snap to values."""
+    from pypdf import PdfReader
+
+    return [_pdf_page_visual(page) for page in PdfReader(io.BytesIO(content)).pages]
+
+
 # ------------------------------------------------------- tables in flattened text
 # Image-page releases (one picture per page) carry the page text as one hidden string.
 # A table there is a header of period columns, then rows of a label and one value per column.
 
-_SPAN_PHRASE = re.compile(
-    r"(?i)\b(three|six|nine|twelve|year)(?: months)? ended,?\s+([a-z]+)\.?\s+(\d{1,2}),?"
+_FULL_DATED_SPAN = re.compile(
+    rf"(?i)(?:for\s+the\s+)?(?:fiscal\s+)?"
+    rf"(three|six|nine|twelve|year|3|6|9|12)(?:[- ]months?)?\s+ended,?\s+"
+    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+((?:19|20)\d{{2}})"
+    rf"|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?,?\s+((?:19|20)\d{{2}}))\b"
+    rf"(?:\s*\((?:un)?audited\))?"
 )
+_SPAN_PHRASE = re.compile(
+    rf"(?i)(?:for\s+the\s+)?(?:fiscal\s+)?"
+    rf"\b(three|six|nine|twelve|year|3|6|9|12)(?:[- ]months?)?\s+ended,?\s+"
+    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}})|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?),?"
+)
+_INSTANT_FULL_DATE = re.compile(
+    rf"(?i)(?:as\s+(?:of|at)\s+)?"
+    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+((?:19|20)\d{{2}})"
+    rf"|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?,?\s+((?:19|20)\d{{2}}))\b"
+    rf"(?:\s*\((?:un)?audited\))?"
+)
+_INSTANT_MD = re.compile(
+    rf"(?i)(?:(as\s+(?:of|at)\s+))?"
+    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}})|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?),?"
+)
+_YEAR_WITH_PUNCT = re.compile(r"^(?:19|20)\d{2}[^\d\s]+$")
 _QUARTER_TOKEN = re.compile(r"(?i)^(?:([1-4])Q|Q([1-4]))['\u2019]?(\d{2}|\d{4})$")
 _CHANGE = re.compile(r"(?i)^(?:yoy|qoq|y/y|q/q|year/year)$")
 _TEXT_VALUE = re.compile(r"^\(?[-+]?[$€£]?\(?\d[\d,]*(?:\.\d+)?\)?%?\)?$")
 _UNIT_TOKEN = {"%", "p.p", "p.p.", "pp", "bps", "x", "%)"}
 _FOOTNOTE = re.compile(r"^\(\d\)$|^\([a-z]\)$")
+_NOTE_REF = re.compile(r"^[1-9]\d?$")
+_PAGE_NUM = re.compile(r"^[1-9]\d{0,2}$")
+_SUBHEADER_META = re.compile(r"(?i)^\(?(?:un)?audited\)?$|^notes?$")
+_SECTION_PREFIX = re.compile(r"(?i)^(continuing operations|discontinued operations?)\s+(.+)$")
 _ROW_SCALE = re.compile(r"(?i)\(in (?:[a-z]{0,3}\$ ?)?(thousand|million|billion)s?\)")
 
 
@@ -831,28 +1017,71 @@ def _header_at(
     tokens: list[str], start: int, fye_month: int
 ) -> tuple[int, list[tuple[str, Period]]] | None:
     """Columns of a header that starts at ``tokens[start]``, and the index after it."""
-    text = " ".join(tokens[start : start + 40])
+    text = " ".join(tokens[start : start + 50])
+
+    # 1. Repeated full-dated duration columns on one line (Month DD, YYYY or DD Month YYYY)
+    dated_cols: list[tuple[str, Period]] = []
+    position = 0
+    while True:
+        found = _FULL_DATED_SPAN.match(text, position)
+        if not found:
+            break
+        months = _SPAN[found.group(1).lower()]
+        if found.group(2):
+            month, day, year = (
+                _MONTHS[found.group(2).lower()],
+                int(found.group(3)),
+                int(found.group(4)),
+            )
+        else:
+            month, day, year = (
+                _MONTHS[found.group(6).lower()],
+                int(found.group(5)),
+                int(found.group(7)),
+            )
+        try:
+            end = dt.date(year, month, day).isoformat()
+        except ValueError:
+            break
+        dated_cols.append((f"{months} months ended {end}", Period(months, end, False)))
+        position = found.end()
+        while position < len(text) and text[position] == " ":
+            position += 1
+    if len(dated_cols) >= 2:
+        return start + len(text[:position].split()), dated_cols
+
+    # 2. Duration phrase(s) without year followed by a bare-year row
     spans: list[tuple[int, int, int]] = []
     position = 0
     while True:
         found = _SPAN_PHRASE.match(text, position)
-        if not found or found.group(2).lower() not in _MONTHS:
+        if not found:
             break
-        spans.append(
-            (_SPAN[found.group(1).lower()], _MONTHS[found.group(2).lower()], int(found.group(3)))
-        )
+        months = _SPAN[found.group(1).lower()]
+        if found.group(2):
+            month, day = _MONTHS[found.group(2).lower()], int(found.group(3))
+        else:
+            month, day = _MONTHS[found.group(5).lower()], int(found.group(4))
+        spans.append((months, month, day))
         position = found.end()
         while position < len(text) and text[position] == " ":
             position += 1
     if spans:
         index = start + len(text[:position].split())
+        if index < len(tokens) and _YEAR_WITH_PUNCT.match(tokens[index]):
+            return None
         while index < len(tokens) and not _YEAR.fullmatch(tokens[index]) and index - start < 30:
+            tok = tokens[index]
+            if tok[-1:] in {".", ":", ";"} or _SPAN_PHRASE.match(
+                " ".join(tokens[index : index + 8])
+            ):
+                break
             index += 1  # "(IN MILLIONS, except %) (1)" between the spans and the years
         years: list[int] = []
         while index < len(tokens) and _YEAR.fullmatch(tokens[index]):
             years.append(int(tokens[index]))
             index += 1
-        if not years or len(years) % len(spans):
+        if len(years) < 2 or len(years) % len(spans):
             return None
         per = len(years) // len(spans)
         columns: list[tuple[str, Period]] = []
@@ -864,6 +1093,78 @@ def _header_at(
                 return None
             columns.append((f"{months} months ended {end}", Period(months, end, False)))
         return index, columns
+
+    # 3a. Repeated full-dated instant balance-sheet headers (As of/As at or bare dates)
+    instant_cols: list[tuple[str, Period]] = []
+    position = 0
+    while True:
+        found = _INSTANT_FULL_DATE.match(text, position)
+        if not found:
+            break
+        if found.group(1):
+            month, day, year = (
+                _MONTHS[found.group(1).lower()],
+                int(found.group(2)),
+                int(found.group(3)),
+            )
+        else:
+            month, day, year = (
+                _MONTHS[found.group(5).lower()],
+                int(found.group(4)),
+                int(found.group(6)),
+            )
+        try:
+            end = dt.date(year, month, day).isoformat()
+        except ValueError:
+            break
+        instant_cols.append((f"As of {end}", Period(None, end, True)))
+        position = found.end()
+        while position < len(text) and text[position] == " ":
+            position += 1
+    if len(instant_cols) >= 2:
+        return start + len(text[:position].split()), instant_cols
+
+    # 3b. Instant month-day(s) followed by a bare-year row ("31 December 31 December 2025 2024")
+    mds: list[tuple[bool, int, int]] = []
+    position = 0
+    while True:
+        found = _INSTANT_MD.match(text, position)
+        if not found:
+            break
+        has_as_of = bool(found.group(1))
+        if found.group(2):
+            month, day = _MONTHS[found.group(2).lower()], int(found.group(3))
+        else:
+            month, day = _MONTHS[found.group(5).lower()], int(found.group(4))
+        mds.append((has_as_of, month, day))
+        position = found.end()
+        while position < len(text) and text[position] == " ":
+            position += 1
+    if mds and (len(mds) >= 2 or any(has_as_of for has_as_of, _, _ in mds)):
+        index = start + len(text[:position].split())
+        if index < len(tokens) and _YEAR_WITH_PUNCT.match(tokens[index]):
+            return None
+        while index < len(tokens) and not _YEAR.fullmatch(tokens[index]) and index - start < 20:
+            if tokens[index][-1:] in {".", ":", ";"}:
+                break
+            index += 1
+        years = []
+        while index < len(tokens) and _YEAR.fullmatch(tokens[index]):
+            years.append(int(tokens[index]))
+            index += 1
+        if len(years) >= 2 and len(years) % len(mds) == 0:
+            per = len(years) // len(mds)
+            columns = []
+            for number, year in enumerate(years):
+                _, month, day = mds[number // per]
+                try:
+                    end = dt.date(year, month, day).isoformat()
+                except ValueError:
+                    return None
+                columns.append((f"As of {end}", Period(None, end, True)))
+            return index, columns
+
+    # 4. Quarter tokens (Q3'26 Q2'26 % FXN QoQ Q3'25 % FXN YoY)
     columns = []
     index = start
     current: Period | None = None
@@ -892,6 +1193,76 @@ def _header_at(
     return index, columns
 
 
+def _consume_subheader(tokens: list[str], index: int) -> tuple[int, str, bool]:
+    """Consume column sub-header metadata (Unaudited/Notes/US$'000/million yen) before data rows."""
+    seen: list[str] = []
+    has_notes = False
+    while index < len(tokens):
+        token = tokens[index]
+        if _SUBHEADER_META.fullmatch(token):
+            if token.lower() in {"note", "notes"}:
+                has_notes = True
+            seen.append(token)
+            index += 1
+            continue
+        if _THOUSANDS_APOS.fullmatch(token):
+            seen.append(token)
+            index += 1
+            continue
+        if index + 1 < len(tokens):
+            joined = f"{token}{tokens[index + 1]}"
+            if _THOUSANDS_APOS.fullmatch(joined):
+                seen.append(joined)
+                index += 2
+                continue
+            pair = f"{token} {tokens[index + 1]}"
+            if _YEN_SCALE.fullmatch(pair):
+                seen.append(pair)
+                index += 2
+                continue
+        if token.lower() == "yen":
+            seen.append(token)
+            index += 1
+            continue
+        break
+    return index, " ".join(seen), has_notes
+
+
+def _probe_values(
+    tokens: list[str], start: int, count: int, *, has_label: bool
+) -> tuple[int, list[tuple[str, float, bool]]]:
+    values: list[tuple[str, float, bool]] = []
+    probe = start
+    while probe < len(tokens) and len(values) < count:
+        token = tokens[probe]
+        if token in {"$", "US$", "R$"}:
+            probe += 1
+            continue
+        if token in _DASH:
+            values.append((token, float("nan"), False))
+            probe += 1
+            continue
+        raw = token
+        advance = 1
+        if token == "(" and probe + 1 < len(tokens):
+            raw = "(" + tokens[probe + 1]
+            advance = 2
+        if raw.startswith("(") and not raw.endswith(")") and probe + advance < len(tokens):
+            nxt = tokens[probe + advance]
+            if nxt in {")", ")%"}:
+                raw = raw + nxt
+                advance += 1
+        got = _token_value(raw)
+        if got is None or (not values and has_label and _FOOTNOTE.match(raw)):
+            break
+        if probe + advance < len(tokens) and tokens[probe + advance] in _UNIT_TOKEN:
+            raw = f"{raw}{tokens[probe + advance]}"
+            advance += 1
+        values.append((raw, got[0], got[1] or raw.endswith("%") or "p" in raw[-3:]))
+        probe += advance
+    return probe, values
+
+
 def section_of(name: str) -> str:
     return name.rpartition(": ")[0]
 
@@ -907,12 +1278,14 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
             continue
         index, columns = header
         before = " ".join(tokens[max(0, index - 250) : index])
-        scale_match = _SCALE.search(before[-160:])
+        index, subheader, has_notes = _consume_subheader(tokens, index)
+        scale = _find_scale(subheader) or _find_scale(before[-160:]) or 1.0
+        currency = _find_currency(subheader) or _find_currency(before[-160:])
         table = Table(
             len(tables),
             "text",
-            _SCALES[scale_match.group(1).lower()] if scale_match else 1.0,
-            None,
+            scale,
+            currency,
             before[-1500:],
         )
         label: list[str] = []
@@ -920,32 +1293,39 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
         while index < len(tokens) and idle < 25:
             if _header_at(tokens, index, fye_month) is not None:
                 break
-            values: list[tuple[str, float, bool]] = []
-            probe = index
-            while probe < len(tokens) and len(values) < len(columns):
-                token = tokens[probe]
-                if token in {"$", "US$", "R$"}:
-                    probe += 1
-                    continue
-                if token in _DASH:
-                    values.append((token, float("nan"), False))
-                    probe += 1
-                    continue
-                got = _token_value(token)
-                if got is None or (not values and label and _FOOTNOTE.match(token)):
-                    break
-                raw = token
-                if probe + 1 < len(tokens) and tokens[probe + 1] in _UNIT_TOKEN:
-                    raw = f"{token}{tokens[probe + 1]}"
-                    probe += 1
-                values.append((raw, got[0], got[1] or raw.endswith("%") or "p" in raw[-3:]))
-                probe += 1
+            probe, values = _probe_values(tokens, index, len(columns), has_label=bool(label))
             following = tokens[probe] if probe < len(tokens) else ""
+            if (
+                len(values) == len(columns)
+                and _token_value(following) is not None
+                and has_notes
+                and label
+                and _NOTE_REF.fullmatch(tokens[index])
+                and index + 1 < len(tokens)
+            ):
+                alt_probe, alt_values = _probe_values(
+                    tokens, index + 1, len(columns), has_label=True
+                )
+                alt_following = tokens[alt_probe] if alt_probe < len(tokens) else ""
+                if len(alt_values) == len(columns) and _token_value(alt_following) is None:
+                    probe, values, following = alt_probe, alt_values, alt_following
             last_row = False
             if len(values) == len(columns) and _token_value(following) is not None:
-                # More numbers than columns: a different table starts here. A row of
-                # percents followed by a bare number (a page number) is still this table's.
-                if not (label and all(p for *_, p in values) and "%" not in following):
+                # More numbers than columns: a different table starts here. A final row
+                # followed by a bare page number is still this table's last row.
+                after_page = tokens[probe + 1] if probe + 1 < len(tokens) else ""
+                is_page_tail = bool(
+                    label
+                    and (
+                        (all(p for *_, p in values) and "%" not in following)
+                        or (
+                            _PAGE_NUM.fullmatch(following)
+                            and _token_value(after_page) is None
+                            and any("," in r or "." in r or "(" in r for r, _, _ in values)
+                        )
+                    )
+                )
+                if not is_page_tail:
                     break
                 last_row = True
             if len(values) == len(columns) and label:
@@ -955,6 +1335,10 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 row_scale = _ROW_SCALE.search(name)
                 base = _SCALES[row_scale.group(1).lower()] if row_scale else table.scale
                 section, _, leaf = name.rpartition(": ")
+                if not section:
+                    pref = _SECTION_PREFIX.match(leaf)
+                    if pref:
+                        section, leaf = pref.group(1), pref.group(2)
                 cells = [
                     Cell(
                         row=len(table.rows),
@@ -968,8 +1352,11 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                         scale=_cell_scale(base, name, percent),
                         months=columns[col][1].months,
                         period_end=columns[col][1].end,
-                        instant=False,
-                        change=columns[col][1].months is None or bool(_CHANGE_HEADER.search(leaf)),
+                        instant=columns[col][1].instant,
+                        change=(
+                            (columns[col][1].months is None and not columns[col][1].instant)
+                            or bool(_CHANGE_HEADER.search(leaf))
+                        ),
                     )
                     for col, (raw, value, percent) in enumerate(values)
                     if value == value  # a dash is no value
