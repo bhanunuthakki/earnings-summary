@@ -9,6 +9,7 @@ caller's mapping (``release_lines.json``).
 
 from __future__ import annotations
 
+import calendar
 import datetime as dt
 import html
 import re
@@ -58,28 +59,59 @@ _QUARTER_WORDS = re.compile(
 )
 _ORDINAL = {"first": 1, "second": 2, "third": 3, "fourth": 4}
 _CHANGE_HEADER = re.compile(r"(?i)growth|% ?change|\by/y\b|year/year|\byoy\b|\bqoq\b|% (?:inc|dec)")
+_COL_CHANGE = re.compile(r"(?i)\b(?:change|variance)\b")
 _FORECAST = re.compile(r"(?i)guidance|outlook|forecast|expected")
 _HEADER_SCALE = re.compile(r"(?i)\((?:in )?(?:[a-z]{0,3}\$ ?)?(thousand|million|billion)s?\)")
 _YEAR_ENDED = re.compile(r"(?i)\b(year|twelve months|fiscal year) ended\b")
-_MONTH_DAY = re.compile(
-    r"(?i)\b(" + "|".join(sorted(_MONTHS, key=len, reverse=True)) + r")\.?\s+(\d{1,2})\b"
+_MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
+_MONTH_DAY = re.compile(rf"(?i)\b({_MONTH_PATTERN})\.?\s+(\d{{1,2}})\b")
+_ENDED_MONTH_DAY = re.compile(
+    rf"(?i)\b(?:ended|ending)\s+(?:on\s+)?({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:,?\s*((?:19|20)\d{{2}}))?\b"
 )
+_AS_AT_MONTH_DAY = re.compile(
+    rf"(?i)\bas\s+(?:at|of)\s+({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:,?\s*((?:19|20)\d{{2}}))?\b"
+)
+_DATED_MONTH_DAY = re.compile(
+    rf"(?i)\b({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+((?:19|20)\d{{2}})\b"
+)
+_MULTI_SPAN = re.compile(
+    r"(?i)\b(three|six|nine|twelve|3|6|9|12)\s+and\s+(three|six|nine|twelve|3|6|9|12)[- ]months?\b"
+)
+_INSTANT_HINT = re.compile(r"(?i)\b(?:as\s+(?:at|of)|balance\s+sheets?)\b")
 _YEAR = re.compile(r"(?<!\d)(?:19|20)\d{2}(?!\d)")
+_YEAR_CELL = re.compile(r"^(?:19|20)\d{2}(?:\s*(?:\([a-z0-9]+\)|[*†‡]))?$")
 # 3Q26, 3Q 2026, Q3 2026, Q3'26, Q3 26, Q3 FY26; 9M 2026, 9M26, H1 2026
 _QUARTER_LABEL = re.compile(
     r"(?i)(?<![\w])(?:([1-4])Q|Q([1-4]))\s*(?:FY)?\s*'?\s*(\d{4}|\d{2})(?![\w])"
 )
 _YTD_LABEL = re.compile(r"(?i)(?<![\w])(?:(6|9|12)M|H([12]))\s*'?\s*(\d{4}|\d{2})(?![\w])")
+_FIRST_MONTHS = re.compile(
+    r"(?i)\bfirst\s+(three|six|nine|twelve|3|6|9|12)[- ]months?\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b"
+)
+_HALF_LABEL = re.compile(r"(?i)\b(first|second)\s+half\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b")
+_FULL_YEAR = re.compile(r"(?i)\bfull[- ]year\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b")
 _FY_LABEL = re.compile(r"(?i)(?<![\w])FY\s*'?(\d{4}|\d{2})(?![\w])")
 _SCALE = re.compile(
     r"(?i)(?:\b(?:in|amounts in|expressed in)\s+(?:[A-Z]{0,3}\$\s?|U\.S\.\s)?"
     r"|\b(?:NT\$|US\$|R\$|DKK|USD|EUR)\s?)(thousand|million|billion)s?\b"
 )
+_PAREN_SCALE = re.compile(
+    r"(?i)\(\s*(?:(?:[A-Z]{0,3}\$|USD|US\$|CAD|C\$|EUR|DKK|GBP|JPY|NT\$|R\$)\s*)?"
+    r"(thousand|million|billion)s?(?=\s*(?:[,;)]|of\b))"
+)
 _SCALES = {"thousand": 1e3, "million": 1e6, "billion": 1e9}
 _CURRENCY = re.compile(r"(?i)\b(?:NT\$|R\$|US\$|DKK|EUR|BRL|MXN|NTD|TWD|USD)")
-_NUMBER = re.compile(r"^\(?\s*-?\s*[$€£]?\s*\(?\s*\d[\d,]*(?:\.\d+)?\s*\)?\s*%?\s*\)?$")
-_DIGITS = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_NUMBER = re.compile(
+    r"^\(?\s*[+-]?\s*[$€£]?\s*\(?\s*(?:\d{1,3}(?: \d{3})+|\d[\d,]*)(?:\.\d+)?\s*\)?\s*%?\s*\)?$"
+)
+_DIGITS = re.compile(r"(?:\d{1,3}(?: \d{3})+|\d[\d,]*)(?:\.\d+)?")
 _DASH = {"-", "\u2014", "\u2013", "\u2012", "\u2212"}
+_INVISIBLE = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+_SUP_FOOTNOTE = re.compile(r"^(?:\(?\d+(?:\s*,\s*\d+)*\)?|\([a-z]\)|[*†‡§]+)$")
+
+
+def _clean(text: str) -> str:
+    return " ".join(_INVISIBLE.sub("", text).split())
 
 
 @dataclass
@@ -133,12 +165,54 @@ class _Grid(HTMLParser):
     def __init__(self) -> None:
         super().__init__(convert_charrefs=True)
         self.tables: list[tuple[str, list[list[tuple[int, str]]]]] = []
+        self.captions: list[str] = []
         self._depth = 0
         self._rows: list[list[tuple[int, str]]] = []
         self._cell: list[str] | None = None
+        self._sup: list[str] | None = None
+        self._caption: list[str] | None = None
+        self._table_captions: list[str] = []
         self._span = 1
+        self._rspan = 1
+        self._col = 0
+        self._row_index = -1
+        self._carry: dict[int, tuple[int, str]] = {}
         self._text: list[str] = []
         self._skip = 0
+
+    def _flush_carry(self) -> None:
+        while self._col in self._carry:
+            until, text = self._carry[self._col]
+            if until < self._row_index:
+                del self._carry[self._col]
+                continue
+            if self._rows:
+                self._rows[-1].append((1, text))
+            if until == self._row_index:
+                del self._carry[self._col]
+            self._col += 1
+
+    def _close_sup(self) -> None:
+        if self._sup is None:
+            return
+        sup = _clean("".join(self._sup))
+        if sup and not _SUP_FOOTNOTE.fullmatch(sup) and self._cell is not None:
+            self._cell.append(sup)
+        self._sup = None
+
+    def _close_cell(self) -> None:
+        if self._cell is None:
+            return
+        self._close_sup()
+        text = _clean("".join(self._cell))
+        if self._rows:
+            self._rows[-1].append((self._span, text))
+        if self._rspan > 1:
+            until = self._row_index + self._rspan - 1
+            for c in range(self._col, self._col + self._span):
+                self._carry[c] = (until, text)
+        self._col += self._span
+        self._cell = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         if tag in {"script", "style"}:
@@ -147,34 +221,67 @@ class _Grid(HTMLParser):
             self._depth += 1
             if self._depth == 1:
                 self._rows = []
+                self._carry = {}
+                self._row_index = -1
+                self._table_captions = []
+        elif self._depth == 1 and tag == "caption":
+            self._caption = []
         elif self._depth == 1 and tag == "tr":
+            self._row_index += 1
             self._rows.append([])
+            self._col = 0
         elif self._depth == 1 and tag in {"td", "th"}:
-            span = dict(attrs).get("colspan") or "1"
-            self._span = int(span) if span.isdigit() and int(span) > 0 else 1
+            self._close_cell()
+            self._flush_carry()
+            attr_map = dict(attrs)
+            span = attr_map.get("colspan") or "1"
+            rspan = attr_map.get("rowspan") or "1"
+            self._span = min(int(span), 50) if span.isdigit() and int(span) > 0 else 1
+            self._rspan = min(int(rspan), 50) if rspan.isdigit() and int(rspan) > 0 else 1
             self._cell = []
+            self._sup = None
+        elif tag == "sup" and self._cell is not None:
+            self._sup = []
         elif tag in {"br", "p", "div"} and self._cell is not None:
             self._cell.append(" ")
+        elif tag in {"br", "p", "div"} and self._caption is not None:
+            self._caption.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in {"script", "style"}:
             self._skip = max(0, self._skip - 1)
+        elif tag == "sup" and self._sup is not None:
+            self._close_sup()
+        elif self._depth == 1 and tag == "caption" and self._caption is not None:
+            cap = _clean("".join(self._caption))
+            if cap:
+                self._table_captions.append(cap)
+            self._caption = None
+        elif self._depth == 1 and tag in {"td", "th"} and self._cell is not None:
+            self._close_cell()
+        elif self._depth == 1 and tag == "tr":
+            self._close_cell()
+            self._flush_carry()
+            for c in [k for k, (until, _) in self._carry.items() if until <= self._row_index]:
+                del self._carry[c]
         elif tag == "table" and self._depth:
             self._depth -= 1
             if self._depth == 0:
-                context = " ".join("".join(self._text).split())[-1500:]
+                caption = " ".join(self._table_captions)
+                context = _clean(" ".join(["".join(self._text), caption]))[-1500:]
                 self.tables.append((context, self._rows))
+                self.captions.append(caption)
                 self._text = []
-        elif self._depth == 1 and tag in {"td", "th"} and self._cell is not None:
-            if self._rows:
-                self._rows[-1].append((self._span, " ".join("".join(self._cell).split())))
-            self._cell = None
 
     def handle_data(self, data: str) -> None:
         if self._skip:
             return
-        if self._cell is not None:
+        if self._sup is not None:
+            self._sup.append(data)
+        elif self._cell is not None:
             self._cell.append(data)
+        elif self._caption is not None:
+            self._caption.append(data)
         elif self._depth == 0:
             self._text.append(data)
 
@@ -186,7 +293,7 @@ def _value(raw: str) -> tuple[float, bool] | None:
     digits = _DIGITS.search(text)
     if digits is None:
         return None
-    number = float(digits.group(0).replace(",", ""))
+    number = float(digits.group(0).replace(",", "").replace(" ", ""))
     negative = "(" in text or text.lstrip("$€£ ").startswith("-")
     return (-number if negative else number), text.endswith("%") or text.endswith("%)")
 
@@ -207,7 +314,7 @@ def _numbers(row: list[tuple[int, str]]) -> list[tuple[int, str, float, bool]]:
         cells.append((col, span, text))
         col += span
     for index, (start, _span, text) in enumerate(cells):
-        if index == 0 or _YEAR.fullmatch(text.strip()):
+        if index == 0 or _YEAR_CELL.fullmatch(text.strip()):
             continue  # the label column; a year is a header, not a figure
         raw = text
         before = cells[index - 1][2] if index > 1 else ""
@@ -226,15 +333,16 @@ def _numbers(row: list[tuple[int, str]]) -> list[tuple[int, str, float, bool]]:
 def _is_header(row: list[tuple[int, str]], fye_month: int) -> bool:
     """No figures except years, and at least one cell that names a period or a year."""
     texts = [text for _, text in row[1:] if text]
-    if any(_value(t) is not None and not _YEAR.fullmatch(t.strip()) for t in texts):
+    if any(_value(t) is not None and not _YEAR_CELL.fullmatch(t.strip()) for t in texts):
         return False
     return any(
-        _YEAR.fullmatch(t.strip())
+        _YEAR_CELL.fullmatch(t.strip())
         or period(t, fye_month).end
         or _SPAN_WORDS.search(t)
         or _SPAN_WEEKS.search(t)
         or _QUARTER_ENDED.search(t)
         or _YEAR_ENDED.search(t)
+        or _MONTH_DAY.search(t)
         for t in texts
     )
 
@@ -258,6 +366,32 @@ def _year(text: str) -> int:
     return int(text) if len(text) == 4 else 2000 + int(text)
 
 
+def _header_months(header: str) -> int | None:
+    span = _SPAN_WORDS.search(header)
+    if span:
+        return _SPAN[span.group(1).lower()]
+    weeks = _SPAN_WEEKS.search(header)
+    if weeks:
+        return _WEEK_MONTHS[re.sub(r"[- ]", "", weeks.group(1).lower())]
+    if _QUARTER_ENDED.search(header):
+        return 3
+    if _YEAR_ENDED.search(header):
+        return 12
+    return None
+
+
+def _safe_date(year: int, month: int, day: int) -> dt.date | None:
+    if not 1 <= month <= 12 or day < 1:
+        return None
+    last = calendar.monthrange(year, month)[1]
+    if day > last:
+        if month == 2 and day == 29:
+            day = last
+        else:
+            return None
+    return dt.date(year, month, day)
+
+
 def period(header: str, fye_month: int) -> Period:
     """The span and end date a column header states, or ``Period(None, None, False)``."""
     words = _QUARTER_WORDS.search(header)
@@ -274,22 +408,24 @@ def period(header: str, fye_month: int) -> Period:
         months = int(ytd.group(1)) if ytd.group(1) else 6 * int(ytd.group(2))
         end = _quarter_end(months // 3, _year(ytd.group(3)), fye_month)
         return Period(months, end.isoformat(), False)
+    first_m = _FIRST_MONTHS.search(header)
+    if first_m:
+        months = _SPAN[first_m.group(1).lower()]
+        end = _quarter_end(months // 3, int(first_m.group(2)), fye_month)
+        return Period(months, end.isoformat(), False)
+    half = _HALF_LABEL.search(header)
+    if half:
+        quarter = 2 if half.group(1).lower() == "first" else 4
+        end = _quarter_end(quarter, int(half.group(2)), fye_month)
+        return Period(6, end.isoformat(), False)
+    full_y = _FULL_YEAR.search(header)
+    if full_y:
+        end = _quarter_end(4, int(full_y.group(1)), fye_month)
+        return Period(12, end.isoformat(), False)
     fy = _FY_LABEL.search(header)
     years = _YEAR.findall(header)
     day = _MONTH_DAY.search(header)
-    span = _SPAN_WORDS.search(header)
-    weeks = _SPAN_WEEKS.search(header)
-    months = (
-        _SPAN[span.group(1).lower()]
-        if span
-        else _WEEK_MONTHS[re.sub(r"[- ]", "", weeks.group(1).lower())]
-        if weeks
-        else 3
-        if _QUARTER_ENDED.search(header)
-        else 12
-        if _YEAR_ENDED.search(header)
-        else None
-    )
+    months = _header_months(header)
     numeric = _NUMERIC_DATE.search(header)
     if numeric and not day:
         us_month, us_day, us_year, iso_year, iso_month, iso_day = numeric.groups()
@@ -315,15 +451,302 @@ def period(header: str, fye_month: int) -> Period:
     return Period(None, None, False)
 
 
+@dataclass(frozen=True)
+class _PeriodHint:
+    ended_md: tuple[int, int] | None
+    ended_year: int | None
+    dated_by_year: dict[int, tuple[int, int]]
+    sole_md: tuple[int, int] | None
+    spans: tuple[int, ...]
+    is_instant: bool
+
+
+def _extract_hint(text: str, fye_month: int, *, strict: bool) -> _PeriodHint:
+    """Period hints from a header label column, table banner, caption, or preceding context.
+
+    With ``strict=True`` (prose context before a table), bare month-days without ``ended`` /
+    ``as at`` / quarter phrasing are ignored so unrelated footnote dates never leak into headers.
+    """
+    ended_matches = list(_ENDED_MONTH_DAY.finditer(text))
+    ended_md: tuple[int, int] | None = None
+    ended_year: int | None = None
+    if ended_matches:
+        last = ended_matches[-1]
+        ended_md = (_MONTHS[last.group(1).lower()], int(last.group(2)))
+        ended_year = int(last.group(3)) if last.group(3) else None
+
+    dated_sets: dict[int, set[tuple[int, int]]] = {}
+    if not strict:
+        for match in _DATED_MONTH_DAY.finditer(text):
+            md = (_MONTHS[match.group(1).lower()], int(match.group(2)))
+            dated_sets.setdefault(int(match.group(3)), set()).add(md)
+    else:
+        for pattern in (_ENDED_MONTH_DAY, _AS_AT_MONTH_DAY):
+            for match in pattern.finditer(text):
+                if match.group(3):
+                    md = (_MONTHS[match.group(1).lower()], int(match.group(2)))
+                    dated_sets.setdefault(int(match.group(3)), set()).add(md)
+    dated_by_year = {year: next(iter(mds)) for year, mds in dated_sets.items() if len(mds) == 1}
+
+    sole_md: tuple[int, int] | None = None
+    if not strict:
+        all_mds = {
+            (_MONTHS[m.group(1).lower()], int(m.group(2))) for m in _MONTH_DAY.finditer(text)
+        }
+        if len(all_mds) == 1:
+            sole_md = next(iter(all_mds))
+    else:
+        as_at = {
+            (_MONTHS[m.group(1).lower()], int(m.group(2))) for m in _AS_AT_MONTH_DAY.finditer(text)
+        }
+        if len(as_at) == 1:
+            sole_md = next(iter(as_at))
+
+    if sole_md is None and ended_md is None:
+        q_ends: set[tuple[int, int]] = set()
+        for match in _QUARTER_LABEL.finditer(text):
+            q = int(match.group(1) or match.group(2))
+            q_end = _quarter_end(q, _year(match.group(3)), fye_month)
+            q_ends.add((q_end.month, q_end.day))
+        for match in _QUARTER_WORDS.finditer(text):
+            q = _ORDINAL[match.group(1).lower()]
+            q_end = _quarter_end(q, int(match.group(2)), fye_month)
+            q_ends.add((q_end.month, q_end.day))
+        if len(q_ends) == 1:
+            sole_md = next(iter(q_ends))
+
+    spans: list[int] = []
+    multi = _MULTI_SPAN.search(text)
+    if multi:
+        spans = [_SPAN[multi.group(1).lower()], _SPAN[multi.group(2).lower()]]
+    else:
+        for match in _SPAN_WORDS.finditer(text):
+            months = _SPAN[match.group(1).lower()]
+            if months not in spans:
+                spans.append(months)
+        if not spans:
+            inferred = _header_months(text)
+            if inferred is not None:
+                spans = [inferred]
+
+    return _PeriodHint(
+        ended_md=ended_md,
+        ended_year=ended_year,
+        dated_by_year=dated_by_year,
+        sole_md=sole_md,
+        spans=tuple(spans),
+        is_instant=bool(_INSTANT_HINT.search(text)) and not spans,
+    )
+
+
+def _resolve_inherited_periods(
+    cols: list[int],
+    col_headers: dict[int, str],
+    col_periods: dict[int, Period],
+    col_flags: dict[int, tuple[bool, bool]],
+    hints: list[_PeriodHint],
+) -> None:
+    """Fill partial or bare-year column periods from table-level hints in place."""
+    if not hints:
+        return
+
+    # 1. Duration + year without month/day ("Three Months Ended 2026")
+    for col in cols:
+        if col_periods[col].end is not None or any(col_flags[col]):
+            continue
+        header = col_headers[col]
+        months = _header_months(header)
+        years = _YEAR.findall(header)
+        if months is None or not years:
+            continue
+        year = int(years[-1])
+        for hint in hints:
+            md = hint.ended_md or hint.dated_by_year.get(year) or hint.sole_md
+            if md is not None:
+                end = _safe_date(year, md[0], md[1])
+                if end is not None:
+                    col_periods[col] = Period(months, end.isoformat(), False)
+                    break
+
+    # 2. Bare-year columns ("2026", "2025")
+    bare_cols = [
+        (col, int(_YEAR.findall(col_headers[col])[-1]))
+        for col in cols
+        if col_periods[col].end is None
+        and not any(col_flags[col])
+        and _YEAR_CELL.fullmatch(col_headers[col].strip())
+    ]
+    if bare_cols:
+        years_only = [year for _, year in bare_cols]
+        distinct_years = len(set(years_only)) == len(years_only)
+        for hint in hints:
+            # Explicit dated balance-sheet / instant columns (e.g. Sep 30, 2026 and Dec 31, 2025)
+            if (
+                not hint.spans
+                and distinct_years
+                and hint.dated_by_year
+                and all(year in hint.dated_by_year for year in years_only)
+            ):
+                for col, year in bare_cols:
+                    md = hint.dated_by_year[year]
+                    end = _safe_date(year, md[0], md[1])
+                    if end is not None:
+                        col_periods[col] = Period(None, end.isoformat(), True)
+                break
+            md = hint.ended_md or hint.sole_md
+            if md is None or not hint.spans:
+                continue
+            if len(hint.spans) == 1 and distinct_years:
+                for col, year in bare_cols:
+                    end = _safe_date(year, md[0], md[1])
+                    if end is not None:
+                        col_periods[col] = Period(hint.spans[0], end.isoformat(), False)
+                break
+            if len(hint.spans) >= 2 and len(bare_cols) % len(hint.spans) == 0:
+                per = len(bare_cols) // len(hint.spans)
+                groups = [bare_cols[i * per : (i + 1) * per] for i in range(len(hint.spans))]
+                if all(len({y for _, y in g}) == per for g in groups):
+                    for months, group in zip(hint.spans, groups, strict=True):
+                        for col, year in group:
+                            end = _safe_date(year, md[0], md[1])
+                            if end is not None:
+                                col_periods[col] = Period(months, end.isoformat(), False)
+                    break
+
+    # 3. Unique yearless duration column ("Three Months Ended") when title states one full date
+    yearless: list[tuple[int, int]] = []
+    for col in cols:
+        if col_periods[col].end is not None or any(col_flags[col]):
+            continue
+        header = col_headers[col]
+        months = _header_months(header)
+        if months is not None and not _YEAR.findall(header):
+            yearless.append((col, months))
+    if yearless:
+        counts: dict[int, int] = {}
+        for _, months in yearless:
+            counts[months] = counts.get(months, 0) + 1
+        for col, months in yearless:
+            if counts[months] != 1:
+                continue  # never assign one date to multiple ambiguous columns
+            for hint in hints:
+                if hint.ended_md is not None and hint.ended_year is not None:
+                    end = _safe_date(hint.ended_year, hint.ended_md[0], hint.ended_md[1])
+                    if end is not None:
+                        col_periods[col] = Period(months, end.isoformat(), False)
+                        break
+                if len(hint.dated_by_year) == 1:
+                    year, md = next(iter(hint.dated_by_year.items()))
+                    end = _safe_date(year, md[0], md[1])
+                    if end is not None:
+                        col_periods[col] = Period(months, end.isoformat(), False)
+                        break
+
+
+def _is_header_token(text: str, fye_month: int) -> bool:
+    return bool(
+        _YEAR_CELL.fullmatch(text.strip())
+        or period(text, fye_month).end
+        or _header_months(text) is not None
+        or _MONTH_DAY.search(text)
+        or _CHANGE_HEADER.search(text)
+        or _COL_CHANGE.search(text)
+    )
+
+
+def _emit_block(
+    table: Table,
+    headers: list[list[str]],
+    banners: list[str],
+    caption: str,
+    block_rows: list[tuple[int, str, str, list[tuple[int, str, float, bool]]]],
+    fye_month: int,
+) -> None:
+    if not block_rows:
+        return
+    value_cols = sorted({col for _, _, _, vals in block_rows for col, _, _, _ in vals})
+    value_col_set = set(value_cols)
+    col_headers: dict[int, str] = {}
+    col_periods: dict[int, Period] = {}
+    col_flags: dict[int, tuple[bool, bool]] = {}
+    for col in value_cols:
+        pieces: list[str] = []
+        for h in headers:
+            if col < len(h) and h[col]:
+                pieces.append(h[col])
+            elif (
+                col - 1 > 0
+                and (col - 1) not in value_col_set
+                and col - 1 < len(h)
+                and h[col - 1]
+                and _is_header_token(h[col - 1], fye_month)
+            ):
+                pieces.append(h[col - 1])
+        header = " ".join(dict.fromkeys(pieces))
+        col_headers[col] = header
+        col_periods[col] = period(header, fye_month)
+        col_flags[col] = (
+            bool(_CHANGE_HEADER.search(header) or _COL_CHANGE.search(header)),
+            bool(_FORECAST.search(header)),
+        )
+
+    if any(col_periods[c].end is None and not any(col_flags[c]) for c in value_cols):
+        hints: list[_PeriodHint] = []
+        col0 = " ".join(dict.fromkeys(h[0] for h in headers if h and h[0]))
+        if col0:
+            hints.append(_extract_hint(col0, fye_month, strict=False))
+        banner_text = " ".join(dict.fromkeys(banners))
+        if banner_text:
+            hints.append(_extract_hint(banner_text, fye_month, strict=False))
+        if caption:
+            hints.append(_extract_hint(caption, fye_month, strict=False))
+        if table.context:
+            hints.append(_extract_hint(table.context[-400:], fye_month, strict=True))
+        _resolve_inherited_periods(value_cols, col_headers, col_periods, col_flags, hints)
+
+    for number, label, section, values in block_rows:
+        cells: list[Cell] = []
+        for col, raw, value, percent in values:
+            header = col_headers[col]
+            found = col_periods[col]
+            change, forecast = col_flags[col]
+            cells.append(
+                Cell(
+                    row=number,
+                    col=col,
+                    label=label,
+                    section=section,
+                    header=header,
+                    raw=raw,
+                    value=value,
+                    percent=percent,
+                    scale=_cell_scale(_scale_of(header, table.scale), label, percent),
+                    months=found.months,
+                    period_end=found.end,
+                    instant=found.instant,
+                    change=change,
+                    forecast=forecast,
+                )
+            )
+        table.rows.append((label, section, cells))
+
+
 def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     """Tables with at least one number, in document order."""
     grid = _Grid()
     grid.feed(html.unescape(content) if "&lt;table" in content[:5000] else content)
     tables: list[Table] = []
-    for index, (context, rows) in enumerate(grid.tables):
+    for index, ((context, rows), caption) in enumerate(
+        zip(grid.tables, grid.captions, strict=True)
+    ):
         rows = [row for row in rows if any(text for _, text in row)]
         body_text = " ".join(text for row in rows for _, text in row)
-        scale_match = _SCALE.search(body_text[:600]) or _SCALE.search(context[-600:])
+        scale_match = (
+            _SCALE.search(body_text[:600])
+            or _PAREN_SCALE.search(body_text[:600])
+            or _SCALE.search(context[-600:])
+            or _PAREN_SCALE.search(context[-600:])
+        )
         scale = _SCALES[scale_match.group(1).lower()] if scale_match else 1.0
         currency = _CURRENCY.search(body_text[:600]) or _CURRENCY.search(context[-600:])
         table = Table(
@@ -334,45 +757,33 @@ def parse(content: str, *, fye_month: int = 12) -> list[Table]:
             context,
         )
         headers: list[list[str]] = []
+        banners: list[str] = []
+        block_rows: list[tuple[int, str, str, list[tuple[int, str, float, bool]]]] = []
         fresh = True
         section = ""
         for number, row in enumerate(rows):
             if _is_header(row, fye_month):
                 if not fresh:
+                    _emit_block(table, headers, banners, caption, block_rows, fye_month)
                     headers = []
+                    banners = []
+                    block_rows = []
                 headers.append(_header_columns(row))
                 fresh = True
                 continue
-            fresh = False
             label = row[0][1] if row[0][1] else ""
             values = _numbers(row)
             if not values:
+                if fresh:
+                    row_text = " ".join(text for _, text in row if text)
+                    if row_text:
+                        banners.append(row_text)
                 if label:
                     section = label.rstrip(":")
                 continue
-            cells: list[Cell] = []
-            for col, raw, value, percent in values:
-                header = " ".join(dict.fromkeys(h[col] for h in headers if col < len(h) and h[col]))
-                found = period(header, fye_month)
-                cells.append(
-                    Cell(
-                        row=number,
-                        col=col,
-                        label=label,
-                        section=section,
-                        header=header,
-                        raw=raw,
-                        value=value,
-                        percent=percent,
-                        scale=_cell_scale(_scale_of(header, table.scale), label, percent),
-                        months=found.months,
-                        period_end=found.end,
-                        instant=found.instant,
-                        change=bool(_CHANGE_HEADER.search(header)),
-                        forecast=bool(_FORECAST.search(header)),
-                    )
-                )
-            table.rows.append((label, section, cells))
+            fresh = False
+            block_rows.append((number, label, section, values))
+        _emit_block(table, headers, banners, caption, block_rows, fye_month)
         if table.rows:
             tables.append(table)
     if not tables:
