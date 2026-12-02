@@ -7,7 +7,6 @@ import datetime as dt
 import hashlib
 import json
 import math
-import sqlite3
 import threading
 import urllib.error
 import urllib.request
@@ -21,7 +20,7 @@ from urllib.parse import urlencode
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, extract, facts, insiders, journal, legacy, loop, reader
+from kernel import acquire, extract, facts, insiders, journal, loop, reader
 from kernel.store import KernelStore
 
 FACT: dict[str, Any] = {
@@ -199,30 +198,7 @@ def test_cli_override_and_the_fact_page_control(
     assert _resolved(db).fact_id == 1 and _resolved(db).rejected == (2,)
 
 
-def _legacy_overrides(path: Path) -> Path:
-    conn = sqlite3.connect(path)
-    conn.execute(
-        "CREATE TABLE fact_overrides (id INTEGER PRIMARY KEY, user_id TEXT, ticker TEXT, "
-        "period_end TEXT, fiscal_period_type TEXT, fact_kind TEXT, fact_key TEXT, action TEXT, "
-        "value REAL, unit TEXT, value_json TEXT, source_accession TEXT, status TEXT, "
-        "rationale TEXT, created_by TEXT, created_at TEXT, retired_at TEXT)"
-    )
-    rows = [
-        (1, "u", "GOOG", "2026-09-30", "Q3", "segment", "product", "replace", None, "USD",
-         json.dumps({"Cloud": 2_000, "Search & other": 9_000}), "0000000000-26-000001",
-         "active", "vendor split was wrong", "owner", "2026-10-01T10:00:00", None),
-        (2, "u", "GOOG", "2026-09-30", "Q3", "segment", "product", "replace", None, "USD",
-         json.dumps({"Cloud": 2_000}), None, "active", "matches", "owner", "2026-10-02", None),
-        (3, "u", "ZETA", "2026-07-31", "Q2", "kpi", "billings", "replace", 5.0, "USD", None,
-         None, "retired", "typo", "owner", "2026-10-03T09:00:00", "2026-10-03T10:30:00"),
-    ]  # fmt: skip
-    conn.executemany(f"INSERT INTO fact_overrides VALUES ({', '.join('?' * 17)})", rows)
-    conn.commit()
-    conn.close()
-    return path
-
-
-def test_legacy_overrides_carry_as_satisfied_active_or_retired(tmp_path: Path) -> None:
+def test_a_carried_legacy_override_is_history_only(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     store.begin()
     store.insert_rows("issuers", [{"id": 1, "ticker": "GOOGL"}])
@@ -243,21 +219,19 @@ def test_legacy_overrides_carry_as_satisfied_active_or_retired(tmp_path: Path) -
         ],
     )  # fmt: skip
     store.commit()
-    legacy_db = _legacy_overrides(tmp_path / "legacy.db")
-    counts = legacy.copy_fact_overrides(store, legacy_db)
-    assert counts == {"carried": 3, "active": 1, "satisfied": 1, "retired": 1, "already": 0}
-    assert legacy.copy_fact_overrides(store, legacy_db)["already"] == 3
-    rows = {r["legacy_ref"]: r for r in store.fact_decisions(1)}
-    differ = json.loads(rows["fact_overrides:1"]["payload_json"])
-    assert rows["fact_overrides:1"]["status"] == "active"
-    assert {c["segment"]: c["result"] for c in differ["compare"]} == {
-        "Cloud": "agree",  # 2,000 (millions) is the kernel's 2,000e6
-        "Search & other": "differ",
-    }
-    assert differ["legacy_ticker"] == "GOOG" and "user_id" not in differ["legacy"]
-    assert rows["fact_overrides:2"]["status"] == "satisfied"
-    retired = store.fact_decision_by_legacy_ref("fact_overrides:3")
-    assert retired is not None and retired["status"] == "retired" and retired["retired_at"]
+    store.begin()
+    store.insert_one(
+        "fact_decisions",
+        {"issuer_id": 1, "period_end": "2026-09-30", "period_type": "Q3",
+         "action": "legacy_replace", "unit": "USD", "rationale": "vendor split was wrong",
+         "status": "active", "decided_by": "owner", "decided_at": "2026-10-01T10:00:00",
+         "payload_json": json.dumps({"legacy_ticker": "GOOG", "compare": []}),
+         "legacy_ref": "fact_overrides:1"},
+    )  # fmt: skip
+    store.commit()
+    (row,) = store.fact_decisions(1)
+    assert store.fact_decision_by_legacy_ref("fact_overrides:1") is not None
+    assert row["action"] == "legacy_replace"
     # A carried record is history: it never changes what the resolver returns.
     found = facts.get(store, "GOOGL", ["kpi:GOOGL:search_revenue"]).facts[0]
     assert (found.fact_id, found.override) == (2, None)
@@ -477,95 +451,3 @@ def test_comments_re_attach_after_the_readout_is_re_rendered(db: Path, tmp_path:
         assert again.index("Is hiring slowing?") > again.index("despite hiring")  # by quote
         risks = again.index("Risks</h")
         assert again.index("Watch capex") > risks and "re-attached to its section" in again
-
-
-def test_legacy_comments_carry_with_their_anchors(tmp_path: Path) -> None:
-    store = KernelStore.create(tmp_path / "k.db")
-    store.commit()
-    legacy_db = tmp_path / "legacy.db"
-    conn = sqlite3.connect(legacy_db)
-    conn.execute(
-        "CREATE TABLE analyst_notes (id INTEGER PRIMARY KEY, source TEXT, source_ref TEXT, "
-        "anchor_type TEXT, anchor_key TEXT, fact_ref TEXT, context_json TEXT)"
-    )
-    conn.executemany(
-        "INSERT INTO analyst_notes VALUES (?, 'comment', ?, ?, ?, ?, ?)",
-        [
-            (7, "GOOG/2026-08-01/c1", "free_text", "cloud margin", None, "{}"),
-            (8, "GOOG/2026-07-01/c9", "kpi_ledger_row", "Paid clicks", "kpi:GOOG:9",
-             json.dumps({"selected_text": "Paid clicks +4%", "tab": "earnings"})),
-        ],
-    )  # fmt: skip
-    conn.commit()
-    conn.close()
-    store.begin()
-    for note_id in (7, 8):  # as an earlier journal import left them, with no kernel anchor
-        store.insert_one(
-            "journal",
-            {
-                "issuer_id": store.ensure_issuer("GOOGL"),
-                "kind": "observation",
-                "body": f"note {note_id}",
-                "created_at": "2026-08-02",
-                "status": "open",
-                "author": "owner",
-                "legacy_ref": f"analyst_notes:{note_id}",
-            },
-        )
-    store.commit()
-    folder = tmp_path / "report_comments" / "GOOG"
-    folder.mkdir(parents=True)
-    (folder / "2026-08-01.json").write_text(
-        json.dumps(
-            {
-                "ticker": "GOOG",
-                "report_date": "2026-08-01",
-                "comments": [
-                    {
-                        "id": "c1",
-                        "comment": "mirrored",
-                        "anchor": {
-                            "type": "free_text",
-                            "key": "cloud margin",
-                            "parent_landmark": "Segments",
-                            "occurrence_index": 1,
-                        },
-                    },
-                    {
-                        "id": "c2",
-                        "comment": "file only",
-                        "selected_text": "YouTube ads",
-                        "anchor": {"type": "failure_mode", "key": "ads slowdown"},
-                    },
-                ],
-            }
-        )
-    )
-    counts = legacy.copy_comments(store, folder.parent, legacy_db)
-    assert counts == {"files": 2, "notes": 2, "copied": 1, "already_mirrored": 1, "anchored": 3}
-    assert legacy.copy_comments(store, folder.parent, legacy_db)["anchored"] == 0  # idempotent
-
-    def anchor_of(ref: str) -> dict[str, Any]:
-        row = store.journal_by_legacy_ref(ref)
-        assert row is not None
-        return json.loads(row["detail_json"])["anchor"]
-
-    assert anchor_of("analyst_notes:7") == {
-        "kind": "text",
-        "quote": "cloud margin",
-        "section": "Segments",
-        "legacy_type": "free_text",
-        "occurrence": 1,
-    }
-    assert anchor_of("analyst_notes:8") == {
-        "kind": "kpi",
-        "kpi": "Paid clicks",
-        "quote": "Paid clicks +4%",
-        "section": "earnings",
-        "legacy_type": "kpi_ledger_row",
-        "fact_ref": "kpi:GOOG:9",
-    }
-    copied = store.journal_by_legacy_ref("report_comments:GOOG/2026-08-01/c2")
-    assert copied is not None and store.ticker(int(copied["issuer_id"])) == "GOOGL"
-    assert json.loads(copied["detail_json"])["anchor"]["section"] == "ads slowdown"
-    store.close()

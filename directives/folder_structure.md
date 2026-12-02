@@ -30,28 +30,20 @@ apply. Source retirement and actual canonical data deletion are separate states.
 ```json
 {
   "required_source_directories": [
-    "alembic",
-    "config",
-    "cron",
-    "dcf",
     "directives",
     "docs",
-    "evals",
-    "examples",
     "execution",
     "instruction_tests",
     "micro_thesis",
     "scripts",
-    "src",
-    "templates",
-    "tests",
-    "vendor"
+    "src"
   ],
-  "required_state_directories": ["data"],
+  "required_state_directories": [],
   "optional_runtime_directories": [
     ".cache",
     ".tmp",
     "_inbox",
+    "data",
     "ir_documents",
     "output",
     "transcripts"
@@ -81,43 +73,19 @@ tool/runtime directories such as `.git`, `.venv`, and caches.
 
 | Root | Authority and lifecycle |
 |---|---|
-| `src/` | Importable business logic, application services, schemas, and UI masters. |
-| `execution/` | Thin deterministic CLI entry points. No ad-hoc scripts. |
+| `src/` | The kernel (`src/kernel/`): schema, store, typed tools, skills, reader, schedules and evals. |
+| `execution/` | Repository gate scripts (directive manifest, folder contract, public tree). No ad-hoc scripts. |
 | `directives/` | Canonical contracts, runbooks, drafts, and history classified by `directive_manifest.json`. |
-| `tests/` | Application tests; may use application fixtures. |
-| `instruction_tests/` | Standalone instruction and hook tests; never imports `tests/conftest.py` or opens the app DB. |
-| `alembic/` | Append-only migrations governing the configured canonical Windows database authority and explicit disposable migrated test databases. |
+| `instruction_tests/` | Standalone instruction, hook and gate-script tests; never imports kernel test fixtures or opens the app DB. |
 | `data/` | Durable source caches and host-owned application state. The production database location is resolved from approved Windows runtime configuration, not inferred from this checkout. In particular, a Mac checkout-local `data/portfolio.db` is an invalid artifact, not a replica or fallback; explicitly named disposable test databases and approved snapshot restores have separate authority. Preserve legitimate source caches unless a specific recovery or deletion workflow authorizes mutation. |
 | `.tmp/` | Resumable intermediates, checkpoints, and disposable task state. Safe to clear only when no active run or recovery path depends on it. |
 | `.cache/` | Optional reproducible cache with an explicit TTL or invalidation rule. |
-| `output/` | Canonical generated application deliverables, including `output/research/<TICKER>/`. Reproducible unless a directive says otherwise. |
+| `output/` | Generated deliverables (DCF workbooks and research notes). Reproducible unless a directive says otherwise. |
 | `_inbox/` | Optional user drop zone. Successful intake moves content into a canonical source store. |
 | `ir_documents/` | Optional durable issuer-document store, organized by ticker and period/event. |
 | `transcripts/` | Optional raw/processed transcript source store. |
-| `dcf/` | User-editable canonical per-ticker DCF workbooks. |
-| `cron/` | Windows Task Scheduler manifests and wrappers. |
-| `evals/` | LLM evaluation cases, rubrics, and versioned fixtures. |
 | `scratch/` | Registered compatibility exception for still-referenced one-offs and historical plans. New durable product logic is prohibited here. |
 | `outputs/` | Registered artifact-tool output. It is not the application `output/` destination and must not be read by product code. |
-
-Transcript audit qualification evidence lives only under the configured state
-root at `data/model_evals/transcript_summary_qualification/`. The evaluation
-harness owns stable proof reads; the original transcript store retains source
-bytes. Public `evals/` files contain the frozen index, hashes and qualification
-metadata. Native gold prose and raw audit exchanges remain on the canonical host.
-Keep the active route-set bundle and one candidate while qualification or release
-is open. Retire superseded candidate payload through the existing cleanup owner
-once necessary failure or recovery evidence is retained. The reader never creates
-this directory, a database, or a source copy. Hermetic tests use the same subtree
-inside an explicit disposable state root.
-
-Externalized leaf `table_cell` evidence archives live under the configured state
-root at `data/derived_evidence/<sha2>/<run_sha>.jsonl.gz`, tracked by
-`evidence_node_external_archives`. `src/provenance/evidence_node_store.py` owns
-atomic deterministic archive writes and fail-closed readback verification;
-`execution/compact_evidence_and_coverage.py` is the offline single-writer
-compaction entrypoint. Hermetic tests use the same subtree inside an explicit
-disposable state root.
 
 ## Rules
 

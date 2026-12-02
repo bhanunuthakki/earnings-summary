@@ -1,11 +1,9 @@
-"""Tenets, predictions and decision drafts: owner actions, fake LLM writers and the one-time
-legacy copies (synthetic legacy database)."""
+"""Tenets, predictions and decision drafts: owner actions and fake LLM writers."""
 
 from __future__ import annotations
 
 import datetime as dt
 import json
-import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -17,42 +15,6 @@ from kernel import acquire, drafts, extract, journal, predictions, tenets
 from kernel.store import KernelStore
 
 TODAY = dt.date(2026, 11, 29)
-LEGACY = """
-CREATE TABLE insight_notes (id INTEGER PRIMARY KEY, scope_key TEXT, kind TEXT, body_md TEXT,
-    source_note_ids TEXT, meta_json TEXT, as_of TEXT, supersedes_id INTEGER, status TEXT,
-    provenance TEXT, created_at TEXT, updated_at TEXT);
-CREATE TABLE predictions (id INTEGER PRIMARY KEY, ticker TEXT, source_kind TEXT,
-    source_artifact_id INTEGER, source_excerpt TEXT, made_at TEXT, target_period TEXT,
-    prediction_md TEXT, kpi_name TEXT, comparator TEXT, target_value REAL, outcome TEXT,
-    evaluated_at TEXT, notes TEXT, created_at TEXT);
-CREATE TABLE decision_drafts (id INTEGER PRIMARY KEY, source_channel TEXT,
-    source_external_id TEXT, idempotency_key TEXT, original_text TEXT, draft_json TEXT,
-    status TEXT, decision_id INTEGER, created_at TEXT, updated_at TEXT);
-INSERT INTO insight_notes VALUES
-    (1, 'tenet:size-slowly', 'tenet', 'Size up slowly', '[1, 99]', NULL, '2026-01-01', NULL,
-     'superseded', 'owner', '2026-01-01', NULL),
-    (2, 'tenet:size-slowly', 'tenet', 'Size up after two prints', '[1]', NULL, '2026-02-01', 1,
-     'current', 'owner', '2026-02-01', NULL),
-    (3, 'tenet:fx', 'tenet', 'Ignore FX noise', '[]', NULL, '2026-03-01', NULL, 'rejected',
-     'derived', '2026-03-01', NULL),
-    (4, NULL, 'summary', 'Not a tenet', '[]', NULL, '2026-03-01', NULL, 'current', 'derived',
-     '2026-03-01', NULL);
-INSERT INTO predictions VALUES
-    (1, 'ACME', 'llm_bear_case', 44, 'seat cuts', '2026-08-01', '2026-11-05', 'Seats shrink',
-     NULL, NULL, NULL, 'pending', NULL, NULL, '2026-08-01'),
-    (2, 'ACME', 'llm_bear_case', 44, 'pricing', '2026-08-01', '2026-11-05', 'Pricing holds',
-     NULL, NULL, NULL, 'hit', '2026-11-06', 'confirmed', '2026-08-01'),
-    (3, 'ACME', 'mgmt_commitment', NULL, NULL, '2026-08-01', '2026-09-30', 'Guide 120',
-     'revenue', 'ge', 120, 'pending', NULL, NULL, '2026-08-01');
-INSERT INTO decision_drafts VALUES
-    (1, 'tracker', 'ACME:2026-10-01:buy', 'tracker-id:abc', 'Tracker-detected buy fill',
-     '{"proposed_ticker": "ACME", "proposed_action": "buy", "proposed_amount_usd": 500,
-       "intent": "executed_change"}', 'awaiting_confirmation', NULL, '2026-10-01', NULL),
-    (2, 'tracker', 'ACME:2026-09-01:sell', NULL, 'Tracker-detected sell fill',
-     '{"proposed_ticker": "ACME", "proposed_action": "sell"}', 'confirmed', 7, '2026-09-01',
-     NULL),
-    (3, 'tracker', 'ACME:2026-08-01:buy', NULL, '', '{}', 'expired', NULL, '2026-08-01', NULL);
-"""
 
 
 @pytest.fixture
@@ -60,16 +22,6 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
     kernel = KernelStore.create(tmp_path / "k.db")
     yield kernel
     kernel.close()
-
-
-@pytest.fixture
-def legacy(tmp_path: Path) -> Path:
-    path = tmp_path / "legacy.db"
-    conn = sqlite3.connect(path)
-    conn.executescript(LEGACY)
-    conn.commit()
-    conn.close()
-    return path
 
 
 def _detail(store: KernelStore, row_id: int) -> dict[str, Any]:
@@ -125,49 +77,6 @@ def test_tenets_supersede_distill_approve_revert(store: KernelStore) -> None:
     assert [t["tenet"] for t in tenets.anchor(store)] == ["Size up after one confirming print"]
 
 
-def test_tenets_import_legacy_copies_only_current(store: KernelStore, tmp_path: Path) -> None:
-    """Owner decision 2026-11-29: the 6 current legacy tenets arrive current; the 5
-    superseded ones (and any rejected one) are not copied."""
-    legacy = tmp_path / "tenets_legacy.db"
-    conn = sqlite3.connect(legacy)
-    conn.execute(LEGACY.split(";")[0])
-
-    def note(n: int, kind: str, body: str, status: str, by: str, day: str) -> tuple[Any, ...]:
-        scope = f"tenet:t{n}" if kind == "tenet" else None
-        return (n, scope, kind, body, "[1, 99]", None, day, None, status, by, day, None)
-
-    rows = [
-        note(n, "tenet", f"old belief {n}", "superseded", "derived", "2026-05-01")
-        for n in range(1, 6)
-    ]
-    rows += [
-        note(n, "tenet", f"belief {n}", "current", "owner", "2026-07-01") for n in range(6, 12)
-    ]
-    rows += [
-        note(12, "tenet", "Ignore FX", "rejected", "derived", "2026-03-01"),
-        note(13, "summary", "Not a tenet", "current", "derived", "2026-03-01"),
-    ]
-    conn.executemany("INSERT INTO insight_notes VALUES (" + ",".join("?" * 12) + ")", rows)
-    conn.commit()
-    conn.close()
-    store.insert_one(
-        "journal",
-        {"kind": "musing", "body": "old note", "created_at": "2025-12-01", "status": "open"}
-        | {"author": "owner", "legacy_ref": "analyst_notes:1"},
-    )
-    store.commit()
-    assert tenets.import_legacy(store, legacy) == {"tenets": 6}
-    assert tenets.import_legacy(store, legacy) == {"tenets": 0}
-    copied = [r for r in store.journal() if r["kind"] == "tenet"]
-    assert sorted(r["legacy_ref"] for r in copied) == sorted(
-        f"insight_notes:{n}" for n in range(6, 12)
-    )
-    assert {(r["status"], r["author"], r["ref_id"]) for r in copied} == {("open", "owner", None)}
-    assert len(tenets.rows(store)) == 6 and not tenets.rows(store, "proposed")
-    assert json.loads(copied[0]["detail_json"])["sources"] == [1]  # 99 is unknown
-    assert [t["tenet"] for t in tenets.anchor(store)] == [f"belief {n}" for n in range(6, 12)]
-
-
 # --------------------------------------------------------------------------- predictions
 
 
@@ -217,16 +126,6 @@ def test_predictions_code_judge_and_llm_grade(store: KernelStore) -> None:
     assert (coded_detail["outcome"], _status(store, coded)) == ("met", "resolved")
     assert coded_detail["note"].startswith("Judged in code against [f:")
     assert _status(store, bad) == "open"
-
-
-def test_predictions_import_skips_management_claims(store: KernelStore, legacy: Path) -> None:
-    assert predictions.import_legacy(store, legacy) == {"predictions": 2}
-    assert predictions.import_legacy(store, legacy) == {"predictions": 0}
-    rows = {r["legacy_ref"]: r for r in store.journal() if r["kind"] == predictions.KIND}
-    assert rows["predictions:1"]["status"] == "open"
-    resolved = json.loads(rows["predictions:2"]["detail_json"])
-    assert (rows["predictions:2"]["status"], resolved["outcome"]) == ("resolved", "met")
-    assert resolved["due"] == "2026-11-05"
 
 
 # --------------------------------------------------------------------------- drafts
@@ -348,23 +247,6 @@ def test_drafts_from_note(store: KernelStore) -> None:
         ["which ticker?"],
     )
     assert drafts.from_note(store, trade, writer) == {"status": "known"}
-
-
-def test_drafts_import_legacy(store: KernelStore, legacy: Path) -> None:
-    store.insert_one(
-        "journal",
-        {"kind": "decision", "body": "Sold ACME", "created_at": "2026-09-01", "status": "open"}
-        | {"author": "owner", "legacy_ref": "decisions:7"},
-    )
-    store.commit()
-    assert drafts.import_legacy(store, legacy) == {"decision_drafts": 3}
-    assert drafts.import_legacy(store, legacy) == {"decision_drafts": 0}
-    rows = {r["legacy_ref"]: r for r in store.journal() if r["legacy_ref"]}
-    assert [int(r["id"]) for r in drafts.pending(store)] == [rows["decision_drafts:1"]["id"]]
-    confirmed = rows["decision_drafts:2"]
-    assert (confirmed["status"], confirmed["ref_id"]) == ("superseded", rows["decisions:7"]["id"])
-    assert rows["decision_drafts:3"]["status"] == "archived"
-    assert json.loads(rows["decision_drafts:1"]["detail_json"])["amount_usd"] == 500
 
 
 # --------------------------------------------------------------------------- CLI

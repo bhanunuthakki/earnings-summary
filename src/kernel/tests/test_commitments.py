@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -173,37 +172,61 @@ def test_judging_keeps_legacy_say_do_semantics(
     assert commitments.judge_value(claim, reported) == status
 
 
-def test_import_legacy_keeps_every_row_once(store: KernelStore, tmp_path: Path) -> None:
-    legacy = tmp_path / "legacy.db"
-    conn = sqlite3.connect(legacy)
-    conn.executescript(
-        "CREATE TABLE transcript_segments (id INTEGER PRIMARY KEY, speaker TEXT, "
-        "speaker_role TEXT, text TEXT);"
-        "INSERT INTO transcript_segments VALUES (7, 'CEO', 'executive', 'Growth of 20% or more.');"
-        "CREATE TABLE management_commitments (id INTEGER PRIMARY KEY, ticker TEXT, period_made TEXT,"
-        " transcript_segment_id INTEGER, period_target TEXT, kpi_name TEXT, comparator TEXT,"
-        " target_value NUMERIC, unit TEXT, narrative TEXT, realized_value NUMERIC, outcome TEXT,"
-        " created_at TEXT);"
-        "INSERT INTO management_commitments VALUES"
-        " (1, 'ACME', '2026-06-30 00:00:00', 7, '2026-12-31 00:00:00', 'Revenue YoY Growth (USD)',"
-        "  'ge', 20, 'percent', 'Growth of at least 20%', NULL, NULL, '2026-07-01'),"
-        " (2, 'ACME', '2025-06-30', 7, '2025-12-31', 'Widgets shipped', 'ge', 5, 'millions',"
-        "  'Ship 5 million widgets', 6, 'beat', '2025-07-01');"
+def _claim_fact(
+    issuer_id: int,
+    metric: str,
+    target: str,
+    made: str,
+    comparator: str,
+    low: float,
+    unit: str,
+    *,
+    span: str = "quarter",
+    formula: str | None = None,
+    legacy: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """A stored claim fact, as extraction (or the K8 carry from legacy) wrote it."""
+    bounds = {"comparator": comparator, "low": low, "high": None, "formula": formula}
+    bounds |= {"span": span} | ({"legacy": legacy} if legacy else {})
+    return {
+        "issuer_id": issuer_id,
+        "metric_key": "claim:" + metric,
+        "period_end": target,
+        "dims_json": json.dumps({"made": made, "span": span}),
+        "value": low,
+        "text_value": json.dumps(bounds, sort_keys=True),
+        "unit": unit,
+        "excerpt": "Guidance quote.",
+        "speaker": "CFO",
+        "kind": "management_claim",
+        "status": "admitted",
+    }
+
+
+def _claim_metrics(store: KernelStore, *metrics: str) -> None:
+    store.ensure_metrics(
+        [{"key": "claim:" + m, "family": "kpi", "label": "guidance"} for m in metrics]
     )
-    conn.close()
-    before = legacy.read_bytes()
-    assert commitments.import_legacy(store, legacy) == {"copied": 2, "kept_legacy_metric": 1}
-    assert commitments.import_legacy(store, legacy)["copied"] == 0
-    assert legacy.read_bytes() == before
-    growth, widgets = sorted(commitments.claims(store, "ACME"), key=lambda c: c.made, reverse=True)
-    assert (growth.metric_key, growth.formula, growth.speaker) == (
-        "calc:revenue_yoy",
-        "revenue_yoy@1",
-        "CEO",
-    )
-    assert growth.quote == "Growth of 20% or more."
-    assert (widgets.metric_key, widgets.low) == ("legacy:ACME:widgets_shipped", 5e6)
+
+
+def test_a_carried_legacy_outcome_judges_a_claim_with_no_reported_figure(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    _claim_metrics(store, "legacy:ACME:widgets_shipped")
+    carried: dict[str, object] = {"outcome": "beat", "realized": 6e6, "kpi_name": "Widgets"}
+    store.insert_rows(
+        "facts",
+        [
+            _claim_fact(
+                1, "legacy:ACME:widgets_shipped", "2025-12-31", "2025-06-30", "ge", 5e6,
+                "count", legacy=carried,
+            )
+        ],
+    )  # fmt: skip
+    store.commit()
     (old,) = commitments.judge(store, "ACME", "2025-12-31")
+    assert (old.claim.metric_key, old.claim.low) == ("legacy:ACME:widgets_shipped", 5e6)
     assert (old.status, old.reported, old.reason) == (
         "beat",
         6e6,
@@ -242,325 +265,35 @@ def test_a_claim_is_judged_only_on_its_span_and_unit(store: KernelStore) -> None
     assert outcomes[6].reason == "no reported year figure for the period"
 
 
-def _legacy_commitments_db(path: Path, rows: list[tuple[object, ...]]) -> Path:
-    conn = sqlite3.connect(path)
-    conn.executescript(
-        "CREATE TABLE transcript_segments (id INTEGER PRIMARY KEY, speaker TEXT, "
-        "speaker_role TEXT, text TEXT);"
-        "INSERT INTO transcript_segments VALUES (1, 'CFO', 'executive', 'Guidance quote.');"
-        "CREATE TABLE management_commitments (id INTEGER PRIMARY KEY, ticker TEXT, period_made TEXT,"
-        " transcript_segment_id INTEGER, period_target TEXT, kpi_name TEXT, comparator TEXT,"
-        " target_value NUMERIC, unit TEXT, narrative TEXT, realized_value NUMERIC, outcome TEXT,"
-        " created_at TEXT);"
-    )
-    conn.executemany(
-        "INSERT INTO management_commitments VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, NULL, NULL, "
-        "'2026-07-01')",
-        rows,
-    )
-    conn.commit()
-    conn.close()
-    return path
-
-
-def test_import_legacy_normalizes_portfolio_metrics_aliases_spans_and_scale(
-    tmp_path: Path,
-) -> None:
-    store = KernelStore.create(tmp_path / "k.db")
-    try:
-        legacy = _legacy_commitments_db(
-            tmp_path / "legacy.db",
-            [
-                (
-                    1,
-                    "GOOG",
-                    "2025-12-31",
-                    "2026-12-31",
-                    "Capital Expenditures",
-                    "ge",
-                    195,
-                    "actual",
-                    "Our full year 2026 CapEx guidance is $195 billion to $205 billion.",
-                ),
-                (
-                    2,
-                    "BKNG",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Room nights growth (Q4)",
-                    "ge",
-                    4,
-                    "percent",
-                    "Fourth quarter room night growth between 4% and 6%.",
-                ),
-                (
-                    3,
-                    "BKNG",
-                    "2025-03-31",
-                    "2025-12-31",
-                    "Gross bookings growth (constant currency, FY)",
-                    "ge",
-                    8,
-                    "percent",
-                    "Full year constant currency growth of at least 8%.",
-                ),
-                (
-                    4,
-                    "BKNG",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Adjusted EBITDA (Q4)",
-                    "ge",
-                    2,
-                    "actual",
-                    "Fourth quarter adjusted EBITDA between $2 billion and $2.1 billion.",
-                ),
-                (
-                    5,
-                    "VEEV",
-                    "2025-04-30",
-                    "2025-07-31",
-                    "Total Revenue",
-                    "ge",
-                    902,
-                    "actual",
-                    "For Q2, we expect total revenue between $902 and $905 million.",
-                ),
-                (
-                    6,
-                    "VEEV",
-                    "2025-04-30",
-                    "2026-01-31",
-                    "Total Revenue",
-                    "ge",
-                    3635,
-                    "actual",
-                    "For fiscal year 2026, we now expect total revenue of $3.635 to $3.645 billion.",
-                ),
-                (
-                    7,
-                    "VEEV",
-                    "2025-04-30",
-                    "2025-07-31",
-                    "Subscription Services Revenue",
-                    "eq",
-                    571,
-                    "millions",
-                    "We anticipate subscription revenue of about $571 million in Q2.",
-                ),
-                (
-                    8,
-                    "TSM",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Gross margin, Q4 2025",
-                    "ge",
-                    59,
-                    "percent",
-                    "Gross margin is expected to be between 59% and 61%.",
-                ),
-                (
-                    9,
-                    "TSM",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Revenue, Q4 2025",
-                    "ge",
-                    32.2,
-                    "actual",
-                    "Fourth quarter revenue between USD32.2 billion and USD33.4 billion.",
-                ),
-                (
-                    10,
-                    "AMZN",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "AWS revenue growth (YoY)",
-                    "ge",
-                    20,
-                    "percent",
-                    "AWS growing at least 20% year over year.",
-                ),
-                (
-                    11,
-                    "NU",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Risk-adjusted Net Interest Margin",
-                    "ge",
-                    10.5,
-                    "percent",
-                    "Risk-adjusted NIM at least 10.5%.",
-                ),
-                (
-                    12,
-                    "UBER",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Constant currency gross bookings growth",
-                    "ge",
-                    17,
-                    "percent",
-                    "17% to 21% constant currency gross bookings growth.",
-                ),
-                (
-                    13,
-                    "AMZN",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Total Net Sales",
-                    "ge",
-                    240,
-                    "actual",
-                    "Net sales without a unit mention.",
-                ),
-                (
-                    14,
-                    "AMZN",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Project Kuiper deployment cadence",
-                    "ge",
-                    20,
-                    "count",
-                    "Over 20 launches planned.",
-                ),
-            ],
-        )
-        before = legacy.read_bytes()
-        done = commitments.import_legacy(store, legacy)
-        assert done == {"copied": 14, "kept_legacy_metric": 1}
-        assert commitments.import_legacy(store, legacy) == {"copied": 0, "kept_legacy_metric": 0}
-        assert legacy.read_bytes() == before
-
-        assert store.issuer_id("GOOG") == store.issuer_id("GOOGL")  # one issuer, no GOOG row
-        (goog_capex,) = commitments.claims(store, "GOOGL")
-        assert (goog_capex.metric_key, goog_capex.low, goog_capex.unit, goog_capex.span) == (
-            "fin:capital_expenditure",
-            195e9,
-            "USD",
-            "year",
-        )
-
-        bkng = {c.metric_key: c for c in commitments.claims(store, "BKNG")}
-        assert (
-            bkng["kpi:BKNG:room_nights_growth"].span,
-            bkng["kpi:BKNG:room_nights_growth"].low,
-        ) == (
-            "quarter",
-            4.0,
-        )
-        assert bkng["kpi:BKNG:gross_bookings_growth_cc"].span == "year"
-        assert (bkng["kpi:BKNG:adjusted_ebitda"].low, bkng["kpi:BKNG:adjusted_ebitda"].unit) == (
-            2e9,
-            "USD",
-        )
-
-        veev = {(c.metric_key, c.span): c for c in commitments.claims(store, "VEEV")}
-        assert (veev[("fin:revenue", "quarter")].low, veev[("fin:revenue", "quarter")].unit) == (
-            902e6,
-            "USD",
-        )
-        assert (veev[("fin:revenue", "year")].low, veev[("fin:revenue", "year")].unit) == (
-            3.635e9,
-            "USD",
-        )
-        sub = veev[("segment:revenue[product=Subscription And Circulation]", "quarter")]
-        assert (sub.low, sub.unit) == (571e6, "USD")
-
-        tsm = {c.metric_key: c for c in commitments.claims(store, "TSM")}
-        assert (tsm["calc:gross_margin"].formula, tsm["calc:gross_margin"].span) == (
-            "gross_margin@1",
-            "quarter",
-        )
-        assert (tsm["fin:revenue"].low, tsm["fin:revenue"].unit) == (pytest.approx(32.2e9), "USD")
-
-        amzn = {c.metric_key: c for c in commitments.claims(store, "AMZN")}
-        assert amzn["calc:yoy:kpi:AMZN:aws_net_sales"].formula == "yoy@1:kpi:AMZN:aws_net_sales"
-        # Unproven scale on monetary `actual` fails closed with unit "actual".
-        assert (amzn["fin:revenue"].low, amzn["fin:revenue"].unit) == (240.0, "actual")
-        assert "legacy:AMZN:project_kuiper_deployment_cadence" in amzn
-
-        assert commitments.claims(store, "NU")[0].metric_key == "kpi:NU:risk_adjusted_nim"
-        assert (
-            commitments.claims(store, "UBER")[0].metric_key == "kpi:UBER:gross_bookings_growth_cc"
-        )
-    finally:
-        store.close()
-
-
 def test_judge_handles_outflows_dimensioned_metrics_calc_inputs_and_unscaled_guard(
     tmp_path: Path,
 ) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     try:
-        legacy = _legacy_commitments_db(
-            tmp_path / "legacy.db",
-            [
-                (
-                    1,
-                    "GOOG",
-                    "2025-12-31",
-                    "2026-12-31",
-                    "Capital Expenditures",
-                    "ge",
-                    195,
-                    "actual",
-                    "Full year 2026 CapEx of at least $195 billion.",
-                ),
-                (
-                    2,
-                    "VEEV",
-                    "2025-04-30",
-                    "2025-07-31",
-                    "Subscription Services Revenue",
-                    "eq",
-                    571,
-                    "millions",
-                    "Subscription revenue of about $571 million in Q2.",
-                ),
-                (
-                    3,
-                    "AMZN",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "AWS revenue growth (YoY)",
-                    "ge",
-                    20,
-                    "percent",
-                    "AWS growing at least 20% year over year.",
-                ),
-                (
-                    4,
-                    "AMZN",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Total Net Sales",
-                    "ge",
-                    240,
-                    "actual",
-                    "Unscaled net sales without currency mention.",
-                ),
-                (
-                    5,
-                    "TSM",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Revenue, Q4 2025",
-                    "ge",
-                    32.2,
-                    "actual",
-                    "Fourth quarter revenue between USD32.2 billion and USD33.4 billion.",
-                ),
-            ],
-        )
-        commitments.import_legacy(store, legacy)
-
         store.begin()
         goog_id = store.ensure_issuer("GOOGL")
         veev_id = store.ensure_issuer("VEEV")
         amzn_id = store.ensure_issuer("AMZN")
         tsm_id = store.ensure_issuer("TSM")
+        aws_yoy = "calc:yoy:kpi:AMZN:aws_net_sales"
+        segment = "segment:revenue[product=Subscription And Circulation]"
+        _claim_metrics(store, "fin:capital_expenditure", segment, aws_yoy, "fin:revenue")
+        store.insert_rows(
+            "facts",
+            [
+                _claim_fact(
+                    goog_id, "fin:capital_expenditure", "2026-12-31", "2025-12-31", "ge", 195e9,
+                    "USD", span="year",
+                ),
+                _claim_fact(veev_id, segment, "2025-07-31", "2025-04-30", "eq", 571e6, "USD"),
+                _claim_fact(
+                    amzn_id, aws_yoy, "2025-12-31", "2025-09-30", "ge", 20.0, "percent",
+                    formula="yoy@1:kpi:AMZN:aws_net_sales",
+                ),
+                _claim_fact(amzn_id, "fin:revenue", "2025-12-31", "2025-09-30", "ge", 240.0, "actual"),
+                _claim_fact(tsm_id, "fin:revenue", "2025-12-31", "2025-09-30", "ge", 32.2e9, "USD"),
+            ],
+        )  # fmt: skip
         store.ensure_metrics(
             [
                 {"key": "fin:capital_expenditure", "family": "financial", "label": "capex"},
@@ -670,130 +403,5 @@ def test_judge_handles_outflows_dimensioned_metrics_calc_inputs_and_unscaled_gua
             "cannot_judge",
             "guided in USD, reported in TWD",
         )
-    finally:
-        store.close()
-
-
-def test_import_legacy_guards_foreign_currencies_bare_numbers_and_spans(tmp_path: Path) -> None:
-    store = KernelStore.create(tmp_path / "k.db")
-    try:
-        legacy = _legacy_commitments_db(
-            tmp_path / "legacy.db",
-            [
-                (
-                    1,
-                    "TSM",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Revenue",
-                    "ge",
-                    900,
-                    "actual",
-                    "Fourth quarter revenue of NT$900 billion.",
-                ),
-                (
-                    2,
-                    "NU",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Revenue",
-                    "ge",
-                    5,
-                    "actual",
-                    "Local revenue of R$5 billion.",
-                ),
-                (
-                    3,
-                    "TSM",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Revenue",
-                    "ge",
-                    32.2,
-                    "actual",
-                    "TWD 1,030 billion ($32.2 billion) in revenue.",
-                ),
-                (
-                    4,
-                    "GOOG",
-                    "2025-12-31",
-                    "2026-12-31",
-                    "Capital Expenditures",
-                    "ge",
-                    195,
-                    "actual",
-                    "CapEx between $195 and roughly $205 billion.",
-                ),
-                (
-                    5,
-                    "AMZN",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Operating Income",
-                    "ge",
-                    20,
-                    "actual",
-                    "20% margin and $20.5 billion operating income.",
-                ),
-                (
-                    6,
-                    "TSM",
-                    "2025-09-30",
-                    "2025-12-31",
-                    "Capex (USD bn annualized)",
-                    "ge",
-                    38,
-                    "actual",
-                    "Capital budget between USD38 billion and USD42 billion.",
-                ),
-                (
-                    7,
-                    "AMZN",
-                    "2025-09-30",
-                    "2026-12-31",
-                    "Revenue (FY2026)",
-                    "ge",
-                    700,
-                    "actual",
-                    "Expected revenue of $700 billion.",
-                ),
-                (
-                    8,
-                    "AMZN",
-                    "2024-12-31",
-                    "2025-03-31",
-                    "Quarterly capex",
-                    "eq",
-                    26.3,
-                    "actual",
-                    "We spent $26.3 billion, representative for full-year 2025.",
-                ),
-            ],
-        )
-        done = commitments.import_legacy(store, legacy)
-        assert done == {"copied": 8, "kept_legacy_metric": 1}
-
-        tsm = {(c.metric_key, c.unit): c for c in commitments.claims(store, "TSM")}
-        assert tsm[("fin:revenue", "TWD")].low == 900e9
-        assert tsm[("fin:revenue", "actual")].low == 32.2  # multi-currency fails closed
-        assert ("legacy:TSM:capex_usd_bn_annualized", "USD") in tsm
-
-        (nu_rev,) = commitments.claims(store, "NU")
-        assert (nu_rev.unit, nu_rev.low) == ("BRL", 5e9)
-
-        (goog_capex,) = commitments.claims(store, "GOOGL")
-        assert (goog_capex.unit, goog_capex.low) == ("actual", 195.0)  # bare 195 fails closed
-
-        amzn = {c.metric_key: c for c in commitments.claims(store, "AMZN")}
-        assert (amzn["fin:operating_income"].unit, amzn["fin:operating_income"].low) == (
-            "actual",
-            20.0,
-        )
-        assert (amzn["fin:revenue"].span, amzn["fin:revenue"].low) == ("year", 700e9)
-        assert (
-            amzn["fin:capital_expenditure"].span,
-            amzn["fin:capital_expenditure"].low,
-            amzn["fin:capital_expenditure"].unit,
-        ) == ("quarter", 26.3e9, "USD")
     finally:
         store.close()

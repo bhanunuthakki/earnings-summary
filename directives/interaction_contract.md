@@ -1,7 +1,6 @@
 # Living interaction contract
 
-**Status:** canonical interaction boundary. This concise contract retains the active laws from
-`interaction_paradigm_2026_06.md`; that program remains historical evidence only.
+**Status:** canonical interaction boundary for the kernel reader (`kernel serve`).
 
 ## Current laws
 
@@ -28,15 +27,12 @@
   button, but cannot be the only route to information. Exact section or fact handoffs open
   containing disclosures before locating the target.
 - **Truthful interaction:** controls disclose their read-only or mutating effect and route to their
-  typed behavior/state owner. Comments and Copilot behavior live in
-  `directives/report_comments_and_chat.md`; provenance meaning in `directives/data_provenance.md`;
-  and operator controls in `directives/operations_governance_surface.md`.
-- **Explore is a doorway, not another model owner:** DCF owns valuation assumptions and recomputation.
-  Explore may read the current DCF state and expose analysis on demand, but it does not mutate DCF
-  truth or turn that analysis into a persistent dashboard by default. Explanations of an Explore
-  scenario name the DCF as the owner so the source-of-truth and mutation boundary stay explicit. A
-  completed-edit report states that the mutation and recomputation occurred in DCF before presenting
-  the resulting read-only state in Explore.
+  typed behavior/state owner. Comments and Ask behavior live in
+  `directives/report_comments_and_chat.md`; provenance meaning in the `AGENTS.md` financial-data
+  contract.
+- **DCF owns valuation:** the DCF editor owns valuation assumptions and recomputation. Other
+  pages may read the current DCF state and link to it, but they do not mutate DCF truth. A
+  completed edit states that the change and recomputation happened in the DCF.
 - **One searchable single-select:** every closed single-value dropdown uses the shared app-owned
   trigger and listbox. Typing filters the open or focused control; a surface may nominate one
   default control when focus is elsewhere and the event did not originate in editable content.
@@ -48,5 +44,6 @@
   clears deterministically. Counts render only from a complete result universe or an exact server
   summary; pagination or partial hydration never masquerades as completeness.
 
-The project design registry, shell tests, and UI controls are executable detail authorities.
+`src/kernel/reader_style.py` (controls and their script), `src/kernel/reader.py` and the
+reader tests are the executable detail authorities.
 Navigation proposals remain non-governing until owner approval.

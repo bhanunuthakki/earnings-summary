@@ -1,7 +1,7 @@
 """Standalone semantic checks for the project instruction authority graph.
 
 These tests deliberately use only the standard library and repository text. They
-must remain runnable without importing ``tests/conftest.py`` or opening the app DB.
+must remain runnable without kernel test fixtures or opening the app DB.
 """
 
 from __future__ import annotations
@@ -112,7 +112,7 @@ def test_readme_routes_through_manifest_instead_of_a_partial_authority_table() -
 def test_manifest_validator_rejects_duplicate_canonical_ownership() -> None:
     payload = copy.deepcopy(_manifest())
     entries = cast(dict[str, dict[str, object]], payload["directives"])
-    entries["annual_kpi_cadence_design.md"]["authority_domains"] = ["directive_authority"]
+    entries["etf_data.md"]["authority_domains"] = ["directive_authority"]
 
     with patch.object(validate_directive_manifest, "_load_manifest", return_value=payload):
         errors = validate_directive_manifest.validate()
@@ -124,7 +124,7 @@ def test_manifest_validator_rejects_runbook_links_to_noncanonical_files() -> Non
     payload = copy.deepcopy(_manifest())
     entries = cast(dict[str, dict[str, object]], payload["directives"])
     entries["synthetic_draft.md"] = {"class": "draft", "summary": "Non-canonical test fixture."}
-    entries["backfill_transcripts.md"]["governed_by"] = ["synthetic_draft.md"]
+    entries["gemini_backend.md"]["governed_by"] = ["synthetic_draft.md"]
 
     with patch.object(validate_directive_manifest, "_load_manifest", return_value=payload):
         errors = validate_directive_manifest.validate()
@@ -132,41 +132,12 @@ def test_manifest_validator_rejects_runbook_links_to_noncanonical_files() -> Non
     assert any("governed_by target must be a canonical directive" in error for error in errors)
 
 
-def test_retention_decisions_live_with_canonical_owners_and_existing_writers() -> None:
-    entries = _entries()
-    dag = _read("directives/data_pipeline_dag.md")
-    calls = _read("directives/llm_calls.md")
-    db_gc = _read("execution/db_gc.py")
-    weekly_cleanup = _read("execution/run_weekly_cleanup.py")
-
-    assert entries["db_garbage_collection.md"]["governed_by"] == [
-        "data_pipeline_dag.md",
-        "data_provenance.md",
-        "llm_calls.md",
-        "operations_governance_surface.md",
-    ]
-    assert entries["weekly_cleanup.md"]["governed_by"] == [
-        "data_pipeline_dag.md",
-        "operations_governance_surface.md",
-    ]
-    assert "## Intermediate and telemetry lifecycle" in dag
-    assert "## LLM artifact lifecycle" in calls
-    assert "DEFAULT_TELEMETRY_RETENTION_DAYS = 90" in db_gc
-    assert "DEFAULT_ARTIFACT_RETENTION_DAYS = 180" in db_gc
-    assert "DEFAULT_DISPOSABLE_RETENTION_DAYS = 30" in weekly_cleanup
-    assert "DEFAULT_CACHE_RETENTION_DAYS = 7" in weekly_cleanup
-    agents = _read("AGENTS.md")
-    folder_structure = _read("directives/folder_structure.md")
-    assert "Safe to wipe." not in agents
-    assert "no active run or recovery path depends on it" in " ".join(folder_structure.split())
-
-
 def test_semantic_manifest_edges_match_current_directive_status_and_state_owner() -> None:
     entries = _entries()
 
     assert entries["dcf_gsheets_setup.md"]["governed_by"] == ["holdings_json_schema.md"]
-    assert entries["monthly_red_team.md"]["class"] == "canonical"
-    assert entries["monthly_red_team.md"]["authority_domains"] == ["portfolio_red_team"]
+    assert entries["agent_host_operations.md"]["governed_by"] == ["folder_structure.md"]
+    assert entries["llm_quota_scheduling.md"]["governed_by"] == ["llm_calls.md"]
 
 
 def test_manifest_validator_accepts_the_checked_in_authority_graph() -> None:
@@ -224,6 +195,7 @@ def test_draft_and_history_are_non_governing_but_lineage_is_retained() -> None:
     entries = _entries()
     readme = _read("directives/README.md")
     current_comments = _read("directives/report_comments_and_chat.md")
+    assert "src/kernel/reader.py" in current_comments
 
     assert entries["report_comments_and_chat.md"]["class"] == "canonical"
     assert "non-governing until explicitly promoted" in readme
@@ -264,125 +236,54 @@ def test_project_rulebook_names_external_db_authority_and_investment_grade_gate(
 def test_llm_documents_have_non_overlapping_live_owners() -> None:
     manifest = _entries()
     assert manifest["llm_calls.md"]["class"] == "canonical"
-    assert manifest["llm_evals.md"]["class"] == "canonical"
     assert manifest["model_eval_loop.md"]["class"] == "canonical"
-    assert manifest["cheapest_model_routing.md"]["class"] == "canonical"
+    assert set(cast(list[str], manifest["model_eval_loop.md"]["authority_domains"])) == {
+        "model_qualification",
+        "llm_quality",
+        "model_economics",
+    }
     assert manifest["gemini_backend.md"]["class"] == "runbook"
-    assert manifest["openrouter_backend.md"]["class"] == "runbook"
 
     calls = _read("directives/llm_calls.md")
-    evals = _read("directives/llm_evals.md")
     model_loop = _read("directives/model_eval_loop.md")
-    routing = _read("directives/cheapest_model_routing.md")
-    assert "shared fleet policy" in calls
-    assert "without restating a project default" in calls
-    assert "operational failure advances to the next registered\nfleet adapter" in calls
-    assert "explicit provider-family model IDs route to that provider" in calls
-    assert "A forced backend must fail rather than silently\nswitch" in calls
+    calls_flat = " ".join(calls.split())
+    loop_flat = " ".join(model_loop.split())
+    assert "## Financial narrative grounding" in calls
+    assert "src/kernel/llm.py" in calls and "src/kernel/artifacts.py" in calls
+    assert "The membership CLI is the only automatic transport" in calls_flat
+    assert "an ambient key cannot switch a call to metered billing" in calls_flat
+    assert "Setup, authorization, budget and parse failures never become a successful fallback" in (
+        calls_flat
+    )
 
-    assert "quality and failure evidence" in evals
-    assert "judges never switch production routing directly" in evals
-    assert "the only automatic promotion/demotion writer" in model_loop
-    assert "HOLD never\nswitches or reverts production" in model_loop
-    assert "owns economic eligibility and ordering" in routing
-    assert "qualification and promotion" in routing
+    assert "src/kernel/modeleval.py" in model_loop
+    assert "The kernel never switches its own model" in loop_flat
+    assert "HOLD never switches or reverts production" in loop_flat
+    assert "Never convert infrastructure failure into a quality result" in loop_flat
+    assert "Unknown cost is unknown, never zero" in loop_flat
 
-    canonical = {
-        "llm_calls.md": calls,
-        "llm_evals.md": evals,
-        "model_eval_loop.md": model_loop,
-        "cheapest_model_routing.md": routing,
-    }
     forbidden_history = (
         re.compile(r"\bPR\s*#?\d+\b", re.IGNORECASE),
         re.compile(r"#[0-9]{3,}"),
         re.compile(r"[A-Z]:\\\\"),
-        re.compile(r"\b(?:two|both) backends\b", re.IGNORECASE),
         re.compile(r"\$\d+(?:\.\d+)?\s*/\s*M(?:Tok|tokens?)", re.IGNORECASE),
     )
-    for name, text in canonical.items():
+    for name, text in {"llm_calls.md": calls, "model_eval_loop.md": model_loop}.items():
         assert not any(pattern.search(text) for pattern in forbidden_history), name
 
     # Provider/model brands are execution facts in the call contract, not a way
-    # to qualify candidates in the quality, promotion, or economic owners.
-    qualification_docs = evals + model_loop + routing
+    # to qualify candidates in the qualification owner.
     assert not re.search(
         r"\b(?:Claude|Gemini|OpenRouter|Codex|Luna|Terra|Sol|Fable)\b",
-        qualification_docs,
+        model_loop,
     )
 
-    for runbook_name in ("gemini_backend.md", "openrouter_backend.md"):
-        runbook = _read(f"directives/{runbook_name}")
-        normalized = " ".join(runbook.split())
-        assert "Nothing in this runbook authorizes a production route" in normalized or (
-            "Setup success does not authorize production routing" in normalized
-        )
-        assert "forced" in normalized.lower() and "silently switching" in normalized
-
-
-def test_identity_vocabulary_separates_repeat_safety_from_attempts() -> None:
-    definitions = _read("DEFINITIONS.md")
-    dag = _read("directives/data_pipeline_dag.md")
-    provenance = _read("directives/data_provenance.md")
-    documents = _read("src/models/documents.py")
-
-    for term in (
-        "Logical Idempotency Key",
-        "Content Identity",
-        "Observation Version",
-        "Attempt Identity",
-    ):
-        assert f"## {term}" in definitions
-    assert "Attempt Identity" in dag
-    assert "Logical Idempotency Key" in dag
-    assert "Content Identity" in provenance
-    assert "content identity" in documents.lower()
-
-    assert "New domain terms must be added here before being used" not in definitions
-    assert "before it crosses one of those durable boundaries" in definitions
-
-    manifest = _entries()
-    identity_signals = re.compile(
-        r"Logical Idempotency Key|Attempt Identity|\brun_id\b|"
-        r"\bidempotency_key\b|sha256-keyed",
-        re.IGNORECASE,
-    )
-    identity_terms = (
-        "Logical Idempotency Key",
-        "Content Identity",
-        "Observation Version",
-        "Attempt Identity",
-    )
-    for name, entry in manifest.items():
-        if entry["class"] not in {"canonical", "runbook"}:
-            continue
-        text = _read(f"directives/{name}")
-        if identity_signals.search(text):
-            assert all(term in text for term in identity_terms), name
-
-    active_text = "\n".join(
-        _read(f"directives/{name}")
-        for name, entry in manifest.items()
-        if entry["class"] in {"canonical", "runbook"}
-    )
-    assert not re.search(r"(?im)^#{1,6}\s+Idempotency key\s*$", active_text)
-    assert "sha256-keyed unique constraint" not in active_text.lower()
+    runbook = " ".join(_read("directives/gemini_backend.md").split())
+    assert "Nothing in this runbook authorizes a production route" in runbook
+    assert "A forced candidate fails rather than silently switching contestants" in runbook
 
 
 def test_design_behavior_uses_the_live_interaction_contract_only() -> None:
     design = _read("directives/design_language.md")
     assert "all active interaction, doorway, overlay, and dismissal behavior" in design
     assert "`directives/interaction_contract.md`" in design
-    assert (
-        "`directives/interaction_paradigm_2026_06.md` is record-only history and never an input"
-        in design
-    )
-
-
-def test_project_rulebook_delegates_subscription_order_to_fleet_policy() -> None:
-    calls = _read("directives/llm_calls.md")
-    cli = _read("src/llm/cli.py")
-    assert "shared fleet policy" in calls
-    assert "without restating a project default" in calls
-    assert "from llm.fleet_policy import" in cli
-    assert "subscription_route" in cli

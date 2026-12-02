@@ -1,7 +1,7 @@
 @echo off
 rem Counterread earnings loop, every 4 hours from 01:20 (task counterread_loop).
 rem Usage: run_kernel_loop.bat RUNTIME_DIR KERNEL_HOME
-rem RUNTIME_DIR is accepted and not used (the shadow task and the cutover script pass it); code,
+rem RUNTIME_DIR is accepted and not used (the cutover script passes it); code,
 rem venv and thesis files come from this checkout (kernel_env.bat). KERNEL_HOME holds
 rem counterread.db, its blobs and loop.log. Each pass also runs the daily duties (loop.daily).
 setlocal

@@ -19,11 +19,9 @@ import json
 import re
 import sqlite3
 from collections.abc import Callable, Mapping
-from pathlib import Path
 from typing import Any, cast
 
 from kernel import artifacts, commitments, facts, journal, loop
-from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
 
 KIND = "prediction"
@@ -191,64 +189,3 @@ def judge(
             store.commit()
         out.append({"id": ident, "status": "resolved", "outcome": outcome})
     return out
-
-
-# --- one-time legacy copy ------------------------------------------------------------------
-
-_LEGACY_OUTCOME = {"hit": "met", "beat": "met", "miss": "missed"}
-
-
-def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
-    """Copy legacy ``predictions`` once (read-only), keyed by ``legacy_ref``. Management
-    commitments are left out: ``commitments.import_legacy`` carries them as claim facts."""
-    source = open_legacy_read_only(legacy_db)
-    copied = 0
-    own = not store.in_transaction
-    if own:
-        store.begin()
-    try:
-        for row in legacy_rows(source, "predictions"):
-            ref = f"predictions:{row['id']}"
-            if row.get("source_kind") == "mgmt_commitment" or store.journal_by_legacy_ref(ref):
-                continue
-            outcome = str(row.get("outcome") or "pending")
-            keep = ("source_kind", "source_artifact_id", "kpi_name", "comparator", "target_value")
-            detail = {k: row.get(k) for k in keep} | {
-                "due": str(row.get("target_period") or "")[:10],
-                "source": {
-                    "kind": row.get("source_kind"),
-                    "legacy_artifact_id": row.get("source_artifact_id"),
-                },
-                "legacy_excerpt": row.get("source_excerpt"),
-            }
-            if outcome != "pending":
-                detail |= {
-                    "outcome": _LEGACY_OUTCOME.get(outcome, outcome),
-                    "note": row.get("notes"),
-                }
-            store.insert_one(
-                "journal",
-                {
-                    "issuer_id": store.ensure_issuer(str(row["ticker"]))
-                    if row.get("ticker")
-                    else None,
-                    "kind": KIND,
-                    "body": str(row.get("prediction_md") or "").strip() or f"({ref} has no text)",
-                    "created_at": str(row.get("made_at") or row.get("created_at") or ""),
-                    "updated_at": row.get("evaluated_at"),
-                    "status": "open" if outcome == "pending" else "resolved",
-                    "author": "machine",
-                    "detail_json": json.dumps(detail, sort_keys=True, default=str),
-                    "legacy_ref": ref,
-                },
-            )
-            copied += 1
-    except Exception:
-        if own:
-            store.rollback()
-        raise
-    finally:
-        source.close()
-    if own:
-        store.commit()
-    return {"predictions": copied}

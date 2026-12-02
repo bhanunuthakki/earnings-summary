@@ -19,28 +19,28 @@ endif
 PYTEST_WORKERS ?= 2
 PYTEST_XDIST_ARGS := $(if $(filter 0,$(PYTEST_WORKERS)),,-n $(PYTEST_WORKERS) --dist=loadfile)
 
-.PHONY: help install hooks format format-check lint typecheck test test-serial instruction-check public-boundary-check public-ref-check check check-fast manifest-check calendar-check drill
+.PHONY: help install hooks format format-check lint typecheck test test-serial instruction-check public-boundary-check public-ref-check check check-fast
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
 
-install:  ## Install dev + runtime deps
-	$(PY) -m pip install --require-hashes -r requirements.lock && $(PY) -m pip install -e .[dev]
+install:  ## Install kernel runtime and gate tools from the hashed lock
+	$(PY) -m pip install --require-hashes -r src/kernel/requirements-dev.lock && $(PY) -m pip install --no-deps -e .
 
 hooks:  ## Install pre-commit hooks (commit + pre-push)
 	pre-commit install && pre-commit install --hook-type pre-push
 
-format:  ## Auto-format active source; preserve historical migrations
-	$(PY) -m ruff format --extend-exclude alembic/versions_archived .
+format:  ## Auto-format active source
+	$(PY) -m ruff format .
 
 format-check:  ## Check formatting on active source
-	$(PY) -m ruff format --check --extend-exclude alembic/versions_archived .
+	$(PY) -m ruff format --check .
 
 lint:  ## Lint active source with Ruff
 	$(PY) -m ruff check .
 
-typecheck:  ## Strict Pyright typecheck on src/
-	$(PY) -m pyright --pythonpath $(PY) src/
+typecheck:  ## Strict Pyright typecheck on the pyproject include
+	$(PY) -m pyright --pythonpath $(PY)
 
 test:  ## Run the full test suite
 	$(PY) -m pytest -q $(PYTEST_XDIST_ARGS)
@@ -63,11 +63,3 @@ public-ref-check:  ## Audit fetched origin branches by private path category
 check-fast: format-check lint public-boundary-check instruction-check  ## Fast inner-loop gate
 
 check: format-check lint typecheck public-boundary-check instruction-check test  ## Complete verification gate
-
-manifest-check:  ## Validate reconstruction inventory
-	$(PY) execution/verify_reconstruction_inventory.py
-
-calendar-check:  ## Validate earnings and research calendars end-to-end
-	$(PY) execution/verify_calendars.py
-
-drill: manifest-check calendar-check check-fast  ## Reconstruction drill

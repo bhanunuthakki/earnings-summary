@@ -15,8 +15,8 @@ case "$*" in
   "rev-parse --show-toplevel") printf '%s\n' "$TEST_REPO_ROOT" ;;
   "rev-parse HEAD") printf '%s\n' checked-head ;;
   "merge-base HEAD origin/main") printf '%s\n' base ;;
-  *"diff --name-only"*"tests/test_*.py"*) printf '%s\n' tests/test_smoke.py ;;
-  *"diff --name-only"*"*.py"*) printf '%s\n' src/models/documents.py ;;
+  *"diff --name-only"*"tests/test_*.py"*) printf '%s\n' src/kernel/tests/test_smoke.py ;;
+  *"diff --name-only"*"*.py"*) printf '%s\n' src/kernel/store.py ;;
   *) printf 'unexpected fake git call: %s\n' "$*" >&2; exit 2 ;;
 esac
 EOF
@@ -64,10 +64,10 @@ printf '%s\n' 'refs/heads/main checked-head refs/heads/main old-head' | run_hook
 grep -qx -- 'execution/verify_public_tree.py --pre-push base' "$log"
 grep -qx -- 'execution/validate_directive_manifest.py' "$log"
 grep -qx -- 'execution/validate_folder_contract.py' "$log"
-grep -qx -- '-m ruff format --check src/models/documents.py' "$log"
-grep -qx -- '-m ruff check src/models/documents.py' "$log"
-grep -qx -- "-m pyright --pythonpath $bin_dir/fake-python src/models/documents.py" "$log"
-grep -qx -- '-m pytest -q tests/test_smoke.py' "$log"
+grep -qx -- '-m ruff format --check src/kernel/store.py' "$log"
+grep -qx -- '-m ruff check src/kernel/store.py' "$log"
+grep -qx -- "-m pyright --pythonpath $bin_dir/fake-python src/kernel/store.py" "$log"
+grep -qx -- '-m pytest -q src/kernel/tests/test_smoke.py' "$log"
 
 : >"$log"
 FULL_PUSH=1 run_hook </dev/null

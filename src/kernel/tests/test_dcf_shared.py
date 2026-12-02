@@ -1,5 +1,5 @@
-"""The shared DCF assumptions: versions, the seed, re-pricing every model, the carry and the
-reader page. Synthetic tickers and values only."""
+"""The shared DCF assumptions: versions, the seed, re-pricing every model and the reader
+page. Synthetic tickers and values only."""
 
 from __future__ import annotations
 
@@ -10,9 +10,8 @@ from pathlib import Path
 import pytest
 
 from kernel import __main__ as cli
-from kernel import dcf, legacy, reader
+from kernel import dcf, reader
 from kernel.store import KernelStore
-from kernel.tests import legacy_schema
 from kernel.tests.dcf_synthetic import FCFF, ONON
 from kernel.tests.test_k7 import seedable
 
@@ -102,26 +101,6 @@ def test_reprice_all_previews_then_saves_each_moved_model_with_its_version(
     )
     again = {line["ticker"]: line for line in dcf.reprice_all(store, on="2026-11-30")}
     assert again["ACME"]["status"] == "current"
-
-
-def test_the_legacy_set_is_carried_once(store: KernelStore, tmp_path: Path) -> None:
-    legacy_db = tmp_path / "legacy.db"
-    conn = legacy_schema.create(legacy_db)
-    conn.execute("CREATE TABLE global_dcf_assumptions (field TEXT, value REAL, updated_at TEXT)")
-    conn.executemany(
-        "INSERT INTO global_dcf_assumptions (field, value, updated_at) VALUES (?, ?, ?)",
-        [(k, v, "2026-06-15T06:27:28") for k, v in SET.items()],
-    )
-    conn.commit()
-    conn.close()
-    assert legacy.copy_dcf_shared(store, legacy_db) == {
-        "copied": 1,
-        "version": 1,
-        "set_on": "2026-06-15",
-    }
-    assert legacy.copy_dcf_shared(store, legacy_db)["copied"] == 0
-    current = dcf.shared(store)
-    assert current is not None and current["values"] == SET and current["source"] == "legacy"
 
 
 def test_the_reader_page_sets_a_version_and_previews_a_reprice(store: KernelStore) -> None:

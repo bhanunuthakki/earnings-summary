@@ -5,8 +5,8 @@ editor, sheet import and export, and the MELI workbook. This module ports the fu
 the structure: five engines over one flat input set, each run stored as a ``dcf`` series row
 (value per share in USD, ``detail_json`` holding the engine, every input, the outputs, the
 bull/base/bear scenarios with weights, the market-implied levers and a sensitivity grid). An
-edit or a refresh is a new row; nothing is updated in place. Importing legacy runs is the
-bridge in ``dcf_legacy`` (deleted at K9).
+edit or a refresh is a new row; nothing is updated in place. Legacy runs were imported once
+at the K8 cutover.
 
 Engines (legacy name):
 - ``fcff`` (``redesign_fcff_v1``): segment revenue with a convex growth fade, margin ramp over
@@ -22,7 +22,7 @@ Engines (legacy name):
 - ``onon_economic_fcff`` (``onon_economic_fcff_v1``): ON's five-year economic FCFF
   (``dcf_onon``), with its own bear/base/bull cases, Gordon grid and stresses.
 - ``legacy_value``: a legacy run's stored values carried over when its inputs cannot be
-  rebuilt to the cent (``dcf_legacy.import_all`` says why); edits start a new FCFF run.
+  rebuilt to the cent (the K8 import recorded why); edits start a new FCFF run.
 """
 
 from __future__ import annotations

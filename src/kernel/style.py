@@ -10,8 +10,8 @@ the names and the ETFs use dividend-adjusted closes (``market.adjusted``), as le
 
 ``book`` stores each book beta as a ``book:style_<factor>`` series row, so the book red team
 cites it (``[s:id]``) when it judges drift from the stated strategy. The fixed eval cases
-(``evals/golden/style_drift.json``) and the legacy rubric (``evals/rubrics/
-red_team_cross_book.md``) live outside the kernel; ``kernel eval style`` runs the cases
+(``src/kernel/evals/golden/style_drift.json``) and the rubric (``src/kernel/evals/rubrics/
+red_team_cross_book.md``) are data files beside the code; ``kernel eval style`` runs the cases
 through this module and grades the latest style-drift attack against the rubric.
 """
 

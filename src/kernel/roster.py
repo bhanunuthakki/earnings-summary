@@ -7,7 +7,7 @@
   its snapshot is partial (an account lags its provider sync) or its account coverage cannot
   be read, new names are added but no name is removed: a lagging account looks like a sale.
 - **Evaluation list and watchlist**: owned here and edited by the owner (reader or CLI).
-  A legacy row joins a list only when the owner marks it "keep" on ``/review`` (review.py).
+  Legacy list rows joined only where the owner kept them at the K8 cutover review.
   A thesis file's ``"_status": "evaluation"`` stays behind the kernel list as a fallback:
   such a name shows with ``source = thesis_file``.
 """

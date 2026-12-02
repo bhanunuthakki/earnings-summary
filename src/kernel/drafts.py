@@ -14,9 +14,8 @@ A draft is a journal row of kind ``decision`` by ``agent`` whose ``detail.draft`
 Confirm writes the decision (``ref_id`` = the draft; by the owner unless ``decided_by`` says
 otherwise) and supersedes the draft; correct does the same with the owner's changed fields;
 dismiss archives it; a note draft left 72 hours expires (archived). Only confirm and correct
-make a decision. A draft copied from legacy never expires: it waits for the owner's mark on
-``/review`` (review.py), which confirms a legacy tracker fill group as one decision (kept by
-``review.apply`` without a mark), as legacy confirm did.
+make a decision. A draft copied from legacy at K8 never expires: it waits on the Today page
+until the owner confirms, corrects or dismisses it.
 """
 
 from __future__ import annotations
@@ -26,11 +25,9 @@ import hashlib
 import json
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from pathlib import Path
 from typing import Any, cast
 
 from kernel import journal, loop, roster
-from kernel.legacy import legacy_rows, open_legacy_read_only
 from kernel.store import KernelStore
 
 WAITING = "awaiting_confirmation"
@@ -281,7 +278,7 @@ def dismiss(store: KernelStore, draft_id: int, state: str = "dismissed") -> int:
 
 
 def expire(store: KernelStore, hours: float = EXPIRE_HOURS) -> int:
-    """Archive kernel note drafts older than ``hours``. A legacy draft waits for the owner's mark."""
+    """Archive kernel note drafts older than ``hours``. A draft copied from legacy waits for the owner."""
     cutoff = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=hours)).isoformat(timespec="seconds")
     stale = [
         r for r in pending(store) if str(r["created_at"]) <= cutoff and r["legacy_ref"] is None
@@ -321,69 +318,3 @@ def set_falsifier(store: KernelStore, decision_id: int, text: str | None) -> int
     if own:
         store.commit()
     return decision_id
-
-
-# --- one-time legacy copy ------------------------------------------------------------------
-
-_STATUS = {WAITING: "open", "confirmed": "superseded", "corrected": "superseded"}
-
-
-def import_legacy(store: KernelStore, legacy_db: Path) -> dict[str, int]:
-    """Copy legacy ``decision_drafts`` once (read-only), keyed by ``legacy_ref``. A confirmed
-    draft links to its decision when ``journal.import_legacy`` has copied it."""
-    source = open_legacy_read_only(legacy_db)
-    copied = 0
-    own = not store.in_transaction
-    if own:
-        store.begin()
-    try:
-        for row in legacy_rows(source, "decision_drafts"):
-            ref = f"decision_drafts:{row['id']}"
-            if store.journal_by_legacy_ref(ref) is not None:
-                continue
-            parsed = cast(dict[str, Any], json.loads(row.get("draft_json") or "{}"))
-            ticker = parsed.get("proposed_ticker")
-            detail = {
-                "draft": row.get("status"),
-                "ticker": ticker,
-                "action": parsed.get("proposed_action"),
-                "amount_usd": parsed.get("proposed_amount_usd"),
-                "amount_pct": parsed.get("proposed_amount_pct"),
-                "rationale": parsed.get("proposed_rationale"),
-                "intent": parsed.get("intent"),
-                "source": row.get("source_channel"),
-                "group": row.get("source_external_id"),
-                "fills": [row["idempotency_key"]] if row.get("idempotency_key") else [],
-            }
-            decision = (
-                store.journal_by_legacy_ref(f"decisions:{row['decision_id']}")
-                if row.get("decision_id")
-                else None
-            )
-            store.insert_one(
-                "journal",
-                {
-                    "issuer_id": store.ensure_issuer(str(ticker)) if ticker else None,
-                    "kind": "decision",
-                    "body": str(row.get("original_text") or "").strip() or f"({ref} has no text)",
-                    "created_at": str(row.get("created_at") or ""),
-                    "updated_at": row.get("updated_at"),
-                    "status": _STATUS.get(str(row.get("status")), "archived"),
-                    "author": "agent",
-                    "ref_id": int(decision["id"]) if decision is not None else None,
-                    "detail_json": json.dumps(
-                        {k: v for k, v in detail.items() if v is not None}, sort_keys=True
-                    ),
-                    "legacy_ref": ref,
-                },
-            )
-            copied += 1
-    except Exception:
-        if own:
-            store.rollback()
-        raise
-    finally:
-        source.close()
-    if own:
-        store.commit()
-    return {"decision_drafts": copied}

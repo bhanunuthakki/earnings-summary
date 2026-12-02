@@ -1,6 +1,6 @@
 """The reader's page style: palette tokens, the control kit CSS and the select runtime.
 
-Copied verbatim from the legacy ``ui.tokens`` and ``ui.controls`` (only the symbols
+Copied verbatim from the former ``ui.tokens`` and ``ui.controls`` (only the symbols
 the reader emits) so the kernel imports nothing outside ``src/kernel``. The output of
 ``palette_css()``, ``controls_css()`` and ``controls_js()`` is byte-identical to the
 legacy functions at the copy.

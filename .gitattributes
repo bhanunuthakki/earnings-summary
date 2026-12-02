@@ -1,15 +1,2 @@
-# Golden render snapshots are byte-compared by tests/test_workspace_golden.py.
-# Keep them out of EOL translation so a CRLF checkout can't make the on-disk
-# bytes differ from what the harness wrote (it writes/reads LF explicitly).
-tests/golden/workspace/** -text
-
-# Approved filing-XBRL runtime source digests are byte commitments.
-execution/filing_xbrl_bridge.py text eol=lf
-execution/filing_xbrl_appcontainer_launcher.cs text eol=lf
-config/filing_xbrl_processor_approval.json text eol=lf
-
-# Runtime admission-policy bytes are hashed; keep LF-stable on Windows checkouts.
-src/quality/admission_policy.py text eol=lf
-
-# Research method document is byte-hashed; keep LF-stable on Windows checkouts.
+# Keep the research method document LF-stable on Windows checkouts.
 src/kernel/skills/earnings-summary-investing/references/research-method.md text eol=lf

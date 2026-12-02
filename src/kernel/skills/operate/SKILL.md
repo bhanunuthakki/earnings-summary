@@ -1,6 +1,6 @@
 ---
 name: kernel-operate
-description: Run one on-demand Counterread kernel job from a chat with no reader open, and report it - refresh one company now, a research memo, a bear-case, red-team or exec-pay lens, predictions (add, list, judge), tenet distillation, business factors, the model eval, the shared DCF assumptions and a re-price of every DCF, and a decision's falsifier. Use when the owner asks for one of these in chat.
+description: Run one on-demand Counterread kernel job from a chat with no reader open, and report it - refresh one company now, a research memo, a bear-case, red-team or exec-pay lens, predictions (add, list, judge), tenet distillation, business factors, the model eval, the shared DCF assumptions and a re-price of every DCF, a decision's falsifier, and an open question for the owner. Use when the owner asks for one of these in chat.
 ---
 
 # Kernel operate
@@ -164,3 +164,16 @@ through the kernel gate, and you report what it wrote.
 - Writes: a new `position` row with the grading that supersedes the closed one; the old row
   stays.
 - Report: the new row's id and the fields as stored.
+
+## Ask the owner a question
+
+`python -m kernel review add --db <db> --title "<question>" [--summary "<what to decide>"]
+[--link /c/<TICKER>] [--ref <stable id>]`; `kernel review list --db <db>` shows open and
+answered questions; `kernel review answer --db <db> --key <key> --text "<answer>"` records
+an answer the owner gave in chat.
+
+- Preconditions: a decision only the owner can make. No LLM.
+- Writes: one `settings` row keyed `review:questions:<ref>`; a second add with the same
+  `--ref` changes nothing. The owner answers on the reader's `/review` page (linked from
+  Today). The answer is recorded; nothing runs.
+- Report: the key, and later the recorded answer.

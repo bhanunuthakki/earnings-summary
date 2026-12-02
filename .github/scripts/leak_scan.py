@@ -1,7 +1,7 @@
 """Run detect-secrets over every tracked file, skipping exact files proven clean.
 
 The detect-secrets hook result for one file is a pure function of the file
-path, its bytes, the hook arguments below, the filter module, and the
+path, its bytes, the hook arguments below, and the
 detect-secrets version. A clean result for an unchanged (path, blob) pair
 therefore needs no rescan. The cache stores only those clean pairs, salted
 with every input above; a salt change discards the whole cache.
@@ -26,23 +26,8 @@ from pathlib import Path
 from typing import cast
 
 SCHEMA = "secret-scan-clean-blobs/v3"
-FILTER_FILE = Path(".github/scripts/quality_hash_filter.py")
-# Canonical evidence hash fields are generated metadata. Keep scanning every
-# other field and file with the unchanged detector set.
-EXCLUDE_FILES = (
-    r"^(?:data[\\/]fmp_canary_manifest\.json|evals[\\/]receipts[\\/].*|docs[\\/]hardening[\\/].*"
-    r"|config[\\/]filing_xbrl_processor_(?:approval|bundle)\.json"
-    r"|docs[\\/]design[\\/]deletion_catalog_2026_08\.json"
-    r"|evals[\\/]golden[\\/]metric_lifecycle_triage\.json"
-    r"|tests[\\/](?:test_etf_instrument_mvp|test_gemini_backend|test_peer_selection"
-    r"|test_validate_environment)\.py)$"
-)
-HOOK_ARGUMENTS = (
-    "--filter",
-    f"file://{FILTER_FILE.as_posix()}::is_quality_evidence_hash",
-    "--exclude-files",
-    EXCLUDE_FILES,
-)
+# Every tracked file is scanned with the unchanged detector set.
+HOOK_ARGUMENTS: tuple[str, ...] = ()
 BATCH_SIZE = 32
 
 
@@ -65,14 +50,13 @@ def entry_key(path: str, blob: str) -> str:
     return hashlib.sha256(f"{path}\0{blob}".encode("utf-8", "surrogateescape")).hexdigest()
 
 
-def cache_salt(root: Path, detector_version: str) -> str:
+def cache_salt(detector_version: str) -> str:
     digest = hashlib.sha256()
     for part in (
         SCHEMA,
         detector_version,
         json.dumps(HOOK_ARGUMENTS),
         Path(__file__).read_bytes().hex(),
-        (root / FILTER_FILE).read_bytes().hex(),
     ):
         digest.update(part.encode())
         digest.update(b"\0")
@@ -121,7 +105,7 @@ def scan(
     jobs: int,
     write_cache: bool,
 ) -> int:
-    salt = cache_salt(root, detector_version)
+    salt = cache_salt(detector_version)
     clean = load_clean(cache, salt)
     entries = tracked_blobs(root)
     keys = {path: entry_key(path, blob) for path, blob in entries}

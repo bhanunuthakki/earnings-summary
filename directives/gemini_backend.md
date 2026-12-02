@@ -1,56 +1,28 @@
-# Gemini adapter runbook
+# Gemini eval-candidate runbook
 
-**Class:** runbook. This file owns Gemini Developer API setup and adapter-specific
-failure diagnosis only. `llm_calls.md` owns live routing and fallback;
-`llm_evals.md` and `model_eval_loop.md` own qualification and promotion. Nothing in
-this runbook authorizes a production route.
+**Class:** runbook. This file owns Gemini Developer API setup and failure diagnosis for
+the monthly model eval's candidate. `llm_calls.md` owns live calls and transport;
+`model_eval_loop.md` owns qualification. Nothing in this runbook authorizes a production
+route.
 
 ## Executable authority
 
-- `src/llm/gemini_backend.py`: official SDK client, key resolution, model mechanics,
-  timeout, usage mapping, ledger writes, and provider-error classification.
-- `src/llm/cli.py` and `src/llm/resolver.py`: dispatch and fallback.
-- `execution/compare_backends.py` and the model-eval tools: forced comparison calls.
-
-Model IDs and tier aliases live in executable registries. Read them there; do not infer
-availability, capability, or current routing from this runbook.
+- `src/kernel/llm.py`: `gemini` (one REST `generateContent` call), `gemini_key`, the
+  output limit, the thinking level and the cost estimate.
+- `src/kernel/lens_cli.py`: `kernel eval run --candidate gemini-... --spend-cap <usd>`,
+  the per-run spend cap.
 
 ## Setup
 
-1. Create or rotate a Gemini Developer API key using the provider's operator console.
-2. Store it in the repo's typed secret environment (`.env`) as `GEMINI_API_KEY` (or
-   `GOOGLE_API_KEY`). If unset in the process environment, `src/llm/gemini_backend.py`
-   falls back to `GEMINI_API_KEY` in `AGENT_INSTRUCTIONS_HOME/.env` (or
-   `/Applications/agent-instructions/.env`) per `machine-operations.md`. Never pass or
-   print it on a command line.
-3. Run the focused adapter smoke/eval command from the repository environment. A valid
-   result includes a real response and an attributable `llm_calls` row; a configured
-   key alone is not proof of access.
+1. Create or rotate a Gemini Developer API key in the provider's console.
+2. Store it as `GEMINI_API_KEY` in the app's external env file (`EARNINGS_SUMMARY_ENV_FILE`,
+   else the secrets directory that `llm.py` names). Never pass or print it on a command
+   line. The key is sent only in the `x-goog-api-key` header.
+3. Run one small `kernel eval run` with a low `--spend-cap`. A valid result includes a real
+   answer and a `runs` row with the call's cost; a configured key alone is not proof of
+   access.
 
-This adapter uses the metered Developer API through the official SDK. It does not depend
-on an interactive coding-agent login or inherit agentic tool context. Under the current
-fleet preference (`gemini > claude`; Codex disabled), `gemini-4-neon` is the driver tier
-(`GEMINI_BACKEND_DEFAULT_MODEL`), `gemini-4-hydrogen` is the workhorse and fallback tier
-(`GEMINI_BACKEND_FAST_MODEL`, `GEMINI_FALLBACK_MODEL`), and Claude serves as the external
-model family and fallback.
-
-## Google AI Studio credits and billing
-
-- **Eligible subscription credits:** Google AI Pro (\$10/month) and AI Ultra (\$40/month
-  Ultra 5x, \$100/month Ultra 20x) include monthly Google Developer Program Cloud credits
-  (12-month expiration) that apply to external `GEMINI_API_KEY` requests through this
-  adapter once claimed onto the linked Cloud Billing account in Google AI Studio (enable
-  auto-apply for future grants).
-- **What does not apply here:** Daily Google AI Studio web allowances (Playground and Build
-  mode) apply only in the AI Studio web UI. Consumer Google One AI credits are a separate
-  system and do not apply to Gemini API requests.
-- **Prepay and spend guardrails:** On Prepay Cloud Billing accounts (minimum \$5 deposit),
-  promotional credits draw before the paid balance, but the paid balance must stay strictly
-  above \$0 for promotional credits to apply. Set a monthly project spend cap at
-  `https://aistudio.google.com/spend` matching your credit allowance.
-- **Safe trial path:** Store the paid key in `.env` as `GEMINI_API_KEY` and evaluate via
-  `GEMINI_BACKEND_PURPOSES=<purpose>` or `execution/compare_backends.py`. Never repin
-  `LLM_MODELS` without passing `model_eval_loop.md`.
+The candidate is metered. Each eval run needs the owner's spend approval and a cap.
 
 ## Gemini 4 prompting and runtime constraints
 
@@ -78,41 +50,19 @@ and prompt constraints for `gemini-4-neon`, `gemini-4-hydrogen`, `gemini-4-carbo
   registries only for ledger and replay compatibility); `gemini-2.5-pro` auto-routes on
   2026-12-01, and `gemini-3.5-flash` and `gemini-3.7-flash` are deprecated.
 
-## Adapter mechanics
-
-- The executable registry selects the requested model and timeout.
-- The fast preview alias may self-anneal only through the bounded model-catalog/fallback
-  behavior implemented and tested in the adapter. That is adapter availability repair,
-  not candidate qualification or a production promotion.
-- Response usage metadata is mapped into the shared ledger. Unknown or unavailable cost
-  remains explicitly unknown/estimated under the economic policy.
-- Capture/replay and forced comparison calls use the same adapter so the evaluated
-  runtime configuration matches production mechanics.
-
-## Identity
-
-- **Logical Idempotency Key:** owned by the calling product directive, not this adapter.
-- **Content Identity:** prompt/input/output digests recorded by the governed call seam.
-- **Observation Version:** requested model/runtime coordinates, adapter configuration,
-  prompt/source versions, and provider observation time.
-- **Attempt Identity:** `run_id` or unique call receipt for one API attempt; it changes
-  on retry.
-
 ## Failure policy
 
-- Missing/rejected key or deterministic account/permission failure: typed setup hard
-  stop; rotate/fix credentials and rerun the smoke.
-- Budget denial: hard stop; do not bypass it through this adapter.
-- Timeout, quota, service, malformed response, or unavailable requested model: typed
-  operational failure with redacted evidence.
-- A forced `backend="gemini"` comparison fails rather than silently switching
-  contestants. Model-routed operational fallback, when implemented, is governed and
-  attributed by `llm_calls.md`/`src/llm/cli.py`.
-- Schema or quality failure is not an adapter fallback decision. Retain the output/error
-  and let the eval owner return KEEP/HOLD.
+- Missing or rejected key (`auth`): a setup stop; rotate the key and rerun the smoke.
+- Spend cap reached (`spend_cap`): counted as candidate errors; the run ends with HOLD
+  evidence, never a pass.
+- Timeout, quota, HTTP or empty answer: a typed failure carrying a reason code only, never
+  response text.
+- A forced candidate fails rather than silently switching contestants.
+- Schema or quality failure is not a transport decision; the eval owner returns KEEP or
+  HOLD.
 
 ## Verification
 
-Run the focused Gemini backend, resolver, ledger, capture, structured-output, and
-forced-backend tests after adapter changes. Live provider evidence is additional and
-must be dated; inability to obtain it is reported, never converted into a pass.
+Run the focused `llm` and `modeleval` tests after changes. Live provider evidence is
+additional and must be dated; inability to obtain it is reported, never converted into a
+pass.
