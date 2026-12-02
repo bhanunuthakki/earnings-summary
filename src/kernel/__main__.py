@@ -374,6 +374,11 @@ def _command(argv: list[str] | None) -> int:
     )
     feed.add_argument("--db", type=Path, required=True)
     feed.add_argument("--ticker", action="append", help="default: the portfolio (etf: the fund)")
+    feed.add_argument(
+        "--covered",
+        action="store_true",
+        help="default to every covered name (portfolio and evaluation list) when --ticker is omitted",
+    )
     feed.add_argument("--limit", type=int, help="bytes: at most this many documents")
     feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
     feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
@@ -970,10 +975,12 @@ def _command(argv: list[str] | None) -> int:
 
 
 def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
-    """Run one feed for each named ticker (default: the portfolio)."""
+    """Run one feed for each named ticker (default: the portfolio; ``--covered``: plus evaluation)."""
     if args.feed == "bytes":  # default: every carried document, not only the portfolio
-        return acquire.restore_bytes(store, tickers=args.ticker, limit=args.limit)
-    names = [t.upper() for t in args.ticker or store.portfolio_tickers()]
+        tickers = args.ticker or (loop.covered(store, args.root) if args.covered else None)
+        return acquire.restore_bytes(store, tickers=tickers, limit=args.limit)
+    default_names = loop.covered(store, args.root) if args.covered else store.portfolio_tickers()
+    names = [t.upper() for t in args.ticker or default_names]
     today = dt.date.today()
     if args.feed == "etf":
         return {t: etf.overlap(store, t) for t in names}

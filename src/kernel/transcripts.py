@@ -55,10 +55,12 @@ class Found:
 
 def fiscal_quarter(period_end: str, fye_month: int) -> tuple[int, int]:
     """(fiscal year, quarter) of a quarter end. A fiscal year is named for the calendar
-    year it ends in (Veeva's quarter ending 2026-07-31 is Q2 of fiscal 2027)."""
+    year it ends in (Veeva's quarter ending 2026-07-31 is Q2 of fiscal 2027). A 52/53-week
+    quarter that spills into a month's first nine days belongs to the month before."""
     day = dt.date.fromisoformat(period_end[:10])
-    quarter = ((day.month - fye_month - 1) % 12) // 3 + 1
-    return day.year + (day.month > fye_month), quarter
+    eff = day - dt.timedelta(days=10) if day.day < 10 else day
+    quarter = ((eff.month - fye_month - 1) % 12) // 3 + 1
+    return eff.year + (eff.month > fye_month), quarter
 
 
 def _feed(host: str, year: int, quarter: int) -> list[str]:
@@ -133,9 +135,25 @@ def _store(
     return got
 
 
-def _call(url: str) -> bool:
+def is_call(url: str) -> bool:
     """A call transcript, not prepared remarks (which have no questions and answers)."""
     return "remarks" not in url.lower()
+
+
+_call = is_call
+
+
+def _copied(doc: Any) -> bool:
+    """True when the kernel holds the document's raw bytes on disk."""
+    return doc["bytes_status"] == "copied"
+
+
+def _issuer_grade(doc: Any) -> bool:
+    """True when a held transcript is a copied issuer copy (not a carried legacy stub
+    or an aggregator copy)."""
+    return (
+        _copied(doc) and doc["source"] in acquire.ISSUER_SOURCES and doc["quality_tier"] == "issuer"
+    )
 
 
 def find(store: KernelStore, ticker: str, period_end: str, today: dt.date) -> Found:
@@ -145,13 +163,13 @@ def find(store: KernelStore, ticker: str, period_end: str, today: dt.date) -> Fo
     held = [
         d
         for d in store.period_documents(issuer_id, period_end)
-        if d["kind"] in extract.TRANSCRIPT_KINDS
+        if d["kind"] in extract.TRANSCRIPT_KINDS and _copied(d)
     ]
-    calls = [d for d in held if _call(str(d["url"] or ""))]
-    if any(d["source"] in acquire.ISSUER_SOURCES for d in calls):
+    calls = [d for d in held if is_call(str(d["url"] or ""))]
+    if any(_issuer_grade(d) for d in calls):
         return Found(ticker, period_end, "none", "have")
     age = (today - dt.date.fromisoformat(period_end)).days
-    if held and age > RECHECK_DAYS:
+    if calls and age > RECHECK_DAYS:
         return Found(ticker, period_end, "none", "have")
     year, quarter = fiscal_quarter(period_end, store.fiscal_year_end_month(issuer_id))
     profile = issuers.profile(ticker)
@@ -171,7 +189,7 @@ def find(store: KernelStore, ticker: str, period_end: str, today: dt.date) -> Fo
                 for u in urls
             ]
             ids = tuple(g.document_id for g in got if g.document_id is not None)
-            if ids and any(_call(u) for u in urls):
+            if ids and any(is_call(u) for u in urls):
                 status = "reused" if all(g.reused for g in got) else "acquired"
                 return Found(ticker, period_end, source, status, ids)
             remarks += ids
@@ -194,8 +212,13 @@ def _missing(store: KernelStore, ticker: str, period_end: str, reason: str) -> F
     return Found(ticker, period_end, "none", "failed", reason=reason)
 
 
+def _near(day: dt.date, dates: list[dt.date], window: int = 10) -> bool:
+    return any(abs((day - other).days) <= window for other in dates)
+
+
 def sync(store: KernelStore, ticker: str, *, since: str, today: dt.date) -> list[Found]:
-    """``transcripts.sync``: every quarter since ``since`` with an earnings release."""
+    """``transcripts.sync``: every quarter since ``since`` with an earnings release or
+    admitted quarterly facts (covers Q4s reported in a 40-F/20-F without a separate 6-K)."""
     issuer_id = store.ensure_issuer(ticker)
     ends = sorted(
         {
@@ -206,4 +229,15 @@ def sync(store: KernelStore, ticker: str, *, since: str, today: dt.date) -> list
             if d["period_end"] and str(d["period_end"])[:10] >= since
         }
     )
+    kept = [dt.date.fromisoformat(end) for end in ends]
+    fact_ends = sorted(
+        ((end, count) for end, count in store.quarter_ends(issuer_id) if end >= since),
+        key=lambda item: (-item[1], item[0]),
+    )
+    for end, _ in fact_ends:
+        day = dt.date.fromisoformat(end)
+        if not _near(day, kept):
+            ends.append(end)
+            kept.append(day)
+    ends.sort()
     return [find(store, ticker, end, today) for end in ends]

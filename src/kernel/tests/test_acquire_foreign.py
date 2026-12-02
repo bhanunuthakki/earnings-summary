@@ -45,6 +45,7 @@ def _index(accession: str) -> bytes:
 def test_fiscal_month_reads_a_52_53_week_year_end() -> None:
     assert acquire.fiscal_month("1231") == 12
     assert acquire.fiscal_month("0201") == 1  # TJX: the year closes with January
+    assert acquire.fiscal_month("1101") == 10  # AVGO: 52/53-week year closes with October
     assert acquire.fiscal_month("0328") == 3
     assert acquire.fiscal_month("") == 12
 
@@ -56,6 +57,26 @@ def test_earnings_filings_off_calendar_8k_and_undated_6k() -> None:
     }
     (found,) = acquire.earnings_filings(tjx, since="2026-09-30")
     assert (found.period_end, found.inferred) == ("2026-10-31", False)
+    avgo = {
+        "fiscalYearEnd": "1101",
+        "filings": {
+            "recent": _recent(
+                [
+                    ("av-4", "8-K", "2026-09-03", "2026-09-03", "2.02,9.01"),
+                    ("av-3", "8-K", "2026-06-04", "2026-06-04", "2.02,9.01"),
+                    ("av-2", "8-K", "2026-03-05", "2026-03-05", "2.02,9.01"),
+                    ("av-1", "8-K", "2025-12-11", "2025-12-11", "2.02,9.01"),
+                ]
+            )
+        },
+    }
+    found_avgo = acquire.earnings_filings(avgo, since="2025-10-01")
+    assert [(f.accession, f.period_end) for f in found_avgo] == [
+        ("av-4", "2026-07-31"),
+        ("av-3", "2026-04-30"),
+        ("av-2", "2026-01-31"),
+        ("av-1", "2025-10-31"),
+    ]
     fnv = {
         "fiscalYearEnd": "1231",
         "filings": {
@@ -183,4 +204,68 @@ def test_ir_releases_format_the_quarter_page_and_sec_filings_route_there(
     monkeypatch.setattr(acquire, "ir_releases", routed)
     assert acquire.sec_filings(store, ticker="LVMUY", since="2026-09-30") == []
     assert calls == ["LVMUY"]
+    store.close()
+
+
+def test_ir_releases_iterate_historical_quarters_only_for_year_templates(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``{year}`` templates backfill every ended quarter from ``since`` through ``today``;
+    static pages without ``{year}`` still fetch only the latest ended quarter."""
+    base = "https://www.lvmh.com/en/financial-calendar/"
+    pub = "https://www.lvmh.com/en/publications/"
+    quarters = [
+        ("2026-09-30", f"{base}2026-q3-revenue", f"{pub}2026-q3"),
+        ("2026-06-30", f"{base}2026-first-half-results", f"{pub}2026-h1"),
+        ("2026-03-31", f"{base}2026-q1-revenue", f"{pub}2026-q1"),
+        ("2025-12-31", f"{base}2025-full-year-results", f"{pub}2025-fy"),
+    ]
+    pages: dict[str, bytes] = {}
+    for period, page_url, release_url in quarters:
+        pages[page_url] = f'<a href="{release_url}">Access the press release</a>'.encode()
+        pages[release_url] = f"<html><p>Results for {period}</p></html>".encode()
+    fetched: list[str] = []
+
+    def fake_get(url: str) -> bytes:
+        fetched.append(url)
+        return pages[url]
+
+    monkeypatch.setattr(acquire, "_get", fake_get)
+    store = KernelStore.create(tmp_path / "k.db")
+    got = acquire.ir_releases(
+        store, ticker="LVMUY", since="2025-12-31", today=dt.date(2026, 10, 20)
+    )
+    assert [a.status for a in got] == ["acquired"] * 4
+    issuer = store.issuer_id("LVMUY")
+    assert issuer is not None
+    stored = {
+        d["period_end"]: d["url"]
+        for d in store.documents(issuer_id=issuer, kinds=["ir_press_release"])
+    }
+    assert stored == {period: release_url for period, _, release_url in quarters}
+    # Repeat call skips all already-held quarters without network calls
+    fetched.clear()
+    assert (
+        acquire.ir_releases(store, ticker="LVMUY", since="2025-12-31", today=dt.date(2026, 10, 20))
+        == []
+    )
+    assert fetched == []
+
+    # Static page (NTDOY, no {year}) still fetches only the latest ended quarter even with old since
+    nt_fetched: list[str] = []
+
+    def fake_nt(url: str) -> bytes:
+        nt_fetched.append(url)
+        return {NINTENDO: NINTENDO_PAGE, NINTENDO_PDF: b"%PDF-1.4 six months"}[url]
+
+    monkeypatch.setattr(acquire, "_get", fake_nt)
+    got_nt = acquire.ir_releases(
+        store, ticker="NTDOY", since="2025-03-31", today=dt.date(2026, 11, 30)
+    )
+    assert [a.status for a in got_nt] == ["acquired"]
+    nt_issuer = store.issuer_id("NTDOY")
+    assert nt_issuer is not None
+    nt_docs = store.documents(issuer_id=nt_issuer, kinds=["ir_press_release"])
+    assert [(d["period_end"], d["url"]) for d in nt_docs] == [("2026-09-30", NINTENDO_PDF)]
+    assert nt_fetched == [NINTENDO, NINTENDO_PDF]
     store.close()

@@ -155,3 +155,160 @@ def test_the_loop_reads_each_new_transcript_once_outside_the_protected_windows(
     assert later["call_kpis"]["ACME"][0]["status"] == "extracted" and calls == ["ACME"]
     assert run(dt.datetime(2026, 11, 30, 13, 20))["call_kpis"]["ACME"] == []  # read already
     assert calls == ["ACME"]
+
+
+def test_transcripts_reads_ir_transcript_and_prefers_full_copied_call(tmp_path: Path) -> None:
+    kernel = KernelStore.create(tmp_path / "rank.db")
+    try:
+        kernel.begin()
+        issuer_id = kernel.ensure_issuer("ACME")
+        kernel.insert_rows(
+            "documents",
+            [
+                # Q1: only an ir_transcript full call -> must be selected
+                {
+                    "id": 10,
+                    "issuer_id": issuer_id,
+                    "kind": "ir_transcript",
+                    "source": "ir_doc",
+                    "period_end": "2026-03-31",
+                    "url": "https://ir.acme.example/q1-transcript.pdf",
+                    "bytes_status": "copied",
+                    "quality_tier": "issuer",
+                },
+                # Q2: ir_transcript prepared remarks vs roic full call -> full call wins
+                {
+                    "id": 20,
+                    "issuer_id": issuer_id,
+                    "kind": "ir_transcript",
+                    "source": "ir_doc",
+                    "period_end": "2026-06-30",
+                    "url": "https://ir.acme.example/q2-prepared-remarks.pdf",
+                    "bytes_status": "copied",
+                    "quality_tier": "issuer",
+                },
+                {
+                    "id": 21,
+                    "issuer_id": issuer_id,
+                    "kind": "earnings_call_transcript",
+                    "source": "aggregator:roic",
+                    "period_end": "2026-06-30",
+                    "url": "https://www.roic.ai/quote/ACME/transcripts/2026-year/2-quarter",
+                    "bytes_status": "copied",
+                    "quality_tier": None,
+                },
+                # Q3: uncopied legacy stub vs copied roic full call -> copied full call wins
+                {
+                    "id": 30,
+                    "issuer_id": issuer_id,
+                    "kind": "earnings_call_transcript",
+                    "source": "ir_doc",
+                    "period_end": "2026-09-30",
+                    "url": "https://www.roic.ai/quote/ACME/transcripts/2026-year/3-quarter",
+                    "bytes_status": "not_attempted",
+                    "quality_tier": "fmp_normalized",
+                },
+                {
+                    "id": 31,
+                    "issuer_id": issuer_id,
+                    "kind": "earnings_call_transcript",
+                    "source": "aggregator:roic",
+                    "period_end": "2026-09-30",
+                    "url": "https://www.roic.ai/quote/ACME/transcripts/2026-year/3-quarter",
+                    "bytes_status": "copied",
+                    "quality_tier": None,
+                },
+                # Q4: copied issuer full call vs copied roic full call -> issuer full call wins
+                {
+                    "id": 40,
+                    "issuer_id": issuer_id,
+                    "kind": "ir_transcript",
+                    "source": "ir_doc",
+                    "period_end": "2026-12-31",
+                    "url": "https://ir.acme.example/q4-transcript.pdf",
+                    "bytes_status": "copied",
+                    "quality_tier": "issuer",
+                },
+                {
+                    "id": 41,
+                    "issuer_id": issuer_id,
+                    "kind": "earnings_call_transcript",
+                    "source": "aggregator:roic",
+                    "period_end": "2026-12-31",
+                    "url": "https://www.roic.ai/quote/ACME/transcripts/2026-year/4-quarter",
+                    "bytes_status": "copied",
+                    "quality_tier": None,
+                },
+            ],
+        )
+        kernel.commit()
+        chosen = call_kpis.transcripts(kernel, issuer_id, 8)
+        assert [(str(d["period_end"]), int(d["id"])) for d in chosen] == [
+            ("2026-12-31", 40),
+            ("2026-09-30", 31),
+            ("2026-06-30", 21),
+            ("2026-03-31", 10),
+        ]
+    finally:
+        kernel.close()
+
+
+def test_now_call_kpis_spec_matches_ai_acv_wording_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(loop, "protected", _never)
+    now_specs = call_kpis.specs("NOW")
+    assert len(now_specs) == 1
+    assert {"Now Assist", "AI ACV"}.issubset(set(now_specs[0]["terms"]))
+
+    kernel = KernelStore.create(tmp_path / "now.db")
+    try:
+        kernel.begin()
+        issuer_id = kernel.ensure_issuer("NOW")
+        doc_id = kernel.insert_one(
+            "documents",
+            {
+                "issuer_id": issuer_id,
+                "kind": "ir_transcript",
+                "source": "ir_doc",
+                "period_end": "2026-06-30",
+                "url": "https://investor.servicenow.com/q2-2026-transcript.pdf",
+                "bytes_status": "copied",
+                "quality_tier": "issuer",
+            },
+        )
+        passage_id = kernel.insert_one(
+            "passages",
+            {
+                "document_id": doc_id,
+                "kind": "transcript_turn",
+                "speaker": "Bill McDermott",
+                "locator_json": '{"speaker_role": "management"}',
+                "text": "Customers with more than $1 million in AI ACV grew 55% year-over-year.",
+            },
+        )
+        kernel.commit()
+
+        asked: list[str] = []
+
+        def writer(prompt: str) -> str:
+            asked.append(prompt)
+            return json.dumps(
+                [
+                    {
+                        "metric": "kpi:NOW:now_assist_1m_acv_customers_growth",
+                        "passage_id": passage_id,
+                        "quote": "Customers with more than $1 million in AI ACV grew 55% year-over-year.",
+                        "value_text": "55%",
+                        "value": 55,
+                        "kind": "reported",
+                    }
+                ]
+            )
+
+        done = call_kpis.run(kernel, "NOW", writer, model="test")
+        assert len(asked) == 1
+        assert [d["status"] for d in done] == ["extracted"]
+        assert done[0]["admitted"] == 1
+    finally:
+        kernel.close()

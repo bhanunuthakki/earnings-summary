@@ -633,42 +633,67 @@ def page_links(page_html: str, base: str, pattern: str) -> list[str]:
     return found
 
 
+def _quarter_ends_since(latest: dt.date, since: str, fye_month: int) -> list[dt.date]:
+    """Ended fiscal quarters from ``latest`` back through ``since`` (inclusive)."""
+    if latest.isoformat() < since:
+        return []
+    ends = [latest]
+    if not since:
+        return ends
+    while True:
+        prev = last_quarter_end(ends[-1], fye_month)
+        if prev.isoformat() < since or prev.year < 1990:
+            break
+        ends.append(prev)
+    return ends
+
+
 def ir_releases(store: KernelStore, *, ticker: str, since: str, today: dt.date) -> list[Acquired]:
-    """``acquire.ir_releases``: the release of the issuer's latest ended fiscal quarter from
-    its own results page (``issuers.json`` ``results_pages``: per fiscal quarter, a page URL
-    with ``{year}``, the link text to keep, and the document kind). Only the latest quarter
-    is read, so a page that shows one release at a time is never filed under another quarter;
-    a quarter already held is not fetched again. No matching link is a recorded failure."""
+    """``acquire.ir_releases``: releases for ended fiscal quarters from the issuer's own results
+    page (``issuers.json`` ``results_pages``: per fiscal quarter, a page URL optionally with
+    ``{year}``, the link text to keep, and the document kind). Pages whose URL template includes
+    ``{year}`` iterate ended quarters from ``since`` through the latest ended quarter; static
+    pages without ``{year}`` read the latest ended quarter only so a single-release index page
+    is never filed under another quarter. A quarter already held is not fetched again. No
+    matching link is a recorded failure."""
     issuer_id = store.ensure_issuer(ticker)
     stated = issuers.profile(ticker).get("fiscal_year_end")
     if stated:
         store.set_fiscal_year_end(issuer_id, stated)
     fye_month = store.fiscal_year_end_month(issuer_id)
-    end = last_quarter_end(today, fye_month, inclusive=True)
-    period_end = end.isoformat()
-    if period_end < since:
+    latest = last_quarter_end(today, fye_month, inclusive=True)
+    ends = _quarter_ends_since(latest, since, fye_month)
+    if not ends:
         return []
-    quarter = ((end.month - fye_month - 1) % 12) // 3 + 1
-    entries = [e for e in issuers.results_pages(ticker) if e.get("quarter") == str(quarter)]
+    pages = issuers.results_pages(ticker)
     out: list[Acquired] = []
-    for entry in entries:
-        kind = entry.get("kind", "ir_press_release")
-        held = store.period_documents(issuer_id, period_end)
-        if any(d["kind"] == kind and d["source"] == "ir_doc" for d in held):
-            continue
-        page = entry["page"].format(year=end.year)
-        try:
-            urls = page_links(get(page).decode("utf-8", "replace"), page, entry["link"])
-        except requests.RequestException as error:
-            out.append(
-                _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
-            )
-            continue
-        if not urls:
-            out.append(_failed(store, ticker, period_end, kind, "no_results_link"))
-        out += [
-            fetch(store, ticker=ticker, url=url, kind=kind, period_end=period_end) for url in urls
+    for end in ends:
+        period_end = end.isoformat()
+        quarter = ((end.month - fye_month - 1) % 12) // 3 + 1
+        entries = [
+            e
+            for e in pages
+            if e.get("quarter") == str(quarter) and (end == latest or "{year}" in e["page"])
         ]
+        for entry in entries:
+            kind = entry.get("kind", "ir_press_release")
+            held = store.period_documents(issuer_id, period_end)
+            if any(d["kind"] == kind and d["source"] == "ir_doc" for d in held):
+                continue
+            page = entry["page"].format(year=end.year)
+            try:
+                urls = page_links(get(page).decode("utf-8", "replace"), page, entry["link"])
+            except requests.RequestException as error:
+                out.append(
+                    _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
+                )
+                continue
+            if not urls:
+                out.append(_failed(store, ticker, period_end, kind, "no_results_link"))
+            out += [
+                fetch(store, ticker=ticker, url=url, kind=kind, period_end=period_end)
+                for url in urls
+            ]
     return out
 
 
