@@ -363,7 +363,7 @@ def test_bare_year_fy_columns_with_change_year_pair_and_guards() -> None:
     ]
 
 
-def _positioned_pdf(items: list[tuple[float, float, str]]) -> bytes:
+def _positioned_pdf(items: list[tuple[float, float, str]], *, font: str = "Helvetica") -> bytes:
     """Build a minimal single-page PDF with text fragments at explicit (x, y) coordinates."""
     ops: list[str] = []
     for x, y, text in items:
@@ -383,7 +383,7 @@ def _positioned_pdf(items: list[tuple[float, float, str]]) -> bytes:
         b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
         b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n"
     )
-    add(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n")
+    add(f"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /{font} >>\nendobj\n".encode("ascii"))
     add(
         f"5 0 obj\n<< /Length {len(stream)} >>\nstream\n".encode("ascii")
         + stream
@@ -562,4 +562,64 @@ def test_text_tables_hkex_dd_month_notes_split_scale_parens_and_page_number_tail
     assert [(c.months, c.period_end, c.instant, c.change, c.value) for c in eq] == [
         (None, "2025-12-31", True, False, 3964690.0),
         (None, "2024-12-31", True, False, 4323362.0),
+    ]
+
+
+def test_text_tables_restated_subheaders_and_tracked_uppercase_pdf_headers() -> None:
+    """(Restated) comparative subheaders (before or after Notes/US$'000) are consumed cleanly,
+    and wide tracked bold uppercase PDF headers do not split mid-word."""
+    fy24_restated = (
+        "CONSOLIDATED STATEMENT OF PROFIT OR LOSS "
+        "Year ended December 31, 2024 2023 (Restated) Notes US$\u2019000 US$\u2019000 "
+        "CONTINUING OPERATIONS "
+        "REVENUE 4 594,486 560,480 "
+        "Gross profit 272,125 270,629 "
+        "CONSOLIDATED STATEMENT OF PROFIT OR LOSS (CONTINUED) "
+        "Year ended December 31, 2024 2023 (Restated) US$\u2019000 US$\u2019000 "
+        "PROFIT/(LOSS) FOR THE YEAR 2,855,287 (355,121 )"
+    )
+    t_pnl, t_cont = tables.text_tables(fy24_restated, fye_month=12)
+    assert t_pnl.scale == 1e3 and t_pnl.currency == "USD"
+    assert [(lbl, sec, [c.value for c in cells]) for lbl, sec, cells in t_pnl.rows] == [
+        ("REVENUE", "CONTINUING OPERATIONS", [594486.0, 560480.0]),
+        ("Gross profit", "", [272125.0, 270629.0]),
+    ]
+    assert t_cont.scale == 1e3 and t_cont.currency == "USD"
+    assert [(lbl, [c.value for c in cells]) for lbl, _, cells in t_cont.rows] == [
+        ("PROFIT/(LOSS) FOR THE YEAR", [2855287.0, -355121.0]),
+    ]
+
+    # Synthetic PDF reproducing wide tracked uppercase ("CONTINU"+"ING" "OPERATION"+"S")
+    # plus "(Restated)" appearing after "Notes US$'000 US$'000"
+    pdf = _positioned_pdf(
+        [
+            (41.4, 760, "INTERIM CONDENSED CONSOLIDATED STATEMENT OF PROFIT OR LOSS"),
+            (378.3, 740, "For the six months ended June 30,"),
+            (419.9, 725, "2025"),
+            (519.2, 725, "2024"),
+            (388.9, 710, "(Unaudited)"),
+            (491.6, 710, "(Unaudited)"),
+            (308.6, 695, "Notes"),
+            (401.5, 695, "US$'"),
+            (422.1, 695, "000"),
+            (502.7, 695, "US$'000"),
+            (498.7, 680, "(Restated)"),
+            (46.1, 665, "CONTINU"),
+            (91.7, 665, "ING"),
+            (110.5, 665, " "),
+            (114.6, 665, "OPERATION"),
+            (175.2, 665, "S"),
+            (46.1, 650, "REVENUE"),
+            (317.4, 650, "4"),
+            (406.9, 650, "518,773"),
+            (507.0, 650, "285,160"),
+        ],
+        font="Helvetica-Bold",
+    )
+    pages = tables.pdf_pages(pdf)
+    assert "CONTINUING OPERATIONS" in pages[0].splitlines()
+    (h1_table,) = tables.text_tables(" ".join(" ".join(pages).split()), fye_month=12)
+    assert h1_table.scale == 1e3 and h1_table.currency == "USD"
+    assert [(lbl, sec, [c.value for c in cells]) for lbl, sec, cells in h1_table.rows] == [
+        ("REVENUE", "CONTINUING OPERATIONS", [518773.0, 285160.0]),
     ]

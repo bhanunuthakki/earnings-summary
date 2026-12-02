@@ -928,14 +928,18 @@ def _pdf_page_visual(page: _PdfPage, *, y_tol: float = 3.0) -> str:
         for x, sz, txt in items:
             if parts and prev_end is not None:
                 prev_txt = parts[-1]
-                if not prev_txt[-1].isspace() and not txt[0].isspace() and x - prev_end > sz * 0.25:
+                if not prev_txt[-1].isspace() and not txt[0].isspace() and x - prev_end > sz * 0.30:
                     parts.append(" ")
             parts.append(txt)
             width = (
                 sum(
                     0.25
-                    if c in ".,;:!|ilIfrtj'\u2019`()[] "
-                    else (0.58 if c.isupper() else (0.50 if c.isdigit() else 0.44))
+                    if c in ".,;:!|ilfrtj'\u2019`()[] "
+                    else (
+                        0.38
+                        if c == "I"
+                        else (0.70 if c.isupper() else (0.50 if c.isdigit() else 0.44))
+                    )
                     for c in txt
                 )
                 * sz
@@ -988,7 +992,7 @@ _UNIT_TOKEN = {"%", "p.p", "p.p.", "pp", "bps", "x", "%)"}
 _FOOTNOTE = re.compile(r"^\(\d\)$|^\([a-z]\)$")
 _NOTE_REF = re.compile(r"^[1-9]\d?$")
 _PAGE_NUM = re.compile(r"^[1-9]\d{0,2}$")
-_SUBHEADER_META = re.compile(r"(?i)^\(?(?:un)?audited\)?$|^notes?$")
+_SUBHEADER_META = re.compile(r"(?i)^\(?(?:(?:un)?audited|restated)\)?$|^notes?$")
 _SECTION_PREFIX = re.compile(r"(?i)^(continuing operations|discontinued operations?)\s+(.+)$")
 _ROW_SCALE = re.compile(r"(?i)\(in (?:[a-z]{0,3}\$ ?)?(thousand|million|billion)s?\)")
 
