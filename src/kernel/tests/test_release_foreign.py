@@ -609,6 +609,52 @@ def test_generic_net_income_rejects_subtotals_and_non_net_income_labels(label: s
     assert rows == []
 
 
+@pytest.mark.parametrize(
+    "label",
+    [
+        "Net cash flows generated from operating activities",
+        "Net cash flows generated from/(used in) operating activities",
+        "Net cash flows from/(used in) operating activities",
+        "Net cash flows (used in)/from operating activities",
+        "Net cash flows (used in)/generated from operating activities",
+        "Net cash flow generated from operating activities",
+    ],
+)
+def test_generic_ocf_matches_ifrs_and_hkex_labels(label: str) -> None:
+    table = Table(
+        index=0,
+        source="text",
+        scale=1e3,
+        currency="USD",
+        context="Condensed Consolidated Statement of Cash Flows",
+        rows=[
+            (
+                label,
+                "",
+                [
+                    _cell(
+                        label, "Six months", 42_500.0, scale=1e3, months=6, period_end="2026-06-30"
+                    )
+                ],
+            )
+        ],
+    )
+    rows = release.facts_from_tables(
+        [table],
+        [1],
+        ticker="1548.HK",
+        issuer_id=41,
+        document_id=1,
+        captured_at="2026-08-17T00:00:00+00:00",
+        fye_month=12,
+    )
+    assert len(rows) == 1
+    assert rows[0]["metric_key"] == "fin:net_cash_from_operating"
+    assert (rows[0]["period_end"], rows[0]["period_type"]) == ("2026-06-30", "6M")
+    assert rows[0]["value"] == pytest.approx(42_500_000.0)
+    assert rows[0]["currency"] == "USD"
+
+
 def test_issuers_config_for_1548hk_lvmuy_and_ntdoy() -> None:
     hk = issuers.profile("1548.HK")
     assert hk["currency"] == "USD"

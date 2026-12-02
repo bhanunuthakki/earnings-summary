@@ -5,7 +5,7 @@
   {"metric": "fin:gross_profit", "label": "(total )?gross profit", "unit": "currency"},
   {"metric": "fin:operating_income", "label": "(total )?(income|profit) from operations|operating (income|profit)( \\(loss\\))?|(income|loss) \\(loss\\) from operations|income \\(loss\\) from operations|operating profit \\(ebit\\)", "unit": "currency"},
   {"metric": "fin:net_income", "label": "net income( \\(loss\\))?( for the period)?|net (income|profit) attributable to [a-z .,]+|net profit|profit attributable to owners of (?:the )?parent|(?:profit(?:\\s*/\\s*\\(?loss\\)?|\\s+\\(loss\\))?|\\(?loss\\)?(?:\\s*/\\s*\\(?profit\\)?)?) for the (?:period|year)", "unit": "currency"},
-  {"metric": "fin:net_cash_from_operating", "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows from) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities", "unit": "currency"},
+  {"metric": "fin:net_cash_from_operating", "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows? (?:\\(used in\\)\\s*/\\s*)?(?:generated )?from(?:\\s*/\\s*\\(used in\\))?) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities", "unit": "currency"},
   {"metric": "fin:total_stockholders_equity", "label": "total (?!liabilities)([a-z0-9.,&' -]+ )?(stockholders'|shareholders'|share ?holders') equity( \\(deficit\\))?|total equity( \\(deficit\\))?|total stockholders' deficit", "unit": "currency", "instant": true},
   {"metric": "fin:capital_expenditure", "label": "(less: )?(purchases|acquisitions?) of property(,)? (plant )?and equipment|additions to property and equipment|capital expenditures?( \\(pp&e\\))?", "unit": "currency", "negate": true}
  ],
