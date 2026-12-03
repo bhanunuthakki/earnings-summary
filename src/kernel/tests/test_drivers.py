@@ -1,0 +1,134 @@
+"""The code-written drivers table: cited cells, ``n/a`` for a missing quarter, a threshold only
+for a rule the body cites, no row the gate would refuse, and its place in the saved body and
+the reader page. Synthetic issuer; no network, no LLM."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import artifacts, drivers, loop, reader, thesis
+from kernel.store import KernelStore
+
+ENDS = ["2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+_QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
+REVENUE = dict(zip(["2025-06-30", *ENDS], [40e6, 42e6, 44e6, 46e6, 48e6, 50.4e6], strict=True))
+GROWTH = {"2025-12-31": 11.0, "2026-03-31": 12.5, "2026-06-30": 13.0, "2026-09-30": 14.2}
+
+
+@pytest.fixture
+def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.begin()
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME"}])
+    kernel.insert_rows(
+        "documents",
+        [{"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar"}],
+    )
+    kernel.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "kpi:g", "issuer_id": 1, "family": "kpi", "label": "growth"},
+        ]
+    )
+    base: dict[str, Any] = {"issuer_id": 1, "dims_json": "{}", "kind": "reported"}
+    base |= {"document_id": 1, "extractor": "kernel.extract.release_table", "status": "admitted"}
+    rows = [
+        base
+        | {"metric_key": "fin:revenue", "period_end": end, "period_type": _QUARTER[end[5:]]}
+        | {"value": value, "unit": "USD", "currency": "USD"}
+        for end, value in REVENUE.items()
+    ] + [
+        base
+        | {"metric_key": "kpi:g", "period_end": end, "period_type": _QUARTER[end[5:]]}
+        | {"value": value, "unit": "percent", "currency": None}
+        for end, value in GROWTH.items()
+    ]
+    kernel.insert_rows("facts", rows)
+    kernel.commit()
+    ids = {
+        str(r["period_end"]): int(r["id"])
+        for r in kernel.conn.execute("SELECT id, period_end FROM facts WHERE metric_key = 'kpi:g'")
+    }
+    rules = {
+        "r": thesis.Rule("r", "Net retention", "lt", 10.0, "percent", 1, ""),
+        "s": thesis.Rule("s", "Rule of 40 score", "lt", 30.0, "percent", 1, ""),
+    }
+    owner = thesis.Thesis("ACME", "sha", {}, rules)
+
+    def check(_store: object, _ticker: str, end: str, *_: object, **__: object) -> list[Any]:
+        held = ((end, _QUARTER[end[5:]], GROWTH[end], ids[end]),) if end in GROWTH else ()
+        return [
+            thesis.Verdict(rule, "met", "holds", end, "Q", None, "percent", "fact", quarters=held)
+            for rule in rules
+        ]
+
+    def get(*_: object) -> thesis.Thesis:
+        return owner
+
+    monkeypatch.setattr(thesis, "get", get)
+    monkeypatch.setattr(thesis, "check", check)
+    yield kernel
+    kernel.close()
+
+
+def test_table_cites_every_cell_and_never_shows_a_missing_quarter_as_zero(
+    store: KernelStore,
+) -> None:
+    table = drivers.section(store, "ACME", ENDS)
+    lines = table.splitlines()
+    assert lines[0] == drivers.HEADING
+    assert lines[3] == "| Driver | " + " | ".join(ENDS) + " | Thesis line |"
+    revenue = next(line for line in lines if line.startswith("| Revenue |"))
+    assert revenue.count("[f:") == 5 and "$42.0mn" in revenue and "$50.4mn" in revenue
+    growth = next(line for line in lines if line.startswith("| Revenue growth"))
+    # 48 against 40 and 50.4 against 42 a year earlier; the first three quarters hold no base
+    assert growth.count("20.0% [f:") == 2 and growth.split(" | ")[1:4] == ["n/a"] * 3
+    retention = next(line for line in lines if line.startswith("| Net retention |"))
+    assert retention.split(" | ")[1] == "n/a" and "14.2% [f:" in retention  # no first quarter
+    assert "[t:" not in table  # the body cites no rule, so no threshold is shown
+    # "Rule of 40 score": its 40 is in no cited fact, so the gate would refuse the row
+    assert "Rule of 40" not in table
+    assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
+
+
+def test_threshold_shows_only_for_a_rule_the_body_cites(store: KernelStore) -> None:
+    body = "Net retention held above the line, so the rule is met [t:r]."
+    table = drivers.section(store, "ACME", ENDS, body)
+    assert "| below 10.0% [t:r] |" in table
+    whole = drivers.with_table(body, table)
+    assert (
+        artifacts.check(store, whole, thesis.get("ACME"), {"r": "met"}, require_case=False)[0] == []
+    )
+
+
+def test_no_table_without_two_quarters_and_the_section_is_replaced_in_place(
+    store: KernelStore,
+) -> None:
+    assert drivers.section(store, "ACME", ["2024-03-31", "2024-06-30"]) == ""
+    assert drivers.with_table("Body.", "") == "Body.\n"
+    first = drivers.with_table("Body.", drivers.HEADING + "\n| a |")
+    again = drivers.with_table(first + "\n## Valuation\nPriced.", drivers.HEADING + "\n| b |")
+    assert "| a |" not in again and again.index("| b |") < again.index("## Valuation")
+    prose_heading = "## Drivers of churn\nEnterprise churn fell."
+    kept = drivers.with_table(prose_heading, drivers.HEADING + "\n| a |")
+    assert "## Drivers of churn\nEnterprise churn fell." in kept and "| a |" in kept
+    built = loop.assembled(store, "ACME", "2026-09-30", "Body.", "## Valuation\nNot priced.")
+    assert built.index("Body.") < built.index(drivers.HEADING) < built.index("## Valuation")
+
+
+def test_reader_shows_the_table_as_a_table(store: KernelStore) -> None:
+    html = reader.markdown("- a point\n" + drivers.section(store, "ACME", ENDS) + "\n\nAfter.")
+    assert html.count("<table") == 1 and "<th>Driver</th>" in html and "</ul><h3>" in html
+    assert "<td class='num'>$50.4mn <a class='k-fn'" in html and "| Revenue" not in html
+    assert "---" not in html and html.endswith("<p>After.</p>")
+
+
+@pytest.mark.parametrize("name", ["readout", "prebrief", "research"])
+def test_each_writer_prompt_carries_the_owner_bar(name: str) -> None:
+    text = loop.skill(name)
+    assert "Include:" not in text and "# The owner's research bar" in text
+    assert "Operations before ratios" in text and "Do not write a table" in text

@@ -18,7 +18,7 @@ from kernel import acquire, artifacts, extract, facts, loop, market, thesis, val
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-PROMPT_VERSION = "kernel-research@2"  # 2: connect operating drivers to price/DCF gap
+PROMPT_VERSION = "kernel-research@3"  # 3: the owner's research bar, code-written drivers table; 2: operating drivers to price/DCF gap
 # (report kind, part, item) -> evidence key and the passages it keeps (first N of the item).
 SECTIONS = {
     ("sec_annual_report", "I", "1"): ("business", 10),
@@ -124,7 +124,7 @@ def write(
     key = artifacts.input_hash([json.dumps(bundle, sort_keys=True, default=str)])
     asked = prompt(bundle)
     priced = valuation.section(store, ticker, period_end, today)
-    body = valuation.with_line(writer(asked, ticker), priced)
+    body = loop.assembled(store, ticker, period_end, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -142,9 +142,8 @@ def write(
             status = "reused" if result.reused else "saved"
             return Memo(ticker, status, result.artifact_id, period_end)
         if attempt == 0:
-            body = valuation.with_line(
-                writer(loop.revision(body, result.failures, asked), ticker), priced
-            )
+            revised = writer(loop.revision(body, result.failures, asked), ticker)
+            body = loop.assembled(store, ticker, period_end, revised, priced)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]
     )

@@ -9,6 +9,11 @@ Write the memo an owner reads before deciding whether a company deserves a place
 book. Argument first; the evidence is collapsed behind cites. The evidence JSON is all you
 have; you cannot run commands or search the web.
 
+The writer prompt carries the owner's research bar in place of the next line; read that
+file before you write.
+
+Include: earnings-summary-investing/references/research-bar.md
+
 ## Evidence
 
 - `sections`: passages from the latest annual report (`business`, `risk_factors`,

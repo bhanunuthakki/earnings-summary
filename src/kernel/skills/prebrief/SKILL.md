@@ -9,6 +9,11 @@ Prepare the owner of a concentrated, long-horizon portfolio for one coming print
 this quarter must show, which numbers to check the moment it prints, what to listen for on
 the call, and where the thesis is most falsifiable. Lead with the argument.
 
+The writer prompt carries the owner's research bar in place of the next line; read that
+file before you write.
+
+Include: earnings-summary-investing/references/research-bar.md
+
 ## Evidence
 
 - `print`: the quarter the print reports (`period_end`), the expected print date (last

@@ -9,6 +9,11 @@ Answer three questions for the owner, in this order: what changed in the company
 quarter, whether it changes the investment case, and what evidence supports that. Lead
 with the argument. Keep evidence behind the claims it supports, not in a dump.
 
+The writer prompt carries the owner's research bar in place of the next line; read that
+file before you write.
+
+Include: earnings-summary-investing/references/research-bar.md
+
 ## Authority
 
 - Figures come only from `facts.get` or `calc.*` (`python -m kernel get` / `kernel calc`),

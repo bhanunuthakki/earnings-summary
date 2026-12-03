@@ -222,12 +222,34 @@ def _bold(text: str) -> str:
 
 
 def markdown(body: str, notes: Mapping[int, str] | None = None) -> str:
-    """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold.
+    """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold and
+    pipe tables (the code-written drivers table).
     ``notes`` puts HTML (anchored comments) after the element of that source line."""
     html: list[str] = []
     in_list = False
-    for index, line in enumerate(body.splitlines()):
+    grid: list[list[str]] = []  # a pipe table being read: its header, then its rows
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
         stripped = line.strip()
+        if stripped.startswith("|"):
+            if in_list:
+                html.append("</ul>")
+                in_list = False
+            cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+            if not all(set(cell) <= set("-: ") for cell in cells):  # not the rule under the head
+                grid.append(cells)
+            ends = index + 1 == len(lines) or not lines[index + 1].strip().startswith("|")
+            if ends and grid:
+                rows = [
+                    f"<tr><td>{_cites(row[0])}</td>"
+                    + "".join(f"<td class='num'>{_cites(cell)}</td>" for cell in row[1:])
+                    + "</tr>"
+                    for row in grid[1:]
+                ]
+                html.append(_table(grid[0], rows))
+                grid = []
+            html.append((notes or {}).get(index, ""))
+            continue
         if stripped.startswith("- ") and not in_list:
             html.append("<ul>")
             in_list = True
