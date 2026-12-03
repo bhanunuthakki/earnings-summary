@@ -480,7 +480,7 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     assert "## What is in the price" in seen_prompts[0]
     saved = store.artifact_by_id(memo.artifact_id)
     assert saved is not None
-    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@2"
+    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@3"
     assert "## Valuation" in str(saved["body_md"])
 
     # Prose-computed valuation spread (not a stored [s:] value) is refused by the gate.

@@ -23,7 +23,7 @@ from kernel import artifacts, ask, commitments, extract, loop, passages, thesis,
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@4"
+PROMPT_VERSION = "kernel-prebrief@5"  # 5: the owner's research bar, code-written drivers table
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
@@ -263,7 +263,7 @@ def write(
     asked = prompt(evidence)
     # code-written, priced on the latest stored day (a run ahead of the season is not priced ahead)
     priced = valuation.section(store, ticker, plan.last_period, min(as_of, dt.date.today()))
-    body = valuation.with_line(writer(asked, ticker), priced)
+    body = loop.assembled(store, ticker, plan.last_period, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -284,7 +284,7 @@ def write(
             )
         if attempt == 0:
             revised = writer(loop.revision(body, list(result.failures), asked), ticker)
-            body = valuation.with_line(revised, priced)
+            body = loop.assembled(store, ticker, plan.last_period, revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     detail = head | {"ticker": ticker, "input_sha256": key, "gate": gate, "failures": failures}

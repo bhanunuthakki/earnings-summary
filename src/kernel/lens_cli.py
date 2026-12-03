@@ -13,7 +13,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import drafts, lenses, llm, loop, modeleval, predictions, style, tenets
+from kernel import drafts, lenses, llm, loop, modeleval, ownerbar, predictions, style, tenets
 from kernel.store import KernelStore
 
 COMMANDS = ("lens", "respond", "predictions", "tenets", "drafts", "eval")
@@ -22,7 +22,7 @@ _LLM = {
     "predictions": {"judge"},
     "tenets": {"distill"},
     "drafts": {"parse"},
-    "eval": {"run", "style"},
+    "eval": {"run", "style", "grade"},
 }
 
 
@@ -81,11 +81,12 @@ def register(commands: Any) -> None:
     draft.add_argument("--text", help="falsifier: what would prove the decision wrong")
     draft.add_argument("--drop", action="store_true", help="falsifier: remove it")
     trial = commands.add_parser("eval", help="the model-eval procedure over frozen cases")
-    trial.add_argument("verb", choices=["capture", "run", "status", "style"])
+    trial.add_argument("verb", choices=["capture", "run", "status", "style", "grade"])
     trial.add_argument("--db", type=Path, required=True)
     trial.add_argument("--cases", type=Path, help="the case folder (outside the repository)")
     trial.add_argument("--purpose", action="append", choices=sorted(modeleval.KINDS))
     trial.add_argument("--per-purpose", type=int, default=3)
+    trial.add_argument("--ticker", help="grade: the issuer whose newest artifact is graded")
     trial.add_argument(
         "--ask-set",
         type=Path,
@@ -288,6 +289,19 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             out["grade"] = style.grade(store, lambda p: complete(p, args.judge, "BOOK").text)
             ok = ok and out["grade"]["status"] in {"graded", "no_attack"}
         return out, ok
+    if args.verb == "grade":
+        if (
+            not args.ticker
+            or len(args.purpose or []) != 1
+            or args.purpose[0] not in ownerbar.bar()["purposes"]
+        ):
+            raise ValueError("pass --ticker and one --purpose (readout, prebrief or research)")
+        complete = recorded(store, ownerbar.JOB)
+        ticker = str(args.ticker).upper()
+        graded = ownerbar.grade(
+            store, args.purpose[0], ticker, lambda p: complete(p, args.judge, ticker).text
+        )
+        return graded, graded["status"] == "graded"
     if args.cases is None:
         raise ValueError("pass --cases")
     purposes = args.purpose or sorted(modeleval.KINDS)
