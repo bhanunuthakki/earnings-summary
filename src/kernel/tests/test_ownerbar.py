@@ -88,13 +88,17 @@ def test_grade_reads_the_newest_artifact_and_stores_a_run(
     try:
         assert ownerbar.grade(store, "readout", "RBRK", lambda _: "")["status"] == "no_artifact"
         issuer_id = store.ensure_issuer("RBRK")
-        for body in ("OLD BODY", "NEW BODY"):
+        for period_end, body in (
+            ("2026-10-31", "OLD BODY"),
+            ("2026-10-31", "NEW BODY"),
+            ("2026-07-31", "BACKFILLED OLDER QUARTER"),
+        ):
             store.insert_one(
                 "artifacts",
                 {
                     "issuer_id": issuer_id,
                     "kind": modeleval.KINDS["readout"],
-                    "period_end": "2026-10-31",
+                    "period_end": period_end,
                     "body_md": body,
                     "citations_json": "[]",
                     "input_sha256": body,

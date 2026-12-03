@@ -71,7 +71,9 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = "kernel-loop-readout@8"  # 8: the owner's research bar, code-written drivers table; 7: a cite shares the figure's sentence
+PROMPT_VERSION = (
+    "kernel-loop-readout@9"  # 9: valuation in evidence, Guided column; 8: owner bar, drivers table
+)
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -119,7 +121,9 @@ def quarter_before(period_end: str, months: int) -> str:
     return (following - dt.timedelta(days=1)).isoformat()
 
 
-def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]:
+def evidence(
+    store: KernelStore, ticker: str, period_end: str, *, as_of: dt.date | None = None
+) -> dict[str, Any]:
     """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive.
     Facts and rule verdicts use the issuer's own quarter ends (``fact_end``)."""
     issuer_id = store.issuer_id(ticker)
@@ -244,6 +248,11 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     changes = sweep.for_period(store, issuer_id, period_end)
     if changes:  # absent rather than empty, as claims_due
         bundle["disclosure_changes"] = changes
+    priced = valuation.compute(store, ticker, as_of or dt.date.today())
+    if priced.rows:
+        bundle["valuation"] = {name: valuation.cited(row) for name, row in priced.rows.items()}
+    if priced.gaps:
+        bundle["valuation_gaps"] = priced.gaps
     return bundle
 
 
@@ -363,7 +372,9 @@ def write_readout(
     bundle = evidence(store, ticker, period_end)
     if not bundle["passages"]:
         return ReadoutResult(ticker, period_end, "no_source")
-    key = artifacts.input_hash([json.dumps(bundle, sort_keys=True, default=str)])
+    # Daily price ticks change valuation rows; exclude them so input_sha256 stays stable per quarter
+    stable = {k: v for k, v in bundle.items() if k not in {"valuation", "valuation_gaps"}}
+    key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     existing = store.artifact(

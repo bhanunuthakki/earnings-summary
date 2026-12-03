@@ -91,7 +91,7 @@ Include: earnings-summary-investing/references/research-bar.md
 - **What management said:** causes, guidance and claims, attributed. Mark a claim as
   management's claim. A product effect that management reports is not independent proof.
   When the evidence has `claims_due` (what management said earlier about this quarter),
-  state each with its cite, the reported figure's cite and the code outcome (`met`,
+  state each with its cite, the reported figure's cite and the outcome (`met`,
   `beat`, `missed`, below or above the guided range, or `cannot be judged`); do not re-judge it.
 - **What changed in what they say:** only when the evidence has `disclosure_changes`.
   They are ranked (`rank` 1 matters most). Pick the one to three that bear on the thesis
@@ -104,10 +104,10 @@ Include: earnings-summary-investing/references/research-bar.md
   bears on the thesis, leave this heading out entirely.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
   quarter values and exactly one verdict word: `met`, `on watch`, `broken` or `cannot be judged`
-  (with the reason). The gate refuses a sentence whose word differs from the code
+  (with the reason). The gate refuses a sentence whose word differs from that
   verdict. A rule judged on both bases gets one sentence for each: the reported figure
   with `[t:<rule_id>]` and the figure excluding the disclosed items with
-  `[t:<rule_id>@ex_items]`. Do not pick one basis. Then the case verdict code rolled up,
+  `[t:<rule_id>@ex_items]`. Do not pick one basis. Then the overall case verdict,
   with `[t:case]` (and `[t:case@ex_items]` when present): `intact`, `pressured` or `broken`,
   with the reason. That sentence names its one case word only: write "no rule failed or
   is on watch", never "nothing is broken" (the gate reads every verdict word). When the case reason lists soft rules not ported, the same sentence
@@ -135,5 +135,7 @@ Include: earnings-summary-investing/references/research-bar.md
 ## Evidence limits to state
 
 Say plainly when there is no dated consensus or saved pre-call bar (then no beat or miss
-claim) and when Q&A coverage is partial. Write nothing about valuation: code appends a
-dated Valuation section after the body.
+claim) and when Q&A coverage is partial. From the cited `valuation` rows (`[s:id]`; or
+state `valuation_gaps` when absent), state as `Inference:` what the current price assumes
+and test it against the operating trend; do not write a `## Valuation` heading or valuation
+table (code appends that section).

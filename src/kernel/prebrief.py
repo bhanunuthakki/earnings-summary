@@ -23,7 +23,9 @@ from kernel import artifacts, ask, commitments, extract, loop, passages, thesis,
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@5"  # 5: the owner's research bar, code-written drivers table
+PROMPT_VERSION = (
+    "kernel-prebrief@6"  # 6: Guided column, tighter voice rules; 5: owner bar, drivers table
+)
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
