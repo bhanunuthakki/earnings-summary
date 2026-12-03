@@ -158,9 +158,11 @@ def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
 def _cell_period(cell: Cell, row: Sequence[Cell]) -> tuple[int | None, str | None]:
     if cell.period_end is not None and (cell.months is not None or cell.change):
         return (cell.months or 3), cell.period_end
-    if cell.change:  # "% change" column: the row's latest quarter
-        ends = [c.period_end for c in row if c.months == 3 and c.period_end and not c.change]
-        return (3, max(ends)) if ends else (None, None)
+    if cell.change:  # "% change" column: the row's sole span, else its latest quarter
+        spans = {c.months for c in row if c.months and c.period_end and not c.change}
+        span = next(iter(spans)) if len(spans) == 1 else 3
+        ends = [c.period_end for c in row if c.months == span and c.period_end and not c.change]
+        return (span, max(ends)) if ends else (None, None)
     return None, None
 
 
@@ -446,7 +448,7 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
     }
     spans: dict[tuple[str, str, int], Any] = {}
     for row in rows:
-        if row["status"] != "admitted" or row["kind"] != "reported":
+        if row["status"] != "admitted" or row["kind"] != "reported" or row["unit"] == "percent":
             continue
         kind = str(row["period_type"])
         months = _SPAN.get(kind, 3 if kind.startswith("Q") else 0)

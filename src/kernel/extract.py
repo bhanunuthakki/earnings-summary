@@ -529,9 +529,7 @@ def transcript_rows(
 
 def _pages(content: bytes, *, drop_tables: bool = False) -> list[str]:
     if content[:5] == b"%PDF-":
-        from pypdf import PdfReader
-
-        return [page.extract_text() or "" for page in PdfReader(io.BytesIO(content)).pages]
+        return tables.pdf_pages(content)
     html = content.decode("utf-8", "replace")
     html = re.sub(r"(?is)<(script|style)\b.*?</\1>", " ", html)
     if drop_tables:  # a figure table becomes its own passage; layout tables stay as text

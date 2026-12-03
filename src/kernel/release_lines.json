@@ -4,8 +4,8 @@
   {"metric": "fin:revenue", "label": "(total )?(net )?(revenues?|net sales|sales)|total net sales|net revenues and financial income", "unit": "currency"},
   {"metric": "fin:gross_profit", "label": "(total )?gross profit", "unit": "currency"},
   {"metric": "fin:operating_income", "label": "(total )?(income|profit) from operations|operating (income|profit)( \\(loss\\))?|(income|loss) \\(loss\\) from operations|income \\(loss\\) from operations|operating profit \\(ebit\\)", "unit": "currency"},
-  {"metric": "fin:net_income", "label": "net income( \\(loss\\))?( for the period)?|net (income|profit) attributable to [a-z .,]+|net profit", "unit": "currency"},
-  {"metric": "fin:net_cash_from_operating", "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows from) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities", "unit": "currency"},
+  {"metric": "fin:net_income", "label": "net income( \\(loss\\))?( for the period)?|net (income|profit) attributable to [a-z .,]+|net profit|profit attributable to owners of (?:the )?parent|(?:profit(?:\\s*/\\s*\\(?loss\\)?|\\s+\\(loss\\))?|\\(?loss\\)?(?:\\s*/\\s*\\(?profit\\)?)?) for the (?:period|year)", "unit": "currency"},
+  {"metric": "fin:net_cash_from_operating", "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows? (?:\\(used in\\)\\s*/\\s*)?(?:generated )?from(?:\\s*/\\s*\\(used in\\))?) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities", "unit": "currency"},
   {"metric": "fin:total_stockholders_equity", "label": "total (?!liabilities)([a-z0-9.,&' -]+ )?(stockholders'|shareholders'|share ?holders') equity( \\(deficit\\))?|total equity( \\(deficit\\))?|total stockholders' deficit", "unit": "currency", "instant": true},
   {"metric": "fin:capital_expenditure", "label": "(less: )?(purchases|acquisitions?) of property(,)? (plant )?and equipment|additions to property and equipment|capital expenditures?( \\(pp&e\\))?", "unit": "currency", "negate": true}
  ],
@@ -20,6 +20,33 @@
   {"metric": "kpi:GOOGL:cloud_revenue", "label": "google cloud", "section": "^(revenues)?$", "unit": "currency", "name": "Google Cloud revenue"},
   {"metric": "kpi:GOOGL:cloud_operating_income", "label": "google cloud", "section": "operating income", "unit": "currency", "name": "Google Cloud operating income"},
   {"metric": "kpi:GOOGL:search_revenue", "label": "google search & other", "section": "^(revenues)?$", "unit": "currency", "name": "Google Search & other revenue"}
+ ],
+ "LVMUY": [
+  {"metric": "fin:revenue", "label": "revenue|total lvmh", "context": "Financial highlights|Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS"},
+  {"metric": "fin:operating_income", "label": "profit from recurring operations", "context": "Financial highlights", "unit": "currency", "basis": "IFRS recurring"},
+  {"metric": "fin:net_income", "label": "net profit(?:, group share| \\(group share\\))", "context": "Financial highlights", "unit": "currency", "basis": "IFRS"},
+  {"metric": "fin:total_stockholders_equity", "label": "equity", "context": "Financial highlights", "unit": "currency", "at_end": true, "basis": "IFRS"},
+  {"metric": "kpi:LVMUY:operating_free_cash_flow", "label": "operating free cash flow", "context": "Financial highlights", "unit": "currency", "basis": "IFRS APM", "name": "Operating free cash flow"},
+  {"metric": "kpi:LVMUY:net_financial_debt", "label": "net financial debt", "context": "Financial highlights", "unit": "currency", "at_end": true, "basis": "IFRS APM", "name": "Net financial debt"},
+  {"metric": "kpi:LVMUY:organic_revenue_growth", "label": "total lvmh", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Organic revenue growth"},
+  {"metric": "kpi:LVMUY:flg_revenue", "label": "fashion & leather goods", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Fashion & Leather Goods revenue"},
+  {"metric": "kpi:LVMUY:flg_organic_growth", "label": "fashion & leather goods", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Fashion & Leather Goods organic revenue growth"},
+  {"metric": "kpi:LVMUY:flg_operating_income", "label": "fashion & leather goods", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Fashion & Leather Goods profit from recurring operations"},
+  {"metric": "kpi:LVMUY:selective_retailing_revenue", "label": "selective retailing", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Selective Retailing revenue"},
+  {"metric": "kpi:LVMUY:selective_retailing_organic_growth", "label": "selective retailing", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Selective Retailing organic revenue growth"},
+  {"metric": "kpi:LVMUY:selective_retailing_operating_income", "label": "selective retailing", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Selective Retailing profit from recurring operations"},
+  {"metric": "kpi:LVMUY:watches_jewelry_revenue", "label": "watches & jewelry", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Watches & Jewelry revenue"},
+  {"metric": "kpi:LVMUY:watches_jewelry_organic_growth", "label": "watches & jewelry", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Watches & Jewelry organic revenue growth"},
+  {"metric": "kpi:LVMUY:watches_jewelry_operating_income", "label": "watches & jewelry", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Watches & Jewelry profit from recurring operations"},
+  {"metric": "kpi:LVMUY:perfumes_cosmetics_revenue", "label": "perfumes & cosmetics", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Perfumes & Cosmetics revenue"},
+  {"metric": "kpi:LVMUY:perfumes_cosmetics_organic_growth", "label": "perfumes & cosmetics", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Perfumes & Cosmetics organic revenue growth"},
+  {"metric": "kpi:LVMUY:perfumes_cosmetics_operating_income", "label": "perfumes & cosmetics", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Perfumes & Cosmetics profit from recurring operations"},
+  {"metric": "kpi:LVMUY:wines_spirits_revenue", "label": "wines & spirits", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Wines & Spirits revenue"},
+  {"metric": "kpi:LVMUY:wines_spirits_organic_growth", "label": "wines & spirits", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Wines & Spirits organic revenue growth"},
+  {"metric": "kpi:LVMUY:wines_spirits_operating_income", "label": "wines & spirits", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Wines & Spirits profit from recurring operations"}
+ ],
+ "LVMUY:prose": [
+  {"metric": "kpi:LVMUY:organic_revenue_growth", "pattern": "In the fourth quarter, organic revenue growth came to (?P<value>[+-]?\\d+(?:\\.\\d+)?)%", "unit": "percent", "basis": "organic", "name": "Organic revenue growth"}
  ],
  "META": [
   {"metric": "kpi:META:foa_revenue", "label": "family of apps", "section": "^revenue$", "unit": "currency", "name": "Family of Apps revenue"},
