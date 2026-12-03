@@ -18,7 +18,9 @@ from kernel import acquire, artifacts, extract, facts, loop, market, thesis, val
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-PROMPT_VERSION = "kernel-research@3"  # 3: the owner's research bar, code-written drivers table; 2: operating drivers to price/DCF gap
+PROMPT_VERSION = (
+    "kernel-research@4"  # 4: 5Y/8Q financials, call Q&A, 2500-word cap; 3: owner bar, drivers table
+)
 # (report kind, part, item) -> evidence key and the passages it keeps (first N of the item).
 SECTIONS = {
     ("sec_annual_report", "I", "1"): ("business", 10),
@@ -27,7 +29,7 @@ SECTIONS = {
     ("sec_quarterly_report", "I", "2"): ("quarter_mdna", 10),
     ("sec_quarterly_report", "II", "1A"): ("quarter_risk_factors", 4),
 }
-YEARS, QUARTERS = 3, 4
+YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 
 
@@ -103,6 +105,28 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     v = valuation.compute(store, ticker, today)
     out["valuation"] = {name: valuation.cited(row) for name, row in v.rows.items()}
     out["valuation_gaps"] = v.gaps
+    calls = sorted(
+        store.documents(issuer_id=issuer_id, kinds=["ir_transcript", "earnings_call_transcript"]),
+        key=lambda d: (str(d["period_end"] or ""), int(d["id"])),
+        reverse=True,
+    )
+    qa: list[dict[str, Any]] = []
+    for doc in calls[:2]:
+        turns = sorted(
+            (r for r in store.passages(document_id=int(doc["id"])) if r["speaker"]),
+            key=lambda r: int(r["id"]),
+        )
+        for row in turns[-CALL_TURNS:]:  # Q&A sits at the tail of an earnings call
+            qa.append(
+                {
+                    "cite": f"[p:{row['id']}]",
+                    "period_end": doc["period_end"],
+                    "speaker": row["speaker"],
+                    "text": row["text"],
+                }
+            )
+    if qa:
+        out["call_qa"] = qa
     return out
 
 

@@ -480,13 +480,78 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     assert "## What is in the price" in seen_prompts[0]
     saved = store.artifact_by_id(memo.artifact_id)
     assert saved is not None
-    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@3"
+    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@4"
     assert "## Valuation" in str(saved["body_md"])
 
     # Prose-computed valuation spread (not a stored [s:] value) is refused by the gate.
     bad, _ = artifacts.check(store, f"The forward multiple is 7.5x above peers {pe['cite']}.")
     assert [f.reason for f in bad] == ["figure_not_in_cited_source"]
 
-    # Readout evidence intentionally omits [s:] valuation rows (appended post-generation).
-    readout_bundle = loop.evidence(store, "ACME", "2025-12-31")
-    assert "valuation" not in readout_bundle
+    # Readout evidence carries [s:] valuation rows for price-implied inference, while its
+    # stable hash ignores valuation ticks so daily prices never trigger duplicate runs.
+    readout_bundle = loop.evidence(store, "ACME", "2025-12-31", as_of=day)
+    assert {"price", "eps", "forward_pe", "dcf", "dcf_gap"} <= set(readout_bundle["valuation"])
+    stable_before = {
+        k: v for k, v in readout_bundle.items() if k not in {"valuation", "valuation_gaps"}
+    }
+    store.add_series([series_row("price:ACME", 130.0, "2026-11-21", "price")])
+    later = loop.evidence(store, "ACME", "2025-12-31", as_of=dt.date(2026, 11, 21))
+    assert later["valuation"]["price"]["value"] == 130.0
+    stable_after = {k: v for k, v in later.items() if k not in {"valuation", "valuation_gaps"}}
+    assert stable_after == stable_before
+
+    # research.evidence widens to 5Y/8Q and includes newest 2 calls' Q&A turns in id order.
+    assert (research.YEARS, research.QUARTERS) == (5, 8)
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 97, "issuer_id": 1, "kind": "ir_transcript", "period_end": "2025-06-30"},
+            {"id": 99, "issuer_id": 1, "kind": "ir_transcript", "period_end": "2025-12-31"},
+            {"id": 98, "issuer_id": 1, "kind": "ir_transcript", "period_end": "2025-09-30"},
+        ],
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 970,
+                "document_id": 97,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CEO",
+                "text": "Older call that should be excluded.",
+            },
+            {
+                "id": 992,
+                "document_id": 99,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CFO",
+                "text": "Margins expanded on mix.",
+            },
+            {
+                "id": 990,
+                "document_id": 99,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CFO",
+                "text": "Retention held above target across hospital cohorts.",
+            },
+            {
+                "id": 980,
+                "document_id": 98,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CEO",
+                "text": "Pipeline conversion stayed steady.",
+            },
+        ],
+    )
+    store.commit()
+    with_qa = research.evidence(store, "ACME", day)
+    assert [row["cite"] for row in with_qa["call_qa"]] == ["[p:990]", "[p:992]", "[p:980]"]
+    assert [row["period_end"] for row in with_qa["call_qa"]] == [
+        "2025-12-31",
+        "2025-12-31",
+        "2025-09-30",
+    ]

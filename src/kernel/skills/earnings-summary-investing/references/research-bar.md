@@ -32,14 +32,17 @@ file says what to argue. `kernel eval grade` scores the result against the same 
 ## The drivers table
 
 Code appends a `## Drivers` table: five quarters of the core financial lines and of each
-thesis KPI, each value with its cite, and the thesis threshold. Do not write a table. Do not
-repeat the table row by row. Explain the trend that it shows. Arithmetic stays out of prose.
+thesis KPI, each value with its cite, forward management guidance when stored, and the
+thesis threshold. Do not write a table. Do not repeat the table row by row. Explain the
+trend that it shows. Arithmetic stays out of prose.
 
 ## Voice
 
 Write plain prose for one long-horizon investor. Do not use internal words: "the kernel",
-"the code", "bundle", "calculated fact" or a field name. Write "not reported" or "no stored
-value". Keep the verdict words exactly as the skill gives them.
+"the code", "code outcome", "code verdict", "stored claim", "stored free cash flow",
+"bundle", "calculated fact", "legacy bound", or any JSON/schema field name. Write "not
+reported" or "not disclosed". Keep the verdict words (`met`, `on watch`, `broken`,
+`cannot be judged`, `intact`, `pressured`) exactly as the skill gives them.
 
 ## By purpose
 

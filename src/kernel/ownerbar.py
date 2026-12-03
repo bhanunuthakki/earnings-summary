@@ -120,7 +120,8 @@ def grade(
     saved = store.artifacts_for(issuer_id, spec["kind"]) if issuer_id is not None else []
     if not saved:
         return {"status": "no_artifact", "reason": f"no saved {spec['kind']} for {ticker}"}
-    row = store.artifact_by_id(int(saved[-1]["id"]))
+    newest = max(saved, key=lambda r: (str(r["period_end"] or ""), int(r["id"])))
+    row = store.artifact_by_id(int(newest["id"]))
     assert row is not None
     period, made = str(row["period_end"])[:10], dt.date.fromisoformat(str(row["created_at"])[:10])
     task = modeleval.case_prompt(store, purpose, ticker, period, made)

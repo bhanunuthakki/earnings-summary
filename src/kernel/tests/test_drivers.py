@@ -127,6 +127,111 @@ def test_reader_shows_the_table_as_a_table(store: KernelStore) -> None:
     assert "---" not in html and html.endswith("<p>After.</p>")
 
 
+def test_guided_column_shows_forward_management_claims_and_passes_gate(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 10,
+                "document_id": 1,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CFO",
+                "text": "For Q4 we expect revenue of $52.0 million to $54.0 million.",
+            }
+        ],
+    )
+    store.ensure_metrics(
+        [
+            {"key": "claim:fin:revenue", "family": "kpi", "label": "guidance: fin:revenue"},
+            {
+                "key": "claim:calc:revenue_yoy",
+                "family": "kpi",
+                "label": "guidance: calc:revenue_yoy",
+            },
+            {"key": "claim:kpi:g", "family": "kpi", "label": "guidance: kpi:g"},
+        ]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": "claim:fin:revenue",
+                "period_end": "2026-12-31",
+                "dims_json": '{"made": "2026-09-30", "span": "quarter"}',
+                "value": 52.0e6,
+                "text_value": '{"comparator": "range", "high": 54000000.0, "low": 52000000.0, "span": "quarter"}',
+                "unit": "USD",
+                "kind": "management_claim",
+                "document_id": 1,
+                "passage_id": 10,
+                "extractor": "kernel.commitments",
+                "captured_at": "2026-11-01T00:00:00+00:00",
+                "status": "admitted",
+            },
+            {
+                # Farther forward target from the same call: nearest target (2026-12-31) must win.
+                "issuer_id": 1,
+                "metric_key": "claim:fin:revenue",
+                "period_end": "2027-03-31",
+                "dims_json": '{"made": "2026-09-30", "span": "quarter"}',
+                "value": 60.0e6,
+                "text_value": '{"comparator": "range", "high": 62000000.0, "low": 60000000.0, "span": "quarter"}',
+                "unit": "USD",
+                "kind": "management_claim",
+                "document_id": 1,
+                "passage_id": 10,
+                "extractor": "kernel.commitments",
+                "captured_at": "2026-11-01T00:00:00+00:00",
+                "status": "admitted",
+            },
+            {
+                "issuer_id": 1,
+                "metric_key": "claim:calc:revenue_yoy",
+                "period_end": "2026-12-31",
+                "dims_json": '{"made": "2026-09-30", "span": "quarter"}',
+                "value": 21.0,
+                "text_value": '{"comparator": "eq", "high": null, "low": 21.0, "span": "quarter"}',
+                "unit": "percent",
+                "kind": "management_claim",
+                "document_id": 1,
+                "passage_id": 10,
+                "extractor": "kernel.commitments",
+                "captured_at": "2026-11-01T00:00:00+00:00",
+                "status": "admitted",
+            },
+            {
+                # A range claim lacking passage_id must never fall back to rendering low as a point.
+                "issuer_id": 1,
+                "metric_key": "claim:kpi:g",
+                "period_end": "2026-12-31",
+                "dims_json": '{"made": "2026-09-30", "span": "quarter"}',
+                "value": 15.0,
+                "text_value": '{"comparator": "range", "high": 17.0, "low": 15.0, "span": "quarter"}',
+                "unit": "percent",
+                "kind": "management_claim",
+                "document_id": 1,
+                "passage_id": None,
+                "extractor": "kernel.commitments",
+                "captured_at": "2026-11-01T00:00:00+00:00",
+                "status": "admitted",
+            },
+        ],
+    )
+    store.commit()
+    table = drivers.section(store, "ACME", ENDS)
+    assert "| Driver | " + " | ".join(ENDS) + " | Guided | Thesis line |" in table
+    assert "2026-12-31: $52.0mn-$54.0mn [p:10]" in table
+    assert "2027-03-31" not in table
+    assert "2026-12-31: 21.0% [f:" in table
+    assert "15.0%" not in table
+    assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
+
+
 @pytest.mark.parametrize("name", ["readout", "prebrief", "research"])
 def test_each_writer_prompt_carries_the_owner_bar(name: str) -> None:
     text = loop.skill(name)
