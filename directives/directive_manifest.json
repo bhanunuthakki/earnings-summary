@@ -28,13 +28,6 @@
         "holdings_json_schema.md"
       ]
     },
-    "design_language.md": {
-      "class": "canonical",
-      "summary": "Visual design system contract and design-skill routing.",
-      "authority_domains": [
-        "visual_design"
-      ]
-    },
     "etf_data.md": {
       "class": "canonical",
       "summary": "ETF data-source and persistence contract.",
@@ -61,13 +54,6 @@
       "summary": "Micro-thesis holdings schema contract.",
       "authority_domains": [
         "holdings_schema"
-      ]
-    },
-    "interaction_contract.md": {
-      "class": "canonical",
-      "summary": "Current interaction behavior boundary.",
-      "authority_domains": [
-        "interaction_behavior"
       ]
     },
     "llm_calls.md": {

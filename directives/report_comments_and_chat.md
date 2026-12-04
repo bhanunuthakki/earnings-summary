@@ -25,5 +25,4 @@ passes the same gate checks (`artifacts.check`); a refused answer gets one revis
 are shown instead of the text. The `PORTFOLIO` scope may use the owner's current tenets as
 soft priors, never cited as facts.
 
-`interaction_contract.md` owns shared doorway and overlay laws. UI composition follows
-`design_language.md` and `src/kernel/skills/counterread-design/SKILL.md`.
+The page and its controls are in `src/kernel/reader.py` and `src/kernel/reader_style.py`.

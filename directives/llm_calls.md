@@ -21,19 +21,6 @@ record, and fails in a way the caller can tell apart from a valid empty result.
 Model IDs and prices are executable facts in `llm.py`. This directive never qualifies a
 model by reputation or copies those values.
 
-## Call contract
-
-New calls must:
-
-1. go through `kernel.llm.complete` (or `kernel.llm.gemini` inside the eval only);
-2. name a stable purpose and write the outcome with `kernel.llm.record`;
-3. define typed inputs and outputs, including valid empty and failure states; and
-4. handle `LLMError` (its `reason` is a short class name: `quota`, `auth`, `timeout`,
-   `bad_output` and so on) without manufacturing a successful empty value.
-
-Direct provider clients outside `llm.py` are not allowed. Call sites do not add ad hoc
-retries, model IDs, fallback chains or open-ended response parsing.
-
 ## Financial narrative grounding
 
 This contract applies to all application LLM financial narratives: readouts, pre-earnings
@@ -84,23 +71,12 @@ metric, denomination, period, scope or actual/forecast status; a conflicting val
 stale or restated fact; an unsupported comparison; and absent evidence described as a
 negative finding.
 
-## Transport and fallback
+## Transport and spend
 
-- The membership CLI is the only automatic transport. The child process gets no provider
-  keys: `ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN` and the other provider variables are
-  dropped, so an ambient key cannot switch a call to metered billing.
-- Metered fallback (`CLAUDE_API_KEY`) runs only when the caller passes
-  `allow_api_key=True` for one run with the owner's yes, and only after the subscription
-  reports quota exhaustion. A missing key fails as `quota_no_api_key`.
-- `gemini` is metered and serves the monthly model eval's candidate only, under a per-run
-  spend cap. Setup is in `gemini_backend.md`.
-- Setup, authorization, budget and parse failures never become a successful fallback.
-
-## Call records
-
-Every attempt writes one `runs` row (job `llm_call`) with purpose, ticker, model,
-transport, latency, tokens and cost when known, outcome or reason code, and the prompt's
-sha256. The prompt and output text never appear in the record or in error messages.
+`src/kernel/llm.py` owns transport, fallback and the call record; `src/kernel/tests/test_llm.py`
+proves them. Two decisions stay with the owner: metered fallback (`allow_api_key=True`) needs
+the owner's yes for that one run, and each metered `gemini` eval run needs a spend cap the
+owner approved (`gemini_backend.md`).
 
 ## Change workflow
 

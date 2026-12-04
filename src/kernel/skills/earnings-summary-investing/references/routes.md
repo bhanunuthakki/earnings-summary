@@ -15,7 +15,7 @@ copy under `.tmp/`. A database path is not production authority.
 | Live host and database reads | `python -m kernel.host <action>` |
 | Live host writes | `directives/agent_host_operations.md`; global machine operations |
 | Kernel schema and the only SQL writer | `src/kernel/schema.sql`; `src/kernel/store.py` |
-| Document/fact lineage | `AGENTS.md` financial-data contract; `DEFINITIONS.md`; `src/kernel/facts.py` |
+| Document/fact lineage | `AGENTS.md` financial-data contract; `src/kernel/facts.py` |
 | Thesis schema and approved thresholds | `directives/holdings_json_schema.md`; `micro_thesis/holdings/<TICKER>.json`; rule mapping `src/kernel/thesis_rules.json` |
 | On-demand kernel jobs | [kernel operate](../../operate/SKILL.md) |
 | Readout, brief and memo prompts | [readout](../../readout/SKILL.md); [prebrief](../../prebrief/SKILL.md); [research](../../research/SKILL.md) |
