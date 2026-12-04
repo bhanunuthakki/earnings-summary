@@ -17,7 +17,7 @@ dev = [
     "detect-secrets==1.5.0",
     "ruff>=0.5",
     "pyright==1.1.414",
-    # scripts/check_investing_skill.py reads skill metadata.
+    # No import remains after the skill-map checker was deleted; drop at the next lock refresh.
     "pyyaml>=6",
     # Test-only spreadsheet engine: recalculates the exported DCF workbook
     # (src/kernel/tests/test_dcf_recalc.py). Never imported by the app.
@@ -57,7 +57,6 @@ include = [
     ".github/scripts",
     "execution",
     "instruction_tests",
-    "scripts",
     "src",
 ]
 exclude = ["venv", ".tmp", ".cache", "data", "transcripts", "ir_documents"]

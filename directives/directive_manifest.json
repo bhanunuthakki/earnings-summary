@@ -70,20 +70,6 @@
         "llm_calls.md"
       ]
     },
-    "micro_thesis_runbook.md": {
-      "class": "runbook",
-      "summary": "Micro-thesis review output procedure.",
-      "governed_by": [
-        "holdings_json_schema.md"
-      ]
-    },
-    "micro_thesis_skill.md": {
-      "class": "runbook",
-      "summary": "Micro-thesis task routing and workflow.",
-      "governed_by": [
-        "holdings_json_schema.md"
-      ]
-    },
     "model_eval_loop.md": {
       "class": "canonical",
       "summary": "LLM quality evidence, cheapest-at-parity eligibility and model qualification.",
