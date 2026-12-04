@@ -68,28 +68,9 @@ apply. Source retirement and actual canonical data deletion are separate states.
 
 `execution/validate_folder_contract.py` enforces this contract.
 
-## Ownership and lifecycle
+## Data preservation
 
-| Root | Authority and lifecycle |
-|---|---|
-| `src/` | The kernel (`src/kernel/`): schema, store, typed tools, skills, reader, schedules and evals. |
-| `execution/` | Repository gate scripts (directive manifest, folder contract, public tree). No ad-hoc scripts. |
-| `directives/` | Canonical contracts, runbooks, drafts, and history classified by `directive_manifest.json`. |
-| `instruction_tests/` | Standalone instruction, hook and gate-script tests; never imports kernel test fixtures or opens the app DB. |
-| `data/` | Durable source caches and host-owned application state. A checkout holds no database (the validator rejects `data/portfolio.db`). Preserve legitimate source caches unless a specific recovery or deletion workflow authorizes mutation. |
-| `.tmp/` | Resumable intermediates, checkpoints, and disposable task state. Safe to clear only when no active run or recovery path depends on it. |
-| `.cache/` | Optional reproducible cache with an explicit TTL or invalidation rule. |
-| `output/` | Generated deliverables (DCF workbooks and research notes). Reproducible unless a directive says otherwise. |
-| `_inbox/` | Optional user drop zone. Successful intake moves content into a canonical source store. |
-| `ir_documents/` | Optional durable issuer-document store, organized by ticker and period/event. |
-| `transcripts/` | Optional raw/processed transcript source store. |
-| `scratch/` | Registered compatibility exception for still-referenced one-offs and historical plans. New durable product logic is prohibited here. |
-| `outputs/` | Registered artifact-tool output. It is not the application `output/` destination and must not be read by product code. |
-
-## Rules
-
-1. Intermediates and debug artifacts go under `.tmp/`, not a new root.
-2. Product deliverables go under `output/` or a directive-declared external destination.
-3. Raw evidence moves only through a typed intake path; do not silently delete it after derivation.
-4. Root-level scripts and memos are prohibited. Use `execution/`, `scripts/`, `docs/`, or a registered historical location.
-5. A path's lifecycle comes from this contract and the owning directive, not from whether it is currently gitignored or absent.
+- Raw evidence moves only through a typed intake path; do not silently delete it after derivation.
+- Preserve source caches under `data/`, `ir_documents/` and `transcripts/` unless a specific
+  recovery or deletion workflow authorizes mutation. `.tmp/` is safe to clear only when no
+  active run or recovery path depends on it.

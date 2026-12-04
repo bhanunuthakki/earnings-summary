@@ -21,14 +21,6 @@ record, and fails in a way the caller can tell apart from a valid empty result.
 Model IDs and prices are executable facts in `llm.py`. This directive never qualifies a
 model by reputation or copies those values.
 
-## Call contract
-
-A new call names a stable purpose, defines typed inputs and outputs including valid empty and
-failure states, and handles `LLMError` (its `reason` is a short class name such as `quota`,
-`auth`, `timeout` or `bad_output`) without manufacturing a successful empty value. Call sites
-do not add ad hoc retries, model IDs, fallback chains or open-ended response parsing. The rule
-check keeps provider clients inside `llm.py`.
-
 ## Financial narrative grounding
 
 This contract applies to all application LLM financial narratives: readouts, pre-earnings

@@ -17,12 +17,11 @@ New capability goes into `src/kernel/` or into a skill over kernel tools. Growth
 not machinery. Typed kernel modules own business logic; an agent sequences kernel verbs and does
 not redo a transformation in its own reasoning.
 
-## Skills are prompts
+## Skills
 
 `src/kernel/skills/<name>/SKILL.md` is the kernel's live writer prompt wherever the code calls
-`loop.skill("<name>")`. An edit to one of those files is a material prompt change: follow
-`directives/llm_calls.md` (Change workflow). For company research, earnings briefs, thesis
-checks, valuation and portfolio research, start from
+`loop.skill("<name>")`; changing one is a prompt change under `directives/llm_calls.md`. For
+company research, earnings briefs, thesis checks, valuation and portfolio research, start from
 [earnings-summary-investing](src/kernel/skills/earnings-summary-investing/SKILL.md); do not load
 the generic Public Equity Investing plugin unless the owner asks for it.
 
@@ -69,14 +68,11 @@ before release.
 
 ## Authority
 
-- `directives/directive_manifest.json` classifies every directive. Only `canonical` entries own active policy; a `runbook` supplies task mechanics within its named owners; `draft` and `history` entries do not govern current behavior. `DEFINITIONS.md` holds domain terms and owner-facing verbs.
-- One process owns each mutable database write set, cursor, checkpoint, or output artifact.
-  Resume an exact checkpoint when safe. Schema, auth, and validation failures fail closed.
+- `directives/directive_manifest.json` classifies every directive. Only `canonical` entries own active policy; a `runbook` supplies task mechanics within its named owners; `draft` and `history` entries do not govern current behavior.
 - The global fleet policy and usage index own ordinary membership-provider order and its
   environment variables. `MODEL` in `src/kernel/llm.py` is the model pin; the owner changes it
   (`directives/model_eval_loop.md`). Explicit Judge selection and independence remain separate
-  at the authorities registered in the fleet usage index. Session delegation and review follow
-  the global contract.
+  at the authorities registered in the fleet usage index.
 - The membership pool is shared with interactive sessions. Before scheduling an LLM job or
   launching a material agent burst, read `directives/llm_quota_scheduling.md`.
 - Pass keys through environment variables or the app's external env file, never CLI arguments.
@@ -84,13 +80,8 @@ before release.
 ## Interface
 
 - Profile: dense-desktop
-- Skill: [counterread-design](src/kernel/skills/counterread-design/SKILL.md)
-- Contract: directives/design_language.md
 - Executable authority: src/kernel/reader_style.py (palette and controls), src/kernel/reader.py (pages)
-- Render: `python -m kernel serve --db <scratch db> --since <YYYY-MM-DD>` (loopback port 7431), then exercise the affected primary task at desktop and narrow widths
-
-Load the design skill for any task that changes rendered HTML, CSS, panels, or report layouts.
-Verify material frontend changes in a browser and name any unverified state.
+- Render: `python -m kernel serve --db <scratch db> --since <YYYY-MM-DD>` (loopback port 7431)
 
 ## Checks
 

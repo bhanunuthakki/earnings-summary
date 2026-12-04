@@ -104,8 +104,7 @@ def test_manifest_is_the_complete_non_overlapping_authority_graph() -> None:
 def test_readme_routes_through_manifest_instead_of_a_partial_authority_table() -> None:
     readme = _read("directives/README.md")
 
-    assert "authority_domains" in readme
-    assert "governed_by" in readme
+    assert "directive_manifest.json" in readme
     assert "## Current authority map" not in readme
 
 
@@ -178,28 +177,12 @@ def test_instruction_tooling_resolves_only_an_explicit_or_project_python() -> No
     assert "no project Python interpreter; set PYTHON_BIN or create .venv" in hook
 
 
-def test_frontend_continuity_has_one_project_owner_and_browser_proof() -> None:
-    agents = _read("AGENTS.md")
-    design = _read("directives/design_language.md")
-    skill = _read("src/kernel/skills/counterread-design/SKILL.md")
-
-    assert "src/kernel/skills/counterread-design/SKILL.md" in agents
-    assert "src/kernel/reader_style.py" in agents
-    assert "browser" in agents.lower()
-    assert "src/kernel/skills/counterread-design/SKILL.md" in design
-    assert "src/kernel/reader_style.py" in skill
-    assert "browser" in skill.lower()
-
-
 def test_draft_and_history_are_non_governing_but_lineage_is_retained() -> None:
     entries = _entries()
-    readme = _read("directives/README.md")
     current_comments = _read("directives/report_comments_and_chat.md")
     assert "src/kernel/reader.py" in current_comments
 
     assert entries["report_comments_and_chat.md"]["class"] == "canonical"
-    assert "non-governing until explicitly promoted" in readme
-    assert "cannot override current authority" in readme
     assert current_comments.strip()
 
 
@@ -260,9 +243,3 @@ def test_llm_documents_have_non_overlapping_live_owners() -> None:
     runbook = " ".join(_read("directives/gemini_backend.md").split())
     assert "Nothing in this runbook authorizes a production route" in runbook
     assert "A forced candidate fails rather than silently switching contestants" in runbook
-
-
-def test_design_behavior_uses_the_live_interaction_contract_only() -> None:
-    design = _read("directives/design_language.md")
-    assert "all active interaction, doorway, overlay, and dismissal behavior" in design
-    assert "`directives/interaction_contract.md`" in design

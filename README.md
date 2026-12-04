@@ -35,8 +35,8 @@ python -m kernel serve --db .tmp/scratch.db --since 2025-01-01
 ```
 
 Run the checks with `make check-fast` (or `make test` for the kernel suite). See
-[AGENTS.md](AGENTS.md) for the project rules, [directives/](directives/README.md)
-for the contracts, and [DEFINITIONS.md](DEFINITIONS.md) for domain vocabulary.
+[AGENTS.md](AGENTS.md) for the project rules and [directives/](directives/README.md)
+for the contracts.
 
 ## Public boundary
 
