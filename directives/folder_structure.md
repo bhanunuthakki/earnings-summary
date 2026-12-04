@@ -60,14 +60,13 @@ apply. Source retirement and actual canonical data deletion are separate states.
     "cache",
     "tmp_tests",
     "transcripts_in"
-  ]
+  ],
+  "forbidden_paths": ["data/portfolio.db"]
 }
 ```
 <!-- folder-contract:end -->
 
-`execution/validate_folder_contract.py` fails when a required root is absent, an
-unregistered tracked root appears, or a forbidden root exists. It ignores ordinary
-tool/runtime directories such as `.git`, `.venv`, and caches.
+`execution/validate_folder_contract.py` enforces this contract.
 
 ## Ownership and lifecycle
 
@@ -77,7 +76,7 @@ tool/runtime directories such as `.git`, `.venv`, and caches.
 | `execution/` | Repository gate scripts (directive manifest, folder contract, public tree). No ad-hoc scripts. |
 | `directives/` | Canonical contracts, runbooks, drafts, and history classified by `directive_manifest.json`. |
 | `instruction_tests/` | Standalone instruction, hook and gate-script tests; never imports kernel test fixtures or opens the app DB. |
-| `data/` | Durable source caches and host-owned application state. The production database location is resolved from approved Windows runtime configuration, not inferred from this checkout. In particular, a Mac checkout-local `data/portfolio.db` is an invalid artifact, not a replica or fallback; explicitly named disposable test databases and approved snapshot restores have separate authority. Preserve legitimate source caches unless a specific recovery or deletion workflow authorizes mutation. |
+| `data/` | Durable source caches and host-owned application state. A checkout holds no database (the validator rejects `data/portfolio.db`). Preserve legitimate source caches unless a specific recovery or deletion workflow authorizes mutation. |
 | `.tmp/` | Resumable intermediates, checkpoints, and disposable task state. Safe to clear only when no active run or recovery path depends on it. |
 | `.cache/` | Optional reproducible cache with an explicit TTL or invalidation rule. |
 | `output/` | Generated deliverables (DCF workbooks and research notes). Reproducible unless a directive says otherwise. |
@@ -92,7 +91,5 @@ tool/runtime directories such as `.git`, `.venv`, and caches.
 1. Intermediates and debug artifacts go under `.tmp/`, not a new root.
 2. Product deliverables go under `output/` or a directive-declared external destination.
 3. Raw evidence moves only through a typed intake path; do not silently delete it after derivation.
-4. New top-level directories require updating this contract and its validator evidence in the same change.
-5. Root-level scripts and memos are prohibited. Use `execution/`, `scripts/`, `docs/`, or a registered historical location.
-6. A path's lifecycle comes from this contract and the owning directive, not from whether it is currently gitignored or absent.
-7. On Mac, application and test commands must use an explicit temporary, restored-snapshot, or approved read-only database path. They must never create or infer live state from checkout-local `data/portfolio.db`.
+4. Root-level scripts and memos are prohibited. Use `execution/`, `scripts/`, `docs/`, or a registered historical location.
+5. A path's lifecycle comes from this contract and the owning directive, not from whether it is currently gitignored or absent.

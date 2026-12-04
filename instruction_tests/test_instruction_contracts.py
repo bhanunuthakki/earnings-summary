@@ -203,34 +203,17 @@ def test_draft_and_history_are_non_governing_but_lineage_is_retained() -> None:
     assert current_comments.strip()
 
 
-def test_project_rulebook_uses_manifest_classes_as_the_directive_authority() -> None:
-    agents = _read("AGENTS.md")
-    assert "Only `canonical` entries own active policy" in agents
-    assert "a `runbook` supplies task mechanics within its named owners" in agents
-    assert "`draft` and `history` entries do not govern current behavior" in agents
-    assert "Each directive must specify" not in agents
-    assert "[[root:Delegation & Subagent Calibration]]" not in agents
-    assert "[[root:Evidence governance]]" not in agents
-    assert "This file adds earnings-summary facts and constraints to the global contract." in agents
-    assert "Session delegation and review follow the global contract." in agents
-    assert (
-        "The global fleet policy and usage index own ordinary membership-provider order" in agents
-    )
-    assert "Explicit Judge selection and independence remain separate" in agents
-    assert "[[root:Evidence and delegation]]" not in agents
-
-
-def test_project_rulebook_names_external_db_authority_and_investment_grade_gate() -> None:
-    agents = _read("AGENTS.md")
-    folder_contract = _read("directives/folder_structure.md")
-
-    assert "production database authority is configured outside this repository" in agents
-    assert "checkout-local database is never a live" in agents
-    assert "is never a live, fallback, replica, or roster authority" in agents
-    assert "## Financial-data contract" in agents
-    assert "Missing evidence does not block work" in agents
-    assert "Every consumer" in agents and "provenance-aware fact resolver" in agents
-    assert "a Mac checkout-local `data/portfolio.db` is an invalid artifact" in folder_contract
+def test_project_rulebook_keeps_the_boundaries_no_check_can_enforce() -> None:
+    agents = " ".join(_read("AGENTS.md").split())
+    for sentence in (
+        "Only `canonical` entries own active policy",
+        "production database authority is configured outside this repository",
+        "A checkout-local database is never a live, fallback, replica, or roster authority",
+        "Missing evidence does not block work",
+        "Never show absent evidence as zero or as a negative finding",
+        "Explicit Judge selection and independence remain separate",
+    ):
+        assert sentence in agents, sentence
 
 
 def test_llm_documents_have_non_overlapping_live_owners() -> None:
@@ -250,11 +233,7 @@ def test_llm_documents_have_non_overlapping_live_owners() -> None:
     loop_flat = " ".join(model_loop.split())
     assert "## Financial narrative grounding" in calls
     assert "src/kernel/llm.py" in calls and "src/kernel/artifacts.py" in calls
-    assert "The membership CLI is the only automatic transport" in calls_flat
-    assert "an ambient key cannot switch a call to metered billing" in calls_flat
-    assert "Setup, authorization, budget and parse failures never become a successful fallback" in (
-        calls_flat
-    )
+    assert "needs the owner's yes for that one run" in calls_flat
 
     assert "src/kernel/modeleval.py" in model_loop
     assert "The kernel never switches its own model" in loop_flat

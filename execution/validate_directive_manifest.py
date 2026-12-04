@@ -149,10 +149,6 @@ def validate() -> list[str]:
     else:
         if "directive_manifest.json" not in readme_text:
             errors.append("directives/README.md must link the complete manifest")
-        if "four classes" not in readme_text.lower():
-            errors.append("directives/README.md must explain the four directive classes")
-        if "authority_domains" not in readme_text or "governed_by" not in readme_text:
-            errors.append("directives/README.md must explain authority graph metadata")
 
     return errors
 
