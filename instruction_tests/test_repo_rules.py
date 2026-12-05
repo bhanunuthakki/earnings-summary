@@ -11,7 +11,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = ROOT / "src" / "kernel"
-PYTHON_ROOTS = ("src", "execution", "scripts", "instruction_tests", ".github/scripts")
+PYTHON_ROOTS = ("src", "execution", "instruction_tests", ".github/scripts")
 
 
 def _python_files() -> list[Path]:

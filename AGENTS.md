@@ -21,9 +21,10 @@ not redo a transformation in its own reasoning.
 
 `src/kernel/skills/<name>/SKILL.md` is the kernel's live writer prompt wherever the code calls
 `loop.skill("<name>")`; changing one is a prompt change under `directives/llm_calls.md`. For
-company research, earnings briefs, thesis checks, valuation and portfolio research, start from
-[earnings-summary-investing](src/kernel/skills/earnings-summary-investing/SKILL.md); do not load
-the generic Public Equity Investing plugin unless the owner asks for it.
+company research, earnings briefs, thesis checks, valuation and portfolio research, do not load
+the generic Public Equity Investing plugin unless the owner asks for it. On-demand kernel jobs
+follow [operate](src/kernel/skills/operate/SKILL.md); 13F and congressional disclosure scans
+follow [ownership-disclosure-scan](src/kernel/skills/ownership-disclosure-scan/SKILL.md).
 
 ## Production and test boundary
 
