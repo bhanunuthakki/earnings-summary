@@ -199,13 +199,28 @@ def _table(headers: Sequence[str], rows: Sequence[str]) -> str:
     )
 
 
+def _reader_path(link: str) -> bool:
+    """A path on this reader: one leading slash and no character a browser strips or reads as one."""
+    return link.startswith("/") and link[1:2] not in ("/", "\\") and not any(c < " " for c in link)
+
+
+def _anchor(target: object, inner: str, attrs: str = "") -> str:
+    """``inner`` linked to ``target`` when that is a reader path, a page anchor or a web address;
+    bare ``inner`` otherwise, so a stored or supplied ``javascript:`` target is never a link."""
+    link = str(target or "")
+    web = link.startswith(("https://", "http://", "#")) and not any(c < " " for c in link)
+    if not (web or _reader_path(link)):
+        return inner
+    return f"<a{' ' + attrs if attrs else ''} href='{escape(link)}'>{inner}</a>"
+
+
 def _cites(text: str) -> str:
     """Escape ``text`` and turn each cite token into a link to its source."""
 
     def link(match: re.Match[str]) -> str:
         kind, ref = match.group(1), match.group(2)
         href = f"#t-{ref}" if kind == "t" else f"/s/{kind}{ref}"
-        return f"<a class='k-fn' href='{escape(href)}'>{kind}{escape(ref)}</a>"
+        return _anchor(href, f"{kind}{escape(ref)}", "class='k-fn'")
 
     out: list[str] = []
     last = 0
@@ -613,10 +628,7 @@ def review_page(store: KernelStore) -> str:
     found = review.questions(store)
     rows: list[str] = []
     for q in found:
-        link = str(q.get("link") or "")
-        title = escape(str(q["title"]))
-        if (link.startswith("/") and not link.startswith("//")) or link.startswith("https://"):
-            title = f"<a href='{escape(link)}'>{title}</a>"
+        title = _anchor(q.get("link"), escape(str(q["title"])))
         said = (
             f"<p><span class='k-pill k-pill-ok'>answered</span> {escape(str(q['answer']))}</p>"
             if q["answer"] is not None
@@ -872,7 +884,7 @@ def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
 def _source_link(url: str) -> str:
     """A web source links out; a local file's locator (``file:<name>#sha256=``) is text."""
     if url.startswith(("https://", "http://")):
-        return f"<a href='{escape(url)}' rel='noreferrer'>{escape(url)}</a>"
+        return _anchor(url, escape(url), "rel='noreferrer'")
     return f"<span class='mono wrap'>{escape(url or '—')}</span>"
 
 
@@ -1676,7 +1688,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
     Google Sheet, rebuild after a print and the assumption pass (both shown for review)."""
     base = f"/dcf/{quote(ticker)}"
     download = (
-        f"<a class='k-btn k-btn-quiet k-btn-sm' href='{base}/workbook' download>"
+        f"<a class='k-btn k-btn-quiet k-btn-sm' href='/dcf/{quote(ticker)}/workbook' download>"
         "Download workbook</a>"
     )
     if engine == "legacy_value":
@@ -1691,9 +1703,9 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
     )
     sheet = dcf_sheets.sheet_id(store, ticker)
     if sheet:
-        url = f"https://docs.google.com/spreadsheets/d/{quote(sheet)}/edit"
         sheets = (
-            f"<a class='k-btn k-btn-quiet k-btn-sm' href='{escape(url)}' target='_blank' "
+            "<a class='k-btn k-btn-quiet k-btn-sm' "
+            f"href='https://docs.google.com/spreadsheets/d/{quote(sheet)}/edit' target='_blank' "
             "rel='noopener noreferrer'>Open the Sheet</a>"
             f"<form class='inline' method='post' action='{base}/pull'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
@@ -2589,7 +2601,7 @@ def make_handler(
                 self._send(HTTPStatus.BAD_REQUEST, b"unreadable form", "text/plain")
                 return
             back = form.get("next", "/")
-            if not back.startswith("/") or back.startswith("//"):
+            if not _reader_path(back):
                 back = "/"
             path = urlsplit(self.path).path.strip("/").split("/")
             store = KernelStore.open(db)
@@ -2745,7 +2757,7 @@ def make_handler(
                 page = _page(
                     "Refused",
                     _mast("Not done", "Refused")
-                    + f"<p>{escape(str(refused))}</p><p><a href='{escape(back)}'>Back</a></p>",
+                    + f"<p>{escape(str(refused))}</p><p>{_anchor(back, 'Back')}</p>",
                 )
                 self._send(HTTPStatus.BAD_REQUEST, page.encode(), "text/html; charset=utf-8")
                 return

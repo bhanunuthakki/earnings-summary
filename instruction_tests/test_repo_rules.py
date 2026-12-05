@@ -6,6 +6,7 @@ Standard library and repository text only: no kernel fixtures and no database.
 
 from __future__ import annotations
 
+import ast
 import re
 from pathlib import Path
 
@@ -87,4 +88,28 @@ def test_every_scheduled_task_has_a_row_in_the_quota_registry() -> None:
     assert tasks == rows, (
         "Add or remove the job's row in the window registry of "
         f"directives/llm_quota_scheduling.md in the same change: {sorted(tasks ^ rows)}"
+    )
+
+
+def test_a_link_target_held_in_a_variable_goes_through_the_reader_anchor() -> None:
+    variable_target = re.compile(r"""href=['"]\{""")
+    offenders: list[str] = []
+    for path in _kernel_modules():
+        text = path.read_text(encoding="utf-8")
+        helper = range(0)
+        for node in ast.walk(ast.parse(text)):
+            if isinstance(node, ast.FunctionDef) and (path.name, node.name) == (
+                "reader.py",
+                "_anchor",
+            ):
+                helper = range(node.lineno, (node.end_lineno or node.lineno) + 1)
+        offenders += [
+            f"{path.name}:{number}"
+            for number, line in enumerate(text.splitlines(), 1)
+            if variable_target.search(line) and number not in helper
+        ]
+    assert offenders == [], (
+        "Build the link with kernel.reader._anchor(target, inner_html, attrs), which drops a "
+        "target that is not a reader path, a page anchor or a web address; or write the fixed "
+        f"prefix in the href itself (href='/c/{{quote(ticker)}}'): {offenders}"
     )
