@@ -714,12 +714,16 @@ class KernelStore:
         return str(row["at"]) if row and row["at"] else None
 
     def thesis_checks(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
-        """The latest verdict per rule for one quarter."""
-        return self.conn.execute(
+        """The latest verdict per rule for one quarter. A case line counts only when a rule
+        was judged: rows stored before ``thesis.rollup`` refused such a case stay unread."""
+        rows = self.conn.execute(
             "SELECT * FROM thesis_checks WHERE id IN (SELECT MAX(id) FROM thesis_checks "
             "WHERE issuer_id = ? AND period_end = ? GROUP BY line_key) ORDER BY line_key",
             (issuer_id, period_end),
         ).fetchall()
+        rules = [row for row in rows if not str(row["line_key"]).startswith("case")]
+        unjudged = bool(rules) and all(row["status"] == "cannot_judge" for row in rules)
+        return rules if unjudged else rows
 
     # ---------------------------------------------------------------- journal
 
@@ -853,14 +857,21 @@ class KernelStore:
         return conversation_id
 
     def thesis_periods(self, issuer_id: int) -> list[str]:
-        """Quarters with a code verdict, newest first."""
-        return [
+        """Quarters with a judged verdict, newest first. A quarter where every rule is
+        ``cannot_judge`` (not reported yet, or no figure stored) is absent evidence: it must
+        not replace the last judged quarter in the reader."""
+        ends = [
             str(row[0])
             for row in self.conn.execute(
                 "SELECT DISTINCT period_end FROM thesis_checks WHERE issuer_id = ? "
                 "AND period_end IS NOT NULL ORDER BY period_end DESC",
                 (issuer_id,),
             )
+        ]
+        return [
+            end
+            for end in ends
+            if any(row["status"] != "cannot_judge" for row in self.thesis_checks(issuer_id, end))
         ]
 
     def alert_exists(self, issuer_id: int, kind: str, key: str) -> bool:
