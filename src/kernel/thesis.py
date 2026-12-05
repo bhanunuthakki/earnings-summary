@@ -275,6 +275,7 @@ def _leaf_names(expression: dict[str, Any]) -> str:
 STATUSES = ("met", "watch", "broken", "cannot_judge")
 CASE = "case"  # the holding-level rollup line in thesis_checks: intact, pressured or broken
 UNPORTED_NOTE = "soft rules not ported"
+UNJUDGED_NOTE = "break rules not judged"
 _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lt": lambda value, threshold: value < threshold,
     "gt": lambda value, threshold: value > threshold,
@@ -768,7 +769,8 @@ def check(
     *,
     write: bool = True,
 ) -> list[Verdict]:
-    """``thesis.check``: a code verdict for every rule, stored in ``thesis_checks``."""
+    """``thesis.check``: a code verdict for every rule, stored in ``thesis_checks``. A quarter
+    in which no rule can be judged gets its rule verdicts and no case line."""
     owner = owner or get(ticker)
     issuer_id = store.issuer_id(ticker)
     if owner is None or issuer_id is None:
@@ -799,8 +801,12 @@ def check(
 def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str) -> list[Verdict]:
     """The holding's case per basis, as legacy ``_rollup_with_soft``: a broken break rule
     breaks it; a rule on watch, or a soft rule the data cannot judge, presses it; otherwise
-    it is intact. A soft rule the kernel has not ported is named, not counted."""
+    it is intact. A soft rule the kernel has not ported is named, not counted. A break rule
+    the data cannot judge ranks as OK and is named in the reason. A quarter in which no rule
+    was judged has no case: absent evidence is not a finding."""
     reported = {v.rule_id: v for v in verdicts if v.rule_id in rules}
+    if reported and all(v.status == "cannot_judge" for v in reported.values()):
+        return []
     excluded = {
         v.rule_id.removesuffix(EX_ITEMS_BASIS): v
         for v in verdicts
@@ -820,6 +826,11 @@ def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str)
         status = "broken" if broken else "pressured" if pressing else "intact"
         named = broken or pressing
         reason = f"{status}: {', '.join(named)}" if named else "intact: nothing broken or on watch"
+        unjudged = [
+            rid for rid, v in chosen.items() if v.status == "cannot_judge" and not rules[rid].soft
+        ]
+        if unjudged:
+            reason += f"; {UNJUDGED_NOTE}: {', '.join(unjudged)}"
         soft_unported = [rid for rid in unported if rules[rid].soft]
         if soft_unported:
             reason += f"; {UNPORTED_NOTE}: {', '.join(soft_unported)}"

@@ -811,6 +811,12 @@ def _command(argv: list[str] | None) -> int:
         owner = thesis.get(args.ticker, args.root)
         verdicts = thesis.check(store, args.ticker, args.period, owner)
         store.close()
+        if verdicts and not any(v.rule_id.startswith(thesis.CASE) for v in verdicts):
+            print(
+                f"kernel: no rule could be judged for {args.ticker} at {args.period}; "
+                "no case verdict",
+                file=sys.stderr,
+            )
         print(json.dumps([{"cite": f"[t:{v.rule_id}]", **asdict(v)} for v in verdicts], indent=2))
         return 0 if owner is not None else 1
 
