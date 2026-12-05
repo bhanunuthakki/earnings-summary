@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, thesis
+from kernel import artifacts, calc, reader, thesis
 from kernel.store import KernelStore
 
 _QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
@@ -329,8 +329,10 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     (case,) = thesis.rollup(rules, [fired, held], "2026-09-30")
     assert case.status == "pressured"
     assert case.reason == "pressured: soft_level; soft rules not ported: soft_ratio"
-    (case,) = thesis.rollup(owner.rules, [held, bad], "2026-09-30")  # legacy: UNRESOLVED is WARN
+    # legacy: UNRESOLVED is WARN, in a quarter where at least one rule was judged
+    (case,) = thesis.rollup(owner.rules, [early, held, bad], "2026-09-30")
     assert case.reason == "pressured: soft_compound; soft rules not ported: soft_ratio"
+    assert thesis.rollup(owner.rules, [held, bad], "2026-09-30") == []  # nothing judged: no case
 
 
 def test_case_rollup_follows_legacy_precedence() -> None:
@@ -350,6 +352,51 @@ def test_case_rollup_follows_legacy_precedence() -> None:
     assert case(("a", "met"), ("b", "watch")) == "pressured"
     assert case(("a", "met"), ("b", "cannot_judge")) == "intact"  # hard UNRESOLVED ranks as OK
     assert case(("a", "met"), ("s", "cannot_judge")) == "pressured"  # soft UNRESOLVED is WARN
+
+
+def test_a_case_names_the_break_rules_it_could_not_judge() -> None:
+    rules = {"a": _rule(), "b": replace(_rule(), rule_id="b")}
+
+    def reason(*statuses: tuple[str, str]) -> str:
+        made = [
+            thesis.Verdict(r, st, "x", "2026-09-30", None, None, None, "t") for r, st in statuses
+        ]
+        return thesis.rollup(rules, made, "2026-09-30")[0].reason
+
+    assert reason(("a", "met"), ("b", "met")) == "intact: nothing broken or on watch"
+    assert reason(("a", "met"), ("b", "cannot_judge")) == (
+        "intact: nothing broken or on watch; break rules not judged: b"
+    )
+    assert reason(("a", "broken"), ("b", "cannot_judge")) == (
+        "broken: a; break rules not judged: b"
+    )
+
+
+def test_a_quarter_no_rule_can_judge_has_no_case_and_stays_out_of_the_reader(
+    store: KernelStore,
+) -> None:
+    """Absent evidence is not a finding: an unreported quarter must not replace the real case."""
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
+    _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
+    judged = thesis.check(store, "ACME", "2026-09-30", owner)
+    assert [(v.rule_id, v.status) for v in judged] == [("r", "broken"), ("case", "broken")]
+    unreported = thesis.check(store, "ACME", "2026-12-31", owner)
+    assert [(v.rule_id, v.status) for v in unreported] == [("r", "cannot_judge")]
+    made = [replace(v, rule_id=r) for v in unreported for r in ("a", "b")]
+    assert thesis.rollup({"a": _rule(), "b": _rule()}, made, "2026-12-31") == []
+    # the rule verdict is stored (the gate holds a readout to it); the quarter is not listed
+    stored = {row["line_key"]: row["status"] for row in store.thesis_checks(1, "2026-12-31")}
+    assert stored == {"r": "cannot_judge"}
+    assert store.thesis_periods(1) == ["2026-09-30"]  # the reader still shows the real case
+    assert reader._changes(store, 1) == ("broken", [])  # pyright: ignore[reportPrivateUsage]
+    # a false case stored before this rule (six production quarters, 2026-12-05) is not read
+    false_case = thesis.Verdict(
+        "case", "intact", "intact: nothing broken or on watch", "2026-12-31", None, None, None, "x"
+    )
+    assert thesis.record(store, 1, [false_case], "sha") == 1
+    assert [row["line_key"] for row in store.thesis_checks(1, "2026-12-31")] == ["r"]
+    assert store.thesis_periods(1) == ["2026-09-30"]
+    assert artifacts.stored_verdicts(store, 1, "2026-12-31", owner)[0] == {"r": "cannot_judge"}
 
 
 def test_gate_requires_the_case_and_skips_conditional_sentences(store: KernelStore) -> None:
