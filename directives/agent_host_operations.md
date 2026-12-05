@@ -23,12 +23,14 @@ that file is missing or the route fails, report it; do not guess a host.
 - A Mac browser must open the exact private HTTPS origin printed by live `tailscale serve status`
   on Windows. Mac `127.0.0.1:7421`, a remembered Windows computer name, a raw Tailnet IP, or the
   DNS name from `tailscale status` is not a substitute.
-- Expose only the reader through Tailscale Serve. Keep both backends loopback-only; do not expose
-  port 8000 separately and never use Funnel.
-- After a Windows or Tailscale rename, run the Serve reset and reapply flow in
-  `docs/tailscale_access.md`, set `EARNINGS_SUMMARY_PRIVATE_BASE_URL` to the exact new HTTPS
-  origin, restart `es-dashboard`, then prove Windows-local reader and tracker health and a
-  Mac-to-Windows page load.
+- Expose only the reader through Tailscale Serve (`tailscale serve --bg http://127.0.0.1:7421`).
+  Keep both backends loopback-only; do not expose port 8000 separately and never use Funnel. The
+  reader has no login: any device the Tailnet policy lets reach the Serve origin can read and
+  change the workspace, so scope access with Tailscale ACLs or grants.
+- After a Windows or Tailscale rename, reset and reapply Serve (`tailscale serve reset`, then
+  `tailscale serve --bg 7421`, then `tailscale serve status`), set
+  `EARNINGS_SUMMARY_PRIVATE_BASE_URL` to the exact new HTTPS origin, restart `es-dashboard`, then
+  prove Windows-local reader and tracker health and a Mac-to-Windows page load.
 - A CRD or browser tab that is auto-reconnecting, including one stuck on Connecting, still owns
   the GUI session. Before handoff, close or navigate it away, verify that it does not reconnect,
   and explicitly transfer the database, scheduler, service, and browser resources that remain in
