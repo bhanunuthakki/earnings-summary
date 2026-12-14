@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 from openpyxl import load_workbook
 
-from kernel import dcf, dcf_assume, dcf_sheets, drafts, journal, lenses, llm, reader, risk, tenets
+from kernel import dcf, dcf_assume, dcf_sheets, llm, reader
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_k7 import seedable
@@ -286,28 +286,6 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
         assert _call(base + "/dcf/ACME/assume", b"x=1", base)[0] == 400
 
 
-def test_the_journal_form_records_a_sizing_intent_and_rows_carry_their_anchor_id(
-    db: Path, tmp_path: Path
-) -> None:
-    with _serve(db, tmp_path) as base:
-        page = _page(base + "/j")
-        assert "name='target_weight_pct'" in page and "name='conviction'" in page
-        form = b"kind=intent&ticker=acme&target_weight_pct=6&conviction=&body=Room+to+add&next=/j"
-        assert _call(base + "/j", form, base)[0] == 303
-        assert _call(base + "/j", b"kind=intent&ticker=ACME&target_weight_pct=7", base)[0] == 303
-        assert _call(base + "/j", b"kind=intent&ticker=ACME&conviction=9", base)[0] == 400
-        assert _call(base + "/j", b"kind=observation&ticker=ACME&body=", base)[0] == 400
-        page = _page(base + "/j")
-    store = KernelStore.open(db)
-    try:
-        rows = [r for r in store.journal() if r["kind"] == "intent"]
-        assert [r["status"] for r in rows] == ["open", "superseded"]  # newest first
-        assert risk.targets(store) == {"ACME": 7.0}
-        assert all(f"<tr id='j{r['id']}'>" in page for r in rows)  # /j#j<id> lands on the row
-    finally:
-        store.close()
-
-
 @pytest.mark.parametrize("engine", ["platform_fcfe", "bank_excess_return"])
 def test_rebuild_is_offered_for_every_engine_and_names_what_it_did_not_refresh(
     db: Path, tmp_path: Path, engine: str
@@ -363,102 +341,6 @@ def test_ask_follow_up_continues_the_same_conversation(db: Path, tmp_path: Path)
         assert len(asked) == 2
 
 
-def _waiting(store: KernelStore, body: str, **fields: Any) -> int:
-    return journal.add(
-        store, body=body, kind="decision", ticker="ACME", author="agent",
-        detail={"draft": drafts.WAITING, **fields},
-    )  # fmt: skip
-
-
-def test_new_decision_drafts_confirm_correct_and_dismiss_from_today(
-    db: Path, tmp_path: Path
-) -> None:
-    store = KernelStore.open(db)
-    first = _waiting(store, "Note buy", ticker="ACME", action="buy", amount_usd=150.0)
-    note = _waiting(store, "Thinking of trimming", ticker="ACME", action="sell", source="note")
-    stale = _waiting(store, "Musing on a sale", ticker="ACME", action="sell")
-    legacy = store.insert_one(
-        "journal",
-        {"kind": "decision", "body": "Old legacy draft", "created_at": "2026-10-01",
-         "status": "open", "author": "agent", "legacy_ref": "decision_drafts:1",
-         "detail_json": json.dumps({"draft": drafts.WAITING, "action": "buy"})},
-    )  # fmt: skip
-    store.commit()
-    store.close()
-    with _serve(db, tmp_path) as base:
-        today = _page(base + "/")
-        assert "Decision drafts (4)" in today and "$150" in today
-        assert "Old legacy draft" in today  # a carried draft waits on Today like any other
-        assert "Press Dismiss again to confirm" in today
-        assert _call(f"{base}/draft/{first}/confirm", b"next=/", base)[0] == 303
-        fix = b"ticker=acme&action=trim&amount_usd=%24200&amount_pct=&rationale=Too+big"
-        assert _call(f"{base}/draft/{note}/correct", fix, base)[0] == 303
-        assert _call(f"{base}/draft/{stale}/correct", b"amount_usd=lots", base)[0] == 400
-        assert _call(f"{base}/draft/{stale}/dismiss", b"next=/", base)[0] == 303
-        assert _call(f"{base}/draft/{legacy}/dismiss", b"next=/", base)[0] == 303
-        assert "Decision drafts (0)" in _page(base + "/")
-    store = KernelStore.open(db)
-    made = {
-        r["body"]: json.loads(r["detail_json"])
-        for r in store.journal()
-        if r["author"] == "owner" and r["kind"] == "decision"
-    }
-    assert made["buy ACME ($150)"]["size_usd"] == 150.0
-    assert made["trim ACME ($200): Too big"]["recommendation_kind"] == "trim"
-    states = {
-        int(r["id"]): (r["status"], json.loads(r["detail_json"])["draft"])
-        for r in store.journal()
-        if r["author"] == "agent"
-    }
-    assert states[first] == ("superseded", "confirmed")
-    assert states[note] == ("superseded", "corrected")
-    assert states[stale] == ("archived", "dismissed") == states[legacy]
-    store.close()
-
-
-def test_red_team_responses_and_tenets_from_the_journal(db: Path, tmp_path: Path) -> None:
-    store = KernelStore.open(db)
-    attack = {"lens": "red_team", "title": "Churn", "attack": "Renewals slip", "severity": "high",
-              "question": "Is churn rising?", "proposed_change": "Track renewals"}  # fmt: skip
-    one, two = lenses.record_items(
-        store, "ACME", [attack, attack | {"question": "Q2?"}], None, "2026-11"
-    )
-    old = tenets.add(store, "Let winners run", "tenet:winners")
-    idea = tenets.add(
-        store, "Trim at 8%", "tenet:winners", state="proposed", author="agent", sources=[one]
-    )
-    spare = tenets.add(store, "Buy dips", None, state="proposed", author="agent", sources=[one])
-    store.close()
-    with _serve(db, tmp_path) as base:
-        page = _page(base + "/j")
-        assert "Refute" in page and "Accept" in page and "Defer" in page
-        assert "red team · high · Churn" in page and "Attack: Renewals slip" in page
-        assert "Proposed: approve to adopt" in page and "Let winners run" in page
-        assert _call(f"{base}/rt/{one}", b"action=defer&next=/j", base)[0] == 303
-        assert "deferred once" in _page(base + "/j")
-        assert _call(f"{base}/rt/{one}", b"action=defer", base)[0] == 400
-        assert _call(f"{base}/rt/{one}", b"action=refute&note=", base)[0] == 400
-        assert _call(f"{base}/rt/{one}", b"action=refute&note=Renewals+held", base)[0] == 303
-        assert _call(f"{base}/rt/{two}", b"action=accept", base)[0] == 303
-        assert _call(f"{base}/tenet/{idea}/approve", b"next=/j", base)[0] == 303
-        assert _call(f"{base}/tenet/{spare}/reject", b"next=/j", base)[0] == 303
-        assert _call(f"{base}/tenet/{idea}/revert", b"next=/j", base)[0] == 303
-        assert _call(f"{base}/tenet", b"body=Size+by+conviction&scope=", base)[0] == 303
-        assert _call(f"{base}/tenet/{idea}/bogus", b"x=1", base)[0] == 400
-    store = KernelStore.open(db)
-    rows = {int(r["id"]): r for r in store.journal()}
-    assert json.loads(rows[one]["detail_json"])["response_note"] == "Renewals held"
-    assert rows[two]["status"] == "resolved"
-    assert any(r["kind"] == "intent" and r["ref_id"] == two for r in rows.values())
-    assert (rows[old]["status"], rows[idea]["status"], rows[spare]["status"]) == (
-        "open",
-        "superseded",
-        "archived",
-    )
-    assert [str(r["body"]) for r in tenets.rows(store)] == ["Let winners run", "Size by conviction"]
-    store.close()
-
-
 def test_private_origin_is_exactly_the_configured_one() -> None:
     assert reader.private_origin("https://Host.Example.ts.net/") == "https://host.example.ts.net"
     assert reader.private_origin("https://host.example.ts.net:8443") == (
@@ -475,14 +357,14 @@ def test_writes_accept_the_private_origin_and_nothing_wider(
 ) -> None:
     monkeypatch.setenv(reader.PRIVATE_ORIGIN_ENV, "https://host.example.ts.net")
     with _serve(db, tmp_path) as base:
-        note = b"body=From+the+phone&kind=observation"
-        assert _call(base + "/j", note, "https://host.example.ts.net")[0] == 303
-        assert _call(base + "/j", note, "https://other.example.ts.net")[0] == 403
-        assert _call(base + "/j", note, "http://host.example.ts.net")[0] == 403
-        assert _call(base + "/j", note, base)[0] == 303
+        note = b"list=watchlist&ticker=ACME&next=/"
+        assert _call(base + "/l/add", note, "https://host.example.ts.net")[0] == 303
+        assert _call(base + "/l/add", note, "https://other.example.ts.net")[0] == 403
+        assert _call(base + "/l/add", note, "http://host.example.ts.net")[0] == 403
+        assert _call(base + "/l/add", note, base)[0] == 303
     monkeypatch.delenv(reader.PRIVATE_ORIGIN_ENV)
     with _serve(db, tmp_path) as base:
-        assert _call(base + "/j", note, "https://host.example.ts.net")[0] == 403
+        assert _call(base + "/l/add", note, "https://host.example.ts.net")[0] == 403
 
 
 def test_healthz_reports_the_schema_and_whether_the_database_opens(

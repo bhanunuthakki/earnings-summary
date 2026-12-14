@@ -24,7 +24,8 @@ not redo a transformation in its own reasoning.
 company research, earnings briefs, thesis checks, valuation and portfolio research, do not load
 the generic Public Equity Investing plugin unless the owner asks for it. On-demand kernel jobs
 follow [operate](src/kernel/skills/operate/SKILL.md); 13F and congressional disclosure scans
-follow [ownership-disclosure-scan](src/kernel/skills/ownership-disclosure-scan/SKILL.md).
+follow [ownership-disclosure-scan](src/kernel/skills/ownership-disclosure-scan/SKILL.md);
+investment decisions and process coaching follow [process](src/kernel/skills/process/SKILL.md).
 
 ## Production and test boundary
 

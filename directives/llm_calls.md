@@ -24,7 +24,7 @@ model by reputation or copies those values.
 ## Financial narrative grounding
 
 This contract applies to all application LLM financial narratives: readouts, pre-earnings
-briefs, research notes, lenses, Ask answers, red-team reviews and decision drafts. It also
+briefs, research notes, lenses, Ask answers and red-team reviews. It also
 applies when an agent assembles a standardized report without calling the application's
 LLM. No service, model, transport, cache or template may lower this boundary silently.
 
