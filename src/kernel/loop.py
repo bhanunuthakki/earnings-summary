@@ -12,12 +12,8 @@ One run, for every portfolio issuer:
    Once a local day each (``daily``): ``risk.sync`` (closes, macro series, ETF P/E; legacy
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
-   ``export_book_cma.py``), ``drafts.sync`` (decisions for unexplained tracker
-   fills, kept at once; then stale note drafts expire; legacy morning stage 0c2), ``executions.sync``
-   (each open decision linked to the tracker trades that followed it; legacy stage 0c2 and
-   ``reconcile-recorded-trades``), ``predictions.judge`` (due predictions; one grade call
-   each outside the protected windows), ``lifecycle.sync`` (position entries and exits;
-   legacy stage 0c), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
+   ``export_book_cma.py``), ``decisions.sync`` (unmatched material tracker fills recorded
+   for explanation; no LLM), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
    stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
    newer section parser would split them differently) and ``guards.record`` (thesis guards
@@ -724,16 +720,15 @@ def daily(
     now: Callable[[], dt.datetime],
     tracker: str | None,
     risk_source: market.Source | None,
-    grade_writer: Callable[[str], str] | None,
+    grade_writer: Callable[[str], str] | None = None,
     cma_out: Path | None = None,
     root: Path = thesis.DEFAULT_ROOT,
 ) -> dict[str, Any]:
-    """The duties legacy ran on daily timers, once per local date each. A duty is done when it
-    finishes with what it needs; a failure, an unreachable tracker, or a grade pass with no
-    model (``--no-llm``, or inside a protected window, when only figure predictions are judged
-    in code) leaves it to the next pass. Each pass that runs one is a ``daily_duties`` run."""
-    from kernel import drafts, executions, lifecycle, predictions, risk, scale  # build on loop
+    """Daily duties run once per local date each. A failure or unreachable tracker leaves the
+    duty for the next pass. Each pass that runs one is a ``daily_duties`` run."""
+    from kernel import decisions, risk, scale  # build on loop
 
+    del grade_writer  # kept in signature for caller compatibility; no daily LLM grading
     today = now().date()
     done = done_today(store, today)
     results: dict[str, Any] = {}
@@ -769,16 +764,8 @@ def daily(
         os.replace(partial, cma_out)
         return {"written": cma_out.name}, True
 
-    def drafted() -> tuple[Any, bool]:
-        got = drafts.sync(store, tracker, today)
-        return got, got["status"] == "ok"
-
-    def linked() -> tuple[Any, bool]:
-        got = executions.sync(store, tracker, today)
-        return got, got["status"] == "ok"
-
-    def positioned() -> tuple[Any, bool]:
-        got = lifecycle.sync(store, tracker, today, root=root)
+    def synced_decisions() -> tuple[Any, bool]:
+        got = decisions.sync(store, tracker, today)
         return got, got["status"] == "ok"
 
     def fitted() -> tuple[Any, bool]:  # legacy stage 0f: after risk.sync's closes
@@ -787,12 +774,6 @@ def daily(
 
     def scanned() -> tuple[Any, bool]:  # legacy stage 3: scale errors marked suspect
         return scale.scan(store, covered(store, root)), True
-
-    def graded() -> tuple[Any, bool]:
-        writer = None if protected(now()) else grade_writer
-        got = predictions.judge(store, today, writer)
-        waiting = any(r.get("reason") == "needs an LLM grade" for r in got)
-        return got, writer is not None or not waiting
 
     def sectioned() -> tuple[Any, bool]:
         since = quarter_before(today.isoformat(), 24)
@@ -804,14 +785,8 @@ def daily(
         attempt("risk", priced)
     if "book_cma" not in done and cma_out is not None:
         attempt("book_cma", exported)
-    if "drafts" not in done and tracker is not None:
-        attempt("drafts", drafted)
-    if "executions" not in done and tracker is not None:
-        attempt("executions", linked)
-    if "predictions" not in done:
-        attempt("predictions", graded)
-    if "positions" not in done and tracker is not None:
-        attempt("positions", positioned)
+    if "decisions" not in done and tracker is not None:
+        attempt("decisions", synced_decisions)
     if "fit" not in done:
         attempt("fit", fitted)
     if "scale" not in done:

@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import datetime as dt
+import json
+import re
 import sqlite3
 from collections.abc import Generator, Iterable, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from kernel.issuers import kernel_ticker
 
@@ -76,6 +78,9 @@ MIGRATIONS: dict[int, str] = {
         ALTER TABLE series ADD COLUMN dividend REAL;
         ALTER TABLE series ADD COLUMN adj_close REAL;
     """,
+    # v7: typed append-only `decisions` table; migrate and merge real historical decisions and
+    # open target-weight intents out of `journal`, purging noise rows.
+    7: "\n".join(_schema_statements("decisions")),
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 # A filing split again by a newer section parser keeps its earlier ``filing_section``
@@ -135,6 +140,8 @@ def migrate(path: Path) -> list[int]:
         for number in pending:
             for statement in _statements(MIGRATIONS[number]):
                 conn.execute(statement)
+            if number == 7:
+                _migrate_v7(conn)
             conn.execute(f"PRAGMA user_version = {number}")
         conn.commit()
     except BaseException:
@@ -751,6 +758,70 @@ class KernelStore:
             f"UPDATE journal SET {assignments} WHERE id = ?", (*fields.values(), journal_id)
         )
 
+    # -------------------------------------------------------------- decisions
+
+    def decisions(
+        self,
+        *,
+        issuer_id: int | None = None,
+        status: str | None = None,
+        statuses: Sequence[str] = (),
+        ids: Sequence[int] = (),
+    ) -> list[sqlite3.Row]:
+        """Decisions with their ticker, newest first."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if issuer_id is not None:
+            clauses.append("d.issuer_id = ?")
+            params.append(issuer_id)
+        if status is not None:
+            clauses.append("d.status = ?")
+            params.append(status)
+        if statuses:
+            marks = ",".join("?" * len(statuses))
+            clauses.append(f"d.status IN ({marks})")
+            params.extend(statuses)
+        if ids:
+            marks = ",".join("?" * len(ids))
+            clauses.append(f"d.id IN ({marks})")
+            params.extend(ids)
+        where = f"WHERE {' AND '.join(clauses)} " if clauses else ""
+        return self.conn.execute(
+            "SELECT d.*, i.ticker FROM decisions d LEFT JOIN issuers i ON i.id = d.issuer_id "
+            + where
+            + "ORDER BY d.decided_on DESC, d.id DESC",
+            params,
+        ).fetchall()
+
+    def decision_by_fill_group(self, fill_group: str) -> sqlite3.Row | None:
+        return self.conn.execute(
+            "SELECT d.*, i.ticker FROM decisions d LEFT JOIN issuers i ON i.id = d.issuer_id "
+            "WHERE d.fill_group = ?",
+            (fill_group,),
+        ).fetchone()
+
+    def update_decision(self, decision_id: int, fields: Mapping[str, Any]) -> None:
+        allowed = {
+            "notes",
+            "target_weight_pct",
+            "size_usd",
+            "fill_group",
+            "status",
+            "clarity_score",
+            "clarity_json",
+            "graded_at",
+            "review_outcome",
+            "review_note",
+            "reviewed_at",
+        }
+        unknown = set(fields) - allowed
+        if unknown:
+            raise ValueError(f"decision fields cannot change: {sorted(unknown)}")
+        assignments = ", ".join(f"{name} = ?" for name in fields)
+        self.conn.execute(
+            f"UPDATE decisions SET {assignments} WHERE id = ?", (*fields.values(), decision_id)
+        )
+
     def conversations(self, *, scope: str | None = None) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT c.*, (SELECT body FROM messages m WHERE m.conversation_id = c.id "
@@ -1047,3 +1118,392 @@ class KernelStore:
 
     def close(self) -> None:
         self.conn.close()
+
+
+# --- Schema v7 migration: journal -> typed decisions + governance purge -----------------------
+
+_V7_CASH = frozenset({"FDRXX", "SGOV", "SPAXX", "VMFXX", "CASH"})
+_V7_PASSIVE = frozenset(
+    {"VOO", "VTI", "SPY", "RSP", "QNDX", "AVDE", "AVUV", "QQQ", "VUG", "VTV", "IWM", "MTUM"}
+)
+_V7_OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
+_V7_BARE_FILL_RE = re.compile(
+    r"^(buy|sell|add|trim|initiate|hold|pass)\s+[a-z0-9._-]+(\s*\(\$?-?[0-9,]+(?:\.[0-9]+)?\))?$"
+)
+
+
+def _v7_json(raw: object) -> dict[str, Any]:
+    if not raw or not isinstance(raw, str):
+        return {}
+    try:
+        loaded: object = json.loads(raw)
+    except ValueError:
+        return {}
+    return cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+
+
+def _v7_boilerplate(body: str) -> bool:
+    low = body.strip().lower()
+    if not low:
+        return True
+    if low.startswith(
+        ("auto-reconciled from tracker fills", "seed:decision:", "exec:", "tracker-detected ")
+    ):
+        return True
+    return bool(_V7_BARE_FILL_RE.fullmatch(low))
+
+
+def _v7_falsifier(val: object) -> str | None:
+    if not val:
+        return None
+    text = str(val).strip()
+    if not text or text.lower().startswith(("n/a", "diagnostic test")):
+        return None
+    return text
+
+
+def _v7_size_usd(detail: Mapping[str, Any], body_obj: Mapping[str, Any], body: str) -> float | None:
+    for cand in (
+        detail.get("size_usd"),
+        detail.get("amount_usd"),
+        body_obj.get("approx_reinvested_usd"),
+        body_obj.get("amount_usd"),
+        body_obj.get("size_usd"),
+    ):
+        if cand is not None:
+            try:
+                val = abs(float(cand))
+                if val > 0:
+                    return round(val, 2)
+            except (TypeError, ValueError):
+                pass
+    match = re.search(r"(?:about\s+)?\$([0-9,]+(?:\.[0-9]+)?)(k)?", body, re.IGNORECASE)
+    if match:
+        val = float(match.group(1).replace(",", ""))
+        return round(val * 1000.0 if match.group(2) else val, 2)
+    return None
+
+
+def _v7_ticker(
+    row: sqlite3.Row, detail: Mapping[str, Any], body_obj: Mapping[str, Any]
+) -> str | None:
+    for cand in (row["ticker"], detail.get("ticker"), body_obj.get("ticker")):
+        if cand:
+            return kernel_ticker(str(cand))
+    body = str(row["body"] or "")
+    m1 = re.search(
+        r"Decision checkpoint:\s*(?:initiate|buy|add|trim|sell|hold|pass)\s+([A-Z]{1,5})\b", body
+    )
+    if m1:
+        return kernel_ticker(m1.group(1))
+    m2 = re.search(r"\bBought\b.*?\bof\s+([A-Z]{2,5})\b", body)
+    return kernel_ticker(m2.group(1)) if m2 else None
+
+
+def _v7_action(detail: Mapping[str, Any], body_obj: Mapping[str, Any], body: str) -> str:
+    for cand in (
+        detail.get("recommendation_kind"),
+        detail.get("action"),
+        body_obj.get("action"),
+        body_obj.get("recommendation_kind"),
+        body_obj.get("side"),
+    ):
+        if cand:
+            act = str(cand).strip().lower()
+            if act == "initiate":
+                return "buy"
+            if act in {"avoid", "watch"}:
+                return "pass"
+            if act in {"buy", "add", "trim", "sell", "hold", "pass", "size"}:
+                return act
+    m = re.match(
+        r"^(?:Decision checkpoint:\s*)?(BUY|ADD|TRIM|SELL|INITIATE|HOLD|PASS)\b",
+        body.strip(),
+        re.IGNORECASE,
+    )
+    if m:
+        act = m.group(1).lower()
+        return "buy" if act == "initiate" else act
+    if re.search(r"\bMoved\b.*?\bto\s+[A-Z]{2,5}\b", body):
+        return "add"
+    if re.search(r"\b(sold|exited)\b", body, re.IGNORECASE) and not re.search(
+        r"\b(bought|reinvested)\b", body, re.IGNORECASE
+    ):
+        return "sell"
+    if re.search(r"\b(bought|reinvested)\b", body, re.IGNORECASE):
+        return "buy"
+    if re.search(r"\btrim\b", body, re.IGNORECASE):
+        return "trim"
+    if re.search(r"\badd\b", body, re.IGNORECASE):
+        return "add"
+    return "buy"
+
+
+def _v7_date(row: sqlite3.Row, detail: Mapping[str, Any], body_obj: Mapping[str, Any]) -> str:
+    for cand in (
+        detail.get("made_at"),
+        detail.get("decision_date"),
+        body_obj.get("decision_date"),
+        body_obj.get("date"),
+    ):
+        if cand and re.match(r"^\d{4}-\d{2}-\d{2}", str(cand)):
+            return str(cand)[:10]
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})\b", str(row["body"] or "").strip())
+    return m.group(1) if m else str(row["created_at"])[:10]
+
+
+def _v7_ensure_issuer(conn: sqlite3.Connection, ticker: str) -> int:
+    sym = kernel_ticker(ticker)
+    found = conn.execute("SELECT id FROM issuers WHERE ticker = ?", (sym,)).fetchone()
+    if found is not None:
+        return int(found[0])
+    cur = conn.execute("INSERT INTO issuers (ticker) VALUES (?)", (sym,))
+    assert cur.lastrowid is not None
+    return int(cur.lastrowid)
+
+
+def _v7_collate_notes(entries: Sequence[tuple[str, str]]) -> str | None:
+    seen: list[tuple[str, str]] = []
+    for day, raw in sorted(entries, key=lambda pair: (pair[0], pair[1])):
+        text = raw.strip()
+        if not text:
+            continue
+        if any(text == prev or text in prev for _, prev in seen):
+            continue
+        seen = [(d, p) for d, p in seen if p not in text]
+        seen.append((day, text))
+    if not seen:
+        return None
+    return "\n".join(
+        text if re.match(r"^\[\d{4}-\d{2}-\d{2}\]\s", text) else f"[{day}] {text}"
+        for day, text in seen
+    )
+
+
+def _migrate_v7(conn: sqlite3.Connection) -> None:
+    """Migrate real historical decisions and open target-weight intents from ``journal`` into
+    the typed ``decisions`` table, then purge irrelevant rows from ``journal``."""
+    rows = conn.execute(
+        "SELECT j.*, i.ticker FROM journal j LEFT JOIN issuers i ON i.id = j.issuer_id "
+        "ORDER BY j.id ASC"
+    ).fetchall()
+    if not rows:
+        return
+    body_by_id: dict[int, str] = {int(r["id"]): str(r["body"] or "").strip() for r in rows}
+
+    # 1. Collect genuine decision candidates and open target-weight intents.
+    candidates: list[dict[str, Any]] = []
+    open_targets: list[dict[str, Any]] = []
+    for row in rows:
+        kind, author, status = str(row["kind"]), str(row["author"]), str(row["status"])
+        detail = _v7_json(row["detail_json"])
+        if kind == "intent":
+            if (
+                status == "open"
+                and detail.get("intent_kind") == "target_weight_pct"
+                and detail.get("intent_value") is not None
+                and row["ticker"]
+            ):
+                open_targets.append(
+                    {
+                        "ticker": kernel_ticker(str(row["ticker"])),
+                        "value": float(detail["intent_value"]),
+                        "decided_on": str(row["created_at"])[:10],
+                        "created_at": str(row["created_at"]),
+                        "why": str(row["body"] or "").strip(),
+                    }
+                )
+            continue
+        if kind != "decision":
+            continue
+        if author == "agent" and detail.get("source") == "tracker":
+            continue
+        if author == "machine" and detail.get("decided_by") == "advisor":
+            continue
+        if status in {"archived", "superseded"}:
+            continue
+
+        body = str(row["body"] or "").strip()
+        body_obj = _v7_json(body) if body.startswith("{") else {}
+        why: str | None = None
+        if body_obj:
+            parts = [
+                str(body_obj[k]).strip()
+                for k in ("current_rationale", "rationale", "why", "thesis", "reason", "notes")
+                if isinstance(body_obj.get(k), str) and str(body_obj[k]).strip()
+            ]
+            if not parts and isinstance(body_obj.get("current_rationale_note_id"), int):
+                linked = body_by_id.get(int(body_obj["current_rationale_note_id"]))
+                if linked:
+                    parts.append(linked)
+            why = " ".join(parts) if parts else None
+        elif not _v7_boilerplate(body):
+            stripped = re.match(
+                r"^(?:Decision checkpoint:\s*)?(?:buy|sell|add|trim|initiate|hold|pass)\s+"
+                r"[A-Z0-9._-]+(?:\s*\([^)]+\))?\s*(?:—|:|-)\s*(.+)$",
+                body,
+                re.IGNORECASE | re.DOTALL,
+            )
+            why = stripped.group(1).strip() if stripped else body
+
+        falsifier = _v7_falsifier(detail.get("falsifier"))
+        ticker = _v7_ticker(row, detail, body_obj)
+        size_usd = _v7_size_usd(detail, body_obj, body)
+        if ticker in _V7_CASH:
+            continue
+        if ticker and _V7_OCC_RE.match(ticker):
+            continue
+        if ticker in _V7_PASSIVE and not why and not falsifier:
+            continue
+        if not why and not falsifier and size_usd is not None and size_usd < 250.0:
+            continue
+
+        action = _v7_action(detail, body_obj, body)
+        side = (
+            "buy" if action in {"buy", "add"} else "sell" if action in {"sell", "trim"} else action
+        )
+        day = _v7_date(row, detail, body_obj)
+        note_parts = [p for p in (why, f"Falsifier: {falsifier}" if falsifier else None) if p]
+        note_text = "\n".join(note_parts) if note_parts else None
+        candidates.append(
+            {
+                "id": int(row["id"]),
+                "ticker": ticker,
+                "action": action,
+                "side": side,
+                "decided_on": day,
+                "created_at": str(row["created_at"]),
+                "size_usd": size_usd,
+                "note_entries": [(day, note_text)] if note_text else [],
+                "is_checkpoint": "checkpoint" in detail,
+            }
+        )
+
+    # 2. Collate stranded prose rows (multi-ticker notes, Jul-1 retro narratives, same-month
+    #    trades, and paired prose/fill rows within 30 days).
+    multi = [c for c in candidates if c["ticker"] is None]
+    singles = [c for c in candidates if c["ticker"] is not None]
+    for note in multi:
+        for note_day, text in note["note_entries"]:
+            for item in singles:
+                if item["decided_on"][:7] == note["decided_on"][:7] and str(item["ticker"]) in text:
+                    item["note_entries"].append((note_day, text))
+
+    jul1 = [c for c in singles if str(c["created_at"])[:10] == "2026-07-01" and c["note_entries"]]
+    rest = [
+        c for c in singles if not (str(c["created_at"])[:10] == "2026-07-01" and c["note_entries"])
+    ]
+    used_jul1: set[int] = set()
+    for note in jul1:
+        matches = [
+            c
+            for c in rest
+            if c["ticker"] == note["ticker"]
+            and c["side"] == note["side"]
+            and c["decided_on"] <= "2026-07-06"
+        ]
+        if matches:
+            matches[0]["note_entries"].extend(note["note_entries"])
+            used_jul1.add(int(note["id"]))
+
+    ordered = sorted(
+        [c for c in jul1 if int(c["id"]) not in used_jul1] + rest,
+        key=lambda c: (str(c["ticker"]), str(c["decided_on"]), str(c["side"]), int(c["id"])),
+    )
+    merged: list[dict[str, Any]] = []
+    for item in ordered:
+        placed = False
+        for prev in reversed(merged):
+            if prev["ticker"] != item["ticker"] or prev["side"] != item["side"]:
+                continue
+            same_month = str(prev["decided_on"])[:7] == str(item["decided_on"])[:7]
+            gap = abs(
+                (
+                    dt.date.fromisoformat(str(item["decided_on"]))
+                    - dt.date.fromisoformat(str(prev["decided_on"]))
+                ).days
+            )
+            paired_fill = gap <= 30 and bool(prev["note_entries"]) != bool(item["note_entries"])
+            if same_month or paired_fill:
+                prev_had_notes = bool(prev["note_entries"])
+                item_had_notes = bool(item["note_entries"])
+                prev["note_entries"].extend(item["note_entries"])
+                if item["size_usd"]:
+                    if (
+                        prev["size_usd"]
+                        and same_month
+                        and not item["is_checkpoint"]
+                        and not prev["is_checkpoint"]
+                        and not prev_had_notes
+                        and not item_had_notes
+                    ):
+                        prev["size_usd"] = round(
+                            float(prev["size_usd"]) + float(item["size_usd"]), 2
+                        )
+                    elif not prev["size_usd"] or float(item["size_usd"]) > float(prev["size_usd"]):
+                        prev["size_usd"] = item["size_usd"]
+                if item["action"] in {"add", "trim"} and prev["action"] in {"buy", "sell"}:
+                    prev["action"] = item["action"]
+                placed = True
+                break
+        if not placed:
+            merged.append(item | {"target_weight_pct": None})
+
+    # 3. Emit open target-weight intents as explicit active `size` decisions preserving ladder prose.
+    for intent in open_targets:
+        text = intent["why"] or f"target weight {intent['value']:g}%"
+        merged.append(
+            {
+                "ticker": intent["ticker"],
+                "action": "size",
+                "side": "size",
+                "decided_on": intent["decided_on"],
+                "created_at": intent["created_at"],
+                "size_usd": None,
+                "target_weight_pct": intent["value"],
+                "note_entries": [(intent["decided_on"], text)],
+            }
+        )
+
+    for item in sorted(merged, key=lambda c: (str(c["decided_on"]), str(c["ticker"]))):
+        ticker = str(item["ticker"])
+        issuer_id = _v7_ensure_issuer(conn, ticker)
+        day = str(item["decided_on"])
+        notes = _v7_collate_notes(item["note_entries"])
+        status = "active" if (notes or item["action"] == "size") else "needs_why"
+        clarity_score = 0.0 if status == "needs_why" else None
+        conn.execute(
+            "INSERT INTO decisions ("
+            "issuer_id, decided_on, action, size_usd, target_weight_pct, notes, source, "
+            "fill_group, status, supersedes_id, clarity_score, clarity_json, graded_at, "
+            "review_outcome, review_note, created_at, reviewed_at"
+            ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                issuer_id,
+                day,
+                item["action"],
+                item["size_usd"],
+                item["target_weight_pct"],
+                notes,
+                "migrated",
+                None,
+                status,
+                None,
+                clarity_score,
+                None,
+                None,
+                None,
+                None,
+                str(item["created_at"]),
+                None,
+            ),
+        )
+
+    # 5. Purge non-governance rows from journal.
+    conn.execute(
+        "DELETE FROM journal WHERE NOT ("
+        "(kind IN ('tenet', 'constraint') AND status IN ('open', 'superseded')) "
+        "OR (kind = 'question' AND author = 'agent' AND status = 'open' "
+        "    AND json_extract(detail_json, '$.source') = 'red_team')"
+        ")"
+    )

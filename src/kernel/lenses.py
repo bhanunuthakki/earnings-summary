@@ -1,12 +1,12 @@
 """``kernel lens``: on-request research lenses, each one membership call through the gate.
 
 - ``bear_case`` (legacy ``generate_bear_case``): the short side for one issuer from its SEC
-  reports, latest quarter, thesis and tenets. Each failure mode becomes a prediction
-  (``predictions.from_bear_case``), judged after the next print.
+  reports, latest quarter, thesis and tenets, saved as a gated artifact (``/r/<id>``).
 - ``red_team`` (legacy ``src/redteam``): one falsifiable attack on a held name through the lens
   the legacy rotation gives that name this month, or, for the book, the three cross-book attacks
   (factor block, style drift, human capital). Each attack is an open journal ``question`` the
-  owner answers with ``respond``: refute (a reason), accept (an open follow-up) or defer (once).
+  owner answers with ``respond``: refute (a reason), accept (records a decision follow-up) or
+  defer (once).
 - ``exec_pay`` (legacy ``exec_comp_alignment``): does pay reward what the thesis tracks? From
   the latest DEF 14A (``acquire.sec_proxy``), the thesis rules and the year's insider Form 4
   lines (``insiders``), ranked by the legacy conviction score.
@@ -32,6 +32,7 @@ from kernel import (
     acquire,
     artifacts,
     ask,
+    decisions,
     extract,
     insiders,
     journal,
@@ -39,7 +40,6 @@ from kernel import (
     market,
     passages,
     portfolio,
-    predictions,
     research,
     style,
     tenets,
@@ -92,7 +92,6 @@ class Lensed:
     period_end: str | None = None
     lens: str | None = None
     items: list[int] = field(default_factory=list[int])
-    predictions: list[int] = field(default_factory=list[int])
     failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     reason: str | None = None
 
@@ -391,11 +390,7 @@ def write(
     done.lens = bundle.get("lens")
     if result.reused or result.artifact_id is None:
         return done
-    if kind == "bear_case":
-        done.predictions = predictions.from_bear_case(
-            store, ticker, result.artifact_id, body, made=today
-        )
-    elif kind == "red_team":
+    if kind == "red_team":
         done.items = record_items(
             store, ticker, items(body), result.artifact_id, today.isoformat()[:7]
         )
@@ -467,14 +462,12 @@ def respond(
         detail |= {"defer_count": 1, "deferred_at": stamp}
         fields: dict[str, Any] = {}
     else:
-        if action == "accept":
-            follow_up = journal.add(
+        if action == "accept" and row["ticker"]:
+            follow_up = decisions.record(
                 store,
-                body=f"Follow up (red team): {detail.get('proposed_change', row['body'])}",
-                kind="intent",
-                ticker=row["ticker"],
-                author="agent",
-                ref_id=item_id,
+                ticker=str(row["ticker"]),
+                action="hold",
+                note=f"Red-team accepted: {detail.get('proposed_change', row['body'])}",
             )
         detail |= {"response": action, "response_note": note, "responded_at": stamp}
         fields = {"status": "resolved"}

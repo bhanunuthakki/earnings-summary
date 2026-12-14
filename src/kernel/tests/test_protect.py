@@ -40,6 +40,7 @@ def _version_one(path: Path) -> None:
         "ALTER TABLE thesis_checks DROP COLUMN value;"
         "ALTER TABLE thesis_checks DROP COLUMN thesis_sha256;"
         "DROP TABLE owner_lists;"
+        "DROP TABLE decisions;"
         "ALTER TABLE journal DROP COLUMN status;"
         "ALTER TABLE journal DROP COLUMN updated_at;"
         "ALTER TABLE journal DROP COLUMN ref_id;"
@@ -57,7 +58,7 @@ def test_migrations_bring_version_one_to_the_new_schema(tmp_path: Path) -> None:
     _version_one(old)
     with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
         KernelStore.open(old)
-    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6]
+    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6, 7]
     assert _columns(old) == _columns(fresh)
     KernelStore.open(old).close()
     assert kernel_store.migrate(old) == []
@@ -69,7 +70,9 @@ def test_v6_keeps_stored_closes_and_adds_dividend_columns(tmp_path: Path) -> Non
     db = tmp_path / "k.db"
     KernelStore.create(db).close()
     conn = sqlite3.connect(db)
-    conn.executescript(kernel_store.MIGRATIONS[5] + ";\nPRAGMA user_version = 5;")  # v5 series
+    conn.executescript(
+        "DROP TABLE decisions;\n" + kernel_store.MIGRATIONS[5] + ";\nPRAGMA user_version = 5;"
+    )  # v5 series
     conn.execute(
         "INSERT INTO series (series_key, ticker, kind, observed_on, value, publisher, captured_at)"
         " VALUES ('price:AAA', 'AAA', 'price', '2026-11-27', 10.0, 'yahoo_finance', 't')"
