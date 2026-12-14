@@ -53,6 +53,7 @@ class Claim:
     formula: str | None = None  # the calc formula of a derived metric
     span: str = "quarter"  # quarter | year
     legacy: Mapping[str, Any] | None = None  # a carried-over legacy outcome and realized value
+    passage_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -270,6 +271,14 @@ def claims(store: KernelStore, ticker: str, *, target: str | None = None) -> lis
         return []
     keys = [k for k in store.issuer_metric_keys(issuer_id) if k.startswith(CLAIM)]
     found = facts.get(store, ticker, keys, periods=[target] if target else None).facts
+    pids = (
+        {
+            int(row["id"]): None if row["passage_id"] is None else int(row["passage_id"])
+            for row in store.facts_by_id([f.fact_id for f in found])
+        }
+        if found
+        else {}
+    )
     latest: dict[str, str] = {}  # a re-extracted quarter replaces its earlier claims
     for fact in found:
         if fact.extractor == EXTRACTOR:
@@ -298,6 +307,7 @@ def claims(store: KernelStore, ticker: str, *, target: str | None = None) -> lis
                 formula=bounds.get("formula"),
                 legacy=bounds.get("legacy"),
                 span=str(bounds.get("span") or "quarter"),
+                passage_id=pids.get(fact.fact_id),
             )
         )
     return sorted(out, key=lambda c: (c.target, c.made, c.metric_key))

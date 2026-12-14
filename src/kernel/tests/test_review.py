@@ -43,6 +43,22 @@ def test_add_list_answer_records_the_answer(store: KernelStore) -> None:
         review.add(store, "Bad link?", link="javascript:alert(1)")
 
 
+@pytest.mark.parametrize(
+    "link",
+    ["javascript:alert(1)", "//evil.example/x", "/\\evil.example", "/\t/evil.example", "data:x"],
+)
+def test_a_stored_link_the_reader_cannot_vouch_for_is_shown_as_text(
+    store: KernelStore, link: str
+) -> None:
+    row = {"category": "questions", "ref": "bad", "title": "Open <this>?", "link": link}
+    store.begin()
+    store.put_setting("review:questions:bad", json.dumps(row | {"mark": None}))
+    store.commit()
+    page = reader.review_page(store)
+    assert "Open &lt;this&gt;?" in page and "evil.example" not in page
+    assert "javascript:" not in page and "href='data:" not in page
+
+
 def test_a_pre_k9_question_row_still_reads(store: KernelStore) -> None:
     old = {"category": "questions", "ref": "old", "title": "Drop it?", "date": "2026-11-20"}
     store.begin()

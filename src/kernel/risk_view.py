@@ -317,12 +317,12 @@ class _TipSeq:
 def _jump_for(category: str) -> tuple[str, str]:
     c = category.lower()
     if "blind" in c or "macro" in c:
-        return "#act-1", "Act I →"
+        return "act-1", "Act I →"
     if "overlap" in c or "concentration" in c:
-        return "#act-2", "Act II →"
+        return "act-2", "Act II →"
     if "tax" in c:
-        return "#act-4", "Act IV →"
-    return "#act-3", "Act III →"
+        return "act-4", "Act IV →"
+    return "act-3", "Act III →"
 
 
 def _band(band: Mapping[str, Any], tip: _TipSeq) -> str:
@@ -365,18 +365,18 @@ def _rail(
     items: Sequence[Mapping[str, Any]], catalysts: Sequence[Mapping[str, Any]], tip: _TipSeq
 ) -> str:
     jumps = "".join(
-        f"<a class='k-chip k-chip-btn' href='{href}'>{lbl}</a>"
-        for href, lbl in (
-            ("#act-1", "Act I →"),
-            ("#act-2", "Act II →"),
-            ("#act-3", "Act III →"),
-            ("#act-4", "Act IV →"),
+        f"<a class='k-chip k-chip-btn' href='#{act}'>{lbl}</a>"
+        for act, lbl in (
+            ("act-1", "Act I →"),
+            ("act-2", "Act II →"),
+            ("act-3", "Act III →"),
+            ("act-4", "Act IV →"),
         )
     )
     cards = "".join(
         f"<div class='rk-q-item'><div class='rk-q-top'>"
         f"{_tone(str(i['category']), str(i['severity']))}"
-        f"<a class='k-chip k-chip-btn' href='{_jump_for(str(i['category']))[0]}'>"
+        f"<a class='k-chip k-chip-btn' href='#{_jump_for(str(i['category']))[0]}'>"
         f"{_jump_for(str(i['category']))[1]}</a></div>"
         f"<div class='rk-q-head'>{escape(str(i['headline']))}</div>"
         f"<div class='rk-q-detail'>{escape(str(i['detail']))}</div></div>"

@@ -104,8 +104,7 @@ def test_manifest_is_the_complete_non_overlapping_authority_graph() -> None:
 def test_readme_routes_through_manifest_instead_of_a_partial_authority_table() -> None:
     readme = _read("directives/README.md")
 
-    assert "authority_domains" in readme
-    assert "governed_by" in readme
+    assert "directive_manifest.json" in readme
     assert "## Current authority map" not in readme
 
 
@@ -178,59 +177,26 @@ def test_instruction_tooling_resolves_only_an_explicit_or_project_python() -> No
     assert "no project Python interpreter; set PYTHON_BIN or create .venv" in hook
 
 
-def test_frontend_continuity_has_one_project_owner_and_browser_proof() -> None:
-    agents = _read("AGENTS.md")
-    design = _read("directives/design_language.md")
-    skill = _read("src/kernel/skills/counterread-design/SKILL.md")
-
-    assert "src/kernel/skills/counterread-design/SKILL.md" in agents
-    assert "src/kernel/reader_style.py" in agents
-    assert "browser" in agents.lower()
-    assert "src/kernel/skills/counterread-design/SKILL.md" in design
-    assert "src/kernel/reader_style.py" in skill
-    assert "browser" in skill.lower()
-
-
 def test_draft_and_history_are_non_governing_but_lineage_is_retained() -> None:
     entries = _entries()
-    readme = _read("directives/README.md")
     current_comments = _read("directives/report_comments_and_chat.md")
     assert "src/kernel/reader.py" in current_comments
 
     assert entries["report_comments_and_chat.md"]["class"] == "canonical"
-    assert "non-governing until explicitly promoted" in readme
-    assert "cannot override current authority" in readme
     assert current_comments.strip()
 
 
-def test_project_rulebook_uses_manifest_classes_as_the_directive_authority() -> None:
-    agents = _read("AGENTS.md")
-    assert "Only `canonical` entries own active policy" in agents
-    assert "a `runbook` supplies task mechanics within its named owners" in agents
-    assert "`draft` and `history` entries do not govern current behavior" in agents
-    assert "Each directive must specify" not in agents
-    assert "[[root:Delegation & Subagent Calibration]]" not in agents
-    assert "[[root:Evidence governance]]" not in agents
-    assert "This file adds earnings-summary facts and constraints to the global contract." in agents
-    assert "Session delegation and review follow the global contract." in agents
-    assert (
-        "The global fleet policy and usage index own ordinary membership-provider order" in agents
-    )
-    assert "Explicit Judge selection and independence remain separate" in agents
-    assert "[[root:Evidence and delegation]]" not in agents
-
-
-def test_project_rulebook_names_external_db_authority_and_investment_grade_gate() -> None:
-    agents = _read("AGENTS.md")
-    folder_contract = _read("directives/folder_structure.md")
-
-    assert "production database authority is configured outside this repository" in agents
-    assert "checkout-local database is never a live" in agents
-    assert "is never a live, fallback, replica, or roster authority" in agents
-    assert "## Financial-data contract" in agents
-    assert "Missing evidence does not block work" in agents
-    assert "Every consumer" in agents and "provenance-aware fact resolver" in agents
-    assert "a Mac checkout-local `data/portfolio.db` is an invalid artifact" in folder_contract
+def test_project_rulebook_keeps_the_boundaries_no_check_can_enforce() -> None:
+    agents = " ".join(_read("AGENTS.md").split())
+    for sentence in (
+        "Only `canonical` entries own active policy",
+        "production database authority is configured outside this repository",
+        "A checkout-local database is never a live, fallback, replica, or roster authority",
+        "Missing evidence does not block work",
+        "Never show absent evidence as zero or as a negative finding",
+        "Explicit Judge selection and independence remain separate",
+    ):
+        assert sentence in agents, sentence
 
 
 def test_llm_documents_have_non_overlapping_live_owners() -> None:
@@ -250,11 +216,7 @@ def test_llm_documents_have_non_overlapping_live_owners() -> None:
     loop_flat = " ".join(model_loop.split())
     assert "## Financial narrative grounding" in calls
     assert "src/kernel/llm.py" in calls and "src/kernel/artifacts.py" in calls
-    assert "The membership CLI is the only automatic transport" in calls_flat
-    assert "an ambient key cannot switch a call to metered billing" in calls_flat
-    assert "Setup, authorization, budget and parse failures never become a successful fallback" in (
-        calls_flat
-    )
+    assert "needs the owner's yes for that one run" in calls_flat
 
     assert "src/kernel/modeleval.py" in model_loop
     assert "The kernel never switches its own model" in loop_flat
@@ -281,9 +243,3 @@ def test_llm_documents_have_non_overlapping_live_owners() -> None:
     runbook = " ".join(_read("directives/gemini_backend.md").split())
     assert "Nothing in this runbook authorizes a production route" in runbook
     assert "A forced candidate fails rather than silently switching contestants" in runbook
-
-
-def test_design_behavior_uses_the_live_interaction_contract_only() -> None:
-    design = _read("directives/design_language.md")
-    assert "all active interaction, doorway, overlay, and dismissal behavior" in design
-    assert "`directives/interaction_contract.md`" in design

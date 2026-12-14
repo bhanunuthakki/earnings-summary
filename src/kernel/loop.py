@@ -37,6 +37,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from importlib import resources
@@ -47,6 +48,7 @@ from kernel import (
     acquire,
     artifacts,
     calc,
+    drivers,
     extract,
     facts,
     guards,
@@ -66,7 +68,7 @@ from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
 PROMPT_VERSION = (
-    "kernel-loop-readout@7"  # 7: a cite shares the figure's sentence; 6: disclosure changes
+    "kernel-loop-readout@9"  # 9: valuation in evidence, Guided column; 8: owner bar, drivers table
 )
 SOURCE_KINDS = {
     "ir_transcript",
@@ -115,7 +117,9 @@ def quarter_before(period_end: str, months: int) -> str:
     return (following - dt.timedelta(days=1)).isoformat()
 
 
-def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]:
+def evidence(
+    store: KernelStore, ticker: str, period_end: str, *, as_of: dt.date | None = None
+) -> dict[str, Any]:
     """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive.
     Facts and rule verdicts use the issuer's own quarter ends (``fact_end``)."""
     issuer_id = store.issuer_id(ticker)
@@ -240,12 +244,38 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     changes = sweep.for_period(store, issuer_id, period_end)
     if changes:  # absent rather than empty, as claims_due
         bundle["disclosure_changes"] = changes
+    priced = valuation.compute(store, ticker, as_of or dt.date.today())
+    if priced.rows:
+        bundle["valuation"] = {name: valuation.cited(row) for name, row in priced.rows.items()}
+    if priced.gaps:
+        bundle["valuation_gaps"] = priced.gaps
     return bundle
 
 
 def skill(name: str = "readout") -> str:
-    """A kernel skill's instructions, as the writer prompt carries them."""
-    return resources.files("kernel").joinpath(f"skills/{name}/SKILL.md").read_text("utf-8")
+    """A kernel skill's instructions, as the writer prompt carries them. An ``Include: <file>``
+    line is replaced by that file of the skills folder (guidance several writers share)."""
+    root = resources.files("kernel").joinpath("skills")
+    text = root.joinpath(f"{name}/SKILL.md").read_text("utf-8")
+    return re.sub(
+        r"^Include: (\S+)$",
+        lambda found: root.joinpath(found.group(1)).read_text("utf-8").strip(),
+        text,
+        flags=re.MULTILINE,
+    )
+
+
+def assembled(store: KernelStore, ticker: str, period_end: str, text: str, priced: str) -> str:
+    """The writer's text with the code-written sections: the drivers table, then valuation."""
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    wanted = [
+        quarter_before(period_end, 3 * back) if back else period_end
+        for back in range(drivers.QUARTERS)
+    ]
+    ends = [facts.fact_end(store, issuer_id, end) for end in reversed(wanted)]
+    table = drivers.section(store, ticker, ends, text)
+    return valuation.with_line(drivers.with_table(text, table), priced)
 
 
 def prompt(bundle: dict[str, Any]) -> str:
@@ -338,7 +368,9 @@ def write_readout(
     bundle = evidence(store, ticker, period_end)
     if not bundle["passages"]:
         return ReadoutResult(ticker, period_end, "no_source")
-    key = artifacts.input_hash([json.dumps(bundle, sort_keys=True, default=str)])
+    # Daily price ticks change valuation rows; exclude them so input_sha256 stays stable per quarter
+    stable = {k: v for k, v in bundle.items() if k not in {"valuation", "valuation_gaps"}}
+    key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     existing = store.artifact(
@@ -352,7 +384,7 @@ def write_readout(
     owner = thesis.get(ticker)
     asked = prompt(bundle)
     priced = valuation.section(store, ticker, period_end, dt.date.today())  # code-written
-    body = valuation.with_line(writer(asked, ticker), priced)
+    body = assembled(store, ticker, period_end, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -369,9 +401,8 @@ def write_readout(
         if result.saved:
             return ReadoutResult(ticker, period_end, "saved", result.artifact_id, attempt)
         if attempt == 0:
-            body = valuation.with_line(
-                writer(revision(body, result.failures, asked, bundle["passages"]), ticker), priced
-            )
+            revised = writer(revision(body, result.failures, asked, bundle["passages"]), ticker)
+            body = assembled(store, ticker, period_end, revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
     detail = {
         "ticker": ticker,

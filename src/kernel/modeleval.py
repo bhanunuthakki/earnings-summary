@@ -96,7 +96,7 @@ def case_prompt(
 ) -> tuple[str, str] | None:
     """The writer prompt for one saved artifact's inputs, and the verdict quarter it cites."""
     if purpose == "readout":
-        return loop.prompt(loop.evidence(store, ticker, period)), period
+        return loop.prompt(loop.evidence(store, ticker, period, as_of=made)), period
     if purpose == "prebrief":
         plan = prebrief.schedule(store, ticker)
         if plan is None or plan.period_end != period:

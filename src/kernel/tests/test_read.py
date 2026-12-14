@@ -451,4 +451,6 @@ def test_only_the_store_runs_sql() -> None:
         if path.name not in {"store.py", "host_remote.py"}
         and re.search(r"\.execute(many|script)?\(", path.read_text())
     ]
-    assert offenders == []
+    assert offenders == [], (
+        f"Add a KernelStore method in store.py and call it; no SQL in {offenders}"
+    )

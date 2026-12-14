@@ -136,6 +136,35 @@ def test_markdown_links_cites_and_escapes() -> None:
     assert "&lt;tag&gt;" in html and "<tag>" not in html
 
 
+def test_a_link_is_made_only_to_a_reader_path_a_page_anchor_or_a_web_address() -> None:
+    anchor = reader._anchor  # pyright: ignore[reportPrivateUsage]
+    assert anchor("/c/ACME", "Acme") == "<a href='/c/ACME'>Acme</a>"
+    assert anchor("#t-case", "t", "class='k-fn'") == "<a class='k-fn' href='#t-case'>t</a>"
+    assert anchor("https://x.example/a?b='c'", "x") == (
+        "<a href='https://x.example/a?b=&#x27;c&#x27;'>x</a>"
+    )
+    for refused in (
+        None,
+        "",
+        "javascript:alert(1)",
+        " javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "data:text/html,x",
+        "//evil.example",
+        "/\\evil.example",
+        "/\t/evil.example",
+        "https://x.example/\nSet-Cookie: a=b",
+        "file:name#sha256=ab",
+        "c/ACME",
+    ):
+        assert anchor(refused, "label") == "label", refused
+    source = reader._source_link  # pyright: ignore[reportPrivateUsage]
+    assert source("http://x.example/r") == (
+        "<a rel='noreferrer' href='http://x.example/r'>http://x.example/r</a>"
+    )
+    assert "<a" not in source("file:release.pdf#sha256=ab")
+
+
 def test_pages_render(base: str) -> None:
     status, _, today = _get(base + "/")
     assert status == 200 and "/c/ACME" in today and "broken" in today
