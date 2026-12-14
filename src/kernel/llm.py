@@ -266,6 +266,55 @@ def gemini_cost(input_tokens: int, output_tokens: int) -> float:
     return round((input_tokens * per_in + output_tokens * per_out) / 1_000_000, 6)
 
 
+_GEMINI_AUTH_REASONS = frozenset(
+    {
+        "API_KEY_INVALID",
+        "API_KEY_EXPIRED",
+        "API_KEY_SERVICE_BLOCKED",
+        "API_KEY_HTTP_REFERRER_BLOCKED",
+        "API_KEY_IP_ADDRESS_BLOCKED",
+        "API_KEY_ANDROID_APP_BLOCKED",
+        "API_KEY_IOS_APP_BLOCKED",
+    }
+)
+_GEMINI_400_STATUSES = {
+    "FAILED_PRECONDITION": "http_400_precondition",
+    "INVALID_ARGUMENT": "http_400_invalid_arg",
+}
+
+
+def _gemini_http_reason(status: int, response: Any) -> str:
+    """Classify a non-200 Gemini REST reply into a fixed reason code; never echo response text."""
+    if status in (401, 403):
+        return "auth"
+    if status == 429:
+        return "quota"
+    if status != 400:
+        return f"http_{status}"
+    try:
+        payload: object = response.json()
+    except (AttributeError, ValueError):
+        return "http_400"
+    if not isinstance(payload, dict):
+        return "http_400"
+    error = cast("dict[str, Any]", payload).get("error")
+    if not isinstance(error, dict):
+        return "http_400"
+    err = cast("dict[str, Any]", error)
+    details = err.get("details")
+    if isinstance(details, list):
+        for item in cast("list[object]", details):
+            if (
+                isinstance(item, dict)
+                and cast("dict[str, Any]", item).get("reason") in _GEMINI_AUTH_REASONS
+            ):
+                return "auth"
+    rpc_status = err.get("status")
+    if isinstance(rpc_status, str) and rpc_status in _GEMINI_400_STATUSES:
+        return _GEMINI_400_STATUSES[rpc_status]
+    return "http_400"
+
+
 def gemini(
     prompt: str,
     *,
@@ -280,7 +329,7 @@ def gemini(
         "contents": [{"role": "user", "parts": [{"text": prompt}]}],
         "generationConfig": {
             "maxOutputTokens": GEMINI_MAX_OUTPUT,
-            "thinkingConfig": {"thinkingLevel": "high"},
+            "thinkingConfig": {"thinkingLevel": "HIGH"},
         },
     }
 
@@ -304,8 +353,7 @@ def gemini(
         raise fail(f"transport_{type(error).__name__}") from None
     status = int(response.status_code)
     if status != 200:
-        named = {401: "auth", 403: "auth", 429: "quota"}.get(status, f"http_{status}")
-        raise fail(named)
+        raise fail(_gemini_http_reason(status, response))
     try:
         payload: object = response.json()
     except ValueError:
