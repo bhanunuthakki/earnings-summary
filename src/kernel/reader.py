@@ -1,11 +1,11 @@
 """``kernel serve``: the owner's read-only reader over a kernel database (loopback only).
 
 Today lists each portfolio issuer with its case and what changed; Company shows the readout
-with every cite linked, the code verdicts and the journal; ``/s/<f|p|d><id>`` is the one
+with every cite linked and the code verdicts; ``/s/<f|p|d><id>`` is the one
 source panel; ``/b/<sha>`` serves stored bytes. Writes are owner actions only (POST, same
-origin, loopback): journal, lists, decision drafts, red-team responses, tenets, the DCF
-editor and its workbook (download, upload, Google Sheets push and pull, rebuild, assumption
-pass), Ask with follow-up turns, and answers to agents' open questions (``/review``). Calls outside the database come in as ``Tools``.
+origin, loopback): lists, the DCF editor and its workbook (download, upload, Google Sheets
+push and pull, rebuild, assumption pass), Ask with follow-up turns, and answers to agents'
+open questions (``/review``). Calls outside the database come in as ``Tools``.
 """
 
 from __future__ import annotations
@@ -34,16 +34,12 @@ from kernel import (
     dcf,
     dcf_assume,
     dcf_sheets,
-    drafts,
     etf,
     extract,
     factors,
     facts,
     guards,
     insiders,
-    journal,
-    lenses,
-    lifecycle,
     loop,
     portfolio,
     prebrief,
@@ -53,7 +49,6 @@ from kernel import (
     roster,
     segments,
     sweep,
-    tenets,
     thesis,
     valuation,
 )
@@ -110,36 +105,22 @@ dl.kv dt { color: var(--muted); font-size: var(--fs-caption); }
 dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
 pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(--paper);
   padding: var(--sp-3); border-radius: var(--radius); max-height: 32rem; overflow: auto; }
-.rt-act, .dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
+.dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
   margin-top: var(--sp-2); }
-.rt-act input, .dcf-tools input { min-width: 0; max-width: 100%; }
+.dcf-tools input { min-width: 0; max-width: 100%; }
 form.inline { flex-wrap: wrap; max-width: 100%; }
-form.draft-fix > * { min-width: 0; width: 100%; box-sizing: border-box; }
-form.add.tenet { grid-template-columns: 1fr 14rem auto; }
 form.add.ask-more { grid-template-columns: 1fr auto; }
-form.draft-fix { display: grid; gap: var(--sp-1); grid-template-columns: repeat(4, minmax(0, 1fr));
-  margin-top: var(--sp-1); }
-form.draft-fix textarea, form.draft-fix button { grid-column: 1 / -1; font: inherit; }
 .arm { display: inline-flex; gap: var(--sp-1); align-items: center; flex-wrap: wrap; }
 .arm[hidden] { display: none; }
-form.add.anchor-add, form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
+form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
 form.add[hidden] { display: none; }
-form.add .intent-fields { display: none; grid-column: 1 / -1; gap: var(--sp-3); flex-wrap: wrap; align-items: center; }
-form.add:has(option[value='intent']:checked) .intent-fields { display: flex; }
-form.add .intent-fields input { width: 6rem; }
 tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
-.anchor-note { font-family: var(--sans); font-size: var(--fs-body); margin: var(--sp-1) 0 var(--sp-2);
-  padding: var(--sp-1) var(--sp-2); border-left: 3px solid var(--accent); background: var(--paper);
-  overflow-wrap: anywhere; }
-li.anchor-li { list-style: none; }
 form.upload input[type=file] { max-width: 100%; }
 @media (max-width: 720px) {
   main { padding: var(--sp-3); }
   form.add { grid-template-columns: 1fr 1fr; }
   form.add textarea, form.add button { grid-column: 1 / -1; }
-  form.add:has(.intent-fields) > button { order: 1; }
-  form.add.tenet, form.add.ask-more { grid-template-columns: 1fr; }
-  form.draft-fix { grid-template-columns: 1fr 1fr; }
+  form.add.ask-more { grid-template-columns: 1fr; }
   .hide-narrow { display: none; }
 }
 """
@@ -163,7 +144,7 @@ def _page(title: str, body: str, *, fluid: bool = False) -> str:
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
         f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
         f"{_LOCAL_CSS}</style></head><body><header class='top'>"
-        "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/risk'>Risk</a><a href='/j'>Journal</a>"
+        "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/risk'>Risk</a>"
         "<a href='/a'>Ask history</a><a href='/review'>Questions</a></header>"
         f"<main><div class='{cls}'>{body}</div></main>"
         f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
@@ -236,10 +217,9 @@ def _bold(text: str) -> str:
     return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escape(text))
 
 
-def markdown(body: str, notes: Mapping[int, str] | None = None) -> str:
+def markdown(body: str) -> str:
     """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold and
-    pipe tables (the code-written drivers table).
-    ``notes`` puts HTML (anchored comments) after the element of that source line."""
+    pipe tables (the code-written drivers table)."""
     html: list[str] = []
     in_list = False
     grid: list[list[str]] = []  # a pipe table being read: its header, then its rows
@@ -263,7 +243,6 @@ def markdown(body: str, notes: Mapping[int, str] | None = None) -> str:
                 ]
                 html.append(_table(grid[0], rows))
                 grid = []
-            html.append((notes or {}).get(index, ""))
             continue
         if stripped.startswith("- ") and not in_list:
             html.append("<ul>")
@@ -273,82 +252,16 @@ def markdown(body: str, notes: Mapping[int, str] | None = None) -> str:
             in_list = False
         if not stripped:
             continue
-        note = (notes or {}).get(index, "")
         if stripped.startswith("#"):
             level = min(len(stripped) - len(stripped.lstrip("#")) + 1, 4)
             html.append(f"<h{level}>{_cites(stripped.lstrip('# '))}</h{level}>")
         elif stripped.startswith("- "):
             html.append(f"<li>{_cites(stripped[2:])}</li>")
-            note = note and f"<li class='anchor-li'>{note}</li>"
         else:
             html.append(f"<p>{_cites(stripped)}</p>")
-        html.append(note)
     if in_list:
         html.append("</ul>")
     return "".join(html)
-
-
-def plain_lines(body: str) -> list[tuple[str, bool]]:
-    """Each source line as the page shows its text (cites as ``f12``, no ``**``), and
-    whether it is a heading: what ``journal.attach`` matches a quote against."""
-    out: list[tuple[str, bool]] = []
-    for line in body.splitlines():
-        stripped = line.strip()
-        heading = stripped.startswith("#")
-        text = stripped.lstrip("# ") if heading else stripped.removeprefix("- ")
-        text = _CITE.sub(lambda m: m.group(1) + m.group(2), text)
-        out.append((re.sub(r"\*\*(.+?)\*\*", r"\1", text), heading))
-    return out
-
-
-def _note(row: sqlite3.Row, how: str) -> str:
-    placed = {"quote": "", "section": " · re-attached to its section"}.get(how, "")
-    return (
-        f"<aside class='anchor-note' id='c{row['id']}'><span class='k-label'>"
-        f"{escape(str(row['kind']))} · {escape(str(row['created_at'])[:10])}{placed} · "
-        f"<a href='/j#j{row['id']}'>journal</a></span> {escape(str(row['body']))}</aside>"
-    )
-
-
-def anchored_prose(store: KernelStore, artifact: sqlite3.Row) -> str:
-    """A readout or memo with the owner's comments beside their anchors, and a form that
-    takes a comment on selected text. A comment made on an earlier render re-attaches by
-    its quote and context, else to its section; a kernel comment that finds neither is
-    listed below. A carried legacy comment shows only where its quote or section is found."""
-    body = str(artifact["body_md"])
-    issuer = artifact["issuer_id"]
-    lines = plain_lines(body)
-    notes: dict[int, str] = {}
-    lost: list[str] = []
-    for row, at in journal.anchored(store, int(issuer)) if issuer is not None else []:
-        if at.get("artifact_kind") not in (None, artifact["kind"]):
-            continue
-        line, how = journal.attach(lines, at)
-        if line is not None:
-            notes[line] = notes.get(line, "") + _note(row, how)
-        elif at.get("artifact_kind"):
-            quoted = f"<q>{escape(str(at.get('quote') or at.get('section') or ''))}</q> "
-            lost.append(f"<li>{quoted}{_note(row, how)}</li>")
-    form = (
-        f"<form class='add anchor-add' method='post' action='/comment' hidden>"
-        f"<input type='hidden' name='artifact_id' value='{artifact['id']}'>"
-        "<input type='hidden' name='quote'><input type='hidden' name='before'>"
-        "<input type='hidden' name='after'><input type='hidden' name='section'>"
-        "<input type='hidden' name='next'>"
-        "<p class='k-label'>Comment on <q class='anchor-quote'></q></p>"
-        "<textarea name='body' rows='2' required aria-label='Comment'></textarea>"
-        "<div><button class='k-btn k-btn-primary k-btn-sm'>Save comment</button> "
-        "<button type='button' class='k-btn k-btn-quiet k-btn-sm' "
-        "onclick='this.form.hidden = true'>Cancel</button></div></form>"
-    )
-    missing = (
-        _section("Comments whose passage changed", f"<ul>{''.join(lost)}</ul>") if lost else ""
-    )
-    return (
-        f"<div class='prose' data-anchor-artifact='{artifact['id']}'>{markdown(body, notes)}</div>"
-        f"<p class='k-label'>Select text above to comment on it.</p>{form}{missing}"
-        f"<script>{_ANCHOR_JS}</script>"
-    )
 
 
 def _number(value: float | None, unit: str | None) -> str:
@@ -593,7 +506,6 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         if due
         else _empty("No readout is due.")
     )
-    open_items = store.journal(status="open")
     dropped = loop.uncovered(store, root)
     dropped_html = (
         "<p>The loop no longer reads these names (sold, or missing from the tracker): "
@@ -612,14 +524,11 @@ def today(store: KernelStore, since: str, root: Path) -> str:
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
         )
         + dropped_html
-        + _section(f"Decision drafts ({len(_waiting_drafts(store))})", _drafts(store))
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
         + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
         + _section("Evaluation list", _owner_list(store, "evaluation"))
-        + _section("Watchlist", _owner_list(store, "watchlist"))
-        + _section(f"Open journal ({len(open_items)})", _journal_list(open_items[:20], "/"))
-        + _section("Add to the journal", _journal_form(None, "/")),
+        + _section("Watchlist", _owner_list(store, "watchlist")),
     )
 
 
@@ -741,8 +650,6 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
     naked = (
         f"<p>{_pill('naked_position')} <small>held, but {escape(bare)}</small></p>" if bare else ""
     )
-    if add := cast(dict[str, str], detail.get("no_add_rung") or {}).get(ticker.upper()):
-        naked += f"<p><small>Advisory: {escape(add)}</small></p>"
     if owner is None:
         return _section("Guard check", naked) if naked else ""
     if ticker.upper() not in detail.get("tickers", []):
@@ -798,7 +705,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         body += (
             f"<p class='k-label'>Readout · {escape(str(readout['period_end'])[:10])} · "
             f"{escape(str(readout['verification']))} · {escape(str(readout['model'] or ''))}</p>"
-            + anchored_prose(store, readout)
+            f"<div class='prose'>{markdown(str(readout['body_md']))}</div>"
         )
     else:
         body += _empty("No readout yet.")
@@ -846,12 +753,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     body += _section("Add an issuer document", _upload_form(ticker))
     body += _section("Valuation", _stored_valuation(store, issuer_id))
     body += _section("DCF", dcf_panel(store, ticker))
-    body += _section(
-        "Journal",
-        _tracker_gap(store, ticker) + _journal_list(store.journal(issuer_id=issuer_id), here),
-    )
     body += _section("Ask", _ask_form(ticker))
-    body += _section("Add to the journal", _journal_form(ticker, here))
     return _page(ticker.upper(), body)
 
 
@@ -860,7 +762,11 @@ def artifact_page(store: KernelStore, artifact_id: int) -> str:
     if row is None:
         raise NotFoundError(str(artifact_id))
     title = f"{row['ticker'] or ''} {row['kind']} {str(row['period_end'])[:10]}"
-    return _page(title, _mast(title, str(row["verification"])) + anchored_prose(store, row))
+    return _page(
+        title,
+        _mast(title, str(row["verification"]))
+        + f"<div class='prose'>{markdown(str(row['body_md']))}</div>",
+    )
 
 
 def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
@@ -1220,163 +1126,6 @@ def upload_document(
     return got.document_id
 
 
-_DECISION_FIELDS = (
-    ("recommendation_kind", ""),
-    ("recommendation_value", ""),
-    ("conviction", "conviction "),
-    ("user_action_kind", ""),
-    ("outcome_label", "outcome "),
-    ("outcome_pct", "outcome % "),
-    ("falsifier", "falsifier: "),
-)
-
-
-_INTENT_FIELDS = (("intent_kind", ""), ("intent_value", ""))
-
-
-def _decision(row: sqlite3.Row) -> str:
-    """A decision's or sizing intent's structured fields; legacy kept the call there, not in
-    the note. A decision checkpoint names how many records it made."""
-    fields = {"decision": _DECISION_FIELDS, "intent": _INTENT_FIELDS}.get(str(row["kind"]))
-    if fields is None or not row["detail_json"]:
-        return ""
-    detail = json.loads(str(row["detail_json"]))
-    parts = [
-        f"{label}{f'{v:.3g}' if isinstance(v := detail[k], float) else v}"
-        for k, label in fields
-        if detail.get(k) not in (None, "")
-    ]
-    made = cast(dict[str, list[object]], detail.get("journal_ids") or {})
-    if "checkpoint" in detail:
-        parts.append(
-            "checkpoint: "
-            + ", ".join(f"{len(v)} {k.replace('_', ' ')}" for k, v in sorted(made.items()))
-        )
-    return f"<br><small>{escape(' · '.join(parts))}</small>" if parts else ""
-
-
-def _red_team(row: sqlite3.Row, back: str) -> str:
-    """Legacy forced response on an open red-team item: refute (with a reason), accept or
-    defer (once). Shown in the entry cell, so it stays on a narrow screen."""
-    detail = json.loads(str(row["detail_json"] or "{}"))
-    if row["kind"] != "question" or detail.get("source") != "red_team":
-        return ""
-    said = " · ".join(
-        str(detail[k])
-        for k in ("lens", "severity", "title")
-        if detail.get(k) not in (None, "", "red_team")
-    )
-    head = f"<br><small class='k-label'>red team · {escape(said)}</small>" if said else ""
-    if detail.get("attack"):
-        head += f"<br><small>Attack: {escape(str(detail['attack']))}</small>"
-    if detail.get("response"):
-        note = f": {detail['response_note']}" if detail.get("response_note") else ""
-        return head + f"<br><small>You answered {escape(str(detail['response']) + note)}</small>"
-    if row["status"] != "open":
-        return head
-    hidden = f"<input type='hidden' name='next' value='{escape(back)}'>"
-    act = f"/rt/{row['id']}"
-    defer = (
-        "<span class='k-label'>deferred once: refute or accept now</span>"
-        if detail.get("defer_count", 0) >= 1
-        else f"<form class='inline' method='post' action='{act}'>{hidden}"
-        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='defer'>Defer</button></form>"
-    )
-    return (
-        head
-        + "<div class='rt-act'>"
-        + f"<form class='inline' method='post' action='{act}'>{hidden}"
-        "<input name='note' required placeholder='Your reason' aria-label='Reason to refute'>"
-        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='refute'>Refute</button></form>"
-        f"<form class='inline' method='post' action='{act}'>{hidden}"
-        "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='accept'>Accept</button></form>"
-        + defer
-        + "</div>"
-    )
-
-
-def _journal_list(rows: Sequence[sqlite3.Row], back: str) -> str:
-    if not rows:
-        return _empty("Nothing in the journal.")
-    out: list[str] = []
-    for row in rows:
-        actions = "".join(
-            f"<form class='inline' method='post' action='/j/{row['id']}'>"
-            f"<input type='hidden' name='action' value='{a}'><input type='hidden' name='next' value='{escape(back)}'>"
-            f"<button class='k-btn k-btn-quiet k-btn-sm'>{a}</button></form>"
-            for a in (("unarchive",) if row["status"] == "archived" else ("resolve", "archive"))
-        ) + _journal_edit(row, back)
-        ticker = (
-            f"<a class='mono' href='/c/{quote(str(row['ticker']))}'>{escape(str(row['ticker']))}</a>"
-            if row["ticker"]
-            else ""
-        )
-        out.append(
-            f"<tr id='j{row['id']}'><td>{ticker}</td><td><span class='k-chip'>{escape(str(row['kind']))}</span></td>"
-            f"<td>{escape(str(row['body']))}{_decision(row)}{_red_team(row, back)}"
-            f"<br><small class='k-label'>{escape(str(row['author']))} · "
-            f"{escape(str(row['created_at'])[:10])} · {escape(str(row['status']))}</small></td>"
-            f"<td class='hide-narrow'>{actions}</td></tr>"
-        )
-    return _table(["Ticker", "Kind", "Entry", ""], out)
-
-
-def _tracker_gap(store: KernelStore, ticker: str | None = None) -> str:
-    """One line per open position the tracker does not hold (``lifecycle.gaps``)."""
-    found = {t: d for t, d in lifecycle.gaps(store).items() if ticker in (None, t)}
-    return "".join(
-        f"<p class='k-label'>Tracker coverage gap: the open {escape(t)} position is not in the "
-        f"Portfolio Tracker (since {escape(d)}); it stays open until a recorded sale.</p>"
-        for t, d in found.items()
-    )
-
-
-def _journal_edit(row: sqlite3.Row, back: str) -> str:
-    """Reclassify, set ticker and supersede (a new entry replaces this one; the old stays)."""
-    if row["status"] in {"archived", "superseded"}:
-        return ""
-    kinds = "".join(
-        f"<option{' selected' if k == row['kind'] else ''}>{k}</option>" for k in journal.KINDS
-    )
-
-    def form(action: str, field: str, label: str) -> str:
-        return (
-            f"<form class='inline' method='post' action='/j/{row['id']}'>"
-            f"<input type='hidden' name='action' value='{action}'><input type='hidden' name='next' value='{escape(back)}'>"
-            f"{field}<button class='k-btn k-btn-quiet k-btn-sm'>{label}</button></form>"
-        )
-
-    return (
-        "<details><summary class='k-label'>edit</summary>"
-        + form(
-            "reclassify", f"<select name='value' aria-label='Kind'>{kinds}</select>", "reclassify"
-        )
-        + form(
-            "set_ticker",
-            f"<input name='value' aria-label='Ticker' placeholder='Ticker' value='{escape(str(row['ticker'] or ''))}'>",
-            "set ticker",
-        )
-        + form(
-            "supersede",
-            f"<textarea name='value' required aria-label='New text'>{escape(str(row['body']))}</textarea>",
-            "supersede",
-        )
-        + "</details>"
-    )
-
-
-def journal_page(store: KernelStore) -> str:
-    rows = store.journal()
-    return _page(
-        "Journal",
-        _mast("Journal", f"{len(rows)} entries")
-        + _section("Tenets", _tenets(store))
-        + _section("Add", _journal_form(None, "/j"))
-        + _tracker_gap(store)
-        + _journal_list(rows, "/j"),
-    )
-
-
 def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
     """A form that asks again in the page before it posts (browser dialogs are not shown in
     every browser). The first press shows ``warning``; the second press posts."""
@@ -1389,160 +1138,6 @@ def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
         f"{escape(button)} again to confirm. <button type='button' class='k-chip k-chip-btn' "
         'onclick="delete this.form.dataset.armed; this.parentElement.hidden = true;">'
         "Cancel</button></span></form>"
-    )
-
-
-def _waiting_drafts(store: KernelStore) -> list[sqlite3.Row]:
-    """Waiting drafts, oldest first (owner notes; a detected trade is kept by ``drafts.sync``)."""
-    return sorted(drafts.pending(store), key=lambda r: int(r["id"]))
-
-
-def _drafts(store: KernelStore) -> str:
-    """Legacy decision-draft actions: confirm a note draft as a decision, correct it, or
-    dismiss it. Only confirm and correct make a decision."""
-    found = _waiting_drafts(store)
-    hidden = "<input type='hidden' name='next' value='/'>"
-    rows: list[str] = []
-    for first in found:
-        detail = json.loads(str(first["detail_json"] or "{}"))
-        total = detail.get("amount_usd")
-        amount = f"${float(total):,.0f}" if total is not None else ""
-        asks = cast(list[object], detail.get("ambiguity") or [])
-        notes = " · ".join(
-            x
-            for x in (
-                f"from {detail.get('source')}" if detail.get("source") else "",
-                "unclear: " + "; ".join(map(str, asks)) if asks else "",
-            )
-            if x
-        )
-        act = f"/draft/{first['id']}"
-        actions = "".join(
-            f"<option{' selected' if a == detail.get('action') else ''}>{a}</option>"
-            for a in drafts.ACTIONS
-        )
-        correct = (
-            f"<details><summary class='k-label'>correct</summary><form class='draft-fix' "
-            f"method='post' action='{act}/correct'>{hidden}"
-            + _field("ticker", "Ticker", detail.get("ticker") or first["ticker"])
-            + f"<select name='action' aria-label='Action'>{actions}</select>"
-            + _field("amount_usd", "Amount USD", total)
-            + _field("amount_pct", "Amount % of book", detail.get("amount_pct"))
-            + "<textarea name='rationale' aria-label='Rationale' placeholder='Rationale'>"
-            + escape(str(detail.get("rationale") or ""))
-            + "</textarea><button class='k-btn k-btn-quiet k-btn-sm'>Save the corrected "
-            "decision</button></form></details>"
-        )
-        rows.append(
-            f"<tr><td class='mono'>{escape(str(detail.get('ticker') or first['ticker'] or '—'))}</td>"
-            f"<td>{escape(str(detail.get('action') or '—'))} <span class='num mono'>{amount}</span></td>"
-            f"<td>{escape(str(first['body']))}<br><small class='k-label'>"
-            f"{escape(str(detail.get('made_at') or str(first['created_at'])[:10]))}"
-            f"{' · ' + escape(notes) if notes else ''}</small>"
-            f"<div class='rt-act'><form class='inline' method='post' action='{act}/confirm'>{hidden}"
-            "<button class='k-btn k-btn-quiet k-btn-sm'>Confirm</button></form>"
-            + _armed(
-                f"{act}/dismiss",
-                "Dismiss",
-                "It is archived and makes no decision.",
-                hidden,
-            )
-            + f"</div>{correct}</td></tr>"
-        )
-    return _table(["Ticker", "Call", "Draft"], rows) if rows else _empty("No decision draft waits.")
-
-
-def _field(name: str, label: str, value: object) -> str:
-    shown = "" if value is None else str(value)
-    return (
-        f"<input name='{name}' aria-label='{escape(label)}' placeholder='{escape(label)}' "
-        f"value='{escape(shown)}'>"
-    )
-
-
-def draft_action(store: KernelStore, draft_id: int, action: str, form: dict[str, str]) -> int:
-    """Confirm, correct or dismiss the waiting draft ``draft_id``."""
-    row = next((r for r in _waiting_drafts(store) if int(r["id"]) == draft_id), None)
-    if row is None:
-        raise ValueError(f"no draft awaiting confirmation with id {draft_id}")
-    if action == "dismiss":
-        return drafts.dismiss(store, draft_id)
-    changes: dict[str, Any] = {}
-    if action == "correct":
-        detail = json.loads(str(row["detail_json"] or "{}"))
-        for key in drafts.FIELDS:
-            if key not in form:
-                continue
-            text = form[key].strip()
-            value: object = text or None
-            if key in {"amount_usd", "amount_pct"} and text:
-                try:
-                    value = float(text.replace(",", "").lstrip("$"))
-                except ValueError:
-                    raise ValueError(f"{key} must be a number") from None
-            if key == "ticker" and text:
-                value = text.upper()
-            old = detail.get(key)  # a ticker shown from the row but not in the draft is new
-            if value != old and not (isinstance(old, (int, float)) and value == float(old)):
-                changes[key] = value
-    elif action != "confirm":
-        raise ValueError(f"unknown draft action {action!r}")
-    return drafts.confirm(store, draft_id, changes or None)
-
-
-def _tenets(store: KernelStore) -> str:
-    """Legacy Worldview: add a tenet, approve or reject a distilled one, revert a current one."""
-    back = "<input type='hidden' name='next' value='/j'>"
-
-    def card(row: sqlite3.Row, controls: str) -> str:
-        detail = json.loads(str(row["detail_json"] or "{}"))
-        sources = cast(list[object], detail.get("sources") or [])
-        meta = f"{detail.get('scope')} · {'you' if row['author'] == 'owner' else 'distilled'}"
-        meta += f" · from {len(sources)} notes" if sources else ""
-        return (
-            f"<tr><td>{escape(str(row['body']))}<br><small class='k-label'>{escape(meta)} · "
-            f"{escape(str(row['created_at'])[:10])}</small></td><td>{controls}</td></tr>"
-        )
-
-    proposed = [
-        card(
-            r,
-            f"<form class='inline' method='post' action='/tenet/{r['id']}/approve'>{back}"
-            "<button class='k-btn k-btn-quiet k-btn-sm'>Approve</button></form>"
-            + _armed(f"/tenet/{r['id']}/reject", "Reject", "It is retired, not adopted.", back),
-        )
-        for r in tenets.rows(store, "proposed")
-    ]
-    current = [
-        card(
-            r,
-            _armed(
-                f"/tenet/{r['id']}/revert",
-                "Revert",
-                "The tenet it replaced is current again; with none, it is retired.",
-                back,
-            ),
-        )
-        for r in tenets.rows(store, "current")
-    ]
-    add = (
-        "<form class='add tenet' method='post' action='/tenet'>"
-        "<textarea name='body' required aria-label='Tenet' placeholder='A belief about how you "
-        "invest'></textarea><input name='scope' aria-label='Topic' placeholder='Topic (optional; "
-        f"reuse one to revise)'>{back}<button class='k-btn k-btn-quiet'>Add tenet</button></form>"
-    )
-    return (
-        "<p class='k-label'>Current tenets go into Ask and the lenses as soft priors, never "
-        "as rules.</p>"
-        + (
-            _section("Proposed: approve to adopt", _table(["Tenet", ""], proposed))
-            if proposed
-            else ""
-        )
-        + _section(
-            "Current", _table(["Tenet", ""], current) if current else _empty("No current tenet.")
-        )
-        + add
     )
 
 
@@ -2239,24 +1834,6 @@ def _fit_cell(store: KernelStore, ticker: str) -> str:
     )
 
 
-def _journal_form(ticker: str | None, back: str) -> str:
-    """A note, question or decision; kind ``intent`` also takes legacy's sizing fields."""
-    kinds = "".join(f"<option value='{k}'>{k}</option>" for k in journal.KINDS)
-    return (
-        "<form class='add' method='post' action='/j'>"
-        f"<input name='ticker' placeholder='Ticker' value='{escape(ticker or '')}' aria-label='Ticker'>"
-        f"<select name='kind' aria-label='Kind'>{kinds}</select>"
-        "<textarea name='body' placeholder='Note, question or decision' aria-label='Entry'></textarea>"
-        f"<input type='hidden' name='next' value='{escape(back)}'>"
-        "<button class='k-btn k-btn-primary'>Add</button>"
-        "<div class='intent-fields'><label class='k-label'>Target weight % <input "
-        "name='target_weight_pct' type='number' min='0' max='100' step='0.01'></label>"
-        "<label class='k-label'>Conviction 1-5 <input name='conviction' type='number' min='1' "
-        "max='5' step='1'></label><span class='k-label'>A new intent supersedes the open one "
-        "of the same kind.</span></div></form>"
-    )
-
-
 # Answers one question (ticker, question, follow-up conversation id or None) and returns its
 # conversation id; __main__ wires the LLM writer. A follow-up keeps the conversation's scope.
 Asker = Callable[[KernelStore, str, str, int | None], int | None]
@@ -2319,52 +1896,6 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
         + _section(f"Follow up ({scope or 'same scope'})", more),
     )
 
-
-# --- comment anchors: select text in a readout to comment on it ---------------------------
-
-_ANCHOR_JS = r"""
-(function () {
-  var box = document.querySelector('[data-anchor-artifact]');
-  var form = document.querySelector('form.anchor-add');
-  if (!box || !form) return;
-  var field = function (name) { return form.elements.namedItem(name); };
-  var block = function (node) {
-    var el = node.nodeType === 1 ? node : node.parentElement;
-    return el && box.contains(el) ? el.closest('p,li,h1,h2,h3,h4') : null;
-  };
-  var timer = 0;
-  var grab = function () {
-    var sel = window.getSelection();
-    if (!sel || sel.isCollapsed || !sel.rangeCount) return;
-    var range = sel.getRangeAt(0);
-    if (!box.contains(range.commonAncestorContainer)) return;
-    var quote = sel.toString().replace(/\s+/g, ' ').trim();
-    var a = block(range.startContainer), b = block(range.endContainer);
-    if (!quote || !a || !b || a.closest('.anchor-note') || b.closest('.anchor-note')) return;
-    var pre = document.createRange();
-    pre.selectNodeContents(a);
-    pre.setEnd(range.startContainer, range.startOffset);
-    var post = document.createRange();
-    post.selectNodeContents(b);
-    post.setStart(range.endContainer, range.endOffset);
-    var heading = '';
-    for (var n = a.closest('ul') || a; n; n = n.previousElementSibling) {
-      if (/^H[1-4]$/.test(n.tagName)) { heading = n.textContent; break; }
-    }
-    field('quote').value = quote;
-    field('before').value = pre.toString().slice(-120);
-    field('after').value = post.toString().slice(0, 120);
-    field('section').value = heading;
-    field('next').value = location.pathname;
-    form.querySelector('.anchor-quote').textContent = quote.slice(0, 200);
-    form.hidden = false;
-  };
-  document.addEventListener('selectionchange', function () {
-    clearTimeout(timer);
-    timer = setTimeout(grab, 250);
-  });
-})();
-"""
 
 # --- server ----------------------------------------------------------------------------------
 
@@ -2526,8 +2057,6 @@ def make_handler(
                 self._with_store(lambda s: source(s, parts[1]))
             elif parts[0] == "r" and len(parts) == 2 and parts[1].isdigit():
                 self._with_store(lambda s: artifact_page(s, int(parts[1])))
-            elif path == "/j":
-                self._with_store(journal_page)
             elif path == "/p":
                 self._with_store(portfolio_page)
             elif path == "/risk":
@@ -2606,25 +2135,7 @@ def make_handler(
             path = urlsplit(self.path).path.strip("/").split("/")
             store = KernelStore.open(db)
             try:
-                if path == ["comment"]:
-                    given = form.get("artifact_id", "")
-                    made_on = store.artifact_by_id(int(given)) if given.isdigit() else None
-                    if made_on is None:
-                        raise ValueError("comment on a readout or memo")
-                    journal.comment(
-                        store,
-                        ticker=made_on["ticker"],
-                        body=form.get("body", ""),
-                        at=journal.anchor(
-                            quote=form.get("quote"),
-                            before=form.get("before"),
-                            after=form.get("after"),
-                            section=form.get("section"),
-                            artifact_id=int(made_on["id"]),
-                            artifact_kind=str(made_on["kind"]),
-                        ),
-                    )
-                elif len(path) == 3 and path[0] == "fact" and path[1].isdigit():
+                if len(path) == 3 and path[0] == "fact" and path[1].isdigit():
                     if path[2] != "override":
                         raise ValueError(f"unknown fact action {path[2]!r}")
                     facts.override(
@@ -2634,23 +2145,6 @@ def make_handler(
                 elif len(path) == 3 and path[0] == "c" and path[2] == "upload":
                     doc_id = upload_document(store, path[1].upper(), form, files.get("document"))
                     back = f"/s/d{doc_id}"
-                elif path == ["j"] and form.get("kind") == "intent":
-                    journal.intent(
-                        store,
-                        ticker=form.get("ticker", ""),
-                        values={
-                            k: float(form[k]) if form.get(k) else None
-                            for k in journal.INTENT_FIELDS
-                        },
-                        body=form.get("body", ""),
-                    )
-                elif path == ["j"]:
-                    journal.add(
-                        store,
-                        body=form.get("body", ""),
-                        kind=form.get("kind", "observation"),
-                        ticker=form.get("ticker") or None,
-                    )
                 elif len(path) == 2 and path[0] == "l" and path[1] in {"add", "remove"}:
                     roster.change(
                         store,
@@ -2680,23 +2174,9 @@ def make_handler(
                         raise ValueError("name a ticker or PORTFOLIO")
                     cid = kit.ask(store, ticker, question, follow)
                     back = f"/a/{cid}" if cid is not None else "/a"
-                elif len(path) == 3 and path[0] == "draft" and path[1].isdigit():
-                    draft_action(store, int(path[1]), path[2], form)
-                elif len(path) == 2 and path[0] == "rt" and path[1].isdigit():
-                    lenses.respond(
-                        store, int(path[1]), form.get("action", ""), form.get("note") or None
-                    )
                 elif path == ["review"]:
                     review.answer(store, form.get("key", ""), form.get("answer", ""))
                     back = "/review"
-                elif path == ["tenet"]:
-                    tenets.add(store, form.get("body", "").strip(), form.get("scope") or None)
-                elif len(path) == 3 and path[0] == "tenet" and path[1].isdigit():
-                    act = {"approve": tenets.approve, "reject": tenets.reject}
-                    act["revert"] = tenets.revert
-                    if path[2] not in act:
-                        raise ValueError(f"unknown tenet action {path[2]!r}")
-                    act[path[2]](store, int(path[1]))
                 elif path == ["dcf", "assumptions"]:
                     lines = shared_post(store, form)
                     if lines is not None:
@@ -2744,10 +2224,6 @@ def make_handler(
                         return
                     store.commit()
                     back = f"/c/{quote(path[1].upper())}"
-                elif len(path) == 2 and path[0] == "j" and path[1].isdigit():
-                    journal.act(
-                        store, int(path[1]), form.get("action", ""), form.get("value") or None
-                    )
                 else:
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return

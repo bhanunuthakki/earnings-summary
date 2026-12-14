@@ -1,6 +1,6 @@
 ---
 name: kernel-operate
-description: Run one on-demand Counterread kernel job from a chat with no reader open, and report it - refresh one company now, a research memo, a bear-case, red-team or exec-pay lens, predictions (add, list, judge), tenet distillation, business factors, the model eval, the shared DCF assumptions and a re-price of every DCF, a decision's falsifier, and an open question for the owner. Use when the owner asks for one of these in chat.
+description: Run one on-demand Counterread kernel job from a chat with no reader open, and report it - refresh one company now, a research memo, a bear-case, red-team or exec-pay lens, tenet distillation, business factors, the model eval, the shared DCF assumptions and a re-price of every DCF, investment decisions and process scorecard, and an open question for the owner. Use when the owner asks for one of these in chat.
 ---
 
 # Kernel operate
@@ -64,33 +64,22 @@ through the kernel gate, and you report what it wrote.
   attacks. `exec_pay` fetches the latest proxy first (`--no-acquire`: stored only).
   `--force` writes again when this month's lens is on file.
 - Preconditions: LLM rules.
-- Writes: one lens artifact per name; a bear case also writes its failure modes as
-  predictions; a red team writes items the owner answers with `kernel respond`.
-- Report: per name, `status`, the artifact link, the count of `items` and `predictions`,
-  and the `reason` for `skipped`, `refused` or `no_source`.
-
-## Predictions
-
-- Add: `python -m kernel predictions add --db <db> --ticker <T> --body "<text>" --due
-  <YYYY-MM-DD>`. For a figure the code judges, add `--metric <key> --comparator
-  <ge|gt|le|lt|eq|range> --low <n> [--high <n>] --target <quarter end>`. Writes one journal
-  row (kind `prediction`). Report its `id`.
-- List: `python -m kernel predictions list --db <db> [--ticker <T>]`. Writes nothing.
-  Report each open prediction with its due date.
-- Judge due ones: `python -m kernel predictions judge --db <db> [--ticker <T>]`. Figure
-  predictions are judged in code; each other due prediction takes one grade call (LLM
-  rules). `--no-llm` judges the figure ones only. Writes the outcome on each judged row.
-  Report each `id` with its outcome, and each `open` one with its `reason`.
+- Writes: one lens artifact per name; a red team writes items the owner answers with
+  `kernel respond`.
+- Report: per name, `status`, the artifact link, the count of `items`, and the `reason`
+  for `skipped`, `refused` or `no_source`.
 
 ## Distill tenets
 
 `python -m kernel tenets distill --db <db>`
 
-- Preconditions: LLM rules. It reads the owner's notes newer than the last distilled one.
-- Writes: proposed tenets only; a proposal changes nothing until the owner approves it
-  (`kernel tenets approve --id <n>`, or `reject`).
-- Report: `no_new_notes`, or each proposed tenet in its words with its id. Do not approve
-  one for the owner.
+- Preconditions: LLM rules. It reads the scored decision record (`decisions.evidence`)
+  newer than the last distilled decision.
+- Writes: proposed tenets only; every figure in `because` must appear in the scored record.
+  A proposal changes nothing until the owner approves it (`kernel tenets approve --id <n>`,
+  or `reject`).
+- Report: `no_new_decisions`, or each proposed tenet in its words with its `because` and id.
+  Do not approve one for the owner.
 
 ## Business factors
 
@@ -143,27 +132,16 @@ through the kernel gate, and you report what it wrote.
   `not_shared`, `failed`), the value per share `before` and `after`, and the inputs that
   moved. A DCF value is the owner's model, not a fact.
 
-## A decision's falsifier
+## Investment decisions and process scorecard
 
-`python -m kernel drafts falsifier --db <db> --id <decision id> --text "<what proves it wrong>"`
-(`--drop` removes it)
-
-- Preconditions: the id is an owner decision (`kernel journal --db <db> list`), not a
-  waiting draft. No LLM.
-- Writes: the falsifier in the decision row; the replaced text goes to
-  `falsifier_history` with the time.
-- Report: the decision id and the falsifier as now stored.
-
-## Grade a closed position
-
-`python -m kernel journal --db <db> grade <position id> [--exit-reason "<why>"] [--lessons
-"<text>"] [--outcome played_out|broke|mixed|unrelated]`
-
-- Preconditions: the id is a closed `position` row (`kernel journal --db <db> list --status
-  resolved`); the words are the owner's. No LLM.
-- Writes: a new `position` row with the grading that supersedes the closed one; the old row
-  stays.
-- Report: the new row's id and the fields as stored.
+Use [process](../process/SKILL.md) for recording free-form ex-ante decision notes (`kernel
+decisions record`), explaining unmatched monthly tracker fills (`kernel decisions inbox` /
+`explain`), revising a decision (`kernel decisions revise`), batch-grading clarity (`kernel
+decisions grade`), recording post-mortems (`kernel decisions review`), and running the 2x2
+Process-vs-Outcome scorecard (`kernel decisions scorecard`). `scorecard`, `inbox`, `list`,
+`review`, and `sync` make no LLM calls; `record`/`explain`/`revise` (unless `--as-is` or
+`--action size`) and `grade` call the `decision_clarity` LLM rubric (LLM rules; calibrated
+by `kernel eval decisions [--grade]`).
 
 ## Ask the owner a question
 

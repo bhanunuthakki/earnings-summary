@@ -140,7 +140,15 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
     evidence["owner_open_items"] = [
         {"kind": row["kind"], "body": row["body"], "created_at": row["created_at"]}
         for row in store.journal(issuer_id=issuer_id, status="open")
-        if row["kind"] in {"watch", "question"}
+        if row["kind"] == "question"
+    ] + [
+        {
+            "kind": "decision",
+            "body": str(row["notes"]),
+            "created_at": str(row["decided_on"]),
+        }
+        for row in store.decisions(issuer_id=issuer_id, status="active")[:1]
+        if row["notes"]
     ]
     evidence["open_claims"] = commitments.open_claims(store, plan.ticker, plan.period_end)
     evidence["print"] = asdict(plan) | {"days_until": (_date(plan.expected_print) - as_of).days}

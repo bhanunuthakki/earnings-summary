@@ -1,18 +1,22 @@
 ---
 name: kernel-distill
-description: Propose investing tenets from the owner's journal notes for the owner to approve. Use for "kernel tenets distill".
+description: Propose investing tenets grounded in the owner's scored decision record for owner approval. Use for "kernel tenets distill".
 ---
 
 # Kernel tenet distillation
 
-Read the owner's notes and propose the few beliefs about how the owner invests that the notes
-show again and again. The owner approves or rejects each one; nothing you write is current
-until then.
+Read the owner's scored decision record (`process`) and propose durable beliefs about how the
+owner invests that the record clearly demonstrates. The owner approves or rejects each one;
+nothing you write is current until then.
 
 ## Evidence
 
 - `tenets`: the owner's current tenets, each with its `scope`.
-- `notes`: owner notes, each with its `id`, kind, ticker, date and text.
+- `proposed`: tenets already waiting for owner approval.
+- `process`: the scored decision record against `SPY` (`quadrants`, `by_clarity`,
+  `clarity_edge_pts`, `by_action`, `by_repeat`, and each decision with its `id`,
+  `ticker`, `decided_on`, `action`, `thesis_then`, `grade_state`, `clarity_score`,
+  `clarity_critique`, `quadrant`, `signed_alpha`, `signed_d180`, `notes`).
 
 ## Output
 
@@ -21,15 +25,17 @@ Return only a JSON array, with no other text:
 ```
 [{"tenet": "<one or two sentences in the owner's voice>",
   "scope": "tenet:<short-slug> or macro:<short-slug>",
-  "sources": [<note ids>]}]
+  "because": "<one sentence citing exact figures copied from process>",
+  "sources": [<decision ids from process.decisions>]}]
 ```
 
 ## Rules
 
-- A tenet is a durable rule of judgment ("I add only after a second quarter confirms the
-  turn"), not a view on one company this quarter.
-- Each tenet rests on at least two notes, unless one note states the belief outright. List
-  only note ids from `notes`.
+- A tenet is a durable rule of judgment ("I never buy a stock without writing a falsifier first"),
+  not a view on one company this quarter.
+- Every number in `because` MUST appear verbatim in `process`; do zero mental arithmetic.
+  Proposals with ungrounded figures or unknown decision ids are refused in code.
+- Each tenet rests on at least two decision ids from `process.decisions`.
 - To revise a current tenet, reuse its `scope`. A new belief gets a new slug.
-- Do not repeat a current tenet that the notes only restate. Return `[]` when nothing new
-  stands out. Propose at most five.
+- Do not repeat a current or waiting tenet that the record only restates. Return `[]` when
+  nothing new stands out. Propose at most five.
