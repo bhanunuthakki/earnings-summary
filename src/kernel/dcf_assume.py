@@ -22,7 +22,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from typing import Any, cast
 
-from kernel import artifacts, dcf, facts, llm
+from kernel import artifacts, commitments, dcf, facts, llm
 from kernel.store import KernelStore
 
 PURPOSE = "dcf_assumptions"
@@ -36,6 +36,9 @@ HISTORY = tuple(
         "stock_based_compensation",
     )
 )
+HISTORY_YEARS = 6  # fiscal years shown for every metric
+CLAIMED = ("fin:capital_expenditure", "fin:revenue")  # management statements the pass reads
+MAX_CLAIMS = 24
 BOUNDS = {  # a proposal outside these is refused, never clipped
     "near": (-0.5, 1.0),
     "term": (-0.05, 0.08),
@@ -65,14 +68,62 @@ _FIELD = {  # a record's field (the response key) -> the run input it explains
 }
 
 
-def context(store: KernelStore, ticker: str, inputs: dict[str, Any]) -> str:
-    """Reported annual history with fact cites, stored consensus revenue, the current inputs."""
-    found = facts.get(store, ticker, list(HISTORY)).facts
-    lines = [
-        f"{f.metric_key} FY{f.period_end}: {f.value:,.0f} {f.unit or ''} {f.cite}"
-        for f in sorted(found, key=lambda f: (f.metric_key, f.period_end))
-        if f.dims == "{}" and f.period_type == "FY" and f.value is not None
-    ][-30:]
+def _years_before(day: str, years: int) -> str:
+    return f"{int(day[:4]) - years:04d}{day[4:10]}"
+
+
+def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict[str, str]]:
+    """For every ``HISTORY`` metric: its latest fiscal years, then the quarters and year-to-date
+    figures after the last one. Also the day each metric's fiscal years stop, so a metric with a
+    long history never pushes out another."""
+    lines: list[str] = []
+    closed: dict[str, str] = {}
+    for key in HISTORY:
+        found = sorted(
+            (f for f in facts.get(store, ticker, [key]).facts if f.dims == "{}"),
+            key=lambda f: (f.period_end, f.period_type or ""),
+        )
+        years = [f for f in found if f.period_type == "FY" and f.value is not None]
+        # With no fiscal year of the last two years on file, only two years of quarters show.
+        closed[key] = max([_years_before(on, 2), *(f.period_end for f in years)])
+        first = _years_before(years[-1].period_end, HISTORY_YEARS) if years else ""
+        newer = [
+            f
+            for f in found
+            if f.period_type != "FY" and f.value is not None and f.period_end > closed[key]
+        ]
+        shown = [f for f in years if f.period_end > first] + newer
+        lines += [
+            f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} {f.cite}"
+            for f in shown
+        ] or [f"{key}: no reported figure on file"]
+    return lines, closed
+
+
+def _stated(store: KernelStore, ticker: str, closed: Mapping[str, str]) -> list[str]:
+    """Management's stored statements on ``CLAIMED`` about a period after the last reported
+    fiscal year, newest first. A carried legacy claim has no recorded scale (73 for $73
+    billion), so it is left out."""
+    found = [
+        c
+        for c in commitments.claims(store, ticker)
+        if c.metric_key in CLAIMED and not c.legacy and c.target > closed[c.metric_key]
+    ]
+    found.sort(key=lambda c: (c.made, c.target, c.metric_key), reverse=True)
+    return [
+        f"management statement on {c.metric_key} for the {c.span} ending {c.target}, made in the "
+        f"quarter ended {c.made} by {c.speaker or 'the company (no speaker recorded)'}: "
+        f"{c.comparator} {c.low:,.0f}{'' if c.high is None else f' to {c.high:,.0f}'} "
+        f'{c.unit or ""} [f:{c.fact_id}] "{c.quote}"'
+        for c in found[:MAX_CLAIMS]
+    ]
+
+
+def context(store: KernelStore, ticker: str, inputs: dict[str, Any], *, on: str) -> str:
+    """Reported history and management's statements with fact cites, stored consensus revenue,
+    the current inputs."""
+    lines, closed = _reported(store, ticker, on)
+    lines += _stated(store, ticker, closed)
     for k in store.series_keys(ticker, "consensus"):
         if ":revenue:" in k and (got := store.series(k, latest_only=True)) and got[0]["value"]:
             lines.append(f"consensus revenue {k.rsplit(':', 1)[1]}: {got[0]['value']:,.0f} "
@@ -234,7 +285,7 @@ def propose(
         raise dcf.DcfError(f"{ticker}: the assumption pass covers FCFF runs only")
     inputs = cast(dict[str, Any], detail["inputs"])
     names = dcf.segments(inputs)
-    asked = prompt(ticker, context(store, ticker, inputs), names)
+    asked = prompt(ticker, context(store, ticker, inputs, on=on), names)
     try:
         outcome: llm.Completion | llm.LLMError = complete(asked)
     except llm.LLMError as error:

@@ -1,6 +1,6 @@
 """``facts.get``: the one resolver. Resolution is computed on each read, never stored.
 
-Policy ``resolve-v2`` picks one admitted fact per (metric, period, period type, dims):
+Policy ``resolve-v2.1`` picks one admitted fact per (metric, period, period type, dims):
 
 0. An owner decision comes first (``fact_decisions``, ``kernel facts override``): a picked
    fact wins its group, even one the extractor left out; a rejected fact never competes.
@@ -8,7 +8,9 @@ Policy ``resolve-v2`` picks one admitted fact per (metric, period, period type, 
 1. Issuer documents (SEC, IR, transcripts) outrank vendor data, which outranks facts
    without a document. Kernel-derived facts compete only with other derived facts.
 2. Within a tier, the latest document wins, so a restatement replaces the original.
-3. Then the latest capture, then the highest id.
+3. Then the latest capture, then the highest id. A kernel derivation has no document, and its
+   capture clock is its inputs' clock, not the time it was derived: the newest derivation
+   (the highest id) wins, so a derivation from replaced inputs never outranks the current one.
 
 Every competing admitted fact is returned as an alternate. ``agreement`` says whether
 the alternates hold the same value (within 0.5%, the rounding of an issuer table) or
@@ -26,7 +28,7 @@ from typing import Any, Literal, cast
 
 from kernel.store import KernelStore
 
-POLICY_VERSION = "resolve-v2"
+POLICY_VERSION = "resolve-v2.1"
 ACTIONS = ("pick", "reject", "clear")
 AGREEMENT_TOLERANCE = 0.005
 _ISSUER_SOURCES = frozenset({"sec_xbrl", "sec_edgar", "ir_doc", "transcript_audio"})
@@ -134,13 +136,19 @@ def _tier(row: sqlite3.Row) -> int:
     return 1 if source else 3
 
 
+def _capture(row: sqlite3.Row) -> str:
+    """The capture clock a fact ranks on: none for a kernel derivation (policy step 3)."""
+    derived = row["kind"] == "derived" and row["document_id"] is None
+    return "" if derived else str(row["captured_at"] or "")
+
+
 def _ordered(group: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
     """Latest document, capture and id first; then a stable sort by source tier."""
     ordered = sorted(
         group,
         key=lambda row: (
             str(row["doc_filed_at"] or row["doc_fetched_at"] or ""),
-            str(row["captured_at"] or ""),
+            _capture(row),
             int(row["id"]),
         ),
         reverse=True,

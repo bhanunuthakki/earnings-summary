@@ -295,3 +295,108 @@ def test_the_loop_rebuilds_a_model_once_after_a_new_print_and_flags_the_rest(
     assert again["current"] == 1 and list(again["needs_review"]) == ["BETA"]
     latest = dcf.latest(store, "ACME")
     assert latest is not None and latest["id"] == manual["id"]
+
+
+def _reported(key: str, period_type: str, end: str, value: float) -> dict[str, Any]:
+    return {
+        "issuer_id": 1,
+        "metric_key": key,
+        "period_end": end,
+        "period_type": period_type,
+        "dims_json": "{}",
+        "value": value,
+        "unit": "USD",
+        "kind": "reported",
+        "document_id": 1,
+        "status": "admitted",
+    }
+
+
+def _statement(key: str, made: str, target: str, low: float, quote: str) -> dict[str, Any]:
+    bounds = {"comparator": "range", "low": low, "high": low + 5e9, "span": "year"}
+    return {
+        "issuer_id": 1,
+        "metric_key": f"claim:{key}",
+        "period_end": target,
+        "dims_json": json.dumps({"made": made, "span": "year"}),
+        "value": low,
+        "text_value": json.dumps(bounds),
+        "unit": "USD",
+        "excerpt": quote,
+        "speaker": "Jane Roe",
+        "kind": "management_claim",
+        "document_id": 1,
+        "extractor": "kernel.commitments",
+        "captured_at": f"{made}T00:00:00+00:00",
+        "status": "admitted",
+    }
+
+
+def test_the_assumption_pass_sees_recent_spending_whatever_the_history_length(
+    store: KernelStore,
+) -> None:
+    """Revenue's long history pushed capital spending out of a 30-line cut, so the pass proposed
+    a first year far below the spending already reported in six months."""
+    _fcff(store)
+    long = [
+        _reported(key, "FY", f"{year}-12-31", 1e9 * (year - 1990))
+        for key in ("fin:operating_income", "fin:stock_based_compensation", "fin:revenue")
+        for year in range(2000, 2024)
+    ]
+    newer = [
+        _reported("fin:capital_expenditure", "FY", "2024-12-31", -21.2e9),
+        _reported("fin:capital_expenditure", "Q2", "2025-06-30", -7.7e9),  # inside FY2025
+        _reported("fin:capital_expenditure", "Q2", "2026-06-30", -30.8e9),
+        _reported("fin:capital_expenditure", "6M", "2026-06-30", -59.3e9),
+    ]
+    guided = _statement(
+        "fin:capital_expenditure", "2026-06-30", "2026-12-31", 90e9, "$90 to $95 bn"
+    )
+    past = _statement("fin:capital_expenditure", "2024-12-31", "2025-12-31", 50e9, "$50 to $55 bn")
+    carried = guided | {
+        "metric_key": "claim:fin:revenue",
+        "dims_json": json.dumps({"made": "2026-06-30", "legacy": 7}),
+        "value": 73.0,
+        "text_value": json.dumps({"comparator": "ge", "low": 73.0, "legacy": {"outcome": None}}),
+        "extractor": None,
+    }
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": f"claim:{key}", "family": "kpi", "label": key}
+            for key in ("fin:capital_expenditure", "fin:revenue")
+        ]
+    )
+    store.insert_rows("facts", [*long, *newer])
+    ids = {
+        name: store.insert_one("facts", row)
+        for name, row in (("guided", guided), ("past", past), ("carried", carried))
+    }
+    store.commit()
+
+    got, seen = _propose(store, assumption_answer(revenue_cite(store)))
+    assert got["preview"]["base"] > 0
+    lines = seen[0].splitlines()
+    for key in dcf_assume.HISTORY:  # no metric is dropped, and none shows its old years
+        years = [line for line in lines if line.startswith(f"{key} FY ")]
+        assert years and len(years) <= dcf_assume.HISTORY_YEARS
+        assert max(years).startswith(f"{key} FY 2025-12-31")
+    spending = [line for line in lines if line.startswith("fin:capital_expenditure ")]
+    assert [
+        line.split(" USD")[0].removeprefix("fin:capital_expenditure ") for line in spending
+    ] == [
+        "FY 2024-12-31: -21,200,000,000",
+        "FY 2025-12-31: -600,000,000",
+        "6M 2026-06-30: -59,300,000,000",
+        "Q2 2026-06-30: -30,800,000,000",
+    ]
+    (said,) = [line for line in lines if line.startswith("management statement")]
+    assert "range 90,000,000,000 to 95,000,000,000 USD" in said and "Jane Roe" in said
+    assert f'[f:{ids["guided"]}] "$90 to $95 bn"' in said
+
+
+def test_the_assumption_pass_states_a_metric_with_no_figure(store: KernelStore) -> None:
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
+    store.commit()
+    _, seen = _propose(store, assumption_answer(""))
+    assert "fin:capital_expenditure: no reported figure on file" in seen[0]

@@ -19,6 +19,7 @@ from kernel import (
     extract,
     loop,
     market,
+    modeleval,
     portfolio,
     reader,
     research,
@@ -555,3 +556,114 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
         "2025-12-31",
         "2025-09-30",
     ]
+
+
+def _past_quarter(store: KernelStore, filed_at: str | None) -> None:
+    """ACME's June quarter with its release, a later September call, and prices and consensus
+    of both times."""
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar",
+             "period_end": "2026-06-30", "filed_at": filed_at},
+            {"id": 2, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar",
+             "period_end": "2026-06-30", "filed_at": filed_at and "2026-08-14T20:05:00+00:00"},
+            {"id": 3, "issuer_id": 1, "kind": "ir_transcript", "source": "ir_doc",
+             "period_end": "2026-09-30", "filed_at": None},
+        ],
+    )  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [
+            {"id": i, "document_id": i, "kind": "release_page", "locator_json": "{}",
+             "text": "ACME had a good quarter."}
+            for i in (1, 3)
+        ],
+    )  # fmt: skip
+    store.commit()
+    for day, price, eps in (("2026-07-31", 100.0, 5.0), ("2026-11-20", 180.0, 6.0)):
+        estimate = series_row("consensus:ACME:eps:2027-12-31", eps, day)
+        store.add_series(
+            [series_row("price:ACME", price, day, "price"), estimate | {"period_end": "2027-12-31"}]
+        )
+
+
+def _written(store: KernelStore, period_end: str) -> tuple[dict[str, Any], str, str]:
+    """The evidence the writer got, the saved body and the saved input hash."""
+    asked: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        asked.append(prompt)
+        return "## Quarter in one line\nThe company calls the quarter good [p:1]."
+
+    done = loop.write_readout(store, "ACME", period_end, writer, model="fake")
+    assert done.status == "saved" and done.artifact_id is not None, done.failures
+    row = store.artifact_by_id(done.artifact_id)
+    assert row is not None
+    evidence = asked[0].split("<evidence>\n")[1].split("\n</evidence>")[0]
+    return json.loads(evidence), str(row["body_md"]), str(row["input_sha256"])
+
+
+def test_a_past_quarters_readout_is_priced_the_day_after_its_print(store: KernelStore) -> None:
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    bundle, body, key = _written(store, "2026-06-30")
+    assert bundle["valuation"]["price"]["value"] == 100.0
+    assert bundle["valuation"]["eps"]["value"] == 5.0
+    assert "Valuation as of 2026-07-31" in body and "trades at 100.00" in body
+    assert "180.00" not in body
+    # Valuation stays out of the input hash: the same evidence priced today has the same key.
+    today = loop.evidence(store, "ACME", "2026-06-30")
+    assert today["valuation"]["price"]["value"] == 180.0
+    stable = {k: v for k, v in today.items() if k not in {"valuation", "valuation_gaps"}}
+    assert key == artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
+
+    issuer_id = store.issuer_id("ACME")
+    assert issuer_id is not None
+    latest = loop.priced_on(store, issuer_id, "2026-09-30", dt.date(2026, 12, 14))
+    assert latest == dt.date(2026, 12, 14)  # the latest quarter keeps today's price
+
+
+def test_a_past_quarter_with_no_print_date_is_not_priced(store: KernelStore) -> None:
+    _past_quarter(store, None)
+    bundle, body, _ = _written(store, "2026-06-30")
+    assert "valuation" not in bundle and "print date" in bundle["valuation_gaps"][0]
+    section = body.split(valuation.HEADING)[1]
+    assert "print date of this past quarter is not on file" in section
+    assert "100.00" not in body and "180.00" not in body
+
+
+def test_preliminary_results_are_not_the_print(store: KernelStore) -> None:
+    """A company files preliminary results on July 30 and the full release on August 14. The
+    kernel reads figures only from the full release, so the readout is priced on August 15."""
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    day = dt.date(2026, 12, 14)
+    assert loop.priced_on(store, 1, "2026-06-30", day) == dt.date(2026, 7, 31)  # no figures yet
+    store.begin()
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    store.insert_rows(
+        "facts",
+        [
+            {"issuer_id": 1, "metric_key": "fin:revenue", "period_end": "2026-06-30",
+             "period_type": "Q2", "value": 50e6, "unit": "USD", "kind": "reported",
+             "document_id": 2, "status": "admitted"}
+        ],
+    )  # fmt: skip
+    store.commit()
+    assert loop.priced_on(store, 1, "2026-06-30", day) == dt.date(2026, 8, 15)
+
+
+def test_an_eval_replay_prices_a_readout_as_its_writer_did(store: KernelStore) -> None:
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    store.conn.execute("UPDATE documents SET fetched_at = '2026-10-30T00:00:00+00:00' WHERE id = 3")
+    store.commit()
+
+    def price(made: dt.date) -> float:
+        task = modeleval.case_prompt(store, "readout", "ACME", "2026-06-30", made)
+        assert task is not None
+        bundle = json.loads(task[0].split("<evidence>\n")[1].split("\n</evidence>")[0])
+        return float(bundle["valuation"]["price"]["value"])
+
+    assert price(dt.date(2026, 12, 14)) == 100.0  # a past quarter when it was written
+    store.add_series([series_row("price:ACME", 120.0, "2026-09-10", "price")])
+    assert price(dt.date(2026, 9, 11)) == 120.0  # still the latest quarter when it was written
