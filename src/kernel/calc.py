@@ -757,7 +757,7 @@ def derive(
 ) -> tuple[int, Derivation] | Failure:
     """``calc.run`` that stores the result as a citable derived fact (``calc:<formula>``).
 
-    Idempotent: the same formula, period and inputs return the stored fact.
+    Idempotent: while the inputs stay the same, every call returns the same stored fact.
     """
     found = formula(formula_id)
     issuer_id = store.issuer_id(ticker)
@@ -775,16 +775,17 @@ def derive(
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
-        # Every stored derivation, best ranked first: the one with these inputs need not be the
-        # winner (an owner pick, or inputs that changed back).
+        # Every stored derivation, best ranked first. When the inputs changed back, the match is
+        # not the winner: a new row then supersedes the winner, so readers see current inputs.
+        # An owner pick stays the winner, so its match is returned as it is.
         ids = [fact.fact_id, *(other.fact_id for other in fact.alternates)]
         stored = {int(row["id"]): row for row in store.facts_by_id(ids)}
         same = [i for i in ids if stored[i]["inputs_json"] == outcome.inputs_json()]
-        for fact_id in same:
-            if stored[fact_id]["unit"] == outcome.unit:
-                return fact_id, outcome
-        if same:
-            supersedes = same[0]  # same inputs, corrected unit: a superseding row
+        match = next((i for i in same if stored[i]["unit"] == outcome.unit), None)
+        if match is not None and (match == fact.fact_id or fact.override):
+            return match, outcome
+        if same:  # the winner, or the same inputs with a corrected unit
+            supersedes = fact.fact_id if match is not None else same[0]
     own = not store.in_transaction  # decide before any write opens an implicit transaction
     if own:
         store.begin()

@@ -1045,6 +1045,28 @@ def test_derive_stores_one_row_beside_an_older_derivation_with_a_later_clock(
     assert [other.fact_id for other in seen.alternates] == [stale_id]
 
 
+def test_readers_follow_inputs_that_change_and_change_back(store: KernelStore) -> None:
+    """The owner rejects the year-ago figure in use, then clears it. Each change stores one row,
+    and the reader always sees the derivation from the current inputs."""
+    _revenue_with_a_stale_derivation(store)
+
+    def derived() -> float:
+        got = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+        rows = _growth_rows(store)
+        assert calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3") == got
+        assert not isinstance(got, calc.Failure) and _growth_rows(store) == rows
+        (seen,) = facts.get(store, "ACME", ["calc:revenue_yoy"]).facts
+        assert (seen.fact_id, seen.value) == (got[0], got[1].value)
+        return got[1].value
+
+    assert derived() == pytest.approx(20.0)
+    facts.override(store, 202, "reject", "the figure is for another quarter")
+    assert derived() == pytest.approx(50.0)
+    facts.override(store, 202, "clear", "the figure is right")
+    assert derived() == pytest.approx(20.0)
+    assert len(_growth_rows(store)) == 4  # the stale row, then one for each change
+
+
 def test_derive_finds_its_row_when_another_derivation_wins(store: KernelStore) -> None:
     stale_id = _revenue_with_a_stale_derivation(store)
     first = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")

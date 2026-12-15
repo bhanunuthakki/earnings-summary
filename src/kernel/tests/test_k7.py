@@ -19,6 +19,7 @@ from kernel import (
     extract,
     loop,
     market,
+    modeleval,
     portfolio,
     reader,
     research,
@@ -630,3 +631,39 @@ def test_a_past_quarter_with_no_print_date_is_not_priced(store: KernelStore) -> 
     section = body.split(valuation.HEADING)[1]
     assert "print date of this past quarter is not on file" in section
     assert "100.00" not in body and "180.00" not in body
+
+
+def test_preliminary_results_are_not_the_print(store: KernelStore) -> None:
+    """A company files preliminary results on July 30 and the full release on August 14. The
+    kernel reads figures only from the full release, so the readout is priced on August 15."""
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    day = dt.date(2026, 12, 14)
+    assert loop.priced_on(store, 1, "2026-06-30", day) == dt.date(2026, 7, 31)  # no figures yet
+    store.begin()
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    store.insert_rows(
+        "facts",
+        [
+            {"issuer_id": 1, "metric_key": "fin:revenue", "period_end": "2026-06-30",
+             "period_type": "Q2", "value": 50e6, "unit": "USD", "kind": "reported",
+             "document_id": 2, "status": "admitted"}
+        ],
+    )  # fmt: skip
+    store.commit()
+    assert loop.priced_on(store, 1, "2026-06-30", day) == dt.date(2026, 8, 15)
+
+
+def test_an_eval_replay_prices_a_readout_as_its_writer_did(store: KernelStore) -> None:
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    store.conn.execute("UPDATE documents SET fetched_at = '2026-10-30T00:00:00+00:00' WHERE id = 3")
+    store.commit()
+
+    def price(made: dt.date) -> float:
+        task = modeleval.case_prompt(store, "readout", "ACME", "2026-06-30", made)
+        assert task is not None
+        bundle = json.loads(task[0].split("<evidence>\n")[1].split("\n</evidence>")[0])
+        return float(bundle["valuation"]["price"]["value"])
+
+    assert price(dt.date(2026, 12, 14)) == 100.0  # a past quarter when it was written
+    store.add_series([series_row("price:ACME", 120.0, "2026-09-10", "price")])
+    assert price(dt.date(2026, 9, 11)) == 120.0  # still the latest quarter when it was written

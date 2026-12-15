@@ -606,6 +606,17 @@ class KernelStore:
             )
         }
 
+    def has_reported_facts(self, document_id: int) -> bool:
+        """Whether an admitted reported figure came from this document."""
+        return (
+            self.conn.execute(
+                "SELECT 1 FROM facts WHERE document_id = ? AND kind = 'reported' "
+                "AND status = 'admitted' LIMIT 1",
+                (document_id,),
+            ).fetchone()
+            is not None
+        )
+
     def document_has_content(self, document_id: int, extractor: str | None = None) -> bool:
         """Any fact or passage of the document; with ``extractor``, a fact that one made."""
         if extractor is not None:

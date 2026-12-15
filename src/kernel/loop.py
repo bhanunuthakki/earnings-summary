@@ -121,24 +121,32 @@ def quarter_before(period_end: str, months: int) -> str:
 def priced_on(
     store: KernelStore, issuer_id: int, period_end: str, today: dt.date
 ) -> dt.date | None:
-    """The day a readout's valuation is dated: today for the latest quarter on file. For a past
-    quarter, the day after its first earnings filing, or None when no filing date is stored."""
+    """The day a readout's valuation is dated: ``today`` while no later quarter was on file then.
+    For a past quarter, the day after its print, or None when no filing date is stored. The print
+    is the first earnings filing with reported figures: preliminary results come in an earlier
+    filing with none. When no filing has any, it is the first filing."""
     # A 52/53-week filer's other name for the same quarter end is not a later quarter.
     edge = (dt.date.fromisoformat(period_end) + dt.timedelta(days=20)).isoformat()
     documents = store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
-    if not any(str(d["period_end"] or "")[:10] > edge for d in documents):
+    if not any(
+        str(d["period_end"] or "")[:10] > edge
+        and str(d["fetched_at"] or "")[:10] <= today.isoformat()
+        for d in documents
+    ):
         return today
     ends = {period_end, facts.fact_end(store, issuer_id, period_end)}
-    filed = [
-        str(d["filed_at"])[:10]
+    filed = {
+        int(d["id"]): str(d["filed_at"])[:10]
         for d in documents
         if d["kind"] in extract.RELEASE_KINDS
         and d["filed_at"]
         and str(d["period_end"] or "")[:10] in ends
-    ]
+    }
     if not filed:
         return None
-    return min(today, dt.date.fromisoformat(min(filed)) + dt.timedelta(days=1))
+    full = [day for i, day in filed.items() if store.has_reported_facts(i)]
+    print_day = dt.date.fromisoformat(min(full or filed.values()))
+    return min(today, print_day + dt.timedelta(days=1))
 
 
 def evidence(
@@ -284,6 +292,16 @@ def evidence(
     return bundle
 
 
+def readout_evidence(
+    store: KernelStore, ticker: str, period_end: str, today: dt.date
+) -> tuple[dict[str, Any], dt.date | None]:
+    """The evidence of a readout written ``today``, and the day it is priced (``priced_on``)."""
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    day = priced_on(store, issuer_id, period_end, today)
+    return evidence(store, ticker, period_end, as_of=day, unpriced=day is None), day
+
+
 def skill(name: str = "readout") -> str:
     """A kernel skill's instructions, as the writer prompt carries them. An ``Include: <file>``
     line is replaced by that file of the skills folder (guidance several writers share)."""
@@ -399,8 +417,7 @@ def write_readout(
 ) -> ReadoutResult:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
-    day = priced_on(store, issuer_id, period_end, dt.date.today())
-    bundle = evidence(store, ticker, period_end, as_of=day, unpriced=day is None)
+    bundle, day = readout_evidence(store, ticker, period_end, dt.date.today())
     if not bundle["passages"]:
         return ReadoutResult(ticker, period_end, "no_source")
     # Daily price ticks change valuation rows; exclude them so input_sha256 stays stable per quarter
