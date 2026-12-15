@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, reader, thesis
+from kernel import artifacts, calc, facts, reader, thesis
 from kernel.store import KernelStore
 
 _QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
@@ -990,3 +990,66 @@ def test_a_figure_in_another_currency_or_unit_is_not_the_same_figure(
     _stated(store, "kpi:g", other, {"2026-06-30": 12e6, "2026-09-30": 8e6})
     verdict = thesis.judge(store, "ACME", rule, "2026-09-30", _with_also(store, "kpi:a", rule))
     assert (verdict.status, verdict.reason) == ("cannot_judge", "no_value_for_quarter")
+
+
+def _revenue_with_a_stale_derivation(store: KernelStore) -> int:
+    """Two stored year-ago figures three days apart (a 52-week filer's two names for a quarter
+    end), and a growth row derived from the one that no longer resolves first, whose inputs
+    were captured later. Returns the stale row's id."""
+    base = {"issuer_id": 1, "metric_key": "fin:revenue", "period_type": "Q3", "dims_json": "{}"}
+    base |= {"unit": "USD", "currency": "USD", "kind": "reported", "document_id": 1}
+    base |= {"status": "admitted"}
+    rows = [
+        {"id": 201, "period_end": "2026-09-30", "value": 120.0, "captured_at": "2026-11-01"},
+        {"id": 202, "period_end": "2025-09-27", "value": 100.0, "captured_at": "2026-11-01"},
+        {"id": 203, "period_end": "2025-09-30", "value": 80.0, "captured_at": "2026-12-01"},
+    ]
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "calc:revenue_yoy", "family": "financial", "label": "revenue_yoy"},
+        ]
+    )
+    store.insert_rows("facts", [base | row for row in rows])
+    store.commit()
+    level = calc.series(store, "ACME", "fin:revenue")
+    other = {key: fact for key, fact in level.items() if fact.fact_id != 202}
+    stale = calc.run("revenue_yoy@1", [other], "2026-09-30", "Q3")
+    assert isinstance(stale, calc.Derivation) and stale.value == pytest.approx(50.0)
+    target = {
+        "issuer_id": 1,
+        "metric_key": "calc:revenue_yoy",
+        "metric_def_version": "revenue_yoy@1",
+    }
+    stale_id = store.insert_one("facts", calc.derived_row(stale, target, supersedes_id=None))
+    store.commit()
+    return stale_id
+
+
+def _growth_rows(store: KernelStore) -> list[int]:
+    return [int(row["id"]) for row in store.admitted_facts(1, ["calc:revenue_yoy"])]
+
+
+def test_derive_stores_one_row_beside_an_older_derivation_with_a_later_clock(
+    store: KernelStore,
+) -> None:
+    stale_id = _revenue_with_a_stale_derivation(store)
+    first = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    again = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    assert not isinstance(first, calc.Failure) and first[1].value == pytest.approx(20.0)
+    assert again == first and _growth_rows(store) == [stale_id, first[0]]
+    # A reader sees the current derivation; the older one stays visible as a conflict.
+    (seen,) = facts.get(store, "ACME", ["calc:revenue_yoy"]).facts
+    assert (seen.fact_id, seen.agreement) == (first[0], "conflict")
+    assert [other.fact_id for other in seen.alternates] == [stale_id]
+
+
+def test_derive_finds_its_row_when_another_derivation_wins(store: KernelStore) -> None:
+    stale_id = _revenue_with_a_stale_derivation(store)
+    first = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    facts.override(store, stale_id, "pick", "the owner prefers the later comparison")
+    (seen,) = facts.get(store, "ACME", ["calc:revenue_yoy"]).facts
+    assert seen.fact_id == stale_id
+    assert calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3") == first
+    assert len(_growth_rows(store)) == 2

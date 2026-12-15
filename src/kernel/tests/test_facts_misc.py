@@ -146,7 +146,7 @@ def _resolved(db: Path) -> facts.ResolvedFact:
 
 
 def test_the_resolver_honours_an_owner_pick_and_reject(db: Path) -> None:
-    assert _resolved(db).fact_id == 1 and _resolved(db).policy_version == "resolve-v2"
+    assert _resolved(db).fact_id == 1 and _resolved(db).policy_version == "resolve-v2.1"
     store = KernelStore.open(db)
     with pytest.raises(ValueError, match="reason"):
         facts.override(store, 2, "pick", "  ")

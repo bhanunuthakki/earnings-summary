@@ -775,11 +775,16 @@ def derive(
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
-        stored = store.facts_by_id([fact.fact_id])
-        if stored and stored[0]["inputs_json"] == outcome.inputs_json():
-            if stored[0]["unit"] == outcome.unit:
-                return fact.fact_id, outcome
-            supersedes = fact.fact_id  # same inputs, corrected unit: a superseding row
+        # Every stored derivation, best ranked first: the one with these inputs need not be the
+        # winner (an owner pick, or inputs that changed back).
+        ids = [fact.fact_id, *(other.fact_id for other in fact.alternates)]
+        stored = {int(row["id"]): row for row in store.facts_by_id(ids)}
+        same = [i for i in ids if stored[i]["inputs_json"] == outcome.inputs_json()]
+        for fact_id in same:
+            if stored[fact_id]["unit"] == outcome.unit:
+                return fact_id, outcome
+        if same:
+            supersedes = same[0]  # same inputs, corrected unit: a superseding row
     own = not store.in_transaction  # decide before any write opens an implicit transaction
     if own:
         store.begin()

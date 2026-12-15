@@ -97,6 +97,7 @@ FORMULAS = (
     "roe_ttm@1",
 )
 MAX_PASSAGE_CHARS = 120_000
+UNPRICED = "the print date of this past quarter is not on file, so no price or consensus is shown"
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
 DAILY = "daily_duties"
 
@@ -117,11 +118,40 @@ def quarter_before(period_end: str, months: int) -> str:
     return (following - dt.timedelta(days=1)).isoformat()
 
 
+def priced_on(
+    store: KernelStore, issuer_id: int, period_end: str, today: dt.date
+) -> dt.date | None:
+    """The day a readout's valuation is dated: today for the latest quarter on file. For a past
+    quarter, the day after its first earnings filing, or None when no filing date is stored."""
+    # A 52/53-week filer's other name for the same quarter end is not a later quarter.
+    edge = (dt.date.fromisoformat(period_end) + dt.timedelta(days=20)).isoformat()
+    documents = store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
+    if not any(str(d["period_end"] or "")[:10] > edge for d in documents):
+        return today
+    ends = {period_end, facts.fact_end(store, issuer_id, period_end)}
+    filed = [
+        str(d["filed_at"])[:10]
+        for d in documents
+        if d["kind"] in extract.RELEASE_KINDS
+        and d["filed_at"]
+        and str(d["period_end"] or "")[:10] in ends
+    ]
+    if not filed:
+        return None
+    return min(today, dt.date.fromisoformat(min(filed)) + dt.timedelta(days=1))
+
+
 def evidence(
-    store: KernelStore, ticker: str, period_end: str, *, as_of: dt.date | None = None
+    store: KernelStore,
+    ticker: str,
+    period_end: str,
+    *,
+    as_of: dt.date | None = None,
+    unpriced: bool = False,
 ) -> dict[str, Any]:
     """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive.
-    Facts and rule verdicts use the issuer's own quarter ends (``fact_end``)."""
+    Facts and rule verdicts use the issuer's own quarter ends (``fact_end``). The valuation is
+    dated ``as_of`` (today when not given); ``unpriced`` states the gap in its place."""
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     wanted = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
@@ -244,6 +274,8 @@ def evidence(
     changes = sweep.for_period(store, issuer_id, period_end)
     if changes:  # absent rather than empty, as claims_due
         bundle["disclosure_changes"] = changes
+    if unpriced:
+        return bundle | {"valuation_gaps": [f"valuation: {UNPRICED}"]}
     priced = valuation.compute(store, ticker, as_of or dt.date.today())
     if priced.rows:
         bundle["valuation"] = {name: valuation.cited(row) for name, row in priced.rows.items()}
@@ -365,14 +397,15 @@ class ReadoutResult:
 def write_readout(
     store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
 ) -> ReadoutResult:
-    bundle = evidence(store, ticker, period_end)
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    day = priced_on(store, issuer_id, period_end, dt.date.today())
+    bundle = evidence(store, ticker, period_end, as_of=day, unpriced=day is None)
     if not bundle["passages"]:
         return ReadoutResult(ticker, period_end, "no_source")
     # Daily price ticks change valuation rows; exclude them so input_sha256 stays stable per quarter
     stable = {k: v for k, v in bundle.items() if k not in {"valuation", "valuation_gaps"}}
     key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
-    issuer_id = store.issuer_id(ticker)
-    assert issuer_id is not None
     existing = store.artifact(
         kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key
     )
@@ -383,7 +416,11 @@ def write_readout(
         return ReadoutResult(ticker, period_end, "refused_unchanged")
     owner = thesis.get(ticker)
     asked = prompt(bundle)
-    priced = valuation.section(store, ticker, period_end, dt.date.today())  # code-written
+    priced = (  # code-written
+        f"{valuation.HEADING}\nNot calculated: {UNPRICED}."
+        if day is None
+        else valuation.section(store, ticker, period_end, day)
+    )
     body = assembled(store, ticker, period_end, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
