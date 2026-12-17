@@ -99,6 +99,24 @@ def test_mapped_rows_become_reported_facts_and_conflicts_stay_candidates() -> No
     assert not any(r["period_end"] == "2026-12-31" for r in rows)  # guidance is never a fact
 
 
+def test_a_lender_s_segment_revenue_is_not_its_total() -> None:
+    page = """<p>SoFi segment results ($ in thousands)</p><table>
+    <tr><td></td><td>Quarter Ended September 30, 2026</td><td>Quarter Ended June 30, 2026</td></tr>
+    <tr><td>Lending</td><td></td><td></td></tr>
+    <tr><td>Total net revenue</td><td>821,345</td><td>724,798</td></tr>
+    <tr><td>Consolidated \u2013 GAAP</td><td></td><td></td></tr>
+    <tr><td>Total net revenue</td><td>1,385,099</td><td>1,218,676</td></tr></table>"""
+
+    def revenue(ticker: str) -> list[float]:
+        rows = release.facts_from_tables(
+            tables.parse(page), [10], ticker=ticker, issuer_id=1, document_id=2,
+            captured_at="2026-10-27T00:00:00+00:00", fye_month=12,
+        )  # fmt: skip
+        return [r["value"] for r in rows if r["metric_key"] == "fin:revenue"]
+
+    assert revenue("SOFI") == [1_385_099_000.0, 1_218_676_000.0]
+
+
 def test_release_extract_keeps_both_release_and_later_xbrl(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     store.begin()

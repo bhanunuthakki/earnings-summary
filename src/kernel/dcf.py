@@ -33,6 +33,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -1473,6 +1474,58 @@ def _rebuild_other(
     return save(store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite)
 
 
+def _plain(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _segment_bases(
+    store: KernelStore, ticker: str, old: Inputs, end: str, total: float, total_cite: str
+) -> tuple[dict[str, tuple[float, str]], str | None]:
+    """Each run segment's reported revenue (millions) for the fiscal year ``end``, with its cite,
+    or nothing and the reason. A segment is found by name; a renamed one by its old base, when
+    one member reported now had exactly that revenue in some year. One last small segment
+    (hedging, eliminations) takes the rest. The bases are used only together and only when they
+    add up to the reported ``total``, so a run never mixes two years."""
+    from kernel import facts  # facts does not import dcf; kept local, as in seed
+
+    now: dict[str, tuple[float, str]] = {}
+    shown: list[tuple[str, float]] = []
+    for f in facts.get(store, ticker, ["segment:revenue"]).facts:
+        dims = cast(dict[str, str], json.loads(f.dims))
+        if f.period_type != "FY" or f.value is None or "geography" in dims:
+            continue
+        member = _plain(dims.get("product") or dims.get("segment") or "")
+        if not member:
+            continue
+        shown.append((member, float(f.value) / 1e6))
+        if f.period_end == end:
+            now[member] = (float(f.value) / 1e6, f.cite)
+    if not now:
+        return {}, f"no segment revenue is on file for the year ended {end}"
+    got: dict[str, tuple[float, str]] = {}
+    used: set[str] = set()
+    left: list[str] = []
+    for s in segments(old):
+        base = float(old[f"seg:{s}:base"])
+        same = {m for m, value in shown if m in now and abs(value - base) <= 0.5}
+        member = _plain(s) if _plain(s) in now else next(iter(same)) if len(same) == 1 else None
+        if member is None or member in used:
+            left.append(s)
+        else:
+            used.add(member)
+            got[s] = now[member]
+    rest = total - sum(value for value, _ in got.values())
+    small = 0.01 * total
+    if len(left) == 1 and abs(rest) <= small and abs(float(old[f"seg:{left[0]}:base"])) <= small:
+        cites = " ".join([total_cite, *(cite for _, cite in got.values())])
+        return got | {left[0]: (rest, cites)}, None
+    if left:
+        return {}, f"no reported revenue for {', '.join(left)} in the year ended {end}"
+    if abs(rest) > 0.005 * total:
+        return {}, f"the reported segments add up to {total - rest:,.0f}m, not the total"
+    return got, None
+
+
 def rebuild(
     store: KernelStore,
     ticker: str,
@@ -1484,8 +1537,10 @@ def rebuild(
     """The full refresh after a print (legacy ``refresh_dcf``): the latest reported facts and
     price replace the run's data inputs, the WACC weights follow the new price, shares and
     debt, and the owner's assumptions stay. Consensus revenue is compared with the first two
-    forecast years, never forced. A one-segment run also takes the new reported revenue; a
-    multi-segment run keeps its segment bases and says so. Other engines: ``_rebuild_other``."""
+    forecast years, never forced. A one-segment run also takes the new reported revenue, and a
+    multi-segment run the reported revenue of each segment (``_segment_bases``); where those do
+    not cover the run's segments it keeps its bases and says why. Other engines:
+    ``_rebuild_other``."""
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -1502,13 +1557,20 @@ def rebuild(
     if segments(old) == ["Total company"]:
         keys.append("seg:Total company:base")
     else:
-        bases = sum(float(old[f"seg:{s}:base"]) for s in segments(old))
-        notes.append(
-            f"segment revenue bases kept (sum {bases:,.0f}m; reported revenue "
-            f"{fresh['seg:Total company:base']:,.0f}m {cites['seg:Total company:base']}): the "
-            "kernel has no segment facts mapped to this run's segments (legacy read FMP "
-            "segment revenue); set each with --set seg:<name>:base=<millions>"
-        )
+        total = float(fresh["seg:Total company:base"])
+        revenue_cite = cites["seg:Total company:base"]
+        end = str(meta["source"]["facts_period_end"])
+        bases, why = _segment_bases(store, ticker, old, end, total, revenue_cite)
+        for s, (value, cite) in bases.items():
+            key = f"seg:{s}:base"
+            fresh[key], cites[key] = value, cite
+            keys.append(key)
+        if why:
+            held = sum(float(old[f"seg:{s}:base"]) for s in segments(old))
+            notes.append(
+                f"segment revenue bases kept (sum {held:,.0f}m; reported revenue {total:,.0f}m "
+                f"{revenue_cite}): {why}; set each with --set seg:<name>:base=<millions>"
+            )
     inputs = _apply({**old, **{k: fresh[k] for k in keys}}, changes or {})
     result = run("fcff", inputs)
     year = int(str(meta["source"]["facts_period_end"])[:4])
