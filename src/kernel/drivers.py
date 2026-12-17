@@ -87,9 +87,10 @@ def _guided(forward: Sequence[Claim], keys: set[str], label: str) -> str:
 
 def _given(claim: Claim, last: str) -> bool:
     """Whether a claim looks past ``last`` and was made by then (a 52/53-week quarter can end a
-    few days before the calendar quarter the claim is dated to). An undated claim is left out."""
-    known = dt.date.fromisoformat(last) + dt.timedelta(days=facts.FISCAL_WEEK_DAYS)
-    return claim.target > last and "" < claim.made[:10] <= known.isoformat()
+    few days before the calendar quarter end a claim uses for ``made`` and ``target``). An
+    undated claim is left out."""
+    known = (dt.date.fromisoformat(last) + dt.timedelta(days=facts.FISCAL_WEEK_DAYS)).isoformat()
+    return claim.target > known and "" < claim.made[:10] <= known
 
 
 def _rows(

@@ -1495,6 +1495,8 @@ def _segment_bases(
         if f.period_type != "FY" or f.value is None or "geography" in dims:
             continue
         member = _plain(dims.get("product") or dims.get("segment") or "")
+        if not member:
+            continue
         shown.append((member, float(f.value) / 1e6))
         if f.period_end == end:
             now[member] = (float(f.value) / 1e6, f.cite)

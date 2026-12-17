@@ -235,6 +235,50 @@ def test_guided_column_shows_forward_management_claims_and_passes_gate(
     assert past and "Guided" not in past
 
 
+def test_a_52_week_quarter_excludes_guidance_targeting_its_own_calendar_end(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    store.ensure_metrics([{"key": "claim:calc:revenue_yoy", "family": "kpi", "label": "g"}])
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "metric_key": "fin:revenue",
+            "period_end": "2026-06-27",
+            "period_type": "Q2",
+            "dims_json": "{}",
+            "value": 48e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "document_id": 1,
+            "extractor": "kernel.extract.release_table",
+            "status": "admitted",
+        },
+    )
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "metric_key": "claim:calc:revenue_yoy",
+            "period_end": "2026-06-30",
+            "dims_json": '{"made": "2026-03-31", "span": "quarter"}',
+            "value": 12.0,
+            "text_value": '{"comparator": "eq", "high": null, "low": 12.0, "span": "quarter"}',
+            "unit": "percent",
+            "kind": "management_claim",
+            "document_id": 1,
+            "extractor": "kernel.commitments",
+            "captured_at": "2026-05-01T00:00:00+00:00",
+            "status": "admitted",
+        },
+    )
+    store.commit()
+    table = drivers.section(store, "ACME", [*ENDS[:-2], "2026-06-27"])
+    assert table and "Guided" not in table and "2026-06-30:" not in table
+
+
 @pytest.mark.parametrize("name", ["readout", "prebrief", "research"])
 def test_each_writer_prompt_carries_the_owner_bar(name: str) -> None:
     text = loop.skill(name)
