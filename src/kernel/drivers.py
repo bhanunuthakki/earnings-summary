@@ -4,11 +4,13 @@ The owner's bar asks for a compact trend-to-bar table so the reader can audit th
 instead of trusting prose. The writer never builds it (no arithmetic in prose): code lays out
 the last five quarters of the core financial lines and of every thesis KPI, each cell with
 its cite, and the thesis threshold as the bar. A missing quarter shows ``n/a``, never zero. A
-row the save gate would refuse is dropped, so the table cannot cause a refusal.
+row the save gate would refuse is dropped, so the table cannot cause a refusal. The guidance
+shown is what management had given by the table's last quarter, never a later call's.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
@@ -83,13 +85,20 @@ def _guided(forward: Sequence[Claim], keys: set[str], label: str) -> str:
     return f"{prefix}{_GUIDE[best.comparator]}{shown(best.low, best.unit)} [f:{best.fact_id}]"
 
 
+def _given(claim: Claim, last: str) -> bool:
+    """Whether a claim looks past ``last`` and was made by then (a 52/53-week quarter can end a
+    few days before the calendar quarter the claim is dated to). An undated claim is left out."""
+    known = dt.date.fromisoformat(last) + dt.timedelta(days=facts.FISCAL_WEEK_DAYS)
+    return claim.target > last and "" < claim.made[:10] <= known.isoformat()
+
+
 def _rows(
     store: KernelStore, ticker: str, ends: Sequence[str], body: str
 ) -> list[tuple[str, dict[str, Cell], str, str]]:
     """Each driver as (label, cells by quarter end, forward guidance, bar)."""
     from kernel import commitments  # commitments builds on loop, which imports drivers
 
-    forward = [c for c in commitments.claims(store, ticker) if ends and c.target > ends[-1]]
+    forward = [c for c in commitments.claims(store, ticker) if ends and _given(c, ends[-1])]
     out: list[tuple[str, dict[str, Cell], str, str]] = []
     for label, metric in LINES:
         found = facts.get(store, ticker, [metric], periods=list(ends)).facts

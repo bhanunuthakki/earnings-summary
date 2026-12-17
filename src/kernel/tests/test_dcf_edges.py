@@ -244,6 +244,63 @@ def test_a_multi_segment_rebuild_says_it_keeps_the_segment_bases(store: KernelSt
         dcf.rebuild(store, "ACME", on="2026-11-30")
 
 
+def _segment(member: str, end: str, value: float, axis: str = "segment") -> dict[str, Any]:
+    row = _reported("segment:revenue", "FY", end, value)
+    return row | {"dims_json": json.dumps({axis: member})}
+
+
+def _segments(store: KernelStore, *rows: dict[str, Any]) -> None:
+    store.begin()
+    store.ensure_metrics([{"key": "segment:revenue", "family": "financial", "label": "revenue"}])
+    store.insert_rows("facts", list(rows))
+    store.commit()
+
+
+def test_a_multi_segment_rebuild_takes_each_segment_from_the_new_year(store: KernelStore) -> None:
+    _fcff(store)  # FY2025 revenue is $12.0 billion; the run starts from an older year
+    core, new = (float(FCFF[f"seg:{s}:base"]) * 1e6 for s in ("Core", "New"))
+    _segments(
+        store,
+        _segment("Core", "2024-12-31", core),
+        _segment("Fresh Name", "2024-12-31", new),  # "New", renamed by the company
+        _segment("CORE", "2025-12-31", 9e9),
+        _segment("Fresh Name", "2025-12-31", 3e9),
+        _segment("United States", "2025-12-31", 12e9, "geography"),
+    )
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict)
+    assert (seen["inputs"]["seg:Core:base"], seen["inputs"]["seg:New:base"]) == (9_000.0, 3_000.0)
+    assert seen["source"]["not_refreshed"] == []
+    assert seen["source"]["refreshed"]["seg:New:base"].startswith("[f:")
+    assert seen["inputs"]["seg:Core:near"] == FCFF["seg:Core:near"]  # the owner's growth stays
+
+
+def test_a_rebuild_never_mixes_two_years_of_segment_revenue(store: KernelStore) -> None:
+    _fcff(store)
+    _segments(store, _segment("Core", "2025-12-31", 9e9))
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict)
+    assert "no reported revenue for New" in seen["source"]["not_refreshed"][0]
+    assert seen["inputs"]["seg:Core:base"] == FCFF["seg:Core:base"]
+    _segments(store, _segment("New", "2025-12-31", 1e9))  # 10 of the 12 reported billions
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict)
+    assert "add up to 10,000m, not the total" in seen["source"]["not_refreshed"][0]
+    assert seen["inputs"]["seg:New:base"] == FCFF["seg:New:base"]
+
+
+def test_one_small_unreported_segment_takes_the_rest(store: KernelStore) -> None:
+    _fcff(store)
+    small = {**FCFF, "seg:New:base": 5.0}  # hedging or eliminations: no line of its own
+    dcf.save(store, "ACME", "fcff", small, on="2026-11-02", source={})
+    store.commit()
+    _segments(store, _segment("Core", "2025-12-31", 12.05e9))
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict)
+    assert seen["inputs"]["seg:New:base"] == pytest.approx(-50.0)
+    assert seen["source"]["not_refreshed"] == []
+
+
 def test_the_cli_saves_the_reviewed_proposal_file(store: KernelStore, tmp_path: Path) -> None:
     cite = _fcff(store)
     got, _ = _propose(store, assumption_answer(cite))

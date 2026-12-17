@@ -230,6 +230,9 @@ def test_guided_column_shows_forward_management_claims_and_passes_gate(
     assert "2026-12-31: 21.0% [f:" in table
     assert "15.0%" not in table
     assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
+    # A past quarter's table shows nothing a later call said.
+    past = drivers.section(store, "ACME", ENDS[:-1])
+    assert past and "Guided" not in past
 
 
 @pytest.mark.parametrize("name", ["readout", "prebrief", "research"])

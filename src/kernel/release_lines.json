@@ -64,6 +64,9 @@
   {"metric": "kpi:NOW:crpo_growth_cc", "pattern": "\\(\\W?cRPO\\W?\\)[^%]*?representing \\d+(?:\\.\\d+)?% year-over-year growth and (?P<value>\\d+(?:\\.\\d+)?)% in constant", "unit": "percent", "name": "cRPO year/year growth, constant currency"},
   {"metric": "kpi:NOW:customers_5m_acv_growth", "pattern": "c\\s?u\\s?stomers with more than \\$5 million in ACV, representing approximately (?P<value>\\d+(?:\\.\\d+)?)% year-over-year growth", "unit": "percent", "name": "Customers above $5M ACV growth"}
  ],
+ "SOFI": [
+  {"metric": "fin:revenue", "label": "total net revenue", "section": "^(consolidated . gaap|noninterest income)", "unit": "currency"}
+ ],
  "UBER": [
   {"metric": "kpi:UBER:trips", "label": "trips", "unit": "count", "name": "Trips"},
   {"metric": "kpi:UBER:gross_bookings", "label": "gross bookings", "section": "^$", "unit": "currency", "name": "Gross Bookings"},
