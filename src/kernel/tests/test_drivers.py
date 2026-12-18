@@ -284,3 +284,72 @@ def test_each_writer_prompt_carries_the_owner_bar(name: str) -> None:
     text = loop.skill(name)
     assert "Include:" not in text and "# The owner's research bar" in text
     assert "Operations before ratios" in text and "Do not write a table" in text
+    assert "do not repeat its figures" not in text
+
+
+def test_core_financial_rows_appear_once_and_carry_forward_guidance(store: KernelStore) -> None:
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:gross_profit", "family": "financial", "label": "gross_profit"},
+            {"key": "fin:operating_income", "family": "financial", "label": "operating_income"},
+            {"key": "fin:eps_diluted", "family": "financial", "label": "eps_diluted"},
+            {"key": "claim:fin:operating_income", "family": "kpi", "label": "guidance: opinc"},
+        ]
+    )
+    base: dict[str, Any] = {
+        "issuer_id": 1,
+        "dims_json": "{}",
+        "kind": "reported",
+        "document_id": 1,
+        "extractor": "kernel.extract.release_table",
+        "status": "admitted",
+    }
+    for end, gp, op, eps in (
+        ("2026-06-30", 30e6, 10e6, 1.10),
+        ("2026-09-30", 32e6, 12e6, 1.25),
+    ):
+        kind = _QUARTER[end[5:]]
+        store.insert_one(
+            "facts",
+            base
+            | {"metric_key": "fin:gross_profit", "period_end": end, "period_type": kind}
+            | {"value": gp, "unit": "USD", "currency": "USD"},
+        )
+        store.insert_one(
+            "facts",
+            base
+            | {"metric_key": "fin:operating_income", "period_end": end, "period_type": kind}
+            | {"value": op, "unit": "USD", "currency": "USD"},
+        )
+        store.insert_one(
+            "facts",
+            base
+            | {"metric_key": "fin:eps_diluted", "period_end": end, "period_type": kind}
+            | {"value": eps, "unit": "per_share", "currency": "USD"},
+        )
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "metric_key": "claim:fin:operating_income",
+            "period_end": "2026-12-31",
+            "dims_json": '{"made": "2026-09-30", "span": "quarter"}',
+            "value": 14e6,
+            "text_value": '{"comparator": "ge", "high": null, "low": 14000000.0, "span": "quarter"}',
+            "unit": "USD",
+            "kind": "management_claim",
+            "document_id": 1,
+            "extractor": "kernel.commitments",
+            "captured_at": "2026-11-01T00:00:00+00:00",
+            "status": "admitted",
+        },
+    )
+    store.commit()
+    table = drivers.section(store, "ACME", ENDS)
+    assert table.count("| Gross margin |") == 1
+    assert table.count("| Operating income |") == 1
+    assert table.count("| Operating margin |") == 1
+    assert table.count("| Diluted EPS |") == 1
+    assert "2026-12-31: at least $14.0mn [f:" in table
+    assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []

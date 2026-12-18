@@ -667,3 +667,106 @@ def test_an_eval_replay_prices_a_readout_as_its_writer_did(store: KernelStore) -
     assert price(dt.date(2026, 12, 14)) == 100.0  # a past quarter when it was written
     store.add_series([series_row("price:ACME", 120.0, "2026-09-10", "price")])
     assert price(dt.date(2026, 9, 11)) == 120.0  # still the latest quarter when it was written
+
+
+def test_negative_fcf_yield_keeps_minus_sign_and_passes_gate(store: KernelStore) -> None:
+    store.begin()
+    store.insert_rows("documents", [{"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing"}])
+    store.ensure_metrics(
+        [
+            {"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"},
+            {"key": "fin:capital_expenditure", "family": "financial", "label": "capex"},
+        ]
+    )
+    for end, kind in (
+        ("2025-12-31", "Q4"),
+        ("2026-03-31", "Q1"),
+        ("2026-06-30", "Q2"),
+        ("2026-09-30", "Q3"),
+    ):
+        for metric, val in (
+            ("fin:net_cash_from_operating", -50e6),
+            ("fin:capital_expenditure", -15e6),
+        ):
+            store.insert_one(
+                "facts",
+                {
+                    "issuer_id": 1,
+                    "metric_key": metric,
+                    "period_end": end,
+                    "period_type": kind,
+                    "dims_json": "{}",
+                    "value": val,
+                    "unit": "USD",
+                    "currency": "USD",
+                    "kind": "reported",
+                    "document_id": 1,
+                    "status": "admitted",
+                },
+            )
+    store.add_series(
+        [
+            {**series_row("price:ACME", 50.0, "2026-11-19", "price"), "unit": "USD"},
+            {**series_row("market_cap:ACME", 5_000e6, "2026-11-19", "price"), "unit": "USD"},
+        ]
+    )
+    store.commit()
+    rendered = valuation.line(store, "ACME", dt.date(2026, 11, 20))
+    assert "trailing four quarters is -5.2%" in rendered
+    assert artifacts.check(store, rendered, require_case=False)[0] == []
+
+
+def test_valuation_exposes_dcf_scenarios_reverse_levers_and_cited_metadata(
+    store: KernelStore,
+) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    store.begin()
+    for end, kind in (
+        ("2025-12-31", "Q4"),
+        ("2026-03-31", "Q1"),
+        ("2026-06-30", "Q2"),
+        ("2026-09-30", "Q3"),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": 1,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": kind,
+                "dims_json": "{}",
+                "value": 3_000e6,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "document_id": 1,
+                "status": "admitted",
+            },
+        )
+    store.add_series(
+        [
+            {**series_row("market_cap:ACME", 30_000e6, "2026-11-19", "price"), "unit": "USD"},
+            {
+                **series_row("consensus:ACME:eps:2027-12-31", 4.0, "2026-11-19", "consensus"),
+                "period_end": "2027-12-31",
+            },
+        ]
+    )
+    store.commit()
+    dcf.new(store, "ACME", on="2026-11-20")
+    v = valuation.compute(store, "ACME", dt.date(2026, 11, 20))
+    assert {"price_to_sales", "dcf_bull", "dcf_bear"} <= set(v.rows)
+    assert "dcf_base_revenue_cagr_5y" in v.rows and "dcf_implied_revenue_cagr_5y" in v.rows
+    eps_cited = valuation.cited(v.rows["eps"])
+    assert eps_cited["period_end"] == "2027-12-31" and eps_cited["currency"] == "USD"
+    imp_cited = valuation.cited(v.rows["dcf_implied_revenue_cagr_5y"])
+    assert imp_cited["label"] == "Implied 5-year revenue CAGR"
+    bull_val = float(v.rows["dcf_bull"]["value"])
+    imp_pct = float(v.rows["dcf_implied_revenue_cagr_5y"]["value"]) * 100.0
+    prose = (
+        f"The bull case values the share at ${bull_val:.2f} {v.cite('dcf_bull')}, "
+        f"while the share price implies {imp_pct:.1f}% five-year revenue growth "
+        f"{v.cite('dcf_implied_revenue_cagr_5y')} and {float(v.rows['price_to_sales']['value']):.1f}x "
+        f"trailing sales {v.cite('price_to_sales')}."
+    )
+    assert artifacts.check(store, prose, require_case=False)[0] == []

@@ -19,10 +19,14 @@ file says what to argue. `kernel eval grade` scores the result against the same 
    and what it means for the case.
 4. **Test the thesis lines.** Tie each point to a specific thesis line. Say what the
    evidence proved and what it left unproven.
-5. **Say what the price assumes.** From the cited valuation rows, state as inference the
-   operating assumption that the price implies. Name the low-confidence assumptions. Test
-   both directions: where optimism is larger than the evidence, and where the price shows a
-   lack of imagination about how far unit economics can compound.
+5. **Say what the price assumes.** Cite the supplied `valuation` rows (`price`,
+   `forward_pe`, `peer_median`, `fcf_yield`, `trailing_pe`, `price_to_sales`, `dcf`,
+   `dcf_bull`, `dcf_bear`, `dcf_gap`, and reverse-DCF `dcf_base_*` / `dcf_implied_*`
+   levers, each with `[s:id]`) to state as inference the multi-year operating path the
+   current price implies. Name the one or two lowest-confidence multi-year assumptions.
+   Test both directions: where optimism outruns the evidence, and where the price or a
+   mechanical fade model shows a lack of imagination about how far unit economics can
+   compound.
 6. **Compare management's words with results.** Use earlier guidance and commitments. Note
    concessions in Q&A, changed wording, a changed metric scope and a disclosure that
    disappeared.
@@ -36,12 +40,30 @@ thesis KPI, each value with its cite, forward management guidance when stored, a
 thesis threshold. Do not write a table. Do not repeat the table row by row. Explain the
 trend that it shows. Arithmetic stays out of prose.
 
+## Grounding traps to avoid
+
+- **Currency and scale fidelity:** Check every fact's `unit` and `currency` (`USD`, `CHF`,
+  `EUR`, `DKK`, `TWD`, `BRL`). Never put `$` on a non-USD figure (for example, `CHF`
+  revenues on Swiss reporters) and never write a bare unitless money amount.
+- **Period and series fidelity:** Check `period_end`, `period_type` and `publisher` on
+  every cited figure. Never call an aligned forward fiscal-year consensus `eps` row
+  "trailing earnings per share", and verify `period_end` dates before calling an earlier
+  quarter "a year earlier" instead of "last quarter".
+- **Multi-quarter rule fidelity:** For a two-quarter break rule (`periods: 2`), verify
+  whether the latest quarter actually breached before claiming a single next-quarter
+  breach would break the rule.
+
 ## Voice
 
-Write plain prose for one long-horizon investor. Do not use internal words: "the kernel",
-"the code", "code outcome", "code verdict", "stored claim", "stored free cash flow",
-"bundle", "calculated fact", "legacy bound", or any JSON/schema field name. Write "not
-reported" or "not disclosed". Keep the verdict words (`met`, `on watch`, `broken`,
+Write plain prose for one long-horizon investor. Never use internal pipeline or schema
+words: "the kernel", "the code", "code outcome", "code verdict", "the resolver chose",
+"admitted source", "stored fact", "stored value", "stored claim", "stored free cash flow",
+"stored DCF", "thesis file", "mapped to", "no fact or formula maps", "comparator",
+"exact-match", "basis unknown", "tagged filing data", "reason code", "bundle",
+"calculated fact", "legacy bound", "soft rules not ported", or any raw JSON/schema or
+snake_case rule identifier outside a `[t:...]` cite token. Write "not reported" or "not
+disclosed" instead. When the case reason lists unported soft rules, write "the remaining
+qualitative rules were not judged". Keep the verdict words (`met`, `on watch`, `broken`,
 `cannot be judged`, `intact`, `pressured`) exactly as the skill gives them.
 
 ## By purpose

@@ -170,3 +170,103 @@ def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore)
     assert again.status == "refused_unchanged" and len(prompts) == 2
     (run,) = store.runs(prebrief.KIND)
     assert json.loads(run["detail_json"])["failures"][0]["reason"] == "uncited_figure"
+
+
+def test_historical_prebrief_bundle_respects_as_of_and_caps_future_history(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "id": 3,
+                "issuer_id": 1,
+                "kind": "ir_transcript",
+                "sha256": "d" * 64,
+                "period_end": "2026-09-30",
+                "filed_at": "2026-10-30T00:00:00+00:00",
+            },
+            {
+                "id": 4,
+                "issuer_id": 1,
+                "kind": "ir_transcript",
+                "sha256": "e" * 64,
+                "period_end": "2026-12-31",
+                "filed_at": "2027-01-30T00:00:00+00:00",
+            },
+        ],
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 2,
+                "document_id": 3,
+                "kind": "turn",
+                "speaker": "CEO",
+                "locator_json": "{}",
+                "text": "Demand momentum remains confident heading into Q4.",
+            },
+            {
+                "id": 3,
+                "document_id": 4,
+                "kind": "turn",
+                "speaker": "CEO",
+                "locator_json": "{}",
+                "text": "Future Q4 call guidance and demand headwind.",
+            },
+        ],
+    )
+    store.index_passages()
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "metric_key": "fin:revenue",
+            "period_end": "2026-12-31",
+            "period_type": "Q4",
+            "value": 1.5e9,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "document_id": 4,
+        },
+    )
+    store.add_series(
+        [
+            {
+                "series_key": "price:ACME",
+                "ticker": "ACME",
+                "kind": "price",
+                "observed_on": "2026-10-20",
+                "value": 100.0,
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": None,
+                "captured_at": "2026-10-20T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "price:ACME",
+                "ticker": "ACME",
+                "kind": "price",
+                "observed_on": "2026-12-15",
+                "value": 180.0,
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": None,
+                "captured_at": "2026-12-15T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+        ]
+    )
+    store.commit()
+    plan = prebrief.Schedule("ACME", "2026-12-31", "2026-09-30", "", "2026-10-28", "2026-10-25")
+    b = prebrief.bundle(store, plan, dt.date(2026, 10, 25))
+    assert b["valuation"]["price"]["value"] == 100.0
+    assert all(h["period_end"] <= "2026-09-30" for h in b["history"])
+    assert [c["period_end"] for c in b["call_tone"]] == ["2026-09-30"]
