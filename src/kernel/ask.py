@@ -97,14 +97,21 @@ def latest_period(store: KernelStore, issuer_id: int) -> str | None:
     return periods[0] if periods else None
 
 
-def bundle(store: KernelStore, ticker: str, question: str, period_end: str) -> dict[str, Any]:
+def bundle(
+    store: KernelStore, ticker: str, question: str, period_end: str, *, as_of: dt.date | None = None
+) -> dict[str, Any]:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
-    evidence = loop.evidence(store, ticker, period_end)
+    evidence = loop.evidence(store, ticker, period_end, as_of=as_of)
     cited = {row["cite"] for row in evidence["facts"]}
     found = facts.get(store, ticker, store.issuer_metric_keys(issuer_id))
     quarters = sorted(
-        {f.period_end for f in found.facts if (f.period_type or "").startswith("Q")}, reverse=True
+        {
+            f.period_end
+            for f in found.facts
+            if (f.period_type or "").startswith("Q") and f.period_end <= period_end
+        },
+        reverse=True,
     )[:QUARTERS]
     evidence["history"] = [
         {
@@ -125,10 +132,19 @@ def bundle(store: KernelStore, ticker: str, question: str, period_end: str) -> d
     ]
     terms = " ".join(w for w in question.lower().split() if w.strip("?.,'s") not in _STOP)
     shown = {row["cite"] for row in evidence["passages"]}
+    allowed_docs = (
+        {
+            int(d["id"])
+            for d in store.documents(issuer_id=issuer_id)
+            if not d["period_end"] or str(d["period_end"])[:10] <= period_end
+        }
+        if as_of is not None
+        else None
+    )
     evidence["question_passages"] = [
         {"cite": p.cite, "speaker": p.speaker, "kind": p.kind, "text": p.text}
         for p in passages.search(store, terms, ticker=ticker, limit=SEARCH_LIMIT, any_term=True)
-        if p.cite not in shown
+        if p.cite not in shown and (allowed_docs is None or p.document_id in allowed_docs)
     ]
     return evidence
 

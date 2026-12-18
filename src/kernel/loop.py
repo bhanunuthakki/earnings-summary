@@ -67,9 +67,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = (
-    "kernel-loop-readout@9"  # 9: valuation in evidence, Guided column; 8: owner bar, drivers table
-)
+PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",

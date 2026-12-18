@@ -1075,3 +1075,40 @@ def test_derive_finds_its_row_when_another_derivation_wins(store: KernelStore) -
     assert seen.fact_id == stale_id
     assert calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3") == first
     assert len(_growth_rows(store)) == 2
+
+
+def test_stored_verdicts_drops_stale_case_when_all_rules_cannot_be_judged(
+    store: KernelStore,
+) -> None:
+    owner = thesis.Thesis(
+        "ACME",
+        "sha-x",
+        {},
+        {"r": thesis.Rule("r", "Growth", "lt", 10.0, "percent", 1, "")},
+    )
+    store.begin()
+    for line_key, status, reason in (
+        ("r", "cannot_judge", "no_value_for_quarter"),
+        ("case", "intact", "intact: nothing broken or on watch"),
+    ):
+        store.insert_one(
+            "thesis_checks",
+            {
+                "issuer_id": 1,
+                "checked_at": "2026-11-01T00:00:00+00:00",
+                "line_key": line_key,
+                "status": status,
+                "reason": reason,
+                "citations_json": "{}",
+                "artifact_id": None,
+                "period_end": "2026-03-31",
+                "period_type": "Q1",
+                "value": None,
+                "thesis_sha256": "sha-x",
+            },
+        )
+    store.commit()
+    verdicts, unported = artifacts.stored_verdicts(store, 1, "2026-03-31", owner)
+    assert verdicts == {"r": "cannot_judge"} and unported == set()
+    ok, _ = artifacts.check(store, "Growth cannot be judged [t:r].", owner, verdicts, unported)
+    assert ok == []
