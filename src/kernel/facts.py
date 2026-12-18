@@ -157,6 +157,13 @@ def _ordered(group: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
     return ordered
 
 
+def _row_currency(row: sqlite3.Row) -> str | None:
+    if row["currency"]:
+        return str(row["currency"])
+    unit = str(row["unit"] or "")
+    return unit if len(unit) == 3 and unit.isupper() else None
+
+
 def _agreement(values: Sequence[float | None]) -> Agreement:
     if len(values) == 1:
         return "single"
@@ -224,7 +231,11 @@ def resolve(
                 captured_at=winner["captured_at"],
                 formula_id=winner["formula_id"],
                 inputs=winner["inputs_json"],
-                agreement=_agreement([row["value"] for row in ordered]),
+                agreement=(
+                    "conflict"
+                    if len({c for row in ordered if (c := _row_currency(row)) is not None}) > 1
+                    else _agreement([row["value"] for row in ordered])
+                ),
                 alternates=tuple(
                     Alternate(int(row["id"]), row["value"], row["document_id"], row["extractor"])
                     for row in ordered[1:]

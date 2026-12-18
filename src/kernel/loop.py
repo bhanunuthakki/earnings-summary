@@ -360,11 +360,34 @@ def candidates(failures: list[artifacts.GateFailure], passages: Sequence[dict[st
     return "\n".join(lines[:6])
 
 
+def _table_labels(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
+    pids = sorted(
+        {
+            int(match)
+            for failure in failures
+            for match in re.findall(r"\[p:(\d+)\]", failure.sentence)
+        }
+    )
+    if not pids:
+        return []
+    labels: list[str] = []
+    for row in store.passages(ids=pids):
+        if not row["cells_json"]:
+            continue
+        for cell in cast(list[dict[str, Any]], json.loads(str(row["cells_json"]))):
+            label = str(cell.get("label") or "").strip()
+            if label and label not in labels:
+                labels.append(label)
+    return labels[:12]
+
+
 def revision(
     first: str,
     failures: list[artifacts.GateFailure],
     original: str,
     passages: Sequence[dict[str, Any]] = (),
+    *,
+    store: KernelStore | None = None,
 ) -> str:
     listed = "\n".join(f"- {f.reason}: {f.figure!r} in: {f.sentence[:200]}" for f in failures)
     if any(f.reason.startswith("verdict_mismatch") for f in failures):
@@ -391,6 +414,15 @@ def revision(
         )
         if found := candidates(failures, passages):
             listed += f"\nEvidence passages that state these figures (cite one):\n{found}"
+    if ambig := [f for f in failures if f.reason == "table_cell_ambiguous"]:
+        listed += (
+            "\nA table_cell_ambiguous failure means multiple rows in the cited [p:...] release "
+            "table hold that same figure, and the gate requires the sentence to include the exact "
+            "full row label verbatim. Either cite an admitted [f:...] fact instead, copy the exact "
+            "full row label verbatim into the sentence, or omit the duplicate figure."
+        )
+        if store is not None and (labels := _table_labels(store, ambig)):
+            listed += "\nRow labels in cited table(s): " + "; ".join(labels)
     return (
         f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
         f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
@@ -453,7 +485,9 @@ def write_readout(
         if result.saved:
             return ReadoutResult(ticker, period_end, "saved", result.artifact_id, attempt)
         if attempt == 0:
-            revised = writer(revision(body, result.failures, asked, bundle["passages"]), ticker)
+            revised = writer(
+                revision(body, result.failures, asked, bundle["passages"], store=store), ticker
+            )
             body = assembled(store, ticker, period_end, revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
     detail = {

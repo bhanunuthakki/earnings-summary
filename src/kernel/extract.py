@@ -133,6 +133,30 @@ def companyfacts_rows(
     fye_month = _fiscal_year_end_month(every) or stated_fye_month
     if fye_month is None:
         return []
+    currency_counts: dict[str, int] = {}
+    for taxonomy in tagged.values():
+        for concept in taxonomy.values():
+            for raw_unit, entries in cast(
+                dict[str, list[dict[str, Any]]], concept.get("units", {})
+            ).items():
+                base_unit = raw_unit.split("/")[0]
+                if (
+                    raw_unit != "shares"
+                    and base_unit != "USN"
+                    and re.fullmatch(r"[A-Z]{3}", base_unit)
+                ):
+                    count = sum(1 for e in entries if e.get("form") in FILING_FORMS)
+                    if count:
+                        currency_counts[base_unit] = currency_counts.get(base_unit, 0) + count
+    primary_currency = (
+        max(currency_counts, key=lambda u: (currency_counts[u], u != "USD"))
+        if currency_counts
+        else None
+    )
+
+    def _is_primary(u: str) -> bool:
+        return primary_currency is None or u == "shares" or u.split("/")[0] == primary_currency
+
     rows: list[dict[str, Any]] = []
     for ladder in ladders():
         claimed: set[tuple[str, str]] = set()
@@ -143,6 +167,8 @@ def companyfacts_rows(
             found: dict[tuple[str, str], list[tuple[str, dict[str, Any]]]] = {}
             usable: list[tuple[str, dict[str, Any]]] = []
             for unit, entries in cast(dict[str, list[dict[str, Any]]], concept["units"]).items():
+                if unit.split("/")[0] == "USN":
+                    continue
                 suffix = _UNITS[ladder["kind"]]
                 if suffix == "shares" and unit != "shares":
                     continue
@@ -160,30 +186,43 @@ def companyfacts_rows(
                     found.setdefault(key, []).append((unit, entry))
             for key, candidates in found.items():
                 claimed.add(key)
-                candidates.sort(key=lambda item: (str(item[1].get("filed")), str(item[1]["accn"])))
-                seen: set[float] = set()
+                has_primary = any(_is_primary(u) for u, _ in candidates)
+                candidates.sort(
+                    key=lambda item: (
+                        _is_primary(item[0]),
+                        str(item[1].get("filed")),
+                        str(item[1]["accn"]),
+                    )
+                )
+                seen: set[tuple[str, float]] = set()
                 for index, (unit, entry) in enumerate(reversed(candidates)):
                     value = float(entry["val"]) * int(ladder["sign"])
-                    if index and value in seen:
+                    if index and (unit, value) in seen:
                         continue  # the same value repeated in a later comparative column
-                    seen.add(value)
-                    rows.append(
-                        _fact_row(
-                            ladder["line_item"],
-                            taxonomy,
-                            tag,
-                            unit,
-                            entry,
-                            key,
-                            value,
-                            issuer_id=issuer_id,
-                            document_id=document_id,
-                            captured_at=captured_at,
-                            latest=index == 0,
-                        )
+                    seen.add((unit, value))
+                    secondary = has_primary and not _is_primary(unit)
+                    row = _fact_row(
+                        ladder["line_item"],
+                        taxonomy,
+                        tag,
+                        unit,
+                        entry,
+                        key,
+                        value,
+                        issuer_id=issuer_id,
+                        document_id=document_id,
+                        captured_at=captured_at,
+                        latest=index == 0 and not secondary,
                     )
+                    if secondary:
+                        row["reason_code"] = "non_reporting_currency"
+                    rows.append(row)
             # Only flows add up over time; per-share and share counts never do.
-            ytd = _quarters_from_ytd(usable, fye_month) if ladder["kind"] == "monetary" else {}
+            ytd = (
+                _quarters_from_ytd(usable, fye_month, primary_currency=primary_currency)
+                if ladder["kind"] == "monetary"
+                else {}
+            )
             for key, derived in ytd.items():
                 if key not in claimed:
                     claimed.add(key)
@@ -206,7 +245,7 @@ _Entry = tuple[str, dict[str, Any]]
 
 
 def _quarters_from_ytd(
-    usable: list[_Entry], fye_month: int
+    usable: list[_Entry], fye_month: int, *, primary_currency: str | None = None
 ) -> dict[tuple[str, str], tuple[_Entry, _Entry]]:
     """Quarters a filing gives only as year-to-date: this span minus the span 3 months shorter.
 
@@ -218,10 +257,21 @@ def _quarters_from_ytd(
             continue
         span = (str(entry["start"])[:10], str(entry["end"])[:10])
         held = latest.get(span)
-        if held is None or (str(entry.get("filed")), str(entry["accn"])) > (
-            str(held[1].get("filed")),
-            str(held[1]["accn"]),
-        ):
+        rank = (
+            primary_currency is None or unit.split("/")[0] == primary_currency,
+            str(entry.get("filed")),
+            str(entry["accn"]),
+        )
+        held_rank = (
+            (
+                primary_currency is None or held[0].split("/")[0] == primary_currency,
+                str(held[1].get("filed")),
+                str(held[1]["accn"]),
+            )
+            if held is not None
+            else None
+        )
+        if held_rank is None or rank > held_rank:
             latest[span] = (unit, entry)
     quarters: dict[tuple[str, str], tuple[_Entry, _Entry]] = {}
     for (start, end), later in latest.items():

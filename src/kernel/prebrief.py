@@ -302,7 +302,16 @@ def write(
                 ticker, "saved", artifact_id=result.artifact_id, revisions=attempt, **head
             )
         if attempt == 0:
-            revised = writer(loop.revision(body, list(result.failures), asked), ticker)
+            revised = writer(
+                loop.revision(
+                    body,
+                    list(result.failures),
+                    asked,
+                    evidence["guidance_passages"],
+                    store=store,
+                ),
+                ticker,
+            )
             body = loop.assembled(store, ticker, plan.last_period, revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")

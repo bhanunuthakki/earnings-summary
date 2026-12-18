@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 import requests
 
-from kernel import acquire, extract, facts, loop, market, passages, valuation
+from kernel import acquire, artifacts, extract, facts, loop, market, passages, valuation
 from kernel.store import KernelStore
 
 
@@ -618,4 +618,41 @@ def test_a_second_pass_skips_while_one_is_running(tmp_path: Path) -> None:
     skipped = loop.run_once(store, db, since="2026-06-30", writer=None, model=None, sec=False)
     assert skipped["status"] == "skipped" and "still running" in skipped["reason"]
     assert len(store.runs("earnings_loop")) == 2
+    store.close()
+
+
+def test_revision_includes_table_cell_ambiguous_row_labels(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "rev.db")
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.insert_rows("documents", [{"id": 1, "issuer_id": iid, "kind": "sec_earnings_filing"}])
+    cells = [
+        {"label": "Weighted average shares — basic", "value": 65253.0, "scale": 1000.0},
+        {"label": "Weighted average shares — diluted", "value": 65253.0, "scale": 1000.0},
+    ]
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 99,
+                "document_id": 1,
+                "kind": "table",
+                "locator_json": "{}",
+                "text": "shares table",
+                "cells_json": json.dumps(cells),
+            }
+        ],
+    )
+    store.commit()
+    failures = [
+        artifacts.GateFailure(
+            "65,253",
+            "Diluted shares were 65,253 [p:99].",
+            "table_cell_ambiguous",
+        )
+    ]
+    prompt = loop.revision("body", failures, "orig", store=store)
+    assert "table_cell_ambiguous" in prompt
+    assert "Weighted average shares — basic" in prompt
+    assert "Weighted average shares — diluted" in prompt
     store.close()

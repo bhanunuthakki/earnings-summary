@@ -697,6 +697,17 @@ def run(
     if isinstance(outcome, str):
         return Failure(formula_id, period_end, outcome)
     value, used = outcome
+    monetary = {
+        c
+        for _, fact in used
+        if (
+            c := fact.currency
+            or (fact.unit if fact.unit and _ISO_CURRENCY.fullmatch(fact.unit) else None)
+        )
+        is not None
+    }
+    if len(monetary) > 1:
+        return Failure(formula_id, period_end, "mixed_or_unknown_currency")
     unit = found.unit
     if unit == CURRENCY:  # a money result is in its inputs' currency, never assumed USD
         currencies = {fact.currency or fact.unit for _, fact in used}

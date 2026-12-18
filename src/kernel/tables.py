@@ -64,7 +64,9 @@ _ORDINAL = {"first": 1, "second": 2, "third": 3, "fourth": 4}
 _CHANGE_HEADER = re.compile(r"(?i)growth|% ?change|\by/y\b|year/year|\byoy\b|\bqoq\b|% (?:inc|dec)")
 _COL_CHANGE = re.compile(r"(?i)\b(?:change|variance)\b")
 _FORECAST = re.compile(r"(?i)guidance|outlook|forecast|expected")
-_HEADER_SCALE = re.compile(r"(?i)\((?:in )?(?:[a-z]{0,3}\$ ?)?(thousand|million|billion)s?\)")
+_HEADER_SCALE = re.compile(
+    r"(?i)\((?:in )?(?:(?:[a-z]{3}|[a-z]{0,3}\$|[€£]) ?)?(thousand|million|billion)s?\)"
+)
 _YEAR_ENDED = re.compile(r"(?i)\b(year|twelve months|fiscal year) ended\b")
 _MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
 _MONTH_DAY = re.compile(rf"(?i)\b({_MONTH_PATTERN})\.?\s+(\d{{1,2}})\b")
@@ -97,20 +99,23 @@ _YEAR_PAIR_CHANGE = re.compile(r"(?i)\bchange[:\s]+((?:19|20)\d{2})\s*/\s*((?:19
 _FULL_YEAR = re.compile(r"(?i)\bfull[- ]year\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b")
 _FY_LABEL = re.compile(r"(?i)(?<![\w])FY\s*'?(\d{4}|\d{2})(?![\w])")
 _SCALE = re.compile(
-    r"(?i)(?:\b(?:in|amounts in|expressed in)\s+(?:[A-Z]{0,3}\$\s?|U\.S\.\s)?"
-    r"|\b(?:NT\$|US\$|R\$|DKK|USD|EUR)\s?)(thousand|million|billion)s?\b"
+    r"(?i)(?:\b(?:in|amounts in|expressed in)\s+(?:[A-Z]{3}\s|[A-Z]{0,3}\$\s?|U\.S\.\s)?"
+    r"|\b(?:NT\$|US\$|R\$|CHF|DKK|USD|EUR|GBP|CAD|TWD|NTD|BRL|MXN|JPY|HKD|HK\$|CNY|RMB|AUD|SEK|NOK|KRW)\s?)"
+    r"(thousand|million|billion)s?\b"
 )
 _PAREN_SCALE = re.compile(
-    r"(?i)\(\s*(?:(?:[A-Z]{0,3}\$|USD|US\$|CAD|C\$|EUR|DKK|GBP|JPY|NT\$|R\$)\s*)?"
+    r"(?i)\(\s*(?:(?:[A-Z]{0,3}\$|[€£]|USD|US\$|CHF|CAD|C\$|EUR|DKK|GBP|JPY|NT\$|NTD|TWD|R\$|BRL|MXN|HKD|HK\$|CNY|RMB|AUD|SEK|NOK|KRW)\s*)?"
     r"(thousand|million|billion)s?(?=\s*(?:[,;)]|of\b))"
 )
 _YEN_SCALE = re.compile(r"(?i)\b(thousand|million|billion)s?\s+yen\b")
 _THOUSANDS_APOS = re.compile(
-    r"(?i)(?:\b(US\$|USD|HK\$|HKD|RMB|CNY|EUR|GBP|JPY|CAD|C\$|NT\$|R\$|DKK)\s*['\u2019]000\b"
+    r"(?i)(?:\b(US\$|USD|CHF|HK\$|HKD|RMB|CNY|EUR|GBP|JPY|CAD|C\$|NT\$|NTD|TWD|R\$|BRL|MXN|DKK|AUD|SEK|NOK|KRW)\s*['\u2019]000\b"
     r"|[$€£]\s*['\u2019]000\b)"
 )
 _SCALES = {"thousand": 1e3, "million": 1e6, "billion": 1e9}
-_CURRENCY = re.compile(r"(?i)\b(?:NT\$|R\$|US\$|DKK|EUR|BRL|MXN|NTD|TWD|USD|JPY|HK\$|HKD|CNY|RMB)")
+_CURRENCY = re.compile(
+    r"(?i)(?:\b(?:NT\$|R\$|US\$|C\$|HK\$|CHF|DKK|EUR|GBP|CAD|AUD|SEK|NOK|KRW|SGD|INR|BRL|MXN|NTD|TWD|USD|JPY|HKD|CNY|RMB)\b|[€£])"
+)
 _CURRENCY_NORM = {
     "US$": "USD",
     "USD": "USD",
@@ -121,6 +126,10 @@ _CURRENCY_NORM = {
     "JPY": "JPY",
     "C$": "CAD",
     "CAD": "CAD",
+    "CHF": "CHF",
+    "GBP": "GBP",
+    "€": "EUR",
+    "£": "GBP",
     "NTD": "NT$",
 }
 _NUMBER = re.compile(

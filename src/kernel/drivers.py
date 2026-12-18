@@ -39,6 +39,8 @@ FORMULAS = tuple((label, key) for label, kind, key in CORE_ROWS if kind == "form
 _SIGN = {"USD": "$", "EUR": "€", "GBP": "£"}
 _WORD = {"lt": "below", "gt": "above"}
 _GUIDE = {"gt": "above ", "ge": "at least ", "lt": "below ", "le": "at most ", "eq": ""}
+_CC_QUOTE = re.compile(r"\b(?:constant[- ]currency|fx[- ]neutral|cer|organic)\b", re.IGNORECASE)
+_REPORTED_GROWTH_KEYS = frozenset({"calc:revenue_yoy", "calc:operating_income_yoy"})
 Cell = tuple[float, str, str | None]  # value, cite, unit or currency
 
 
@@ -79,16 +81,19 @@ def _guided(forward: Sequence[Claim], keys: set[str], label: str) -> str:
         key=lambda c: (c.target, -c.fact_id),
     )
     prefix = f"FY {best.target}: " if best.span == "year" else f"{best.target}: "
+    cc_tag = " (CC)" if (keys & _REPORTED_GROWTH_KEYS) and _CC_QUOTE.search(best.quote) else ""
     if best.comparator == "range":
         if best.high is None or best.passage_id is None:
             return ""
         return (
             f"{prefix}{shown(best.low, best.unit)}-{shown(best.high, best.unit)}"
-            f" [p:{best.passage_id}]"
+            f"{cc_tag} [p:{best.passage_id}]"
         )
     if best.comparator not in _GUIDE:
         return ""
-    return f"{prefix}{_GUIDE[best.comparator]}{shown(best.low, best.unit)} [f:{best.fact_id}]"
+    return (
+        f"{prefix}{_GUIDE[best.comparator]}{shown(best.low, best.unit)}{cc_tag} [f:{best.fact_id}]"
+    )
 
 
 def _given(claim: Claim, last: str) -> bool:
