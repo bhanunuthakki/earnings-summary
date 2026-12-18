@@ -166,7 +166,7 @@ def write(
             status = "reused" if result.reused else "saved"
             return Memo(ticker, status, result.artifact_id, period_end)
         if attempt == 0:
-            revised = writer(loop.revision(body, result.failures, asked), ticker)
+            revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
             body = loop.assembled(store, ticker, period_end, revised, priced)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]

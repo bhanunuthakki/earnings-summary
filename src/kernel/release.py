@@ -33,7 +33,22 @@ PROSE_EXTRACTOR = "kernel.extract.release_prose"
 EXTRACTOR_VERSION = "1"
 DERIVE_FORMULA = "quarter_from_ytd@1"
 _QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
-CURRENCIES = {"NT$": "TWD", "NTD": "TWD", "US$": "USD", "R$": "BRL", "DKK": "DKK", "EUR": "EUR"}
+CURRENCIES = {
+    "NT$": "TWD",
+    "NTD": "TWD",
+    "US$": "USD",
+    "R$": "BRL",
+    "DKK": "DKK",
+    "EUR": "EUR",
+    "€": "EUR",
+    "CHF": "CHF",
+    "GBP": "GBP",
+    "£": "GBP",
+    "CAD": "CAD",
+    "C$": "CAD",
+    "HK$": "HKD",
+    "RMB": "CNY",
+}
 _FOOTNOTE = re.compile(r"\s*\((?:\d{1,2}|[a-z])\)|\*+")
 # A generic (all-issuer) line reads consolidated statement rows only.
 _NOT_CONSOLIDATED = re.compile(

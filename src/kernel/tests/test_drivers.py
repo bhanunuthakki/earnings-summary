@@ -353,3 +353,32 @@ def test_core_financial_rows_appear_once_and_carry_forward_guidance(store: Kerne
     assert table.count("| Diluted EPS |") == 1
     assert "2026-12-31: at least $14.0mn [f:" in table
     assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
+
+
+def test_constant_currency_growth_guidance_carries_cc_tag_and_passes_gate(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    store.ensure_metrics([{"key": "claim:calc:revenue_yoy", "family": "kpi", "label": "g"}])
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "metric_key": "claim:calc:revenue_yoy",
+            "period_end": "2026-12-31",
+            "dims_json": '{"made": "2026-09-30", "span": "year"}',
+            "value": 23.0,
+            "text_value": '{"comparator": "ge", "high": null, "low": 23.0, "span": "year"}',
+            "excerpt": "Expected to grow at least 23% year-over-year on a constant currency basis.",
+            "unit": "percent",
+            "kind": "management_claim",
+            "document_id": 1,
+            "extractor": "kernel.commitments",
+            "captured_at": "2026-11-01T00:00:00+00:00",
+            "status": "admitted",
+        },
+    )
+    store.commit()
+    table = drivers.section(store, "ACME", ENDS)
+    assert "FY 2026-12-31: at least 23.0% (CC) [f:" in table
+    assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
