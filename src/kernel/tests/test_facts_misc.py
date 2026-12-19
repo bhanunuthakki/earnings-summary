@@ -7,12 +7,10 @@ import datetime as dt
 import hashlib
 import json
 import math
-import threading
 import urllib.error
 import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -22,6 +20,7 @@ import pytest
 from kernel import __main__ as cli
 from kernel import acquire, extract, facts, insiders, journal, loop, reader
 from kernel.store import KernelStore
+from kernel.tests.conftest import serve_http
 
 FACT: dict[str, Any] = {
     "issuer_id": 1,
@@ -105,16 +104,8 @@ def db(tmp_path: Path) -> Path:
 
 @contextmanager
 def _serve(db: Path, root: Path) -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-    port = server.server_address[1]
-    server.RequestHandlerClass = reader.make_handler(db, root, "2026-09-30", port)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.shutdown()
-        server.server_close()
+    with serve_http(lambda port: reader.make_handler(db, root, "2026-09-30", port)) as url:
+        yield url
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):

@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import subprocess
-import sys
 from pathlib import Path
 
 import pytest
@@ -97,17 +95,13 @@ def test_broken_and_escaping_skill_links_are_invalid(tmp_path: Path) -> None:
     assert main(["--repo-root", str(tmp_path)]) == 2
 
 
-def test_json_report_has_status_and_no_source_contents(tmp_path: Path) -> None:
-    # Subprocess output proves the public CLI contract without loading app fixtures.
+def test_json_report_has_status_and_no_source_contents(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
     _fixture(tmp_path)
-    script = Path(__file__).resolve().parents[1] / "scripts/check_investing_skill.py"
-    result = subprocess.run(
-        [sys.executable, str(script), "--repo-root", str(tmp_path)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    payload = json.loads(result.stdout)
+    main(["--repo-root", str(tmp_path)])
+    stdout = capsys.readouterr().out
+    payload = json.loads(stdout)
     assert payload["operation"] == "check"
     assert not [error for error in payload["errors"] if "reference" in error or "link" in error]
-    assert "ROUTE" not in result.stdout
+    assert "ROUTE" not in stdout

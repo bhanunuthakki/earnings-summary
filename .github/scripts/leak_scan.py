@@ -97,6 +97,11 @@ def _batches(root: Path, paths: Sequence[str]) -> list[list[str]]:
     return [ordered[index::count] for index in range(count)]
 
 
+def _hook_command() -> list[str]:
+    """Run the detect-secrets hook from the active interpreter's venv without needing PATH."""
+    return [sys.executable, "-m", "detect_secrets.pre_commit_hook"]
+
+
 def scan(
     root: Path,
     cache: Path,
@@ -111,10 +116,11 @@ def scan(
     keys = {path: entry_key(path, blob) for path, blob in entries}
     pending = [path for path, _blob in entries if keys[path] not in clean]
     print(f"secret-scan: {len(entries)} tracked files, {len(entries) - len(pending)} cached clean")
+    hook_cmd = _hook_command()
 
     def run(batch: list[str]) -> tuple[list[str], subprocess.CompletedProcess[str]]:
         result = subprocess.run(
-            ["detect-secrets-hook", *HOOK_ARGUMENTS, "--", *batch],
+            [*hook_cmd, *HOOK_ARGUMENTS, "--", *batch],
             cwd=root,
             capture_output=True,
             text=True,

@@ -6,12 +6,10 @@ from __future__ import annotations
 import html
 import io
 import json
-import threading
 import urllib.error
 import urllib.request
 from collections.abc import Generator
 from contextlib import contextmanager
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +18,7 @@ from openpyxl import load_workbook
 
 from kernel import dcf, dcf_assume, dcf_sheets, drafts, journal, lenses, llm, reader, risk, tenets
 from kernel.store import KernelStore
+from kernel.tests.conftest import serve_http
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_k7 import seedable
 
@@ -36,16 +35,8 @@ def db(tmp_path: Path) -> Path:
 
 @contextmanager
 def _serve(db: Path, root: Path, tools: reader.Tools | None = None) -> Generator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-    port = server.server_address[1]
-    server.RequestHandlerClass = reader.make_handler(db, root, "2026-09-30", port, tools)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        yield f"http://127.0.0.1:{port}"
-    finally:
-        server.shutdown()
-        server.server_close()
+    with serve_http(lambda port: reader.make_handler(db, root, "2026-09-30", port, tools)) as url:
+        yield url
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -198,17 +189,15 @@ def test_workbook_download_upload_and_the_sheet_round_trip(db: Path, tmp_path: P
         company = _page(base + "/c/ACME")
         assert "docs.google.com/spreadsheets/d/sheet-1/edit" in company
         assert "Pull edits from the Sheet" in company and "Press Push to the Sheet again" in company
-        assert _call(base + "/dcf/ACME/push", b"x=1", base)[0] == 303
-        assert drive.calls[-1] == "update:sheet-1"
+        # test_dcf_k8 owns the push and pull rules; here, the routes and the refusal page
         drive.owner_edits()  # the owner changes the Sheet: the next push stops
         status, page, _ = _call(base + "/dcf/ACME/push", b"x=1", base)
         assert status == 200 and b"pull first" in page and b"Overwrite the Sheet" in page
-        assert drive.calls[-1] == "update:sheet-1" and drive.calls.count("update:sheet-1") == 1
+        assert drive.calls == ["create", "share"]
         assert _call(base + "/dcf/ACME/push", b"overwrite=1", base)[0] == 303
-        assert drive.calls.count("update:sheet-1") == 2
+        assert drive.calls == ["create", "share", "update:sheet-1"]
         drive.owner_edits()
         assert _call(base + "/dcf/ACME/pull", b"x=1", base)[0] == 303
-        assert _call(base + "/dcf/ACME/push", b"x=1", base)[0] == 303  # pulled: pushes again
     assert len(_runs(db)) == 3
     with _serve(db, tmp_path) as base:  # no Sheets tool wired: refused, said plainly
         status, page, _ = _call(base + "/dcf/ACME/push", b"x=1", base)
@@ -308,14 +297,14 @@ def test_the_journal_form_records_a_sizing_intent_and_rows_carry_their_anchor_id
         store.close()
 
 
-@pytest.mark.parametrize("engine", ["platform_fcfe", "bank_excess_return"])
 def test_rebuild_is_offered_for_every_engine_and_names_what_it_did_not_refresh(
-    db: Path, tmp_path: Path, engine: str
+    db: Path, tmp_path: Path
 ) -> None:
-    from kernel.tests.dcf_synthetic import BANK, PLATFORM
+    """One non-FCFF engine stands for the rest; test_dcf_edges rebuilds all six."""
+    from kernel.tests.dcf_synthetic import BANK
     from kernel.tests.test_k7 import series_row
 
-    inputs = PLATFORM if engine == "platform_fcfe" else BANK
+    engine, inputs = "bank_excess_return", BANK
     store = KernelStore.open(db)
     dcf.save(store, "ACME", engine, inputs, on="2026-11-01", source={})
     store.add_series([{**series_row("price:ACME", inputs["price"], "2026-11-28", "price"),

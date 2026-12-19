@@ -1,9 +1,4 @@
-"""A synthetic FCFF input set (no real issuer or owner assumptions) for DCF tests in CI.
-
-Legacy parity runs on real runs from a private fixture outside the tree
-(``$KERNEL_DCF_PARITY``, default ``.tmp/kernel-k7/dcf_parity.json``); the public tree never
-holds the owner's model inputs.
-"""
+"""Synthetic input sets (no real issuer or owner assumptions) for DCF tests in CI."""
 
 from __future__ import annotations
 

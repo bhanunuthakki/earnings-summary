@@ -149,10 +149,12 @@ def test_ir_releases_keep_the_latest_quarter_from_the_results_page(
 
     monkeypatch.setattr(acquire, "_get", fake_get)
     store = KernelStore.create(tmp_path / "k.db")
+    # a static page (no {year}) fetches only the latest ended quarter, even with an old since
     got = acquire.ir_releases(
-        store, ticker="NTDOY", since="2026-09-30", today=dt.date(2026, 11, 30)
+        store, ticker="NTDOY", since="2025-03-31", today=dt.date(2026, 11, 30)
     )
     assert [a.status for a in got] == ["acquired"]
+    assert fetched == [NINTENDO, NINTENDO_PDF]
     issuer = store.issuer_id("NTDOY")
     assert issuer is not None and store.fiscal_year_end_month(issuer) == 3
     (doc,) = store.documents(issuer_id=issuer, kinds=["ir_press_release"])
@@ -250,22 +252,4 @@ def test_ir_releases_iterate_historical_quarters_only_for_year_templates(
         == []
     )
     assert fetched == []
-
-    # Static page (NTDOY, no {year}) still fetches only the latest ended quarter even with old since
-    nt_fetched: list[str] = []
-
-    def fake_nt(url: str) -> bytes:
-        nt_fetched.append(url)
-        return {NINTENDO: NINTENDO_PAGE, NINTENDO_PDF: b"%PDF-1.4 six months"}[url]
-
-    monkeypatch.setattr(acquire, "_get", fake_nt)
-    got_nt = acquire.ir_releases(
-        store, ticker="NTDOY", since="2025-03-31", today=dt.date(2026, 11, 30)
-    )
-    assert [a.status for a in got_nt] == ["acquired"]
-    nt_issuer = store.issuer_id("NTDOY")
-    assert nt_issuer is not None
-    nt_docs = store.documents(issuer_id=nt_issuer, kinds=["ir_press_release"])
-    assert [(d["period_end"], d["url"]) for d in nt_docs] == [("2026-09-30", NINTENDO_PDF)]
-    assert nt_fetched == [NINTENDO, NINTENDO_PDF]
-    store.close()
+    store.close()  # the static-page case is test_ir_releases_keep_the_latest_quarter_...

@@ -20,7 +20,6 @@ from kernel.dcf_cells import lit
 TRIALS = 1000
 BINS = 15
 _H = "{1;2;3;4;5;6;7;8;9;10}"  # the forecast years, as an array constant
-_VR = f"$O$2:$O${TRIALS + 1}"
 
 
 def _core(c: str, m: str, w: str, x: str) -> str:
@@ -46,6 +45,7 @@ def write(
     from openpyxl.chart import BarChart, Reference
 
     out = cast(dict[str, Any], live["outputs"])
+    vr = f"$O$2:$O${TRIALS + 1}"  # the trial values
     rows = cast(list[dict[str, Any]], out["rows"])
     ws = book.create_sheet("Monte Carlo")
 
@@ -116,17 +116,17 @@ def write(
         ws.cell(r, 15, f"=$I$16*{_core(f'K{r}', f'L{r}', f'M{r}', f'N{r}')}")
     ws["A11"], ws["B11"], ws["C11"] = "Value / share", "live", "kernel seeded"
     stats = [
-        ("Mean", f"=AVERAGE({_VR})", "mean"),
-        ("Median (P50)", f"=MEDIAN({_VR})", "median"),
-        ("Std dev", f"=STDEV({_VR})", "sd_value"),
-        ("Min", f"=MIN({_VR})", None),
-        ("Max", f"=MAX({_VR})", None),
+        ("Mean", f"=AVERAGE({vr})", "mean"),
+        ("Median (P50)", f"=MEDIAN({vr})", "median"),
+        ("Std dev", f"=STDEV({vr})", "sd_value"),
+        ("Min", f"=MIN({vr})", None),
+        ("Max", f"=MAX({vr})", None),
         ("Current price", "=$I$15", None),
         ("Base case (full model)", f(out["value_per_share"]), None),
-        ("P(undervalued at current price)", f'=COUNTIF({_VR},">"&$I$15)/{TRIALS}', "p_undervalued"),
-        ("P(>20% upside)", f'=COUNTIF({_VR},">"&$I$15*1.2)/{TRIALS}', "p_upside_20"),
+        ("P(undervalued at current price)", f'=COUNTIF({vr},">"&$I$15)/{TRIALS}', "p_undervalued"),
+        ("P(>20% upside)", f'=COUNTIF({vr},">"&$I$15*1.2)/{TRIALS}', "p_upside_20"),
         *(
-            (f"P{p}", f"=PERCENTILE({_VR},{p / 100})", f"percentiles:{p}")
+            (f"P{p}", f"=PERCENTILE({vr},{p / 100})", f"percentiles:{p}")
             for p in (5, 10, 25, 50, 75, 90, 95)
         ),
     ]
@@ -143,9 +143,9 @@ def write(
         ws.cell(top + 1 + i, 1, f"={lo}+{i + 0.5}*({hi}-{lo})/{BINS}")
         last = i == BINS - 1
         count = (
-            f'=COUNTIF({_VR},">="&{start})'
+            f'=COUNTIF({vr},">="&{start})'
             if last
-            else (f'=COUNTIFS({_VR},">="&{start},{_VR},"<"&{end})')
+            else (f'=COUNTIFS({vr},">="&{start},{vr},"<"&{end})')
         )
         ws.cell(top + 1 + i, 2, count)
     chart = BarChart()

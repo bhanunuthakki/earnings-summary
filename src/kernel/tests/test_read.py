@@ -447,8 +447,8 @@ def test_only_the_store_runs_sql() -> None:
     offenders = [
         path.name
         for path in kernel_src.glob("*.py")
-        # host_remote.py runs the read-only host inspection SQL on the host itself.
-        if path.name not in {"store.py", "host_remote.py"}
+        # host_remote.py and deploy_remote.py run read-only inspection SQL on the host itself.
+        if path.name not in {"store.py", "host_remote.py", "deploy_remote.py"}
         and re.search(r"\.execute(many|script)?\(", path.read_text())
     ]
     assert offenders == []

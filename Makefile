@@ -16,10 +16,17 @@ else
 $(error No project Python found; set PYTHON_BIN or create .venv)
 endif
 
-PYTEST_WORKERS ?= 2
+# pytest-xdist workers: all cores on Mac/Linux; serial on Windows, where xdist start-up
+# costs more than it saves. Override with PYTEST_WORKERS=<n>.
+ifeq ($(OS),Windows_NT)
+PYTEST_WORKERS ?= 0
+else
+PYTEST_WORKERS ?= auto
+endif
 PYTEST_XDIST_ARGS := $(if $(filter 0,$(PYTEST_WORKERS)),,-n $(PYTEST_WORKERS) --dist=loadfile)
+PYTEST_RECALC_XDIST_ARGS := $(if $(filter 0,$(PYTEST_WORKERS)),,-n $(PYTEST_WORKERS) --dist=load)
 
-.PHONY: help install hooks format format-check lint typecheck test test-serial instruction-check public-boundary-check public-ref-check check check-fast
+.PHONY: help install hooks format format-check lint typecheck test test-serial test-recalc instruction-check public-boundary-check public-ref-check check check-fast
 
 help:  ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN{FS=":.*?## "}{printf "  \033[36m%-22s\033[0m %s\n", $$1, $$2}'
@@ -48,11 +55,16 @@ test:  ## Run the full test suite
 test-serial:  ## Run the full suite in one process
 	$(PY) -m pytest -q
 
+test-recalc:  ## Run the DCF workbook recalculation tests
+	$(PY) -m pytest -q -m recalc $(PYTEST_RECALC_XDIST_ARGS) src/kernel/tests/test_dcf_recalc.py
+
 instruction-check:  ## Validate layered instructions without app fixtures or DB setup
 	$(PY) execution/validate_directive_manifest.py
 	$(PY) execution/validate_folder_contract.py
 	$(PY) -m pytest -q instruction_tests
+ifneq ($(OS),Windows_NT)
 	.githooks/test_pre_push.sh
+endif
 
 public-boundary-check:  ## Reject private material in the current tracked tree
 	$(PY) execution/verify_public_tree.py
