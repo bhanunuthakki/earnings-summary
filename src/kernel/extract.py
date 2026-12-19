@@ -714,6 +714,28 @@ def resection_issuer(store: KernelStore, issuer_id: int, *, since: str) -> int:
 # ------------------------------------------------------------------ releases
 
 
+def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Table) -> int:
+    return store.insert_one(
+        "passages",
+        {
+            "document_id": document_id,
+            "kind": "table",
+            "locator_json": json.dumps(
+                {
+                    "table": table.index,
+                    "source": table.source,
+                    "current": True,
+                    "extractor": f"{release.EXTRACTOR}@{release.EXTRACTOR_VERSION}",
+                },
+                sort_keys=True,
+            ),
+            "speaker": None,
+            "text": table.text(),
+            "cells_json": json.dumps(table.cells_json(), sort_keys=True),
+        },
+    )
+
+
 def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     """Page text, one passage per table, and the mapped reported facts."""
     document_id, issuer_id = int(doc["id"]), int(doc["issuer_id"])
@@ -725,28 +747,7 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
         found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
         pages = page_rows(content, document_id=document_id, drop_tables=True)
     page_ids = [store.insert_one("passages", row) for row in pages]
-    table_ids = [
-        store.insert_one(
-            "passages",
-            {
-                "document_id": document_id,
-                "kind": "table",
-                "locator_json": json.dumps(
-                    {
-                        "table": table.index,
-                        "source": table.source,
-                        "current": True,
-                        "extractor": f"{release.EXTRACTOR}@{release.EXTRACTOR_VERSION}",
-                    },
-                    sort_keys=True,
-                ),
-                "speaker": None,
-                "text": table.text(),
-                "cells_json": json.dumps(table.cells_json(), sort_keys=True),
-            },
-        )
-        for table in found
-    ]
+    table_ids = [_insert_table_passage(store, document_id, table) for table in found]
     ticker = store.ticker(issuer_id)
     captured_at = str(doc["fetched_at"])
     rows = release.facts_from_tables(
@@ -792,10 +793,11 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
 
 
 def reread_release(store: KernelStore, document_id: int) -> int:
-    """Read a kept release again for the lines ``release_lines.json`` gained after it was
-    extracted. Only metrics the document has no fact for are added, cited to the passages
-    already kept; nothing kept changes. A parse that no longer matches the kept tables adds
-    nothing. Returns how many facts were added."""
+    """Read a kept release again for lines ``release_lines.json`` or ``tables.parse`` gained
+    after it was extracted. Only metrics the document has no fact for are added, cited to kept
+    passages or newly recognized table passages; nothing kept changes. If a previously kept
+    table passage no longer matches the new parse at its index, nothing is added. Returns how
+    many facts were added."""
     rows = store.documents_by_id([document_id])
     if not rows or rows[0]["kind"] not in RELEASE_KINDS or not rows[0]["sha256"]:
         return 0
@@ -811,16 +813,31 @@ def reread_release(store: KernelStore, document_id: int) -> int:
     else:
         found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
     kept = store.passages(document_id=document_id)
-    by_table = {
-        json.loads(row["locator_json"] or "{}").get("table"): int(row["id"])
-        for row in kept
-        if row["kind"] == "table"
-    }
-    if any(table.index not in by_table for table in found):
-        return 0
+    kept_tables: dict[int, tuple[int, str]] = {}
+    for row in kept:
+        if row["kind"] != "table":
+            continue
+        idx = json.loads(row["locator_json"] or "{}").get("table")
+        if isinstance(idx, int):
+            kept_tables[idx] = (int(row["id"]), str(row["text"]))
+    found_by_idx = {table.index: table for table in found}
+    for idx, (_, old_text) in kept_tables.items():
+        matched = found_by_idx.get(idx)
+        if matched is None or matched.text() != old_text:
+            return 0
+    by_table = {idx: pid for idx, (pid, _) in kept_tables.items()}
+    last_kept_id = max((int(row["id"]) for row in kept), default=0)
+    new_tables = False
+    for table in found:
+        if table.index not in by_table:
+            by_table[table.index] = _insert_table_passage(store, document_id, table)
+            new_tables = True
+    if new_tables:
+        store.index_passages(document_id, after=last_kept_id)
+    table_ids = [by_table[table.index] for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     added = release.facts_from_tables(
-        found, [by_table[table.index] for table in found], ticker=ticker, issuer_id=issuer_id,
+        found, table_ids, ticker=ticker, issuer_id=issuer_id,
         document_id=document_id, captured_at=captured_at, fye_month=fye_month,
     )  # fmt: skip
     if doc["period_end"]:
@@ -832,13 +849,34 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         )  # fmt: skip
     have = store.document_metric_keys(document_id)
     added = [row for row in added if row["metric_key"] not in have]
+    count = len(added)
     if added:
         store.ensure_metrics(
             release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
         )
         store.insert_rows("facts", added)
         release.derive_quarters(store, issuer_id, fye_month)
-    return len(added)
+    if new_tables:
+        split = [
+            row
+            for row in segments.table_rows(
+                found,
+                table_ids,
+                ticker=ticker,
+                issuer_id=issuer_id,
+                document_id=document_id,
+                captured_at=captured_at,
+                fye_month=fye_month,
+            )
+            if row["metric_key"] not in have
+        ]
+        if split:
+            store.ensure_metrics(segments.METRIC_ROWS)
+            store.insert_rows("facts", split)
+            segments.derive(store, issuer_id)
+            segments.record_breaks(store, issuer_id)
+            count += len(split)
+    return count
 
 
 # ------------------------------------------------------------------ insider filings

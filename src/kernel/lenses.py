@@ -35,6 +35,7 @@ from kernel import (
     decisions,
     extract,
     insiders,
+    issuers,
     journal,
     loop,
     market,
@@ -70,7 +71,7 @@ STRATEGY = (
     "diversified: concentration is the strategy, not a bug."
 )
 CORRELATED, MIN_DAYS = 0.70, 60  # legacy crowding clusters: daily-return correlation >= 0.70
-OWNER_KEYS = ("thesis", "verdict", "key_driver", "tier_1_kpis", "thesis_breakers_qualitative")
+OWNER_KEYS = ("thesis", "key_driver", "tier_1_kpis", "thesis_breakers_qualitative")
 OWNER_KEYS += ("competitive_watchlist",)
 PROXY_TERMS = (
     "compensation incentive bonus performance metric goal target payout PSU RSU vesting "
@@ -103,9 +104,25 @@ def lens_for(ticker: str, day: dt.date) -> str:
     return RED_TEAM_LENSES[(seed + day.year * 12 + day.month) % len(RED_TEAM_LENSES)]
 
 
-def _owner(ticker: str) -> dict[str, Any]:
+def _roster_status(store: KernelStore, ticker: str) -> str | None:
+    """Live holding status from the kernel roster, never from a thesis file's stale ``_status``."""
+    sym = issuers.kernel_ticker(ticker)
+    if sym in store.portfolio_tickers():
+        return "portfolio"
+    for name in ("evaluation", "watchlist"):
+        if any(str(row["ticker"]).upper() == sym for row in store.owner_list(name)):
+            return name
+    return None
+
+
+def _owner(store: KernelStore, ticker: str) -> dict[str, Any]:
     held = thesis.get(ticker)
-    return {k: held.document[k] for k in OWNER_KEYS if held and k in held.document}
+    out = {k: held.document[k] for k in OWNER_KEYS if held and k in held.document}
+    if out:
+        status = _roster_status(store, ticker)
+        if status is not None:
+            out["roster_status"] = status
+    return out
 
 
 def _quarter(store: KernelStore, ticker: str) -> tuple[str | None, dict[str, Any]]:
@@ -180,7 +197,11 @@ def evidence(store: KernelStore, kind: str, ticker: str, today: dt.date) -> dict
         return {} if got is None else {"ticker": ticker, "as_of": today.isoformat()} | got
     _, quarter = _quarter(store, ticker)
     out: dict[str, Any] = {"ticker": ticker, "as_of": today.isoformat()}
-    out |= {"quarter": quarter, "owner_thesis": _owner(ticker), "tenets": tenets.anchor(store)}
+    out |= {
+        "quarter": quarter,
+        "owner_thesis": _owner(store, ticker),
+        "tenets": tenets.anchor(store),
+    }
     if kind == "bear_case":
         company = research.evidence(store, ticker, today)
         return out | {"company": company} if company["sections"] or quarter else {}

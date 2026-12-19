@@ -853,11 +853,19 @@ class KernelStore:
     # --- roster ---
 
     def set_portfolio(self, tickers: Sequence[str]) -> tuple[list[str], list[str]]:
-        """Make ``tickers`` the portfolio; return (added, removed). Caller owns the transaction."""
+        """Make ``tickers`` the portfolio; return (added, removed). Caller owns the transaction.
+
+        A held stock is promoted out of ``owner_lists`` (``evaluation`` / ``watchlist``) so live
+        holdings never stay tagged on a pre-buy list.
+        """
         before = set(self.portfolio_tickers())
-        wanted = {t.upper() for t in tickers}
+        wanted = {kernel_ticker(t) for t in tickers}
         for ticker in sorted(wanted - before):
             self.ensure_issuer(ticker, list_type="portfolio")
+        for ticker in sorted(wanted):
+            issuer_id = self.issuer_id(ticker)
+            if issuer_id is not None:
+                self.conn.execute("DELETE FROM owner_lists WHERE issuer_id = ?", (issuer_id,))
         for ticker in sorted(before - wanted):
             self.conn.execute("UPDATE issuers SET list_type = NULL WHERE ticker = ?", (ticker,))
         return sorted(wanted - before), sorted(before - wanted)
