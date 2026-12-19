@@ -63,12 +63,12 @@ class Repos:
 def _repos_template(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Repos]:
     root = tmp_path_factory.mktemp("deploy-repos")
     origin, dev, host = root / "origin.git", root / "dev", root / "host checkout"
-    subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True)
+    subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(origin)], check=True)
     subprocess.run(["git", "init", "-q", "-b", "main", str(dev)], check=True)
     _git(dev, "remote", "add", "origin", str(origin))
     c1 = _commit(dev, deploy_remote.STORE_PATH, _store(2), "c1")
     _git(dev, "push", "-q", "origin", "main")
-    _git(root, "clone", "-q", str(origin), str(host))
+    _git(root, "clone", "-q", "-b", "main", str(origin), str(host))
     c2 = _commit(dev, "README.md", "two\n", "c2")
     c3 = _commit(dev, deploy_remote.STORE_PATH, _store(3), "c3")
     _git(dev, "checkout", "-q", "-b", "side", c1)

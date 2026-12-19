@@ -264,7 +264,7 @@ def repo(tmp_path: Path) -> Path:
     subprocess.run(
         ["git", "init", "--quiet", "--initial-branch=main", str(root)], check=True, env=_git_env()
     )
-    (root / "a.txt").write_text("public text\n", encoding="utf-8")
+    (root / "a.txt").write_bytes(b"public text\n")
     _git(root, "add", "a.txt")
     _git(root, "-c", "user.email=t@example.invalid", "-c", "user.name=T", "commit", "-qm", "a")
     return root
