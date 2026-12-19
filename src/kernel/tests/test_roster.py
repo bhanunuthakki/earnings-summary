@@ -153,3 +153,24 @@ def test_a_share_class_alias_is_one_issuer(tmp_path: Path) -> None:
     store.commit()
     assert [r["ticker"] for r in store.owner_list("evaluation")] == ["GOOGL"]
     assert store.conn.execute("SELECT COUNT(*) FROM issuers").fetchone()[0] == 1
+
+
+def test_sync_promotes_held_names_out_of_evaluation_and_watchlist(
+    store: KernelStore, tracker: dict[str, Any]
+) -> None:
+    """When a tracked evaluation or watchlist stock enters live holdings, roster sync promotes it
+    into the portfolio and clears its stale pre-buy list row (including share-class aliases)."""
+    assert roster.change(store, "evaluation", "NOW", add=True, note="candidate")
+    assert roster.change(store, "watchlist", "MELI", add=True, note="watch")
+    assert roster.change(store, "evaluation", "GOOG", add=True, note="alias")
+    done = roster.sync_portfolio(store, tracker["url"])
+    assert done["status"] == "ok" and set(store.portfolio_tickers()) == {"MELI", "NOW"}
+    assert [r["ticker"] for r in roster.owner_list(store, "evaluation")] == ["GOOGL"]
+    assert roster.owner_list(store, "watchlist") == []
+    # Buying GOOG via alias promotes GOOGL out of evaluation without adding a duplicate issuer.
+    store.begin()
+    added, _ = store.set_portfolio(["MELI", "NOW", "GOOG"])
+    store.commit()
+    assert added == ["GOOGL"]
+    assert roster.owner_list(store, "evaluation") == []
+    assert store.portfolio_tickers() == ["GOOGL", "MELI", "NOW"]

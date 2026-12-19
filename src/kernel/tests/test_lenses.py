@@ -303,3 +303,48 @@ def test_eval_capture_reads_the_kernel_ask_set_by_default() -> None:
     assert args.ask_set == lens_cli.ASK_SET
     held = json.loads(lens_cli.ASK_SET.read_text(encoding="utf-8"))
     assert len(held["questions"]) >= 30  # the K6 exit-check questions become ask cases
+
+
+def test_owner_thesis_derives_live_roster_status_and_drops_stale_json_verdict(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lens evidence derives roster status from live SQLite and never forwards stale static
+    ``verdict`` or ``_status`` fields from a thesis JSON file."""
+    from kernel import thesis
+
+    root = tmp_path / "holdings"
+    root.mkdir()
+    (root / "ACME.json").write_text(
+        json.dumps(
+            {
+                "ticker": "ACME",
+                "_status": "evaluation",
+                "verdict": "Evaluation",
+                "flags": ["DCF_PARAMS_PENDING"],
+                "thesis": "Foundry monopoly.",
+                "key_driver": "Leading-edge wafer volume.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    real_get = thesis.get
+
+    def _get(ticker: str, r: Path = root) -> thesis.Thesis | None:
+        return real_get(ticker, r)
+
+    monkeypatch.setattr(thesis, "get", _get)
+
+    store.begin()
+    store.add_to_list("evaluation", "ACME", added_at="2026-11-01")
+    store.commit()
+    eval_bundle = lenses.evidence(store, "red_team", "ACME", TODAY)
+    owner = eval_bundle["owner_thesis"]
+    assert owner["roster_status"] == "evaluation"
+    assert "verdict" not in owner and "_status" not in owner and "flags" not in owner
+
+    store.begin()
+    store.set_portfolio(["ACME"])
+    store.commit()
+    held_bundle = lenses.evidence(store, "red_team", "ACME", TODAY)
+    assert held_bundle["owner_thesis"]["roster_status"] == "portfolio"
+    assert "verdict" not in held_bundle["owner_thesis"]
