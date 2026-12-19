@@ -1178,8 +1178,12 @@ def test_hard_rule_yoy_growth_expression_compiles_and_judges(store: KernelStore)
             "input": {"operation": "level", "name": "operating_cash_flow", "source": "financial"},
         },
     )
-    rev_spec = thesis.spec(rev_rule, "BKNG", thesis.rule_map())
-    ocf_spec = thesis.spec(ocf_rule, "BKNG", thesis.rule_map())
+
+    def legacy_labels(name: str) -> list[str]:
+        return ["fin:operating_cash_flow"] if name == "operating_cash_flow" else []
+
+    rev_spec = thesis.spec(rev_rule, "BKNG", thesis.rule_map(), legacy_labels)
+    ocf_spec = thesis.spec(ocf_rule, "BKNG", thesis.rule_map(), legacy_labels)
     assert rev_spec["calc"] == "revenue_yoy@1"
     assert ocf_spec["calc"] == "operating_cash_flow_yoy@1"
     rev_verdict = thesis.judge(store, "ACME", rev_rule, "2026-09-30", rev_spec)

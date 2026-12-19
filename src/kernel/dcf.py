@@ -865,6 +865,32 @@ def monte_carlo(
     return out
 
 
+def solve_levers(
+    engine: str,
+    inputs: Mapping[str, Any],
+    market: Any,
+    out: Mapping[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Price-implied reverse-DCF levers and bridge residuals at ``market`` (no grid or sims)."""
+    if engine not in ENGINES:
+        raise DcfError(f"unknown engine {engine!r}")
+    i: Inputs = dict(inputs)
+    model_out = ENGINES[engine](i) if out is None else out
+    chosen = LEVER_SETS.get(engine, ())
+    if engine == "fcff":
+        g_hi = vmin(0.10, num(model_out["wacc"]) - 0.0025)
+        perpetuity = dataclasses.replace(TERMINAL_G, bounds=(-0.05, g_hi))
+        if sym(i["terminal_method"]):  # a sheet solves both terminal levers
+            chosen = (*chosen, perpetuity)
+        elif i["terminal_method"] == "Perpetuity":
+            chosen = (chosen[0], perpetuity)
+    levers: list[dict[str, Any]] = []
+    for lever in chosen:
+        with section(f"Solve {lever.key}", labelled=False):
+            levers.append(solve(engine, i, lever, market))
+    return levers + residuals(engine, i, model_out, market)
+
+
 def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> dict[str, Any]:
     """Value, scenarios, levers and grid for one input set (pure). ``price`` is the market
     price the levers solve to; the inputs' own ``price`` (FCFF WACC weights) is kept. With
@@ -890,20 +916,11 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
         scenarios["expected"] = sum(weights[k] * scenarios[k]["value_per_share"] for k in WEIGHTS)
     quoted = i.get("price")
     market = price if price is not None else (num(quoted) if sym(quoted) or quoted else None)
-    chosen = LEVER_SETS.get(engine, ())
-    if engine == "fcff":
-        g_hi = vmin(0.10, num(out["wacc"]) - 0.0025)
-        perpetuity = dataclasses.replace(TERMINAL_G, bounds=(-0.05, g_hi))
-        if sym(i["terminal_method"]):  # a sheet solves both terminal levers
-            chosen = (*chosen, perpetuity)
-        elif i["terminal_method"] == "Perpetuity":
-            chosen = (chosen[0], perpetuity)
-    levers: list[dict[str, Any]] = []
-    if market is not None and (sym(market) or market):
-        for lever in chosen:
-            with section(f"Solve {lever.key}", labelled=False):
-                levers.append(solve(engine, i, lever, market))
-        levers += residuals(engine, i, out, market)
+    levers = (
+        solve_levers(engine, i, market, out)
+        if market is not None and (sym(market) or market)
+        else []
+    )
     sensitivity = out.pop("grid", None)
     if sensitivity is None:
         with section("Grid", labelled=False):

@@ -14,6 +14,7 @@ writes the gated valuation paragraph every readout and pre-earnings brief carrie
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import functools
 import json
@@ -491,6 +492,13 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
     return result
 
 
+_LEVER_UNITS = {"pct": "ratio", "turns": "x"}
+
+
+def _real(value: object) -> float | None:
+    return float(value) if not isinstance(value, bool) and isinstance(value, (int, float)) else None
+
+
 def _add_dcf_details(
     store: KernelStore,
     ticker: str,
@@ -508,33 +516,23 @@ def _add_dcf_details(
     detail = cast(dict[str, Any], loaded)
     scenarios = detail.get("scenarios")
     if isinstance(scenarios, dict):
-        sc = cast(dict[str, Any], scenarios)
         for which in ("bull", "bear"):
-            entry = sc.get(which)
+            entry = cast(dict[str, Any], scenarios).get(which)
             val = (
-                cast(dict[str, Any], entry).get("value_per_share")
+                _real(cast(dict[str, Any], entry).get("value_per_share"))
                 if isinstance(entry, dict)
                 else None
             )
-            if not isinstance(val, bool) and isinstance(val, (int, float)) and float(val) > 0:
+            if val is not None and val > 0:
                 result.rows[f"dcf_{which}"] = _save(
-                    store,
-                    ticker,
-                    f"dcf_{which}",
-                    result.as_of,
-                    float(val),
-                    "per_share",
-                    [_cite(run)],
+                    store, ticker, f"dcf_{which}", result.as_of, val, "per_share", [_cite(run)],
                     f"DCF {which} scenario value per share",
-                )
+                )  # fmt: skip
     levers: object = detail.get("levers")
     engine, inputs = detail.get("engine"), detail.get("inputs")
     if isinstance(engine, str) and isinstance(inputs, dict):
-        try:
-            solved = dcf.run(engine, cast(dict[str, Any], inputs), price=float(price["value"]))
-            levers = solved.get("levers")
-        except Exception:
-            pass
+        with contextlib.suppress(Exception):
+            levers = dcf.solve_levers(engine, cast(dict[str, Any], inputs), float(price["value"]))
     if not isinstance(levers, list):
         return
     for item in cast(list[object], levers):
@@ -542,42 +540,26 @@ def _add_dcf_details(
             continue
         lv = cast(dict[str, Any], item)
         lid = lv.get("id")
-        base_val, imp_val = lv.get("base_value"), lv.get("implied_value")
+        base_val, imp_val = _real(lv.get("base_value")), _real(lv.get("implied_value"))
         if (
             lv.get("status") != "solved"
             or not isinstance(lid, str)
             or not lid
-            or isinstance(base_val, bool)
-            or isinstance(imp_val, bool)
-            or not isinstance(base_val, (int, float))
-            or not isinstance(imp_val, (int, float))
+            or base_val is None
+            or imp_val is None
         ):
             continue
         raw_unit = str(lv.get("unit") or "")
-        unit = "ratio" if raw_unit == "pct" else ("x" if raw_unit == "turns" else raw_unit)
+        unit = _LEVER_UNITS.get(raw_unit, raw_unit)
         label = str(lv.get("label") or lid)
         result.rows[f"dcf_base_{lid}"] = _save(
-            store,
-            ticker,
-            f"dcf_base_{lid}",
-            result.as_of,
-            float(base_val),
-            unit,
-            [_cite(run)],
-            f"DCF base {label}",
-            label=label,
-        )
+            store, ticker, f"dcf_base_{lid}", result.as_of, base_val, unit, [_cite(run)],
+            f"DCF base {label}", label=label,
+        )  # fmt: skip
         result.rows[f"dcf_implied_{lid}"] = _save(
-            store,
-            ticker,
-            f"dcf_implied_{lid}",
-            result.as_of,
-            float(imp_val),
-            unit,
-            [_cite(price), _cite(run)],
-            f"Price-implied {label} in reverse DCF",
-            label=label,
-        )
+            store, ticker, f"dcf_implied_{lid}", result.as_of, imp_val, unit,
+            [_cite(price), _cite(run)], f"Price-implied {label} in reverse DCF", label=label,
+        )  # fmt: skip
 
 
 def _pct(value: float) -> str:
