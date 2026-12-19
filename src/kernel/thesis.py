@@ -275,6 +275,7 @@ def _leaf_names(expression: dict[str, Any]) -> str:
 STATUSES = ("met", "watch", "broken", "cannot_judge")
 CASE = "case"  # the holding-level rollup line in thesis_checks: intact, pressured or broken
 UNPORTED_NOTE = "soft rules not ported"
+UNJUDGED_NOTE = "break rules not judged"
 _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lt": lambda value, threshold: value < threshold,
     "gt": lambda value, threshold: value > threshold,
@@ -345,6 +346,20 @@ def rule_map() -> dict[str, dict[str, dict[str, str]]]:
 
 # The owner's metric_expression operations the kernel computes, as calc formulas.
 _EXPRESSIONS = {"ttm_fcf_margin": "ttm_fcf_margin@1", "fcf_margin": "fcf_margin@1"}
+_FINANCIAL_LEVELS = {
+    "revenue": "fin:revenue",
+    "operating_cash_flow": "fin:net_cash_from_operating",
+    "net_cash_from_operating": "fin:net_cash_from_operating",
+    "gross_profit": "fin:gross_profit",
+    "operating_income": "fin:operating_income",
+    "net_income": "fin:net_income",
+    "capital_expenditure": "fin:capital_expenditure",
+}
+_YOY_FORMULAS = {
+    "fin:revenue": "revenue_yoy@1",
+    "fin:operating_income": "operating_income_yoy@1",
+    "fin:net_cash_from_operating": "operating_cash_flow_yoy@1",
+}
 
 
 def spec(
@@ -354,35 +369,33 @@ def spec(
     labels: Callable[[str], Sequence[str]] = lambda _: (),
 ) -> dict[str, str]:
     """How to judge ``rule``: its kpi_name in the issuer section, then in '*', then a kernel
-    metric whose label is the kpi_name (``labels`` looks it up), else nothing. A soft rule's
-    expression resolves each metric name it reads the same way, then becomes a formula.
+    metric whose label is the kpi_name (``labels`` looks it up), else nothing. A rule's
+    metric expression resolves each metric name it reads the same way, then becomes a formula.
 
     ``also`` lists other stored sources of the same figure, one per line: the figure with each
     metric key swapped for its equivalent in ``_same`` (a release line's SEC segment member),
     then with each mapped metric swapped for the stored metric labelled with the rule's name.
     ``judge`` reads one only for a quarter the first source has no value for."""
-    if rule.soft and rule.expression is not None:  # a legacy soft predicate's calculation
+    mapped = _mapped(rule.kpi_name, ticker, mapping, labels)
+    operation = str((rule.expression or {}).get("operation", ""))
+    if not rule.soft and operation in _EXPRESSIONS:
+        return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
+    if rule.expression is not None and (rule.soft or operation != "level" or not mapped):
         compiled = _compile(rule.expression, ticker, mapping, labels)
         if isinstance(compiled, str):
             return {"cannot": compiled}
         kind, target = compiled
         if kind == "calc" and calc.formula(target) is None:
             return {"cannot": f"no kernel formula for {target}"}
-        note = _NOTES.get(str(rule.expression.get("operation", "")))
-        names = [name.strip() for name in _leaf_names(rule.expression).split(",")]
+        note = _NOTES.get(operation)
         swaps = {
-            mapped["fact"]: name
-            for name in names
-            if "fact" in (mapped := _mapped(name, ticker, mapping, labels))
+            m["fact"]: name
+            for raw in _leaf_names(rule.expression).split(",")
+            if "fact" in (m := _mapped(name := raw.strip(), ticker, mapping, labels))
         }
-        found = {kind: target, "note": note} if note else {kind: target}
-        return _also(found, swaps, labels)
-    mapped = _mapped(rule.kpi_name, ticker, mapping, labels)
-    operation = str((rule.expression or {}).get("operation", ""))
-    if operation in _EXPRESSIONS:
-        return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
-    if rule.expression is not None and operation != "level":
-        return {"cannot": f"owner metric_expression {operation} has no kernel formula yet"}
+        if not rule.soft:
+            swaps.setdefault(target, rule.kpi_name)
+        return _also({kind: target, **({"note": note} if note else {})}, swaps, labels)
     target = mapped.get("fact") or mapped.get("calc")
     return _also(mapped, {target: rule.kpi_name} if target else {}, labels)
 
@@ -417,6 +430,7 @@ def _also(
 
 
 _NOTES = {
+    "yoy_growth": "year-over-year growth",
     "yoy_pp": "change from a year earlier",
     "delta": "change from the quarter before",
     "yoy_decel_bps": "slowdown in year-over-year growth from the quarter before",
@@ -460,7 +474,13 @@ def _compile(
     }
     if operation == "level":
         name = str(expression.get("name") or "")
-        mapped = _mapped(name, ticker, mapping, labels)
+        key = name.strip().lower()
+        fin = _FINANCIAL_LEVELS.get(key) if expression.get("source") == "financial" else None
+        mapped = (
+            mapping.get(ticker.upper(), {}).get(key)
+            or mapping["*"].get(key)
+            or ({"fact": fin} if fin else _mapped(name, ticker, mapping, labels))
+        )
         if "cannot" in mapped:
             return mapped["cannot"]
         required_obj: object = expression.get("required_dimensions")
@@ -490,10 +510,17 @@ def _compile(
             return "calc", f"difference@1:{keys[0]},{keys[1]}"
         mixed = "_mixed" if expression.get("allow_mixed_basis") is True else ""
         return "calc", f"ttm_ratio{mixed}@1:{keys[0]}/{keys[1]}"
-    if operation in ("yoy_pp", "delta", "yoy_decel_bps", "trend") and "input" in parts:
+    if (
+        operation in ("yoy_growth", "yoy_pp", "delta", "yoy_decel_bps", "trend")
+        and "input" in parts
+    ):
         inner = _compile(parts["input"], ticker, mapping, labels)
         if isinstance(inner, str):
             return inner
+        if operation == "yoy_growth":
+            if inner[0] != "fact":
+                return f"yoy_growth needs a reported metric, not {inner[1]}"
+            return "calc", _YOY_FORMULAS.get(inner[1], f"yoy@1:{inner[1]}")
         if operation == "trend":
             side = "high" if expression.get("high") else "low"
             prefix = f"trend_{side}@1:{expression.get('lookback')}:{expression.get('horizon')}"
@@ -768,7 +795,8 @@ def check(
     *,
     write: bool = True,
 ) -> list[Verdict]:
-    """``thesis.check``: a code verdict for every rule, stored in ``thesis_checks``."""
+    """``thesis.check``: a code verdict for every rule, stored in ``thesis_checks``. A quarter
+    in which no rule can be judged gets its rule verdicts and no case line."""
     owner = owner or get(ticker)
     issuer_id = store.issuer_id(ticker)
     if owner is None or issuer_id is None:
@@ -799,8 +827,12 @@ def check(
 def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str) -> list[Verdict]:
     """The holding's case per basis, as legacy ``_rollup_with_soft``: a broken break rule
     breaks it; a rule on watch, or a soft rule the data cannot judge, presses it; otherwise
-    it is intact. A soft rule the kernel has not ported is named, not counted."""
+    it is intact. A soft rule the kernel has not ported is named, not counted. A break rule
+    the data cannot judge ranks as OK and is named in the reason. A quarter in which no rule
+    was judged has no case: absent evidence is not a finding."""
     reported = {v.rule_id: v for v in verdicts if v.rule_id in rules}
+    if reported and all(v.status == "cannot_judge" for v in reported.values()):
+        return []
     excluded = {
         v.rule_id.removesuffix(EX_ITEMS_BASIS): v
         for v in verdicts
@@ -820,6 +852,11 @@ def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str)
         status = "broken" if broken else "pressured" if pressing else "intact"
         named = broken or pressing
         reason = f"{status}: {', '.join(named)}" if named else "intact: nothing broken or on watch"
+        unjudged = [
+            rid for rid, v in chosen.items() if v.status == "cannot_judge" and not rules[rid].soft
+        ]
+        if unjudged:
+            reason += f"; {UNJUDGED_NOTE}: {', '.join(unjudged)}"
         soft_unported = [rid for rid in unported if rules[rid].soft]
         if soft_unported:
             reason += f"; {UNPORTED_NOTE}: {', '.join(soft_unported)}"

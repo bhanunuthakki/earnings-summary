@@ -1,12 +1,12 @@
 """``kernel lens``: on-request research lenses, each one membership call through the gate.
 
 - ``bear_case`` (legacy ``generate_bear_case``): the short side for one issuer from its SEC
-  reports, latest quarter, thesis and tenets. Each failure mode becomes a prediction
-  (``predictions.from_bear_case``), judged after the next print.
+  reports, latest quarter, thesis and tenets, saved as a gated artifact (``/r/<id>``).
 - ``red_team`` (legacy ``src/redteam``): one falsifiable attack on a held name through the lens
   the legacy rotation gives that name this month, or, for the book, the three cross-book attacks
   (factor block, style drift, human capital). Each attack is an open journal ``question`` the
-  owner answers with ``respond``: refute (a reason), accept (an open follow-up) or defer (once).
+  owner answers with ``respond``: refute (a reason), accept (records a decision follow-up) or
+  defer (once).
 - ``exec_pay`` (legacy ``exec_comp_alignment``): does pay reward what the thesis tracks? From
   the latest DEF 14A (``acquire.sec_proxy``), the thesis rules and the year's insider Form 4
   lines (``insiders``), ranked by the legacy conviction score.
@@ -32,14 +32,15 @@ from kernel import (
     acquire,
     artifacts,
     ask,
+    decisions,
     extract,
     insiders,
+    issuers,
     journal,
     loop,
     market,
     passages,
     portfolio,
-    predictions,
     research,
     style,
     tenets,
@@ -70,7 +71,7 @@ STRATEGY = (
     "diversified: concentration is the strategy, not a bug."
 )
 CORRELATED, MIN_DAYS = 0.70, 60  # legacy crowding clusters: daily-return correlation >= 0.70
-OWNER_KEYS = ("thesis", "verdict", "key_driver", "tier_1_kpis", "thesis_breakers_qualitative")
+OWNER_KEYS = ("thesis", "key_driver", "tier_1_kpis", "thesis_breakers_qualitative")
 OWNER_KEYS += ("competitive_watchlist",)
 PROXY_TERMS = (
     "compensation incentive bonus performance metric goal target payout PSU RSU vesting "
@@ -92,7 +93,6 @@ class Lensed:
     period_end: str | None = None
     lens: str | None = None
     items: list[int] = field(default_factory=list[int])
-    predictions: list[int] = field(default_factory=list[int])
     failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     reason: str | None = None
 
@@ -104,9 +104,25 @@ def lens_for(ticker: str, day: dt.date) -> str:
     return RED_TEAM_LENSES[(seed + day.year * 12 + day.month) % len(RED_TEAM_LENSES)]
 
 
-def _owner(ticker: str) -> dict[str, Any]:
+def _roster_status(store: KernelStore, ticker: str) -> str | None:
+    """Live holding status from the kernel roster, never from a thesis file's stale ``_status``."""
+    sym = issuers.kernel_ticker(ticker)
+    if sym in store.portfolio_tickers():
+        return "portfolio"
+    for name in ("evaluation", "watchlist"):
+        if any(str(row["ticker"]).upper() == sym for row in store.owner_list(name)):
+            return name
+    return None
+
+
+def _owner(store: KernelStore, ticker: str) -> dict[str, Any]:
     held = thesis.get(ticker)
-    return {k: held.document[k] for k in OWNER_KEYS if held and k in held.document}
+    out = {k: held.document[k] for k in OWNER_KEYS if held and k in held.document}
+    if out:
+        status = _roster_status(store, ticker)
+        if status is not None:
+            out["roster_status"] = status
+    return out
 
 
 def _quarter(store: KernelStore, ticker: str) -> tuple[str | None, dict[str, Any]]:
@@ -181,7 +197,11 @@ def evidence(store: KernelStore, kind: str, ticker: str, today: dt.date) -> dict
         return {} if got is None else {"ticker": ticker, "as_of": today.isoformat()} | got
     _, quarter = _quarter(store, ticker)
     out: dict[str, Any] = {"ticker": ticker, "as_of": today.isoformat()}
-    out |= {"quarter": quarter, "owner_thesis": _owner(ticker), "tenets": tenets.anchor(store)}
+    out |= {
+        "quarter": quarter,
+        "owner_thesis": _owner(store, ticker),
+        "tenets": tenets.anchor(store),
+    }
     if kind == "bear_case":
         company = research.evidence(store, ticker, today)
         return out | {"company": company} if company["sections"] or quarter else {}
@@ -391,11 +411,7 @@ def write(
     done.lens = bundle.get("lens")
     if result.reused or result.artifact_id is None:
         return done
-    if kind == "bear_case":
-        done.predictions = predictions.from_bear_case(
-            store, ticker, result.artifact_id, body, made=today
-        )
-    elif kind == "red_team":
+    if kind == "red_team":
         done.items = record_items(
             store, ticker, items(body), result.artifact_id, today.isoformat()[:7]
         )
@@ -467,14 +483,12 @@ def respond(
         detail |= {"defer_count": 1, "deferred_at": stamp}
         fields: dict[str, Any] = {}
     else:
-        if action == "accept":
-            follow_up = journal.add(
+        if action == "accept" and row["ticker"]:
+            follow_up = decisions.record(
                 store,
-                body=f"Follow up (red team): {detail.get('proposed_change', row['body'])}",
-                kind="intent",
-                ticker=row["ticker"],
-                author="agent",
-                ref_id=item_id,
+                ticker=str(row["ticker"]),
+                action="hold",
+                note=f"Red-team accepted: {detail.get('proposed_change', row['body'])}",
             )
         detail |= {"response": action, "response_note": note, "responded_at": stamp}
         fields = {"status": "resolved"}

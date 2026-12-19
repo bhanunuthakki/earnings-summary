@@ -1,11 +1,10 @@
 """Kernel CLI: ``python -m kernel <command>``.
 
-Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``journal``, ``get``,
+Commands: ``loop``, ``coverage``, ``acquire``, ``calc``, ``thesis``, ``decisions``, ``journal``, ``get``,
 ``passages``, ``save``, ``roster``, ``commitments``, ``prebrief``, ``ask``, ``ask-eval``, ``serve``,
 ``market``, ``value``, ``dcf``, ``portfolio``, ``research``, ``feeds``, ``backup``,
 ``restore``, ``drill``, ``offsite``, ``decrypt``, ``migrate``, ``doctor``; and from ``lens_cli``: ``lens``, ``respond``,
-``predictions``, ``tenets``, ``drafts``, ``eval``; from ``chain``: ``chain``; and from ``review``:
-``review``.
+``tenets``, ``eval``; from ``chain``: ``chain``; and from ``review``: ``review``.
 """
 
 from __future__ import annotations
@@ -31,6 +30,7 @@ from kernel import (
     dcf,
     dcf_assume,
     dcf_sheets,
+    decisions,
     etf,
     extract,
     factors,
@@ -162,28 +162,21 @@ def _command(argv: list[str] | None) -> int:
     judge.add_argument("--quarters", type=int, default=8, help="audit: quarters to look at (>= 4)")
     judge.add_argument("--json", action="store_true", help="audit: JSON instead of a table")
     judge.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
-    notes = commands.add_parser("journal", help="the owner's notes, questions and decisions")
+    notes = commands.add_parser("journal", help="governance records: limits and red-team questions")
     notes.add_argument("--db", type=Path, required=True)
     verbs = notes.add_subparsers(dest="verb", required=True)
-    entry = verbs.add_parser("add", help="add an entry")
+    entry = verbs.add_parser("add", help="add a governance entry (constraint, tenet, question)")
     entry.add_argument("body", nargs="?", default="")
-    entry.add_argument("--kind", default="observation", choices=journal.KINDS)
+    entry.add_argument("--kind", default="constraint", choices=journal.KINDS)
     entry.add_argument("--ticker")
-    entry.add_argument("--target-weight-pct", type=float, help="kind intent: 0-100")
-    entry.add_argument("--conviction", type=float, help="kind intent: 1-5")
     entry.add_argument("--author", default="owner", choices=("owner", "agent"))
-    shown = verbs.add_parser("list", help="list entries as JSON")
+    shown = verbs.add_parser("list", help="list governance entries as JSON")
     shown.add_argument("--ticker")
     shown.add_argument("--status", choices=journal.STATUSES)
-    change = verbs.add_parser("act", help="archive, unarchive, resolve, reclassify, ...")
+    change = verbs.add_parser("act", help="archive, unarchive, resolve or supersede")
     change.add_argument("id", type=int)
     change.add_argument("action", choices=journal.ACTIONS)
-    change.add_argument("value", nargs="?", help="note, kind, ticker or the new body")
-    marks = verbs.add_parser("grade", help="grade a closed position (a superseding row)")
-    marks.add_argument("id", type=int)
-    marks.add_argument("--exit-reason")
-    marks.add_argument("--lessons")
-    marks.add_argument("--outcome", choices=journal.OUTCOMES, help="outcome against the thesis")
+    change.add_argument("value", nargs="?", help="resolution note or superseding body")
     lists = commands.add_parser("roster", help="portfolio (from the tracker) and owner lists")
     lists.add_argument("--db", type=Path, required=True)
     roster_verbs = lists.add_subparsers(dest="verb", required=True)
@@ -416,10 +409,13 @@ def _command(argv: list[str] | None) -> int:
     check.add_argument("--no-cli", action="store_true", help="skip the claude sign-in check")
     check.add_argument("--backups", type=Path, help="also fail on a stale backup or drill here")
     check.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
+    decisions.register(commands)
     lens_cli.register(commands)
     chain.register(commands)
     review.register(commands)
     args = parser.parse_args(argv)
+    if args.command == "decisions":
+        return decisions.run(args)
     if args.command in lens_cli.COMMANDS:
         return lens_cli.run(args)
     if args.command == "chain":
@@ -552,29 +548,13 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "journal":
         store = KernelStore.open(args.db)
         try:
-            if args.verb == "add" and args.kind == "intent":
-                values = {
-                    "target_weight_pct": args.target_weight_pct,
-                    "conviction": args.conviction,
-                }
-                made_ids = journal.intent(
-                    store, ticker=args.ticker or "", values=values, body=args.body,
-                    author=args.author,
-                )  # fmt: skip
-                print(json.dumps({"ids": made_ids}))
-            elif args.verb == "add":
+            if args.verb == "add":
                 made = journal.add(
                     store, body=args.body, kind=args.kind, ticker=args.ticker, author=args.author
                 )
                 print(json.dumps({"id": made}))
             elif args.verb == "act":
                 print(json.dumps({"id": journal.act(store, args.id, args.action, args.value)}))
-            elif args.verb == "grade":
-                graded = journal.grade(
-                    store, args.id, exit_reason=args.exit_reason, lessons=args.lessons,
-                    outcome=args.outcome,
-                )  # fmt: skip
-                print(json.dumps({"id": graded}))
             else:
                 issuer = store.issuer_id(args.ticker) if args.ticker else None
                 rows = store.journal(issuer_id=issuer, status=args.status)
@@ -791,15 +771,11 @@ def _command(argv: list[str] | None) -> int:
         names = [args.ticker.upper()] if args.ticker else loop.covered(store, args.root)
         found = guards.audit_all(store, names, args.root, max(args.quarters, guards.MIN_QUARTERS))
         bare = guards.naked(store, names, args.root, found)
-        advisory = guards.no_add_rung(store, names)
         store.close()
         print(
-            json.dumps(
-                {"audits": [asdict(a) for a in found], "naked": bare, "no_add_rung": advisory},
-                indent=2,
-            )
+            json.dumps({"audits": [asdict(a) for a in found], "naked": bare}, indent=2)
             if args.json
-            else guards.table(found, bare, advisory)
+            else guards.table(found, bare)
         )
         return 0
 
@@ -811,6 +787,12 @@ def _command(argv: list[str] | None) -> int:
         owner = thesis.get(args.ticker, args.root)
         verdicts = thesis.check(store, args.ticker, args.period, owner)
         store.close()
+        if verdicts and not any(v.rule_id.startswith(thesis.CASE) for v in verdicts):
+            print(
+                f"kernel: no rule could be judged for {args.ticker} at {args.period}; "
+                "no case verdict",
+                file=sys.stderr,
+            )
         print(json.dumps([{"cite": f"[t:{v.rule_id}]", **asdict(v)} for v in verdicts], indent=2))
         return 0 if owner is not None else 1
 

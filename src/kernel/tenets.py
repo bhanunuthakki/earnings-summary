@@ -11,18 +11,18 @@ priors, never as rules (the legacy Worldview anchor).
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import sqlite3
 from collections.abc import Callable, Sequence
 from typing import Any, cast
 
-from kernel import journal, loop
+from kernel import decisions, journal, loop
 from kernel.store import KernelStore
 
 KIND = "tenet"
-NOTE_KINDS = ("musing", "observation", "decision", "thesis_change", "question", "intent")
-MAX_NOTES = 80
+_FIGURE = re.compile(r"\d+(?:\.\d+)?")
 Writer = Callable[[str], str]
 
 
@@ -66,10 +66,17 @@ def add(
     state: str = "current",
     author: str = "owner",
     sources: Sequence[int] = (),
+    because: str | None = None,
 ) -> int:
     """Record a tenet. A current one supersedes the current tenet on its scope."""
     key = scope_for(body, scope)
-    detail = {"scope": key, "state": state, "sources": sorted({int(s) for s in sources})}
+    detail: dict[str, Any] = {
+        "scope": key,
+        "state": state,
+        "sources": sorted({int(s) for s in sources}),
+    }
+    if because:
+        detail["because"] = because
     prior = next((r for r in rows(store) if _detail(r).get("scope") == key), None)
     own = not store.in_transaction
     if own:
@@ -142,34 +149,60 @@ def revert(store: KernelStore, tenet_id: int) -> int:
     return restored
 
 
-def distill(store: KernelStore, writer: Writer) -> dict[str, Any]:
-    """Propose tenets from the owner's notes newer than the last distilled note."""
+def _grounded(sentence: str, record: str) -> bool:
+    """Every numeric literal in ``sentence`` must appear in ``record`` (no invented figures)."""
+    known = {float(n) for n in _FIGURE.findall(record)}
+    return all(float(n) in known for n in _FIGURE.findall(sentence))
+
+
+def distill(store: KernelStore, writer: Writer, on: str | None = None) -> dict[str, Any]:
+    """Propose tenets grounded in the scored decision record as of ``on`` (default today)."""
     seen = {s for state in ("current", "proposed") for r in rows(store, state) for s in _sources(r)}
     mark = max(seen, default=0)
-    notes = [
-        {"id": int(r["id"]), "kind": r["kind"], "ticker": r["ticker"], "note": str(r["body"])}
-        | {"created_at": str(r["created_at"])[:10]}
-        for r in store.journal()
-        if r["kind"] in NOTE_KINDS and r["author"] == "owner" and int(r["id"]) > mark
-    ][:MAX_NOTES]
-    if not notes:
-        return {"status": "no_new_notes", "proposed": []}
-    evidence = {"tenets": anchor(store), "notes": notes}
+    record = decisions.evidence(store, on or dt.date.today().isoformat())
+    decision_rows = cast(list[dict[str, Any]], record["decisions"])
+    fresh = [d for d in decision_rows if int(d["id"]) > mark]
+    if not fresh:
+        return {"status": "no_new_decisions", "proposed": []}
+    waiting = [
+        {"scope": _detail(r).get("scope"), "tenet": str(r["body"])} for r in rows(store, "proposed")
+    ]
+    evidence = {"tenets": anchor(store), "proposed": waiting, "process": record}
     asked = (
         f"<skill>\n{loop.skill('distill')}\n</skill>\n\n<evidence>\n"
         f"{json.dumps(evidence, indent=1)}\n</evidence>\n\nReturn only the JSON array."
     )
-    ids = {n["id"] for n in notes}
+    ids = {int(d["id"]) for d in decision_rows}
+    scored_text = json.dumps(record)
     proposed: list[int] = []
+    refused = 0
     for item in _json_list(writer(asked)):
         body, sources = str(item.get("tenet") or "").strip(), item.get("sources")
         cited = [int(s) for s in cast(list[Any], sources)] if isinstance(sources, list) else []
-        if body and cited and set(cited) <= ids:  # a source the notes do not hold is dropped
-            scope = str(item.get("scope") or "") or None
-            proposed.append(
-                add(store, body, scope, state="proposed", author="agent", sources=cited)
+        because = str(item.get("because") or "").strip()
+        if not (
+            body and cited and set(cited) <= ids and because and _grounded(because, scored_text)
+        ):
+            refused += 1
+            continue
+        scope = str(item.get("scope") or "") or None
+        proposed.append(
+            add(
+                store,
+                body,
+                scope,
+                state="proposed",
+                author="agent",
+                sources=cited,
+                because=because,
             )
-    return {"status": "ok", "notes": len(notes), "proposed": proposed}
+        )
+    return {
+        "status": "ok",
+        "decisions": len(decision_rows),
+        "proposed": proposed,
+        "refused": refused,
+    }
 
 
 def _sources(row: sqlite3.Row) -> list[int]:

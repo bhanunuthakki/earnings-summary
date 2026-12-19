@@ -12,12 +12,8 @@ One run, for every portfolio issuer:
    Once a local day each (``daily``): ``risk.sync`` (closes, macro series, ETF P/E; legacy
    ``fetch_macro_series`` 05:35), ``portfolio.book_cma`` (realized book volatility, saved
    as a series and written to ``book_cma.json`` beside the database; legacy
-   ``export_book_cma.py``), ``drafts.sync`` (decisions for unexplained tracker
-   fills, kept at once; then stale note drafts expire; legacy morning stage 0c2), ``executions.sync``
-   (each open decision linked to the tracker trades that followed it; legacy stage 0c2 and
-   ``reconcile-recorded-trades``), ``predictions.judge`` (due predictions; one grade call
-   each outside the protected windows), ``lifecycle.sync`` (position entries and exits;
-   legacy stage 0c), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
+   ``export_book_cma.py``), ``decisions.sync`` (unmatched material tracker fills recorded
+   for explanation; no LLM), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
    stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
    newer section parser would split them differently) and ``guards.record`` (thesis guards
@@ -41,6 +37,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import os
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from importlib import resources
@@ -51,6 +48,7 @@ from kernel import (
     acquire,
     artifacts,
     calc,
+    drivers,
     extract,
     facts,
     guards,
@@ -69,9 +67,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
-PROMPT_VERSION = (
-    "kernel-loop-readout@7"  # 7: a cite shares the figure's sentence; 6: disclosure changes
-)
+PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -99,6 +95,7 @@ FORMULAS = (
     "roe_ttm@1",
 )
 MAX_PASSAGE_CHARS = 120_000
+UNPRICED = "the print date of this past quarter is not on file, so no price or consensus is shown"
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
 DAILY = "daily_duties"
 
@@ -119,9 +116,48 @@ def quarter_before(period_end: str, months: int) -> str:
     return (following - dt.timedelta(days=1)).isoformat()
 
 
-def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]:
+def priced_on(
+    store: KernelStore, issuer_id: int, period_end: str, today: dt.date
+) -> dt.date | None:
+    """The day a readout's valuation is dated: ``today`` while no later quarter was on file then.
+    For a past quarter, the day after its print, or None when no filing date is stored. The print
+    is the first earnings filing with reported figures: preliminary results come in an earlier
+    filing with none. When no filing has any, it is the first filing."""
+    # A 52/53-week filer's other name for the same quarter end is not a later quarter.
+    edge = (dt.date.fromisoformat(period_end) + dt.timedelta(days=20)).isoformat()
+    documents = store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
+    if not any(
+        str(d["period_end"] or "")[:10] > edge
+        and str(d["fetched_at"] or "")[:10] <= today.isoformat()
+        for d in documents
+    ):
+        return today
+    ends = {period_end, facts.fact_end(store, issuer_id, period_end)}
+    filed = {
+        int(d["id"]): str(d["filed_at"])[:10]
+        for d in documents
+        if d["kind"] in extract.RELEASE_KINDS
+        and d["filed_at"]
+        and str(d["period_end"] or "")[:10] in ends
+    }
+    if not filed:
+        return None
+    full = [day for i, day in filed.items() if store.has_reported_facts(i)]
+    print_day = dt.date.fromisoformat(min(full or filed.values()))
+    return min(today, print_day + dt.timedelta(days=1))
+
+
+def evidence(
+    store: KernelStore,
+    ticker: str,
+    period_end: str,
+    *,
+    as_of: dt.date | None = None,
+    unpriced: bool = False,
+) -> dict[str, Any]:
     """Everything a readout may cite, as cite ids with values. Pure reads plus calc.derive.
-    Facts and rule verdicts use the issuer's own quarter ends (``fact_end``)."""
+    Facts and rule verdicts use the issuer's own quarter ends (``fact_end``). The valuation is
+    dated ``as_of`` (today when not given); ``unpriced`` states the gap in its place."""
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     wanted = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
@@ -244,12 +280,50 @@ def evidence(store: KernelStore, ticker: str, period_end: str) -> dict[str, Any]
     changes = sweep.for_period(store, issuer_id, period_end)
     if changes:  # absent rather than empty, as claims_due
         bundle["disclosure_changes"] = changes
+    if unpriced:
+        return bundle | {"valuation_gaps": [f"valuation: {UNPRICED}"]}
+    priced = valuation.compute(store, ticker, as_of or dt.date.today())
+    if priced.rows:
+        bundle["valuation"] = {name: valuation.cited(row) for name, row in priced.rows.items()}
+    if priced.gaps:
+        bundle["valuation_gaps"] = priced.gaps
     return bundle
 
 
+def readout_evidence(
+    store: KernelStore, ticker: str, period_end: str, today: dt.date
+) -> tuple[dict[str, Any], dt.date | None]:
+    """The evidence of a readout written ``today``, and the day it is priced (``priced_on``)."""
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    day = priced_on(store, issuer_id, period_end, today)
+    return evidence(store, ticker, period_end, as_of=day, unpriced=day is None), day
+
+
 def skill(name: str = "readout") -> str:
-    """A kernel skill's instructions, as the writer prompt carries them."""
-    return resources.files("kernel").joinpath(f"skills/{name}/SKILL.md").read_text("utf-8")
+    """A kernel skill's instructions, as the writer prompt carries them. An ``Include: <file>``
+    line is replaced by that file of the skills folder (guidance several writers share)."""
+    root = resources.files("kernel").joinpath("skills")
+    text = root.joinpath(f"{name}/SKILL.md").read_text("utf-8")
+    return re.sub(
+        r"^Include: (\S+)$",
+        lambda found: root.joinpath(found.group(1)).read_text("utf-8").strip(),
+        text,
+        flags=re.MULTILINE,
+    )
+
+
+def assembled(store: KernelStore, ticker: str, period_end: str, text: str, priced: str) -> str:
+    """The writer's text with the code-written sections: the drivers table, then valuation."""
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    wanted = [
+        quarter_before(period_end, 3 * back) if back else period_end
+        for back in range(drivers.QUARTERS)
+    ]
+    ends = [facts.fact_end(store, issuer_id, end) for end in reversed(wanted)]
+    table = drivers.section(store, ticker, ends, text)
+    return valuation.with_line(drivers.with_table(text, table), priced)
 
 
 def prompt(bundle: dict[str, Any]) -> str:
@@ -268,7 +342,9 @@ def prompt(bundle: dict[str, Any]) -> str:
     )
 
 
-def candidates(failures: list[artifacts.GateFailure], passages: Sequence[dict[str, Any]]) -> str:
+def candidates(
+    failures: Sequence[artifacts.GateFailure], passages: Sequence[dict[str, Any]]
+) -> str:
     """For each uncited figure, the evidence passages whose sentences state it."""
     lines: list[str] = []
     for failure in failures:
@@ -286,11 +362,24 @@ def candidates(failures: list[artifacts.GateFailure], passages: Sequence[dict[st
     return "\n".join(lines[:6])
 
 
+def _table_labels(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
+    pids = sorted({int(m) for f in failures for m in re.findall(r"\[p:(\d+)\]", f.sentence)})
+    labels = dict.fromkeys(
+        label
+        for row in (store.passages(ids=pids) if pids else ())
+        for cell in json.loads(row["cells_json"] or "[]")
+        if (label := str(cell.get("label") or "").strip())
+    )
+    return list(labels)[:12]
+
+
 def revision(
     first: str,
-    failures: list[artifacts.GateFailure],
+    failures: Sequence[artifacts.GateFailure],
     original: str,
     passages: Sequence[dict[str, Any]] = (),
+    *,
+    store: KernelStore | None = None,
 ) -> str:
     listed = "\n".join(f"- {f.reason}: {f.figure!r} in: {f.sentence[:200]}" for f in failures)
     if any(f.reason.startswith("verdict_mismatch") for f in failures):
@@ -317,6 +406,15 @@ def revision(
         )
         if found := candidates(failures, passages):
             listed += f"\nEvidence passages that state these figures (cite one):\n{found}"
+    if ambig := [f for f in failures if f.reason == "table_cell_ambiguous"]:
+        listed += (
+            "\nA table_cell_ambiguous failure means multiple rows in the cited [p:...] release "
+            "table hold that same figure, and the gate requires the sentence to include the exact "
+            "full row label verbatim. Either cite an admitted [f:...] fact instead, copy the exact "
+            "full row label verbatim into the sentence, or omit the duplicate figure."
+        )
+        if store is not None and (labels := _table_labels(store, ambig)):
+            listed += "\nRow labels in cited table(s): " + "; ".join(labels)
     return (
         f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
         f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
@@ -339,12 +437,14 @@ class ReadoutResult:
 def write_readout(
     store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
 ) -> ReadoutResult:
-    bundle = evidence(store, ticker, period_end)
-    if not bundle["passages"]:
-        return ReadoutResult(ticker, period_end, "no_source")
-    key = artifacts.input_hash([json.dumps(bundle, sort_keys=True, default=str)])
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
+    bundle, day = readout_evidence(store, ticker, period_end, dt.date.today())
+    if not bundle["passages"]:
+        return ReadoutResult(ticker, period_end, "no_source")
+    # Daily price ticks change valuation rows; exclude them so input_sha256 stays stable per quarter
+    stable = {k: v for k, v in bundle.items() if k not in {"valuation", "valuation_gaps"}}
+    key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
     existing = store.artifact(
         kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key
     )
@@ -355,8 +455,12 @@ def write_readout(
         return ReadoutResult(ticker, period_end, "refused_unchanged")
     owner = thesis.get(ticker)
     asked = prompt(bundle)
-    priced = valuation.section(store, ticker, period_end, dt.date.today())  # code-written
-    body = valuation.with_line(writer(asked, ticker), priced)
+    priced = (  # code-written
+        f"{valuation.HEADING}\nNot calculated: {UNPRICED}."
+        if day is None
+        else valuation.section(store, ticker, period_end, day)
+    )
+    body = assembled(store, ticker, period_end, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -373,9 +477,10 @@ def write_readout(
         if result.saved:
             return ReadoutResult(ticker, period_end, "saved", result.artifact_id, attempt)
         if attempt == 0:
-            body = valuation.with_line(
-                writer(revision(body, result.failures, asked, bundle["passages"]), ticker), priced
+            revised = writer(
+                revision(body, result.failures, asked, bundle["passages"], store=store), ticker
             )
+            body = assembled(store, ticker, period_end, revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
     detail = {
         "ticker": ticker,
@@ -724,16 +829,15 @@ def daily(
     now: Callable[[], dt.datetime],
     tracker: str | None,
     risk_source: market.Source | None,
-    grade_writer: Callable[[str], str] | None,
+    grade_writer: Callable[[str], str] | None = None,
     cma_out: Path | None = None,
     root: Path = thesis.DEFAULT_ROOT,
 ) -> dict[str, Any]:
-    """The duties legacy ran on daily timers, once per local date each. A duty is done when it
-    finishes with what it needs; a failure, an unreachable tracker, or a grade pass with no
-    model (``--no-llm``, or inside a protected window, when only figure predictions are judged
-    in code) leaves it to the next pass. Each pass that runs one is a ``daily_duties`` run."""
-    from kernel import drafts, executions, lifecycle, predictions, risk, scale  # build on loop
+    """Daily duties run once per local date each. A failure or unreachable tracker leaves the
+    duty for the next pass. Each pass that runs one is a ``daily_duties`` run."""
+    from kernel import decisions, risk, scale  # build on loop
 
+    del grade_writer  # kept in signature for caller compatibility; no daily LLM grading
     today = now().date()
     done = done_today(store, today)
     results: dict[str, Any] = {}
@@ -769,16 +873,8 @@ def daily(
         os.replace(partial, cma_out)
         return {"written": cma_out.name}, True
 
-    def drafted() -> tuple[Any, bool]:
-        got = drafts.sync(store, tracker, today)
-        return got, got["status"] == "ok"
-
-    def linked() -> tuple[Any, bool]:
-        got = executions.sync(store, tracker, today)
-        return got, got["status"] == "ok"
-
-    def positioned() -> tuple[Any, bool]:
-        got = lifecycle.sync(store, tracker, today, root=root)
+    def synced_decisions() -> tuple[Any, bool]:
+        got = decisions.sync(store, tracker, today)
         return got, got["status"] == "ok"
 
     def fitted() -> tuple[Any, bool]:  # legacy stage 0f: after risk.sync's closes
@@ -787,12 +883,6 @@ def daily(
 
     def scanned() -> tuple[Any, bool]:  # legacy stage 3: scale errors marked suspect
         return scale.scan(store, covered(store, root)), True
-
-    def graded() -> tuple[Any, bool]:
-        writer = None if protected(now()) else grade_writer
-        got = predictions.judge(store, today, writer)
-        waiting = any(r.get("reason") == "needs an LLM grade" for r in got)
-        return got, writer is not None or not waiting
 
     def sectioned() -> tuple[Any, bool]:
         since = quarter_before(today.isoformat(), 24)
@@ -804,14 +894,8 @@ def daily(
         attempt("risk", priced)
     if "book_cma" not in done and cma_out is not None:
         attempt("book_cma", exported)
-    if "drafts" not in done and tracker is not None:
-        attempt("drafts", drafted)
-    if "executions" not in done and tracker is not None:
-        attempt("executions", linked)
-    if "predictions" not in done:
-        attempt("predictions", graded)
-    if "positions" not in done and tracker is not None:
-        attempt("positions", positioned)
+    if "decisions" not in done and tracker is not None:
+        attempt("decisions", synced_decisions)
     if "fit" not in done:
         attempt("fit", fitted)
     if "scale" not in done:

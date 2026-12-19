@@ -9,6 +9,11 @@ Answer three questions for the owner, in this order: what changed in the company
 quarter, whether it changes the investment case, and what evidence supports that. Lead
 with the argument. Keep evidence behind the claims it supports, not in a dump.
 
+The writer prompt carries the owner's research bar in place of the next line; read that
+file before you write.
+
+Include: earnings-summary-investing/references/research-bar.md
+
 ## Authority
 
 - Figures come only from `facts.get` or `calc.*` (`python -m kernel get` / `kernel calc`),
@@ -76,18 +81,32 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
 ## What changed
 ## What management said
 ## What changed in what they say
+## Risk buffers and competitive position
+## What is in the price
 ## Thesis check
 ## What to verify next quarter
 ```
 
-- **Quarter in one line:** one sentence with the two or three figures that matter.
-- **What changed:** reported facts first, each with its cite. Then a paragraph that
-  starts with `Inference:` for your reading of them.
-- **What management said:** causes, guidance and claims, attributed. Mark a claim as
-  management's claim. A product effect that management reports is not independent proof.
-  When the evidence has `claims_due` (what management said earlier about this quarter),
-  state each with its cite, the reported figure's cite and the code outcome (`met`,
-  `beat`, `missed`, below or above the guided range, or `cannot be judged`); do not re-judge it.
+- **Quarter in one line:** one crisp sentence stating what changed operationally this
+  quarter, the two or three decisive cited figures, and whether it changes the investment
+  case.
+- **What changed:** write analytical prose — never open with a bulleted P&L line-item
+  recap ("Reported facts: - Revenue was..."). Organize around the two or three load-bearing
+  operating mechanisms that decide the business (customer acquisition, cohort monetization
+  or retention, pricing and mix, underwriting or delivery, funding, SBC and cost
+  structure). Weave cited figures (`[f:]`, `[p:]`) directly behind the operating driver
+  each one proves, and separate durable operational signal from seasonality, currency
+  translation and one-off items. Reference the multi-quarter trajectory and forward bar
+  shown in the code-appended `## Drivers` table without repeating it row by row. Mark
+  analyst interpretation with `Inference:`.
+- **What management said:** intersect prepared remarks and release tables with
+  earnings-call Q&A: surface analyst pushback, management concessions, metric scope
+  shifts, smoothing, disappearing disclosures and implied H2 or full-year guidance
+  deceleration or reinvestment tradeoffs. Mark claims as management's claims; a product
+  effect management reports is not independent proof. When the evidence has `claims_due`
+  (what management said earlier about this quarter), state each with its cite, the
+  reported figure's cite and the outcome (`met`, `beat`, `missed`, below or above the
+  guided range, or `cannot be judged`); do not re-judge it.
 - **What changed in what they say:** only when the evidence has `disclosure_changes`.
   They are ranked (`rank` 1 matters most). Pick the one to three that bear on the thesis
   and say each in a plain sentence: what changed and why it matters for the case. Cite the
@@ -97,19 +116,40 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
   non-answer item is a prompt to read the call, never proof of a result; a tone rise is a
   caution, not good news. Never list them all. With no `disclosure_changes`, or none that
   bears on the thesis, leave this heading out entirely.
+- **Risk buffers and competitive position:** re-test the primary post-print stress buffers
+  using cited balance-sheet, cash-flow, credit/allowance, dilution/SBC and competitive
+  passages from the release or Q&A (for lenders: loss-allowance coverage, default marks,
+  capital headroom and deposit or FX sensitivity; for software and platforms: net cash vs.
+  debt, post-SBC cash conversion, retention floors and rival moves in the value chain).
+  Say whether each buffer improved or narrowed rather than listing generic risks.
+- **What is in the price:** cite the supplied `valuation` rows (`price`, `forward_pe`,
+  `peer_median`, `fcf_yield`, `trailing_pe`, `price_to_sales`, `dcf`, `dcf_bull`,
+  `dcf_bear`, `dcf_gap` and reverse-DCF `dcf_base_*` / `dcf_implied_*` levers, each with
+  `[s:id]`; or state `valuation_gaps` once and reason from operating returns when
+  unpriced). State as `Inference:` what multi-year operating path the live price assumes,
+  candidly flag the one or two lowest-confidence multi-year assumptions, and test both
+  directions — where market optimism outruns evidence and where the price or fade model
+  may lack imagination about long-run unit-economics compounding. Do not write a
+  `## Valuation` heading or valuation table (code appends that section), and never compute
+  unstored spreads or ratios in prose.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
   quarter values and exactly one verdict word: `met`, `on watch`, `broken` or `cannot be judged`
-  (with the reason). The gate refuses a sentence whose word differs from the code
-  verdict. A rule judged on both bases gets one sentence for each: the reported figure
-  with `[t:<rule_id>]` and the figure excluding the disclosed items with
-  `[t:<rule_id>@ex_items]`. Do not pick one basis. Then the case verdict code rolled up,
-  with `[t:case]` (and `[t:case@ex_items]` when present): `intact`, `pressured` or `broken`,
-  with the reason. That sentence names its one case word only: write "no rule failed or
-  is on watch", never "nothing is broken" (the gate reads every verdict word). When the case reason lists soft rules not ported, the same sentence
-  says the soft rules were not judged (no count: a bare number needs a cite). A forward-looking sentence may cite a threshold with "would" or "if"
-  and no verdict word.
-- **What to verify next quarter:** for each item, the source document, the figure and
-  the threshold that would change the verdict.
+  (with the reason, in plain prose without raw snake_case rule IDs outside cite tokens).
+  The gate refuses a sentence whose word differs from that verdict. A rule judged on both
+  bases gets one sentence for each: the reported figure with `[t:<rule_id>]` and the
+  figure excluding the disclosed items with `[t:<rule_id>@ex_items]`. Do not pick one
+  basis. When `case` is present in the evidence, state the overall case verdict with
+  `[t:case]` (and `[t:case@ex_items]` when present): `intact`, `pressured` or `broken`,
+  with the reason. That sentence names its one case word only: write "no rule failed or is
+  on watch", never "nothing is broken" (the gate reads every verdict word). When the case
+  reason lists unported soft rules, the same sentence says "the remaining qualitative rules
+  were not judged" (no count: a bare number needs a cite). When `case` is empty (every
+  rule is `cannot_judge`), state plainly that no rule could be judged so no case verdict
+  is assigned, and do not cite `[t:case]`. A forward-looking sentence may cite a threshold
+  with "would" or "if" and no verdict word.
+- **What to verify next quarter:** three to five concrete operational checks, each naming
+  the source document, the operational metric and the threshold that would alter
+  conviction.
 
 ## Citation rules (the gate enforces them)
 
@@ -118,17 +158,20 @@ with the argument. Keep evidence behind the claims it supports, not in a dump.
   A cite in the next sentence does not count: a sentence with two figures needs a cite
   that supports both, or split it.
 - `[f:<id>]` cites a fact. `[p:<id>]` cites a transcript turn or a release page or
-  table. The number must match: a fact at the precision you show (`$64.6 billion`
-  matches 64,601,000,000), or a number that appears in the cited passage. For a release
-  table, the number must sit in one row, or the sentence must name the row label.
+  table. `[s:<id>]` cites a dated market, consensus, multiple or DCF row. The number must
+  match: a fact or series row at the precision you show (`$64.6 billion` matches
+  64,601,000,000; `-53.7%` matches `-0.537`), or a number that appears in the cited
+  passage. For a release table, the number must sit in one row, or the sentence must name
+  the row label.
 - Show figures at the precision of the source, or rounded. Write `26%` only if the
-  fact is between 25.5% and 26.5%.
+  fact is between 25.5% and 26.5%. Keep exact reported currency/unit (`CHF`, `EUR`,
+  `DKK`, `USD`) and never write a unitless money figure.
 - An `Inference:` paragraph still cites every number it uses.
 - Years and quarter names (`2026`, `Q3`, `FY2026`) need no cite. Spell out small counts
   that are not data ("two quarters").
 
 ## Evidence limits to state
 
-Say plainly when there is no dated consensus or saved pre-call bar (then no beat or miss
-claim) and when Q&A coverage is partial. Write nothing about valuation: code appends a
-dated Valuation section after the body.
+Say plainly once when there is no dated consensus or saved pre-call bar (then no beat or
+miss claim) and when Q&A coverage is partial, then continue the analysis with what the
+evidence supports.

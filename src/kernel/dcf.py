@@ -33,6 +33,7 @@ import hashlib
 import json
 import math
 import random
+import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
@@ -864,10 +865,13 @@ def monte_carlo(
     return out
 
 
-def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> dict[str, Any]:
+def run(
+    engine: str, inputs: Mapping[str, Any], price: float | None = None, *, full: bool = True
+) -> dict[str, Any]:
     """Value, scenarios, levers and grid for one input set (pure). ``price`` is the market
     price the levers solve to; the inputs' own ``price`` (FCFF WACC weights) is kept. With
-    sheet-cell inputs inside a ``dcf_cells`` tape the same steps write the live workbook."""
+    sheet-cell inputs inside a ``dcf_cells`` tape the same steps write the live workbook.
+    With ``full=False``, skips bull/bear shifts, sensitivity grid and Monte Carlo."""
     if engine not in ENGINES:
         raise DcfError(f"unknown engine {engine!r}")
     i: Inputs = dict(inputs)
@@ -880,12 +884,12 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
     scenarios: dict[str, Any] = {"base": {"value_per_share": out["value_per_share"]}}
     own = cast(dict[str, Any], out.pop("scenarios", {}))  # an engine's own cases
     scenarios |= {k: {"value_per_share": v} for k, v in own.items() if k != "base"}
-    for which, seed in () if own else (("bull", BULL_SEED), ("bear", BEAR_SEED)):
+    for which, seed in () if own or not full else (("bull", BULL_SEED), ("bear", BEAR_SEED)):
         deltas = {k: num(i.get(f"{which}:{k}", seed[k])) for k in LEVERS}
         with section(which.title()):
             moved = _value(engine, shift(engine, i, which, deltas))
         scenarios[which] = {"value_per_share": moved, "deltas": deltas}
-    if all(s["value_per_share"] is not None for s in scenarios.values()):
+    if full and all(s["value_per_share"] is not None for s in scenarios.values()):
         scenarios["expected"] = sum(weights[k] * scenarios[k]["value_per_share"] for k in WEIGHTS)
     quoted = i.get("price")
     market = price if price is not None else (num(quoted) if sym(quoted) or quoted else None)
@@ -904,7 +908,7 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
                 levers.append(solve(engine, i, lever, market))
         levers += residuals(engine, i, out, market)
     sensitivity = out.pop("grid", None)
-    if sensitivity is None:
+    if sensitivity is None and full:
         with section("Grid", labelled=False):
             sensitivity = grid(engine, i)
     fcff_run = engine == "fcff" and not sym(*i.values())
@@ -916,7 +920,7 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
         "weights": weights,
         "levers": levers,
         "grid": sensitivity,
-        "monte_carlo": monte_carlo(i, market) if fcff_run else None,
+        "monte_carlo": monte_carlo(i, market) if fcff_run and full else None,
     }
 
 
@@ -1473,6 +1477,50 @@ def _rebuild_other(
     return save(store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite)
 
 
+def _plain(name: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", name.lower())
+
+
+def _segment_bases(
+    store: KernelStore, ticker: str, old: Inputs, end: str, total: float, total_cite: str
+) -> tuple[dict[str, tuple[float, str]], str | None]:
+    """Each run segment's reported revenue (millions) for ``end``, with its cite, or nothing
+    and why (matched by name or old base after a rename; one <=1% segment takes the rest)."""
+    from kernel import facts  # facts does not import dcf; kept local, as in seed
+
+    fy = [
+        (m, f.period_end, float(f.value) / 1e6, f.cite)
+        for f in facts.get(store, ticker, ["segment:revenue"]).facts
+        if f.period_type == "FY"
+        and f.value is not None
+        and "geography" not in (dims := json.loads(f.dims))
+        and (m := _plain(dims.get("product") or dims.get("segment") or ""))
+    ]
+    now = {m: (val, cite) for m, p, val, cite in fy if p == end}
+    if not now:
+        return {}, f"no segment revenue is on file for the year ended {end}"
+    got: dict[str, tuple[float, str]] = {}
+    used: set[str] = set()
+    left: list[str] = []
+    for s in segments(old):
+        base = float(old[f"seg:{s}:base"])
+        same = {m for m, _, val, _ in fy if m in now and abs(val - base) <= 0.5}
+        m = _plain(s) if _plain(s) in now else (next(iter(same)) if len(same) == 1 else None)
+        if m is None or m in used:
+            left.append(s)
+        else:
+            used.add(m)
+            got[s] = now[m]
+    rest, small = total - sum(v for v, _ in got.values()), 0.01 * total
+    if len(left) == 1 and abs(rest) <= small and abs(float(old[f"seg:{left[0]}:base"])) <= small:
+        return got | {left[0]: (rest, " ".join([total_cite, *(c for _, c in got.values())]))}, None
+    if left:
+        return {}, f"no reported revenue for {', '.join(left)} in the year ended {end}"
+    if abs(rest) > 0.005 * total:
+        return {}, f"the reported segments add up to {total - rest:,.0f}m, not the total"
+    return got, None
+
+
 def rebuild(
     store: KernelStore,
     ticker: str,
@@ -1484,8 +1532,10 @@ def rebuild(
     """The full refresh after a print (legacy ``refresh_dcf``): the latest reported facts and
     price replace the run's data inputs, the WACC weights follow the new price, shares and
     debt, and the owner's assumptions stay. Consensus revenue is compared with the first two
-    forecast years, never forced. A one-segment run also takes the new reported revenue; a
-    multi-segment run keeps its segment bases and says so. Other engines: ``_rebuild_other``."""
+    forecast years, never forced. A one-segment run also takes the new reported revenue, and a
+    multi-segment run the reported revenue of each segment (``_segment_bases``); where those do
+    not cover the run's segments it keeps its bases and says why. Other engines:
+    ``_rebuild_other``."""
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -1502,13 +1552,22 @@ def rebuild(
     if segments(old) == ["Total company"]:
         keys.append("seg:Total company:base")
     else:
-        bases = sum(float(old[f"seg:{s}:base"]) for s in segments(old))
-        notes.append(
-            f"segment revenue bases kept (sum {bases:,.0f}m; reported revenue "
-            f"{fresh['seg:Total company:base']:,.0f}m {cites['seg:Total company:base']}): the "
-            "kernel has no segment facts mapped to this run's segments (legacy read FMP "
-            "segment revenue); set each with --set seg:<name>:base=<millions>"
+        total, revenue_cite = (
+            float(fresh["seg:Total company:base"]),
+            cites["seg:Total company:base"],
         )
+        bases, why = _segment_bases(
+            store, ticker, old, str(meta["source"]["facts_period_end"]), total, revenue_cite
+        )
+        for s, (value, cite) in bases.items():
+            fresh[f"seg:{s}:base"], cites[f"seg:{s}:base"] = value, cite
+            keys.append(f"seg:{s}:base")
+        if why:
+            held = sum(float(old[f"seg:{s}:base"]) for s in segments(old))
+            notes.append(
+                f"segment revenue bases kept (sum {held:,.0f}m; reported revenue {total:,.0f}m "
+                f"{revenue_cite}): {why}; set each with --set seg:<name>:base=<millions>"
+            )
     inputs = _apply({**old, **{k: fresh[k] for k in keys}}, changes or {})
     result = run("fcff", inputs)
     year = int(str(meta["source"]["facts_period_end"])[:4])

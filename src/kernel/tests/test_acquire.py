@@ -176,6 +176,22 @@ def test_a_rung_added_to_the_ladder_tops_up_a_stored_snapshot(
     store.close()
 
 
+def test_a_lender_s_revenue_is_its_total_net_of_interest_expense() -> None:
+    payload = _payload()
+    concepts = payload["facts"]["us-gaap"]
+    concepts.pop("Revenues", None)
+    for tag, value in (
+        ("RevenueFromContractWithCustomerExcludingAssessedTax", 163),
+        ("RevenuesNetOfInterestExpense", 1385),
+    ):
+        concepts[tag] = {
+            "units": {"USD": [_entry("2026-07-01", "2026-09-30", value, "10-Q", "2026-10-30")]}
+        }
+    rows = extract.companyfacts_rows(payload, issuer_id=1, document_id=1, captured_at="2026-11-01")
+    found = [r for r in rows if (r["metric_key"], r["period_end"]) == ("fin:revenue", "2026-09-30")]
+    assert [r["value"] for r in found] == [1385.0]
+
+
 def test_a_filer_without_an_annual_report_uses_its_stated_fiscal_year_end(
     tmp_path: Path,
 ) -> None:

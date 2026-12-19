@@ -99,6 +99,24 @@ def test_mapped_rows_become_reported_facts_and_conflicts_stay_candidates() -> No
     assert not any(r["period_end"] == "2026-12-31" for r in rows)  # guidance is never a fact
 
 
+def test_a_lender_s_segment_revenue_is_not_its_total() -> None:
+    page = """<p>SoFi segment results ($ in thousands)</p><table>
+    <tr><td></td><td>Quarter Ended September 30, 2026</td><td>Quarter Ended June 30, 2026</td></tr>
+    <tr><td>Lending</td><td></td><td></td></tr>
+    <tr><td>Total net revenue</td><td>821,345</td><td>724,798</td></tr>
+    <tr><td>Consolidated \u2013 GAAP</td><td></td><td></td></tr>
+    <tr><td>Total net revenue</td><td>1,385,099</td><td>1,218,676</td></tr></table>"""
+
+    def revenue(ticker: str) -> list[float]:
+        rows = release.facts_from_tables(
+            tables.parse(page), [10], ticker=ticker, issuer_id=1, document_id=2,
+            captured_at="2026-10-27T00:00:00+00:00", fye_month=12,
+        )  # fmt: skip
+        return [r["value"] for r in rows if r["metric_key"] == "fin:revenue"]
+
+    assert revenue("SOFI") == [1_385_099_000.0, 1_218_676_000.0]
+
+
 def test_release_extract_keeps_both_release_and_later_xbrl(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     store.begin()
@@ -285,6 +303,70 @@ def test_a_kept_release_is_read_again_for_lines_added_later(
     }
     (growth,) = calc.series(store, "ACME", "kpi:ACME:big_growth").values()
     assert (growth.period_end, growth.value) == ("2026-09-30", 23.0)
+    store.close()
+
+
+def test_reread_release_backfills_tables_when_none_were_kept_and_guards_shifted_tables(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A release originally extracted with zero kept table passages gains its newly parsed table
+    passages (indexed in FTS) and missing table facts on ``reread_release``, stays idempotent,
+    and still aborts if an existing kept table's text shifts at its index."""
+    from kernel import tables
+
+    lines: dict[str, list[release.Line]] = {
+        "*": [],
+        "ACME": [
+            release.Line(
+                "kpi:ACME:arr", "currency", label=re.compile("(?:subscription arr)$"), at_end=True
+            )
+        ],
+        "ACME:prose": [],
+    }
+    monkeypatch.setattr(release, "_lines", lambda: lines)
+    real_parse = tables.parse
+
+    def _empty_tables(*_args: object, **_kwargs: object) -> list[tables.Table]:
+        return []
+
+    # Simulate an older extraction run where tables.parse recognized zero tables.
+    monkeypatch.setattr(tables, "parse", _empty_tables)
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    got = acquire.store_bytes(
+        store, ticker="ACME", source="issuer", kind="sec_earnings_filing",
+        url="https://example.com/ex99.htm", content=ARR.encode(), period_end="2026-09-30",
+    )  # fmt: skip
+    assert got.document_id is not None
+    assert extract.document(store, got.document_id).facts == 0
+    assert [p for p in store.passages(document_id=got.document_id) if p["kind"] == "table"] == []
+
+    # Restore current tables.parse: reread_release inserts the missing table passage and facts.
+    monkeypatch.setattr(tables, "parse", real_parse)
+    assert extract.reread_release(store, got.document_id) == 2
+    assert extract.reread_release(store, got.document_id) == 0  # idempotent
+    store.commit()
+    table_passages = [
+        p for p in store.passages(document_id=got.document_id) if p["kind"] == "table"
+    ]
+    assert len(table_passages) == 1
+    assert store.search_passages('"Subscription ARR"')  # newly inserted table passage is in FTS
+    arr = calc.series(store, "ACME", "kpi:ACME:arr")
+    assert {key: fact.value for key, fact in arr.items()} == {
+        ("2026-09-30", "Q3"): 1_660_903_000.0,
+        ("2025-09-30", "Q3"): 1_252_423_000.0,
+    }
+
+    # Citation safety: if a previously kept table changes text at its index, reread adds nothing.
+    store.begin()
+    store.conn.execute(
+        "UPDATE passages SET text = 'mutated' WHERE id = ?", (int(table_passages[0]["id"]),)
+    )
+    lines["ACME"].append(
+        release.Line("fin:revenue", "currency", label=re.compile("^total revenue$"), at_end=True)
+    )
+    assert extract.reread_release(store, got.document_id) == 0
+    store.commit()
     store.close()
 
 

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import acquire, extract, lenses, llm, modeleval, predictions
+from kernel import acquire, extract, lenses, llm, modeleval
 from kernel.store import KernelStore
 
 TODAY = dt.date(2026, 11, 29)
@@ -103,9 +103,8 @@ def test_red_team_items_parse_and_forced_response(store: KernelStore) -> None:
     with pytest.raises(ValueError, match="deferred once"):
         lenses.respond(store, ids[1], "defer")
     follow_up = lenses.respond(store, ids[1], "accept")["follow_up"]
-    intent = store.journal(ids=[follow_up])[0]
-    assert (intent["kind"], intent["ref_id"]) == ("intent", ids[1])
-    assert "add rung" in intent["body"]
+    dec = store.decisions(ids=[follow_up])[0]
+    assert dec["action"] == "hold" and "add rung" in str(dec["notes"])
     assert {r["status"] for r in store.journal(ids=ids)} == {"resolved"}
 
 
@@ -115,19 +114,6 @@ def test_red_team_skips_a_month_already_attacked(store: KernelStore) -> None:
     assert got.status == "skipped"
     unknown = lenses.write(store, "bear_case", "ZZZZ", lambda p, t: "", today=TODAY, model=None)
     assert unknown.status == "no_source"
-
-
-def test_bear_case_failure_modes_become_predictions(store: KernelStore) -> None:
-    store.ensure_issuer("ACME")
-    store.commit()
-    made = predictions.from_bear_case(store, "ACME", 7, BEAR, made=TODAY)
-    assert len(made) == 2
-    rows = sorted(store.journal(ids=made), key=lambda r: int(r["id"]))
-    first = json.loads(rows[0]["detail_json"])
-    assert first["due"] == "2027-03-04" and first["source"]["artifact_id"] == 7
-    assert "Leading indicator: net retention below" in rows[0]["body"]
-    assert "Refuted if: seat pricing holds" in rows[1]["body"]
-    assert predictions.from_bear_case(store, "ACME", 7, BEAR, made=TODAY) == []  # idempotent
 
 
 def test_exec_pay_through_the_gate_with_one_revision(store: KernelStore) -> None:
@@ -317,3 +303,48 @@ def test_eval_capture_reads_the_kernel_ask_set_by_default() -> None:
     assert args.ask_set == lens_cli.ASK_SET
     held = json.loads(lens_cli.ASK_SET.read_text(encoding="utf-8"))
     assert len(held["questions"]) >= 30  # the K6 exit-check questions become ask cases
+
+
+def test_owner_thesis_derives_live_roster_status_and_drops_stale_json_verdict(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Lens evidence derives roster status from live SQLite and never forwards stale static
+    ``verdict`` or ``_status`` fields from a thesis JSON file."""
+    from kernel import thesis
+
+    root = tmp_path / "holdings"
+    root.mkdir()
+    (root / "ACME.json").write_text(
+        json.dumps(
+            {
+                "ticker": "ACME",
+                "_status": "evaluation",
+                "verdict": "Evaluation",
+                "flags": ["DCF_PARAMS_PENDING"],
+                "thesis": "Foundry monopoly.",
+                "key_driver": "Leading-edge wafer volume.",
+            }
+        ),
+        encoding="utf-8",
+    )
+    real_get = thesis.get
+
+    def _get(ticker: str, r: Path = root) -> thesis.Thesis | None:
+        return real_get(ticker, r)
+
+    monkeypatch.setattr(thesis, "get", _get)
+
+    store.begin()
+    store.add_to_list("evaluation", "ACME", added_at="2026-11-01")
+    store.commit()
+    eval_bundle = lenses.evidence(store, "red_team", "ACME", TODAY)
+    owner = eval_bundle["owner_thesis"]
+    assert owner["roster_status"] == "evaluation"
+    assert "verdict" not in owner and "_status" not in owner and "flags" not in owner
+
+    store.begin()
+    store.set_portfolio(["ACME"])
+    store.commit()
+    held_bundle = lenses.evidence(store, "red_team", "ACME", TODAY)
+    assert held_bundle["owner_thesis"]["roster_status"] == "portfolio"
+    assert "verdict" not in held_bundle["owner_thesis"]

@@ -33,7 +33,22 @@ PROSE_EXTRACTOR = "kernel.extract.release_prose"
 EXTRACTOR_VERSION = "1"
 DERIVE_FORMULA = "quarter_from_ytd@1"
 _QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
-CURRENCIES = {"NT$": "TWD", "NTD": "TWD", "US$": "USD", "R$": "BRL", "DKK": "DKK", "EUR": "EUR"}
+CURRENCIES = {
+    "NT$": "TWD",
+    "NTD": "TWD",
+    "US$": "USD",
+    "R$": "BRL",
+    "DKK": "DKK",
+    "EUR": "EUR",
+    "€": "EUR",
+    "CHF": "CHF",
+    "GBP": "GBP",
+    "£": "GBP",
+    "CAD": "CAD",
+    "C$": "CAD",
+    "HK$": "HKD",
+    "RMB": "CNY",
+}
 _FOOTNOTE = re.compile(r"\s*\((?:\d{1,2}|[a-z])\)|\*+")
 # A generic (all-issuer) line reads consolidated statement rows only.
 _NOT_CONSOLIDATED = re.compile(
@@ -247,6 +262,19 @@ def _money_scale(cell: Cell, table_scale: float | None) -> float | None:
     return cell.scale if cell.scale != 1.0 else table_scale
 
 
+def _dated_ends(tables: Sequence[Table]) -> list[str]:
+    return sorted(
+        {
+            cell.period_end
+            for table in tables
+            for _, _, row in table.rows
+            for cell in row
+            if cell.period_end
+            and (dt.date.fromisoformat(cell.period_end) + dt.timedelta(1)).day > 1
+        }
+    )
+
+
 def facts_from_tables(
     tables: Sequence[Table],
     passage_ids: Sequence[int],
@@ -261,16 +289,7 @@ def facts_from_tables(
     table_lines, _ = lines_for(ticker)
     rows: list[dict[str, Any]] = []
     first: dict[tuple[str, str, str], tuple[float, str]] = {}
-    dated = sorted(
-        {
-            cell.period_end
-            for table in tables
-            for _, _, row in table.rows
-            for cell in row
-            if cell.period_end
-            and (dt.date.fromisoformat(cell.period_end) + dt.timedelta(1)).day > 1
-        }
-    )
+    dated = _dated_ends(tables)
     for table, passage_id, table_scale in zip(
         tables, passage_ids, table_scales(tables), strict=True
     ):
@@ -360,9 +379,11 @@ def facts_from_prose(
     captured_at: str,
     period_end: str,
     fye_month: int,
+    tables: Sequence[Table] = (),
 ) -> list[dict[str, Any]]:
     """A release sentence that states this quarter's KPI (``"...an increase of 3% ..."``)."""
     _, prose_lines = lines_for(ticker)
+    period_end = _week_end(period_end, _dated_ends(tables))
     kind = period_type(3, period_end, fye_month)
     rows: list[dict[str, Any]] = []
     for line in prose_lines:

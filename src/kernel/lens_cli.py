@@ -1,28 +1,25 @@
-"""CLI for the lenses and the owner's judgement records: ``lens``, ``respond``, ``predictions``,
-``tenets``, ``drafts`` and ``eval``. ``__main__`` registers these commands and hands them here."""
+"""CLI for the lenses and governance records: ``lens``, ``respond``, ``tenets`` and ``eval``.
+``__main__`` registers these commands and hands them here."""
 
 from __future__ import annotations
 
 import argparse
 import datetime as dt
 import json
-import os
 import sys
 from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import drafts, lenses, llm, loop, modeleval, predictions, style, tenets
+from kernel import decisions, lenses, llm, loop, modeleval, ownerbar, style, tenets
 from kernel.store import KernelStore
 
-COMMANDS = ("lens", "respond", "predictions", "tenets", "drafts", "eval")
+COMMANDS = ("lens", "respond", "tenets", "eval")
 _LLM = {
     "lens": None,
-    "predictions": {"judge"},
     "tenets": {"distill"},
-    "drafts": {"parse"},
-    "eval": {"run", "style"},
+    "eval": {"run", "style", "grade", "decisions"},
 }
 
 
@@ -40,52 +37,19 @@ def register(commands: Any) -> None:
     answer.add_argument("id", type=int)
     answer.add_argument("action", choices=lenses.RESPONSES)
     answer.add_argument("note", nargs="?", help="refute: your reason")
-    told = commands.add_parser("predictions", help="record predictions and judge due ones")
-    told.add_argument("verb", choices=["list", "add", "judge"])
-    told.add_argument("--db", type=Path, required=True)
-    told.add_argument("--ticker")
-    told.add_argument("--body", help="add: the prediction")
-    told.add_argument("--due", help="add: first day it can be judged, YYYY-MM-DD")
-    told.add_argument("--metric", help="add: a metric key, so code judges it")
-    told.add_argument("--comparator", help="add: ge, gt, le, lt, eq or range")
-    told.add_argument("--low", type=float)
-    told.add_argument("--high", type=float)
-    told.add_argument("--target", help="add: the quarter end the figure is for")
-    told.add_argument("--no-llm", action="store_true", help="judge: figure predictions only")
     held = commands.add_parser("tenets", help="the owner's investing tenets")
     held.add_argument("verb", choices=["list", "add", "approve", "reject", "revert", "distill"])
     held.add_argument("--db", type=Path, required=True)
     held.add_argument("--id", type=int)
     held.add_argument("--body", help="add: the tenet in your words")
     held.add_argument("--scope", help="add: tenet:<slug> or macro:<slug> to revise a belief")
-    draft = commands.add_parser(
-        "drafts", help="decision drafts to confirm, correct, dismiss; set a falsifier"
-    )
-    draft.add_argument(
-        "verb",
-        choices=[
-            "list",
-            "sync",
-            "parse",
-            "confirm",
-            "correct",
-            "dismiss",
-            "expire",
-            "falsifier",
-        ],
-    )
-    draft.add_argument("--db", type=Path, required=True)
-    draft.add_argument("--id", type=int, help="the draft, or parse: the journal note")
-    draft.add_argument("--set", dest="changes", action="append", default=[], help="KEY=VALUE")
-    draft.add_argument("--tracker", help="sync: tracker API base (default $PORTFOLIO_TRACKER_URL)")
-    draft.add_argument("--text", help="falsifier: what would prove the decision wrong")
-    draft.add_argument("--drop", action="store_true", help="falsifier: remove it")
     trial = commands.add_parser("eval", help="the model-eval procedure over frozen cases")
-    trial.add_argument("verb", choices=["capture", "run", "status", "style"])
+    trial.add_argument("verb", choices=["capture", "run", "status", "style", "grade", "decisions"])
     trial.add_argument("--db", type=Path, required=True)
     trial.add_argument("--cases", type=Path, help="the case folder (outside the repository)")
     trial.add_argument("--purpose", action="append", choices=sorted(modeleval.KINDS))
     trial.add_argument("--per-purpose", type=int, default=3)
+    trial.add_argument("--ticker", help="grade: the issuer whose newest artifact is graded")
     trial.add_argument(
         "--ask-set",
         type=Path,
@@ -104,7 +68,9 @@ def register(commands: Any) -> None:
     trial.add_argument("--min-n", type=int, default=modeleval.MIN_N)
     trial.add_argument("--parity", type=float, default=modeleval.PARITY)
     trial.add_argument(
-        "--grade", action="store_true", help="style: also grade the latest style-drift attack"
+        "--grade",
+        action="store_true",
+        help="style/decisions: also run live LLM judge against golden/rubric",
     )
 
 
@@ -170,9 +136,7 @@ def _blocked(args: argparse.Namespace) -> bool:
     verbs = _LLM.get(args.command, set())
     if verbs is not None and getattr(args, "verb", None) not in verbs:
         return False
-    if (args.command == "predictions" and args.no_llm) or (
-        args.command == "eval" and args.verb == "style" and not args.grade
-    ):
+    if args.command == "eval" and args.verb in {"style", "decisions"} and not args.grade:
         return False
     now = dt.datetime.now()
     morning = 3 * 60 + 55 <= now.hour * 60 + now.minute < 5 * 60 + 5
@@ -225,59 +189,16 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         return results, all(r["status"] not in {"refused", "no_source"} for r in results)
     if args.command == "respond":
         return lenses.respond(store, args.id, args.action, args.note), True
-    if args.command == "predictions":
-        if args.verb == "add":
-            figure = (
-                {k: getattr(args, k) for k in ("metric", "comparator", "low", "high", "target")}
-                if args.metric
-                else None
-            )
-            made = predictions.add(store, args.ticker, args.body, due=args.due, figure=figure)
-            return {"id": made}, True
-        if args.verb == "judge":
-            label: str = args.ticker or "predictions"
-            grade = _writer(store, "prediction_grade")
-
-            def asked(prompt: str) -> str:
-                return grade(prompt, label)
-
-            return predictions.judge(
-                store, today, None if args.no_llm else asked, args.ticker
-            ), True
-        issuer = store.issuer_id(args.ticker) if args.ticker else None
-        rows = [r for r in store.journal(issuer_id=issuer) if r["kind"] == predictions.KIND]
-        return _rows(rows), True
     if args.command == "tenets":
         if args.verb == "add":
             return {"id": tenets.add(store, args.body, args.scope)}, True
         if args.verb == "distill":
             writer = _writer(store, "tenet_distill")
-            return tenets.distill(store, lambda p: writer(p, "tenets")), True
+            return tenets.distill(store, lambda p: writer(p, "tenets"), on=today.isoformat()), True
         if args.verb in {"approve", "reject", "revert"}:
             act = {"approve": tenets.approve, "reject": tenets.reject, "revert": tenets.revert}
             return {"id": act[args.verb](store, args.id)}, True
         return {s: _rows(tenets.rows(store, s)) for s in ("current", "proposed")}, True
-    if args.command == "drafts":
-        if args.verb == "sync":
-            got = drafts.sync(store, args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL"), today)
-            return got, got["status"] == "ok"
-        if args.verb == "parse":
-            writer = _writer(store, "decision_draft_parse")
-            return drafts.from_note(store, args.id, lambda p: writer(p, "drafts")), True
-        if args.verb in {"confirm", "correct"}:
-            changes = dict(c.split("=", 1) for c in args.changes) if args.verb == "correct" else {}
-            return {"decision_id": drafts.confirm(store, args.id, changes)}, True
-        if args.verb == "dismiss":
-            return {"id": drafts.dismiss(store, args.id)}, True
-        if args.verb == "expire":
-            return {"expired": drafts.expire(store)}, True
-        if args.verb == "falsifier":
-            if args.id is None or bool(args.text) == args.drop:
-                raise ValueError("falsifier needs --id and one of --text or --drop")
-            return {
-                "id": drafts.set_falsifier(store, args.id, None if args.drop else args.text)
-            }, True
-        return _rows(drafts.pending(store)), True
     if args.verb == "status":
         return modeleval.status(store), True
     if args.verb == "style":
@@ -288,6 +209,38 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             out["grade"] = style.grade(store, lambda p: complete(p, args.judge, "BOOK").text)
             ok = ok and out["grade"]["status"] in {"graded", "no_attack"}
         return out, ok
+    if args.verb == "decisions":
+        if args.grade:
+            complete = recorded(store, "decision_clarity_eval")
+            eval_out = decisions.run_eval_cases(lambda p, t: complete(p, args.judge, t).text)
+            stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+            store.insert_one(
+                "runs",
+                {
+                    "job": "decision_clarity_eval",
+                    "started_at": stamp,
+                    "ended_at": stamp,
+                    "status": "ok" if eval_out["passed"] == eval_out["cases"] else "failed",
+                    "detail_json": json.dumps(eval_out, sort_keys=True),
+                },
+            )
+            store.commit()
+        else:
+            eval_out = decisions.run_eval_cases()
+        return {"cases": eval_out}, eval_out["passed"] == eval_out["cases"]
+    if args.verb == "grade":
+        if (
+            not args.ticker
+            or len(args.purpose or []) != 1
+            or args.purpose[0] not in ownerbar.bar()["purposes"]
+        ):
+            raise ValueError("pass --ticker and one --purpose (readout, prebrief or research)")
+        complete = recorded(store, ownerbar.JOB)
+        ticker = str(args.ticker).upper()
+        graded = ownerbar.grade(
+            store, args.purpose[0], ticker, lambda p: complete(p, args.judge, ticker).text
+        )
+        return graded, graded["status"] == "graded"
     if args.cases is None:
         raise ValueError("pass --cases")
     purposes = args.purpose or sorted(modeleval.KINDS)

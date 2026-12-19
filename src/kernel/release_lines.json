@@ -16,6 +16,20 @@
   {"metric": "kpi:AMZN:na_operating_income", "label": "operating income", "section": "^north america( segment)?$", "unit": "currency", "name": "North America segment operating income"},
   {"metric": "kpi:AMZN:advertising_revenue", "label": "advertising services", "section": "^net sales$", "unit": "currency", "name": "Advertising services net sales"}
  ],
+ "AVGO:prose": [
+  {"metric": "kpi:AVGO:ai_semiconductor_revenue_yoy", "pattern": "(?:AI(?: semiconductor)? revenue|semiconductor revenue from AI)(?: of \\$[\\d.]+ billion)? (?:grew|increased|increasing|growth accelerated to) (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "AI semiconductor revenue YoY growth"}
+ ],
+ "BN:prose": [
+  {"metric": "kpi:BN:fee_bearing_capital_growth", "pattern": "Fee-bearing capital(?: ?1)? (?:at quarter end was \\$[\\d,.]+ billion, an increase of |increased by \\$[\\d,.]+ billion or )(?P<value>\\d+(?:\\.\\d+)?)% over the (?:prior year quarter|last twelve months)", "unit": "percent", "name": "Fee-bearing capital YoY growth"},
+  {"metric": "kpi:BN:fee_related_earnings", "pattern": "Fee-related earnings (?:increased|decreased)(?: to)? \\$(?P<value>[\\d,]+(?:\\.\\d+)?) million", "unit": "currency", "scale": 1e6, "basis": "non-IFRS", "name": "Fee-related earnings (BAM segment)"}
+ ],
+ "DLO": [
+  {"metric": "kpi:DLO:tpv", "label": "tpv", "section": "^key performance", "unit": "currency", "name": "Total payment volume (TPV)"}
+ ],
+ "DLO:prose": [
+  {"metric": "kpi:DLO:nrr", "pattern": "(?:Net revenue retention(?: rate)?(?: \\(NRR\\))?(?: was| of)|\\bNRR(?: was| of)?) (?P<value>\\d{2,3}(?:\\.\\d+)?)%", "unit": "percent", "name": "Net revenue retention (NRR)"},
+  {"metric": "kpi:DLO:take_rate", "pattern": "Gross profit over TPV was (?:at )?(?P<value>\\d+\\.\\d+)%", "unit": "percent", "name": "Gross profit over TPV (take rate)"}
+ ],
  "GOOGL": [
   {"metric": "kpi:GOOGL:cloud_revenue", "label": "google cloud", "section": "^(revenues)?$", "unit": "currency", "name": "Google Cloud revenue"},
   {"metric": "kpi:GOOGL:cloud_operating_income", "label": "google cloud", "section": "operating income", "unit": "currency", "name": "Google Cloud operating income"},
@@ -63,6 +77,18 @@
  "NOW:prose": [
   {"metric": "kpi:NOW:crpo_growth_cc", "pattern": "\\(\\W?cRPO\\W?\\)[^%]*?representing \\d+(?:\\.\\d+)?% year-over-year growth and (?P<value>\\d+(?:\\.\\d+)?)% in constant", "unit": "percent", "name": "cRPO year/year growth, constant currency"},
   {"metric": "kpi:NOW:customers_5m_acv_growth", "pattern": "c\\s?u\\s?stomers with more than \\$5 million in ACV, representing approximately (?P<value>\\d+(?:\\.\\d+)?)% year-over-year growth", "unit": "percent", "name": "Customers above $5M ACV growth"}
+ ],
+ "ONON:prose": [
+  {"metric": "kpi:ONON:net_sales_growth_cc", "pattern": "(?:(?:First|Second|Third|Fourth) quarter net sales increased? by [\\d.]+%(?: year-over-year)?(?: to CHF [\\d,.]+ million)?, or (?:by )?|three-month period ended [A-Za-z]+ \\d+, \\d{4}[^•]{0,160}•\\s*net sales increased by [\\d.]+% to CHF [\\d,.]+ million, or by )(?P<value>\\d+(?:\\.\\d+)?)% on a constant currency basis", "unit": "percent", "basis": "constant currency", "name": "Constant-currency net sales YoY growth"}
+ ],
+ "SOFI": [
+  {"metric": "fin:revenue", "label": "total net revenue", "section": "^(consolidated . gaap|noninterest income)", "unit": "currency"},
+  {"metric": "kpi:SOFI:net_interest_margin", "label": "net interest margin", "unit": "percent", "name": "Net interest margin"},
+  {"metric": "kpi:SOFI:members", "label": "(?:total )?members", "unit": "count", "instant": true, "name": "Total members"},
+  {"metric": "kpi:SOFI:adjusted_ebitda_margin", "label": "adjusted ebitda margin(?: \\(non-gaap\\))?", "unit": "percent", "basis": "non-GAAP", "name": "Adjusted EBITDA margin"}
+ ],
+ "TMO": [
+  {"metric": "kpi:TMO:organic_revenue_growth", "label": "organic revenue growth(?: \\(non-gaap measure\\))?", "unit": "percent", "basis": "non-GAAP", "name": "Organic revenue growth"}
  ],
  "UBER": [
   {"metric": "kpi:UBER:trips", "label": "trips", "unit": "count", "name": "Trips"},

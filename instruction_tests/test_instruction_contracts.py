@@ -5,7 +5,7 @@ must remain runnable without kernel test fixtures or opening the app DB.
 
 `execution/validate_directive_manifest.py` and `execution/validate_folder_contract.py`
 run directly in CI and the Makefile; these tests only prove the manifest validator
-rejects known-bad graphs and guard a few regex invariants.
+rejects known-bad graphs and guard a few invariants no script checks.
 """
 
 from __future__ import annotations
@@ -69,6 +69,19 @@ def test_manifest_validator_rejects_invalid_authority_graphs(
 def test_instruction_tooling_fails_closed_without_a_project_python() -> None:
     assert "PY ?= python3" not in _read("Makefile")
     assert "command -v python3" not in _read(".githooks/pre-push")
+
+
+def test_project_rulebook_keeps_the_boundaries_no_check_can_enforce() -> None:
+    agents = " ".join(_read("AGENTS.md").split())
+    for sentence in (
+        "Only `canonical` entries own active policy",
+        "production database authority is configured outside this repository",
+        "A checkout-local database is never a live, fallback, replica, or roster authority",
+        "Missing evidence does not block work",
+        "Never show absent evidence as zero or as a negative finding",
+        "Explicit Judge selection and independence remain separate",
+    ):
+        assert sentence in agents, sentence
 
 
 FORBIDDEN_HISTORY = (

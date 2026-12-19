@@ -506,7 +506,32 @@ def _wrapped(formula_id: str) -> Formula | None:
 _WRAPPERS = ("delta@1", "yoy_pp@1", "yoy_decel_bps@1", "trend_low@1", "trend_high@1")
 
 
+def _combine_rule_of_40(v: list[float]) -> float | str:
+    if v[0] <= 0 or v[1] < 0:
+        return "nonpositive_denominator" if v[0] <= 0 else "sign_change"
+    if v[3] > 0:
+        return "capital_expenditure_requires_signed_outflow"
+    return (v[0] / v[1] - 1.0 + (v[2] + v[3]) / v[0]) * 100.0
+
+
+_rule_of_40 = _expression(
+    lambda _: [
+        (0, 0, "revenue", "no_current_value", False),
+        (0, 1, "revenue_year_ago", "no_year_ago_value", True),
+        (1, 0, "operating_cash_flow", "no_numerator", False),
+        (2, 0, "capital_expenditure", "no_numerator", False),
+    ],
+    _combine_rule_of_40,
+)
+
+
 FORMULAS: dict[str, Formula] = {
+    "rule_of_40@1": Formula(
+        ("fin:revenue", "fin:net_cash_from_operating", "fin:capital_expenditure"),
+        "percent",
+        "((revenue / revenue a year earlier - 1) + (operating cash flow + capital expenditure) / revenue) x 100",
+        _rule_of_40,
+    ),
     "revenue_yoy@1": Formula(
         ("fin:revenue",), "percent", "(revenue / revenue a year earlier - 1) x 100", _yoy
     ),
@@ -697,6 +722,11 @@ def run(
     if isinstance(outcome, str):
         return Failure(formula_id, period_end, outcome)
     value, used = outcome
+    monetary = {
+        f.currency or f.unit for _, f in used if f.currency or _ISO_CURRENCY.fullmatch(f.unit or "")
+    }
+    if len(monetary) > 1:
+        return Failure(formula_id, period_end, "mixed_or_unknown_currency")
     unit = found.unit
     if unit == CURRENCY:  # a money result is in its inputs' currency, never assumed USD
         currencies = {fact.currency or fact.unit for _, fact in used}
@@ -757,7 +787,7 @@ def derive(
 ) -> tuple[int, Derivation] | Failure:
     """``calc.run`` that stores the result as a citable derived fact (``calc:<formula>``).
 
-    Idempotent: the same formula, period and inputs return the stored fact.
+    Idempotent: while the inputs stay the same, every call returns the same stored fact.
     """
     found = formula(formula_id)
     issuer_id = store.issuer_id(ticker)
@@ -775,11 +805,17 @@ def derive(
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
-        stored = store.facts_by_id([fact.fact_id])
-        if stored and stored[0]["inputs_json"] == outcome.inputs_json():
-            if stored[0]["unit"] == outcome.unit:
-                return fact.fact_id, outcome
-            supersedes = fact.fact_id  # same inputs, corrected unit: a superseding row
+        # Every stored derivation, best ranked first. When the inputs changed back, the match is
+        # not the winner: a new row then supersedes the winner, so readers see current inputs.
+        # An owner pick stays the winner, so its match is returned as it is.
+        ids = [fact.fact_id, *(other.fact_id for other in fact.alternates)]
+        stored = {int(row["id"]): row for row in store.facts_by_id(ids)}
+        same = [i for i in ids if stored[i]["inputs_json"] == outcome.inputs_json()]
+        match = next((i for i in same if stored[i]["unit"] == outcome.unit), None)
+        if match is not None and (match == fact.fact_id or fact.override):
+            return match, outcome
+        if same:  # the winner, or the same inputs with a corrected unit
+            supersedes = fact.fact_id if match is not None else same[0]
     own = not store.in_transaction  # decide before any write opens an implicit transaction
     if own:
         store.begin()

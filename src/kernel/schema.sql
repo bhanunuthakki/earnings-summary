@@ -239,6 +239,9 @@ CREATE TABLE thesis_checks (
     thesis_sha256 TEXT
 );
 
+-- Governance records: investing tenets, affirmed portfolio limits (`constraint`), and open
+-- red-team challenges (`question` with `detail.source = 'red_team'`). Investment decisions
+-- live in the typed `decisions` table below.
 CREATE TABLE journal (
     id INTEGER PRIMARY KEY,
     issuer_id INTEGER REFERENCES issuers(id),
@@ -248,10 +251,71 @@ CREATE TABLE journal (
     legacy_ref TEXT UNIQUE,
     status TEXT NOT NULL DEFAULT 'open',  -- open | resolved | superseded | archived
     updated_at TEXT,
-    ref_id INTEGER,  -- the row this one supersedes, or a linked decision or position
-    detail_json TEXT,  -- structured fields (a decision's conviction, outcome, conditions)
-    author TEXT NOT NULL DEFAULT 'owner'  -- owner | agent | machine (legacy advisor rows)
+    ref_id INTEGER,  -- the row this one supersedes
+    detail_json TEXT,  -- structured fields (tenet scope/state/because, red-team attack/response)
+    author TEXT NOT NULL DEFAULT 'owner'  -- owner | agent
 );
+
+-- Ex-ante investment decisions and sizing targets. Active rows are append-only on ex-ante
+-- identity columns (`decisions_ex_ante_immutable`), while `notes` accepts dated prefix-appends
+-- only; rewriting a thesis inserts a superseding row (`supersedes_id`). Material unmatched
+-- tracker fills arrive as `needs_why` grouped by `<TICKER>:<YYYY-MM>:<buy|sell>`.
+CREATE TABLE decisions (
+    id INTEGER PRIMARY KEY,
+    issuer_id INTEGER REFERENCES issuers(id),
+    decided_on TEXT NOT NULL,
+    action TEXT NOT NULL CHECK (action IN ('buy', 'add', 'trim', 'sell', 'hold', 'pass', 'size')),
+    size_usd REAL,
+    target_weight_pct REAL CHECK (
+        target_weight_pct IS NULL OR (target_weight_pct >= 0.0 AND target_weight_pct <= 100.0)
+    ),
+    notes TEXT,
+    source TEXT NOT NULL DEFAULT 'owner',
+    fill_group TEXT UNIQUE,
+    status TEXT NOT NULL DEFAULT 'active'
+        CHECK (status IN ('needs_why', 'active', 'superseded', 'archived')),
+    supersedes_id INTEGER REFERENCES decisions(id),
+    clarity_score REAL,
+    clarity_json TEXT,
+    graded_at TEXT,
+    review_outcome TEXT CHECK (
+        review_outcome IS NULL OR review_outcome IN (
+            'earned_win', 'lucky_win', 'sound_process', 'unforced_error', 'early'
+        )
+    ),
+    review_note TEXT,
+    created_at TEXT NOT NULL,
+    reviewed_at TEXT
+);
+CREATE INDEX decisions_issuer_date ON decisions (issuer_id, decided_on);
+CREATE INDEX decisions_status ON decisions (status);
+CREATE INDEX decisions_supersedes ON decisions (supersedes_id) WHERE supersedes_id IS NOT NULL;
+
+CREATE TRIGGER decisions_ex_ante_immutable
+BEFORE UPDATE OF issuer_id, decided_on, action, notes, source, created_at, supersedes_id
+ON decisions
+WHEN OLD.status != 'needs_why'
+  AND NOT (
+      NEW.issuer_id IS OLD.issuer_id
+      AND NEW.decided_on = OLD.decided_on
+      AND NEW.action = OLD.action
+      AND NEW.source = OLD.source
+      AND NEW.created_at = OLD.created_at
+      AND NEW.supersedes_id IS OLD.supersedes_id
+      AND OLD.notes IS NOT NULL
+      AND NEW.notes IS NOT NULL
+      AND length(NEW.notes) > length(OLD.notes) + 1
+      AND substr(NEW.notes, 1, length(OLD.notes) + 1) = OLD.notes || char(10)
+  )
+BEGIN
+    SELECT RAISE(ABORT, 'active decisions are append-only: append a dated note or revise');
+END;
+
+CREATE TRIGGER decisions_never_deleted
+BEFORE DELETE ON decisions
+BEGIN
+    SELECT RAISE(ABORT, 'decisions are append-only: archive or supersede');
+END;
 
 -- The owner's evaluation list and watchlist. The portfolio is issuers.list_type, synced
 -- from the Portfolio Tracker (roster.py), never edited here.
