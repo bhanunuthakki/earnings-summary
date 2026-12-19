@@ -346,6 +346,47 @@ def rule_map() -> dict[str, dict[str, dict[str, str]]]:
 
 # The owner's metric_expression operations the kernel computes, as calc formulas.
 _EXPRESSIONS = {"ttm_fcf_margin": "ttm_fcf_margin@1", "fcf_margin": "fcf_margin@1"}
+_FINANCIAL_LEVELS = {
+    "revenue": "fin:revenue",
+    "operating_cash_flow": "fin:net_cash_from_operating",
+    "net_cash_from_operating": "fin:net_cash_from_operating",
+    "gross_profit": "fin:gross_profit",
+    "operating_income": "fin:operating_income",
+    "net_income": "fin:net_income",
+    "capital_expenditure": "fin:capital_expenditure",
+}
+_YOY_FORMULAS = {
+    "fin:revenue": "revenue_yoy@1",
+    "fin:operating_income": "operating_income_yoy@1",
+    "fin:net_cash_from_operating": "operating_cash_flow_yoy@1",
+}
+
+
+def _compiled_spec(
+    expression: dict[str, Any],
+    ticker: str,
+    mapping: dict[str, dict[str, dict[str, str]]],
+    labels: Callable[[str], Sequence[str]],
+    *,
+    rule_name: str | None = None,
+) -> dict[str, str]:
+    compiled = _compile(expression, ticker, mapping, labels)
+    if isinstance(compiled, str):
+        return {"cannot": compiled}
+    kind, target = compiled
+    if kind == "calc" and calc.formula(target) is None:
+        return {"cannot": f"no kernel formula for {target}"}
+    note = _NOTES.get(str(expression.get("operation", "")))
+    names = [name.strip() for name in _leaf_names(expression).split(",")]
+    swaps = {
+        mapped["fact"]: name
+        for name in names
+        if "fact" in (mapped := _mapped(name, ticker, mapping, labels))
+    }
+    if rule_name:
+        swaps.setdefault(target, rule_name)
+    found = {kind: target, "note": note} if note else {kind: target}
+    return _also(found, swaps, labels)
 
 
 def spec(
@@ -355,35 +396,21 @@ def spec(
     labels: Callable[[str], Sequence[str]] = lambda _: (),
 ) -> dict[str, str]:
     """How to judge ``rule``: its kpi_name in the issuer section, then in '*', then a kernel
-    metric whose label is the kpi_name (``labels`` looks it up), else nothing. A soft rule's
-    expression resolves each metric name it reads the same way, then becomes a formula.
+    metric whose label is the kpi_name (``labels`` looks it up), else nothing. A rule's
+    metric expression resolves each metric name it reads the same way, then becomes a formula.
 
     ``also`` lists other stored sources of the same figure, one per line: the figure with each
     metric key swapped for its equivalent in ``_same`` (a release line's SEC segment member),
     then with each mapped metric swapped for the stored metric labelled with the rule's name.
     ``judge`` reads one only for a quarter the first source has no value for."""
     if rule.soft and rule.expression is not None:  # a legacy soft predicate's calculation
-        compiled = _compile(rule.expression, ticker, mapping, labels)
-        if isinstance(compiled, str):
-            return {"cannot": compiled}
-        kind, target = compiled
-        if kind == "calc" and calc.formula(target) is None:
-            return {"cannot": f"no kernel formula for {target}"}
-        note = _NOTES.get(str(rule.expression.get("operation", "")))
-        names = [name.strip() for name in _leaf_names(rule.expression).split(",")]
-        swaps = {
-            mapped["fact"]: name
-            for name in names
-            if "fact" in (mapped := _mapped(name, ticker, mapping, labels))
-        }
-        found = {kind: target, "note": note} if note else {kind: target}
-        return _also(found, swaps, labels)
+        return _compiled_spec(rule.expression, ticker, mapping, labels)
     mapped = _mapped(rule.kpi_name, ticker, mapping, labels)
     operation = str((rule.expression or {}).get("operation", ""))
     if operation in _EXPRESSIONS:
         return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
-    if rule.expression is not None and operation != "level":
-        return {"cannot": f"owner metric_expression {operation} has no kernel formula yet"}
+    if rule.expression is not None and (operation != "level" or not mapped):
+        return _compiled_spec(rule.expression, ticker, mapping, labels, rule_name=rule.kpi_name)
     target = mapped.get("fact") or mapped.get("calc")
     return _also(mapped, {target: rule.kpi_name} if target else {}, labels)
 
@@ -418,6 +445,7 @@ def _also(
 
 
 _NOTES = {
+    "yoy_growth": "year-over-year growth",
     "yoy_pp": "change from a year earlier",
     "delta": "change from the quarter before",
     "yoy_decel_bps": "slowdown in year-over-year growth from the quarter before",
@@ -462,6 +490,15 @@ def _compile(
     if operation == "level":
         name = str(expression.get("name") or "")
         mapped = _mapped(name, ticker, mapping, labels)
+        if (
+            "fact" not in mapped
+            and "calc" not in mapped
+            and "cannot" not in mapped
+            and str(expression.get("source") or "") == "financial"
+        ):
+            fin_key = _FINANCIAL_LEVELS.get(name.strip().lower())
+            if fin_key:
+                mapped = {"fact": fin_key}
         if "cannot" in mapped:
             return mapped["cannot"]
         required_obj: object = expression.get("required_dimensions")
@@ -491,10 +528,17 @@ def _compile(
             return "calc", f"difference@1:{keys[0]},{keys[1]}"
         mixed = "_mixed" if expression.get("allow_mixed_basis") is True else ""
         return "calc", f"ttm_ratio{mixed}@1:{keys[0]}/{keys[1]}"
-    if operation in ("yoy_pp", "delta", "yoy_decel_bps", "trend") and "input" in parts:
+    if (
+        operation in ("yoy_growth", "yoy_pp", "delta", "yoy_decel_bps", "trend")
+        and "input" in parts
+    ):
         inner = _compile(parts["input"], ticker, mapping, labels)
         if isinstance(inner, str):
             return inner
+        if operation == "yoy_growth":
+            if inner[0] != "fact":
+                return f"yoy_growth needs a reported metric, not {inner[1]}"
+            return "calc", _YOY_FORMULAS.get(inner[1], f"yoy@1:{inner[1]}")
         if operation == "trend":
             side = "high" if expression.get("high") else "low"
             prefix = f"trend_{side}@1:{expression.get('lookback')}:{expression.get('horizon')}"

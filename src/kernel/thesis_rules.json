@@ -31,6 +31,27 @@
     },
     "capex / revenue (gaap)": {
       "calc": "capex_intensity@1"
+    },
+    "gross profit margin": {
+      "calc": "gross_margin@1"
+    },
+    "gross margin": {
+      "calc": "gross_margin@1"
+    },
+    "free cash flow margin": {
+      "calc": "fcf_margin@1"
+    },
+    "revenue yoy growth": {
+      "calc": "revenue_yoy@1"
+    },
+    "gross profit yoy growth (usd)": {
+      "calc": "yoy@1:fin:gross_profit"
+    },
+    "rpo yoy growth": {
+      "calc": "yoy@1:fin:remaining_performance_obligations"
+    },
+    "rule of 40": {
+      "calc": "rule_of_40@1"
     }
   },
   "AMZN": {
@@ -53,6 +74,12 @@
     },
     "north america retail revenue ex-ads yoy growth": {
       "cannot": "the release states no North America retail revenue excluding advertising"
+    }
+  },
+  "AVGO": {
+    "ai semiconductor revenue (quarterly)": {
+      "fact": "kpi:AVGO:ai_semiconductor_revenue_yoy",
+      "note": "year-over-year AI semiconductor revenue growth stated in the release"
     }
   },
   "BKNG": {
@@ -78,6 +105,31 @@
       "calc": "ratio@1:kpi:BKNG:marketing_expense/fin:revenue",
       "population": "measurement_window=quarterly",
       "note": "quarter marketing expenses / total revenues; Booking reports no cost of revenues, so its gross profit is total revenues"
+    }
+  },
+  "BN": {
+    "fee-bearing capital growth": {
+      "fact": "kpi:BN:fee_bearing_capital_growth"
+    },
+    "fee-related earnings (fre) growth (bam segment)": {
+      "calc": "yoy@1:kpi:BN:fee_related_earnings"
+    },
+    "distributable earnings (de) per share growth yoy (ttm)": {
+      "cannot": "BN's interim report states quarterly and year-to-date distributable earnings per share in undated year columns, not trailing twelve-month DE per share growth"
+    },
+    "brookfield wealth solutions roe": {
+      "cannot": "Brookfield Wealth Solutions is a separate issuer (BWS); BN's interim report states Wealth Solutions distributable earnings, not its ROE"
+    }
+  },
+  "DLO": {
+    "tpv yoy growth (usd)": {
+      "calc": "yoy@1:kpi:DLO:tpv"
+    },
+    "net revenue retention (nrr)": {
+      "fact": "kpi:DLO:nrr"
+    },
+    "gross profit over tpv (take rate)": {
+      "fact": "kpi:DLO:take_rate"
     }
   },
   "GOOGL": {
@@ -178,6 +230,11 @@
       "note": "growth in the reporting currency (DKK); the rule's KPI label says USD"
     }
   },
+  "ONON": {
+    "constant currency net sales yoy": {
+      "fact": "kpi:ONON:net_sales_growth_cc"
+    }
+  },
   "RBRK": {
     "subscription arr yoy growth": {
       "calc": "yoy@1:kpi:RBRK:subscription_arr"
@@ -195,6 +252,22 @@
     "sbc / subscription revenue": {
       "calc": "ratio@1:fin:stock_based_compensation/segment:revenue[product=Subscription And Circulation]",
       "note": "share-based compensation (cash flow statement) / subscription revenue (SEC product member)"
+    }
+  },
+  "SOFI": {
+    "net interest margin (nim)": {
+      "fact": "kpi:SOFI:net_interest_margin"
+    },
+    "members yoy growth": {
+      "calc": "yoy@1:kpi:SOFI:members"
+    },
+    "adjusted ebitda margin": {
+      "fact": "kpi:SOFI:adjusted_ebitda_margin"
+    }
+  },
+  "TMO": {
+    "organic revenue growth": {
+      "fact": "kpi:TMO:organic_revenue_growth"
     }
   },
   "UBER": {

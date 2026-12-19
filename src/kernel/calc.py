@@ -506,7 +506,51 @@ def _wrapped(formula_id: str) -> Formula | None:
 _WRAPPERS = ("delta@1", "yoy_pp@1", "yoy_decel_bps@1", "trend_low@1", "trend_high@1")
 
 
+def _rule_of_40(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    """Quarterly revenue year-over-year growth (%) + quarterly FCF margin (%)."""
+    rev_series, ocf_series, capex_series = series
+    rev_now = rev_series.get((period_end, period_type))
+    if rev_now is None or rev_now.value is None:
+        return "no_current_value"
+    rev_ago = _year_ago(rev_series, period_end, period_type)
+    if rev_ago is None or rev_ago.value is None or float(rev_ago.value) == 0.0:
+        return "no_year_ago_value"
+    if float(rev_now.value) <= 0:
+        return "nonpositive_denominator"
+    if float(rev_ago.value) < 0:
+        return "sign_change"
+    ocf_now = ocf_series.get((period_end, period_type))
+    capex_now = capex_series.get((period_end, period_type))
+    if ocf_now is None or ocf_now.value is None or capex_now is None or capex_now.value is None:
+        return "no_numerator"
+    if float(capex_now.value) > 0:
+        return "capital_expenditure_requires_signed_outflow"
+    currencies = {
+        f.currency or f.unit
+        for f in (rev_now, rev_ago, ocf_now, capex_now)
+        if (f.currency or f.unit)
+    }
+    if len(currencies) > 1:
+        return "mixed_currency"
+    yoy = float(rev_now.value) / float(rev_ago.value) - 1.0
+    fcf_margin = (float(ocf_now.value) + float(capex_now.value)) / float(rev_now.value)
+    return (yoy + fcf_margin) * 100.0, [
+        ("revenue", rev_now),
+        ("revenue_year_ago", rev_ago),
+        ("operating_cash_flow", ocf_now),
+        ("capital_expenditure", capex_now),
+    ]
+
+
 FORMULAS: dict[str, Formula] = {
+    "rule_of_40@1": Formula(
+        ("fin:revenue", "fin:net_cash_from_operating", "fin:capital_expenditure"),
+        "percent",
+        "((revenue / revenue a year earlier - 1) + (operating cash flow + capital expenditure) / revenue) x 100",
+        _rule_of_40,
+    ),
     "revenue_yoy@1": Formula(
         ("fin:revenue",), "percent", "(revenue / revenue a year earlier - 1) x 100", _yoy
     ),
