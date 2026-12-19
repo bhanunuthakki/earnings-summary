@@ -1405,3 +1405,26 @@ def test_newly_mapped_issuer_rules_and_release_kpi_extractors() -> None:
     assert [(r["metric_key"], r["value"]) for r in tmo_rows] == [
         ("kpi:TMO:organic_revenue_growth", 4.0)
     ]
+
+
+def test_prose_kpi_aligns_to_52_53_week_table_end() -> None:
+    avgo_html = """<html><body>
+    <table>
+      <tr><th>In millions</th><th>Three Months Ended November 1, 2026</th></tr>
+      <tr><td>Net revenue</td><td>$35,442</td></tr>
+    </table></body></html>"""
+    avgo_tables = tables.parse(avgo_html, fye_month=10)
+    rows = release.facts_from_prose(
+        [(1, "AI semiconductor revenue of $22.3 billion increased 245% year-over-year.")],
+        ticker="AVGO",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-12-17T00:00:00+00:00",
+        period_end="2026-10-31",
+        fye_month=10,
+        tables=avgo_tables,
+    )
+    assert len(rows) == 1
+    assert rows[0]["metric_key"] == "kpi:AVGO:ai_semiconductor_revenue_yoy"
+    assert (rows[0]["period_end"], rows[0]["period_type"]) == ("2026-11-01", "Q4")
+    assert float(rows[0]["value"]) == pytest.approx(245.0)
