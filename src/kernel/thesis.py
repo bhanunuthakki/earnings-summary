@@ -362,33 +362,6 @@ _YOY_FORMULAS = {
 }
 
 
-def _compiled_spec(
-    expression: dict[str, Any],
-    ticker: str,
-    mapping: dict[str, dict[str, dict[str, str]]],
-    labels: Callable[[str], Sequence[str]],
-    *,
-    rule_name: str | None = None,
-) -> dict[str, str]:
-    compiled = _compile(expression, ticker, mapping, labels)
-    if isinstance(compiled, str):
-        return {"cannot": compiled}
-    kind, target = compiled
-    if kind == "calc" and calc.formula(target) is None:
-        return {"cannot": f"no kernel formula for {target}"}
-    note = _NOTES.get(str(expression.get("operation", "")))
-    names = [name.strip() for name in _leaf_names(expression).split(",")]
-    swaps = {
-        mapped["fact"]: name
-        for name in names
-        if "fact" in (mapped := _mapped(name, ticker, mapping, labels))
-    }
-    if rule_name:
-        swaps.setdefault(target, rule_name)
-    found = {kind: target, "note": note} if note else {kind: target}
-    return _also(found, swaps, labels)
-
-
 def spec(
     rule: Rule,
     ticker: str,
@@ -403,14 +376,26 @@ def spec(
     metric key swapped for its equivalent in ``_same`` (a release line's SEC segment member),
     then with each mapped metric swapped for the stored metric labelled with the rule's name.
     ``judge`` reads one only for a quarter the first source has no value for."""
-    if rule.soft and rule.expression is not None:  # a legacy soft predicate's calculation
-        return _compiled_spec(rule.expression, ticker, mapping, labels)
     mapped = _mapped(rule.kpi_name, ticker, mapping, labels)
     operation = str((rule.expression or {}).get("operation", ""))
-    if operation in _EXPRESSIONS:
+    if not rule.soft and operation in _EXPRESSIONS:
         return {"calc": _EXPRESSIONS[operation], "note": f"owner metric_expression {operation}"}
-    if rule.expression is not None and (operation != "level" or not mapped):
-        return _compiled_spec(rule.expression, ticker, mapping, labels, rule_name=rule.kpi_name)
+    if rule.expression is not None and (rule.soft or operation != "level" or not mapped):
+        compiled = _compile(rule.expression, ticker, mapping, labels)
+        if isinstance(compiled, str):
+            return {"cannot": compiled}
+        kind, target = compiled
+        if kind == "calc" and calc.formula(target) is None:
+            return {"cannot": f"no kernel formula for {target}"}
+        note = _NOTES.get(operation)
+        swaps = {
+            m["fact"]: name
+            for raw in _leaf_names(rule.expression).split(",")
+            if "fact" in (m := _mapped(name := raw.strip(), ticker, mapping, labels))
+        }
+        if not rule.soft:
+            swaps.setdefault(target, rule.kpi_name)
+        return _also({kind: target, **({"note": note} if note else {})}, swaps, labels)
     target = mapped.get("fact") or mapped.get("calc")
     return _also(mapped, {target: rule.kpi_name} if target else {}, labels)
 
@@ -490,13 +475,12 @@ def _compile(
     if operation == "level":
         name = str(expression.get("name") or "")
         key = name.strip().lower()
-        explicit = mapping.get(ticker.upper(), {}).get(key) or mapping["*"].get(key)
-        fin = (
-            _FINANCIAL_LEVELS.get(key)
-            if str(expression.get("source") or "") == "financial"
-            else None
+        fin = _FINANCIAL_LEVELS.get(key) if expression.get("source") == "financial" else None
+        mapped = (
+            mapping.get(ticker.upper(), {}).get(key)
+            or mapping["*"].get(key)
+            or ({"fact": fin} if fin else _mapped(name, ticker, mapping, labels))
         )
-        mapped = explicit or ({"fact": fin} if fin else _mapped(name, ticker, mapping, labels))
         if "cannot" in mapped:
             return mapped["cannot"]
         required_obj: object = expression.get("required_dimensions")

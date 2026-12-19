@@ -49,31 +49,23 @@ class Valuation:
 
 def cited(row: Any) -> dict[str, Any]:
     """One series row as writer evidence: its cite, value and publisher (reasons when null)."""
-    out: dict[str, Any] = {
-        "cite": f"[s:{row['id']}]",
-        "value": row["value"],
-        "unit": row["unit"],
-        "observed_on": row["observed_on"],
-        "publisher": row["publisher"],
-    }
-    if row["period_end"]:
-        out["period_end"] = row["period_end"]
-    if row["currency"]:
-        out["currency"] = row["currency"]
-    if row["value"] is None:
-        out["unavailable"] = json.loads(row["detail_json"] or "{}")
-    elif row["detail_json"]:
-        try:
-            detail: object = json.loads(row["detail_json"])
-        except ValueError:
-            detail = None
-        if isinstance(detail, dict):
-            d = cast(dict[str, Any], detail)
-            if isinstance(d.get("label"), str) and d["label"]:
-                out["label"] = d["label"]
-            if isinstance(d.get("formula"), str) and d["formula"]:
-                out["formula"] = d["formula"]
-    return out
+    detail = json.loads(row["detail_json"] or "{}")
+    extra = (
+        {"unavailable": detail}
+        if row["value"] is None
+        else {k: detail[k] for k in ("label", "formula") if detail.get(k)}
+    )
+    return (
+        {
+            "cite": f"[s:{row['id']}]",
+            "value": row["value"],
+            "unit": row["unit"],
+            "observed_on": row["observed_on"],
+            "publisher": row["publisher"],
+        }
+        | {k: row[k] for k in ("period_end", "currency") if row[k]}
+        | extra
+    )
 
 
 def sync_market(
@@ -232,10 +224,17 @@ def forward(
     return out, None
 
 
-def fcf_yield(
-    store: KernelStore, ticker: str, as_of: dt.date
-) -> tuple[sqlite3.Row | None, int | None, str | None]:
-    """Trailing four-quarter free cash flow (a reported-fact calculation) / market cap."""
+def _ttm_vs_cap(
+    store: KernelStore,
+    ticker: str,
+    as_of: dt.date,
+    seed_metric: str,
+    formula_id: str,
+    fx_gap: str,
+    missing_gap: str,
+    *,
+    positive: bool = False,
+) -> tuple[tuple[sqlite3.Row, int, str, float, list[str]] | None, int | None, str | None]:
     day = as_of.isoformat()
     cap = _latest(store, f"market_cap:{ticker}", day)
     if cap is None:
@@ -243,76 +242,62 @@ def fcf_yield(
     quarters = sorted(
         {
             f.period_end
-            for f in calc.series(store, ticker, "fin:net_cash_from_operating").values()
+            for f in calc.series(store, ticker, seed_metric).values()
             if (f.period_type or "").startswith("Q") and f.period_end <= day
         },
         reverse=True,
     )
     for period in quarters[:2]:
-        derived = calc.derive(store, ticker, "ttm_free_cash_flow@1", period, None)
-        if isinstance(derived, calc.Failure):
-            continue
-        fact_id, outcome = derived
-        quote_ccy = str(cap["currency"] or "USD")
-        converted = market.to_currency(store, outcome.value, outcome.unit, quote_ccy, day)
-        if converted is None:
-            return None, fact_id, "no_fx_for_fcf"
-        inputs = [f"[f:{fact_id}]", _cite(cap)] + ([f"[s:{converted[1]}]"] if converted[1] else [])
-        row = _save(
-            store,
-            ticker,
-            "fcf_yield",
-            day,
-            converted[0] / float(cap["value"]),
-            "ratio",
-            inputs,
-            "trailing four-quarter free cash flow / market capitalization",
-            period,
-        )
-        return row, fact_id, None
-    return None, None, "no_ttm_free_cash_flow"
-
-
-def price_to_sales(
-    store: KernelStore, ticker: str, as_of: dt.date
-) -> tuple[sqlite3.Row | None, str | None]:
-    """Market capitalization / trailing four-quarter revenue (a reported-fact calculation)."""
-    day = as_of.isoformat()
-    cap = _latest(store, f"market_cap:{ticker}", day)
-    if cap is None:
-        return None, "no_market_cap"
-    quarters = sorted(
-        {
-            f.period_end
-            for f in calc.series(store, ticker, "fin:revenue").values()
-            if (f.period_type or "").startswith("Q") and f.period_end <= day
-        },
-        reverse=True,
-    )
-    for period in quarters[:2]:
-        derived = calc.derive(store, ticker, "ttm_revenue@1", period, None)
-        if isinstance(derived, calc.Failure) or derived[1].value <= 0:
+        derived = calc.derive(store, ticker, formula_id, period, None)
+        if isinstance(derived, calc.Failure) or (positive and derived[1].value <= 0):
             continue
         fact_id, outcome = derived
         converted = market.to_currency(
             store, outcome.value, outcome.unit, str(cap["currency"] or "USD"), day
         )
         if converted is None:
-            return None, "no_fx_for_revenue"
-        inputs = [_cite(cap), f"[f:{fact_id}]"] + ([f"[s:{converted[1]}]"] if converted[1] else [])
-        row = _save(
-            store,
-            ticker,
-            "price_to_sales",
-            day,
-            float(cap["value"]) / converted[0],
-            "x",
-            inputs,
-            "market capitalization / trailing four-quarter revenue",
-            period,
-        )
-        return row, None
-    return None, "no_ttm_revenue"
+            return None, fact_id, fx_gap
+        fx = [f"[s:{converted[1]}]"] if converted[1] else []
+        return (cap, fact_id, period, converted[0], fx), fact_id, None
+    return None, None, missing_gap
+
+
+def fcf_yield(
+    store: KernelStore, ticker: str, as_of: dt.date
+) -> tuple[sqlite3.Row | None, int | None, str | None]:
+    """Trailing four-quarter free cash flow (a reported-fact calculation) / market cap."""
+    got, fact_id, gap = _ttm_vs_cap(
+        store, ticker, as_of, "fin:net_cash_from_operating", "ttm_free_cash_flow@1",
+        "no_fx_for_fcf", "no_ttm_free_cash_flow",
+    )  # fmt: skip
+    if got is None:
+        return None, fact_id, gap
+    cap, fid, period, fcf, fx = got
+    row = _save(
+        store, ticker, "fcf_yield", as_of.isoformat(), fcf / float(cap["value"]), "ratio",
+        [f"[f:{fid}]", _cite(cap), *fx],
+        "trailing four-quarter free cash flow / market capitalization", period,
+    )  # fmt: skip
+    return row, fid, None
+
+
+def price_to_sales(
+    store: KernelStore, ticker: str, as_of: dt.date
+) -> tuple[sqlite3.Row | None, str | None]:
+    """Market capitalization / trailing four-quarter revenue (a reported-fact calculation)."""
+    got, _, gap = _ttm_vs_cap(
+        store, ticker, as_of, "fin:revenue", "ttm_revenue@1",
+        "no_fx_for_revenue", "no_ttm_revenue", positive=True,
+    )  # fmt: skip
+    if got is None:
+        return None, gap
+    cap, fid, period, sales, fx = got
+    row = _save(
+        store, ticker, "price_to_sales", as_of.isoformat(), float(cap["value"]) / sales, "x",
+        [_cite(cap), f"[f:{fid}]", *fx],
+        "market capitalization / trailing four-quarter revenue", period,
+    )  # fmt: skip
+    return row, None
 
 
 save = _save  # kernel.chain stores its group figures the same way
@@ -344,23 +329,20 @@ def trailing_pe(
     if price is None or not shares:
         return {}, "no_price" if price is None else "no_diluted_shares"
     quote_ccy = str(price["currency"] or "USD")
-    quarterly_income = {k: f for k, f in income.items() if (k[1] or "").startswith("Q")}
-    if not quarterly_income:
+    quarterly = [f for (_, k), f in income.items() if (k or "").startswith("Q")]
+    if not quarterly:
         return {}, "no_positive_ttm_earnings"
-    reporting = {
-        str(f.currency or f.unit) for f in quarterly_income.values() if (f.currency or f.unit)
-    }
+    reporting = {str(f.currency or f.unit) for f in quarterly if f.currency or f.unit}
     if len(reporting) != 1:
         return {}, "reported_currency_differs_from_quote"
     rep_ccy = next(iter(reporting))
-    ratio = 1.0
-    if rep_ccy != quote_ccy:
-        adr = issuers.adr_ratio(ticker) if quote_ccy == "USD" else None
-        if adr is None:
-            return {}, "reported_currency_differs_from_quote"
-        if market.to_currency(store, 1.0, rep_ccy, quote_ccy, day) is None:
-            return {}, "no_fx_for_earnings"
-        ratio = adr
+    ratio = (
+        1.0 if rep_ccy == quote_ccy else (issuers.adr_ratio(ticker) if quote_ccy == "USD" else None)
+    )
+    if ratio is None:
+        return {}, "reported_currency_differs_from_quote"
+    if rep_ccy != quote_ccy and market.to_currency(store, 1.0, rep_ccy, quote_ccy, day) is None:
+        return {}, "no_fx_for_earnings"
 
     def eps_at(moment: str) -> tuple[float, list[str]] | None:
         visible = [
@@ -495,69 +477,38 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
 _LEVER_UNITS = {"pct": "ratio", "turns": "x"}
 
 
-def _real(value: object) -> float | None:
-    return float(value) if not isinstance(value, bool) and isinstance(value, (int, float)) else None
-
-
 def _add_dcf_details(
-    store: KernelStore,
-    ticker: str,
-    result: Valuation,
-    run: sqlite3.Row,
-    price: sqlite3.Row,
+    store: KernelStore, ticker: str, result: Valuation, run: sqlite3.Row, price: sqlite3.Row
 ) -> None:
     """Expose stored DCF bull/bear values and price-implied reverse-DCF levers as cited rows."""
-    try:
-        loaded: object = json.loads(run["detail_json"] or "{}")
-    except ValueError:
-        return
-    if not isinstance(loaded, dict):
-        return
-    detail = cast(dict[str, Any], loaded)
-    scenarios = detail.get("scenarios")
-    if isinstance(scenarios, dict):
-        for which in ("bull", "bear"):
-            entry = cast(dict[str, Any], scenarios).get(which)
-            val = (
-                _real(cast(dict[str, Any], entry).get("value_per_share"))
-                if isinstance(entry, dict)
-                else None
-            )
-            if val is not None and val > 0:
-                result.rows[f"dcf_{which}"] = _save(
-                    store, ticker, f"dcf_{which}", result.as_of, val, "per_share", [_cite(run)],
-                    f"DCF {which} scenario value per share",
-                )  # fmt: skip
-    levers: object = detail.get("levers")
-    engine, inputs = detail.get("engine"), detail.get("inputs")
-    if isinstance(engine, str) and isinstance(inputs, dict):
-        with contextlib.suppress(Exception):
-            levers = dcf.solve_levers(engine, cast(dict[str, Any], inputs), float(price["value"]))
-    if not isinstance(levers, list):
-        return
-    for item in cast(list[object], levers):
-        if not isinstance(item, dict):
+    detail: dict[str, Any] = json.loads(run["detail_json"] or "{}")
+    scenarios: dict[str, Any] = detail.get("scenarios") or {}
+    for which in ("bull", "bear"):
+        entry: dict[str, Any] = scenarios.get(which) or {}
+        val = entry.get("value_per_share")
+        if isinstance(val, (int, float)) and val > 0:
+            result.rows[f"dcf_{which}"] = _save(
+                store, ticker, f"dcf_{which}", result.as_of, float(val), "per_share",
+                [_cite(run)], f"DCF {which} scenario value per share",
+            )  # fmt: skip
+    levers = detail.get("levers") or ()
+    if detail.get("engine") and isinstance(detail.get("inputs"), dict):
+        with contextlib.suppress(dcf.DcfError):
+            levers = dcf.run(detail["engine"], detail["inputs"], float(price["value"]), full=False)[
+                "levers"
+            ]
+    for lv in levers:
+        lid, base_val, imp_val = lv.get("id"), lv.get("base_value"), lv.get("implied_value")
+        if lv.get("status") != "solved" or not lid or base_val is None or imp_val is None:
             continue
-        lv = cast(dict[str, Any], item)
-        lid = lv.get("id")
-        base_val, imp_val = _real(lv.get("base_value")), _real(lv.get("implied_value"))
-        if (
-            lv.get("status") != "solved"
-            or not isinstance(lid, str)
-            or not lid
-            or base_val is None
-            or imp_val is None
-        ):
-            continue
-        raw_unit = str(lv.get("unit") or "")
-        unit = _LEVER_UNITS.get(raw_unit, raw_unit)
+        unit = _LEVER_UNITS.get(lv.get("unit", ""), str(lv.get("unit", "")))
         label = str(lv.get("label") or lid)
         result.rows[f"dcf_base_{lid}"] = _save(
-            store, ticker, f"dcf_base_{lid}", result.as_of, base_val, unit, [_cite(run)],
-            f"DCF base {label}", label=label,
+            store, ticker, f"dcf_base_{lid}", result.as_of, float(base_val), unit,
+            [_cite(run)], f"DCF base {label}", label=label,
         )  # fmt: skip
         result.rows[f"dcf_implied_{lid}"] = _save(
-            store, ticker, f"dcf_implied_{lid}", result.as_of, imp_val, unit,
+            store, ticker, f"dcf_implied_{lid}", result.as_of, float(imp_val), unit,
             [_cite(price), _cite(run)], f"Price-implied {label} in reverse DCF", label=label,
         )  # fmt: skip
 

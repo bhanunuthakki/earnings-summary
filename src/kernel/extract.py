@@ -30,7 +30,8 @@ import io
 import json
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections import Counter
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -111,6 +112,17 @@ def _period_type(entry: dict[str, Any], fye_month: int) -> str | None:
     return _QUARTER_BY_OFFSET.get((_month(end) - fye_month) % 12)
 
 
+_Entry = tuple[str, dict[str, Any]]
+
+
+def _is_primary(unit: str, primary: str | None) -> bool:
+    return primary in (None, unit.split("/")[0]) or unit == "shares"
+
+
+def _entry_rank(item: _Entry, primary: str | None) -> tuple[bool, str, str]:
+    return (_is_primary(item[0], primary), str(item[1].get("filed")), str(item[1]["accn"]))
+
+
 def companyfacts_rows(
     payload: dict[str, Any],
     *,
@@ -123,39 +135,26 @@ def companyfacts_rows(
     yet (a new registrant's first 10-Qs) gets its fiscal year end from ``stated_fye_month``
     (SEC's submissions index); with neither, nothing is placed in a quarter."""
     tagged = cast(dict[str, dict[str, Any]], payload.get("facts") or {})
-    every = [
-        entry
+    all_units = [
+        (raw_unit, entry)
         for taxonomy in tagged.values()
         for concept in taxonomy.values()
-        for entries in cast(dict[str, list[dict[str, Any]]], concept.get("units", {})).values()
+        for raw_unit, entries in cast(
+            dict[str, list[dict[str, Any]]], concept.get("units", {})
+        ).items()
         for entry in entries
     ]
-    fye_month = _fiscal_year_end_month(every) or stated_fye_month
+    fye_month = _fiscal_year_end_month([entry for _, entry in all_units]) or stated_fye_month
     if fye_month is None:
         return []
-    currency_counts: dict[str, int] = {}
-    for taxonomy in tagged.values():
-        for concept in taxonomy.values():
-            for raw_unit, entries in cast(
-                dict[str, list[dict[str, Any]]], concept.get("units", {})
-            ).items():
-                base_unit = raw_unit.split("/")[0]
-                if (
-                    raw_unit != "shares"
-                    and base_unit != "USN"
-                    and re.fullmatch(r"[A-Z]{3}", base_unit)
-                ):
-                    count = sum(1 for e in entries if e.get("form") in FILING_FORMS)
-                    if count:
-                        currency_counts[base_unit] = currency_counts.get(base_unit, 0) + count
-    primary_currency = (
-        max(currency_counts, key=lambda u: (currency_counts[u], u != "USD"))
-        if currency_counts
-        else None
+    ccy_counts = Counter(
+        base
+        for raw_unit, entry in all_units
+        if entry.get("form") in FILING_FORMS
+        and (base := raw_unit.split("/")[0]) != "USN"
+        and re.fullmatch(r"[A-Z]{3}", base)
     )
-
-    def _is_primary(u: str) -> bool:
-        return primary_currency is None or u == "shares" or u.split("/")[0] == primary_currency
+    primary = max(ccy_counts, key=lambda u: (ccy_counts[u], u != "USD"), default=None)
 
     rows: list[dict[str, Any]] = []
     for ladder in ladders():
@@ -186,21 +185,15 @@ def companyfacts_rows(
                     found.setdefault(key, []).append((unit, entry))
             for key, candidates in found.items():
                 claimed.add(key)
-                has_primary = any(_is_primary(u) for u, _ in candidates)
-                candidates.sort(
-                    key=lambda item: (
-                        _is_primary(item[0]),
-                        str(item[1].get("filed")),
-                        str(item[1]["accn"]),
-                    )
-                )
+                has_primary = any(_is_primary(u, primary) for u, _ in candidates)
+                candidates.sort(key=lambda item: _entry_rank(item, primary))
                 seen: set[tuple[str, float]] = set()
                 for index, (unit, entry) in enumerate(reversed(candidates)):
                     value = float(entry["val"]) * int(ladder["sign"])
                     if index and (unit, value) in seen:
                         continue  # the same value repeated in a later comparative column
                     seen.add((unit, value))
-                    secondary = has_primary and not _is_primary(unit)
+                    secondary = has_primary and not _is_primary(unit, primary)
                     row = _fact_row(
                         ladder["line_item"],
                         taxonomy,
@@ -219,7 +212,7 @@ def companyfacts_rows(
                     rows.append(row)
             # Only flows add up over time; per-share and share counts never do.
             ytd = (
-                _quarters_from_ytd(usable, fye_month, primary_currency=primary_currency)
+                _quarters_from_ytd(usable, fye_month, primary_currency=primary)
                 if ladder["kind"] == "monetary"
                 else {}
             )
@@ -241,9 +234,6 @@ def companyfacts_rows(
     return rows
 
 
-_Entry = tuple[str, dict[str, Any]]
-
-
 def _quarters_from_ytd(
     usable: list[_Entry], fye_month: int, *, primary_currency: str | None = None
 ) -> dict[tuple[str, str], tuple[_Entry, _Entry]]:
@@ -252,27 +242,14 @@ def _quarters_from_ytd(
     10-Qs report cash flows as 6- and 9-month totals, and a 10-K reports no Q4.
     """
     latest: dict[tuple[str, str], _Entry] = {}
-    for unit, entry in usable:
-        if "start" not in entry:
+    for item in usable:
+        if "start" not in item[1]:
             continue
-        span = (str(entry["start"])[:10], str(entry["end"])[:10])
-        held = latest.get(span)
-        rank = (
-            primary_currency is None or unit.split("/")[0] == primary_currency,
-            str(entry.get("filed")),
-            str(entry["accn"]),
-        )
-        held_rank = (
-            (
-                primary_currency is None or held[0].split("/")[0] == primary_currency,
-                str(held[1].get("filed")),
-                str(held[1]["accn"]),
-            )
-            if held is not None
-            else None
-        )
-        if held_rank is None or rank > held_rank:
-            latest[span] = (unit, entry)
+        span = (str(item[1]["start"])[:10], str(item[1]["end"])[:10])
+        if span not in latest or _entry_rank(item, primary_currency) > _entry_rank(
+            latest[span], primary_currency
+        ):
+            latest[span] = item
     quarters: dict[tuple[str, str], tuple[_Entry, _Entry]] = {}
     for (start, end), later in latest.items():
         days = (_date(end) - _date(start)).days
@@ -736,6 +713,29 @@ def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Ta
     )
 
 
+def _release_facts(
+    found: Sequence[tables.Table],
+    table_ids: Sequence[int],
+    prose: Sequence[tuple[int, str]],
+    doc: Any,
+    ticker: str,
+    issuer_id: int,
+    fye_month: int,
+) -> list[dict[str, Any]]:
+    document_id, captured_at = int(doc["id"]), str(doc["fetched_at"])
+    rows = release.facts_from_tables(
+        found, table_ids, ticker=ticker, issuer_id=issuer_id,
+        document_id=document_id, captured_at=captured_at, fye_month=fye_month,
+    )  # fmt: skip
+    if doc["period_end"]:
+        rows += release.facts_from_prose(
+            prose, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
+            captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
+            tables=found,
+        )  # fmt: skip
+    return rows
+
+
 def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     """Page text, one passage per table, and the mapped reported facts."""
     document_id, issuer_id = int(doc["id"]), int(doc["issuer_id"])
@@ -748,28 +748,9 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
         pages = page_rows(content, document_id=document_id, drop_tables=True)
     page_ids = [store.insert_one("passages", row) for row in pages]
     table_ids = [_insert_table_passage(store, document_id, table) for table in found]
-    ticker = store.ticker(issuer_id)
-    captured_at = str(doc["fetched_at"])
-    rows = release.facts_from_tables(
-        found,
-        table_ids,
-        ticker=ticker,
-        issuer_id=issuer_id,
-        document_id=document_id,
-        captured_at=captured_at,
-        fye_month=fye_month,
-    )
-    if doc["period_end"]:
-        rows += release.facts_from_prose(
-            [(pid, str(row["text"])) for pid, row in zip(page_ids, pages, strict=True)],
-            ticker=ticker,
-            issuer_id=issuer_id,
-            document_id=document_id,
-            captured_at=captured_at,
-            period_end=str(doc["period_end"])[:10],
-            fye_month=fye_month,
-            tables=found,
-        )
+    ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
+    prose = [(pid, str(row["text"])) for pid, row in zip(page_ids, pages, strict=True)]
+    rows = _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month)
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
     derived = release.derive_quarters(store, issuer_id, fye_month)
@@ -813,42 +794,33 @@ def reread_release(store: KernelStore, document_id: int) -> int:
     else:
         found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
     kept = store.passages(document_id=document_id)
-    kept_tables: dict[int, tuple[int, str]] = {}
-    for row in kept:
-        if row["kind"] != "table":
-            continue
-        idx = json.loads(row["locator_json"] or "{}").get("table")
-        if isinstance(idx, int):
-            kept_tables[idx] = (int(row["id"]), str(row["text"]))
+    kept_tables = {
+        idx: (int(row["id"]), str(row["text"]))
+        for row in kept
+        if row["kind"] == "table"
+        and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
+    }
     found_by_idx = {table.index: table for table in found}
-    for idx, (_, old_text) in kept_tables.items():
-        matched = found_by_idx.get(idx)
-        if matched is None or matched.text() != old_text:
-            return 0
+    if any(
+        idx not in found_by_idx or found_by_idx[idx].text() != text
+        for idx, (_, text) in kept_tables.items()
+    ):
+        return 0
     by_table = {idx: pid for idx, (pid, _) in kept_tables.items()}
-    last_kept_id = max((int(row["id"]) for row in kept), default=0)
-    new_tables = False
-    for table in found:
-        if table.index not in by_table:
-            by_table[table.index] = _insert_table_passage(store, document_id, table)
-            new_tables = True
-    if new_tables:
-        store.index_passages(document_id, after=last_kept_id)
+    added_tables = [table for table in found if table.index not in by_table]
+    for table in added_tables:
+        by_table[table.index] = _insert_table_passage(store, document_id, table)
+    if added_tables:
+        store.index_passages(document_id, after=max((int(row["id"]) for row in kept), default=0))
     table_ids = [by_table[table.index] for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
-    added = release.facts_from_tables(
-        found, table_ids, ticker=ticker, issuer_id=issuer_id,
-        document_id=document_id, captured_at=captured_at, fye_month=fye_month,
-    )  # fmt: skip
-    if doc["period_end"]:
-        added += release.facts_from_prose(
-            [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"],
-            ticker=ticker, issuer_id=issuer_id, document_id=document_id,
-            captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
-            tables=found,
-        )  # fmt: skip
+    prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
     have = store.document_metric_keys(document_id)
-    added = [row for row in added if row["metric_key"] not in have]
+    added = [
+        row
+        for row in _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+        if row["metric_key"] not in have
+    ]
     count = len(added)
     if added:
         store.ensure_metrics(
@@ -856,20 +828,15 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         )
         store.insert_rows("facts", added)
         release.derive_quarters(store, issuer_id, fye_month)
-    if new_tables:
+    if added_tables:
         split = [
             row
             for row in segments.table_rows(
-                found,
-                table_ids,
-                ticker=ticker,
-                issuer_id=issuer_id,
-                document_id=document_id,
-                captured_at=captured_at,
-                fye_month=fye_month,
+                found, table_ids, ticker=ticker, issuer_id=issuer_id,
+                document_id=document_id, captured_at=captured_at, fye_month=fye_month,
             )
             if row["metric_key"] not in have
-        ]
+        ]  # fmt: skip
         if split:
             store.ensure_metrics(segments.METRIC_ROWS)
             store.insert_rows("facts", split)

@@ -865,36 +865,13 @@ def monte_carlo(
     return out
 
 
-def solve_levers(
-    engine: str,
-    inputs: Mapping[str, Any],
-    market: Any,
-    out: Mapping[str, Any] | None = None,
-) -> list[dict[str, Any]]:
-    """Price-implied reverse-DCF levers and bridge residuals at ``market`` (no grid or sims)."""
-    if engine not in ENGINES:
-        raise DcfError(f"unknown engine {engine!r}")
-    i: Inputs = dict(inputs)
-    model_out = ENGINES[engine](i) if out is None else out
-    chosen = LEVER_SETS.get(engine, ())
-    if engine == "fcff":
-        g_hi = vmin(0.10, num(model_out["wacc"]) - 0.0025)
-        perpetuity = dataclasses.replace(TERMINAL_G, bounds=(-0.05, g_hi))
-        if sym(i["terminal_method"]):  # a sheet solves both terminal levers
-            chosen = (*chosen, perpetuity)
-        elif i["terminal_method"] == "Perpetuity":
-            chosen = (chosen[0], perpetuity)
-    levers: list[dict[str, Any]] = []
-    for lever in chosen:
-        with section(f"Solve {lever.key}", labelled=False):
-            levers.append(solve(engine, i, lever, market))
-    return levers + residuals(engine, i, model_out, market)
-
-
-def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> dict[str, Any]:
+def run(
+    engine: str, inputs: Mapping[str, Any], price: float | None = None, *, full: bool = True
+) -> dict[str, Any]:
     """Value, scenarios, levers and grid for one input set (pure). ``price`` is the market
     price the levers solve to; the inputs' own ``price`` (FCFF WACC weights) is kept. With
-    sheet-cell inputs inside a ``dcf_cells`` tape the same steps write the live workbook."""
+    sheet-cell inputs inside a ``dcf_cells`` tape the same steps write the live workbook.
+    With ``full=False``, skips bull/bear shifts, sensitivity grid and Monte Carlo."""
     if engine not in ENGINES:
         raise DcfError(f"unknown engine {engine!r}")
     i: Inputs = dict(inputs)
@@ -907,22 +884,31 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
     scenarios: dict[str, Any] = {"base": {"value_per_share": out["value_per_share"]}}
     own = cast(dict[str, Any], out.pop("scenarios", {}))  # an engine's own cases
     scenarios |= {k: {"value_per_share": v} for k, v in own.items() if k != "base"}
-    for which, seed in () if own else (("bull", BULL_SEED), ("bear", BEAR_SEED)):
+    for which, seed in () if own or not full else (("bull", BULL_SEED), ("bear", BEAR_SEED)):
         deltas = {k: num(i.get(f"{which}:{k}", seed[k])) for k in LEVERS}
         with section(which.title()):
             moved = _value(engine, shift(engine, i, which, deltas))
         scenarios[which] = {"value_per_share": moved, "deltas": deltas}
-    if all(s["value_per_share"] is not None for s in scenarios.values()):
+    if full and all(s["value_per_share"] is not None for s in scenarios.values()):
         scenarios["expected"] = sum(weights[k] * scenarios[k]["value_per_share"] for k in WEIGHTS)
     quoted = i.get("price")
     market = price if price is not None else (num(quoted) if sym(quoted) or quoted else None)
-    levers = (
-        solve_levers(engine, i, market, out)
-        if market is not None and (sym(market) or market)
-        else []
-    )
+    chosen = LEVER_SETS.get(engine, ())
+    if engine == "fcff":
+        g_hi = vmin(0.10, num(out["wacc"]) - 0.0025)
+        perpetuity = dataclasses.replace(TERMINAL_G, bounds=(-0.05, g_hi))
+        if sym(i["terminal_method"]):  # a sheet solves both terminal levers
+            chosen = (*chosen, perpetuity)
+        elif i["terminal_method"] == "Perpetuity":
+            chosen = (chosen[0], perpetuity)
+    levers: list[dict[str, Any]] = []
+    if market is not None and (sym(market) or market):
+        for lever in chosen:
+            with section(f"Solve {lever.key}", labelled=False):
+                levers.append(solve(engine, i, lever, market))
+        levers += residuals(engine, i, out, market)
     sensitivity = out.pop("grid", None)
-    if sensitivity is None:
+    if sensitivity is None and full:
         with section("Grid", labelled=False):
             sensitivity = grid(engine, i)
     fcff_run = engine == "fcff" and not sym(*i.values())
@@ -934,7 +920,7 @@ def run(engine: str, inputs: Mapping[str, Any], price: float | None = None) -> d
         "weights": weights,
         "levers": levers,
         "grid": sensitivity,
-        "monte_carlo": monte_carlo(i, market) if fcff_run else None,
+        "monte_carlo": monte_carlo(i, market) if fcff_run and full else None,
     }
 
 
@@ -1498,25 +1484,19 @@ def _plain(name: str) -> str:
 def _segment_bases(
     store: KernelStore, ticker: str, old: Inputs, end: str, total: float, total_cite: str
 ) -> tuple[dict[str, tuple[float, str]], str | None]:
-    """Each run segment's reported revenue (millions) for the fiscal year ``end``, with its cite,
-    or nothing and the reason. A segment is found by name; a renamed one by its old base, when
-    one member reported now had exactly that revenue in some year. One last small segment
-    (hedging, eliminations) takes the rest. The bases are used only together and only when they
-    add up to the reported ``total``, so a run never mixes two years."""
+    """Each run segment's reported revenue (millions) for ``end``, with its cite, or nothing
+    and why (matched by name or old base after a rename; one <=1% segment takes the rest)."""
     from kernel import facts  # facts does not import dcf; kept local, as in seed
 
-    now: dict[str, tuple[float, str]] = {}
-    shown: list[tuple[str, float]] = []
-    for f in facts.get(store, ticker, ["segment:revenue"]).facts:
-        dims = cast(dict[str, str], json.loads(f.dims))
-        if f.period_type != "FY" or f.value is None or "geography" in dims:
-            continue
-        member = _plain(dims.get("product") or dims.get("segment") or "")
-        if not member:
-            continue
-        shown.append((member, float(f.value) / 1e6))
-        if f.period_end == end:
-            now[member] = (float(f.value) / 1e6, f.cite)
+    fy = [
+        (m, f.period_end, float(f.value) / 1e6, f.cite)
+        for f in facts.get(store, ticker, ["segment:revenue"]).facts
+        if f.period_type == "FY"
+        and f.value is not None
+        and "geography" not in (dims := json.loads(f.dims))
+        and (m := _plain(dims.get("product") or dims.get("segment") or ""))
+    ]
+    now = {m: (val, cite) for m, p, val, cite in fy if p == end}
     if not now:
         return {}, f"no segment revenue is on file for the year ended {end}"
     got: dict[str, tuple[float, str]] = {}
@@ -1524,18 +1504,16 @@ def _segment_bases(
     left: list[str] = []
     for s in segments(old):
         base = float(old[f"seg:{s}:base"])
-        same = {m for m, value in shown if m in now and abs(value - base) <= 0.5}
-        member = _plain(s) if _plain(s) in now else next(iter(same)) if len(same) == 1 else None
-        if member is None or member in used:
+        same = {m for m, _, val, _ in fy if m in now and abs(val - base) <= 0.5}
+        m = _plain(s) if _plain(s) in now else (next(iter(same)) if len(same) == 1 else None)
+        if m is None or m in used:
             left.append(s)
         else:
-            used.add(member)
-            got[s] = now[member]
-    rest = total - sum(value for value, _ in got.values())
-    small = 0.01 * total
+            used.add(m)
+            got[s] = now[m]
+    rest, small = total - sum(v for v, _ in got.values()), 0.01 * total
     if len(left) == 1 and abs(rest) <= small and abs(float(old[f"seg:{left[0]}:base"])) <= small:
-        cites = " ".join([total_cite, *(cite for _, cite in got.values())])
-        return got | {left[0]: (rest, cites)}, None
+        return got | {left[0]: (rest, " ".join([total_cite, *(c for _, c in got.values())]))}, None
     if left:
         return {}, f"no reported revenue for {', '.join(left)} in the year ended {end}"
     if abs(rest) > 0.005 * total:
@@ -1574,14 +1552,16 @@ def rebuild(
     if segments(old) == ["Total company"]:
         keys.append("seg:Total company:base")
     else:
-        total = float(fresh["seg:Total company:base"])
-        revenue_cite = cites["seg:Total company:base"]
-        end = str(meta["source"]["facts_period_end"])
-        bases, why = _segment_bases(store, ticker, old, end, total, revenue_cite)
+        total, revenue_cite = (
+            float(fresh["seg:Total company:base"]),
+            cites["seg:Total company:base"],
+        )
+        bases, why = _segment_bases(
+            store, ticker, old, str(meta["source"]["facts_period_end"]), total, revenue_cite
+        )
         for s, (value, cite) in bases.items():
-            key = f"seg:{s}:base"
-            fresh[key], cites[key] = value, cite
-            keys.append(key)
+            fresh[f"seg:{s}:base"], cites[f"seg:{s}:base"] = value, cite
+            keys.append(f"seg:{s}:base")
         if why:
             held = sum(float(old[f"seg:{s}:base"]) for s in segments(old))
             notes.append(

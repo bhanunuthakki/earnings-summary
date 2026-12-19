@@ -24,18 +24,16 @@ if TYPE_CHECKING:
 HEADING = "## Drivers"
 _HEADING_RE = re.compile(rf"^{re.escape(HEADING)}[ \t]*$", re.MULTILINE)
 QUARTERS = 5
-CORE_ROWS: tuple[tuple[str, str, str], ...] = (
-    ("Revenue", "line", "fin:revenue"),
-    ("Revenue growth, year over year", "formula", "revenue_yoy@1"),
-    ("Gross margin", "formula", "gross_margin@1"),
-    ("Operating income", "line", "fin:operating_income"),
-    ("Operating margin", "formula", "operating_margin@1"),
-    ("Diluted EPS", "line", "fin:eps_diluted"),
-    ("Free cash flow", "formula", "free_cash_flow@1"),
-    ("FCF margin", "formula", "fcf_margin@1"),
+CORE_ROWS = (
+    ("Revenue", "fin:revenue"),
+    ("Revenue growth, year over year", "revenue_yoy@1"),
+    ("Gross margin", "gross_margin@1"),
+    ("Operating income", "fin:operating_income"),
+    ("Operating margin", "operating_margin@1"),
+    ("Diluted EPS", "fin:eps_diluted"),
+    ("Free cash flow", "free_cash_flow@1"),
+    ("FCF margin", "fcf_margin@1"),
 )
-LINES = tuple((label, key) for label, kind, key in CORE_ROWS if kind == "line")
-FORMULAS = tuple((label, key) for label, kind, key in CORE_ROWS if kind == "formula")
 _SIGN = {"USD": "$", "EUR": "€", "GBP": "£"}
 _WORD = {"lt": "below", "gt": "above"}
 _GUIDE = {"gt": "above ", "ge": "at least ", "lt": "below ", "le": "at most ", "eq": ""}
@@ -112,32 +110,30 @@ def _rows(
 
     forward = [c for c in commitments.claims(store, ticker) if ends and _given(c, ends[-1])]
     out: list[tuple[str, dict[str, Cell], str, str]] = []
-    period_types: dict[str, str] = {}
-    line_cells: dict[str, dict[str, Cell]] = {}
-    for _, kind, key in CORE_ROWS:
-        if kind != "line":
-            continue
-        found = facts.get(store, ticker, [key], periods=list(ends)).facts
-        quarters = [
-            f
-            for f in found
-            if f.dims == "{}" and (f.period_type or "").startswith("Q") and f.value is not None
-        ]
-        line_cells[key] = {
-            f.period_end: (float(f.value or 0.0), f.cite, f.currency or f.unit) for f in quarters
-        }
-        for f in quarters:
-            period_types.setdefault(f.period_end, str(f.period_type))
-    for label, kind, key in CORE_ROWS:
-        if kind == "line":
-            out.append((label, line_cells.get(key, {}), _guided(forward, {key}, label), ""))
-            continue
-        derived: dict[str, Cell] = {}
-        for end, period_type in period_types.items():
-            got = calc.derive(store, ticker, key, end, period_type)
-            if not isinstance(got, calc.Failure):
-                derived[end] = (got[1].value, f"[f:{got[0]}]", got[1].unit)
-        out.append((label, derived, _guided(forward, {calc.metric_key(key)}, label), ""))
+    found = facts.get(
+        store, ticker, [k for _, k in CORE_ROWS if "@" not in k], periods=list(ends)
+    ).facts
+    quarters = [
+        f
+        for f in found
+        if f.dims == "{}" and (f.period_type or "").startswith("Q") and f.value is not None
+    ]
+    period_types = {f.period_end: str(f.period_type) for f in reversed(quarters)}
+    for label, key in CORE_ROWS:
+        if "@" not in key:
+            cells = {
+                f.period_end: (float(f.value or 0.0), f.cite, f.currency or f.unit)
+                for f in quarters
+                if f.metric_key == key
+            }
+            out.append((label, cells, _guided(forward, {key}, label), ""))
+        else:
+            derived: dict[str, Cell] = {
+                end: (got[1].value, f"[f:{got[0]}]", got[1].unit)
+                for end, ptype in period_types.items()
+                if not isinstance(got := calc.derive(store, ticker, key, end, ptype), calc.Failure)
+            }
+            out.append((label, derived, _guided(forward, {calc.metric_key(key)}, label), ""))
     owner = thesis.get(ticker)
     kpis: dict[str, tuple[dict[str, Cell], list[str], set[int]]] = {}
     for end in ends if owner else ():

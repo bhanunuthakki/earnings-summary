@@ -506,42 +506,23 @@ def _wrapped(formula_id: str) -> Formula | None:
 _WRAPPERS = ("delta@1", "yoy_pp@1", "yoy_decel_bps@1", "trend_low@1", "trend_high@1")
 
 
-def _rule_of_40(
-    series: Sequence[Series], period_end: str, period_type: str | None
-) -> tuple[float, Inputs] | str:
-    """Quarterly revenue year-over-year growth (%) + quarterly FCF margin (%)."""
-    rev_series, ocf_series, capex_series = series
-    rev_now = rev_series.get((period_end, period_type))
-    if rev_now is None or rev_now.value is None:
-        return "no_current_value"
-    rev_ago = _year_ago(rev_series, period_end, period_type)
-    if rev_ago is None or rev_ago.value is None or float(rev_ago.value) == 0.0:
-        return "no_year_ago_value"
-    if float(rev_now.value) <= 0:
-        return "nonpositive_denominator"
-    if float(rev_ago.value) < 0:
-        return "sign_change"
-    ocf_now = ocf_series.get((period_end, period_type))
-    capex_now = capex_series.get((period_end, period_type))
-    if ocf_now is None or ocf_now.value is None or capex_now is None or capex_now.value is None:
-        return "no_numerator"
-    if float(capex_now.value) > 0:
+def _combine_rule_of_40(v: list[float]) -> float | str:
+    if v[0] <= 0 or v[1] < 0:
+        return "nonpositive_denominator" if v[0] <= 0 else "sign_change"
+    if v[3] > 0:
         return "capital_expenditure_requires_signed_outflow"
-    currencies = {
-        f.currency or f.unit
-        for f in (rev_now, rev_ago, ocf_now, capex_now)
-        if (f.currency or f.unit)
-    }
-    if len(currencies) > 1:
-        return "mixed_currency"
-    yoy = float(rev_now.value) / float(rev_ago.value) - 1.0
-    fcf_margin = (float(ocf_now.value) + float(capex_now.value)) / float(rev_now.value)
-    return (yoy + fcf_margin) * 100.0, [
-        ("revenue", rev_now),
-        ("revenue_year_ago", rev_ago),
-        ("operating_cash_flow", ocf_now),
-        ("capital_expenditure", capex_now),
-    ]
+    return (v[0] / v[1] - 1.0 + (v[2] + v[3]) / v[0]) * 100.0
+
+
+_rule_of_40 = _expression(
+    lambda _: [
+        (0, 0, "revenue", "no_current_value", False),
+        (0, 1, "revenue_year_ago", "no_year_ago_value", True),
+        (1, 0, "operating_cash_flow", "no_numerator", False),
+        (2, 0, "capital_expenditure", "no_numerator", False),
+    ],
+    _combine_rule_of_40,
+)
 
 
 FORMULAS: dict[str, Formula] = {
@@ -742,13 +723,7 @@ def run(
         return Failure(formula_id, period_end, outcome)
     value, used = outcome
     monetary = {
-        c
-        for _, fact in used
-        if (
-            c := fact.currency
-            or (fact.unit if fact.unit and _ISO_CURRENCY.fullmatch(fact.unit) else None)
-        )
-        is not None
+        f.currency or f.unit for _, f in used if f.currency or _ISO_CURRENCY.fullmatch(f.unit or "")
     }
     if len(monetary) > 1:
         return Failure(formula_id, period_end, "mixed_or_unknown_currency")

@@ -158,10 +158,8 @@ def _ordered(group: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
 
 
 def _row_currency(row: sqlite3.Row) -> str | None:
-    if row["currency"]:
-        return str(row["currency"])
-    unit = str(row["unit"] or "")
-    return unit if len(unit) == 3 and unit.isupper() else None
+    ccy, unit = str(row["currency"] or ""), str(row["unit"] or "")
+    return ccy or (unit if len(unit) == 3 and unit.isupper() else None)
 
 
 def _agreement(values: Sequence[float | None]) -> Agreement:
