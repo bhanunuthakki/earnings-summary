@@ -717,7 +717,7 @@ def test_negative_fcf_yield_keeps_minus_sign_and_passes_gate(store: KernelStore)
 
 
 def test_valuation_exposes_dcf_scenarios_reverse_levers_and_cited_metadata(
-    store: KernelStore,
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seedable(store, "ACME", 1, 2_400e6)
     store.begin()
@@ -754,6 +754,12 @@ def test_valuation_exposes_dcf_scenarios_reverse_levers_and_cited_metadata(
     )
     store.commit()
     dcf.new(store, "ACME", on="2026-11-20")
+
+    def _no_heavy(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("valuation.compute must not run grid or monte_carlo")
+
+    monkeypatch.setattr(dcf, "grid", _no_heavy)
+    monkeypatch.setattr(dcf, "monte_carlo", _no_heavy)
     v = valuation.compute(store, "ACME", dt.date(2026, 11, 20))
     assert {"price_to_sales", "dcf_bull", "dcf_bear"} <= set(v.rows)
     assert "dcf_base_revenue_cagr_5y" in v.rows and "dcf_implied_revenue_cagr_5y" in v.rows

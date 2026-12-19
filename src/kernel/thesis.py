@@ -489,16 +489,14 @@ def _compile(
     }
     if operation == "level":
         name = str(expression.get("name") or "")
-        mapped = _mapped(name, ticker, mapping, labels)
-        if (
-            "fact" not in mapped
-            and "calc" not in mapped
-            and "cannot" not in mapped
-            and str(expression.get("source") or "") == "financial"
-        ):
-            fin_key = _FINANCIAL_LEVELS.get(name.strip().lower())
-            if fin_key:
-                mapped = {"fact": fin_key}
+        key = name.strip().lower()
+        explicit = mapping.get(ticker.upper(), {}).get(key) or mapping["*"].get(key)
+        fin = (
+            _FINANCIAL_LEVELS.get(key)
+            if str(expression.get("source") or "") == "financial"
+            else None
+        )
+        mapped = explicit or ({"fact": fin} if fin else _mapped(name, ticker, mapping, labels))
         if "cannot" in mapped:
             return mapped["cannot"]
         required_obj: object = expression.get("required_dimensions")
