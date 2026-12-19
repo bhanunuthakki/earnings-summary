@@ -304,11 +304,7 @@ def write(
         if attempt == 0:
             revised = writer(
                 loop.revision(
-                    body,
-                    list(result.failures),
-                    asked,
-                    evidence["guidance_passages"],
-                    store=store,
+                    body, result.failures, asked, evidence["guidance_passages"], store=store
                 ),
                 ticker,
             )

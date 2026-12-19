@@ -98,24 +98,19 @@ _DUAL_REPORTED_ORGANIC = re.compile(r"(?i)^(?:(.*?)\s+)?(Reported)\s+(Organic\*?
 _YEAR_PAIR_CHANGE = re.compile(r"(?i)\bchange[:\s]+((?:19|20)\d{2})\s*/\s*((?:19|20)\d{2})\b")
 _FULL_YEAR = re.compile(r"(?i)\bfull[- ]year\s+(?:of\s+)?(?:fy\s*)?(\d{4})\b")
 _FY_LABEL = re.compile(r"(?i)(?<![\w])FY\s*'?(\d{4}|\d{2})(?![\w])")
+_CCY_CODES = "CHF|DKK|EUR|GBP|CAD|AUD|SEK|NOK|KRW|SGD|INR|BRL|MXN|NTD|TWD|USD|JPY|HKD|CNY|RMB"
+_CCY_TOKEN = rf"\b(?:NT\$|R\$|US\$|C\$|HK\$|(?:{_CCY_CODES})\b)"
 _SCALE = re.compile(
-    r"(?i)(?:\b(?:in|amounts in|expressed in)\s+(?:[A-Z]{3}\s|[A-Z]{0,3}\$\s?|U\.S\.\s)?"
-    r"|\b(?:NT\$|US\$|R\$|CHF|DKK|USD|EUR|GBP|CAD|TWD|NTD|BRL|MXN|JPY|HKD|HK\$|CNY|RMB|AUD|SEK|NOK|KRW)\s?)"
+    rf"(?i)(?:\b(?:in|amounts in|expressed in)\s+(?:[A-Z]{{3}}\s|[A-Z]{{0,3}}\$\s?|U\.S\.\s)?|{_CCY_TOKEN}\s?)"
     r"(thousand|million|billion)s?\b"
 )
 _PAREN_SCALE = re.compile(
-    r"(?i)\(\s*(?:(?:[A-Z]{0,3}\$|[€£]|USD|US\$|CHF|CAD|C\$|EUR|DKK|GBP|JPY|NT\$|NTD|TWD|R\$|BRL|MXN|HKD|HK\$|CNY|RMB|AUD|SEK|NOK|KRW)\s*)?"
-    r"(thousand|million|billion)s?(?=\s*(?:[,;)]|of\b))"
+    rf"(?i)\(\s*(?:(?:[A-Z]{{0,3}}\$|[€£]|{_CCY_TOKEN})\s*)?(thousand|million|billion)s?(?=\s*(?:[,;)]|of\b))"
 )
 _YEN_SCALE = re.compile(r"(?i)\b(thousand|million|billion)s?\s+yen\b")
-_THOUSANDS_APOS = re.compile(
-    r"(?i)(?:\b(US\$|USD|CHF|HK\$|HKD|RMB|CNY|EUR|GBP|JPY|CAD|C\$|NT\$|NTD|TWD|R\$|BRL|MXN|DKK|AUD|SEK|NOK|KRW)\s*['\u2019]000\b"
-    r"|[$€£]\s*['\u2019]000\b)"
-)
+_THOUSANDS_APOS = re.compile(rf"(?i)(?:({_CCY_TOKEN})\s*['\u2019]000\b|[$€£]\s*['\u2019]000\b)")
 _SCALES = {"thousand": 1e3, "million": 1e6, "billion": 1e9}
-_CURRENCY = re.compile(
-    r"(?i)(?:\b(?:NT\$|R\$|US\$|C\$|HK\$|CHF|DKK|EUR|GBP|CAD|AUD|SEK|NOK|KRW|SGD|INR|BRL|MXN|NTD|TWD|USD|JPY|HKD|CNY|RMB)\b|[€£])"
-)
+_CURRENCY = re.compile(rf"(?i)(?:{_CCY_TOKEN}|[€£])")
 _CURRENCY_NORM = {
     "US$": "USD",
     "USD": "USD",

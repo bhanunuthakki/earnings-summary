@@ -342,7 +342,9 @@ def prompt(bundle: dict[str, Any]) -> str:
     )
 
 
-def candidates(failures: list[artifacts.GateFailure], passages: Sequence[dict[str, Any]]) -> str:
+def candidates(
+    failures: Sequence[artifacts.GateFailure], passages: Sequence[dict[str, Any]]
+) -> str:
     """For each uncited figure, the evidence passages whose sentences state it."""
     lines: list[str] = []
     for failure in failures:
@@ -361,29 +363,19 @@ def candidates(failures: list[artifacts.GateFailure], passages: Sequence[dict[st
 
 
 def _table_labels(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
-    pids = sorted(
-        {
-            int(match)
-            for failure in failures
-            for match in re.findall(r"\[p:(\d+)\]", failure.sentence)
-        }
+    pids = sorted({int(m) for f in failures for m in re.findall(r"\[p:(\d+)\]", f.sentence)})
+    labels = dict.fromkeys(
+        label
+        for row in (store.passages(ids=pids) if pids else ())
+        for cell in json.loads(row["cells_json"] or "[]")
+        if (label := str(cell.get("label") or "").strip())
     )
-    if not pids:
-        return []
-    labels: list[str] = []
-    for row in store.passages(ids=pids):
-        if not row["cells_json"]:
-            continue
-        for cell in cast(list[dict[str, Any]], json.loads(str(row["cells_json"]))):
-            label = str(cell.get("label") or "").strip()
-            if label and label not in labels:
-                labels.append(label)
-    return labels[:12]
+    return list(labels)[:12]
 
 
 def revision(
     first: str,
-    failures: list[artifacts.GateFailure],
+    failures: Sequence[artifacts.GateFailure],
     original: str,
     passages: Sequence[dict[str, Any]] = (),
     *,
