@@ -770,3 +770,112 @@ def test_valuation_exposes_dcf_scenarios_reverse_levers_and_cited_metadata(
         f"trailing sales {v.cite('price_to_sales')}."
     )
     assert artifacts.check(store, prose, require_case=False)[0] == []
+
+
+def test_adr_trailing_pe_uses_adr_ratio_fx_and_fy_diluted_shares(store: KernelStore) -> None:
+    store.begin()
+    store.insert_rows(
+        "issuers",
+        [
+            {"id": 2, "ticker": "TSM", "list_type": "portfolio"},
+            {"id": 3, "ticker": "NTDOY", "list_type": "portfolio"},
+        ],
+    )
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 2, "issuer_id": 2, "kind": "sec_earnings_filing", "source": "sec_edgar"},
+            {"id": 3, "issuer_id": 3, "kind": "ir_press_release", "source": "ir_doc"},
+        ],
+    )
+    store.ensure_metrics(
+        [
+            {"key": "fin:net_income", "family": "financial", "label": "net income"},
+            {
+                "key": "fin:weighted_avg_shares_diluted",
+                "family": "financial",
+                "label": "diluted shares",
+            },
+        ]
+    )
+    quarters = (
+        ("2025-09-30", "Q3"),
+        ("2025-12-31", "Q4"),
+        ("2026-03-31", "Q1"),
+        ("2026-06-30", "Q2"),
+    )
+    for issuer_id, doc_id, ccy, q_income, fy_shares in (
+        (2, 2, "TWD", 500_000e6, 25_000e6),  # TTM = 2T TWD, 80 TWD/ord, 400 TWD/ADS * 0.03 = $12
+        (3, 3, "JPY", 100_000e6, 1_160e6),
+    ):
+        for end, kind in quarters:
+            store.insert_one(
+                "facts",
+                {
+                    "issuer_id": issuer_id,
+                    "metric_key": "fin:net_income",
+                    "period_end": end,
+                    "period_type": kind,
+                    "dims_json": "{}",
+                    "value": q_income,
+                    "unit": ccy,
+                    "currency": ccy,
+                    "kind": "reported",
+                    "document_id": doc_id,
+                    "status": "admitted",
+                },
+            )
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": issuer_id,
+                "metric_key": "fin:weighted_avg_shares_diluted",
+                "period_end": "2025-12-31",
+                "period_type": "FY",
+                "dims_json": "{}",
+                "value": fy_shares,
+                "unit": "shares",
+                "currency": None,
+                "kind": "reported",
+                "document_id": doc_id,
+                "status": "admitted",
+            },
+        )
+    (fx_twd,) = store.add_series(
+        [
+            {
+                "series_key": "fx:TWDUSD",
+                "ticker": "FX",
+                "kind": "fx",
+                "observed_on": "2026-11-19",
+                "value": 0.03,
+                "unit": "USD per unit",
+                "currency": "TWD",
+                "publisher": "test",
+                "detail_json": None,
+                "captured_at": "2026-11-19T00:00:00+00:00",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.add_series(
+        [
+            {**series_row("price:TSM", 240.0, "2026-11-19", "price"), "unit": "USD"},
+            {**series_row("price:NTDOY", 15.0, "2026-11-19", "price"), "unit": "USD"},
+        ]
+    )
+    store.commit()
+
+    rows, gap = valuation.trailing_pe(store, "TSM", dt.date(2026, 11, 20))
+    assert "trailing_pe" in rows and gap == "short_multiple_history"
+    assert float(rows["trailing_pe"]["value"]) == pytest.approx(20.0)
+    detail = json.loads(rows["trailing_pe"]["detail_json"])
+    assert f"[s:{fx_twd}]" in detail["inputs"]
+    assert detail["reporting_currency"] == "TWD" and detail["adr_ratio"] == 5.0
+    rendered = valuation.line(store, "TSM", dt.date(2026, 11, 20))
+    assert "trailing P/E is 20.0x" in rendered
+    assert artifacts.check(store, rendered, require_case=False)[0] == []
+
+    # NTDOY has no adr_ratio or ordinary listing in issuers.json, so it must refuse to guess.
+    ntdoy_rows, ntdoy_gap = valuation.trailing_pe(store, "NTDOY", dt.date(2026, 11, 20))
+    assert ntdoy_rows == {} and ntdoy_gap == "reported_currency_differs_from_quote"

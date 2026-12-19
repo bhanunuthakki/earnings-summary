@@ -7,9 +7,9 @@ percentile lead; a DCF follows with its date and whether it predates the latest 
 Each figure is a ``valuation`` row whose ``detail_json`` names its inputs (series rows and
 facts), so ``[s:<id>]`` cites trace to a price, a consensus estimate or a reported fact. A
 consensus estimate is converted to the quote currency before any multiple; a trailing GAAP
-multiple uses reported net income and shares, which an ADR's quote currency does not match
-(stated, not guessed). ``line`` writes the gated valuation paragraph every readout and
-pre-earnings brief carries.
+multiple converts foreign-currency earnings to a USD quote only when ``issuers.json`` records
+the depositary share ratio or ordinary USD listing (otherwise stated, not guessed). ``line``
+writes the gated valuation paragraph every readout and pre-earnings brief carries.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from importlib import resources
 from statistics import median
 from typing import Any, cast
 
-from kernel import artifacts, calc, dcf, market, thesis
+from kernel import artifacts, calc, dcf, issuers, market, thesis
 from kernel.store import KernelStore
 
 PUBLISHER = "kernel.valuation"
@@ -335,16 +335,31 @@ def trailing_pe(
         (
             f
             for f in calc.series(store, ticker, "fin:weighted_avg_shares_diluted").values()
-            if (f.period_type or "").startswith("Q") and f.value
+            if ((f.period_type or "").startswith("Q") or f.period_type == "FY") and f.value
         ),
-        key=lambda f: f.period_end,
+        key=lambda f: (f.period_end, (f.period_type or "").startswith("Q")),
     )
     price = _latest(store, f"price:{ticker}", day)
     if price is None or not shares:
         return {}, "no_price" if price is None else "no_diluted_shares"
-    reporting = {f.currency or f.unit for f in income.values()}
-    if reporting != {price["currency"] or "USD"}:
-        return {}, "reported_currency_differs_from_quote"  # an ADR: ratio and FX unknown here
+    quote_ccy = str(price["currency"] or "USD")
+    quarterly_income = {k: f for k, f in income.items() if (k[1] or "").startswith("Q")}
+    if not quarterly_income:
+        return {}, "no_positive_ttm_earnings"
+    reporting = {
+        str(f.currency or f.unit) for f in quarterly_income.values() if (f.currency or f.unit)
+    }
+    if len(reporting) != 1:
+        return {}, "reported_currency_differs_from_quote"
+    rep_ccy = next(iter(reporting))
+    ratio = 1.0
+    if rep_ccy != quote_ccy:
+        adr = issuers.adr_ratio(ticker) if quote_ccy == "USD" else None
+        if adr is None:
+            return {}, "reported_currency_differs_from_quote"
+        if market.to_currency(store, 1.0, rep_ccy, quote_ccy, day) is None:
+            return {}, "no_fx_for_earnings"
+        ratio = adr
 
     def eps_at(moment: str) -> tuple[float, list[str]] | None:
         visible = [
@@ -360,7 +375,14 @@ def trailing_pe(
         if window is None or not held:
             return None
         total = sum(float(f.value or 0.0) for f in window)
-        return total / float(held[-1].value or 1.0), [f.cite for f in (*window, held[-1])]
+        per_traded_rep = (total / float(held[-1].value or 1.0)) * ratio
+        converted = market.to_currency(store, per_traded_rep, rep_ccy, quote_ccy, moment)
+        if converted is None:
+            return None
+        cites = [f.cite for f in (*window, held[-1])] + (
+            [f"[s:{converted[1]}]"] if converted[1] is not None else []
+        )
+        return converted[0], cites
 
     start = dt.date(as_of.year - PERCENTILE_YEARS, as_of.month, 1).isoformat()
     history: list[float] = []
@@ -372,6 +394,14 @@ def trailing_pe(
     if now is None or now[0] <= 0:
         return {}, "no_positive_ttm_earnings"
     pe = float(price["value"]) / now[0]
+    formula = (
+        "price / (four quarters of GAAP net income / latest diluted shares)"
+        if rep_ccy == quote_ccy
+        else "price / (four quarters of GAAP net income per traded share, converted to the quote currency)"
+    )
+    extra: dict[str, Any] = (
+        {} if rep_ccy == quote_ccy else {"reporting_currency": rep_ccy, "adr_ratio": ratio}
+    )
     out = {
         "trailing_pe": _save(
             store,
@@ -381,7 +411,8 @@ def trailing_pe(
             pe,
             "x",
             [_cite(price), *now[1]],
-            "price / (four quarters of GAAP net income / latest diluted shares)",
+            formula,
+            **extra,
         ),
     }
     if len(history) >= 24:

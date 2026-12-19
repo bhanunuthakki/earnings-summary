@@ -29,7 +29,7 @@
   {"axis": "geography", "section": "^(?!.*adjusted).*reported sales per geographical area$", "skip": "^total (?:adjusted )?sales$", "basis": "IFRS"}]},
  "ONON": {"exchange": "NYSE", "currency": "CHF", "listing": "ordinary"},
  "RBRK": {"exchange": "NYSE", "q4_feed": "ir.rubrik.com"},
- "TSM": {"exchange": "NYSE", "currency": "TWD", "results_exhibit": "^a20\\d{2}q[1-4]consolidatedreport.*\\.htm$", "transcript_page": "https://investor.tsmc.com/english/quarterly-results"},
+ "TSM": {"exchange": "NYSE", "currency": "TWD", "adr_ratio": "5", "results_exhibit": "^a20\\d{2}q[1-4]consolidatedreport.*\\.htm$", "transcript_page": "https://investor.tsmc.com/english/quarterly-results"},
  "UBER": {"exchange": "NYSE", "q4_feed": "investor.uber.com"},
  "VEEV": {"exchange": "NYSE", "q4_feed": "ir.veeva.com"},
  "WIX": {"exchange": "NASDAQ", "currency": "USD", "results_exhibit": "^(?:first|second|third|fourth)quarter"}
