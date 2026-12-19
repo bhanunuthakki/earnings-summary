@@ -10,7 +10,7 @@ from typing import Any, cast
 import pytest
 import requests
 
-from kernel import acquire, extract, facts, loop, market, passages, valuation
+from kernel import acquire, artifacts, extract, facts, loop, market, passages, valuation
 from kernel.store import KernelStore
 
 
@@ -395,15 +395,14 @@ def test_every_evaluation_name_is_covered_and_dropped_names_shown(
 def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Risk sync, the book_cma.json export, decision drafts, decision-to-trade links,
-    prediction grades and position entries (legacy daily timers) run once per local date. An unreachable tracker, a grade pass in a protected window and a failing
-    duty run again on the next pass; a finished duty waits for the next day."""
-    from kernel import drafts, executions, lifecycle, portfolio, predictions, risk
+    """Risk sync, book_cma.json export, material-fill decisions sync, fit, scale, sections,
+    guards and dcf run once per local date. An unreachable tracker or a failing duty runs
+    again on the next pass; a finished duty waits for the next day."""
+    from kernel import decisions, portfolio, risk
 
     store = KernelStore.create(tmp_path / "k.db")
     store.ensure_issuer("ACME", list_type="portfolio")
     store.commit()
-    made = predictions.add(store, "ACME", "Churn stays low through the year.", due="2026-10-01")
     calls: list[str] = []
     tracker_up = {"up": False}
 
@@ -411,22 +410,11 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
         calls.append(f"risk:{today}")
         return {"status": "ok", "rows": 3, "failed": []}
 
-    def drafted(store: KernelStore, base: str | None, today: dt.date) -> dict[str, Any]:
-        calls.append(f"drafts:{base}")
+    def synced_decisions(store: KernelStore, base: str | None, today: dt.date) -> dict[str, Any]:
+        calls.append(f"decisions:{base}")
         if not tracker_up["up"]:
             return {"status": "tracker_unavailable", "reason": "refused"}
-        return {"status": "ok", "matched": 0, "drafted": 1, "known": 0, "expired": 0}
-
-    def linked(store: KernelStore, base: str | None, today: dt.date) -> dict[str, Any]:
-        calls.append("executions")
-        ok = tracker_up["up"]
-        return {"status": "ok", "followed": 1} if ok else {"status": "tracker_unavailable"}
-
-    def positioned(
-        store: KernelStore, base: str | None, today: dt.date, *, root: Path
-    ) -> dict[str, Any]:
-        calls.append("positions")
-        return {"status": "ok" if tracker_up["up"] else "tracker_unavailable"}
+        return {"status": "ok", "matched": 0, "recorded": 1, "known": 0, "skipped": 0}
 
     def simulated(store: KernelStore, *, on: str) -> dict[str, Any]:
         calls.append(f"cma:{on}")
@@ -438,14 +426,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     monkeypatch.setattr(risk, "sync", synced)
     monkeypatch.setattr(portfolio, "book_cma", simulated)
     monkeypatch.setattr(portfolio, "save_vol", kept)
-    monkeypatch.setattr(drafts, "sync", drafted)
-    monkeypatch.setattr(executions, "sync", linked)
-    monkeypatch.setattr(lifecycle, "sync", positioned)
-    graded: list[str] = []
-
-    def grade(prompt: str) -> str:
-        graded.append(prompt)
-        return "Outcome: met\nChurn stayed low in the next quarter's readout."
+    monkeypatch.setattr(decisions, "sync", synced_decisions)
 
     def daily(at: dt.datetime) -> dict[str, Any]:
         return loop.daily(
@@ -453,16 +434,15 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
             now=lambda: at,
             tracker="http://127.0.0.1:8000",
             risk_source=cast(market.Source, object()),
-            grade_writer=grade,
+            grade_writer=None,
             cma_out=tmp_path / "book_cma.json",
-            root=tmp_path,  # no thesis files: the guard audit finds nothing to flag
+            root=tmp_path,
         )
 
-    early = daily(dt.datetime(2026, 11, 30, 4, 30))  # the morning window: no grade call
-    assert early["risk"]["status"] == "ok" and early["drafts"]["status"] == "tracker_unavailable"
-    assert early["predictions"] == [{"id": made, "status": "open", "reason": "needs an LLM grade"}]
-    assert graded == [] and early["book_cma"] == {"written": "book_cma.json"}
-    assert early["guards"] == {  # held, with no thesis file and no DCF run
+    early = daily(dt.datetime(2026, 11, 30, 4, 30))
+    assert early["risk"]["status"] == "ok" and early["decisions"]["status"] == "tracker_unavailable"
+    assert early["book_cma"] == {"written": "book_cma.json"}
+    assert early["guards"] == {
         "ACME:naked": "no thesis file; no bear case: no DCF run on file; no thesis date on file"
     }
     assert json.loads((tmp_path / "book_cma.json").read_text())["as_of"] == "2026-11-30"
@@ -472,20 +452,25 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
         later["done_earlier"] == ["book_cma", "dcf", "fit", "guards", "risk", "scale", "sections"]
         and "risk" not in later
     )
-    assert later["drafts"]["drafted"] == 1
-    assert later["predictions"] == [{"id": made, "status": "resolved", "outcome": "met"}]
-    assert len(graded) == 1
+    assert later["decisions"]["recorded"] == 1
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
         "done_earlier": [
-            *["book_cma", "dcf", "drafts", "executions", "fit", "guards", "positions"],
-            *["predictions", "risk", "scale", "sections"],
+            "book_cma",
+            "dcf",
+            "decisions",
+            "fit",
+            "guards",
+            "risk",
+            "scale",
+            "sections",
         ]
     }
     assert calls == [
         "risk:2026-11-30",
         "cma:2026-11-30",
         "vol",
-        *["drafts:http://127.0.0.1:8000", "executions", "positions"] * 2,
+        "decisions:http://127.0.0.1:8000",
+        "decisions:http://127.0.0.1:8000",
     ]
 
     def broken(store: KernelStore, source: object, *, today: dt.date) -> dict[str, Any]:
@@ -497,11 +482,8 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
         ["risk", "book_cma", "fit", "scale", "sections", "guards", "dcf"],
-        ["drafts", "executions", "predictions", "positions"],
-        [
-            *["book_cma", "drafts", "executions", "predictions", "positions", "fit"],
-            *["scale", "sections", "guards", "dcf"],
-        ],
+        ["decisions"],
+        ["book_cma", "decisions", "fit", "scale", "sections", "guards", "dcf"],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -536,7 +518,6 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
     )
     assert result["daily"] == {  # no tracker or network
         "done_earlier": [],
-        "predictions": [],
         "fit": {"stored": []},
         "scale": {"marked": [], "already_decided": 0},
         "sections": {},
@@ -544,7 +525,6 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "dcf": {"rebuilt": {}, "needs_review": {}, "current": 0},
     }
     assert loop.done_today(store, dt.date(2026, 11, 30)) == {
-        "predictions",
         "fit",
         "scale",
         "sections",
@@ -638,4 +618,41 @@ def test_a_second_pass_skips_while_one_is_running(tmp_path: Path) -> None:
     skipped = loop.run_once(store, db, since="2026-06-30", writer=None, model=None, sec=False)
     assert skipped["status"] == "skipped" and "still running" in skipped["reason"]
     assert len(store.runs("earnings_loop")) == 2
+    store.close()
+
+
+def test_revision_includes_table_cell_ambiguous_row_labels(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "rev.db")
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.insert_rows("documents", [{"id": 1, "issuer_id": iid, "kind": "sec_earnings_filing"}])
+    cells = [
+        {"label": "Weighted average shares — basic", "value": 65253.0, "scale": 1000.0},
+        {"label": "Weighted average shares — diluted", "value": 65253.0, "scale": 1000.0},
+    ]
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 99,
+                "document_id": 1,
+                "kind": "table",
+                "locator_json": "{}",
+                "text": "shares table",
+                "cells_json": json.dumps(cells),
+            }
+        ],
+    )
+    store.commit()
+    failures = [
+        artifacts.GateFailure(
+            "65,253",
+            "Diluted shares were 65,253 [p:99].",
+            "table_cell_ambiguous",
+        )
+    ]
+    prompt = loop.revision("body", failures, "orig", store=store)
+    assert "table_cell_ambiguous" in prompt
+    assert "Weighted average shares — basic" in prompt
+    assert "Weighted average shares — diluted" in prompt
     store.close()

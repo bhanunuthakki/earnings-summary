@@ -23,7 +23,7 @@ from kernel import artifacts, ask, commitments, extract, loop, passages, thesis,
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@4"
+PROMPT_VERSION = "kernel-prebrief@7"  # 7: dated valuation in evidence, price-implied setup, grounding rules; 6: Guided column
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
@@ -113,7 +113,8 @@ def _section(body: str, title: str) -> str:
 def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(plan.ticker)
     assert issuer_id is not None
-    evidence = ask.bundle(store, plan.ticker, GUIDANCE_TERMS, plan.last_period)
+    priced_day = min(as_of, dt.date.today())
+    evidence = ask.bundle(store, plan.ticker, GUIDANCE_TERMS, plan.last_period, as_of=priced_day)
     evidence.pop("passages")  # the full last-quarter text: only its guidance passages stay
     evidence.pop("question_passages")
     recent = {int(doc["id"]) for doc in store.period_documents(issuer_id, plan.last_period)}
@@ -138,7 +139,15 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
     evidence["owner_open_items"] = [
         {"kind": row["kind"], "body": row["body"], "created_at": row["created_at"]}
         for row in store.journal(issuer_id=issuer_id, status="open")
-        if row["kind"] in {"watch", "question"}
+        if row["kind"] == "question"
+    ] + [
+        {
+            "kind": "decision",
+            "body": str(row["notes"]),
+            "created_at": str(row["decided_on"]),
+        }
+        for row in store.decisions(issuer_id=issuer_id, status="active")[:1]
+        if row["notes"]
     ]
     evidence["open_claims"] = commitments.open_claims(store, plan.ticker, plan.period_end)
     evidence["print"] = asdict(plan) | {"days_until": (_date(plan.expected_print) - as_of).days}
@@ -163,17 +172,23 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         for row in found
         if row["value"] is not None
     ]
-    evidence["call_tone"] = call_tone(store, plan.ticker, issuer_id)
+    evidence["call_tone"] = call_tone(store, plan.ticker, issuer_id, through=plan.last_period)
     evidence["gaps"] = ([] if evidence["consensus"] else [NO_CONSENSUS]) + (
         [] if len(evidence["call_tone"]) >= 2 else [NO_TONE]
     )
     return evidence
 
 
-def call_tone(store: KernelStore, ticker: str, issuer_id: int) -> list[dict[str, Any]]:
+def call_tone(
+    store: KernelStore, ticker: str, issuer_id: int, through: str | None = None
+) -> list[dict[str, Any]]:
     """The same topics' passages from each recent call, newest first, for the tone change."""
     calls = sorted(
-        store.documents(issuer_id=issuer_id, kinds=sorted(extract.TRANSCRIPT_KINDS)),
+        (
+            d
+            for d in store.documents(issuer_id=issuer_id, kinds=sorted(extract.TRANSCRIPT_KINDS))
+            if through is None or not d["period_end"] or str(d["period_end"])[:10] <= through
+        ),
         key=lambda d: str(d["period_end"]),
         reverse=True,
     )[:TONE_CALLS]
@@ -239,7 +254,11 @@ def write(
     evidence = bundle(store, plan, as_of)
     # A daily consensus sync stores a new row (new id and date) for the same number, so the
     # hash sees each estimate's measure, value and currency only.
-    stable = {k: v for k, v in evidence.items() if k not in {"print", "consensus"}} | {
+    stable = {
+        k: v
+        for k, v in evidence.items()
+        if k not in {"print", "consensus", "valuation", "valuation_gaps"}
+    } | {
         "plan": asdict(plan),
         "consensus": [(c["measure"], c["value"], c["currency"]) for c in evidence["consensus"]],
     }
@@ -263,7 +282,7 @@ def write(
     asked = prompt(evidence)
     # code-written, priced on the latest stored day (a run ahead of the season is not priced ahead)
     priced = valuation.section(store, ticker, plan.last_period, min(as_of, dt.date.today()))
-    body = valuation.with_line(writer(asked, ticker), priced)
+    body = loop.assembled(store, ticker, plan.last_period, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -283,8 +302,17 @@ def write(
                 ticker, "saved", artifact_id=result.artifact_id, revisions=attempt, **head
             )
         if attempt == 0:
-            revised = writer(loop.revision(body, list(result.failures), asked), ticker)
-            body = valuation.with_line(revised, priced)
+            revised = writer(
+                loop.revision(
+                    body,
+                    list(result.failures),
+                    asked,
+                    evidence["guidance_passages"],
+                    store=store,
+                ),
+                ticker,
+            )
+            body = loop.assembled(store, ticker, plan.last_period, revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     detail = head | {"ticker": ticker, "input_sha256": key, "gate": gate, "failures": failures}

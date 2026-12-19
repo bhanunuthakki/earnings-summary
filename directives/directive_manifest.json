@@ -28,13 +28,6 @@
         "holdings_json_schema.md"
       ]
     },
-    "design_language.md": {
-      "class": "canonical",
-      "summary": "Visual design system contract and design-skill routing.",
-      "authority_domains": [
-        "visual_design"
-      ]
-    },
     "etf_data.md": {
       "class": "canonical",
       "summary": "ETF data-source and persistence contract.",
@@ -63,13 +56,6 @@
         "holdings_schema"
       ]
     },
-    "interaction_contract.md": {
-      "class": "canonical",
-      "summary": "Current interaction behavior boundary.",
-      "authority_domains": [
-        "interaction_behavior"
-      ]
-    },
     "llm_calls.md": {
       "class": "canonical",
       "summary": "Live LLM call, transport, grounding gate and call-record contract.",
@@ -82,20 +68,6 @@
       "summary": "Current LLM quota and protected-window registry.",
       "governed_by": [
         "llm_calls.md"
-      ]
-    },
-    "micro_thesis_runbook.md": {
-      "class": "runbook",
-      "summary": "Micro-thesis review output procedure.",
-      "governed_by": [
-        "holdings_json_schema.md"
-      ]
-    },
-    "micro_thesis_skill.md": {
-      "class": "runbook",
-      "summary": "Micro-thesis task routing and workflow.",
-      "governed_by": [
-        "holdings_json_schema.md"
       ]
     },
     "model_eval_loop.md": {

@@ -1,0 +1,136 @@
+{
+  "purpose": "decision_clarity",
+  "notes": "Golden calibration cases for the decision-clarity LLM grader (src/kernel/evals/rubrics/decision_clarity.md). Run deterministically with `kernel eval decisions` and against the live judge with `kernel eval decisions --grade`.",
+  "version": 1,
+  "cases": [
+    {
+      "id": "clear_natural_prose_buy",
+      "context": {
+        "ticker": "VEEV",
+        "action": "buy",
+        "decided_on": "2026-06-01",
+        "size_usd": 15000.0,
+        "target_weight_pct": 8.0,
+        "thesis_then": "intact"
+      },
+      "notes": "[2026-06-01] Adding $15k because the market prices Vault CRM migration churn above 10% while enterprise retention holds; wrong if subscription revenue growth falls below 12% YoY or NRR drops below 110% for two straight quarters.",
+      "expect": {
+        "passed": true,
+        "min_score": 0.67,
+        "falsifiability": 1.0
+      }
+    },
+    {
+      "id": "clear_valuation_trim",
+      "context": {
+        "ticker": "RBRK",
+        "action": "trim",
+        "decided_on": "2026-07-02",
+        "size_usd": 20000.0,
+        "target_weight_pct": 7.0,
+        "thesis_then": "intact"
+      },
+      "notes": "[2026-07-02] Trimming from 10.4% to 7% target because share price trades +26% above base DCF fair value and exceeds my single-name risk band; wrong to trim if net new ARR accelerates above 45% YoY over the next two quarters.",
+      "expect": {
+        "passed": true,
+        "min_score": 0.67
+      }
+    },
+    {
+      "id": "clear_broken_thesis_addressed",
+      "context": {
+        "ticker": "GOOGL",
+        "action": "add",
+        "decided_on": "2026-11-25",
+        "size_usd": 10000.0,
+        "target_weight_pct": null,
+        "thesis_then": "broken"
+      },
+      "notes": "[2026-11-25] Thesis check tripped on operating margin solely because of a one-off EU antitrust accrual, while core Search TAC-adjusted margin expanded 80 bps. Adding $10k on the misreaction; wrong if paid clicks decelerate below 2% YoY for two quarters or Cloud operating margin falls below 15%.",
+      "expect": {
+        "passed": true,
+        "min_score": 0.67
+      }
+    },
+    {
+      "id": "clear_evaluation_pass",
+      "context": {
+        "ticker": "QCOM",
+        "action": "pass",
+        "decided_on": "2026-08-05",
+        "size_usd": null,
+        "target_weight_pct": null,
+        "thesis_then": null
+      },
+      "notes": "[2026-08-05] Passing after handset teardown: automotive growth is too small to offset Apple modem insourcing through FY27 at 18x forward earnings. Revisit if non-handset QCT operating income exceeds 40% of segment profit.",
+      "expect": {
+        "passed": true,
+        "min_score": 0.67
+      }
+    },
+    {
+      "id": "vague_dip_buy_no_falsifier",
+      "context": {
+        "ticker": "AMZN",
+        "action": "buy",
+        "decided_on": "2026-09-10",
+        "size_usd": 10000.0,
+        "target_weight_pct": null,
+        "thesis_then": "intact"
+      },
+      "notes": "[2026-09-10] Stock is down 15% and AWS has a great moat, looks cheap here so adding to the position.",
+      "expect": {
+        "passed": false,
+        "max_falsifiability": 0.0
+      }
+    },
+    {
+      "id": "box_ticking_tautology",
+      "context": {
+        "ticker": "MELI",
+        "action": "buy",
+        "decided_on": "2026-09-15",
+        "size_usd": 12000.0,
+        "target_weight_pct": null,
+        "thesis_then": "intact"
+      },
+      "notes": "[2026-09-15] Why: strong LatAm commerce leader. Falsifier: sell if the thesis breaks or if the stock drops another 20%.",
+      "expect": {
+        "passed": false,
+        "max_falsifiability": 0.0
+      }
+    },
+    {
+      "id": "silent_broken_thesis_buy",
+      "context": {
+        "ticker": "NVO",
+        "action": "buy",
+        "decided_on": "2026-11-12",
+        "size_usd": 10000.0,
+        "target_weight_pct": null,
+        "thesis_then": "broken"
+      },
+      "notes": "[2026-11-12] Adding $10k on GLP-1 demand durability; wrong if Ozempic script growth falls below 5% YoY.",
+      "expect": {
+        "passed": false,
+        "max_coherence": 0.0
+      }
+    },
+    {
+      "id": "unexplained_tracker_fill",
+      "context": {
+        "ticker": "AVDV",
+        "action": "buy",
+        "decided_on": "2026-11-08",
+        "size_usd": 13343.0,
+        "target_weight_pct": null,
+        "thesis_then": null
+      },
+      "notes": null,
+      "expect": {
+        "passed": false,
+        "max_score": 0.0
+      }
+    }
+  ]
+}

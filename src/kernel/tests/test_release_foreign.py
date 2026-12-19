@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import facts, issuers, release, segments
+from kernel import calc, extract, facts, issuers, release, segments, tables
 from kernel.store import KernelStore
 from kernel.tables import Cell, Table
 
@@ -685,3 +685,197 @@ def test_issuers_config_for_1548hk_lvmuy_and_ntdoy() -> None:
     assert ntdoy["currency"] == "JPY"
     assert ntdoy["fiscal_year_end"] == "0331"
     assert [p["quarter"] for p in issuers.results_pages("NTDOY")] == ["1", "2", "3", "4"]
+
+
+def test_chf_html_table_scale_currency_and_issuer_fallback() -> None:
+    html = """
+    <html><body>
+    <p>Consolidated Statements of Income (in CHF millions)</p>
+    <table>
+      <tr><th></th><th>Three Months Ended March 31, 2026</th><th>Three Months Ended March 31, 2025</th></tr>
+      <tr><td>Net sales</td><td>831.9</td><td>726.6</td></tr>
+    </table>
+    </body></html>
+    """
+    parsed = tables.parse(html)
+    assert len(parsed) == 1
+    assert parsed[0].currency == "CHF" and parsed[0].scale == 1e6
+    rows = release.facts_from_tables(
+        parsed,
+        [1],
+        ticker="ONON",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-05-12T00:00:00+00:00",
+        fye_month=12,
+    )
+    assert len(rows) == 2 and {r["currency"] for r in rows} == {"CHF"}
+    assert issuers.currency("ONON") == "CHF" and issuers.currency("BIRK") == "EUR"
+
+
+def test_companyfacts_prefers_reporting_currency_over_usd_convenience_and_skips_usn() -> None:
+    payload = {
+        "facts": {
+            "ifrs-full": {
+                "Revenue": {
+                    "units": {
+                        "CHF": [
+                            {
+                                "start": "2023-01-01",
+                                "end": "2023-12-31",
+                                "val": 1792.1e6,
+                                "form": "20-F",
+                                "fp": "FY",
+                                "filed": "2024-03-12",
+                                "accn": "001",
+                            },
+                            {
+                                "start": "2024-01-01",
+                                "end": "2024-12-31",
+                                "val": 2318.3e6,
+                                "form": "20-F",
+                                "fp": "FY",
+                                "filed": "2025-03-04",
+                                "accn": "002",
+                            },
+                        ],
+                        "USD": [
+                            {
+                                "start": "2024-01-01",
+                                "end": "2024-12-31",
+                                "val": 2600.0e6,
+                                "form": "20-F",
+                                "fp": "FY",
+                                "filed": "2025-03-04",
+                                "accn": "002",
+                            },
+                        ],
+                    }
+                },
+                "CashAndCashEquivalents": {
+                    "units": {
+                        "CHF": [
+                            {
+                                "end": "2024-12-31",
+                                "val": 924.3e6,
+                                "form": "20-F",
+                                "fp": "FY",
+                                "filed": "2025-03-04",
+                                "accn": "002",
+                            },
+                        ],
+                        "USD": [
+                            {
+                                "end": "2024-12-31",
+                                "val": 629.3e6,
+                                "form": "20-F",
+                                "fp": "FY",
+                                "filed": "2025-03-04",
+                                "accn": "002",
+                            },
+                        ],
+                        "USN": [
+                            {
+                                "end": "2024-12-31",
+                                "val": 629.3e6,
+                                "form": "20-F",
+                                "fp": "FY",
+                                "filed": "2025-03-04",
+                                "accn": "002",
+                            },
+                        ],
+                    }
+                },
+            }
+        }
+    }
+    rows = extract.companyfacts_rows(
+        payload, issuer_id=1, document_id=1, captured_at="2026-01-01T00:00:00+00:00"
+    )
+    assert all(r["unit"] != "USN" for r in rows)
+    rev_2024 = [
+        r for r in rows if r["metric_key"] == "fin:revenue" and r["period_end"] == "2024-12-31"
+    ]
+    admitted_rev = [r for r in rev_2024 if r["status"] == "admitted"]
+    superseded_rev = [r for r in rev_2024 if r["status"] == "superseded"]
+    assert len(admitted_rev) == 1 and admitted_rev[0]["currency"] == "CHF"
+    assert len(superseded_rev) == 1 and superseded_rev[0]["reason_code"] == "non_reporting_currency"
+    cash_2024 = [
+        r
+        for r in rows
+        if r["metric_key"] == "fin:cash_and_equivalents" and r["status"] == "admitted"
+    ]
+    assert len(cash_2024) == 1 and cash_2024[0]["currency"] == "CHF"
+
+
+def test_cross_currency_agreement_conflict_and_calc_refusal(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "ccy.db")
+    store.begin()
+    iid = store.ensure_issuer("ONON")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "id": 1,
+                "issuer_id": iid,
+                "kind": "sec_companyfacts_snapshot",
+                "source": "sec_xbrl",
+                "filed_at": "2025-08-12",
+            },
+            {
+                "id": 2,
+                "issuer_id": iid,
+                "kind": "sec_earnings_filing",
+                "source": "sec_edgar",
+                "filed_at": "2026-08-12",
+            },
+        ],
+    )
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    base = {
+        "issuer_id": iid,
+        "metric_key": "fin:revenue",
+        "dims_json": "{}",
+        "kind": "reported",
+        "status": "admitted",
+    }
+    store.insert_rows(
+        "facts",
+        [
+            {
+                **base,
+                "period_end": "2025-06-30",
+                "period_type": "Q2",
+                "value": 749.2e6,
+                "unit": "CHF",
+                "currency": "CHF",
+                "document_id": 1,
+            },
+            {
+                **base,
+                "period_end": "2025-06-30",
+                "period_type": "Q2",
+                "value": 749.2e6,
+                "unit": "USD",
+                "currency": "USD",
+                "document_id": 2,
+            },
+            {
+                **base,
+                "period_end": "2026-06-30",
+                "period_type": "Q2",
+                "value": 850.0e6,
+                "unit": "CHF",
+                "currency": "CHF",
+                "document_id": 1,
+            },
+        ],
+    )
+    store.commit()
+    got = facts.get(store, "ONON", ["fin:revenue"])
+    q2_25 = got.one("fin:revenue", "2025-06-30", "Q2")
+    assert q2_25 is not None and q2_25.agreement == "conflict"
+    # Q2 2026 resolved in CHF while Q2 2025 resolved in USD -> calc must refuse cross-currency YoY.
+    yoy = calc.derive(store, "ONON", "revenue_yoy@1", "2026-06-30", "Q2")
+    assert isinstance(yoy, calc.Failure) and yoy.reason == "mixed_or_unknown_currency"
+    store.close()

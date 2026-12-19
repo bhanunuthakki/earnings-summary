@@ -70,6 +70,7 @@ def validate() -> list[str]:
     tooling = _string_set(payload, "tooling_directories", errors)
     exceptions = _string_set(payload, "registered_exception_directories", errors)
     forbidden = _string_set(payload, "forbidden_top_level_directories", errors)
+    forbidden_paths = _string_set(payload, "forbidden_paths", errors)
     registered = required_source | required_state | optional_runtime | tooling | exceptions
 
     overlap = (required_source & optional_runtime) | (required_state & optional_runtime)
@@ -81,6 +82,12 @@ def validate() -> list[str]:
     for relative in sorted(forbidden):
         if (ROOT / relative).exists():
             errors.append(f"forbidden top-level path exists: {relative}")
+    for relative in sorted(forbidden_paths):
+        if (ROOT / relative).exists():
+            errors.append(
+                f"{relative} exists: a checkout holds no database; pass an explicit --db "
+                "(a scratch copy under .tmp/, or `kernel restore --db .tmp/<name>.db`)"
+            )
 
     unregistered = _tracked_roots(errors) - registered
     if unregistered:

@@ -413,6 +413,11 @@ def stored_verdicts(
         for row in rows
         if str(row["line_key"]).startswith(CASE) and UNPORTED_NOTE in str(row["reason"])
     }
+    rule_statuses = [v for k, v in verdicts.items() if thesis is not None and k in thesis.rules]
+    if rule_statuses and all(s == "cannot_judge" for s in rule_statuses):
+        for key in [k for k in verdicts if k == CASE or k.startswith(CASE + EX_ITEMS_BASIS)]:
+            verdicts.pop(key, None)
+            unported.discard(key)
     return verdicts, unported
 
 

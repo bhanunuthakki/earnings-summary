@@ -8,7 +8,7 @@ Git ignore rules prevent ordinary inclusion; they do not control access to files
 
 ## Backups and AI providers
 
-The weekly workspace backup includes private notes, research files, repository history, and consistent database snapshots. That shared archive is compressed, not encrypted by the application. The owner accepts Google Drive as a trusted private-data boundary. Separate encrypted database backups do not encrypt the full workspace archive. Do not change exclusions or delete old copies without preserving recovery coverage.
+The daily backup (`counterread_backup`) keeps a consistent copy of the kernel database and its blobs, the thesis files and the tax profile on the host. Its off-host copy is encrypted before upload to the owner's Google Drive. The kernel writes no workspace archive: the legacy job that mirrored the working tree to Google Drive without encryption was removed with the legacy code on 2026-12-01. An archive it wrote before then is not encrypted and can hold private notes and research files. The owner accepts Google Drive as a trusted private-data boundary. Do not delete old copies without preserving recovery coverage.
 
 Hosted AI features receive the portfolio and research context required for their purposes. This can include holdings, weights, account/tax context, and owner notes. Provider accounts and retention settings are therefore part of the privacy boundary. Log redaction does not remove this intentional research context from model requests.
 

@@ -1,5 +1,5 @@
-"""Owner fact overrides, local IR files, anchored report comments, the Form 4 ten-percent
-owner and the protected window on ``dcf assume``. Synthetic data only."""
+"""Owner fact overrides, local IR files, the Form 4 ten-percent owner and the protected window
+on ``dcf assume``. Synthetic data only."""
 
 from __future__ import annotations
 
@@ -20,7 +20,7 @@ from urllib.parse import urlencode
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, extract, facts, insiders, journal, loop, reader
+from kernel import acquire, extract, facts, insiders, loop, reader
 from kernel.store import KernelStore
 
 FACT: dict[str, Any] = {
@@ -146,7 +146,7 @@ def _resolved(db: Path) -> facts.ResolvedFact:
 
 
 def test_the_resolver_honours_an_owner_pick_and_reject(db: Path) -> None:
-    assert _resolved(db).fact_id == 1 and _resolved(db).policy_version == "resolve-v2"
+    assert _resolved(db).fact_id == 1 and _resolved(db).policy_version == "resolve-v2.1"
     store = KernelStore.open(db)
     with pytest.raises(ValueError, match="reason"):
         facts.override(store, 2, "pick", "  ")
@@ -375,79 +375,3 @@ def test_the_company_page_uploads_an_issuer_document(db: Path, tmp_path: Path) -
         assert _upload(base, "deck.html", DECK, "not_a_kind", "2026-09-30")[0] == 400
         assert _upload(base, "deck.html", DECK, "ir_presentation", "Q3")[0] == 400
         assert _upload(base, "deck.html", b"", "ir_presentation", "2026-09-30")[0] == 400
-
-
-# --- 7. anchored report comments -------------------------------------------------------------
-
-
-def test_attach_finds_the_quote_by_context_then_the_section() -> None:
-    lines = reader.plain_lines("## A\nThe rate rose.\n## B\nThe rate rose.\n")
-    at = journal.anchor(quote="rate rose", before="B The", section="B")
-    assert journal.attach(lines, at) == (3, "quote")  # the second occurrence, by context
-    assert journal.attach(lines, journal.anchor(quote="gone", section="b")) == (2, "section")
-    assert journal.attach(lines, journal.anchor(quote="gone", section="C")) == (None, "unplaced")
-    cites = reader.plain_lines("Revenue **rose** [f:12].")
-    assert journal.attach(cites, journal.anchor(quote="rose f12")) == (0, "quote")
-
-
-def test_comments_re_attach_after_the_readout_is_re_rendered(db: Path, tmp_path: Path) -> None:
-    with _serve(db, tmp_path) as base:
-        page = _call(base + "/c/ACME")[1]
-        assert "data-anchor-artifact='1'" in page and "anchor-add" in page
-        note = {
-            "artifact_id": "1",
-            "quote": "despite hiring",
-            "before": "Margins held at 31%",
-            "after": ".",
-            "section": "What changed",
-            "body": "Is hiring slowing?",
-            "next": "/r/1",
-        }
-        status, _, where = _call(base + "/comment", urlencode(note).encode())
-        assert (status, where) == (303, "/r/1")
-        lost = note | {"quote": "Capex guidance doubled", "section": "Risks", "body": "Watch capex"}
-        assert _call(base + "/comment", urlencode(lost).encode())[0] == 303
-        assert _call(base + "/comment", urlencode(note | {"artifact_id": "9"}).encode())[0] == 400
-        shown = _call(base + "/r/1")[1]
-        hiring = shown.index("despite hiring")
-        assert shown.index("Is hiring slowing?") > hiring > shown.index("What changed")
-        store = KernelStore.open(db)
-        (row,) = [r for r in store.journal(issuer_id=1) if r["body"] == "Is hiring slowing?"]
-        assert row["kind"] == "question"
-        anchor = json.loads(row["detail_json"])["anchor"]
-        assert anchor == {
-            "kind": "text",
-            "quote": "despite hiring",
-            "before": "Margins held at 31%",
-            "after": ".",
-            "section": "What changed",
-            "artifact_id": 1,
-            "artifact_kind": "post_earnings_readout",
-        }
-        new = BODY.replace(
-            "Margins held at **31%** despite hiring.", "Margins held despite hiring."
-        )
-        new = new.replace("Capex guidance doubled.", "Capex guidance rose.")
-        store.begin()
-        store.insert_rows(
-            "artifacts",
-            [
-                {
-                    "id": 2,
-                    "issuer_id": 1,
-                    "kind": "post_earnings_readout",
-                    "period_end": "2026-12-31",
-                    "body_md": new,
-                    "citations_json": "{}",
-                    "input_sha256": "y",
-                    "verification": "gate-v4",
-                    "created_at": "2027-02-01T00:00:00+00:00",
-                }
-            ],
-        )
-        store.commit()
-        store.close()
-        again = _call(base + "/r/2")[1]
-        assert again.index("Is hiring slowing?") > again.index("despite hiring")  # by quote
-        risks = again.index("Risks</h")
-        assert again.index("Watch capex") > risks and "re-attached to its section" in again

@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import journal, reader
+from kernel import reader
 from kernel.store import KernelStore
 
 BODY = "## Quarter\n\n- Revenue was **$1.2 billion** [f:1][p:1] and the case is broken [t:case].\n"
@@ -136,6 +136,35 @@ def test_markdown_links_cites_and_escapes() -> None:
     assert "&lt;tag&gt;" in html and "<tag>" not in html
 
 
+def test_a_link_is_made_only_to_a_reader_path_a_page_anchor_or_a_web_address() -> None:
+    anchor = reader._anchor  # pyright: ignore[reportPrivateUsage]
+    assert anchor("/c/ACME", "Acme") == "<a href='/c/ACME'>Acme</a>"
+    assert anchor("#t-case", "t", "class='k-fn'") == "<a class='k-fn' href='#t-case'>t</a>"
+    assert anchor("https://x.example/a?b='c'", "x") == (
+        "<a href='https://x.example/a?b=&#x27;c&#x27;'>x</a>"
+    )
+    for refused in (
+        None,
+        "",
+        "javascript:alert(1)",
+        " javascript:alert(1)",
+        "JaVaScRiPt:alert(1)",
+        "data:text/html,x",
+        "//evil.example",
+        "/\\evil.example",
+        "/\t/evil.example",
+        "https://x.example/\nSet-Cookie: a=b",
+        "file:name#sha256=ab",
+        "c/ACME",
+    ):
+        assert anchor(refused, "label") == "label", refused
+    source = reader._source_link  # pyright: ignore[reportPrivateUsage]
+    assert source("http://x.example/r") == (
+        "<a rel='noreferrer' href='http://x.example/r'>http://x.example/r</a>"
+    )
+    assert "<a" not in source("file:release.pdf#sha256=ab")
+
+
 def test_pages_render(base: str) -> None:
     status, _, today = _get(base + "/")
     assert status == 200 and "/c/ACME" in today and "broken" in today
@@ -173,15 +202,12 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def test_journal_writes_are_same_origin(base: str, db: Path) -> None:
-    assert _post(base + "/j", b"body=Hello&kind=question&ticker=ACME&next=/c/ACME", base) == 303
-    assert _post(base + "/j", b"body=Evil&kind=question", "https://evil.example") == 403
-    assert _post(base + "/j", b"body=x&kind=bogus", base) == 400
+def test_list_writes_are_same_origin(base: str, db: Path) -> None:
+    assert _post(base + "/l/add", b"list=watchlist&ticker=ACME&next=/", base) == 303
+    assert _post(base + "/l/add", b"list=watchlist&ticker=EVIL", "https://evil.example") == 403
+    assert _get(base + "/j")[0] == 404
     store = KernelStore.open(db)
-    rows = store.journal()
-    assert [r["body"] for r in rows] == ["Hello"]
-    assert _post(f"{base}/j/{rows[0]['id']}", b"action=archive", base) == 303
-    assert store.journal()[0]["status"] == "archived"
+    assert [r["ticker"] for r in store.owner_list("watchlist")] == ["ACME"]
     store.close()
 
 
@@ -247,18 +273,10 @@ def test_coming_prints_show_a_refused_brief_and_decisions_show_their_call(db: Pa
     store.commit()
     html = reader.today(store, "2026-09-30", Path("."))
     assert "refused" in html and "uncited_figure" in html
-    journal.add(
-        store,
-        body="auto-reconciled",
-        kind="decision",
-        ticker="ACME",
-        detail={"recommendation_kind": "add", "conviction": "high", "outcome_label": "correct"},
-    )
-    assert "add · conviction high · outcome correct" in reader.today(store, "2026-09-30", Path("."))
     store.close()
 
 
-def test_k7_pages_journal_edits_and_the_dcf_editor(base: str, db: Path) -> None:
+def test_k7_pages_and_the_dcf_editor(base: str, db: Path) -> None:
     from kernel import dcf
     from kernel.tests.dcf_synthetic import FCFF
 
@@ -274,7 +292,7 @@ def test_k7_pages_journal_edits_and_the_dcf_editor(base: str, db: Path) -> None:
     store = KernelStore.open(db)
     assert len(store.series_keys("ACME", "valuation")) == 0  # the GET computed and wrote nothing
     store.close()
-    assert _get(base + "/p")[0] == 200 and _get(base + "/j")[0] == 200
+    assert _get(base + "/p")[0] == 200 and _get(base + "/j")[0] == 404
     preview = urllib.request.Request(
         f"{base}/dcf/ACME", data=b"action=preview&in:exit_multiple=99", method="POST"
     )
@@ -285,11 +303,6 @@ def test_k7_pages_journal_edits_and_the_dcf_editor(base: str, db: Path) -> None:
     store = KernelStore.open(db)
     latest = dcf.latest(store, "ACME")
     assert latest is not None and latest["id"] != run["id"]
-    assert _post(base + "/j", b"body=Old&kind=question&ticker=ACME", base) == 303
-    entry = store.journal()[0]["id"]
-    assert _post(f"{base}/j/{entry}", b"action=reclassify&value=watch", base) == 303
-    assert _post(f"{base}/j/{entry}", b"action=supersede&value=New", base) == 303
-    assert {r["body"]: r["status"] for r in store.journal()} == {"Old": "superseded", "New": "open"}
     store.close()
 
 

@@ -19,6 +19,7 @@ from kernel import (
     extract,
     loop,
     market,
+    modeleval,
     portfolio,
     reader,
     research,
@@ -480,13 +481,401 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     assert "## What is in the price" in seen_prompts[0]
     saved = store.artifact_by_id(memo.artifact_id)
     assert saved is not None
-    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@2"
+    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@4"
     assert "## Valuation" in str(saved["body_md"])
 
     # Prose-computed valuation spread (not a stored [s:] value) is refused by the gate.
     bad, _ = artifacts.check(store, f"The forward multiple is 7.5x above peers {pe['cite']}.")
     assert [f.reason for f in bad] == ["figure_not_in_cited_source"]
 
-    # Readout evidence intentionally omits [s:] valuation rows (appended post-generation).
-    readout_bundle = loop.evidence(store, "ACME", "2025-12-31")
-    assert "valuation" not in readout_bundle
+    # Readout evidence carries [s:] valuation rows for price-implied inference, while its
+    # stable hash ignores valuation ticks so daily prices never trigger duplicate runs.
+    readout_bundle = loop.evidence(store, "ACME", "2025-12-31", as_of=day)
+    assert {"price", "eps", "forward_pe", "dcf", "dcf_gap"} <= set(readout_bundle["valuation"])
+    stable_before = {
+        k: v for k, v in readout_bundle.items() if k not in {"valuation", "valuation_gaps"}
+    }
+    store.add_series([series_row("price:ACME", 130.0, "2026-11-21", "price")])
+    later = loop.evidence(store, "ACME", "2025-12-31", as_of=dt.date(2026, 11, 21))
+    assert later["valuation"]["price"]["value"] == 130.0
+    stable_after = {k: v for k, v in later.items() if k not in {"valuation", "valuation_gaps"}}
+    assert stable_after == stable_before
+
+    # research.evidence widens to 5Y/8Q and includes newest 2 calls' Q&A turns in id order.
+    assert (research.YEARS, research.QUARTERS) == (5, 8)
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 97, "issuer_id": 1, "kind": "ir_transcript", "period_end": "2025-06-30"},
+            {"id": 99, "issuer_id": 1, "kind": "ir_transcript", "period_end": "2025-12-31"},
+            {"id": 98, "issuer_id": 1, "kind": "ir_transcript", "period_end": "2025-09-30"},
+        ],
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 970,
+                "document_id": 97,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CEO",
+                "text": "Older call that should be excluded.",
+            },
+            {
+                "id": 992,
+                "document_id": 99,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CFO",
+                "text": "Margins expanded on mix.",
+            },
+            {
+                "id": 990,
+                "document_id": 99,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CFO",
+                "text": "Retention held above target across hospital cohorts.",
+            },
+            {
+                "id": 980,
+                "document_id": 98,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CEO",
+                "text": "Pipeline conversion stayed steady.",
+            },
+        ],
+    )
+    store.commit()
+    with_qa = research.evidence(store, "ACME", day)
+    assert [row["cite"] for row in with_qa["call_qa"]] == ["[p:990]", "[p:992]", "[p:980]"]
+    assert [row["period_end"] for row in with_qa["call_qa"]] == [
+        "2025-12-31",
+        "2025-12-31",
+        "2025-09-30",
+    ]
+
+
+def _past_quarter(store: KernelStore, filed_at: str | None) -> None:
+    """ACME's June quarter with its release, a later September call, and prices and consensus
+    of both times."""
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar",
+             "period_end": "2026-06-30", "filed_at": filed_at},
+            {"id": 2, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar",
+             "period_end": "2026-06-30", "filed_at": filed_at and "2026-08-14T20:05:00+00:00"},
+            {"id": 3, "issuer_id": 1, "kind": "ir_transcript", "source": "ir_doc",
+             "period_end": "2026-09-30", "filed_at": None},
+        ],
+    )  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [
+            {"id": i, "document_id": i, "kind": "release_page", "locator_json": "{}",
+             "text": "ACME had a good quarter."}
+            for i in (1, 3)
+        ],
+    )  # fmt: skip
+    store.commit()
+    for day, price, eps in (("2026-07-31", 100.0, 5.0), ("2026-11-20", 180.0, 6.0)):
+        estimate = series_row("consensus:ACME:eps:2027-12-31", eps, day)
+        store.add_series(
+            [series_row("price:ACME", price, day, "price"), estimate | {"period_end": "2027-12-31"}]
+        )
+
+
+def _written(store: KernelStore, period_end: str) -> tuple[dict[str, Any], str, str]:
+    """The evidence the writer got, the saved body and the saved input hash."""
+    asked: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        asked.append(prompt)
+        return "## Quarter in one line\nThe company calls the quarter good [p:1]."
+
+    done = loop.write_readout(store, "ACME", period_end, writer, model="fake")
+    assert done.status == "saved" and done.artifact_id is not None, done.failures
+    row = store.artifact_by_id(done.artifact_id)
+    assert row is not None
+    evidence = asked[0].split("<evidence>\n")[1].split("\n</evidence>")[0]
+    return json.loads(evidence), str(row["body_md"]), str(row["input_sha256"])
+
+
+def test_a_past_quarters_readout_is_priced_the_day_after_its_print(store: KernelStore) -> None:
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    bundle, body, key = _written(store, "2026-06-30")
+    assert bundle["valuation"]["price"]["value"] == 100.0
+    assert bundle["valuation"]["eps"]["value"] == 5.0
+    assert "Valuation as of 2026-07-31" in body and "trades at 100.00" in body
+    assert "180.00" not in body
+    # Valuation stays out of the input hash: the same evidence priced today has the same key.
+    today = loop.evidence(store, "ACME", "2026-06-30")
+    assert today["valuation"]["price"]["value"] == 180.0
+    stable = {k: v for k, v in today.items() if k not in {"valuation", "valuation_gaps"}}
+    assert key == artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
+
+    issuer_id = store.issuer_id("ACME")
+    assert issuer_id is not None
+    latest = loop.priced_on(store, issuer_id, "2026-09-30", dt.date(2026, 12, 14))
+    assert latest == dt.date(2026, 12, 14)  # the latest quarter keeps today's price
+
+
+def test_a_past_quarter_with_no_print_date_is_not_priced(store: KernelStore) -> None:
+    _past_quarter(store, None)
+    bundle, body, _ = _written(store, "2026-06-30")
+    assert "valuation" not in bundle and "print date" in bundle["valuation_gaps"][0]
+    section = body.split(valuation.HEADING)[1]
+    assert "print date of this past quarter is not on file" in section
+    assert "100.00" not in body and "180.00" not in body
+
+
+def test_preliminary_results_are_not_the_print(store: KernelStore) -> None:
+    """A company files preliminary results on July 30 and the full release on August 14. The
+    kernel reads figures only from the full release, so the readout is priced on August 15."""
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    day = dt.date(2026, 12, 14)
+    assert loop.priced_on(store, 1, "2026-06-30", day) == dt.date(2026, 7, 31)  # no figures yet
+    store.begin()
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    store.insert_rows(
+        "facts",
+        [
+            {"issuer_id": 1, "metric_key": "fin:revenue", "period_end": "2026-06-30",
+             "period_type": "Q2", "value": 50e6, "unit": "USD", "kind": "reported",
+             "document_id": 2, "status": "admitted"}
+        ],
+    )  # fmt: skip
+    store.commit()
+    assert loop.priced_on(store, 1, "2026-06-30", day) == dt.date(2026, 8, 15)
+
+
+def test_an_eval_replay_prices_a_readout_as_its_writer_did(store: KernelStore) -> None:
+    _past_quarter(store, "2026-07-30T20:05:00+00:00")
+    store.conn.execute("UPDATE documents SET fetched_at = '2026-10-30T00:00:00+00:00' WHERE id = 3")
+    store.commit()
+
+    def price(made: dt.date) -> float:
+        task = modeleval.case_prompt(store, "readout", "ACME", "2026-06-30", made)
+        assert task is not None
+        bundle = json.loads(task[0].split("<evidence>\n")[1].split("\n</evidence>")[0])
+        return float(bundle["valuation"]["price"]["value"])
+
+    assert price(dt.date(2026, 12, 14)) == 100.0  # a past quarter when it was written
+    store.add_series([series_row("price:ACME", 120.0, "2026-09-10", "price")])
+    assert price(dt.date(2026, 9, 11)) == 120.0  # still the latest quarter when it was written
+
+
+def test_negative_fcf_yield_keeps_minus_sign_and_passes_gate(store: KernelStore) -> None:
+    store.begin()
+    store.insert_rows("documents", [{"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing"}])
+    store.ensure_metrics(
+        [
+            {"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"},
+            {"key": "fin:capital_expenditure", "family": "financial", "label": "capex"},
+        ]
+    )
+    for end, kind in (
+        ("2025-12-31", "Q4"),
+        ("2026-03-31", "Q1"),
+        ("2026-06-30", "Q2"),
+        ("2026-09-30", "Q3"),
+    ):
+        for metric, val in (
+            ("fin:net_cash_from_operating", -50e6),
+            ("fin:capital_expenditure", -15e6),
+        ):
+            store.insert_one(
+                "facts",
+                {
+                    "issuer_id": 1,
+                    "metric_key": metric,
+                    "period_end": end,
+                    "period_type": kind,
+                    "dims_json": "{}",
+                    "value": val,
+                    "unit": "USD",
+                    "currency": "USD",
+                    "kind": "reported",
+                    "document_id": 1,
+                    "status": "admitted",
+                },
+            )
+    store.add_series(
+        [
+            {**series_row("price:ACME", 50.0, "2026-11-19", "price"), "unit": "USD"},
+            {**series_row("market_cap:ACME", 5_000e6, "2026-11-19", "price"), "unit": "USD"},
+        ]
+    )
+    store.commit()
+    rendered = valuation.line(store, "ACME", dt.date(2026, 11, 20))
+    assert "trailing four quarters is -5.2%" in rendered
+    assert artifacts.check(store, rendered, require_case=False)[0] == []
+
+
+def test_valuation_exposes_dcf_scenarios_reverse_levers_and_cited_metadata(
+    store: KernelStore,
+) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    store.begin()
+    for end, kind in (
+        ("2025-12-31", "Q4"),
+        ("2026-03-31", "Q1"),
+        ("2026-06-30", "Q2"),
+        ("2026-09-30", "Q3"),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": 1,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": kind,
+                "dims_json": "{}",
+                "value": 3_000e6,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "document_id": 1,
+                "status": "admitted",
+            },
+        )
+    store.add_series(
+        [
+            {**series_row("market_cap:ACME", 30_000e6, "2026-11-19", "price"), "unit": "USD"},
+            {
+                **series_row("consensus:ACME:eps:2027-12-31", 4.0, "2026-11-19", "consensus"),
+                "period_end": "2027-12-31",
+            },
+        ]
+    )
+    store.commit()
+    dcf.new(store, "ACME", on="2026-11-20")
+    v = valuation.compute(store, "ACME", dt.date(2026, 11, 20))
+    assert {"price_to_sales", "dcf_bull", "dcf_bear"} <= set(v.rows)
+    assert "dcf_base_revenue_cagr_5y" in v.rows and "dcf_implied_revenue_cagr_5y" in v.rows
+    eps_cited = valuation.cited(v.rows["eps"])
+    assert eps_cited["period_end"] == "2027-12-31" and eps_cited["currency"] == "USD"
+    imp_cited = valuation.cited(v.rows["dcf_implied_revenue_cagr_5y"])
+    assert imp_cited["label"] == "Implied 5-year revenue CAGR"
+    bull_val = float(v.rows["dcf_bull"]["value"])
+    imp_pct = float(v.rows["dcf_implied_revenue_cagr_5y"]["value"]) * 100.0
+    prose = (
+        f"The bull case values the share at ${bull_val:.2f} {v.cite('dcf_bull')}, "
+        f"while the share price implies {imp_pct:.1f}% five-year revenue growth "
+        f"{v.cite('dcf_implied_revenue_cagr_5y')} and {float(v.rows['price_to_sales']['value']):.1f}x "
+        f"trailing sales {v.cite('price_to_sales')}."
+    )
+    assert artifacts.check(store, prose, require_case=False)[0] == []
+
+
+def test_adr_trailing_pe_uses_adr_ratio_fx_and_fy_diluted_shares(store: KernelStore) -> None:
+    store.begin()
+    store.insert_rows(
+        "issuers",
+        [
+            {"id": 2, "ticker": "TSM", "list_type": "portfolio"},
+            {"id": 3, "ticker": "NTDOY", "list_type": "portfolio"},
+        ],
+    )
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 2, "issuer_id": 2, "kind": "sec_earnings_filing", "source": "sec_edgar"},
+            {"id": 3, "issuer_id": 3, "kind": "ir_press_release", "source": "ir_doc"},
+        ],
+    )
+    store.ensure_metrics(
+        [
+            {"key": "fin:net_income", "family": "financial", "label": "net income"},
+            {
+                "key": "fin:weighted_avg_shares_diluted",
+                "family": "financial",
+                "label": "diluted shares",
+            },
+        ]
+    )
+    quarters = (
+        ("2025-09-30", "Q3"),
+        ("2025-12-31", "Q4"),
+        ("2026-03-31", "Q1"),
+        ("2026-06-30", "Q2"),
+    )
+    for issuer_id, doc_id, ccy, q_income, fy_shares in (
+        (2, 2, "TWD", 500_000e6, 25_000e6),  # TTM = 2T TWD, 80 TWD/ord, 400 TWD/ADS * 0.03 = $12
+        (3, 3, "JPY", 100_000e6, 1_160e6),
+    ):
+        for end, kind in quarters:
+            store.insert_one(
+                "facts",
+                {
+                    "issuer_id": issuer_id,
+                    "metric_key": "fin:net_income",
+                    "period_end": end,
+                    "period_type": kind,
+                    "dims_json": "{}",
+                    "value": q_income,
+                    "unit": ccy,
+                    "currency": ccy,
+                    "kind": "reported",
+                    "document_id": doc_id,
+                    "status": "admitted",
+                },
+            )
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": issuer_id,
+                "metric_key": "fin:weighted_avg_shares_diluted",
+                "period_end": "2025-12-31",
+                "period_type": "FY",
+                "dims_json": "{}",
+                "value": fy_shares,
+                "unit": "shares",
+                "currency": None,
+                "kind": "reported",
+                "document_id": doc_id,
+                "status": "admitted",
+            },
+        )
+    (fx_twd,) = store.add_series(
+        [
+            {
+                "series_key": "fx:TWDUSD",
+                "ticker": "FX",
+                "kind": "fx",
+                "observed_on": "2026-11-19",
+                "value": 0.03,
+                "unit": "USD per unit",
+                "currency": "TWD",
+                "publisher": "test",
+                "detail_json": None,
+                "captured_at": "2026-11-19T00:00:00+00:00",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.add_series(
+        [
+            {**series_row("price:TSM", 240.0, "2026-11-19", "price"), "unit": "USD"},
+            {**series_row("price:NTDOY", 15.0, "2026-11-19", "price"), "unit": "USD"},
+        ]
+    )
+    store.commit()
+
+    rows, gap = valuation.trailing_pe(store, "TSM", dt.date(2026, 11, 20))
+    assert "trailing_pe" in rows and gap == "short_multiple_history"
+    assert float(rows["trailing_pe"]["value"]) == pytest.approx(20.0)
+    detail = json.loads(rows["trailing_pe"]["detail_json"])
+    assert f"[s:{fx_twd}]" in detail["inputs"]
+    assert detail["reporting_currency"] == "TWD" and detail["adr_ratio"] == 5.0
+    rendered = valuation.line(store, "TSM", dt.date(2026, 11, 20))
+    assert "trailing P/E is 20.0x" in rendered
+    assert artifacts.check(store, rendered, require_case=False)[0] == []
+
+    # NTDOY has no adr_ratio or ordinary listing in issuers.json, so it must refuse to guess.
+    ntdoy_rows, ntdoy_gap = valuation.trailing_pe(store, "NTDOY", dt.date(2026, 11, 20))
+    assert ntdoy_rows == {} and ntdoy_gap == "reported_currency_differs_from_quote"

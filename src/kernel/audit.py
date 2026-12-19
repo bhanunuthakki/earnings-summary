@@ -4,33 +4,22 @@ Audits two loops from stored kernel data without raw USD amounts or account name
 1. Realized book drawdowns, volatility, and sleeve/holding drawdown attribution from
    dated ``BOOK`` weight snapshots vs. prior modeled stress, tail, and crisis envelopes.
 2. Sizing/rotation call follow-through and ex-post relative hit rate by joining
-   ``journal`` (``intent`` / ``decision``), ``predictions``, dated ``BOOK`` weights, and
-   dividend-adjusted closes.
+   ``decisions``, dated ``BOOK`` weights, and dividend-adjusted closes.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import itertools
-import json
 import math
-import re
 from collections.abc import Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any
 
 import numpy as np
 
-from kernel import portfolio, predictions, risk
+from kernel import portfolio, risk
 from kernel.store import KernelStore
-
-_ADD_RE = re.compile(r"\b(add|buy|initiat|increas|top up|size up)\w*\b", re.I)
-_TRIM_RE = re.compile(r"\b(trim|sell|exit|reduc|cut|pare)\w*\b", re.I)
-
-
-def _detail(raw: str | None) -> dict[str, Any]:
-    loaded: object = json.loads(raw or "{}")
-    return cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
 
 
 def weight_snapshots(store: KernelStore, on: str) -> list[tuple[str, dict[str, float]]]:
@@ -64,7 +53,7 @@ def _price_on_or_before(series: Sequence[tuple[str, float]], day: str) -> tuple[
     return found
 
 
-def _rel_return(
+def rel_return(
     stock: Sequence[tuple[str, float]],
     spy: Sequence[tuple[str, float]],
     start: str,
@@ -77,6 +66,9 @@ def _rel_return(
     r_stock = (s1[1] / s0[1] - 1.0) * 100
     r_spy = (b1[1] / b0[1] - 1.0) * 100
     return round(r_stock - r_spy, 2)
+
+
+_rel_return = rel_return
 
 
 def _realized_vs_modeled(
@@ -269,19 +261,18 @@ def _sizing_calls(
 
     calls: list[dict[str, Any]] = []
     logged_windows: list[tuple[str, str]] = []
-    for row in reversed(store.journal()):
+    for row in reversed(store.decisions(statuses=("active", "needs_why"))):
         ticker = str(row["ticker"] or "").upper()
         if not ticker:
             continue
-        kind = str(row["kind"])
-        det = _detail(row["detail_json"])
-        day = str(row["created_at"])[:10]
+        action = str(row["action"])
+        day = str(row["decided_on"])[:10]
         if day > on:
             continue
-        direction: str | None = None
-        target_pct: float | None = None
-        if kind == "intent" and det.get("intent_kind") == "target_weight_pct":
-            target_pct = float(det["intent_value"])
+        target_pct: float | None = (
+            float(row["target_weight_pct"]) if row["target_weight_pct"] is not None else None
+        )
+        if action == "size" and target_pct is not None:
             w0 = _weight_at(snaps, ticker, day)
             if w0 is not None:
                 direction = (
@@ -293,16 +284,12 @@ def _sizing_calls(
                 )
             else:
                 direction = "add" if target_pct > 0 else "trim"
-        elif kind == "decision":
-            act = str(det.get("action") or row["body"] or "")
-            if _ADD_RE.search(act):
-                direction = "add"
-            elif _TRIM_RE.search(act):
-                direction = "trim"
-            else:
-                direction = "hold"
+        elif action in {"buy", "add"}:
+            direction = "add"
+        elif action in {"trim", "sell"}:
+            direction = "trim"
         else:
-            continue
+            direction = "hold"
 
         logged_windows.append((ticker, day))
         w_before = _weight_at(snaps, ticker, day)
@@ -323,9 +310,9 @@ def _sizing_calls(
             followed = delta_pp >= 0.5 if direction == "add" else delta_pp <= -0.5
 
         d0 = dt.date.fromisoformat(day)
-        r30 = _rel_return(px(ticker), spy, day, min(on, (d0 + dt.timedelta(days=30)).isoformat()))
-        r90 = _rel_return(px(ticker), spy, day, min(on, (d0 + dt.timedelta(days=90)).isoformat()))
-        r_now = _rel_return(px(ticker), spy, day, on)
+        r30 = rel_return(px(ticker), spy, day, min(on, (d0 + dt.timedelta(days=30)).isoformat()))
+        r90 = rel_return(px(ticker), spy, day, min(on, (d0 + dt.timedelta(days=90)).isoformat()))
+        r_now = rel_return(px(ticker), spy, day, on)
 
         def hit(rel: float | None, side: str = direction) -> bool | None:
             if rel is None or side not in ("add", "trim"):
@@ -339,9 +326,9 @@ def _sizing_calls(
         )
         calls.append(
             {
-                "journal_id": int(row["id"]),
+                "decision_id": int(row["id"]),
                 "date": day,
-                "kind": kind,
+                "action": action,
                 "ticker": ticker,
                 "direction": direction,
                 "status": str(row["status"]),
@@ -412,48 +399,6 @@ def _sizing_calls(
     }
 
 
-def _prediction_calibration(store: KernelStore, on: str) -> dict[str, Any]:
-    rows = [r for r in store.journal() if r["kind"] == predictions.KIND]
-    counts = {
-        "total": len(rows),
-        "open": 0,
-        "overdue": 0,
-        "confirmed": 0,
-        "refuted": 0,
-        "inconclusive": 0,
-    }
-    by_source: dict[str, dict[str, int]] = {}
-    for r in rows:
-        det = _detail(r["detail_json"])
-        raw_src = det.get("source")
-        src_kind = cast(dict[str, Any], raw_src).get("kind") if isinstance(raw_src, dict) else None
-        src = str(src_kind or r["author"] or "unknown")
-        bucket = by_source.setdefault(src, {"total": 0, "confirmed": 0, "refuted": 0, "open": 0})
-        bucket["total"] += 1
-        outcome = str(det.get("outcome") or "").lower()
-        if r["status"] == "open":
-            counts["open"] += 1
-            bucket["open"] += 1
-            if str(det.get("due") or "9999") <= on:
-                counts["overdue"] += 1
-        elif outcome in ("confirmed", "refuted", "inconclusive"):
-            counts[outcome] += 1
-            if outcome in bucket:
-                bucket[outcome] += 1
-    decided = counts["confirmed"] + counts["refuted"]
-    hit_rate = round(counts["confirmed"] / decided * 100, 1) if decided else None
-    source_summary = {
-        k: v
-        | {
-            "hit_rate_pct": round(v["confirmed"] / (v["confirmed"] + v["refuted"]) * 100, 1)
-            if (v["confirmed"] + v["refuted"])
-            else None
-        }
-        for k, v in sorted(by_source.items())
-    }
-    return {"counts": counts, "hit_rate_pct": hit_rate, "by_source": source_summary}
-
-
 def audit(
     store: KernelStore,
     on: str,
@@ -468,5 +413,4 @@ def audit(
         "lookback_days": lookback_days,
         "realized_vs_modeled": _realized_vs_modeled(store, snaps, on, lookback_days, root),
         "sizing_calls": _sizing_calls(store, snaps, on),
-        "predictions": _prediction_calibration(store, on),
     }

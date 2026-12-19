@@ -1,0 +1,85 @@
+{
+  "about": "The owner's bar for research prose. Each check is a yes/no question taken from the owner's own judging; `owner_said` holds the owner's words and `said_on` the date. The weighted rubrics in rubrics/ carry the owner's facet weights of 2026-11-26. One owner-approved example per purpose is in references/. Run by `kernel eval grade` (src/kernel/ownerbar.py). A check is added only from a judgment the owner made; do not add model-written checks.",
+  "version": 1,
+  "sources": {
+    "rubric_session": "Antigravity task 45be386e-778b-41cf-b0aa-1e246f68069e, 2026-11-25 to 2026-11-26 (rubric review, three examples, weight comments)",
+    "rubric_commits": "5c6ef1560 (modular rubrics), 25015b767 (owner facet weights); deleted from evals/ by c9e979e36 (K9 D), kept at tag legacy-final",
+    "report_bar_note": "owner review of the NU pre-earnings brief, 2026-10-20 (session note, not a verbatim record)"
+  },
+  "purposes": {
+    "readout": {
+      "kind": "post_earnings_readout",
+      "rubric": "post_earnings_readout.md",
+      "reference": "rbrk_post_earnings_readout.md"
+    },
+    "prebrief": {
+      "kind": "pre_earnings_brief",
+      "rubric": "pre_earnings_preview.md",
+      "reference": "veev_pre_earnings_preview.md"
+    },
+    "research": {
+      "kind": "research_memo",
+      "rubric": "mbi_deep_dive.md",
+      "reference": "now_deep_dive.md"
+    }
+  },
+  "checks": [
+    {
+      "id": "argues_not_recaps",
+      "question": "Does the memo argue what decides the business, and not recap reported line items one by one?",
+      "owner_said": "Overall, these read really tactical.",
+      "said_on": "2026-11-26"
+    },
+    {
+      "id": "driver_behind_each_number",
+      "question": "Does each step of the argument name the operating driver behind the number it uses?",
+      "owner_said": "you aren't taking enough care of citing drivers at each step that digs deeper.",
+      "said_on": "2026-11-26"
+    },
+    {
+      "id": "operations_before_ratios",
+      "question": "Does it explain how the business operates (customer acquisition, underwriting or delivery, the dynamics raised in earnings-call Q&A) and not stop at financial ratios?",
+      "owner_said": "still too financey. where are NU's specifc credit underwriting ops, customer acquisition, deeper dynamics that come up in earnings calls missing.",
+      "said_on": "2026-11-26"
+    },
+    {
+      "id": "says_what_matters_and_why",
+      "question": "Does it say which two or three things matter most, on what evidence, and why, and test specific empirical theses?",
+      "owner_said": "lacking basic judgement on what's important, based on what, and why that actually digs into specific empirical theses",
+      "said_on": "2026-11-26"
+    },
+    {
+      "id": "whats_in_the_price",
+      "question": "Does it state what the current price assumes, name the low-confidence assumptions, and test where the market lacks imagination?",
+      "owner_said": "what's in the price and the imagination and candor of highlighting low confidence assumptions or lack of imagination in the stock, e.g. ARPAC compounding for many years across most markets it enters",
+      "said_on": "2026-11-26"
+    },
+    {
+      "id": "driver_table",
+      "question": "Does it show a compact driver table of actuals leading into explicit forecast assumptions (for a preview or readout: several past quarters leading to the next quarter's bar)?",
+      "owner_said": "what's missing is now actually data in the memos, like a table or graph with the metrics and illustrative math/scenarios presented as tables. [...] Table B is table stakes",
+      "said_on": "2026-11-26"
+    },
+    {
+      "id": "gap_stated_then_analysed",
+      "question": "Where evidence is missing, does it state the gap once and still analyse with what is supported?",
+      "owner_said": "I don't want cases too frequently where the memo can't even be produced because the data grounding becomes a blocker vs skipping unavailable facts and disclosing as such but still trying to analyze.",
+      "said_on": "2026-11-26"
+    },
+    {
+      "id": "not_an_evidence_dump",
+      "question": "Is the body an analyst's argument with the evidence behind it, and not a dump of facts, excerpts or internal identifiers?",
+      "owner_said": "an evidence dump rather than a research report",
+      "said_on": "2026-10-20",
+      "source": "report_bar_note"
+    },
+    {
+      "id": "nu_price_and_credit_stress",
+      "tickers": ["NU"],
+      "purposes": ["research"],
+      "question": "Does it give a reverse DCF, a sensitivity of NPL showing when losses would exceed allowances, a comparison with the size of prior credit corrections, and a BRL/USD view?",
+      "owner_said": "NU needs a reverse dcf and sensitivity of NPL and when that might eat into booking losses beyond allowances and how that compares to magnitude of prior corrections. where is the BRL/USD view?",
+      "said_on": "2026-11-26"
+    }
+  ]
+}

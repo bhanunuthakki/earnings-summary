@@ -224,6 +224,7 @@ def test_gemini_sends_the_key_in_a_header_only_and_counts_thinking_as_output() -
     assert call["headers"]["x-goog-api-key"] == FAKE_KEY
     assert FAKE_KEY not in json.dumps(call["json"])
     assert call["json"]["generationConfig"]["maxOutputTokens"] == 65_536
+    assert call["json"]["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "HIGH"}
     assert (done.input_tokens, done.output_tokens) == (100_000, 34_700)
     assert done.cost_usd == pytest.approx(0.3 + 34_700 * 15 / 1e6)
 
@@ -249,6 +250,67 @@ def test_gemini_failures_carry_a_reason_code_and_the_cost_of_an_empty_answer() -
     with pytest.raises(llm.LLMError) as broken:
         llm.gemini(PRIVATE_PROMPT, model="gemini-4-neon", key=FAKE_KEY, post=down)
     assert broken.value.reason == "transport_ConnectionError" and FAKE_KEY not in str(broken.value)
+
+
+def test_gemini_http_400_classifies_auth_precondition_and_invalid_argument() -> None:
+    cases: list[tuple[object, str]] = [
+        (
+            {
+                "error": {
+                    "code": 400,
+                    "message": f"API key not valid: {FAKE_KEY}",
+                    "status": "INVALID_ARGUMENT",
+                    "details": [{"reason": "API_KEY_INVALID"}],
+                }
+            },
+            "auth",
+        ),
+        (
+            {
+                "error": {
+                    "code": 400,
+                    "message": "Billing account required for paid tier",
+                    "status": "FAILED_PRECONDITION",
+                }
+            },
+            "http_400_precondition",
+        ),
+        (
+            {
+                "error": {
+                    "code": 400,
+                    "message": "Invalid thinkingLevel",
+                    "status": "INVALID_ARGUMENT",
+                }
+            },
+            "http_400_invalid_arg",
+        ),
+        ("not-a-dict", "http_400"),
+    ]
+    for payload, expected in cases:
+        seen: list[dict[str, Any]] = []
+        with pytest.raises(llm.LLMError) as failed:
+            llm.gemini(
+                PRIVATE_PROMPT,
+                model="gemini-4-neon",
+                key=FAKE_KEY,
+                post=_post(seen, _Response(400, payload)),
+            )
+        assert failed.value.reason == expected
+        assert FAKE_KEY not in str(failed.value) and PRIVATE_PROMPT not in str(failed.value)
+
+    class _BadJson(_Response):
+        def json(self) -> object:
+            raise ValueError("not json")
+
+    with pytest.raises(llm.LLMError) as non_json:
+        llm.gemini(
+            PRIVATE_PROMPT,
+            model="gemini-4-neon",
+            key=FAKE_KEY,
+            post=_post([], _BadJson(400, None)),
+        )
+    assert non_json.value.reason == "http_400"
 
 
 def test_the_eval_candidate_stops_at_the_spend_cap_and_its_cost_is_recorded(

@@ -629,6 +629,8 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 .prose hr { border: none; border-top: 1px solid var(--border); margin: var(--sp-4) 0; }
 .prose table { font-family: var(--sans); width: 100%; border-collapse: collapse; font-size: var(--fs-body);
   margin: 0 0 var(--sp-3); }
+.prose .k-table-shell { margin: 0 0 var(--sp-3); }
+.prose .k-table-shell table { margin: 0; }
 .prose th, .prose td { padding: var(--sp-2) var(--sp-3);
   border-bottom: 1px solid var(--border); text-align: left; vertical-align: top; }
 /* prose table headers are sentence-case (uppercase+tracking is reserved for the
@@ -656,7 +658,7 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
    full-bleed section does not run to a 100ch line. */
 .k-doc {
   max-width: calc(var(--reading-measure) + 13.5rem + var(--sp-5)); }
-.k-doc .prose { max-width: var(--reading-measure); }
+.k-doc .prose > :not(.k-table-shell) { max-width: var(--reading-measure); }
 /* A document that inherits its host's width. The workspace report owns its own
    page width (--pad-x) and spans wide financial tables, so it takes the
    document SEMANTICS — prose capped at the measure, notes, section rhythm —

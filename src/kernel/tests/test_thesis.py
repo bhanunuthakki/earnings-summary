@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, thesis
+from kernel import artifacts, calc, facts, reader, release, tables, thesis
 from kernel.store import KernelStore
 
 _QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
@@ -329,8 +329,10 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     (case,) = thesis.rollup(rules, [fired, held], "2026-09-30")
     assert case.status == "pressured"
     assert case.reason == "pressured: soft_level; soft rules not ported: soft_ratio"
-    (case,) = thesis.rollup(owner.rules, [held, bad], "2026-09-30")  # legacy: UNRESOLVED is WARN
+    # legacy: UNRESOLVED is WARN, in a quarter where at least one rule was judged
+    (case,) = thesis.rollup(owner.rules, [early, held, bad], "2026-09-30")
     assert case.reason == "pressured: soft_compound; soft rules not ported: soft_ratio"
+    assert thesis.rollup(owner.rules, [held, bad], "2026-09-30") == []  # nothing judged: no case
 
 
 def test_case_rollup_follows_legacy_precedence() -> None:
@@ -350,6 +352,51 @@ def test_case_rollup_follows_legacy_precedence() -> None:
     assert case(("a", "met"), ("b", "watch")) == "pressured"
     assert case(("a", "met"), ("b", "cannot_judge")) == "intact"  # hard UNRESOLVED ranks as OK
     assert case(("a", "met"), ("s", "cannot_judge")) == "pressured"  # soft UNRESOLVED is WARN
+
+
+def test_a_case_names_the_break_rules_it_could_not_judge() -> None:
+    rules = {"a": _rule(), "b": replace(_rule(), rule_id="b")}
+
+    def reason(*statuses: tuple[str, str]) -> str:
+        made = [
+            thesis.Verdict(r, st, "x", "2026-09-30", None, None, None, "t") for r, st in statuses
+        ]
+        return thesis.rollup(rules, made, "2026-09-30")[0].reason
+
+    assert reason(("a", "met"), ("b", "met")) == "intact: nothing broken or on watch"
+    assert reason(("a", "met"), ("b", "cannot_judge")) == (
+        "intact: nothing broken or on watch; break rules not judged: b"
+    )
+    assert reason(("a", "broken"), ("b", "cannot_judge")) == (
+        "broken: a; break rules not judged: b"
+    )
+
+
+def test_a_quarter_no_rule_can_judge_has_no_case_and_stays_out_of_the_reader(
+    store: KernelStore,
+) -> None:
+    """Absent evidence is not a finding: an unreported quarter must not replace the real case."""
+    owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
+    _facts(store, {"2026-09-30": (8.0, "8"), "2026-06-30": (9.0, "9")})
+    judged = thesis.check(store, "ACME", "2026-09-30", owner)
+    assert [(v.rule_id, v.status) for v in judged] == [("r", "broken"), ("case", "broken")]
+    unreported = thesis.check(store, "ACME", "2026-12-31", owner)
+    assert [(v.rule_id, v.status) for v in unreported] == [("r", "cannot_judge")]
+    made = [replace(v, rule_id=r) for v in unreported for r in ("a", "b")]
+    assert thesis.rollup({"a": _rule(), "b": _rule()}, made, "2026-12-31") == []
+    # the rule verdict is stored (the gate holds a readout to it); the quarter is not listed
+    stored = {row["line_key"]: row["status"] for row in store.thesis_checks(1, "2026-12-31")}
+    assert stored == {"r": "cannot_judge"}
+    assert store.thesis_periods(1) == ["2026-09-30"]  # the reader still shows the real case
+    assert reader._changes(store, 1) == ("broken", [])  # pyright: ignore[reportPrivateUsage]
+    # a false case stored before this rule (six production quarters, 2026-12-05) is not read
+    false_case = thesis.Verdict(
+        "case", "intact", "intact: nothing broken or on watch", "2026-12-31", None, None, None, "x"
+    )
+    assert thesis.record(store, 1, [false_case], "sha") == 1
+    assert [row["line_key"] for row in store.thesis_checks(1, "2026-12-31")] == ["r"]
+    assert store.thesis_periods(1) == ["2026-09-30"]
+    assert artifacts.stored_verdicts(store, 1, "2026-12-31", owner)[0] == {"r": "cannot_judge"}
 
 
 def test_gate_requires_the_case_and_skips_conditional_sentences(store: KernelStore) -> None:
@@ -943,3 +990,441 @@ def test_a_figure_in_another_currency_or_unit_is_not_the_same_figure(
     _stated(store, "kpi:g", other, {"2026-06-30": 12e6, "2026-09-30": 8e6})
     verdict = thesis.judge(store, "ACME", rule, "2026-09-30", _with_also(store, "kpi:a", rule))
     assert (verdict.status, verdict.reason) == ("cannot_judge", "no_value_for_quarter")
+
+
+def _revenue_with_a_stale_derivation(store: KernelStore) -> int:
+    """Two stored year-ago figures three days apart (a 52-week filer's two names for a quarter
+    end), and a growth row derived from the one that no longer resolves first, whose inputs
+    were captured later. Returns the stale row's id."""
+    base = {"issuer_id": 1, "metric_key": "fin:revenue", "period_type": "Q3", "dims_json": "{}"}
+    base |= {"unit": "USD", "currency": "USD", "kind": "reported", "document_id": 1}
+    base |= {"status": "admitted"}
+    rows = [
+        {"id": 201, "period_end": "2026-09-30", "value": 120.0, "captured_at": "2026-11-01"},
+        {"id": 202, "period_end": "2025-09-27", "value": 100.0, "captured_at": "2026-11-01"},
+        {"id": 203, "period_end": "2025-09-30", "value": 80.0, "captured_at": "2026-12-01"},
+    ]
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "calc:revenue_yoy", "family": "financial", "label": "revenue_yoy"},
+        ]
+    )
+    store.insert_rows("facts", [base | row for row in rows])
+    store.commit()
+    level = calc.series(store, "ACME", "fin:revenue")
+    other = {key: fact for key, fact in level.items() if fact.fact_id != 202}
+    stale = calc.run("revenue_yoy@1", [other], "2026-09-30", "Q3")
+    assert isinstance(stale, calc.Derivation) and stale.value == pytest.approx(50.0)
+    target = {
+        "issuer_id": 1,
+        "metric_key": "calc:revenue_yoy",
+        "metric_def_version": "revenue_yoy@1",
+    }
+    stale_id = store.insert_one("facts", calc.derived_row(stale, target, supersedes_id=None))
+    store.commit()
+    return stale_id
+
+
+def _growth_rows(store: KernelStore) -> list[int]:
+    return [int(row["id"]) for row in store.admitted_facts(1, ["calc:revenue_yoy"])]
+
+
+def test_derive_stores_one_row_beside_an_older_derivation_with_a_later_clock(
+    store: KernelStore,
+) -> None:
+    stale_id = _revenue_with_a_stale_derivation(store)
+    first = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    again = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    assert not isinstance(first, calc.Failure) and first[1].value == pytest.approx(20.0)
+    assert again == first and _growth_rows(store) == [stale_id, first[0]]
+    # A reader sees the current derivation; the older one stays visible as a conflict.
+    (seen,) = facts.get(store, "ACME", ["calc:revenue_yoy"]).facts
+    assert (seen.fact_id, seen.agreement) == (first[0], "conflict")
+    assert [other.fact_id for other in seen.alternates] == [stale_id]
+
+
+def test_readers_follow_inputs_that_change_and_change_back(store: KernelStore) -> None:
+    """The owner rejects the year-ago figure in use, then clears it. Each change stores one row,
+    and the reader always sees the derivation from the current inputs."""
+    _revenue_with_a_stale_derivation(store)
+
+    def derived() -> float:
+        got = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+        rows = _growth_rows(store)
+        assert calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3") == got
+        assert not isinstance(got, calc.Failure) and _growth_rows(store) == rows
+        (seen,) = facts.get(store, "ACME", ["calc:revenue_yoy"]).facts
+        assert (seen.fact_id, seen.value) == (got[0], got[1].value)
+        return got[1].value
+
+    assert derived() == pytest.approx(20.0)
+    facts.override(store, 202, "reject", "the figure is for another quarter")
+    assert derived() == pytest.approx(50.0)
+    facts.override(store, 202, "clear", "the figure is right")
+    assert derived() == pytest.approx(20.0)
+    assert len(_growth_rows(store)) == 4  # the stale row, then one for each change
+
+
+def test_derive_finds_its_row_when_another_derivation_wins(store: KernelStore) -> None:
+    stale_id = _revenue_with_a_stale_derivation(store)
+    first = calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3")
+    facts.override(store, stale_id, "pick", "the owner prefers the later comparison")
+    (seen,) = facts.get(store, "ACME", ["calc:revenue_yoy"]).facts
+    assert seen.fact_id == stale_id
+    assert calc.derive(store, "ACME", "revenue_yoy@1", "2026-09-30", "Q3") == first
+    assert len(_growth_rows(store)) == 2
+
+
+def test_stored_verdicts_drops_stale_case_when_all_rules_cannot_be_judged(
+    store: KernelStore,
+) -> None:
+    owner = thesis.Thesis(
+        "ACME",
+        "sha-x",
+        {},
+        {"r": thesis.Rule("r", "Growth", "lt", 10.0, "percent", 1, "")},
+    )
+    store.begin()
+    for line_key, status, reason in (
+        ("r", "cannot_judge", "no_value_for_quarter"),
+        ("case", "intact", "intact: nothing broken or on watch"),
+    ):
+        store.insert_one(
+            "thesis_checks",
+            {
+                "issuer_id": 1,
+                "checked_at": "2026-11-01T00:00:00+00:00",
+                "line_key": line_key,
+                "status": status,
+                "reason": reason,
+                "citations_json": "{}",
+                "artifact_id": None,
+                "period_end": "2026-03-31",
+                "period_type": "Q1",
+                "value": None,
+                "thesis_sha256": "sha-x",
+            },
+        )
+    store.commit()
+    verdicts, unported = artifacts.stored_verdicts(store, 1, "2026-03-31", owner)
+    assert verdicts == {"r": "cannot_judge"} and unported == set()
+    ok, _ = artifacts.check(store, "Growth cannot be judged [t:r].", owner, verdicts, unported)
+    assert ok == []
+
+
+def test_hard_rule_yoy_growth_expression_compiles_and_judges(store: KernelStore) -> None:
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {
+                "key": "fin:net_cash_from_operating",
+                "family": "financial",
+                "label": "operating cash flow",
+            },
+        ]
+    )
+    rows: list[dict[str, Any]] = []
+    for metric, vals in (
+        ("fin:revenue", {"2025-09-30": 100.0, "2026-09-30": 115.0}),
+        ("fin:net_cash_from_operating", {"2025-09-30": 50.0, "2026-09-30": 45.0}),
+    ):
+        for end, value in vals.items():
+            rows.append(
+                {
+                    "issuer_id": 1,
+                    "metric_key": metric,
+                    "period_end": end,
+                    "period_type": "Q3",
+                    "dims_json": "{}",
+                    "value": value,
+                    "unit": "USD",
+                    "currency": "USD",
+                    "raw_value_text": str(value),
+                    "kind": "reported",
+                    "document_id": 1,
+                    "extractor": "kernel.extract.companyfacts",
+                    "status": "admitted",
+                }
+            )
+    store.insert_rows("facts", rows)
+    store.commit()
+
+    rev_rule = thesis.Rule(
+        "universal_revenue_decline",
+        "Revenue YoY Growth (USD)",
+        "lt",
+        0.0,
+        "percent",
+        2,
+        "",
+        {
+            "operation": "yoy_growth",
+            "input": {"operation": "level", "name": "revenue", "source": "financial"},
+        },
+    )
+    ocf_rule = thesis.Rule(
+        "universal_ocf_decline_yoy",
+        "Operating Cash Flow YoY Growth (USD)",
+        "lt",
+        0.0,
+        "percent",
+        2,
+        "",
+        {
+            "operation": "yoy_growth",
+            "input": {"operation": "level", "name": "operating_cash_flow", "source": "financial"},
+        },
+    )
+    rev_spec = thesis.spec(rev_rule, "BKNG", thesis.rule_map())
+    ocf_spec = thesis.spec(ocf_rule, "BKNG", thesis.rule_map())
+    assert rev_spec["calc"] == "revenue_yoy@1"
+    assert ocf_spec["calc"] == "operating_cash_flow_yoy@1"
+    rev_verdict = thesis.judge(store, "ACME", rev_rule, "2026-09-30", rev_spec)
+    assert rev_verdict.status == "met" and rev_verdict.value == pytest.approx(15.0)
+    ocf_verdict = thesis.judge(store, "ACME", ocf_rule, "2026-09-30", ocf_spec)
+    assert ocf_verdict.status == "cannot_judge" and ocf_verdict.value == pytest.approx(-10.0)
+
+
+def test_rule_of_40_formula_and_soft_trend_compilation(store: KernelStore) -> None:
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"},
+            {"key": "fin:capital_expenditure", "family": "financial", "label": "capex"},
+        ]
+    )
+    quarters = [
+        ("2025-03-31", "Q1", 100.0, 20.0, -5.0),
+        ("2025-06-30", "Q2", 100.0, 20.0, -5.0),
+        ("2025-09-30", "Q3", 100.0, 20.0, -5.0),
+        ("2026-03-31", "Q1", 120.0, 30.0, -6.0),  # 20% YoY + 20% FCF margin = 40%
+        ("2026-06-30", "Q2", 115.0, 23.0, -5.75),  # 15% YoY + 15% FCF margin = 30%
+        ("2026-09-30", "Q3", 110.0, 16.5, -5.5),  # 10% YoY + 10% FCF margin = 20%
+    ]
+    rows: list[dict[str, Any]] = []
+    for end, kind, rev, ocf, capex in quarters:
+        for metric, value in (
+            ("fin:revenue", rev),
+            ("fin:net_cash_from_operating", ocf),
+            ("fin:capital_expenditure", capex),
+        ):
+            rows.append(
+                {
+                    "issuer_id": 1,
+                    "metric_key": metric,
+                    "period_end": end,
+                    "period_type": kind,
+                    "dims_json": "{}",
+                    "value": value,
+                    "unit": "USD",
+                    "currency": "USD",
+                    "raw_value_text": str(value),
+                    "kind": "reported",
+                    "document_id": 1,
+                    "extractor": "kernel.extract.companyfacts",
+                    "status": "admitted",
+                }
+            )
+    store.insert_rows("facts", rows)
+    store.commit()
+
+    derived = calc.derive(store, "ACME", "rule_of_40@1", "2026-09-30", "Q3")
+    assert not isinstance(derived, calc.Failure)
+    assert derived[1].value == pytest.approx(20.0) and derived[1].unit == "percent"
+
+    soft_rule = thesis.Rule(
+        "procore_rule_of_40_warning",
+        "Rule of 40",
+        "lt",
+        30.0,
+        "percent",
+        1,
+        "",
+        {
+            "operation": "trend",
+            "lookback": 3,
+            "horizon": 1,
+            "high": False,
+            "input": {"operation": "level", "name": "Rule of 40"},
+        },
+        soft=True,
+    )
+    found = thesis.spec(soft_rule, "PCOR", thesis.rule_map())
+    assert found["calc"] == "trend_low@1:3:1:rule_of_40@1"
+    verdict = thesis.judge(store, "ACME", soft_rule, "2026-09-30", found)
+    assert verdict.status == "watch" and verdict.value == pytest.approx(10.0)
+
+
+def test_newly_mapped_issuer_rules_and_release_kpi_extractors() -> None:
+    mapping = thesis.rule_map()
+    expected = [
+        (
+            "AVGO",
+            "AI Semiconductor Revenue (Quarterly)",
+            "fact",
+            "kpi:AVGO:ai_semiconductor_revenue_yoy",
+        ),
+        ("BN", "Fee-Bearing Capital Growth", "fact", "kpi:BN:fee_bearing_capital_growth"),
+        (
+            "BN",
+            "Fee-Related Earnings (FRE) Growth (BAM segment)",
+            "calc",
+            "yoy@1:kpi:BN:fee_related_earnings",
+        ),
+        ("DLO", "TPV YoY Growth (USD)", "calc", "yoy@1:kpi:DLO:tpv"),
+        ("DLO", "Net Revenue Retention (NRR)", "fact", "kpi:DLO:nrr"),
+        ("DLO", "Gross Profit over TPV (Take Rate)", "fact", "kpi:DLO:take_rate"),
+        ("ONON", "Constant Currency Net Sales YoY", "fact", "kpi:ONON:net_sales_growth_cc"),
+        ("ONON", "Gross Profit Margin", "calc", "gross_margin@1"),
+        ("SNPS", "RPO YoY Growth", "calc", "yoy@1:fin:remaining_performance_obligations"),
+        ("SOFI", "Net Interest Margin (NIM)", "fact", "kpi:SOFI:net_interest_margin"),
+        ("SOFI", "Members YoY Growth", "calc", "yoy@1:kpi:SOFI:members"),
+        ("SOFI", "Adjusted EBITDA Margin", "fact", "kpi:SOFI:adjusted_ebitda_margin"),
+        ("TMO", "Organic Revenue Growth", "fact", "kpi:TMO:organic_revenue_growth"),
+    ]
+    for ticker, kpi_name, kind, target in expected:
+        rule = thesis.Rule("r", kpi_name, "lt", 10.0, "percent", 2, "")
+        got = thesis.spec(rule, ticker, mapping)
+        assert got.get(kind) == target, (ticker, kpi_name, got)
+
+    bn_cannot = thesis.spec(
+        thesis.Rule("r", "Brookfield Wealth Solutions ROE", "lt", 10.0, "percent", 2, ""),
+        "BN",
+        mapping,
+    )
+    assert "cannot" in bn_cannot
+
+    prose_cases = [
+        (
+            "AVGO",
+            "AI revenue of $5.2 billion grew 63% year-over-year.",
+            "2026-08-02",
+            10,
+            {"kpi:AVGO:ai_semiconductor_revenue_yoy": 63.0},
+        ),
+        (
+            "BN",
+            "Fee-bearing capital increased by $45 billion or 12% over the last twelve months. Fee-related earnings increased to $754 million.",
+            "2026-09-30",
+            12,
+            {"kpi:BN:fee_bearing_capital_growth": 12.0, "kpi:BN:fee_related_earnings": 754e6},
+        ),
+        (
+            "DLO",
+            "Net revenue retention rate (NRR) was 145%. Gross profit over TPV was 0.92%.",
+            "2026-09-30",
+            12,
+            {"kpi:DLO:nrr": 145.0, "kpi:DLO:take_rate": 0.92},
+        ),
+        (
+            "ONON",
+            "Third quarter net sales increased by 24.9% to CHF 794.4 million, or by 34.5% on a constant currency basis.",
+            "2026-09-30",
+            12,
+            {"kpi:ONON:net_sales_growth_cc": 34.5},
+        ),
+    ]
+    for ticker, text, end, fye, want in prose_cases:
+        rows = release.facts_from_prose(
+            [(1, text)],
+            ticker=ticker,
+            issuer_id=1,
+            document_id=1,
+            captured_at="2026-11-01T00:00:00+00:00",
+            period_end=end,
+            fye_month=fye,
+        )
+        got = {str(r["metric_key"]): float(r["value"]) for r in rows}
+        assert got == pytest.approx(want), (ticker, got)
+
+    dlo_html = """<html><body>
+    <table>
+      <tr><th>In millions</th><th>Three Months Ended September 30, 2026</th></tr>
+      <tr><td colspan="2">Key Performance Indicators</td></tr>
+      <tr><td>TPV</td><td>$18,345</td></tr>
+      <tr><td colspan="2">Other Slide</td></tr>
+      <tr><td>TPV</td><td>$330</td></tr>
+    </table></body></html>"""
+    dlo_tables = tables.parse(dlo_html)
+    dlo_rows = release.facts_from_tables(
+        dlo_tables,
+        [10],
+        ticker="DLO",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-11-01T00:00:00+00:00",
+        fye_month=12,
+    )
+    tpv = [r for r in dlo_rows if r["metric_key"] == "kpi:DLO:tpv"]
+    assert len(tpv) == 1 and float(tpv[0]["value"]) == pytest.approx(18_345e6)
+
+    sofi_html = """<html><body>
+    <table>
+      <tr><th></th><th>Three Months Ended September 30, 2026</th></tr>
+      <tr><td>Net Interest Margin</td><td>5.84%</td></tr>
+      <tr><td>Adjusted EBITDA Margin (Non-GAAP)</td><td>27%</td></tr>
+    </table>
+    <table>
+      <tr><th></th><th>As of September 30, 2026</th></tr>
+      <tr><td>Members</td><td>10,125,000</td></tr>
+    </table></body></html>"""
+    sofi_tables = tables.parse(sofi_html)
+    sofi_rows = release.facts_from_tables(
+        sofi_tables,
+        [11, 12],
+        ticker="SOFI",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-11-01T00:00:00+00:00",
+        fye_month=12,
+    )
+    sofi_got = {str(r["metric_key"]): float(r["value"]) for r in sofi_rows}
+    assert sofi_got["kpi:SOFI:net_interest_margin"] == pytest.approx(5.84)
+    assert sofi_got["kpi:SOFI:members"] == pytest.approx(10_125_000.0)
+    assert sofi_got["kpi:SOFI:adjusted_ebitda_margin"] == pytest.approx(27.0)
+
+    tmo_html = """<html><body>
+    <table>
+      <tr><th></th><th>Three Months Ended September 26, 2026</th></tr>
+      <tr><td>Organic Revenue Growth (Non-GAAP Measure)</td><td>4%</td></tr>
+    </table></body></html>"""
+    tmo_tables = tables.parse(tmo_html)
+    tmo_rows = release.facts_from_tables(
+        tmo_tables,
+        [12],
+        ticker="TMO",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-11-01T00:00:00+00:00",
+        fye_month=12,
+    )
+    assert [(r["metric_key"], r["value"]) for r in tmo_rows] == [
+        ("kpi:TMO:organic_revenue_growth", 4.0)
+    ]
+
+
+def test_prose_kpi_aligns_to_52_53_week_table_end() -> None:
+    avgo_html = """<html><body>
+    <table>
+      <tr><th>In millions</th><th>Three Months Ended November 1, 2026</th></tr>
+      <tr><td>Net revenue</td><td>$35,442</td></tr>
+    </table></body></html>"""
+    avgo_tables = tables.parse(avgo_html, fye_month=10)
+    rows = release.facts_from_prose(
+        [(1, "AI semiconductor revenue of $22.3 billion increased 245% year-over-year.")],
+        ticker="AVGO",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2026-12-17T00:00:00+00:00",
+        period_end="2026-10-31",
+        fye_month=10,
+        tables=avgo_tables,
+    )
+    assert len(rows) == 1
+    assert rows[0]["metric_key"] == "kpi:AVGO:ai_semiconductor_revenue_yoy"
+    assert (rows[0]["period_end"], rows[0]["period_type"]) == ("2026-11-01", "Q4")
+    assert float(rows[0]["value"]) == pytest.approx(245.0)
