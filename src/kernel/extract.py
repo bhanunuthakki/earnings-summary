@@ -767,6 +767,7 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
             captured_at=captured_at,
             period_end=str(doc["period_end"])[:10],
             fye_month=fye_month,
+            tables=found,
         )
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
@@ -827,6 +828,7 @@ def reread_release(store: KernelStore, document_id: int) -> int:
             [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"],
             ticker=ticker, issuer_id=issuer_id, document_id=document_id,
             captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
+            tables=found,
         )  # fmt: skip
     have = store.document_metric_keys(document_id)
     added = [row for row in added if row["metric_key"] not in have]
