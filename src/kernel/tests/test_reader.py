@@ -349,3 +349,35 @@ def test_source_pages_render_list_inputs_and_record_cells(db: Path, tmp_path: Pa
 def test_cash_rows_have_no_company_link() -> None:
     assert "href" not in reader.holding_link("CUR:USD")
     assert "href='/c/ACME'" in reader.holding_link("ACME")
+
+
+def test_latest_readout_uses_newest_period_over_higher_id(db: Path, tmp_path: Path) -> None:
+    store = KernelStore.open(db)
+    try:
+        store.insert_rows(
+            "artifacts",
+            [
+                {
+                    "id": 2,
+                    "issuer_id": 1,
+                    "kind": "post_earnings_readout",
+                    "period_end": "2026-06-30",
+                    "body_md": "### Quarter\nBackfilled Q2 prose.\n",
+                    "citations_json": "{}",
+                    "input_sha256": "y",
+                    "verification": "gate-v11",
+                    "created_at": "2026-12-15T00:00:00+00:00",
+                }
+            ],
+        )
+        store.commit()
+        today_html = reader.today(store, "2026-09-30", tmp_path)
+        assert "2026-09-30" in today_html
+        assert "2026-06-30" not in today_html
+        company_html = reader.company(store, "ACME", tmp_path)
+        assert "Readout · 2026-09-30" in company_html
+        assert "<strong>$1.2 billion</strong>" in company_html
+        assert "Backfilled Q2 prose." not in company_html
+        assert "href='/r/2'" in company_html and "post_earnings_readout 2026-06-30" in company_html
+    finally:
+        store.close()
