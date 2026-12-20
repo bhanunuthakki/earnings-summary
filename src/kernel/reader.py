@@ -281,11 +281,10 @@ def _number(value: float | None, unit: str | None) -> str:
 
 def _latest_readout(store: KernelStore, issuer_id: int) -> sqlite3.Row | None:
     found = store.artifacts_for(issuer_id, loop.KIND)
-    if not found:
+    periods = [str(row["period_end"]) for row in found if row["period_end"]]
+    if not periods:
         return None
-    return store.artifact(
-        kind=loop.KIND, issuer_id=issuer_id, period_end=str(found[-1]["period_end"])
-    )
+    return store.artifact(kind=loop.KIND, issuer_id=issuer_id, period_end=max(periods))
 
 
 def _changes(store: KernelStore, issuer_id: int) -> tuple[str | None, list[str]]:
