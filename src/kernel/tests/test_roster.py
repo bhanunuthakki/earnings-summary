@@ -3,9 +3,8 @@
 from __future__ import annotations
 
 import json
-import threading
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +12,7 @@ import pytest
 
 from kernel import roster
 from kernel.store import KernelStore
+from kernel.tests.conftest import serve_http
 
 SECURITIES = {
     "securities": [
@@ -77,12 +77,9 @@ def tracker() -> Iterator[dict[str, Any]]:
             self.end_headers()
             self.wfile.write(data)
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    state["url"] = f"http://127.0.0.1:{server.server_address[1]}"
-    yield state
-    server.shutdown()
-    server.server_close()
+    with serve_http(Handler) as url:
+        state["url"] = url
+        yield state
 
 
 def test_held_stocks_skip_funds_cash_options_and_unheld() -> None:

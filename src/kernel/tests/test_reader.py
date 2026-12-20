@@ -4,17 +4,16 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import threading
 import urllib.error
 import urllib.request
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
 from kernel import reader
 from kernel.store import KernelStore
+from kernel.tests.conftest import serve_http
 
 BODY = "## Quarter\n\n- Revenue was **$1.2 billion** [f:1][p:1] and the case is broken [t:case].\n"
 
@@ -110,14 +109,8 @@ def db(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def base(db: Path, tmp_path: Path) -> Iterator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-    port = server.server_address[1]
-    server.RequestHandlerClass = reader.make_handler(db, tmp_path, "2026-09-30", port)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{port}"
-    server.shutdown()
-    server.server_close()
+    with serve_http(lambda port: reader.make_handler(db, tmp_path, "2026-09-30", port)) as url:
+        yield url
 
 
 def _get(url: str) -> tuple[int, str, str]:
@@ -218,22 +211,14 @@ def test_ask_form_answers_through_the_asker(db: Path, tmp_path: Path) -> None:
         asked.append((ticker, question))
         return 7
 
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-    port = server.server_address[1]
-    server.RequestHandlerClass = reader.make_handler(
-        db, tmp_path, "2026-09-30", port, reader.Tools(ask=asker)
-    )
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    base = f"http://127.0.0.1:{port}"
-    try:
+    tools = reader.Tools(ask=asker)
+    with serve_http(
+        lambda port: reader.make_handler(db, tmp_path, "2026-09-30", port, tools)
+    ) as base:
         assert _post(base + "/a", b"ticker=acme&question=How+did+revenue+do", base) == 303
         assert asked == [("ACME", "How did revenue do")]
         assert _post(base + "/a", b"ticker=ACME&question=", base) == 400
         assert "action='/a'" in _get(base + "/c/ACME")[2]
-    finally:
-        server.shutdown()
-        server.server_close()
 
 
 def test_without_an_asker_the_form_says_so(base: str) -> None:
@@ -349,12 +334,16 @@ def test_source_pages_render_list_inputs_and_record_cells(db: Path, tmp_path: Pa
         )
     store.commit()
     store.close()
-    html = reader.source(KernelStore.open(db), "f2")
-    assert "quarter_from_ytd@1" in html and "0001-26-9" in html
-    html = reader.source(KernelStore.open(db), "f3")
-    assert "href='/s/f1'" in html and "href='/s/f2'" in html
-    html = reader.source(KernelStore.open(db), "p2")
-    assert "shares" in html and "600" in html and "A &lt;b&gt;" in html
+    store = KernelStore.open(db)
+    try:
+        html = reader.source(store, "f2")
+        assert "quarter_from_ytd@1" in html and "0001-26-9" in html
+        html = reader.source(store, "f3")
+        assert "href='/s/f1'" in html and "href='/s/f2'" in html
+        html = reader.source(store, "p2")
+        assert "shares" in html and "600" in html and "A &lt;b&gt;" in html
+    finally:
+        store.close()
 
 
 def test_cash_rows_have_no_company_link() -> None:

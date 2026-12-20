@@ -329,22 +329,53 @@ def _audit_trees(
     }
 
 
+def _is_partial_clone(repo_root: Path) -> bool:
+    """True when missing blobs would be fetched lazily, one round trip at a time."""
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(repo_root),
+            "config",
+            "--get-regexp",
+            r"^(remote\..*\.promisor|extensions\.partialclone)$",
+        ],
+        capture_output=True,
+        text=True,
+        env=_clean_git_env(),
+    )
+    return any(
+        line.split(" ", 1)[-1].strip().lower() not in {"", "false"}
+        for line in result.stdout.splitlines()
+    )
+
+
 def _read_blobs(repo_root: Path, object_ids: set[str]) -> dict[str, bytes]:
     ordered_ids = sorted(object_ids)
     if not ordered_ids:
         return {}
+    env = _clean_git_env()
+    partial = _is_partial_clone(repo_root)
+    if partial:
+        # Never fetch missing blobs one by one; that stalled --all-refs for 30 minutes.
+        # Blobs already on disk (local commits) are still read.
+        env["GIT_NO_LAZY_FETCH"] = "1"
     result = subprocess.run(
         ["git", "-C", str(repo_root), "cat-file", "--batch"],
         input=("\n".join(ordered_ids) + "\n").encode("ascii"),
         check=True,
         capture_output=True,
-        env=_clean_git_env(),
+        env=env,
     )
     blobs: dict[str, bytes] = {}
     offset = 0
     for expected_oid in ordered_ids:
         header_end = result.stdout.index(b"\n", offset)
         header = result.stdout[offset:header_end].decode("ascii")
+        if partial and header == f"{expected_oid} missing":
+            raise RuntimeError(
+                "partial clone detected: blob fetches would stall; use a full-blob shallow fetch"
+            )
         oid, object_type, raw_size = header.split(" ")
         if oid != expected_oid or object_type != "blob":
             raise RuntimeError(f"unexpected git object while auditing {expected_oid}")
@@ -427,6 +458,9 @@ def main() -> int:
                 )
         except subprocess.CalledProcessError:
             print("Public history could not be verified; publication blocked.")
+            return 1
+        except RuntimeError as error:
+            print(f"Public history could not be verified ({error}); publication blocked.")
             return 1
         if violations:
             print("Public-tree verification failed:")

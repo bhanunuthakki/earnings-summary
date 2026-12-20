@@ -118,6 +118,13 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         fetched.append(url)
         return SEC[url]
 
+    quoted: list[list[str]] = []
+
+    def no_quotes(store: KernelStore, names: list[str], today: dt.date) -> list[market.Synced]:
+        quoted.append(list(names))  # offline: no Yahoo call; every name synced "ok"
+        return []
+
+    monkeypatch.setattr(valuation, "sync_market", no_quotes)
     monkeypatch.setattr(acquire, "_get", fake_get)
     monkeypatch.setattr(acquire, "cik_for", _cik)
     db = tmp_path / "kernel.db"
@@ -144,6 +151,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     result = loop.run_once(
         store, db, since="2026-06-30", writer=writer, model="fake", now=noon, root=tmp_path
     )
+    assert quoted == [["ACME"]] and result["market"] == "ok"  # prices before readouts
     assert result["filings"] == {"ACME": ["acquired"]}
     assert result["transcripts"] == {"ACME": ["2026-09-30:roic:acquired"]}
     assert result["insiders"] == {"ACME": {"acquired": 0, "failed": 0}}
@@ -172,6 +180,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert [c["status"] for c in result["commitments"]] == ["extracted"]
     assert [c["status"] for c in again["commitments"]] == ["reused"]
     assert len(prompts) == 3 and again["filings"] == {"ACME": []}
+    assert len(quoted) == 2  # each pass refreshes quotes
     assert again["transcripts"] == {"ACME": ["2026-09-30:roic:have"]}
     assert fetched.count(f"{FOLDER}{ACCESSION}-index.htm") == 1
     assert sum("roic.ai" in url for url in fetched) == 1  # held, so not fetched again
@@ -227,9 +236,15 @@ def test_no_fetch_holds_the_write_lock_and_a_bad_document_does_not_stop_the_pass
     store.close()
 
 
-def test_refused_twice_is_recorded_not_loosened(
+def test_refused_twice_is_recorded_not_loosened_until_the_prompt_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    calls: list[str] = []
+
+    def writer(asked: str, ticker: str) -> str:
+        calls.append(asked)
+        return "Margin was 30%."
+
     def fake_get(url: str) -> bytes:
         return b"<html><p>Nothing.</p></html>"
 
@@ -254,7 +269,7 @@ def test_refused_twice_is_recorded_not_loosened(
         store,
         db,
         since="2026-06-30",
-        writer=lambda prompt, ticker: "Margin was 30%.",
+        writer=writer,
         model="fake",
         now=lambda: dt.datetime(2026, 10, 30, 12, 0),
         sec=False,
@@ -264,8 +279,14 @@ def test_refused_twice_is_recorded_not_loosened(
     assert readout["status"] == "refused" and readout["failures"]
     assert result["status"] == "failed"
     assert loop.coverage(store, since="2026-06-30", root=tmp_path)[0]["status"] == "due"
-    again = loop.write_readout(store, "ACME", "2026-09-30", lambda p, t: "x", model="fake")
+    spent = len(calls)
+    again = loop.write_readout(store, "ACME", "2026-09-30", writer, model="fake")
     assert again.status == "refused_unchanged"  # no second spend on unchanged evidence
+    assert len(calls) == spent
+    monkeypatch.setattr(loop, "PROMPT_VERSION", "kernel-loop-readout@next")
+    retried = loop.write_readout(store, "ACME", "2026-09-30", writer, model="fake")
+    assert retried.status == "refused"
+    assert len(calls) > spent  # the new prompt version tried again
     store.close()
 
 
@@ -287,41 +308,6 @@ def test_revision_names_the_passage_and_the_same_sentence_rule() -> None:
     assert "$900 million is in [p:7]" in asked and "$100 million is in [p:7]" in asked
     assert "[p:3]" not in asked.split("Evidence passages")[1]
     assert "Evidence passages" not in loop.revision(body, failures[:0], "ORIGINAL", passages)
-
-
-def test_a_prompt_change_retries_a_refused_readout_once(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = KernelStore.create(tmp_path / "k.db")
-    _portfolio(store)
-    store.begin()
-    release = acquire.store_bytes(
-        store,
-        ticker="ACME",
-        source="ir_doc",
-        kind="ir_transcript",
-        url="https://ir.acme.example/call.txt",
-        content=b"Acme call.\n\nJane Roe, CFO\n\nWe had a good quarter.\n",
-        period_end="2026-09-30",
-    )
-    assert release.document_id is not None
-    extract.document(store, release.document_id)
-    store.commit()
-    calls: list[str] = []
-
-    def writer(asked: str, ticker: str) -> str:
-        calls.append(asked)
-        return "Margin was 30%."
-
-    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == "refused"
-    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == (
-        "refused_unchanged"
-    )
-    spent = len(calls)
-    monkeypatch.setattr(loop, "PROMPT_VERSION", "kernel-loop-readout@next")
-    assert loop.write_readout(store, "ACME", "2026-09-30", writer, model="f").status == "refused"
-    assert len(calls) > spent  # the new prompt version tried again
-    store.close()
 
 
 def test_protected_windows() -> None:

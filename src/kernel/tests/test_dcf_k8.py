@@ -117,31 +117,24 @@ class _Drive:
         return _Request(self.data)
 
 
-def test_sheets_push_creates_once_and_pull_imports_edits(store: KernelStore) -> None:
+def test_push_creates_once_and_refuses_over_owner_edits_until_pulled_or_overwritten(
+    store: KernelStore,
+) -> None:
     dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
     store.commit()
     fake = _Drive()
     first = dcf_sheets.push(store, "ACME", fake, share_with="owner@example.com", media=str)
     assert first["created"] and first["sheet_id"] == "sheet-1"
-    second = dcf_sheets.push(store, "ACME", fake, media=str)
+    second = dcf_sheets.push(store, "ACME", fake, media=str)  # nobody edited: updates in place
     assert not second["created"] and fake.calls == ["create", "share", "update:sheet-1"]
+    fake.owner_edits()
+    with pytest.raises(dcf_sheets.SheetEditedError, match="pull first"):
+        dcf_sheets.push(store, "ACME", fake, media=str)
+    assert fake.calls == ["create", "share", "update:sheet-1"]  # the refused push sent nothing
     with pytest.raises(dcf.DcfError, match="push one first"):
         dcf_sheets.pull(store, "OTHER", fake, on="2026-11-02")
     back = dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
     assert json.loads(back["detail_json"])["source"]["kind"] == "sheet_import"
-
-
-def test_push_refuses_over_owner_edits_until_pulled_or_overwritten(store: KernelStore) -> None:
-    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
-    store.commit()
-    fake = _Drive()
-    dcf_sheets.push(store, "ACME", fake, media=str)
-    dcf_sheets.push(store, "ACME", fake, media=str)  # nobody edited: it updates in place
-    fake.owner_edits()
-    with pytest.raises(dcf_sheets.SheetEditedError, match="pull first"):
-        dcf_sheets.push(store, "ACME", fake, media=str)
-    assert fake.calls == ["create", "update:sheet-1"]  # the refused push sent nothing
-    dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
     dcf_sheets.push(store, "ACME", fake, media=str)  # the pull recorded Drive's time
     fake.owner_edits()
     dcf_sheets.push(store, "ACME", fake, media=str, overwrite=True)
@@ -157,9 +150,13 @@ def test_auth_saves_the_token_owner_only_and_never_returns_it(
     monkeypatch.delenv("DCF_GSHEETS_CREDENTIALS", raising=False)
     monkeypatch.delenv("DCF_GSHEETS_TOKEN", raising=False)
     monkeypatch.setenv("EARNINGS_SUMMARY_SECRETS_DIR", str(tmp_path))
+    client = tmp_path / "gsheets_credentials.json"
+    # the legacy order: no env override, so the secrets dir holds the client file
+    assert dcf_sheets.secret("gsheets_credentials.json", "DCF_GSHEETS_CREDENTIALS") == client
+    with pytest.raises(dcf.DcfError, match="no Google credentials"):
+        dcf_sheets.drive()
     with pytest.raises(dcf.DcfError, match="no Google OAuth client"):
         dcf_sheets.authorize()
-    client = tmp_path / "gsheets_credentials.json"
     client.write_text(json.dumps({"installed": {"client_id": "synthetic"}}))
 
     class _Creds:
@@ -174,18 +171,6 @@ def test_auth_saves_the_token_owner_only_and_never_returns_it(
     client.write_text(json.dumps({"type": "service_account"}))
     with pytest.raises(dcf.DcfError, match="service account"):
         dcf_sheets.authorize(lambda secrets: _Creds())
-
-
-def test_credential_path_follows_the_legacy_order(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    monkeypatch.delenv("DCF_GSHEETS_CREDENTIALS", raising=False)
-    monkeypatch.setenv("EARNINGS_SUMMARY_SECRETS_DIR", str(tmp_path))
-    assert dcf_sheets.secret("gsheets_credentials.json", "DCF_GSHEETS_CREDENTIALS") == (
-        tmp_path / "gsheets_credentials.json"
-    )
-    with pytest.raises(dcf.DcfError, match="no Google credentials"):
-        dcf_sheets.drive()
 
 
 def test_rebuild_takes_new_data_and_keeps_owner_assumptions(store: KernelStore) -> None:

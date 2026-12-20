@@ -1,4 +1,4 @@
-<?xml version="1.0" encoding="UTF-8"?>
+<?xml version="1.0"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
     <Description>Counterread earnings loop and daily duties, every 4 hours from 01:20 (directives/llm_quota_scheduling.md: counterread_loop). The data folder is the argument %COUNTERREAD_HOME%: the cutover script registers the private path there, and a folder that does not exist makes the wrapper exit 2. No end date.</Description>

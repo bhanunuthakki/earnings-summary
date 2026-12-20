@@ -1,1 +1,2 @@
-# Keep the research method document LF-stable on Windows checkouts.
+# Windows Task Scheduler batch files need CRLF line endings.
+src/kernel/schedule/*.bat text eol=crlf

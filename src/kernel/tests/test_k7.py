@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-import os
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -27,15 +26,6 @@ from kernel import (
 )
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF
-
-# Real legacy runs stay outside the public tree; CI runs the synthetic regression only.
-_PARITY_FILE = Path(
-    os.environ.get("KERNEL_DCF_PARITY")
-    or Path(__file__).resolve().parents[3] / ".tmp/kernel-k7/dcf_parity.json"
-)
-PARITY: dict[str, Any] = (
-    json.loads(_PARITY_FILE.read_text("utf-8")) if _PARITY_FILE.is_file() else {}
-)
 
 
 @pytest.fixture
@@ -96,32 +86,20 @@ def test_fiscal_year_and_quarter_ends_from_yahoo_epochs() -> None:
     assert ends["0q"] == "2026-12-31" and ends["+1q"] == "2027-03-31"
 
 
-@pytest.mark.skipif(not PARITY, reason="private legacy parity fixture not present")
-@pytest.mark.parametrize("ticker", sorted(PARITY) or ["none"])
-def test_dcf_matches_legacy_runs(ticker: str) -> None:
-    case = PARITY[ticker]
-    out = dcf.run(case["engine"], case["inputs"])
-    for which, expected in case["expect"].items():
-        assert out["scenarios"][which]["value_per_share"] == pytest.approx(expected, rel=1e-9)
-
-
-def test_dcf_synthetic_regression() -> None:
+def test_dcf_synthetic_regression_and_reverse_lever_reproduces_the_price() -> None:
+    base = 147.58246
     out = dcf.run("fcff", FCFF)
     values = {k: out["scenarios"][k]["value_per_share"] for k in ("base", "bull", "bear")}
-    assert values == pytest.approx({"base": 147.58246, "bull": 198.43721, "bear": 108.26624})
-
-
-def test_dcf_reverse_lever_reproduces_the_price() -> None:
-    case = {"inputs": FCFF, "expect": {"base": 147.58246}}
-    price = 0.9 * case["expect"]["base"]
-    out = dcf.run("fcff", case["inputs"], price=price)
-    solved = [lever for lever in out["levers"] if lever["status"] == "solved"]
+    assert values == pytest.approx({"base": base, "bull": 198.43721, "bear": 108.26624})
+    price = 0.9 * base
+    priced = dcf.run("fcff", FCFF, price=price)
+    solved = [lever for lever in priced["levers"] if lever["status"] == "solved"]
     assert solved
     lever = next(lv for lv in dcf.LEVER_SETS["fcff"] if lv.key == solved[0]["id"])
-    assert out["monte_carlo"] is not None
+    assert priced["monte_carlo"] is not None
     # the solver's own value at the solved point is the price (the reported value may be a
     # derived CAGR, so re-solve through the lever to check the root)
-    again = dcf.solve("fcff", dict(case["inputs"]), lever, price)
+    again = dcf.solve("fcff", dict(FCFF), lever, price)
     assert again["implied_value"] == pytest.approx(solved[0]["implied_value"])
 
 

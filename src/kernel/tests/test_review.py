@@ -4,12 +4,10 @@ answers on the page or the CLI, and the answer is recorded; a pre-K9 row keeps w
 from __future__ import annotations
 
 import json
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Iterator
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
@@ -17,6 +15,7 @@ import pytest
 from kernel import __main__ as cli
 from kernel import reader, review
 from kernel.store import KernelStore
+from kernel.tests.conftest import serve_http
 
 
 @pytest.fixture
@@ -94,14 +93,10 @@ def test_cli_add_list_answer(store: KernelStore, capsys: pytest.CaptureFixture[s
 
 @pytest.fixture
 def base(store: KernelStore, tmp_path: Path) -> Iterator[str]:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), BaseHTTPRequestHandler)
-    port = server.server_address[1]
-    server.RequestHandlerClass = reader.make_handler(store.path, tmp_path, "2026-09-30", port)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    yield f"http://127.0.0.1:{port}"
-    server.shutdown()
-    server.server_close()
+    with serve_http(
+        lambda port: reader.make_handler(store.path, tmp_path, "2026-09-30", port)
+    ) as url:
+        yield url
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
