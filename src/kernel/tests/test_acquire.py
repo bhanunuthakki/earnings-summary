@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,13 @@ import requests
 
 from kernel import acquire, artifacts, calc, extract, facts
 from kernel.store import KernelStore
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    yield kernel
+    kernel.close()
 
 
 def _entry(
@@ -398,3 +407,69 @@ def test_restore_bytes_refuses_non_http_and_private_addresses(tmp_path: Path) ->
     with pytest.raises(ValueError, match="not_http"):
         acquire._fetch_public("file:///etc/passwd")  # pyright: ignore[reportPrivateUsage]
     store.close()
+
+
+def test_companyfacts_is_fetched_only_after_a_new_xbrl_filing_or_a_day(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hour = dt.timedelta(hours=1)
+    clock = dt.datetime.now(dt.UTC)
+    accepted, asked = [clock - 60 * hour], list[str]()
+
+    def fake_get(url: str) -> bytes:
+        asked.append(url.split("/")[-2])
+        if "companyfacts" in url:
+            return json.dumps(_payload()).encode()
+        if broken:
+            raise requests.ConnectionError("reset")
+        stamps = [f"{t:%Y-%m-%dT%H:%M:%S}.000Z" for t in accepted]
+        recent = {"isXBRL": [1 for _ in stamps], "acceptanceDateTime": stamps}
+        return json.dumps({"filings": {"recent": recent}}).encode()
+
+    def sync(checked: dt.datetime | None = None) -> str:
+        if checked is not None:
+            stamp = checked.isoformat(timespec="seconds")
+            store.conn.execute("UPDATE coverage SET checked_at = ?", (stamp,))
+        asked.clear()
+        got = acquire.sec_sync(
+            store, ticker="ACME", period_end="2026-09-30", cik="1", if_filed=True
+        )
+        if got.document_id is not None:
+            extract.document(store, got.document_id)
+        return got.status
+
+    broken = False
+    monkeypatch.setattr(acquire, "_get", fake_get)
+    assert sync() == "acquired"
+    assert sync() == "unchanged" and asked == ["submissions"]
+    assert sync(clock - 21 * hour) == "reused" and "companyfacts" in asked  # once a day anyway
+    assert sync() == "unchanged"  # that daily read counts as the last check
+    accepted.append(clock - 5 * hour)  # filed before the last check, but SEC may add facts late
+    assert sync() == "reused"
+    accepted.pop()
+    broken = True
+    assert sync() == "reused"  # the index cannot tell, so the facts are read
+    acquire.sec_sync(store, ticker="ACME", period_end="2026-09-30", cik="1")
+    assert asked[-1] == "companyfacts"  # an explicit request always fetches
+
+
+def test_one_issuers_steps_share_the_sec_index_and_a_failed_fetch_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers: list[bytes | None] = [None, b"{}", b"{}", b"{}"]
+
+    def fake_get(url: str) -> bytes:
+        got = answers.pop(0)
+        if got is None:
+            raise requests.ConnectionError("reset")
+        return got
+
+    monkeypatch.setattr(acquire, "_get", fake_get)
+    with acquire.one_index():
+        with pytest.raises(requests.ConnectionError):
+            acquire.submissions_index("1")
+        assert acquire.submissions_index("1") is acquire.submissions_index("0000000001")
+        assert len(answers) == 2
+        acquire.submissions_index("2")  # another issuer has its own
+    acquire.submissions_index("1")  # outside the block nothing is shared
+    assert answers == []

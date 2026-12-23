@@ -38,7 +38,9 @@ import datetime as dt
 import json
 import os
 import re
-from collections.abc import Callable, Sequence
+import time
+from collections.abc import Callable, Generator, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from importlib import resources
 from itertools import islice
@@ -587,6 +589,7 @@ def run_once(
         "readouts": [],
         "prebriefs": [],
         "commitments": [],
+        "seconds": {},
     }
     try:
         _pass(store, detail, since=since, writer=writer, model=model, now=now, sec=sec,
@@ -650,8 +653,18 @@ def _extracted(store: KernelStore, document_id: int) -> str:
         return _failure(store, error)
 
 
+@contextmanager
+def _timed(seconds: dict[str, float], step: str) -> Generator[None]:
+    """Add one step's time to the pass record, so a slow pass shows where its time went."""
+    began = time.monotonic()
+    try:
+        yield
+    finally:
+        seconds[step] = round(seconds.get(step, 0.0) + time.monotonic() - began, 2)
+
+
 def acquire_issuer(
-    store: KernelStore, ticker: str, *, since: str, today: dt.date
+    store: KernelStore, ticker: str, *, since: str, today: dt.date, seconds: dict[str, float]
 ) -> dict[str, Any]:
     """One issuer's network steps. They run in autocommit, so no fetch holds the write lock
     (a filing's documents and each extraction still commit together); a failed step or
@@ -672,7 +685,9 @@ def acquire_issuer(
         return shown
 
     def companyfacts() -> str | None:
-        got = acquire.sec_sync(store, ticker=ticker, period_end=since)
+        got = acquire.sec_sync(store, ticker=ticker, period_end=since, if_filed=True)
+        if got.status == "unchanged":
+            return got.status
         return _extracted(store, got.document_id) if got.document_id else got.reason
 
     steps: dict[str, Callable[[], Any]] = {
@@ -690,11 +705,19 @@ def acquire_issuer(
     }
     with store.autocommit():
         for name, step in steps.items():
-            try:
-                out[name] = step()
-            except Exception as error:
-                out[name] = _failure(store, error)
+            with _timed(seconds, name):
+                try:
+                    out[name] = step()
+                except Exception as error:
+                    out[name] = _failure(store, error)
     return out
+
+
+def _in_turn(names: Sequence[str]) -> Iterator[str]:
+    """The names one at a time; every step for one name shares one fetch of its SEC index."""
+    for ticker in names:
+        with acquire.one_index():
+            yield ticker
 
 
 def _pass(
@@ -713,30 +736,35 @@ def _pass(
 ) -> None:
     from kernel import call_kpis  # it reads ``protected`` from this module
 
+    seconds: dict[str, float] = detail["seconds"]
     names = [t.upper() for t in only] or covered(store, root)
     if sec:  # network sources: prices and consensus before readouts price their section
-        with store.autocommit():
+        with store.autocommit(), _timed(seconds, "market"):
             synced = valuation.sync_market(store, names, now().date())
         detail["market"] = {s.ticker: s.status for s in synced if s.status != "ok"} or "ok"
-    for ticker in names:
+    for ticker in _in_turn(names):
         if sec:
-            fetched = acquire_issuer(store, ticker, since=since, today=now().date())
+            today = now().date()
+            fetched = acquire_issuer(store, ticker, since=since, today=today, seconds=seconds)
             for name, said in fetched.items():
                 detail[name][ticker] = said
             if tone_writer is not None and not protected(now()):  # outside a transaction
-                detail["tone"][ticker] = sweep.score_tone(
-                    store, ticker, lambda asked, t=ticker, w=tone_writer: w(asked, t)
-                )
+                with _timed(seconds, "tone"):
+                    detail["tone"][ticker] = sweep.score_tone(
+                        store, ticker, lambda asked, t=ticker, w=tone_writer: w(asked, t)
+                    )
             if kpi_writer is not None and call_kpis.specs(ticker):  # call-only KPIs, once each
-                read = call_kpis.run(  # checks the protected windows before each call
-                    store,
-                    ticker,
-                    lambda asked, t=ticker, w=kpi_writer: w(asked, t),
-                    model="purpose:call_kpis",
-                    now=now,
-                )
+                with _timed(seconds, "call_kpis"):
+                    read = call_kpis.run(  # checks the protected windows before each call
+                        store,
+                        ticker,
+                        lambda asked, t=ticker, w=kpi_writer: w(asked, t),
+                        model="purpose:call_kpis",
+                        now=now,
+                    )
                 detail["call_kpis"][ticker] = [r for r in read if r["status"] != "reused"]
-            with store.autocommit():  # it may fetch annual reports; its alerts are idempotent
+            # it may fetch annual reports; its alerts are idempotent
+            with store.autocommit(), _timed(seconds, "sweep"):
                 try:
                     detail["sweep"][ticker] = sweep.run(store, ticker, root)
                 except Exception as error:  # a detector fault must not stop the readouts
@@ -750,7 +778,8 @@ def _pass(
                 )
                 continue
             try:
-                result = write_readout(store, ticker, period_end, writer, model=model)
+                with _timed(seconds, "readouts"):
+                    result = write_readout(store, ticker, period_end, writer, model=model)
             except Exception as error:  # one issuer's failure must not stop the rest
                 if store.in_transaction:
                     store.rollback()
@@ -761,14 +790,17 @@ def _pass(
                     reason=f"{type(error).__name__}: {str(error)[:200]}",
                 )
             detail["readouts"].append(asdict(result))
-            detail["commitments"].append(_commitments(store, ticker, period_end, writer, model))
+            with _timed(seconds, "commitments"):
+                detail["commitments"].append(_commitments(store, ticker, period_end, writer, model))
         if writer is not None and not protected(now()):
-            detail["prebriefs"].append(
-                prebrief_step(store, ticker, writer, now().date(), model, sec)
-            )
+            with _timed(seconds, "prebriefs"):
+                detail["prebriefs"].append(
+                    prebrief_step(store, ticker, writer, now().date(), model, sec)
+                )
     if sec:  # ranked across the book, so after every issuer's reports are in
         store.begin()
-        detail["sweep"]["book_similarity"] = sweep.similarity(store)
+        with _timed(seconds, "similarity"):
+            detail["sweep"]["book_similarity"] = sweep.similarity(store)
         store.commit()
 
 
@@ -854,10 +886,12 @@ def daily(
     done = done_today(store, today)
     results: dict[str, Any] = {}
     finished: list[str] = []
+    seconds: dict[str, float] = {}
 
     def attempt(name: str, call: Callable[[], tuple[Any, bool]]) -> None:
         try:
-            got, complete = call()
+            with _timed(seconds, name):
+                got, complete = call()
         except Exception as error:  # one duty's failure must not stop the others
             if store.in_transaction:
                 store.rollback()
@@ -929,7 +963,12 @@ def daily(
                 "ended_at": stamp,
                 "status": "ok" if len(finished) == len(results) else "partial",
                 "detail_json": json.dumps(
-                    {"date": today.isoformat(), "done": finished, "results": results},
+                    {
+                        "date": today.isoformat(),
+                        "done": finished,
+                        "results": results,
+                        "seconds": seconds,
+                    },
                     sort_keys=True,
                     default=str,
                 ),

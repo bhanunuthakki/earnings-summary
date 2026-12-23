@@ -664,6 +664,15 @@ class KernelStore:
             tuple(row[key] for key in keys),
         )
 
+    def last_acquired(self, issuer_id: int, kind: str) -> str | None:
+        """When one kind of document was last fetched, changed or not."""
+        row = self.conn.execute(
+            "SELECT MAX(checked_at) FROM coverage WHERE issuer_id = ? AND document_kind = ? "
+            "AND acquisition_status = 'acquired'",
+            (issuer_id, kind),
+        ).fetchone()
+        return str(row[0]) if row[0] else None
+
     def coverage(self, issuer_id: int) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT * FROM coverage WHERE issuer_id = ? ORDER BY period_end DESC, document_kind",
