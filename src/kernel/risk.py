@@ -2693,7 +2693,8 @@ def report(
         for s in ("passive", "active", "cash", "unclassified")
     }
     today = dt.date.fromisoformat(on)
-    # The tracker takes seconds to send the trade history and needs no store: read it meanwhile.
+    # The tracker takes seconds to send the trade history and needs no store: ask it first, and
+    # work out every section that does not read the tax ladder meanwhile.
     with ThreadPoolExecutor(max_workers=1) as pool:
         ladder = pool.submit(
             live_tax_ladder, tracker, today=today, root=root, get=get, tax_file=tax_file
@@ -2703,25 +2704,28 @@ def report(
         dur, groups = duration(store, rows, on, root), clusters(store, rows, on, root)
         stress = stresses(rows, mix, dur, groups, crises, macro)
         holdings = triage(store, rows, on, root=root, share=share, dur=dur)
+        cma = portfolio.book_cma(store, on=on, n_paths=20_000)
+        sections = {
+            "regime": regime(store, rows, on),
+            "margin_of_safety": margin_of_safety(store, rows, on),
+            "down_days": down_days(store, weights, on),
+            "look_through": look_through(store, rows, on),
+            "geography": revenue_geography(store, rows, on),
+            "rotation": rotation(store, rows, on, root),
+        }
         tax = ladder.result()
-    return {
+    return sections | {
         "as_of": held["as_of"],
         "sleeves": mix,
-        "band": band(mix, share, portfolio.book_cma(store, on=on, n_paths=20_000), stress["hybrid"], tax, rows, store),
+        "band": band(mix, share, cma, stress["hybrid"], tax, rows, store),
         "queue": queue(holdings, stress["hybrid"], rows, tax, store),
-        "regime": regime(store, rows, on),
-        "margin_of_safety": margin_of_safety(store, rows, on),
         "duration": dur,
         "clusters": groups,
         "stresses": stress,
         "crises": crises,
-        "down_days": down_days(store, weights, on),
         "macro": macro,
         "risk_share": share,
-        "look_through": look_through(store, rows, on),
-        "geography": revenue_geography(store, rows, on),
         "triage": holdings,
         "catalysts": sorted((h for h in holdings if h["catalyst_days"] is not None), key=lambda h: (h["catalyst_days"], h["ticker"])),
         "tax": tax,
-        "rotation": rotation(store, rows, on, root),
     }  # fmt: skip
