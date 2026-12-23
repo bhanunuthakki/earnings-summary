@@ -3,6 +3,7 @@ ranked, capped views and readout evidence built on them. Synthetic issuers only.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from kernel import acquire, extract, loop, reader, sweep
+from kernel import acquire, extract, loop, market, reader, sweep
 from kernel.store import KernelStore
 
 
@@ -383,6 +384,104 @@ def test_tone_shift_is_against_the_own_history_after_the_surprise_fit(
         "Jane Roe": (1.0, "x", "")
     }
     assert sweep.parse_tone("not json") == {}
+
+
+def _gaap_eps(store: KernelStore, ticker: str, end: str, value: float) -> None:
+    store.ensure_metrics([{"key": "fin:eps_diluted", "family": "financial", "label": "eps"}])
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": store.ensure_issuer(ticker),
+            "metric_key": "fin:eps_diluted",
+            "period_end": end,
+            "period_type": f"Q{int(end[5:7]) // 3}",
+            "dims_json": "{}",
+            "value": value,
+            "unit": "per_share",
+            "kind": "reported",
+            "status": "admitted",
+        },
+    )
+
+
+class _Adjusted:
+    """A source whose surprise table sets GAAP actuals against adjusted estimates."""
+
+    publisher = "street_feed"
+
+    def quote(self, ticker: str) -> dict[str, Any]:
+        return {"price": 50.0, "currency": "USD"}
+
+    def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
+        return []
+
+    def bars(self, ticker: str, start: str) -> list[market.Bar]:
+        return []
+
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
+        def row(end: str, actual: float, estimate: float) -> dict[str, Any]:
+            share = (actual - estimate) / estimate
+            return {"period": end, "epsActual": actual, "epsEstimate": estimate,
+                    "surprisePercent": share}  # fmt: skip
+
+        return {
+            "surprise": [
+                row("2026-03-31", 0.70, 0.72),  # GAAP, but a small miss: nothing to doubt
+                row("2026-06-30", 0.20, 0.80),  # GAAP 0.21 against an adjusted 0.80
+                row("2026-09-30", 1.60, 0.80),  # an adjusted actual: GAAP was 0.30
+            ]
+        }
+
+
+def test_a_gaap_actual_against_an_adjusted_estimate_is_marked_and_not_read(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    for end, eps in (("2026-03-31", 0.70), ("2026-06-30", 0.21), ("2026-09-30", 0.30)):
+        _gaap_eps(store, "ACME", end, eps)
+    store.commit()
+    source = _Adjusted()
+    market.sync(store, "ACME", source, today=dt.date(2026, 11, 20), consensus=source)
+    marked: dict[str, Any] = {}
+    for key in store.series_keys("ACME", "consensus"):
+        (row,) = store.series(key)
+        assert row["publisher"] == "street_feed"
+        marked[key[-10:]] = json.loads(row["detail_json"])
+    assert [marked[e].get("basis_mismatch") for e in sorted(marked)] == [None, True, None]
+    assert marked["2026-06-30"]["basis"] == market.MIXED_BASIS
+    assert sweep.surprise(store, "ACME", "2026-06-30") is None
+    assert sweep.surprise(store, "ACME", "2026-03-31") == pytest.approx(-2.7778, abs=1e-3)
+    assert sweep.surprise(store, "ACME", "2026-09-30") == 50.0  # a real beat, capped
+
+
+def test_stored_mixed_basis_misses_do_not_move_the_book_wide_tone_fit(store: KernelStore) -> None:
+    ends = ("2026-03-31", "2026-06-30", "2026-09-30")
+    store.begin()
+    acme = store.ensure_issuer("ACME", list_type="portfolio")
+    for i in range(4):  # the book: tone rises 0.01 per surprise point
+        for j, end in enumerate(ends):
+            cut = 2.0 * i + j
+            _scores(store, f"T{i}", end, 0.01 * cut, None)
+            _consensus(store, f"T{i}", end, cut)
+    for end, score, cut in zip(ends, (0.01, 0.03, 0.02), (1.0, 3.0, 2.0), strict=True):
+        _scores(store, "ACME", end, score, None)
+        _consensus(store, "ACME", end, cut)
+    calls: dict[str, list[Any]] = {end: [] for end in ends}
+    clean = sweep.tone_histories(store, "ACME", calls)
+    for end, percent in zip(ends, (-72.0, -78.0, -82.0), strict=True):  # rows from before the mark
+        _scores(store, "MIXD", end, 0.9, None)  # confident calls beside a false miss
+        _consensus(store, "MIXD", end, percent)
+        _gaap_eps(store, "MIXD", end, 0.2)
+        row = dict(store.series(f"surprise:MIXD:eps_pct:{end}")[0])
+        row |= {"captured_at": "2026-11-02T00:00:00", "detail_json": json.dumps({"actual": 0.21})}
+        del row["id"]
+        store.add_series([row])
+    assert not isinstance(clean, str)
+    assert sweep.tone_histories(store, "ACME", calls) == clean
+    assert sweep.tone_shift(store, acme, "ACME", calls) == 0
+    mixed = store.ensure_issuer("MIXD")
+    assert sweep.tone_shift(store, mixed, "MIXD", calls) == "no_surprise"
+    store.commit()
 
 
 def _turn(pid: int, speaker: str, text: str) -> dict[str, Any]:

@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import journal, prebrief
+from kernel import journal, market, prebrief
 from kernel.store import KernelStore
 
 
@@ -270,3 +270,63 @@ def test_historical_prebrief_bundle_respects_as_of_and_caps_future_history(
     assert b["valuation"]["price"]["value"] == 100.0
     assert all(h["period_end"] <= "2026-09-30" for h in b["history"])
     assert [c["period_end"] for c in b["call_tone"]] == ["2026-09-30"]
+
+
+def test_the_owner_s_bogeys_sit_beside_consensus_and_never_pass_for_it(
+    store: KernelStore,
+) -> None:
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    day = dt.date(2027, 1, 25)
+    before = prebrief.bundle(store, plan, day)
+    assert "buy_side_bogeys" not in before  # absent, so a brief's input hash does not move
+    eps = market.set_bogey(
+        store, "ACME", "eps", plan.period_end, 1.31, on="2027-01-20", currency="USD"
+    )
+    market.set_bogey(store, "ACME", "revenue", plan.period_end, 1.4e9, on="2027-01-20", note="desk")
+    rev = market.set_bogey(store, "ACME", "revenue", plan.period_end, 1.42e9, on="2027-01-21")
+    market.set_bogey(store, "ACME", "eps", plan.period_end, 9.9, on="2027-01-26")  # after ``day``
+    after = prebrief.bundle(store, plan, day)
+    assert [
+        (b["measure"], b["value"], b["cite"], b["publisher"]) for b in after["buy_side_bogeys"]
+    ] == [
+        ("bogey_eps", 1.31, f"[s:{eps}]", "owner"),
+        ("bogey_revenue", 1.42e9, f"[s:{rev}]", "owner"),
+    ]
+    assert {b["class"] for b in after["buy_side_bogeys"]} == {market.BOGEY_CLASS}
+    assert after["consensus"] == [] and prebrief.NO_CONSENSUS in after["gaps"]
+    assert store.series_keys("ACME", "consensus") == [
+        f"consensus:ACME:bogey_eps_q:{plan.period_end}",
+        f"consensus:ACME:bogey_rev_q:{plan.period_end}",
+    ]
+
+
+def test_a_bogey_does_not_age_the_street_estimates(store: KernelStore) -> None:
+    rows = market.consensus_rows(
+        "ACME",
+        {"eps": [{"period": "0y", "avg": 5.0, "currency": "USD"}]},
+        {"0y": "2026-12-31"},
+        "2026-11-01",
+        "2026-11-01T00:00:00+00:00",
+        publisher="street_feed",
+    )
+    assert [r["publisher"] for r in rows] == ["street_feed"]
+    store.add_series(rows)
+    market.set_bogey(store, "ACME", "eps", "2026-12-31", 1.3, on="2026-12-15")
+    assert set(market.current_consensus(store, "ACME", "eps", "2026-12-20")) == {"2026-12-31"}
+    with pytest.raises(ValueError, match="measure"):
+        market.set_bogey(store, "ACME", "ebitda", "2026-12-31", 1.0, on="2026-12-15")
+    with pytest.raises(ValueError, match="finite"):
+        market.set_bogey(store, "ACME", "eps", "2026-12-31", float("nan"), on="2026-12-15")
+
+
+def test_a_semi_annual_reporter_s_next_period_is_the_next_half(store: KernelStore) -> None:
+    store.begin()
+    issuer_id = store.ensure_issuer("1548.HK")
+    store.insert_one(
+        "documents",
+        {"issuer_id": issuer_id, "kind": "sec_earnings_filing", "period_end": "2026-06-30"},
+    )
+    store.commit()
+    assert prebrief.quarters(store, "1548.HK") == ("2026-06-30", "2026-12-31", "2025-12-31")
+    assert prebrief.quarters(store, "ACME") == ("2026-09-30", "2026-12-31", "2025-12-31")

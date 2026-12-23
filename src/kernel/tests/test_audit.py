@@ -149,6 +149,29 @@ def test_audit_realized_drawdown_sizing_calls_and_predictions(
     assert math.isfinite(parsed["realized_vs_modeled"]["realized"]["annualized_vol_pct"])
 
 
+def test_audit_reads_the_modeled_volatility_when_the_book_has_a_year_before_it(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    days = _days("2025-01-01", 260)
+    rows: list[dict[str, Any]] = []
+    for i, day in enumerate(days):
+        wave = 1.0 + 0.02 * math.sin(i)
+        rows += [
+            _row("price:AAA", "AAA", day, 100.0 * wave),
+            _row("price:BBB", "BBB", day, 80.0 * (2.0 - wave) + (i % 3)),
+            _row("price:SPY", "SPY", day, 400.0 + i),
+        ]
+    rows += [
+        _row(f"weight:{t}", "BOOK", days[200], w, "weight")
+        for t, w in (("AAA", 0.62), ("BBB", 0.4))
+    ]
+    store.add_series(rows)
+    got = audit.audit(store, days[-1], root=tmp_path)["realized_vs_modeled"]
+    assert got["available"] is True
+    assert got["modeled_prior"]["modeled_vol_pct"] > 0
+    assert got["realized"]["max_drawdown_pct"] <= got["realized"]["current_drawdown_pct"] <= 0
+
+
 def test_audit_degrades_honestly_with_no_snapshots(store: KernelStore) -> None:
     res = audit.audit(store, "2026-11-30")
     assert res["realized_vs_modeled"]["available"] is False

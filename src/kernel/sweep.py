@@ -64,6 +64,7 @@ stored is not added again, and a dismissed one stays dismissed. Views read alert
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import itertools
 import json
@@ -79,7 +80,7 @@ from typing import Any, NamedTuple, cast
 
 import requests
 
-from kernel import acquire, extract, thesis
+from kernel import acquire, extract, market, thesis
 from kernel.store import KernelStore
 
 ANNUAL_FORMS = {"10-K", "20-F", "40-F", "10-K/A", "20-F/A"}
@@ -1132,12 +1133,13 @@ def guided(store: KernelStore, ticker: str) -> tuple[dict[int, tuple[int, str]],
     from kernel import commitments  # commitments imports loop, which imports this module
 
     made: dict[int, tuple[int, str]] = {}
-    for claim in commitments.claims(store, ticker):
+    for claim in commitments.claims(store, ticker, every=True):
         if claim.made:
             made.setdefault(_quarter(claim.made), (claim.fact_id, claim.made[:10]))
     looked = [
         _quarter(str(d["period_end"]))
         for r in store.runs("commitments")
+        if r["status"] == "ok"  # an unreadable answer looked at nothing
         for d in [json.loads(r["detail_json"] or "{}")]
         if d.get("ticker") == ticker and d.get("period_end")
     ]
@@ -1486,7 +1488,9 @@ def score_tone(store: KernelStore, ticker: str, writer: Callable[[str], str]) ->
 
 def surprise(store: KernelStore, ticker: str, end: str) -> float | None:
     """The published EPS surprise, in percent, for the quarter ending within 45 days of ``end``,
-    capped at 50 points: a near-zero estimate makes the percent meaningless past that."""
+    capped at 50 points: a near-zero estimate makes the percent meaningless past that. None for
+    a surprise that sets GAAP EPS against an adjusted estimate (``market.mixed_basis``), so a
+    false miss never enters the book-wide fit; a row stored before the mark is checked here."""
     day = dt.date.fromisoformat(end[:10])
     for key in store.series_keys(ticker, "consensus"):
         head, _, quarter = key.rpartition(":")
@@ -1496,7 +1500,14 @@ def surprise(store: KernelStore, ticker: str, end: str) -> float | None:
         ):
             got = store.series(key, latest_only=True)
             if got and got[0]["value"] is not None:
-                return max(-SURPRISE_CAP, min(SURPRISE_CAP, float(got[0]["value"])))
+                cut, detail = float(got[0]["value"]), json.loads(got[0]["detail_json"] or "{}")
+                if detail.get("basis_mismatch") or market.mixed_basis(
+                    detail.get("actual"),
+                    cut,
+                    functools.partial(market.gaap_eps, store, ticker, quarter),
+                ):
+                    return None
+                return max(-SURPRISE_CAP, min(SURPRISE_CAP, cut))
     return None
 
 

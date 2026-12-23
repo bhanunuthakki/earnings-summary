@@ -19,7 +19,18 @@ import re
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from kernel import artifacts, ask, commitments, extract, loop, passages, thesis, valuation
+from kernel import (
+    artifacts,
+    ask,
+    commitments,
+    extract,
+    issuers,
+    loop,
+    market,
+    passages,
+    thesis,
+    valuation,
+)
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
@@ -64,12 +75,13 @@ class BriefResult:
     reason: str | None = None
 
 
-def _quarter_after(period_end: str) -> str:
-    return loop.quarter_before(period_end, -3)
+def _period_after(ticker: str, period_end: str) -> str:
+    return loop.quarter_before(period_end, -issuers.period_months(ticker))
 
 
 def quarters(store: KernelStore, ticker: str) -> tuple[str, str, str] | None:
-    """(last judged quarter, the coming quarter, the coming quarter a year earlier). The last
+    """(last judged quarter, the coming quarter, the coming quarter a year earlier); a half for
+    a semi-annual reporter. The last
     quarter is the newest readout's, else the newest quarter an SEC earnings filing reports
     (a new holding before its first kernel readout)."""
     issuer_id = store.issuer_id(ticker)
@@ -83,7 +95,7 @@ def quarters(store: KernelStore, ticker: str) -> tuple[str, str, str] | None:
     last = ask.latest_period(store, issuer_id) or (max(filed) if filed else None)
     if last is None:
         return None
-    upcoming = _quarter_after(last)
+    upcoming = _period_after(ticker, last)
     return last, upcoming, loop.quarter_before(upcoming, 12)
 
 
@@ -172,6 +184,21 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         for row in found
         if row["value"] is not None
     ]
+    if bogeys := market.bogeys(store, plan.ticker, plan.period_end, as_of.isoformat()):
+        evidence["buy_side_bogeys"] = [  # absent rather than empty, so the input hash stays
+            {
+                "cite": f"[s:{row['id']}]",
+                "measure": f"bogey_{measure}",
+                "value": row["value"],
+                "currency": row["currency"],
+                "observed_on": row["observed_on"],
+                "publisher": row["publisher"],
+                "class": market.BOGEY_CLASS,
+                "read_as": "the buy-side bar the owner entered; not published consensus and not "
+                "company guidance. Say whether it sits above or below the consensus estimate.",
+            }
+            for measure, row in bogeys.items()
+        ]
     evidence["call_tone"] = call_tone(store, plan.ticker, issuer_id, through=plan.last_period)
     evidence["gaps"] = ([] if evidence["consensus"] else [NO_CONSENSUS]) + (
         [] if len(evidence["call_tone"]) >= 2 else [NO_TONE]
@@ -257,10 +284,13 @@ def write(
     stable = {
         k: v
         for k, v in evidence.items()
-        if k not in {"print", "consensus", "valuation", "valuation_gaps"}
+        if k not in {"print", "consensus", "buy_side_bogeys", "valuation", "valuation_gaps"}
     } | {
         "plan": asdict(plan),
-        "consensus": [(c["measure"], c["value"], c["currency"]) for c in evidence["consensus"]],
+        "consensus": [
+            (c["measure"], c["value"], c["currency"])
+            for c in evidence["consensus"] + evidence.get("buy_side_bogeys", [])
+        ],
     }
     key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
     same = store.artifact(

@@ -555,7 +555,9 @@ def growth_tilt(store: KernelStore, ticker: str, on: str, min_overlap: int = 120
 
 
 def risk_share(store: KernelStore, weights: Mapping[str, float], on: str) -> dict[str, Any]:
-    """Each risky name's share of book volatility from a shrunk one-year covariance."""
+    """Each risky name's share of book volatility from a shrunk one-year covariance. Its weight
+    is its share of the whole long book, cash included, as on every other card."""
+    weights = portfolio.normalized_weights(weights)
     risky = {t: w for t, w in weights.items() if t not in CASH and w > 0}
     got = aligned({t: log_returns(closes(store, t, on)) for t in sorted(risky)})
     if got is None:
@@ -573,7 +575,7 @@ def risk_share(store: KernelStore, weights: Mapping[str, float], on: str) -> dic
     rows: list[dict[str, Any]] = [
         {
             "ticker": t,
-            "weight_pct": float(w[i]) * 100,
+            "weight_pct": risky[t] * 100,
             "risk_share_pct": float(w[i] * marginal[i] / vol) * 100,
             "marginal_vol_pct": float(marginal[i]) * math.sqrt(TRADING_DAYS) * 100,
             "corr_to_book": float((sigma @ w)[i] / (asset_vol[i] * vol)) if asset_vol[i] else 0.0,
@@ -597,9 +599,7 @@ def crisis_replays(
     """Today's book through four past drawdowns, against SPY and QQQ. Names without a close
     within ten days of the start are left out and the result renormalizes over the rest;
     cash is flat when it has no closes. Under 30% covered weight, no result."""
-    positive = {t: w for t, w in weights.items() if w > 0}
-    total = sum(positive.values())
-    pct = {t: w / total * 100 for t, w in positive.items()} if total else {}
+    pct = {t: w * 100 for t, w in portfolio.normalized_weights(weights).items()}
     history = {t: closes(store, t, on) for t in sorted({*pct, "SPY", "QQQ"})}
     out: list[dict[str, Any]] = []
     for cid, label, start, end in CRISES:
@@ -1633,7 +1633,8 @@ def what_if(
         raise ValueError(f"funding must be one of {', '.join(ALL_FUNDING)}")
     ticker = issuers.kernel_ticker(ticker)
     held = portfolio.book(store, on)
-    weights = {t: float(r["value"]) for t, r in held["weights"].items() if float(r["value"]) > 0}
+    rows = portfolio.normalized_rows(held["weights"])
+    weights = {t: float(r["value"]) for t, r in rows.items()}
     trims: dict[str, float] = {}
     if funding == "swap":
         if not trim:
@@ -1656,7 +1657,7 @@ def what_if(
             )
     elif funding in ("cash", "etf"):
         target = "cash" if funding == "cash" else "passive"
-        sl = sleeves(store, held["weights"])
+        sl = sleeves(store, rows)
         pool = {t: w for t, w in weights.items() if sl.get(t) == target and t != ticker}
         avail = sum(pool.values())
         if avail + 1e-9 < weight:
@@ -1800,7 +1801,7 @@ def what_if(
         out["factor_shifts"] = sorted(shifts, key=lambda kv: -abs(kv[1]))[:3]
 
     rs_delta, stress_delta, crisis_delta = _swap_deltas(
-        store, held["weights"], weights, weights_after, on, root
+        store, rows, weights, weights_after, on, root
     )
     out |= {
         "risk_share_delta": rs_delta,
@@ -2205,6 +2206,7 @@ def duration(
     """Each holding's multiples, primary multiple and DCF base and bear upside, and the book's
     equity duration: harmonic P/E of the book and the active sleeve, the median active PEG, the
     weight in >25x, 15-25x, <15x and cash, and the NAV hit of 5 turns off every >25x name."""
+    weights = portfolio.normalized_rows(weights)
     sleeve = {t: "active" if s == "unclassified" else s for t, s in sleeves(store, weights).items()}
     rows: list[dict[str, Any]] = []
     tiers = {"gt_25x": 0.0, "15_25x": 0.0, "lt_15x": 0.0, "cash": 0.0}
@@ -2214,8 +2216,6 @@ def duration(
     shock = 0.0
     for t, r in sorted(weights.items(), key=lambda kv: (-float(kv[1]["value"]), kv[0])):
         w = float(r["value"]) * 100
-        if w <= 0:
-            continue
         d, kind = _detail(store, t, on), sleeve[t]
         owner = thesis.get(t, root) if kind == "active" and root is not None else None
         override = owner.document.get("valuation_multiple_override") if owner else None
@@ -2313,13 +2313,10 @@ def clusters(
     """Every holding in one primary failure-mode cluster (weights sum to 100%), with the NAV
     hit if all its members fall to their DCF bear value (else their two-year maximum
     drawdown, else -20%; cash 0%)."""
-    pos = {t: float(r["value"]) for t, r in weights.items() if float(r["value"]) > 0}
-    total = sum(pos.values())
+    pos = portfolio.normalized_weights({t: float(r["value"]) for t, r in weights.items()})
     overrides, sleeve = _cluster_overrides(root), sleeves(store, weights)
     groups: dict[str, dict[str, Any]] = {}
-    for t, w in sorted(
-        ((t, w / total * 100) for t, w in pos.items()), key=lambda kv: (-kv[1], kv[0])
-    ):
+    for t, w in sorted(((t, w * 100) for t, w in pos.items()), key=lambda kv: (-kv[1], kv[0])):
         loads = factors.current(store, t)
         top = max(loads.items(), key=lambda kv: float(kv[1]["value"]), default=None)
         cash = t in CASH or sleeve.get(t) == "cash"
@@ -2369,7 +2366,7 @@ def stresses(
     at their bear, the largest equity cluster -30%, 5 turns off >25x names) and the hybrid
     table: those structural shocks plus a +100bp real-yield shock and the loss-making macro
     scenarios, each with its cash and offset cushion; a hit of 8% or more with under 1%
-    cushion is a blind spot."""
+    cushion is a blind spot. ``mix`` is in percent on the same basis as ``weights``."""
     forward: list[dict[str, Any]] = []
     if groups:
         forward.append({"id": "all_bear_floor", "name": "All-holdings bear floor", "nav_pct": sum(g["bear_nav_pct"] for g in groups),
@@ -2393,7 +2390,8 @@ def stresses(
     if dur["pe_compression_pct"] is not None and tiers["gt_25x"] > 0:
         forward.append({"id": "pe_compression_5x", "name": "-5x P/E on >25x names", "nav_pct": dur["pe_compression_pct"],
                         "basis": f"{tiers['gt_25x']:.1f}% of the book above 25x forward P/E de-rates by 5 turns"})  # fmt: skip
-    cash = max(0.0, mix.get("cash", 0.0))
+    gross = sum(max(0.0, float(r["value"])) for r in weights.values()) or 1.0
+    cash = max(0.0, mix.get("cash", 0.0)) / gross
     risky = max(0.0, 100.0 - cash)
 
     def ballast(hit: float) -> float:
@@ -2528,6 +2526,7 @@ def triage(
     breach first, then warn, then most flags."""
     from kernel import artifacts, ask
 
+    weights = portfolio.normalized_rows(weights)
     risk_by = {r["ticker"]: r["risk_share_pct"] for r in share.get("rows", [])}
     mult = {r["ticker"]: r for r in dur["rows"]}
     via: dict[str, float] = {}
@@ -2540,7 +2539,7 @@ def triage(
     wanted, out = targets(store), list[dict[str, Any]]()
     for t, s in sleeves(store, weights).items():
         w = float(weights[t]["value"]) * 100
-        if s not in ("active", "unclassified") or w <= 0:
+        if s not in ("active", "unclassified"):
             continue
         issuer_id = store.issuer_id(t)
         period = ask.latest_period(store, issuer_id) if issuer_id is not None else None
@@ -2672,6 +2671,17 @@ def band(mix: Mapping[str, float], share: Mapping[str, Any], cma: Mapping[str, A
     }
 
 
+def _same_basis(tax: dict[str, Any], gross: float) -> dict[str, Any]:
+    """The tracker's live ladder with each weight as a share of the gross long book."""
+    tiers = cast(dict[str, list[dict[str, Any]]], tax.get("tiers") or {})
+    return tax | {
+        "tiers": {
+            name: [item | {"weight_pct": item["weight_pct"] / gross} for item in tier]
+            for name, tier in tiers.items()
+        }
+    }
+
+
 @market.one_history()
 def report(
     store: KernelStore,
@@ -2683,9 +2693,11 @@ def report(
     tax_file: Path | None = None,
 ) -> dict[str, Any]:
     """Every section of the page for the weights stored on or before ``on``; ``tax_file``
-    overrides the tax profile path (default ``tax_path(root)``)."""
+    overrides the tax profile path (default ``tax_path(root)``). Every weight is a share of the
+    gross long book (``portfolio.normalized_rows``); ``weight_basis`` says what that is of NAV."""
     held = portfolio.book(store, on)
-    rows = held["weights"]
+    gross = sum(max(0.0, float(r["value"])) for r in held["weights"].values()) or 1.0
+    rows = portfolio.normalized_rows(held["weights"])
     weights = {t: float(r["value"]) for t, r in rows.items()}
     sleeve = sleeves(store, rows)
     mix = {
@@ -2713,9 +2725,14 @@ def report(
             "geography": revenue_geography(store, rows, on),
             "rotation": rotation(store, rows, on, root),
         }
-        tax = ladder.result()
+        tax = _same_basis(ladder.result(), gross)
+    offset = _posture(held, "book:short_option_margin_offset")
     return sections | {
         "as_of": held["as_of"],
+        "weight_basis": {
+            "gross_long_nav_pct": gross * 100,
+            "offset_nav_pct": None if offset is None else offset * 100,
+        },
         "sleeves": mix,
         "band": band(mix, share, cma, stress["hybrid"], tax, rows, store),
         "queue": queue(holdings, stress["hybrid"], rows, tax, store),

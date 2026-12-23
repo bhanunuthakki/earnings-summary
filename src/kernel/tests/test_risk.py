@@ -272,6 +272,175 @@ def test_portfolio_sync_reads_nested_positioning_tilt_and_r_squared(store: Kerne
     assert float(posture["book:risk_free"]["value"]) == pytest.approx(0.0412)
     weights = portfolio.book(store, ON)["weights"]
     assert risk.is_etf("QNDX", weights["QNDX"]) and not risk.is_etf("AAA", weights["AAA"])
+    signless = posture[portfolio.BOOK_CORR]  # R² alone does not say which way the book moves
+    assert signless["value"] is None and "no_beta_sign" in signless["detail_json"]
+
+
+def _tracker_pages(**risk_page: Any) -> dict[str, dict[str, Any]]:
+    """A 102% long book: a 1.5% short call and a 0.5% margin debit bring it to 100% of NAV."""
+    return {
+        "/api/v1/portfolio/positions": {
+            "snapshot_date": ON,
+            "positions": [
+                {"ticker": "AAA", "percent_of_portfolio": 61.2},
+                {"ticker": "BBB", "percent_of_portfolio": 30.6},
+                {"ticker": "SGOV", "percent_of_portfolio": 10.2},
+                {"ticker": "AAA270115C00200000", "percent_of_portfolio": -1.5},
+                {"ticker": "CUR:USD", "percent_of_portfolio": -0.5},
+            ],
+        },
+        "/api/v1/analytics/positioning": {"positioning": {"weighted_avg_correlation_spy": 0.55}},
+        "/api/v1/analytics/risk": risk_page,
+    }
+
+
+def _sync(store: KernelStore, **risk_page: Any) -> dict[str, Any]:
+    pages = _tracker_pages(**risk_page)
+    portfolio.sync(store, today=dt.date(2026, 11, 29), get=lambda path: pages[path])
+    return portfolio.book(store, ON)
+
+
+def test_a_102_percent_long_book_is_one_set_of_weights_on_every_card(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for t in ("AAA", "BBB"):
+        store.ensure_issuer(t, list_type="portfolio")
+    rng = np.random.default_rng(5)
+    rows: list[dict[str, Any]] = []
+    for t in ("AAA", "BBB", "SPY"):
+        price = 100.0
+        for day in _days("2026-01-20", 312):  # through ON
+            price *= math.exp(float(rng.normal(0.0002, 0.01)))
+            rows.append(_row(f"price:{t}", t, day, price))
+    rows += [
+        _row(f"multiples:{t}", t, ON, 30.0, "valuation")
+        | {"detail_json": json.dumps({"forward_pe": 30.0})}
+        for t in ("AAA", "BBB")
+    ]
+    store.add_series(rows)
+    held = _sync(store)
+    posture = held["posture"]
+    assert float(posture["book:gross_long_weight"]["value"]) == pytest.approx(1.02)
+    offset = posture["book:short_option_margin_offset"]
+    assert float(offset["value"]) == pytest.approx(-0.02) and offset["publisher"] == portfolio.CALC
+    detail = json.loads(offset["detail_json"])
+    assert (detail["options"], detail["short_or_margin"]) == pytest.approx((-0.015, -0.005))
+    assert float(held["weights"]["AAA"]["value"]) == pytest.approx(0.612)  # stored as published
+
+    want = {"AAA": 60.0, "BBB": 30.0, "SGOV": 10.0}
+    raw = held["weights"]
+    plain = {t: float(r["value"]) for t, r in raw.items()}
+    assert portfolio.normalized_weights(plain) == pytest.approx(
+        {t: w / 100 for t, w in want.items()}
+    )
+    once = portfolio.normalized_rows(raw)
+    assert json.loads(once["AAA"]["detail_json"])["raw_nav_weight"] == pytest.approx(0.612)
+    assert portfolio.normalized_rows(once)["AAA"] == once["AAA"]
+    assert portfolio.normalized_weights({}) == {} and portfolio.normalized_weights({"A": -1}) == {}
+
+    cma = portfolio.book_cma(store, on=ON, n_paths=2000)
+    assert cma is not None
+    assert cma["modeled_weight_pct"] == pytest.approx(100.0)
+    assert 0.0 <= cma["unmodeled_weight_pct"] < 1e-9
+    assert cma["raw_nav_weight_pct"]["AAA"] == pytest.approx(61.2)
+
+    # each reading alone, on the raw rows
+    share = risk.risk_share(store, plain, ON)
+    assert {r["ticker"]: r["weight_pct"] for r in share["rows"]} == pytest.approx(
+        {"AAA": 60.0, "BBB": 30.0}
+    )
+    dur = risk.duration(store, raw, ON)
+    assert {r["ticker"]: r["weight_pct"] for r in dur["rows"]} == pytest.approx(want)
+    assert sum(dur["tiers_pct"].values()) == pytest.approx(100.0)
+    triage = risk.triage(store, raw, ON, root=None, share=share, dur=dur)
+    assert {r["ticker"]: r["weight_pct"] for r in triage} == pytest.approx(
+        {"AAA": 60.0, "BBB": 30.0}
+    )
+    groups = risk.clusters(store, raw, ON)
+    assert sum(g["weight_pct"] for g in groups) == pytest.approx(100.0)
+    quiet: dict[str, Any] = {"scenarios": []}
+    from_raw = risk.stresses(raw, {"cash": 10.2}, dur, groups, [], quiet)
+    assert from_raw == risk.stresses(once, {"cash": 10.0}, dur, groups, [], quiet)
+
+    # and all of them together
+    def ladder(*_a: object, **_k: object) -> dict[str, Any]:
+        cash = {"ticker": "SGOV", "weight_pct": 10.2, "per_1k": (0.0, 0.0)}
+        tiers = {"cash": [cash]}
+        return {
+            "available": True,
+            "tiers": tiers,
+            "notes": [],
+            "profile": "x",
+            "profile_default": False,
+        }
+
+    monkeypatch.setattr(risk, "live_tax_ladder", ladder)
+    got = risk.report(store, ON, tmp_path)
+    assert got["sleeves"] == pytest.approx(
+        {"passive": 0.0, "active": 90.0, "cash": 10.0, "unclassified": 0.0}
+    )
+    assert got["band"]["active_weight_pct"] == pytest.approx(90.0)
+    assert got["band"]["dry_powder_pct"] == pytest.approx(10.0)
+    assert got["weight_basis"] == pytest.approx(
+        {"gross_long_nav_pct": 102.0, "offset_nav_pct": -2.0}
+    )
+    assert "102.0% of NAV" in reader.risk_page(store, tmp_path, {})
+
+
+def test_stock_correlation_is_named_for_what_it_averages_and_r_agrees_with_r_squared(
+    store: KernelStore,
+) -> None:
+    store.add_series([_row("book:correlation_spy", "BOOK", "2026-11-20", 0.5, "weight")])
+    old = portfolio.book(store, "2026-11-21")["posture"]  # a database from before the new key
+    assert set(old) == {portfolio.STOCK_CORR} and old[portfolio.STOCK_CORR]["value"] == 0.5
+    posture = _sync(store, beta={"beta": 1.1, "r_squared": 0.81})["posture"]
+    assert float(posture[portfolio.STOCK_CORR]["value"]) == 0.55
+    assert float(posture[portfolio.BOOK_CORR]["value"]) == pytest.approx(0.9)
+    assert "book:correlation_spy" not in posture
+    html = reader.portfolio_page(store)
+    for label in (
+        "weighted avg stock corr vs SPY",
+        "portfolio corr (r) vs SPY",
+        "portfolio R² vs SPY",
+    ):
+        assert label in html
+    assert "correlation spy" not in html
+    short = _sync(store, beta={"beta": -0.4, "r_squared": 0.25})["posture"]
+    assert float(short[portfolio.BOOK_CORR]["value"]) == pytest.approx(-0.5)
+
+
+def test_a_withheld_drawdown_is_rebuilt_from_the_holdings_and_says_so(store: KernelStore) -> None:
+    rows: list[dict[str, Any]] = []
+    days = _days("2026-06-01", 180)  # through ON
+    for i, day in enumerate(days):
+        # AAA climbs to day 99, falls 40% by day 139, then recovers half of the fall.
+        aaa = 100.0 + i if i < 100 else 199.0 * (1 - 0.01 * min(i - 99, 40))
+        aaa += max(0, i - 139) * 199.0 * 0.20 / 40
+        rows += [_row("price:AAA", "AAA", day, aaa), _row("price:SPY", "SPY", day, aaa * 3)]
+        rows.append(_row("price:BBB", "BBB", day, 50.0))
+    rows += [_row(f"weight:{t}", "BOOK", days[0], w, "weight") for t, w in (("AAA", 1.0),)]
+    store.add_series(rows)
+    codes = ["error_budget_exceeded"]
+    withheld = {
+        "max_drawdown_pct": None,
+        "current_drawdown_pct": None,
+        "calculation_reason_codes": codes,
+    }
+    posture = _sync(store, drawdown=withheld)["posture"]
+    deepest, now = posture["book:max_drawdown"], posture["book:current_drawdown"]
+    assert float(deepest["value"]) == pytest.approx(-0.40)
+    assert float(now["value"]) == pytest.approx(-0.20)
+    for row in (deepest, now):
+        detail = json.loads(row["detail_json"])
+        assert row["publisher"] == "kernel.portfolio"
+        assert detail["basis"] == "holdings_reconstructed_fallback"
+        assert detail["tracker_reason_codes"] == codes and detail["window_end"] == ON
+    assert float(posture[portfolio.BOOK_CORR]["value"]) == pytest.approx(1.0)  # no R²: the curve's
+    html = reader.portfolio_page(store)
+    assert "rebuilt from holdings" in html and "error_budget_exceeded" in html
+    stated = _sync(store, drawdown={"max_drawdown_pct": -12.5, "current_drawdown_pct": -3.0})
+    assert float(stated["posture"]["book:max_drawdown"]["value"]) == pytest.approx(-0.125)
+    assert stated["posture"]["book:max_drawdown"]["publisher"] == portfolio.PUBLISHER
 
 
 def test_sync_backfills_and_risk_page_renders(store: KernelStore, tmp_path: Path) -> None:

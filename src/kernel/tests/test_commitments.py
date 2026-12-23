@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import commitments, loop, prebrief
+from kernel import commitments, loop, prebrief, reader, sweep, thesis
 from kernel.store import KernelStore
 
 GUIDE = "For the fourth quarter we expect revenue between $1.3 billion and $1.4 billion."
@@ -427,3 +427,298 @@ def test_a_long_carried_passage_shows_only_the_sentences_that_state_the_claim() 
     )
     short = commitments.Claim(1, "m", "a", "b", "at_least", 5.0, None, "percent", "As said.", None)
     assert commitments.stating(short) == "As said."
+
+
+def _fact(metric: str, end: str, kind: str, value: float, unit: str = "USD") -> dict[str, object]:
+    return {
+        "issuer_id": 1,
+        "metric_key": metric,
+        "period_end": end,
+        "period_type": kind,
+        "dims_json": "{}",
+        "value": value,
+        "unit": unit,
+        "kind": "reported",
+        "status": "admitted",
+    }
+
+
+def _passage(store: KernelStore, passage_id: int, text: str, **more: object) -> None:
+    row: dict[str, object] = {
+        "id": passage_id,
+        "document_id": 1,
+        "kind": "transcript_turn",
+        "speaker": "Jane Roe",
+        "locator_json": "{}",
+        "text": text,
+    }
+    store.begin()
+    store.insert_rows("passages", [row | more])
+    store.commit()
+
+
+def _extract(store: KernelStore, *raw: dict[str, object]) -> dict[str, object]:
+    return commitments.extract(
+        store, "ACME", "2026-09-30", lambda _: json.dumps(list(raw)), model="fake"
+    )
+
+
+@pytest.fixture
+def ruled(store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> KernelStore:
+    """ACME with two owner rules (active users, and their growth) and minor stored lines."""
+    lines = {
+        "fin:gross_profit": "gross profit",
+        "fin:accounts_payable": "accounts payable",
+        "fin:deferred_tax_assets": "deferred tax assets",
+        "kpi:ACME:active_users": "Active users",
+        "kpi:ACME:seats": "Paid seats",
+        "kpi:ACME:trees_planted": "Trees planted",
+    }
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": k, "family": "kpi" if k[:3] == "kpi" else "financial", "label": label}
+            | ({"issuer_id": 1} if k[:3] == "kpi" else {})
+            for k, label in lines.items()
+        ]
+    )
+    store.insert_rows("facts", [_fact(k, "2026-09-30", "Q3", 100.0) for k in lines])
+    store.commit()
+    seats = {"operation": "level", "name": "Paid seats"}
+    rule = {"comparator": "lt", "consecutive_periods": 1, "narrative": "n"}
+    (tmp_path / "ACME.json").write_text(
+        json.dumps(
+            {
+                "break_rules": [
+                    rule | {"rule_id": "users", "kpi_name": "Active users", "threshold": 90,
+                            "unit": "count"},
+                    rule | {"rule_id": "seats", "kpi_name": "Seat growth", "threshold": 5,
+                            "unit": "percent",
+                            "metric_expression": {"operation": "yoy_growth", "input": seats}},
+                ]
+            }
+        )
+    )  # fmt: skip
+    monkeypatch.setattr(thesis, "DEFAULT_ROOT", tmp_path)
+    return store
+
+
+def test_targets_keep_core_lines_formulas_and_rule_metrics_only(ruled: KernelStore) -> None:
+    keys = set(commitments.targets(ruled, 1, thesis.DEFAULT_ROOT))
+    assert {"fin:revenue", "fin:gross_profit", "calc:revenue_yoy", "calc:fcf_margin"} <= keys
+    assert {"kpi:ACME:active_users", "kpi:ACME:seats", "calc:yoy:kpi:ACME:seats"} <= keys
+    assert not keys & {"fin:accounts_payable", "fin:deferred_tax_assets", "kpi:ACME:trees_planted"}
+    assert "fin:net_income" not in keys  # the issuer reports none on file
+    done = _extract(ruled, _claim(metric="fin:accounts_payable"))
+    assert done["rejected"] == {"unknown_metric": 1}
+
+
+def test_a_claim_on_a_rule_formula_is_judged_with_that_formula(ruled: KernelStore) -> None:
+    said = "We expect paid seats to grow 12% next quarter."
+    _passage(ruled, 2, said)
+    raw = _claim(
+        passage_id=2, quote=said, metric="calc:yoy:kpi:ACME:seats", comparator="ge", low=12.0,
+        high=None, unit="percent",
+    )  # fmt: skip
+    assert _extract(ruled, raw)["admitted"] == 1
+    ruled.begin()
+    ruled.insert_rows(
+        "facts",
+        [
+            _fact("kpi:ACME:seats", "2025-12-31", "Q4", 100.0, "count"),
+            _fact("kpi:ACME:seats", "2026-12-31", "Q4", 112.5, "count"),
+        ],
+    )
+    ruled.commit()
+    (outcome,) = commitments.judge(ruled, "ACME", "2026-12-31")
+    assert (outcome.status, outcome.reported) == ("met", pytest.approx(12.5))
+
+
+def test_one_claim_per_metric_target_and_span_and_a_cap(store: KernelStore) -> None:
+    assert commitments.MAX_CLAIMS <= 10
+    _passage(store, 2, GUIDE, speaker="John Doe", locator_json='{"speaker_title": "Treasurer"}')
+    _passage(
+        store, 3, GUIDE, locator_json='{"speaker_title": "Chief Financial Officer, Acme Company"}'
+    )
+    _passage(store, 4, "We expect revenue of at least $1.3 billion.")
+    done = _extract(
+        store,
+        _claim(passage_id=2),
+        _claim(passage_id=4, quote="revenue of at least $1.3 billion", comparator="ge", high=None),
+        _claim(passage_id=3),
+        _claim(passage_id=3, span="year"),  # another span is another claim
+    )
+    assert (done["admitted"], done["rejected"]) == (2, {"duplicate": 2})
+    assert {(c.span, c.passage_id) for c in commitments.claims(store, "ACME")} == {
+        ("quarter", 3),  # the CFO's words
+        ("year", 3),
+    }
+    many = [_claim(target_period_end=f"20{n}-12-31") for n in range(30, 43)]
+    _passage(store, 5, "A new passage, so the quarter is read again.")
+    capped = _extract(store, *many)
+    assert capped["admitted"] == commitments.MAX_CLAIMS
+    assert capped["rejected"] == {"over_cap": 13 - commitments.MAX_CLAIMS}
+
+
+def test_a_retyped_quote_is_matched_and_stored_in_the_source_s_own_characters(
+    store: KernelStore,
+) -> None:
+    source = (
+        "We\N{RIGHT SINGLE QUOTATION MARK}re guiding to\N{NO-BREAK SPACE}revenue of  $1.3"
+        "\N{EN DASH}$1.4 billion \N{EM DASH} our \N{LEFT DOUBLE QUOTATION MARK}base"
+        "\N{RIGHT DOUBLE QUOTATION MARK} case."
+    )
+    _passage(store, 2, f"Thank you. {source} Next.")
+    typed = 'We\'re guiding to revenue of $1.3-$1.4 billion - our "base" case.'
+    assert _extract(store, _claim(passage_id=2, quote=typed))["admitted"] == 1
+    (claim,) = commitments.claims(store, "ACME")
+    assert claim.quote == source
+    changed = typed.replace("base", "bear")
+    _passage(store, 3, "Another turn.")
+    assert _extract(store, _claim(passage_id=2, quote=changed))["rejected"] == {
+        "quote_not_in_passage": 1
+    }
+
+
+@pytest.mark.parametrize("broken", ["I cannot help with that.", '[{"passage_id": 1, "quo', ""])
+def test_an_unreadable_answer_is_asked_again_and_never_read_as_no_guidance(
+    store: KernelStore, broken: str
+) -> None:
+    with pytest.raises(commitments.UnreadableAnswerError):
+        commitments.parse(broken)
+    answers = [broken, json.dumps([_claim()])]
+
+    def writer(_: str) -> str:
+        return answers.pop(0)
+
+    first = commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert first["status"] == "parse_failed" and "admitted" not in first
+    assert [r["status"] for r in store.runs("commitments")] == ["parse_failed"]
+    again = commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert (again["status"], again["admitted"]) == ("extracted", 1)
+    reused = commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+    assert reused["status"] == "reused" and not answers
+
+
+def test_a_true_empty_answer_is_reused_and_a_stuck_one_stops_after_three_tries(
+    store: KernelStore,
+) -> None:
+    assert commitments.parse("None were given.\n```json\n[]\n```") == []
+    assert commitments.parse('See [1]. [{"a": 1}] Done [2].') == [{"a": 1}]
+    calls: list[str] = []
+
+    def stuck(prompt: str) -> str:
+        calls.append(prompt)
+        return "no array"
+
+    statuses = [
+        commitments.extract(store, "ACME", "2026-09-30", stuck, model="fake")["status"]
+        for _ in range(5)
+    ]
+    assert statuses == ["parse_failed"] * 3 + ["parse_failed_unchanged"] * 2 and len(calls) == 3
+    _passage(store, 2, "New evidence starts again.")
+    empty = [_extract(store)["status"] for _ in range(2)]
+    assert empty == ["extracted", "reused"]
+
+
+def test_unreadable_answers_do_not_make_a_guidance_stop(store: KernelStore) -> None:
+    assert _extract(store, _claim())["admitted"] == 1
+    store.insert_one(
+        "runs",
+        {"job": "commitments", "started_at": "2027-05-01", "status": "parse_failed",
+         "detail_json": json.dumps({"ticker": "ACME", "period_end": "2027-03-31"})},
+    )  # fmt: skip
+    store.commit()
+    got = sweep.guided(store, "ACME")
+    assert got is not None and list(got[0]) == [got[1]]  # last looked in the quarter it guided
+
+
+def test_passages_are_read_management_first_and_cut_at_the_limit(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prose = {"kind": "document_text", "speaker": None}
+    _passage(store, 2, "Total 1 2 3 4 5 6 7 8 9", **prose)
+    _passage(store, 3, "Row 10 20 30", kind="table", speaker=None)
+    _passage(store, 4, "How is demand?", locator_json='{"speaker_role": "analyst"}')
+    _passage(store, 5, "Acme expects a strong year.", **prose)
+    _passage(store, 6, "Demand is strong.")
+    prompts: list[str] = []
+
+    def shown() -> list[str]:
+        def writer(prompt: str) -> str:
+            prompts.append(prompt)
+            return "[]"
+
+        commitments.extract(store, "ACME", "2026-09-30", writer, model="fake")
+        body = prompts[-1].split("<passages>\n")[1].split("\n</passages>")[0]
+        return [str(p["text"]) for p in json.loads(body)]
+
+    assert [t.split()[0] for t in shown()] == ["For", "Demand", "Acme", "Total", "Row", "How"]
+    monkeypatch.setattr(commitments, "MAX_PASSAGE_CHARS", len(GUIDE) + 6)
+    assert shown() == [GUIDE, "Demand"]
+
+
+def test_the_latest_kernel_claim_stands_before_older_and_carried_ones(store: KernelStore) -> None:
+    def claim(fact_id: int, made: str, low: float, **more: object) -> dict[str, object]:
+        row = _claim_fact(1, "fin:revenue", "2026-12-31", made, "ge", low, "USD", span="year")
+        return row | {"id": fact_id} | more
+
+    kernel = {"extractor": commitments.EXTRACTOR}
+    store.begin()
+    _claim_metrics(store, "fin:revenue")
+    store.insert_rows(
+        "facts",
+        [
+            claim(10, "2026-03-31", 5.0e9, **kernel),
+            claim(11, "2026-06-30", 5.1e9, **kernel),
+            # carried, with no recorded scale
+            claim(12, "2026-09-30", 5.2, unit="actual", extractor=None),
+        ],
+    )
+    store.commit()
+    assert [c.fact_id for c in commitments.claims(store, "ACME")] == [11]
+    assert [o.claim.fact_id for o in commitments.judge(store, "ACME", "2026-12-31")] == [11]
+    assert [c.fact_id for c in commitments.claims(store, "ACME", every=True)] == [10, 11, 12]
+    got = sweep.guided(store, "ACME")
+    assert got is not None and len(got[0]) == 3  # reiterated guidance is still guidance
+
+
+def test_recent_and_open_material_claims_lead_and_the_rest_fold() -> None:
+    def claim(fact_id: int, metric: str, target: str) -> commitments.Claim:
+        return commitments.Claim(
+            fact_id, metric, "2025-01-01", target, "ge", 1.0, None, None, "", None
+        )
+
+    ends = ["2025-06-30", "2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-12-31"]
+    said = [claim(n, "fin:revenue", end) for n, end in enumerate(ends)]
+    minor = claim(9, "fin:accounts_payable", "2026-12-31")
+    shown, folded = commitments.material_claims([*said, minor], {"fin:revenue"}, "2026-10-01")
+    assert [c.fact_id for c in shown] == [1, 2, 3, 4, 5]
+    assert [c.fact_id for c in folded] == [0, 9]
+
+
+def test_the_company_page_folds_minor_claims_and_prompts_leave_them_out(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    long = "Filler words about the quarter. " * 40 + "We will ship 5 million widgets."
+    carried: dict[str, object] = {"outcome": "beat", "realized": 6e6, "kpi_name": "Widgets"}
+    store.begin()
+    _claim_metrics(store, "fin:revenue", "fin:accounts_payable", "legacy:ACME:widgets")
+    store.insert_rows(
+        "facts",
+        [
+            _claim_fact(1, "fin:revenue", "2099-12-31", "2026-09-30", "ge", 9e9, "USD"),
+            _claim_fact(1, "fin:accounts_payable", "2099-12-31", "2026-09-30", "ge", 1e9, "USD"),
+            _claim_fact(1, "legacy:ACME:widgets", "2099-12-31", "2025-06-30", "ge", 5e6, "count",
+                        legacy=carried) | {"excerpt": long},
+        ],
+    )  # fmt: skip
+    store.commit()
+    html = reader.company(store, "ACME", tmp_path)
+    lead, _, fold = html.partition("Older and minor commitments")
+    assert "<td>fin:revenue</td>" in lead and "<td>fin:accounts_payable</td>" not in lead
+    assert "<td>fin:accounts_payable</td>" in fold and "<td>legacy:ACME:widgets</td>" in fold
+    given = {c["metric"]: c for c in commitments.open_claims(store, "ACME", "2099-12-31")}
+    assert set(given) == {"fin:revenue", "legacy:ACME:widgets"}
+    assert given["legacy:ACME:widgets"]["quote"] == "We will ship 5 million widgets."
+    assert len(commitments.due(store, "ACME", "2099-12-31")) == 2

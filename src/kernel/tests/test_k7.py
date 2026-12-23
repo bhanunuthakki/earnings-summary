@@ -145,7 +145,7 @@ def test_portfolio_sync_zone_and_unavailable_posture(store: KernelStore) -> None
     assert portfolio.zone(0.13)[0] == "concentrated" and portfolio.zone(0.05)[0] == "ordinary"
     assert float(held["posture"]["book:top1_weight"]["value"]) == pytest.approx(0.13)
     assert float(held["posture"]["book:hhi"]["value"]) == pytest.approx(857.8)
-    assert float(held["posture"]["book:correlation_spy"]["value"]) == pytest.approx(0.56)
+    assert float(held["posture"][portfolio.STOCK_CORR]["value"]) == pytest.approx(0.56)
     drawdown = held["posture"]["book:max_drawdown"]
     assert drawdown["value"] is None and "coverage" in drawdown["detail_json"]
 

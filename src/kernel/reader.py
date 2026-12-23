@@ -765,11 +765,27 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
             for target in {c.target for c in said}
             for o in commitments.judge(store, ticker, target)
         }
-        body += _section(
-            f"Management commitments ({len(said)})",
+        shown, folded = (
             _table(
                 ["Made", "About", "Metric", "Said", "Outcome"],
-                [_claim_row(c, outcomes.get(c.fact_id)) for c in reversed(said)],
+                [_claim_row(c, outcomes.get(c.fact_id)) for c in reversed(part)],
+            )
+            if part
+            else ""
+            for part in commitments.material_claims(
+                said,
+                commitments.targets(store, issuer_id, root),
+                dt.date.today().isoformat(),
+            )
+        )
+        body += _section(
+            f"Management commitments ({len(said)})",
+            (shown or _empty("No open or recent commitment on a material metric."))
+            + (
+                "<details><summary class='k-label'>Older and minor commitments</summary>"
+                f"{folded}</details>"
+                if folded
+                else ""
             ),
         )
     others = [a for a in store.artifact_list(issuer_id) if not readout or a["id"] != readout["id"]]
@@ -1685,6 +1701,17 @@ def holding_link(ticker: str) -> str:
     return f"<a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a>"
 
 
+def _rebuilt_note(detail: Mapping[str, Any]) -> str:
+    """Why a posture reading is the kernel's own rebuild and not the tracker's."""
+    if detail.get("basis") != "holdings_reconstructed_fallback":
+        return ""
+    codes = ", ".join(detail.get("tracker_reason_codes") or []) or "no reason given"
+    return (
+        f"rebuilt from holdings, {detail.get('window_start')} to {detail.get('window_end')}; "
+        f"tracker unavailable: {codes}"
+    )
+
+
 def portfolio_page(store: KernelStore) -> str:
     """Weights, zones and posture as ratios (never market values), the chip and the cash band."""
     day = dt.date.today()
@@ -1696,17 +1723,18 @@ def portfolio_page(store: KernelStore) -> str:
         for t, w in sorted(held["weights"].items(), key=lambda kv: -float(kv[1]["value"]))
     ]
     posture = [
-        f"<tr><td>{escape(k.split(':', 1)[1].replace('_', ' '))}</td><td class='num'>"
+        f"<tr><td>{escape(portfolio.posture_label(str(k)))}"
+        + (f" <span class='k-label'>{escape(note)}</span>" if note else "")
+        + "</td><td class='num'>"
         + (
             _cites(f"{_number(float(r['value']), r['unit'])} [s:{r['id']}]")
             if r["value"] is not None
-            else escape(
-                "unavailable: "
-                + ", ".join(json.loads(r["detail_json"] or "{}").get("reason_codes", []))
-            )
+            else escape("unavailable: " + ", ".join(detail.get("reason_codes", [])))
         )
         + "</td></tr>"
         for k, r in held["posture"].items()
+        for detail in [cast(dict[str, Any], json.loads(r["detail_json"] or "{}"))]
+        for note in [_rebuilt_note(detail)]
     ]
     limits = [
         f"<li>{escape(str(r['body']))} <span class='k-label'>"

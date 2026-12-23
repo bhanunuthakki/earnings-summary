@@ -61,6 +61,24 @@ def results_pages(ticker: str) -> list[dict[str, str]]:
     return cast(list[dict[str, str]], found) if isinstance(found, list) else []
 
 
+def cadence(ticker: str) -> str:
+    """How often the issuer reports: ``quarterly``, or ``semiannual`` for an interim and a
+    final report a year (HKEX), which has no first or third quarter to miss."""
+    return profile(ticker).get("cadence", "quarterly")
+
+
+def period_months(ticker: str) -> int:
+    """The months between two reports of the issuer."""
+    return 6 if cadence(ticker) == "semiannual" else 3
+
+
+def single_period(ticker: str, period_type: str | None) -> bool:
+    """True for a figure of one reporting period: a quarter, or a half (``6M``, ``H2``) of a
+    semi-annual reporter, whose balance-sheet dates keep their quarter names."""
+    halves = {"6M", "H2"} if cadence(ticker) == "semiannual" else set[str]()
+    return (period_type or "").startswith("Q") or period_type in halves
+
+
 def thesis_file(ticker: str) -> str:
     return profile(ticker).get("thesis_file", ticker.upper())
 

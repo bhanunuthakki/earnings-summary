@@ -13,6 +13,7 @@ import datetime as dt
 import itertools
 import math
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -72,13 +73,33 @@ def rel_return(
 _rel_return = rel_return
 
 
-def _realized_vs_modeled(
+@dataclass(frozen=True)
+class Curve:
+    """The book rebuilt day by day from its weight snapshots and adjusted closes. ``dates`` and
+    ``nav`` start one day before the first of the daily steps."""
+
+    dates: list[str]
+    nav: list[float]
+    log_returns: list[float]
+    spy_log_returns: list[float]
+    contributions: list[dict[str, float]]
+    covered: list[float]  # the share of the book's weight with a price, per step
+    spy: dict[str, float]
+
+    @property
+    def drawdowns(self) -> list[float]:
+        """Each day's fall from the highest value so far, as a fraction (0 or below)."""
+        tops = itertools.accumulate(self.nav, max)
+        return [v / top - 1.0 for v, top in zip(self.nav, tops, strict=True)]
+
+
+def holdings_curve(
     store: KernelStore,
     snaps: Sequence[tuple[str, dict[str, float]]],
     on: str,
     lookback_days: int,
-    root: Path | None,
-) -> dict[str, Any]:
+) -> Curve | dict[str, Any]:
+    """The book's ``Curve`` over the lookback, or why it cannot be rebuilt."""
     if not snaps:
         return {"available": False, "reason": "no BOOK weight snapshots stored"}
     cutoff = (dt.date.fromisoformat(on) - dt.timedelta(days=lookback_days)).isoformat()
@@ -104,10 +125,7 @@ def _realized_vs_modeled(
                 break
         return chosen
 
-    nav = [1.0]
-    daily_log: list[float] = []
-    daily_dates: list[str] = [spy_days[0]]
-    daily_contribs: list[dict[str, float]] = []
+    curve = Curve([spy_days[0]], [1.0], [], [], [], [], px_map["SPY"])
     for i in range(1, len(spy_days)):
         d_prev, d_cur = spy_days[i - 1], spy_days[i]
         w = snap_for(d_prev)
@@ -132,25 +150,41 @@ def _realized_vs_modeled(
         if covered < 0.30:
             continue
         day_ret /= covered
-        nav.append(nav[-1] * (1.0 + day_ret))
-        daily_log.append(math.log(max(1e-9, 1.0 + day_ret)))
-        daily_dates.append(d_cur)
-        daily_contribs.append({t: v / covered for t, v in c_day.items()})
+        curve.nav.append(curve.nav[-1] * (1.0 + day_ret))
+        curve.log_returns.append(math.log(max(1e-9, 1.0 + day_ret)))
+        curve.spy_log_returns.append(math.log(curve.spy[d_cur] / curve.spy[d_prev]))
+        curve.dates.append(d_cur)
+        curve.contributions.append({t: v / covered for t, v in c_day.items()})
+        curve.covered.append(covered)
 
-    if len(daily_log) < 19:
+    if len(curve.log_returns) < 19:
         return {"available": False, "reason": "insufficient covered trading days in lookback"}
+    return curve
 
-    arr = np.array(nav)
-    peaks = np.maximum.accumulate(arr)
-    dds = arr / peaks - 1.0
+
+def _realized_vs_modeled(
+    store: KernelStore,
+    snaps: Sequence[tuple[str, dict[str, float]]],
+    on: str,
+    lookback_days: int,
+    root: Path | None,
+) -> dict[str, Any]:
+    curve = holdings_curve(store, snaps, on, lookback_days)
+    if isinstance(curve, dict):
+        return curve
+    nav, daily_log, daily_dates = curve.nav, curve.log_returns, curve.dates
+    start_day = max(
+        (dt.date.fromisoformat(on) - dt.timedelta(days=lookback_days)).isoformat(), snaps[0][0]
+    )
+    dds = curve.drawdowns
     trough_idx = int(np.argmin(dds))
-    peak_idx = int(np.argmax(arr[: trough_idx + 1]))
-    max_dd = float(dds[trough_idx]) * 100
+    peak_idx = int(np.argmax(nav[: trough_idx + 1]))
+    max_dd = dds[trough_idx] * 100
     peak_date, trough_date = daily_dates[peak_idx], daily_dates[trough_idx]
 
     # Holding pain attribution over the peak->trough drawdown window
     attrib: dict[str, float] = {}
-    for step in daily_contribs[peak_idx:trough_idx]:
+    for step in curve.contributions[peak_idx:trough_idx]:
         for t, c in step.items():
             attrib[t] = attrib.get(t, 0.0) + c * 100
     pain_top = sorted(
@@ -158,10 +192,10 @@ def _realized_vs_modeled(
         key=lambda r: r["nav_contrib_pct"],
     )[:6]
 
-    spy_s0, spy_s1 = px_map["SPY"][daily_dates[0]], px_map["SPY"][daily_dates[-1]]
+    spy_s0, spy_s1 = curve.spy[daily_dates[0]], curve.spy[daily_dates[-1]]
     spy_ret = (spy_s1 / spy_s0 - 1.0) * 100
     book_ret = (nav[-1] - 1.0) * 100
-    spy_dd_win = (px_map["SPY"][trough_date] / px_map["SPY"][peak_date] - 1.0) * 100
+    spy_dd_win = (curve.spy[trough_date] / curve.spy[peak_date] - 1.0) * 100
     real_vol = float(np.std(daily_log, ddof=0) * math.sqrt(252)) * 100
     worst_1d = float(min(math.exp(x) - 1.0 for x in daily_log)) * 100
     worst_5d = (
@@ -176,8 +210,8 @@ def _realized_vs_modeled(
         snaps[0][0] if snaps[0][0] >= start_day else max(sd for sd, _ in snaps if sd <= start_day)
     )
     held_start = portfolio.book(store, basis_day)
-    rows_start = held_start["weights"]
-    w_start = {t: float(r["value"]) for t, r in rows_start.items() if float(r["value"]) > 0}
+    rows_start = portfolio.normalized_rows(held_start["weights"])
+    w_start = {t: float(r["value"]) for t, r in rows_start.items()}
     sl = risk.sleeves(store, rows_start)
     mix = {
         s: sum(w_start[t] for t, k in sl.items() if k == s) * 100
@@ -190,7 +224,7 @@ def _realized_vs_modeled(
     hy = risk.stresses(rows_start, mix, dur, grps, crises, macro)["hybrid"]
     cma = portfolio.book_cma(store, on=basis_day, n_paths=10_000)
     tail_5th = float(cma["student_t_tail"]["pct_5th"]) if cma else None
-    mod_vol = float(cma["annualized_vol_pct"]) if cma else None
+    mod_vol = float(cma["book_vol"]["cov_based_pct"]) if cma else None
     worst_stress = float(hy[0]["book_pct"]) if hy else None
     c22 = next((c for c in crises if c["id"] == "bear_2022" and c.get("available")), None)
     flag = (
@@ -211,6 +245,7 @@ def _realized_vs_modeled(
             "spy_return_pct": round(spy_ret, 2),
             "active_spread_bps": round((book_ret - spy_ret) * 100),
             "max_drawdown_pct": round(max_dd, 2),
+            "current_drawdown_pct": round(dds[-1] * 100, 2),
             "peak_date": peak_date,
             "trough_date": trough_date,
             "spy_during_trough_pct": round(spy_dd_win, 2),

@@ -964,6 +964,9 @@ def render(
         f"<span class='k-chip'>{escape(k)} {_pct(v, False)}</span>"
         for k, v in got["sleeves"].items()
     )
+    nav = got["weight_basis"]["gross_long_nav_pct"]
+    if abs(nav - 100.0) >= 0.05:
+        chips += f"<span class='k-chip'>weights are shares of gross longs, {nav:.1f}% of NAV</span>"
     rot = got["rotation"]
     weak = _grid(
         ["Weakest held", "Weight", "Case", "DCF base"],

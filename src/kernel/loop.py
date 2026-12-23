@@ -165,7 +165,8 @@ def evidence(
     dated ``as_of`` (today when not given); ``unpriced`` states the gap in its place."""
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
-    wanted = [period_end, quarter_before(period_end, 3), quarter_before(period_end, 12)]
+    step = issuers.period_months(ticker)
+    wanted = [period_end, quarter_before(period_end, step), quarter_before(period_end, 12)]
     periods = [facts.fact_end(store, issuer_id, end) for end in wanted]
     found = facts.get(store, ticker, [f"fin:{line}" for line in LINES], periods=periods)
     rows = [
@@ -180,12 +181,12 @@ def evidence(
             "agreement": f.agreement,
         }
         for f in found.facts
-        if f.dims == "{}" and (f.period_type or "").startswith("Q")
+        if f.dims == "{}" and issuers.single_period(ticker, f.period_type)
     ]
     by_period = {
         (f.period_end, f.period_type)
         for f in found.facts
-        if f.dims == "{}" and f.period_type and f.period_type.startswith("Q")
+        if f.dims == "{}" and f.period_type and issuers.single_period(ticker, f.period_type)
     }
     for end, period_type in sorted(by_period):
         for formula_id in FORMULAS:
@@ -281,7 +282,7 @@ def evidence(
         "sources": sources,
         "thesis_sha256": owner.sha256 if owner else None,
     }
-    claims = commitments.evidence(commitments.judge(store, ticker, period_end))
+    claims = commitments.due(store, ticker, period_end)
     if claims:  # absent rather than empty, so an unchanged quarter keeps its input hash
         bundle["claims_due"] = claims
     changes = sweep.for_period(store, issuer_id, period_end)
@@ -380,7 +381,7 @@ def assembled(store: KernelStore, ticker: str, period_end: str, text: str, price
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     wanted = [
-        quarter_before(period_end, 3 * back) if back else period_end
+        quarter_before(period_end, issuers.period_months(ticker) * back) if back else period_end
         for back in range(drivers.QUARTERS)
     ]
     ends = [facts.fact_end(store, issuer_id, end) for end in reversed(wanted)]
@@ -745,7 +746,7 @@ def run_once(
     status = (
         "failed"
         if any(
-            r["status"] in {"failed", "refused"}
+            r["status"] in {"failed", "refused", "parse_failed"}
             for r in detail["readouts"] + detail["prebriefs"] + detail["commitments"]
         )
         else "ok"

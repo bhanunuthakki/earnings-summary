@@ -17,16 +17,21 @@ Wealth-plan parity (legacy Performance & Risk):
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import itertools
 import json
 import math
 import os
-from collections.abc import Callable, Mapping
+import statistics
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from kernel import artifacts, dcf, issuers, market, roster, thesis, valuation
 from kernel.store import KernelStore
+
+if TYPE_CHECKING:
+    from kernel import audit
 
 PUBLISHER = "portfolio_tracker"
 CALC = "kernel.portfolio"
@@ -35,6 +40,17 @@ CASH_LIKE = frozenset({"SGOV", "FDRXX", "CUR:USD"})
 CASH_RETURN = 0.04
 CMA_VOL_PCT = 16.0  # the wealthplan project's assumed book volatility
 TRADING_DAYS, LOOKBACK, MIN_OVERLAP = 252, 252, 120
+CURVE_DAYS = 365  # the window of a drawdown rebuilt from holdings, as ``audit``'s
+DRAWDOWN_KEYS = frozenset({"book:max_drawdown", "book:current_drawdown"})
+STOCK_CORR = "book:weighted_avg_stock_corr_spy"  # an average over names, not the book's own
+BOOK_CORR = "book:portfolio_corr_spy"
+POSTURE_LABELS = {
+    STOCK_CORR: "weighted avg stock corr vs SPY",
+    BOOK_CORR: "portfolio corr (r) vs SPY",
+    "book:r_squared": "portfolio R² vs SPY",
+    "book:gross_long_weight": "gross long weight, share of NAV",
+    "book:short_option_margin_offset": "short option and margin offset, share of NAV",
+}
 DRAWDOWNS = (("-20%", -0.20), ("-30%", -0.30), ("-40%", -0.40), ("-50%", -0.50))
 LATAM = {"MELI": -38.0, "NU": -52.0}  # legacy fallbacks when no bear DCF is stored
 OTHER_EQUITY_STRESS = -15.0
@@ -96,8 +112,10 @@ def sync(
     get: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Store the tracker's weights and posture ratios for its snapshot date. ``get`` reads
-    one API path (the tracker over loopback by default). An option symbol is never a holding,
-    and an issuer's share classes are one weight under the kernel's ticker."""
+    one API path (the tracker over loopback by default). An option symbol or a negative weight
+    is never a holding (``book:short_option_margin_offset`` sums them), and an issuer's share
+    classes are one weight under the kernel's ticker. A drawdown the tracker withholds is
+    rebuilt from the stored holdings and says so."""
     url = base or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL
 
     def tracker(path: str) -> dict[str, Any]:
@@ -111,10 +129,13 @@ def sync(
     day = str(positions.get("snapshot_date") or today.isoformat())[:10]
     weights: dict[str, float] = {}
     funds: set[str] = set()
+    left_out = {"options": 0.0, "short_or_margin": 0.0}
     for p in roster.records(positions, "positions"):
         pct = _num(p.get("percent_of_portfolio"))
         symbol = str(p.get("ticker") or "")
-        if p.get("option_contract") or issuers.is_option_symbol(symbol):
+        option = bool(p.get("option_contract")) or issuers.is_option_symbol(symbol)
+        if option or (pct is not None and pct < 0):
+            left_out["options" if option else "short_or_margin"] += (pct or 0.0) / 100.0
             continue
         if symbol and pct is not None and pct > 0:
             ticker = issuers.kernel_ticker(symbol)
@@ -140,7 +161,26 @@ def sync(
         if (held := store.series(f"weight:{alias}", start=day, end=day))
         and held[-1]["value"] is not None
     ]
+    # What the holdings leave out of the tracker's 100% of NAV, so 102% long is never unexplained.
+    parts = source | {"field": "percent_of_portfolio", "weight_basis": "nav"}
+    for key, value, detail in (
+        ("book:gross_long_weight", sum(weights.values()), parts),
+        ("book:short_option_margin_offset", sum(left_out.values()), parts | left_out),
+    ):
+        rows += [_row(key, day, value, "ratio", CALC, detail)] if weights else []
+    store.add_series(rows)  # first: the rebuilt curve below reads this snapshot too
+    rows = list[dict[str, Any]]()
     reasons: list[str] = []
+    values: dict[str, float] = {}
+    risk_read = False
+
+    @functools.cache
+    def curve() -> audit.Curve | None:
+        from kernel import audit  # audit builds on this module
+
+        got = audit.holdings_curve(store, audit.weight_snapshots(store, day), day, CURVE_DAYS)
+        return None if isinstance(got, dict) else got
+
     for path, picks in (
         (
             "/api/v1/analytics/positioning",
@@ -155,7 +195,7 @@ def sync(
                     1.0,
                 ),
                 "positioning.weighted_avg_correlation_spy": (
-                    "book:correlation_spy",
+                    STOCK_CORR,
                     "coefficient",
                     1.0,
                 ),
@@ -179,6 +219,7 @@ def sync(
         except roster.TrackerError as error:
             reasons.append(str(error))
             continue
+        risk_read = risk_read or path.endswith("/risk")
         meta = cast(dict[str, Any], payload.get("meta") or {})
         nested = payload.get("positioning")  # the live API nests the cuts under "positioning"
         tilt = growth_tilt(cast(dict[str, Any], nested)) if isinstance(nested, dict) else None
@@ -206,9 +247,14 @@ def sync(
                 section = cast(dict[str, object], parent) if isinstance(parent, dict) else {}
                 codes = cast(list[str], section.get("calculation_reason_codes") or [])
                 reasons.append(f"{key}:unavailable" + (f" ({', '.join(codes)})" if codes else ""))
+                rebuilt = curve() if key in DRAWDOWN_KEYS else None
+                if rebuilt is not None:
+                    rows.append(_rebuilt_drawdown(key, day, rebuilt, codes))
+                    continue
                 status = {"status": "unavailable", "reason_codes": codes, "source": path}
                 rows.append(_row(key, day, None, unit, PUBLISHER, status))  # shown, never dropped
                 continue
+            values[key] = value / scale
             rows.append(
                 _row(
                     key,
@@ -219,6 +265,9 @@ def sync(
                     {"source": path, "field": dotted, "as_of": meta.get("as_of")},
                 )
             )
+    if risk_read:
+        r2, beta = values.get("book:r_squared"), values.get("book:beta")
+        rows.append(_book_correlation(day, r2, beta, curve))
     store.add_series(rows)
     return {
         "status": "ok" if weights else "failed",
@@ -226,6 +275,75 @@ def sync(
         "names": len(weights),
         "reasons": reasons,
     }
+
+
+def _rebuilt_drawdown(
+    key: str, day: str, curve: audit.Curve, codes: Sequence[str]
+) -> dict[str, Any]:
+    """A drawdown the tracker withheld, from the stored weight snapshots and adjusted closes."""
+    falls = curve.drawdowns
+    detail = {
+        "basis": "holdings_reconstructed_fallback",
+        "label": "rebuilt from stored holdings weights and adjusted closes; the tracker gave none",
+        "tracker_reason_codes": list(codes),
+        "window_start": curve.dates[0],
+        "window_end": curve.dates[-1],
+        "trading_days": len(curve.log_returns),
+        "least_covered_weight": round(min(curve.covered), 4),
+    }
+    return _row(key, day, min(falls) if "max" in key else falls[-1], "ratio", CALC, detail)
+
+
+def _book_correlation(
+    day: str,
+    r_squared: float | None,
+    beta: float | None,
+    curve: Callable[[], audit.Curve | None],
+) -> dict[str, Any]:
+    """The whole book's correlation to SPY: the root of the tracker's R² with the sign of its
+    beta, so the two never disagree. The rebuilt curve gives a sign the tracker lacks, and the
+    correlation itself only when there is no R²."""
+
+    def rebuilt() -> float | None:
+        got = curve()
+        if got is None or len(got.log_returns) < MIN_OVERLAP:
+            return None
+        try:
+            return statistics.correlation(got.log_returns, got.spy_log_returns)
+        except statistics.StatisticsError:  # a flat series has none
+            return None
+
+    if r_squared is None:
+        r, detail = rebuilt(), {"basis": "holdings_reconstructed"}
+    else:
+        slope = beta if beta is not None else rebuilt()
+        fits = slope is not None and 0.0 <= r_squared <= 1.0
+        r = math.copysign(math.sqrt(r_squared), slope) if fits and slope is not None else None
+        detail = {"basis": "sign(beta) * sqrt(r_squared)"}
+    if r is None:
+        codes = ["no_beta_sign" if r_squared is not None else "no_r_squared_or_price_history"]
+        detail = {"status": "unavailable", "reason_codes": codes}
+    return _row(BOOK_CORR, day, r, "coefficient", CALC, detail)
+
+
+def normalized_weights(weights: Mapping[str, float]) -> dict[str, float]:
+    """Each long holding's share of the gross long book, summing to 1: the one weight convention
+    of every risk reading. The tracker's percent of NAV sums past 100% when a short option or a
+    margin debit offsets it (``book:short_option_margin_offset``)."""
+    held = {t: w for t, w in weights.items() if w > 0}
+    total = math.fsum(held.values())
+    return {t: w / total for t, w in held.items()}
+
+
+def normalized_rows(rows: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """``book`` weight rows on the ``normalized_weights`` convention; the detail keeps the raw
+    share of NAV as ``raw_nav_weight``."""
+    raw = {t: float(r["value"] or 0.0) for t, r in rows.items()}
+    out: dict[str, dict[str, Any]] = {}
+    for t, w in normalized_weights(raw).items():
+        detail = {"raw_nav_weight": raw[t]} | json.loads(rows[t]["detail_json"] or "{}")
+        out[t] = dict(rows[t]) | {"value": w, "detail_json": json.dumps(detail, sort_keys=True)}
+    return out
 
 
 def growth_tilt(positioning: Mapping[str, Any]) -> float | None:
@@ -264,11 +382,14 @@ def book(store: KernelStore, on: str | None = None) -> dict[str, Any]:
     weights = {  # a day stored before share classes were merged
         t if (name := issuers.kernel_ticker(t)) in weights else name: r for t, r in weights.items()
     }
-    return {
-        "as_of": day,
-        "weights": weights,
-        "posture": {k: r for k, r in latest.items() if k.startswith("book:")},
-    }
+    posture = {k: r for k, r in latest.items() if k.startswith("book:")}
+    if (older := posture.pop("book:correlation_spy", None)) is not None:
+        posture.setdefault(STOCK_CORR, older)  # stored before the key said what it averages
+    return {"as_of": day, "weights": weights, "posture": posture}
+
+
+def posture_label(key: str) -> str:
+    return POSTURE_LABELS.get(key) or key.split(":", 1)[1].replace("_", " ")
 
 
 def zone(weight: float) -> tuple[str, str]:
@@ -327,7 +448,8 @@ def book_cma(
     import numpy as np
 
     held = book(store, on)
-    weights = {t: float(r["value"]) for t, r in held["weights"].items()}
+    raw = {t: float(r["value"]) for t, r in held["weights"].items()}
+    weights = normalized_weights(raw)
     cash = {t: w for t, w in weights.items() if t in CASH_LIKE}
     risky = {t: w for t, w in weights.items() if t not in CASH_LIKE}
     series = {t: _returns(store, t, on) for t in sorted(risky)}
@@ -375,7 +497,9 @@ def book_cma(
         "tickers_modeled": kept,
         "n_tickers_modeled": len(kept),
         "modeled_weight_pct": modeled,
-        "unmodeled_weight_pct": 100.0 - modeled,
+        "unmodeled_weight_pct": max(0.0, 100.0 - modeled),
+        "weight_basis": "share of gross long holdings",
+        "raw_nav_weight_pct": {t: w * 100 for t, w in sorted(raw.items())},
         "dropped": dropped,
         "wealthplan_cma_assumed_vol_pct": CMA_VOL_PCT,
         "book_vol": {

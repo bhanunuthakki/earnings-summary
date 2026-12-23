@@ -19,7 +19,7 @@ import datetime as dt
 import json
 import math
 import sqlite3
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -33,6 +33,13 @@ HISTORY_YEARS = 5
 PEER_HISTORY_DAYS = 120
 SAME_END_DAYS = 35  # two dates this close name one fiscal year end (52/53-week years drift)
 CONSENSUS_WINDOW_DAYS = 7  # an estimate the newest syncs no longer publish is not current
+OWNER = "owner"  # the publisher of a figure the owner entered
+BOGEY_CLASS = "owner_buy_side_bogey"
+_BOGEYS = {"eps": "bogey_eps_q", "revenue": "bogey_rev_q"}
+# A published surprise past this share whose "actual" is the issuer's own GAAP figure compares
+# GAAP with an adjusted estimate: the miss or beat is the adjustments, not the quarter.
+MIXED_BASIS = "gaap_actual_vs_adjusted_estimate"
+MIXED_BASIS_SURPRISE_PCT, MIXED_BASIS_EPS = 30.0, 0.02
 _TREND = {"current": 0, "7daysAgo": 7, "30daysAgo": 30, "60daysAgo": 60, "90daysAgo": 90}
 
 
@@ -42,6 +49,15 @@ class Bar(NamedTuple):
     dividend: float = 0.0  # cash dividend per share that went ex this day
     adj_close: float | None = None  # the publisher's dividend-adjusted close, this capture
     split: float = 0.0  # the split ratio that took effect this day, 0 when none
+
+
+class ConsensusProvider(Protocol):
+    """Who publishes the Street estimates ``sync`` stores: the ``estimates`` tables in Yahoo's
+    shape (``eps``, ``eps_trend``, ``revenue``, ``surprise``) and the name each row carries."""
+
+    @property
+    def publisher(self) -> str: ...
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]: ...
 
 
 class Source(Protocol):
@@ -77,6 +93,8 @@ def _end_dates(handle: Any) -> dict[str, object]:
 
 class Yahoo:
     """The live publisher. Imported lazily so tests and the loop never need the network."""
+
+    publisher = PUBLISHER
 
     def _ticker(self, ticker: str) -> Any:
         import yfinance
@@ -194,7 +212,15 @@ def _estimate_end(record: Mapping[str, Any], end: str | None) -> str | None:
 
 
 def _row(
-    key: str, ticker: str, kind: str, day: str, value: float, unit: str, **extra: Any
+    key: str,
+    ticker: str,
+    kind: str,
+    day: str,
+    value: float,
+    unit: str,
+    *,
+    publisher: str = PUBLISHER,
+    **extra: Any,
 ) -> dict[str, Any]:
     detail = extra.pop("detail", None)
     return {
@@ -206,7 +232,7 @@ def _row(
         "unit": unit,
         "currency": extra.pop("currency", None),
         "period_end": extra.pop("period_end", None),
-        "publisher": PUBLISHER,
+        "publisher": publisher,
         "detail_json": json.dumps(detail, sort_keys=True) if detail else None,
         "captured_at": extra.pop("captured_at"),
         "supersedes_id": None,
@@ -221,9 +247,13 @@ def consensus_rows(
     ends: Mapping[str, str],
     day: str,
     captured: str,
+    *,
+    publisher: str = PUBLISHER,
+    gaap: Callable[[str], float | None] = lambda _: None,
 ) -> list[dict[str, Any]]:
     """One row per fiscal year and measure: the mean estimate, with the publisher's own
-    currency, analyst count, range and (for EPS) the 7- to 90-day trend."""
+    currency, analyst count, range and (for EPS) the 7- to 90-day trend. ``gaap`` gives the
+    issuer's reported diluted EPS for a quarter end, to mark a surprise of mixed basis."""
     trend = {str(r["period"]): r for r in estimates.get("eps_trend", [])}
     rows: list[dict[str, Any]] = []
     for measure in ("eps", "revenue"):
@@ -257,6 +287,7 @@ def consensus_rows(
                     period_end=end,
                     detail=detail,
                     captured_at=captured,
+                    publisher=publisher,
                 )
             )
     for record in estimates.get("surprise", []):  # the last four reported quarters
@@ -269,6 +300,8 @@ def consensus_rows(
                 "estimate": _number(record.get("epsEstimate")),
                 "basis": "as published (often adjusted, not GAAP)",
             }
+            if mixed_basis(detail["actual"], share * 100, lambda end=quarter: gaap(end)):
+                detail |= {"basis": MIXED_BASIS, "basis_mismatch": True}
             rows.append(
                 _row(
                     f"surprise:{ticker}:eps_pct:{quarter}",
@@ -280,9 +313,84 @@ def consensus_rows(
                     period_end=quarter,
                     detail=detail,
                     captured_at=captured,
+                    publisher=publisher,
                 )
             )
     return rows
+
+
+def gaap_eps(store: KernelStore, ticker: str, quarter: str) -> float | None:
+    """The issuer's reported diluted EPS for the quarter a publisher dates ``quarter``."""
+    day = dt.date.fromisoformat(quarter[:10])
+    near = {
+        abs((dt.date.fromisoformat(f.period_end) - day).days): f.value
+        for f in facts.get(store, ticker, ["fin:eps_diluted"]).facts
+        if f.dims == "{}" and (f.period_type or "").startswith("Q") and f.value is not None
+    }
+    closest = min(near, default=SAME_END_DAYS + 1)
+    return near[closest] if closest <= SAME_END_DAYS else None
+
+
+def mixed_basis(actual: object, surprise_pct: float, reported: Callable[[], float | None]) -> bool:
+    """True when a large published EPS surprise sets the GAAP ``reported`` figure against an
+    adjusted estimate (``MIXED_BASIS``). ``reported`` is asked for only when it can matter."""
+    stated = _number(actual)
+    if stated is None or abs(surprise_pct) <= MIXED_BASIS_SURPRISE_PCT:
+        return False
+    gaap = reported()
+    return gaap is not None and abs(stated - gaap) <= MIXED_BASIS_EPS + 1e-9
+
+
+# --- owner-entered buy-side bogeys -----------------------------------------------------------
+
+
+def set_bogey(
+    store: KernelStore,
+    ticker: str,
+    measure: str,
+    period_end: str,
+    value: float,
+    *,
+    on: str,
+    currency: str | None = None,
+    note: str | None = None,
+) -> int:
+    """Store the buy-side bar (whisper estimate) the owner entered for one coming quarter:
+    ``measure`` is ``eps`` or ``revenue``. A later entry replaces it. Returns the series id."""
+    if measure not in _BOGEYS:
+        raise ValueError(f"measure must be one of {', '.join(_BOGEYS)}")
+    if not math.isfinite(value):
+        raise ValueError("a bogey must be a finite number")
+    ticker, end = issuers.kernel_ticker(ticker), dt.date.fromisoformat(period_end).isoformat()
+    row = _row(
+        f"consensus:{ticker}:{_BOGEYS[measure]}:{end}",
+        ticker,
+        "consensus",
+        dt.date.fromisoformat(on).isoformat(),
+        value,
+        "per_share" if measure == "eps" else "amount",
+        currency=currency,
+        period_end=end,
+        detail={"class": BOGEY_CLASS} | ({"note": note} if note else {}),
+        captured_at=dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
+        publisher=OWNER,
+    )
+    return store.add_series([row])[0]
+
+
+def bogeys(store: KernelStore, ticker: str, period_end: str, on: str) -> dict[str, sqlite3.Row]:
+    """The owner's bars for the quarter ending ``period_end`` as known on ``on``, by measure."""
+    ticker = issuers.kernel_ticker(ticker)
+    return {
+        measure: found[0]
+        for measure, name in _BOGEYS.items()
+        if (
+            found := store.series(
+                f"consensus:{ticker}:{name}:{period_end[:10]}", end=on, latest_only=True
+            )
+        )
+        and found[0]["value"] is not None
+    }
 
 
 def current_consensus(
@@ -290,12 +398,14 @@ def current_consensus(
 ) -> dict[str, sqlite3.Row]:
     """The latest ``measure`` estimate per fiscal year end, as known on ``on``. A key the newest
     syncs stopped writing is not current, and of two keys for one year end (a corrected or
-    drifted 52/53-week date) the newest observation wins."""
+    drifted 52/53-week date) the newest observation wins. An owner's bogey is no estimate a sync
+    publishes, so entering one ages none."""
     ticker = issuers.kernel_ticker(ticker)
     latest = {
         key: found[0]
         for key in store.series_keys(ticker, "consensus")
         if key.startswith(f"consensus:{ticker}:")
+        and key.split(":")[2] not in _BOGEYS.values()
         and (found := store.series(key, end=on, latest_only=True))
     }
     if not latest:
@@ -326,19 +436,21 @@ def sync(
     *,
     today: dt.date,
     peer: bool = False,
+    consensus: ConsensusProvider | None = None,
 ) -> Synced:
     """Store today's quote and consensus and the closes the store lacks. A peer keeps only
     recent closes; a followed name keeps five years for its own multiple history. The last
     stored day is read again, so an intraday quote is replaced by the close (a later capture
     of the same day wins); an unchanged value is not stored twice. The publisher's name fills
-    in for a kernel issuer that has none."""
+    in for a kernel issuer that has none. The estimates come from ``consensus`` when given,
+    else from ``source``."""
     ticker = issuers.kernel_ticker(ticker)
     day0 = today.isoformat()
     captured = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
     result = Synced(ticker, "ok")
     try:
         quote = source.quote(ticker)
-        estimates = source.estimates(ticker)
+        estimates = (consensus or source).estimates(ticker)
         floor = today - dt.timedelta(days=PEER_HISTORY_DAYS if peer else 366 * HISTORY_YEARS)
         bars = fetch_bars(store, ticker, source, floor.isoformat())
     except Exception as error:  # an unofficial API: any failure is this name's alone
@@ -380,7 +492,15 @@ def sync(
     )
     if "0y" not in ends:
         result.reasons.append("no_fiscal_year_end")
-    rows += consensus_rows(ticker, estimates, ends, day0, captured)
+    rows += consensus_rows(
+        ticker,
+        estimates,
+        ends,
+        day0,
+        captured,
+        publisher=consensus.publisher if consensus else PUBLISHER,
+        gaap=lambda quarter: gaap_eps(store, ticker, quarter),
+    )
     currencies = {str(r["currency"]) for r in rows if r["currency"]}
     financial = str(quote.get("financial_currency") or "")
     currencies |= {financial} if financial else set()
@@ -470,8 +590,9 @@ def bar_rows(
             dividend=bar.dividend,
             adj_close=bar.adj_close,
             detail={"split": bar.split} if bar.split else None,
+            publisher=publisher,
         )
-        rows.append(row | {"publisher": publisher})
+        rows.append(row)
     return rows
 
 

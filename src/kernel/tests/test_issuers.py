@@ -156,6 +156,14 @@ def test_book_weights_merge_share_classes_and_drop_option_symbols(store: KernelS
         assert audit.weight_snapshots(store, DAY) == [(DAY, pytest.approx(weights))]
 
 
+def test_only_a_stated_semi_annual_reporter_reports_in_halves() -> None:
+    assert (issuers.cadence("1548.HK"), issuers.period_months("1548.HK")) == ("semiannual", 6)
+    assert (issuers.cadence("ACME"), issuers.period_months("ACME")) == ("quarterly", 3)
+    kinds = ("Q2", "6M", "H2", "9M", "FY", None)
+    assert [k for k in kinds if issuers.single_period("1548.HK", k)] == ["Q2", "6M", "H2"]
+    assert [k for k in kinds if issuers.single_period("ACME", k)] == ["Q2"]
+
+
 def test_the_tax_ladder_and_look_through_follow_the_book(store: KernelStore) -> None:
     held = _position(
         "GOOG", 5.0, market_value=1000.0,

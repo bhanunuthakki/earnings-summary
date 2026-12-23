@@ -8,7 +8,8 @@ period is admitted; a later row in the same document with another value is kept 
 ``candidate`` (``conflicting_row_in_document``), so nothing is merged silently.
 
 A quarter a release gives only as year-to-date (cash flows) is derived by
-``derive_quarters``: 6M - Q1, 9M - 6M, FY - 9M, across releases. A quarter the release
+``derive_quarters``: 6M - Q1, 9M - 6M, FY - 9M, across releases (FY - 6M, the second half, for
+a line stated only twice a year). A quarter the release
 states is never replaced; a later 10-Q or 10-K XBRL fact competes with it in ``facts.get``.
 """
 
@@ -39,7 +40,8 @@ from kernel.tables import PER_SHARE, Cell, Table
 EXTRACTOR = "kernel.extract.release_table"
 PROSE_EXTRACTOR = "kernel.extract.release_prose"
 EXTRACTOR_VERSION = "1"
-DERIVE_FORMULA = "quarter_from_ytd@1"
+DERIVE_FORMULA = "quarter_from_ytd@1"  # also the extractor name of every row derived here
+HALF_FORMULA = "half_from_ytd@1"
 _QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
 CURRENCIES = {
     "NT$": "TWD",
@@ -463,7 +465,9 @@ _SPAN = {"6M": 6, "9M": 9, "FY": 12}
 
 def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
     """Quarters the releases give only as year-to-date. The earlier span ends within a few days
-    of the month end three months back (52/53-week years). Returns the number of rows written."""
+    of the month end three months back (52/53-week years). A line stated only as an interim and a
+    year (no nine months and no quarter in the second half) gives the half ``H2``: FY - 6M.
+    Returns the number of rows written."""
     rows = store.release_facts(issuer_id, (EXTRACTOR, DERIVE_FORMULA))
     reported: dict[tuple[str, str], list[str]] = {}  # (metric, period type) -> ends on file
     for r in rows:
@@ -485,14 +489,25 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
     for (metric, end, months), later in sorted(spans.items()):
         if months == 3:
             continue
-        back = nearest_end(ends.get((metric, months - 3), []), months_back(end, 3))
-        quarter = period_type(3, end, fye_month)
-        if back is None or quarter is None:
+        step, formula = 3, DERIVE_FORMULA
+        back = nearest_end(ends.get((metric, months - step), []), months_back(end, step))
+        kind = period_type(3, end, fye_month)
+        if (
+            back is None
+            and months == 12
+            and not any(
+                nearest_end(ends.get((metric, 3), []), quarter)
+                for quarter in (end, months_back(end, 3))
+            )
+        ):
+            step, formula, kind = 6, HALF_FORMULA, "H2"
+            back = nearest_end(ends.get((metric, 6), []), months_back(end, step))
+        if back is None or kind is None:
             continue
-        held = reported.setdefault((metric, quarter), [])
+        held = reported.setdefault((metric, kind), [])
         if nearest_end(held, end) is not None:
             continue
-        earlier = spans[(metric, back, months - 3)]
+        earlier = spans[(metric, back, months - step)]
         value = float(later["value"]) - float(earlier["value"])
         out.append(
             {
@@ -500,7 +515,7 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
                 "metric_key": metric,
                 "period_start": None,
                 "period_end": end,
-                "period_type": quarter,
+                "period_type": kind,
                 "dims_json": "{}",
                 "value": value,
                 "unit": later["unit"],
@@ -511,7 +526,7 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
                 "raw_label": later["raw_label"],
                 "raw_value_text": f"{later['raw_value_text']} - {earlier['raw_value_text']}",
                 "kind": "derived",
-                "formula_id": DERIVE_FORMULA,
+                "formula_id": formula,
                 "inputs_json": json.dumps(
                     [{"fact_id": int(later["id"])}, {"fact_id": int(earlier["id"])}], sort_keys=True
                 ),

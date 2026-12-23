@@ -633,7 +633,7 @@ def _command(argv: list[str] | None) -> int:
                 model=llm.MODEL,
             )
             print(json.dumps(done, indent=2))
-            return 0
+            return 1 if done["status"].startswith("parse_failed") else 0
         finally:
             store.close()
 
