@@ -278,7 +278,9 @@ def test_refused_twice_is_recorded_not_loosened_until_the_prompt_changes(
     (readout,) = result["readouts"]
     assert readout["status"] == "refused" and readout["failures"]
     assert result["status"] == "failed"
-    assert loop.coverage(store, since="2026-06-30", root=tmp_path)[0]["status"] == "due"
+    assert [f["reason"] for f in readout["first_draft"]] == ["uncited_figure"]
+    (row,) = loop.coverage(store, since="2026-06-30", root=tmp_path)
+    assert row["status"] == "due" and row["refused"]["failures"] == readout["failures"]
     spent = len(calls)
     again = loop.write_readout(store, "ACME", "2026-09-30", writer, model="fake")
     assert again.status == "refused_unchanged"  # no second spend on unchanged evidence
@@ -287,6 +289,22 @@ def test_refused_twice_is_recorded_not_loosened_until_the_prompt_changes(
     retried = loop.write_readout(store, "ACME", "2026-09-30", writer, model="fake")
     assert retried.status == "refused"
     assert len(calls) > spent  # the new prompt version tried again
+    monkeypatch.setattr(loop, "PROMPT_VERSION", "kernel-loop-readout@after")
+
+    def no_section(*_: object) -> str:
+        return ""
+
+    def no_figures(*_: object) -> str:
+        return "Good."
+
+    monkeypatch.setattr(loop.valuation, "section", no_section)
+    store.begin()
+    store.conn.execute("UPDATE runs SET started_at = '2026-10-30T12:00:00+00:00'")
+    store.commit()
+    saved = loop.write_readout(store, "ACME", "2026-09-30", no_figures, model="fake")
+    assert saved.status == "saved" and saved.first_draft == []
+    (row,) = loop.coverage(store, since="2026-06-30", root=tmp_path)
+    assert row["status"] == "readout" and "refused" not in row  # a newer version is shown
     store.close()
 
 
@@ -308,6 +326,11 @@ def test_revision_names_the_passage_and_the_same_sentence_rule() -> None:
     assert "$900 million is in [p:7]" in asked and "$100 million is in [p:7]" in asked
     assert "[p:3]" not in asked.split("Evidence passages")[1]
     assert "Evidence passages" not in loop.revision(body, failures[:0], "ORIGINAL", passages)
+    wrong = [
+        loop.artifacts.GateFailure("$900 million", "It was $900 million [p:3].", reason)
+        for reason in ("figure_not_in_cited_source", "table_cell_ambiguous")
+    ]
+    assert loop.revision(body, wrong, "ORIGINAL", passages).count("$900 million is in [p:7]") == 1
 
 
 def test_protected_windows() -> None:

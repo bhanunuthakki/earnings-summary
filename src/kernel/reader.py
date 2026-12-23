@@ -491,7 +491,16 @@ def today(store: KernelStore, since: str, root: Path) -> str:
             f"<td class='num'>{escape(period)}</td><td>{_pill(case)}</td>"
             f"<td>{escape('; '.join(moved)) or '<span class=k-empty>no change</span>'}</td></tr>"
         )
-    due = [r for r in loop.coverage(store, since=since, root=root) if r.get("status") == "due"]
+    covered = loop.coverage(store, since=since, root=root)
+    due = [r for r in covered if r.get("status") == "due"]
+    stuck_html = "".join(
+        f"<tr><td><a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a></td>"
+        f"<td class='num'>{escape(str(r['period_end']))}</td>"
+        f"<td class='num'>{escape(str(r['refused']['at'])[:10])}</td>"
+        f"<td>{_gate_failures(r['refused']['failures'])}</td></tr>"
+        for r in covered
+        if "refused" in r
+    )
     due_html = (
         _table(
             ["Ticker", "Quarter", "Sources", "Arrived"],
@@ -525,6 +534,15 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + dropped_html
         + _section("Coming prints", _coming(store, root))
         + _section("Readouts due", due_html)
+        + (
+            _section(
+                "Readouts refused",
+                "<p>The gate refused a newer draft, so these pages show an older one or none.</p>"
+                + _table(["Ticker", "Quarter", "Refused", "Why"], [stuck_html]),
+            )
+            if stuck_html
+            else ""
+        )
         + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
         + _section("Evaluation list", _owner_list(store, "evaluation"))
         + _section("Watchlist", _owner_list(store, "watchlist")),
@@ -576,6 +594,16 @@ def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) ->
     )
 
 
+def _gate_failures(failures: Sequence[Mapping[str, str]]) -> str:
+    items = "".join(
+        f"<li>{escape(f.get('reason', ''))} {escape(f.get('figure', ''))}</li>" for f in failures
+    )
+    return (
+        f"<details><summary>{_pill('refused')} {len(failures)} gate failures"
+        f"</summary><ul>{items}</ul></details>"
+    )
+
+
 def _coming(store: KernelStore, root: Path) -> str:
     """Each covered name's expected print (an estimate) and its pre-earnings brief."""
     rows: list[tuple[str, str]] = []
@@ -594,14 +622,7 @@ def _coming(store: KernelStore, root: Path) -> str:
         if brief is not None:
             link = f"<a href='/r/{brief['id']}'>brief</a>"
         elif failed is not None:
-            items = "".join(
-                f"<li>{escape(f.get('reason', ''))} {escape(f.get('figure', ''))}</li>"
-                for f in failed
-            )
-            link = (
-                f"<details><summary>{_pill('refused')} {len(failed)} gate failures"
-                f"</summary><ul>{items}</ul></details>"
-            )
+            link = _gate_failures(failed)
         else:
             link = f"<span class='k-empty'>due {escape(plan.due)}</span>"
         rows.append(
@@ -708,6 +729,16 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         )
     else:
         body += _empty("No readout yet.")
+    for stuck in store.refusals("readout", loop.KIND):
+        quarter = str(stuck["period_end"])[:10]
+        if stuck["ticker"] == ticker.upper() and quarter >= (
+            str(readout["period_end"])[:10] if readout else ""
+        ):
+            body += (
+                f"<p>The gate refused a newer draft for {escape(quarter)} on "
+                f"{escape(str(stuck['started_at'])[:10])}.</p>"
+                + _gate_failures(json.loads(stuck["failures"] or "[]"))
+            )
     body += _section(
         f"Thesis rules · {periods[0] if periods else 'no check'}",
         _table(["Rule", "Verdict", "Quarters"], _rule_rows(checks, owner))

@@ -351,6 +351,60 @@ def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: Ker
     assert [f.figure for f in artifacts.check(store, named)[0]] == ["30"]  # names, not figures
 
 
+def test_gate_reads_the_scale_its_source_declares(store: KernelStore) -> None:
+    """Each fault here kept a true readout from being shown; each false twin stays refused."""
+
+    def passage(text: str, cells: list[dict[str, object]] | None = None) -> str:
+        kind = "table" if cells else "document_text"
+        row = {"document_id": 4, "kind": kind, "locator_json": "{}", "text": text}
+        return f"[p:{store.insert_one('passages', row | {'cells_json': json.dumps(cells) if cells else None})}]"
+
+    flows = passage("Cash Flows (in millions, except per share data) Debt 48,102 EPS $ 2.53")
+    mixed = passage(
+        "Amount ($ millions) Free cash flow $ 822 Amount ($ billions) cRPO $ 13.65 "
+        "Amount ($ millions) Net income $ 277"
+    )
+    coded = passage("DAP was 3.64&#160;billion on average.")
+    label = "Loans (less allowance of $61,114)"
+    table = passage(
+        "Loans",
+        [
+            {"label": label, "section": "", "value": 1208597.0, "scale": 1000.0},
+            {"label": "Margin - Services(1)", "section": "", "value": 50.0, "scale": 1.0},
+        ],
+    )
+    row = {"kind": "dcf", "ticker": "ACME", "observed_on": "2026-12-19", "publisher": "kernel.dcf"}
+    part = {"series_key": "part", "value": -14310.7, "unit": "usd_m", "captured_at": "x"}
+    dcf = f"[s:{store.insert_one('series', row | part)}]"
+
+    def refused(body: str) -> list[str]:
+        return [f.figure for f in artifacts.check(store, body, require_case=False)[0]]
+
+    for true in (
+        f"Debt raised was $48,102 million {flows}.",
+        f"Debt raised was $48.1 billion {flows}.",
+        f"Free cash flow was $822 million and cRPO $13.65 billion {mixed}.",
+        f"Net income was $277 million {mixed}.",
+        f"DAP was 3.64 billion {coded}.",
+        f"The allowance was $61,114 thousand, or $61.1 million {table}.",
+        f"In the row Margin - Services(1), the margin was 50 {table}.",
+        f"The part is worth negative $14,311 million, or $14.3 billion {dcf}.",
+    ):
+        assert refused(true) == [], true
+    for false, figure in (
+        (f"Debt raised was $48,102 billion {flows}.", "$48,102 billion"),
+        (f"Debt raised was $48,902 million {flows}.", "$48,902 million"),
+        (f"EPS was $2.53 million {flows}.", "$2.53 million"),
+        (f"Free cash flow was $822 billion {mixed}.", "$822 billion"),
+        (f"cRPO was $13.65 million {mixed}.", "$13.65 million"),
+        (f"DAP was 3.64 million {coded}.", "3.64 million"),
+        (f"The allowance was $61,114 million {table}.", "$61,114 million"),
+        (f"In the row Margin - Services(1), the margin rose 1 {table}.", "1"),
+        (f"The part is worth $14,311 billion {dcf}.", "$14,311 billion"),
+    ):
+        assert refused(false) == [figure], false
+
+
 def test_gate_checks_thesis_thresholds(store: KernelStore, tmp_path: Path) -> None:
     (tmp_path / "ACME.json").write_text(
         json.dumps(
