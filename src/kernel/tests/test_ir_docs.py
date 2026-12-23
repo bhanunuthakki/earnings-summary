@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import socket
 import urllib.request
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, ClassVar
 
 import pytest
@@ -536,5 +538,117 @@ def test_sync_optional_browser_skips_missing_playwright_without_failed_coverage(
         assert [(r.status, r.reason) for r in got] == [("skipped", "playwright_unavailable")]
         rows = store.conn.execute("SELECT * FROM coverage").fetchall()
         assert rows == []
+    finally:
+        store.close()
+
+
+class _Refusing:
+    """A browser whose page is sent to Google's human check, as a stand-in for Playwright."""
+
+    def __init__(self) -> None:
+        self.routes: list[tuple[Any, Any]] = []
+        self.asked: list[str] = []
+        self.waits = 0
+        self.closed = False
+        self.chromium = self
+
+    def __enter__(self) -> _Refusing:
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        return None
+
+    def launch(self, **_: Any) -> _Refusing:
+        return self
+
+    new_context = new_page = launch
+
+    def route(self, pattern: Any, handler: Any) -> None:
+        self.routes.append((pattern, handler))
+
+    def route_web_socket(self, *_: Any) -> None:
+        return None
+
+    def goto(self, url: str, **_: Any) -> None:
+        self.asked.append(url)
+        check = "https://www.google.com/sgsync?url=x"
+        pattern, handler = self.routes[-1]
+        assert pattern.match(check) and not pattern.match(url)
+        request = SimpleNamespace(url=check)
+        handler(SimpleNamespace(request=request, abort=lambda _reason: self.asked.append("abort")))  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+
+    def wait_for_selector(self, *_: Any, **__: Any) -> None:
+        self.waits += 1
+        raise TimeoutError
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def test_a_human_check_stops_the_look_at_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    browser = _Refusing()
+    fake = SimpleNamespace(sync_playwright=lambda: browser)
+    monkeypatch.setattr(ir_docs.importlib, "import_module", lambda _name: fake)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    monkeypatch.setattr(ir_docs, "ensure_safe_public_url", lambda url: url)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    url = ir_docs.earnings_url("META")
+    assert url is not None
+    got = ir_docs.discover(earnings_url=url)
+    assert (got.ok, got.failure_reason) == (False, ir_docs.BLOCKED)
+    assert browser.asked == [url, "abort"] and browser.waits == 1 and browser.closed
+
+
+def test_the_loop_looks_for_missing_decks_once_a_day_and_stops_for_all_when_refused(
+    tmp_path: Path,
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    looks: list[str] = []
+    answer: list[Exception | None] = [None]
+
+    def fetch(url: str, _timeout: int) -> list[ir_docs.QuarterRow]:
+        looks.append(url.split("/")[-1].split(":")[0])
+        if answer[0] is not None:
+            raise answer[0]
+        return []
+
+    def reasons(*tickers: str) -> list[tuple[str, str | None]]:
+        looks.clear()
+        return [
+            (item.status, item.reason)
+            for ticker in tickers
+            for item in ir_docs.sync(
+                store, ticker, since="2026-01-01", optional_browser=True, fetch_rows=fetch
+            )
+        ]
+
+    def age(sql: str, **back: int) -> None:
+        stamp = (dt.datetime.now(dt.UTC) - dt.timedelta(**back)).isoformat(timespec="seconds")
+        store.begin()
+        store.conn.execute(sql, (stamp,))
+        store.commit()
+
+    try:
+        for ticker in ("META", "AMZN"):
+            store.begin()
+            acquire.store_bytes(store, ticker=ticker, source="sec_edgar", kind=acquire.EARNINGS_KIND,
+                                url=f"https://www.sec.gov/{ticker}.htm", content=ticker.encode(),
+                                period_end="2026-09-30")  # fmt: skip
+            store.commit()
+        assert reasons("META") == [] and reasons("META") == []
+        assert looks == ["META"]  # just filed: every pass looks, as decks are listed late
+        age("UPDATE documents SET fetched_at = ?", days=5)
+        assert reasons("META") == [("skipped", "not_listed")] and looks == []
+        assert reasons("AMZN") == [] and looks == ["AMZN"]  # each name has its own day
+        age("UPDATE coverage SET checked_at = ?", hours=21)
+
+        answer[0] = RuntimeError(ir_docs.BLOCKED)
+        assert reasons("META", "AMZN") == [
+            ("failed", ir_docs.BLOCKED),
+            ("skipped", ir_docs.BLOCKED),
+        ]
+        assert looks == ["META"]  # one refusal stops the look for every name
+        assert reasons("META", "AMZN") == [("skipped", ir_docs.BLOCKED)] * 2 and looks == []
+        age("UPDATE coverage SET checked_at = ?", hours=21)
+        answer[0] = None
+        assert reasons("META", "AMZN") == [] and looks == ["META", "AMZN"]  # tried again next day
     finally:
         store.close()
