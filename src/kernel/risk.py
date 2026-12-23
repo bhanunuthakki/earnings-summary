@@ -37,6 +37,7 @@ import json
 import math
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
 
@@ -729,8 +730,15 @@ def _weekly(points: Sequence[tuple[str, float]], rate: bool) -> dict[tuple[int, 
     }
 
 
-def sensitivities(store: KernelStore, ticker: str, on: str) -> dict[str, tuple[float, float, int]]:
-    """Weekly OLS beta, r² and weeks of the name on each macro series over one year."""
+def sensitivities(
+    store: KernelStore,
+    ticker: str,
+    on: str,
+    weekly: dict[tuple[str, str], dict[tuple[int, int], float]] | None = None,
+) -> dict[str, tuple[float, float, int]]:
+    """Weekly OLS beta, r² and weeks of the name on each macro series over one year. A caller
+    with many names passes one ``weekly``, so each macro series is read once per window."""
+    weekly = {} if weekly is None else weekly
     prices = closes(store, ticker, on)
     if not prices:
         return {}
@@ -742,12 +750,14 @@ def sensitivities(store: KernelStore, ticker: str, on: str) -> dict[str, tuple[f
         return {}
     out: dict[str, tuple[float, float, int]] = {}
     for sid in MACRO:
-        points = [
-            (str(r["observed_on"]), float(r["value"]))
-            for r in store.series(f"macro:{sid}", start=cutoff, end=on)
-            if r["value"] is not None
-        ]
-        theirs = _weekly(points, rate=sid in RATES)
+        if (sid, cutoff) not in weekly:
+            points = [
+                (str(r["observed_on"]), float(r["value"]))
+                for r in store.series(f"macro:{sid}", start=cutoff, end=on)
+                if r["value"] is not None
+            ]
+            weekly[sid, cutoff] = _weekly(points, rate=sid in RATES)
+        theirs = weekly[sid, cutoff]
         common = sorted(set(mine) & set(theirs))
         if len(theirs) < MIN_WEEKS or len(common) < MIN_WEEKS:
             continue
@@ -764,9 +774,12 @@ def sensitivities(store: KernelStore, ticker: str, on: str) -> dict[str, tuple[f
 def macro_shocks(store: KernelStore, weights: Mapping[str, float], on: str) -> dict[str, Any]:
     """Book return under each scenario from the qualified betas (r² ≥ 0.05, 30 weeks)."""
     risky = {t: w for t, w in weights.items() if t not in CASH and w > 0}
+    weekly: dict[tuple[str, str], dict[tuple[int, int], float]] = {}
     betas = {
         t: {
-            s: b for s, b in sensitivities(store, t, on).items() if b[1] >= MIN_R2 and b[2] >= MIN_N
+            s: b
+            for s, b in sensitivities(store, t, on, weekly).items()
+            if b[1] >= MIN_R2 and b[2] >= MIN_N
         }
         for t in sorted(risky)
     }
@@ -2660,13 +2673,18 @@ def report(
         s: sum(weights[t] for t, k in sleeve.items() if k == s) * 100
         for s in ("passive", "active", "cash", "unclassified")
     }
-    crises, macro = crisis_replays(store, weights, on), macro_shocks(store, weights, on)
-    share = risk_share(store, weights, on)
     today = dt.date.fromisoformat(on)
-    tax = live_tax_ladder(tracker, today=today, root=root, get=get, tax_file=tax_file)
-    dur, groups = duration(store, rows, on, root), clusters(store, rows, on, root)
-    stress = stresses(rows, mix, dur, groups, crises, macro)
-    holdings = triage(store, rows, on, root=root, share=share, dur=dur)
+    # The tracker takes seconds to send the trade history and needs no store: read it meanwhile.
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        ladder = pool.submit(
+            live_tax_ladder, tracker, today=today, root=root, get=get, tax_file=tax_file
+        )
+        crises, macro = crisis_replays(store, weights, on), macro_shocks(store, weights, on)
+        share = risk_share(store, weights, on)
+        dur, groups = duration(store, rows, on, root), clusters(store, rows, on, root)
+        stress = stresses(rows, mix, dur, groups, crises, macro)
+        holdings = triage(store, rows, on, root=root, share=share, dur=dur)
+        tax = ladder.result()
     return {
         "as_of": held["as_of"],
         "sleeves": mix,
