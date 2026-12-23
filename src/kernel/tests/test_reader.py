@@ -225,6 +225,25 @@ def test_without_an_asker_the_form_says_so(base: str) -> None:
     assert _post(base + "/a", b"ticker=ACME&question=Why", base) == 400
 
 
+def test_a_refused_newer_draft_is_shown_on_today_and_the_company_page(db: Path) -> None:
+    store = KernelStore.open(db)
+    detail = {"ticker": "ACME", "period_end": "2026-09-30"}
+    failures = [{"reason": "figure_not_in_cited_source", "figure": "$7 <b>"}]
+    before = reader.today(store, "2026-06-30", Path(".")) + reader.company(store, "ACME", Path("."))
+    assert "refused a newer draft" not in before
+    store.begin()
+    row = {"job": "readout", "started_at": "2099-01-01T00:00:00+00:00", "status": "refused"}
+    store.insert_one("runs", row | {"detail_json": json.dumps(detail | {"failures": failures})})
+    store.commit()
+    for page in (
+        reader.today(store, "2026-06-30", Path(".")),
+        reader.company(store, "ACME", Path(".")),
+    ):
+        assert "refused a newer draft" in page
+        assert "figure_not_in_cited_source $7 &lt;b&gt;" in page
+    store.close()
+
+
 def test_coming_prints_show_a_refused_brief_and_decisions_show_their_call(db: Path) -> None:
     store = KernelStore.open(db)
     store.begin()

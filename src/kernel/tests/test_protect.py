@@ -230,6 +230,15 @@ def test_doctor_reports_an_overdue_readout(tmp_path: Path) -> None:
         store, since="2026-06-30", now=dt.datetime(2026, 10, 30, 3, tzinfo=dt.UTC), cli=False
     )
     assert not late["ok"] and late["problems"] == ["readout overdue: ACME 2026-09-30"]
+    detail = {"ticker": "ACME", "period_end": "2026-09-30", "failures": [{"figure": "$7"}]}
+    store.begin()
+    store.insert_one("runs", {"job": "readout", "started_at": "2026-10-30T01:00:00+00:00",
+                              "status": "refused", "detail_json": json.dumps(detail)})  # fmt: skip
+    store.commit()
+    stuck = protect.doctor(
+        store, since="2026-06-30", now=dt.datetime(2026, 10, 30, tzinfo=dt.UTC), cli=False
+    )
+    assert stuck["problems"] == ["readout refused: ACME 2026-09-30 (1 gate failures)"]
     store.close()
 
 

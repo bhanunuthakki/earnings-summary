@@ -579,6 +579,21 @@ class KernelStore:
         ).fetchone()
         return found is not None
 
+    def refusals(self, job: str, kind: str) -> list[sqlite3.Row]:
+        """The latest refused ``job`` draft per issuer and period with no ``kind`` artifact saved
+        since: the version shown for that period is older than its evidence, or missing."""
+        return self.conn.execute(
+            "WITH refused AS (SELECT started_at, json_extract(detail_json, '$.ticker') AS ticker, "
+            "json_extract(detail_json, '$.period_end') AS period_end, "
+            "json_extract(detail_json, '$.failures') AS failures, MAX(id) AS id "
+            "FROM runs WHERE job = ? AND status = 'refused' GROUP BY 2, 3) "
+            "SELECT refused.* FROM refused JOIN issuers i ON i.ticker = refused.ticker "
+            "WHERE NOT EXISTS (SELECT 1 FROM artifacts a WHERE a.issuer_id = i.id AND a.kind = ? "
+            "AND substr(a.period_end, 1, 10) = substr(refused.period_end, 1, 10) "
+            "AND a.created_at > refused.started_at) ORDER BY refused.ticker, refused.period_end",
+            (job, kind),
+        ).fetchall()
+
     def insert_one(self, table: str, row: Mapping[str, Any]) -> int:
         """Insert one row and return its id."""
         self.insert_rows(table, [row])

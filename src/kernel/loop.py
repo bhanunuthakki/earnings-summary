@@ -41,6 +41,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from importlib import resources
+from itertools import islice
 from pathlib import Path
 from typing import Any, cast
 
@@ -342,24 +343,25 @@ def prompt(bundle: dict[str, Any]) -> str:
     )
 
 
+MISCITED = {"uncited_figure", "figure_not_in_cited_source"}
+
+
 def candidates(
     failures: Sequence[artifacts.GateFailure], passages: Sequence[dict[str, Any]]
 ) -> str:
-    """For each uncited figure, the evidence passages whose sentences state it."""
+    """For each uncited or wrongly cited figure, up to two evidence passages that state it."""
     lines: list[str] = []
     for failure in failures:
         wanted = next(artifacts.figures(failure.figure), None)
-        if failure.reason != "uncited_figure" or wanted is None:
+        if failure.reason not in MISCITED or wanted is None:
             continue
-        for passage in passages:
-            for sentence in artifacts.sentences(str(passage["text"])):
-                if any(
-                    abs(f.value - wanted.value) <= max(f.tolerance, wanted.tolerance) + 1e-9
-                    for f in artifacts.figures(sentence)
-                ):
-                    lines.append(f"- {failure.figure} is in {passage['cite']}: {sentence[:200]}")
-                    break
-    return "\n".join(lines[:6])
+        found = (
+            f"- {failure.figure} is in {passage['cite']}: {line[:200]}"
+            for passage in passages
+            if (line := artifacts.stated_in(wanted, str(passage["text"])))
+        )
+        lines += islice(found, 2)
+    return "\n".join(lines[:12])
 
 
 def _table_labels(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
@@ -404,8 +406,11 @@ def revision(
             "before its full stop. A cite in the next sentence does not count: put the cite "
             "after the figure in that sentence, or split the sentence so each figure has its own."
         )
-        if found := candidates(failures, passages):
-            listed += f"\nEvidence passages that state these figures (cite one):\n{found}"
+    if found := candidates(failures, passages):
+        listed += (
+            "\nEvidence passages that state these figures (cite one only when it means the same "
+            f"metric and period):\n{found}"
+        )
     if ambig := [f for f in failures if f.reason == "table_cell_ambiguous"]:
         listed += (
             "\nA table_cell_ambiguous failure means multiple rows in the cited [p:...] release "
@@ -432,6 +437,7 @@ class ReadoutResult:
     revisions: int = 0
     failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     reason: str | None = None
+    first_draft: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
 
 
 def write_readout(
@@ -462,6 +468,7 @@ def write_readout(
     )
     body = assembled(store, ticker, period_end, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
+    first: list[dict[str, str]] = []  # why the first draft failed: kept in the run record
     for attempt in range(2):
         result = artifacts.save(
             store,
@@ -475,8 +482,11 @@ def write_readout(
             thesis=owner,
         )
         if result.saved:
-            return ReadoutResult(ticker, period_end, "saved", result.artifact_id, attempt)
+            return ReadoutResult(
+                ticker, period_end, "saved", result.artifact_id, attempt, first_draft=first
+            )
         if attempt == 0:
+            first = [asdict(f) for f in result.failures][:20]
             revised = writer(
                 revision(body, result.failures, asked, bundle["passages"], store=store), ticker
             )
@@ -507,7 +517,9 @@ def write_readout(
     )
     if own:
         store.commit()
-    return ReadoutResult(ticker, period_end, "refused", revisions=1, failures=failures)
+    return ReadoutResult(
+        ticker, period_end, "refused", revisions=1, failures=failures, first_draft=first
+    )
 
 
 def due_periods(store: KernelStore, ticker: str, since: str) -> list[str]:
@@ -989,8 +1001,12 @@ def uncovered(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[str]
 def coverage(
     store: KernelStore, *, since: str, root: Path = thesis.DEFAULT_ROOT
 ) -> list[dict[str, Any]]:
-    """Per covered issuer and period: sources, readout, and hours from source to readout."""
+    """Per covered issuer and period: sources, readout, hours from source to readout, and a
+    newer draft the gate refused (``refused``: the readout shown is then an older one)."""
     out: list[dict[str, Any]] = []
+    refused = {
+        (str(r["ticker"]), str(r["period_end"])[:10]): r for r in store.refusals("readout", KIND)
+    }
     for ticker in covered(store, root):
         issuer_id = store.issuer_id(ticker)
         if issuer_id is None:  # an evaluation-list name the loop has not reached yet
@@ -1025,6 +1041,11 @@ def coverage(
                 hours = (when(str(artifact["created_at"])) - when(arrived)).total_seconds() / 3600
                 row["hours_to_readout"] = round(hours, 1)
             row["status"] = "readout" if artifact else "due"
+            if (stuck := refused.get((ticker, period_end))) is not None:
+                row["refused"] = {
+                    "at": str(stuck["started_at"]),
+                    "failures": json.loads(stuck["failures"] or "[]"),
+                }
             out.append(row)
     return out
 
