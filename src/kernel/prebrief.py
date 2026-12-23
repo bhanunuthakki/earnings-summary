@@ -275,8 +275,9 @@ def write(
     # One brief, then at most one refresh in the last REFRESH_DAYS (a late print stays at 0).
     if earlier is not None and window and (days > REFRESH_DAYS or written >= 2):
         return BriefResult(ticker, "kept", artifact_id=int(earlier["id"]), **head)
-    gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}"
-    if store.refused(KIND, key, gate):  # retry when the evidence, gate or prompt changes
+    # A new gate, prompt or model tries again at once; unchanged ones wait, then stop.
+    gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}/{model}"
+    if store.refused(KIND, key, gate):
         return BriefResult(ticker, "refused_unchanged", **head)
     owner = thesis.get(ticker)
     asked = prompt(evidence)

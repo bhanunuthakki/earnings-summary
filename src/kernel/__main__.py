@@ -834,8 +834,8 @@ def _command(argv: list[str] | None) -> int:
             store.close()
             print(json.dumps({"saved": False, "failures": [asdict(f) for f in failures]}, indent=2))
             return 1 if failures else 0
-        key = artifacts.input_hash(
-            [json.dumps(citations, sort_keys=True)]
+        key = artifacts.input_hash(  # the body too: an edited text is a new version
+            [body, json.dumps(citations, sort_keys=True)]
             + [path.read_text(encoding="utf-8") for path in args.input_file]
         )
         result = artifacts.save(

@@ -30,11 +30,25 @@ def _columns(path: Path) -> dict[str, list[tuple[str, str]]]:
     return out
 
 
+def _indexes(path: Path) -> dict[str, tuple[str, int, list[str]]]:
+    """Every named index: its table, whether it is unique, and its columns."""
+    conn = sqlite3.connect(path)
+    out: dict[str, tuple[str, int, list[str]]] = {}
+    for table in _columns(path):
+        for row in conn.execute(f'PRAGMA index_list("{table}")').fetchall():
+            columns = [str(c[2]) for c in conn.execute(f'PRAGMA index_info("{row[1]}")')]
+            out[str(row[1])] = (table, int(row[2]), columns)
+    conn.close()
+    return out
+
+
 def _version_one(path: Path) -> None:
     """Turn a new file back into schema version 1, as the host database was."""
     conn = sqlite3.connect(path)
     conn.executescript(
         "CREATE TABLE llm_calls (id INTEGER PRIMARY KEY, called_at TEXT NOT NULL);"
+        "DROP INDEX artifacts_unique_input;"
+        "DROP INDEX thesis_checks_unique_slot;"
         "ALTER TABLE thesis_checks DROP COLUMN period_end;"
         "ALTER TABLE thesis_checks DROP COLUMN period_type;"
         "ALTER TABLE thesis_checks DROP COLUMN value;"
@@ -58,8 +72,9 @@ def test_migrations_bring_version_one_to_the_new_schema(tmp_path: Path) -> None:
     _version_one(old)
     with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
         KernelStore.open(old)
-    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6, 7]
+    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6, 7, 8]
     assert _columns(old) == _columns(fresh)
+    assert _indexes(old) == _indexes(fresh)
     KernelStore.open(old).close()
     assert kernel_store.migrate(old) == []
 

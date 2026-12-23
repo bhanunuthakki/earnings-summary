@@ -1,10 +1,12 @@
 """``facts.get``: the one resolver. Resolution is computed on each read, never stored.
 
-Policy ``resolve-v2.1`` picks one admitted fact per (metric, period, period type, dims):
+Policy ``resolve-v2.2`` picks one admitted fact per (metric, period, period type, dims):
 
 0. An owner decision comes first (``fact_decisions``, ``kernel facts override``): a picked
    fact wins its group, even one the extractor left out; a rejected fact never competes.
    Each decision carries the owner's reason and stays until the owner clears it.
+   A fact that another admitted fact supersedes (``supersedes_id``) does not compete, unless
+   the owner picked it or rejected its correction.
 1. Issuer documents (SEC, IR, transcripts) outrank vendor data, which outranks facts
    without a document. Kernel-derived facts compete only with other derived facts.
 2. Within a tier, the latest document wins, so a restatement replaces the original.
@@ -28,13 +30,13 @@ import datetime as dt
 import functools
 import json
 import sqlite3
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
 from kernel.store import FISCAL_WEEK_DAYS, KernelStore
 
-POLICY_VERSION = "resolve-v2.1"
+POLICY_VERSION = "resolve-v2.2"  # 2.2: a superseded fact does not compete
 ACTIONS = ("pick", "reject", "clear")
 AGREEMENT_TOLERANCE = 0.005
 _ISSUER_SOURCES = frozenset({"sec_xbrl", "sec_edgar", "ir_doc", "transcript_audio"})
@@ -300,6 +302,23 @@ def _period_ends(rows: Sequence[sqlite3.Row], ends: Ends) -> list[str | None]:
     return out
 
 
+def _superseded(
+    rows: Sequence[sqlite3.Row], picked: Collection[int], rejected: Collection[int]
+) -> set[int]:
+    """The facts an admitted correction in ``rows`` replaces, directly or down its chain. A
+    correction the owner rejected replaces nothing, and an owner pick is never replaced."""
+    before = {int(row["id"]): row["supersedes_id"] for row in rows}
+    out: set[int] = set()
+    for row in rows:
+        if row["status"] != "admitted" or int(row["id"]) in rejected:
+            continue
+        old = row["supersedes_id"]
+        while old is not None and int(old) not in out:
+            out.add(int(old))
+            old = before.get(int(old))
+    return out - set(picked) - set(rejected)
+
+
 def resolve(
     rows: Sequence[sqlite3.Row],
     ticker: str,
@@ -313,6 +332,8 @@ def resolve(
     quarter ends: a sibling date of one resolves at it."""
     picked = picked or {}
     rejected = rejected or {}
+    replaced = _superseded(rows, picked, rejected)
+    rows = [row for row in rows if int(row["id"]) not in replaced]
     groups: dict[tuple[str, str | None, str | None, str], list[sqlite3.Row]] = {}
     for row, day in zip(rows, _period_ends(rows, ends), strict=True):
         key = (
@@ -409,11 +430,17 @@ def get(
         for row in store.resolution_rows(sorted(set(picked) - have))
         if row["metric_key"] in keys
     ]
-    rows = [
+    known = [
         row
         for row in found
+        if as_of is None or not row["captured_at"] or str(row["captured_at"]) <= as_of
+    ]
+    replaced = _superseded(known, picked, rejected)  # a correction can sit in another period
+    rows = [
+        row
+        for row in known
         if (period_type is None or row["period_type"] == period_type)
-        and (as_of is None or not row["captured_at"] or str(row["captured_at"]) <= as_of)
+        and int(row["id"]) not in replaced
     ]
     ends = store.fiscal_ends(issuer_id)
     wanted = (

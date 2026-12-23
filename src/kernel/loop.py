@@ -20,12 +20,15 @@ One run, for every portfolio issuer:
    that cannot fire on the last 8 quarters; in code) and ``dcf_after_print`` (a name whose
    newest quarter was filed after its DCF run's basis is rebuilt, a new run; a model that
    cannot be rebuilt is named in the result for the owner's review).
+   A pass takes the names with a readout missing first, so one cut short does not leave the
+   same late names behind each time.
 2. A period is due when it has a release or transcript and no readout built from the
-   current evidence. The evidence bundle is hashed, so unchanged evidence never pays for
-   a second readout.
+   current evidence. What the evidence says is hashed (``readout_key``), so unchanged
+   evidence never pays for a second readout.
 3. The writer (an LLM) gets the readout skill, the bundle and the thesis rules. The body
    goes through ``artifact.save``. A refused body gets one revision with the failure
-   list; a second refusal is recorded, never loosened.
+   list; a second refusal is recorded, never loosened. The same evidence is tried again a
+   day later, three times in all (``store.refused``); then an ``ops:`` alert says it stopped.
 
 LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``. The schedule
 is ``kernel/schedule/counterread_loop.task.xml`` (every 4 hours from 01:20). Backup, doctor and the restore drill are
@@ -35,12 +38,13 @@ not loop work: ``kernel/schedule/run_kernel_backup.bat`` runs them daily at 02:4
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
 import time
 from collections import Counter
-from collections.abc import Callable, Generator, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from importlib import resources
@@ -68,7 +72,7 @@ from kernel import (
     transcripts,
     valuation,
 )
-from kernel.store import KernelStore
+from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
 PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
@@ -99,6 +103,8 @@ FORMULAS = (
     "roe_ttm@1",
 )
 MAX_PASSAGE_CHARS = 120_000
+MAX_REWRITES = 3  # readouts of one quarter saved in a day; more is a fault, not new evidence
+REFUSED_ALERT = "ops:readout_refused"
 UNPRICED = "the print date of this past quarter is not on file, so no price or consensus is shown"
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
 DAILY = "daily_duties"
@@ -208,6 +214,8 @@ def evidence(
                 "document_id": doc["id"],
                 "kind": doc["kind"],
                 "url": doc["url"],
+                "period_end": doc["period_end"],
+                "sha256": doc["sha256"],
                 "fetched_at": doc["fetched_at"],
             }
         )
@@ -297,6 +305,61 @@ def readout_evidence(
     assert issuer_id is not None
     day = priced_on(store, issuer_id, period_end, today)
     return evidence(store, ticker, period_end, as_of=day, unpriced=day is None), day
+
+
+def _semantic_readout_payload(bundle: Mapping[str, Any]) -> dict[str, Any]:
+    """What a readout's evidence says, without how it is stored: no fact, passage or document
+    id, no fetch time and no ``agreement``. Left out: the valuation (it moves with every price)
+    and the open disclosure changes (dismissing one, or a peer's filing, moves them). A key
+    added to ``evidence`` that must renew a readout belongs here too."""
+
+    def ordered(rows: Iterable[object]) -> list[str]:
+        return sorted({json.dumps(row, default=str) for row in rows})
+
+    def judged(rule: Mapping[str, Any]) -> list[object]:
+        quarters = [[q["period_end"], q["period_type"], q["value"]] for q in rule["quarters"]]
+        return [rule["cite"], rule["verdict"], quarters]  # the cite holds the rule's own id
+
+    fact_fields = ("metric", "period_end", "period_type", "value", "unit", "basis")
+    claim_fields = ("metric", "about_quarter", "comparator", "low", "high", "outcome")
+    return {
+        "ticker": bundle["ticker"],
+        "period_end": bundle["period_end"],
+        "thesis_sha256": bundle["thesis_sha256"],
+        "facts": ordered([f.get(k) for k in fact_fields] for f in bundle["facts"]),
+        "passages": ordered(
+            [p["kind"], hashlib.sha256(str(p["text"]).encode()).hexdigest()]
+            for p in bundle["passages"]
+        ),
+        "rules": ordered(
+            judged(rule)
+            for entry in bundle["rules"]
+            for rule in (entry, entry.get("excluding_one_time_items"))
+            if rule
+        ),
+        "case": ordered(judged(line) for line in bundle["case"]),
+        "sources": ordered(
+            [s["kind"], s.get("period_end"), s.get("sha256")] for s in bundle["sources"]
+        ),
+        "claims_due": ordered(
+            [c.get(k) for k in claim_fields] for c in bundle.get("claims_due", ())
+        ),
+    }
+
+
+def readout_key(bundle: Mapping[str, Any]) -> str:
+    """The ``input_sha256`` of a readout: equal while its evidence says the same."""
+    return artifacts.input_hash([json.dumps(_semantic_readout_payload(bundle), sort_keys=True)])
+
+
+def _exact_key(bundle: Mapping[str, Any]) -> str:
+    """The key readouts were saved under before ``readout_key``: the exact bundle, ids and all.
+    A quarter whose stored evidence has not moved since keeps that readout."""
+    exact = {k: v for k, v in bundle.items() if k not in {"valuation", "valuation_gaps"}}
+    exact["sources"] = [
+        {k: v for k, v in s.items() if k not in {"period_end", "sha256"}} for s in bundle["sources"]
+    ]
+    return artifacts.input_hash([json.dumps(exact, sort_keys=True, default=str)])
 
 
 def skill(name: str = "readout") -> str:
@@ -430,7 +493,8 @@ def revision(
 class ReadoutResult:
     ticker: str
     period_end: str
-    status: str  # saved | reused | refused | skipped_protected | no_source | failed
+    # saved | reused | kept | refused | refused_unchanged | skipped_protected | no_source | failed
+    status: str
     artifact_id: int | None = None
     revisions: int = 0
     failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
@@ -446,16 +510,24 @@ def write_readout(
     bundle, day = readout_evidence(store, ticker, period_end, dt.date.today())
     if not bundle["passages"]:
         return ReadoutResult(ticker, period_end, "no_source")
-    # Daily price ticks change valuation rows; exclude them so input_sha256 stays stable per quarter
-    stable = {k: v for k, v in bundle.items() if k not in {"valuation", "valuation_gaps"}}
-    key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
-    existing = store.artifact(
-        kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key
-    )
-    if existing is not None:
-        return ReadoutResult(ticker, period_end, "reused", int(existing["id"]))
-    gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}"
-    if store.refused("readout", key, gate):  # retry when the evidence, gate or prompt changes
+    key = readout_key(bundle)
+    for known in (key, _exact_key(bundle)):
+        existing = store.artifact(
+            kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=known
+        )
+        if existing is not None:
+            return ReadoutResult(ticker, period_end, "reused", int(existing["id"]))
+    today = [
+        row
+        for row in store.artifacts_for(issuer_id, KIND)
+        if str(row["period_end"])[:10] == period_end and _hours_since(str(row["created_at"])) < 24
+    ]
+    if len(today) >= MAX_REWRITES:
+        why = f"{len(today)} readouts of this quarter were saved in 24 hours"
+        return ReadoutResult(ticker, period_end, "kept", int(today[0]["id"]), reason=why)
+    # A new gate, prompt or model tries again at once; unchanged ones wait, then stop.
+    gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}/{model}"
+    if store.refused("readout", key, gate):
         return ReadoutResult(ticker, period_end, "refused_unchanged")
     owner = thesis.get(ticker)
     asked = prompt(bundle)
@@ -467,6 +539,7 @@ def write_readout(
     body = assembled(store, ticker, period_end, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
     first: list[dict[str, str]] = []  # why the first draft failed: kept in the run record
+    stopped = f"The gate refused every draft of the {period_end} readout."  # the alert's key
     for attempt in range(2):
         result = artifacts.save(
             store,
@@ -480,6 +553,11 @@ def write_readout(
             thesis=owner,
         )
         if result.saved:
+            if store.alert_exists(issuer_id, REFUSED_ALERT, stopped, open_only=True):
+                own = not store.in_transaction
+                store.resolve_alerts(issuer_id, REFUSED_ALERT, stopped, _now())
+                if own:
+                    store.commit()
             return ReadoutResult(
                 ticker, period_end, "saved", result.artifact_id, attempt, first_draft=first
             )
@@ -498,7 +576,7 @@ def write_readout(
         "failures": failures,
         "body_md": body,
     }
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    stamp = _now()
     own = not store.in_transaction
     if own:
         store.begin()
@@ -513,6 +591,21 @@ def write_readout(
             "detail_json": json.dumps(detail),
         },
     )
+    tries, _ = store.refusal_attempts("readout", key, gate)
+    if tries >= MAX_REFUSAL_RETRIES and not store.alert_exists(
+        issuer_id, REFUSED_ALERT, stopped, open_only=True
+    ):
+        reasons = ", ".join(sorted({f["reason"].partition(":")[0] for f in failures}))
+        store.insert_one(
+            "alerts",
+            {
+                "issuer_id": issuer_id,
+                "kind": REFUSED_ALERT,
+                "body": f"{stopped} Tries: {tries}. Last reasons: {reasons}. The loop writes it "
+                f"again when the evidence, gate, prompt or model changes. [q:{period_end}]",
+                "created_at": stamp,
+            },
+        )
     if own:
         store.commit()
     return ReadoutResult(
@@ -532,9 +625,9 @@ def due_periods(store: KernelStore, ticker: str, since: str) -> list[str]:
         for doc in store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
         if doc["period_end"]
     )
-    written = {
-        str(r["period_end"])[:10]: int(r["id"]) for r in store.artifacts_for(issuer_id, KIND)
-    }
+    written: dict[str, int] = {}  # quarter end -> its newest readout (listed first)
+    for readout in store.artifacts_for(issuer_id, KIND):
+        written.setdefault(str(readout["period_end"])[:10], int(readout["id"]))
     out: list[str] = []
     for ends in facts.quarters(held):
         if ends[-1] < since:
@@ -544,11 +637,31 @@ def due_periods(store: KernelStore, ticker: str, since: str) -> list[str]:
     return out
 
 
+def _missing_first(store: KernelStore, names: Sequence[str], since: str) -> list[str]:
+    """The names in the order a pass takes them: a quarter with a source and no readout, then no
+    readout at all since ``since``, then the rest; each group keeps the order given."""
+
+    def rank(ticker: str) -> int:
+        issuer_id = store.issuer_id(ticker)
+        if issuer_id is None:
+            return 1
+        ends = {str(r["period_end"])[:10] for r in store.artifacts_for(issuer_id, KIND)}
+        if any(end not in ends for end in due_periods(store, ticker, since)):
+            return 0
+        return 2 if any(end >= since for end in ends) else 1
+
+    return sorted(names, key=rank)
+
+
 BUSY_HOURS = 6  # a "running" row older than this is a killed pass, not a live one
 
 
+def _now() -> str:
+    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+
+
 def _hours_since(stamp: str) -> float:
-    return (dt.datetime.now(dt.UTC) - dt.datetime.fromisoformat(stamp)).total_seconds() / 3600
+    return (dt.datetime.now(dt.UTC) - when(stamp)).total_seconds() / 3600
 
 
 def run_once(
@@ -586,6 +699,7 @@ def run_once(
         "roster": roster.sync_portfolio(store, tracker) if tracker else None,
         "book": portfolio.sync(store, tracker, today=now().date()) if tracker else None,
         "market": None,
+        "retried": {},
         "transcripts": {},
         "insiders": {},
         "tone": {},
@@ -679,6 +793,20 @@ def acquire_issuer(
     document is recorded and the rest go on."""
     out: dict[str, Any] = {}
 
+    def retried() -> list[str]:
+        """Kept sources no earlier pass could read: a document is fetched only once, so one
+        failed extraction would leave its quarter without a source."""
+        issuer_id = store.issuer_id(ticker)
+        if issuer_id is None:
+            return []
+        return [
+            f"{str(doc['period_end'])[:10]}:{doc['kind']}:{_extracted(store, int(doc['id']))}"
+            for doc in store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
+            if str(doc["period_end"] or "")[:10] >= since
+            and doc["bytes_status"] == "copied"
+            and not store.document_has_content(int(doc["id"]))
+        ]
+
     def filings() -> list[str]:
         shown: list[str] = []
         filed = acquire.sec_filings(store, ticker=ticker, since=since)
@@ -699,6 +827,7 @@ def acquire_issuer(
         return _extracted(store, got.document_id) if got.document_id else got.reason
 
     steps: dict[str, Callable[[], Any]] = {
+        "retried": retried,  # first: a document this pass fails to read waits for the next
         "sec": companyfacts,
         "filings": filings,
         "ir_docs": lambda: [
@@ -745,7 +874,7 @@ def _pass(
     from kernel import call_kpis  # it reads ``protected`` from this module
 
     seconds: dict[str, float] = detail["seconds"]
-    names = [t.upper() for t in only] or covered(store, root)
+    names = [t.upper() for t in only] or _missing_first(store, covered(store, root), since)
     if sec:  # network sources: prices and consensus before readouts price their section
         with store.autocommit(), _timed(seconds, "market"):
             synced = valuation.sync_market(store, names, now().date())
@@ -1048,8 +1177,9 @@ def uncovered(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[str]
 def coverage(
     store: KernelStore, *, since: str, root: Path = thesis.DEFAULT_ROOT
 ) -> list[dict[str, Any]]:
-    """Per covered issuer and period: sources, readout, hours from source to readout, and a
-    newer draft the gate refused (``refused``: the readout shown is then an older one)."""
+    """Per covered issuer and period: sources, the newest readout, hours from source to the
+    first readout, and a newer draft the gate refused (``refused``: the readout shown is then
+    an older one)."""
     out: list[dict[str, Any]] = []
     refused = {
         (str(r["ticker"]), str(r["period_end"])[:10]): r for r in store.refusals("readout", KIND)
@@ -1059,9 +1189,12 @@ def coverage(
         if issuer_id is None:  # an evaluation-list name the loop has not reached yet
             out.append({"ticker": ticker, "period_end": None, "status": "no_source_yet"})
             continue
-        readouts: dict[str, Any] = {}  # the first readout per period
+        newest: dict[str, Any] = {}  # each period's versions are listed newest first
+        first: dict[str, Any] = {}
         for artifact in store.artifacts_for(issuer_id, KIND):
-            readouts.setdefault(str(artifact["period_end"])[:10], artifact)
+            end = str(artifact["period_end"])[:10]
+            newest.setdefault(end, artifact)
+            first[end] = artifact
         for period_end in due_periods(store, ticker, since) or [None]:
             row: dict[str, Any] = {"ticker": ticker, "period_end": period_end}
             if period_end is None:
@@ -1081,12 +1214,12 @@ def coverage(
                 if d["filed_at"] or d["fetched_at"]
             ]
             arrived = min(times, key=when, default=None)
-            artifact = readouts.get(period_end)
+            artifact = newest.get(period_end)
             row["readout"] = int(artifact["id"]) if artifact else None
             row["arrived_at"] = arrived
             if artifact and arrived:
-                hours = (when(str(artifact["created_at"])) - when(arrived)).total_seconds() / 3600
-                row["hours_to_readout"] = round(hours, 1)
+                made = when(str(first[period_end]["created_at"]))
+                row["hours_to_readout"] = round((made - when(arrived)).total_seconds() / 3600, 1)
             row["status"] = "readout" if artifact else "due"
             if (stuck := refused.get((ticker, period_end))) is not None:
                 row["refused"] = {

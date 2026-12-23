@@ -384,6 +384,8 @@ def write(
     same = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period, input_sha256=key)
     if same is not None and not force:  # unchanged evidence: no new call
         return Lensed(kind, ticker, "reused", int(same["id"]), period, bundle.get("lens"))
+    if same is not None:  # a forced run keeps its own version of the same evidence
+        key = artifacts.input_hash([key, dt.datetime.now(dt.UTC).isoformat()])
     asked = prompt(kind, bundle)
     body = writer(asked, ticker).strip()
     if not body:

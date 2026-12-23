@@ -493,11 +493,22 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         )
     covered = loop.coverage(store, since=since, root=root)
     due = [r for r in covered if r.get("status") == "due"]
+    stopped = {
+        (a["ticker"], sweep.period(a))
+        for a in store.alerts(limit=10_000)
+        if a["kind"] == loop.REFUSED_ALERT
+    }
     stuck_html = "".join(
         f"<tr><td><a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a></td>"
         f"<td class='num'>{escape(str(r['period_end']))}</td>"
         f"<td class='num'>{escape(str(r['refused']['at'])[:10])}</td>"
-        f"<td>{_gate_failures(r['refused']['failures'])}</td></tr>"
+        f"<td>{_gate_failures(r['refused']['failures'])}"
+        + (
+            "<p class='k-label'>No more tries on this evidence.</p>"
+            if (r["ticker"], r["period_end"]) in stopped
+            else ""
+        )
+        + "</td></tr>"
         for r in covered
         if "refused" in r
     )
@@ -1186,10 +1197,9 @@ def _scenario_rows(scenarios: dict[str, Any]) -> list[str]:
 
 
 def _stored_valuation(store: KernelStore, issuer_id: int) -> str:
-    """The newest gated artifact's dated Valuation section; a GET never computes or writes."""
-    for listed in sorted(
-        store.artifact_list(issuer_id), key=lambda a: str(a["created_at"]), reverse=True
-    ):
+    """The newest quarter's gated artifact with a dated Valuation section (a late backfill of an
+    old quarter does not replace it); a GET never computes or writes."""
+    for listed in store.artifact_list(issuer_id):
         row = store.artifact_by_id(int(listed["id"]))
         _, found, rest = str(row["body_md"] if row else "").partition(valuation.HEADING)
         if found:

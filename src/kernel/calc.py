@@ -14,7 +14,7 @@ import statistics
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any
+from typing import Any, cast
 
 from kernel import facts
 from kernel.facts import EX_ITEMS, ResolvedFact
@@ -56,6 +56,7 @@ class Derivation:
                         "fact_id": fact.fact_id,
                         "metric_key": fact.metric_key,
                         "period_end": fact.period_end,
+                        "period_type": fact.period_type,
                         "value": fact.value,
                     }
                     for role, fact in self.inputs
@@ -782,12 +783,34 @@ def derived_row(
     }
 
 
+def _same_inputs(stored: object, derivation: Derivation) -> bool:
+    """Whether a stored row's ``inputs_json`` names the figures ``derivation`` used. Fact ids do
+    not count: a figure stored again under a new id is the same input. A row stored before the
+    inputs carried a period type matches on the rest."""
+    try:
+        loaded: object = json.loads(str(stored or "null"))
+    except ValueError:
+        return False
+    if not isinstance(loaded, dict):  # a carried legacy derivation lists its inputs another way
+        return False
+    spec = cast(dict[str, Any], loaded)
+    if spec.get("formula") != derivation.formula_id:
+        return False
+    given = cast(list[dict[str, Any]], spec.get("inputs") or [])
+    return len(given) == len(derivation.inputs) and all(
+        (old.get("role"), old.get("metric_key"), old.get("period_end"), old.get("value"))
+        == (role, fact.metric_key, fact.period_end, fact.value)
+        and old.get("period_type", fact.period_type) == fact.period_type
+        for old, (role, fact) in zip(given, derivation.inputs, strict=True)
+    )
+
+
 def derive(
     store: KernelStore, ticker: str, formula_id: str, period_end: str, period_type: str | None
 ) -> tuple[int, Derivation] | Failure:
     """``calc.run`` that stores the result as a citable derived fact (``calc:<formula>``).
 
-    Idempotent: while the inputs stay the same, every call returns the same stored fact.
+    Idempotent: while the input figures stay the same, every call returns the same stored fact.
     ``period_end`` may be any date of the quarter end; the result carries the issuer's own.
     """
     found = formula(formula_id)
@@ -809,12 +832,14 @@ def derive(
     ).facts:
         # Every stored derivation, best ranked first. When the inputs changed back, the match is
         # not the winner: a new row then supersedes the winner, so readers see current inputs.
-        # An owner pick stays the winner, so its match is returned as it is.
+        # An owner pick, or a carried figure that outranks every derivation, stays the winner, so
+        # its match is returned as it is: a new row would lose again on every pass.
         ids = [fact.fact_id, *(other.fact_id for other in fact.alternates)]
         stored = {int(row["id"]): row for row in store.facts_by_id(ids)}
-        same = [i for i in ids if stored[i]["inputs_json"] == outcome.inputs_json()]
+        same = [i for i in ids if _same_inputs(stored[i]["inputs_json"], outcome)]
         match = next((i for i in same if stored[i]["unit"] == outcome.unit), None)
-        if match is not None and (match == fact.fact_id or fact.override):
+        stays = fact.override or stored[fact.fact_id]["extractor"] != EXTRACTOR
+        if match is not None and (match == fact.fact_id or stays):
             return match, outcome
         if same:  # the winner, or the same inputs with a corrected unit
             supersedes = fact.fact_id if match is not None else same[0]

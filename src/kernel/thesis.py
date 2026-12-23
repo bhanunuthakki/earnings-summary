@@ -903,13 +903,26 @@ def _excluding_items(
     return replace(excluded, rule_id=rule.rule_id + EX_ITEMS_BASIS)
 
 
+def _rests_on(citations: object) -> tuple[object, ...]:
+    """What a stored verdict rests on, without fact ids: its quarters (end, type and value), its
+    source and its note."""
+    loaded = cast(dict[str, Any], json.loads(str(citations or "{}")))
+    quarters = cast(list[list[object]], loaded.get("quarters") or [])
+    return [quarter[:3] for quarter in quarters], loaded.get("source"), loaded.get("note")
+
+
 def record(
     store: KernelStore, issuer_id: int, verdicts: Sequence[Verdict], thesis_sha256: str
 ) -> int:
-    """Append the verdicts that differ from the latest stored ones; return how many."""
+    """Store the verdicts that differ from the stored ones, each in its rule's slot for the
+    quarter; return how many. A figure stored again under a new fact id is the same verdict.
+    After a thesis change, the quarter's verdicts of rules the owner retired are dropped."""
     own = not store.in_transaction
     if own:
         store.begin()
+    for period_end in sorted({item.period_end for item in verdicts}):
+        current = {item.rule_id for item in verdicts if item.period_end == period_end}
+        store.prune_thesis_checks(issuer_id, period_end, thesis_sha256, current)
     written = 0
     for item in verdicts:
         citations = json.dumps(
@@ -925,12 +938,12 @@ def record(
         if latest is not None and (
             latest["status"],
             latest["reason"],
-            latest["citations_json"],
+            latest["value"],
             latest["thesis_sha256"],
-        ) == (item.status, item.reason, citations, thesis_sha256):
+            _rests_on(latest["citations_json"]),
+        ) == (item.status, item.reason, item.value, thesis_sha256, _rests_on(citations)):
             continue
-        store.insert_one(
-            "thesis_checks",
+        store.put_thesis_check(
             {
                 "issuer_id": issuer_id,
                 "checked_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
@@ -943,7 +956,7 @@ def record(
                 "period_type": item.period_type,
                 "value": item.value,
                 "thesis_sha256": thesis_sha256,
-            },
+            }
         )
         written += 1
     if own:

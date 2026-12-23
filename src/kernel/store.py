@@ -7,16 +7,24 @@ import datetime as dt
 import json
 import re
 import sqlite3
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
 from typing import Any, cast
 
-from kernel.issuers import is_option_symbol, issuer_ticker, kernel_ticker, ticker_aliases
+from kernel.issuers import (
+    OCC_RE,
+    is_option_symbol,
+    issuer_ticker,
+    kernel_ticker,
+    ticker_aliases,
+)
 
 FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
 # Documents dated by an event, not by the quarter they report: only their exact date counts.
 _EVENT_KINDS = ("sec_insider_filing", "sec_proxy_statement", "sec_companyfacts_snapshot")
+MAX_REFUSAL_RETRIES = 3  # drafts the gate may refuse over one input before the job stops
+REFUSAL_COOLDOWN = dt.timedelta(hours=24)  # between two of those drafts
 
 
 def _schema_sql() -> str:
@@ -85,6 +93,9 @@ MIGRATIONS: dict[int, str] = {
     # v7: typed append-only `decisions` table; migrate and merge real historical decisions and
     # open target-weight intents out of `journal`, purging noise rows.
     7: "\n".join(_schema_statements("decisions")),
+    # v8: one artifact per evidence hash and one verdict per thesis slot. ``_migrate_v8`` does all
+    # of it: the repeated rows must go before the unique indexes can be built.
+    8: "",
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 # A filing split again by a newer section parser keeps its earlier ``filing_section``
@@ -146,6 +157,8 @@ def migrate(path: Path) -> list[int]:
                 conn.execute(statement)
             if number == 7:
                 _migrate_v7(conn)
+            if number == 8:
+                _migrate_v8(conn)
             conn.execute(f"PRAGMA user_version = {number}")
         conn.commit()
     except BaseException:
@@ -593,9 +606,11 @@ class KernelStore:
         ).fetchall()
 
     def artifacts_for(self, issuer_id: int, kind: str) -> list[sqlite3.Row]:
+        """An issuer's artifacts of one kind: the newest quarter first, and in a quarter the
+        newest version first, so a late backfill of an old quarter never leads."""
         return self.conn.execute(
             "SELECT id, period_end, created_at, input_sha256, supersedes_id FROM artifacts "
-            "WHERE issuer_id = ? AND kind = ? ORDER BY id",
+            "WHERE issuer_id = ? AND kind = ? ORDER BY period_end DESC, id DESC",
             (issuer_id, kind),
         ).fetchall()
 
@@ -615,15 +630,29 @@ class KernelStore:
             (status, ended_at, detail_json, run_id),
         )
 
-    def refused(self, job: str, input_sha256: str, gate: str) -> bool:
-        """True when this gate version already refused ``job`` over exactly this input."""
-        found = self.conn.execute(
-            "SELECT 1 FROM runs WHERE job = ? AND status = 'refused' "
+    def refusal_attempts(self, job: str, input_sha256: str, gate: str) -> tuple[int, str | None]:
+        """How many drafts of ``job`` this gate refused over exactly this input, and when it
+        refused the last one. ``gate`` names the gate, the prompt and the model, so a change of
+        any of them starts again."""
+        row = self.conn.execute(
+            "SELECT COUNT(*), MAX(started_at) FROM runs WHERE job = ? AND status = 'refused' "
             "AND json_extract(detail_json, '$.input_sha256') = ? "
-            "AND json_extract(detail_json, '$.gate') = ? LIMIT 1",
+            "AND json_extract(detail_json, '$.gate') = ?",
             (job, input_sha256, gate),
         ).fetchone()
-        return found is not None
+        return int(row[0]), None if row[1] is None else str(row[1])
+
+    def refused(
+        self, job: str, input_sha256: str, gate: str, *, now: dt.datetime | None = None
+    ) -> bool:
+        """True while ``job`` must not be drafted again over this input: the last refusal is
+        less than ``REFUSAL_COOLDOWN`` old, or ``MAX_REFUSAL_RETRIES`` drafts were refused."""
+        count, last = self.refusal_attempts(job, input_sha256, gate)
+        if last is None or count >= MAX_REFUSAL_RETRIES:
+            return last is not None
+        at = dt.datetime.fromisoformat(last)
+        at = at if at.tzinfo else at.replace(tzinfo=dt.UTC)
+        return (now or dt.datetime.now(dt.UTC)) - at < REFUSAL_COOLDOWN
 
     def refusals(self, job: str, kind: str) -> list[sqlite3.Row]:
         """The latest refused ``job`` draft per issuer and period with no ``kind`` artifact saved
@@ -806,11 +835,38 @@ class KernelStore:
         ).fetchone()
 
     def last_thesis_check(self, issuer_id: int) -> str | None:
-        """When the thesis was last judged: the newest stored verdict's time."""
+        """When the thesis was last judged: the newest stored verdict's time. A rule the data
+        cannot judge is not a judgement."""
         row = self.conn.execute(
-            "SELECT MAX(checked_at) AS at FROM thesis_checks WHERE issuer_id = ?", (issuer_id,)
+            "SELECT MAX(checked_at) AS at FROM thesis_checks WHERE issuer_id = ? "
+            "AND status != 'cannot_judge'",
+            (issuer_id,),
         ).fetchone()
         return str(row["at"]) if row and row["at"] else None
+
+    def put_thesis_check(self, row: Mapping[str, Any]) -> None:
+        """Store one verdict in its (issuer, quarter, rule) slot, in place of the one there."""
+        keys = tuple(row)
+        slot = ("issuer_id", "period_end", "line_key")
+        changes = ", ".join(f"{key} = excluded.{key}" for key in keys if key not in slot)
+        self.conn.execute(
+            f"INSERT INTO thesis_checks ({', '.join(keys)}) "  # nosec B608
+            f"VALUES ({', '.join('?' for _ in keys)}) "
+            f"ON CONFLICT ({', '.join(slot)}) DO UPDATE SET {changes}",
+            tuple(row[key] for key in keys),
+        )
+
+    def prune_thesis_checks(
+        self, issuer_id: int, period_end: str, thesis_sha256: str, keep: Collection[str]
+    ) -> int:
+        """Delete the quarter's verdicts judged under another thesis version for a rule not in
+        ``keep``: the owner retired that rule. Returns how many went."""
+        marks = ", ".join("?" for _ in keep)
+        return self.conn.execute(
+            "DELETE FROM thesis_checks WHERE issuer_id = ? AND period_end = ? "
+            f"AND thesis_sha256 IS NOT ? AND line_key NOT IN ({marks})",  # nosec B608
+            (issuer_id, period_end, thesis_sha256, *keep),
+        ).rowcount
 
     def thesis_checks(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
         """The latest verdict per rule for one quarter. A case line counts only when a rule
@@ -1045,13 +1101,14 @@ class KernelStore:
             if any(row["status"] != "cannot_judge" for row in self.thesis_checks(issuer_id, end))
         ]
 
-    def alert_exists(self, issuer_id: int, kind: str, key: str) -> bool:
-        """An alert of this kind whose body starts with ``key`` (its stable first sentence)."""
+    def alert_exists(self, issuer_id: int, kind: str, key: str, *, open_only: bool = False) -> bool:
+        """An alert of this kind whose body starts with ``key`` (its stable first sentence),
+        dismissed or not; with ``open_only``, one still open."""
         return (
             self.conn.execute(
                 "SELECT 1 FROM alerts WHERE issuer_id = ? AND kind = ? AND substr(body, 1, ?) = ? "
-                "LIMIT 1",
-                (issuer_id, kind, len(key), key),
+                "AND (? = 0 OR resolved_at IS NULL) LIMIT 1",
+                (issuer_id, kind, len(key), key, int(open_only)),
             ).fetchone()
             is not None
         )
@@ -1087,6 +1144,14 @@ class KernelStore:
 
     def resolve_alert(self, alert_id: int, stamp: str) -> None:
         self.conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (stamp, alert_id))
+
+    def resolve_alerts(self, issuer_id: int, kind: str, key: str, stamp: str) -> None:
+        """Close the open alerts of this kind whose body starts with ``key``."""
+        self.conn.execute(
+            "UPDATE alerts SET resolved_at = ? WHERE issuer_id = ? AND kind = ? "
+            "AND substr(body, 1, ?) = ? AND resolved_at IS NULL",
+            (stamp, issuer_id, kind, len(key), key),
+        )
 
     def artifact_list(self, issuer_id: int) -> list[sqlite3.Row]:
         return self.conn.execute(
@@ -1635,3 +1700,83 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         "    AND json_extract(detail_json, '$.source') = 'red_team')"
         ")"
     )
+
+
+# --- Schema v8 migration: one artifact per evidence hash, one verdict per thesis slot ---------
+
+
+def _migrate_v8(conn: sqlite3.Connection) -> None:
+    """Drop repeated ``artifacts`` and ``thesis_checks`` rows (the newest stays), build the two
+    unique indexes, and drop option contracts stored as issuers that nothing refers to. A row
+    with no issuer or no quarter has no slot, so it is never a repeat. Safe to run twice."""
+    kept_as = {
+        int(row["id"]): int(row["keep"])
+        for row in conn.execute(
+            "SELECT a.id, k.keep FROM artifacts a JOIN (SELECT issuer_id, kind, period_end, "
+            "input_sha256, MAX(id) AS keep FROM artifacts WHERE issuer_id IS NOT NULL "
+            "AND period_end IS NOT NULL GROUP BY issuer_id, kind, period_end, input_sha256 "
+            "HAVING COUNT(*) > 1) k ON k.issuer_id = a.issuer_id AND k.kind = a.kind "
+            "AND k.period_end = a.period_end AND k.input_sha256 = a.input_sha256 "
+            "WHERE a.id != k.keep"
+        )
+    }
+    before: dict[int, int | None] = {
+        int(row["id"]): row["supersedes_id"]
+        for row in conn.execute("SELECT id, supersedes_id FROM artifacts")
+    }
+    for child, parent in before.items():
+        if child in kept_as or parent not in kept_as:
+            continue
+        # Walk back past the dropped versions. The version that stays can be newer than
+        # ``child``, so pointing at it instead would close a loop.
+        seen: set[int] = set()
+        while parent is not None and parent in kept_as and parent not in seen:
+            seen.add(parent)
+            parent = before.get(parent)
+        if parent == child or parent in kept_as:
+            parent = None
+        conn.execute("UPDATE artifacts SET supersedes_id = ? WHERE id = ?", (parent, child))
+    conn.executemany(
+        "UPDATE thesis_checks SET artifact_id = ? WHERE artifact_id = ?",
+        [(keep, old) for old, keep in kept_as.items()],
+    )
+    conn.executemany("DELETE FROM artifacts WHERE id = ?", [(old,) for old in kept_as])
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS artifacts_unique_input "
+        "ON artifacts (issuer_id, kind, period_end, input_sha256)"
+    )
+
+    conn.execute(
+        "DELETE FROM thesis_checks WHERE period_end IS NOT NULL AND id NOT IN "
+        "(SELECT MAX(id) FROM thesis_checks WHERE period_end IS NOT NULL "
+        "GROUP BY issuer_id, period_end, line_key)"
+    )
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS thesis_checks_unique_slot "
+        "ON thesis_checks (issuer_id, period_end, line_key)"
+    )
+
+    # Every table that refers to an issuer, read from the file itself: a coverage row or an
+    # owner decision keeps the issuer too.
+    tables = [
+        str(row["name"])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    ]
+    children = [
+        (table, str(key["from"]))
+        for table in tables
+        for key in conn.execute(f'PRAGMA foreign_key_list("{table}")')
+        if key["table"] == "issuers"
+    ]
+    for issuer in conn.execute("SELECT id, ticker FROM issuers").fetchall():
+        if OCC_RE.match(str(issuer["ticker"])) is None:
+            continue
+        used = any(
+            conn.execute(
+                f'SELECT 1 FROM "{table}" WHERE "{column}" = ? LIMIT 1',  # nosec B608
+                (issuer["id"],),
+            ).fetchone()
+            for table, column in children
+        )
+        if not used:
+            conn.execute("DELETE FROM issuers WHERE id = ?", (issuer["id"],))

@@ -172,6 +172,9 @@ CREATE TABLE artifacts (
     legacy_ref TEXT UNIQUE
 );
 CREATE INDEX artifacts_issuer_kind ON artifacts (issuer_id, kind, period_end);
+-- One artifact per evidence hash (v8): saving the same inputs again returns the stored one.
+CREATE UNIQUE INDEX artifacts_unique_input
+    ON artifacts (issuer_id, kind, period_end, input_sha256);
 
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY,
@@ -238,6 +241,9 @@ CREATE TABLE thesis_checks (
     value REAL,
     thesis_sha256 TEXT
 );
+-- One current verdict per rule and quarter (v8): a changed verdict replaces the stored one.
+CREATE UNIQUE INDEX thesis_checks_unique_slot
+    ON thesis_checks (issuer_id, period_end, line_key);
 
 -- Governance records: investing tenets, affirmed portfolio limits (`constraint`), and open
 -- red-team challenges (`question` with `detail.source = 'red_team'`). Investment decisions

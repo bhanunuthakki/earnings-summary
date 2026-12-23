@@ -593,8 +593,7 @@ def test_a_past_quarters_readout_is_priced_the_day_after_its_print(store: Kernel
     # Valuation stays out of the input hash: the same evidence priced today has the same key.
     today = loop.evidence(store, "ACME", "2026-06-30")
     assert today["valuation"]["price"]["value"] == 180.0
-    stable = {k: v for k, v in today.items() if k not in {"valuation", "valuation_gaps"}}
-    assert key == artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
+    assert key == loop.readout_key(today)
 
     issuer_id = store.issuer_id("ACME")
     assert issuer_id is not None

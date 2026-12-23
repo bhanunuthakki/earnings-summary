@@ -142,6 +142,11 @@ def test_exec_pay_through_the_gate_with_one_revision(store: KernelStore) -> None
         store, "exec_pay", "ACME", lambda p, t: " ", today=TODAY, model="m", force=True
     )
     assert (empty.status, empty.reason) == ("refused", "empty reply")
+    body = f"A second reading: the bonus pays on revenue of $120 million {cite}."
+    forced = lenses.write(
+        store, "exec_pay", "ACME", lambda p, t: body, today=TODAY, model="m", force=True
+    )
+    assert forced.status == "saved" and forced.artifact_id != got.artifact_id
 
 
 def test_exec_pay_needs_a_stored_proxy(store: KernelStore) -> None:

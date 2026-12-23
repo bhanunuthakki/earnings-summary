@@ -472,6 +472,9 @@ def test_cli_save_uses_the_thesis_and_reuses_unchanged_inputs(
     assert main(args) == 0
     rows = store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
     assert rows == 1
+    body.write_text("The margin of 20.1% [f:1] is below the 35% floor [t:m35].\n")
+    assert main(args) == 0  # an edited text on the same cites is a new version
+    assert store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 2
 
 
 def test_facts_are_append_only(store: KernelStore, tmp_path: Path) -> None:

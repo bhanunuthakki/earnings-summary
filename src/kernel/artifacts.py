@@ -32,7 +32,9 @@ Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``), SEC form 
 accounting-standard names (``IAS 34``, ``ASC 606``) and numbers inside cite
 tokens are not figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
-Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact.
+Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact, whatever
+the new body says. A caller that keeps another version of the same evidence puts what differs (the
+body, or a forced run's time) in the hash.
 """
 
 from __future__ import annotations
@@ -514,7 +516,7 @@ def save(
     existing = store.artifact(
         kind=kind, issuer_id=issuer_id, period_end=period_end, input_sha256=input_sha256
     )
-    if existing is not None and existing["body_md"] == body_md:
+    if existing is not None:
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )

@@ -1738,11 +1738,13 @@ def rank(row: sqlite3.Row) -> int:
 
 
 def shown(rows: Iterable[sqlite3.Row]) -> list[sqlite3.Row]:
-    """Alerts a view shows: not a cut kind, and not a row the rewritten detectors replace."""
+    """Disclosure changes a view shows: not a cut kind, not a row the rewritten detectors
+    replace, and not a note on the loop itself (``ops:``), which is no evidence on a company."""
     return [
         r
         for r in rows
         if str(r["kind"]) not in HIDDEN
+        and not str(r["kind"]).startswith("ops:")
         and not (str(r["kind"]) in REWRITTEN and not _MARK.search(str(r["body"])))
     ]
 

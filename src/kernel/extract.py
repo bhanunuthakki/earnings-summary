@@ -354,6 +354,37 @@ def _fact_row(
     }
 
 
+def _unheld(
+    store: KernelStore, issuer_id: int, rows: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The snapshot rows that say something new. SEC serves the whole history again for one
+    changed figure, so a row an earlier snapshot gave is not stored again under a new id. A
+    current figure is compared only with the newest stored one of its period: when SEC goes
+    back to an earlier value, that value is stored again and wins."""
+
+    def slot(row: Any) -> tuple[object, ...]:
+        return row["metric_key"], row["period_end"], row["period_type"]
+
+    def said(row: Any) -> tuple[object, ...]:
+        return row["raw_label"], row["value"], row["unit"], row["locator_json"], row["kind"]
+
+    seen: set[tuple[object, ...]] = set()
+    newest: dict[tuple[object, ...], tuple[object, ...]] = {}
+    for old in store.release_facts(issuer_id, (COMPANYFACTS_EXTRACTOR,)):  # oldest first
+        seen.add(slot(old) + said(old))
+        if old["status"] == "admitted":
+            newest[slot(old)] = said(old)
+    return [
+        row
+        for row in rows
+        if (
+            newest.get(slot(row)) != said(row)
+            if row["status"] == "admitted"
+            else slot(row) + said(row) not in seen
+        )
+    ]
+
+
 # ------------------------------------------------------------------ transcripts
 
 _DOTS = re.compile(r"^\s*\.{20,}\s*$")
@@ -987,7 +1018,7 @@ def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted
 def document(store: KernelStore, document_id: int) -> Extracted:
     """``extract.document``: idempotent; a document with content is not re-extracted. A
     companyfacts snapshot gains only the lines of a ladder rung added since (new rows, never
-    a changed one)."""
+    a changed one), and stores only what earlier snapshots did not say (``_unheld``)."""
     rows = store.documents_by_id([document_id])
     if not rows:
         return Extracted(document_id, "failed", reason="unknown_document")
@@ -1012,17 +1043,18 @@ def document(store: KernelStore, document_id: int) -> Extracted:
         if not isinstance(loaded, dict):
             result = Extracted(document_id, "failed", reason="companyfacts_not_object")
         else:
-            facts = [
-                row
-                for row in companyfacts_rows(
-                    cast(dict[str, Any], loaded),
-                    issuer_id=int(doc["issuer_id"]),
-                    document_id=document_id,
-                    captured_at=str(doc["fetched_at"]),
-                    stated_fye_month=store.stated_fiscal_year_end_month(int(doc["issuer_id"])),
-                )
-                if (row["metric_key"], row["raw_label"]) not in held
-            ]
+            stated = companyfacts_rows(
+                cast(dict[str, Any], loaded),
+                issuer_id=int(doc["issuer_id"]),
+                document_id=document_id,
+                captured_at=str(doc["fetched_at"]),
+                stated_fye_month=store.stated_fiscal_year_end_month(int(doc["issuer_id"])),
+            )
+            facts = _unheld(
+                store,
+                int(doc["issuer_id"]),
+                [row for row in stated if (row["metric_key"], row["raw_label"]) not in held],
+            )
             if held and not facts:
                 if own:
                     store.rollback()
@@ -1036,9 +1068,9 @@ def document(store: KernelStore, document_id: int) -> Extracted:
             store.insert_rows("facts", facts)
             result = Extracted(
                 document_id,
-                "extracted" if facts else "failed",
+                "extracted" if stated else "failed",
                 facts=len(facts),
-                reason=None if facts else "no_ladder_facts",
+                reason=None if facts else "no_new_facts" if stated else "no_ladder_facts",
             )
     elif doc["kind"] == acquire.INSTANCE_KIND:
         result = _instance(store, doc, content)
