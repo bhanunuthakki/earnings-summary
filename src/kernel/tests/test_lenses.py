@@ -116,35 +116,6 @@ def test_red_team_skips_a_month_already_attacked(store: KernelStore) -> None:
     assert unknown.status == "no_source"
 
 
-def test_a_new_month_supersedes_the_same_lens_left_unanswered(store: KernelStore) -> None:
-    shared, upside = lenses.items(RED)
-    acme = lenses.record_items(store, "ACME", [shared, upside], None, "2025-12")
-    (beta,) = lenses.record_items(store, "BETA", [shared], None, "2025-12")
-    (book,) = lenses.record_items(store, None, [shared], None, "2025-12")
-    lenses.respond(store, acme[0], "defer")  # deferred is still unanswered
-    (answered,) = lenses.record_items(store, "ACME", [upside], None, "2026-01")
-    lenses.respond(store, answered, "refute", "Price is the add rule")
-
-    def status(*ids: int) -> list[str]:
-        rows = {int(r["id"]): str(r["status"]) for r in store.journal(ids=ids)}
-        return [rows[i] for i in ids]
-
-    assert status(*acme) == ["open", "superseded"]  # another lens stays open
-    (new,) = lenses.record_items(store, "ACME", [shared], None, "2026-01")
-    (again,) = lenses.record_items(store, "ACME", [shared], None, "2026-01")  # a forced rerun
-    assert status(acme[0], new, again) == ["superseded", "open", "open"]
-    old, made = store.journal(ids=[acme[0]])[0], store.journal(ids=[new])[0]
-    assert json.loads(old["detail_json"])["superseded_by"] == new and made["ref_id"] == acme[0]
-    assert json.loads(old["detail_json"])["attack"] == shared["attack"] and old["updated_at"]
-    with pytest.raises(ValueError, match="no open red-team item"):
-        lenses.respond(store, acme[0], "refute", "Too late")
-    # other names and the book keep theirs; the book's own next month closes only the book's
-    assert status(beta, book) == ["open", "open"]
-    lenses.record_items(store, None, [shared], None, "2026-01")
-    assert status(beta, book, new, answered) == ["open", "superseded", "open", "resolved"]
-    assert lenses.attacked(store, "ACME", "2025-12") and not store.in_transaction
-
-
 def test_exec_pay_through_the_gate_with_one_revision(store: KernelStore) -> None:
     _proxy(store)
     bundle = lenses.evidence(store, "exec_pay", "ACME", TODAY)

@@ -26,7 +26,6 @@ from kernel import (
     extract,
     issuers,
     loop,
-    market,
     passages,
     thesis,
     valuation,
@@ -184,21 +183,6 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         for row in found
         if row["value"] is not None
     ]
-    if bogeys := market.bogeys(store, plan.ticker, plan.period_end, as_of.isoformat()):
-        evidence["buy_side_bogeys"] = [  # absent rather than empty, so the input hash stays
-            {
-                "cite": f"[s:{row['id']}]",
-                "measure": f"bogey_{measure}",
-                "value": row["value"],
-                "currency": row["currency"],
-                "observed_on": row["observed_on"],
-                "publisher": row["publisher"],
-                "class": market.BOGEY_CLASS,
-                "read_as": "the buy-side bar the owner entered; not published consensus and not "
-                "company guidance. Say whether it sits above or below the consensus estimate.",
-            }
-            for measure, row in bogeys.items()
-        ]
     evidence["call_tone"] = call_tone(store, plan.ticker, issuer_id, through=plan.last_period)
     evidence["gaps"] = ([] if evidence["consensus"] else [NO_CONSENSUS]) + (
         [] if len(evidence["call_tone"]) >= 2 else [NO_TONE]
@@ -284,13 +268,10 @@ def write(
     stable = {
         k: v
         for k, v in evidence.items()
-        if k not in {"print", "consensus", "buy_side_bogeys", "valuation", "valuation_gaps"}
+        if k not in {"print", "consensus", "valuation", "valuation_gaps"}
     } | {
         "plan": asdict(plan),
-        "consensus": [
-            (c["measure"], c["value"], c["currency"])
-            for c in evidence["consensus"] + evidence.get("buy_side_bogeys", [])
-        ],
+        "consensus": [(c["measure"], c["value"], c["currency"]) for c in evidence["consensus"]],
     }
     key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
     same = store.artifact(

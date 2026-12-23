@@ -33,9 +33,6 @@ HISTORY_YEARS = 5
 PEER_HISTORY_DAYS = 120
 SAME_END_DAYS = 35  # two dates this close name one fiscal year end (52/53-week years drift)
 CONSENSUS_WINDOW_DAYS = 7  # an estimate the newest syncs no longer publish is not current
-OWNER = "owner"  # the publisher of a figure the owner entered
-BOGEY_CLASS = "owner_buy_side_bogey"
-_BOGEYS = {"eps": "bogey_eps_q", "revenue": "bogey_rev_q"}
 # A published surprise past this share whose "actual" is the issuer's own GAAP figure compares
 # GAAP with an adjusted estimate: the miss or beat is the adjustments, not the quarter.
 MIXED_BASIS = "gaap_actual_vs_adjusted_estimate"
@@ -341,71 +338,17 @@ def mixed_basis(actual: object, surprise_pct: float, reported: Callable[[], floa
     return gaap is not None and abs(stated - gaap) <= MIXED_BASIS_EPS + 1e-9
 
 
-# --- owner-entered buy-side bogeys -----------------------------------------------------------
-
-
-def set_bogey(
-    store: KernelStore,
-    ticker: str,
-    measure: str,
-    period_end: str,
-    value: float,
-    *,
-    on: str,
-    currency: str | None = None,
-    note: str | None = None,
-) -> int:
-    """Store the buy-side bar (whisper estimate) the owner entered for one coming quarter:
-    ``measure`` is ``eps`` or ``revenue``. A later entry replaces it. Returns the series id."""
-    if measure not in _BOGEYS:
-        raise ValueError(f"measure must be one of {', '.join(_BOGEYS)}")
-    if not math.isfinite(value):
-        raise ValueError("a bogey must be a finite number")
-    ticker, end = issuers.kernel_ticker(ticker), dt.date.fromisoformat(period_end).isoformat()
-    row = _row(
-        f"consensus:{ticker}:{_BOGEYS[measure]}:{end}",
-        ticker,
-        "consensus",
-        dt.date.fromisoformat(on).isoformat(),
-        value,
-        "per_share" if measure == "eps" else "amount",
-        currency=currency,
-        period_end=end,
-        detail={"class": BOGEY_CLASS} | ({"note": note} if note else {}),
-        captured_at=dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
-        publisher=OWNER,
-    )
-    return store.add_series([row])[0]
-
-
-def bogeys(store: KernelStore, ticker: str, period_end: str, on: str) -> dict[str, sqlite3.Row]:
-    """The owner's bars for the quarter ending ``period_end`` as known on ``on``, by measure."""
-    ticker = issuers.kernel_ticker(ticker)
-    return {
-        measure: found[0]
-        for measure, name in _BOGEYS.items()
-        if (
-            found := store.series(
-                f"consensus:{ticker}:{name}:{period_end[:10]}", end=on, latest_only=True
-            )
-        )
-        and found[0]["value"] is not None
-    }
-
-
 def current_consensus(
     store: KernelStore, ticker: str, measure: str, on: str
 ) -> dict[str, sqlite3.Row]:
     """The latest ``measure`` estimate per fiscal year end, as known on ``on``. A key the newest
     syncs stopped writing is not current, and of two keys for one year end (a corrected or
-    drifted 52/53-week date) the newest observation wins. An owner's bogey is no estimate a sync
-    publishes, so entering one ages none."""
+    drifted 52/53-week date) the newest observation wins."""
     ticker = issuers.kernel_ticker(ticker)
     latest = {
         key: found[0]
         for key in store.series_keys(ticker, "consensus")
         if key.startswith(f"consensus:{ticker}:")
-        and key.split(":")[2] not in _BOGEYS.values()
         and (found := store.series(key, end=on, latest_only=True))
     }
     if not latest:
