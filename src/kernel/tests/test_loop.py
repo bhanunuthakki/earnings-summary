@@ -185,6 +185,10 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert fetched.count(f"{FOLDER}{ACCESSION}-index.htm") == 1
     assert sum("roic.ai" in url for url in fetched) == 1  # held, so not fetched again
 
+    # each pass: one SEC index for every step that reads it, and the time each step took
+    assert fetched.count("https://data.sec.gov/submissions/CIK0000000001.json") == 2
+    assert {"market", "sec", "filings", "insiders", "sweep", "readouts"} <= set(again["seconds"])
+
     (row,) = loop.coverage(store, since="2026-06-30", root=tmp_path)
     assert row["status"] == "readout"
     assert row["sources"] == ["earnings_call_transcript", "sec_earnings_filing"]

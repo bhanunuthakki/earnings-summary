@@ -842,9 +842,7 @@ def _prior(
     cik = acquire.cik_for(ticker)
     if cik is None:
         return held
-    loaded: object = json.loads(
-        acquire.get(acquire.SEC_SUBMISSIONS_URL.format(cik=f"{int(cik):010d}"))
-    )
+    loaded = acquire.submissions_index(cik)
     submissions = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
     recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
     same = [i for i, form in enumerate(recent.get("form", [])) if form in forms]

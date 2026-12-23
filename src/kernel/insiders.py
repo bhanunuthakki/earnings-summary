@@ -33,9 +33,7 @@ def sync(
         cik = cik or acquire.cik_for(ticker)
         if cik is None:
             return {"status": "cik_not_found"}
-        loaded: object = json.loads(
-            acquire.get(acquire.SEC_SUBMISSIONS_URL.format(cik=f"{int(cik):010d}"))
-        )
+        loaded = acquire.submissions_index(cik)
     except (requests.RequestException, ValueError) as error:
         return {"status": f"fetch_failed:{type(error).__name__}"}
     submissions = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
