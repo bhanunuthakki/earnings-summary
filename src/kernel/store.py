@@ -352,14 +352,16 @@ class KernelStore:
         return [str(row["key"]) for row in rows]
 
     def admitted_facts(self, issuer_id: int, metric_keys: Sequence[str]) -> list[sqlite3.Row]:
-        """Admitted facts for an issuer and metrics, with the document fields resolution ranks on."""
+        """Admitted facts for an issuer and metrics, with the document fields resolution ranks on.
+        ``+status`` keeps SQLite off the ``facts_status`` index: nearly every fact is admitted,
+        so that index reads the whole table for one issuer's rows."""
         if not metric_keys:
             return []
         marks = ", ".join("?" for _ in metric_keys)
         return self.conn.execute(
             _RESOLVE_SELECT  # nosec B608
             + f"WHERE fact.issuer_id = ? AND fact.metric_key IN ({marks}) "
-            "AND fact.status = 'admitted' ORDER BY fact.id",
+            "AND +fact.status = 'admitted' ORDER BY fact.id",
             (issuer_id, *metric_keys),
         ).fetchall()
 
@@ -441,7 +443,7 @@ class KernelStore:
             (str(row[0]), int(row[1]))
             for row in self.conn.execute(
                 "SELECT substr(period_end, 1, 10) AS day, COUNT(*) FROM facts "
-                "WHERE issuer_id = ? AND status = 'admitted' AND period_type LIKE 'Q%' "
+                "WHERE issuer_id = ? AND +status = 'admitted' AND period_type LIKE 'Q%' "
                 "AND period_end IS NOT NULL GROUP BY day ORDER BY day DESC",
                 (issuer_id,),
             )
@@ -919,7 +921,7 @@ class KernelStore:
         return [
             str(row[0])
             for row in self.conn.execute(
-                "SELECT DISTINCT metric_key FROM facts WHERE issuer_id = ? AND status = 'admitted' "
+                "SELECT DISTINCT metric_key FROM facts WHERE issuer_id = ? AND +status = 'admitted' "
                 "ORDER BY metric_key",
                 (issuer_id,),
             )

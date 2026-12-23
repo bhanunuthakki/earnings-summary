@@ -442,6 +442,21 @@ def test_store_refuses_existing_file_and_unknown_columns(tmp_path: Path) -> None
         KernelStore.create(path)
 
 
+def test_admitted_fact_reads_use_the_issuer_index(store: KernelStore) -> None:
+    """Nearly every fact is admitted: the status index would read the whole table per call."""
+    ran: list[str] = []
+    store.conn.set_trace_callback(ran.append)
+    store.admitted_facts(1, ["fin:revenue"])
+    store.quarter_ends(1)
+    store.issuer_metric_keys(1)
+    store.conn.set_trace_callback(None)
+    assert len(ran) == 3
+    for sql in ran:
+        plan = [str(row["detail"]) for row in store.conn.execute(f"EXPLAIN QUERY PLAN {sql}")]
+        assert any("facts_lookup (issuer_id=?" in step for step in plan), plan
+        assert not any("facts_status" in step for step in plan), plan
+
+
 def test_only_the_store_runs_sql() -> None:
     kernel_src = Path(artifacts.__file__).parent
     offenders = [
