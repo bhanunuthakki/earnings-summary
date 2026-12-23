@@ -467,12 +467,17 @@ def check(
 def stored_verdicts(
     store: KernelStore, issuer_id: int, period_end: str, thesis: Thesis | None
 ) -> tuple[dict[str, str], set[str]]:
-    """The code verdicts stored for this quarter and thesis version, and the unported cases."""
-    rows = [
-        row
-        for row in store.thesis_checks(issuer_id, period_end)
-        if thesis is not None and row["thesis_sha256"] == thesis.sha256
-    ]
+    """The code verdicts stored for this quarter and thesis version, and the unported cases.
+    A 52/53-week filer's verdicts sit at its own quarter end (``thesis.check`` runs there), or
+    at a sibling date that stood for the quarter when they were judged."""
+    own = facts.fact_end(store, issuer_id, period_end)
+    rows: list[sqlite3.Row] = []
+    for end in dict.fromkeys((own, period_end, *facts.near_ends(store, issuer_id, period_end))):
+        rows = rows or [
+            row
+            for row in store.thesis_checks(issuer_id, end)
+            if thesis is not None and row["thesis_sha256"] == thesis.sha256
+        ]
     verdicts = {str(row["line_key"]): str(row["status"]) for row in rows}
     unported = {
         str(row["line_key"])
@@ -513,9 +518,7 @@ def save(
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
-    # A 52/53-week filer's verdicts are stored at its own quarter end (thesis.check runs there)
-    judged = facts.fact_end(store, issuer_id, verdict_period or period_end)
-    verdicts, unported = stored_verdicts(store, issuer_id, judged, thesis)
+    verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
     failures, citations = check(store, body_md, thesis, verdicts, unported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)

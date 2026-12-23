@@ -468,7 +468,8 @@ def submissions_index(cik: str) -> object:
 def _submissions(
     store: KernelStore, ticker: str, period_end: str, kind: str, cik: str | None
 ) -> tuple[str, dict[str, Any]] | Acquired:
-    """The issuer's SEC submissions index (and its fiscal year end), or a recorded failure."""
+    """The issuer's SEC submissions index, or a recorded failure. The fiscal year end and the
+    name it states are kept on the issuer."""
     try:
         cik = cik or cik_for(ticker)
         if cik is None:
@@ -481,6 +482,9 @@ def _submissions(
     submissions = cast(dict[str, Any], loaded)
     if submissions.get("fiscalYearEnd"):
         store.set_fiscal_year_end(store.ensure_issuer(ticker), str(submissions["fiscalYearEnd"]))
+    if submissions.get("name"):
+        issuer_id = store.ensure_issuer(ticker)
+        store.set_issuer_name(issuer_id, str(submissions["name"]), overwrite=True)
     return cik, submissions
 
 

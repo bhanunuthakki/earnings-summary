@@ -24,7 +24,15 @@ from importlib import resources
 from typing import Any, cast
 
 from kernel import issuers
-from kernel.facts import EX_ITEMS
+from kernel.facts import (
+    EX_ITEMS,
+    Ends,
+    canonical_end,
+    effective_month_end,
+    months_back,
+    nearest_end,
+    same_quarter,
+)
 from kernel.store import KernelStore
 from kernel.tables import PER_SHARE, Cell, Table
 
@@ -127,8 +135,7 @@ def normalize(label: str) -> str:
 
 
 def period_type(months: int | None, end: str, fye_month: int) -> str | None:
-    day = dt.date.fromisoformat(end)
-    month = (day - dt.timedelta(days=10)).month if day.day < 10 else day.month
+    month = effective_month_end(end).month
     if months == 3:
         return _QUARTER_BY_OFFSET.get((month - fye_month) % 12)
     if months == 12:
@@ -138,16 +145,16 @@ def period_type(months: int | None, end: str, fye_month: int) -> str | None:
     return None
 
 
-def _week_end(end: str, dated: Sequence[str]) -> str:
+def _week_end(end: str, dated: Sequence[str], ends: Ends = ()) -> str:
     """A quarter a release labels only ``Q3 26`` is placed at a month end; a 52/53-week filer's
     own dated column (``Fiscal Quarter Ended August 2, 2026``) in the same document names the
-    true end, up to ten days away, and wins."""
+    true end, up to ten days away, and wins. Without one, the issuer's stored quarter ends
+    (``ends``) name it."""
     day = dt.date.fromisoformat(end)
     if (day + dt.timedelta(days=1)).day != 1:
         return end  # not a month end: the release dated it
-    return next(
-        (d for d in dated if d != end and abs((dt.date.fromisoformat(d) - day).days) <= 10), end
-    )
+    own = next((d for d in dated if d != end and same_quarter(d, end)), None)
+    return own or canonical_end(ends, end)
 
 
 def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
@@ -284,8 +291,10 @@ def facts_from_tables(
     document_id: int,
     captured_at: str,
     fye_month: int,
+    ends: Ends = (),
 ) -> list[dict[str, Any]]:
-    """Fact rows for every mapped cell (pure). ``passage_ids[i]`` holds ``tables[i]``."""
+    """Fact rows for every mapped cell (pure). ``passage_ids[i]`` holds ``tables[i]``; ``ends``
+    are the issuer's stored quarter ends (``_week_end``)."""
     table_lines, _ = lines_for(ticker)
     rows: list[dict[str, Any]] = []
     first: dict[tuple[str, str, str], tuple[float, str]] = {}
@@ -309,7 +318,7 @@ def facts_from_tables(
                     continue
                 at_end = line.instant or (line.at_end and not cell.change)
                 months, end = (3, cell.period_end) if at_end else _cell_period(cell, row)
-                end = _week_end(end, dated) if end else None
+                end = _week_end(end, dated, ends) if end else None
                 kind = period_type(months, end, fye_month) if end else None
                 if kind is None or end is None:
                     continue
@@ -380,10 +389,11 @@ def facts_from_prose(
     period_end: str,
     fye_month: int,
     tables: Sequence[Table] = (),
+    ends: Ends = (),
 ) -> list[dict[str, Any]]:
     """A release sentence that states this quarter's KPI (``"...an increase of 3% ..."``)."""
     _, prose_lines = lines_for(ticker)
-    period_end = _week_end(period_end, _dated_ends(tables))
+    period_end = _week_end(period_end, _dated_ends(tables), ends)
     kind = period_type(3, period_end, fye_month)
     rows: list[dict[str, Any]] = []
     for line in prose_lines:
@@ -448,25 +458,18 @@ def metric_rows(ticker: str, issuer_id: int, keys: set[str]) -> list[dict[str, A
     return out
 
 
-def months_back(end: str, months: int) -> str:
-    day = dt.date.fromisoformat(end)
-    month = (day.month - months - 1) % 12 + 1
-    year = day.year + (day.month - months - 1) // 12
-    following = dt.date(year + (month == 12), month % 12 + 1, 1)
-    return (following - dt.timedelta(days=1)).isoformat()
-
-
 _SPAN = {"6M": 6, "9M": 9, "FY": 12}
 
 
 def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
-    """Quarters the releases give only as year-to-date. Returns the number of rows written."""
+    """Quarters the releases give only as year-to-date. The earlier span ends within a few days
+    of the month end three months back (52/53-week years). Returns the number of rows written."""
     rows = store.release_facts(issuer_id, (EXTRACTOR, DERIVE_FORMULA))
-    reported = {
-        (str(r["metric_key"]), str(r["period_end"]), str(r["period_type"]))
-        for r in rows
-        if r["status"] == "admitted"
-    }
+    reported: dict[tuple[str, str], list[str]] = {}  # (metric, period type) -> ends on file
+    for r in rows:
+        if r["status"] == "admitted":
+            held = reported.setdefault((str(r["metric_key"]), str(r["period_type"])), [])
+            held.append(str(r["period_end"]))
     spans: dict[tuple[str, str, int], Any] = {}
     for row in rows:
         if row["status"] != "admitted" or row["kind"] != "reported" or row["unit"] == "percent":
@@ -475,14 +478,21 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
         months = _SPAN.get(kind, 3 if kind.startswith("Q") else 0)
         if months:
             spans[(str(row["metric_key"]), str(row["period_end"]), months)] = row
+    ends: dict[tuple[str, int], list[str]] = {}
+    for metric, end, months in spans:
+        ends.setdefault((metric, months), []).append(end)
     out: list[dict[str, Any]] = []
     for (metric, end, months), later in sorted(spans.items()):
         if months == 3:
             continue
-        earlier = spans.get((metric, months_back(end, 3), months - 3))
+        back = nearest_end(ends.get((metric, months - 3), []), months_back(end, 3))
         quarter = period_type(3, end, fye_month)
-        if earlier is None or quarter is None or (metric, end, quarter) in reported:
+        if back is None or quarter is None:
             continue
+        held = reported.setdefault((metric, quarter), [])
+        if nearest_end(held, end) is not None:
+            continue
+        earlier = spans[(metric, back, months - 3)]
         value = float(later["value"]) - float(earlier["value"])
         out.append(
             {
@@ -515,7 +525,7 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
                 "reason_code": None,
             }
         )
-        reported.add((metric, end, quarter))
+        held.append(end)
     if out:
         store.insert_rows("facts", out)
     return len(out)

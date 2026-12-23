@@ -976,9 +976,7 @@ def source(store: KernelStore, token: str) -> str:
         raise NotFoundError(token)
     fact = rows[0]
     ticker = store.ticker(int(fact["issuer_id"]))
-    resolved = facts.get(
-        store, ticker, [str(fact["metric_key"])], periods=[str(fact["period_end"])]
-    )
+    resolved = facts.get(store, ticker, [str(fact["metric_key"])])
     winner = next(
         (
             f

@@ -25,6 +25,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol, cast
 
+from kernel import facts, issuers
 from kernel.store import KernelStore
 
 PUBLISHER = "yahoo_finance"
@@ -92,6 +93,7 @@ class Yahoo:
             "fiscal_year_end": info.get("nextFiscalYearEnd"),
             "last_fiscal_year_end": info.get("lastFiscalYearEnd"),
             "last_quarter_end": info.get("mostRecentQuarter"),
+            "name": info.get("longName") or info.get("shortName"),
         }
 
     def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
@@ -175,7 +177,8 @@ def fiscal_year_ends(
             first = _year_after(first)
         ends |= {"0y": first.isoformat(), "+1y": _year_after(first).isoformat()}
     if last is not None:
-        ends |= {"0q": _month_end(last, 3).isoformat(), "+1q": _month_end(last, 6).isoformat()}
+        closed = last.isoformat()
+        ends |= {"0q": facts.months_back(closed, -3), "+1q": facts.months_back(closed, -6)}
     return ends
 
 
@@ -288,6 +291,7 @@ def current_consensus(
     """The latest ``measure`` estimate per fiscal year end, as known on ``on``. A key the newest
     syncs stopped writing is not current, and of two keys for one year end (a corrected or
     drifted 52/53-week date) the newest observation wins."""
+    ticker = issuers.kernel_ticker(ticker)
     latest = {
         key: found[0]
         for key in store.series_keys(ticker, "consensus")
@@ -326,7 +330,9 @@ def sync(
     """Store today's quote and consensus and the closes the store lacks. A peer keeps only
     recent closes; a followed name keeps five years for its own multiple history. The last
     stored day is read again, so an intraday quote is replaced by the close (a later capture
-    of the same day wins); an unchanged value is not stored twice."""
+    of the same day wins); an unchanged value is not stored twice. The publisher's name fills
+    in for a kernel issuer that has none."""
+    ticker = issuers.kernel_ticker(ticker)
     day0 = today.isoformat()
     captured = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
     result = Synced(ticker, "ok")
@@ -396,6 +402,8 @@ def sync(
         else:
             result.reasons.append(f"no_fx:{other}")
     result.rows = len(store.add_series([r for r in rows if _changed(store, r)]))
+    if quote.get("name") and (issuer_id := store.issuer_id(ticker)) is not None:
+        store.set_issuer_name(issuer_id, str(quote["name"]))
     return result
 
 

@@ -20,7 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, loop, passages, release
+from kernel import artifacts, facts, loop, passages, release
 from kernel.extract import TRANSCRIPT_KINDS
 from kernel.store import KernelStore
 from kernel.transcripts import is_call
@@ -126,9 +126,10 @@ def extract(
     store: KernelStore, ticker: str, document: Any, writer: Writer, *, model: str | None
 ) -> dict[str, Any]:
     """The configured KPIs from one transcript, once per transcript, prompt version and KPI
-    set: a transcript already read is never sent again."""
+    set: a transcript already read is never sent again. The figures are dated at the issuer's
+    own quarter end, not the calendar one a transcript is filed under."""
     issuer_id = int(document["issuer_id"])
-    end = str(document["period_end"])[:10]
+    end = facts.fact_end(store, issuer_id, str(document["period_end"])[:10])
     wanted = specs(ticker)
     metrics = sorted(str(s["metric"]) for s in wanted)
     head = {"ticker": ticker, "period_end": end, "document_id": int(document["id"]),

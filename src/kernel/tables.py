@@ -41,7 +41,7 @@ _MONTHS = {
     for name in names
 }
 _SPAN = {
-    **{"three": 3, "six": 6, "nine": 9, "twelve": 12, "year": 12},
+    **{"quarter": 3, "three": 3, "six": 6, "nine": 9, "twelve": 12, "year": 12},
     **{"3": 3, "6": 6, "9": 9, "12": 12},
 }
 _SPAN_WORDS = re.compile(r"(?i)\b(three|six|nine|twelve|3|6|9|12)[- ]months?\b")
@@ -966,16 +966,20 @@ def pdf_pages(content: bytes) -> list[str]:
 # Image-page releases (one picture per page) carry the page text as one hidden string.
 # A table there is a header of period columns, then rows of a label and one value per column.
 
+# "Three Months", "Fiscal Quarter", "Third Quarter", "13 Weeks" or "Year" before "Ended"
+_SPAN_TERM = (
+    r"(?:(?:fiscal|first|second|third|fourth)\s+){0,2}"
+    r"\b((?:1[234]|26|39|5[23]|thirteen|twenty[- ]six|thirty[- ]nine|fifty[- ]two|fifty[- ]three)"
+    r"[- ]?weeks?|(?:three|six|nine|twelve|year|3|6|9|12)(?:[- ]months?)?|quarter)"
+)
 _FULL_DATED_SPAN = re.compile(
-    rf"(?i)(?:for\s+the\s+)?(?:fiscal\s+)?"
-    rf"(three|six|nine|twelve|year|3|6|9|12)(?:[- ]months?)?\s+ended,?\s+"
+    rf"(?i)(?:for\s+the\s+)?{_SPAN_TERM}\s+ended,?\s+"
     rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+((?:19|20)\d{{2}})"
     rf"|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?,?\s+((?:19|20)\d{{2}}))\b"
     rf"(?:\s*\((?:un)?audited\))?"
 )
 _SPAN_PHRASE = re.compile(
-    rf"(?i)(?:for\s+the\s+)?(?:fiscal\s+)?"
-    rf"\b(three|six|nine|twelve|year|3|6|9|12)(?:[- ]months?)?\s+ended,?\s+"
+    rf"(?i)(?:for\s+the\s+)?{_SPAN_TERM}\s+ended,?\s+"
     rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}})|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?),?"
 )
 _INSTANT_FULL_DATE = re.compile(
@@ -1021,6 +1025,14 @@ def _token_value(token: str) -> tuple[float, bool] | None:
     return _value(token.replace("$", ""))
 
 
+def _term_months(term: str) -> int:
+    """The months a ``_SPAN_TERM`` spans."""
+    weeks = _SPAN_WEEKS.match(term)
+    if weeks:
+        return _WEEK_MONTHS[re.sub(r"[- ]", "", weeks.group(1).lower())]
+    return _SPAN[re.split(r"[- ]", term.lower())[0]]
+
+
 def _header_at(
     tokens: list[str], start: int, fye_month: int
 ) -> tuple[int, list[tuple[str, Period]]] | None:
@@ -1034,7 +1046,7 @@ def _header_at(
         found = _FULL_DATED_SPAN.match(text, position)
         if not found:
             break
-        months = _SPAN[found.group(1).lower()]
+        months = _term_months(found.group(1))
         if found.group(2):
             month, day, year = (
                 _MONTHS[found.group(2).lower()],
@@ -1065,7 +1077,7 @@ def _header_at(
         found = _SPAN_PHRASE.match(text, position)
         if not found:
             break
-        months = _SPAN[found.group(1).lower()]
+        months = _term_months(found.group(1))
         if found.group(2):
             month, day = _MONTHS[found.group(2).lower()], int(found.group(3))
         else:
@@ -1080,6 +1092,8 @@ def _header_at(
             return None
         while index < len(tokens) and not _YEAR.fullmatch(tokens[index]) and index - start < 30:
             tok = tokens[index]
+            if tok.lower().rstrip(",") == "ended":
+                return None  # a span this parser cannot read ("Two Fiscal Quarters Ended")
             if tok[-1:] in {".", ":", ";"} or _SPAN_PHRASE.match(
                 " ".join(tokens[index : index + 8])
             ):

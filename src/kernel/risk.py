@@ -44,7 +44,19 @@ from typing import Any, cast
 import numpy as np
 import numpy.typing as npt
 
-from kernel import dcf, etf, factors, geography, market, portfolio, prebrief, roster, style, thesis
+from kernel import (
+    dcf,
+    etf,
+    factors,
+    geography,
+    issuers,
+    market,
+    portfolio,
+    prebrief,
+    roster,
+    style,
+    thesis,
+)
 from kernel.store import KernelStore
 
 Arr = npt.NDArray[np.float64]
@@ -950,6 +962,8 @@ def look_through(store: KernelStore, weights: Mapping[str, Any], on: str) -> dic
         for key, row in rows.items():
             if row and row["value"] and row["observed_on"] == snapshot:
                 name = key.split(":", 2)[2]
+                if (held := issuers.kernel_ticker(name)) in direct:
+                    name = held  # a fund's GOOG is the book's GOOGL
                 through[name] = through.get(name, 0.0) + w * float(row["value"])
                 country = str(json.loads(row["detail_json"] or "{}").get("country") or "unknown")
                 countries[country] = countries.get(country, 0.0) + w * float(row["value"])
@@ -1077,9 +1091,10 @@ def tax_ladder(
     )
     floor = (today - dt.timedelta(days=WASH_DAYS)).isoformat()
     for p in roster.records(positions, "positions"):
-        t, mv = str(p.get("ticker") or "").upper(), _num(p.get("market_value")) or 0.0
+        symbol, mv = str(p.get("ticker") or "").upper(), _num(p.get("market_value")) or 0.0
+        t = issuers.kernel_ticker(symbol)  # the name the book's weights use
         weight = _num(p.get("percent_of_portfolio")) or 0.0
-        if not t or mv <= 0 or p.get("option_contract"):
+        if not t or mv <= 0 or p.get("option_contract") or issuers.is_option_symbol(t):
             continue
         if t in CASH:
             tiers["cash"].append({"ticker": t, "weight_pct": weight, "per_1k": (0.0, 0.0)})
@@ -1108,7 +1123,7 @@ def tax_ladder(
             (weight - TRIM_THRESHOLD_PCT) / weight if weight > TRIM_THRESHOLD_PCT else TRIM_FRACTION
         )
         trim = fraction * shares
-        mine = [f for f in transactions or [] if str(f.get("ticker") or "").upper() == t]
+        mine = [f for f in transactions or [] if str(f.get("ticker") or "").upper() == symbol]
         wash = any(
             str(f.get("type")).lower() == "buy" and str(f.get("date"))[:10] >= floor for f in mine
         )
@@ -1616,7 +1631,7 @@ def what_if(
         funding = "swap"
     if funding not in ALL_FUNDING:
         raise ValueError(f"funding must be one of {', '.join(ALL_FUNDING)}")
-    ticker = ticker.upper()
+    ticker = issuers.kernel_ticker(ticker)
     held = portfolio.book(store, on)
     weights = {t: float(r["value"]) for t, r in held["weights"].items() if float(r["value"]) > 0}
     trims: dict[str, float] = {}
@@ -1624,7 +1639,7 @@ def what_if(
         if not trim:
             raise ValueError("swap funding requires at least one trim target")
         for raw_t, dw in trim.items():
-            t = raw_t.upper()
+            t = issuers.kernel_ticker(raw_t)
             if dw <= 0:
                 raise ValueError(f"trim weight for {t} must be positive")
             if t == ticker:
@@ -1831,7 +1846,7 @@ def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
     and marks the read partial. A held name is scored against the book without itself.
     Legacy's target factors read a positioning intent that was never set (its form is retired)
     and its ETF-overlap factor had no caller, so both were always neutral and are not scored."""
-    ticker = ticker.upper()
+    ticker = issuers.kernel_ticker(ticker)
     held = portfolio.book(store, on)
     weights = {t: float(r["value"]) for t, r in held["weights"].items() if t != ticker}
     sharpe, rf, tilt = (
@@ -2251,8 +2266,8 @@ def _repo(root: Path | None) -> Path | None:
 
 
 def _cluster_overrides(root: Path | None) -> dict[str, tuple[str, str]]:
-    """Owner cluster assignments: ``data/failure_clusters.json``, then a thesis file's
-    ``failure_cluster``."""
+    """Owner cluster assignments by kernel ticker (``GOOG.json`` is GOOGL's):
+    ``data/failure_clusters.json``, then a thesis file's ``failure_cluster``."""
     out: dict[str, tuple[str, str]] = {}
     repo = _repo(root)
     try:
@@ -2264,9 +2279,12 @@ def _cluster_overrides(root: Path | None) -> dict[str, tuple[str, str]]:
     for k, v in cast(dict[str, Any], raw if isinstance(raw, dict) else {}).items():
         if isinstance(v, dict) and str(cast(dict[str, Any], v).get("cluster") or "").strip():
             entry = cast(dict[str, Any], v)
-            out[k.upper()] = (str(entry["cluster"]).strip(), str(entry.get("driver") or ""))
+            out[issuers.kernel_ticker(k)] = (
+                str(entry["cluster"]).strip(),
+                str(entry.get("driver") or ""),
+            )
         elif isinstance(v, str) and v.strip():
-            out[k.upper()] = (v.strip(), "Owner-assigned cluster")
+            out[issuers.kernel_ticker(k)] = (v.strip(), "Owner-assigned cluster")
     for path in sorted(root.glob("*.json")) if root is not None and root.is_dir() else []:
         try:
             doc: object = json.loads(path.read_text("utf-8"))
@@ -2275,9 +2293,10 @@ def _cluster_overrides(root: Path | None) -> dict[str, tuple[str, str]]:
         cluster = (
             cast(dict[str, Any], doc).get("failure_cluster") if isinstance(doc, dict) else None
         )
-        if isinstance(cluster, str) and cluster.strip() and path.stem.upper() not in out:
+        ticker = issuers.kernel_ticker(path.stem)
+        if isinstance(cluster, str) and cluster.strip() and ticker not in out:
             driver = cast(dict[str, Any], doc).get("key_driver") or "Thesis cluster assignment"
-            out[path.stem.upper()] = (cluster.strip(), str(driver)[:140])
+            out[ticker] = (cluster.strip(), str(driver)[:140])
     return out
 
 

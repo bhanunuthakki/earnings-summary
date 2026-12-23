@@ -447,13 +447,6 @@ def _latest(series: _Series, key: tuple[str, str, str, str]) -> tuple[int, dict[
     return doc, docs[doc]
 
 
-def _near_end(ends: Sequence[str], target: str) -> str | None:
-    """The period end within 10 days of ``target`` (52/53-week years end on a weekday)."""
-    day = dt.date.fromisoformat(target)
-    found = [e for e in ends if abs((dt.date.fromisoformat(e) - day).days) <= 10]
-    return min(found, key=lambda e: abs((dt.date.fromisoformat(e) - day).days)) if found else None
-
-
 def _same_basis(
     series: _Series, metric: str, axis: str, doc: int, kind: str, end: str, members: set[str]
 ) -> bool:
@@ -484,7 +477,10 @@ def _spans(
     if later is None or later.kind != "reported":
         return "no reported year-to-date figure"
     shorter = _QUARTER_OF_SPAN[_SPAN_MONTHS[kind]][1]
-    back = _near_end(series.ends.get((metric, dims, shorter), []), release.months_back(end, 3))
+    # 52/53-week years end on a weekday, so the shorter span ends near the month end
+    back = facts.nearest_end(
+        series.ends.get((metric, dims, shorter), []), facts.months_back(end, 3)
+    )
     earlier = series.resolved.get((metric, dims, back or "", shorter))
     if back is None or earlier is None or earlier.kind != "reported":
         return "no reported shorter span"

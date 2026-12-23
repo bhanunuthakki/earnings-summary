@@ -20,7 +20,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import portfolio, thesis
+from kernel import issuers, portfolio, thesis
 from kernel.store import KernelStore
 
 TAXONOMY_VERSION = "v1"
@@ -160,7 +160,7 @@ def refresh(
     model: str | None = None,
 ) -> dict[str, Any]:
     """Ask for loadings when the inputs changed; store them. Returns the status."""
-    ticker = ticker.upper()
+    ticker = issuers.kernel_ticker(ticker)
     context, digest = _inputs(store, ticker, root)
     held = [r for r in current(store, ticker).values() if r["publisher"] != "owner"]
     if held and all(json.loads(r["detail_json"]).get("input_sha") == digest for r in held):
@@ -200,7 +200,7 @@ def edit(
         )
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     return store.add_series(
-        [_row(ticker.upper(), factor, loading, "owner", {"rationale": note}, stamp)]
+        [_row(issuers.kernel_ticker(ticker), factor, loading, "owner", {"rationale": note}, stamp)]
     )[0]
 
 

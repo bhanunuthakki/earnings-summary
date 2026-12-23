@@ -903,8 +903,10 @@ def test_the_gate_reads_a_52_week_filers_own_quarter_end(store: KernelStore) -> 
     store.commit()
     verdict = thesis.judge(store, "ACME", _rule(), "2026-09-27", {"fact": "kpi:g"})
     assert verdict.status == "broken"
-    stale = thesis.judge(store, "ACME", _rule(), "2026-09-30", {"fact": "kpi:g"})
-    assert stale.status == "cannot_judge"  # an earlier pass judged the calendar end: no facts
+    named = thesis.judge(store, "ACME", _rule(), "2026-09-30", {"fact": "kpi:g"})
+    assert named == verdict  # the calendar end names the same quarter
+    # an earlier pass stored a verdict at the calendar end, with no facts there
+    stale = replace(verdict, status="cannot_judge", period_end="2026-09-30", quarters=())
     thesis.record(store, 1, [stale, verdict], "sha")
     owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
     fact_id = store.release_facts(1, ["kernel.extract.release_table"])[0]["id"]

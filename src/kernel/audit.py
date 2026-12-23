@@ -18,7 +18,7 @@ from typing import Any
 
 import numpy as np
 
-from kernel import portfolio, risk
+from kernel import issuers, portfolio, risk
 from kernel.store import KernelStore
 
 
@@ -28,11 +28,12 @@ def weight_snapshots(store: KernelStore, on: str) -> list[tuple[str, dict[str, f
     for key in store.series_keys("BOOK", "weight"):
         if not key.startswith("weight:"):
             continue
-        ticker = key.split(":", 1)[1].upper()
+        ticker = issuers.kernel_ticker(key.split(":", 1)[1])
         for row in store.series(key, end=on):
             val = row["value"]
             if val is not None and float(val) > 0:
-                by_day.setdefault(str(row["observed_on"]), {})[ticker] = float(val)
+                held = by_day.setdefault(str(row["observed_on"]), {})
+                held[ticker] = held.get(ticker, 0.0) + float(val)
     return [(d, by_day[d]) for d in sorted(by_day)]
 
 

@@ -662,8 +662,12 @@ def judge(
     legacy WARN; ``met`` with ``holds`` is OK. A missing quarter that would decide, a
     rounded figure on the threshold, or a rule no reported figure fits is
     ``cannot_judge`` (legacy UNRESOLVED). Quarters are always adjacent (80-100 days), so
-    ``require_adjacent_quarters`` holds by construction.
+    ``require_adjacent_quarters`` holds by construction. ``period_end`` may be any date of
+    the quarter end: the verdict carries the issuer's own (``facts.fact_end``).
     """
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is not None:
+        period_end = facts.fact_end(store, issuer_id, period_end)
     note = spec.get("note")
     if rule.unported or rule.malformed or "cannot" in spec or not spec:
         reason = (
@@ -801,6 +805,7 @@ def check(
     issuer_id = store.issuer_id(ticker)
     if owner is None or issuer_id is None:
         return []
+    period_end = facts.fact_end(store, issuer_id, period_end)
     mapping = rule_map()
     verdicts: list[Verdict] = []
 

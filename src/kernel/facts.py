@@ -15,18 +15,24 @@ Policy ``resolve-v2.1`` picks one admitted fact per (metric, period, period type
 Every competing admitted fact is returned as an alternate. ``agreement`` says whether
 the alternates hold the same value (within 0.5%, the rounding of an issuer table) or
 conflict, so a conflict stays visible instead of being merged away.
+
+A 52/53-week filer's quarter carries more than one date: SEC's own (2026-11-01) and the
+calendar month end an issuer table or call is filed under (2026-10-31). ``get`` reads dates
+within ``FISCAL_WEEK_DAYS`` as one period, at the quarter end most facts use (``fact_end``).
+Stored rows keep the date they were given.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import sqlite3
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal, cast
 
-from kernel.store import KernelStore
+from kernel.store import FISCAL_WEEK_DAYS, KernelStore
 
 POLICY_VERSION = "resolve-v2.1"
 ACTIONS = ("pick", "reject", "clear")
@@ -38,6 +44,7 @@ _VENDOR_SOURCES = frozenset({"fmp"})
 EX_ITEMS = "ex_items:"
 
 Agreement = Literal["single", "agree", "conflict"]
+Ends = tuple[tuple[str, int], ...]  # (quarter end, admitted facts): ``KernelStore.fiscal_ends``
 
 
 @dataclass(frozen=True)
@@ -114,6 +121,98 @@ def iso_date(text: str | None) -> str | None:
     return text[:10] if text else None
 
 
+# --- the fiscal calendar: which dates name one quarter end -----------------------------------
+
+
+def _day(text: str) -> dt.date | None:
+    try:
+        return dt.date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def same_quarter(one: str, other: str) -> bool:
+    """Two dates that name one fiscal quarter end (within ``FISCAL_WEEK_DAYS``)."""
+    a, b = _day(one), _day(other)
+    return a is not None and b is not None and abs((a - b).days) <= FISCAL_WEEK_DAYS
+
+
+def quarters(days: Iterable[str]) -> list[list[str]]:
+    """The dates grouped by the fiscal quarter end they name, oldest first."""
+    out: list[list[str]] = []
+    for day in sorted(set(days)):
+        if out and same_quarter(out[-1][0], day):
+            out[-1].append(day)
+        else:
+            out.append([day])
+    return out
+
+
+def effective_month_end(end: str) -> dt.date:
+    """The calendar month end a period end stands for. A 52/53-week period that closes in a
+    month's first days (2026-11-01) belongs to the month before (2026-10-31)."""
+    day = dt.date.fromisoformat(end[:10])
+    if day.day < 10:
+        day -= dt.timedelta(days=10)
+    following = dt.date(day.year + (day.month == 12), day.month % 12 + 1, 1)
+    return following - dt.timedelta(days=1)
+
+
+def months_back(end: str, months: int) -> str:
+    """The month end ``months`` before the one ``end`` stands for (after it, when negative)."""
+    day = effective_month_end(end)
+    year, month = divmod(day.year * 12 + day.month - 1 - months, 12)
+    return effective_month_end(dt.date(year, month + 1, 28).isoformat()).isoformat()
+
+
+def nearest_end(ends: Iterable[str], target: str) -> str | None:
+    """The period end closest to ``target`` that names the same quarter end, or None."""
+    day = dt.date.fromisoformat(target)
+    found = [end for end in ends if same_quarter(end, target)]
+    return min(found, key=lambda e: abs((dt.date.fromisoformat(e) - day).days), default=None)
+
+
+@functools.lru_cache(maxsize=256)
+def _anchors(ends: Ends) -> dict[str, str]:
+    """Each stored quarter end -> the end that stands for its quarter: the one most facts use
+    (the later of two equals)."""
+    out: dict[str, str] = {}
+    for _, end in sorted(((used, end) for end, used in ends), reverse=True):
+        if end not in out:
+            out |= {near: end for near, _ in ends if near not in out and same_quarter(near, end)}
+    return out
+
+
+@functools.lru_cache(maxsize=4096)
+def canonical_end(ends: Ends, wanted: str) -> str:
+    """The stored quarter end that stands for ``wanted``; with none near, ``wanted`` stands."""
+    anchors = _anchors(ends)
+    if wanted in anchors:
+        return anchors[wanted]
+    near = [(used, end) for end, used in ends if same_quarter(end, wanted)]
+    return anchors[max(near)[1]] if near else wanted
+
+
+def near_ends(
+    store: KernelStore, issuer_id: int, wanted: str, days: int = FISCAL_WEEK_DAYS
+) -> list[str]:
+    """The issuer's stored quarter ends within ``days`` of ``wanted``, the most used first."""
+    day = dt.date.fromisoformat(wanted[:10])
+    near = [
+        (used, end)
+        for end, used in store.fiscal_ends(issuer_id)
+        if abs((dt.date.fromisoformat(end) - day).days) <= days
+    ]
+    return [end for _, end in sorted(near, reverse=True)]
+
+
+def fact_end(store: KernelStore, issuer_id: int, wanted: str) -> str:
+    """The stored quarter end that stands for a calendar quarter end: a 52/53-week filer's
+    September quarter can end on the 27th. Of the ends within ``FISCAL_WEEK_DAYS``, the one
+    most facts use wins; with none, the wanted end stands."""
+    return canonical_end(store.fiscal_ends(issuer_id), wanted)
+
+
 def _dims(text: str | None) -> str:
     if not text:
         return "{}"
@@ -175,22 +274,50 @@ def _agreement(values: Sequence[float | None]) -> Agreement:
     return "conflict"
 
 
+def _period_ends(rows: Sequence[sqlite3.Row], ends: Ends) -> list[str | None]:
+    """Each row's period end, a sibling date as the quarter end that stands for it. A document
+    that gives another figure for that quarter end itself means two dates (a balance on the day
+    after year end), so its sibling-dated row keeps its own."""
+    raw = [iso_date(row["period_end"]) for row in rows]
+    to = {day: canonical_end(ends, day) for day in set(raw) if day}
+    if all(day == end for day, end in to.items()):
+        return raw
+
+    def slot(row: sqlite3.Row, day: str) -> tuple[object, ...]:
+        dims = _dims(row["dims_json"])
+        return (row["document_id"], row["metric_key"], row["period_type"], dims, day)
+
+    own = {
+        slot(row, day): row["value"]
+        for row, day in zip(rows, raw, strict=True)
+        if day and to[day] == day and row["document_id"] is not None
+    }
+    out: list[str | None] = []
+    for row, day in zip(rows, raw, strict=True):
+        key = slot(row, to[day]) if day else None
+        apart = key in own and _agreement([own[key], row["value"]]) == "conflict"
+        out.append(day if not day or apart else to[day])
+    return out
+
+
 def resolve(
     rows: Sequence[sqlite3.Row],
     ticker: str,
     *,
     picked: Mapping[int, str] | None = None,
     rejected: Mapping[int, str] | None = None,
+    ends: Ends = (),
 ) -> list[ResolvedFact]:
     """Pure resolution over admitted rows (``KernelStore.admitted_facts`` shape). ``picked``
-    and ``rejected`` map a fact id to the owner's decision note."""
+    and ``rejected`` map a fact id to the owner's decision note. ``ends`` are the issuer's
+    quarter ends: a sibling date of one resolves at it."""
     picked = picked or {}
     rejected = rejected or {}
     groups: dict[tuple[str, str | None, str | None, str], list[sqlite3.Row]] = {}
-    for row in rows:
+    for row, day in zip(rows, _period_ends(rows, ends), strict=True):
         key = (
             str(row["metric_key"]),
-            iso_date(row["period_end"]),
+            day,
             row["period_type"],
             _dims(row["dims_json"]),
         )
@@ -261,6 +388,7 @@ def get(
 
     ``as_of`` drops facts captured after that instant. Facts with no capture clock stay
     in and keep ``captured_at=None``, so a caller can see the knowledge clock is unknown.
+    A period may be named by any date of its quarter end; its facts carry the issuer's own.
     """
     result = FactsResult()
     issuer_id = store.issuer_id(ticker)
@@ -287,16 +415,23 @@ def get(
         if (period_type is None or row["period_type"] == period_type)
         and (as_of is None or not row["captured_at"] or str(row["captured_at"]) <= as_of)
     ]
-    wanted = {iso_date(period) for period in periods} if periods else None
+    ends = store.fiscal_ends(issuer_id)
+    wanted = (
+        {day: canonical_end(ends, day) for p in periods if (day := iso_date(p))}
+        if periods
+        else None
+    )
     if wanted is not None:
-        rows = [row for row in rows if iso_date(row["period_end"]) in wanted]
-    result.facts = resolve(rows, ticker.upper(), picked=picked, rejected=rejected)
+        near = set(wanted.values())
+        rows = [r for r in rows if canonical_end(ends, iso_date(r["period_end"]) or "") in near]
+    result.facts = resolve(rows, ticker.upper(), picked=picked, rejected=rejected, ends=ends)
     if wanted is not None:
+        result.facts = [fact for fact in result.facts if fact.period_end in wanted.values()]
         for metric in metrics:
             metric_keys = set(store.metric_keys(issuer_id, metric))
-            for period in sorted(p for p in wanted if p):
+            for period, end in sorted(wanted.items()):
                 if metric_keys and not any(
-                    fact.metric_key in metric_keys and fact.period_end == period
+                    fact.metric_key in metric_keys and fact.period_end == end
                     for fact in result.facts
                 ):
                     result.missing.append(Missing(metric, period, "no_admitted_fact"))
@@ -337,10 +472,10 @@ def owner_decisions(
     return picked, rejected
 
 
-def _group(row: sqlite3.Row) -> tuple[object, ...]:
+def _group(row: sqlite3.Row, ends: Ends) -> tuple[object, ...]:
     return (
         row["metric_key"],
-        iso_date(row["period_end"]),
+        canonical_end(ends, iso_date(row["period_end"]) or ""),
         row["period_type"],
         _dims(row["dims_json"]),
     )
@@ -363,12 +498,12 @@ def override(
     fact = found[0]
     issuer_id = int(fact["issuer_id"])
     now = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    live = active_decisions(store, issuer_id)
+    live, ends = active_decisions(store, issuer_id), store.fiscal_ends(issuer_id)
     picks = [_fact_id(row) for row in live if row["action"] == "pick"]
     same_group = {
         int(row["id"])
         for row in store.facts_by_id(sorted(i for i in picks if i is not None))
-        if _group(row) == _group(fact)
+        if _group(row, ends) == _group(fact, ends)
     }
     own = not store.in_transaction
     if own:
@@ -403,19 +538,3 @@ def override(
     if own:
         store.commit()
     return {"fact": f"[f:{fact_id}]", "action": action, "decision": decision_id, "retired": retired}
-
-
-FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
-
-
-def fact_end(store: KernelStore, issuer_id: int, wanted: str) -> str:
-    """The stored quarter end that stands for a calendar quarter end: a 52/53-week filer's
-    September quarter can end on the 27th. Of the ends within ``FISCAL_WEEK_DAYS``, the one
-    most facts use wins; with none, the wanted end stands."""
-    day = dt.date.fromisoformat(wanted)
-    near = [
-        (used, end)
-        for end, used in store.quarter_ends(issuer_id)
-        if abs((dt.date.fromisoformat(end) - day).days) <= FISCAL_WEEK_DAYS
-    ]
-    return max(near)[1] if near else wanted

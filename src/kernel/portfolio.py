@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, dcf, market, roster, thesis, valuation
+from kernel import artifacts, dcf, issuers, market, roster, thesis, valuation
 from kernel.store import KernelStore
 
 PUBLISHER = "portfolio_tracker"
@@ -96,7 +96,8 @@ def sync(
     get: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Store the tracker's weights and posture ratios for its snapshot date. ``get`` reads
-    one API path (the tracker over loopback by default)."""
+    one API path (the tracker over loopback by default). An option symbol is never a holding,
+    and an issuer's share classes are one weight under the kernel's ticker."""
     url = base or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL
 
     def tracker(path: str) -> dict[str, Any]:
@@ -112,8 +113,11 @@ def sync(
     funds: set[str] = set()
     for p in roster.records(positions, "positions"):
         pct = _num(p.get("percent_of_portfolio"))
-        if p.get("ticker") and not p.get("option_contract") and pct is not None and pct > 0:
-            ticker = str(p["ticker"]).upper()
+        symbol = str(p.get("ticker") or "")
+        if p.get("option_contract") or issuers.is_option_symbol(symbol):
+            continue
+        if symbol and pct is not None and pct > 0:
+            ticker = issuers.kernel_ticker(symbol)
             weights[ticker] = weights.get(ticker, 0.0) + pct / 100.0
             funds |= {ticker} if " ETF" in f" {p.get('name') or ''} ".upper() else set()
     source = {"source": "/api/v1/portfolio/positions"}
@@ -127,6 +131,14 @@ def sync(
             source | ({"fund": True} if t in funds else {}),
         )
         for t, w in sorted(weights.items())
+    ]
+    # A weight stored today under another share class is now part of the kernel ticker's.
+    rows += [
+        _row(f"weight:{alias}", day, None, "ratio", PUBLISHER, source | {"merged_into": t})
+        for t in sorted(weights)
+        for alias in issuers.ticker_aliases(t)[1:]
+        if (held := store.series(f"weight:{alias}", start=day, end=day))
+        and held[-1]["value"] is not None
     ]
     reasons: list[str] = []
     for path, picks in (
@@ -248,6 +260,9 @@ def book(store: KernelStore, on: str | None = None) -> dict[str, Any]:
         k.split(":", 1)[1]: r
         for k, r in latest.items()
         if k.startswith("weight:") and str(r["observed_on"]) == day
+    }
+    weights = {  # a day stored before share classes were merged
+        t if (name := issuers.kernel_ticker(t)) in weights else name: r for t, r in weights.items()
     }
     return {
         "as_of": day,

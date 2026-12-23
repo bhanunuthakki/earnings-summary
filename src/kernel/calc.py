@@ -788,6 +788,7 @@ def derive(
     """``calc.run`` that stores the result as a citable derived fact (``calc:<formula>``).
 
     Idempotent: while the inputs stay the same, every call returns the same stored fact.
+    ``period_end`` may be any date of the quarter end; the result carries the issuer's own.
     """
     found = formula(formula_id)
     issuer_id = store.issuer_id(ticker)
@@ -795,6 +796,7 @@ def derive(
         return Failure(
             formula_id, period_end, "unknown_formula" if found is None else "unknown_issuer"
         )
+    period_end = facts.fact_end(store, issuer_id, period_end)
     outcome = run(
         formula_id, [series(store, ticker, m) for m in found.inputs], period_end, period_type
     )

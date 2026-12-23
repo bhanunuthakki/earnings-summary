@@ -27,7 +27,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import audit, llm, loop, risk, roster, thesis
+from kernel import audit, issuers, llm, loop, risk, roster, thesis
 from kernel.store import KernelStore
 
 ACTIONS = ("buy", "add", "trim", "sell", "hold", "pass", "size")
@@ -47,7 +47,6 @@ PASSIVE_ETFS = frozenset(
     {"VOO", "VTI", "SPY", "RSP", "QNDX", "AVDE", "AVUV", "QQQ", "VUG", "VTV", "IWM", "MTUM"}
 )
 ACTIVE_ETFS = frozenset({"AVDV", "VDE", "FLKR", "XLV"})
-_OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
 _DATED_RE = re.compile(r"^\[\d{4}-\d{2}-\d{2}\]\s")
 
 QUADRANT_ORDER = ("Earned Win", "Lucky Win", "Sound Process / Early", "Unforced Error")
@@ -488,7 +487,7 @@ def record(
 ) -> int:
     """Record one investment decision or sizing target, collating onto any matching trade within
     +/- 30 days and gating on the LLM clarity rubric unless ``allow_thin=True``."""
-    sym = ticker.strip().upper()
+    sym = issuers.issuer_ticker(ticker)
     if not sym:
         raise ValueError("a decision needs a ticker")
     act = action.strip().lower()
@@ -815,7 +814,7 @@ def from_fills(store: KernelStore, fills: Sequence[Mapping[str, Any]]) -> dict[s
             fill.get("option_contract")
             or raw_ticker in CASH_SWEEPS
             or raw_ticker in PASSIVE_ETFS
-            or _OCC_RE.match(raw_ticker)
+            or issuers.is_option_symbol(raw_ticker)
         ):
             counts["skipped"] += 1
             continue

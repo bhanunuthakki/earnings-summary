@@ -8,6 +8,8 @@ from functools import cache
 from importlib import resources
 from typing import Any, cast
 
+OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")  # root, expiry, call or put, strike
+
 
 @cache
 def _all() -> dict[str, dict[str, str]]:
@@ -69,3 +71,21 @@ def kernel_ticker(legacy_ticker: str) -> str:
     if name in _all():
         return name
     return next((key for key, value in _all().items() if value.get("thesis_file") == name), name)
+
+
+def ticker_aliases(ticker: str) -> tuple[str, ...]:
+    """The kernel's ticker, then the issuer's other share classes (``GOOGL``, ``GOOG``)."""
+    name = kernel_ticker(ticker)
+    return tuple(dict.fromkeys((name, profile(name).get("thesis_file", name))))
+
+
+def is_option_symbol(ticker: str) -> bool:
+    """True for an OCC option symbol (``ACME270115C00200000``, padded or not)."""
+    return OCC_RE.match("".join(ticker.split()).upper()) is not None
+
+
+def issuer_ticker(ticker: str) -> str:
+    """``kernel_ticker`` for a symbol about to become an issuer: an option contract is refused."""
+    if is_option_symbol(ticker):
+        raise ValueError(f"{ticker.strip()!r} is an option contract, not an issuer")
+    return kernel_ticker(ticker)

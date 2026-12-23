@@ -12,7 +12,11 @@ from importlib import resources
 from pathlib import Path
 from typing import Any, cast
 
-from kernel.issuers import kernel_ticker
+from kernel.issuers import is_option_symbol, issuer_ticker, kernel_ticker, ticker_aliases
+
+FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
+# Documents dated by an event, not by the quarter they report: only their exact date counts.
+_EVENT_KINDS = ("sec_insider_filing", "sec_proxy_statement", "sec_companyfacts_snapshot")
 
 
 def _schema_sql() -> str:
@@ -167,6 +171,8 @@ class KernelStore:
         self.conn = conn
         self.path = path
         self._columns: dict[str, tuple[str, ...]] = {}
+        self._ends: dict[int, tuple[tuple[str, int], ...]] = {}  # see ``fiscal_ends``
+        self._ends_at: tuple[int, int] | None = None
 
     @property
     def blobs(self) -> Path:
@@ -310,11 +316,12 @@ class KernelStore:
             yield
         finally:
             if self.conn.in_transaction:  # a failure inside an explicit begin
-                self.conn.rollback()
+                self.rollback()
             self.conn.isolation_level = previous
 
     def rollback(self) -> None:
         self.conn.rollback()
+        self._ends_at = None  # ``total_changes`` does not go back
 
     def check(self) -> list[str]:
         """Return integrity and foreign-key problems; an empty list means clean."""
@@ -449,6 +456,17 @@ class KernelStore:
             )
         ]
 
+    def fiscal_ends(self, issuer_id: int) -> tuple[tuple[str, int], ...]:
+        """``quarter_ends``, kept until this or another connection changes the file: every
+        fact read asks for it."""
+        others = int(self.conn.execute("PRAGMA data_version").fetchone()[0])
+        if self._ends_at != (now := (self.conn.total_changes, others)):
+            self._ends_at = now
+            self._ends.clear()
+        if issuer_id not in self._ends:
+            self._ends[issuer_id] = tuple(self.quarter_ends(issuer_id))
+        return self._ends[issuer_id]
+
     def passages(
         self, *, ids: Sequence[int] = (), document_id: int | None = None
     ) -> list[sqlite3.Row]:
@@ -499,8 +517,9 @@ class KernelStore:
     # ---------------------------------------------------------- acquire writes
 
     def ensure_issuer(self, ticker: str, *, list_type: str | None = None) -> int:
-        """The issuer's id, created when new; a share-class alias lands on the kernel's ticker."""
-        ticker = kernel_ticker(ticker)
+        """The issuer's id, created when new; a share-class alias lands on the kernel's ticker.
+        An option contract is never an issuer: ``ValueError``."""
+        ticker = issuer_ticker(ticker)
         self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker,))
         if list_type is not None:
             self.conn.execute(
@@ -509,6 +528,22 @@ class KernelStore:
         issuer_id = self.issuer_id(ticker)
         assert issuer_id is not None
         return issuer_id
+
+    def set_issuer_name(self, issuer_id: int, name: str, *, overwrite: bool = False) -> bool:
+        """The issuer's name when none is held, or in place of it with ``overwrite`` (SEC's own
+        index). A blank name is ignored. True when written."""
+        name = name.strip()
+        row = self.conn.execute("SELECT name FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
+        held = str(row["name"] or "").strip() if row else ""
+        if row is None or not name or name == held or (held and not overwrite):
+            return False
+        own = not self.in_transaction
+        if own:
+            self.begin()
+        self.conn.execute("UPDATE issuers SET name = ? WHERE id = ?", (name, issuer_id))
+        if own:
+            self.commit()
+        return True
 
     def document_by_sha(self, issuer_id: int, sha256: str) -> sqlite3.Row | None:
         return self.conn.execute(
@@ -540,10 +575,21 @@ class KernelStore:
         ]
 
     def period_documents(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
+        """The documents of the fiscal quarter that ends at ``period_end``. A 52/53-week filer's
+        release (dated 10-31) and filing (dated 11-01) are one quarter's documents."""
+        day, week = dt.date.fromisoformat(period_end[:10]), dt.timedelta(days=FISCAL_WEEK_DAYS)
+        marks = ", ".join("?" for _ in _EVENT_KINDS)
         return self.conn.execute(
-            "SELECT * FROM documents WHERE issuer_id = ? AND substr(period_end, 1, 10) = ? "
+            "SELECT * FROM documents WHERE issuer_id = ? AND (substr(period_end, 1, 10) = ? "
+            f"OR (kind NOT IN ({marks}) AND substr(period_end, 1, 10) BETWEEN ? AND ?)) "  # nosec B608
             "ORDER BY id",
-            (issuer_id, period_end),
+            (
+                issuer_id,
+                day.isoformat(),
+                *_EVENT_KINDS,
+                (day - week).isoformat(),
+                (day + week).isoformat(),
+            ),
         ).fetchall()
 
     def artifacts_for(self, issuer_id: int, kind: str) -> list[sqlite3.Row]:
@@ -943,7 +989,7 @@ class KernelStore:
         cursor = self.conn.execute(
             "DELETE FROM owner_lists WHERE list = ? AND issuer_id = "
             "(SELECT id FROM issuers WHERE ticker = ?)",
-            (name, ticker.upper()),
+            (name, kernel_ticker(ticker)),
         )
         return cursor.rowcount == 1
 
@@ -1157,24 +1203,30 @@ class KernelStore:
         return None if row[0] is None else str(row[0])
 
     def series_keys(self, ticker: str, kind: str) -> list[str]:
+        """A ticker's series keys, with those carried under its other share class: legacy kept
+        GOOGL's DCF runs and factor loadings as GOOG, and rows are append-only."""
+        names = ticker_aliases(ticker)
+        marks = ", ".join("?" for _ in names)
         return [
             str(row[0])
             for row in self.conn.execute(
-                "SELECT DISTINCT series_key FROM series WHERE ticker = ? AND kind = ? ORDER BY 1",
-                (ticker, kind),
+                f"SELECT DISTINCT series_key FROM series WHERE ticker IN ({marks}) "  # nosec B608
+                "AND kind = ? ORDER BY 1",
+                (*names, kind),
             )
         ]
 
     def series_tickers(self, kind: str) -> list[str]:
-        """Every ticker with a series of this kind."""
-        return [
-            str(row[0])
-            for row in self.conn.execute(
-                "SELECT DISTINCT ticker FROM series WHERE kind = ? AND ticker IS NOT NULL "
-                "ORDER BY 1",
-                (kind,),
-            )
-        ]
+        """Every ticker with a series of this kind, a share-class alias as the kernel's."""
+        return sorted(
+            {
+                kernel_ticker(str(row[0]))
+                for row in self.conn.execute(
+                    "SELECT DISTINCT ticker FROM series WHERE kind = ? AND ticker IS NOT NULL",
+                    (kind,),
+                )
+            }
+        )
 
     # --- settings: owner state by key (the shared DCF set keeps its versions here) ------------
 
@@ -1203,7 +1255,6 @@ _V7_CASH = frozenset({"FDRXX", "SGOV", "SPAXX", "VMFXX", "CASH"})
 _V7_PASSIVE = frozenset(
     {"VOO", "VTI", "SPY", "RSP", "QNDX", "AVDE", "AVUV", "QQQ", "VUG", "VTV", "IWM", "MTUM"}
 )
-_V7_OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
 _V7_BARE_FILL_RE = re.compile(
     r"^(buy|sell|add|trim|initiate|hold|pass)\s+[a-z0-9._-]+(\s*\(\$?-?[0-9,]+(?:\.[0-9]+)?\))?$"
 )
@@ -1428,7 +1479,7 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         size_usd = _v7_size_usd(detail, body_obj, body)
         if ticker in _V7_CASH:
             continue
-        if ticker and _V7_OCC_RE.match(ticker):
+        if ticker and is_option_symbol(ticker):
             continue
         if ticker in _V7_PASSIVE and not why and not falsifier:
             continue

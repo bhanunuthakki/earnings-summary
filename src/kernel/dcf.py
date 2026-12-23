@@ -953,6 +953,7 @@ def save(
 ) -> sqlite3.Row:
     """Store one dated run. ``source`` says where the inputs came from (an owner edit, a sheet,
     a legacy run); identical inputs on the same date return the stored run."""
+    ticker = issuers.kernel_ticker(ticker)
     result = run(engine, inputs)
     body = json.dumps(
         {**result, "source": dict(source), "price_cite": price_cite}, sort_keys=True, default=float
@@ -985,7 +986,8 @@ def save(
 
 
 def latest(store: KernelStore, ticker: str, end: str | None = None) -> sqlite3.Row | None:
-    """The newest DCF run of any engine on or before ``end``."""
+    """The newest DCF run of any engine on or before ``end``, a run carried under the issuer's
+    other share class (``dcf:GOOG:...``) included."""
     keys = store.series_keys(ticker, "dcf")
     rows = [
         r
@@ -1213,6 +1215,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     with ``SEED_ASSUMED`` for the rest. The source names each input's cite or marks it assumed."""
     from kernel import facts  # facts does not import dcf; kept local to this one entry
 
+    ticker = issuers.kernel_ticker(ticker)
     quote = store.series(f"price:{ticker}", end=on, latest_only=True)
     if not quote or quote[0]["value"] is None:
         raise DcfError(f"{ticker}: a new DCF needs a stored price (run kernel market first)")
@@ -1373,6 +1376,7 @@ def edit(
 ) -> dict[str, Any] | sqlite3.Row:
     """The editor: apply owner field edits to the latest run and save (or only preview) it.
     ``note`` joins the run's source (the assumption pass keeps its prose and records there)."""
+    ticker = issuers.kernel_ticker(ticker)
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -1404,6 +1408,7 @@ def edit(
 def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
     """Reprice the latest run at the latest stored close. Balance-sheet inputs stay as the
     source run recorded them (the run's source says where they came from)."""
+    ticker = issuers.kernel_ticker(ticker)
     base = latest(store, ticker)
     quote = store.series(f"price:{ticker}", end=on, latest_only=True)
     if base is None or not quote or quote[0]["value"] is None:
@@ -1607,6 +1612,7 @@ def rebuild(
     multi-segment run the reported revenue of each segment (``_segment_bases``); where those do
     not cover the run's segments it keeps its bases and says why. Other engines:
     ``_rebuild_other``."""
+    ticker = issuers.kernel_ticker(ticker)
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")

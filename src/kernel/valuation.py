@@ -72,6 +72,7 @@ def sync_market(
     store: KernelStore, names: Sequence[str], today: dt.date, *, with_peers: bool = True
 ) -> list[market.Synced]:
     """Quotes, consensus and closes for ``names`` and (recent closes only) their peers."""
+    names = list(dict.fromkeys(issuers.kernel_ticker(t) for t in names))
     others = sorted({p for t in names for p in peers(t)} - set(names)) if with_peers else []
     source = market.Yahoo()
     done = [market.sync(store, t, source, today=today) for t in names]
@@ -87,8 +88,12 @@ def _peer_file() -> dict[str, object]:
 
 
 def peers(ticker: str) -> list[str]:
-    found = _peer_file().get(ticker.upper())
-    return [str(p) for p in cast(list[object], found)] if isinstance(found, list) else []
+    found = _peer_file().get(issuers.kernel_ticker(ticker))
+    return (
+        [issuers.kernel_ticker(str(p)) for p in cast(list[object], found)]
+        if isinstance(found, list)
+        else []
+    )
 
 
 def _latest(store: KernelStore, key: str, day: str) -> sqlite3.Row | None:
@@ -413,7 +418,7 @@ def trailing_pe(
 
 
 def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
-    ticker = ticker.upper()
+    ticker = issuers.kernel_ticker(ticker)
     result = Valuation(ticker, as_of.isoformat())
     rows, gap = forward(store, ticker, as_of)
     result.rows.update(rows)
@@ -516,7 +521,7 @@ def _pct(value: float) -> str:
 def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | None = None) -> str:
     """The dated valuation section. Every figure cites the row it states."""
     v = compute(store, ticker, as_of)
-    r = v.rows
+    ticker, r = v.ticker, v.rows
     published = sorted({str(r[k]["publisher"]) for k in ("price", "eps") if k in r})
     names = ", ".join(PUBLISHERS.get(p, p) for p in published) or "none stored"
     out = [

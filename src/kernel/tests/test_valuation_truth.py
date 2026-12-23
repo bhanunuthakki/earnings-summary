@@ -333,7 +333,7 @@ def test_an_estimate_row_s_own_end_date_decides_its_year(store: KernelStore) -> 
         store, "ACME", _Publisher("2026-11-01", "2026-08-02", eps), today=dt.date(2026, 12, 11)
     )
     assert _eps(store, "2026-12-11") == {"2027-10-31": 6.0, "2028-10-31": 7.0}
-    assert store.series("consensus:ACME:eps_q:2026-11-30")
+    assert store.series("consensus:ACME:eps_q:2026-10-31")  # the quarter after August 2
     same = {"0y": {"avg": 5.0, "endDate": "2026-10-31"}, "+1y": {"avg": 6.0, "endDate": "n/a"}}
     rows = market.consensus_rows(
         "ACME",

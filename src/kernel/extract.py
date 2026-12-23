@@ -721,17 +721,18 @@ def _release_facts(
     ticker: str,
     issuer_id: int,
     fye_month: int,
+    ends: tuple[tuple[str, int], ...],
 ) -> list[dict[str, Any]]:
     document_id, captured_at = int(doc["id"]), str(doc["fetched_at"])
     rows = release.facts_from_tables(
         found, table_ids, ticker=ticker, issuer_id=issuer_id,
-        document_id=document_id, captured_at=captured_at, fye_month=fye_month,
+        document_id=document_id, captured_at=captured_at, fye_month=fye_month, ends=ends,
     )  # fmt: skip
     if doc["period_end"]:
         rows += release.facts_from_prose(
             prose, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
             captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
-            tables=found,
+            tables=found, ends=ends,
         )  # fmt: skip
     return rows
 
@@ -750,7 +751,8 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     table_ids = [_insert_table_passage(store, document_id, table) for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(pid, str(row["text"])) for pid, row in zip(page_ids, pages, strict=True)]
-    rows = _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    ends = store.fiscal_ends(issuer_id)
+    rows = _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month, ends)
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
     derived = release.derive_quarters(store, issuer_id, fye_month)
@@ -815,10 +817,10 @@ def reread_release(store: KernelStore, document_id: int) -> int:
     table_ids = [by_table[table.index] for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
-    have = store.document_metric_keys(document_id)
+    have, ends = store.document_metric_keys(document_id), store.fiscal_ends(issuer_id)
     added = [
         row
-        for row in _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+        for row in _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month, ends)
         if row["metric_key"] not in have
     ]
     count = len(added)

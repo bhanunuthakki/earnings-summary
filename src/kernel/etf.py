@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from kernel import portfolio
+from kernel import issuers, portfolio
 from kernel.store import KernelStore
 
 COMPLETE = 0.98
@@ -40,7 +40,7 @@ def overlap(store: KernelStore, etf: str) -> dict[str, Any]:
         total += weight
         country = str(detail.get("country") or "unknown")
         countries[country] = countries.get(country, 0.0) + weight
-        held = str(detail.get("constituent_ticker") or "").upper()
+        held = issuers.kernel_ticker(str(detail.get("constituent_ticker") or ""))
         if held in book:
             shared.append(
                 {

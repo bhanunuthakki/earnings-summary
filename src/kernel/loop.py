@@ -39,6 +39,7 @@ import json
 import os
 import re
 import time
+from collections import Counter
 from collections.abc import Callable, Generator, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
@@ -112,11 +113,7 @@ def protected(now: dt.datetime) -> bool:
 
 
 def quarter_before(period_end: str, months: int) -> str:
-    day = dt.date.fromisoformat(period_end)
-    month = (day.month - months - 1) % 12 + 1
-    year = day.year + (day.month - months - 1) // 12
-    following = dt.date(year + (month == 12), month % 12 + 1, 1)
-    return (following - dt.timedelta(days=1)).isoformat()
+    return facts.months_back(period_end, months)
 
 
 def priced_on(
@@ -135,13 +132,12 @@ def priced_on(
         for d in documents
     ):
         return today
-    ends = {period_end, facts.fact_end(store, issuer_id, period_end)}
     filed = {
         int(d["id"]): str(d["filed_at"])[:10]
         for d in documents
         if d["kind"] in extract.RELEASE_KINDS
         and d["filed_at"]
-        and str(d["period_end"] or "")[:10] in ends
+        and facts.same_quarter(str(d["period_end"] or ""), period_end)
     }
     if not filed:
         return None
@@ -525,15 +521,27 @@ def write_readout(
 
 
 def due_periods(store: KernelStore, ticker: str, since: str) -> list[str]:
+    """The quarters with a source since ``since``, one date each. When a 52/53-week quarter's
+    documents carry two dates, the newest readout's date stands, so a quarter already written
+    is not written again under the other; before any readout, the issuer's own quarter end."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return []
-    ends = {
+    held = Counter(
         str(doc["period_end"])[:10]
         for doc in store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
-        if doc["period_end"] and str(doc["period_end"])[:10] >= since
+        if doc["period_end"]
+    )
+    written = {
+        str(r["period_end"])[:10]: int(r["id"]) for r in store.artifacts_for(issuer_id, KIND)
     }
-    return sorted(ends)
+    out: list[str] = []
+    for ends in facts.quarters(held):
+        if ends[-1] < since:
+            continue
+        own = facts.fact_end(store, issuer_id, ends[-1])
+        out.append(max(ends, key=lambda e: (written.get(e, 0), e == own, held[e], e)))
+    return out
 
 
 BUSY_HOURS = 6  # a "running" row older than this is a killed pass, not a live one
