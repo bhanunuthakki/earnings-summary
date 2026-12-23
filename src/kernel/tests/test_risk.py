@@ -103,6 +103,17 @@ def test_macro_shock_uses_the_weekly_beta(store: KernelStore) -> None:
         rows += [_row("macro:copper", "MACRO", day, copper), _row("price:AAA", "AAA", day, name)]
     store.add_series(rows)
     beta, r2, weeks = risk.sensitivities(store, "AAA", ON)["copper"]
+    shared: dict[tuple[str, str], dict[tuple[int, int], float]] = {}
+    first = risk.sensitivities(store, "AAA", ON, shared)
+    asked: list[str] = []
+    store.conn.set_trace_callback(asked.append)
+    assert (
+        risk.sensitivities(store, "AAA", ON, shared)
+        == first
+        == risk.sensitivities(store, "AAA", ON)
+    )
+    assert len(asked) == 1 + 1 + len(risk.MACRO)  # shared: the price only; alone: every series
+    store.conn.set_trace_callback(None)
     assert beta == pytest.approx(2.0) and r2 == pytest.approx(1.0) and weeks >= 30
     shocks = {s["id"]: s for s in risk.macro_shocks(store, {"AAA": 0.25}, ON)["scenarios"]}
     # Copper doubles: 2 x 100% at a quarter of the book.
