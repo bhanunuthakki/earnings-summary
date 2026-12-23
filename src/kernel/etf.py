@@ -19,13 +19,7 @@ COMPLETE = 0.98
 
 def snapshot(store: KernelStore, etf: str) -> tuple[str | None, list[Any]]:
     """The latest holdings date of one ETF and its rows on that date."""
-    rows = [
-        found[0]
-        for key in store.series_keys(etf.upper(), "weight")
-        if key.startswith("holding:")
-        for found in [store.series(key, latest_only=True)]
-        if found
-    ]
+    rows = store.latest_series(etf.upper(), "weight", "holding:")
     day = max((str(r["observed_on"]) for r in rows), default=None)
     return day, [r for r in rows if str(r["observed_on"]) == day]
 

@@ -397,8 +397,8 @@ def test_etf_overlap_marks_a_partial_snapshot(store: KernelStore) -> None:
                 "series_key": f"holding:VWO:{t}",
                 "ticker": "VWO",
                 "kind": "weight",
-                "observed_on": "2026-05-31",
-                "period_end": "2026-05-31",
+                "observed_on": day,
+                "period_end": day,
                 "value": w,
                 "unit": "fraction",
                 "currency": None,
@@ -407,7 +407,9 @@ def test_etf_overlap_marks_a_partial_snapshot(store: KernelStore) -> None:
                 "captured_at": "2026-06-01T00:00:00+00:00",
                 "supersedes_id": None,
             }
-            for t, w, c in rows
+            # an older snapshot, with a name the fund sold since, is not counted
+            for day, held in [("2026-05-31", rows), ("2026-02-28", [*rows, ("SOLD", 0.6, "BR")])]
+            for t, w, c in held
         ]
     )
     got = etf.overlap(store, "VWO")

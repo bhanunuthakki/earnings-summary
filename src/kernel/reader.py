@@ -586,10 +586,11 @@ def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) ->
         if outcome and outcome.reported_fact_id is not None
         else ""
     )
+    words = commitments.stating(claim) or "No one sentence holds this figure. Open the source."
     return (
         f"<tr><td class='num'>{escape(claim.made)}</td><td class='num'>{escape(claim.target)}</td>"
         f"<td>{escape(claim.metric_key)}</td>"
-        f"<td><a href='/s/f{claim.fact_id}' title='{escape(claim.quote)}'>{escape(said)}</a></td>"
+        f"<td><a href='/s/f{claim.fact_id}' title='{escape(words)}'>{escape(said)}</a></td>"
         f"<td>{_pill(status)}{reported}</td></tr>"
     )
 

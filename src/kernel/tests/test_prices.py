@@ -110,6 +110,14 @@ def test_adjusted_closes_follow_the_publisher_rule_and_multiples_stay_plain(
     # the ex-day move is the total return 99 / (102 - 2), not the plain 99 / 102
     assert got[days[3]] / got[days[2]] == pytest.approx(99.0 / (102.0 - 2.0), rel=1e-12)
     assert risk.closes(store, "ACME", ON) == market.adjusted(store, "ACME", ON)
+    read: list[str] = []
+    store.conn.set_trace_callback(read.append)
+    with market.one_history():  # one page: one read, and no caller can change another's copy
+        market.adjusted(store, "ACME", ON).clear()
+        assert dict(market.adjusted(store, "ACME", ON)) == got and len(read) == 1
+    market.adjusted(store, "ACME", ON)
+    assert len(read) == 2  # nothing is held after the page
+    store.conn.set_trace_callback(None)
     # multiples and DCF read the plain close
     assert store.series("price:ACME", end=ON, latest_only=True)[0]["value"] == 103.0
 
