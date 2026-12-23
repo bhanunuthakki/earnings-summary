@@ -2640,6 +2640,7 @@ def band(mix: Mapping[str, float], share: Mapping[str, Any], cma: Mapping[str, A
     }
 
 
+@market.one_history()
 def report(
     store: KernelStore,
     on: str,

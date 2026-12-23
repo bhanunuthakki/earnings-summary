@@ -18,7 +18,9 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple, Protocol, cast
 
@@ -381,11 +383,37 @@ def bar_rows(
     return rows
 
 
+_HISTORIES: ContextVar[dict[tuple[str, str], list[tuple[str, float]]] | None] = ContextVar(
+    "price_histories", default=None
+)
+
+
+@contextmanager
+def one_history() -> Generator[None]:
+    """Inside this block each price history is read and adjusted once: one read-only page asks
+    for the same few many times."""
+    token = _HISTORIES.set({})
+    try:
+        yield
+    finally:
+        _HISTORIES.reset(token)
+
+
 def adjusted(store: KernelStore, ticker: str, on: str) -> list[tuple[str, float]]:
-    """Dividend-adjusted closes on or before ``on``, oldest first: each close times
-    (1 - D / previous close) for every later ex-dividend day, the publisher's rule. A row with
-    no dividend field is an intraday or non-trading-day quote: it is kept only when it is the
-    latest row and no close with dividends follows it, or when no close carries dividends."""
+    """Dividend-adjusted closes on or before ``on``, oldest first (see ``one_history``)."""
+    held = _HISTORIES.get()
+    if held is None:
+        return _adjusted(store, ticker, on)
+    if (ticker, on) not in held:
+        held[ticker, on] = _adjusted(store, ticker, on)
+    return list(held[ticker, on])
+
+
+def _adjusted(store: KernelStore, ticker: str, on: str) -> list[tuple[str, float]]:
+    """Each close times (1 - D / previous close) for every later ex-dividend day, the
+    publisher's rule. A row with no dividend field is an intraday or non-trading-day quote: it
+    is kept only when it is the latest row and no close with dividends follows it, or when no
+    close carries dividends."""
     rows = [
         r
         for r in store.series(f"price:{ticker}", end=on)

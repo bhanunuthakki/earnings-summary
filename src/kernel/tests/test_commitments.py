@@ -405,3 +405,25 @@ def test_judge_handles_outflows_dimensioned_metrics_calc_inputs_and_unscaled_gua
         )
     finally:
         store.close()
+
+
+def test_a_long_carried_passage_shows_only_the_sentences_that_state_the_claim() -> None:
+    def shown(low: float, high: float | None, said: str, metric: str = "revenue_growth") -> str:
+        filler = "We thank everyone who joined the call today. " * 20
+        claim = commitments.Claim(1, metric, "2026-06-30", "2026-09-30", "between", low, high,
+                                  "actual", f"{filler}{said} {filler}", None)  # fmt: skip
+        return commitments.stating(claim)
+
+    revenue = "We expect revenue of $9 billion to $9.6 billion next quarter."
+    assert shown(9000.0, 9600.0, revenue) == revenue  # stored in millions
+    assert shown(9.6e9, None, revenue) == revenue
+    assert shown(9.6, None, "Capex rose to $19.6 billion and 9.65 points.") == ""
+    assert shown(1250.0, None, "We will add 1,250.0 stores.") == "We will add 1,250.0 stores."
+    assert shown(0.07, None, "The dividend is $.07 a share. At 12m 5s we resume.") == (
+        "The dividend is $.07 a share."
+    )
+    assert shown(12.0, None, "Room nights grew 12%. Revenue growth will be 12%.").startswith(
+        "Revenue growth will be 12%."  # the claim's own metric first
+    )
+    short = commitments.Claim(1, "m", "a", "b", "at_least", 5.0, None, "percent", "As said.", None)
+    assert commitments.stating(short) == "As said."

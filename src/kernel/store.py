@@ -1127,6 +1127,18 @@ class KernelStore:
         out = [by_date[day] for day in sorted(by_date)]
         return out[-1:] if latest_only else out
 
+    def latest_series(self, ticker: str, kind: str, prefix: str) -> list[sqlite3.Row]:
+        """The latest current observation of each of a ticker's series whose key starts with
+        ``prefix``, in key order: ``series(key, latest_only=True)`` for all of them at once."""
+        rows = self.conn.execute(
+            "SELECT * FROM series s WHERE ticker = ? AND kind = ? "
+            "AND series_key >= ? AND series_key < ? "
+            "AND NOT EXISTS (SELECT 1 FROM series n WHERE n.supersedes_id = s.id) "
+            "ORDER BY series_key, observed_on, captured_at, id",
+            (ticker, kind, prefix, prefix + "\uffff"),
+        ).fetchall()
+        return list({str(row["series_key"]): row for row in rows}.values())
+
     def newest_observed(self, prefix: str) -> str | None:
         """The latest ``observed_on`` of any series whose key starts with ``prefix``."""
         row = self.conn.execute(

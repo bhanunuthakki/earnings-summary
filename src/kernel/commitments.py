@@ -16,7 +16,9 @@ no direction, so it is never a beat or a miss. No reported figure for the target
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
@@ -123,6 +125,45 @@ def _in_quote(value: float, quote: str) -> bool:
             if abs(figure.value - abs(value)) <= figure.tolerance + 1e-9:
                 return True
     return False
+
+
+SHOWN_QUOTE = 600  # characters; a carried legacy claim keeps a whole call section instead
+
+
+@functools.lru_cache(maxsize=64)  # many claims carry the same call section
+def _sentences(text: str) -> tuple[str, ...]:
+    return tuple(artifacts.sentences(text))
+
+
+def _as_printed(value: float) -> re.Pattern[str]:
+    """The number as a source prints it: 60000000000 as 60,000,000,000, 60 (billion) or 60.0."""
+    forms: set[str] = set()
+    for scale in (1.0, 1e3, 1e6, 1e9):
+        whole, _, part = f"{abs(value) / scale:.4f}".rstrip("0").partition(".")
+        if int(whole) == 0 and scale > 1.0:
+            continue
+        lead = f"(?:{whole}|{int(whole):,})" if int(whole) else "0?" if part else "0"
+        forms.add(lead + (rf"\.{part}0*" if part else r"(?:\.0+)?"))
+    return re.compile(rf"(?<![\d.,])(?:{'|'.join(sorted(forms))})(?![\d]|[.,]\d)")
+
+
+def stating(claim: Claim) -> str:
+    """The words to show beside a claim: its quote or, from a longer passage, up to three
+    sentences that hold its figures, nearest to its metric's name first. Empty when no sentence
+    does. The claim's source page has the full text."""
+    if len(claim.quote) <= SHOWN_QUOTE:
+        return claim.quote
+    shown = [_as_printed(v) for v in (claim.low, claim.high) if v is not None]
+    if not all(number.search(claim.quote) for number in shown):
+        return ""
+    named = set(re.findall(r"[a-z]{3,}", claim.metric_key.lower()))
+    hits = [
+        " ".join(sentence.split())
+        for sentence in _sentences(claim.quote)
+        if all(number.search(sentence) for number in shown)
+    ]
+    hits.sort(key=lambda s: -len(named & set(re.findall(r"[a-z]{3,}", s.lower()))))
+    return " … ".join(hits[:3])[:SHOWN_QUOTE]
 
 
 def admit(
