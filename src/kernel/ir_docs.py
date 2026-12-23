@@ -482,6 +482,7 @@ class _PlaywrightPage(Protocol):
 
 
 class _PlaywrightContext(Protocol):
+    def route(self, url: object, handler: Callable[[Any], None]) -> None: ...
     def new_page(self) -> _PlaywrightPage: ...
 
 
@@ -500,6 +501,12 @@ class _PlaywrightRuntime(Protocol):
 
 class _SyncPlaywrightFactory(Protocol):
     def __call__(self) -> AbstractContextManager[_PlaywrightRuntime]: ...
+
+
+NOT_LISTED = "not_listed"  # the page was read and has no deck for some quarter
+BLOCKED = "source_blocks_automation"  # Google asks for a human check: stop, never work round it
+UNAVAILABLE = "playwright_unavailable"
+_HUMAN_CHECK = re.compile(r"^https://www\.google\.com/(?:sgsync|sorry)\b")
 
 
 def _playwright_fetch_rows(url: str, timeout_ms: int) -> list[QuarterRow]:
@@ -533,15 +540,28 @@ def _playwright_fetch_rows(url: str, timeout_ms: int) -> list[QuarterRow]:
                 timeout_s=max(1.0, timeout_ms / 1000.0),
                 allow_post_prefixes=(GOOGLE_FINANCE_POST_PREFIX,),
             )
+            refused: list[str] = []
+
+            def _stop(route: Any) -> None:
+                refused.append(str(route.request.url))
+                route.abort("blockedbyclient")
+
+            context.route(_HUMAN_CHECK, _stop)  # the last route added is tried first
             page = context.new_page()
-            page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             try:
-                page.wait_for_selector(
-                    "a[href*='quartr.com']",
-                    state="attached",
-                    timeout=min(timeout_ms, 15_000),
-                )
+                page.goto(url, wait_until="domcontentloaded", timeout=timeout_ms)
             except Exception:
+                if refused:
+                    raise RuntimeError(BLOCKED) from None
+                raise
+            for _ in range(max(1, min(timeout_ms, 15_000) // 1_000)):
+                try:
+                    page.wait_for_selector("a[href*='quartr.com']", state="attached", timeout=1_000)
+                    break
+                except Exception:
+                    if refused:
+                        raise RuntimeError(BLOCKED) from None
+            else:
                 return []
             raw_rows: object = page.evaluate(
                 """() => {
@@ -600,7 +620,7 @@ def discover(
     except Exception as exc:
         reason = (
             str(exc)
-            if str(exc) == "playwright_unavailable"
+            if str(exc) in {UNAVAILABLE, BLOCKED}
             else f"google_finance_error:{type(exc).__name__}"
         )
         return Discovery(source_page=earnings_url, candidates=(), ok=False, failure_reason=reason)
@@ -660,6 +680,24 @@ def _presentations_covered(store: KernelStore, issuer_id: int, since: str) -> bo
     return release_periods <= slide_periods
 
 
+def _looked_today(store: KernelStore, issuer_id: int) -> str | None:
+    """Why no look is due for this name, or ``None``. A look under 20 hours ago was refused for
+    any name (then no name is tried), or it found no deck and the newest release is over three
+    days old. In the days after a print every pass looks, because decks are listed late."""
+    now = dt.datetime.now(dt.UTC)
+
+    def recent(stamp: str | None) -> bool:
+        return stamp is not None and now - dt.datetime.fromisoformat(stamp) < dt.timedelta(hours=20)
+
+    if recent(store.last_coverage(PRESENTATION_KIND, BLOCKED)):
+        return BLOCKED
+    if not recent(store.last_coverage(PRESENTATION_KIND, NOT_LISTED, issuer_id)):
+        return None
+    releases = store.documents(issuer_id=issuer_id, kinds=[acquire.EARNINGS_KIND, RELEASE_KIND])
+    newest = max((str(d["filed_at"] or d["fetched_at"] or "")[:10] for d in releases), default="")
+    return NOT_LISTED if newest < (now - dt.timedelta(days=3)).date().isoformat() else None
+
+
 def sync(
     store: KernelStore,
     ticker: str,
@@ -675,8 +713,9 @@ def sync(
     """Discover and fetch ``files.quartr.com`` presentations and missing releases since ``since``.
 
     When ``optional_browser`` is True (used by ``loop.acquire_issuer``), skips launching Chromium
-    once every quarter with a release since ``since`` already holds a presentation, and treats a
-    missing Playwright runtime as ``skipped`` rather than recording a ``coverage`` failure.
+    once every quarter with a release since ``since`` already holds a presentation or no look is
+    due (``_looked_today``), and treats a missing Playwright runtime as ``skipped`` rather than
+    recording a ``coverage`` failure.
     """
     symbol = ticker.strip().upper()
     page_url = earnings_url(symbol, exchange=exchange)
@@ -688,6 +727,8 @@ def sync(
     _commit_if_own(store, own)
     if optional_browser and _presentations_covered(store, issuer_id, since):
         return []
+    if optional_browser and (reason := _looked_today(store, issuer_id)):
+        return [Synced(symbol, since, PRESENTATION_KIND, "skipped", reason=reason)]
     found = discover(
         earnings_url=page_url,
         include_filings=include_filings,
@@ -696,7 +737,7 @@ def sync(
     )
     if not found.ok:
         reason = found.failure_reason or "google_finance_error"
-        if optional_browser and reason == "playwright_unavailable":
+        if optional_browser and reason == UNAVAILABLE:
             return [Synced(symbol, since, PRESENTATION_KIND, "skipped", reason=reason)]
         acquire.failed(store, symbol, since, PRESENTATION_KIND, reason)
         _commit_if_own(store, own)
@@ -775,4 +816,8 @@ def sync(
         results.append(
             Synced(symbol, period_end, cand.kind, status, got.document_id, cand.url, reason)
         )
+    failed = any(item.status == "failed" for item in results)  # a failure is retried next pass
+    if optional_browser and not failed and not _presentations_covered(store, issuer_id, since):
+        acquire.failed(store, symbol, since, PRESENTATION_KIND, NOT_LISTED)
+        _commit_if_own(store, own)
     return results

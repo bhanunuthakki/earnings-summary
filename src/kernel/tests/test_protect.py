@@ -242,6 +242,33 @@ def test_doctor_reports_an_overdue_readout(tmp_path: Path) -> None:
     store.close()
 
 
+@pytest.mark.parametrize(
+    ("said", "problems"),
+    [
+        (["playwright_unavailable", "playwright_unavailable"],
+         ["slide decks not collected for 2 names: playwright_unavailable"]),
+        (["source_blocks_automation", "source_blocks_automation"],
+         ["slide decks not collected for 2 names: source_blocks_automation"]),
+        (["google_finance_error:TimeoutError", "acquired"], []),  # one name got through
+        (["google_finance_error:TimeoutError", "not_listed"], []),  # one fault is not a stop
+        (["not_listed", "not_listed"], []),
+    ],
+)  # fmt: skip
+def test_doctor_reports_decks_that_no_name_can_get(
+    tmp_path: Path, said: list[str], problems: list[str]
+) -> None:
+    store = _filled(tmp_path)
+    decks = {f"T{i}": [f"2026-09-30:ir_presentation:{s}"] for i, s in enumerate(said)}
+    store.begin()
+    row = {"job": "earnings_loop", "started_at": "2026-10-30T00:00:00+00:00", "status": "ok"}
+    store.insert_one("runs", row | {"detail_json": json.dumps({"ir_docs": decks | {"X": []}})})
+    store.commit()
+    assert protect.deck_problems(store) == problems
+    report = protect.doctor(store, since="2026-06-30", cli=False)
+    assert [p for p in report["problems"] if "slide" in p] == problems
+    store.close()
+
+
 def _sent(folder: Path, when: dt.datetime) -> None:
     verdict = {"ok": True, "created_at": when.isoformat(timespec="seconds")}
     (folder / offsite.RECORD).write_text(json.dumps(verdict), encoding="utf-8")
