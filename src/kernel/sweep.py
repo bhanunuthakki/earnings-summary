@@ -22,8 +22,9 @@ Each alert says what changed with the source's own words and cites it, so it rea
   report. Each names the item's title and quotes the source: a removed item's opening
   sentences, a rewording's most consequential added and removed sentences (the longest novel
   ones with a figure, a risk or outlook word or a named product or regulator). Boilerplate
-  ("None", "Not applicable", a proxy cross-reference) is never a finding. Risk factors and
-  MD&A belong to ``section_similarity_shift``.
+  ("None", "Not applicable", a proxy cross-reference) is never a finding, nor is an item the
+  SEC reserved or a Part III item moved to the proxy statement (``no_content``). Risk factors
+  and MD&A belong to ``section_similarity_shift``.
 - ``executive_speaker_change``: on complete transcripts only (question and answer turns
   held), an executive who answered on each of the two calls before the latest and does not
   speak on it, or one who answers on the latest and spoke on neither call before.
@@ -57,8 +58,10 @@ a prompt to read the source, not a trade signal; ``DEFINITIONS`` says so beside 
 
 Each alert body starts with a stable sentence, cites its evidence (``[f:]``, ``[d:]`` or
 ``[p:]``) and ends with ``[q:<period end>]``, the quarter it belongs to. A finding already
-stored is not added again, and a dismissed one stays dismissed. Views read alerts through
-``grouped``: ranked by ``rank``, five per name and quarter before a "more" fold.
+stored is not added again, and a dismissed one stays dismissed. ``hygiene`` ends each pass: it
+closes cut kinds, rows from before the mark, alerts past ``EXPIRE_DAYS`` and those a newer
+quarter's alert of the same kind replaces. Views read alerts through ``grouped``: ranked by
+``rank``, five per name and quarter before a "more" fold.
 """
 
 from __future__ import annotations
@@ -106,6 +109,9 @@ SPEAKER_TURNS = 3  # answer turns that make an executive (an analyst's follow-up
 TONE_PROMPT = "kernel-tone@2"
 NON_ANSWER_MIN, NON_ANSWER_RISE = 3, 2  # a rise: at least three, two above the own mean
 VIEW_CAP = 5  # alerts shown per name and quarter before the "more" fold
+EXPIRE_DAYS = 180  # an open alert older than about two quarters is history
+RESERVED_ITEMS = {"Part II Item 6"}  # Selected Financial Data, which the SEC removed in 2021
+PROXY_ITEMS = {f"Part III Item {n}" for n in range(10, 15)}  # a 10-K may leave to its proxy
 SECTIONS = {  # (form layout, part, item) -> section; an annual report with no Item 1A is a 20-F
     ("10-K", "I", "1A"): "risk factors",
     ("10-K", "II", "7"): "MD&A",
@@ -198,6 +204,9 @@ _BOILERPLATE = re.compile(
     r"(?i)^\W*(?:none|not applicable|n/?a|omitted|\[?reserved\]?|not required)\b"
 )
 _CROSS_REFERENCE = re.compile(r"(?i)incorporated\s+(?:herein\s+)?by\s+reference")
+_RESERVED = re.compile(r"(?i)^\W*(?:reserved|not applicable|n/a)\b")
+_INCORPORATED = re.compile(r"(?i)\bincorporated\b.{0,120}?\bby\s+(?:this\s+)?reference\b")
+_PROXY = re.compile(r"(?i)\bproxy\s+statement|\b(?:DEF|schedule|regulation)\s*14A\b")
 _WEIGHTY = re.compile(
     r"(?i)\d|risk|uncertain|adverse|litigation|investigat|regulat|tariff|sanction|impair|"
     r"declin|breach|penalt|antitrust|competit|expect|anticipat|outlook|guidance|forecast|"
@@ -719,6 +728,16 @@ def boilerplate(text: str) -> bool:
     )
 
 
+def no_content(key: str, item: Item) -> bool:
+    """An item the form leaves empty, which is no disclosure change: reserved, not applicable,
+    or incorporated by reference from the proxy statement (a Part III item at any length)."""
+    text = item.text.strip()
+    if _RESERVED.match(item.title) or (_RESERVED.match(text) and len(text) < SHORT_ITEM):
+        return True
+    to_proxy = bool(_INCORPORATED.search(text) and _PROXY.search(text))
+    return to_proxy and (key in PROXY_ITEMS or len(text) < 2 * SHORT_ITEM)
+
+
 def consequential(sentence: str) -> bool:
     """Prose (not a flattened table) with a figure, a risk or outlook word, or a named
     product or regulator."""
@@ -774,6 +793,8 @@ def items(
     for key, item in current.items():
         if key in prior or boilerplate(item.text) or key.rsplit(" ", 1)[-1] in NUMBERS_ITEMS:
             continue
+        if no_content(key, item):
+            continue
         opening = sentences(item.parts)[:2]
         out.append(
             (
@@ -784,10 +805,13 @@ def items(
         )
     for key, before in prior.items():
         number = key.rsplit(" ", 1)[-1]
-        if boilerplate(before.text) or number in NUMBERS_ITEMS:
+        if boilerplate(before.text) or number in NUMBERS_ITEMS or no_content(key, before):
             continue
         said = sentences(before.parts)[:2] or [(before.text, before.first)]
         now = current.get(key)
+        # the parser keeps no text for a bare "Item 6. [Reserved]" heading
+        if no_content(key, now) if now is not None else key in RESERVED_ITEMS:
+            continue
         if now is not None and len(now.text) >= SHORT_ITEM and not boilerplate(now.text):
             continue
         title = before.title.lower()
@@ -1716,7 +1740,44 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
         done["guidance"] = int(done["guidance"]) + _mdna(store, issuer_id, reports)
     except (requests.RequestException, ValueError) as error:
         done["items"] = f"fetch_failed:{type(error).__name__}"
+    closed = hygiene(store)
+    if closed:
+        done["closed"] = closed
     return done
+
+
+def hygiene(store: KernelStore) -> int:
+    """Close the open alerts, over every name, that no view needs: a cut kind, a row from before
+    the ``[q:]`` rewrite, one past ``EXPIRE_DAYS``, and one whose kind has an open alert on the
+    same name for a later quarter. Nothing is deleted. An ``ops:`` note only ages out: each
+    stands for its own quarter's readout, and a saved readout closes it."""
+    rows = store.alerts(limit=-1)  # SQLite reads a negative limit as none
+    cutoff = (dt.datetime.now(dt.UTC).date() - dt.timedelta(days=EXPIRE_DAYS)).isoformat()
+    kept = {int(r["id"]) for r in shown(rows)}
+    newest: dict[tuple[int | None, str], str] = {}
+    for row in rows:
+        if int(row["id"]) in kept:
+            slot = (row["issuer_id"], str(row["kind"]))
+            newest[slot] = max(newest.get(slot, ""), bucket(period(row)))
+
+    def done_with(row: sqlite3.Row) -> bool:
+        if str(row["created_at"])[:10] < cutoff:
+            return True
+        if int(row["id"]) not in kept:
+            return not str(row["kind"]).startswith("ops:")
+        return bucket(period(row)) < newest[(row["issuer_id"], str(row["kind"]))]
+
+    ids = [int(r["id"]) for r in rows if done_with(r)]
+    if not ids:
+        return 0
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    closed = store.resolve_alerts_bulk(stamp, alert_ids=ids)
+    if own:
+        store.commit()
+    return closed
 
 
 # --- views: rank, quarter and the five-per-quarter fold -------------------------------------

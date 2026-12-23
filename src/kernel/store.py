@@ -1153,6 +1153,51 @@ class KernelStore:
             (stamp, issuer_id, kind, len(key), key),
         )
 
+    def resolve_alerts_bulk(
+        self,
+        stamp: str,
+        *,
+        ticker: str | None = None,
+        issuer_id: int | None = None,
+        kind: str | None = None,
+        older_than_days: int | None = None,
+        alert_ids: Sequence[int] | None = None,
+    ) -> int:
+        """Close every open alert that meets all the filters given; return how many. No filter
+        at all is refused. An ``ops:`` note says the loop has stopped on a quarter, so only its
+        own kind or id closes it, never a sweep over a name or an age."""
+        clauses: list[str] = ["resolved_at IS NULL"]
+        params: list[Any] = [stamp]
+        if ticker is not None:
+            found = self.issuer_id(ticker)
+            if found is None:
+                raise ValueError(f"unknown issuer {ticker}")
+            clauses.append("issuer_id = ?")
+            params.append(found)
+        if issuer_id is not None:
+            clauses.append("issuer_id = ?")
+            params.append(issuer_id)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if older_than_days is not None:
+            if not 1 <= older_than_days <= 36_500:
+                raise ValueError("an alert age is 1 to 36,500 days")
+            cutoff = dt.datetime.now(dt.UTC).date() - dt.timedelta(days=older_than_days)
+            clauses.append("substr(created_at, 1, 10) < ?")
+            params.append(cutoff.isoformat())
+        if alert_ids is not None:
+            clauses.append("id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(alert_ids)))
+        if len(clauses) == 1:
+            raise ValueError("name a ticker, a kind, an age or the alerts to dismiss")
+        if kind is None and alert_ids is None:
+            clauses.append("substr(kind, 1, 4) <> 'ops:'")
+        return self.conn.execute(
+            f"UPDATE alerts SET resolved_at = ? WHERE {' AND '.join(clauses)}",  # nosec B608
+            params,
+        ).rowcount
+
     def artifact_list(self, issuer_id: int) -> list[sqlite3.Row]:
         return self.conn.execute(
             "SELECT id, kind, period_end, created_at, verification FROM artifacts "

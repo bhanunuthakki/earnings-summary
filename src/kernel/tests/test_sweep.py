@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 
 from kernel import acquire, extract, loop, market, reader, sweep
 from kernel.store import KernelStore
@@ -214,6 +215,50 @@ def test_items_name_the_item_quote_it_and_skip_boilerplate() -> None:
     # risk factors and MD&A belong to the similarity detector
     owned = sweep.items(current, prior, end="2025-12-31", owned={"Part I Item 1"})
     assert not [k for k, *_ in owned if k == "item_reworded"]
+
+
+def test_reserved_and_proxy_items_are_not_removals() -> None:
+    real = "Five-year data shows widget revenue of $9 million and steady margins. " * 8
+    proxy = (
+        "The information required by this item is incorporated herein by reference to our "
+        "definitive proxy statement for the annual meeting. "
+    )
+    code = "Our directors and officers follow a written code of ethics for widgets. " * 12
+    prior = {
+        "Part II Item 6": _item("Selected Financial Data", (real, 1)),
+        "Part II Item 9C": _item("Foreign Jurisdictions", (real, 2)),
+        "Part III Item 10": _item("Directors and Officers", (code + proxy, 3)),
+        "Part III Item 11": _item("Executive Compensation", (real, 4)),
+        "Part III Item 12": _item("Security Ownership", (real, 5)),
+        "Part III Item 13": _item("Related Transactions", (real, 6)),
+        "Part III Item 14": _item("Accountant Fees", (real, 7)),
+        "Part II Item 5": _item("Market for Common Equity", (real, 8)),
+        "Part I Item 3": _item("Legal Proceedings", (real, 9)),
+    }
+    current = {
+        "Part II Item 6": _item("Selected Financial Data", ("[RESERVED]", 11)),
+        "Part II Item 9C": _item("Foreign Jurisdictions", ("Not Applicable.", 12)),
+        "Part III Item 11": _item("Executive Compensation", (proxy, 14)),
+        "Part III Item 12": _item(
+            "Security Ownership",
+            ("Incorporated in this report by reference to our Form DEF 14A.", 15),
+        ),
+        "Part III Item 13": _item("Related Transactions", (proxy, 16)),
+        "Part III Item 14": _item("Accountant Fees", (proxy + code, 17)),
+        "Part I Item 3": _item("Legal Proceedings", ("None.", 19)),
+    }
+    found = sweep.items(current, prior, end="2025-12-31")
+    # a long Part III item that points to the proxy is no removal; the two real changes stay
+    assert sorted((kind, line.split(",")[0]) for kind, line, _ in found) == [
+        ("item_removed", "Part I Item 3"),
+        ("item_removed", "Part II Item 5"),
+    ]
+    # a bare "Item 6. [Reserved]" heading leaves no text: the parser drops the item
+    bare = {k: v for k, v in current.items() if k != "Part II Item 6"}
+    assert "Part II Item 6" not in str(sweep.items(bare, prior, end="2025-12-31"))
+    # and neither the marker nor the proxy pointer is a new item
+    new = {k: v for k, v in current.items() if k != "Part I Item 3"}
+    assert sweep.items(new, {}, end="2025-12-31") == []
 
 
 def test_a_short_item_past_part_one_is_kept_by_the_parser() -> None:
@@ -562,6 +607,65 @@ def _alert_row(store: KernelStore, issuer_id: int, kind: str, body: str, day: st
         "alerts",
         {"issuer_id": issuer_id, "kind": f"disclosure:{kind}", "body": body, "created_at": day},
     )
+
+
+def _back(days: int) -> str:
+    return (dt.datetime.now(dt.UTC) - dt.timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def _open(store: KernelStore) -> set[int]:
+    return {int(r["id"]) for r in store.alerts()}
+
+
+def test_hygiene_closes_cut_unmarked_stale_and_replaced_alerts(store: KernelStore) -> None:
+    store.begin()
+    acme = store.ensure_issuer("ACME", list_type="portfolio")
+    beta = store.ensure_issuer("BETA", list_type="portfolio")
+    recent, q3, q2 = _back(5), "[q:2026-09-30]", "[q:2026-06-30]"
+
+    def add(kind: str, body: str, day: str = recent, issuer_id: int = acme) -> int:
+        return _alert_row(store, issuer_id, kind, body, day)
+
+    closed = {
+        add("metric_relabeled", f"A tag continues as another. {q3}"),
+        add("analyst_roster_change", "Most analysts were new."),
+        add("item_removed", "Part II Item 9B is gone. [p:1]"),  # from before the [q:] mark
+        add("non_answer_rise", f"Jane Roe declined more often. {q3}", _back(181)),
+        add("guidance_withdrawn", f"No guidance after June. {q2}"),
+    }
+    kept = {
+        add("guidance_withdrawn", f"No guidance after September. {q3}"),
+        add("guidance_withdrawn", "The MD&A heading is gone. [q:2026-09-26]"),  # a 52-week end
+        add("guidance_withdrawn", f"No guidance after June. {q2}", issuer_id=beta),
+        add("item_removed", f"Part I Item 3 is gone. {q2}"),
+        add("non_answer_rise", f"Tom Ash declined more often. {q2}", _back(179), beta),
+    }
+    for end in ("2026-06-30", "2026-09-30"):  # each quarter's stopped readout stays its own note
+        row = {"issuer_id": acme, "kind": loop.REFUSED_ALERT, "created_at": recent}
+        kept.add(store.insert_one("alerts", row | {"body": f"Refused. [q:{end}]"}))
+    store.commit()
+    assert sweep.hygiene(store) == len(closed)
+    assert not store.in_transaction and _open(store) == kept
+    rows = {int(r["id"]): r["resolved_at"] for r in store.alerts(open_only=False)}
+    assert set(rows) == closed | kept and all(rows[i] for i in closed)  # closed, never deleted
+    assert sweep.hygiene(store) == 0
+
+
+def test_a_sweep_pass_ends_with_hygiene_even_when_the_fetch_fails(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def offline(*_: object, **__: object) -> list[acquire.Acquired]:
+        raise requests.ConnectionError("offline")
+
+    monkeypatch.setattr(acquire, "sec_reports", offline)
+    store.begin()
+    acme = store.ensure_issuer("ACME", list_type="portfolio")
+    _alert_row(store, acme, "metric_relabeled", "A tag continues as another.", _back(5))
+    store.commit()
+    done = sweep.run(store, "ACME", tmp_path)
+    assert (done["items"], done["closed"]) == ("fetch_failed:ConnectionError", 1)
+    assert _open(store) == set()
+    assert "closed" not in sweep.run(store, "ACME", tmp_path)
 
 
 def test_views_rank_cap_hide_cut_kinds_and_feed_the_readout(store: KernelStore) -> None:

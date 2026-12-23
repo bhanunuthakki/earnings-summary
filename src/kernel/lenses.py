@@ -323,21 +323,61 @@ def record_items(
     extra: Mapping[str, Mapping[str, Any]] | None = None,
 ) -> list[int]:
     """One open journal question per attack; ``extra`` adds detail per lens (the style
-    loadings the style-drift attack was judged from)."""
-    return [
-        journal.add(
-            store,
-            body=item["question"],
-            kind="question",
-            ticker=ticker,
-            author="agent",
-            detail=item
-            | {"source": "red_team", "run_key": f"red_team_{month.replace('-', '_')}"}
-            | {"artifact_id": artifact_id, "defer_count": 0}
-            | dict((extra or {}).get(item["lens"], {})),
+    loadings the style-drift attack was judged from). An earlier month's attack through the
+    same lens that is still open, deferred or not, is superseded by the new one."""
+    key = f"red_team_{month.replace('-', '_')}"
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    made: list[int] = []
+    for item in found:
+        earlier = _unanswered(store, ticker, item["lens"], before=key)
+        made.append(
+            journal.add(
+                store,
+                body=item["question"],
+                kind="question",
+                ticker=ticker,
+                author="agent",
+                detail=item
+                | {"source": "red_team", "run_key": key}
+                | {"artifact_id": artifact_id, "defer_count": 0}
+                | dict((extra or {}).get(item["lens"], {})),
+                ref_id=next(iter(earlier), None),
+            )
         )
-        for item in found
-    ]
+        stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        for old_id, detail in earlier.items():
+            noted = json.dumps(detail | {"superseded_by": made[-1]}, sort_keys=True)
+            store.update_journal(
+                old_id, {"status": "superseded", "detail_json": noted, "updated_at": stamp}
+            )
+    if own:
+        store.commit()
+    return made
+
+
+def _unanswered(
+    store: KernelStore, ticker: str | None, lens: str, *, before: str
+) -> dict[int, dict[str, Any]]:
+    """Open red-team questions on one name (or the book) through one lens from runs earlier
+    than the run key ``before``, newest first: id -> detail."""
+    issuer_id = store.issuer_id(ticker) if ticker else None
+    if ticker and issuer_id is None:
+        return {}  # a name the kernel does not know yet has no earlier attack
+    out: dict[int, dict[str, Any]] = {}
+    for row in store.journal(issuer_id=issuer_id, status="open"):
+        detail: dict[str, Any] = json.loads(row["detail_json"] or "{}")
+        if (
+            row["kind"] == "question"
+            and row["author"] == "agent"
+            and row["issuer_id"] == issuer_id  # the book has no issuer: not every name's rows
+            and detail.get("source") == "red_team"
+            and detail.get("lens") == lens
+            and str(detail.get("run_key") or "") < before
+        ):
+            out[int(row["id"])] = detail
+    return out
 
 
 def attacked(store: KernelStore, ticker: str | None, month: str) -> bool:
