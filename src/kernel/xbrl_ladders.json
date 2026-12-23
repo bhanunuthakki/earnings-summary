@@ -350,6 +350,17 @@
   ]
  },
  {
+  "line_item": "cash_and_short_term_investments",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "CashCashEquivalentsAndShortTermInvestments"
+   ]
+  ]
+ },
+ {
   "line_item": "net_receivables",
   "kind": "monetary",
   "sign": 1,

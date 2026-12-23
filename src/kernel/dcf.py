@@ -11,9 +11,11 @@ at the K8 cutover.
 Engines (legacy name):
 - ``fcff`` (``redesign_fcff_v1``): segment revenue with a convex growth fade, margin ramp over
   the consensus window, D&A and capex ratios, 0.5% working capital, after-tax SBC, an exit
-  multiple or perpetuity terminal, CAPM WACC with market-value weights, FX to USD. A US
-  depositary share (NVO) adds ``adr_ratio``: value per ADR = value per ordinary share in the
-  reporting currency x ADR ratio x FX, as legacy's bank model did (legacy FCFF had none).
+  multiple or perpetuity terminal, CAPM WACC with market-value weights, FX to USD. Margins
+  exclude SBC: the engine subtracts it from each year's FCF and from the terminal EBITDA and
+  EBIT that an exit multiple applies to. A US depositary share (NVO) adds ``adr_ratio``: value
+  per ADR = value per ordinary share in the reporting currency x ADR ratio x FX, as legacy's
+  bank model did (legacy FCFF had none).
 - ``meli_sotp`` (``meli_platform_sotp_v1``): Commerce + Fintech-payments FCFF plus the credit
   book's FCFE with a Gordon terminal.
 - ``platform_fcfe`` (``nu_platform_fcfe_v1``): customers x ARPAC, credit-book capital, FCFE.
@@ -38,7 +40,7 @@ import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from kernel import dcf_montecarlo, dcf_onon, issuers, market
 from kernel.dcf_cells import (
@@ -58,6 +60,9 @@ from kernel.dcf_cells import (
     vmin,
 )
 from kernel.store import KernelStore
+
+if TYPE_CHECKING:
+    from kernel.facts import ResolvedFact
 
 PUBLISHER = "kernel.dcf"
 YEARS = 10
@@ -188,9 +193,9 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         return last["fcf"], (1 + g) / (wacc - g)
 
     def exit_multiple() -> tuple[Any, Any]:
-        ebitda = last["ebit"] - term_sbc * last["revenue"] + last["da"]
+        ebit = last["ebit"] - term_sbc * last["revenue"]  # after stock compensation
         metrics: dict[str, Any] = dict(
-            zip(BASES, (ebitda, last["revenue"], last["ebit"], last["fcf"]), strict=True)
+            zip(BASES, (ebit + last["da"], last["revenue"], ebit, last["fcf"]), strict=True)
         )
         basis = i["terminal_basis"]
         if not isinstance(basis, X):
@@ -226,6 +231,15 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         "terminal_share": iff(same(operating, 0), 0.0, lambda: pv_tv / operating),
         "rows": rows,
     }
+
+
+SBC_MATERIAL = 0.01  # of revenue
+
+
+def charges_sbc_twice(margin: float, gaap_margin: float, sbc_pct: float) -> bool:
+    """Whether an input margin sits on the GAAP operating margin (within half a point), which is
+    already after stock compensation, although the engine subtracts a material ``sbc_pct``."""
+    return sbc_pct > SBC_MATERIAL and abs(margin - gaap_margin) <= SBC_MATERIAL / 2
 
 
 def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
@@ -1023,10 +1037,15 @@ _SEED_FACTS = {
     "sbc": "fin:stock_based_compensation",
     "shares": "fin:weighted_avg_shares_diluted",
 }
-_BALANCE = {
-    "cash_m": ("fin:cash_and_equivalents",),
-    "total_debt_m": ("fin:long_term_debt", "fin:short_term_debt"),
-}
+_CASH, _SHORT_INVESTMENTS = "fin:cash_and_equivalents", "fin:short_term_investments"
+_CASH_TOTAL = "fin:cash_and_short_term_investments"
+_DEBT_TOTAL, _LONG_DEBT = "fin:total_debt", "fin:long_term_debt"
+_SHORT_DEBT = "fin:short_term_debt"  # includes the current part of long-term debt
+_CURRENT_LONG_DEBT = "fin:long_term_debt_current_excluding_leases"
+_BALANCE = (
+    *(_CASH, _SHORT_INVESTMENTS, _CASH_TOTAL),
+    *(_DEBT_TOTAL, _LONG_DEBT, _SHORT_DEBT, _CURRENT_LONG_DEBT),
+)
 
 
 # --- shared assumptions (legacy global_dcf_assumptions) ----------------------------------
@@ -1167,6 +1186,28 @@ def _listing(ticker: str, adr: float) -> dict[str, Any]:
     return {"adr_ratio": adr, "from": "issuers.json"} | ({"shares": shares} if shares else {})
 
 
+def _bridge(
+    store: KernelStore, sheet: Mapping[str, ResolvedFact]
+) -> dict[str, list[tuple[int, ResolvedFact]]]:
+    """The signed facts of one balance-sheet date that add up to each bridge input, no amount
+    counted twice. Cash: cash plus short-term investments, or the reported combined line when
+    one of them is missing. Debt: the reported total, else long-term plus current debt."""
+
+    def held(key: str, sign: int = 1) -> list[tuple[int, ResolvedFact]]:
+        return [(sign, sheet[key])] if key in sheet else []
+
+    cash = held(_CASH) + held(_SHORT_INVESTMENTS)
+    if len(cash) < 2:
+        cash = held(_CASH_TOTAL) or cash
+    long, short = held(_LONG_DEBT), held(_SHORT_DEBT)
+    debt = long + (short or held(_CURRENT_LONG_DEBT))
+    if long and (
+        store.resolution_rows([long[0][1].fact_id])[0]["raw_label"] == "us-gaap:LongTermDebt"
+    ):  # the one long-term tag that already includes the current part
+        debt = long + (short and short + held(_CURRENT_LONG_DEBT, -1))
+    return {"cash_m": cash, "total_debt_m": held(_DEBT_TOTAL) or debt}
+
+
 def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str, Any]]:
     """A starting FCFF input set: the latest fiscal year's reported facts and the stored price,
     with ``SEED_ASSUMED`` for the rest. The source names each input's cite or marks it assumed."""
@@ -1175,7 +1216,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     quote = store.series(f"price:{ticker}", end=on, latest_only=True)
     if not quote or quote[0]["value"] is None:
         raise DcfError(f"{ticker}: a new DCF needs a stored price (run kernel market first)")
-    found = facts.get(store, ticker, [*_SEED_FACTS.values(), *sum(_BALANCE.values(), ())]).facts
+    found = facts.get(store, ticker, [*_SEED_FACTS.values(), *_BALANCE]).facts
     plain = [f for f in found if f.dims == "{}" and f.value is not None]
     annual = sorted(
         {f.period_end for f in plain if f.period_type == "FY" and f.metric_key == "fin:revenue"}
@@ -1241,14 +1282,18 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     if shares is None or not shares.value:
         raise DcfError(f"{ticker}: no reported diluted shares for {annual[-1]}")
     cites["diluted_shares_m"] = shares.cite
-    sheet = [f for f in plain if f.metric_key in sum(_BALANCE.values(), ())]
+    sheet = [f for f in plain if f.metric_key in _BALANCE]
     latest_end = max([annual[-1], *(f.period_end for f in sheet)])  # one balance-sheet date
+    at_end = sorted(  # a year end can be on file as Q4 and as FY: the quarter's row is kept
+        (f for f in sheet if f.period_end == latest_end),
+        key=lambda f: (f.period_type or "").startswith("Q"),
+    )
     balance: dict[str, float] = {}
-    for key, metrics in _BALANCE.items():
-        used = [f for f in sheet if f.metric_key in metrics and f.period_end == latest_end]
-        balance[key] = sum(float(f.value or 0) for f in used) / 1e6
+    bridge = _bridge(store, {f.metric_key: f for f in at_end})
+    for key, used in bridge.items():
+        balance[key] = sum(sign * float(f.value or 0) for sign, f in used) / 1e6
         if used:
-            cites[key] = " ".join(f.cite for f in used)
+            cites[key] = " ".join(f.cite for _, f in used)
     capex = outflow("capex", "capex_y1_m", 0.04) * rev * (1 + growth) / 1e6
     inputs: Inputs = {
         **SEED_ASSUMED,
@@ -1269,6 +1314,12 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     }
     common = shared(store)
     held: dict[str, Any] = {}
+    recent = [f for f in sheet if f.metric_key == _SHORT_INVESTMENTS and f.period_end >= annual[-1]]
+    if recent and all(f.metric_key == _CASH for _, f in bridge["cash_m"]):
+        held["balance_gap"] = (
+            f"no short-term investments are on file for {latest_end}, so cash_m leaves them out "
+            f"(last on file: {recent[-1].period_end} {recent[-1].cite})"
+        )
     if common is not None:  # the shared set replaces the seed rates; the reported rate is kept
         if "tax_rate" in cites:
             held["reported_tax_rate"] = {"value": tax_rate, "cite": cites.pop("tax_rate")}
@@ -1521,6 +1572,25 @@ def _segment_bases(
     return got, None
 
 
+def _sbc_check(inputs: Inputs, fresh: Inputs, cites: Mapping[str, str]) -> list[str]:
+    """Where a rebuilt run's kept stock compensation rate and margin do not fit the new year.
+    They move together (the margin excludes the rate), so neither is refreshed alone."""
+    rate, reported = float(inputs.get("near_sbc_pct", 0.0)), float(fresh["near_sbc_pct"])
+    out: list[str] = []
+    if "near_sbc_pct" in cites and abs(rate - reported) > SBC_MATERIAL:
+        out.append(
+            f"near_sbc_pct is kept at {rate:.1%} but the year reports {reported:.1%} "
+            f"{cites['near_sbc_pct']}: set it together with near_op_margin, which excludes it"
+        )
+    margin, gaap = float(inputs["near_op_margin"]), float(fresh["near_op_margin"]) - reported
+    if "near_op_margin" in cites and charges_sbc_twice(margin, gaap, rate):
+        out.append(
+            f"near_op_margin {margin:.1%} is the GAAP operating margin {cites['near_op_margin']}, "
+            "so stock compensation is charged twice: set the margin before stock compensation"
+        )
+    return out
+
+
 def rebuild(
     store: KernelStore,
     ticker: str,
@@ -1531,7 +1601,8 @@ def rebuild(
 ) -> dict[str, Any] | sqlite3.Row:
     """The full refresh after a print (legacy ``refresh_dcf``): the latest reported facts and
     price replace the run's data inputs, the WACC weights follow the new price, shares and
-    debt, and the owner's assumptions stay. Consensus revenue is compared with the first two
+    debt, and the owner's assumptions stay (``_sbc_check`` names a stock compensation rate or
+    margin that no longer fits). Consensus revenue is compared with the first two
     forecast years, never forced. A one-segment run also takes the new reported revenue, and a
     multi-segment run the reported revenue of each segment (``_segment_bases``); where those do
     not cover the run's segments it keeps its bases and says why. Other engines:
@@ -1548,7 +1619,7 @@ def rebuild(
     cites = cast(dict[str, str], meta["source"]["from_facts"])
     old: Inputs = dict(detail["inputs"])
     keys = [k for k in _DATA if k in cites and k in old]
-    notes: list[str] = []
+    notes: list[str] = [gap] if (gap := meta["source"].get("balance_gap")) else []
     if segments(old) == ["Total company"]:
         keys.append("seg:Total company:base")
     else:
@@ -1572,16 +1643,16 @@ def rebuild(
     result = run("fcff", inputs)
     year = int(str(meta["source"]["facts_period_end"])[:4])
     check = []
+    consensus = market.current_consensus(store, ticker, "revenue", on)
     for j, row in enumerate(cast(list[dict[str, float]], result["outputs"]["rows"][:2])):
-        for k in store.series_keys(ticker, "consensus"):
-            if k.startswith(f"consensus:{ticker}:revenue:{year + j + 1}"):
-                got = store.series(k, end=on, latest_only=True)
+        for end, got in consensus.items():
+            if end.startswith(str(year + j + 1)):
                 same = float(inputs.get("fx_to_usd", 1.0)) == 1.0  # a USD reporter: comparable
-                if got and got[0]["value"] and same and (got[0]["currency"] or "USD") == "USD":
+                if got["value"] and same and (got["currency"] or "USD") == "USD":
                     model = row["revenue"] * 1e6
                     check.append(
-                        {"year": j + 1, "consensus": f"[s:{got[0]['id']}]", "currency": got[0]["currency"],
-                         "model_over_consensus": model / float(got[0]["value"]) - 1}
+                        {"year": j + 1, "consensus": f"[s:{got['id']}]", "currency": got["currency"],
+                         "model_over_consensus": model / float(got["value"]) - 1}
                     )  # fmt: skip
     source = {
         "kind": "full_refresh",
@@ -1590,6 +1661,7 @@ def rebuild(
         "kept": sorted(k for k in old if k not in keys),
         "not_refreshed": notes,
         "consensus_check": check,
+        "sbc_check": _sbc_check(inputs, fresh, cites),
         "facts_period_end": meta["source"]["facts_period_end"],
         "edited": sorted(changes or {}),
         "inputs_as_of": inputs_as_of(base),

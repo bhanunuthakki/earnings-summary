@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import math
+import sqlite3
 from collections.abc import Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -29,6 +30,8 @@ from kernel.store import KernelStore
 PUBLISHER = "yahoo_finance"
 HISTORY_YEARS = 5
 PEER_HISTORY_DAYS = 120
+SAME_END_DAYS = 35  # two dates this close name one fiscal year end (52/53-week years drift)
+CONSENSUS_WINDOW_DAYS = 7  # an estimate the newest syncs no longer publish is not current
 _TREND = {"current": 0, "7daysAgo": 7, "30daysAgo": 30, "60daysAgo": 60, "90daysAgo": 90}
 
 
@@ -64,6 +67,13 @@ def _records(frame: object) -> list[dict[str, Any]]:
     return [{"period": str(label), **row} for label, row in table.items()]
 
 
+def _end_dates(handle: Any) -> dict[str, object]:
+    """The publisher's own end date per period label. ``yfinance`` leaves it out of its frames,
+    so it is read from the payload they came from; without that payload there is none."""
+    trend = getattr(getattr(handle, "_analysis", None), "_earnings_trend", None)
+    return {str(t.get("period")): t.get("endDate") for t in cast(list[dict[str, Any]], trend or [])}
+
+
 class Yahoo:
     """The live publisher. Imported lazily so tests and the loop never need the network."""
 
@@ -80,6 +90,7 @@ class Yahoo:
             "financial_currency": info.get("financialCurrency"),
             "market_cap": info.get("marketCap"),
             "fiscal_year_end": info.get("nextFiscalYearEnd"),
+            "last_fiscal_year_end": info.get("lastFiscalYearEnd"),
             "last_quarter_end": info.get("mostRecentQuarter"),
         }
 
@@ -109,10 +120,12 @@ class Yahoo:
 
     def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
         handle = self._ticker(ticker)
+        eps, revenue = _records(handle.earnings_estimate), _records(handle.revenue_estimate)
+        ends = _end_dates(handle)  # filled by the first frame read
         return {
-            "eps": _records(handle.earnings_estimate),
+            "eps": [r | {"endDate": ends.get(r["period"])} for r in eps],
             "eps_trend": _records(handle.eps_trend),
-            "revenue": _records(handle.revenue_estimate),
+            "revenue": [r | {"endDate": ends.get(r["period"])} for r in revenue],
             "surprise": _records(handle.earnings_history),
         }
 
@@ -129,19 +142,52 @@ def _month_end(day: dt.date, months: int) -> dt.date:
     return (first + dt.timedelta(days=32)).replace(day=1) - dt.timedelta(days=1)
 
 
-def fiscal_year_ends(next_end_epoch: object, last_quarter_epoch: object = None) -> dict[str, str]:
+def _day(value: object) -> dt.date | None:
+    """A publisher date, given as an epoch or as ISO text."""
+    if isinstance(value, str):
+        try:
+            return dt.date.fromisoformat(value[:10])
+        except ValueError:
+            return None
+    seconds = _number(value)
+    return None if seconds is None else dt.datetime.fromtimestamp(seconds, dt.UTC).date()
+
+
+def _year_after(end: dt.date) -> dt.date:
+    """The fiscal year end one year on. A 52/53-week year that closes in a month's first days
+    keeps its day: that month's end would be four weeks late."""
+    return end.replace(year=end.year + 1) if end.day < 10 else _month_end(end, 12)
+
+
+def fiscal_year_ends(
+    next_end_epoch: object, last_quarter_epoch: object = None, last_end_epoch: object = None
+) -> dict[str, str]:
     """Yahoo's ``0y`` ends at ``nextFiscalYearEnd``, ``+1y`` a year later; ``0q`` is the
-    quarter after ``mostRecentQuarter`` and ``+1q`` the one after that."""
+    quarter after ``mostRecentQuarter`` and ``+1q`` the one after that (month ends, the form
+    ``prebrief`` reads). After a year closes ``nextFiscalYearEnd`` can stay on the closed year
+    while the estimates have moved on: a year end that ``lastFiscalYearEnd`` or
+    ``mostRecentQuarter`` already reached moves a year ahead."""
     ends: dict[str, str] = {}
-    seconds = _number(next_end_epoch)
-    if seconds is not None:
-        first = dt.datetime.fromtimestamp(seconds, dt.UTC).date()
-        ends |= {"0y": first.isoformat(), "+1y": _month_end(first, 12).isoformat()}
-    quarter = _number(last_quarter_epoch)
-    if quarter is not None:
-        last = dt.datetime.fromtimestamp(quarter, dt.UTC).date()
+    first, last = _day(next_end_epoch), _day(last_quarter_epoch)
+    if first is not None:
+        reported = max((d for d in (_day(last_end_epoch), last) if d is not None), default=None)
+        while reported is not None and (first - reported).days <= SAME_END_DAYS:
+            first = _year_after(first)
+        ends |= {"0y": first.isoformat(), "+1y": _year_after(first).isoformat()}
+    if last is not None:
         ends |= {"0q": _month_end(last, 3).isoformat(), "+1q": _month_end(last, 6).isoformat()}
     return ends
+
+
+def _estimate_end(record: Mapping[str, Any], end: str | None) -> str | None:
+    """The period end of one estimate row. A fiscal-year row's own ``endDate`` says which year
+    it is for; ``end`` (the company's exact date) stays when both name the same year end."""
+    stated = _day(record.get("endDate")) if str(record["period"]).endswith("y") else None
+    if stated is None or (
+        end is not None and abs((stated - dt.date.fromisoformat(end)).days) <= SAME_END_DAYS
+    ):
+        return end
+    return stated.isoformat()
 
 
 def _row(
@@ -181,7 +227,8 @@ def consensus_rows(
         for record in estimates.get(measure, []):
             label = str(record["period"])
             avg = _number(record.get("avg"))
-            if label not in ends or avg is None:
+            end = _estimate_end(record, ends.get(label))
+            if end is None or avg is None:
                 continue
             detail: dict[str, Any] = {
                 "class": "third_party_consensus",
@@ -197,14 +244,14 @@ def consensus_rows(
                 }
             rows.append(
                 _row(
-                    f"consensus:{ticker}:{measure}{'_q' if label.endswith('q') else ''}:{ends[label]}",
+                    f"consensus:{ticker}:{measure}{'_q' if label.endswith('q') else ''}:{end}",
                     ticker,
                     "consensus",
                     day,
                     avg,
                     "per_share" if measure == "eps" else "amount",
                     currency=record.get("currency"),
-                    period_end=ends[label],
+                    period_end=end,
                     detail=detail,
                     captured_at=captured,
                 )
@@ -233,6 +280,39 @@ def consensus_rows(
                 )
             )
     return rows
+
+
+def current_consensus(
+    store: KernelStore, ticker: str, measure: str, on: str
+) -> dict[str, sqlite3.Row]:
+    """The latest ``measure`` estimate per fiscal year end, as known on ``on``. A key the newest
+    syncs stopped writing is not current, and of two keys for one year end (a corrected or
+    drifted 52/53-week date) the newest observation wins."""
+    latest = {
+        key: found[0]
+        for key in store.series_keys(ticker, "consensus")
+        if key.startswith(f"consensus:{ticker}:")
+        and (found := store.series(key, end=on, latest_only=True))
+    }
+    if not latest:
+        return {}
+    newest = dt.date.fromisoformat(max(str(row["observed_on"]) for row in latest.values()))
+    floor = (newest - dt.timedelta(days=CONSENSUS_WINDOW_DAYS)).isoformat()
+    out: dict[str, sqlite3.Row] = {}
+    for key, row in sorted(
+        latest.items(),
+        key=lambda item: (item[1]["observed_on"], item[1]["captured_at"], item[1]["id"]),
+        reverse=True,
+    ):
+        head, _, end = key.rpartition(":")
+        if head != f"consensus:{ticker}:{measure}" or row["value"] is None:
+            continue
+        day = dt.date.fromisoformat(end)
+        if str(row["observed_on"]) >= floor and all(
+            abs((day - dt.date.fromisoformat(held)).days) > SAME_END_DAYS for held in out
+        ):
+            out[end] = row
+    return dict(sorted(out.items()))
 
 
 def sync(
@@ -287,7 +367,11 @@ def sync(
                 captured_at=captured,
             )
         )
-    ends = fiscal_year_ends(quote.get("fiscal_year_end"), quote.get("last_quarter_end"))
+    ends = fiscal_year_ends(
+        quote.get("fiscal_year_end"),
+        quote.get("last_quarter_end"),
+        quote.get("last_fiscal_year_end"),
+    )
     if "0y" not in ends:
         result.reasons.append("no_fiscal_year_end")
     rows += consensus_rows(ticker, estimates, ends, day0, captured)

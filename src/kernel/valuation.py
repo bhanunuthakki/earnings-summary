@@ -160,11 +160,7 @@ def forward(
     price = _latest(store, f"price:{ticker}", day)
     if price is None:
         return {}, "no_price"
-    estimates = {
-        str(row["period_end"]): row
-        for key in store.series_keys(ticker, "consensus")
-        if ":eps:" in key and (row := _latest(store, key, day)) is not None
-    }
+    estimates = market.current_consensus(store, ticker, "eps", day)
     end = aligned_end(list(estimates), as_of)
     if end is None:
         return {"price": price}, "no_aligned_consensus"
