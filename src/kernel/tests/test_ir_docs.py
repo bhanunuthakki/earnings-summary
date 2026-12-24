@@ -5,10 +5,11 @@ from __future__ import annotations
 import datetime as dt
 import json
 import socket
+import ssl
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 
@@ -663,6 +664,23 @@ def test_the_loop_looks_for_missing_decks_once_a_day_and_stops_for_all_when_refu
         assert reasons("META", "AMZN") == [] and looks == ["META", "AMZN"]  # tried again next day
     finally:
         store.close()
+
+
+def test_downloads_check_certificates_against_the_pinned_roots_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Windows store without a site's root refused one issuer's file server."""
+    monkeypatch.setattr(
+        ssl, "create_default_context", lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    )
+    opener: Any = ir_docs.build_public_opener()
+    (used,) = [
+        cast(ssl.SSLContext, vars(h)["_context"])
+        for h in opener.handlers
+        if isinstance(h, urllib.request.HTTPSHandler)
+    ]
+    assert used.verify_mode == ssl.CERT_REQUIRED and used.check_hostname
+    assert len(used.get_ca_certs()) > 100
 
 
 def test_a_call_script_is_not_taken_for_the_deck_and_a_supplement_comes_second() -> None:

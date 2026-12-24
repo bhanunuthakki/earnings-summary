@@ -30,6 +30,8 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import IO, Any, Protocol, cast
 
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
+
 from kernel import acquire, extract, issuers, transcripts
 from kernel.store import KernelStore
 
@@ -248,6 +250,14 @@ class PinnedPublicHTTPConnection(http.client.HTTPConnection):
             cast(Callable[[], None], cast(Any, self)._tunnel)()
 
 
+def trusted_context() -> ssl.SSLContext:
+    """Full certificate checks against this machine's roots and the pinned list ``requests`` uses
+    for the other downloads: Windows holds only the roots its own software has already met."""
+    context = ssl.create_default_context()
+    context.load_verify_locations(DEFAULT_CA_BUNDLE_PATH)
+    return context
+
+
 class PinnedPublicHTTPSConnection(PinnedPublicHTTPConnection):
     """HTTPS connection preserving the original hostname for certificate/SNI."""
 
@@ -267,7 +277,7 @@ class PinnedPublicHTTPSConnection(PinnedPublicHTTPConnection):
         super().__init__(
             host, port, timeout=timeout, source_address=source_address, blocksize=blocksize
         )
-        self._context = context or ssl.create_default_context()
+        self._context = context or trusted_context()
 
     def connect(self) -> None:
         super().connect()
@@ -330,7 +340,7 @@ def build_public_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _PinnedPublicHTTPHandler(),
-        _PinnedPublicHTTPSHandler(),
+        _PinnedPublicHTTPSHandler(context=trusted_context()),
         _GuardedHTTPRedirectHandler(),
     )
 
