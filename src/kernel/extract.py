@@ -38,7 +38,7 @@ from html.parser import HTMLParser
 from importlib import resources
 from typing import Any, cast
 
-from kernel import acquire, geography, release, segments, tables
+from kernel import acquire, facts, geography, release, segments, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
@@ -76,6 +76,13 @@ class Extracted:
 def ladders() -> list[dict[str, Any]]:
     text = resources.files("kernel").joinpath("xbrl_ladders.json").read_text(encoding="utf-8")
     return cast(list[dict[str, Any]], json.loads(text))
+
+
+def _ladder_value(ladder: dict[str, Any], entry: dict[str, Any]) -> float:
+    """The filed value in the line's sign. A ``magnitude`` line is never negative: an issuer
+    can file its stock pay as a deduction in one form and as an add-back in the next."""
+    value = float(entry["val"]) * int(ladder["sign"])
+    return abs(value) if ladder.get("magnitude") else value
 
 
 def _date(text: str) -> dt.date:
@@ -189,7 +196,7 @@ def companyfacts_rows(
                 candidates.sort(key=lambda item: _entry_rank(item, primary))
                 seen: set[tuple[str, float]] = set()
                 for index, (unit, entry) in enumerate(reversed(candidates)):
-                    value = float(entry["val"]) * int(ladder["sign"])
+                    value = _ladder_value(ladder, entry)
                     if index and (unit, value) in seen:
                         continue  # the same value repeated in a later comparative column
                     seen.add((unit, value))
@@ -218,19 +225,19 @@ def companyfacts_rows(
             )
             for key, derived in ytd.items():
                 if key not in claimed:
-                    claimed.add(key)
-                    rows.append(
-                        _derived_row(
-                            ladder,
-                            taxonomy,
-                            tag,
-                            key,
-                            derived,
-                            issuer_id=issuer_id,
-                            document_id=document_id,
-                            captured_at=captured_at,
-                        )
+                    row = _derived_row(
+                        ladder,
+                        taxonomy,
+                        tag,
+                        key,
+                        derived,
+                        issuer_id=issuer_id,
+                        document_id=document_id,
+                        captured_at=captured_at,
                     )
+                    rows.append(row)
+                    if row["status"] == "admitted":  # else a later rung can still give it
+                        claimed.add(key)
     return rows
 
 
@@ -277,7 +284,7 @@ def _derived_row(
     captured_at: str,
 ) -> dict[str, Any]:
     (unit, earlier), (_, later) = pair
-    value = (float(later["val"]) - float(earlier["val"])) * int(ladder["sign"])
+    value = _ladder_value(ladder, later) - _ladder_value(ladder, earlier)
     row = _fact_row(
         ladder["line_item"],
         taxonomy,
@@ -302,6 +309,16 @@ def _derived_row(
         sort_keys=True,
     )
     row["raw_value_text"] = f"{later['val']} - {earlier['val']}"
+    reason = release.implausible_quarter(
+        row["metric_key"],
+        value,
+        (float(later["val"]), float(earlier["val"])),
+        *key,
+        unit,
+        magnitude=bool(ladder.get("magnitude")),
+    )
+    if reason is not None:
+        row["status"], row["reason_code"] = "candidate", reason
     return row
 
 
@@ -745,6 +762,7 @@ def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Ta
 
 
 def _release_facts(
+    store: KernelStore,
     found: Sequence[tables.Table],
     table_ids: Sequence[int],
     prose: Sequence[tuple[int, str]],
@@ -752,18 +770,26 @@ def _release_facts(
     ticker: str,
     issuer_id: int,
     fye_month: int,
-    ends: tuple[tuple[str, int], ...],
 ) -> list[dict[str, Any]]:
     document_id, captured_at = int(doc["id"]), str(doc["fetched_at"])
+    ends, filed_at = store.fiscal_ends(issuer_id), doc["filed_at"] or doc["fetched_at"]
+    known = [  # a derived Q4 comes from a stored year, so it is no check on a year
+        release.Figure(fact.metric_key, fact.period_end, fact.period_type, fact.unit, fact.value)
+        for fact in facts.get(store, ticker, release.CHECK_METRICS).facts
+        if fact.value is not None
+        and fact.dims == "{}"
+        and not (fact.formula_id and fact.period_type == "Q4")
+    ]
     rows = release.facts_from_tables(
         found, table_ids, ticker=ticker, issuer_id=issuer_id,
         document_id=document_id, captured_at=captured_at, fye_month=fye_month, ends=ends,
+        filed_at=filed_at, known=known,
     )  # fmt: skip
     if doc["period_end"]:
         rows += release.facts_from_prose(
             prose, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
             captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
-            tables=found, ends=ends,
+            tables=found, ends=ends, filed_at=filed_at,
         )  # fmt: skip
     return rows
 
@@ -782,8 +808,7 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     table_ids = [_insert_table_passage(store, document_id, table) for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(pid, str(row["text"])) for pid, row in zip(page_ids, pages, strict=True)]
-    ends = store.fiscal_ends(issuer_id)
-    rows = _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month, ends)
+    rows = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
     derived = release.derive_quarters(store, issuer_id, fye_month)
@@ -848,12 +873,9 @@ def reread_release(store: KernelStore, document_id: int) -> int:
     table_ids = [by_table[table.index] for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
-    have, ends = store.document_metric_keys(document_id), store.fiscal_ends(issuer_id)
-    added = [
-        row
-        for row in _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month, ends)
-        if row["metric_key"] not in have
-    ]
+    have = store.document_metric_keys(document_id)
+    read = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    added = [row for row in read if row["metric_key"] not in have]
     count = len(added)
     if added:
         store.ensure_metrics(
@@ -1050,27 +1072,27 @@ def document(store: KernelStore, document_id: int) -> Extracted:
                 captured_at=str(doc["fetched_at"]),
                 stated_fye_month=store.stated_fiscal_year_end_month(int(doc["issuer_id"])),
             )
-            facts = _unheld(
+            unheld = _unheld(
                 store,
                 int(doc["issuer_id"]),
                 [row for row in stated if (row["metric_key"], row["raw_label"]) not in held],
             )
-            if held and not facts:
+            if held and not unheld:
                 if own:
                     store.rollback()
                 return Extracted(document_id, "reused")
             store.ensure_metrics(
                 [
                     {"key": key, "family": "financial", "label": key[4:], "origin": "xbrl_ladder"}
-                    for key in sorted({row["metric_key"] for row in facts})
+                    for key in sorted({row["metric_key"] for row in unheld})
                 ]
             )
-            store.insert_rows("facts", facts)
+            store.insert_rows("facts", unheld)
             result = Extracted(
                 document_id,
                 "extracted" if stated else "failed",
-                facts=len(facts),
-                reason=None if facts else "no_new_facts" if stated else "no_ladder_facts",
+                facts=len(unheld),
+                reason=None if unheld else "no_new_facts" if stated else "no_ladder_facts",
             )
     elif doc["kind"] == acquire.INSTANCE_KIND:
         result = _instance(store, doc, content)

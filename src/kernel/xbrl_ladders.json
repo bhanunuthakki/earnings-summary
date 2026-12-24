@@ -867,6 +867,7 @@
   "line_item": "stock_based_compensation",
   "kind": "monetary",
   "sign": 1,
+  "magnitude": true,
   "rungs": [
    [
     "us-gaap",

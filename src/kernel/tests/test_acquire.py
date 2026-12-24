@@ -473,3 +473,85 @@ def test_one_issuers_steps_share_the_sec_index_and_a_failed_fetch_is_not_kept(
         acquire.submissions_index("2")  # another issuer has its own
     acquire.submissions_index("1")  # outside the block nothing is shared
     assert answers == []
+
+
+def _stock_pay(year: float, nine_months: float) -> dict[tuple[str, str], dict[str, Any]]:
+    """BIRK-shaped stock pay: an earlier year filed as a deduction, then ``year`` and the
+    ``nine_months`` inside it."""
+    entries = [
+        _entry("2023-10-01", "2024-09-30", -65_393, "20-F", "2024-12-18", fp="FY"),
+        _entry("2024-10-01", "2025-09-30", year, "20-F", "2025-12-18", fp="FY"),
+        _entry("2024-10-01", "2025-06-30", nine_months, "6-K", "2025-08-14"),
+    ]
+    tag = {"AdjustmentsForSharebasedPayments": {"units": {"EUR": entries}}}
+    rows = extract.companyfacts_rows(
+        {"facts": {"ifrs-full": tag}}, issuer_id=1, document_id=1, captured_at="t"
+    )
+    return {(r["period_end"], r["period_type"]): r for r in rows}
+
+
+def test_stock_pay_filed_as_a_deduction_is_a_positive_expense() -> None:
+    rows = _stock_pay(-40_000, -18_085)
+    year = rows["2024-09-30", "FY"]
+    assert (year["value"], year["status"]) == (65_393.0, "admitted")
+    assert year["raw_value_text"] == "-65393"  # the filed text stays
+    fourth = rows["2025-09-30", "Q4"]  # both spans filed as deductions: one basis
+    assert (fourth["value"], fourth["status"]) == (21_915.0, "admitted")
+    assert fourth["raw_value_text"] == "-40000 - -18085"
+
+
+@pytest.mark.parametrize(
+    ("year", "value", "reason"),
+    [
+        (-3_591, 0.0, "opposite_sign_spans"),  # BIRK: never a quarter of -7,182
+        (3_000, -591.0, "negative_quarter_from_ytd"),
+    ],
+)
+def test_stock_pay_that_does_not_subtract_is_a_candidate(
+    year: float, value: float, reason: str
+) -> None:
+    fourth = _stock_pay(year, 3_591)["2025-09-30", "Q4"]
+    assert (fourth["value"], fourth["status"], fourth["reason_code"]) == (
+        value,
+        "candidate",
+        reason,
+    )
+
+
+def _year_and_nine_months(year: float, nine_months: float) -> dict[str, Any]:
+    entries = [
+        _entry("2025-01-01", "2025-09-30", nine_months, "10-Q", "2025-10-30"),
+        _entry("2025-01-01", "2025-12-31", year, "10-K", "2026-02-01", fp="FY"),
+    ]
+    return {"units": {"USD": entries}}
+
+
+def test_a_net_accretion_gain_keeps_its_sign() -> None:
+    """Depreciation net of accretion can be negative, so its line is no ``magnitude``."""
+    tag = {"DepreciationAmortizationAndAccretionNet": _year_and_nine_months(-10, 30)}
+    rows = extract.companyfacts_rows(
+        {"facts": {"us-gaap": tag}}, issuer_id=1, document_id=1, captured_at="t"
+    )
+    got = {r["period_type"]: (r["value"], r["status"]) for r in rows}
+    assert (got["FY"], got["Q4"]) == ((-10.0, "admitted"), (-40.0, "admitted"))
+
+
+def test_a_refused_quarter_leaves_its_place_to_the_next_tag() -> None:
+    concepts = {
+        "Revenues": _year_and_nine_months(280, 300),
+        "SalesRevenueNet": _year_and_nine_months(410, 300),
+        "NetIncomeLoss": _year_and_nine_months(-10, 30),
+    }
+    rows = extract.companyfacts_rows(
+        {"facts": {"us-gaap": concepts}}, issuer_id=1, document_id=1, captured_at="t"
+    )
+    fourth = [
+        (r["metric_key"], r["value"], r["status"], r["reason_code"])
+        for r in rows
+        if r["period_type"] == "Q4"
+    ]
+    assert fourth == [
+        ("fin:revenue", -20.0, "candidate", "revenue_not_positive"),
+        ("fin:revenue", 110.0, "admitted", None),
+        ("fin:net_income", -40.0, "admitted", None),  # a line that can be negative
+    ]
