@@ -14,9 +14,10 @@ import datetime as dt
 import json
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from kernel import (
     acquire,
@@ -31,6 +32,7 @@ from kernel import (
     dcf_assume,
     dcf_sheets,
     decisions,
+    deck_notes,
     etf,
     extract,
     factors,
@@ -61,14 +63,18 @@ from kernel import store as kernel_store
 from kernel.store import KernelStore
 
 
+class _Write(Protocol):
+    def __call__(self, prompt: str, ticker: str, documents: Sequence[bytes] = ()) -> str: ...
+
+
 def _llm_writer(
     store: KernelStore, *, allow_api_key: bool = False, purpose: str = "post_earnings_readout"
-) -> loop.Writer:
+) -> _Write:
     """Writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
 
-    def write(prompt: str, ticker: str) -> str:
+    def write(prompt: str, ticker: str, documents: Sequence[bytes] = ()) -> str:
         try:
-            done = llm.complete(prompt, allow_api_key=allow_api_key)
+            done = llm.complete(prompt, allow_api_key=allow_api_key, documents=documents)
         except llm.LLMError as error:
             llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
             raise
@@ -357,12 +363,14 @@ def _command(argv: list[str] | None) -> int:
             "factor",
             "etf",
             "ir-docs",
+            "deck-notes",
             "releases",
             "sections",
             "bytes",
         ],
         help="bytes: fetch carried legacy documents again and keep a file only if it hashes to "
-        "the stored sha256 (--ticker, --limit); releases: read kept earnings releases again for release lines added since; "
+        "the stored sha256 (--ticker, --limit); deck-notes: read the slide decks on file from "
+        "--since not read yet (LLM; --limit, default 3 decks); releases: read kept earnings releases again for release lines added since; "
         "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
@@ -372,7 +380,7 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="default to every covered name (portfolio and evaluation list) when --ticker is omitted",
     )
-    feed.add_argument("--limit", type=int, help="bytes: at most this many documents")
+    feed.add_argument("--limit", type=int, help="bytes, deck-notes: at most this many documents")
     feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
     feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     feed.add_argument("--factor", help="factor: the taxonomy label the owner sets")
@@ -495,6 +503,9 @@ def _command(argv: list[str] | None) -> int:
             kpi_writer=None  # membership only: metered spend is not approved for it
             if args.no_llm
             else _llm_writer(store, purpose="call_kpis"),
+            deck_writer=None  # membership only, as call_kpis
+            if args.no_llm
+            else _llm_writer(store, purpose="deck_notes"),
             risk_source=None if args.no_sec else market.Yahoo(),
             grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,
@@ -970,8 +981,17 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
         if len(names) != 1 or args.factor is None or args.loading is None:
             raise ValueError("factor needs one --ticker, --factor and --loading")
         return {"id": factors.edit(store, names[0], args.factor, args.loading, args.note)}
-    if args.feed in {"factors", "tone"} and loop.protected(dt.datetime.now()):
+    if args.feed in {"factors", "tone", "deck-notes"} and loop.protected(dt.datetime.now()):
         raise ValueError("protected LLM window (03:55-05:05 PT)")
+    if args.feed == "deck-notes":
+        decks = deck_notes.Reader(
+            store, _llm_writer(store, purpose="deck_notes"), model="purpose:deck_notes",
+            left=args.limit or deck_notes.PER_PASS,
+        )  # fmt: skip
+        for ticker in names:
+            for period_end in loop.due_periods(store, ticker, args.since):
+                decks.read(ticker, period_end)
+        return {"decks": decks.said}
     out: dict[str, Any] = {}
     written = _llm_writer(
         store,
