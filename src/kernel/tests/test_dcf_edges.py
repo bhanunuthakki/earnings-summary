@@ -301,6 +301,234 @@ def test_one_small_unreported_segment_takes_the_rest(store: KernelStore) -> None
     assert seen["source"]["not_refreshed"] == []
 
 
+# --- the base inputs: the year, the share count and both sides of the balance sheet ----------
+
+REVENUE, SHARES = "fin:revenue", "fin:weighted_avg_shares_diluted"
+CASH, DEBT = "fin:cash_and_equivalents", "fin:long_term_debt"
+YEAR_2025 = ("2025-03-31", "2025-06-30", "2025-09-30", "2025-12-31")
+
+
+def _add(store: KernelStore, *rows: dict[str, Any]) -> None:
+    store.begin()
+    store.insert_rows("facts", list(rows))
+    store.commit()
+
+
+def _year(*millions: float) -> list[dict[str, Any]]:
+    """Fiscal 2025 revenue by quarter, from the first."""
+    ends = zip(YEAR_2025, millions, strict=False)
+    return [_reported(REVENUE, f"Q{n}", end, m * 1e6) for n, (end, m) in enumerate(ends, 1)]
+
+
+def _count(end: str, millions: float, **over: Any) -> dict[str, Any]:
+    return _reported(SHARES, "Q3", end, millions * 1e6) | {"unit": "shares"} | over
+
+
+@pytest.mark.parametrize(
+    ("quarters", "said"),
+    [
+        ((10_000, 10_500, 11_000, 11_600), "4 quarters on file add up to 43,100m"),
+        ((2_000, 2_000, 2_000, 2_000), "4 quarters on file add up to 8,000m"),
+        ((10_000, 10_500, 11_000), "3 quarters on file add up to 31,500m"),  # more than the year
+        ((3_000, 3_000, 3_000, 3_300), None),  # 2.4% apart
+        ((3_000, 3_000, 3_000), None),
+        ((), None),
+    ],
+)
+def test_an_annual_base_its_own_quarters_contradict_is_refused(
+    store: KernelStore, quarters: tuple[float, ...], said: str | None
+) -> None:
+    seedable(store, "ACME", 1, 2_400e6)  # FY2025 revenue 12,000m
+    dcf.new(store, "ACME", on="2026-11-20")
+    store.commit()
+    _add(store, _reported(REVENUE, "Q4", "2024-12-31", 9e9), *_year(*quarters))
+    if said is None:
+        assert dcf.seed(store, "ACME", on="2026-11-20")[0]["seg:Total company:base"] == 12_000
+        return
+    for start in (dcf.new, dcf.rebuild):
+        with pytest.raises(dcf.DcfError, match=f"is 12,000m .* but its {said}"):
+            start(store, "ACME", on="2026-11-21", preview=True)
+
+
+def test_a_negative_derived_quarter_does_not_hide_a_wrong_year(store: KernelStore) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    *nine_months, last = _year(10_000, 10_500, 11_000, -19_500)  # the year less nine months
+    _add(store, *nine_months, last | {"kind": "derived"})
+    with pytest.raises(dcf.DcfError, match="3 quarters on file add up to 31,500m"):
+        dcf.seed(store, "ACME", on="2026-11-20")
+
+
+def test_a_stale_annual_base_is_refused(store: KernelStore) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    assert dcf.seed(store, "ACME", on="2027-04-05")[0]["seg:Total company:base"] == 12_000
+    _add(store, _reported(REVENUE, "FY", "2027-12-31", 20e9))  # a year that has not ended
+    with pytest.raises(dcf.DcfError, match="revenue on file is for 2025-12-31, 461 days"):
+        dcf.seed(store, "ACME", on="2027-04-06")
+
+
+@pytest.mark.parametrize(
+    ("later", "used"),
+    [(750.0, 500.0), (12_500.0, 12_500.0), (50.0, 50.0)],  # issued shares; 25 for 1; 1 for 10
+)
+def test_a_split_after_the_year_end_takes_the_newer_share_count(
+    store: KernelStore, later: float, used: float
+) -> None:
+    seedable(store, "ACME", 1, 2_400e6)  # 500m shares for FY2025
+    _add(
+        store,
+        _count("2025-09-30", 20.0),  # before the year end: never used
+        _count("2026-09-30", later),
+        _count("2026-12-31", 9_000.0, period_type="Q4"),  # not ended yet
+    )
+    inputs, meta = dcf.seed(store, "ACME", on="2026-11-20")
+    assert inputs["diluted_shares_m"] == used
+    note = meta["source"].get("share_basis", "")
+    assert ("from 500.0m for 2025-12-31" in note) == (used != 500.0)
+    cited = facts.get(store, "ACME", [SHARES]).one(SHARES, "2026-09-30", "Q3")
+    assert cited is not None
+    assert (meta["source"]["from_facts"]["diluted_shares_m"] == cited.cite) == (used != 500.0)
+
+
+def test_a_share_count_in_another_unit_or_derived_is_no_split(store: KernelStore) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    _add(store, _count("2026-06-30", 1.0, kind="derived", period_type="Q2"))
+    assert dcf.seed(store, "ACME", on="2026-11-20")[0]["diluted_shares_m"] == 500
+    _add(store, _count("2026-09-30", 0.0005))  # stated in millions, stored as units
+    with pytest.raises(dcf.DcfError, match="too large for a stock split"):
+        dcf.seed(store, "ACME", on="2026-11-20")
+
+
+def test_a_rebuild_that_moves_the_value_past_twice_is_saved_only_when_allowed(
+    store: KernelStore,
+) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    before = dcf.new(store, "ACME", on="2026-11-20")
+    assert not isinstance(before, dict)
+    store.commit()
+    _add(store, _count("2026-09-30", 12_500.0))
+    seen = dcf.rebuild(store, "ACME", on="2026-11-21", preview=True)
+    assert isinstance(seen, dict)
+    assert "0.04x" in seen["source"]["value_check"]
+    assert "a stock split" in seen["source"]["not_refreshed"][0]
+    with pytest.raises(dcf.DcfError, match=r"0\.04x .* not saved"):
+        dcf.rebuild(store, "ACME", on="2026-11-21")
+    assert len(store.series("dcf:ACME:fcff")) == 1
+    row = dcf.rebuild(store, "ACME", on="2026-11-21", allow_jump=True)
+    assert not isinstance(row, dict)
+    assert row["value"] == pytest.approx(before["value"] / 25, rel=0.05)  # the WACC weights move
+    assert "0.04x" in json.loads(row["detail_json"])["source"]["value_check"]
+
+
+def test_a_bank_rebuild_takes_the_count_after_a_split_under_the_same_value_check(
+    store: KernelStore,
+) -> None:
+    _bank_facts(store, "USD")  # 4,900m shares for FY2025
+    _price(store, 16.0)
+    dcf.save(store, "ACME", "bank_excess_return", BANK, on="2026-11-01", source={})
+    store.commit()
+    _add(store, _count("2026-09-30", 49_000.0))
+    seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(seen, dict) and seen["inputs"]["shares"] == 49_000
+    assert "a stock split" in seen["source"]["not_refreshed"][-1]
+    with pytest.raises(dcf.DcfError, match=r"not saved\..* kernel dcf edit, then rebuild$"):
+        dcf.rebuild(store, "ACME", on="2026-11-29")
+    dcf.edit(store, "ACME", {"shares": "49000"}, on="2026-11-29")  # as the refusal says
+    row = dcf.rebuild(store, "ACME", on="2026-11-29")
+    assert (
+        not isinstance(row, dict) and json.loads(row["detail_json"])["inputs"]["shares"] == 49_000
+    )
+
+
+def test_a_bank_rebuild_from_a_stale_year_is_refused(store: KernelStore) -> None:
+    _bank_facts(store, "USD")  # FY2025
+    _price(store, 16.0)
+    dcf.save(store, "ACME", "bank_excess_return", BANK, on="2026-11-01", source={})
+    store.commit()
+    assert isinstance(dcf.rebuild(store, "ACME", on="2027-04-05", preview=True), dict)
+    with pytest.raises(dcf.DcfError, match="share count on file is for 2025-12-31, 461 days"):
+        dcf.rebuild(store, "ACME", on="2027-04-06", preview=True)
+
+
+@pytest.mark.parametrize(
+    ("held", "side", "row"),
+    [
+        (CASH, "total_debt_m", DEBT),
+        (DEBT, "cash_m", CASH),
+        ("fin:short_term_investments", "cash_m", CASH),  # investments alone are not the cash
+    ],
+)
+def test_a_missing_balance_side_is_never_zero(
+    store: KernelStore, held: str, side: str, row: str
+) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    store.ensure_metrics([{"key": held, "family": "financial", "label": held[4:]}])
+    store.commit()
+    _add(store, _reported(held, "Q3", "2026-09-30", 1e9))
+    inputs, meta = dcf.seed(store, "ACME", on="2026-11-20")
+    assert side not in inputs and side in meta["source"]["balance_missing"]
+    with pytest.raises(dcf.DcfError, match=f"at 2026-09-30 for .*{side} .*{row}"):
+        dcf.new(store, "ACME", on="2026-11-20", preview=True)
+    given = dict.fromkeys(meta["source"]["balance_missing"], "0")  # the owner says it is zero
+    seen = dcf.new(store, "ACME", given, on="2026-11-20", preview=True)
+    assert isinstance(seen, dict) and seen["inputs"][side] == 0.0
+
+
+def test_a_balance_side_reported_as_zero_is_zero(store: KernelStore) -> None:
+    seedable(store, "ACME", 1, 2_400e6)
+    _add(store, *(_reported(k, "Q3", "2026-09-30", v) for k, v in ((CASH, 1e9), (DEBT, 0.0))))
+    seen = dcf.new(store, "ACME", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict)
+    assert (seen["inputs"]["cash_m"], seen["inputs"]["total_debt_m"]) == (1_000, 0)
+    assert "total_debt_m" in seen["source"]["from_facts"]
+
+
+def test_a_rebuild_dates_the_balance_side_it_keeps(store: KernelStore) -> None:
+    seedable(store, "ACME", 1, 2_400e6)  # debt 3,000m at 2025-12-31
+    dcf.new(store, "ACME", on="2026-11-19")
+    dcf.refresh(store, "ACME", on="2026-11-19")
+    store.commit()
+    _add(store, _reported(CASH, "Q3", "2026-09-30", 2.5e9))
+    for day in ("2026-11-20", "2026-11-21"):  # the date holds through runs that kept the value
+        dcf.rebuild(store, "ACME", on=day)
+        store.commit()
+        row = dcf.latest(store, "ACME")
+        assert row is not None
+        detail = json.loads(row["detail_json"])
+        assert (detail["inputs"]["cash_m"], detail["inputs"]["total_debt_m"]) == (2_500, 3_000)
+        (note,) = detail["source"]["not_refreshed"]
+        assert note.startswith("kept total_debt_m from 2025-12-31; no balance row at 2026-09-30")
+    dcf.edit(store, "ACME", {"total_debt_m": "2900"}, on="2026-11-22")
+    store.commit()
+    seen = dcf.rebuild(store, "ACME", on="2026-11-23", preview=True)
+    assert isinstance(seen, dict)
+    assert "from 2026-11-22 (the run that set it)" in seen["source"]["not_refreshed"][0]
+    seen = dcf.rebuild(store, "ACME", {"total_debt_m": "2800"}, on="2026-11-23", preview=True)
+    assert isinstance(seen, dict) and seen["source"]["not_refreshed"] == []  # not kept: set now
+
+
+@pytest.mark.parametrize(
+    "part", ["fin:short_term_debt", "fin:long_term_debt_current_excluding_leases"]
+)
+def test_the_short_term_part_alone_is_not_the_debt(store: KernelStore, part: str) -> None:
+    seedable(store, "ACME", 1, 2_400e6)  # long-term debt 3,000m at 2025-12-31
+    dcf.new(store, "ACME", on="2026-11-19")
+    store.ensure_metrics([{"key": part, "family": "financial", "label": part[4:]}])
+    store.commit()
+    _add(store, *(_reported(k, "Q3", "2026-09-30", v) for k, v in ((CASH, 2.5e9), (part, 5e8))))
+    with pytest.raises(dcf.DcfError, match=f"at 2026-09-30 for total_debt_m .*{DEBT}"):
+        dcf.new(store, "ACME", on="2026-11-20", preview=True)
+    seen = dcf.rebuild(store, "ACME", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict) and "total_debt_m" in seen["source"]["kept"]
+    assert (seen["inputs"]["cash_m"], seen["inputs"]["total_debt_m"]) == (2_500, 3_000)
+    (note,) = seen["source"]["not_refreshed"]
+    assert note.startswith("kept total_debt_m from 2025-12-31; no balance row at 2026-09-30")
+    # Long-term debt last reported as zero: the short-term part is all of the debt.
+    _add(store, _reported(DEBT, "Q2", "2026-06-30", 0.0))
+    seen = dcf.rebuild(store, "ACME", on="2026-11-20", preview=True)
+    assert isinstance(seen, dict) and seen["source"]["not_refreshed"] == []
+    assert seen["inputs"]["total_debt_m"] == 500
+
+
 def test_the_cli_saves_the_reviewed_proposal_file(store: KernelStore, tmp_path: Path) -> None:
     cite = _fcff(store)
     got, _ = _propose(store, assumption_answer(cite))
