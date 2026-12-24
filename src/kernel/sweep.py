@@ -653,7 +653,9 @@ def definition_changes(store: KernelStore, issuer_id: int, ticker: str, root: Pa
                 "; ".join(lines) + "." + more,
                 known[accn][1] or first["end"],
             )
-    found = store.search_passages("definition OR definitions", issuer_id=issuer_id, limit=500)
+    found = store.search_passages(
+        "definition OR definitions", issuer_id=issuer_id, limit=500, decks=False
+    )
     for passage in sorted(found, key=lambda p: (str(p["doc_period_end"] or ""), int(p["id"]))):
         if passage["doc_kind"] not in FILING_KINDS or not passage["doc_period_end"]:
             continue

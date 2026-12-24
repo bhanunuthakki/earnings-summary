@@ -63,8 +63,9 @@ def fiscal_quarter(period_end: str, fye_month: int) -> tuple[int, int]:
     return eff.year + (eff.month > fye_month), quarter
 
 
-def _feed(host: str, year: int, quarter: int) -> list[str]:
-    """Transcript and prepared-remarks URLs of one quarter in a Q4 results feed."""
+def feed_links(host: str, year: int, quarter: int, title: re.Pattern[str] = TITLE) -> list[str]:
+    """One quarter's documents in a Q4 results feed whose title matches (transcripts and
+    prepared remarks when not given)."""
     loaded: object = json.loads(acquire.get(FEED_URL.format(host=host, year=year)))
     reports = (
         cast(dict[str, Any], loaded).get("GetFinancialReportListResult")
@@ -78,13 +79,13 @@ def _feed(host: str, year: int, quarter: int) -> list[str]:
             continue
         for doc in cast(list[dict[str, Any]], report.get("Documents") or []):
             path = str(doc.get("DocumentPath") or "")
-            if TITLE.search(str(doc.get("DocumentTitle") or "")) and path.startswith("http"):
+            if title.search(str(doc.get("DocumentTitle") or "")) and path.startswith("http"):
                 urls.append(path)
     return urls
 
 
-def _page(url: str, year: int, quarter: int) -> list[str]:
-    """Links on a static results page whose path names a transcript and the quarter."""
+def page_links(url: str, year: int, quarter: int, word: str = "transcript") -> list[str]:
+    """Links on a static results page whose path holds ``word`` and the quarter."""
     html = acquire.get(url).decode("utf-8", "replace")
     yy = f"{year % 100:02d}"
     token = re.compile(
@@ -94,7 +95,7 @@ def _page(url: str, year: int, quarter: int) -> list[str]:
         {
             urljoin(url, href)
             for href in _HREF.findall(html)
-            if "transcript" in unquote(href).lower() and token.search(unquote(href))
+            if word in unquote(href).lower() and token.search(unquote(href))
         }
     )
 
@@ -176,10 +177,13 @@ def find(store: KernelStore, ticker: str, period_end: str, today: dt.date) -> Fo
     remarks: tuple[int, ...] = ()
     try:
         for source, urls in (
-            ("q4_feed", _feed(profile["q4_feed"], year, quarter) if "q4_feed" in profile else []),
+            (
+                "q4_feed",
+                feed_links(profile["q4_feed"], year, quarter) if "q4_feed" in profile else [],
+            ),
             (
                 "page",
-                _page(profile["transcript_page"], year, quarter)
+                page_links(profile["transcript_page"], year, quarter)
                 if "transcript_page" in profile
                 else [],
             ),

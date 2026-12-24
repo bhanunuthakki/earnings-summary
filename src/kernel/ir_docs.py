@@ -20,6 +20,7 @@ import importlib
 import ipaddress
 import re
 import socket
+import sqlite3
 import ssl
 import urllib.error
 import urllib.parse
@@ -29,11 +30,15 @@ from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from typing import IO, Any, Protocol, cast
 
-from kernel import acquire, extract, issuers
+from requests.utils import DEFAULT_CA_BUNDLE_PATH
+
+from kernel import acquire, extract, issuers, transcripts
 from kernel.store import KernelStore
 
 SOURCE = "aggregator:google_finance_quartr"
+COMPANY_SOURCE = "ir_doc"
 PRESENTATION_KIND = "ir_presentation"
+DECK_KINDS = (PRESENTATION_KIND, f"legacy:{PRESENTATION_KIND}")
 RELEASE_KIND = "ir_press_release"
 FILING_KIND = "sec_10q"
 
@@ -60,6 +65,10 @@ _FILING_LABEL_RX = re.compile(
     r"\b(?:10-?Q|10-?K|20-?F|quarterly\s+report|annual\s+report)\b", re.IGNORECASE
 )
 _SLIDES_LABEL_RX = re.compile(r"(?:presentation|slides?|deck|investor\s+update)", re.IGNORECASE)
+_DECK_TITLES = (  # the slides, else the supplement an issuer files in their place
+    re.compile(r"^(?!.*(?:transcript|remarks|script|webcast)).*(?:presentation|slides)", re.I),
+    re.compile(r"^supplemental information", re.I),
+)
 _RELEASE_LABEL_RX = re.compile(
     r"(?:earnings\s+release|press\s+release|financial\s+results|8-?K)", re.IGNORECASE
 )
@@ -241,6 +250,14 @@ class PinnedPublicHTTPConnection(http.client.HTTPConnection):
             cast(Callable[[], None], cast(Any, self)._tunnel)()
 
 
+def trusted_context() -> ssl.SSLContext:
+    """Full certificate checks against this machine's roots and the pinned list ``requests`` uses
+    for the other downloads: Windows holds only the roots its own software has already met."""
+    context = ssl.create_default_context()
+    context.load_verify_locations(DEFAULT_CA_BUNDLE_PATH)
+    return context
+
+
 class PinnedPublicHTTPSConnection(PinnedPublicHTTPConnection):
     """HTTPS connection preserving the original hostname for certificate/SNI."""
 
@@ -260,7 +277,7 @@ class PinnedPublicHTTPSConnection(PinnedPublicHTTPConnection):
         super().__init__(
             host, port, timeout=timeout, source_address=source_address, blocksize=blocksize
         )
-        self._context = context or ssl.create_default_context()
+        self._context = context or trusted_context()
 
     def connect(self) -> None:
         super().connect()
@@ -323,7 +340,7 @@ def build_public_opener() -> urllib.request.OpenerDirector:
     return urllib.request.build_opener(
         urllib.request.ProxyHandler({}),
         _PinnedPublicHTTPHandler(),
-        _PinnedPublicHTTPSHandler(),
+        _PinnedPublicHTTPSHandler(context=trusted_context()),
         _GuardedHTTPRedirectHandler(),
     )
 
@@ -663,21 +680,120 @@ def _commit_if_own(store: KernelStore, own: bool) -> None:
         store.commit()
 
 
-def _presentations_covered(store: KernelStore, issuer_id: int, since: str) -> bool:
-    """True when at least one release since ``since`` is on file and each already has slides."""
+def _undecked(store: KernelStore, issuer_id: int, since: str) -> set[str] | None:
+    """Quarters since ``since`` with a release and no slides; ``None`` when no release is on
+    file. A carried legacy deck counts once its file is held."""
     release_periods = {
         str(d["period_end"])[:10]
         for d in store.documents(issuer_id=issuer_id, kinds=[acquire.EARNINGS_KIND, RELEASE_KIND])
         if d["period_end"] and str(d["period_end"])[:10] >= since
     }
     if not release_periods:
-        return False
+        return None
     slide_periods = {
         str(d["period_end"])[:10]
-        for d in store.documents(issuer_id=issuer_id, kinds=[PRESENTATION_KIND])
-        if d["period_end"] and str(d["period_end"])[:10] >= since
+        for d in store.documents(issuer_id=issuer_id, kinds=DECK_KINDS)
+        if d["period_end"] and _held(d)
     }
-    return release_periods <= slide_periods
+    return release_periods - slide_periods
+
+
+def _held(document: sqlite3.Row) -> bool:
+    return document["kind"] == PRESENTATION_KIND or document["bytes_status"] == "copied"
+
+
+def _presentations_covered(store: KernelStore, issuer_id: int, since: str) -> bool:
+    """True when at least one release since ``since`` is on file and each already has slides."""
+    return _undecked(store, issuer_id, since) == set()
+
+
+def _keep(
+    store: KernelStore,
+    symbol: str,
+    period_end: str,
+    kind: str,
+    source: str,
+    url: str,
+    source_page: str,
+    download: Callable[[], bytes],
+) -> Synced:
+    """Download one PDF, store it and extract its text; a failure is recorded, not raised."""
+    own = not store.in_transaction
+    try:
+        content = download()
+    except Exception as exc:
+        reason = f"fetch_failed:{type(exc).__name__}"
+        acquire.failed(store, symbol, period_end, kind, reason)
+        _commit_if_own(store, own)
+        return Synced(symbol, period_end, kind, "failed", url=url, reason=reason)
+    if not content.startswith(b"%PDF-"):
+        acquire.failed(store, symbol, period_end, kind, "not_a_pdf")
+        _commit_if_own(store, own)
+        return Synced(symbol, period_end, kind, "failed", url=url, reason="not_a_pdf")
+    got = acquire.store_bytes(
+        store,
+        ticker=symbol,
+        source=source,
+        kind=kind,
+        url=url,
+        content=content,
+        period_end=period_end,
+        source_path=source_page,
+    )
+    _commit_if_own(store, own)
+    status, reason = got.status, got.reason
+    if got.document_id is not None and not got.reused:
+        try:
+            extract.document(store, got.document_id)
+            _commit_if_own(store, own)
+        except Exception as exc:
+            if own and store.in_transaction:
+                store.rollback()
+            status, reason = "failed", f"extract_failed:{type(exc).__name__}"
+    return Synced(symbol, period_end, kind, status, got.document_id, url, reason)
+
+
+def _company_decks(
+    store: KernelStore, symbol: str, issuer_id: int, since: str, download: BytesFetcher
+) -> list[Synced]:
+    """Decks from the issuer's own Q4 results feed or results page (``issuers.json`` ``q4_feed``
+    and ``deck_page``): only the entry that names the quarter, for each quarter without one."""
+    held = issuers.profile(symbol)
+    out: list[Synced] = []
+    if not held.keys() & {"q4_feed", "deck_page"}:
+        return out
+    fye_month = store.fiscal_year_end_month(issuer_id)
+    for period_end in sorted(_undecked(store, issuer_id, since) or ()):
+        year, quarter = transcripts.fiscal_quarter(period_end, fye_month)
+        try:
+            if "deck_page" in held:
+                source_page = held["deck_page"]
+                found = transcripts.page_links(source_page, year, quarter, "presentation")
+            else:
+                source_page = f"https://{held['q4_feed']}/"
+                feed = held["q4_feed"]
+                looks = (transcripts.feed_links(feed, year, quarter, t) for t in _DECK_TITLES)
+                found = next((links for links in looks if links), list[str]())
+        except Exception as exc:  # the other route may still have it
+            out.append(Synced(symbol, period_end, PRESENTATION_KIND, "failed",
+                              reason=f"company_site:{type(exc).__name__}"))  # fmt: skip
+            continue
+        pdfs = [u for u in found if urllib.parse.urlparse(u).path.lower().endswith(".pdf")]
+        if pdfs:
+            url = pdfs[0]
+            out.append(
+                _keep(
+                    store,
+                    symbol,
+                    period_end,
+                    PRESENTATION_KIND,
+                    COMPANY_SOURCE,
+                    url,
+                    source_page,
+                    lambda u=url: download(u, 30.0),
+                )
+            )
+    return out
 
 
 def _looked_today(store: KernelStore, issuer_id: int) -> str | None:
@@ -710,7 +826,8 @@ def sync(
     fetch_rows: RowFetcher | None = None,
     fetch_bytes: BytesFetcher | None = None,
 ) -> list[Synced]:
-    """Discover and fetch ``files.quartr.com`` presentations and missing releases since ``since``.
+    """Presentations and missing releases since ``since``: decks from the issuer's own site
+    first (``_company_decks``), then ``files.quartr.com`` links that Google Finance lists.
 
     When ``optional_browser`` is True (used by ``loop.acquire_issuer``), skips launching Chromium
     once every quarter with a release since ``since`` already holds a presentation or no look is
@@ -724,14 +841,22 @@ def sync(
     page_url = earnings_url(symbol, exchange=exchange)
     if page_url is None:
         return []
+    downloader = fetch_bytes or fetch_public_bytes
     own = not store.in_transaction
     issuer_id = store.ensure_issuer(symbol)
     fye_month = store.fiscal_year_end_month(issuer_id)
     _commit_if_own(store, own)
     if optional_browser and _presentations_covered(store, issuer_id, since):
         return []
-    if optional_browser and (reason := _looked_today(store, issuer_id)):
+    reason = _looked_today(store, issuer_id) if optional_browser else None
+    if reason == NOT_LISTED:
         return [Synced(symbol, since, PRESENTATION_KIND, "skipped", reason=reason)]
+    results = _company_decks(store, symbol, issuer_id, since, downloader)
+    own_site = len(results)
+    if optional_browser and _presentations_covered(store, issuer_id, since):
+        return results
+    if reason:  # Google refused a look today; the issuer's own site did not
+        return [*results, Synced(symbol, since, PRESENTATION_KIND, "skipped", reason=reason)]
     found = discover(
         earnings_url=page_url,
         include_filings=include_filings,
@@ -751,14 +876,12 @@ def sync(
     if not found.ok:
         reason = found.failure_reason or "google_finance_error"
         if optional_browser and reason == UNAVAILABLE:
-            return [Synced(symbol, since, PRESENTATION_KIND, "skipped", reason=reason)]
+            return [*results, Synced(symbol, since, PRESENTATION_KIND, "skipped", reason=reason)]
         acquire.failed(store, symbol, since, PRESENTATION_KIND, reason)
         _commit_if_own(store, own)
-        return [Synced(symbol, since, PRESENTATION_KIND, "failed", reason=reason)]
+        return [*results, Synced(symbol, since, PRESENTATION_KIND, "failed", reason=reason)]
 
-    downloader = fetch_bytes or fetch_public_bytes
     timeout_s = max(1.0, timeout_ms / 1000.0)
-    results: list[Synced] = []
     for cand in found.candidates:
         if cand.year is None or cand.quarter is None:
             continue
@@ -782,54 +905,30 @@ def sync(
                     continue
             results.append(Synced(symbol, period_end, cand.kind, "reused", doc_id, cand.url))
             continue
-        held_kinds = {str(d["kind"]) for d in store.period_documents(issuer_id, period_end)}
+        documents = store.period_documents(issuer_id, period_end)
+        held_kinds = {str(d["kind"]) for d in documents}
         if cand.kind == RELEASE_KIND and (held_kinds & {acquire.EARNINGS_KIND, RELEASE_KIND}):
             results.append(Synced(symbol, period_end, cand.kind, "have", url=cand.url))
             continue
-        if cand.kind == PRESENTATION_KIND and PRESENTATION_KIND in held_kinds:
+        if cand.kind == PRESENTATION_KIND and any(
+            d["kind"] in DECK_KINDS and _held(d) for d in documents
+        ):
             results.append(Synced(symbol, period_end, cand.kind, "have", url=cand.url))
             continue
-        try:
-            content = downloader(cand.url, timeout_s)
-        except Exception as exc:
-            reason = f"fetch_failed:{type(exc).__name__}"
-            acquire.failed(store, symbol, period_end, cand.kind, reason)
-            _commit_if_own(store, own)
-            results.append(
-                Synced(symbol, period_end, cand.kind, "failed", url=cand.url, reason=reason)
-            )
-            continue
-        if not content.startswith(b"%PDF-"):
-            acquire.failed(store, symbol, period_end, cand.kind, "not_a_pdf")
-            _commit_if_own(store, own)
-            results.append(
-                Synced(symbol, period_end, cand.kind, "failed", url=cand.url, reason="not_a_pdf")
-            )
-            continue
-        got = acquire.store_bytes(
-            store,
-            ticker=symbol,
-            source=SOURCE,
-            kind=cand.kind,
-            url=cand.url,
-            content=content,
-            period_end=period_end,
-            source_path=cand.source_page,
-        )
-        _commit_if_own(store, own)
-        status, reason = got.status, got.reason
-        if got.document_id is not None and not got.reused:
-            try:
-                extract.document(store, got.document_id)
-                _commit_if_own(store, own)
-            except Exception as exc:
-                if own and store.in_transaction:
-                    store.rollback()
-                status, reason = "failed", f"extract_failed:{type(exc).__name__}"
         results.append(
-            Synced(symbol, period_end, cand.kind, status, got.document_id, cand.url, reason)
+            _keep(
+                store,
+                symbol,
+                period_end,
+                cand.kind,
+                SOURCE,
+                cand.url,
+                cand.source_page,
+                lambda u=cand.url: downloader(u, timeout_s),
+            )
         )
-    failed = any(item.status == "failed" for item in results)  # a failure is retried next pass
+    # a failed download is retried next pass; the issuer's site failing brings no extra look
+    failed = any(item.status == "failed" for item in results[own_site:])
     if optional_browser and not failed and not _presentations_covered(store, issuer_id, since):
         acquire.failed(store, symbol, since, PRESENTATION_KIND, NOT_LISTED)
         _commit_if_own(store, own)

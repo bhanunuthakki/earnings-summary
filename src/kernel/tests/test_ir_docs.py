@@ -5,16 +5,28 @@ from __future__ import annotations
 import datetime as dt
 import json
 import socket
+import ssl
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any, ClassVar
+from typing import Any, ClassVar, cast
 
 import pytest
 
 from kernel import __main__ as kernel_cli
 from kernel import acquire, ir_docs, transcripts
 from kernel.store import KernelStore
+
+
+@pytest.fixture(autouse=True)
+def _no_company_site(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline: the issuer's own feed lists nothing unless a test says so."""
+
+    def nothing(*_args: object) -> list[str]:
+        return []
+
+    monkeypatch.setattr(transcripts, "feed_links", nothing)
+    monkeypatch.setattr(transcripts, "page_links", nothing)
 
 
 def _minimal_pdf(text: str) -> bytes:
@@ -650,5 +662,105 @@ def test_the_loop_looks_for_missing_decks_once_a_day_and_stops_for_all_when_refu
         age("UPDATE coverage SET checked_at = ?", hours=21)
         answer[0] = None
         assert reasons("META", "AMZN") == [] and looks == ["META", "AMZN"]  # tried again next day
+    finally:
+        store.close()
+
+
+def test_downloads_check_certificates_against_the_pinned_roots_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Windows store without a site's root refused one issuer's file server."""
+    monkeypatch.setattr(
+        ssl, "create_default_context", lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    )
+    opener: Any = ir_docs.build_public_opener()
+    (used,) = [
+        cast(ssl.SSLContext, vars(h)["_context"])
+        for h in opener.handlers
+        if isinstance(h, urllib.request.HTTPSHandler)
+    ]
+    assert used.verify_mode == ssl.CERT_REQUIRED and used.check_hostname
+    assert len(used.get_ca_certs()) > 100
+
+
+def test_a_call_script_is_not_taken_for_the_deck_and_a_supplement_comes_second() -> None:
+    slides, supplement = ir_docs._DECK_TITLES  # pyright: ignore[reportPrivateUsage]
+    for title, first, second in (
+        ("Q3 Earnings Presentation", True, False),
+        ("Third Quarter Slides", True, False),
+        ("Earnings Presentation Transcript", False, False),
+        ("Presentation Prepared Remarks", False, False),
+        ("Supplemental Information", False, True),
+    ):
+        assert (bool(slides.search(title)), bool(supplement.search(title))) == (first, second)
+
+
+def test_the_issuers_own_site_supplies_the_deck_before_google_is_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    deck = "https://cdn.acme.example/Q3-26-Presentation.pdf"
+    page = "https://ir.acme.example/results.html"
+    listed: list[Exception | list[str]] = [["https://cdn.acme.example/book.xlsx", deck]]
+    asked: list[tuple[object, ...]] = []
+    google: list[str] = []
+
+    def links(*args: object) -> list[str]:
+        asked.append(args)
+        if isinstance(listed[0], Exception):
+            raise listed[0]
+        return listed[0]
+
+    def profile(ticker: str) -> dict[str, str]:
+        sites = {"ACME": {"q4_feed": "ir.acme.example"}, "BETA": {"deck_page": page}}
+        return sites.get(ticker, {}) | {"exchange": "NYSE"}
+
+    def rows(url: str, _timeout: int) -> list[ir_docs.QuarterRow]:
+        google.append(url)
+        return []
+
+    def fetch(url: str, _timeout: float) -> bytes:
+        return _minimal_pdf(url)
+
+    def sync(ticker: str) -> list[tuple[str, str, str | None]]:
+        return [
+            (item.period_end, item.status, item.reason)
+            for item in ir_docs.sync(store, ticker, since="2026-01-01", optional_browser=True,
+                                     fetch_rows=rows, fetch_bytes=fetch)
+        ]  # fmt: skip
+
+    def file(ticker: str, kind: str, url: str) -> int:
+        store.begin()
+        got = acquire.store_bytes(store, ticker=ticker, source="sec_edgar", kind=kind, url=url,
+                                  content=url.encode(), period_end="2026-09-30")  # fmt: skip
+        store.commit()
+        assert got.document_id is not None
+        return got.document_id
+
+    monkeypatch.setattr(transcripts, "feed_links", links)
+    monkeypatch.setattr(transcripts, "page_links", links)
+    monkeypatch.setattr(ir_docs.issuers, "profile", profile)
+    try:
+        for ticker in ("ACME", "BETA", "CARR"):
+            file(ticker, acquire.EARNINGS_KIND, f"https://www.sec.gov/{ticker}.htm")
+        assert sync("ACME") == [("2026-09-30", "acquired", None)] and google == []
+        assert asked[0][:3] == ("ir.acme.example", 2026, 3)  # only the quarter's own entry
+        issuer = store.issuer_id("ACME")
+        assert issuer is not None
+        (doc,) = store.documents(issuer_id=issuer, kinds=[ir_docs.PRESENTATION_KIND])
+        assert (doc["url"], doc["source"]) == (deck, ir_docs.COMPANY_SOURCE)
+        assert sync("ACME") == [] and len(asked) == 1
+
+        listed[0] = OSError("down")  # the issuer's site fails: Google is still asked
+        assert sync("BETA") == [("2026-09-30", "failed", "company_site:OSError")]
+        assert asked[-1] == (page, 2026, 3, "presentation") and len(google) == 1
+
+        carried = file("CARR", "legacy:ir_presentation", "https://ir.carr.example/old.pdf")
+        assert sync("CARR") == [] and len(google) == 1  # a deck held from before counts
+        store.begin()
+        store.conn.execute("UPDATE documents SET bytes_status = 'missing' WHERE id = ?", (carried,))
+        store.commit()
+        sync("CARR")
+        assert len(google) == 2  # its file is gone: look for the deck again
     finally:
         store.close()

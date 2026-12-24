@@ -148,7 +148,7 @@ def _proxy(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any] | 
     words = " ".join([PROXY_TERMS, *(r.kpi_name for r in rules)])
     hits = [
         p
-        for p in passages.search(store, words, ticker=ticker, limit=400, any_term=True)
+        for p in passages.search(store, words, ticker=ticker, limit=400, any_term=True, decks=False)
         if p.document_id == int(doc["id"])
     ]
     kept: list[passages.Passage] = []

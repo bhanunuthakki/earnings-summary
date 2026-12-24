@@ -29,6 +29,9 @@ One run, for every portfolio issuer:
    goes through ``artifact.save``. A refused body gets one revision with the failure
    list; a second refusal is recorded, never loosened. The same evidence is tried again a
    day later, three times in all (``store.refused``); then an ``ops:`` alert says it stopped.
+   The quarter's slide deck is read once (``deck_notes``) just before its report is written,
+   or after all reports when that report exists; its notes inform a new report and never
+   cause one.
 
 LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``. The schedule
 is ``kernel/schedule/counterread_loop.task.xml`` (every 4 hours from 01:20). Backup, doctor and the restore drill are
@@ -75,6 +78,7 @@ from kernel import (
 from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
+DECK_PROMPT_VERSION = "kernel-loop-readout@11"  # 11: 10 plus the quarter's deck notes
 PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
 SOURCE_KINDS = {
     "ir_transcript",
@@ -107,6 +111,7 @@ MAX_REWRITES = 3  # readouts of one quarter saved in a day; more is a fault, not
 REFUSED_ALERT = "ops:readout_refused"
 UNPRICED = "the print date of this past quarter is not on file, so no price or consensus is shown"
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
+PdfWriter = Callable[[str, str, Sequence[bytes]], str]  # (prompt, ticker, PDFs) -> text
 DAILY = "daily_duties"
 
 
@@ -389,7 +394,18 @@ def assembled(store: KernelStore, ticker: str, period_end: str, text: str, price
     return valuation.with_line(drivers.with_table(text, table), priced)
 
 
-def prompt(bundle: dict[str, Any]) -> str:
+DECK_RULE = (
+    "The JSON's deck_notes are what the quarter's slide deck says and neither the call nor the "
+    "release does, each checked against the slide. Use only those that change a judgment: put "
+    "guidance and targets under What management said as management's claims, and a metric or a "
+    "reporting change where it bears on the argument. Cite the note's own [p:] token, keep the "
+    "row label's words when you give a figure from a note with rows, and never list the notes "
+    "or say that a deck was read."
+)
+
+
+def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
+    shown = {**bundle, "deck_notes": list(notes)} if notes else bundle
     return (
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
@@ -400,8 +416,8 @@ def prompt(bundle: dict[str, Any]) -> str:
         "with its [t:case] cite, and in that sentence say the soft rules were not judged when "
         "its reason lists soft rules not ported (write it without a count). Put each figure and its "
         "cite in one sentence, before the full stop: a cite in the next sentence does not count. "
-        "Return only the Markdown body.\n\n"
-        f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(bundle, indent=1)}\n</evidence>"
+        f"{DECK_RULE + ' ' if notes else ''}Return only the Markdown body.\n\n"
+        f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(shown, indent=1)}\n</evidence>"
     )
 
 
@@ -504,8 +520,19 @@ class ReadoutResult:
 
 
 def write_readout(
-    store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
+    store: KernelStore,
+    ticker: str,
+    period_end: str,
+    writer: Writer,
+    *,
+    model: str | None,
+    read_deck: Callable[[str, str], None] | None = None,
 ) -> ReadoutResult:
+    """One gated readout, or the saved one when its evidence is unchanged. ``read_deck`` runs
+    only when a report is about to be written; deck notes stay outside the evidence hash, so
+    they inform a new report and never cause one."""
+    from kernel import deck_notes  # it reads ``protected`` from this module
+
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
     bundle, day = readout_evidence(store, ticker, period_end, dt.date.today())
@@ -530,8 +557,11 @@ def write_readout(
     gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}/{model}"
     if store.refused("readout", key, gate):
         return ReadoutResult(ticker, period_end, "refused_unchanged")
+    if read_deck is not None:
+        read_deck(ticker, period_end)
+    notes = deck_notes.evidence(store, issuer_id, period_end)
     owner = thesis.get(ticker)
-    asked = prompt(bundle)
+    asked = prompt(bundle, notes)
     priced = (  # code-written
         f"{valuation.HEADING}\nNot calculated: {UNPRICED}."
         if day is None
@@ -550,7 +580,7 @@ def write_readout(
             body_md=body,
             input_sha256=key,
             model=model,
-            prompt_version=PROMPT_VERSION,
+            prompt_version=DECK_PROMPT_VERSION if notes else PROMPT_VERSION,
             thesis=owner,
         )
         if result.saved:
@@ -565,7 +595,8 @@ def write_readout(
         if attempt == 0:
             first = [asdict(f) for f in result.failures][:20]
             revised = writer(
-                revision(body, result.failures, asked, bundle["passages"], store=store), ticker
+                revision(body, result.failures, asked, [*bundle["passages"], *notes], store=store),
+                ticker,
             )
             body = assembled(store, ticker, period_end, revised, priced)
     failures = [asdict(f) for f in result.failures][:20]
@@ -677,6 +708,7 @@ def run_once(
     tracker: str | None = None,
     tone_writer: Writer | None = None,
     kpi_writer: Writer | None = None,
+    deck_writer: PdfWriter | None = None,
     root: Path = thesis.DEFAULT_ROOT,
     risk_source: market.Source | None = None,
     grade_writer: Callable[[str], str] | None = None,
@@ -712,11 +744,13 @@ def run_once(
         "readouts": [],
         "prebriefs": [],
         "commitments": [],
+        "deck_notes": [],
         "seconds": {},
     }
     try:
         _pass(store, detail, since=since, writer=writer, model=model, now=now, sec=sec,
-              tone_writer=tone_writer, kpi_writer=kpi_writer, root=root, only=only)  # fmt: skip
+              tone_writer=tone_writer, kpi_writer=kpi_writer, deck_writer=deck_writer,
+              root=root, only=only)  # fmt: skip
         detail["daily"] = (
             "skipped: one-name refresh"
             if only
@@ -870,11 +904,19 @@ def _pass(
     tone_writer: Writer | None,
     root: Path,
     kpi_writer: Writer | None = None,
+    deck_writer: PdfWriter | None = None,
     only: Sequence[str] = (),
 ) -> None:
-    from kernel import call_kpis  # it reads ``protected`` from this module
+    from kernel import call_kpis, deck_notes  # they read ``protected`` from this module
 
     seconds: dict[str, float] = detail["seconds"]
+    decks = (
+        deck_notes.Reader(
+            store, deck_writer, model="purpose:deck_notes", now=now, said=detail["deck_notes"]
+        )
+        if deck_writer is not None
+        else None
+    )
     names = [t.upper() for t in only] or _missing_first(store, covered(store, root), since)
     if sec:  # network sources: prices and consensus before readouts price their section
         with store.autocommit(), _timed(seconds, "market"):
@@ -917,7 +959,14 @@ def _pass(
                 continue
             try:
                 with _timed(seconds, "readouts"):
-                    result = write_readout(store, ticker, period_end, writer, model=model)
+                    result = write_readout(
+                        store,
+                        ticker,
+                        period_end,
+                        writer,
+                        model=model,
+                        read_deck=decks.read if decks else None,
+                    )
             except Exception as error:  # one issuer's failure must not stop the rest
                 if store.in_transaction:
                     store.rollback()
@@ -935,6 +984,11 @@ def _pass(
                 detail["prebriefs"].append(
                     prebrief_step(store, ticker, writer, now().date(), model, sec)
                 )
+    if decks is not None:  # decks of quarters already reported, once every report is written
+        with _timed(seconds, "deck_notes"):
+            for ticker in names:
+                for period_end in due_periods(store, ticker, since):
+                    decks.read(ticker, period_end)
     if sec:  # ranked across the book, so after every issuer's reports are in
         store.begin()
         with _timed(seconds, "similarity"):

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -342,3 +343,40 @@ def test_feeds_cli_covered_flag_targets_portfolio_and_evaluation(
     )
     assert json.loads(capsys.readouterr().out) == {"EVAL": []}
     assert seen_tx == ["EVAL"]
+
+
+def test_the_same_links_reader_finds_a_deck_by_title_or_by_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def report(year: int, quarter: str, name: str) -> dict[str, Any]:
+        path = f"https://cdn.acme.example/{name}"
+        return {
+            "ReportYear": year,
+            "ReportSubType": quarter,
+            "Documents": [
+                {"DocumentTitle": "Investor Presentation", "DocumentPath": f"{path}-deck.pdf"},
+                {"DocumentTitle": "Transcript", "DocumentPath": f"{path}-call.pdf"},
+            ],
+        }
+
+    feed = [report(2026, "Third Quarter", "q3"), report(2026, "Second Quarter", "q2")]
+    page = "https://ir.beta.example/results.html"
+    _fake_pages(
+        monkeypatch,
+        {
+            transcripts.FEED_URL.format(host="ir.acme.example", year=2026): json.dumps(
+                {"GetFinancialReportListResult": feed}
+            ).encode(),
+            page: b'<a href="/f/2026/Q3-2026-full-presentation.pdf">Deck</a>'
+            b'<a href="/f/2026/Q1-2026-investor-presentation.pdf">Deck</a>'
+            b'<a href="/f/2026/Q3-2026-company-announcement.pdf">Release</a>',
+        },
+    )
+    deck = ["https://cdn.acme.example/q3-deck.pdf"]
+    slides = re.compile("presentation", re.IGNORECASE)
+    assert transcripts.feed_links("ir.acme.example", 2026, 3, slides) == deck
+    call = ["https://cdn.acme.example/q3-call.pdf"]
+    assert transcripts.feed_links("ir.acme.example", 2026, 3) == call
+    assert transcripts.page_links(page, 2026, 3, "presentation") == [
+        "https://ir.beta.example/f/2026/Q3-2026-full-presentation.pdf"
+    ]

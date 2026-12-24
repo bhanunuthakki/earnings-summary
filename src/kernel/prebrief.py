@@ -39,6 +39,7 @@ DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
 REFRESH_DAYS = 1  # changed evidence rewrites it only this close (legacy REFRESH_WINDOW_DAYS)
 GUIDANCE_LIMIT = 12
+DECK_SOURCE = "slide deck"
 GUIDANCE_TERMS = "guidance outlook expect expects expected forecast target"
 NO_TONE = (
     "call tone: the kernel holds fewer than two call transcripts, so the brief draws no tone change"
@@ -129,12 +130,20 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
     evidence.pop("passages")  # the full last-quarter text: only its guidance passages stay
     evidence.pop("question_passages")
     recent = {int(doc["id"]) for doc in store.period_documents(issuer_id, plan.last_period)}
-    found = passages.search(store, GUIDANCE_TERMS, ticker=plan.ticker, limit=200, any_term=True)
-    evidence["guidance_passages"] = [
-        {"cite": p.cite, "speaker": p.speaker, "kind": p.kind, "text": p.text}
-        for p in found
-        if p.document_id in recent  # the last quarter's guidance, not an older outlook
-    ][:GUIDANCE_LIMIT]
+
+    def guidance(decks: bool) -> list[dict[str, Any]]:
+        found = passages.search(
+            store, GUIDANCE_TERMS, ticker=plan.ticker, limit=200, any_term=True, decks=decks
+        )
+        return [
+            {"cite": p.cite, "speaker": p.speaker, "kind": p.kind, "text": p.text}
+            for p in found
+            if p.document_id in recent  # the last quarter's guidance, not an older outlook
+        ][:GUIDANCE_LIMIT]
+
+    slides = [p | {"source": DECK_SOURCE} for p in guidance(decks=True)]
+    slides.sort(key=lambda p: p["kind"] != "deck_note")  # checked notes before raw page text
+    evidence["guidance_passages"] = guidance(decks=False) + slides
     readouts = [
         row
         for row in store.artifacts_for(issuer_id, loop.KIND)
@@ -205,7 +214,12 @@ def call_tone(
     )[:TONE_CALLS]
     period = {int(d["id"]): str(d["period_end"])[:10] for d in calls}
     found = passages.search(
-        store, f"{GUIDANCE_TERMS} {TONE_TERMS}", ticker=ticker, limit=500, any_term=True
+        store,
+        f"{GUIDANCE_TERMS} {TONE_TERMS}",
+        ticker=ticker,
+        limit=500,
+        any_term=True,
+        decks=False,
     )
     by_call: dict[int, list[dict[str, Any]]] = {i: [] for i in period}
     for p in found:
@@ -271,6 +285,10 @@ def write(
         if k not in {"print", "consensus", "valuation", "valuation_gaps"}
     } | {
         "plan": asdict(plan),
+        # a deck is read late and on its own schedule: it informs a brief and never causes one
+        "guidance_passages": [
+            p for p in evidence["guidance_passages"] if p.get("source") != DECK_SOURCE
+        ],
         "consensus": [(c["measure"], c["value"], c["currency"]) for c in evidence["consensus"]],
     }
     key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
