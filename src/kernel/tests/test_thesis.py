@@ -95,6 +95,43 @@ def test_unreported_rule_and_recorded_verdicts(store: KernelStore) -> None:
     assert [row["status"] for row in store.thesis_checks(1, "2026-09-30")] == ["cannot_judge"]
 
 
+def test_a_verdict_is_stored_with_the_threshold_it_was_judged_against(store: KernelStore) -> None:
+    _levels(store, "fin:revenue", {"2026-09-30": 5e6})
+    child = thesis.Rule("both.1", "fin:revenue", "lt", 9.0, "millions", 1, "", soft=True)
+    rules = {
+        "level": thesis.Rule("level", "fin:revenue", "lt", 4.0, "millions", 1, ""),
+        "watch": replace(child, rule_id="watch"),
+        "rate": thesis.Rule("rate", "fin:revenue", "gt", 0.0, "percent", 1, ""),  # USD: a level
+        "both": replace(child, rule_id="both", comparator="or", op="or", children=(child,)),
+        "prose": thesis.Rule("prose", "", "", 0.0, "", 1, "", soft=True, unported="prose"),
+    }
+
+    def stored() -> dict[str, tuple[Any, ...]]:
+        columns = ("status", "value", "unit", "threshold", "comparator", "soft")
+        return {
+            str(row["line_key"]): tuple(row[c] for c in columns)
+            for row in store.thesis_checks(1, "2026-09-30")
+        }
+
+    owner = thesis.Thesis("ACME", "sha", {}, rules)
+    verdicts = thesis.check(store, "ACME", "2026-09-30", owner)
+    want = {
+        "level": ("met", 5.0, "millions", 4.0, "lt", 0),
+        "watch": ("watch", 5.0, "millions", 9.0, "lt", 1),
+        "rate": ("cannot_judge", None, "percent", 0.0, "gt", 0),
+        "both": ("watch", None, None, None, None, 1),
+        "prose": ("cannot_judge", None, None, None, None, 1),
+        "case": ("pressured", None, None, None, None, 0),
+    }
+    assert stored() == want
+    assert thesis.record(store, 1, verdicts, "sha", rules) == 0
+    # A row from before schema v8 has no threshold: the next check fills it in.
+    store.conn.execute("UPDATE thesis_checks SET unit = NULL, threshold = NULL, comparator = NULL")
+    store.commit()
+    assert thesis.record(store, 1, verdicts, "sha", rules) == 3
+    assert stored() == want
+
+
 def test_owner_expression_decides_the_formula() -> None:
     rule = thesis.Rule(
         "r", "FCF margin", "lt", 30.0, "percent", 2, "", {"operation": "ttm_fcf_margin"}
@@ -232,6 +269,9 @@ def test_a_disclosed_one_time_item_is_judged_on_both_bases(store: KernelStore) -
         "case": "broken",
         "case@ex_items": "pressured",
     }
+    row = store.latest_thesis_check(1, excluded.rule_id, "2026-09-30")
+    assert row is not None  # one rule, so one threshold on both bases
+    assert (row["unit"], row["threshold"], row["comparator"]) == ("percent", 35.0, "lt")
 
 
 def test_gate_requires_both_bases_when_both_were_judged(store: KernelStore) -> None:

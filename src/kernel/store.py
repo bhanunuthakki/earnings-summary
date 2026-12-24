@@ -23,8 +23,13 @@ from kernel.issuers import (
 FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
 # Documents dated by an event, not by the quarter they report: only their exact date counts.
 _EVENT_KINDS = ("sec_insider_filing", "sec_proxy_statement", "sec_companyfacts_snapshot")
+_COVER_SHARES = "fin:common_shares_outstanding"  # dated by the filing's cover, not by a quarter
 MAX_REFUSAL_RETRIES = 3  # drafts the gate may refuse over one input before the job stops
 REFUSAL_COOLDOWN = dt.timedelta(hours=24)  # between two of those drafts
+
+
+def _today() -> str:
+    return dt.datetime.now(dt.UTC).date().isoformat()
 
 
 def _schema_sql() -> str:
@@ -93,8 +98,9 @@ MIGRATIONS: dict[int, str] = {
     # v7: typed append-only `decisions` table; migrate and merge real historical decisions and
     # open target-weight intents out of `journal`, purging noise rows.
     7: "\n".join(_schema_statements("decisions")),
-    # v8: one artifact per evidence hash and one verdict per thesis slot. ``_migrate_v8`` does all
-    # of it: the repeated rows must go before the unique indexes can be built.
+    # v8: one artifact per evidence hash and one verdict per thesis slot, stored with its rule's
+    # threshold. ``_migrate_v8`` does all of it: the repeated rows must go before the unique
+    # indexes can be built.
     8: "",
 }
 SCHEMA_VERSION = max(MIGRATIONS)
@@ -185,7 +191,7 @@ class KernelStore:
         self.path = path
         self._columns: dict[str, tuple[str, ...]] = {}
         self._ends: dict[int, tuple[tuple[str, int], ...]] = {}  # see ``fiscal_ends``
-        self._ends_at: tuple[int, int] | None = None
+        self._ends_at: tuple[int, int, str] | None = None
 
     @property
     def blobs(self) -> Path:
@@ -464,23 +470,30 @@ class KernelStore:
             (match, issuer_id, first, last, limit),
         ).fetchall()
 
-    def quarter_ends(self, issuer_id: int) -> list[tuple[str, int]]:
-        """(period end, admitted fact count) of an issuer's single-quarter facts, newest first."""
+    def quarter_ends(self, issuer_id: int, as_of: str | None = None) -> list[tuple[str, int]]:
+        """(period end, admitted fact count) of an issuer's single-quarter facts, newest first.
+        A date after ``as_of`` (today, UTC) is guidance, not a quarter that ended. A fact the
+        owner rejected (as ``facts.owner_decisions`` reads it) and the share count on a filing's
+        cover, dated near the filing, make no quarter end."""
         return [
             (str(row[0]), int(row[1]))
             for row in self.conn.execute(
                 "SELECT substr(period_end, 1, 10) AS day, COUNT(*) FROM facts "
                 "WHERE issuer_id = ? AND +status = 'admitted' AND period_type LIKE 'Q%' "
-                "AND period_end IS NOT NULL GROUP BY day ORDER BY day DESC",
-                (issuer_id,),
+                "AND metric_key != ? AND substr(period_end, 1, 10) <= ? AND id NOT IN "
+                "(SELECT COALESCE(json_extract(CASE WHEN json_valid(payload_json) "
+                "THEN payload_json END, '$.fact_id'), 0) FROM fact_decisions "
+                "WHERE issuer_id = ? AND action = 'reject' AND retired_at IS NULL) "
+                "GROUP BY day ORDER BY day DESC",
+                (issuer_id, _COVER_SHARES, as_of or _today(), issuer_id),
             )
         ]
 
     def fiscal_ends(self, issuer_id: int) -> tuple[tuple[str, int], ...]:
-        """``quarter_ends``, kept until this or another connection changes the file: every
-        fact read asks for it."""
+        """``quarter_ends``, kept until this or another connection changes the file or the day
+        turns: every fact read asks for it."""
         others = int(self.conn.execute("PRAGMA data_version").fetchone()[0])
-        if self._ends_at != (now := (self.conn.total_changes, others)):
+        if self._ends_at != (now := (self.conn.total_changes, others, _today())):
             self._ends_at = now
             self._ends.clear()
         if issuer_id not in self._ends:
@@ -1093,7 +1106,10 @@ class KernelStore:
     def thesis_periods(self, issuer_id: int) -> list[str]:
         """Quarters with a judged verdict, newest first. A quarter where every rule is
         ``cannot_judge`` (not reported yet, or no figure stored) is absent evidence: it must
-        not replace the last judged quarter in the reader."""
+        not replace the last judged quarter in the reader. Judged dates that name one fiscal
+        quarter end are listed once: the date most facts use, else the one with most verdicts."""
+        from kernel import facts  # builds on store
+
         ends = [
             str(row[0])
             for row in self.conn.execute(
@@ -1102,10 +1118,14 @@ class KernelStore:
                 (issuer_id,),
             )
         ]
-        return [
-            end
+        counts = {
+            end: sum(row["status"] != "cannot_judge" for row in self.thesis_checks(issuer_id, end))
             for end in ends
-            if any(row["status"] != "cannot_judge" for row in self.thesis_checks(issuer_id, end))
+        }
+        stored = self.fiscal_ends(issuer_id)
+        return [
+            max(near, key=lambda end: (facts.canonical_end(stored, end) == end, counts[end], end))
+            for near in reversed(facts.quarters(end for end in ends if counts[end]))
         ]
 
     def alert_exists(self, issuer_id: int, kind: str, key: str, *, open_only: bool = False) -> bool:
@@ -1757,10 +1777,76 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
 # --- Schema v8 migration: one artifact per evidence hash, one verdict per thesis slot ---------
 
 
+_V8_CHECK_COLUMNS = {
+    "unit": "TEXT",
+    "threshold": "REAL",
+    "comparator": "TEXT",
+    "soft": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
+def _v8_judged(rows: Iterable[sqlite3.Row]) -> set[tuple[str, str]]:
+    """The judged rules among ``rows``, each with its verdict: what a case line rolls up."""
+    return {
+        (str(row["line_key"]), str(row["status"]))
+        for row in rows
+        if row["status"] != "cannot_judge" and not str(row["line_key"]).startswith("case")
+    }
+
+
+def _v8_merge_siblings(conn: sqlite3.Connection) -> bool:
+    """Put the verdicts stored at two dates of one fiscal quarter end (2026-09-27 and 2026-09-30)
+    at one of them, one row per rule: the date most facts use, else the one with most verdicts,
+    else the latest. A judged verdict stays before ``cannot_judge``, then the row at that date,
+    then the newest. A case line stays only when the judged rules that stay are the ones it
+    rolled up: no case is a gap, a wrong one is a false verdict. Returns whether rows changed."""
+    from kernel import facts  # builds on store
+
+    store = KernelStore(conn, Path())  # for its reads
+    checks: dict[int, dict[str, list[sqlite3.Row]]] = {}
+    for row in conn.execute("SELECT * FROM thesis_checks WHERE period_end IS NOT NULL"):
+        dates = checks.setdefault(int(row["issuer_id"]), {})
+        dates.setdefault(str(row["period_end"]), []).append(row)
+    drop: list[tuple[int]] = []
+    move: list[tuple[str, int]] = []
+    for issuer_id, dates in checks.items():
+        stored = store.fiscal_ends(issuer_id)
+        judged = {end: _v8_judged(rows) for end, rows in dates.items()}
+        for near in facts.quarters(dates):
+            if len(near) == 1:
+                continue
+            kept = max(
+                near,
+                key=lambda end: (facts.canonical_end(stored, end) == end, len(judged[end]), end),
+            )
+            ranked = sorted(
+                (row for end in near for row in dates[end]),
+                key=lambda row: (
+                    row["status"] != "cannot_judge",
+                    row["period_end"] == kept,
+                    row["id"],
+                ),
+            )
+            rules = _v8_judged({str(row["line_key"]): row for row in ranked}.values())
+            stays = {  # the last, best row of each line
+                str(row["line_key"]): row
+                for row in ranked
+                if not str(row["line_key"]).startswith("case")
+                or judged[str(row["period_end"])] == rules
+            }
+            ids = {int(row["id"]) for row in stays.values()}
+            drop += [(int(row["id"]),) for row in ranked if row["id"] not in ids]
+            move += [(kept, int(r["id"])) for r in stays.values() if r["period_end"] != kept]
+    conn.executemany("DELETE FROM thesis_checks WHERE id = ?", drop)
+    conn.executemany("UPDATE thesis_checks SET period_end = ? WHERE id = ?", move)
+    return bool(drop or move)
+
+
 def _migrate_v8(conn: sqlite3.Connection) -> None:
-    """Drop repeated ``artifacts`` and ``thesis_checks`` rows (the newest stays), build the two
-    unique indexes, and drop option contracts stored as issuers that nothing refers to. A row
-    with no issuer or no quarter has no slot, so it is never a repeat. Safe to run twice."""
+    """Drop repeated ``artifacts`` and ``thesis_checks`` rows (one per slot stays), give
+    ``thesis_checks`` the rule's unit, threshold, comparator and softness, build the two unique
+    indexes, and drop option contracts stored as issuers that nothing refers to. A row with no
+    issuer or no quarter has no slot, so it is never a repeat. Safe to run twice."""
     kept_as = {
         int(row["id"]): int(row["keep"])
         for row in conn.execute(
@@ -1803,6 +1889,12 @@ def _migrate_v8(conn: sqlite3.Connection) -> None:
         "(SELECT MAX(id) FROM thesis_checks WHERE period_end IS NOT NULL "
         "GROUP BY issuer_id, period_end, line_key)"
     )
+    while _v8_merge_siblings(conn):
+        pass  # the date that stays can itself be near the next one
+    have = {str(row["name"]) for row in conn.execute("PRAGMA table_info(thesis_checks)")}
+    for name, kind in _V8_CHECK_COLUMNS.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE thesis_checks ADD COLUMN {name} {kind}")
     conn.execute(
         "CREATE UNIQUE INDEX IF NOT EXISTS thesis_checks_unique_slot "
         "ON thesis_checks (issuer_id, period_end, line_key)"

@@ -617,6 +617,10 @@ def _version_seven(path: Path) -> None:
     conn.executescript(
         "DROP INDEX artifacts_unique_input;"
         "DROP INDEX thesis_checks_unique_slot;"
+        "ALTER TABLE thesis_checks DROP COLUMN unit;"
+        "ALTER TABLE thesis_checks DROP COLUMN threshold;"
+        "ALTER TABLE thesis_checks DROP COLUMN comparator;"
+        "ALTER TABLE thesis_checks DROP COLUMN soft;"
         "PRAGMA user_version = 7;"
     )
     conn.close()
@@ -698,3 +702,106 @@ def test_v8_drops_repeated_rows_and_orphan_options(tmp_path: Path) -> None:
     kernel_store._migrate_v8(store.conn)  # pyright: ignore[reportPrivateUsage]
     assert store.counts() == before  # safe to run twice
     store.close()
+
+
+def _check_columns(store: KernelStore) -> list[tuple[Any, ...]]:
+    return [tuple(row)[1:] for row in store.conn.execute("PRAGMA table_info(thesis_checks)")]
+
+
+def test_v8_keeps_one_verdict_where_a_quarter_has_two_dates(tmp_path: Path) -> None:
+    """A 52/53-week filer judged at its own quarter end and, unjudged, at the calendar's."""
+    db = tmp_path / "v7.db"
+    _version_seven(db)
+    conn = sqlite3.connect(db)
+    names = ("QCOM", "TMO", "NTDOY", "MIXED", "FACTS", "CHAIN", "NOCASE", "AGREE")
+    _put(conn, "issuers", [{"id": n, "ticker": t} for n, t in enumerate(names, start=1)])
+    _put(conn, "metrics", [{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    fact = {"document_id": None, "issuer_id": 3}
+    _put(conn, "facts", [_revenue(1, Q3, 1.0, **fact), _revenue(2, "2026-09-26", 1.0, **fact)])
+    _put(conn, "facts", [_revenue(3, "2026-09-26", 2.0, **fact)])  # most facts: 09-26
+    _put(conn, "facts", [_revenue(4, Q3, 1.0, **fact | {"issuer_id": 5})])
+    for n in (4, 7, 8):
+        _put(conn, "facts", [_revenue(n + 1, "2026-09-27", 1.0, **fact | {"issuer_id": n})])
+    rows = [
+        # QCOM: the unjudged sibling is newer, and carries a false case line of old
+        (1, 1, "2026-09-27", "a", "met"),
+        (2, 1, "2026-09-27", "b", "cannot_judge"),
+        (3, 1, "2026-09-27", "case", "pressured"),
+        (4, 1, Q3, "a", "cannot_judge"),
+        (5, 1, Q3, "b", "cannot_judge"),
+        (6, 1, Q3, "case", "intact"),
+        (7, 1, "2026-06-28", "a", "cannot_judge"),  # another quarter
+        (8, 1, "2026-10-08", "a", "cannot_judge"),  # eleven days on: another date altogether
+        # TMO: the unjudged sibling is older
+        (9, 2, Q3, "a", "cannot_judge"),
+        (10, 2, "2026-09-26", "a", "broken"),
+        # NTDOY: the same status twice: the date most facts use, not the newest row
+        (11, 3, "2026-09-26", "a", "cannot_judge"),
+        (12, 3, Q3, "a", "cannot_judge"),
+        (13, 3, "2026-06-27", "a", "met"),
+        (14, 3, Q2, "a", "met"),  # no facts near: the latest date
+        # MIXED: rules judged at different dates, so neither case line rolled up both
+        (15, 4, "2026-09-27", "a", "met"),
+        (16, 4, "2026-09-27", "b", "cannot_judge"),
+        (17, 4, Q3, "a", "cannot_judge"),
+        (18, 4, Q3, "b", "broken"),
+        (25, 4, "2026-09-27", "case", "intact"),
+        (26, 4, Q3, "case", "broken"),
+        # FACTS: judged at one date, the facts at the other, whose old case line is false
+        (19, 5, "2026-09-27", "a", "met"),
+        (20, 5, Q3, "a", "cannot_judge"),
+        (21, 5, Q3, "case", "intact"),
+        # CHAIN: the date that stays from the first two is near the third
+        (22, 6, "2026-09-22", "a", "cannot_judge"),
+        (23, 6, Q3, "a", "met"),
+        (24, 6, "2026-10-08", "b", "broken"),
+        # NOCASE: the only case line rolled up a verdict that goes
+        (27, 7, "2026-09-27", "a", "met"),
+        (28, 7, Q3, "a", "broken"),
+        (29, 7, Q3, "case", "broken"),
+        # AGREE: the same verdicts at both dates, so the one case line holds at either
+        (30, 8, "2026-09-27", "a", "broken"),
+        (31, 8, Q3, "a", "broken"),
+        (32, 8, Q3, "case", "broken"),
+    ]
+    _put(
+        conn,
+        "thesis_checks",
+        [
+            {"id": ident, "issuer_id": issuer, "checked_at": "t"}
+            | {"period_end": end, "line_key": line, "status": status}
+            for ident, issuer, end, line, status in rows
+        ],
+    )
+    conn.commit()
+    conn.close()
+
+    assert kernel_store.migrate(db) == [8]
+    store = KernelStore.open(db)
+
+    def kept() -> list[tuple[Any, ...]]:
+        return [tuple(r) for r in store.conn.execute("SELECT * FROM thesis_checks ORDER BY id")]
+
+    first = kept()
+    ids = [1, 2, 3, 7, 8, 10, 11, 14, 15, 18, 19, 23, 24, 27, 30, 32]
+    assert [row[0] for row in first] == ids
+    assert {row[-4:] for row in first} == {(None, None, None, 0)}
+    fresh = KernelStore.create(tmp_path / "fresh.db")
+    assert _check_columns(store) == _check_columns(fresh)
+    for kernel in (store, fresh):
+        kernel_store._migrate_v8(kernel.conn)  # pyright: ignore[reportPrivateUsage]
+        assert _check_columns(kernel) == _check_columns(fresh)
+    assert kept() == first
+    for issuer, end, want in (
+        (1, "2026-09-27", {"a": "met", "b": "cannot_judge", "case": "pressured"}),
+        (4, "2026-09-27", {"a": "met", "b": "broken"}),
+        (5, Q3, {"a": "met"}),
+        (6, "2026-10-08", {"a": "met", "b": "broken"}),
+        (7, "2026-09-27", {"a": "met"}),
+        (8, "2026-09-27", {"a": "broken", "case": "broken"}),
+    ):
+        assert store.thesis_periods(issuer) == [end]
+        shown = store.thesis_checks(issuer, end)
+        assert {str(row["line_key"]): str(row["status"]) for row in shown} == want
+    store.close()
+    fresh.close()
