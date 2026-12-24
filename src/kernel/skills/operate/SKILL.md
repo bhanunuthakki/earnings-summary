@@ -92,6 +92,16 @@ through the kernel gate, and you report what it wrote.
   replaces it.
 - Report: per name, `status`, and the book's largest factor loadings as written.
 
+## Slide-deck notes
+
+`python -m kernel feeds deck-notes --db <db> --ticker <T> --since <YYYY-MM-DD> [--limit <N>]`
+
+- Preconditions: LLM rules; the quarter has a deck, a release and a call transcript on file. The
+  loop does this itself; run it only to read a named deck now.
+- Writes: `deck_note` passages on the deck, each an exact quote or chart rows that two reads
+  agree on. A deck already read is not read again, and no saved report changes.
+- Report: per deck, `status` with its reason, and how many notes were admitted and dropped.
+
 ## Restore carried source bytes
 
 `python -m kernel feeds bytes --db <db> [--ticker <T>] [--limit <N>]`

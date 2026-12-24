@@ -62,7 +62,9 @@ def search(
     ticker: str | None = None,
     limit: int = 20,
     any_term: bool = False,
+    decks: bool | None = None,
 ) -> list[Passage]:
+    """Search passages. ``decks`` keeps only slide-deck passages, or none of them."""
     expression = match_expression(query, any_term=any_term)
     if expression is None:
         return []
@@ -70,7 +72,8 @@ def search(
     if ticker and issuer_id is None:
         return []
     return [
-        _passage(row) for row in store.search_passages(expression, issuer_id=issuer_id, limit=limit)
+        _passage(row)
+        for row in store.search_passages(expression, issuer_id=issuer_id, limit=limit, decks=decks)
     ]
 
 

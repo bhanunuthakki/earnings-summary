@@ -157,6 +157,44 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     assert write("2027-02-03").status == "printed"
 
 
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_slide_deck_informs_a_brief_but_never_causes_one(
+    store: KernelStore, passes: bool
+) -> None:
+    prompts: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        prompts.append(prompt)
+        cite = " [f:1]" if passes else ""
+        return f"## What this quarter must show\n\nRevenue was $1.2 billion last quarter{cite}."
+
+    def write(day: str) -> prebrief.BriefResult:
+        as_of = dt.date.fromisoformat(day)
+        return prebrief.write(store, "ACME", writer, as_of=as_of, model="fake")
+
+    def deck(first: int, text: str) -> None:
+        store.begin()
+        if first == 10:
+            store.insert_rows("documents", [
+                {"id": 9, "issuer_id": 1, "kind": "ir_presentation", "sha256": "c" * 64,
+                 "url": "https://example.com/deck.pdf", "period_end": "2026-09-30"},
+            ])  # fmt: skip
+        store.insert_rows("passages", [
+            {"id": first, "document_id": 9, "kind": "deck_note", "text": text,
+             "locator_json": '{"page": 3, "current": true}'},
+        ])  # fmt: skip
+        store.index_passages(9, after=first - 1)
+        store.commit()
+
+    deck(10, 'Slide deck: Targets\n"We target a 25% margin by 2028."')
+    assert write("2027-01-27").status == ("saved" if passes else "refused")
+    assert "25% margin by 2028" in prompts[0] and prebrief.DECK_SOURCE in prompts[0]
+    spent = len(prompts)
+    deck(11, 'Slide deck: Outlook\n"We expect a 30% margin by 2030."')
+    assert write("2027-01-28").status == ("reused" if passes else "refused_unchanged")
+    assert len(prompts) == spent
+
+
 def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore) -> None:
     prompts: list[str] = []
 

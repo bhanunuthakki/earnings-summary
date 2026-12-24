@@ -254,11 +254,16 @@ def _label_states(figure: Figure, cells: Sequence[Mapping[str, Any]]) -> bool:
     return any(_matches(figure, v) or _matches(figure, v * scale) for v, scale in amounts)
 
 
+_PERCENT_UNITS = {"percent", "percentage_points", "bps"}
+
+
 def _table_support(figure: Figure, cells: Sequence[Mapping[str, Any]], sentence: str) -> str | None:
     """``None`` when one table row holds the number (or the sentence names its row)."""
     rows: dict[str, str] = {}
     for cell in cells:
         value = abs(float(cell["value"]))
+        if "unit" in cell and figure.percent_like != (cell["unit"] in _PERCENT_UNITS):
+            continue  # a deck note's row states its unit: a count of 120 is not 120%
         if any(_matches(figure, c) for c in (value, value * float(cell.get("scale") or 1.0))):
             label = str(cell["label"])
             rows[f"{cell.get('section', '')} > {label}"] = label
@@ -335,7 +340,7 @@ def check(
     tables = {
         i: cast(list[dict[str, Any]], json.loads(row["cells_json"]))
         for i, row in passage_rows.items()
-        if row["kind"] == "table" and row["cells_json"]
+        if row["kind"] in {"table", "deck_note"} and row["cells_json"]
     }
     failures: list[GateFailure] = []
     for fact_id in fact_ids:

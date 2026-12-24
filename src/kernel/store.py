@@ -410,16 +410,23 @@ class KernelStore:
         ).fetchall()
 
     def search_passages(
-        self, match: str, *, issuer_id: int | None = None, limit: int = 20
+        self,
+        match: str,
+        *,
+        issuer_id: int | None = None,
+        limit: int = 20,
+        decks: bool | None = None,
     ) -> list[sqlite3.Row]:
-        """FTS5 search. ``match`` must already be a safe FTS5 expression."""
+        """FTS5 search. ``match`` must already be a safe FTS5 expression. ``decks`` keeps only
+        slide-deck passages, or none of them."""
         return self.conn.execute(
             "SELECT passage.*, doc.issuer_id, doc.kind AS doc_kind, doc.period_end AS doc_period_end "
             "FROM passages_fts JOIN passages AS passage ON passage.id = passages_fts.rowid "
             "JOIN documents AS doc ON doc.id = passage.document_id "
             f"WHERE passages_fts MATCH ? AND (? IS NULL OR doc.issuer_id = ?) AND {CURRENT} "
+            "AND (? IS NULL OR (doc.kind IN ('ir_presentation', 'legacy:ir_presentation')) = ?) "
             "ORDER BY passages_fts.rank LIMIT ?",
-            (match, issuer_id, issuer_id, limit),
+            (match, issuer_id, issuer_id, decks, decks, limit),
         ).fetchall()
 
     def search_issuer_passages(
