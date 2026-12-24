@@ -146,13 +146,13 @@ def _cite(row: sqlite3.Row) -> str:
 
 
 def aligned_end(ends: Sequence[str], as_of: dt.date) -> str | None:
-    """The fiscal year ending nearest 31 December of next year (VEEV's January year
-    lines up with META's December year), within six months."""
-    target = dt.date(as_of.year + 1, 12, 31)
+    """The fiscal year ending nearest 365 days after ``as_of``, within 198 days: half the
+    longest gap ``market.fiscal_year_ends`` leaves between two years, so one always fits."""
+    target = as_of + dt.timedelta(days=365)
     scored = sorted(ends, key=lambda end: abs((dt.date.fromisoformat(end) - target).days))
     return (
         scored[0]
-        if scored and abs((dt.date.fromisoformat(scored[0]) - target).days) <= 183
+        if scored and abs((dt.date.fromisoformat(scored[0]) - target).days) <= 198
         else None
     )
 
