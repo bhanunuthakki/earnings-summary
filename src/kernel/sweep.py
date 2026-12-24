@@ -59,9 +59,11 @@ a prompt to read the source, not a trade signal; ``DEFINITIONS`` says so beside 
 Each alert body starts with a stable sentence, cites its evidence (``[f:]``, ``[d:]`` or
 ``[p:]``) and ends with ``[q:<period end>]``, the quarter it belongs to. A finding already
 stored is not added again, and a dismissed one stays dismissed. ``hygiene`` ends each pass: it
-closes cut kinds, rows from before the mark, alerts past ``EXPIRE_DAYS`` and those a newer
-quarter's alert of the same kind replaces. Views read alerts through ``grouped``: ranked by
-``rank``, five per name and quarter before a "more" fold.
+closes cut kinds, rows from before the mark, item alerts today's rules would not raise, alerts
+past ``EXPIRE_DAYS`` and those a newer quarter's alert of the same kind replaces. A
+``definition_changed`` alert is the only record of a restated or redefined measure, so it stays
+open until the owner dismisses it. Views read alerts through ``grouped``: ranked by ``rank``,
+five per name and quarter before a "more" fold.
 """
 
 from __future__ import annotations
@@ -99,6 +101,7 @@ MIN_SHINGLES = 300  # short items (Other information) change wholesale every yea
 NUMBERS_ITEMS = {"8", "15", "16", "18", "19"}  # statements and exhibits: facts cover them
 PARSED_SHARE = 0.8  # fewer items than this share of the other filing's is a parse gap
 SHORT_ITEM = extract.MIN_SECTION  # characters: under this an item is a short statement
+CUT_SHARE = 0.5  # an item cut short keeps at most this share of its earlier length
 QUOTE_CHARS = 280
 TOPIC_CALLS = 2  # calls in a row that named the KPI before the silent one
 GUIDED_MIN, SILENT_MIN, WAVE_OTHERS = 4, 2, 3
@@ -121,6 +124,7 @@ SECTIONS = {  # (form layout, part, item) -> section; an annual report with no I
     ("10-Q", "I", "2"): "MD&A",
 }
 HIDDEN = {"disclosure:analyst_roster_change", "disclosure:metric_relabeled"}  # cut kinds
+ITEM_KINDS = {"disclosure:item_added", "disclosure:item_removed"}  # rechecked by ``hygiene``
 REWRITTEN = {  # kinds whose stored rows before the [q:] rewrite are superseded by the new text
     "disclosure:metric_discontinued",
     "disclosure:item_added",
@@ -242,6 +246,9 @@ _NOT_PERSON = re.compile(
     r"(?i)transcript|operator|analyst|unidentified|participant|corporate|company|moderator"
 )
 _MARK = re.compile(r"\s*\[q:(\d{4}-\d{2}-\d{2})\]\s*$")
+_CITED = re.compile(r"\[p:(\d+)\]")
+_ITEM_KEY = re.compile(r"Part \S+ Item \w+")
+_CUT_SHORT, _PRIOR_SAID = "is cut to a short statement in", "The prior annual report said:"
 _MEASURE = r"([A-Za-z][\w&'/ -]{2,60}?)"
 _REDEFINED = re.compile(
     rf"(?i)\bdefinitions? of {_MEASURE},? (?:has|have|was|were|is|are) (?:been )?"
@@ -567,17 +574,24 @@ def restated(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def filings(payload: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
-    """Periodic filings in a companyfacts payload: accession -> (filed, latest period end)."""
-    out: dict[str, tuple[str, str]] = {}
+    """Periodic filings in a companyfacts payload: accession -> (filed, latest period end). The
+    cover's share count and some balances are dated between the period end and the filing, so a
+    flow gives the period first, then a balance, and a cover fact only when the filing has no
+    other; a date after the filing never does."""
+    out: dict[str, tuple[str, int, str]] = {}  # filed, rank of the fact (2 is a flow), end
     periodic = ANNUAL_FORMS | QUARTERLY_FORMS
-    for concepts in cast(dict[str, dict[str, Any]], payload.get("facts") or {}).values():
-        for concept in concepts.values():
+    counts = {tag for tag, line in ladder_lines().items() if line == "common_shares_outstanding"}
+    for taxonomy, concepts in cast(dict[str, dict[str, Any]], payload.get("facts") or {}).items():
+        for tag, concept in concepts.items():
+            inside = taxonomy != "dei" and f"{taxonomy}:{tag}" not in counts
             for entries in cast(dict[str, list[dict[str, Any]]], concept.get("units", {})).values():
                 for e in entries:
                     if e.get("form") in periodic and e.get("filed") and e.get("accn"):
-                        held = out.get(str(e["accn"]), (str(e["filed"]), ""))
-                        out[str(e["accn"])] = (held[0], max(held[1], str(e["end"])[:10]))
-    return out
+                        held = out.setdefault(str(e["accn"]), (str(e["filed"]), 0, ""))
+                        rank, end = inside + bool(e.get("start")), str(e["end"])[:10]
+                        if end <= held[0]:
+                            out[str(e["accn"])] = max(held, (held[0], rank, end))
+    return {accn: (filed, end) for accn, (filed, _, end) in out.items()}
 
 
 def measure_words(text: str) -> set[str]:
@@ -740,6 +754,21 @@ def no_content(key: str, item: Item) -> bool:
     return to_proxy and (key in PROXY_ITEMS or len(text) < 2 * SHORT_ITEM)
 
 
+def left_empty(key: str, now: Item | None, before: Item | None) -> bool:
+    """The form, not the company, empties the item in either filing. The parser keeps no text
+    for a bare "Item 6. [Reserved]" heading."""
+    if now is None and before is not None and key in RESERVED_ITEMS:
+        return True
+    return any(item is not None and no_content(key, item) for item in (now, before))
+
+
+def cut_short(now: Item | None, before: Item) -> bool:
+    """A substantive item that lost most of its text, or all of it (``None``). An item already
+    short a year earlier was not cut."""
+    kept = len(now.text) if now is not None else 0
+    return len(before.text) >= SHORT_ITEM and kept <= CUT_SHARE * len(before.text)
+
+
 def consequential(sentence: str) -> bool:
     """Prose (not a flattened table) with a figure, a risk or outlook word, or a named
     product or regulator."""
@@ -806,31 +835,25 @@ def items(
             )
         )
     for key, before in prior.items():
-        number = key.rsplit(" ", 1)[-1]
-        if boilerplate(before.text) or number in NUMBERS_ITEMS or no_content(key, before):
+        number, now = key.rsplit(" ", 1)[-1], current.get(key)
+        if boilerplate(before.text) or number in NUMBERS_ITEMS or left_empty(key, now, before):
             continue
         said = sentences(before.parts)[:2] or [(before.text, before.first)]
-        now = current.get(key)
-        # the parser keeps no text for a bare "Item 6. [Reserved]" heading
-        if no_content(key, now) if now is not None else key in RESERVED_ITEMS:
-            continue
         if now is not None and len(now.text) >= SHORT_ITEM and not boilerplate(now.text):
             continue
         title = before.title.lower()
+        present = now is not None or bool(title and title in listed.lower())
+        if present and not cut_short(now, before):
+            continue
+        line = f"{name(key, before)} {_CUT_SHORT} the annual report for {end}."
         if now is not None:
-            line = (
-                f"{name(key, before)} is cut to a short statement in the annual report for {end}."
-            )
             detail = f'It now reads: "{quote(now.text)}" [p:{now.first}]. '
-        elif title and title in listed.lower():
-            line = (
-                f"{name(key, before)} is cut to a short statement in the annual report for {end}."
-            )
+        elif present:
             detail = "Its contents still list it, but its text is under 300 characters. "
         else:
             line = f"{name(key, before)} is no longer in the annual report for {end}."
             detail = ""
-        out.append(("item_removed", line, f"{detail}The prior annual report said: {_quoted(said)}"))
+        out.append(("item_removed", line, f"{detail}{_PRIOR_SAID} {_quoted(said)}"))
     for key, item in current.items():
         if key not in prior or key in owned or key.rsplit(" ", 1)[-1] in NUMBERS_ITEMS:
             continue
@@ -1748,14 +1771,46 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
     return done
 
 
+def _cited_item(
+    store: KernelStore, key: str, text: str, read: dict[int, dict[str, Item]]
+) -> Item | None:
+    """The whole item ``key`` of the filing that ``text`` cites: the cited passage itself can
+    be only its first words. ``read`` holds the filings this pass has loaded."""
+    cited = store.passages(ids=[int(n) for n in _CITED.findall(text)])
+    if not cited:
+        return None
+    doc = int(cited[0]["document_id"])
+    if doc not in read:
+        read[doc] = _items(store, doc)
+    return read[doc].get(key)
+
+
+def stale_item(store: KernelStore, row: sqlite3.Row, read: dict[int, dict[str, Item]]) -> bool:
+    """A stored item alert that ``items`` no longer raises: an item the form leaves empty
+    (``left_empty``), or a "cut" of one already short or not much shorter now. An alert whose
+    filings no longer hold the item stays."""
+    found = _ITEM_KEY.match(str(row["body"]))
+    if str(row["kind"]) not in ITEM_KINDS or found is None:
+        return False
+    key = found.group()
+    head, _, said = str(row["body"]).partition(_PRIOR_SAID)
+    now, before = _cited_item(store, key, head, read), _cited_item(store, key, said, read)
+    if left_empty(key, now, before):
+        return True
+    return before is not None and _CUT_SHORT in head and not cut_short(now, before)
+
+
 def hygiene(store: KernelStore) -> int:
     """Close the open alerts, over every name, that no view needs: a cut kind, a row from before
-    the ``[q:]`` rewrite, one past ``EXPIRE_DAYS``, and one whose kind has an open alert on the
-    same name for a later quarter. Nothing is deleted. An ``ops:`` note only ages out: each
-    stands for its own quarter's readout, and a saved readout closes it."""
+    the ``[q:]`` rewrite, a ``stale_item``, one past ``EXPIRE_DAYS``, and one whose kind has an
+    open alert on the same name for a later quarter. Nothing is deleted. ``definition_changed``
+    is never closed here: it is the only record of the break, and a closed alert is not raised
+    again. An ``ops:`` note only ages out: each stands for its own quarter's readout, and a
+    saved readout closes it."""
     rows = store.alerts(limit=-1)  # SQLite reads a negative limit as none
     cutoff = (dt.datetime.now(dt.UTC).date() - dt.timedelta(days=EXPIRE_DAYS)).isoformat()
-    kept = {int(r["id"]) for r in shown(rows)}
+    read: dict[int, dict[str, Item]] = {}
+    kept = {int(r["id"]) for r in shown(rows) if not stale_item(store, r, read)}
     newest: dict[tuple[int | None, str], str] = {}
     for row in rows:
         if int(row["id"]) in kept:
@@ -1763,6 +1818,8 @@ def hygiene(store: KernelStore) -> int:
             newest[slot] = max(newest.get(slot, ""), bucket(period(row)))
 
     def done_with(row: sqlite3.Row) -> bool:
+        if str(row["kind"]) == "disclosure:definition_changed":
+            return False
         if str(row["created_at"])[:10] < cutoff:
             return True
         if int(row["id"]) not in kept:

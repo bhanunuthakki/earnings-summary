@@ -152,13 +152,14 @@ RISK = "Our sales may decline if the FTC restricts app store fees in 2026. "
 def test_items_name_the_item_quote_it_and_skip_boilerplate() -> None:
     base = " ".join(f"w{i}" for i in range(400)) + ". "
     novel = " ".join(f"n{i}" for i in range(300)) + ". "
+    more = "The matter covers several years of sales in many of our markets. " * 5
     prior = {
         "Part I Item 1": _item("Business", (base + "We sell widgets to retailers.", 1)),
         "Part II Item 9B": _item(
             "Other Information",
             (
                 "Disclosure pursuant to Section 219 of the Iran Threat Reduction Act follows. "
-                "A limited number of bookings were made at sanctioned properties.",
+                "A limited number of bookings were made at sanctioned properties. " + more,
                 2,
             ),
         ),
@@ -168,7 +169,10 @@ def test_items_name_the_item_quote_it_and_skip_boilerplate() -> None:
         "Part I Item 4": _item("Mine Safety Disclosures", ("None.", 4)),
         "Part I Item 3": _item(
             "Legal Proceedings",
-            ("We face an antitrust investigation by the EU Commission into our pricing.", 5),
+            (
+                "We face an antitrust investigation by the EU Commission into our pricing. " + more,
+                5,
+            ),
         ),
     }
     current = {
@@ -259,6 +263,35 @@ def test_reserved_and_proxy_items_are_not_removals() -> None:
     # and neither the marker nor the proxy pointer is a new item
     new = {k: v for k, v in current.items() if k != "Part I Item 3"}
     assert sweep.items(new, {}, end="2025-12-31") == []
+
+
+IN_LIEU = "We have responded to Item 18 in lieu of this item."
+LAWSUIT = "The EU Commission opened an antitrust investigation into our widget pricing. " * 8
+
+
+def test_only_a_substantive_item_that_shrank_is_cut_short() -> None:
+    contents = "{} A. Operating Results {} B. Liquidity and Capital Resources {}"
+    prior = {
+        "Part III Item 17": _item("Financial Statements", (IN_LIEU, 1)),
+        "Part I Item 5": _item("Operating Review", (contents.format(59, 59, 73), 2)),
+        "Part II Item 13": _item("Defaults", ("DEFAULTS, ARREARAGES AND DELINQUENCIES None.", 3)),
+        "Part II Item 9B": _item("Other Information", ("No director adopted a trading plan.", 4)),
+        "Part I Item 2": _item("Properties", ("We lease offices in many cities. " * 10, 5)),
+        "Part I Item 3": _item("Legal Proceedings", (LAWSUIT, 6)),
+    }
+    current = {
+        "Part III Item 17": _item("Financial Statements", (IN_LIEU, 11)),
+        "Part I Item 5": _item("Operating Review", (contents.format(63, 63, 78), 12)),
+        "Part II Item 13": _item("Defaults", ("None.", 13)),  # short before, short now
+        "Part I Item 2": _item("Properties", ("We lease offices in many cities. " * 9, 15)),
+        "Part I Item 3": _item("Legal Proceedings", ("See Note 9 to the statements.", 16)),
+    }
+    # 9B: listed with no text kept, but it was one line a year earlier too
+    found = sweep.items(current, prior, end="2025-12-31", listed="Other Information 39")
+    ((kind, line, detail),) = found
+    assert kind == "item_removed"
+    assert line.startswith("Part I Item 3, Legal Proceedings, is cut to a short statement in")
+    assert detail.startswith('It now reads: "See Note 9 to the statements." [p:16]')
 
 
 def test_a_short_item_past_part_one_is_kept_by_the_parser() -> None:
@@ -649,6 +682,135 @@ def test_hygiene_closes_cut_unmarked_stale_and_replaced_alerts(store: KernelStor
     rows = {int(r["id"]): r["resolved_at"] for r in store.alerts(open_only=False)}
     assert set(rows) == closed | kept and all(rows[i] for i in closed)  # closed, never deleted
     assert sweep.hygiene(store) == 0
+
+
+def test_hygiene_never_closes_a_definition_change(store: KernelStore) -> None:
+    store.begin()
+    acme = store.ensure_issuer("ACME", list_type="portfolio")
+    kept = {
+        _alert_row(store, acme, "definition_changed", f"The 10-Q restated. [q:{end}]", day)
+        for end, day in (("2024-12-31", _back(700)), ("2026-06-30", _back(5)))
+    }
+    kept.add(_alert_row(store, acme, "definition_changed", "A restated. [q:2026-09-30]", _back(5)))
+    store.commit()
+    assert sweep.hygiene(store) == 0 and _open(store) == kept
+
+
+def _annual_items(
+    store: KernelStore, issuer_id: int, end: str, found: dict[str, tuple[str, list[str]]]
+) -> dict[str, int]:
+    """One annual report of ``Part <p> Item <n>`` -> (title, passages); first passage ids."""
+    doc = store.insert_one(
+        "documents", {"issuer_id": issuer_id, "kind": "sec_annual_report", "period_end": end}
+    )
+    first: dict[str, int] = {}
+    for key, (title, texts) in found.items():
+        _, part, _, number = key.split(" ")
+        locator = json.dumps({"part": part, "item": number, "title": title})
+        for text in texts:
+            row = {"document_id": doc, "kind": "section", "locator_json": locator, "text": text}
+            first.setdefault(key, store.insert_one("passages", row))
+    return first
+
+
+def test_hygiene_closes_item_alerts_the_current_rules_would_not_raise(store: KernelStore) -> None:
+    store.begin()
+    acme = store.ensure_issuer("ACME", list_type="portfolio")
+    proxy = "The information is incorporated herein by reference to our definitive proxy statement."
+    legal, plans = "Part I Item 3", "Part II Item 9B"
+    was = {
+        "Part III Item 17": ("Financial Statements", [IN_LIEU]),
+        "Part II Item 6": ("Selected Financial Data", [LAWSUIT]),
+        "Part III Item 11": ("Executive Compensation", [LAWSUIT]),
+        legal: ("Legal Proceedings", [LAWSUIT]),
+        plans: ("Other Information", ["A short first line of the item. ", LAWSUIT]),
+        "Part II Item 5": ("Market for Common Equity", [LAWSUIT]),
+    }
+    now = {
+        "Part III Item 17": ("Financial Statements", ["131", IN_LIEU]),  # a page number first
+        "Part II Item 6": ("[RESERVED]", ["ACME Inc. | Form 10-K 40"]),
+        "Part III Item 11": ("Executive Compensation", [proxy]),
+        "Part III Item 10": ("Directors", [f"{proxy} {LAWSUIT}"]),
+        legal: ("Legal Proceedings", ["None."]),
+        plans: ("Other Information", ["A short first line of the item."]),
+    }
+    before = _annual_items(store, acme, "2024-12-31", was)
+    after = _annual_items(store, acme, "2025-12-31", now)
+
+    def cut(key: str, end: str = "2025-12-31") -> int:
+        body = (
+            f"{key}, {was[key][0]}, is cut to a short statement in the annual report for {end}. "
+            f'It now reads: "..." [p:{after[key]}]. The prior annual report said: "..." '
+            f"[p:{before[key]}] [q:{end}]"
+        )
+        return _alert_row(store, acme, "item_removed", body, _back(5))
+
+    def gone(key: str) -> int:
+        body = (
+            f"{key}, {was[key][0]}, is no longer in the annual report for 2025-12-31. "
+            f'The prior annual report said: "..." [p:{before[key]}] [q:2025-12-31]'
+        )
+        return _alert_row(store, acme, "item_removed", body, _back(5))
+
+    closed = {
+        cut("Part II Item 6"),
+        gone("Part II Item 6"),  # the parser kept no text for a bare [Reserved] heading
+        cut("Part III Item 11"),
+        cut("Part III Item 17", "2026-12-31"),  # a false later alert replaces no real one
+        _alert_row(
+            store,
+            acme,
+            "item_added",
+            f"Part III Item 10, Directors, is new in the annual report for 2025-12-31. "
+            f'It opens: "..." [p:{after["Part III Item 10"]}] [q:2025-12-31]',
+            _back(5),
+        ),
+    }
+    kept = {cut(legal), cut(plans), gone("Part II Item 5")}
+    store.commit()
+    assert sweep.hygiene(store) == len(closed)
+    assert _open(store) == kept
+    assert sweep.hygiene(store) == 0
+
+
+def test_a_filing_period_is_not_its_cover_page_date() -> None:
+    def concept(*rows: tuple[str, str], **span: str) -> dict[str, Any]:
+        entries = [
+            {"form": "10-K", "filed": "2025-12-22", "accn": accn, "val": 1.0, "end": end, **span}
+            for accn, end in rows
+        ]
+        return {"units": {"USD": entries}}
+
+    payload = {
+        "facts": {
+            "dei": {
+                "EntityCommonStockSharesOutstanding": concept(
+                    ("full", "2025-12-15"), ("balances", "2025-12-15"), ("cover", "2025-12-15")
+                )
+            },
+            "us-gaap": {
+                "CommonStockSharesOutstanding": concept(
+                    ("full", "2025-12-16"), ("balances", "2025-12-16")
+                ),
+                "InterestExpenseNonoperating": concept(
+                    ("full", "2024-10-31"),
+                    ("full", "2025-10-31"),
+                    ("full", "2099-12-31"),
+                    start="2023-11-01",
+                ),
+                "StockRepurchaseProgramRemainingAuthorizedRepurchaseAmount1": concept(
+                    ("full", "2025-12-10")  # a balance stated after the period end
+                ),
+                "Goodwill": concept(("balances", "2025-10-31"), ("ahead", "2099-12-31")),
+            },
+        }
+    }
+    assert sweep.filings(payload) == {
+        "full": ("2025-12-22", "2025-10-31"),
+        "balances": ("2025-12-22", "2025-10-31"),
+        "cover": ("2025-12-22", "2025-12-15"),  # nothing else to date it by
+        "ahead": ("2025-12-22", ""),
+    }
 
 
 def test_a_sweep_pass_ends_with_hygiene_even_when_the_fetch_fails(
