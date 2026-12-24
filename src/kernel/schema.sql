@@ -239,9 +239,13 @@ CREATE TABLE thesis_checks (
     period_end TEXT,
     period_type TEXT,
     value REAL,
-    thesis_sha256 TEXT
+    thesis_sha256 TEXT,
+    unit TEXT,  -- the rule's unit: `value` and `threshold` are both stated in it
+    threshold REAL,  -- NULL, as `comparator` is, when the line states no single threshold
+    comparator TEXT,
+    soft INTEGER NOT NULL DEFAULT 0  -- 1: a watch signal, which never breaks the thesis
 );
--- One current verdict per rule and quarter (v8): a changed verdict replaces the stored one.
+-- One current verdict per rule and period end (v8): a changed verdict replaces the stored one.
 CREATE UNIQUE INDEX thesis_checks_unique_slot
     ON thesis_checks (issuer_id, period_end, line_key);
 

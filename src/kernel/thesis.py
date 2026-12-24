@@ -22,7 +22,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
@@ -825,7 +825,7 @@ def check(
             verdicts.append(excluded)
     verdicts += rollup(owner.rules, verdicts, period_end)
     if write:
-        record(store, issuer_id, verdicts, owner.sha256)
+        record(store, issuer_id, verdicts, owner.sha256, owner.rules)
     return verdicts
 
 
@@ -911,12 +911,32 @@ def _rests_on(citations: object) -> tuple[object, ...]:
     return [quarter[:3] for quarter in quarters], loaded.get("source"), loaded.get("note")
 
 
+def _stated(rule: Rule | None, verdict: Verdict) -> dict[str, Any]:
+    """What the verdict was judged against. ``judge`` gives a value in the rule's unit, so one
+    unit serves the value and the threshold. A compound, prose or malformed rule states no
+    single threshold; a case line has no rule."""
+    if rule is None:
+        return {"unit": verdict.unit, "threshold": None, "comparator": None, "soft": 0}
+    single = bool(rule.comparator) and not rule.children
+    return {
+        "unit": rule.unit if single else None,
+        "threshold": rule.threshold if single else None,
+        "comparator": rule.comparator if single else None,
+        "soft": int(rule.soft),
+    }
+
+
 def record(
-    store: KernelStore, issuer_id: int, verdicts: Sequence[Verdict], thesis_sha256: str
+    store: KernelStore,
+    issuer_id: int,
+    verdicts: Sequence[Verdict],
+    thesis_sha256: str,
+    rules: Mapping[str, Rule] | None = None,
 ) -> int:
     """Store the verdicts that differ from the stored ones, each in its rule's slot for the
     quarter; return how many. A figure stored again under a new fact id is the same verdict.
-    After a thesis change, the quarter's verdicts of rules the owner retired are dropped."""
+    After a thesis change, the quarter's verdicts of rules the owner retired are dropped.
+    ``rules`` are the thesis's own: a verdict is stored with its rule's threshold."""
     own = not store.in_transaction
     if own:
         store.begin()
@@ -934,6 +954,7 @@ def record(
             },
             sort_keys=True,
         )
+        stated = _stated((rules or {}).get(item.rule_id.removesuffix(EX_ITEMS_BASIS)), item)
         latest = store.latest_thesis_check(issuer_id, item.rule_id, item.period_end)
         if latest is not None and (
             latest["status"],
@@ -941,7 +962,8 @@ def record(
             latest["value"],
             latest["thesis_sha256"],
             _rests_on(latest["citations_json"]),
-        ) == (item.status, item.reason, item.value, thesis_sha256, _rests_on(citations)):
+            {key: latest[key] for key in stated},  # empty in a row from before schema v8
+        ) == (item.status, item.reason, item.value, thesis_sha256, _rests_on(citations), stated):
             continue
         store.put_thesis_check(
             {
@@ -956,6 +978,7 @@ def record(
                 "period_type": item.period_type,
                 "value": item.value,
                 "thesis_sha256": thesis_sha256,
+                **stated,
             }
         )
         written += 1
