@@ -68,6 +68,11 @@ _NOT_CONSOLIDATED = re.compile(
     r"family of apps|reality labs|mobility|delivery|freight|brazil|mexico|argentina|"
     r"non-gaap|adjusted|excluding|constant currency|ttm|guidance|outlook"
 )
+# A heading that mentions per-share amounts over rows that are money: "(In millions, except per
+# share amounts)", "Shares used in computing net income per share", a net income to EPS bridge.
+_MONEY_HEADING = re.compile(
+    r"(?i)\bexcept\b|\bother than\b|\bshares\b|\breconcil|\b(?:thousand|million|billion)s?\b"
+)
 _SUPERSCRIPT = re.compile(r"(?<=[a-z)])\d(?:,\d)*$")
 REVENUE, EQUITY = "fin:revenue", "fin:total_stockholders_equity"
 _BALANCE = ("fin:total_equity", "fin:total_assets", "fin:total_liabilities")
@@ -279,6 +284,13 @@ def _excluded(line: Line, table: Table, cell: Cell, row: Sequence[Cell]) -> bool
     return columns is not None and any(columns.search(c.header) for c in row)
 
 
+def _per_share(cell: Cell) -> bool:
+    """A per-share amount by its own label or by the heading above it ("Net loss per share")."""
+    return bool(PER_SHARE.search(cell.label)) or bool(
+        PER_SHARE.search(cell.section) and not _MONEY_HEADING.search(cell.section)
+    )
+
+
 def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
     if cell.forecast or (cell.change and not line.change):
         return False
@@ -286,6 +298,8 @@ def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
         return False
     if cell.percent != (line.unit == "percent"):
         return False
+    if line.unit == "currency" and line.scale is None and _per_share(cell):
+        return False  # "Net income (2.89)" below "Net loss per share" is no money total
     if generic and (
         _NOT_CONSOLIDATED.search(cell.section) or _NOT_CONSOLIDATED.search(cell.header)
     ):
@@ -384,8 +398,8 @@ def _drop_thousandfold(tables: Sequence[Table], scales: list[float | None]) -> l
 
 
 def _money_scale(cell: Cell, table_scale: float | None) -> float | None:
-    if cell.percent or PER_SHARE.search(cell.label):
-        return cell.scale
+    if cell.percent or _per_share(cell):
+        return 1.0
     if table_scale is None:
         return None  # the table's scale is unknown or contradicted: read no money from it
     return cell.scale if cell.scale != 1.0 else table_scale

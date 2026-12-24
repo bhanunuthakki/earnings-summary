@@ -919,3 +919,59 @@ def test_net_income_is_read_from_other_tables(title: str) -> None:
     page = _income_page(title, "Three Months Ended June 30, 2025", "105.0")
     got = _admission(page, filed_at="2025-08-12")
     assert got == {("fin:net_income", "2025-06-30", "Q2"): [(105e6, "admitted", None)]}
+
+
+_QUARTERS = "Three Months Ended September 28, 2025 | Three Months Ended September 29, 2024"
+_REVENUE = "Total revenues | 11,270 | 10,244"
+_REVENUE_ONLY = {
+    ("fin:revenue", "2025-09-28", "Q4"): [(11_270e6, "admitted", None)],
+    ("fin:revenue", "2024-09-29", "Q4"): [(10_244e6, "admitted", None)],
+}
+
+
+@pytest.mark.parametrize("heading", ["Net loss per share", "Diluted (loss) earnings per share:"])
+@pytest.mark.parametrize(
+    "row",
+    [
+        "Net loss per share | (2.89) | 2.59",
+        "Net income | (2.89) | 2.59",  # QCOM
+        "Net income (loss) | (3) | 2",  # no decimal point tells it from money
+        "Profit attributable to owners of the parent | (2.89) | 2.59",  # IFRS
+        "Operating income | (2.89) | 2.59",
+    ],
+)
+def test_a_row_below_a_per_share_heading_is_no_money_total(heading: str, row: str) -> None:
+    """QCOM: a loss per share of 2.89 was a net income of -2,890,000."""
+    page = _page("Statements of Operations", _QUARTERS, _REVENUE, heading, row, unit="in millions")
+    assert _admission(page, filed_at="2025-11-05", fye_month=9) == _REVENUE_ONLY
+
+
+def test_a_per_share_row_in_flattened_text_is_no_money_total() -> None:
+    page = (
+        "<p>(In millions, except per share data) Three Months Ended September 28, 2025 2024 "
+        "Total revenues 11,270 10,244 Net loss per share: Profit for the period (2.89) 2.59</p>"
+    )
+    got = _admission(page, filed_at="2025-11-05", fye_month=9)
+    assert {key[0] for key in got} == {"fin:revenue"}
+
+
+def test_net_income_per_share_named_in_the_label_is_no_money_total() -> None:
+    row = "Net income attributable to Acme per diluted share | (2.89) | 2.59"
+    page = _page("Statements of Operations", _QUARTERS, _REVENUE, row, unit="in millions")
+    assert _admission(page, filed_at="2025-11-05", fye_month=9) == _REVENUE_ONLY
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "TOTAL (MILLIONS, EXCEPT PER SHARE AMOUNTS)",  # BN
+        "U.S. dollars in millions and per share data in dollars",
+        "Shares used in computing net income per share",
+        "Reconciliation of net income to diluted earnings per share",
+    ],
+)
+def test_net_income_below_a_heading_that_only_mentions_per_share_is_money(heading: str) -> None:
+    row = "Net income | 1,512 | 1,498"
+    page = _page("Results", _QUARTERS, _REVENUE, heading, row, unit="in millions")
+    got = _admission(page, filed_at="2025-11-05", fye_month=9)
+    assert got[("fin:net_income", "2025-09-28", "Q4")] == [(1_512e6, "admitted", None)]
