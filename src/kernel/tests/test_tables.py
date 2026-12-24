@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from dataclasses import asdict
+
 import pytest
 
-from kernel import extract, release, tables
+from kernel import artifacts, extract, release, tables
 
 
 def test_bn_partial_headers_inherit_month_day_from_header_col0_and_paren_scale() -> None:
@@ -622,4 +624,414 @@ def test_text_tables_restated_subheaders_and_tracked_uppercase_pdf_headers() -> 
     assert h1_table.scale == 1e3 and h1_table.currency == "USD"
     assert [(lbl, sec, [c.value for c in cells]) for lbl, sec, cells in h1_table.rows] == [
         ("REVENUE", "CONTINUING OPERATIONS", [518773.0, 285160.0]),
+    ]
+
+
+def test_month_year_headers_end_at_the_month_end_and_keep_every_year_column() -> None:
+    """VFC heads its columns "June 2026"; "June 20" once took the year and shifted the columns."""
+    pnl, balance = tables.text_tables(
+        "(In thousands) Three Months Ended June 2026 2025 "
+        "Revenues $ 1,669,379 $ 1,760,666 Cost of goods sold 752,335 811,664 "
+        "Condensed Consolidated Balance Sheets (In thousands) June 2026 March 2026 June 2025 "
+        "ASSETS Inventories 1,899,470 1,371,274 2,135,478",
+        fye_month=3,
+    )
+    assert [(c.months, c.period_end, c.value) for c in pnl.cells[:2]] == [
+        (3, "2026-06-30", 1669379.0),
+        (3, "2025-06-30", 1760666.0),
+    ]
+    assert [(c.period_end, c.instant, c.value) for c in balance.cells] == [
+        ("2026-06-30", True, 1899470.0),
+        ("2026-03-31", True, 1371274.0),
+        ("2025-06-30", True, 2135478.0),
+    ]
+    (repeated,) = tables.text_tables(
+        "Three Months Ended June 2026 Three Months Ended June 2025 Revenues 1,669 1,761"
+    )
+    assert [(c.months, c.period_end) for c in repeated.cells] == [
+        (3, "2026-06-30"),
+        (3, "2025-06-30"),
+    ]
+
+    html = """<table>
+      <tr><td></td><td colspan="2">Three Months Ended June</td></tr>
+      <tr><td></td><td>2026</td><td>2025</td></tr>
+      <tr><td>Revenues</td><td>1,669</td><td>1,761</td></tr></table>
+    <table><tr><td></td><td>Three Months Ended June 2026</td><td>September 2025</td></tr>
+      <tr><td>Revenues</td><td>1,669</td><td>2,802</td></tr></table>"""
+    stacked, single = tables.parse(html, fye_month=3)
+    assert [(c.months, c.period_end) for c in stacked.cells] == [
+        (3, "2026-06-30"),
+        (3, "2025-06-30"),
+    ]
+    assert [(c.months, c.period_end) for c in single.cells] == [
+        (3, "2026-06-30"),
+        (None, "2025-09-30"),
+    ]
+    # the days wrapped onto the line above: 26-week figures, not balances at a month end
+    wrapped = "26 weeks to 1 26 weeks to 2 August 2026 August 2025 Finance income 8 6"
+    assert tables.text_tables(wrapped) == []
+    assert tables.period("Year Ended February 2027", 2) == tables.Period(12, "2027-02-28", False)
+    assert tables.period("April to June 2026", 12) == tables.Period(None, None, False)
+    # year columns this parser cannot pair with their span are not balances at a month end
+    for span in ("Quarter", "Fiscal Year"):
+        assert tables.text_tables(f"{span} Ended June 2026 June 2025 Revenues 8 6") == []
+    (paged,) = tables.text_tables("page 5 June 2026 March 2026 June 2025 Inventories 8 6 7")
+    assert [c.period_end for c in paged.cells] == ["2026-06-30", "2026-03-31", "2025-06-30"]
+
+
+@pytest.mark.parametrize(
+    ("header", "months", "end"),
+    [
+        ("13 weeks ended 28 September 2025", 3, "2025-09-28"),
+        ("26 weeks to 1 August 2026", 6, "2026-08-01"),
+        ("52 weeks ended 3 January 2026", 12, "2026-01-03"),
+        ("28th September 2025", None, "2025-09-28"),
+        ("Three Months Ended September 28th, 2025", 3, "2025-09-28"),
+        ("31 June 2026", None, None),
+        ("1 August 2026 2 August 2025", None, None),
+    ],
+)
+def test_html_header_dates_keep_their_stated_day(
+    header: str, months: int | None, end: str | None
+) -> None:
+    """A day before the month, or an ordinal, is that day and never the month end."""
+    (table,) = tables.parse(
+        f"<table><tr><td></td><td>{header}</td><td>2024</td></tr>"
+        "<tr><td>Revenue</td><td>8</td><td>6</td></tr></table>"
+    )
+    assert (table.cells[0].months, table.cells[0].period_end) == (months, end)
+
+
+@pytest.mark.parametrize(
+    ("caption", "ends"),
+    [
+        ("As at 28 September 2025 and 29 September 2024", ["2025-09-28", "2024-09-29"]),
+        ("As at 28 September 2025", [None, None]),
+        ("Three months ended September 28th", ["2025-09-28", "2024-09-28"]),
+        ("As at June 2025 and June 2024", ["2025-06-30", "2024-06-30"]),
+    ],
+)
+def test_caption_dates_keep_their_stated_day_over_bare_years(
+    caption: str, ends: list[str | None]
+) -> None:
+    rows = "<tr><td></td><td>2025</td><td>2024</td></tr><tr><td>Cash</td><td>8</td><td>6</td></tr>"
+    for lead in (f"<caption>{caption}</caption>", f"<tr><td>{caption}</td></tr>"):
+        (table,) = tables.parse(f"<table>{lead}{rows}</table>")
+        assert [c.period_end for c in table.cells] == ends
+
+
+@pytest.mark.parametrize("offset", [5.0, 4.0, -4.0, -5.0])
+def test_pdf_figures_drawn_off_their_label_line_stay_on_their_own_row(offset: float) -> None:
+    """DLO drew figures above their labels, and "Revenues" took the cost of services."""
+    rows = [
+        ("Revenues", "282,483", "185,774"),
+        ("Cost of services", "(179,294)", "(107,594)"),
+        ("Gross profit", "103,189", "78,180"),
+        ("Impairment loss", "-", "(8)"),
+    ]
+    items: list[tuple[float, float, str]] = [
+        (60, 760, "$ in thousands"),
+        (300, 745, "Three months ended September 30"),
+        (320, 730, "2025"),
+        (420, 730, "2024"),
+        (60, 715, "Continuing operations"),
+    ]
+    for index, (label, now, then) in enumerate(rows):
+        y = 700.0 - 12 * index
+        items += [(60, y, label), (320, y + offset, now), (420, y + offset, then)]
+    (page,) = tables.pdf_pages(_positioned_pdf(items))
+    lines = page.splitlines()
+    assert lines[:4] == [
+        "$ in thousands",
+        "Three months ended September 30",
+        "2025 2024",
+        "Continuing operations",
+    ]
+    assert lines[4:] == [" ".join(row) for row in rows]
+    (table,) = tables.text_tables(" ".join(page.split()))
+    assert [(label, [c.value for c in cells]) for label, _, cells in table.rows] == [
+        ("Revenues", [282483.0, 185774.0]),
+        ("Cost of services", [-179294.0, -107594.0]),
+        ("Gross profit", [103189.0, 78180.0]),
+        ("Impairment loss", [-8.0]),
+    ]
+
+
+@pytest.mark.parametrize("offset", [5.0, -5.0])
+def test_pdf_balance_sheet_totals_drawn_off_their_line_stay_on_their_own_row(offset: float) -> None:
+    """DLO's "TOTAL EQUITY" took the 1,408,753 of total assets."""
+    rows = [
+        ("TOTAL EQUITY", "528,490", "487,634"),
+        ("TOTAL ASSETS", "1,408,753", "1,152,047"),
+        ("TOTAL LIABILITIES", "880,263", "664,413"),
+    ]
+    items: list[tuple[float, float, str]] = [
+        (60, 760, "$ in thousands"),
+        (280, 745, "As of September 30, 2025"),
+        (440, 745, "As of December 31, 2024"),
+    ]
+    for index, (label, now, then) in enumerate(rows):
+        y = 700.0 - 12 * index
+        items += [(60, y, label), (320, y + offset, now), (460, y + offset, then)]
+    (page,) = tables.pdf_pages(_positioned_pdf(items))
+    (table,) = tables.text_tables(" ".join(page.split()))
+    assert [(label, [c.value for c in cells]) for label, _, cells in table.rows] == [
+        ("TOTAL EQUITY", [528490.0, 487634.0]),
+        ("TOTAL ASSETS", [1408753.0, 1152047.0]),
+        ("TOTAL LIABILITIES", [880263.0, 664413.0]),
+    ]
+
+
+def test_text_statement_with_labels_one_row_off_is_refused() -> None:
+    """Figures read before their labels leave revenue negative over a positive cost."""
+    header = "$ in thousands Three months ended September 30 2025 2024 "
+    shifted = "282,483 185,774 Revenues (179,294) (107,594) Cost of services 103,189 78,180"
+    assert tables.text_tables(header + shifted + " Gross profit") == []
+    right = "Revenues 282,483 185,774 Cost of services (179,294) (107,594)"
+    assert len(tables.text_tables(header + right)) == 1
+
+
+def _release_metrics(table: tables.Table) -> set[str]:
+    rows = release.facts_from_tables(
+        [table],
+        [1],
+        ticker="QCOM",
+        issuer_id=1,
+        document_id=1,
+        captured_at="2025-11-05T00:00:00+00:00",
+        fye_month=9,
+    )
+    return {str(row["metric_key"]) for row in rows}
+
+
+def test_hidden_cells_take_no_column_and_per_share_sections_take_no_scale() -> None:
+    """QCOM's statement hides one cell in the row of spans and five in the rows below it, so
+    "Twelve Months Ended" once sat over the fourth quarter. Its EPS rows say only "Net income"."""
+    hidden = '<td colspan="3" style="display:none"></td>'
+    gap = '<td colspan="3"></td>'
+
+    def row(label: str, *values: str) -> str:
+        cells = gap.join(f"<td>$</td><td>{value}</td><td></td>" for value in values)
+        return f'<tr><td colspan="3">{label}</td>{hidden * 5}{cells}</tr>'
+
+    dates = gap.join(
+        f'<td colspan="3">September {day}</td>' for day in ("28, 2025", "29, 2024") * 2
+    )
+    html = f"""<p>(In millions, except per share data)</p><table>
+      <tr><td colspan="3"></td>{hidden}<td colspan="9">Three Months Ended</td>{gap}
+          <td colspan="9">Twelve Months Ended</td></tr>
+      <tr><td colspan="3"></td>{hidden * 5}{dates}</tr>
+      <tr><td colspan="3">Revenues:</td></tr>
+      {row("Total revenues", "11,270", "10,244", "44,284", "38,962")}
+      <tr><td colspan="3">Diluted (loss) earnings per share:</td></tr>
+      {row("Net income", "(2.89)", "2.59", "5.01", "8.97")}
+      {row("Diluted", "125", "118", "1,234", "1,190")}
+      {row("Free cash flow", "3,609", "2,307", "12,820", "11,161")}
+      {row("Adjusted EBITDA", "512.3", "498.1", "901.4", "880.2")}
+      <tr><td colspan="3">Shares used in per share calculations:</td></tr>
+      {row("Diluted", "1,078", "1,129", "1,105", "1,130")}
+    </table>"""
+    (table,) = tables.parse(html, fye_month=9)
+    periods = [(3, "2025-09-28"), (3, "2024-09-29"), (12, "2025-09-28"), (12, "2024-09-29")]
+    assert all([(c.months, c.period_end) for c in cells] == periods for *_, cells in table.rows)
+    revenue, eps, whole, cash, ebitda, shares = (
+        [(c.value, c.scale) for c in cells] for *_, cells in table.rows
+    )
+    assert revenue == [(11270.0, 1e6), (10244.0, 1e6), (44284.0, 1e6), (38962.0, 1e6)]
+    assert eps == [(-2.89, 1.0), (2.59, 1.0), (5.01, 1.0), (8.97, 1.0)]
+    assert whole == [(125.0, 1.0), (118.0, 1.0), (1234.0, 1.0), (1190.0, 1.0)]  # KRW, JPY
+    assert {scale for _, scale in cash + ebitda + shares} == {1e6}  # money and counts below EPS
+    assert _release_metrics(table) == {"fin:revenue"}  # -2.89 is not net income of -2,890,000
+
+
+def test_text_stacked_quarter_and_year_columns_keep_their_spans_and_per_share_units() -> None:
+    (table,) = tables.text_tables(
+        "(In millions, except per share data) Three Months Ended September 28, "
+        "Twelve Months Ended September 28, 2025 2024 "
+        "2025 2024 "
+        "Total revenues $ 11,270 $ 10,244 $ 44,284 $ 38,962 "
+        "Net (loss) income per share: Basic $ (2.89) $ 2.62 $ 5.06 $ 9.09 "
+        "Diluted $ (2.89) $ 2.59 $ 5.01 $ 8.97 "
+        "Adjusted EBITDA 512.3 498.1 901.4 880.2 "
+        "Shares used in computing net income per share: Basic 1,078 1,113 1,096 1,116 "
+        "Diluted 1,078 1,129 1,105 1,130",
+        fye_month=9,
+    )
+    revenue, basic, diluted, ebitda, _, shares = (cells for *_, cells in table.rows)
+    assert [(c.months, c.value, c.scale) for c in revenue] == [
+        (3, 11270.0, 1e6),
+        (3, 10244.0, 1e6),
+        (12, 44284.0, 1e6),
+        (12, 38962.0, 1e6),
+    ]
+    assert [(c.months, c.value, c.scale) for c in diluted] == [
+        (3, -2.89, 1.0),
+        (3, 2.59, 1.0),
+        (12, 5.01, 1.0),
+        (12, 8.97, 1.0),
+    ]
+    assert {c.scale for c in basic} == {1.0}
+    assert {c.scale for c in ebitda + shares} == {1e6}
+    (table,) = tables.text_tables(
+        "(In millions) Three Months Ended September 28, 2025 2024 Total revenues 11,270 10,244 "
+        "Diluted (loss) earnings per share: Net income (2.89) 2.59",
+        fye_month=9,
+    )
+    assert _release_metrics(table) == {"fin:revenue"}
+
+
+@pytest.mark.parametrize(
+    ("continuing", "discontinued"),
+    [
+        ("Continuing operations", "Discontinued operations"),
+        ("(Loss) income from continuing operations", "Income from discontinued operations"),
+        ("Loss from continuing operations", "Earnings from discontinued operations, net of tax"),
+    ],
+)
+def test_per_share_parts_take_no_scale_and_only_net_income_takes_the_heading(
+    continuing: str, discontinued: str
+) -> None:
+    """In text, "Continuing operations (2.91)" once hid the heading from the "Net income (2.89)"
+    below it, which then read as a net income of -2,890,000."""
+    heading = "Diluted (loss) earnings per share"
+    rows = [
+        ("Total revenues", "11,270", "10,244"),
+        (continuing, "(2.91)", "2.55"),
+        (discontinued, "0.02", "0.04"),
+        ("Basic and diluted (1)", "(2.89)", "2.59"),
+        ("Net income", "(2.89)", "2.59"),
+    ]
+    revenue, *parts = ("".join(f"<td>{text}</td>" for text in row) for row in rows)
+    (from_html,) = tables.parse(
+        "<p>(In millions)</p><table><tr><td></td><td>Three Months Ended September 28, 2025</td>"
+        f"<td>Three Months Ended September 28, 2024</td></tr><tr>{revenue}</tr>"
+        f"<tr><td>{heading}:</td></tr><tr>{'</tr><tr>'.join(parts)}</tr></table>",
+        fye_month=9,
+    )
+    revenue, *parts = (" ".join(row) for row in rows)
+    (from_text,) = tables.text_tables(
+        "(In millions) Three Months Ended September 28, 2025 2024 "
+        f"{revenue} {heading}: {' '.join(parts)}",
+        fye_month=9,
+    )
+    for table in (from_html, from_text):
+        assert [(cells[0].label, cells[0].value, cells[0].scale) for *_, cells in table.rows] == [
+            ("Total revenues", 11270.0, 1e6),
+            (continuing, -2.91, 1.0),
+            (discontinued, 0.02, 1.0),
+            ("Basic and diluted (1)", -2.89, 1.0),
+            (f"{heading}: Net income", -2.89, 1.0),
+        ]
+        assert _release_metrics(table) == {"fin:revenue"}
+
+
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "Diluted EPS 2.59 2.40",  # a row, not a heading
+        "Reconciliation of net income to diluted earnings per share:",
+    ],
+)
+def test_net_income_below_an_eps_row_or_in_a_reconciliation_is_money(lead: str) -> None:
+    (table,) = tables.text_tables(
+        f"(In millions) Three Months Ended September 28, 2025 2024 {lead} Net income 512.3 498.1",
+        fye_month=9,
+    )
+    assert _release_metrics(table) == {"fin:net_income"}
+
+
+_ONE_UNIT_ROWS = pytest.mark.parametrize(
+    ("figures", "label", "scale"),
+    [
+        (("1,234.5", "987.6"), "Net income", 1e6),  # the comma makes 987.6 money too
+        (("3", "2.59"), "Basic earnings per share: Net income", 1.0),  # and 2.59 makes 3 an EPS
+    ],
+)
+
+
+@_ONE_UNIT_ROWS
+def test_html_net_income_row_below_an_eps_heading_has_one_unit(
+    figures: tuple[str, str], label: str, scale: float
+) -> None:
+    (table,) = tables.parse(
+        "<p>(In millions)</p><table><tr><td></td><td>Three Months Ended September 28, 2025</td>"
+        "<td>Three Months Ended September 28, 2024</td></tr>"
+        "<tr><td>Basic earnings per share:</td></tr>"
+        f"<tr><td>Net income</td><td>{figures[0]}</td><td>{figures[1]}</td></tr></table>",
+        fye_month=9,
+    )
+    assert [(c.raw, c.label, c.scale) for c in table.cells] == [
+        (raw, label, scale) for raw in figures
+    ]
+
+
+@_ONE_UNIT_ROWS
+def test_text_net_income_row_below_an_eps_heading_has_one_unit(
+    figures: tuple[str, str], label: str, scale: float
+) -> None:
+    (table,) = tables.text_tables(
+        "(In millions) Three Months Ended September 28, 2025 2024 "
+        f"Basic earnings per share: Net income {' '.join(figures)}",
+        fye_month=9,
+    )
+    assert [(c.raw, c.label, c.scale) for c in table.cells] == [
+        (raw, label, scale) for raw in figures
+    ]
+
+
+def test_basic_and_diluted_rows_keep_the_label_a_sentence_quotes() -> None:
+    """Basic and diluted are equal in a loss period, so the figure check needs the row's name."""
+    (from_html,) = tables.parse(
+        "<table><tr><td></td><td>Three Months Ended September 28, 2025</td></tr>"
+        "<tr><td>Net loss per share:</td></tr>"
+        "<tr><td>Basic</td><td>(2.89)</td></tr><tr><td>Diluted</td><td>(2.89)</td></tr>"
+        "<tr><td>Net loss</td><td>(2.89)</td></tr></table>"
+    )
+    (from_text,) = tables.text_tables(
+        "Three Months Ended September 28, 2025 2024 Net loss per share: Basic (2.89) (2.62) "
+        "Diluted (2.89) (2.62) Net loss (2.89) (2.62)"
+    )
+    sentence = "Diluted loss per share was $2.89."
+    (figure,) = artifacts.figures(sentence)
+    support = artifacts._table_support  # pyright: ignore[reportPrivateUsage]
+    for table in (from_html, from_text):
+        assert [cells[0].label for *_, cells in table.rows] == [
+            "Basic",
+            "Diluted",
+            "Net loss per share: Net loss",
+        ]
+        assert support(figure, [asdict(cell) for cell in table.cells], sentence) is None
+
+
+@pytest.mark.parametrize("sales", ["Revenues $ 1,669,379 $ 1,760,666", "Revenues 8 6"])
+def test_month_year_balance_sheet_just_below_an_income_statement_is_kept(sales: str) -> None:
+    """The span of the statement above is not in the balance sheet's header run."""
+    _, balance = tables.text_tables(
+        f"(In thousands) Three Months Ended June 2026 2025 {sales} "
+        "Condensed Consolidated Balance Sheets (In thousands) June 2026 March 2026 June 2025 "
+        "ASSETS Inventories 1,899,470 1,371,274 2,135,478",
+        fye_month=3,
+    )
+    assert [(c.period_end, c.instant, c.value) for c in balance.cells] == [
+        ("2026-06-30", True, 1899470.0),
+        ("2026-03-31", True, 1371274.0),
+        ("2025-06-30", True, 2135478.0),
+    ]
+
+
+def test_month_year_header_run_under_a_span_is_refused_whole() -> None:
+    """Read from its second month, the run put the June figure under March."""
+    title = "Selected data of Acme Inc. and its subsidiaries for all of the segments and regions"
+    columns = "shown here June 2026 March 2026 June 2025"
+    assert tables.text_tables(f"Quarter Ended {title} {columns} Inventories 1,800 600 700") == []
+
+
+def test_percent_changes_of_either_sign_are_not_shifted_labels() -> None:
+    (growth,) = tables.text_tables(
+        "Three months ended September 30 2025 2024 Revenue (5)% (3)% Cost of revenue 2% 4%"
+    )
+    assert [(label, [c.value for c in cells]) for label, _, cells in growth.rows] == [
+        ("Revenue", [-5.0, -3.0]),
+        ("Cost of revenue", [2.0, 4.0]),
     ]

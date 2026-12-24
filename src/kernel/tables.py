@@ -17,6 +17,7 @@ import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from html.parser import HTMLParser
+from itertools import pairwise
 from typing import Protocol
 
 _MONTHS = {
@@ -70,15 +71,19 @@ _HEADER_SCALE = re.compile(
 _YEAR_ENDED = re.compile(r"(?i)\b(year|twelve months|fiscal year) ended\b")
 _MONTH_PATTERN = "|".join(sorted(_MONTHS, key=len, reverse=True))
 _MONTH_DAY = re.compile(rf"(?i)\b({_MONTH_PATTERN})\.?\s+(\d{{1,2}})\b")
+# "June 30", "June 30th" or a bare "June"; the day never takes "20" out of "June 2026"
+_MONTH_OPT_DAY = rf"({_MONTH_PATTERN})\b\.?(?:\s+(\d{{1,2}})(?:st|nd|rd|th)?(?!\w))?"
 _ENDED_MONTH_DAY = re.compile(
-    rf"(?i)\b(?:ended|ending)\s+(?:on\s+)?({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:,?\s*((?:19|20)\d{{2}}))?\b"
+    rf"(?i)\b(?:ended|ending)\s+(?:on\s+)?{_MONTH_OPT_DAY}(?:,?\s*((?:19|20)\d{{2}}))?\b"
 )
 _AS_AT_MONTH_DAY = re.compile(
-    rf"(?i)\bas\s+(?:at|of)\s+({_MONTH_PATTERN})\.?\s+(\d{{1,2}})(?:,?\s*((?:19|20)\d{{2}}))?\b"
+    rf"(?i)\bas\s+(?:at|of)\s+{_MONTH_OPT_DAY}(?:,?\s*((?:19|20)\d{{2}}))?\b"
 )
+# "28 September 2025" states its day first; read without it, the date moves to the month end
 _DATED_MONTH_DAY = re.compile(
-    rf"(?i)\b({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+((?:19|20)\d{{2}})\b"
+    rf"(?i)\b(?:(\d{{1,2}})(?:st|nd|rd|th|\.)?\s+)?{_MONTH_OPT_DAY},?\s+((?:19|20)\d{{2}})\b"
 )
+_MONTH_NAME = re.compile(rf"(?i)\b({_MONTH_PATTERN})\b")
 _MULTI_SPAN = re.compile(
     r"(?i)\b(three|six|nine|twelve|3|6|9|12)\s+and\s+(three|six|nine|twelve|3|6|9|12)[- ]months?\b"
 )
@@ -133,6 +138,7 @@ _NUMBER = re.compile(
 _DIGITS = re.compile(r"(?:\d{1,3}(?: \d{3})+|\d[\d,]*)(?:\.\d+)?")
 _DASH = {"-", "\u2014", "\u2013", "\u2012", "\u2212"}
 _INVISIBLE = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
+_HIDDEN = re.compile(r"(?i)\bdisplay\s*:\s*none\b")
 _SUP_FOOTNOTE = re.compile(r"^(?:\(?\d+(?:\s*,\s*\d+)*\)?|\([a-z]\)|[*†‡§]+)$")
 
 
@@ -258,8 +264,10 @@ class _Grid(HTMLParser):
             self._col = 0
         elif self._depth == 1 and tag in {"td", "th"}:
             self._close_cell()
-            self._flush_carry()
             attr_map = dict(attrs)
+            if _HIDDEN.search(attr_map.get("style") or ""):
+                return  # takes no column; QCOM hides more cells in one header row than the next
+            self._flush_carry()
             span = attr_map.get("colspan") or "1"
             rspan = attr_map.get("rowspan") or "1"
             self._span = min(int(span), 50) if span.isdigit() and int(span) > 0 else 1
@@ -425,6 +433,12 @@ def _safe_date(year: int, month: int, day: int) -> dt.date | None:
     return dt.date(year, month, day)
 
 
+def _month_day(month: str, day: str | None) -> tuple[int, int]:
+    """(month, day) for ``_safe_date``; a month stated with no day means its last day."""
+    number = _MONTHS[month.lower()]
+    return number, int(day) if day else calendar.monthrange(2024, number)[1]
+
+
 def period(header: str, fye_month: int) -> Period:
     """The span and end date a column header states, or ``Period(None, None, False)``."""
     words = _QUARTER_WORDS.search(header)
@@ -481,6 +495,13 @@ def period(header: str, fye_month: int) -> Period:
     if fy and not day:
         end = _quarter_end(4, _year(fy.group(1)), fye_month)
         return Period(12, end.isoformat(), False)
+    dates = set(_DATED_MONTH_DAY.findall(header))
+    if len(dates) == 1 and len({m.lower() for m in _MONTH_NAME.findall(header)}) == 1:
+        # "June 2026" is its month end; "April to June 2026" is a span this does not read
+        first_day, name, last_day, year = dates.pop()
+        date = _safe_date(int(year), *_month_day(name, last_day or first_day))
+        if date is not None:
+            return Period(months, date.isoformat(), months is None)
     return Period(None, None, False)
 
 
@@ -505,19 +526,19 @@ def _extract_hint(text: str, fye_month: int, *, strict: bool) -> _PeriodHint:
     ended_year: int | None = None
     if ended_matches:
         last = ended_matches[-1]
-        ended_md = (_MONTHS[last.group(1).lower()], int(last.group(2)))
+        ended_md = _month_day(last.group(1), last.group(2))
         ended_year = int(last.group(3)) if last.group(3) else None
 
     dated_sets: dict[int, set[tuple[int, int]]] = {}
     if not strict:
         for match in _DATED_MONTH_DAY.finditer(text):
-            md = (_MONTHS[match.group(1).lower()], int(match.group(2)))
-            dated_sets.setdefault(int(match.group(3)), set()).add(md)
+            md = _month_day(match.group(2), match.group(3) or match.group(1))
+            dated_sets.setdefault(int(match.group(4)), set()).add(md)
     else:
         for pattern in (_ENDED_MONTH_DAY, _AS_AT_MONTH_DAY):
             for match in pattern.finditer(text):
                 if match.group(3):
-                    md = (_MONTHS[match.group(1).lower()], int(match.group(2)))
+                    md = _month_day(match.group(1), match.group(2))
                     dated_sets.setdefault(int(match.group(3)), set()).add(md)
     dated_by_year = {year: next(iter(mds)) for year, mds in dated_sets.items() if len(mds) == 1}
 
@@ -529,9 +550,7 @@ def _extract_hint(text: str, fye_month: int, *, strict: bool) -> _PeriodHint:
         if len(all_mds) == 1:
             sole_md = next(iter(all_mds))
     else:
-        as_at = {
-            (_MONTHS[m.group(1).lower()], int(m.group(2))) for m in _AS_AT_MONTH_DAY.finditer(text)
-        }
+        as_at = {_month_day(m.group(1), m.group(2)) for m in _AS_AT_MONTH_DAY.finditer(text)}
         if len(as_at) == 1:
             sole_md = next(iter(as_at))
 
@@ -771,22 +790,24 @@ def _emit_block(
         )
 
     for number, label, section, values in block_rows:
+        per_share = _per_share_row(section, label, [raw for _, raw, _, pct in values if not pct])
         cells: list[Cell] = []
         for col, raw, value, percent in values:
             header = col_headers[col]
             found = col_periods[col]
             change, forecast = col_flags[col]
+            scale = _cell_scale(_scale_of(header, table.scale), label, percent)
             cells.append(
                 Cell(
                     row=number,
                     col=col,
-                    label=label,
+                    label=_per_share_label(section, label) if per_share else label,
                     section=section,
                     header=header,
                     raw=raw,
                     value=value,
                     percent=percent,
-                    scale=_cell_scale(_scale_of(header, table.scale), label, percent),
+                    scale=1.0 if per_share else scale,
                     months=found.months,
                     period_end=found.end,
                     instant=found.instant,
@@ -888,6 +909,49 @@ class _PdfPage(Protocol):
     ) -> str: ...
 
 
+_PdfRow = tuple[float, list[tuple[float, float, str]]]  # y, then (x, font size, text)
+_FIGURES = re.compile(r"[\d\s.,()$€£%+\-\u2012-\u2014\u2212]+")
+
+
+def _is_figures(text: str) -> bool:
+    """Only figures or dashes: not a row of header years, and not a lone note reference."""
+    tokens = text.split()
+    return (
+        bool(tokens and _FIGURES.fullmatch(text))
+        and not any(_YEAR.fullmatch(token) for token in tokens)
+        and not _NOTE_REF.fullmatch(text.strip())
+    )
+
+
+def _join_offset_figures(rows: list[_PdfRow]) -> list[_PdfRow]:
+    """Join figures to a label on their left drawn up to 0.6 of the font size off their line.
+
+    Left apart, figures drawn above their labels read "282,483 Revenues (179,294) Cost of
+    services", so every label takes the next row's figures.
+    """
+    texts = [" ".join(text for _, _, text in items) for _, items in rows]
+    joined: dict[int, int] = {}
+    for index, (y, items) in enumerate(rows):
+        if not _is_figures(texts[index]):
+            continue
+        left = min(x for x, _, _ in items)
+        near = sorted(
+            (abs(rows[at][0] - y), at)
+            for at in (index - 1, index + 1)
+            if 0 <= at < len(rows)
+            and at not in joined.values()
+            and any(c.isalpha() for c in texts[at])
+            and all(x < left for x, _, _ in rows[at][1])
+        )
+        if not near or near[0][0] > 0.6 * max(size for _, size, _ in items):
+            continue
+        if len(near) == 1 or near[0][0] < near[1][0]:  # midway between two labels is neither's
+            joined[index] = near[0][1]
+    for index, at in joined.items():
+        rows[at][1].extend(rows[index][1])
+    return [row for index, row in enumerate(rows) if index not in joined]
+
+
 def _pdf_page_visual(page: _PdfPage, *, y_tol: float = 3.0) -> str:
     """Reconstruct visual reading lines on one pypdf page by grouping text on ``y`` (±3pt)."""
     frags: list[tuple[float, float, float, str]] = []
@@ -917,7 +981,7 @@ def _pdf_page_visual(page: _PdfPage, *, y_tol: float = 3.0) -> str:
         return fallback
 
     frags.sort(key=lambda item: (-item[0], item[1]))
-    rows: list[tuple[float, list[tuple[float, float, str]]]] = []
+    rows: list[_PdfRow] = []
     for y, x, sz, txt in frags:
         if rows and abs(rows[-1][0] - y) <= y_tol:
             rows[-1][1].append((x, sz, txt))
@@ -925,7 +989,7 @@ def _pdf_page_visual(page: _PdfPage, *, y_tol: float = 3.0) -> str:
             rows.append((y, [(x, sz, txt)]))
 
     lines: list[str] = []
-    for _y, items in rows:
+    for _y, items in _join_offset_figures(rows):
         items.sort(key=lambda item: item[0])
         parts: list[str] = []
         prev_end: float | None = None
@@ -974,24 +1038,26 @@ _SPAN_TERM = (
 )
 _FULL_DATED_SPAN = re.compile(
     rf"(?i)(?:for\s+the\s+)?{_SPAN_TERM}\s+ended,?\s+"
-    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+((?:19|20)\d{{2}})"
+    rf"(?:{_MONTH_OPT_DAY},?\s+((?:19|20)\d{{2}})"
     rf"|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?,?\s+((?:19|20)\d{{2}}))\b"
     rf"(?:\s*\((?:un)?audited\))?"
 )
 _SPAN_PHRASE = re.compile(
     rf"(?i)(?:for\s+the\s+)?{_SPAN_TERM}\s+ended,?\s+"
-    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}})|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?),?"
+    rf"(?:{_MONTH_OPT_DAY}|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?),?"
 )
 _INSTANT_FULL_DATE = re.compile(
     rf"(?i)(?:as\s+(?:of|at)\s+)?"
-    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}}),?\s+((?:19|20)\d{{2}})"
+    rf"(?:{_MONTH_OPT_DAY},?\s+((?:19|20)\d{{2}})"
     rf"|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?,?\s+((?:19|20)\d{{2}}))\b"
     rf"(?:\s*\((?:un)?audited\))?"
 )
 _INSTANT_MD = re.compile(
     rf"(?i)(?:(as\s+(?:of|at)\s+))?"
-    rf"(?:({_MONTH_PATTERN})\.?\s+(\d{{1,2}})|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?),?"
+    rf"(?:{_MONTH_OPT_DAY}|(\d{{1,2}})\s+({_MONTH_PATTERN})\.?),?"
 )
+# the 2 of "26 weeks to 2" and the 28 of "September 28," are days, not figures
+_HEADER_DAY = re.compile(rf"(?i)(?:to|ended|ending|{_MONTH_PATTERN})\.? \d{{1,2}},?")
 _YEAR_WITH_PUNCT = re.compile(r"^(?:19|20)\d{2}[^\d\s]+$")
 _QUARTER_TOKEN = re.compile(r"(?i)^(?:([1-4])Q|Q([1-4]))['\u2019]?(\d{2}|\d{4})$")
 _CHANGE = re.compile(r"(?i)^(?:yoy|qoq|y/y|q/q|year/year)$")
@@ -1002,10 +1068,22 @@ _NOTE_REF = re.compile(r"^[1-9]\d?$")
 _PAGE_NUM = re.compile(r"^[1-9]\d{0,2}$")
 _SUBHEADER_META = re.compile(r"(?i)^\(?(?:(?:un)?audited|restated)\)?$|^notes?$")
 _SECTION_PREFIX = re.compile(r"(?i)^(continuing operations|discontinued operations?)\s+(.+)$")
+_REVENUE_LABEL = re.compile(r"(?i)(?:(?:total|net) )*(?:revenues?|sales)")
+_COST_LABEL = re.compile(r"(?i)(?:total )?costs? of\b")
 _ROW_SCALE = re.compile(r"(?i)\(in (?:[a-z]{0,3}\$ ?)?(thousand|million|billion)s?\)")
 
 
 PER_SHARE = re.compile(r"(?i)per (?:common |ordinary |diluted |basic )?(?:share|ads)|\beps\b")
+# headings that name per-share amounts over rows that are not: "(In millions, except per share
+# amounts)", "Shares used in computing net income per share", a net income and EPS reconciliation
+_NOT_PER_SHARE = re.compile(r"(?i)\bexcept\b|\bshares\b|\breconcil")
+_BASIC_DILUTED = re.compile(r"(?i)\W*(?:basic|diluted)(?: and diluted)?(?: \([a-z0-9]\))?\W*")
+_NET_INCOME = re.compile(r"(?i)net \(?(?:income|loss|earnings)\b")
+# "Continuing operations", "(Loss) income from discontinued operations, net of tax"
+_PER_SHARE_PART = re.compile(
+    rf"{_NET_INCOME.pattern}|(?:\(?(?:income|loss|earnings)\b.* from )?"
+    r"(?:continuing|discontinued) operations(?:, net of .+)?$"
+)
 
 
 def _scale_of(header: str, scale: float) -> float:
@@ -1015,6 +1093,26 @@ def _scale_of(header: str, scale: float) -> float:
 
 def _cell_scale(scale: float, label: str, percent: bool) -> float:
     return 1.0 if percent or PER_SHARE.search(label) or "%" in label else scale
+
+
+def _per_share_row(heading: str, label: str, raws: list[str]) -> bool:
+    """A "Basic" or "Diluted" row under "Earnings per share", or a "Net income" or "Continuing
+    operations" row there that shows "5.01" and no "1,234.5". The heading can outlast its rows, so
+    any other row below it is still money. ``raws`` is the whole row, so its cells share a unit."""
+    if not PER_SHARE.search(heading) or _NOT_PER_SHARE.search(f"{heading} {label}"):
+        return False
+    if _BASIC_DILUTED.fullmatch(label):
+        return True
+    figures = " ".join(raws)
+    return bool(_PER_SHARE_PART.match(label)) and "." in figures and "," not in figures
+
+
+def _per_share_label(heading: str, label: str) -> str:
+    """Callers map the label alone, so a per-share "Net income" takes its heading. Other rows
+    keep the label as printed: ``artifacts`` looks for it in the sentence that cites the row."""
+    if _NET_INCOME.match(label) and not PER_SHARE.search(label):
+        return f"{heading}: {label}"
+    return label
 
 
 def _token_value(token: str) -> tuple[float, bool] | None:
@@ -1033,6 +1131,18 @@ def _term_months(term: str) -> int:
     return _SPAN[re.split(r"[- ]", term.lower())[0]]
 
 
+def _under_span(tokens: list[str], start: int) -> bool:
+    """Whether a span stands before ``start`` in its header run. The run begins after the last
+    figure, so every column in it gets the same answer."""
+    for at in range(start - 1, -1, -1):
+        if _header_months(" ".join(tokens[at : min(at + 3, start)])) is not None:
+            return True
+        day = _HEADER_DAY.fullmatch(" ".join(tokens[max(0, at - 1) : at + 1]))
+        if _token_value(tokens[at]) is not None and not day:
+            return False
+    return False
+
+
 def _header_at(
     tokens: list[str], start: int, fye_month: int
 ) -> tuple[int, list[tuple[str, Period]]] | None:
@@ -1047,22 +1157,11 @@ def _header_at(
         if not found:
             break
         months = _term_months(found.group(1))
-        if found.group(2):
-            month, day, year = (
-                _MONTHS[found.group(2).lower()],
-                int(found.group(3)),
-                int(found.group(4)),
-            )
-        else:
-            month, day, year = (
-                _MONTHS[found.group(6).lower()],
-                int(found.group(5)),
-                int(found.group(7)),
-            )
-        try:
-            end = dt.date(year, month, day).isoformat()
-        except ValueError:
+        month, day = _month_day(found.group(2) or found.group(6), found.group(3) or found.group(5))
+        date = _safe_date(int(found.group(4) or found.group(7)), month, day)
+        if date is None:
             break
+        end = date.isoformat()
         dated_cols.append((f"{months} months ended {end}", Period(months, end, False)))
         position = found.end()
         while position < len(text) and text[position] == " ":
@@ -1078,10 +1177,7 @@ def _header_at(
         if not found:
             break
         months = _term_months(found.group(1))
-        if found.group(2):
-            month, day = _MONTHS[found.group(2).lower()], int(found.group(3))
-        else:
-            month, day = _MONTHS[found.group(5).lower()], int(found.group(4))
+        month, day = _month_day(found.group(2) or found.group(5), found.group(3) or found.group(4))
         spans.append((months, month, day))
         position = found.end()
         while position < len(text) and text[position] == " ":
@@ -1109,36 +1205,30 @@ def _header_at(
         columns: list[tuple[str, Period]] = []
         for number, year in enumerate(years):
             months, month, day = spans[number // per]
-            try:
-                end = dt.date(year, month, day).isoformat()
-            except ValueError:
+            date = _safe_date(year, month, day)
+            if date is None:
                 return None
+            end = date.isoformat()
             columns.append((f"{months} months ended {end}", Period(months, end, False)))
         return index, columns
 
     # 3a. Repeated full-dated instant balance-sheet headers (As of/As at or bare dates)
     instant_cols: list[tuple[str, Period]] = []
+    # "26 weeks to 1 / 26 weeks to 2" wrapped over "August 2026 August 2025" is no instant, and
+    # the 5 of "5 June 2026 March 2026" is a page number
+    needs_day = bool(_INSTANT_FULL_DATE.match(text)) and _under_span(tokens, start)
     position = 0
     while True:
         found = _INSTANT_FULL_DATE.match(text, position)
-        if not found:
+        stated_day = found and (found.group(2) or found.group(4))
+        if not found or (needs_day and not stated_day):
             break
-        if found.group(1):
-            month, day, year = (
-                _MONTHS[found.group(1).lower()],
-                int(found.group(2)),
-                int(found.group(3)),
-            )
-        else:
-            month, day, year = (
-                _MONTHS[found.group(5).lower()],
-                int(found.group(4)),
-                int(found.group(6)),
-            )
-        try:
-            end = dt.date(year, month, day).isoformat()
-        except ValueError:
+        needs_day = bool(stated_day)
+        month, day = _month_day(found.group(1) or found.group(5), stated_day)
+        date = _safe_date(int(found.group(3) or found.group(6)), month, day)
+        if date is None:
             break
+        end = date.isoformat()
         instant_cols.append((f"As of {end}", Period(None, end, True)))
         position = found.end()
         while position < len(text) and text[position] == " ":
@@ -1154,10 +1244,9 @@ def _header_at(
         if not found:
             break
         has_as_of = bool(found.group(1))
-        if found.group(2):
-            month, day = _MONTHS[found.group(2).lower()], int(found.group(3))
-        else:
-            month, day = _MONTHS[found.group(5).lower()], int(found.group(4))
+        if not (has_as_of or found.group(3) or found.group(4)):
+            break
+        month, day = _month_day(found.group(2) or found.group(5), found.group(3) or found.group(4))
         mds.append((has_as_of, month, day))
         position = found.end()
         while position < len(text) and text[position] == " ":
@@ -1179,10 +1268,10 @@ def _header_at(
             columns = []
             for number, year in enumerate(years):
                 _, month, day = mds[number // per]
-                try:
-                    end = dt.date(year, month, day).isoformat()
-                except ValueError:
+                date = _safe_date(year, month, day)
+                if date is None:
                     return None
+                end = date.isoformat()
                 columns.append((f"As of {end}", Period(None, end, True)))
             return index, columns
 
@@ -1285,6 +1374,16 @@ def _probe_values(
     return probe, values
 
 
+def _labels_shifted(table: Table) -> bool:
+    """Negative revenue over a positive cost of revenue: each label holds the next row's
+    figures, so no pairing in the table is right. A percent change can have either sign."""
+    amounts = [(label, [c.value for c in cells if not c.percent]) for label, _, cells in table.rows]
+    for (label, sales), (below, costs) in pairwise(amounts):
+        if _REVENUE_LABEL.fullmatch(label) and _COST_LABEL.match(below) and sales and costs:
+            return max(sales) < 0 < min(costs)
+    return False
+
+
 def section_of(name: str) -> str:
     return name.rpartition(": ")[0]
 
@@ -1311,6 +1410,7 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
             before[-1500:],
         )
         label: list[str] = []
+        heading = ""  # the last row name that is not a bare part of the per-share rows above it
         idle = 0
         while index < len(tokens) and idle < 25:
             if _header_at(tokens, index, fye_month) is not None:
@@ -1354,6 +1454,10 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 name = " ".join(label)
                 if _CHANGE_HEADER.search(name) and table.rows and not section_of(name):
                     name = f"{table.rows[-1][0]}: {name}"  # "Year/Year Growth" of the row above
+                # "Diluted EPS 2.59" is a row, not a heading: "Net income 512.3" below it is money
+                part = PER_SHARE.search(section_of(heading)) and _PER_SHARE_PART.match(name)
+                if section_of(name) or not (part or _BASIC_DILUTED.fullmatch(name)):
+                    heading = name
                 row_scale = _ROW_SCALE.search(name)
                 base = _SCALES[row_scale.group(1).lower()] if row_scale else table.scale
                 section, _, leaf = name.rpartition(": ")
@@ -1361,17 +1465,23 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                     pref = _SECTION_PREFIX.match(leaf)
                     if pref:
                         section, leaf = pref.group(1), pref.group(2)
+                raws = [raw for raw, _, percent in values if not percent]
+                per_share = _per_share_row(section or heading, leaf, raws)
+                eps_label = _per_share_label(section or section_of(heading), leaf)
+                # "Earnings per share: Net income 1,234.5" is money, whatever its heading says
+                money = _PER_SHARE_PART.match(leaf) and "," in " ".join(raws)
+                scaled_by = leaf if money else name
                 cells = [
                     Cell(
                         row=len(table.rows),
                         col=col,
-                        label=leaf,
+                        label=eps_label if per_share else leaf,
                         section=section,
                         header=columns[col][0],
                         raw=raw,
                         value=value,
                         percent=percent,
-                        scale=_cell_scale(base, name, percent),
+                        scale=1.0 if per_share else _cell_scale(base, scaled_by, percent),
                         months=columns[col][1].months,
                         period_end=columns[col][1].end,
                         instant=columns[col][1].instant,
@@ -1392,6 +1502,7 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 continue
             if values:  # a short row: its numbers belong to no column
                 label = []
+                heading = ""
                 index = probe
                 idle += 1
                 continue
@@ -1400,6 +1511,6 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 label = label[-12:]
             idle += 1
             index += 1
-        if table.rows:
+        if table.rows and not _labels_shifted(table):
             tables.append(table)
     return tables
