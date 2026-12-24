@@ -933,7 +933,6 @@ _REVENUE_ONLY = {
 @pytest.mark.parametrize(
     "row",
     [
-        "Net loss per share | (2.89) | 2.59",
         "Net income | (2.89) | 2.59",  # QCOM
         "Net income (loss) | (3) | 2",  # no decimal point tells it from money
         "Profit attributable to owners of the parent | (2.89) | 2.59",  # IFRS
@@ -944,6 +943,25 @@ def test_a_row_below_a_per_share_heading_is_no_money_total(heading: str, row: st
     """QCOM: a loss per share of 2.89 was a net income of -2,890,000."""
     page = _page("Statements of Operations", _QUARTERS, _REVENUE, heading, row, unit="in millions")
     assert _admission(page, filed_at="2025-11-05", fye_month=9) == _REVENUE_ONLY
+
+
+def test_money_rows_after_the_rows_of_a_per_share_heading_are_admitted() -> None:
+    page = _page(
+        "Results",
+        _QUARTERS,
+        "Earnings per share:",
+        "Basic | 1.40 | 1.30",
+        "Diluted | 1.38 | 1.28",
+        "Net income | 1,512 | 998",  # the comma makes 998 money too
+        "Net cash provided by operating activities | 3,012 | 2,498",
+        unit="in millions",
+    )
+    assert _admission(page, filed_at="2025-11-05", fye_month=9) == {
+        ("fin:net_income", "2025-09-28", "Q4"): [(1_512e6, "admitted", None)],
+        ("fin:net_income", "2024-09-29", "Q4"): [(998e6, "admitted", None)],
+        ("fin:net_cash_from_operating", "2025-09-28", "Q4"): [(3_012e6, "admitted", None)],
+        ("fin:net_cash_from_operating", "2024-09-29", "Q4"): [(2_498e6, "admitted", None)],
+    }
 
 
 def test_a_per_share_row_in_flattened_text_is_no_money_total() -> None:
@@ -971,7 +989,7 @@ def test_net_income_per_share_named_in_the_label_is_no_money_total() -> None:
     ],
 )
 def test_net_income_below_a_heading_that_only_mentions_per_share_is_money(heading: str) -> None:
-    row = "Net income | 1,512 | 1,498"
+    row = "Net income | 512 | 498"  # no comma, so the heading alone decides
     page = _page("Results", _QUARTERS, _REVENUE, heading, row, unit="in millions")
     got = _admission(page, filed_at="2025-11-05", fye_month=9)
-    assert got[("fin:net_income", "2025-09-28", "Q4")] == [(1_512e6, "admitted", None)]
+    assert got[("fin:net_income", "2025-09-28", "Q4")] == [(512e6, "admitted", None)]

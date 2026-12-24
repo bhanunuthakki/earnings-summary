@@ -284,21 +284,24 @@ def _excluded(line: Line, table: Table, cell: Cell, row: Sequence[Cell]) -> bool
     return columns is not None and any(columns.search(c.header) for c in row)
 
 
-def _per_share(cell: Cell) -> bool:
-    """A per-share amount by its own label or by the heading above it ("Net loss per share")."""
+def _per_share(cell: Cell, row: Sequence[Cell]) -> bool:
+    """A per-share amount by its own label or by the heading above it ("Net loss per share").
+    The heading can outlast its rows, so a ``row`` that shows a "1,512" below it is money."""
     return bool(PER_SHARE.search(cell.label)) or bool(
-        PER_SHARE.search(cell.section) and not _MONEY_HEADING.search(cell.section)
+        PER_SHARE.search(cell.section)
+        and not _MONEY_HEADING.search(cell.section)
+        and not any("," in c.raw for c in row if not c.percent)
     )
 
 
-def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
+def _matches(line: Line, table: Table, cell: Cell, row: Sequence[Cell], *, generic: bool) -> bool:
     if cell.forecast or (cell.change and not line.change):
         return False
     if cell.instant != line.instant and not line.at_end:
         return False
     if cell.percent != (line.unit == "percent"):
         return False
-    if line.unit == "currency" and line.scale is None and _per_share(cell):
+    if line.unit == "currency" and line.scale is None and _per_share(cell, row):
         return False  # "Net income (2.89)" below "Net loss per share" is no money total
     if generic and (
         _NOT_CONSOLIDATED.search(cell.section) or _NOT_CONSOLIDATED.search(cell.header)
@@ -397,8 +400,8 @@ def _drop_thousandfold(tables: Sequence[Table], scales: list[float | None]) -> l
     return out
 
 
-def _money_scale(cell: Cell, table_scale: float | None) -> float | None:
-    if cell.percent or _per_share(cell):
+def _money_scale(cell: Cell, row: Sequence[Cell], table_scale: float | None) -> float | None:
+    if cell.percent or _per_share(cell, row):
         return 1.0
     if table_scale is None:
         return None  # the table's scale is unknown or contradicted: read no money from it
@@ -438,7 +441,11 @@ def _readings(
         for _, _, row in table.rows:
             for cell in row:
                 line = next(
-                    (ln for ln, generic in lines if _matches(ln, table, cell, generic=generic)),
+                    (
+                        ln
+                        for ln, generic in lines
+                        if _matches(ln, table, cell, row, generic=generic)
+                    ),
                     None,
                 )
                 if line is None or _excluded(line, table, cell, row):
@@ -454,7 +461,7 @@ def _readings(
                     if line.scale is not None
                     else 1.0
                     if line.unit != "currency"
-                    else _money_scale(cell, table_scale)
+                    else _money_scale(cell, row, table_scale)
                 )
                 if scale is None:
                     continue  # a money figure whose scale the release does not state
