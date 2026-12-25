@@ -54,8 +54,8 @@ cannot qualify them.
 ## Evaluation sequence
 
 1. Freeze the case set, prompts, incumbent and candidate configurations, and rubric.
-2. Run both contestants on identical inputs with the one gate-driven revision production
-   gives.
+2. Run both contestants on identical inputs with the gate-driven revisions production gives:
+   up to two for a readout (`loop.REVISIONS`), one for every other purpose.
 3. Apply the gate first. A refused body is a deterministic loss, judged by no model. A
    transport failure is an error, not a loss.
 4. Show pairs that both pass to the judge brand-blind, twice, in both orders.

@@ -1043,3 +1043,150 @@ def test_percent_changes_of_either_sign_are_not_shifted_labels() -> None:
         ("Revenue", [-5.0, -3.0]),
         ("Cost of revenue", [2.0, 4.0]),
     ]
+
+
+@pytest.mark.parametrize(
+    "scale",
+    ["(In millions, except percentages)", "(In millions, except per share data)",
+     "(in millions except %)", "(in millions)"],
+)  # fmt: skip
+def test_a_scale_with_an_exception_in_a_text_row_scales_that_row(scale: str) -> None:
+    (table,) = tables.text_tables(
+        f"Three Months Ended September 30, 2026 2025 {scale} Revenue 512.3 498.1 Stores open 40 38"
+    )
+    assert [(c.raw, c.scale) for c in table.cells] == [
+        ("512.3", 1e6), ("498.1", 1e6), ("40", 1.0), ("38", 1.0),
+    ]  # fmt: skip
+
+
+def test_only_a_parenthetical_heading_scales_a_text_row() -> None:
+    (table,) = tables.text_tables(
+        "Three Months Ended September 30, 2026 2025 Sites in millions, except leased 512.3 498.1"
+    )
+    assert {c.scale for c in table.cells} == {1.0}
+
+
+def _gold(*rows: tuple[str, str, str], heads: tuple[str, str] = ("2026", "2025")) -> str:
+    body = "".join(f"<tr><td>{a}</td><td>{b}</td><td>{c}</td></tr>" for a, b, c in rows)
+    return (
+        "<html><body><table><tr><td></td><td colspan='2'>Three Months Ended September 30,</td></tr>"
+        f"<tr><td></td><td>{heads[0]}</td><td>{heads[1]}</td></tr>{body}</table></body></html>"
+    )
+
+
+OUNCES = ("Gold ounces sold", "119,109", "110,110")
+MILLIONS = ("Diversified revenue (millions)", "$ 45.2", "$ 41.0")
+
+
+@pytest.mark.parametrize("rows", [(OUNCES, MILLIONS), (MILLIONS, OUNCES)])
+def test_a_scale_in_one_rows_label_is_that_rows_alone(
+    rows: tuple[tuple[str, str, str], ...],
+) -> None:
+    (table,) = tables.parse(_gold(
+        *rows,
+        ("Revenue per share (millions of shares)", "$ 0.45", "$ 0.41"),
+        ("Diversified share of revenue (millions)", "12.5%", "11.0%"),
+        ("Royalty interests", "104", "101"),
+    ))  # fmt: skip
+    assert table.scale == 1.0
+    scales = {label: {c.scale for c in cells} for label, _, cells in table.rows}
+    assert scales == {
+        "Gold ounces sold": {1.0},
+        "Diversified revenue (millions)": {1e6},
+        "Revenue per share (millions of shares)": {1.0},
+        "Diversified share of revenue (millions)": {1.0},
+        "Royalty interests": {1.0},
+    }
+
+
+def test_a_tables_own_scale_still_covers_every_row() -> None:
+    """A heading row states the table's scale; a row label does not replace it."""
+    (table,) = tables.parse(_gold(
+        ("(in thousands)", "", ""), ("Revenue", "45,200", "41,000"),
+        ("Cost of revenue", "5,200", "4,000"),
+    ))  # fmt: skip
+    assert table.scale == 1e3 and {c.scale for c in table.cells} == {1e3}
+
+
+def _rows(*rows: tuple[str, ...]) -> tables.Table:
+    body = "".join("<tr>" + "".join(f"<td>{t}</td>" for t in row) + "</tr>" for row in rows)
+    (table,) = tables.parse(f"<html><body><table>{body}</table></body></html>")
+    return table
+
+
+def _scales(table: tables.Table) -> dict[str, set[float]]:
+    return {label: {c.scale for c in cells} for label, _, cells in table.rows}
+
+
+@pytest.mark.parametrize("label", ["(in millions)", "US$ millions"])
+@pytest.mark.parametrize(
+    "cells",
+    [
+        ("2026", "(1)", "2025"),  # a footnote mark
+        ("1", "2"),  # column numbers
+        ("Sept", "30,", "2026"),  # a date split over cells
+        ("Sept.", "30", "2026"),
+    ],
+)
+def test_a_heading_row_with_stray_numbers_still_states_the_tables_scale(
+    label: str, cells: tuple[str, ...]
+) -> None:
+    blank = ("",) * (len(cells) - 2)
+    table = _rows(
+        (label, *cells),
+        ("Revenue", "512.3", *blank, "498.1"),
+        ("Cost of revenue", "201.4", *blank, "199.9"),
+    )
+    scales = _scales(table)
+    assert table.scale == 1e6
+    assert scales["Revenue"] == scales["Cost of revenue"] == {1e6}
+
+
+@pytest.mark.parametrize(
+    "scale",
+    ["(in millions)", "(In millions, except per share data)", "(in millions, except %)",
+     "($ in millions, except per share data)", "(Millions, except per share amounts)"],
+)  # fmt: skip
+def test_a_scale_that_opens_the_first_rows_label_is_the_tables(scale: str) -> None:
+    table = _rows(
+        ("", "2026", "2025"),
+        (f"{scale} Revenue", "512.3", "498.1"),
+        ("Net income", "88.1", "80.2"),
+        ("Diluted earnings per share", "1.42", "1.31"),
+    )
+    assert table.scale == 1e6
+    assert _scales(table) == {
+        f"{scale} Revenue": {1e6}, "Net income": {1e6}, "Diluted earnings per share": {1.0},
+    }  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "label", ["Diversified revenue (millions)", "Gain on investments in associates (millions)"]
+)
+def test_a_unit_suffix_beside_ounces_scales_its_own_row_only(label: str) -> None:
+    """The "in" of "Gain" or "investments in" is not "in millions"."""
+    table = _rows(
+        ("", "2026", "2025"),
+        (label, "$ 45.2", "$ 41.0"),
+        ("Gold ounces sold (oz)", "119,109", "110,110"),
+        ("Silver ounces sold (oz)", "9,109", "8,110"),
+    )
+    assert table.scale == 1.0
+    assert _scales(table) == {
+        label: {1e6}, "Gold ounces sold (oz)": {1.0}, "Silver ounces sold (oz)": {1.0},
+    }  # fmt: skip
+
+
+def test_an_eps_note_that_states_its_scale_on_the_share_count_keeps_it() -> None:
+    table = _rows(
+        ("", "2026", "2025"),
+        ("Net income", "$ 45,200", "$ 41,000"),
+        ("Weighted average shares outstanding (in thousands)", "120,500", "118,200"),
+        ("Diluted earnings per share", "$ 0.38", "$ 0.35"),
+    )
+    assert table.scale == 1e3
+    assert _scales(table) == {
+        "Net income": {1e3},
+        "Weighted average shares outstanding (in thousands)": {1e3},
+        "Diluted earnings per share": {1.0},
+    }

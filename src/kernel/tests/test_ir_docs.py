@@ -344,6 +344,13 @@ def test_a_look_by_the_retired_headless_browser_settles_nothing(kept: Kept) -> N
         ({"url": "http://files.quartr.com/a.pdf"}, ("refused", "not_a_quartr_deck_or_release")),
         ({"url": "https://files.quartr.com:abc/a.pdf"},
          ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace("files.", "user:pw@files.")},
+         ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace("files.", "@files.")}, ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace(".com/", ".com:8443/")},
+         ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace(".com/", ".com:99999/")},
+         ("refused", "not_a_quartr_deck_or_release")),
         ({"url": "https://files.quartr.com/a.html"}, ("refused", "not_a_quartr_deck_or_release")),
     ],
 )  # fmt: skip
@@ -353,6 +360,48 @@ def test_a_link_read_in_the_browser_is_checked_before_it_is_downloaded(
     kept.file("ACME")
     assert kept.add(SLIDES | {"url": QUARTR} | change) == [outcome]
     assert kept.fetched == ([QUARTR] if outcome[0] == "acquired" else [])
+
+
+def test_the_https_port_written_out_is_accepted(kept: Kept) -> None:
+    kept.file("ACME")
+    assert kept.add(SLIDES | {"url": QUARTR.replace(".com/", ".com:443/")}) == [("acquired", None)]
+
+
+def test_no_page_is_guessed_for_a_name_listed_only_abroad(kept: Kept) -> None:
+    for ticker in ("9999.HK", "ACME.B"):
+        kept.file(ticker)
+    (only,) = ir_docs.missing(kept.store, ["9999.HK", "ACME.B"], since=SINCE)
+    assert only["ticker"] == "ACME.B"  # a share class is a US listing
+    assert only["pages"][0] == "https://www.google.com/finance/quote/ACME.B:NASDAQ/earnings"
+
+
+@pytest.mark.parametrize("ended", ["2026-09-26", "2026-10-03"])
+@pytest.mark.parametrize("url", [QUARTR, None])
+def test_a_52_53_week_release_is_cleared_by_its_quarters_deck_or_look(
+    kept: Kept, ended: str, url: str | None
+) -> None:
+    kept.file("ACME", end=ended)
+    issuer = kept.store.issuer_id("ACME")
+    assert issuer is not None
+    (waiting,) = ir_docs.missing(kept.store, ["ACME"], since=SINCE)
+    assert waiting["quarters"] == ["Q3 2026"]
+    link = {"ticker": "ACME", "quarter": waiting["quarters"][0], "label": "Slides", "url": url}
+    assert kept.add(link) == [("acquired" if url else ir_docs.NOT_LISTED, None)]
+    assert kept.missing("ACME") == []
+    looks = [(row["period_end"], row["reason_code"]) for row in kept.store.coverage(issuer)
+             if row["document_kind"] == ir_docs.PRESENTATION_KIND and row["reason_code"]]  # fmt: skip
+    assert looks == ([] if url else [(ended, ir_docs.NOT_LISTED)])  # under the release's own date
+    undecked = ir_docs._undecked(kept.store, issuer, SINCE)  # pyright: ignore[reportPrivateUsage]
+    assert undecked == (set() if url else {ended})
+
+
+def test_a_look_on_the_calendar_date_settles_a_52_53_week_release(kept: Kept) -> None:
+    """Looks kept before the release's date was used are still read."""
+    kept.file("ACME", end="2026-09-26")
+    kept.store.begin()
+    acquire.failed(kept.store, "ACME", END, ir_docs.PRESENTATION_KIND, ir_docs.NOT_LISTED)
+    kept.store.commit()
+    assert kept.missing("ACME") == []
 
 
 def test_a_link_is_kept_once_and_a_page_in_its_place_is_not(kept: Kept) -> None:

@@ -61,7 +61,8 @@ separate from reported facts and estimates.
 
 `artifact.save` runs before any stored or shown artifact: every number sits in a sentence
 with a cite token (`[f:]`, `[p:]`, `[t:]` or `[s:]`) and matches the cited object at the
-shown precision. A refused body is not stored as current; the writer gets one revision.
+shown precision. A refused body is not stored as current; a readout gets up to two
+gate-driven revisions (`loop.REVISIONS`), a prebrief, research memo, lens or Ask answer one.
 Do not release a known contradiction with only a corrective footnote. Missing rows cannot
 establish zero, no concentration, no risk, no change or complete extraction.
 
