@@ -32,7 +32,7 @@ import requests
 
 from kernel.store import KernelStore
 
-MODEL = "claude-sonnet-5-5"  # legacy pin for purpose post_earnings_readout
+MODEL = "claude-opus-5-6"  # owner decision 2026-12-25
 TRANSPORT = "subscription_cli"
 API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
 API_KEY_VAR = "CLAUDE_API_KEY"  # pragma: allowlist secret
