@@ -258,8 +258,15 @@ _REDEFINED = re.compile(
 )
 _BASIS_CHANGE = re.compile(
     r"(?i)\b(?:business model change|principal[- ]to[- ]agent|agent[- ]to[- ]principal|"
-    r"gross[- ]to[- ]net|net[- ]to[- ]gross|revenue recognition change|"
-    r"change in (?:our |the )?accounting (?:basis|policy|treatment))\b"
+    r"revenue recognition change|change in (?:our |the )?accounting (?:basis|policy|treatment)|"
+    r"(?:shift(?:ed|ing)?|transition(?:ed|ing)?|chang(?:e|ed|ing)|mov(?:e|ed|ing)|from)"
+    r"\b.{0,30}\b(?:gross[- ]to[- ]net|net[- ]to[- ]gross)|"
+    r"(?:gross[- ]to[- ]net|net[- ]to[- ]gross)\s+"
+    r"(?:revenue\s+recognition|accounting|reporting|basis|transition|shift|change|model))\b"
+)
+_PHARMA_GTN = re.compile(
+    r"(?i)\bgross[- ]to[- ]net\s+(?:sales\s+)?(?:adjustments?|rebates?|discounts?|deductions?|"
+    r"provisions?|accruals?|pricing|price|impacts?|headwinds?|tailwinds?|dynamics?)\b"
 )
 _ABBREVIATED = {"free cash flow": "fcf", "earnings per share": "eps"}
 FILING_KINDS = ("sec_earnings_filing", "sec_filing_other", *sorted(extract.REPORT_KINDS))
@@ -731,6 +738,9 @@ def propose_basis_breaks(store: KernelStore, issuer_id: int) -> int:
             continue
         existing.add((pid, metric))
         said = next((s for s, _ in sentences([(text, 0)]) if hit.group(0) in s), hit.group(0))
+        matched_low = hit.group(0).lower()
+        if _PHARMA_GTN.search(said) and ("gross" in matched_low or "net" in matched_low):
+            continue
         dims = {
             "metric": metric,
             "first_period": period,

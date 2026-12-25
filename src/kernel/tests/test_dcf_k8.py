@@ -367,3 +367,43 @@ def test_sheet_keys_canonicalize_aliases_and_mark_behind_in_reader(tmp_path: Pat
     html = reader.dcf_panel(store, "GOOGL")
     assert "Sheet behind" in html and "sheet-abc" in html
     store.close()
+
+
+def test_shared_page_renders_rate_check_only_on_drift(tmp_path: Path) -> None:
+    """reader.shared_page surfaces the Treasury rate_check banner when drift >= 25 bps."""
+    from kernel import reader
+
+    store = KernelStore.create(tmp_path / "rate_banner.db")
+    dcf.set_shared(
+        store,
+        {"risk_free_rate": 0.043, "equity_risk_premium": 0.045, "tax_rate": 0.24},
+        on="2026-06-15",
+        note="base",
+    )
+    store.commit()
+    store.begin()
+    store.add_series(
+        [
+            {
+                "series_key": "macro:us_10y",
+                "ticker": "MACRO",
+                "kind": "price",
+                "observed_on": "2026-12-15",
+                "value": 4.84,
+                "unit": "pct",
+                "currency": None,
+                "publisher": "fred",
+                "detail_json": "{}",
+                "captured_at": "2026-12-15T00:00:00+00:00",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.commit()
+    drifted = reader.shared_page(store)
+    assert "Rate check" in drifted and "54 bps" in drifted and "4.84%" in drifted
+
+    dcf.set_shared(store, {"risk_free_rate": 0.0484}, on="2026-12-24", note="aligned")
+    aligned = reader.shared_page(store)
+    assert "Rate check" not in aligned
+    store.close()

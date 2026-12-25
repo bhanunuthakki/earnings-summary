@@ -35,6 +35,7 @@ from kernel.store import KernelStore
 KIND = "pre_earnings_brief"
 PROMPT_VERSION = "kernel-prebrief@7"  # 7: dated valuation in evidence, price-implied setup, grounding rules; 6: Guided column
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
+MAX_RELEASE_LAG_DAYS = 150  # ignore late backfilled fetch timestamps as proxy filing dates
 DUE_DAYS = 3  # the brief exists this many days before the print
 WINDOW_DAYS = 7  # it is first written this many days before (legacy BRIEF_WINDOW_DAYS)
 REFRESH_DAYS = 1  # changed evidence rewrites it only this close (legacy REFRESH_WINDOW_DAYS)
@@ -117,6 +118,19 @@ def _yahoo_earnings_date(store: KernelStore, ticker: str, after: str) -> str | N
     return None
 
 
+def _plausible_release_date(doc: Any, period_end: str) -> str | None:
+    """Return ``filed_at`` when present, else ``fetched_at`` only if it falls within
+    ``MAX_RELEASE_LAG_DAYS`` after ``period_end`` (avoiding late backfill dates)."""
+    filed = doc["filed_at"]
+    if filed:
+        return str(filed)
+    fetched = doc["fetched_at"]
+    if not fetched:
+        return None
+    lag = (dt.date.fromisoformat(str(fetched)[:10]) - dt.date.fromisoformat(period_end[:10])).days
+    return str(fetched) if 0 <= lag <= MAX_RELEASE_LAG_DAYS else None
+
+
 def schedule(store: KernelStore, ticker: str) -> Schedule | None:
     found = quarters(store, ticker)
     issuer_id = store.issuer_id(ticker)
@@ -133,10 +147,24 @@ def schedule(store: KernelStore, ticker: str) -> Schedule | None:
         )
     # 2. Same-quarter release a year earlier (SEC filing or non-SEC IR press release)
     accepted = sorted(
-        str(doc["filed_at"] or doc["fetched_at"])
+        date
         for doc in store.period_documents(issuer_id, year_ago)
-        if doc["kind"] in RELEASE_KINDS and (doc["filed_at"] or doc["fetched_at"])
+        if doc["kind"] in RELEASE_KINDS and (date := _plausible_release_date(doc, year_ago))
     )
+    if not accepted:
+        # Fall back to prior-year SEC annual report filing date when no year-ago release exists
+        accepted = sorted(
+            str(doc["filed_at"])
+            for doc in store.period_documents(issuer_id, year_ago)
+            if doc["kind"] == "sec_annual_report"
+            and doc["filed_at"]
+            and 0
+            <= (
+                dt.date.fromisoformat(str(doc["filed_at"])[:10])
+                - dt.date.fromisoformat(year_ago[:10])
+            ).days
+            <= MAX_RELEASE_LAG_DAYS
+        )
     if accepted:
         printed_day = dt.date.fromisoformat(accepted[0][:10]) + dt.timedelta(days=PRINT_LAG_DAYS)
         due = printed_day - dt.timedelta(days=DUE_DAYS)

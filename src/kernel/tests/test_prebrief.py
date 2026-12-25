@@ -397,6 +397,57 @@ def test_non_sec_ir_release_and_yahoo_estimated_schedule(store: KernelStore) -> 
     )
 
 
+def test_backfilled_fetch_date_rejected_and_annual_report_fallback_works(
+    store: KernelStore,
+) -> None:
+    """Late backfilled fetched_at (>150d past period_end) is ignored; SEC annual report
+    filing date schedules issuers lacking a separate year-ago earnings filing (BN/FNV)."""
+    store.begin()
+    hk = store.ensure_issuer("1548.HK")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": hk,
+                "kind": "ir_press_release",
+                "period_end": "2025-12-31",
+                "filed_at": None,
+                "fetched_at": "2026-12-03T04:32:31+00:00",  # 337d late backfill
+            },
+            {
+                "issuer_id": hk,
+                "kind": "ir_press_release",
+                "period_end": "2026-06-30",
+                "filed_at": None,
+                "fetched_at": "2026-12-03T04:32:52+00:00",
+            },
+        ],
+    )
+    bn = store.ensure_issuer("BN")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": bn,
+                "kind": "sec_annual_report",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-03-17T23:34:10+00:00",
+            },
+            {
+                "issuer_id": bn,
+                "kind": "sec_earnings_filing",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-11-16T22:15:17+00:00",
+            },
+        ],
+    )
+    store.commit()
+    assert prebrief.schedule(store, "1548.HK") is None
+    plan_bn = prebrief.schedule(store, "BN")
+    assert plan_bn is not None
+    assert (plan_bn.period_end, plan_bn.expected_print) == ("2026-12-31", "2027-03-16")
+
+
 def test_prebrief_omits_earlier_quarter_red_team_and_keeps_current_cycle(
     store: KernelStore,
 ) -> None:

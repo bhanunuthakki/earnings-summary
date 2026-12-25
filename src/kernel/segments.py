@@ -996,8 +996,11 @@ def one_off_revenue(
     store: KernelStore, ticker: str, period_end: str, period_type: str | None = None
 ) -> list[tuple[str, float, str]]:
     """Admitted one-off product-axis revenue items for ``ticker`` in one quarter:
-    ``(member_name, value, cite)``."""
+    ``(member_name, value, cite)``. When ``period_type`` is omitted, identical
+    ``(member, value)`` rows across overlapping spans are deduplicated, preferring
+    quarterly spans (``Q1``-``Q4``) over ``6M``/``9M``/``FY``."""
     found: list[tuple[str, float, str]] = []
+    seen: dict[tuple[str, float], tuple[int, bool]] = {}
     for fact in facts.get(store, ticker, [REVENUE], periods=[period_end]).facts:
         if period_type and fact.period_type and fact.period_type != period_type:
             continue
@@ -1005,8 +1008,21 @@ def one_off_revenue(
             continue
         dims: dict[str, Any] = json.loads(fact.dims or "{}")
         member = str(dims.get("product") or "")
-        if member and (dims.get("one_off") or is_one_off_member(member)):
-            found.append((member, float(fact.value), fact.cite))
+        if not (member and (dims.get("one_off") or is_one_off_member(member))):
+            continue
+        val = float(fact.value)
+        if period_type is not None:
+            found.append((member, val, fact.cite))
+            continue
+        key = (member, round(val, 2))
+        is_q = str(fact.period_type or "") in {"Q1", "Q2", "Q3", "Q4"}
+        if key not in seen:
+            seen[key] = (len(found), is_q)
+            found.append((member, val, fact.cite))
+        elif is_q and not seen[key][1]:
+            idx = seen[key][0]
+            seen[key] = (idx, True)
+            found[idx] = (member, val, fact.cite)
     return found
 
 
