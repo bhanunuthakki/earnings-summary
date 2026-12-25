@@ -160,6 +160,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         "ACME": {
             "tags": 0,
             "definitions": 0,
+            "basis_breaks": 0,
             "speakers": 0,
             "topics": 0,
             "guidance": 0,
@@ -734,4 +735,116 @@ def test_revision_includes_table_cell_ambiguous_row_labels(tmp_path: Path) -> No
     assert "table_cell_ambiguous" in prompt
     assert "Weighted average shares — basic" in prompt
     assert "Weighted average shares — diluted" in prompt
+    store.close()
+
+
+def test_accounting_breaks_propagate_across_calc_thesis_loop_ask_and_skills(
+    tmp_path: Path,
+) -> None:
+    """M-47 eval gate: admitted basis:break / segment:break surfaces in calc excerpt (keeping
+    dims_json='{}'), thesis Verdict.note (keeping reported verdict), loop.evidence(), ask.bundle(),
+    and writer skills."""
+    from kernel import ask, calc, segments, thesis
+
+    eval_spec = json.loads(
+        (Path(__file__).resolve().parents[1] / "evals" / "accounting_breaks.json").read_text(
+            "utf-8"
+        )
+    )
+    for skill_name in eval_spec["skills"]:
+        text = " ".join(loop.skill(skill_name).split())
+        for case in eval_spec["cases"]:
+            assert case["required_skill_phrase"] in text
+
+    store = KernelStore.create(tmp_path / "m47.db")
+    store.begin()
+    iid = store.ensure_issuer("UBER")
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "calc:revenue_yoy", "family": "financial", "label": "revenue YoY"},
+            *segments.METRIC_ROWS,
+        ]
+    )
+    for end, pt, val in (
+        ("2025-09-30", "Q3", 10_000.0),
+        ("2026-09-30", "Q3", 10_500.0),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": "USD",
+                "currency": "USD",
+                "basis": "GAAP",
+                "kind": "reported",
+                "status": "admitted",
+                "captured_at": "t",
+            },
+        )
+    store.commit()
+    # Unchanged quarter with no breaks omits accounting_breaks key cleanly.
+    clean_ev = loop.evidence(store, "UBER", "2026-09-30", unpriced=True)
+    assert "accounting_breaks" not in clean_ev
+
+    # Admit a basis:break overlapping (2025-09-30, 2026-09-30].
+    case = eval_spec["cases"][0]
+    store.begin()
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": case["break_type"],
+            "period_end": case["period_end"],
+            "period_type": None,
+            "dims_json": json.dumps(
+                {
+                    "metric": case["metric"],
+                    "first_period": case["period_end"],
+                    "kind": "accounting_basis",
+                }
+            ),
+            "value": None,
+            "text_value": case["summary"],
+            "kind": "reported",
+            "status": "admitted",
+            "captured_at": "t",
+        },
+    )
+    store.commit()
+
+    # 1. calc.derive keeps dims_json="{}" and writes break warning to excerpt
+    got = calc.derive(store, "UBER", "revenue_yoy@1", "2026-09-30", "Q3")
+    assert not isinstance(got, calc.Failure)
+    fid, _ = got
+    row = store.conn.execute("SELECT dims_json, excerpt FROM facts WHERE id = ?", (fid,)).fetchone()
+    assert row["dims_json"] == "{}"
+    assert row["excerpt"] and "basis break (2026-09-30)" in row["excerpt"]
+
+    # 2. thesis.judge keeps reported verdict and notes the break
+    rule = thesis.Rule(
+        rule_id="rev_growth_min",
+        kpi_name="Revenue YoY",
+        comparator="lt",
+        threshold=10.0,
+        unit="percent",
+        consecutive_periods=1,
+        narrative="Revenue YoY below 10%",
+        soft=False,
+    )
+    verdict = thesis.judge(store, "UBER", rule, "2026-09-30", {"calc": "revenue_yoy@1"})
+    assert verdict.status == "broken"
+    assert verdict.note is not None and "basis break (2026-09-30)" in verdict.note
+
+    # 3. loop.evidence and ask.bundle surface accounting_breaks
+    ev = loop.evidence(store, "UBER", "2026-09-30", unpriced=True)
+    assert len(ev["accounting_breaks"]) == 1
+    assert ev["accounting_breaks"][0]["type"] == "basis:break"
+    ask_ev = ask.bundle(store, "UBER", "Why did revenue slow?", "2026-09-30")
+    assert len(ask_ev["accounting_breaks"]) == 1
     store.close()

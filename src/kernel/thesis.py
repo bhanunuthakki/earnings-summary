@@ -706,13 +706,13 @@ def judge(
         return reasons[0] if reasons else "quarter_missing"
 
     def verdict(status: str, reason: str, seen: list[tuple[str, str, float, int]]) -> Verdict:
+        from kernel import segments
+
         full_note = note
         if target is not None and (
             spec.get("calc") in {"revenue_yoy@1", "yoy@1:fin:revenue"}
             or spec.get("fact") == "calc:revenue_yoy"
         ):
-            from kernel import segments
-
             items = segments.one_off_revenue(store, ticker, period_end, target[1])
             if items:
                 rev_now = next(
@@ -741,6 +741,34 @@ def judge(
                     desc = ", ".join(f"{name} ({v / 1e6:+,.0f}M {c})" for name, v, c in items)
                     extra = f"ex one-off {desc}: {adj:+.1f}% YoY"
                     full_note = f"{full_note}; {extra}" if full_note else extra
+        # M-47: surface overlapping admitted basis:break / segment:break without altering verdict.
+        judged_metrics: set[str] = set()
+        if isinstance(spec.get("fact"), str):
+            judged_metrics.add(str(spec["fact"]))
+            if str(spec["fact"]) == "calc:revenue_yoy":
+                judged_metrics.add("fin:revenue")
+        if isinstance(spec.get("calc"), str):
+            found_formula = calc.formula(str(spec["calc"]))
+            if found_formula is not None:
+                judged_metrics.update(found_formula.inputs)
+        if judged_metrics and seen:
+            earliest = min(end[:10] for end, _, _, _ in seen)
+            calc_name = str(spec.get("calc") or spec.get("fact") or "")
+            span_start = (
+                facts.months_back(earliest, 12)
+                if "yoy" in calc_name or "ttm" in calc_name
+                else earliest
+            )
+            hits = segments.breaks_overlapping(
+                store,
+                ticker,
+                metrics=judged_metrics,
+                start=span_start,
+                end=period_end,
+            )
+            if hits:
+                warning = segments.format_break_warning(hits)
+                full_note = f"{full_note}; {warning}" if full_note else warning
         return Verdict(
             rule.rule_id,
             status,

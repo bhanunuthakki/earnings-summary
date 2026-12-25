@@ -710,13 +710,10 @@ def propose_basis_breaks(store: KernelStore, issuer_id: int) -> int:
     )
     existing = {
         (
-            int(json.loads(str(row["dims_json"] or "{}")).get("passage_id") or 0),
-            str(json.loads(str(row["dims_json"] or "{}")).get("metric") or ""),
+            int(json.loads(dims_text).get("passage_id") or 0),
+            str(json.loads(dims_text).get("metric") or ""),
         )
-        for row in store.conn.execute(
-            "SELECT dims_json FROM facts WHERE issuer_id = ? AND metric_key = ?",
-            (issuer_id, segments.BASIS_BREAK),
-        ).fetchall()
+        for dims_text in store.metric_dims(issuer_id, segments.BASIS_BREAK)
     }
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     rows: list[dict[str, Any]] = []

@@ -1,0 +1,22 @@
+{
+  "about": "Deterministic gate cases for M-47 accounting/segment break propagation: an admitted basis:break or segment:break overlapping a YoY/TTM window must surface in calc derived-fact excerpt (without changing dims_json='{}'), thesis Verdict.note (without overriding the reported verdict), loop.evidence()['accounting_breaks'], ask.bundle()['accounting_breaks'], and drivers.section(). Deterministic, no model call; run by src/kernel/tests/test_loop.py.",
+  "skills": ["readout", "prebrief", "research"],
+  "cases": [
+    {
+      "id": "uk_business_model_basis_break",
+      "break_type": "basis:break",
+      "metric": "fin:revenue",
+      "period_end": "2026-09-30",
+      "summary": "UK business model change created an 8pp revenue headwind",
+      "required_skill_phrase": "never smooth over a definition, segment or accounting-basis change"
+    },
+    {
+      "id": "segment_recast_break",
+      "break_type": "segment:break",
+      "metric": "segment:revenue",
+      "period_end": "2026-09-30",
+      "summary": "recast on segment",
+      "required_skill_phrase": "accounting_breaks"
+    }
+  ]
+}

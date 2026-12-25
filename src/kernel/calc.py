@@ -797,7 +797,11 @@ def run(
 
 
 def derived_row(
-    derivation: Derivation, target: Mapping[str, Any] | sqlite3.Row, *, supersedes_id: int | None
+    derivation: Derivation,
+    target: Mapping[str, Any] | sqlite3.Row,
+    *,
+    supersedes_id: int | None,
+    excerpt: str | None = None,
 ) -> dict[str, Any]:
     """A ``facts`` row for a derivation. ``target`` supplies issuer, metric and period identity."""
     bases = {f.basis for _, f in derivation.inputs if f.basis}
@@ -819,7 +823,7 @@ def derived_row(
         "scope": None,
         "raw_label": None,
         "raw_value_text": None,
-        "excerpt": None,
+        "excerpt": excerpt,
         "speaker": None,
         "kind": "derived",
         "formula_id": derivation.formula_id,
@@ -902,6 +906,20 @@ def derive(
     ):
         return Failure(formula_id, period_end, reason)
     key = metric_key(formula_id)
+    input_ends = sorted({f.period_end[:10] for _, f in outcome.inputs if f.period_end})
+    break_excerpt: str | None = None
+    if len(input_ends) >= 2:
+        from kernel import segments
+
+        hits = segments.breaks_overlapping(
+            store,
+            ticker,
+            metrics={f.metric_key for _, f in outcome.inputs},
+            start=input_ends[0],
+            end=input_ends[-1],
+        )
+        if hits:
+            break_excerpt = segments.format_break_warning(hits)
     supersedes: int | None = None
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
@@ -913,11 +931,18 @@ def derive(
         ids = [fact.fact_id, *(other.fact_id for other in fact.alternates)]
         stored = {int(row["id"]): row for row in store.facts_by_id(ids)}
         same = [i for i in ids if _same_inputs(stored[i]["inputs_json"], outcome)]
-        match = next((i for i in same if stored[i]["unit"] == outcome.unit), None)
+        match = next(
+            (
+                i
+                for i in same
+                if stored[i]["unit"] == outcome.unit and stored[i]["excerpt"] == break_excerpt
+            ),
+            None,
+        )
         stays = fact.override or stored[fact.fact_id]["extractor"] != EXTRACTOR
         if match is not None and (match == fact.fact_id or stays):
             return match, outcome
-        if same:  # the winner, or the same inputs with a corrected unit
+        if same:  # the winner, or the same inputs with a corrected unit or break warning
             supersedes = fact.fact_id if match is not None else same[0]
     own = not store.in_transaction  # decide before any write opens an implicit transaction
     if own:
@@ -938,6 +963,7 @@ def derive(
         outcome,
         {"issuer_id": issuer_id, "metric_key": key, "metric_def_version": formula_id},
         supersedes_id=supersedes,
+        excerpt=break_excerpt,
     )
     fact_id = store.insert_one("facts", row)
     if own:

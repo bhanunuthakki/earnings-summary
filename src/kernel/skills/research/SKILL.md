@@ -65,6 +65,8 @@ Include: earnings-summary-investing/references/research-bar.md
   company's statement. Consensus and prices are third-party, never company-reported; `dcf`
   is the owner's model, not a company-reported fact.
 - Mark inference as inference. Never present absent evidence as zero or as a negative
-  finding; say what is not in the evidence.
+  finding; say what is not in the evidence. When `accounting_breaks` is present in the
+  evidence (`basis:break` or `segment:break`), state the break beside reported growth and
+  never smooth over a definition, segment or accounting-basis change.
 - This is research support, not personalized financial advice; do not tell the owner to
   trade.

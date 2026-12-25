@@ -97,7 +97,10 @@ Include: earnings-summary-investing/references/research-bar.md
   structure). Weave cited figures (`[f:]`, `[p:]`) directly behind the operating driver
   each one proves, and separate durable operational signal from seasonality, currency
   translation and one-off items. Reference the multi-quarter trajectory and forward bar
-  shown in the code-appended `## Drivers` table without repeating it row by row. Mark
+  shown in the code-appended `## Drivers` table without repeating it row by row. When
+  `accounting_breaks` is present in the evidence (admitted `basis:break` or
+  `segment:break` records), state the break beside reported growth and never smooth over a
+  definition, segment or accounting-basis change. Mark
   analyst interpretation with `Inference:`.
 - **What management said:** intersect prepared remarks and release tables with
   earnings-call Q&A: surface analyst pushback, management concessions, metric scope

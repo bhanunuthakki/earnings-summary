@@ -310,6 +310,11 @@ def evidence(
     changes = sweep.for_period(store, issuer_id, period_end)
     if changes:  # absent rather than empty, as claims_due
         bundle["disclosure_changes"] = changes
+    from kernel import segments
+
+    active_breaks = segments.breaks_overlapping(store, ticker, end=periods[0])
+    if active_breaks:  # absent rather than empty, so an unchanged quarter keeps its input hash
+        bundle["accounting_breaks"] = active_breaks
     if unpriced:
         return bundle | {"valuation_gaps": [f"valuation: {UNPRICED}"]}
     priced = valuation.compute(store, ticker, as_of or dt.date.today())

@@ -836,6 +836,16 @@ class KernelStore:
             (reason_code, fact_id),
         )
 
+    def metric_dims(self, issuer_id: int, metric_key: str) -> list[str]:
+        """All ``dims_json`` strings stored for ``(issuer_id, metric_key)`` across statuses."""
+        return [
+            str(row[0] or "{}")
+            for row in self.conn.execute(
+                "SELECT dims_json FROM facts WHERE issuer_id = ? AND metric_key = ?",
+                (issuer_id, metric_key),
+            ).fetchall()
+        ]
+
     def blob_hashes(self) -> list[str]:
         """Every sha256 a document says the kernel holds bytes for."""
         return [

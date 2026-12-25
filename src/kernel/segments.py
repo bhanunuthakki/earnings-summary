@@ -992,3 +992,52 @@ def one_off_revenue(
         if member and (dims.get("one_off") or is_one_off_member(member)):
             found.append((member, float(fact.value), fact.cite))
     return found
+
+
+def breaks_overlapping(
+    store: KernelStore,
+    ticker: str,
+    *,
+    metrics: Collection[str] | None = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> list[dict[str, Any]]:
+    """Admitted ``segment:break`` and ``basis:break`` records overlapping ``(start, end]``
+    (or ``<= end`` when ``start`` is omitted), optionally filtered to ``metrics``."""
+    metric_set = set(metrics) if metrics is not None else None
+    hits: list[dict[str, Any]] = []
+    for item in active_breaks(store, ticker):
+        b_end = str(item.get("period_end") or "")[:10]
+        if not b_end:
+            continue
+        if start is not None and b_end <= start[:10]:
+            continue
+        if end is not None and b_end > end[:10]:
+            continue
+        if metric_set is not None:
+            b_metric = str(item.get("metric") or "")
+            if (
+                b_metric
+                and b_metric not in metric_set
+                and not (
+                    item["type"] == BREAK and b_metric == REVENUE and "fin:revenue" in metric_set
+                )
+            ):
+                continue
+        hits.append(item)
+    return hits
+
+
+def format_break_warning(breaks: Sequence[dict[str, Any]]) -> str:
+    """Compact deterministic warning string for overlapping breaks."""
+    parts: list[str] = []
+    for item in breaks:
+        label_prefix = "basis break" if item.get("type") == BASIS_BREAK else "segment break"
+        period = str(item.get("period_end") or "")[:10]
+        summary = str(item.get("summary") or item.get("kind") or "break").strip()
+        cite = str(item.get("cite") or "")
+        part = f"{label_prefix} ({period}): {summary}"
+        if cite:
+            part += f" {cite}"
+        parts.append(part)
+    return "; ".join(parts)

@@ -196,7 +196,21 @@ def section(store: KernelStore, ticker: str, ends: Sequence[str], body: str = ""
     note = (
         "Built by code from reported and calculated figures. n/a means no stored value, not zero."
     )
-    return "\n".join([HEADING, note, "", head, rule, *lines])
+    from kernel import segments
+
+    breaks = segments.breaks_overlapping(store, ticker, start=ends[0], end=ends[-1]) if ends else []
+    break_lines: list[str] = []
+    if breaks:
+        parts = [
+            f"{'basis break' if b['type'] == segments.BASIS_BREAK else 'segment break'} "
+            f"({b['period_end']}, {b['metric']}) {b['cite']}"
+            for b in breaks
+        ]
+        break_lines = [
+            "",
+            "Active breaks in window (do not smooth across boundary): " + "; ".join(parts) + ".",
+        ]
+    return "\n".join([HEADING, note, "", head, rule, *lines, *break_lines])
 
 
 def with_table(body: str, table: str) -> str:

@@ -43,6 +43,9 @@ Include: earnings-summary-investing/references/research-bar.md
   positive means the DCF is above the price, negative below it. Write -20% as "the DCF
   value is 20% below the price", never as "the price is 20% above the DCF".
 - `gaps`: what is not yet on file. State each one concisely once.
+- `accounting_breaks`: when present, admitted `basis:break` or `segment:break` records.
+  State any active break beside reported growth and never smooth over a definition,
+  segment or accounting-basis change.
 - The code appends `## Drivers` and a dated `## Valuation` section after your body. Do not
   write `## Drivers` or `## Valuation` headings or tables yourself, and never compute
   unstored numbers in prose, but **do** cite the supplied `valuation` `[s:<id>]` rows in
