@@ -55,6 +55,10 @@ def write(
     def ref(key: str, default: float = 0.0) -> str:
         return lit(refs.get(key, default))
 
+    def charged(key: str) -> str:  # a gaap margin is already after stock compensation
+        basis = refs.get("margin_basis")
+        return ref(key) if basis is None else f'IF({lit(basis)}="gaap",0,{ref(key)})'
+
     ws["A1"] = "Monte Carlo simulation (live: RAND() re-rolls on every recalculation)"
     ws["A2"] = (
         f"{TRIALS:,} trials on the legacy reduced model, calibrated to the full model. "
@@ -91,8 +95,8 @@ def write(
         ("terminal capex / D&A", f"={ref('terminal_capex_da')}"),
         ("NWC % of revenue growth", nwc),
         ("tax", f"={ref('tax_rate')}"),
-        ("SBC near", f"={ref('near_sbc_pct')}"),
-        ("SBC terminal", f"={ref('terminal_sbc_pct')}"),
+        ("SBC near", f"={charged('near_sbc_pct')}"),
+        ("SBC terminal", f"={charged('terminal_sbc_pct')}"),
         ("cash", f"={ref('cash_m')}"),
         ("debt", f"={ref('total_debt_m')}"),
         ("shares", f"={ref('diluted_shares_m')}"),

@@ -180,6 +180,22 @@ headless browser or a script.
   gap to the price widens by more than 10 points.
 - Report: `state`, `value`, `price`, `gap` and `why`.
 
+## SBC basis audit and correction
+
+- An FCFF run states `margin_basis`: `ex_sbc` (the margin is before stock compensation and the
+  model subtracts it) or `gaap` (the margin is after it and the model subtracts nothing). A run
+  from before this input keeps its value and carries the check `margin basis not stated`.
+- Audit: `python -m kernel dcf audit --db <db>`. Reads the latest run of every name and writes
+  nothing. The names to look at first come first.
+- Correct, preview: `python -m kernel dcf set-basis --db <db> --ticker <T> --basis
+  <gaap|ex_sbc> --reason "<why>"`. Writes nothing.
+- Correct, save: the same command with `--save`, only after the owner saw the preview and said
+  yes, one name at a time. Writes one new `basis_correction` run; the old run stays.
+- Preconditions: no LLM. `cannot_judge` needs the missing reported figures first; it is not a
+  pass.
+- Report: a table with `basis`, input and reported margin, input and reported SBC rate,
+  `value`, `corrected_value`, `change` and `why`; for a correction, `before` and `after`.
+
 ## Investment decisions and process scorecard
 
 Use [process](../process/SKILL.md) for recording free-form ex-ante decision notes (`kernel

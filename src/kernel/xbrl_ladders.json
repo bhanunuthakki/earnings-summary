@@ -149,6 +149,17 @@
   ]
  },
  {
+  "line_item": "amortization_of_intangible_assets",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "AmortizationOfIntangibleAssets"
+   ]
+  ]
+ },
+ {
   "line_item": "interest_expense",
   "kind": "monetary",
   "sign": 1,

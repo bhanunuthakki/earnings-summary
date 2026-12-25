@@ -141,13 +141,26 @@ def fcff_wacc(i: Mapping[str, Any]) -> Any:
 
 
 BASES = ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
+MARGIN_BASES = ("gaap", "ex_sbc")  # after or before stock compensation
+
+
+def _sbc_rates(i: Mapping[str, Any]) -> tuple[Any, Any]:
+    """The near and terminal stock compensation the model subtracts from the margin: none from a
+    ``gaap`` margin, which is already after it. A run that states no basis is read as
+    ``ex_sbc``, as it was before the input existed."""
+    f, basis = _nums(i), i.get("margin_basis")
+    rates = f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
+    if basis is not None and not sym(basis) and basis not in MARGIN_BASES:
+        raise DcfError(f"unknown margin_basis {basis!r}; one of {', '.join(MARGIN_BASES)}")
+    after = same(basis, "gaap")
+    return iff(after, 0.0, rates[0]), iff(after, 0.0, rates[1])
 
 
 def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     f, names, n = _nums(i), segments(i), YEARS
     tax, curve, steps = f["tax_rate"], f.get("growth_fade_curvature", 2.0), f["consensus_years"] - 1
     seg = {s: f[f"seg:{s}:base"] for s in names}
-    near_sbc, term_sbc = f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
+    near_sbc, term_sbc = _sbc_rates(i)
     rows: list[dict[str, Any]] = []
     for j in range(n):
         for s in names:
@@ -249,6 +262,13 @@ def charges_sbc_twice(margin: float, gaap_margin: float, sbc_pct: float) -> bool
     after stock compensation, although the engine subtracts a material ``sbc_pct``. The room is
     smaller for a small rate, so GAAP plus a 1.2% rate is not itself taken for GAAP."""
     return sbc_pct > SBC_MATERIAL and margin <= gaap_margin + min(SBC_ROOM, 0.75 * sbc_pct)
+
+
+def charges_no_sbc(margin: float, gaap_margin: float, sbc_pct: float) -> bool:
+    """The reverse, for a margin stated as ``gaap``: it is at, near or above the GAAP margin plus
+    a material reported ``sbc_pct``, so stock compensation may not be charged at all."""
+    room = min(SBC_ROOM, 0.25 * sbc_pct)
+    return sbc_pct > SBC_MATERIAL and margin >= gaap_margin + sbc_pct - room
 
 
 def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
@@ -1172,6 +1192,7 @@ _SEED_FACTS = {
     "tax": "fin:income_tax_expense",
     "pretax": "fin:income_before_tax",
     "sbc": "fin:stock_based_compensation",
+    "amortization": "fin:amortization_of_intangible_assets",
     "shares": "fin:weighted_avg_shares_diluted",
 }
 _CASH, _SHORT_INVESTMENTS = "fin:cash_and_equivalents", "fin:short_term_investments"
@@ -1372,6 +1393,127 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
             line["run"] = f"[s:{row['id']}]"
         out.append(line | {"status": "saved" if save_runs else "preview"})
     return out
+
+
+# --- margin basis (an owner-reviewed migration: a run is never moved on its own) --------------
+
+
+def audit(store: KernelStore, *, on: str) -> list[dict[str, Any]]:
+    """Every name's latest run and the basis its margin looks to be on, against the reported
+    figures; writes nothing. ``basis`` is ``gaap`` or ``ex_sbc``; ``looks_double`` when the
+    model subtracts stock compensation from a margin already after it, with the value the same
+    inputs give on the ``gaap`` basis; or ``cannot_judge``, never a clean pass, when a reported
+    figure is missing. The names to look at first come first."""
+    out: list[tuple[int, dict[str, Any]]] = []
+    for ticker in store.series_tickers("dcf"):
+        row = latest(store, ticker, on)
+        if row is None:
+            continue
+        detail = json.loads(row["detail_json"])
+        engine, inputs = str(detail["engine"]), cast(Inputs, detail["inputs"])
+        line: dict[str, Any] = {"ticker": ticker, "engine": engine, "run": f"[s:{row['id']}]"}
+        if engine != "fcff":
+            why = ["this model has no operating margin with a stock compensation rate"]
+            out.append((5, line | {"basis": "not_applicable", "why": why}))
+            continue
+        f, stated = _nums(inputs), cast(str | None, inputs.get("margin_basis"))
+        margin, rate = float(f["near_op_margin"]), float(f.get("near_sbc_pct", 0.0))
+        gaap, sbc = sbc_basis(store, ticker, on)
+        reported = None if sbc is None else min(1.0, abs(sbc.value))
+        charged = 0.0 if stated == "gaap" else rate
+        why, first = sbc_check(store, ticker, inputs, on=on), 4
+        if amortized := amortization_check(store, ticker, inputs, on=on):
+            why.append(amortized)
+        corrected: float | None = None
+        if gaap is None:
+            basis, first = "cannot_judge", 3
+            why.insert(0, "no reported operating income is on file: load it first")
+        elif charges_sbc_twice(margin, gaap.value, charged):
+            basis, first = "looks_double", 0
+            corrected = cast(float | None, _value("fcff", {**inputs, "margin_basis": "gaap"}))
+        elif stated is not None:
+            basis = stated
+        elif rate <= SBC_MATERIAL and reported is None:
+            basis = "cannot_judge"  # the stored rate can mean none or missing
+        elif rate <= SBC_MATERIAL and charges_sbc_twice(margin, gaap.value, reported or 0.0):
+            basis = "gaap"  # after stock compensation, and next to none is subtracted again
+        else:
+            basis = "ex_sbc"
+        if first == 4 and not rate:
+            first = 2
+        elif first == 4 and reported is not None and abs(rate - reported) > SBC_MATERIAL:
+            first = 1
+        value = float(row["value"])
+        line |= {
+            "basis": basis,
+            "stated": stated,
+            "input_margin": margin,
+            "reported_gaap_margin": None if gaap is None else gaap.value,
+            "margin_cite": None if gaap is None else gaap.cite,
+            "input_sbc_pct": rate,
+            "reported_sbc_pct": reported,
+            "sbc_cite": None if sbc is None else sbc.cite,
+            "value": value,
+            "corrected_value": corrected,
+            "change": corrected / value - 1 if corrected is not None and value > 0 else None,
+            "why": why,
+        }
+        out.append((first, line))
+    return [line for _, line in sorted(out, key=lambda x: (x[0], str(x[1]["ticker"])))]
+
+
+def set_basis(
+    store: KernelStore, ticker: str, basis: str, reason: str, *, on: str, save_run: bool = False
+) -> dict[str, Any]:
+    """State the basis of the latest FCFF run's margin (``MARGIN_BASES``), every other input kept:
+    the value per share before and after. ``save_run`` stores it as a new ``basis_correction``
+    run that names the old one, which stays; without it nothing is written."""
+    ticker, reason = issuers.kernel_ticker(ticker), " ".join(reason.split())
+    base = latest(store, ticker, on)
+    if base is None:
+        raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
+    detail = json.loads(base["detail_json"])
+    engine, old = str(detail["engine"]), cast(Inputs, detail["inputs"])
+    if engine != "fcff":
+        raise DcfError(f"{ticker}: only an fcff run has a margin basis; this one is {engine}")
+    if basis not in MARGIN_BASES:
+        raise DcfError(f"unknown margin basis {basis!r}; one of {', '.join(MARGIN_BASES)}")
+    if not reason:
+        raise DcfError(f"{ticker}: a basis correction needs a reason")
+    if old.get("margin_basis") == basis:
+        raise DcfError(f"{ticker}: the margin is already stated as {basis}")
+    inputs = {**old, "margin_basis": basis}
+    after = float(run(engine, inputs, full=False)["outputs"]["value_per_share"])
+    before, held = float(base["value"]), cast(dict[str, Any], detail.get("source") or {})
+    checks = _checks(store, ticker, engine, inputs, on)
+    line: dict[str, Any] = {
+        "ticker": ticker,
+        "from_run": f"[s:{base['id']}]",
+        "margin_basis": [old.get("margin_basis"), basis],
+        "reason": reason,
+        "before": before,
+        "after": after,
+        "change": after / before - 1 if before > 0 else None,
+        **checks,
+    }
+    if not save_run:
+        return line | {"status": "preview"}
+    source = {
+        "kind": "basis_correction",
+        "from_run": line["from_run"],
+        "reason": reason,
+        "edited": ["margin_basis"],
+        "inputs_as_of": inputs_as_of(base),
+        **({"quote_currency": base["currency"]} if base["currency"] != "USD" else {}),
+        **_kept_basis(held),
+        **checks,
+        **_missing_facts(held),
+        **_shared_from(detail),
+    }
+    row = save(
+        store, ticker, engine, inputs, on=on, source=source, price_cite=detail.get("price_cite")
+    )
+    return line | {"status": "saved", "run": f"[s:{row['id']}]"}
 
 
 def _listing(ticker: str, adr: float) -> dict[str, Any]:
@@ -1583,6 +1725,33 @@ def _over_revenue(plain: list[ResolvedFact], name: str) -> Share | None:
     return None
 
 
+def _recent_over_revenue(plain: list[ResolvedFact], *names: str) -> dict[str, Share]:
+    """``_SEED_FACTS`` flows over revenue for the newest four quarters after the latest fiscal
+    year that have every one of ``names``; empty when none do."""
+    sales = [f for f in plain if f.metric_key == _SEED_FACTS["revenue"]]
+    year = max(
+        (f for f in sales if f.period_type == "FY"), key=lambda f: f.period_end, default=None
+    )
+    if year is None:
+        return {}
+    ends = {f.period_end for f in sales if f.period_end > year.period_end}
+    for last in sorted(ends, reverse=True):
+        over = _four_quarters(plain, _SEED_FACTS["revenue"], last, year.unit)
+        total = sum(float(f.value or 0) for f in over)
+        parts = {n: _four_quarters(plain, _SEED_FACTS[n], last, year.unit) for n in names}
+        if total > 0 and all(parts.values()):
+            span = f"the year to {last} (four quarters)"
+            return {
+                n: Share(
+                    sum(float(f.value or 0) for f in used) / total,
+                    " ".join(f.cite for f in used),
+                    span,
+                )
+                for n, used in parts.items()
+            }
+    return {}
+
+
 def sbc_basis(store: KernelStore, ticker: str, on: str) -> tuple[Share | None, Share | None]:
     """The reported GAAP operating margin and stock compensation rate an input set is held to."""
     keys = [_SEED_FACTS[k] for k in ("revenue", "operating_income", "sbc")]
@@ -1590,12 +1759,34 @@ def sbc_basis(store: KernelStore, ticker: str, on: str) -> tuple[Share | None, S
     return _over_revenue(plain, "operating_income"), _over_revenue(plain, "sbc")
 
 
+def _gaap_margin_check(margin: Any, gaap: Share | None, sbc: Share | None) -> list[str]:
+    if margin is None:
+        return []
+    if gaap is None or sbc is None:
+        lacks = "operating margin" if gaap is None else "stock compensation"
+        return [
+            f"near_op_margin {margin:.1%} is not checked as a gaap margin: no reported {lacks} is "
+            "on file"
+        ]
+    reported = min(1.0, abs(sbc.value))
+    if not charges_no_sbc(margin, gaap.value, reported):
+        return []
+    return [
+        f"near_op_margin {margin:.1%} is stated as gaap but is at or above the reported margin "
+        f"before stock compensation {gaap.value + reported:.1%} {gaap.cite} {sbc.cite}, so stock "
+        "compensation may not be charged at all: check the margin or its basis"
+    ]
+
+
 def sbc_check(store: KernelStore, ticker: str, inputs: Mapping[str, Any], *, on: str) -> list[str]:
     """Where an FCFF run's stock compensation rate and margin do not fit the reported ones.
-    They move together (the margin excludes the rate), so this names them and changes neither."""
+    They move together (the margin excludes the rate), so this names them and changes neither.
+    A ``gaap`` margin has no rate taken from it: only the margin is held to the reported one."""
     f = _nums(inputs)
     rate, margin = float(f.get("near_sbc_pct", 0.0)), f.get("near_op_margin")
     gaap, sbc = sbc_basis(store, ticker, on)
+    if inputs.get("margin_basis") == "gaap":
+        return _gaap_margin_check(margin, gaap, sbc)
     out: list[str] = []
     reported = 0.0 if sbc is None else min(1.0, abs(sbc.value))  # as the seed caps it
     if sbc is None:
@@ -1623,6 +1814,50 @@ def sbc_check(store: KernelStore, ticker: str, inputs: Mapping[str, Any], *, on:
             f"compensation{before}"
         )
     return out
+
+
+def amortization_check(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], *, on: str
+) -> str | None:
+    """A margin that also leaves out the amortization of acquired intangibles (a company's
+    non-GAAP margin does) while ``da_ratio`` adds all of D&A back, so that cost counts twice. The
+    margin is held to the latest fiscal year and to the newest four quarters, because one
+    acquisition moves the cost at once. A flag: a forecast margin can be higher on purpose."""
+    names = ("operating_income", "sbc", "da", "amortization")
+    keys = [_SEED_FACTS[n] for n in ("revenue", *names)]
+    plain = _totals(store, issuers.kernel_ticker(ticker), keys, on)
+    f, after = _nums(inputs), inputs.get("margin_basis") == "gaap"
+    if not {"near_op_margin", "da_ratio"} <= f.keys():
+        return None
+    margin, added = float(f["near_op_margin"]), float(f["da_ratio"])
+    year = {n: got for n in names if (got := _over_revenue(plain, n)) is not None}
+    needs = ("operating_income", "da") if after else ("operating_income", "sbc", "da")
+    held = [y for y in (_recent_over_revenue(plain, *needs, "amortization"), year) if y]
+    unread: Share | None = None
+    for got in held:
+        if not set(needs) <= got.keys() or abs(got["da"].value) <= SBC_MATERIAL:
+            continue  # sbc_check names a missing margin; a small D&A hides no material part
+        basis = got["operating_income"].value + (0.0 if after else abs(got["sbc"].value))
+        above = margin - basis
+        if "amortization" not in got:
+            unread = got["operating_income"] if above > SBC_ROOM else None
+            continue
+        part = abs(got["amortization"].value)
+        full = added > min(abs(y["da"].value) for y in held if "da" in y) - part / 2
+        if part > SBC_MATERIAL and full and part / 2 <= above <= 2 * part:
+            return (
+                f"near_op_margin {margin:.1%} is {above:.1%} of revenue above the reported margin "
+                f"on its basis for {got['amortization'].span}, and amortization of intangibles was "
+                f"{part:.1%} {got['amortization'].cite}: the margin looks to leave that cost out "
+                f"while da_ratio {added:.1%} adds it back, so it counts twice"
+            )
+    if unread is None:
+        return None
+    return (
+        f"near_op_margin {margin:.1%} is well above the reported margin on its basis {unread.cite} "
+        "and is not checked for amortization of acquired intangibles added back twice: no reported "
+        "amortization of intangibles is on file"
+    )
 
 
 def _shared_drift(
@@ -1721,12 +1956,20 @@ def _refuse_leases(ticker: str, source: Mapping[str, Any], changed: Iterable[str
 def _checks(
     store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
 ) -> dict[str, Any]:
-    """The warnings a run's source keeps: its stock compensation basis and its debt (FCFF), its
-    leases (a model that charges their cost) and a drifted shared risk-free rate."""
+    """The warnings a run's source keeps: its margin basis, stock compensation, amortization and
+    debt (FCFF), its leases (a model that charges their cost) and a drifted shared risk-free
+    rate."""
     drift = _shared_drift(store, engine, inputs, on)
     out: dict[str, Any] = {}
     if engine == "fcff":
         out["sbc_check"] = sbc_check(store, ticker, inputs, on=on)
+        if inputs.get("margin_basis") is None:
+            out["basis_check"] = (
+                "margin basis not stated: near_op_margin is read as before stock compensation "
+                "(ex_sbc); state it with kernel dcf set-basis"
+            )
+        if amortized := amortization_check(store, ticker, inputs, on=on):
+            out["amortization_check"] = amortized
         if paper := debt_check(store, ticker, inputs, on):
             out["debt_check"] = paper
     if engine == "onon_economic_fcff":
@@ -1866,6 +2109,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         **SEED_ASSUMED,
         "seg:Total company:base": rev / 1e6,
         "seg:Total company:near": growth,
+        "margin_basis": "ex_sbc",
         "near_op_margin": margin,
         "terminal_op_margin": margin,
         "tax_rate": tax_rate,
@@ -1911,7 +2155,9 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         "from_facts": cites,
         **_lease_basis(store, bridge["total_debt_m"], revenue),
         "assumed": sorted(
-            k for k in inputs if k not in {*cites, "adr_ratio", *(SHARED_KEYS if common else ())}
+            k
+            for k in inputs
+            if k not in {*cites, "adr_ratio", "margin_basis", *(SHARED_KEYS if common else ())}
         ),
         **held,
         "inputs_as_of": on,

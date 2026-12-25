@@ -53,6 +53,11 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
         {**synthetic.FCFF, "adr_ratio": 2.0, "fx_to_usd": 0.15, "price": 9.0},
         {"adr_ratio": 1.0, "fx_to_usd": 0.16, "price": 4.5, "exit_multiple": 10.0},
     ),
+    (  # a margin already after stock compensation: the basis is a live cell
+        "fcff",
+        {**synthetic.FCFF, "margin_basis": "gaap"},
+        {"margin_basis": "ex_sbc", "near_sbc_pct": 0.04},
+    ),
     ("onon_economic_fcff", synthetic.ONON, {"wacc": 0.11, "base_growth_1": 0.2}),
     ("meli_sotp", synthetic.MELI, {"derive_capm": 1, "op_exit_ebitda_mult": 12.0}),
     ("platform_fcfe", synthetic.PLATFORM, {"derive_ke_capm": 1, "gpm_term": 0.55}),
