@@ -195,6 +195,26 @@ def test_a_slide_deck_informs_a_brief_but_never_causes_one(
     assert len(prompts) == spent
 
 
+def test_a_checked_deck_note_comes_before_raw_slide_text_in_a_brief(store: KernelStore) -> None:
+    prompts: list[str] = []
+    raw = [{"id": 100 + i, "document_id": 9, "kind": "page", "locator_json": "{}",
+            "text": f"Outlook {i} guidance forecast target expect expects expected"}
+           for i in range(3 * prebrief.GUIDANCE_LIMIT)]  # fmt: skip
+    note = {"id": 500, "document_id": 9, "kind": "deck_note", "locator_json": "{}",
+            "text": "Slide deck: Targets\nWe target a 25% margin by 2028 in every region we serve."}  # fmt: skip
+    store.begin()
+    store.insert_rows("documents", [
+        {"id": 9, "issuer_id": 1, "kind": "ir_presentation", "sha256": "c" * 64,
+         "url": "https://example.com/deck.pdf", "period_end": "2026-09-30"},
+    ])  # fmt: skip
+    store.insert_rows("passages", [*raw, note])
+    store.index_passages(9, after=99)
+    store.commit()
+    prebrief.write(store, "ACME", lambda p, _: prompts.append(p) or "No.",
+                   as_of=dt.date(2027, 1, 27), model="fake")  # fmt: skip
+    assert "25% margin by 2028" in prompts[0]
+
+
 def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore) -> None:
     prompts: list[str] = []
 

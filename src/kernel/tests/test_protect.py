@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, offsite, protect
+from kernel import acquire, ir_docs, offsite, protect
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -261,30 +261,24 @@ def test_doctor_reports_an_overdue_readout(tmp_path: Path) -> None:
     store.close()
 
 
-@pytest.mark.parametrize(
-    ("said", "problems"),
-    [
-        (["playwright_unavailable", "playwright_unavailable"],
-         ["slide decks not collected for 2 names: playwright_unavailable"]),
-        (["source_blocks_automation", "source_blocks_automation"],
-         ["slide decks not collected for 2 names: source_blocks_automation"]),
-        (["google_finance_error:TimeoutError", "acquired"], []),  # one name got through
-        (["google_finance_error:TimeoutError", "not_listed"], []),  # one fault is not a stop
-        (["not_listed", "not_listed"], []),
-    ],
-)  # fmt: skip
-def test_doctor_reports_decks_that_no_name_can_get(
-    tmp_path: Path, said: list[str], problems: list[str]
-) -> None:
+def test_doctor_names_decks_that_wait_for_a_look_in_the_owners_browser(tmp_path: Path) -> None:
     store = _filled(tmp_path)
-    decks = {f"T{i}": [f"2026-09-30:ir_presentation:{s}"] for i, s in enumerate(said)}
     store.begin()
-    row = {"job": "earnings_loop", "started_at": "2026-10-30T00:00:00+00:00", "status": "ok"}
-    store.insert_one("runs", row | {"detail_json": json.dumps({"ir_docs": decks | {"X": []}})})
+    acquire.store_bytes(store, ticker="ACME", source="sec_edgar", kind=acquire.EARNINGS_KIND,
+                        url="https://www.sec.gov/r.htm", content=b"<p>Q3</p>",
+                        period_end="2026-09-30", filed_at="2026-10-29T20:00:00+00:00")  # fmt: skip
+    store.set_portfolio(["ACME"])
     store.commit()
-    assert protect.deck_problems(store) == problems
-    report = protect.doctor(store, since="2026-06-30", cli=False)
-    assert [p for p in report["problems"] if "slide" in p] == problems
+
+    def slides(day: int) -> list[str]:
+        clock = dt.datetime(2026, 11, day, tzinfo=dt.UTC)
+        got = protect.doctor(store, since="2026-09-30", now=clock, cli=False)["problems"]
+        return [p for p in got if "slide" in p]
+
+    assert slides(1) == []  # decks are listed late: the first days are no problem
+    assert slides(3) == ["slide decks to look up in Chrome: ACME"]
+    ir_docs.add(store, [{"ticker": "ACME", "quarter": "Q3 2026", "url": None}], since="2026-09-30")
+    assert slides(3) == []
     store.close()
 
 
