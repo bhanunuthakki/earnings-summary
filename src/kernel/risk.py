@@ -83,11 +83,69 @@ ETFS = frozenset(
     | {"XLP", "XLU", "XLK", "XLV", "XLE", "XLF"}
 )
 CRISES = (
-    ("bear_2022", "2022 rate bear", "2022-01-03", "2022-10-12"),
-    ("covid_2020", "Q1 2020 COVID", "2020-02-19", "2020-03-23"),
+    ("gfc_2008", "2008-09 GFC", "2007-10-09", "2009-03-09"),
+    ("china_2015", "2015-16 China/Industrial", "2015-05-21", "2016-02-11"),
     ("q4_2018", "Q4 2018 tightening", "2018-09-20", "2018-12-24"),
-    ("yen_2024", "Aug 2024 carry unwind", "2024-07-16", "2024-08-05"),
+    ("covid_2020", "Q1 2020 COVID", "2020-02-19", "2020-03-23"),
+    ("bull_2021", "2021 exuberant bull", "2021-01-04", "2021-12-31"),
+    ("bear_2022", "2022 rate bear", "2022-01-03", "2022-10-12"),
+    ("yen_2024", "Aug 2024 semi/carry pullback", "2024-07-16", "2024-08-05"),
+    ("tariff_2025", "2025 tariff/AI drawdown", "2025-02-19", "2025-04-08"),
 )
+# M-71: named sector/index proxies for holdings lacking price history in older regimes.
+CRISIS_PROXIES: dict[str, tuple[str, ...]] = {
+    **dict.fromkeys(
+        (
+            "AVGO",
+            "TSM",
+            "NVDA",
+            "QCOM",
+            "ASML",
+            "SNPS",
+            "MRVL",
+            "AMD",
+            "KLAC",
+            "AMAT",
+            "MU",
+            "MPWR",
+        ),
+        ("SMH", "QQQ", "SPY"),
+    ),
+    **dict.fromkeys(
+        ("NOW", "VEEV", "RBRK", "PCOR", "WIX", "DDOG", "SNOW", "CRWD", "KVYO", "ORCL"),
+        ("IGV", "QQQ", "SPY"),
+    ),
+    **dict.fromkeys(("MELI", "NU", "DLO", "1548.HK", "VWO", "SE"), ("EEM", "QQQ", "SPY")),
+    **dict.fromkeys(("AMZN", "GOOGL", "META", "UBER", "BKNG", "RDDT", "MSFT"), ("QQQ", "SPY")),
+    **dict.fromkeys(("BIRK", "ONON", "LVMUY", "TJX", "VFC", "NTDOY"), ("SPY",)),
+    **dict.fromkeys(("SOFI", "COIN", "BN", "JPM", "HDB"), ("XLF", "SPY")),
+    **dict.fromkeys(("LLY", "NVO", "TMO", "TWST"), ("XLV", "SPY")),
+}
+# M-72: explicit currency basket mapping for passive index ETFs.
+PASSIVE_CURRENCY_BASKETS: dict[str, str] = {
+    "VTI": "USD",
+    "VOO": "USD",
+    "SPY": "USD",
+    "QQQ": "USD",
+    "RSP": "USD",
+    "IWM": "USD",
+    "AVUV": "USD",
+    "VTV": "USD",
+    "VUG": "USD",
+    "SGOV": "USD",
+    "BIL": "USD",
+    "SHV": "USD",
+    "TLT": "USD",
+    "HYG": "USD",
+    "AVDV": "DEV_EX_US_BASKET",
+    "AVDE": "DEV_EX_US_BASKET",
+    "EFA": "DEV_EX_US_BASKET",
+    "VWO": "EM_BASKET",
+    "EEM": "EM_BASKET",
+    "VXUS": "INTL_BASKET",
+    "VT": "INTL_BASKET",
+    "FLKR": "KRW",
+}
 # id: (publisher, code, invert); rate series regress on first differences in points.
 MACRO = {
     "fed_funds": ("fred", "DFF", False),
@@ -622,14 +680,33 @@ def risk_share(store: KernelStore, weights: Mapping[str, float], on: str) -> dic
     }
 
 
+def _max_drawdown_pct(returns_pct: Sequence[float]) -> float:
+    """Peak-to-trough maximum drawdown (<= 0, in percent) along a cumulative return series."""
+    peak = 1.0
+    worst = 0.0
+    for r in returns_pct:
+        level = 1.0 + r / 100.0
+        if level > peak:
+            peak = level
+        if peak > 0:
+            dd = (level / peak - 1.0) * 100.0
+            if dd < worst:
+                worst = dd
+    return round(worst, 1)
+
+
 def crisis_replays(
     store: KernelStore, weights: Mapping[str, float], on: str
 ) -> list[dict[str, Any]]:
-    """Today's book through four past drawdowns, against SPY and QQQ. Names without a close
-    within ten days of the start are left out and the result renormalizes over the rest;
-    cash is flat when it has no closes. Under 30% covered weight, no result."""
+    """Today's book through multi-cycle historical regimes against SPY and QQQ.
+    Computes both peak-to-trough max drawdown (``trough_pct``) and window return
+    (``book_pct`` / ``window_pct``). Holdings lacking price history in older windows use a
+    named sector/index proxy from ``CRISIS_PROXIES`` when available, with explicit
+    ``direct_weight_pct`` vs ``proxy_weight_pct`` disclosure. Unmapped names stay in
+    ``missing``. Cash is flat when it has no closes. Under 30% covered weight, no result."""
     pct = {t: w * 100 for t, w in portfolio.normalized_weights(weights).items()}
-    history = {t: closes(store, t, on) for t in sorted({*pct, "SPY", "QQQ"})}
+    proxy_tickers = {p for t in pct for p in CRISIS_PROXIES.get(t, ())}
+    history = {t: closes(store, t, on) for t in sorted({*pct, "SPY", "QQQ", *proxy_tickers})}
     out: list[dict[str, Any]] = []
     for cid, label, start, end in CRISES:
         late = (dt.date.fromisoformat(start) + dt.timedelta(days=10)).isoformat()
@@ -647,32 +724,51 @@ def crisis_replays(
             continue
         spy_dd = round((spy[-1][1] / spy[0][1] - 1) * 100, 1)
         qqq_dd = round((qqq[-1][1] / qqq[0][1] - 1) * 100, 1) if qqq else None
-        covered, pain = 0.0, 0.0
+        covered, direct_w, proxy_w, pain = 0.0, 0.0, 0.0, 0.0
         missing: list[str] = []
+        proxied: dict[str, str] = {}
         legs: list[dict[str, Any]] = []
         paths: dict[str, list[tuple[str, float]]] = {}
         flat_cash = 0.0
         for t, w in sorted(pct.items(), key=lambda kv: (-kv[1], kv[0])):
             win = window(t)
+            used_proxy: str | None = None
             if t in CASH and not win:
                 ret, flat_cash = 0.0, flat_cash + w
+                direct_w += w
             elif win:
                 ret, paths[t] = round((win[-1][1] / win[0][1] - 1) * 100, 1), win
+                direct_w += w
             else:
-                missing.append(t)
-                continue
+                proxy_win: list[tuple[str, float]] = []
+                for p_sym in CRISIS_PROXIES.get(t, ()):
+                    if cand := window(p_sym):
+                        used_proxy, proxy_win = p_sym, cand
+                        break
+                if used_proxy is not None and proxy_win:
+                    ret = round((proxy_win[-1][1] / proxy_win[0][1] - 1) * 100, 1)
+                    paths[t] = proxy_win
+                    proxied[t] = used_proxy
+                    proxy_w += w
+                else:
+                    missing.append(t)
+                    continue
             covered += w
             pain += round(w / 100 * ret, 2)
-            legs.append(
-                {
-                    "ticker": t,
-                    "weight_pct": w,
-                    "return_pct": ret,
-                    "nav_pct": round(w / 100 * ret, 2),
-                }
-            )
+            leg: dict[str, Any] = {
+                "ticker": t,
+                "weight_pct": w,
+                "return_pct": ret,
+                "nav_pct": round(w / 100 * ret, 2),
+            }
+            if used_proxy is not None:
+                leg["proxy"] = used_proxy
+            legs.append(leg)
         head |= {
             "coverage_pct": round(covered, 1),
+            "direct_weight_pct": round(direct_w, 1),
+            "proxy_weight_pct": round(proxy_w, 1),
+            "proxied": proxied,
             "missing": missing,
             "spy_pct": spy_dd,
             "qqq_pct": qqq_dd,
@@ -699,11 +795,16 @@ def crisis_replays(
             )
             for d, c in spy
         ]
+        trough = _max_drawdown_pct([b for _, b, _ in path])
+        spy_trough = _max_drawdown_pct([s for _, _, s in path])
         out.append(
             head
             | {
                 "available": True,
                 "book_pct": book_dd,
+                "window_pct": book_dd,
+                "trough_pct": trough,
+                "spy_trough_pct": spy_trough,
                 "spread_bps": round((book_dd - spy_dd) * 100),
                 "worst": sorted(legs, key=lambda leg: leg["nav_pct"])[:5],
                 "legs": sorted(legs, key=lambda leg: leg["nav_pct"]),
@@ -2562,15 +2663,32 @@ def revenue_geography(store: KernelStore, weights: Mapping[str, Any], on: str) -
         for ccy, share in geography.currencies(got["shares"]).items():
             money[ccy] = money.get(ccy, 0.0) + w * share * 100
     baskets = []
+    passive_money: dict[str, float] = {}
     for t, r in sorted(weights.items()):
         if sleeve[t] == "passive" and float(r["value"]) > 0:
+            held_pct = float(r["value"]) * 100
             got = etf.overlap(store, t)
-            baskets.append({"ticker": t, "held_pct": float(r["value"]) * 100, "as_of": got.get("as_of"),
-                            "covered_pct": got.get("observed_weight", 0.0) * 100, "status": got["status"],
-                            "countries": [(c, v * 100) for c, v in list(got.get("countries", {}).items())[:6]]})  # fmt: skip
+            basket_ccy = PASSIVE_CURRENCY_BASKETS.get(t.upper())
+            if basket_ccy:
+                passive_money[basket_ccy] = passive_money.get(basket_ccy, 0.0) + held_pct
+                money[basket_ccy] = money.get(basket_ccy, 0.0) + held_pct
+            baskets.append(
+                {
+                    "ticker": t,
+                    "held_pct": held_pct,
+                    "as_of": got.get("as_of"),
+                    "covered_pct": got.get("observed_weight", 0.0) * 100,
+                    "status": got["status"],
+                    "passive_basket": basket_ccy,
+                    "countries": [
+                        (c, v * 100) for c, v in list(got.get("countries", {}).items())[:6]
+                    ],
+                }
+            )
     return {
         "shares_pct": dict(sorted(shares.items(), key=lambda kv: -kv[1])),
         "currencies_pct": dict(sorted(money.items(), key=lambda kv: -kv[1])),
+        "passive_currencies_pct": dict(sorted(passive_money.items(), key=lambda kv: -kv[1])),
         "unattributed": unattributed,
         "unattributed_pct": sum(float(weights[t]["value"]) for t in unattributed) * 100,
         "names": names,

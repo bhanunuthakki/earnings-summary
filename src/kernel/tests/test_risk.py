@@ -844,3 +844,56 @@ def test_risk_page_4act_presentation_parity_and_tax_quarantine(
     ):
         assert token in html, f"missing {token!r}"
     assert "456789" not in html and "154321" not in html and "Fidelity Brokerage" not in html
+
+
+def test_crisis_replays_multi_regime_trough_and_named_proxies_and_currency_baskets(
+    store: KernelStore,
+) -> None:
+    """M-71: 8 historical crisis windows with peak-to-trough drawdown and named proxies with
+    direct vs proxy weight disclosure. M-72: regional currency baskets and passive ETF baskets."""
+    from kernel import geography
+
+    assert len(risk.CRISES) >= 8
+    assert {
+        "gfc_2008",
+        "china_2015",
+        "q4_2018",
+        "covid_2020",
+        "bull_2021",
+        "bear_2022",
+        "yen_2024",
+        "tariff_2025",
+    } <= {cid for cid, *_ in risk.CRISES}
+    # 2008-09 GFC window: SPY falls then bounces slightly so trough < window return; AVGO uses SMH proxy!
+    days = ["2007-10-09", "2008-11-20", "2009-03-09"]
+    store.add_series(
+        [
+            _row("price:SPY", "SPY", days[0], 100.0),
+            _row("price:SPY", "SPY", days[1], 50.0),  # -50% trough
+            _row("price:SPY", "SPY", days[2], 60.0),  # -40% window end
+            _row("price:SMH", "SMH", days[0], 100.0),
+            _row("price:SMH", "SMH", days[1], 40.0),  # -60% trough
+            _row("price:SMH", "SMH", days[2], 50.0),  # -50% window end
+            _row("price:AMZN", "AMZN", days[0], 100.0),
+            _row("price:AMZN", "AMZN", days[1], 60.0),
+            _row("price:AMZN", "AMZN", days[2], 70.0),
+        ]
+    )
+    got = risk.crisis_replays(store, {"AMZN": 0.5, "AVGO": 0.5}, "2026-11-27")
+    gfc = next(c for c in got if c["id"] == "gfc_2008")
+    assert gfc["available"] is True
+    assert gfc["direct_weight_pct"] == pytest.approx(50.0)
+    assert gfc["proxy_weight_pct"] == pytest.approx(50.0)
+    assert gfc["proxied"] == {"AVGO": "SMH"}
+    assert gfc["window_pct"] == pytest.approx(-40.0)
+    assert gfc["trough_pct"] == pytest.approx(-50.0)
+
+    # M-72: regional baskets + passive ETF currency baskets
+    assert geography.currency_of("EMEA") == "EMEA_BASKET"
+    assert geography.currency_of("Latin America") == "LATAM_BASKET"
+    assert geography.currency_of("Greater China") == "CNY"
+    _weights(store, {"VTI": 0.6, "AVDV": 0.4})
+    geo = risk.revenue_geography(store, portfolio.book(store, ON)["weights"], ON)
+    assert geo["passive_currencies_pct"]["USD"] == pytest.approx(60.0)
+    assert geo["passive_currencies_pct"]["DEV_EX_US_BASKET"] == pytest.approx(40.0)
+    assert geo["currencies_pct"]["DEV_EX_US_BASKET"] == pytest.approx(40.0)
