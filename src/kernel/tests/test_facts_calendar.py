@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -16,6 +17,7 @@ from kernel import (
     calc,
     call_kpis,
     commitments,
+    extract,
     facts,
     guards,
     loop,
@@ -471,3 +473,142 @@ def test_a_call_kpi_is_stored_at_the_issuers_quarter_end(
     assert done["admitted"] == 1
     (row,) = store.release_facts(1, [call_kpis.EXTRACTOR])
     assert (row["period_end"], row["period_type"]) == ("2026-11-01", "Q3")
+
+
+def test_fye_switch_keeps_old_quarters_and_relabels_new_ones_without_duplicates(
+    tmp_path: Path,
+) -> None:
+    """VFC: switched from December to March FYE; pre-switch keeps Dec Q labels, post-switch uses Mar."""
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2016-01-01",
+                                "end": "2016-12-31",
+                                "val": 11e9,
+                                "form": "10-K",
+                                "fp": "FY",
+                                "filed": "2017-02-28",
+                                "accn": "0001-17-000001",
+                            },
+                            {
+                                "start": "2017-01-01",
+                                "end": "2017-12-30",
+                                "val": 12e9,
+                                "form": "10-K",
+                                "fp": "FY",
+                                "filed": "2018-02-28",
+                                "accn": "0001-18-000001",
+                            },
+                            {
+                                "start": "2017-04-02",
+                                "end": "2017-07-01",
+                                "val": 2.5e9,
+                                "form": "10-Q",
+                                "fp": "Q2",
+                                "filed": "2017-08-01",
+                                "accn": "0001-17-000002",
+                            },
+                            {
+                                "start": "2018-04-01",
+                                "end": "2019-03-30",
+                                "val": 13e9,
+                                "form": "10-K",
+                                "fp": "FY",
+                                "filed": "2019-05-20",
+                                "accn": "0001-19-000001",
+                            },
+                            {
+                                "start": "2026-03-29",
+                                "end": "2026-06-27",
+                                "val": 1.8e9,
+                                "form": "10-Q",
+                                "fp": "Q1",
+                                "filed": "2026-08-01",
+                                "accn": "0001-26-000002",
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    rows = extract.companyfacts_rows(
+        payload,
+        issuer_id=1,
+        document_id=10,
+        captured_at="2026-08-02T00:00:00Z",
+        stated_fye_month=3,
+    )
+    by_end = {r["period_end"]: r["period_type"] for r in rows if r["status"] == "admitted"}
+    assert by_end["2017-07-01"] == "Q2"  # old December calendar preserved
+    assert by_end["2026-06-27"] == "Q1"  # new March calendar (was mislabelled Q2)
+
+    # Preview-first repair supersedes an older mislabelled Q2 row with Q1 and leaves no duplicates.
+    db = KernelStore.create(tmp_path / "repair.db")
+    db.begin()
+    iid = db.ensure_issuer("VFC")
+    db.set_fiscal_year_end(iid, "0331")
+    raw = json.dumps(payload).encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    blob_path = db.blob(sha)
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_path.write_bytes(raw)
+    doc_id = db.insert_one(
+        "documents",
+        {
+            "issuer_id": iid,
+            "kind": "sec_companyfacts_snapshot",
+            "period_end": "2026-06-27",
+            "fetched_at": "2026-08-02T00:00:00Z",
+            "sha256": sha,
+            "bytes_status": "copied",
+        },
+    )
+    db.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    bad_id = db.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "fin:revenue",
+            "period_end": "2026-06-27",
+            "period_type": "Q2",  # stale mislabelled row
+            "dims_json": "{}",
+            "value": 1.8e9,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "document_id": doc_id,
+            "extractor": extract.COMPANYFACTS_EXTRACTOR,
+            "status": "admitted",
+            "captured_at": "2026-08-02T00:00:00Z",
+        },
+    )
+    db.commit()
+
+    preview = extract.repair_facts(db, "VFC", apply=False)
+    assert preview["applied"] is False
+    assert preview["counts"] == {"relabel": 1}
+    assert preview["changes"][0]["old_fact_id"] == bad_id
+    assert preview["changes"][0]["new_period_type"] == "Q1"
+    # Preview writes nothing.
+    still = db.conn.execute(
+        "SELECT status, period_type FROM facts WHERE id = ?", (bad_id,)
+    ).fetchone()
+    assert (still["status"], still["period_type"]) == ("admitted", "Q2")
+
+    applied = extract.repair_facts(db, "VFC", apply=True)
+    assert applied["applied"] is True and applied["counts"] == {"relabel": 1}
+    old_row = db.conn.execute(
+        "SELECT status, reason_code FROM facts WHERE id = ?", (bad_id,)
+    ).fetchone()
+    assert (old_row["status"], old_row["reason_code"]) == ("superseded", "reextracted_repair")
+    active = db.conn.execute(
+        "SELECT period_type, supersedes_id FROM facts WHERE issuer_id = ? AND period_end = '2026-06-27' AND status = 'admitted'",
+        (iid,),
+    ).fetchall()
+    assert [(r["period_type"], r["supersedes_id"]) for r in active] == [("Q1", bad_id)]
+    db.close()

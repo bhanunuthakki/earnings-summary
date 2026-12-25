@@ -35,7 +35,7 @@ import json
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
@@ -110,8 +110,14 @@ def _month(end: dt.date) -> int:
     return (end - dt.timedelta(days=10)).month
 
 
-def _fiscal_year_end_month(entries: list[dict[str, Any]]) -> int | None:
-    months: dict[int, int] = {}
+def _fye_schedule(
+    entries: list[dict[str, Any]], stated_fye_month: int | None = None
+) -> list[tuple[str, int]]:
+    """Chronological ``(cutoff_end_inclusive, fye_month)`` regimes from annual 10-K/20-F/40-F
+    spans. An issuer that switches fiscal year-end keeps its earlier calendar through the last
+    annual report on that calendar and uses the newer month (preferring ``stated_fye_month`` for
+    the current regime) thereafter."""
+    annual: dict[str, int] = {}
     for entry in entries:
         if (
             entry.get("form") in {"10-K", "20-F", "40-F"}
@@ -119,20 +125,40 @@ def _fiscal_year_end_month(entries: list[dict[str, Any]]) -> int | None:
             and "start" in entry
             and (_date(entry["end"]) - _date(entry["start"])).days >= 350
         ):
-            month = _month(_date(entry["end"]))
-            months[month] = months.get(month, 0) + 1
-    return max(months, key=lambda m: months[m]) if months else None
+            end = str(entry["end"])[:10]
+            annual[end] = _month(_date(end))
+    regimes: list[tuple[str, int]] = []
+    for end, month in sorted(annual.items()):
+        if regimes and regimes[-1][1] == month:
+            regimes[-1] = (end, month)
+        else:
+            regimes.append((end, month))
+    if not regimes:
+        return [("9999-12-31", stated_fye_month)] if stated_fye_month is not None else []
+    if stated_fye_month is not None and regimes[-1][1] != stated_fye_month:
+        regimes.append(("9999-12-31", stated_fye_month))
+    else:
+        regimes[-1] = ("9999-12-31", regimes[-1][1])
+    return regimes
 
 
-def _period_type(entry: dict[str, Any], fye_month: int) -> str | None:
+def _fye_for(end: str, schedule: Sequence[tuple[str, int]]) -> int:
+    for cutoff, month in schedule:
+        if end <= cutoff:
+            return month
+    return schedule[-1][1]
+
+
+def _period_type(entry: dict[str, Any], fye_month: int | Sequence[tuple[str, int]]) -> str | None:
     end = _date(entry["end"])
+    month = fye_month if isinstance(fye_month, int) else _fye_for(end.isoformat(), fye_month)
     if "start" in entry:
         days = (end - _date(entry["start"])).days
         if 350 <= days <= 380:
             return "FY"
         if not 80 <= days <= 100:
             return None  # year-to-date and other spans are not stored
-    return _QUARTER_BY_OFFSET.get((_month(end) - fye_month) % 12)
+    return _QUARTER_BY_OFFSET.get((_month(end) - month) % 12)
 
 
 _Entry = tuple[str, dict[str, Any]]
@@ -167,8 +193,8 @@ def companyfacts_rows(
         ).items()
         for entry in entries
     ]
-    fye_month = _fiscal_year_end_month([entry for _, entry in all_units]) or stated_fye_month
-    if fye_month is None:
+    schedule = _fye_schedule([entry for _, entry in all_units], stated_fye_month)
+    if not schedule:
         return []
     ccy_counts = Counter(
         base
@@ -200,7 +226,7 @@ def companyfacts_rows(
                     continue
                 usable.extend((unit, e) for e in entries if e.get("form") in FILING_FORMS)
             for unit, entry in usable:
-                period_type = _period_type(entry, fye_month)
+                period_type = _period_type(entry, schedule)
                 if period_type is None:
                     continue
                 key = (str(entry["end"])[:10], period_type)
@@ -235,7 +261,7 @@ def companyfacts_rows(
                     rows.append(row)
             # Only flows add up over time; per-share and share counts never do.
             ytd = (
-                _quarters_from_ytd(usable, fye_month, primary_currency=primary)
+                _quarters_from_ytd(usable, schedule, primary_currency=primary)
                 if ladder["kind"] == "monetary"
                 else {}
             )
@@ -258,7 +284,10 @@ def companyfacts_rows(
 
 
 def _quarters_from_ytd(
-    usable: list[_Entry], fye_month: int, *, primary_currency: str | None = None
+    usable: list[_Entry],
+    fye_month: int | Sequence[tuple[str, int]],
+    *,
+    primary_currency: str | None = None,
 ) -> dict[tuple[str, str], tuple[_Entry, _Entry]]:
     """Quarters a filing gives only as year-to-date: this span minus the span 3 months shorter.
 
@@ -282,7 +311,8 @@ def _quarters_from_ytd(
             if other_start == start and 80 <= (_date(end) - _date(other_end)).days <= 100:
                 if earlier[0] != later[0]:
                     continue
-                period_type = _QUARTER_BY_OFFSET.get((_month(_date(end)) - fye_month) % 12)
+                month = fye_month if isinstance(fye_month, int) else _fye_for(end, fye_month)
+                period_type = _QUARTER_BY_OFFSET.get((_month(_date(end)) - month) % 12)
                 if period_type is not None:
                     quarters[(end, period_type)] = (earlier, later)
     return quarters
@@ -1006,6 +1036,172 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         segments.derive(store, issuer_id)
         segments.record_breaks(store, issuer_id)
     return len(added) + len(split)
+
+
+def _fresh_release_rows(
+    store: KernelStore, doc: sqlite3.Row, ticker: str, issuer_id: int, fye_month: int
+) -> list[dict[str, Any]]:
+    blob = store.blob(str(doc["sha256"])) if doc["sha256"] else None
+    if blob is None or not blob.is_file():
+        return []
+    content = blob.read_bytes()
+    if content[:5] == b"%PDF-":
+        found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
+    else:
+        found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
+    kept = store.passages(document_id=int(doc["id"]))
+    by_idx = {
+        idx: int(row["id"])
+        for row in kept
+        if row["kind"] == "table"
+        and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
+    }
+    table_ids = [by_idx.get(table.index, 0) for table in found]
+    prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
+    rows = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    for row in rows:
+        if row.get("passage_id") == 0:
+            row["passage_id"] = None
+    return rows
+
+
+def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dict[str, Any]:
+    """Re-read kept companyfacts and releases for ``ticker`` and compare against currently
+    admitted rows. Preview-only unless ``apply=True``; applying marks replaced admitted rows
+    ``superseded`` and inserts replacement rows with ``supersedes_id``."""
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        raise ValueError(f"unknown ticker: {ticker}")
+    canonical = store.ticker(issuer_id)
+    fye_month = store.fiscal_year_end_month(issuer_id)
+    fresh_by_ext: dict[str, list[dict[str, Any]]] = {}
+    snaps = store.documents(issuer_id=issuer_id, kinds=["sec_companyfacts_snapshot"])
+    for doc in snaps:
+        if doc["bytes_status"] == "copied" and doc["sha256"]:
+            blob = store.blob(str(doc["sha256"]))
+            if blob.is_file():
+                payload = cast(dict[str, Any], json.loads(blob.read_bytes()))
+                fresh_by_ext[COMPANYFACTS_EXTRACTOR] = companyfacts_rows(
+                    payload,
+                    issuer_id=issuer_id,
+                    document_id=int(doc["id"]),
+                    captured_at=str(doc["fetched_at"]),
+                    stated_fye_month=fye_month,
+                )
+                break
+    rel_rows: list[dict[str, Any]] = []
+    for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS)):
+        if doc["bytes_status"] == "copied" and doc["sha256"]:
+            rel_rows.extend(_fresh_release_rows(store, doc, canonical, issuer_id, fye_month))
+    if rel_rows:
+        fresh_by_ext[release.PROSE_EXTRACTOR] = [
+            r for r in rel_rows if r.get("extractor") == release.PROSE_EXTRACTOR
+        ]
+        fresh_by_ext[release.EXTRACTOR] = [
+            r for r in rel_rows if r.get("extractor") == release.EXTRACTOR
+        ]
+
+    changes: list[dict[str, Any]] = []
+    to_apply: list[tuple[int, dict[str, Any] | None]] = []
+    for ext, fresh_rows in fresh_by_ext.items():
+        if not fresh_rows:
+            continue
+        admitted = [
+            row for row in store.release_facts(issuer_id, (ext,)) if row["status"] == "admitted"
+        ]
+
+        # Index fresh rows by (metric_key, period_end, dims_json, is_fy) so FY and Q4 stay distinct.
+        def _slot(row: Mapping[str, Any] | sqlite3.Row) -> tuple[str, str, str, bool]:
+            return (
+                str(row["metric_key"]),
+                str(row["period_end"] or ""),
+                str(row["dims_json"] or "{}"),
+                str(row["period_type"] or "") == "FY",
+            )
+
+        fresh_admitted: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
+        fresh_candidate: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
+        for row in fresh_rows:
+            s = _slot(row)
+            if row["status"] == "admitted":
+                fresh_admitted.setdefault(s, row)
+            elif row["status"] == "candidate":
+                fresh_candidate.setdefault(s, row)
+
+        for old in admitted:
+            s = _slot(old)
+            old_id = int(old["id"])
+            old_val = float(old["value"]) if old["value"] is not None else None
+            old_pt = old["period_type"]
+            if s in fresh_admitted:
+                new = fresh_admitted[s]
+                new_val = float(new["value"]) if new["value"] is not None else None
+                new_pt = new["period_type"]
+                same_val = (
+                    old_val is not None
+                    and new_val is not None
+                    and abs(old_val - new_val) <= 1e-9 * max(1.0, abs(new_val))
+                ) or (old_val is None and new_val is None)
+                if same_val and old_pt == new_pt:
+                    continue
+                action = "relabel" if same_val else "replace"
+                changes.append(
+                    {
+                        "action": action,
+                        "old_fact_id": old_id,
+                        "metric_key": s[0],
+                        "period_end": s[1],
+                        "old_period_type": old_pt,
+                        "new_period_type": new_pt,
+                        "old_value": old_val,
+                        "new_value": new_val,
+                        "extractor": ext,
+                    }
+                )
+                to_apply.append((old_id, {**new, "supersedes_id": old_id}))
+            elif s in fresh_candidate:
+                cand = fresh_candidate[s]
+                changes.append(
+                    {
+                        "action": "demote",
+                        "old_fact_id": old_id,
+                        "metric_key": s[0],
+                        "period_end": s[1],
+                        "old_period_type": old_pt,
+                        "new_period_type": cand["period_type"],
+                        "old_value": old_val,
+                        "new_value": cand["value"],
+                        "reason_code": cand.get("reason_code"),
+                        "extractor": ext,
+                    }
+                )
+                to_apply.append((old_id, {**cand, "supersedes_id": old_id}))
+
+    counts = dict(Counter(c["action"] for c in changes))
+    if apply and to_apply:
+        own = not store.in_transaction
+        if own:
+            store.begin()
+        try:
+            replacements: list[dict[str, Any]] = []
+            for old_id, rep in to_apply:
+                store.supersede_fact(old_id, "reextracted_repair")
+                if rep is not None:
+                    replacements.append(rep)
+            if replacements:
+                store.ensure_metrics(
+                    release.metric_rows(
+                        canonical, issuer_id, {r["metric_key"] for r in replacements}
+                    )
+                )
+                store.insert_rows("facts", replacements)
+            if own:
+                store.commit()
+        except Exception:
+            if own:
+                store.rollback()
+            raise
+    return {"ticker": canonical, "applied": apply, "counts": counts, "changes": changes}
 
 
 # ------------------------------------------------------------------ insider filings

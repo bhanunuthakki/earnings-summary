@@ -810,6 +810,13 @@ class KernelStore:
     def set_fiscal_year_end(self, issuer_id: int, mmdd: str) -> None:
         self.conn.execute("UPDATE issuers SET fiscal_year_end = ? WHERE id = ?", (mmdd, issuer_id))
 
+    def supersede_fact(self, fact_id: int, reason_code: str) -> None:
+        """Mark an existing fact superseded (allowed by ``facts_values_immutable``)."""
+        self.conn.execute(
+            "UPDATE facts SET status = 'superseded', reason_code = ? WHERE id = ?",
+            (reason_code, fact_id),
+        )
+
     def blob_hashes(self) -> list[str]:
         """Every sha256 a document says the kernel holds bytes for."""
         return [
