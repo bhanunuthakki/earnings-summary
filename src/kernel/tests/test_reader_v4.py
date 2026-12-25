@@ -26,6 +26,7 @@ from kernel import (
     reader,
     reader_style,
     reader_v4,
+    review,
     risk,
     risk_view,
     segments,
@@ -443,6 +444,30 @@ def test_audit_never_shows_an_unasked_count_as_zero(store: KernelStore, tmp_path
     assert audit["Segment breaks"] == "0" and audit["Basis"] == "Not stated"
 
 
+def test_the_audit_links_each_open_question_to_the_page_that_answers_it(
+    store: KernelStore,
+) -> None:
+    row = store.artifact_by_id(1)
+    assert row is not None
+    quiet = {a.label for a in reader_v4.edition(store, row)}
+    assert not quiet & {"Red-team open", "Open questions"}
+    store.begin()
+    store.insert_rows(
+        "journal",
+        [{"issuer_id": 1, "kind": "question", "body": "Why?", "created_at": "2026-11-01",
+          "status": status, "detail_json": json.dumps({"source": source})}
+         for status, source in (("open", "red_team"), ("open", "red_team"), ("open", "owner"),
+                                ("resolved", "red_team"))],
+    )  # fmt: skip
+    store.commit()
+    review.add(store, "Which rule?", link="/c/ACME")
+    review.add(store, "Which peer?", link="/c/BETA")
+    found = {a.label: a for a in reader_v4.edition(store, row)}
+    assert found["Red-team open"] == ("Red-team open", "2", True, "triage")
+    assert found["Open questions"] == ("Open questions", "1", True, "review")
+    assert "Open review" not in found
+
+
 def test_heading_ids_are_unique_and_stable() -> None:
     body = "### Early [f:1]\n\n## Same\n\n### Same\n\n## Same\n\n### **Late**\n"
     outline: list[reader_v4.Heading] = []
@@ -713,6 +738,111 @@ def test_part_of_a_word_is_found_in_a_carried_document(store: KernelStore, tmp_p
     store.commit()
     page = reader_v4.explorer(store, tmp_path / "holdings", "terchang")
     assert "In<mark>terchang</mark>e fees" in page and "Earnings call · Jun 30, 2026" in page
+
+
+def _part_words(store: KernelStore, text: str) -> None:
+    """``text`` twice in the newest call of each of five companies: more than a page of hits."""
+    store.begin()
+    for n in range(5):
+        store.add_to_list("evaluation", f"NEW{n}", added_at="2026-11-01")
+        store.insert_rows(
+            "documents",
+            [{"id": 90 + n, "issuer_id": store.issuer_id(f"NEW{n}"), "kind": "ir_transcript",
+              "period_end": "2026-12-31"}],
+        )  # fmt: skip
+        store.insert_rows(
+            "passages",
+            [{"id": 900 + 2 * n + i, "document_id": 90 + n, "kind": "turn", "locator_json": "{}",
+              "text": text} for i in (0, 1)],
+        )  # fmt: skip
+        store.index_passages(90 + n)
+    store.commit()
+
+
+@pytest.mark.parametrize(
+    ("term", "newer", "older", "shown"),
+    [
+        ("RPO", "The corporate purpose holds.", "Our corporate RPO grew.",
+         "Our corporate <mark>RPO</mark> grew."),
+        ("ai", "We maintain our aim.", "We maintain AI spend.", "We maintain <mark>AI</mark> spend."),
+        ("ARR", "The warrant is out.", "A warrant, not ARR.", "A warrant, not <mark>ARR</mark>."),
+        ("NIM", "The minimum holds.", "At a minimum, NIM rose.",
+         "At a minimum, <mark>NIM</mark> rose."),
+    ],
+)  # fmt: skip
+def test_part_of_a_word_never_hides_the_word_itself(
+    store: KernelStore, tmp_path: Path, term: str, newer: str, older: str, shown: str
+) -> None:
+    _part_words(store, newer)
+    store.begin()
+    store.insert_rows(  # behind the newest documents of NEW0, so only the index reaches it
+        "documents",
+        [{"id": 95 + n, "issuer_id": store.issuer_id("NEW0"), "kind": "ir_transcript",
+          "period_end": end} for n, end in enumerate(("2024-12-31", *ENDS[-2:]))],
+    )  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [{"id": 950, "document_id": 95, "kind": "turn", "locator_json": "{}", "text": older}],
+    )
+    store.index_passages(95)
+    store.commit()
+    recent = store.documents(issuer_id=store.issuer_id("NEW0") or 0)[: reader_v4.SCAN_DOCUMENTS]
+    assert 95 not in {int(row["id"]) for row in recent}
+    page = reader_v4.explorer(store, tmp_path / "holdings", term)
+    passages = _section(page, "Matching filing")
+    assert re.findall(r"class='sub' href='/s/(p\d+)'", passages) == ["p950"]
+    assert shown in passages and newer not in _words(passages)
+    assert "No whole-word match" not in passages
+
+
+def test_part_of_a_word_is_shown_with_a_notice_when_no_whole_word_exists(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    _part_words(store, "The corporate purpose holds.")
+    page = reader_v4.explorer(store, tmp_path / "holdings", "RPO")
+    passages = _section(page, "Matching filing")
+    assert passages.count("The co<mark>rpo</mark>rate pu<mark>rpo</mark>se holds.") == 8
+    assert "No whole-word match. Read the newest 3 documents of each company." in passages
+
+
+@pytest.mark.parametrize("term", ["NU", "nu"])
+def test_a_ticker_finds_its_company_alone(store: KernelStore, tmp_path: Path, term: str) -> None:
+    """``nu`` is in every ``revenue``, and another company can name Nu."""
+    store.begin()
+    store.add_to_list("evaluation", "NU", added_at="2026-11-01", note="Cheap deposits")
+    issuer = store.issuer_id("NU")
+    assert issuer is not None
+    store.ensure_metrics(
+        [{"key": "kpi:NU:customers", "family": "kpi", "label": "Customers", "issuer_id": issuer}]
+    )
+    store.insert_rows(
+        "documents",
+        [{"id": 90, "issuer_id": issuer, "kind": "ir_transcript", "period_end": "2026-09-30"}],
+    )
+    store.insert_rows(
+        "passages",
+        [{"id": 900 + n, "document_id": document, "kind": "turn", "locator_json": "{}", "text": text}
+         for n, (document, text) in enumerate(((90, "Nu grew."), (2, "Nu is a peer.")))],
+    )  # fmt: skip
+    for document, after in ((90, 0), (2, 900)):
+        store.index_passages(document, after=after)
+    store.insert_rows(
+        "facts",
+        [_fact(300, issuer, "fin:revenue", ENDS[-1], 4e9),
+         _fact(301, issuer, "kpi:NU:customers", ENDS[-1], 1.27e8, unit="count", currency=None)],
+    )  # fmt: skip
+    store.commit()
+    page = reader_v4.explorer(store, tmp_path / "holdings", term)
+    assert "<h2>Evaluation (1)</h2>" in page
+    assert "<h2>Portfolio" not in page and "<h2>Watchlist" not in page
+    assert set(re.findall(r"<tr data-href='([^']+)'", page)) == {"/c/NU"}
+    metrics = _section(page, "Matching company metrics")
+    assert list(_hits(page)) == [("Company KPI", "Customers"), ("Reported", "Revenue")]
+    assert "127.0M" in metrics and "4.00B USD" in metrics and "1.20B" not in metrics
+    assert "Your note: Cheap deposits" in metrics and "<mark>" not in metrics
+    passages = _section(page, "Matching filing")
+    assert re.findall(r"class='sub' href='/s/(p\d+)'", passages) == ["p900"]
+    assert "<mark>Nu</mark> grew." in passages
 
 
 def test_a_common_word_is_answered_without_the_index(
@@ -1002,6 +1132,29 @@ def test_a_failed_ai_call_is_not_called_a_stopped_step(store: KernelStore, tmp_p
     rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
     assert {(_words(status), int(n)) for status, n in rows} == {("Completed", 1), ("No answer", 4)}
     assert "The cause is stored but not shown here" in log
+
+
+def test_the_step_log_reads_only_its_seven_days(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.begin()
+    store.insert_rows("runs", [_run("llm_call", "ok", days) for days in (40, 8, 6)])
+    store.commit()
+    since = _stamp(reader_v4.RUN_DAYS)
+    assert [r["status"] for r in store.runs("llm_call")] == ["failed", "ok", "ok", "ok"]
+    assert [r["status"] for r in store.runs("llm_call", since=since)] == ["failed", "ok"]
+    asked: list[str | None] = []
+    real = KernelStore.runs
+
+    def bounded(self: KernelStore, job: str, *, since: str | None = None) -> Any:
+        asked.append(since)
+        return real(self, job, since=since)
+
+    monkeypatch.setattr(KernelStore, "runs", bounded)
+    log = reader_v4._run_log(store, [])  # pyright: ignore[reportPrivateUsage]
+    rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
+    assert {(_words(status), n) for status, n in rows} == {("No answer", "1"), ("Completed", "1")}
+    assert asked and None not in asked
 
 
 def test_other_failed_words_fit_their_job() -> None:

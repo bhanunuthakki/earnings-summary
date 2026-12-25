@@ -280,14 +280,18 @@ def edition(store: KernelStore, row: sqlite3.Row) -> list[Audit]:
             out.append(Audit(label, f"{len(ends)} · {latest:%b %Y}", True, where))
         elif kind == segments.BREAK:
             out.append(Audit(label, "0"))
-    asked = sum(
-        r["kind"] == "question" for r in store.journal(issuer_id=issuer_id, status="open")
-    ) + sum(
+    red_team = sum(
+        r["kind"] == "question" and json.loads(r["detail_json"] or "{}").get("source") == "red_team"
+        for r in store.journal(issuer_id=issuer_id, status="open")
+    )
+    if red_team:
+        out.append(Audit("Red-team open", str(red_team), True, "triage"))
+    agent_q = sum(
         q["answer"] is None and str(q.get("link") or "").upper() == f"/C/{ticker}"
         for q in review.questions(store)
     )
-    if asked:
-        out.append(Audit("Open review", str(asked), True, "triage"))
+    if agent_q:
+        out.append(Audit("Open questions", str(agent_q), True, "review"))
     return [*out, Audit("Basis", _basis(store, issuer_id))]
 
 
@@ -626,9 +630,10 @@ def _accented() -> dict[str, str]:
 
 
 @functools.lru_cache(maxsize=64)
-def _pattern(term: str) -> re.Pattern[str]:
+def _pattern(term: str, *, whole_word: bool = False) -> re.Pattern[str]:
     """``term`` in a text whatever its accents and whatever stands between its words (``Itau``
-    finds ``Itaú``, ``15-90`` finds ``15–90``)."""
+    finds ``Itaú``, ``15-90`` finds ``15–90``). With ``whole_word``, no letter, digit or accent
+    may touch it on either side, which is where the word index parts words."""
 
     def spelt(word: str) -> str:
         return "".join(
@@ -636,20 +641,24 @@ def _pattern(term: str) -> re.Pattern[str]:
         )
 
     words = re.findall(r"\w+", _bare(term)) or [term]
-    return re.compile("(" + r"[\W_]+".join(map(spelt, words)) + ")", re.I)
+    found = "(" + r"[\W_]+".join(map(spelt, words)) + ")"
+    if whole_word:
+        inside = rf"[^\W_]|{_MARKS.pattern}"
+        found = f"(?<!{inside}){found}(?!{inside})"
+    return re.compile(found, re.I)
 
 
-def _marked(text: str, term: str) -> str:
+def _marked(text: str, term: str, *, whole_word: bool) -> str:
     """``text`` escaped, each occurrence of ``term`` highlighted."""
-    parts = _pattern(term).split(text)
+    parts = _pattern(term, whole_word=whole_word).split(text)
     return "".join(
         f"<mark>{escape(part)}</mark>" if i % 2 else escape(part) for i, part in enumerate(parts)
     )
 
 
-def _excerpt(text: str, term: str) -> str:
+def _excerpt(text: str, term: str, *, whole_word: bool) -> str:
     """The words around the first match, exactly as stored."""
-    found = _pattern(term).search(text)
+    found = _pattern(term, whole_word=whole_word).search(text)
     at, last = found.span() if found else (0, 0)
     start, end = max(0, at - 150), min(len(text), last + 230)
     if start:
@@ -670,42 +679,52 @@ def _passages(
     store: KernelStore, companies: Sequence[Company], term: str
 ) -> tuple[list[Passage], bool]:
     """Passages of tracked companies that hold ``term``, newest filing or call first, at most
-    ``COMPANY_HITS`` a company; and whether only recent documents were read.
+    ``COMPANY_HITS`` a company; and whether no passage was found to hold it as whole words.
 
     Each company's newest documents are read first, and the read stops when the page is full: a
     common word (``revenue``) is in the first few, while the word index would join every passage
     that holds it, once a company. The index then answers a rarer word or phrase from the older
-    documents. It does not know part of a word, which only the recent documents can show."""
-    pattern = _pattern(term)
+    documents. Part of a word counts only when both find nothing: ``RPO`` is in ``corporate``,
+    and such a hit must not take the place of a real one."""
     recent = [
         (facts.iso_date(doc["period_end"]) or "", doc, company)
         for company in companies
         for doc in store.documents(issuer_id=company.issuer_id, kinds=_READ_KINDS)[:SCAN_DOCUMENTS]
     ]
-    found: dict[int, list[Passage]] = defaultdict(list)
-    for ended, doc, company in sorted(recent, key=lambda r: r[0], reverse=True):
-        if sum(map(len, found.values())) >= PASSAGE_HITS:
-            return _newest(found), False
-        held = found[company.issuer_id]
-        for row in store.passages(document_id=int(doc["id"])) if len(held) < COMPANY_HITS else ():
-            if pattern.search(str(row["text"])):
-                held.append(Passage(row, company, str(doc["kind"]), ended))
-                if len(held) == COMPANY_HITS:
-                    break
+    recent.sort(key=lambda r: r[0], reverse=True)
+
+    def scan(pattern: re.Pattern[str]) -> dict[int, list[Passage]]:
+        found: dict[int, list[Passage]] = defaultdict(list)
+        for ended, doc, company in recent:
+            if sum(map(len, found.values())) >= PASSAGE_HITS:
+                break
+            held = found[company.issuer_id]
+            if len(held) == COMPANY_HITS:
+                continue
+            for row in store.passages(document_id=int(doc["id"])):
+                if pattern.search(str(row["text"])):
+                    held.append(Passage(row, company, str(doc["kind"]), ended))
+                    if len(held) == COMPANY_HITS:
+                        break
+        return found
+
+    whole = _pattern(term, whole_word=True)
+    found = scan(whole)
     words = re.findall(r"\w+", unicodedata.normalize("NFC", term))
-    match = f'"{" ".join(words)}"'  # one quoted phrase: separate words would match apart
-    indexed = False
-    for company in companies if words else ():
-        held = found[company.issuer_id]
-        rows = store.search_issuer_passages(match, company.issuer_id, "0000", "9999", limit=6)
-        indexed = indexed or bool(rows)
-        seen = {int(p.row["id"]) for p in held}
-        held += [
-            Passage(row, company, str(row["doc_kind"]), str(row["doc_period_end"]))
-            for row in rows
-            if int(row["id"]) not in seen and pattern.search(str(row["text"]))
-        ]
-    return _newest(found), not indexed
+    if words and sum(map(len, found.values())) < PASSAGE_HITS:
+        match = f'"{" ".join(words)}"'  # one quoted phrase: separate words would match apart
+        for company in companies:
+            rows = store.search_issuer_passages(match, company.issuer_id, "0000", "9999", limit=6)
+            held = found[company.issuer_id]
+            seen = {int(p.row["id"]) for p in held}
+            held += [
+                Passage(row, company, str(row["doc_kind"]), str(row["doc_period_end"]))
+                for row in rows
+                if int(row["id"]) not in seen and whole.search(str(row["text"]))
+            ]
+    if hits := _newest(found):
+        return hits, False
+    return _newest(scan(_pattern(term))), True
 
 
 def _newest(found: Mapping[int, Sequence[Passage]]) -> list[Passage]:
@@ -778,13 +797,27 @@ def _latest(
     return out
 
 
+def _leading(metrics: Iterable[Metric]) -> list[Metric]:
+    """A company's metrics for a search on its ticker: three of each source at a time, its own
+    KPIs first, revenue ahead of the other financials."""
+    taken = Counter[str]()
+    ranked: list[tuple[int, int, Metric]] = []
+    for metric in sorted(metrics, key=lambda m: m.key != "fin:revenue"):
+        ranked.append((taken[metric.letter] // 3, "KRDMT".index(metric.letter), metric))
+        taken[metric.letter] += 1
+    return [metric for _, _, metric in sorted(ranked, key=lambda r: r[:2])]
+
+
 def _metric_hits(
     store: KernelStore,
     companies: Sequence[Company],
     held: Mapping[int, Holdings],
     term: str,
+    *,
+    named: bool,
 ) -> tuple[list[str], int, set[int]]:
-    """Rows for metrics and owner notes that hold ``term``, how many matched, and whose."""
+    """Rows for metrics and owner notes that hold ``term``, how many matched, and whose. When
+    ``term`` is the ticker of ``companies`` (``named``), all that is on file for it matches."""
     words = _bare(term).split()
 
     def text_of(metric: Metric) -> str:
@@ -794,15 +827,20 @@ def _metric_hits(
     rows: list[str] = []
     total, owners = 0, set[int]()
     for company in companies:
-        found = [m for m in held[company.issuer_id].metrics if all(w in text_of(m) for w in words)]
-        # The metric of that very name first, so its guidance is not cut behind longer histories.
-        found.sort(key=lambda m: _bare(m.label).split() != words)
-        noted = _bare(term) in _bare(company.note)
+        found = held[company.issuer_id].metrics
+        if named:
+            noted = bool(company.note)
+            found, cap = _leading(found), METRIC_HITS - noted
+        else:
+            noted = _bare(term) in _bare(company.note)
+            found, cap = [m for m in found if all(w in text_of(m) for w in words)], 3
+            # The metric of that very name first, so longer histories do not cut its guidance.
+            found.sort(key=lambda m: _bare(m.label).split() != words)
         total += len(found) + noted
         if found or noted:
             owners.add(company.issuer_id)
         who = f"<td><span class='name'>{escape(company.ticker)}</span><div class='sub'>{company.group}</div></td>"
-        shown = found[:3] if len(rows) < METRIC_HITS else []
+        shown = found[:cap] if len(rows) < METRIC_HITS else []
         values = _latest(store, company, shown) if shown else {}
         for metric in shown:
             value, when, member = values.get(
@@ -815,7 +853,7 @@ def _metric_hits(
             )
             rows.append(
                 f"<tr data-href='/c/{quote(company.ticker)}'>{who}<td><span class='metric'>"
-                f"{source_tag(metric.letter)}<span>{_marked(label, term)}</span></span>"
+                f"{source_tag(metric.letter)}<span>{_marked(label, term, whole_word=named)}</span></span>"
                 f"<div class='sub'>{_many(metric.periods, 'period')} on file</div></td>"
                 f"<td class='num'><b>{escape(value)}</b><div class='sub'>{escape(when)}</div></td>"
                 f"<td class='act'>{_copy(text, 'Copy')}</td></tr>"
@@ -824,13 +862,13 @@ def _metric_hits(
             text = f"My {company.group.lower()} note on {company.title}: {company.note}"
             rows.append(
                 f"<tr data-href='/c/{quote(company.ticker)}'>{who}<td>Your note: "
-                f"{_marked(company.note, term)}</td><td class='num sub'>"
+                f"{_marked(company.note, term, whole_word=named)}</td><td class='num sub'>"
                 f"{held[company.issuer_id].quarters}Q</td><td class='act'>{_copy(text, 'Copy')}</td></tr>"
             )
     return rows[:METRIC_HITS], total, owners
 
 
-def _passage_hit(hit: Passage, term: str) -> str:
+def _passage_hit(hit: Passage, term: str, *, whole_word: bool) -> str:
     kind, ident = hit.kind.removeprefix(_LEGACY), int(hit.row["id"])
     where = " · ".join(
         filter(
@@ -842,12 +880,13 @@ def _passage_hit(hit: Passage, term: str) -> str:
             ),
         )
     )
-    words = _excerpt(str(hit.row["text"]), term)
+    words = _excerpt(str(hit.row["text"]), term, whole_word=whole_word)
     text = f'"{words}"\n{hit.company.title} · {where} · Counterread source /s/p{ident}'
     return (
         f"<div class='hit'><div class='hit-head'><span><b>{escape(hit.company.ticker)}</b> "
         f"<a class='sub' href='/s/p{ident}'>{escape(where)}</a></span>"
-        f"{_copy(text, 'Copy excerpt for chat')}</div><p>{_marked(words, term)}</p></div>"
+        f"{_copy(text, 'Copy excerpt for chat')}</div>"
+        f"<p>{_marked(words, term, whole_word=whole_word)}</p></div>"
     )
 
 
@@ -860,7 +899,8 @@ _LEGEND = (
 
 def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> str:
     """What is on file for each tracked company, by list, and one search over metrics, the
-    owner's notes, and filing and call passages."""
+    owner's notes, and filing and call passages. A ticker finds its company alone: ``NU`` is
+    also in every ``revenue``."""
     term = " ".join(term.split())[:80]
     everyone = tracked(store, root)
     group = only.capitalize() if only.capitalize() in GROUPS else ""
@@ -889,14 +929,15 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
         + "".join(tab(name) for name in ("", *GROUPS))
         + "</div>"
     )
-    shown = companies
-    if len(term) == 1:
+    exact = [c for c in companies if _bare(c.ticker) == _bare(term)]
+    shown = exact or companies
+    if len(term) == 1 and not exact:
         out += "<p class='k-empty'>Type at least two characters to search.</p>"
     elif term:
-        rows, total, owners = _metric_hits(store, companies, held, term)
-        passages, recent = _passages(store, companies, term)
+        rows, total, owners = _metric_hits(store, shown, held, term, named=bool(exact))
+        passages, recent = _passages(store, shown, term)
         low = _bare(term)
-        shown = [
+        shown = exact or [
             c
             for c in companies
             if low in _bare(f"{c.ticker} {c.name}")
@@ -912,7 +953,9 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
             else "<p class='k-empty'>No metric or note matches.</p>"
         )
         passage_box = (
-            "<div class='box'>" + "".join(_passage_hit(p, term) for p in passages) + "</div>"
+            "<div class='box'>"
+            + "".join(_passage_hit(p, term, whole_word=not recent) for p in passages)
+            + "</div>"
             if passages
             else "<p class='k-empty'>No filing or call passage matches.</p>"
         )
@@ -1624,9 +1667,7 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
     found = [
         (job, row)
         for job in (*_STEPS, *(f"dcf_sheet:{c.ticker}" for c in companies))
-        if (last := store.last_run(job)) and str(last["started_at"]) >= since
-        for row in store.runs(job)
-        if str(row["started_at"]) >= since
+        for row in store.runs(job, since=since)
     ]
     note = "Steps inside the automations above, not separate tasks"
     head = _sub_head(f"Recent Step & Call Logs ({RUN_DAYS} days)", note)

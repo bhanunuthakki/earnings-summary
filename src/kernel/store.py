@@ -852,10 +852,13 @@ class KernelStore:
             "SELECT id, unit, status, reason_code FROM facts WHERE legacy_ref = ?", (legacy_ref,)
         ).fetchone()
 
-    def runs(self, job: str) -> list[sqlite3.Row]:
+    def runs(self, job: str, *, since: str | None = None) -> list[sqlite3.Row]:
+        """The runs of ``job``, oldest first; with ``since``, those started at or after it."""
+        bound, args = ("", (job,)) if since is None else ("AND started_at >= ? ", (job, since))
         return self.conn.execute(
-            "SELECT id, started_at, status, detail_json FROM runs WHERE job = ? ORDER BY id",
-            (job,),
+            "SELECT id, started_at, status, detail_json FROM runs "  # nosec B608
+            f"WHERE job = ? {bound}ORDER BY id",
+            args,
         ).fetchall()
 
     def last_run(self, job: str) -> dict[str, Any] | None:
