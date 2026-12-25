@@ -682,6 +682,7 @@ def test_a_bound_is_said_in_words(
          "Lowest projected paid seats growth"),
         ("ex_items:fin:operating_income", None, "Operating income excluding one-time items"),
         ("kpi:ACME:x", "Loans 90+ days: overdue", "Loans 90+ days: overdue"),
+        ("kpi:ACME:crpo", "cRPO", "cRPO"),
     ],
 )  # fmt: skip
 def test_a_metric_name_never_holds_a_stored_key(key: str, label: str | None, name: str) -> None:
@@ -845,6 +846,133 @@ def test_a_ticker_finds_its_company_alone(store: KernelStore, tmp_path: Path, te
     assert "<mark>Nu</mark> grew." in passages
 
 
+def _on_file(store: KernelStore, ticker: str, metrics: dict[str, tuple[str, int]]) -> None:
+    """An evaluation company with ``metrics``: key -> its label and how many quarters."""
+    store.begin()
+    store.add_to_list("evaluation", ticker, added_at="2026-11-01")
+    issuer = store.issuer_id(ticker)
+    assert issuer is not None
+    store.ensure_metrics(
+        [{"key": key, "family": "kpi" if key.startswith("kpi:") else "financial", "label": label,
+          "issuer_id": issuer if key.startswith("kpi:") else None}
+         for key, (label, _) in metrics.items()]
+    )  # fmt: skip
+    store.insert_rows(
+        "facts",
+        [_fact(1000 * issuer + 10 * n + i, issuer, key, end, 1e9)
+         for n, (key, (_, periods)) in enumerate(metrics.items())
+         for i, end in enumerate(ENDS[-periods:])],
+    )  # fmt: skip
+    store.commit()
+
+
+def _listed(page: str) -> set[str]:
+    """The companies in the directory, under the two result panels."""
+    return set(re.findall(r"<td><a class='name' href='/c/([^']+)'", page))
+
+
+AI_INSIDE = {
+    "fin:retained_earnings": ("Retained earnings", 5),
+    "fin:apic": ("Additional paid-in capital", 5),
+    "fin:taxes_paid": ("Income taxes paid", 5),
+    "fin:interest_paid": ("Interest paid", 5),
+}
+
+
+@pytest.mark.parametrize("term", ["AI", "ai"])
+def test_a_metric_that_holds_the_word_is_not_hidden_by_parts_of_words(
+    store: KernelStore, tmp_path: Path, term: str
+) -> None:
+    """``ai`` is in the longer histories, which took the three places of the company."""
+    _on_file(store, "AVGO", AI_INSIDE | {"kpi:AVGO:ai_growth": ("AI semiconductor revenue YoY", 2)})
+    _on_file(store, "BANK", {"fin:retained_earnings": ("Retained earnings", 5)})
+    _part_words(store, "We maintain our aim.")  # parts of words in passages list nobody either
+    page = reader_v4.explorer(store, tmp_path / "holdings", term)
+    metrics = _section(page, "Matching company metrics")
+    assert list(_hits(page)) == [("Company KPI", "AI semiconductor revenue YOY")]
+    assert "<mark>AI</mark> semiconductor" in metrics and "1 of 1" in metrics
+    assert "Retained" not in metrics and "Interest paid" not in metrics
+    assert "No whole-word match" not in metrics
+    assert _listed(page) == {"AVGO"}
+
+
+def test_part_of_a_metric_name_is_shown_with_a_notice_when_no_whole_word_exists(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    _on_file(store, "BANK", AI_INSIDE)
+    page = reader_v4.explorer(store, tmp_path / "holdings", "etain")
+    metrics = _section(page, "Matching company metrics")
+    assert "R<mark>etain</mark>ed earnings" in metrics
+    assert "No whole-word match. 1 of 1" in metrics and _listed(page) == {"BANK"}
+
+
+def test_a_note_that_holds_the_word_puts_parts_of_words_aside(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    _on_file(store, "BANK", AI_INSIDE)
+    store.begin()
+    store.add_to_list("watchlist", "NOTE", added_at="2026-11-01", note="Main AI supplier")
+    store.add_to_list("watchlist", "MISS", added_at="2026-11-01", note="Waiting for a fair price")
+    store.commit()
+    page = reader_v4.explorer(store, tmp_path / "holdings", "AI")
+    metrics = _section(page, "Matching company metrics")
+    assert "Your note: Main <mark>AI</mark> supplier" in metrics and "1 of 1" in metrics
+    assert _listed(page) == {"NOTE"}
+
+
+@pytest.mark.parametrize("term", ["fin", "calc", "kpi", "claim", "fin:revenue"])
+def test_a_stored_key_is_not_searched(base: str, term: str) -> None:
+    page = _content(_get(f"{base}/explorer?{urllib.parse.urlencode({'q': term})}"))
+    assert "No metric or note matches." in page and not _hits(page)
+
+
+def test_a_capital_after_a_small_letter_starts_a_word(store: KernelStore, tmp_path: Path) -> None:
+    """``RPO`` finds ``cRPO``, also beside a plain ``RPO``, and never ``Corporate``."""
+    _on_file(store, "CRM", {"kpi:CRM:crpo": ("cRPO", 2)})
+    _on_file(store, "BANK", {"fin:costs": ("Corporate costs", 5)})
+    page = reader_v4.explorer(store, tmp_path / "holdings", "RPO")
+    assert "c<mark>RPO</mark>" in page and _listed(page) == {"CRM"}
+    _on_file(store, "NOW", {"kpi:NOW:rpo": ("RPO", 2)})
+    page = reader_v4.explorer(store, tmp_path / "holdings", "rpo")
+    metrics = _section(page, "Matching company metrics")
+    assert "c<mark>RPO</mark>" in metrics and "<span><mark>RPO</mark>" in metrics
+    assert "No whole-word match" not in metrics and _listed(page) == {"CRM", "NOW"}
+
+
+def test_a_company_name_is_found_from_the_start_of_a_word(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    root = tmp_path / "holdings"
+    for ticker, name in (("FFH", "Fairfax"), ("ABCD", "Works Council")):
+        document = json.dumps({"ticker": ticker, "name": name})
+        (root / f"{ticker}.json").write_text(document, encoding="utf-8")
+        _on_file(store, ticker, {"fin:revenue": ("revenue", 1)})
+    assert _listed(reader_v4.explorer(store, root, "wor")) == {"ACME", "ABCD"}
+    assert _listed(reader_v4.explorer(store, root, "airf")) == {"FFH"}  # no better match
+
+
+@pytest.mark.parametrize("only", ["Watchlist", "Evaluation"])
+@pytest.mark.parametrize("term", ["NU", "nu"])
+def test_a_ticker_on_another_list_is_pointed_to_and_not_searched_as_text(
+    store: KernelStore, tmp_path: Path, only: str, term: str
+) -> None:
+    _on_file(store, "BANK", {"fin:revenue": ("revenue", 5)})
+    store.begin()
+    store.insert_rows("issuers", [{"id": 60, "ticker": "NU", "list_type": "portfolio"}])
+    store.add_to_list("watchlist", "NOTE", added_at="2026-11-01", note="Buy when revenue turns")
+    store.commit()
+    page = reader_v4.explorer(store, tmp_path / "holdings", term, only.lower())
+    assert f"NU is in Portfolio, not {only}." in page
+    notice = page.split(f"not {only}.", 1)[1].split("</p>", 1)[0]
+    links = [html.unescape(href) for href in re.findall(r"href='([^']+)'", notice)]
+    assert links == ["/explorer?list=portfolio&q=NU"]
+    assert "Revenue" not in page and "Your note:" not in page and "<tr data-href" not in page
+    assert "Matching" not in page and "No company you track matches." not in page
+    for there in ("portfolio", ""):  # its own list, and all lists
+        page = reader_v4.explorer(store, tmp_path / "holdings", term, there)
+        assert _listed(page) == {"NU"} and "NU is in" not in page
+
+
 def test_a_common_word_is_answered_without_the_index(
     store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -929,7 +1057,7 @@ def test_a_reported_and_a_derived_figure_of_one_metric_stay_apart(
             if tag
         }
 
-    revenue = rows("fin revenue")
+    revenue = rows("revenue")
     for letter, own, other in (("Reported", "1.20B", "1.50B"), ("Derived", "1.50B", "1.20B")):
         for text in revenue[letter]:
             assert own in text and other not in text, (letter, text)

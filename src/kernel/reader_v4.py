@@ -427,7 +427,8 @@ _FORMULAS = {  # a formula over other metrics: what parts them in its key, and i
 
 
 def _capital(text: str) -> str:
-    return text[:1].upper() + text[1:]
+    """A name with a capital first letter; ``cRPO`` stays as it is written."""
+    return text if text[1:2].isupper() else text[:1].upper() + text[1:]
 
 
 def _inside(text: str) -> str:
@@ -633,7 +634,8 @@ def _accented() -> dict[str, str]:
 def _pattern(term: str, *, whole_word: bool = False) -> re.Pattern[str]:
     """``term`` in a text whatever its accents and whatever stands between its words (``Itau``
     finds ``Itaú``, ``15-90`` finds ``15–90``). With ``whole_word``, no letter, digit or accent
-    may touch it on either side, which is where the word index parts words."""
+    may touch it on either side, which is where the word index parts words; but a capital after a
+    small letter starts a word too (``RPO`` in ``cRPO``)."""
 
     def spelt(word: str) -> str:
         return "".join(
@@ -644,7 +646,7 @@ def _pattern(term: str, *, whole_word: bool = False) -> re.Pattern[str]:
     found = "(" + r"[\W_]+".join(map(spelt, words)) + ")"
     if whole_word:
         inside = rf"[^\W_]|{_MARKS.pattern}"
-        found = f"(?<!{inside}){found}(?!{inside})"
+        found = f"(?:(?<!{inside})|(?-i:(?<=[a-z])(?=[A-Z]))){found}(?!{inside})"
     return re.compile(found, re.I)
 
 
@@ -808,6 +810,31 @@ def _leading(metrics: Iterable[Metric]) -> list[Metric]:
     return [metric for _, _, metric in sorted(ranked, key=lambda r: r[:2])]
 
 
+def _holders(
+    companies: Sequence[Company], held: Mapping[int, Holdings], term: str, *, whole_word: bool
+) -> dict[int, tuple[list[Metric], bool]]:
+    """By issuer: the metrics whose plain name holds every word of ``term``, and whether the
+    owner's note does. The stored key is not read: ``fin`` is in the key of every financial."""
+    words = [_pattern(word, whole_word=whole_word) for word in term.split()]
+
+    def holds(text: str) -> bool:
+        return all(word.search(text) for word in words)
+
+    out: dict[int, tuple[list[Metric], bool]] = {}
+    for company in companies:
+        found = [
+            m
+            for m in held[company.issuer_id].metrics
+            if holds(m.label + (" guidance" if m.letter == "M" else ""))
+        ]
+        noted = holds(company.note)
+        if found or noted:
+            # The metric of that very name first, so longer histories do not cut its guidance.
+            found.sort(key=lambda m: _bare(m.label) != _bare(term))
+            out[company.issuer_id] = (found, noted)
+    return out
+
+
 def _metric_hits(
     store: KernelStore,
     companies: Sequence[Company],
@@ -815,30 +842,27 @@ def _metric_hits(
     term: str,
     *,
     named: bool,
-) -> tuple[list[str], int, set[int]]:
-    """Rows for metrics and owner notes that hold ``term``, how many matched, and whose. When
-    ``term`` is the ticker of ``companies`` (``named``), all that is on file for it matches."""
-    words = _bare(term).split()
-
-    def text_of(metric: Metric) -> str:
-        kind = " guidance" if metric.letter == "M" else ""
-        return _bare(f"{metric.label} {metric.key.replace('_', ' ')}{kind}")
-
+) -> tuple[list[str], int, set[int], bool]:
+    """Rows for metrics and owner notes that hold ``term``, how many matched, whose, and whether
+    they hold it only as part of a word. As in ``_passages``, part of a word counts only when no
+    company has the word itself: ``AI`` is in ``Retained earnings``. When ``term`` is the ticker
+    of ``companies`` (``named``), all that is on file for it matches."""
+    part = False
+    if named:
+        matched = {
+            c.issuer_id: (_leading(held[c.issuer_id].metrics), bool(c.note)) for c in companies
+        }
+    elif not (matched := _holders(companies, held, term, whole_word=True)):
+        matched = _holders(companies, held, term, whole_word=False)
+        part = bool(matched)
     rows: list[str] = []
-    total, owners = 0, set[int]()
+    total = 0
     for company in companies:
-        found = held[company.issuer_id].metrics
-        if named:
-            noted = bool(company.note)
-            found, cap = _leading(found), METRIC_HITS - noted
-        else:
-            noted = _bare(term) in _bare(company.note)
-            found, cap = [m for m in found if all(w in text_of(m) for w in words)], 3
-            # The metric of that very name first, so longer histories do not cut its guidance.
-            found.sort(key=lambda m: _bare(m.label).split() != words)
+        if company.issuer_id not in matched:
+            continue
+        found, noted = matched[company.issuer_id]
+        cap = METRIC_HITS - noted if named else 3
         total += len(found) + noted
-        if found or noted:
-            owners.add(company.issuer_id)
         who = f"<td><span class='name'>{escape(company.ticker)}</span><div class='sub'>{company.group}</div></td>"
         shown = found[:cap] if len(rows) < METRIC_HITS else []
         values = _latest(store, company, shown) if shown else {}
@@ -853,7 +877,7 @@ def _metric_hits(
             )
             rows.append(
                 f"<tr data-href='/c/{quote(company.ticker)}'>{who}<td><span class='metric'>"
-                f"{source_tag(metric.letter)}<span>{_marked(label, term, whole_word=named)}</span></span>"
+                f"{source_tag(metric.letter)}<span>{_marked(label, term, whole_word=not part)}</span></span>"
                 f"<div class='sub'>{_many(metric.periods, 'period')} on file</div></td>"
                 f"<td class='num'><b>{escape(value)}</b><div class='sub'>{escape(when)}</div></td>"
                 f"<td class='act'>{_copy(text, 'Copy')}</td></tr>"
@@ -862,10 +886,10 @@ def _metric_hits(
             text = f"My {company.group.lower()} note on {company.title}: {company.note}"
             rows.append(
                 f"<tr data-href='/c/{quote(company.ticker)}'>{who}<td>Your note: "
-                f"{_marked(company.note, term, whole_word=named)}</td><td class='num sub'>"
+                f"{_marked(company.note, term, whole_word=not part)}</td><td class='num sub'>"
                 f"{held[company.issuer_id].quarters}Q</td><td class='act'>{_copy(text, 'Copy')}</td></tr>"
             )
-    return rows[:METRIC_HITS], total, owners
+    return rows[:METRIC_HITS], total, set(matched), part
 
 
 def _passage_hit(hit: Passage, term: str, *, whole_word: bool) -> str:
@@ -899,8 +923,8 @@ _LEGEND = (
 
 def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> str:
     """What is on file for each tracked company, by list, and one search over metrics, the
-    owner's notes, and filing and call passages. A ticker finds its company alone: ``NU`` is
-    also in every ``revenue``."""
+    owner's notes, and filing and call passages. A ticker finds its company alone, on whichever
+    list it is: ``NU`` is also in every ``revenue``."""
     term = " ".join(term.split())[:80]
     everyone = tracked(store, root)
     group = only.capitalize() if only.capitalize() in GROUPS else ""
@@ -929,21 +953,31 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
         + "".join(tab(name) for name in ("", *GROUPS))
         + "</div>"
     )
-    exact = [c for c in companies if _bare(c.ticker) == _bare(term)]
-    shown = exact or companies
-    if len(term) == 1 and not exact:
+    exact = next((c for c in everyone if _bare(c.ticker) == _bare(term)), None)
+    shown = companies
+    if exact and exact not in companies:
+        shown = []
+        there = urlencode({"list": exact.group.lower(), "q": exact.ticker})
+        out += (
+            f"<p class='k-empty'>{escape(exact.ticker)} is in {exact.group}, not {group}. "
+            f"<a href='/explorer?{escape(there)}'>Show it in {exact.group}</a></p>"
+        )
+    elif len(term) == 1 and not exact:
         out += "<p class='k-empty'>Type at least two characters to search.</p>"
     elif term:
-        rows, total, owners = _metric_hits(store, shown, held, term, named=bool(exact))
+        shown = [exact] if exact else companies
+        rows, total, owners, part = _metric_hits(store, shown, held, term, named=bool(exact))
         passages, recent = _passages(store, shown, term)
-        low = _bare(term)
-        shown = exact or [
-            c
-            for c in companies
-            if low in _bare(f"{c.ticker} {c.name}")
-            or c.issuer_id in owners
-            or c in {p.company for p in passages}
-        ]
+        if not exact:
+            # Who has the word itself, or a name with a word that starts so. Only when nobody
+            # does, who has it as part of a word.
+            low, speakers = _bare(term), {p.company.issuer_id for p in passages}
+            names = {c.issuer_id: _bare(f"{c.ticker} {c.name}") for c in companies}
+            start = re.compile(rf"(?<!\w){re.escape(low)}")
+            listed = {i for i, name in names.items() if start.search(name)}
+            listed |= (set() if part else owners) | (set() if recent else speakers)
+            listed = listed or owners | speakers | {i for i, name in names.items() if low in name}
+            shown = [c for c in companies if c.issuer_id in listed]
         metric_box = (
             _grid(
                 [_head("Company"), _head("Metric or note"), _head("Latest", num=True), "<th></th>"],
@@ -964,9 +998,10 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
             if recent
             else f"Newest first, up to {PASSAGE_HITS} excerpts"
         )
+        count = ("No whole-word match. " if part else "") + f"{len(rows)} of {total:,}"
         out += (
             "<div class='hits'><section>"
-            + _sub_head("Matching company metrics, KPIs & notes", f"{len(rows)} of {total:,}")
+            + _sub_head("Matching company metrics, KPIs & notes", count)
             + metric_box
             + "</section><section>"
             + _sub_head("Matching filing & earnings-call passages", limit)
@@ -989,7 +1024,7 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
             [*(watched if name == "Watchlist" else covered), "<th></th>"],
             [row(c, held[c.issuer_id]) for c in listed],
         )
-    if term and not shown:
+    if term and not shown and not exact:
         out += "<p class='k-empty'>No company you track matches.</p>"
     return out + drawer(
         "Coverage note",
