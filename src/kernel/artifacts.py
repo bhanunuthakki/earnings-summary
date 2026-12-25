@@ -29,8 +29,9 @@ Rules (spec P2, with one tightening):
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
 Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``, ``Q3-26``), SEC form names
-(``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``) and
-numbers inside cite tokens are not figures.
+(``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
+numeric Asian exchange tickers (``7974.T``, ``2330.TW``) and numbers inside cite tokens are not
+figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
 Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact, whatever
 the new body says. A caller that keeps another version of the same evidence puts what differs (the
@@ -53,7 +54,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v13"  # v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v14"  # v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 # A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
@@ -86,6 +87,8 @@ _PERIOD_OR_PHASE = re.compile(
     r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?)\b"
     rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))"
 )
+# Numeric Asian exchange tickers ("7974.T", "2330.TW", "2269.HK", "005930.KS") are names, not figures.
+_NUMERIC_TICKER = re.compile(r"(?<![\w$€£.,])\d{4,6}\.(?:HK|TW|TWO|T|KS|KQ|SS|SZ)\b")
 _NUMBER = re.compile(
     r"(?<![\w.:\[])(?P<currency>[$€£])?(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
     rf"(?:\s?(?P<unit>{_UNIT}))?(?![\w])",
@@ -168,7 +171,7 @@ def _is_year(match: re.Match[str]) -> bool:
 
 def figures(sentence: str) -> Iterator[Figure]:
     """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
-    text = _PERIOD_OR_PHASE.sub(" ", _CITE.sub(" ", sentence))
+    text = _PERIOD_OR_PHASE.sub(" ", _NUMERIC_TICKER.sub(" ", _CITE.sub(" ", sentence)))
     text = _GLUED_CURRENCY.sub(r"\1 ", _WINDOW.sub(" ", _ISO_DATE.sub(" ", text)))
     matches = [
         m

@@ -179,12 +179,13 @@ def test_derived_quarter_from_year_to_date_across_releases(tmp_path: Path) -> No
     store.close()
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 def test_a_semi_annual_reporter_s_second_half_is_the_year_less_the_interim(
     tmp_path: Path,
 ) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     store.begin()
-    hk, acme = store.ensure_issuer("1548.HK"), store.ensure_issuer("ACME")
+    hk, acme = store.ensure_issuer("9999.HK"), store.ensure_issuer("ACME")
     store.ensure_metrics(
         [
             {"key": "fin:revenue", "family": "financial", "label": "revenue"},
@@ -220,16 +221,16 @@ def test_a_semi_annual_reporter_s_second_half_is_the_year_less_the_interim(
     assert release.derive_quarters(store, hk, 12) == 0  # stored once
     assert release.derive_quarters(store, acme, 12) == 2  # Q3 and Q4 revenue, no half
     store.commit()
-    found = facts.get(store, "1548.HK", ["fin:revenue"], periods=["2026-12-31"])
+    found = facts.get(store, "9999.HK", ["fin:revenue"], periods=["2026-12-31"])
     half = found.one("fin:revenue", "2026-12-31", "H2")
     assert half is not None and (half.value, half.kind) == (300.0, "derived")
     assert half.formula_id == release.HALF_FORMULA and len(json.loads(half.inputs or "[]")) == 2
-    growth = calc.derive(store, "1548.HK", "revenue_yoy@1", "2026-12-31", "H2")
+    growth = calc.derive(store, "9999.HK", "revenue_yoy@1", "2026-12-31", "H2")
     assert not isinstance(growth, calc.Failure) and growth[1].value == pytest.approx(20.0)
     quarters = facts.get(store, "ACME", ["fin:revenue", "fin:net_income"]).facts
     assert {f.period_type for f in quarters} == {"6M", "9M", "FY", "Q3", "Q4"}
     # a readout of either half compares it with the half before and the year before
-    shown = loop.evidence(store, "1548.HK", "2026-12-31", unpriced=True)["facts"]
+    shown = loop.evidence(store, "9999.HK", "2026-12-31", unpriced=True)["facts"]
     lines = {(r["period_end"], r["period_type"]) for r in shown if r["metric"] == "fin:revenue"}
     assert lines == {("2026-12-31", "H2"), ("2026-06-30", "6M"), ("2025-12-31", "H2")}
     assert all(r["period_type"] != "6M" for r in loop.evidence(store, "ACME", "2026-09-30",

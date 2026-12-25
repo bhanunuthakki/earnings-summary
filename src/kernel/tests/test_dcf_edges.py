@@ -1071,15 +1071,16 @@ def test_finance_leases_added_to_debt_only_when_not_bundled_and_ifrs_capex_ladde
     assert inputs_bundled["total_debt_m"] == pytest.approx(3_000.0)
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 def test_non_usd_quote_dcf_seed_quarterly_share_fallback_and_fx_consensus(
     tmp_path: Path,
 ) -> None:
-    """M-60: 1548.HK (USD reporting, HKD quote) seeds via stored USD/HKD FX and quarterly diluted
+    """M-60: 9999.HK (USD reporting, HKD quote) seeds via stored USD/HKD FX and quarterly diluted
     shares fallback (never hardcoding 1.0 when FX is missing), and foreign DCF rebuild checks
     consensus after FX conversion."""
     store = KernelStore.create(tmp_path / "m60.db")
     store.begin()
-    iid = store.ensure_issuer("1548.HK")
+    iid = store.ensure_issuer("9999.HK")
     store.ensure_metrics(
         [
             {"key": k, "family": "financial", "label": k[4:]}
@@ -1118,8 +1119,8 @@ def test_non_usd_quote_dcf_seed_quarterly_share_fallback_and_fx_consensus(
     store.add_series(
         [
             {
-                "series_key": "price:1548.HK",
-                "ticker": "1548.HK",
+                "series_key": "price:9999.HK",
+                "ticker": "9999.HK",
                 "kind": "price",
                 "observed_on": "2026-12-01",
                 "value": 15.6,
@@ -1135,7 +1136,7 @@ def test_non_usd_quote_dcf_seed_quarterly_share_fallback_and_fx_consensus(
     store.commit()
     # Without FX rate stored, seed refuses cleanly (never assumes 1.0)
     with pytest.raises(dcf.DcfError, match="no stored USDHKD rate"):
-        dcf.seed(store, "1548.HK", on="2026-12-01")
+        dcf.seed(store, "9999.HK", on="2026-12-01")
 
     # Add HKD/USD FX rate (1 HKD = 0.1282 USD -> 1 USD = ~7.80 HKD)
     store.begin()
@@ -1157,11 +1158,11 @@ def test_non_usd_quote_dcf_seed_quarterly_share_fallback_and_fx_consensus(
         ]
     )
     store.commit()
-    inputs, meta = dcf.seed(store, "1548.HK", on="2026-12-01")
+    inputs, meta = dcf.seed(store, "9999.HK", on="2026-12-01")
     assert inputs["fx_to_usd"] == pytest.approx(7.8, rel=1e-4)
     assert inputs["diluted_shares_m"] == pytest.approx(2_000.0)
     assert "6M 2026-06-30" in meta["source"]["missing_facts"]["diluted_shares_m"]
-    saved = dcf.new(store, "1548.HK", on="2026-12-01")
+    saved = dcf.new(store, "9999.HK", on="2026-12-01")
     assert not isinstance(saved, dict) and saved["currency"] == "HKD"
     store.close()
 
