@@ -11,7 +11,8 @@ edits, each with its record beside it (``why``). Each prose piece passes the cit
 until the owner saves the reviewed proposal (``save``): a new run whose source keeps the prose
 and the records. As legacy's guard did, a proposal with a missing record for a value-deciding
 driver, or an empty consensus comparison, cannot be saved. Nor can one whose near-term margin
-is the GAAP operating margin: the engine subtracts stock compensation itself.
+is not clear of the GAAP operating margin: the engine subtracts stock compensation itself. The
+rest of ``dcf.sbc_check`` (a rate the pass cannot set) is shown and does not block.
 """
 
 from __future__ import annotations
@@ -285,24 +286,17 @@ def _prose(
 
 
 def _sbc_issues(
-    store: KernelStore, ticker: str, got: Mapping[str, Any], sbc_pct: float
+    store: KernelStore, ticker: str, got: Mapping[str, Any], sbc_pct: float, on: str
 ) -> list[str]:
-    """The issue when the proposed near-term margin is a GAAP margin: it sits on the latest
-    year's, or its anchor cites operating income without stock compensation and the value is
-    nearer the GAAP margin than the margin before stock compensation."""
+    """The issue when the proposed near-term margin is a GAAP margin: it is not clear of the
+    reported one, or its anchor cites operating income without stock compensation and the value
+    is nearer the GAAP margin than the margin before stock compensation."""
     margin = _num(got.get("near_term_op_margin"), BOUNDS["near_op_margin"])
-    found = [
-        f
-        for f in facts.get(store, ticker, [REVENUE, OPERATING, SBC]).facts
-        if f.dims == "{}" and f.value is not None
-    ]
-    year = {
-        (f.period_end, f.metric_key): float(f.value or 0) for f in found if f.period_type == "FY"
-    }
-    ends = [end for end, key in year if key == OPERATING and year.get((end, REVENUE))]
-    if margin is None or not ends or sbc_pct <= dcf.SBC_MATERIAL:
+    reported, _ = dcf.sbc_basis(store, ticker, on)
+    if margin is None or reported is None or sbc_pct <= dcf.SBC_MATERIAL:
         return []
-    gaap = year[max(ends), OPERATING] / year[max(ends), REVENUE]
+    gaap = reported.value
+    found = [f for f in facts.get(store, ticker, [OPERATING, SBC]).facts if f.dims == "{}"]
     raw = got.get("assumption_records")
     items = cast(list[object], raw) if isinstance(raw, list) else []
     records = [cast(dict[str, Any], r) for r in items if isinstance(r, dict)]
@@ -314,8 +308,9 @@ def _sbc_issues(
     if not on_gaap and not dcf.charges_sbc_twice(margin, gaap, sbc_pct):
         return []
     return [
-        "near_term_op_margin is anchored to the GAAP operating margin, so stock compensation is "
-        "charged twice: propose the margin before stock compensation"
+        f"near_term_op_margin {margin:.1%} is not clear of the GAAP operating margin {gaap:.1%}, "
+        "so stock compensation looks charged twice: propose the margin before stock compensation, "
+        "or set a lower margin on purpose with kernel dcf edit"
     ]
 
 
@@ -377,15 +372,17 @@ def propose(
         else:
             refused[key] = got.get(field)
     changes = {k: v for k, v in changes.items() if str(inputs.get(k)) != v}
+    checks: dict[str, Any] = {}
     try:
         preview = cast(dict[str, Any], dcf.edit(store, ticker, changes, on=on, preview=True))
         valued: dict[str, Any] = {k: v["value_per_share"] for k, v in preview["scenarios"].items()
                                   if isinstance(v, dict)}  # fmt: skip
+        checks = cast(dict[str, Any], preview["source"])
     except dcf.DcfError as error:
         valued = {"error": str(error)}
     method = str(changes.get("terminal_method", inputs.get("terminal_method")))
     why, issues = _records(store, got, names, method)
-    issues += _sbc_issues(store, ticker, got, float(inputs.get("near_sbc_pct", 0.0)))
+    issues += _sbc_issues(store, ticker, got, float(inputs.get("near_sbc_pct", 0.0)), on)
     shown, withheld, prose_issues = _prose(store, got)
     return {
         "from_run": f"[s:{base['id']}]",
@@ -396,6 +393,7 @@ def propose(
         "withheld": withheld,
         "record_issues": prose_issues + issues,
         "preview": valued,
+        **checks,
         "label": "analyst inference: a model proposal for the owner to review, not saved",
         "model": outcome.model,
         "prompt_sha256": hashlib.sha256(asked.encode()).hexdigest(),
