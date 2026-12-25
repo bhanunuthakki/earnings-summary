@@ -993,3 +993,59 @@ def test_net_income_below_a_heading_that_only_mentions_per_share_is_money(headin
     page = _page("Results", _QUARTERS, _REVENUE, heading, row, unit="in millions")
     got = _admission(page, filed_at="2025-11-05", fye_month=9)
     assert got[("fin:net_income", "2025-09-28", "Q4")] == [(512e6, "admitted", None)]
+
+
+def test_attributable_net_income_beats_consolidated_total_and_skips_noncontrolling() -> None:
+    """BN: consolidated net income ($1,518M) sits above attributable ($160M) and NCI ($1,358M)."""
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Total revenues | 2,000 | 1,900",
+        "Net income | 1,518 | 1,400",
+        "Net income attributable to noncontrolling interests | 1,358 | 1,250",
+        "Net income attributable to Brookfield shareholders | 160 | 150",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-10", fye_month=12)
+    q3 = got[("fin:net_income", "2025-09-30", "Q3")]
+    assert q3[0] == (160e6, "admitted", None)
+    assert all(val != 1_358e6 for val, _, _ in q3)
+    assert (1_518e6, "candidate", "conflicting_row_in_document") in q3
+
+
+def test_standard_net_income_still_admits_without_attributable_line() -> None:
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Net income | 500 | 450",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-10", fye_month=12)
+    assert got[("fin:net_income", "2025-09-30", "Q3")] == [(500e6, "admitted", None)]
+
+
+def test_total_revenue_beats_net_revenue_when_both_appear() -> None:
+    """COIN: Net revenue ($1,762.9M) sits above Total revenue ($1,868.7M)."""
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Net revenue | 1,762.9 | 1,130.0",
+        "Other revenue | 105.8 | 75.0",
+        "Total revenue | 1,868.7 | 1,205.0",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-05", fye_month=12)
+    q3 = got[("fin:revenue", "2025-09-30", "Q3")]
+    assert q3[0] == (1_868.7e6, "admitted", None)
+    assert (1_762.9e6, "candidate", "conflicting_row_in_document") in q3
+
+
+def test_net_revenues_still_admits_when_sole_top_line() -> None:
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Net revenues | 900 | 820",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-05", fye_month=12)
+    assert got[("fin:revenue", "2025-09-30", "Q3")] == [(900e6, "admitted", None)]

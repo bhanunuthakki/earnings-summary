@@ -101,6 +101,8 @@ class Line:
     # A table this line is never read from: by its title or section, or by a header of the row.
     not_context: re.Pattern[str] | None = None
     not_header: re.Pattern[str] | None = None
+    # Preferred normalized row label when two definitions of one metric appear in the same release.
+    prefer: re.Pattern[str] | None = None
 
 
 class Figure(NamedTuple):
@@ -149,6 +151,7 @@ def _line(entry: dict[str, Any]) -> Line:
         at_end=bool(entry.get("at_end")),
         not_context=rx("not_context"),
         not_header=rx("not_header"),
+        prefer=rx("prefer"),
     )
 
 
@@ -495,6 +498,11 @@ def facts_from_tables(
     readings, totals = (
         _readings(tables, passage_ids, lines, ticker=ticker, fye_month=fye_month, ends=ends)
         for lines in (lines_for(ticker)[0], checks)
+    )
+    readings.sort(
+        key=lambda r: (
+            not (r.line.prefer is not None and bool(r.line.prefer.search(normalize(r.cell.label))))
+        )
     )
     read_here = (
         Figure(r.line.metric, r.end, r.kind, r.currency, r.value)
