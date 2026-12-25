@@ -74,8 +74,10 @@ Use these exact `##` and `###` headings, in this order.
      margin change came from gross margin and how much from operating-expense leverage. Test
      pricing power against segment mix and against cost pass-through, which moves the margin
      without changing the profit. Say which cause did most, and what stays unproven.
-   - `### Cash OpEx, SBC, and true free cash flow`: compare the operating-expense lines with
-     the SBC line, and headline with post-SBC free cash flow. Ask whether acquisitions,
+   - `### Cash OpEx, SBC, and true free cash flow` (use `### Credit losses, SBC, and capital`
+     for a bank or lender): compare the operating-expense lines with
+     the SBC line, and headline with post-SBC free cash flow (or NPL/allowances, SBC, and
+     capital adequacy for a lender). Ask whether acquisitions,
      capitalized software or customer acquisition act as recurring capital spending. State
      an absent line as a gap, never as zero.
    - `### Tapped out vs runway`: mark `Inference:`. Name the margin driver that is likely
