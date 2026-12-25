@@ -715,9 +715,14 @@ def test_the_company_page_folds_minor_claims_and_prompts_leave_them_out(
     )  # fmt: skip
     store.commit()
     html = reader.company(store, "ACME", tmp_path)
-    lead, _, fold = html.partition("Older and minor commitments")
-    assert "<td>fin:revenue</td>" in lead and "<td>fin:accounts_payable</td>" not in lead
-    assert "<td>fin:accounts_payable</td>" in fold and "<td>legacy:ACME:widgets</td>" in fold
+    lead, _, fold = html.partition("Management commitments")[2].partition(
+        "Older and minor commitments"
+    )
+    assert "<td>Revenue</td>" in lead and "<td>Revenue</td>" not in fold
+    for minor in ("<td>Accounts payable</td>", "<td>Widgets</td>"):
+        assert minor in fold and minor not in lead
+    for key in ("fin:revenue", "fin:accounts_payable", "legacy:ACME:widgets"):
+        assert key not in html  # the page names a metric in words, never by its stored key
     assert "We will ship 5 million widgets." in fold
     # no owner rule or core line is about widgets
     assert [c["metric"] for c in commitments.open_claims(store, "ACME", "2099-12-31")] == [
