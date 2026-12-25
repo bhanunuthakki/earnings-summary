@@ -1,10 +1,11 @@
 {
-  "about": "The owner's bar for research prose. Each check is a yes/no question taken from the owner's own judging; `owner_said` holds the owner's words and `said_on` the date. The weighted rubrics in rubrics/ carry the owner's facet weights of 2026-11-26. One owner-approved example per purpose is in references/. Run by `kernel eval grade` (src/kernel/ownerbar.py). A check is added only from a judgment the owner made; do not add model-written checks.",
-  "version": 1,
+  "about": "The owner's bar for research prose. Each check is a yes/no question taken from the owner's own judging; `owner_said` holds the owner's words and `said_on` the date. The weighted rubrics in rubrics/ carry the owner's facet weights of 2026-11-26 (the deep dive's: 2026-12-24). One owner-approved example per purpose is in references/. Run by `kernel eval grade` (src/kernel/ownerbar.py). A check is added only from a judgment the owner made; do not add model-written checks.",
+  "version": 2,
   "sources": {
     "rubric_session": "Antigravity task 45be386e-778b-41cf-b0aa-1e246f68069e, 2026-11-25 to 2026-11-26 (rubric review, three examples, weight comments)",
     "rubric_commits": "5c6ef1560 (modular rubrics), 25015b767 (owner facet weights); deleted from evals/ by c9e979e36 (K9 D), kept at tag legacy-final",
-    "report_bar_note": "owner review of the NU pre-earnings brief, 2026-10-20 (session note, not a verbatim record)"
+    "report_bar_note": "owner review of the NU pre-earnings brief, 2026-10-20 (session note, not a verbatim record)",
+    "brief_v4_feedback": "Antigravity task f89b3740-ce2d-4499-af64-345576fa2636, first message, 2026-12-24 (owner feedback, verbatim)"
   },
   "purposes": {
     "readout": {
@@ -80,6 +81,22 @@
       "question": "Does it give a reverse DCF, a sensitivity of NPL showing when losses would exceed allowances, a comparison with the size of prior credit corrections, and a BRL/USD view?",
       "owner_said": "NU needs a reverse dcf and sensitivity of NPL and when that might eat into booking losses beyond allowances and how that compares to magnitude of prior corrections. where is the BRL/USD view?",
       "said_on": "2026-11-26"
+    },
+    {
+      "id": "how_it_makes_money_and_moat_test",
+      "purposes": ["research"],
+      "question": "Does `How it makes money` explain each revenue segment in plain English (what it sells, who buys it, how contracts bill and renew, exact revenue shares and gross-margin profiles grounded in filings or calls) and run a grounded moat and switching-cost test that separates defensible economics from commoditizable hardware or services, with unverified hypotheses and undisclosed metrics flagged?",
+      "owner_said": "Plain-English explanation of each revenue segment—what the company actually sells, who buys it, how contracts bill/renew, exact segment revenue shares and gross-margin profiles grounded in filings/calls, and a grounded moat / switching-cost test distinguishing defensible economics from commoditizable hardware/services (flagging unverified hypotheses and undisclosed metrics honestly).",
+      "said_on": "2026-12-24",
+      "source": "brief_v4_feedback"
+    },
+    {
+      "id": "reading_behind_the_numbers_margin_bridge",
+      "purposes": ["research"],
+      "question": "Does `What the numbers say` form an explicit thesis on what drove historical margin expansion (operating-expense leverage, pricing power or segment mix), check cost pass-through distortions, compare cash OpEx with SBC and M&A or capitalized costs with recurring CapEx on post-SBC free cash flow, and connect the tapped-out and remaining-runway drivers to the DCF (for a lender: the same with NIM, credit cost, NPL, ROE and capital)?",
+      "owner_said": "Go beneath headline YoY growth and margin totals to form an explicit thesis on what actually drove historical margin expansion [...] Check commodity/cost pass-through distortions, cash OpEx vs. SBC trends, and whether bolt-on M&A or capitalized costs act like recurring CapEx on true post-SBC free cash flow. Identify which margin driver is already tapped out versus still has runway, and connect that directly to the valuation model.",
+      "said_on": "2026-12-24",
+      "source": "brief_v4_feedback"
     }
   ]
 }
