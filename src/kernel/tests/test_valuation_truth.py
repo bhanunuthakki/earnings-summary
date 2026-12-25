@@ -707,3 +707,91 @@ def test_each_writer_prompt_states_the_upside_formula(name: str) -> None:
     own = (KERNEL / "skills" / name / "SKILL.md").read_text("utf-8")  # without its includes
     assert "`dcf_upside` = `DCF / price - 1`" in own
     assert "dcf_gap" not in loop.skill(name)
+
+
+def test_trailing_pe_converts_non_usd_quote_with_fx_rate(tmp_path: Path) -> None:
+    """M-60: 1548.HK (USD reporting, HKD quote) computes trailing P/E via stored FX rate."""
+    store = KernelStore.create(tmp_path / "m60_pe.db")
+    store.begin()
+    iid = store.ensure_issuer("1548.HK")
+    store.ensure_metrics(
+        [
+            {"key": "fin:net_income", "family": "financial", "label": "net_income"},
+            {"key": "fin:weighted_avg_shares_diluted", "family": "financial", "label": "shares"},
+        ]
+    )
+    for end, pt in (
+        ("2025-12-31", "Q4"),
+        ("2026-03-31", "Q1"),
+        ("2026-06-30", "Q2"),
+        ("2026-09-30", "Q3"),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:net_income",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": 50e6,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "status": "admitted",
+                "captured_at": "2026-11-01",
+            },
+        )
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "fin:weighted_avg_shares_diluted",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "dims_json": "{}",
+            "value": 100e6,
+            "unit": "shares",
+            "currency": None,
+            "kind": "reported",
+            "status": "admitted",
+            "captured_at": "2026-11-01",
+        },
+    )
+    # TTM EPS = $200M / 100M = $2.00 USD = 15.60 HKD; price = 156.0 HKD -> P/E = 10.0x
+    store.add_series(
+        [
+            {
+                "series_key": "price:1548.HK",
+                "ticker": "1548.HK",
+                "kind": "price",
+                "observed_on": "2026-12-01",
+                "value": 156.0,
+                "unit": "per_share",
+                "currency": "HKD",
+                "publisher": "yahoo",
+                "detail_json": None,
+                "captured_at": "2026-12-01T00:00:00Z",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "fx:HKDUSD",
+                "ticker": "HKDUSD",
+                "kind": "fx",
+                "observed_on": "2026-12-01",
+                "value": 1.0 / 7.8,
+                "unit": "ratio",
+                "currency": "USD",
+                "publisher": "yahoo",
+                "detail_json": None,
+                "captured_at": "2026-12-01T00:00:00Z",
+                "supersedes_id": None,
+            },
+        ]
+    )
+    store.commit()
+    rows, gap = valuation.trailing_pe(store, "1548.HK", dt.date(2026, 12, 1))
+    assert gap == "short_multiple_history" and rows["trailing_pe"]["value"] == pytest.approx(
+        10.0, rel=1e-4
+    )
+    store.close()

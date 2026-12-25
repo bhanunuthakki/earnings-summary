@@ -842,7 +842,10 @@ def test_hidden_cells_take_no_column_and_per_share_sections_take_no_scale() -> N
     assert eps == [(-2.89, 1.0), (2.59, 1.0), (5.01, 1.0), (8.97, 1.0)]
     assert whole == [(125.0, 1.0), (118.0, 1.0), (1234.0, 1.0), (1190.0, 1.0)]  # KRW, JPY
     assert {scale for _, scale in cash + ebitda + shares} == {1e6}  # money and counts below EPS
-    assert _release_metrics(table) == {"fin:revenue"}  # -2.89 is not net income of -2,890,000
+    assert _release_metrics(table) == {
+        "fin:revenue",
+        "fin:weighted_avg_shares_diluted",
+    }  # -2.89 is not net income of -2,890,000
 
 
 def test_text_stacked_quarter_and_year_columns_keep_their_spans_and_per_share_units() -> None:
@@ -938,7 +941,12 @@ def test_net_income_below_an_eps_row_or_in_a_reconciliation_is_money(lead: str) 
         f"(In millions) Three Months Ended September 28, 2025 2024 {lead} Net income 512.3 498.1",
         fye_month=9,
     )
-    assert _release_metrics(table) == {"fin:net_income"}
+    expected = (
+        {"fin:net_income", "fin:eps_diluted"}
+        if lead.startswith("Diluted EPS")
+        else {"fin:net_income"}
+    )
+    assert _release_metrics(table) == expected
 
 
 _ONE_UNIT_ROWS = pytest.mark.parametrize(

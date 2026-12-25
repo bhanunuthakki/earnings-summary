@@ -859,6 +859,45 @@ def test_adr_trailing_pe_uses_adr_ratio_fx_and_fy_diluted_shares(store: KernelSt
     assert "trailing P/E is 20.0x" in rendered
     assert artifacts.check(store, rendered, require_case=False)[0] == []
 
-    # NTDOY has no adr_ratio or ordinary listing in issuers.json, so it must refuse to guess.
+    # NTDOY has verified adr_ratio=0.25 in issuers.json, so without JPYUSD FX it hits no_fx_for_earnings.
     ntdoy_rows, ntdoy_gap = valuation.trailing_pe(store, "NTDOY", dt.date(2026, 11, 20))
-    assert ntdoy_rows == {} and ntdoy_gap == "reported_currency_differs_from_quote"
+    assert ntdoy_rows == {} and ntdoy_gap == "no_fx_for_earnings"
+
+    # An unlisted foreign issuer with no adr_ratio or ordinary listing must refuse to guess.
+    store.begin()
+    unk = store.ensure_issuer("UNKN")
+    for end, kind in quarters:
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": unk,
+                "metric_key": "fin:net_income",
+                "period_end": end,
+                "period_type": kind,
+                "dims_json": "{}",
+                "value": 100_000e6,
+                "unit": "JPY",
+                "currency": "JPY",
+                "kind": "reported",
+                "status": "admitted",
+            },
+        )
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": unk,
+            "metric_key": "fin:weighted_avg_shares_diluted",
+            "period_end": "2025-12-31",
+            "period_type": "FY",
+            "dims_json": "{}",
+            "value": 1_000e6,
+            "unit": "shares",
+            "currency": None,
+            "kind": "reported",
+            "status": "admitted",
+        },
+    )
+    store.add_series([{**series_row("price:UNKN", 15.0, "2026-11-19", "price"), "unit": "USD"}])
+    store.commit()
+    unk_rows, unk_gap = valuation.trailing_pe(store, "UNKN", dt.date(2026, 11, 20))
+    assert unk_rows == {} and unk_gap == "reported_currency_differs_from_quote"

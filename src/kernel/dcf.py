@@ -976,7 +976,7 @@ def save(
                 "period_end": None,
                 "value": result["outputs"]["value_per_share"],
                 "unit": "per_share",
-                "currency": "USD",
+                "currency": str(source.get("quote_currency") or "USD"),
                 "publisher": PUBLISHER,
                 "detail_json": body,
                 "captured_at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
@@ -1494,19 +1494,25 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     reported = revenue.unit or "USD"
     adr = issuers.adr_ratio(ticker)
     quoted = str(quote[0]["currency"] or "USD")
-    if reported != quoted and quoted != "USD":
-        raise DcfError(f"{ticker}: reported_currency_differs_from_quote; start it from a sheet")
-    if reported != quoted and adr is None:
-        raise DcfError(
-            f"{ticker}: reports in {reported} but is quoted in USD: set the ADR ratio "
-            '(issuers.json adr_ratio), or listing "ordinary" if its ordinary shares trade in USD'
-        )
+    if reported != quoted:
+        if quoted == "USD" and adr is None:
+            raise DcfError(
+                f"{ticker}: reports in {reported} but is quoted in USD: set the ADR ratio "
+                '(issuers.json adr_ratio), or listing "ordinary" if its ordinary shares trade in USD'
+            )
+        if quoted != "USD" and adr is None:
+            if "." in ticker or issuers.profile(ticker).get("listing") == "ordinary":
+                adr = 1.0
+            else:
+                raise DcfError(
+                    f"{ticker}: reported_currency_differs_from_quote; start it from a sheet"
+                )
     rev = float(revenue.value)
     price_cite = f"[s:{quote[0]['id']}]"
     cites: dict[str, str] = {"seg:Total company:base": revenue.cite, "price": price_cite}
-    fx = market.to_currency(store, 1.0, reported, "USD", on)
+    fx = market.to_currency(store, 1.0, reported, quoted, on)
     if fx is None:
-        raise DcfError(f"{ticker}: no stored {reported}USD rate to seed fx_to_usd")
+        raise DcfError(f"{ticker}: no stored {reported}{quoted} rate to seed fx_to_usd")
     cites["fx_to_usd"] = f"[s:{fx[1]}]" if fx[1] is not None else revenue.cite  # its unit
 
     gaps: dict[str, str] = {}
@@ -1548,7 +1554,24 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         tax_rate = 0.21
     shares = year.get(_SEED_FACTS["shares"])
     if shares is None or not shares.value:
-        raise DcfError(f"{ticker}: no reported diluted shares for {annual[-1]}")
+        # M-60: fall back to latest quarterly / half-year diluted shares when FY shares are absent.
+        q_shares = [
+            f
+            for f in plain
+            if f.metric_key == _SEED_FACTS["shares"]
+            and f.value
+            and f.value > 0
+            and ((f.period_type or "").startswith("Q") or f.period_type in {"6M", "H2"})
+            and abs((dt.date.fromisoformat(f.period_end) - dt.date.fromisoformat(annual[-1])).days)
+            <= STALE_DAYS
+        ]
+        if not q_shares:
+            raise DcfError(f"{ticker}: no reported diluted shares for {annual[-1]}")
+        shares = max(q_shares, key=lambda f: f.period_end)
+        gaps["diluted_shares_m"] = (
+            f"taken from {shares.period_type} {shares.period_end}: missing annual fact "
+            f"{_SEED_FACTS['shares']} for {annual[-1]}"
+        )
     shares, split = _current_shares(ticker, shares, plain)
     cites["diluted_shares_m"] = shares.cite
     sheet = [f for f in plain if f.metric_key in _BALANCE]
@@ -1613,6 +1636,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     source = {
         "kind": "seeded",
         **({} if adr is None else {"listing": _listing(ticker, adr)}),
+        **({"quote_currency": quoted} if quoted != "USD" else {}),
         "facts_period_end": annual[-1],
         "balance_as_of": latest_end,
         "from_facts": cites,
@@ -2047,16 +2071,21 @@ def rebuild(
     year = int(str(meta["source"]["facts_period_end"])[:4])
     check = []
     consensus = market.current_consensus(store, ticker, "revenue", on)
+    rep_ccy = issuers.currency(ticker)
     for j, row in enumerate(cast(list[dict[str, float]], result["outputs"]["rows"][:2])):
         for end, got in consensus.items():
-            if end.startswith(str(year + j + 1)):
-                same = float(inputs.get("fx_to_usd", 1.0)) == 1.0  # a USD reporter: comparable
-                if got["value"] and same and (got["currency"] or "USD") == "USD":
-                    model = row["revenue"] * 1e6
+            if end.startswith(str(year + j + 1)) and got["value"]:
+                cons_ccy = str(got["currency"] or "USD")
+                converted = market.to_currency(store, row["revenue"] * 1e6, rep_ccy, cons_ccy, on)
+                if converted is not None:
                     check.append(
-                        {"year": j + 1, "consensus": f"[s:{got['id']}]", "currency": got["currency"],
-                         "model_over_consensus": model / float(got["value"]) - 1}
-                    )  # fmt: skip
+                        {
+                            "year": j + 1,
+                            "consensus": f"[s:{got['id']}]",
+                            "currency": got["currency"],
+                            "model_over_consensus": converted[0] / float(got["value"]) - 1,
+                        }
+                    )
     source = {
         "kind": "full_refresh",
         "from_run": f"[s:{base['id']}]",

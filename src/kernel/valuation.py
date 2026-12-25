@@ -382,9 +382,14 @@ def trailing_pe(
     if len(reporting) != 1:
         return {}, "reported_currency_differs_from_quote"
     rep_ccy = next(iter(reporting))
-    ratio = (
-        1.0 if rep_ccy == quote_ccy else (issuers.adr_ratio(ticker) if quote_ccy == "USD" else None)
-    )
+    if rep_ccy == quote_ccy:
+        ratio: float | None = 1.0
+    elif quote_ccy == "USD":
+        ratio = issuers.adr_ratio(ticker)
+    elif "." in ticker or issuers.profile(ticker).get("listing") == "ordinary":
+        ratio = issuers.adr_ratio(ticker) or 1.0
+    else:
+        ratio = issuers.adr_ratio(ticker)
     if ratio is None:
         return {}, "reported_currency_differs_from_quote"
     if rep_ccy != quote_ccy and market.to_currency(store, 1.0, rep_ccy, quote_ccy, day) is None:

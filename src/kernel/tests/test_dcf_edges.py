@@ -1069,3 +1069,98 @@ def test_finance_leases_added_to_debt_only_when_not_bundled_and_ifrs_capex_ladde
     store.commit()
     inputs_bundled, _ = dcf.seed(store, "ACME", on="2026-12-01")
     assert inputs_bundled["total_debt_m"] == pytest.approx(3_000.0)
+
+
+def test_non_usd_quote_dcf_seed_quarterly_share_fallback_and_fx_consensus(
+    tmp_path: Path,
+) -> None:
+    """M-60: 1548.HK (USD reporting, HKD quote) seeds via stored USD/HKD FX and quarterly diluted
+    shares fallback (never hardcoding 1.0 when FX is missing), and foreign DCF rebuild checks
+    consensus after FX conversion."""
+    store = KernelStore.create(tmp_path / "m60.db")
+    store.begin()
+    iid = store.ensure_issuer("1548.HK")
+    store.ensure_metrics(
+        [
+            {"key": k, "family": "financial", "label": k[4:]}
+            for k in (
+                "fin:revenue",
+                "fin:operating_income",
+                "fin:weighted_avg_shares_diluted",
+                "fin:cash_and_equivalents",
+                "fin:long_term_debt",
+            )
+        ]
+    )
+    for k, pt, end, val, unit in (
+        ("fin:revenue", "FY", "2025-12-31", 1_000e6, "USD"),
+        ("fin:operating_income", "FY", "2025-12-31", 200e6, "USD"),
+        ("fin:weighted_avg_shares_diluted", "6M", "2026-06-30", 2_000e6, "shares"),
+        ("fin:cash_and_equivalents", "Q4", "2025-12-31", 500e6, "USD"),
+        ("fin:long_term_debt", "Q4", "2025-12-31", 100e6, "USD"),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": k,
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": unit,
+                "currency": "USD" if unit == "USD" else None,
+                "kind": "reported",
+                "status": "admitted",
+                "captured_at": "2026-08-01",
+            },
+        )
+    store.add_series(
+        [
+            {
+                "series_key": "price:1548.HK",
+                "ticker": "1548.HK",
+                "kind": "price",
+                "observed_on": "2026-12-01",
+                "value": 15.6,
+                "unit": "per_share",
+                "currency": "HKD",
+                "publisher": "yahoo",
+                "detail_json": None,
+                "captured_at": "2026-12-01T00:00:00Z",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.commit()
+    # Without FX rate stored, seed refuses cleanly (never assumes 1.0)
+    with pytest.raises(dcf.DcfError, match="no stored USDHKD rate"):
+        dcf.seed(store, "1548.HK", on="2026-12-01")
+
+    # Add HKD/USD FX rate (1 HKD = 0.1282 USD -> 1 USD = ~7.80 HKD)
+    store.begin()
+    store.add_series(
+        [
+            {
+                "series_key": "fx:HKDUSD",
+                "ticker": "HKDUSD",
+                "kind": "fx",
+                "observed_on": "2026-12-01",
+                "value": 1.0 / 7.8,
+                "unit": "ratio",
+                "currency": "USD",
+                "publisher": "yahoo",
+                "detail_json": None,
+                "captured_at": "2026-12-01T00:00:00Z",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.commit()
+    inputs, meta = dcf.seed(store, "1548.HK", on="2026-12-01")
+    assert inputs["fx_to_usd"] == pytest.approx(7.8, rel=1e-4)
+    assert inputs["diluted_shares_m"] == pytest.approx(2_000.0)
+    assert "6M 2026-06-30" in meta["source"]["missing_facts"]["diluted_shares_m"]
+    saved = dcf.new(store, "1548.HK", on="2026-12-01")
+    assert not isinstance(saved, dict) and saved["currency"] == "HKD"
+    store.close()
