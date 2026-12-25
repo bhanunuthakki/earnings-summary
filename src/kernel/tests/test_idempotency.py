@@ -14,7 +14,19 @@ from typing import Any
 import pytest
 import requests
 
-from kernel import acquire, artifacts, calc, extract, facts, loop, reader, sweep, thesis, valuation
+from kernel import (
+    acquire,
+    artifacts,
+    calc,
+    extract,
+    facts,
+    loop,
+    reader,
+    sweep,
+    tables,
+    thesis,
+    valuation,
+)
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -507,6 +519,206 @@ def test_a_kept_source_no_pass_could_read_is_read_later(
     again = loop.acquire_issuer(store, "ACME", since=Q2, today=day, seconds={})
     assert again["retried"] == []
     store.close()
+
+
+RELEASE = b"""<html><body><p>Acme Reports Third Quarter 2026 Results</p>
+<p>Consolidated Statements of Operations (in thousands)</p><table>
+<tr><td></td><td>Three Months Ended September 30, 2026</td></tr>
+<tr><td>Total revenue</td><td>$ 900,000</td></tr>
+<tr><td>Net income</td><td>$ 90,000</td></tr></table></body></html>"""
+PROSE = b"<html><body><p>Acme names a new chief financial officer.</p></body></html>"
+
+
+def _release(store: KernelStore, content: bytes, end: str = Q3) -> int:
+    got = acquire.store_bytes(
+        store, ticker="ACME", source="sec_edgar", kind="sec_earnings_filing",
+        url=f"https://www.sec.gov/{len(content)}/{end}.htm", content=content, period_end=end,
+    )  # fmt: skip
+    assert got.document_id is not None
+    return got.document_id
+
+
+def test_a_release_with_text_and_no_fact_is_read_once_per_reader_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    version = ["v1"]
+    monkeypatch.setattr(extract, "reader_version", lambda: version[0])
+    real_parse = tables.parse
+
+    def misread(*args: Any, **kwargs: Any) -> list[tables.Table]:
+        """An older parser: the table is found, its period header is not understood."""
+        found = real_parse(*args, **kwargs)
+        for cell in (cell for table in found for cell in table.cells):
+            cell.header, cell.period_end, cell.months = "?", None, None
+        return found
+
+    monkeypatch.setattr(tables, "parse", misread)
+    store = KernelStore.create(tmp_path / "k.db")
+    misparsed, prose = _release(store, RELEASE), _release(store, PROSE, Q2)
+    store.commit()
+    done = extract.document(store, misparsed)
+    assert (done.status, done.facts, done.reason) == ("extracted", 0, "text_only")
+    assert done.passages > 0 and extract.document(store, prose).reason == "text_only"
+    store.commit()
+    issuer = store.issuer_id("ACME")
+    assert issuer is not None
+
+    def due() -> list[int]:
+        return [int(doc["id"]) for doc in extract.text_only_due(store, issuer, since=Q2)]
+
+    def reasons() -> dict[str, str | None]:
+        return {str(r["period_end"]): r["reason_code"] for r in store.coverage(issuer)}
+
+    assert reasons() == {Q3: "text_only", Q2: "text_only"}
+    assert due() == []  # this version has read both
+    version[0] = "v2"
+    assert due() == [misparsed, prose]
+    before = _count(store, "passages")
+    assert extract.retry_text_only(store, misparsed) == "text_only"  # still not understood
+    assert _count(store, "passages") == before and due() == [prose]
+
+    monkeypatch.setattr(tables, "parse", real_parse)
+    version[0] = "v3"
+    assert extract.retry_text_only(store, misparsed) == "extracted"
+    assert extract.retry_text_only(store, prose) == "text_only"
+    (revenue,) = facts.get(store, "ACME", ["fin:revenue"], periods=[Q3]).facts
+    assert revenue.value == 900_000_000.0
+    assert reasons() == {Q3: None, Q2: "text_only"} and due() == []
+    version[0] = "v4"
+    assert due() == [prose]  # the release with facts is complete
+
+    def broken(*_: Any, **__: Any) -> list[tables.Table]:
+        raise ValueError("unreadable")
+
+    monkeypatch.setattr(tables, "parse", broken)
+    assert extract.retry_text_only(store, prose) == "failed: ValueError: unreadable"
+    assert due() == []  # a read that fails is not repeated by the same version either
+    store.close()
+
+
+def test_a_reread_changes_the_evidence_only_when_it_finds_a_fact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``kernel feeds releases`` calls ``reread_release`` with no rollback of its own."""
+    real_parse = tables.parse
+    header = ["Misread one"]
+
+    def misread(*args: Any, **kwargs: Any) -> list[tables.Table]:
+        """A parser that finds the table and does not understand its period header."""
+        found = real_parse(*args, **kwargs)
+        for cell in (cell for table in found for cell in table.cells):
+            cell.header, cell.period_end, cell.months = header[0], None, None
+        return found
+
+    monkeypatch.setattr(tables, "parse", misread)
+    store = KernelStore.create(tmp_path / "k.db")
+    kept = _release(store, RELEASE)
+    store.commit()
+    assert extract.document(store, kept).reason == "text_only"
+
+    def shown() -> str:
+        return " ".join(p["text"] for p in loop.evidence(store, "ACME", Q3)["passages"])
+
+    rows, key = _count(store, "passages"), loop.readout_key(loop.evidence(store, "ACME", Q3))
+    header[0] = "Misread two"  # the table's text changes and still gives no fact
+    assert extract.reread_release(store, kept) == 0
+    assert _count(store, "passages") == rows and "Misread one" in shown()
+    assert loop.readout_key(loop.evidence(store, "ACME", Q3)) == key
+
+    monkeypatch.setattr(tables, "parse", real_parse)
+    assert extract.reread_release(store, kept) == 2
+    store.commit()
+    (old,) = extract.replaced_tables(store, kept)
+    assert store.passages(ids=[old])  # a readout may cite it
+    assert "Misread" not in shown() and "Total revenue" in shown()
+    (revenue,) = store.admitted_facts(1, ["fin:revenue"])
+    assert "Total revenue" in store.passages(ids=[revenue["passage_id"]])[0]["text"]
+    assert extract.reread_release(store, kept) == 0  # the replaced table does not count again
+    store.close()
+
+
+def test_the_loop_reads_a_text_only_release_again_after_a_reader_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def nothing(*_: object, **__: object) -> list[Any]:
+        return []
+
+    def no_cik(ticker: str) -> None:
+        return None
+
+    monkeypatch.setattr(acquire, "cik_for", no_cik)
+    monkeypatch.setattr(acquire, "sec_filings", nothing)
+    monkeypatch.setattr(acquire, "sec_instances", nothing)
+    monkeypatch.setattr(loop.ir_docs, "sync", nothing)
+    monkeypatch.setattr(loop.transcripts, "sync", nothing)
+    monkeypatch.setattr(loop.insiders, "sync", nothing)
+    store = KernelStore.create(tmp_path / "k.db")
+    kept = _release(store, PROSE)
+    extract.document(store, kept)
+    # as stored before text-only releases were noted
+    store.conn.execute("DELETE FROM runs")
+    store.commit()
+
+    def retried() -> list[str]:
+        day = dt.date(2026, 10, 30)
+        return loop.acquire_issuer(store, "ACME", since=Q2, today=day, seconds={})["retried"]
+
+    assert [retried(), retried()] == [[f"{Q3}:sec_earnings_filing:text_only"], []]
+    monkeypatch.setattr(extract, "reader_version", lambda: "next")
+    assert [len(retried()), len(retried())] == [1, 0]
+    store.close()
+
+
+def test_the_daily_ratios_repeat_nothing_and_leave_the_readout_as_it_is(
+    store: KernelStore,
+) -> None:
+    lines = {
+        "cost_of_revenue": 48.0,
+        "net_income": 24.0,
+        "capital_expenditure": -12.0,
+        "stock_based_compensation": 6.0,
+        "net_cash_from_operating": 36.0,
+        "income_before_tax": 30.0,
+        "income_tax_expense": 6.0,
+    }
+    store.ensure_metrics(
+        [{"key": f"fin:{line}", "family": "financial", "label": line} for line in lines]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            _revenue(40 + n, Q3, value, metric_key=f"fin:{line}")
+            for n, (line, value) in enumerate(lines.items())
+        ],
+    )
+    quoted = {
+        "series_key": "multiples:ACME",
+        "ticker": "ACME",
+        "kind": "valuation",
+        "observed_on": Q3,
+        "publisher": "synthetic",
+        "captured_at": Q3,
+        "detail_json": '{"sector": "Technology"}',
+    }
+    store.add_series([quoted])
+    store.commit()
+    key = loop.readout_key(loop.evidence(store, "ACME", Q3))
+    today = dt.date(2026, 11, 30)
+    assert loop.core_ratios(store, ["ACME", "NONE"], today) == {"derived": 6, "failed": {}}
+    found = facts.get(store, "ACME", [calc.metric_key(f) for f in loop.CORE_RATIOS], periods=[Q3])
+    assert {f.metric_key: f.value for f in found.facts} == {
+        "calc:gross_margin": pytest.approx(60.0),
+        "calc:net_margin": pytest.approx(20.0),
+        "calc:capex_intensity": pytest.approx(10.0),
+        "calc:sbc_pct_revenue": pytest.approx(5.0),
+        "calc:ocf_to_net_income": pytest.approx(150.0),
+        "calc:effective_tax_rate": pytest.approx(20.0),
+    }
+    rows = _count(store, "facts")
+    assert loop.core_ratios(store, ["ACME"], today)["derived"] == 6
+    assert _count(store, "facts") == rows  # the next day stores nothing new
+    assert loop.readout_key(loop.evidence(store, "ACME", Q3)) == key  # no readout is rewritten
+    assert not set(loop.CORE_RATIOS) & set(loop.FORMULAS)
 
 
 def test_a_pass_takes_the_names_with_a_readout_missing_first(

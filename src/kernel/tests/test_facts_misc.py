@@ -18,7 +18,7 @@ from urllib.parse import urlencode
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, extract, facts, insiders, loop, reader
+from kernel import acquire, calc, extract, facts, insiders, loop, reader
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
 
@@ -226,6 +226,127 @@ def test_a_carried_legacy_override_is_history_only(tmp_path: Path) -> None:
     # A carried record is history: it never changes what the resolver returns.
     found = facts.get(store, "GOOGL", ["kpi:GOOGL:search_revenue"]).facts[0]
     assert (found.fact_id, found.override) == (2, None)
+    store.close()
+
+
+# --- 3. core ratios --------------------------------------------------------------------------
+
+
+def _series_row(key: str, kind: str, detail: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "series_key": key,
+        "ticker": "ACME",
+        "kind": kind,
+        "observed_on": "2026-10-30",
+        "publisher": "synthetic",
+        "captured_at": "2026-10-30T00:00:00",
+        "detail_json": json.dumps(detail),
+    }
+
+
+def _reported(
+    tmp_path: Path,
+    lines: dict[str, float],
+    *,
+    sector: str | None = "Technology",
+    engine: str = "fcff",
+) -> KernelStore:
+    store = KernelStore.create(tmp_path / "ratios.db")
+    store.begin()
+    store.insert_rows("issuers", [{"id": 1, "ticker": "ACME", "list_type": "portfolio"}])
+    store.add_series(
+        [
+            _series_row("multiples:ACME", "valuation", {"sector": sector}),
+            _series_row(f"dcf:ACME:{engine}", "dcf", {"engine": engine}),
+        ]
+    )
+    store.ensure_metrics(
+        [{"key": f"fin:{line}", "family": "financial", "label": line} for line in lines]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            _fact(n, metric_key=f"fin:{line}", value=value, document_id=None)
+            for n, (line, value) in enumerate(lines.items(), start=1)
+        ],
+    )
+    store.commit()
+    return store
+
+
+def _state_gross_profit(store: KernelStore, value: float) -> None:
+    store.ensure_metrics([{"key": "fin:gross_profit", "family": "financial", "label": "gp"}])
+    store.insert_rows(
+        "facts", [_fact(50, metric_key="fin:gross_profit", value=value, document_id=None)]
+    )
+    store.commit()
+
+
+def _ratio(store: KernelStore, formula_id: str) -> float | str:
+    got = calc.derive(store, "ACME", formula_id, "2026-09-30", "Q3")
+    return got.reason if isinstance(got, calc.Failure) else got[1].value
+
+
+def test_gross_margin_uses_cost_of_revenue_only_when_no_gross_profit_is_stated(
+    tmp_path: Path,
+) -> None:
+    store = _reported(tmp_path, {"revenue": 200.0, "cost_of_revenue": 80.0})
+    assert _ratio(store, "gross_margin@1") == pytest.approx(60.0)
+    (margin,) = facts.get(store, "ACME", ["calc:gross_margin"]).facts
+    inputs = json.loads(margin.inputs or "{}")["inputs"]
+    assert [i["role"] for i in inputs] == ["cost_of_revenue", "denominator"]
+    _state_gross_profit(store, 110.0)
+    assert _ratio(store, "gross_margin@1") == pytest.approx(55.0)  # the stated line wins
+    (margin,) = facts.get(store, "ACME", ["calc:gross_margin"]).facts
+    assert margin.value == pytest.approx(55.0)  # and replaces the figure from cost of revenue
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("lines", "reason"),
+    [
+        ({"revenue": 200.0}, "no_numerator"),
+        ({"cost_of_revenue": 80.0}, "no_denominator"),
+        ({"revenue": 200.0, "cost_of_revenue": -80.0}, "nonpositive_cost_of_revenue"),
+    ],
+)
+def test_gross_margin_without_its_inputs_is_unavailable(
+    tmp_path: Path, lines: dict[str, float], reason: str
+) -> None:
+    store = _reported(tmp_path, lines)
+    assert _ratio(store, "gross_margin@1") == reason
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("sector", "engine", "reason"),
+    [
+        ("Financial Services", "fcff", "credit_or_financial_business"),
+        ("Consumer Cyclical", "meli_sotp", "credit_or_financial_business"),  # a credit book
+        (None, "fintech_sotp", "credit_or_financial_business"),
+        (None, "fcff", "business_type_unknown"),  # never assumed not to lend
+    ],
+)
+def test_a_lender_gets_no_margin_from_cost_of_revenue_and_no_cash_conversion(
+    tmp_path: Path, sector: str | None, engine: str, reason: str
+) -> None:
+    lines = {"revenue": 200.0, "cost_of_revenue": 80.0, "net_income": 20.0}
+    store = _reported(
+        tmp_path, lines | {"net_cash_from_operating": 90.0}, sector=sector, engine=engine
+    )
+    for withheld in ("gross_margin@1", "ex_items@1:gross_margin@1", "ocf_to_net_income@1"):
+        assert _ratio(store, withheld) == reason
+    assert _ratio(store, "net_margin@1") == pytest.approx(10.0)
+    _state_gross_profit(store, 90.0)
+    assert _ratio(store, "gross_margin@1") == pytest.approx(45.0)  # its own stated line
+    store.close()
+
+
+def test_cash_conversion_and_tax_rate_are_unavailable_over_a_loss(tmp_path: Path) -> None:
+    lines = {"net_income": -5.0, "net_cash_from_operating": 10.0}
+    store = _reported(tmp_path, lines | {"income_before_tax": -4.0, "income_tax_expense": 1})
+    assert _ratio(store, "ocf_to_net_income@1") == "nonpositive_denominator"
+    assert _ratio(store, "effective_tax_rate@1") == "nonpositive_denominator"
     store.close()
 
 

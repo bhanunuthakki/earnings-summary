@@ -14,7 +14,9 @@ Two extractors, chosen by document kind:
 - An earnings release (SEC 8-K/6-K exhibit or issuer press release) also gets one ``table``
   passage per table, with ``cells_json``, and reported facts for the rows that
   ``release_lines.json`` maps (``kernel.release``) and the segment tables ``issuers.json``
-  names (``kernel.segments``). Its page text leaves those tables out.
+  names (``kernel.segments``). Its page text leaves those tables out. A release that gives
+  text and no fact is ``extracted`` with the reason ``text_only``: it is prose, or its tables
+  were not understood. ``retry_text_only`` reads it again, once per version of the readers.
 - ``sec_xbrl_instance`` (a periodic report's XBRL instance): segment, product and area
   facts, the quarters they imply and any change of members (``kernel.segments``), and the
   annual revenue-by-geography facts (``kernel.geography``). Each extractor runs once per
@@ -26,6 +28,8 @@ Coverage records acquisition and extraction as separate statuses.
 from __future__ import annotations
 
 import datetime as dt
+import functools
+import hashlib
 import io
 import json
 import re
@@ -51,6 +55,18 @@ EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
 RELEASE_KINDS = {"sec_earnings_filing", "ir_press_release"}
+TEXT_ONLY = "text_only"  # the reason of a release with passages and no fact
+TEXT_ONLY_JOB = "release_text_only"  # one run per read of a text-only release
+_RELEASE_READERS = (
+    "extract.py",
+    "facts.py",
+    "issuers.json",
+    "issuers.py",
+    "release.py",
+    "release_lines.json",
+    "segments.py",
+    "tables.py",
+)
 REPORT_KINDS = {"sec_annual_report", "sec_quarterly_report"}
 FORM4_KIND = "sec_insider_filing"  # SEC Form 4 or 5 ownership XML
 FORM4_EXTRACTOR = "kernel.extract.form4"
@@ -739,7 +755,9 @@ def resection_issuer(store: KernelStore, issuer_id: int, *, since: str) -> int:
 # ------------------------------------------------------------------ releases
 
 
-def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Table) -> int:
+def _insert_table_passage(
+    store: KernelStore, document_id: int, table: tables.Table, replaces: Sequence[int] = ()
+) -> int:
     return store.insert_one(
         "passages",
         {
@@ -751,6 +769,7 @@ def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Ta
                     "source": table.source,
                     "current": True,
                     "extractor": f"{release.EXTRACTOR}@{release.EXTRACTOR_VERSION}",
+                    **({"replaces": list(replaces)} if replaces else {}),
                 },
                 sort_keys=True,
             ),
@@ -822,6 +841,9 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
         derived += len(split) + segments.derive(store, issuer_id)
         segments.record_breaks(store, issuer_id)
     passages = len(page_ids) + len(table_ids)
+    if passages and not rows and not split:
+        _note_text_only(store, document_id, TEXT_ONLY)
+        return Extracted(document_id, "extracted", passages=passages, reason=TEXT_ONLY)
     return Extracted(
         document_id,
         "extracted" if passages else "failed",
@@ -831,12 +853,88 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     )
 
 
+@functools.cache
+def reader_version() -> str:
+    """A hash of the code and data that read a release: a text-only release is read again when
+    it changes. The issuer's stored year end, quarter ends and figures also bear on a read but
+    are not in the hash, so a release read before they were stored waits for the next version."""
+    root = resources.files("kernel")
+    parts = b"".join(root.joinpath(name).read_bytes() for name in _RELEASE_READERS)
+    return hashlib.sha256(parts).hexdigest()[:16]
+
+
+def _note_text_only(store: KernelStore, document_id: int, status: str) -> None:
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    detail = {"document_id": document_id, "reader": reader_version()}
+    store.insert_one(
+        "runs",
+        {
+            "job": TEXT_ONLY_JOB,
+            "started_at": stamp,
+            "ended_at": stamp,
+            "status": status,
+            "detail_json": json.dumps(detail, sort_keys=True),
+        },
+    )
+
+
+def text_only_due(store: KernelStore, issuer_id: int, *, since: str) -> list[sqlite3.Row]:
+    """The issuer's kept releases with text and no fact that this version of the readers has
+    not read yet. A release that is only prose is therefore read once per version."""
+    noted = [json.loads(row["detail_json"] or "{}") for row in store.runs(TEXT_ONLY_JOB)]
+    read = {n.get("document_id") for n in noted if n.get("reader") == reader_version()}
+    return [
+        doc
+        for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS))
+        if str(doc["period_end"] or "")[:10] >= since
+        and doc["bytes_status"] == "copied"
+        and int(doc["id"]) not in read
+        and store.document_has_content(int(doc["id"]))
+        and not store.document_metric_keys(int(doc["id"]))
+    ]
+
+
+def retry_text_only(store: KernelStore, document_id: int) -> str:
+    """Read a text-only release again: ``extracted``, ``text_only`` or ``failed: ...``. Every
+    read is noted, a failed one too, so the same version does not try it again. It needs no
+    open transaction."""
+    store.begin()
+    added = 0
+    try:
+        added = reread_release(store, document_id)
+        said = "extracted" if added else TEXT_ONLY
+    except Exception as error:
+        said = f"failed: {type(error).__name__}: {str(error)[:200]}"
+        store.rollback()
+        store.begin()
+    _note_text_only(store, document_id, said.partition(":")[0])
+    (doc,) = store.documents_by_id([document_id])
+    for row in store.coverage(int(doc["issuer_id"])):
+        if row["document_id"] == document_id:
+            store.set_coverage({**dict(row), "reason_code": None if added else TEXT_ONLY})
+    store.commit()
+    return said
+
+
+def replaced_tables(store: KernelStore, document_id: int) -> set[int]:
+    """The table passages a later read of the release parsed differently (``reread_release``).
+    They stay, as a readout may cite them by id, but they are no evidence for a new one."""
+    return {
+        passage_id
+        for row in store.passages(document_id=document_id)
+        if row["kind"] == "table"
+        for passage_id in json.loads(row["locator_json"] or "{}").get("replaces", ())
+    }
+
+
 def reread_release(store: KernelStore, document_id: int) -> int:
     """Read a kept release again for lines ``release_lines.json`` or ``tables.parse`` gained
     after it was extracted. Only metrics the document has no fact for are added, cited to kept
-    passages or newly recognized table passages; nothing kept changes. If a previously kept
-    table passage no longer matches the new parse at its index, nothing is added. Returns how
-    many facts were added."""
+    passages or newly recognized table passages; nothing kept changes. A read that finds no
+    such fact adds no passage either, so it moves no readout. If a previously kept table
+    passage no longer matches the new parse at its index, nothing is added, unless the document
+    has no fact: no figure rests on the old parse, so the new tables replace it
+    (``replaced_tables``). Returns how many facts were added."""
     rows = store.documents_by_id([document_id])
     if not rows or rows[0]["kind"] not in RELEASE_KINDS or not rows[0]["sha256"]:
         return 0
@@ -851,7 +949,8 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
     else:
         found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
-    kept = store.passages(document_id=document_id)
+    replaced = replaced_tables(store, document_id)
+    kept = [r for r in store.passages(document_id=document_id) if int(r["id"]) not in replaced]
     kept_tables = {
         idx: (int(row["id"]), str(row["text"]))
         for row in kept
@@ -859,31 +958,23 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
     }
     found_by_idx = {table.index: table for table in found}
-    if any(
-        idx not in found_by_idx or found_by_idx[idx].text() != text
-        for idx, (_, text) in kept_tables.items()
-    ):
+    by_table = {
+        idx: pid
+        for idx, (pid, text) in kept_tables.items()
+        if idx in found_by_idx and found_by_idx[idx].text() == text
+    }
+    have = store.document_metric_keys(document_id)
+    if have and len(by_table) < len(kept_tables):
         return 0
-    by_table = {idx: pid for idx, (pid, _) in kept_tables.items()}
-    added_tables = [table for table in found if table.index not in by_table]
-    for table in added_tables:
-        by_table[table.index] = _insert_table_passage(store, document_id, table)
-    if added_tables:
-        store.index_passages(document_id, after=max((int(row["id"]) for row in kept), default=0))
-    table_ids = [by_table[table.index] for table in found]
+    fresh = [table for table in found if table.index not in by_table]
+    # A fresh table has no passage until a fact is found: its rows carry a stand-in id.
+    table_ids = [by_table.get(table.index, -1 - table.index) for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
-    have = store.document_metric_keys(document_id)
     read = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
     added = [row for row in read if row["metric_key"] not in have]
-    count = len(added)
-    if added:
-        store.ensure_metrics(
-            release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
-        )
-        store.insert_rows("facts", added)
-        release.derive_quarters(store, issuer_id, fye_month)
-    if added_tables:
+    split: list[dict[str, Any]] = []
+    if fresh or not have:
         split = [
             row
             for row in segments.table_rows(
@@ -892,13 +983,29 @@ def reread_release(store: KernelStore, document_id: int) -> int:
             )
             if row["metric_key"] not in have
         ]  # fmt: skip
-        if split:
-            store.ensure_metrics(segments.METRIC_ROWS)
-            store.insert_rows("facts", split)
-            segments.derive(store, issuer_id)
-            segments.record_breaks(store, issuer_id)
-            count += len(split)
-    return count
+    if not added and not split:
+        return 0
+    if fresh:  # the first one names every table this read replaces
+        stale = [pid for idx, (pid, _) in kept_tables.items() if idx not in by_table]
+        ids = {
+            -1 - table.index: _insert_table_passage(store, document_id, table, () if n else stale)
+            for n, table in enumerate(fresh)
+        }
+        store.index_passages(document_id, after=max((int(row["id"]) for row in kept), default=0))
+        for row in (*added, *split):
+            row["passage_id"] = ids.get(row["passage_id"], row["passage_id"])
+    if added:
+        store.ensure_metrics(
+            release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
+        )
+        store.insert_rows("facts", added)
+        release.derive_quarters(store, issuer_id, fye_month)
+    if split:
+        store.ensure_metrics(segments.METRIC_ROWS)
+        store.insert_rows("facts", split)
+        segments.derive(store, issuer_id)
+        segments.record_breaks(store, issuer_id)
+    return len(added) + len(split)
 
 
 # ------------------------------------------------------------------ insider filings

@@ -16,10 +16,11 @@ One run, for every portfolio issuer:
    for explanation; no LLM), ``risk.save_fits`` (each evaluation name's fit; legacy stage 0f),
    ``scale.scan`` (figures off their own history by a scale step, marked suspect; legacy
    stage 3), ``extract.resection_issuer`` (reports of the last 8 quarters split again when a
-   newer section parser would split them differently) and ``guards.record`` (thesis guards
-   that cannot fire on the last 8 quarters; in code) and ``dcf_after_print`` (a name whose
-   newest quarter was filed after its DCF run's basis is rebuilt, a new run; a model that
-   cannot be rebuilt is named in the result for the owner's review).
+   newer section parser would split them differently), ``core_ratios`` (margins, capital
+   intensity, stock pay, cash conversion and tax rate of the last 8 quarters), ``guards.record``
+   (thesis guards that cannot fire on the last 8 quarters; in code) and ``dcf_after_print``
+   (a name whose newest quarter was filed after its DCF run's basis is rebuilt, a new run; a
+   model that cannot be rebuilt is named in the result for the owner's review).
    A pass takes the names with a readout missing first, so one cut short does not leave the
    same late names behind each time.
 2. A period is due when it has a release or transcript and no readout built from the
@@ -106,6 +107,17 @@ FORMULAS = (
     "operating_cash_flow_yoy@1",
     "roe_ttm@1",
 )
+# Stored once a day by ``core_ratios``. They stay out of ``FORMULAS``: that list is readout
+# evidence (``readout_key``), so a formula added there writes every readout again.
+CORE_RATIOS = (
+    "gross_margin@1",
+    "net_margin@1",
+    "capex_intensity@1",
+    "sbc_pct_revenue@1",
+    "ocf_to_net_income@1",
+    "effective_tax_rate@1",
+)
+RATIO_PERIODS = 8
 MAX_PASSAGE_CHARS = 120_000
 MAX_REWRITES = 3  # readouts of one quarter saved in a day; more is a fault, not new evidence
 REFUSED_ALERT = "ops:readout_refused"
@@ -113,6 +125,8 @@ UNPRICED = "the print date of this past quarter is not on file, so no price or c
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown body
 PdfWriter = Callable[[str, str, Sequence[bytes]], str]  # (prompt, ticker, PDFs) -> text
 DAILY = "daily_duties"
+FAILED = frozenset({"failed", "refused", "parse_failed"})  # a pass's item that did not finish
+FINISHED = frozenset({"saved", "reused", "kept", "extracted"})  # and one that did
 
 
 def protected(now: dt.datetime) -> bool:
@@ -225,7 +239,10 @@ def evidence(
                 "fetched_at": doc["fetched_at"],
             }
         )
+        replaced = extract.replaced_tables(store, int(doc["id"]))
         for passage in passages.document(store, int(doc["id"])):
+            if passage.passage_id in replaced:
+                continue
             if used + len(passage.text) > MAX_PASSAGE_CHARS:
                 break
             used += len(passage.text)
@@ -717,7 +734,10 @@ def run_once(
 ) -> dict[str, Any]:
     """One loop pass. Each step commits on its own, so a failure keeps earlier work. The
     daily duties run last, so a prediction grade sees this pass's readouts. ``only`` refreshes
-    those names now (an owner request); the book-wide daily duties then wait for a full pass."""
+    those names now (an owner request); the book-wide daily duties then wait for a full pass.
+    The run is ``partial`` when some items failed and others finished, and ``failed`` when none
+    finished or the pass itself stopped. ``kernel loop`` exits 1 for both on purpose: the
+    scheduler shows that something needs a look, and the run's status says how much."""
     started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     store.begin()
     busy = store.last_run("earnings_loop")
@@ -777,14 +797,11 @@ def run_once(
         )
         store.commit()
         raise
-    status = (
-        "failed"
-        if any(
-            r["status"] in {"failed", "refused", "parse_failed"}
-            for r in detail["readouts"] + detail["prebriefs"] + detail["commitments"]
-        )
-        else "ok"
-    )
+    written = {r["status"] for r in detail["readouts"] + detail["prebriefs"]}
+    claims = {r["status"] for r in detail["commitments"]}
+    # claims kept from an earlier pass do not make a pass whose every report failed ``partial``
+    finished = (written | (claims - {"reused"})) & FINISHED
+    status = "ok" if not (written | claims) & FAILED else "partial" if finished else "failed"
     store.begin()
     store.finish_run(
         run_id,
@@ -803,9 +820,11 @@ def _failure(store: KernelStore, error: Exception) -> str:
 
 
 def _extracted(store: KernelStore, document_id: int) -> str:
-    """Extract one document; a bad one is recorded and the pass goes on."""
+    """Extract one document; a bad one is recorded and the pass goes on. A release with text
+    and no fact says ``text_only``."""
     try:
-        return extract.document(store, document_id).status
+        done = extract.document(store, document_id)
+        return extract.TEXT_ONLY if done.reason == extract.TEXT_ONLY else done.status
     except Exception as error:
         return _failure(store, error)
 
@@ -830,17 +849,23 @@ def acquire_issuer(
 
     def retried() -> list[str]:
         """Kept sources no earlier pass could read: a document is fetched only once, so one
-        failed extraction would leave its quarter without a source."""
+        failed extraction would leave its quarter without a source. A release that gave text
+        and no fact is read again when the readers have changed since."""
         issuer_id = store.issuer_id(ticker)
         if issuer_id is None:
             return []
-        return [
-            f"{str(doc['period_end'])[:10]}:{doc['kind']}:{_extracted(store, int(doc['id']))}"
+        said = [
+            (doc, extract.retry_text_only(store, int(doc["id"])))
+            for doc in extract.text_only_due(store, issuer_id, since=since)
+        ]
+        said += [
+            (doc, _extracted(store, int(doc["id"])))
             for doc in store.documents(issuer_id=issuer_id, kinds=sorted(SOURCE_KINDS))
             if str(doc["period_end"] or "")[:10] >= since
             and doc["bytes_status"] == "copied"
             and not store.document_has_content(int(doc["id"]))
         ]
+        return [f"{str(doc['period_end'])[:10]}:{doc['kind']}:{text}" for doc, text in said]
 
     def filings() -> list[str]:
         shown: list[str] = []
@@ -851,7 +876,8 @@ def acquire_issuer(
             said = item.reason or item.status
             if item.document_id is not None and not item.reused:
                 extracted = _extracted(store, item.document_id)
-                said = extracted if extracted.startswith("failed") else said
+                if extracted == extract.TEXT_ONLY or extracted.startswith("failed"):
+                    said = extracted
             shown.append(said)
         return shown
 
@@ -1006,6 +1032,38 @@ def done_today(store: KernelStore, today: dt.date) -> set[str]:
     return done
 
 
+def core_ratios(store: KernelStore, tickers: Sequence[str], today: dt.date) -> dict[str, Any]:
+    """``CORE_RATIOS`` stored for each name's last ``RATIO_PERIODS`` periods with revenue. A
+    ratio its inputs do not support is left out. One name's failure does not stop the others."""
+    derived = 0
+    failed: dict[str, str] = {}
+    for ticker in tickers:
+        if store.issuer_id(ticker) is None:
+            continue
+        store.begin()
+        try:
+            periods = sorted(
+                (
+                    period
+                    for period in calc.series(store, ticker, "fin:revenue")
+                    if issuers.single_period(ticker, period[1]) and period[0] <= today.isoformat()
+                ),
+                key=lambda period: period[0],
+                reverse=True,
+            )[:RATIO_PERIODS]
+            got = [
+                calc.derive(store, ticker, formula_id, end, period_type)
+                for end, period_type in periods
+                for formula_id in CORE_RATIOS
+            ]
+            store.commit()
+            derived += sum(not isinstance(one, calc.Failure) for one in got)
+        except Exception as error:
+            store.rollback()
+            failed[ticker] = f"{type(error).__name__}: {str(error)[:200]}"
+    return {"derived": derived, "failed": failed}
+
+
 def dcf_after_print(store: KernelStore, tickers: Sequence[str], today: dt.date) -> dict[str, Any]:
     """Rebuild each name's DCF when its newest reported quarter was filed after the run's basis
     (its capture, for a rebuilt run; else the date its assumptions were set). An owner-entered
@@ -1128,6 +1186,10 @@ def daily(
         got = {t: extract.resection_issuer(store, i, since=since) for t, i in ids.items() if i}
         return {t: n for t, n in got.items() if n}, True
 
+    def rated() -> tuple[Any, bool]:
+        got = core_ratios(store, covered(store, root), today)
+        return got, not got["failed"]
+
     if "risk" not in done and risk_source is not None:
         attempt("risk", priced)
     if "book_cma" not in done and cma_out is not None:
@@ -1140,6 +1202,8 @@ def daily(
         attempt("scale", scanned)
     if "sections" not in done:  # a newer section parser reaches the window's kept reports
         attempt("sections", sectioned)
+    if "ratios" not in done:  # after the scale marks: no ratio rests on a suspect figure
+        attempt("ratios", rated)
     if "guards" not in done:  # in code, no LLM: the thesis guards that cannot fire
         attempt("guards", lambda: (guards.record(store, covered(store, root), root), True))
     if "dcf" not in done:  # a print newer than the run: rebuild it, the owner's assumptions kept

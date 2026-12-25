@@ -28,6 +28,14 @@ Inputs = list[tuple[str, ResolvedFact]]
 Compute = Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]
 # One pick: (input index, years back, role, failure reason, the value must be nonzero).
 Pick = tuple[int, int, str, str, bool]
+# A formula and the input that means something else for a lender: its cost of revenue holds
+# funding and credit losses, and loans and deposits move its operating cash flow.
+NOT_FOR_LENDERS = {
+    "gross_margin@1": "fin:cost_of_revenue",
+    "ocf_to_net_income@1": "fin:net_cash_from_operating",
+}
+# The ``dcf`` engines that value a credit book: they mark a lender its sector does not (MELI).
+CREDIT_ENGINES = frozenset({"bank_excess_return", "fintech_sotp", "meli_sotp", "platform_fcfe"})
 
 
 @dataclass(frozen=True)
@@ -204,6 +212,31 @@ def _numerators_over(v: list[float]) -> float:
 _ratio = _expression(_ratio_picks, _numerators_over)
 _negated_ratio = _expression(_ratio_picks, lambda v: -_numerators_over(v))
 _annualized_roe = _expression(_ratio_picks, lambda v: _numerators_over(v) * 4.0)
+_ratio_over_positive = _expression(  # over a loss the ratio means nothing
+    _ratio_picks, lambda v: "nonpositive_denominator" if v[0] <= 0 else _numerators_over(v)
+)
+
+
+_after_cost = _expression(
+    lambda _: [
+        (1, 0, "denominator", "no_denominator", True),
+        (0, 0, "cost_of_revenue", "no_numerator", False),
+    ],
+    lambda v: "nonpositive_cost_of_revenue" if v[1] <= 0 else (v[0] - v[1]) / v[0] * 100.0,
+)
+
+
+def _gross_margin(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    """The stated gross profit over revenue; with none stated, revenue less cost of revenue."""
+    revenue, gross, cost = series
+    stated = _ratio((gross, revenue), period_end, period_type)
+    if stated != "no_numerator":
+        return stated
+    return _after_cost((cost, revenue), period_end, period_type)
+
+
 _sum = _expression(lambda n: [(i, 0, "term", "no_input", False) for i in range(n)], sum)
 _sum_change = _expression(  # change in a sum of levels over a year, in the levels' own unit
     lambda n: [
@@ -595,7 +628,10 @@ FORMULAS: dict[str, Formula] = {
         _roe_average,
     ),
     "gross_margin@1": Formula(
-        ("fin:gross_profit", "fin:revenue"), "percent", "gross profit / revenue x 100", _ratio
+        ("fin:revenue", "fin:gross_profit", "fin:cost_of_revenue"),
+        "percent",
+        "gross profit / revenue x 100 (revenue - cost of revenue when no gross profit is stated)",
+        _gross_margin,
     ),
     "net_margin@1": Formula(
         ("fin:net_income", "fin:revenue"), "percent", "net income / revenue x 100", _ratio
@@ -605,6 +641,24 @@ FORMULAS: dict[str, Formula] = {
         "percent",
         "capital expenditure / revenue x 100 (capex is stored negative, so the sign flips)",
         _negated_ratio,
+    ),
+    "sbc_pct_revenue@1": Formula(
+        ("fin:stock_based_compensation", "fin:revenue"),
+        "percent",
+        "stock-based compensation / revenue x 100",
+        _ratio,
+    ),
+    "ocf_to_net_income@1": Formula(
+        ("fin:net_cash_from_operating", "fin:net_income"),
+        "percent",
+        "operating cash flow / net income x 100",
+        _ratio_over_positive,
+    ),
+    "effective_tax_rate@1": Formula(
+        ("fin:income_tax_expense", "fin:income_before_tax"),
+        "percent",
+        "income tax expense / income before tax x 100",
+        _ratio_over_positive,
     ),
     "roe_annualized@1": Formula(
         ("fin:net_income", "fin:total_stockholders_equity"),
@@ -805,6 +859,20 @@ def _same_inputs(stored: object, derivation: Derivation) -> bool:
     )
 
 
+def _lender(store: KernelStore, issuer_id: int) -> str | None:
+    """Why a ratio in ``NOT_FOR_LENDERS`` is withheld, or None for a business that does not
+    lend: the engine of its DCF runs, then the publisher's sector (``risk.sync``). With no
+    sector on file the business is unknown, and the ratio is withheld too."""
+    ticker = store.ticker(issuer_id)
+    runs = store.latest_series(ticker, "dcf", f"dcf:{ticker}:")
+    quoted = store.series(f"multiples:{ticker}", latest_only=True)
+    engines = {json.loads(row["detail_json"] or "{}").get("engine") for row in runs}
+    sector = json.loads(quoted[0]["detail_json"] or "{}").get("sector") if quoted else None
+    if engines & CREDIT_ENGINES or sector == "Financial Services":
+        return "credit_or_financial_business"
+    return None if sector else "business_type_unknown"
+
+
 def derive(
     store: KernelStore, ticker: str, formula_id: str, period_end: str, period_type: str | None
 ) -> tuple[int, Derivation] | Failure:
@@ -825,6 +893,12 @@ def derive(
     )
     if isinstance(outcome, Failure):
         return outcome
+    # a wrapper (``yoy_pp@1:``, ``ex_items@1:``) ends with the formula it wraps
+    barred = next((m for name, m in NOT_FOR_LENDERS.items() if formula_id.endswith(name)), None)
+    if any(fact.metric_key.removeprefix(EX_ITEMS) == barred for _, fact in outcome.inputs) and (
+        reason := _lender(store, issuer_id)
+    ):
+        return Failure(formula_id, period_end, reason)
     key = metric_key(formula_id)
     supersedes: int | None = None
     for fact in facts.get(
