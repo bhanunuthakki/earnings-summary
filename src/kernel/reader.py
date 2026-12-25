@@ -986,18 +986,25 @@ def _rule_rows(checks: Sequence[sqlite3.Row], owner: thesis.Thesis | None) -> li
     return rows
 
 
-def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -> str:
+def _guard_check(
+    store: KernelStore, ticker: str, issuer_id: int, owner: thesis.Thesis | None
+) -> str:
     """Rules that cannot do their job on the last 8 quarters, from the loop's newest daily
     guard audit (``guards.record``); the page never re-judges the quarters itself. A finding is
-    shown in full; with none, one line says so."""
+    shown in full, in plain words; with none, one line says so."""
     run = store.last_detail(guards.JOB)
     detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}")) if run else {}
     bare = cast(dict[str, str], detail.get("naked") or {}).get(ticker.upper())
-    naked = (
-        f"<div class='box notice'><p>{_pill('naked_position')} Held, but {escape(bare)}</p></div>"
-        if bare
-        else ""
-    )
+    names = reader_v4.metric_names(store, issuer_id) if bare or detail.get("flagged") else {}
+    naked = ""
+    if bare:
+        plain = reader_v4.plain_text(bare, names)
+        stored = reader_v4.stored_text(bare, plain)
+        naked = (
+            f"<div class='box notice'><p>{_pill('naked_position')} Held, but {plain}</p>"
+            + (drawer("Technical details", "Stored finding", stored) if stored else "")
+            + "</div>"
+        )
     quiet = "<section><p class='note'>Guard check: {}</p></section>"
     if owner is None:
         return _section("Guard check", naked) if naked else ""
@@ -1021,15 +1028,19 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
             f" ({escape(hit['where'])})</li>"
             for hit in hits
         )
-        if found:  # the evidence stays folded behind the finding
+        plain = reader_v4.plain_text(str(item["why"]), names)
+        stored = reader_v4.stored_text(str(item["why"]), plain)
+        if found or stored:  # the evidence stays folded behind the finding
             found = drawer(
-                "Technical details", f"Where the wording is ({len(hits)})", f"<ul>{found}</ul>"
+                "Technical details",
+                f"Where the wording is ({len(hits)})" if found else "Stored finding",
+                (f"<ul>{found}</ul>" if found else "") + stored,
             )
         valued = sum(value is not None for value in item.get("values", []))
         name = reader_v4.rule_name(str(item["rule_id"]), owner.rules.get(str(item["rule_id"])))
         lines.append(
             f"<tr><td>{escape(name)}</td><td class='nw'>{_pill(str(item['verdict']))}</td>"
-            f"<td class='wrap'>{escape(str(item['why']))}<div class='sub'>{valued} of "
+            f"<td class='wrap'>{plain}<div class='sub'>{valued} of "
             f"{len(item.get('quarters', []))} quarters with a value</div>{found}</td></tr>"
         )
     return _section(
@@ -1110,7 +1121,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         ),
         owner=owner,
         moved=_changes(store, issuer_id)[1],
-        guard=_guard_check(store, ticker, owner),
+        guard=_guard_check(store, ticker, issuer_id, owner),
         challenges=waiting.challenges,
         challenge=functools.partial(_challenge_body, back=here),
         alerts=len(waiting.alerts),

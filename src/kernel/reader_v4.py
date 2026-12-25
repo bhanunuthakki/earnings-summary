@@ -665,6 +665,50 @@ def metric_names(store: KernelStore, issuer_id: int) -> dict[str, str]:
     return {key: metric_name(key, label, plain) for key, label in own}
 
 
+_STORED_KEY = (  # a metric key, with one member of a dimensioned series: ``[product=Cloud]``
+    r"(?:fin|calc|kpi|claim|legacy|seg|segment|geo|basis|ex_items):[\w.:-]*\w"
+    r"(?:\[[^\[\]=;]+=[^\[\]=;]*(?:;[^\[\]=;]+=[^\[\]=;]*)*\])?"
+)
+_STORED_WORDS = re.compile(
+    r"(?P<url>https?://[^\s\[\]<>]+)"
+    r"|\[(?P<kind>[sfpd]):(?P<ident>[0-9]+)\]"
+    # a formula by its key or its bare id (``yoy@1:fin:revenue``), else one metric key
+    r"|(?<!\w)(?P<key>(?:calc:[a-z]\w*(?:@[0-9]+)?|[a-z]\w*@[0-9]+)"
+    r"(?::[0-9]+|:[a-z]\w*@[0-9]+)*"
+    rf"(?::{_STORED_KEY}(?:[/,+]{_STORED_KEY})*)?(?![\w.:-]*\w)|{_STORED_KEY})"
+    r"|\bno kernel (?P<lacks>formula|metric)\b"
+    # a code stands alone: it is never part of a path, a file name or an address
+    r"|(?<![\w/.:@=-])(?P<code>[a-z0-9]+(?:_[a-z0-9]+)+)(?![\w/@=-]|[.:]\w)"
+)
+
+
+def plain_text(text: str, names: Mapping[str, str] | None = None) -> str:
+    """A stored finding, reason or note as HTML in plain words: a metric key by its name
+    (``names`` is ``metric_names``), a cite as a link to its source, and a code such as
+    ``not_disclosed`` with spaces. Everything taken from ``text`` is escaped."""
+
+    def worded(found: re.Match[str]) -> str:
+        if found["ident"]:
+            return f"<a href='/s/{found['kind']}{found['ident']}'>source</a>"
+        if found["key"]:
+            return escape(re.sub(r"@[0-9]+", "", metric_name(found["key"], names=names)))
+        if found["lacks"]:
+            return f"no {found['lacks']}"
+        return escape(found["url"] or found["code"].replace("_", " "))
+
+    out, at = "", 0
+    for found in _STORED_WORDS.finditer(text):
+        out += escape(text[at : found.start()]) + worded(found)
+        at = found.end()
+    return out + escape(text[at:])
+
+
+def stored_text(text: str, plain: str) -> str:
+    """The exact stored words for a Technical details drawer; nothing when ``plain``
+    (from ``plain_text``) already shows them as they are."""
+    return "" if plain == escape(text) else f"<p><code class='wrap'>{escape(text)}</code></p>"
+
+
 def _revenue_quarters(store: KernelStore, company: Company) -> int:
     """How many quarters (or the issuer's own shortest periods) of revenue are on file."""
     ends = {
@@ -2013,6 +2057,7 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
         for r in (_rule_lines(store, company.issuer_id, prior_end) if prior_end else [])
     }
     slugs = _slugs(str(c["line_key"]) for c in checks)
+    names = metric_names(store, company.issuer_id) if checks else {}
     known = parts.owner.rules if parts.owner else {}
     order = list(_VERDICTS)
     rows: list[tuple[int, str, str]] = []
@@ -2069,7 +2114,7 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
             )
         )
         breaks = ("Watch when" if soft else "Breaks when", escape(limit) or "Not stated")
-        reason = str(check["reason"] or "")
+        reason, note = str(check["reason"] or ""), str(loaded.get("note") or "")
         if named or figures is None:
             how = _TOGETHER.get(rule.op if rule else "", "")
             told = _pairs([breaks, *([("Judged", how)] if how else [])])
@@ -2094,8 +2139,8 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
                     *_seen_lines(latest, old),
                     breaks,
                     ("Measured on", escape(rule.kpi_name if rule else "") or "Not stated"),
-                    ("Why", escape(reason.replace("_", " ")) or "—"),
-                    *([("Note", escape(str(loaded["note"])))] if loaded.get("note") else []),
+                    ("Why", plain_text(reason, names) or "—"),
+                    *([("Note", plain_text(note, names))] if note else []),
                 ])
                 + (f"<h3>Quarters</h3><p>{cited}</p>" if cited else "")
                 + (
@@ -2114,10 +2159,10 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
                     "Technical details",
                     "Stored rule",
                     f"<p><code>{escape(key)}</code> judged from <code>{escape(str(loaded.get('source') or 'none'))}</code></p>"
-                    + (
-                        f"<p><code>{escape(reason)}</code></p>"
-                        if reason and (named or figures is None)
-                        else ""
+                    + "".join(
+                        f"<p><code class='wrap'>{escape(raw)}</code></p>"
+                        for raw in (reason, note)
+                        if raw
                     ),
                 ),
             )

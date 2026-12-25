@@ -23,6 +23,7 @@ import pytest
 from kernel import (
     commitments,
     dcf,
+    guards,
     llm,
     loop,
     reader,
@@ -811,6 +812,89 @@ def test_a_rule_row_opens_its_reading_and_names_no_stored_key(base: str, db: Pat
     assert (
         "Changed since the quarter before: Revenue growth stays above 10% (met → broken)" in rules
     )
+
+
+def test_a_finding_reads_in_plain_words_and_keeps_its_stored_text_folded(
+    base: str, db: Path
+) -> None:
+    """The naked-position notice, the guard findings and a rule's side panel."""
+    bare = (
+        "no guard is ok (1 not_disclosed); bear case 100.00 is at or above the price 100.00 [s:123]"
+    )
+    whys = {
+        "growth": "fin:revenue is stored only as FY periods, never per quarter",
+        "margin": "the kernel cannot evaluate it: not_reported: fin:ebitda",
+        "cash": "the kernel cannot evaluate it: not_reported: no kernel formula for yoy@1:fin:capex",
+        "seats": "breaches in all 8 quarters with a value",
+    }
+    reason = "no_formula: calc:custom_ratio"
+    note = "basis break (2026-06-30): fin:revenue <restated> [f:5]"
+    flagged = [
+        {"ticker": "ACME", "rule_id": rule, "verdict": "unreachable", "why": why, "hits": [],
+         "values": [None] * 8, "quarters": list(ENDS)}
+        for rule, why in whys.items()
+    ]  # fmt: skip
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "runs",
+        [_run(guards.JOB, "ok", 0.1, tickers=["ACME"], flagged=flagged, naked={"ACME": bare})],
+    )
+    kernel.put_thesis_check(
+        {"issuer_id": 1, "checked_at": "2026-11-02", "line_key": "growth",
+         "period_end": "2026-09-30", "status": "watch", "reason": reason,
+         "citations_json": json.dumps({"quarters": [], "source": "none", "note": note})}
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+    page = _content(_get(base + "/c/ACME"))
+    panel = page.split("<template id='panel-hub-rule-growth'", 1)[1].split("</template>", 1)[0]
+    guard = page.split("Guard check (4)", 1)[1].split("</section>", 1)[0]
+    folded = r"<details class='qdrawer'>.*?</details>"
+    for part, links, words, stored in (
+        (panel, ["f5"], ["no formula: Custom ratio", "Revenue <restated> source"], [reason, note]),
+        (
+            guard,
+            ["s123"],
+            ["(1 not disclosed)", "Revenue is stored only as FY periods", "not reported: EBITDA",
+             "not reported: no formula for Capex growth"],
+            [bare, *(why for rule, why in whys.items() if rule != "seats")],
+        ),
+    ):  # fmt: skip
+        seen, kept = re.sub(folded, "", part, flags=re.S), "".join(re.findall(folded, part, re.S))
+        assert re.findall(r"<a href='/s/(\w+)'>source</a>", seen) == links
+        said = _words(seen)
+        assert all(word in said for word in words), said
+        assert not STORED_KEY.search(said) and not re.search(r"\w_\w|\[[sfpd]:|@1", said), said
+        assert "Technical details" in kept and "Technical details" not in seen
+        assert all(f"<code class='wrap'>{html.escape(raw)}</code>" in kept for raw in stored)
+    assert guard.count(whys["seats"]) == 1  # already plain: not said twice
+    rest = re.sub(folded, "", page, flags=re.S)
+    for raw in ("fin:revenue", "fin:ebitda", "calc:custom_ratio", "not_disclosed", "no_formula",
+                "not_reported", "[s:123]", "[f:5]"):  # fmt: skip
+        assert raw not in rest, raw
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("<script>alert(1)</script> [s:123]",
+         "&lt;script&gt;alert(1)&lt;/script&gt; <a href='/s/s123'>source</a>"),
+        ("[s:1'><b>] [x:5] [d:7]", "[s:1&#x27;&gt;&lt;b&gt;] [x:5] <a href='/s/d7'>source</a>"),
+        ("kpi:ACME:seats, then fin:gross_profit.", "Paid &lt;seats&gt;, then Gross profit."),
+        ("needs ttm_ratio@1:kpi:ACME:seats/fin:revenue",
+         "needs Paid &lt;seats&gt; as a share of revenue, last four quarters"),
+        ("claim:segment:revenue[product=<b>] fell", "&lt;b&gt; revenue fell"),
+        ("quarter_2_of_3: prior_quarter_no_value", "quarter 2 of 3: prior quarter no value"),
+        ("https://a.example/not_reported?x=no_data and a_b.json",
+         "https://a.example/not_reported?x=no_data and a_b.json"),
+        ("Revenue: up 5%, ratio 3:1 at 10:30", "Revenue: up 5%, ratio 3:1 at 10:30"),
+    ],
+)  # fmt: skip
+def test_plain_text_escapes_what_it_does_not_build(text: str, shown: str) -> None:
+    said = reader_v4.plain_text(text, {"kpi:ACME:seats": "Paid <seats>"})
+    assert said == shown
+    assert bool(reader_v4.stored_text(text, said)) is (said != html.escape(text))
 
 
 # customers added: 5.5M, 5.1M, 4.5M
