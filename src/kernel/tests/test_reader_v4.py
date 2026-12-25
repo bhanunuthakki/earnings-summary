@@ -297,6 +297,36 @@ def test_every_page_has_one_shell_a_closed_panel_and_a_theme_choice(base: str) -
         assert found == [marked]
 
 
+def test_a_missing_page_and_a_posted_page_keep_the_company_picker(base: str, db: Path) -> None:
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "decisions",
+        [{"issuer_id": 1, "decided_on": "2026-11-01", "action": "buy", "status": "needs_why",
+          "created_at": "2026-11-01"}],
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+
+    def shell(page: str) -> None:
+        assert "<select class='jump'" in page and "<option value='ACME'" in page
+        assert "<!--company-->" not in page
+        assert "Triage <span class='k-pill k-pill-warn'>1</span>" in page
+
+    for path, form, code in (
+        ("/c/NONE", None, 404),
+        ("/r/999", None, 404),
+        ("/a", b"ticker=ACME&question=", 400),
+    ):
+        with pytest.raises(urllib.error.HTTPError) as refused:
+            urllib.request.urlopen(urllib.request.Request(base + path, data=form))
+        assert refused.value.code == code
+        shell(refused.value.read().decode())
+    preview = urllib.request.Request(base + "/dcf/ACME", data=b"action=preview")
+    with urllib.request.urlopen(preview) as response:
+        shell(response.read().decode())
+
+
 def test_no_coloured_left_rule_and_no_white_folded_card(base: str) -> None:
     neutral = re.compile(r"(0|1px solid var\(--(border|hairline)\))$")
     for path in PAGES:
@@ -939,6 +969,89 @@ def test_a_capital_after_a_small_letter_starts_a_word(store: KernelStore, tmp_pa
     assert "No whole-word match" not in metrics and _listed(page) == {"CRM", "NOW"}
 
 
+@pytest.mark.parametrize("term", ["customer", "customers", "Customers"])
+def test_a_plural_and_its_singular_find_each_other(
+    store: KernelStore, tmp_path: Path, term: str
+) -> None:
+    """A whole ``Customer`` at one company does not hide ``Customers`` at another."""
+    _on_file(store, "PYPL", {"kpi:PYPL:per": ("Net Revenue per Active Customer", 2)})
+    _on_file(store, "NOW", {"kpi:NOW:acv": ("Customers above $5M ACV growth", 2)})
+    page = reader_v4.explorer(store, tmp_path / "holdings", term)
+    metrics = _section(page, "Matching company metrics")
+    assert set(_hits(page)) == {
+        ("Company KPI", "Net Revenue per Active Customer"),
+        ("Company KPI", "Customers above $5M ACV growth"),
+    }
+    assert "Active <mark>Customer</mark></span>" in metrics
+    assert "<mark>Customers</mark> above" in metrics
+    assert "No whole-word match" not in metrics and _listed(page) == {"PYPL", "NOW"}
+
+
+def test_a_note_and_a_phrase_match_in_the_plural(store: KernelStore, tmp_path: Path) -> None:
+    store.begin()
+    store.add_to_list(
+        "watchlist", "NOTE", added_at="2026-11-01", note="Watch gross margins, then buy"
+    )
+    store.commit()
+    metrics = _section(
+        reader_v4.explorer(store, tmp_path / "holdings", "gross margin"), "Matching company metrics"
+    )
+    assert "<mark>Gross margin</mark>" in metrics
+    assert "Your note: Watch <mark>gross margins</mark>, then buy" in metrics
+
+
+def test_the_words_as_typed_come_before_a_plural(store: KernelStore, tmp_path: Path) -> None:
+    """Longer histories of the plural do not take the three places of the company."""
+    plural = {f"kpi:NOW:c{n}": (f"Customers in region {n}", 5) for n in range(3)}
+    _on_file(store, "NOW", plural | {"kpi:NOW:churn": ("Customer churn", 1)})
+    page = reader_v4.explorer(store, tmp_path / "holdings", "customer")
+    assert next(iter(_hits(page))) == ("Company KPI", "Customer churn")
+    assert "3 of 4" in _section(page, "Matching company metrics")
+
+
+@pytest.mark.parametrize(
+    ("one", "more"),
+    [
+        ("customer", "customers"),
+        ("margin", "margins"),
+        ("seat", "seats"),
+        ("revenue", "revenues"),
+        ("expense", "expenses"),
+        ("business", "businesses"),
+        ("branch", "branches"),
+        ("subsidiary", "subsidiaries"),
+        ("survey", "surveys"),
+    ],
+)
+def test_a_word_is_read_in_its_plural_and_singular(one: str, more: str) -> None:
+    for typed, text in ((one, more), (more, one), (one, one), (more, more)):
+        found = reader_v4._pattern(  # pyright: ignore[reportPrivateUsage]
+            typed, whole_word=True, forms=True
+        )
+        assert found.fullmatch(text), (typed, text)
+        assert not found.search(f"{text}x") and not found.search(f"x{text}")
+
+
+@pytest.mark.parametrize(
+    ("typed", "text"),
+    [
+        ("AI", "AIs"),
+        ("ARR", "ARRs"),
+        ("NU", "nus"),
+        ("ROAS", "ROA"),
+        ("news", "New products"),
+        ("earnings", "Interest-earning assets"),
+        ("sales", "Securities available for sale"),
+        ("business", "busines"),
+    ],
+)
+def test_an_acronym_or_another_word_is_no_plural(typed: str, text: str) -> None:
+    found = reader_v4._pattern(  # pyright: ignore[reportPrivateUsage]
+        typed, whole_word=True, forms=True
+    )
+    assert not found.search(text)
+
+
 def test_a_company_name_is_found_from_the_start_of_a_word(
     store: KernelStore, tmp_path: Path
 ) -> None:
@@ -1160,6 +1273,33 @@ def test_trust_sorts_issues_into_four_plain_buckets(store: KernelStore, tmp_path
     assert "<code>" in drawer
     assert table.count("<tr data-panel=") == len(found) == page.count("<template id='panel-issue-")
     assert "<details" not in table  # an open issue is never folded
+
+
+def test_a_stored_name_stands_in_for_a_missing_thesis_file(base: str, db: Path) -> None:
+    """SEC, Portfolio Tracker and market quotes fill ``issuers.name``; the thesis file is first."""
+    kernel = KernelStore.open(db)
+    assert kernel.set_issuer_name(2, "Beta Systems") and kernel.set_issuer_name(1, "ACME INC")
+    assert kernel.issuer_names() == {1: "ACME INC", 2: "Beta Systems"}
+    kernel.close()
+    trust = _content(_get(base + "/trust"))
+    issue = trust.split("1 tracked company shows no name", 1)[1].split("</tr>", 1)[0]
+    assert "WCH" in issue and "BETA" not in issue
+    assert "SEC, Portfolio Tracker or market data" in trust
+    page = _get(base + "/explorer")
+    assert "data-search-aliases='Evaluation'>BETA · Beta Systems</option>" in page
+    assert "data-search-aliases='Portfolio'>ACME · Acme &lt;Works&gt;</option>" in page
+    assert "ACME INC" not in page
+    assert "Beta Systems" in _section(_content(page), "Evaluation")
+    assert "on BETA (Beta Systems)" in page  # the copied prompt
+    for path in ("/library", "/explorer?q=Beta", "/explorer?q=systems"):
+        shown = _content(_get(base + path))
+        assert "<div class='sub'>Beta Systems</div>" in shown, path
+    assert _listed(shown) == {"BETA"}
+    kernel = KernelStore.open(db)
+    kernel.set_issuer_name(3, "Watched Co")
+    kernel.close()
+    trust = _content(_get(base + "/trust"))
+    assert "no name" not in trust
 
 
 def test_a_source_that_did_not_answer_is_a_source_limit(store: KernelStore, tmp_path: Path) -> None:

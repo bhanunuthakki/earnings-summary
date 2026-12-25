@@ -578,6 +578,13 @@ class KernelStore:
             self.commit()
         return True
 
+    def issuer_names(self) -> dict[int, str]:
+        """Stored display names keyed by issuer id; an issuer with none is left out."""
+        rows = self.conn.execute(
+            "SELECT id, name FROM issuers WHERE name IS NOT NULL AND TRIM(name) != ''"
+        ).fetchall()
+        return {int(r["id"]): str(r["name"]).strip() for r in rows}
+
     def document_by_sha(self, issuer_id: int, sha256: str) -> sqlite3.Row | None:
         return self.conn.execute(
             "SELECT * FROM documents WHERE issuer_id = ? AND sha256 = ? ORDER BY id LIMIT 1",

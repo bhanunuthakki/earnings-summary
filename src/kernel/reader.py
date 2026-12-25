@@ -2511,17 +2511,18 @@ def make_handler(
             self.end_headers()
             self.wfile.write(body)
 
+        def _send_page(self, store: KernelStore, html: str, status: int = HTTPStatus.OK) -> None:
+            """A rendered page, with its topbar filled in."""
+            html = _with_count(store, html, root)
+            self._send(status, html.encode(), "text/html; charset=utf-8")
+
         def _with_store(self, render: Callable[[KernelStore], str]) -> None:
             store = KernelStore.open(db)
             try:
-                html = _with_count(store, render(store), root)
-                self._send(HTTPStatus.OK, html.encode(), "text/html; charset=utf-8")
+                self._send_page(store, render(store))
             except NotFoundError as missing:
-                self._send(
-                    HTTPStatus.NOT_FOUND,
-                    _page("Not found", _empty(f"Not found: {missing}")).encode(),
-                    "text/html; charset=utf-8",
-                )
+                page = _page("Not found", _empty(f"Not found: {missing}"))
+                self._send_page(store, page, HTTPStatus.NOT_FOUND)
             finally:
                 store.close()
 
@@ -2681,13 +2682,13 @@ def make_handler(
                     lines = shared_post(store, form)
                     if lines is not None:
                         page = shared_page(store, lines)
-                        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+                        self._send_page(store, page)
                         return
                     back = "/dcf/assumptions"
                 elif len(path) == 3 and path[0] == "dcf":
                     page = self._dcf_tool(store, path[1].upper(), path[2], form, files)
                     if page is not None:
-                        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+                        self._send_page(store, page)
                         return
                     back = f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "dcf":
@@ -2720,7 +2721,7 @@ def make_handler(
                             _mast(f"{path[1].upper()} DCF", "Preview")
                             + dcf_panel(store, path[1].upper(), done),
                         )
-                        self._send(HTTPStatus.OK, page.encode(), "text/html; charset=utf-8")
+                        self._send_page(store, page)
                         return
                     store.commit()
                     back = f"/c/{quote(path[1].upper())}"
@@ -2735,7 +2736,7 @@ def make_handler(
                     _mast("Not done", "Refused")
                     + f"<p>{escape(str(refused))}</p><p>{_anchor(back, 'Back')}</p>",
                 )
-                self._send(HTTPStatus.BAD_REQUEST, page.encode(), "text/html; charset=utf-8")
+                self._send_page(store, page, HTTPStatus.BAD_REQUEST)
                 return
             finally:
                 store.close()

@@ -189,18 +189,20 @@ def owner_thesis(ticker: str, root: Path) -> thesis.Thesis | None:
 
 def tracked(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[Company]:
     """Every name on the owner's three lists, once: holdings, then evaluation, then watchlist.
-    The name is the one in the owner's thesis file; a company without one shows its ticker."""
+    The name is the one in the owner's thesis file, else the stored one (SEC, Portfolio Tracker
+    or a market quote); a company with neither shows its ticker."""
     noted: dict[str, list[tuple[str, str]]] = defaultdict(list)
     for group in GROUPS[1:]:
         for row in store.owner_list(group.lower()):
             noted[str(row["ticker"])].append((group, str(row["note"] or "").strip()))
-    held = store.portfolio_tickers()
+    held, stored_names = store.portfolio_tickers(), store.issuer_names()
     out: list[Company] = []
     for ticker in [*held, *(t for t in noted if t not in held)]:
         issuer_id = store.issuer_id(ticker)
         assert issuer_id is not None
         owner = owner_thesis(ticker, root)
         name = str(owner.document.get("name") or "").strip() if owner else ""
+        name = name or stored_names.get(issuer_id, "")
         notes = dict.fromkeys(note for _, note in noted[ticker] if note)
         group = "Portfolio" if ticker in held else noted[ticker][0][0]
         out.append(Company(issuer_id, ticker, name, group, " · ".join(notes)))
@@ -630,29 +632,54 @@ def _accented() -> dict[str, str]:
     return dict(out)
 
 
+# No plural, or one whose singular is another thing: ``ROA``, "interest-earning", "for sale".
+_NOT_PLURAL = {"news", "roas", "earnings", "sales"}
+
+
+def _forms(word: str) -> list[str]:
+    """``word`` with its simple plural or singular: ``customer`` and ``customers``. A word of
+    under four letters stands alone, for it is often an acronym (``AI``, ``ARR``)."""
+    if len(word) < 4 or word in _NOT_PLURAL:
+        return [word]
+    if word.endswith("s") and not word.endswith("ss"):
+        out = [word, word[:-1]]
+        if word.endswith("ies"):
+            out.append(word[:-3] + "y")
+        elif re.search(r"(?:ss|x|z|ch|sh)es$", word):
+            out.append(word[:-2])
+        return out
+    if re.search(r"[^aeiou]y$", word):
+        return [word, word[:-1] + "ies"]
+    return [word, word + ("es" if re.search(r"(?:s|x|z|ch|sh)$", word) else "s")]
+
+
 @functools.lru_cache(maxsize=64)
-def _pattern(term: str, *, whole_word: bool = False) -> re.Pattern[str]:
+def _pattern(term: str, *, whole_word: bool = False, forms: bool = False) -> re.Pattern[str]:
     """``term`` in a text whatever its accents and whatever stands between its words (``Itau``
     finds ``Itaú``, ``15-90`` finds ``15–90``). With ``whole_word``, no letter, digit or accent
     may touch it on either side, which is where the word index parts words; but a capital after a
-    small letter starts a word too (``RPO`` in ``cRPO``)."""
+    small letter starts a word too (``RPO`` in ``cRPO``). With ``forms``, each word also stands
+    for its plural or singular."""
 
     def spelt(word: str) -> str:
         return "".join(
             f"[{re.escape(char)}{_accented().get(char, '')}]{_MARKS.pattern}*" for char in word
         )
 
+    def either(word: str) -> str:
+        return f"(?:{'|'.join(map(spelt, _forms(word)))})"
+
     words = re.findall(r"\w+", _bare(term)) or [term]
-    found = "(" + r"[\W_]+".join(map(spelt, words)) + ")"
+    found = "(" + r"[\W_]+".join(map(either if forms else spelt, words)) + ")"
     if whole_word:
         inside = rf"[^\W_]|{_MARKS.pattern}"
         found = f"(?:(?<!{inside})|(?-i:(?<=[a-z])(?=[A-Z]))){found}(?!{inside})"
     return re.compile(found, re.I)
 
 
-def _marked(text: str, term: str, *, whole_word: bool) -> str:
-    """``text`` escaped, each occurrence of ``term`` highlighted."""
-    parts = _pattern(term, whole_word=whole_word).split(text)
+def _marked(text: str, pattern: re.Pattern[str]) -> str:
+    """``text`` escaped, each match of ``pattern`` (a ``_pattern``) highlighted."""
+    parts = pattern.split(text)
     return "".join(
         f"<mark>{escape(part)}</mark>" if i % 2 else escape(part) for i, part in enumerate(parts)
     )
@@ -814,8 +841,10 @@ def _holders(
     companies: Sequence[Company], held: Mapping[int, Holdings], term: str, *, whole_word: bool
 ) -> dict[int, tuple[list[Metric], bool]]:
     """By issuer: the metrics whose plain name holds every word of ``term``, and whether the
-    owner's note does. The stored key is not read: ``fin`` is in the key of every financial."""
-    words = [_pattern(word, whole_word=whole_word) for word in term.split()]
+    owner's note does. A whole word may stand in its plural or singular. The stored key is not
+    read: ``fin`` is in the key of every financial."""
+    words = [_pattern(word, whole_word=whole_word, forms=whole_word) for word in term.split()]
+    typed = set(re.findall(r"\w+", _bare(term)))
 
     def holds(text: str) -> bool:
         return all(word.search(text) for word in words)
@@ -829,8 +858,14 @@ def _holders(
         ]
         noted = holds(company.note)
         if found or noted:
-            # The metric of that very name first, so longer histories do not cut its guidance.
-            found.sort(key=lambda m: _bare(m.label) != _bare(term))
+            # The metric of that very name first, so longer histories do not cut its guidance;
+            # then those with the words as typed, ahead of a plural or singular.
+            found.sort(
+                key=lambda m: (
+                    _bare(m.label) != _bare(term),
+                    not typed <= set(re.findall(r"\w+", _bare(m.label))),
+                )
+            )
             out[company.issuer_id] = (found, noted)
     return out
 
@@ -855,6 +890,7 @@ def _metric_hits(
     elif not (matched := _holders(companies, held, term, whole_word=True)):
         matched = _holders(companies, held, term, whole_word=False)
         part = bool(matched)
+    mark = _pattern(term, whole_word=not part, forms=not part)
     rows: list[str] = []
     total = 0
     for company in companies:
@@ -877,7 +913,7 @@ def _metric_hits(
             )
             rows.append(
                 f"<tr data-href='/c/{quote(company.ticker)}'>{who}<td><span class='metric'>"
-                f"{source_tag(metric.letter)}<span>{_marked(label, term, whole_word=not part)}</span></span>"
+                f"{source_tag(metric.letter)}<span>{_marked(label, mark)}</span></span>"
                 f"<div class='sub'>{_many(metric.periods, 'period')} on file</div></td>"
                 f"<td class='num'><b>{escape(value)}</b><div class='sub'>{escape(when)}</div></td>"
                 f"<td class='act'>{_copy(text, 'Copy')}</td></tr>"
@@ -886,7 +922,7 @@ def _metric_hits(
             text = f"My {company.group.lower()} note on {company.title}: {company.note}"
             rows.append(
                 f"<tr data-href='/c/{quote(company.ticker)}'>{who}<td>Your note: "
-                f"{_marked(company.note, term, whole_word=not part)}</td><td class='num sub'>"
+                f"{_marked(company.note, mark)}</td><td class='num sub'>"
                 f"{held[company.issuer_id].quarters}Q</td><td class='act'>{_copy(text, 'Copy')}</td></tr>"
             )
     return rows[:METRIC_HITS], total, set(matched), part
@@ -910,7 +946,7 @@ def _passage_hit(hit: Passage, term: str, *, whole_word: bool) -> str:
         f"<div class='hit'><div class='hit-head'><span><b>{escape(hit.company.ticker)}</b> "
         f"<a class='sub' href='/s/p{ident}'>{escape(where)}</a></span>"
         f"{_copy(text, 'Copy excerpt for chat')}</div>"
-        f"<p>{_marked(words, term, whole_word=whole_word)}</p></div>"
+        f"<p>{_marked(words, _pattern(term, whole_word=whole_word))}</p></div>"
     )
 
 
@@ -1182,7 +1218,7 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                 DATA,
                 f"{_many(len(broken), 'thesis file')} cannot be read",
                 _names(broken),
-                "The file is damaged, so its name and its rules are not available.",
+                "The file is damaged, so the name and the rules in it are not available.",
                 "Yes. The rules of these companies cannot be checked until the file is repaired.",
                 "Nothing now. An agent can repair the file.",
                 [str(_thesis_path(t, root)) for t in broken],
@@ -1195,10 +1231,11 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                 DATA,
                 f"{_many(len(blank), 'tracked company shows', 'tracked companies show')} no name",
                 _names(blank),
-                "The name comes from the company's thesis file. These have no file, or none in it.",
+                "A name comes from the company's thesis file, or else from SEC, Portfolio Tracker or "
+                "market data. None of them has given one for these.",
                 "No figure is affected. Lists show the ticker alone.",
                 "Nothing now. An agent can add the name to the thesis file.",
-                [f"no name in micro_thesis/holdings: {', '.join(blank)}"],
+                [f"no name in micro_thesis/holdings or issuers.name: {', '.join(blank)}"],
             )
         )
     covered = [c for c in companies if c.group != "Watchlist"]
