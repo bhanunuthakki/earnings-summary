@@ -8,7 +8,8 @@ rule in ``directives/llm_calls.md``. An admitted figure is a fact for the transc
 quarter with the speaker, passage and quote. The model labels it ``reported`` (a figure
 stated for the quarter) or ``management_claim`` (a bound or an approximation: "over",
 "about"). A transcript read once (same prompt version and KPI set) is never sent again;
-the loop runs this after each transcript fetch (``loop._pass``).
+the loop runs this after each transcript fetch (``loop._pass``). An answer that is not JSON
+is a ``parse_failed`` run, never a call that states no figure, so a later pass asks again.
 """
 
 from __future__ import annotations
@@ -20,7 +21,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, facts, loop, passages, release
+from kernel import artifacts, commitments, facts, llm, loop, passages, release
 from kernel.extract import TRANSCRIPT_KINDS
 from kernel.store import KernelStore
 from kernel.transcripts import is_call
@@ -113,36 +114,53 @@ def admit(
 
 
 def parse(text: str) -> list[dict[str, Any]]:
-    start, end = text.find("["), text.rfind("]")
+    """``commitments.parse`` for ``deck_notes``, which handles an unreadable answer as a failed
+    model call: ``LLMError("bad_output")``."""
     try:
-        loaded: object = json.loads(text[start : end + 1]) if start >= 0 else []
-    except ValueError:
-        return []
-    items = cast(list[object], loaded) if isinstance(loaded, list) else []
-    return [cast(dict[str, Any], item) for item in items if isinstance(item, dict)]
+        return commitments.parse(text)
+    except commitments.UnreadableAnswerError as error:
+        raise llm.LLMError("bad_output") from error
+
+
+def _tried(store: KernelStore, head: Mapping[str, Any]) -> list[str]:
+    """The outcome of each earlier call for this transcript, prompt version and KPI set. An
+    ``ok`` run that does not prove its answer was readable is left out, so it is asked again."""
+    same = ("document_id", "prompt", "metrics")
+    runs = [(str(r["status"]), json.loads(r["detail_json"] or "{}")) for r in store.runs(JOB)]
+    return [
+        status
+        for status, detail in runs
+        if all(detail.get(k) == head[k] for k in same)
+        and (status != "ok" or commitments.was_read(detail))
+    ]
+
+
+def _record(store: KernelStore, status: str, stamp: str, detail: Mapping[str, Any]) -> None:
+    store.insert_one(
+        "runs",
+        {"job": JOB, "started_at": stamp, "ended_at": stamp, "status": status,
+         "detail_json": json.dumps(detail, sort_keys=True)},
+    )  # fmt: skip
 
 
 def extract(
     store: KernelStore, ticker: str, document: Any, writer: Writer, *, model: str | None
 ) -> dict[str, Any]:
     """The configured KPIs from one transcript, once per transcript, prompt version and KPI
-    set: a transcript already read is never sent again. The figures are dated at the issuer's
-    own quarter end, not the calendar one a transcript is filed under."""
+    set: a transcript already read is never sent again, and an unreadable answer is asked again
+    up to ``commitments.MAX_PARSE_TRIES`` times. The figures are dated at the issuer's own
+    quarter end, not the calendar one a transcript is filed under."""
     issuer_id = int(document["issuer_id"])
     end = facts.fact_end(store, issuer_id, str(document["period_end"])[:10])
     wanted = specs(ticker)
     metrics = sorted(str(s["metric"]) for s in wanted)
     head = {"ticker": ticker, "period_end": end, "document_id": int(document["id"]),
             "prompt": PROMPT_VERSION, "metrics": metrics}  # fmt: skip
-    if any(
-        {
-            k: json.loads(r["detail_json"] or "{}").get(k)
-            for k in ("document_id", "prompt", "metrics")
-        }
-        == {k: head[k] for k in ("document_id", "prompt", "metrics")}
-        for r in store.runs(JOB)
-    ):
+    tried = _tried(store, head)
+    if "ok" in tried:
         return head | {"status": "reused"}
+    if tried.count("parse_failed") >= commitments.MAX_PARSE_TRIES:
+        return head | {"status": "parse_failed_unchanged"}
     texts = [
         p
         for p in passages.document(store, int(document["id"]))
@@ -153,7 +171,19 @@ def extract(
     asked = prompt(ticker, end, wanted, texts)
     key = artifacts.input_hash([PROMPT_VERSION, ticker, end, asked])
     head |= {"input_sha256": key}
-    returned = parse(writer(asked))
+    answer = writer(asked)
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    own = not store.in_transaction
+    try:
+        returned = commitments.parse(answer)
+    except commitments.UnreadableAnswerError as error:
+        failed = head | {"reason": str(error), "answer": answer[:500], "model": model}
+        if own:
+            store.begin()
+        _record(store, "parse_failed", stamp, failed)
+        if own:
+            store.commit()
+        return failed | {"status": "parse_failed"}
     by_id = {p.passage_id: p for p in texts}
     admitted: dict[str, dict[str, Any]] = {}
     rejected: dict[str, int] = {}
@@ -164,10 +194,8 @@ def extract(
             rejected[why] = rejected.get(why, 0) + 1
         else:
             admitted[found["metric"]] = found
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     kind = release.period_type(3, end, store.fiscal_year_end_month(issuer_id))
     labels = {str(s["metric"]): s for s in wanted}
-    own = not store.in_transaction
     if own:
         store.begin()
     store.ensure_metrics(
@@ -210,11 +238,9 @@ def extract(
         "rejected": rejected,
         "model": model,
     }
-    store.insert_one(
-        "runs",
-        {"job": JOB, "started_at": stamp, "ended_at": stamp, "status": "ok",
-         "detail_json": json.dumps(detail, sort_keys=True)},
-    )  # fmt: skip
+    if not returned:
+        detail["answer"] = answer[:500]  # the proof ``commitments.was_read`` looks for
+    _record(store, "ok", stamp, detail)
     if own:
         store.commit()
     return detail | {"status": "extracted"}

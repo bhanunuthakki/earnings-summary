@@ -718,7 +718,244 @@ def test_the_company_page_folds_minor_claims_and_prompts_leave_them_out(
     lead, _, fold = html.partition("Older and minor commitments")
     assert "<td>fin:revenue</td>" in lead and "<td>fin:accounts_payable</td>" not in lead
     assert "<td>fin:accounts_payable</td>" in fold and "<td>legacy:ACME:widgets</td>" in fold
-    given = {c["metric"]: c for c in commitments.open_claims(store, "ACME", "2099-12-31")}
-    assert set(given) == {"fin:revenue", "legacy:ACME:widgets"}
-    assert given["legacy:ACME:widgets"]["quote"] == "We will ship 5 million widgets."
-    assert len(commitments.due(store, "ACME", "2099-12-31")) == 2
+    assert "We will ship 5 million widgets." in fold
+    # no owner rule or core line is about widgets
+    assert [c["metric"] for c in commitments.open_claims(store, "ACME", "2099-12-31")] == [
+        "fin:revenue"
+    ]
+    assert len(commitments.due(store, "ACME", "2099-12-31")) == 1
+
+
+def test_prompts_keep_a_carried_claim_only_when_its_kpi_is_material(ruled: KernelStore) -> None:
+    named = {
+        "total_revenue": "Total Revenue",  # a core line under its legacy name
+        "active_users": "Active Users",  # an owner rule's KPI
+        "seat_growth": "Seat growth",
+        "free_cash_flow_margin": "Free cash flow margin",  # thesis_rules.json: calc:fcf_margin
+        "non_gaap_operating_income": "Non-GAAP Operating Income",  # not the GAAP line
+        # a ceiling the board sets, not the shares a quarter's cash-flow line repurchased
+        "share_buyback_authorization": "Share buyback authorization",
+    }
+    ruled.begin()
+    _claim_metrics(ruled, "kpi:ACME:trees_planted", *(f"legacy:ACME:{k}" for k in named))
+    ruled.insert_rows(
+        "facts",
+        [
+            _claim_fact(1, metric, "2026-12-31", "2026-09-30", "ge", 5.0, "actual",
+                        legacy={"outcome": None, "kpi_name": name})
+            for metric, name in [
+                ("kpi:ACME:trees_planted", "Trees planted"),
+                *((f"legacy:ACME:{key}", name) for key, name in named.items()),
+            ]
+        ],
+    )  # fmt: skip
+    ruled.commit()
+    kept = {
+        "legacy:ACME:total_revenue",
+        "legacy:ACME:active_users",
+        "legacy:ACME:seat_growth",
+        "legacy:ACME:free_cash_flow_margin",
+    }
+    opened = commitments.open_claims(ruled, "ACME", "2026-12-31")
+    assert {c["metric"] for c in opened} == kept
+    assert {c["metric"] for c in commitments.due(ruled, "ACME", "2026-12-31")} == kept
+    assert len(commitments.claims(ruled, "ACME")) == 7  # the company page still lists them all
+
+
+@pytest.mark.parametrize(
+    ("ticker", "lines", "rules", "kept", "dropped"),
+    [
+        (
+            "VEEV",
+            ["kpi:VEEV:rd_quality_subscription_revenue", "kpi:VEEV:non_gaap_operating_margin"],
+            ["Subscription revenue YoY growth", "R&D Solutions revenue YoY growth",
+             "Non-GAAP operating margin"],
+            ["Total Revenue", "Subscription Revenue", "R&D Solutions revenue", "Revenue growth",
+             # the core lines under their other common names
+             "Capex", "EPS", "Diluted earnings per share", "Earnings per share", "Net sales",
+             "Share repurchases", "Stock buybacks", "Common stock repurchased",
+             "Operating profit", "Income from operations", "Free cash flow (USD)"],
+            ["Non-GAAP Operating Income", "Non-GAAP Diluted EPS", "Normalized Billings",
+             "Non-GAAP earnings per share", "Other income, net", "Stock-based compensation",
+             "Commercial Solutions Subscription Revenue", "Non-GAAP Operating Cash Flow",
+             "Subscription rev split; billings; NRR; customer count"],
+        ),
+        (
+            "AVGO",
+            ["kpi:AVGO:ai_semiconductor_revenue_yoy"],
+            ["AI Semiconductor Revenue (Quarterly)", "Gross Margin (GAAP)"],
+            ["AI Semiconductor Revenue", "AI Semiconductor revenue growth",
+             "Gross margin decline, quarter-over-quarter"],
+            ["AI networking revenue as percentage of total AI revenue", "ebitda_margin",
+             "Networking as percentage of AI revenue", "Infrastructure Software Revenue (VMware)",
+             "OpenAI infrastructure commitment", "Research and development", "Total backlog"],
+        ),
+        (
+            "UBER",
+            ["kpi:UBER:trips", "kpi:UBER:gross_bookings", "kpi:UBER:gross_bookings_growth_cc",
+             "kpi:UBER:adjusted_ebitda"],
+            ["Trips YoY growth", "Gross bookings YoY growth (constant-currency)",
+             "Adjusted EBITDA margin (% of gross bookings)"],
+            ["Adjusted EBITDA growth", "Adjusted EBITDA margin",
+             "Constant currency gross bookings growth", "Gross bookings growth", "Gross bookings year-over-year growth", "Trips growth",
+             "Trips year-over-year growth"],
+            ["Non-GAAP EPS growth", "Free cash flow-to-repurchase commitment",
+             "Auto insurance CPI year-over-year", "fully_driverless_av_fleet_on_uber",
+             "Mobility trips growth", "q4_2026_non_gaap_eps_yoy_growth",
+             "Share buyback authorization", "Uber credits on Expedia bookings",
+             "Waymo Austin vehicles deployed"],
+        ),
+        (
+            "RBRK",
+            ["kpi:RBRK:subscription_nrr", "kpi:RBRK:subscription_arr"],
+            ["Net revenue retention rate (NRR)", "Subscription ARR YoY growth",
+             "SBC / subscription revenue"],
+            ["Net revenue retention", "NRR", "Net revenue retention (NRR)", "Subscription ARR",
+             "Total Revenue Growth"],
+            ["Non-GAAP Gross Margin", "eps_adjusted_ex_sbc", "Gross retention"],
+        ),
+        (
+            "DLO",
+            ["kpi:DLO:nrr", "kpi:DLO:take_rate", "kpi:DLO:tpv"],
+            ["TPV YoY growth (USD)", "Net revenue retention (NRR)",
+             "Gross profit over TPV (take rate)"],
+            ["Net revenue retention", "Net take rate", "Net take rate change",
+             "Total Payment Volume growth (YoY)"],
+            ["BNPL growth rate"],
+        ),
+        (
+            "NU",
+            ["kpi:NU:risk_adjusted_nim"],
+            ["Risk-adjusted NIM YoY change (bps)"],
+            ["Risk-adjusted Net Interest Margin"],
+            ["Net interest margin", "Efficiency ratio", "cost-to-serve"],
+        ),
+        (
+            "TMO",
+            ["kpi:TMO:organic_revenue_growth"],
+            ["Organic revenue growth"],
+            ["Organic growth", "eps_diluted_yoy"],
+            ["Normalized organic growth", "Adjusted Diluted EPS"],
+        ),
+        (
+            "NOW",
+            ["kpi:NOW:crpo_growth_cc"],
+            ["cRPO growth (CC)"],
+            ["Current remaining performance obligations", "Free cash flow margin"],
+            ["Operating margin (non-GAAP)", "Remaining performance obligations",
+             "Operating income margin headwind from Armis"],
+        ),
+    ],
+)  # fmt: skip
+def test_carried_claims_match_the_owners_metrics_under_the_names_calls_use(
+    store: KernelStore,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ticker: str,
+    lines: list[str],
+    rules: list[str],
+    kept: list[str],
+    dropped: list[str],
+) -> None:
+    """Carried KPI names on the live database (2026-12-24) and other common spellings, against
+    the owner's rule names."""
+    rule = {"comparator": "lt", "consecutive_periods": 1, "threshold": 1, "unit": "percent"}
+    entries = [rule | {"rule_id": name, "kpi_name": name} for name in rules]
+    (tmp_path / f"{ticker}.json").write_text(json.dumps({"break_rules": entries}))
+    monkeypatch.setattr(thesis, "DEFAULT_ROOT", tmp_path)
+    reported = [*commitments.MATERIAL, *lines]
+    named = {f"legacy:{ticker}:{n}": name for n, name in enumerate([*kept, *dropped])}
+    store.begin()
+    store.insert_rows("issuers", [{"id": 2, "ticker": ticker, "list_type": "portfolio"}])
+    store.ensure_metrics([{"key": k, "family": "kpi", "label": k} for k in reported])
+    _claim_metrics(store, *named)
+    store.insert_rows(
+        "facts", [_fact(k, "2026-09-30", "Q3", 1.0) | {"issuer_id": 2} for k in reported]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            _claim_fact(2, metric, "2026-12-31", "2026-09-30", "ge", 5.0, "actual",
+                        legacy={"outcome": None, "kpi_name": name})
+            for metric, name in named.items()
+        ],
+    )  # fmt: skip
+    store.commit()
+    opened = commitments.open_claims(store, ticker, "2026-12-31")
+    assert {named[c["metric"]] for c in opened} == set(kept)
+
+
+def test_a_carried_claim_named_by_a_metrics_label_is_material(ruled: KernelStore) -> None:
+    ruled.begin()
+    ruled.conn.execute("UPDATE metrics SET label = 'Logins' WHERE key = 'kpi:ACME:active_users'")
+    ruled.conn.execute("UPDATE metrics SET label = 'Active users' WHERE key = 'kpi:ACME:seats'")
+    _claim_metrics(ruled, "legacy:ACME:payers")
+    ruled.insert_rows(
+        "facts",
+        [
+            _claim_fact(1, "legacy:ACME:payers", "2026-12-31", "2026-09-30", "ge", 5.0, "count",
+                        legacy={"outcome": None, "kpi_name": "ACTIVE USERS"})
+        ],
+    )  # fmt: skip
+    ruled.commit()
+    assert len(commitments.open_claims(ruled, "ACME", "2026-12-31")) == 1
+
+
+def _ran(store: KernelStore, status: str, started: str, **detail: object) -> None:
+    head = {"ticker": "ACME", "period_end": "2026-09-30"}
+    store.insert_one(
+        "runs",
+        {"job": "commitments", "started_at": started, "status": status,
+         "detail_json": json.dumps(head | detail)},
+    )  # fmt: skip
+    store.commit()
+
+
+def test_a_newer_read_that_finds_no_claims_replaces_the_older_ones(store: KernelStore) -> None:
+    assert _extract(store, _claim())["admitted"] == 1
+    later = "2099-01-01T00:00:00+00:00"
+    _ran(store, "parse_failed", later, answer="no array")
+    _ran(store, "ok", later, returned=0, admitted=0)  # may be an old unreadable answer
+    _ran(store, "ok", later, period_end="2026-06-30", returned=0, admitted=0, answer="[]")
+    _ran(store, "ok", later, ticker="OTHER", returned=0, admitted=0, answer="[]")
+    assert len(commitments.claims(store, "ACME")) == 1  # none of these read the quarter
+    _passage(store, 2, "New evidence, so the quarter is read again.")
+    empty = _extract(store)
+    assert (empty["status"], empty["admitted"], empty["answer"]) == ("extracted", 0, "[]")
+    assert commitments.claims(store, "ACME") == []
+    assert commitments.claims(store, "ACME", every=True) == []
+    assert commitments.open_claims(store, "ACME", "2026-12-31") == []
+
+
+def test_a_newer_read_replaces_older_claims_about_another_target_too(store: KernelStore) -> None:
+    old = {"extractor": commitments.EXTRACTOR, "captured_at": "2026-10-01T00:00:00+00:00"}
+    store.begin()
+    _claim_metrics(store, "fin:revenue")
+    store.insert_rows(
+        "facts",
+        [_claim_fact(1, "fin:revenue", "2026-12-31", "2026-09-30", "ge", 1.3e9, "USD") | old],
+    )
+    store.commit()
+    assert len(commitments.open_claims(store, "ACME", "2026-12-31")) == 1
+    said = "For the first quarter we expect revenue of $1.5 billion."
+    _passage(store, 2, said)
+    first = _claim(passage_id=2, quote=said, comparator="eq", low=1.5e9, high=None,
+                   target_period_end="2027-03-31")  # fmt: skip
+    assert _extract(store, first)["admitted"] == 1
+    assert [c.target for c in commitments.claims(store, "ACME")] == ["2027-03-31"]
+    assert commitments.open_claims(store, "ACME", "2026-12-31") == []
+    assert commitments.judge(store, "ACME", "2026-12-31") == []
+    assert len(commitments.open_claims(store, "ACME", "2027-03-31")) == 1
+
+
+def test_an_old_empty_ok_run_without_its_answer_is_asked_once_more(store: KernelStore) -> None:
+    assert _extract(store)["status"] == "extracted"
+    store.conn.execute("UPDATE runs SET detail_json = json_remove(detail_json, '$.answer')")
+    store.commit()
+    assert [_extract(store)["status"] for _ in range(2)] == ["extracted", "reused"]
+
+
+def test_claims_found_after_an_empty_read_stand(store: KernelStore) -> None:
+    _ran(store, "ok", "2026-01-01T00:00:00+00:00", returned=0, admitted=0, answer="[]")
+    assert _extract(store, _claim())["admitted"] == 1
+    assert len(commitments.claims(store, "ACME")) == 1

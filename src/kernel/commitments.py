@@ -27,7 +27,8 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import artifacts, calc, facts, loop, passages, thesis
+from kernel import artifacts, calc, facts, loop, passages, sweep, thesis
+from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
 PROMPT_VERSION = "kernel-commitments@3"
@@ -63,6 +64,32 @@ _LOOKALIKES = (
     '"\N{LEFT DOUBLE QUOTATION MARK}\N{RIGHT DOUBLE QUOTATION MARK}',
     "-\N{HYPHEN}\N{NON-BREAKING HYPHEN}\N{FIGURE DASH}\N{EN DASH}\N{EM DASH}\N{MINUS SIGN}",
 )
+# Words of a KPI name that say when, how or on which plain basis it is stated, not what it is.
+_QUALIFIER = re.compile(
+    r"consolidated|gaap|reported|usd|bn|common|diluted|growth|rate|change|decline|expansion|"
+    r"yoy|qoq|sequential|year|quarter|over|full|fy|annualized|quarterly|ttm|q[1-4]|h[12]|20\d\d|"
+    r"constant|currency|cc|cer|fx|fxn|neutral"
+)
+# One wording for words any issuer may use, as ``sweep.measure_words`` returns them. An issuer's
+# own name for a line belongs in its section of ``thesis_rules.json``.
+_SAME_WORDS = {
+    "sale": "revenue",
+    "organic": "organic revenue",
+    "profit": "income",
+    "operation": "operating",
+    "capex": "capital expenditure",
+    "stock": "share",
+    "buyback": "share repurchase",
+    "repurchase": "share repurchase",
+    "repurchased": "share repurchase",
+    "nim": "interest margin",
+    "tpv": "payment volume",
+    "rpo": "remaining performance obligation",
+    "crpo": "current remaining performance obligation",
+    "rd": "r d",
+}
+# A second name inside a KPI name: "(NRR)", but not "(% of gross bookings)", how it is computed.
+_SECOND_NAME = re.compile(r"\(([^()%/]*)\)")
 Writer = Callable[[str], str]
 
 
@@ -188,6 +215,13 @@ def parse(text: str) -> list[dict[str, Any]]:
     return [
         cast(dict[str, Any], item) for item in cast(list[object], loaded) if isinstance(item, dict)
     ]
+
+
+def was_read(detail: Mapping[str, Any]) -> bool:
+    """Whether an ``ok`` run's record proves its answer was readable. A run that returned nothing
+    keeps the answer; without it, the run may be an unreadable answer from before ``parse``
+    refused those."""
+    return bool(detail.get("returned")) or "answer" in detail
 
 
 def _source_words(quote: str, text: str) -> str | None:
@@ -363,7 +397,8 @@ def extract(
     store: KernelStore, ticker: str, period_end: str, writer: Writer, *, model: str | None
 ) -> dict[str, Any]:
     """Claims made in one quarter. Idempotent on the quarter's passages and prompt version: a read
-    answer is reused, an unreadable one is asked again up to ``MAX_PARSE_TRIES`` times."""
+    answer is reused, an unreadable one is asked again up to ``MAX_PARSE_TRIES`` times. An ``ok``
+    run that does not prove its answer was readable (``was_read``) is asked once more."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return {"ticker": ticker, "period_end": period_end, "status": "unknown_issuer"}
@@ -374,10 +409,13 @@ def extract(
     asked = prompt(ticker, period_end, sorted(keys), texts)
     key = artifacts.input_hash([PROMPT_VERSION, ticker, period_end, asked])
     head = {"ticker": ticker, "period_end": period_end, "input_sha256": key}
+    runs = [
+        (str(r["status"]), json.loads(r["detail_json"] or "{}")) for r in store.runs("commitments")
+    ]
     tried = [
-        str(r["status"])
-        for r in store.runs("commitments")
-        if json.loads(r["detail_json"] or "{}").get("input_sha256") == key
+        status
+        for status, detail in runs
+        if detail.get("input_sha256") == key and (status != "ok" or was_read(detail))
     ]
     if "ok" in tried:
         return head | {"status": "reused"}
@@ -433,6 +471,8 @@ def extract(
         "rejected": rejected,
         "model": model,
     }
+    if not returned:
+        detail["answer"] = answer[:500]  # the proof ``was_read`` looks for
     _record(store, "ok", stamp, detail)
     if own:
         store.commit()
@@ -457,6 +497,23 @@ def _standing(found: Sequence[tuple[Claim, bool]]) -> list[Claim]:
     return [claim for held in kept.values() for claim in held]
 
 
+def _last_reads(store: KernelStore, ticker: str) -> dict[str, tuple[str, bool]]:
+    """Each quarter's newest read: its time, and whether it admitted no claim. A failed or
+    unreadable run is not a read."""
+    found: dict[str, tuple[str, bool]] = {}
+    issuer = kernel_ticker(ticker)
+    for run in store.runs("commitments"):
+        detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
+        if kernel_ticker(str(detail.get("ticker"))) != issuer:
+            continue
+        if run["status"] == "ok" and was_read(detail):
+            found[str(detail.get("period_end"))] = (
+                str(run["started_at"]),
+                not detail.get("admitted"),
+            )
+    return found
+
+
 def claims(
     store: KernelStore, ticker: str, *, target: str | None = None, every: bool = False
 ) -> list[Claim]:
@@ -475,23 +532,20 @@ def claims(
         if found
         else {}
     )
-    latest: dict[str, str] = {}  # a re-extracted quarter replaces its earlier claims
-    for fact in found:
-        if fact.extractor == EXTRACTOR:
-            made = str(json.loads(fact.dims or "{}").get("made", ""))
-            latest[made] = max(latest.get(made, ""), str(fact.captured_at or ""))
+    reads = _last_reads(store, ticker) if found else {}
     out: list[tuple[Claim, bool]] = []
     for fact in found:
-        if fact.extractor == EXTRACTOR:
-            made = str(json.loads(fact.dims or "{}").get("made", ""))
-            if str(fact.captured_at or "") != latest[made]:
-                continue
+        made = str(json.loads(fact.dims or "{}").get("made", ""))
+        # A re-read quarter replaces its earlier claims, whatever it found. A read's own claims
+        # carry its time, so at an equal time only a read that found none replaces them.
+        read = (str(fact.captured_at or ""), False)
+        if fact.extractor == EXTRACTOR and made in reads and read < reads[made]:
+            continue
         bounds = cast(dict[str, Any], json.loads(fact.text_value or "{}"))
-        made = cast(dict[str, Any], json.loads(fact.dims or "{}")).get("made", "")
         claim = Claim(
             fact.fact_id,
             fact.metric_key.removeprefix(CLAIM),
-            str(made),
+            made,
             fact.period_end,
             str(bounds.get("comparator")),
             float(bounds.get("low") or 0.0),
@@ -630,14 +684,52 @@ def evidence(outcomes: Sequence[Outcome]) -> list[dict[str, Any]]:
     ]
 
 
+def _subject(name: str) -> frozenset[str]:
+    """The words of a KPI name that say what it measures. "Revenue growth (Q4)", "Total Revenue"
+    and ``revenue_yoy`` are all about revenue; "Non-GAAP Operating Income" is its own subject."""
+    said = re.findall(r"[a-z0-9]+", name.lower())
+    words = sweep.measure_words(" ".join(said)) | ({"other"} & set(said))  # not "Other income"
+    same = " ".join(_SAME_WORDS.get(word, word) for word in words)
+    return frozenset(w for w in same.split() if not _QUALIFIER.fullmatch(w))
+
+
+def _material_subjects(ticker: str, keys: Collection[str]) -> set[frozenset[str]]:
+    """What the material metrics measure: by their keys, by the names ``thesis_rules.json`` maps
+    to them, and by the KPI names of the owner's rules, each with and without its parenthetical."""
+    # a formula over other metrics (calc:ratio:a/b) is known by its rule's name, not by its key
+    names = {key.rsplit(":", 1)[-1] for key in keys if not re.match(r"calc:\w+:", key)}
+    for section in ("*", ticker):
+        for name, mapped in thesis.rule_map().get(section, {}).items():
+            key = calc.metric_key(mapped["calc"]) if "calc" in mapped else mapped.get("fact")
+            if key in keys:
+                names.add(name)
+    owner = thesis.get(ticker, thesis.DEFAULT_ROOT)
+    for rule in owner.rules.values() if owner else ():
+        for leaf in rule.children or (rule,):
+            names |= {leaf.kpi_name, *leaf.kpi_name.split(", ")}  # a soft rule joins its metrics
+    for name in tuple(names):
+        names |= {re.sub(r"\([^()]*\)", " ", name), *_SECOND_NAME.findall(name)}
+    return {_subject(name) for name in names} - {frozenset[str]()}
+
+
 def _for_prompt(store: KernelStore, ticker: str, outcomes: Sequence[Outcome]) -> list[Outcome]:
-    """Without the claims an earlier prompt took on minor lines. A carried legacy claim names an
-    owner KPI, so it stays."""
+    """Without the claims on minor lines. A carried legacy claim can have a metric key of its
+    own, so the KPI it names is matched too: by subject or by a metric's label."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None or not outcomes:
         return []
-    keys = set(targets(store, issuer_id))
-    return [o for o in outcomes if o.claim.metric_key in keys or o.claim.legacy is not None]
+    keys = set(targets(store, issuer_id, thesis.DEFAULT_ROOT))
+    subjects = _material_subjects(store.ticker(issuer_id), keys)
+
+    def material(claim: Claim) -> bool:
+        if claim.metric_key in keys:
+            return True
+        if claim.legacy is None:
+            return False
+        name = str(claim.legacy.get("kpi_name") or claim.metric_key.rsplit(":", 1)[-1])
+        return _subject(name) in subjects or not keys.isdisjoint(store.metric_keys(issuer_id, name))
+
+    return [o for o in outcomes if material(o.claim)]
 
 
 def due(store: KernelStore, ticker: str, period_end: str) -> list[dict[str, Any]]:

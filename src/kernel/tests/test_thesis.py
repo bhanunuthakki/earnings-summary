@@ -81,6 +81,40 @@ def test_rule_verdicts(
         assert len(verdict.fact_ids) == 2
 
 
+@pytest.mark.parametrize(
+    ("values", "periods", "status", "reason", "read"),
+    [
+        # BKNG: the latest quarter is past the line, the one before is not
+        ({"2026-09-30": 8.0, "2026-06-30": 12.0}, 2, "met", "1_of_2_quarters_breach", 2),
+        (
+            {"2026-09-30": 8.0, "2026-06-30": 12.0, "2026-03-31": 9.0},
+            3, "met", "2_of_3_quarters_breach", 3,
+        ),
+        ({"2026-09-30": 8.0, "2026-06-30": 9.0}, 2, "watch", "2_consecutive_quarters_breach", 2),
+        ({"2026-09-30": 12.0, "2026-06-30": 8.0}, 2, "met", "holds", 1),
+        ({"2026-09-30": 8.0}, 2, "cannot_judge", "quarter_2_of_2: quarter_missing", 1),
+        # once a quarter held, a missing or rounded older one cannot change the verdict
+        ({"2026-09-30": 8.0, "2026-06-30": 12.0}, 3, "met", "1_of_2_quarters_breach", 2),
+        (
+            {"2026-09-30": 8.0, "2026-06-30": 12.0, "2026-03-31": 10.0},
+            3, "met", "1_of_2_quarters_breach", 2,
+        ),
+    ],
+)  # fmt: skip
+def test_a_soft_rule_states_its_breach_count_when_the_latest_quarter_is_past_the_line(
+    store: KernelStore,
+    values: dict[str, float],
+    periods: int,
+    status: str,
+    reason: str,
+    read: int,
+) -> None:
+    _facts(store, {end: (value, f"{value:g}") for end, value in values.items()})
+    rule = replace(_rule(periods=periods), soft=True)
+    verdict = thesis.judge(store, "ACME", rule, "2026-09-30", {"fact": "kpi:g"})
+    assert (verdict.status, verdict.reason, len(verdict.quarters)) == (status, reason, read)
+
+
 def test_a_rounded_figure_on_the_threshold_cannot_be_judged(store: KernelStore) -> None:
     _facts(store, {"2026-09-30": (3.0, "3"), "2026-06-30": (2.0, "2")})
     verdict = thesis.judge(store, "ACME", _rule(3.0), "2026-09-30", {"fact": "kpi:g"})
@@ -369,9 +403,15 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     (case,) = thesis.rollup(rules, [fired, held], "2026-09-30")
     assert case.status == "pressured"
     assert case.reason == "pressured: soft_level; soft rules not ported: soft_ratio"
-    # legacy: UNRESOLVED is WARN, in a quarter where at least one rule was judged
+    # owner, 2026-12: a rule the data cannot judge is named, and presses nothing
     (case,) = thesis.rollup(owner.rules, [early, held, bad], "2026-09-30")
-    assert case.reason == "pressured: soft_compound; soft rules not ported: soft_ratio"
+    assert (case.status, case.reason) == (
+        "intact",
+        "intact: nothing broken or on watch; soft rules not judged: soft_compound; "
+        "soft rules not ported: soft_ratio",
+    )
+    (case,) = thesis.rollup(owner.rules, [fired, bad], "2026-09-30")
+    assert case.reason == "pressured: soft_level; soft rules not judged: soft_compound"
     assert thesis.rollup(owner.rules, [held, bad], "2026-09-30") == []  # nothing judged: no case
 
 
@@ -391,7 +431,8 @@ def test_case_rollup_follows_legacy_precedence() -> None:
     assert case(("a", "broken"), ("b", "watch")) == "broken"
     assert case(("a", "met"), ("b", "watch")) == "pressured"
     assert case(("a", "met"), ("b", "cannot_judge")) == "intact"  # hard UNRESOLVED ranks as OK
-    assert case(("a", "met"), ("s", "cannot_judge")) == "pressured"  # soft UNRESOLVED is WARN
+    assert case(("a", "met"), ("s", "watch")) == "pressured"
+    assert case(("a", "met"), ("s", "cannot_judge")) == "intact"  # absent evidence is no pressure
 
 
 def test_a_case_names_the_break_rules_it_could_not_judge() -> None:
@@ -739,7 +780,7 @@ def test_series_below_above_and_net_adds(store: KernelStore, tmp_path: Path) -> 
     got = _verdicts(store, owner)
     assert got["adds_low"] == ("watch", "2_consecutive_quarters_breach", [3.0, 3.0])
     assert got["adds_high"] == ("met", "holds", [3.0])
-    assert got["nrr_low"] == ("met", "holds", [119.0, 121.0])
+    assert got["nrr_low"] == ("met", "1_of_2_quarters_breach", [119.0, 121.0])
     assert got["nrr_wide"][:2] == ("watch", "3_consecutive_quarters_breach")
     assert got["no_periods"][:2] == (
         "cannot_judge",

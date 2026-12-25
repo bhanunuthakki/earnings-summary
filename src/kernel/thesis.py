@@ -276,6 +276,7 @@ STATUSES = ("met", "watch", "broken", "cannot_judge")
 CASE = "case"  # the holding-level rollup line in thesis_checks: intact, pressured or broken
 UNPORTED_NOTE = "soft rules not ported"
 UNJUDGED_NOTE = "break rules not judged"
+SOFT_UNJUDGED_NOTE = "soft rules not judged"
 _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lt": lambda value, threshold: value < threshold,
     "gt": lambda value, threshold: value > threshold,
@@ -659,11 +660,13 @@ def judge(
 
     Same semantics as the legacy evaluator: ``broken`` (legacy BREACH) needs all of the
     rule's adjacent quarters to breach; ``met`` with reason ``k_of_n_quarters_breach`` is
-    legacy WARN; ``met`` with ``holds`` is OK. A missing quarter that would decide, a
-    rounded figure on the threshold, or a rule no reported figure fits is
-    ``cannot_judge`` (legacy UNRESOLVED). Quarters are always adjacent (80-100 days), so
-    ``require_adjacent_quarters`` holds by construction. ``period_end`` may be any date of
-    the quarter end: the verdict carries the issuer's own (``facts.fact_end``).
+    legacy WARN; ``met`` with ``holds`` is OK. A soft rule fires only when every quarter
+    breaches; otherwise it is ``met``, with the breach count when its latest quarter is past
+    the line. A missing quarter that would decide, a rounded figure on the threshold, or a
+    rule no reported figure fits is ``cannot_judge`` (legacy UNRESOLVED). Quarters are always
+    adjacent (80-100 days), so ``require_adjacent_quarters`` holds by construction.
+    ``period_end`` may be any date of the quarter end: the verdict carries the issuer's own
+    (``facts.fact_end``).
     """
     issuer_id = store.issuer_id(ticker)
     if issuer_id is not None:
@@ -738,12 +741,16 @@ def judge(
         (raw_value, fact_id, raw_half), factor = got
         assert cursor is not None
         value, half = raw_value * factor, raw_half * factor
+        straddles = bool(half) and abs(value - rule.threshold) <= half
+        if straddles and rule.soft and breaches < index:
+            break  # a quarter that held already decides; the rest only add to the count
         seen.append((cursor[0], cursor[1], value, fact_id))
-        if half and abs(value - rule.threshold) <= half:
+        if straddles:
             return verdict("cannot_judge", "rounded_value_straddles_threshold", seen)
-        if not compare(value, rule.threshold) and rule.soft:
-            return verdict("met", "holds", seen)  # a soft rule fires only if every quarter breaches
-        breaches += 1 if compare(value, rule.threshold) else 0
+        breach = compare(value, rule.threshold)
+        if rule.soft and index == 0 and not breach:
+            return verdict("met", "holds", seen)  # the latest quarter alone clears a soft rule
+        breaches += breach
         cursor = _previous(keys, cursor[0])
     if breaches == periods:  # a soft rule only signals: legacy YELLOW, never a break
         return verdict(
@@ -831,10 +838,10 @@ def check(
 
 def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str) -> list[Verdict]:
     """The holding's case per basis, as legacy ``_rollup_with_soft``: a broken break rule
-    breaks it; a rule on watch, or a soft rule the data cannot judge, presses it; otherwise
-    it is intact. A soft rule the kernel has not ported is named, not counted. A break rule
-    the data cannot judge ranks as OK and is named in the reason. A quarter in which no rule
-    was judged has no case: absent evidence is not a finding."""
+    breaks it; a rule on watch presses it; otherwise it is intact. A rule the data cannot
+    judge, or a soft rule the kernel has not ported, is named in the reason and never counted
+    (owner, 2026-12). A quarter in which no rule was judged has no case: absent evidence is
+    not a finding."""
     reported = {v.rule_id: v for v in verdicts if v.rule_id in rules}
     if reported and all(v.status == "cannot_judge" for v in reported.values()):
         return []
@@ -848,20 +855,17 @@ def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str)
     for suffix, chosen in bases:
         broken = [rid for rid, v in chosen.items() if v.status == "broken"]
         unported = [rid for rid, v in chosen.items() if v.reason.startswith("not_ported")]
-        pressing = [
-            rid
-            for rid, v in chosen.items()
-            if v.status == "watch"
-            or (rules[rid].soft and v.status == "cannot_judge" and rid not in unported)
-        ]
+        pressing = [rid for rid, v in chosen.items() if v.status == "watch"]
         status = "broken" if broken else "pressured" if pressing else "intact"
         named = broken or pressing
         reason = f"{status}: {', '.join(named)}" if named else "intact: nothing broken or on watch"
-        unjudged = [
-            rid for rid, v in chosen.items() if v.status == "cannot_judge" and not rules[rid].soft
-        ]
-        if unjudged:
-            reason += f"; {UNJUDGED_NOTE}: {', '.join(unjudged)}"
+        unjudged = [rid for rid, v in chosen.items() if v.status == "cannot_judge"]
+        hard = [rid for rid in unjudged if not rules[rid].soft]
+        if hard:
+            reason += f"; {UNJUDGED_NOTE}: {', '.join(hard)}"
+        soft = [rid for rid in unjudged if rules[rid].soft and rid not in unported]
+        if soft:
+            reason += f"; {SOFT_UNJUDGED_NOTE}: {', '.join(soft)}"
         soft_unported = [rid for rid in unported if rules[rid].soft]
         if soft_unported:
             reason += f"; {UNPORTED_NOTE}: {', '.join(soft_unported)}"
