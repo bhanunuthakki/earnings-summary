@@ -11,8 +11,10 @@ import functools
 import json
 import re
 import sqlite3
+import time
+import unicodedata
 from collections import Counter, defaultdict
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from html import escape
 from pathlib import Path
@@ -21,6 +23,7 @@ from urllib.parse import quote, urlencode
 
 from kernel import (
     acquire,
+    calc,
     commitments,
     dcf,
     dcf_sheets,
@@ -61,18 +64,29 @@ _DOCUMENTS = {
     "ir_transcript": "Earnings call",
     "earnings_call_transcript": "Earnings call",
 }
+_CURRENCY = re.compile(r"[A-Z]{3}")
+_PERCENT = {"percent", "pct", "%"}
 
 
 def number(value: float | None, unit: str | None) -> str:
     if value is None:
         return "—"
-    if unit == "percent":
+    if unit in _PERCENT:
         return f"{value:,.2f}%"
     if abs(value) >= 1e9:
         return f"{value / 1e9:,.2f}B"
     if abs(value) >= 1e6:
         return f"{value / 1e6:,.1f}M"
     return f"{value:,.4g}"
+
+
+def _measure(unit: str | None, currency: str | None = None) -> str:
+    """What to print after a number: its currency code, ``bps`` or ``pp``. A percentage has its
+    sign already, and a count has nothing."""
+    if unit in _PERCENT:
+        return ""
+    named = currency or unit or ""
+    return f" {named}" if _CURRENCY.fullmatch(named) or named in {"bps", "pp"} else ""
 
 
 def day(text: object) -> str:
@@ -336,10 +350,12 @@ _CORE = {
     ir_docs.PRESENTATION_KIND,
     *extract.REPORT_KINDS,
 }
+_LEGACY = "legacy:"  # marks the kind of a document carried over from the first system
+_READ_KINDS = sorted(mark + kind for kind in {*_CORE, *_CALLS} for mark in ("", _LEGACY))
 _BREAKS = (segments.BREAK, segments.BASIS_BREAK)
 _ACRONYMS = re.compile(r"\b(eps|sbc|fcf|roe|roic|ebitda|arr|nrr|rpo|aws|r&d|sg&a|ttm|yoy)\b", re.I)
-METRIC_HITS, PASSAGE_HITS = 12, 8
-SCAN_DOCUMENTS = 3  # per company, when the word index finds nothing
+METRIC_HITS, PASSAGE_HITS, COMPANY_HITS = 12, 8, 2
+SCAN_DOCUMENTS = 3  # the newest of each company, read in full
 
 
 class Metric(NamedTuple):
@@ -374,28 +390,125 @@ def _segment(key: str) -> bool:
     return key.startswith("segment:")
 
 
-def _letter(kind: str, own: bool) -> str:
-    if kind == "management_claim":
+def _letter(kind: str, key: str, own: Collection[str]) -> str:
+    """Where a figure comes from. Guidance is a claim about a coming period, kept under its own
+    key (``commitments.CLAIM``). A ``management_claim`` on any other key is a KPI management gave
+    as a bound for a quarter that ended (``call_kpis``: "over 121%"), so it is no guidance."""
+    if key.startswith(commitments.CLAIM):
         return "M"
     if kind == "consensus":
         return "T"
-    if own:
+    if kind == "management_claim" or key in own or _segment(key):
         return "K"
     return "D" if kind == "derived" else "R"
 
 
-def metric_name(key: str, label: str | None) -> str:
-    text = (label or key.rpartition(":")[2]).replace("_", " ").strip()
-    text = _ACRONYMS.sub(lambda m: m[0].upper(), text)
+_TOKEN = re.compile(r"[a-z]\w*(?:@\d+)?:\S")  # a stored key inside a label
+_FORMULAS = {  # a formula over other metrics: what parts them in its key, and its name
+    "yoy": ("", "{} growth"),
+    "yoy_pp": ("", "change in {} from a year earlier"),
+    "change_bps": ("", "change in {} from a year earlier"),
+    "sum_change_pp": ("", "change in {} from a year earlier"),
+    "decel": ("", "slowdown in {} growth"),
+    "yoy_decel_bps": ("", "slowdown in {} growth"),
+    "delta": ("", "change in {} from the quarter before"),
+    "trend_low": ("", "lowest projected {}"),
+    "trend_high": ("", "highest projected {}"),
+    "ratio": ("/", "{} as a share of {}"),
+    "ttm_ratio": ("/", "{} as a share of {}, last four quarters"),
+    "ttm_ratio_mixed": ("/", "{} as a share of {}, last four quarters"),
+    "difference": (",", "{} less {}"),
+    "ex_items": ("", "{} excluding one-time items"),
+}
+
+
+def _capital(text: str) -> str:
     return text[:1].upper() + text[1:]
 
 
+def _inside(text: str) -> str:
+    """A name within another: ``Paid seats`` as ``paid seats``, but ``AWS sales`` as it is."""
+    return text[:1].lower() + text[1:] if text[1:2].islower() else text
+
+
+def metric_name(key: str, label: str | None = None, names: Mapping[str, str] | None = None) -> str:
+    """A metric in plain words: its label, or words built from its key when the label is itself
+    a stored key (a formula's and a guidance claim's are). ``names`` is ``metric_names``."""
+    key, names = key.removeprefix(commitments.CLAIM), names or {}
+    if key in names:
+        return names[key]
+    if label is None or _TOKEN.search(label):
+        family, _, rest = key.removeprefix("calc:").partition(":")
+        mark, shape = _FORMULAS.get(family.partition("@")[0], ("", ""))
+        if rest and shape:
+            if family.startswith("trend_"):
+                rest = rest.split(":", 2)[-1]  # after its two window lengths
+            parts = rest.split(mark, 1) if mark else rest.split("+")
+            named = [_inside(metric_name(part, None, names)) for part in parts]
+            if not mark:
+                named = [" + ".join(named)]
+            elif len(named) != 2:
+                shape = "{}"
+            return _capital(shape.format(*named))
+        base, dims = calc.member(key)
+        if dims != "{}":
+            member = " · ".join(map(str, cast(dict[str, object], json.loads(dims)).values()))
+            return f"{member} {_inside(metric_name(base.rpartition(':')[2]))}"
+        label = ("segment " if _segment(key) else "") + key.rpartition(":")[2]
+    return _capital(_ACRONYMS.sub(lambda m: m[0].upper(), label.replace("_", " ").strip()))
+
+
+def metric_names(store: KernelStore, issuer_id: int) -> dict[str, str]:
+    """The issuer's own metrics (its KPIs) in plain words, by key."""
+    own = store.metric_labels(issuer_id, "")
+    plain = {key: metric_name(key, label) for key, label in own if not _TOKEN.search(label)}
+    return {key: metric_name(key, label, plain) for key, label in own}
+
+
+def _revenue_quarters(store: KernelStore, company: Company) -> int:
+    """How many quarters (or the issuer's own shortest periods) of revenue are on file."""
+    ends = {
+        facts.iso_date(f["period_end"])
+        for f in store.admitted_facts(company.issuer_id, ["fin:revenue"])
+        if f["kind"] in {"reported", "derived"}
+        and f["value"] is not None
+        and issuers.single_period(company.ticker, f["period_type"], "fin:revenue")
+    }
+    return len(facts.quarters(end for end in ends if end))
+
+
+_Stamp = tuple[object, ...]
+_HELD: dict[tuple[Path, int], tuple[_Stamp, Holdings]] = {}
+HELD_SECONDS = 600  # the longest a kept count stands, whatever the file's clock says
+
+
+def _stamp(store: KernelStore) -> _Stamp:
+    """A value that changes when any process writes the database: the size and time of the file
+    and of its write-ahead log (an empty log is made again on each open, so it says nothing)."""
+    out: list[object] = [int(time.monotonic() // HELD_SECONDS)]
+    for path in (store.path, store.path.with_name(store.path.name + "-wal")):
+        if path.exists() and (at := path.stat()).st_size:
+            out.append((path.name, at.st_mtime_ns, at.st_size))
+    return tuple(out)
+
+
 def on_file(store: KernelStore, company: Company) -> Holdings:
+    """What is held on ``company``, counted once per state of the database: the count reads every
+    fact of the company, and Explorer shows it for every company on every view and search."""
+    if store.in_transaction:  # rows not yet committed do not move the file's stamp
+        return _count(store, company)
+    slot, now = (store.path.resolve(), company.issuer_id), _stamp(store)
+    kept = _HELD.get(slot)
+    if kept is None or kept[0] != now:
+        kept = _HELD[slot] = (now, _count(store, company))
+    return kept[1]
+
+
+def _count(store: KernelStore, company: Company) -> Holdings:
     keys = [k for k in store.issuer_metric_keys(company.issuer_id) if k not in _BREAKS]
-    own = {key for key, _ in store.metric_labels(company.issuer_id, "")}
+    names = metric_names(store, company.issuer_id)
     periods: dict[tuple[str, str], set[str]] = defaultdict(set)
     labels: dict[str, str] = {}
-    quarters: set[str] = set()
     members: dict[str, set[str]] = defaultdict(set)
     for fact in store.admitted_facts(company.issuer_id, keys):
         key, kind, end = (
@@ -403,15 +516,15 @@ def on_file(store: KernelStore, company: Company) -> Holdings:
             str(fact["kind"]),
             facts.iso_date(fact["period_end"]),
         )
-        labels[key] = metric_name(key, fact["metric_label"])
         if end is None:
             continue
-        periods[(key, _letter(kind, key in own or _segment(key)))].add(end)
+        about = key.removeprefix(commitments.CLAIM)
+        if about not in labels:
+            labels[about] = metric_name(key, fact["metric_label"], names)
+        periods[(about, _letter(kind, key, names))].add(end)
         if kind not in {"reported", "derived"} or fact["value"] is None:
             continue
-        if key == "fin:revenue" and issuers.single_period(company.ticker, fact["period_type"], key):
-            quarters.add(end)
-        elif key == segments.REVENUE:
+        if key == segments.REVENUE:
             dims = cast(dict[str, object], json.loads(fact["dims_json"] or "{}"))
             if set(dims) == {"segment"}:
                 members[end].add(str(dims["segment"]))
@@ -424,11 +537,11 @@ def on_file(store: KernelStore, company: Company) -> Holdings:
             key=lambda m: (-m.periods, m.label),
         ),
         segments=sorted(members[max(members)]) if members else [],
-        quarters=len(facts.quarters(quarters)),
+        quarters=_revenue_quarters(store, company),
     )
     calls: set[str] = set()
     for row in store.documents(issuer_id=company.issuer_id):
-        kind, end = str(row["kind"]).removeprefix("legacy:"), facts.iso_date(row["period_end"])
+        kind, end = str(row["kind"]).removeprefix(_LEGACY), facts.iso_date(row["period_end"])
         if kind in _CALLS and end:
             calls.add(end)
         out.documents += kind in _CORE
@@ -491,10 +604,39 @@ def _watch_row(company: Company, held: Holdings) -> str:
     )
 
 
+# Accents that stand apart from their letter.
+_MARKS = re.compile("[\N{COMBINING GRAVE ACCENT}-\N{COMBINING LATIN SMALL LETTER X}]")
+
+
+def _bare(text: str) -> str:
+    """``text`` without accents or case, as the word index reads it: ``Itaú`` as ``itau``."""
+    letters = _MARKS.sub("", unicodedata.normalize("NFD", text))
+    return unicodedata.normalize("NFC", letters).lower()
+
+
+@functools.cache
+def _accented() -> dict[str, str]:
+    """Each letter with all its accented forms."""
+    out: dict[str, str] = defaultdict(str)
+    for char in map(chr, range(0xC0, 0x2000)):
+        letter = _bare(char)
+        if len(letter) == 1 and letter != char.lower():
+            out[letter] += char
+    return dict(out)
+
+
+@functools.lru_cache(maxsize=64)
 def _pattern(term: str) -> re.Pattern[str]:
-    """``term`` in a text whatever stands between its words (``15-90`` finds ``15–90``)."""
-    words = re.findall(r"\w+", term) or [term]
-    return re.compile("(" + r"[\W_]+".join(map(re.escape, words)) + ")", re.I)
+    """``term`` in a text whatever its accents and whatever stands between its words (``Itau``
+    finds ``Itaú``, ``15-90`` finds ``15–90``)."""
+
+    def spelt(word: str) -> str:
+        return "".join(
+            f"[{re.escape(char)}{_accented().get(char, '')}]{_MARKS.pattern}*" for char in word
+        )
+
+    words = re.findall(r"\w+", _bare(term)) or [term]
+    return re.compile("(" + r"[\W_]+".join(map(spelt, words)) + ")", re.I)
 
 
 def _marked(text: str, term: str) -> str:
@@ -528,34 +670,72 @@ def _passages(
     store: KernelStore, companies: Sequence[Company], term: str
 ) -> tuple[list[Passage], bool]:
     """Passages of tracked companies that hold ``term``, newest filing or call first, at most
-    two a company; and whether only recent documents were read. The word index answers a whole
-    word or phrase; part of a word is looked for in each company's newest documents."""
-    words = re.findall(r"\w+", term)
-    match = f'"{" ".join(words)}"'  # one quoted phrase: separate words would match apart
+    ``COMPANY_HITS`` a company; and whether only recent documents were read.
+
+    Each company's newest documents are read first, and the read stops when the page is full: a
+    common word (``revenue``) is in the first few, while the word index would join every passage
+    that holds it, once a company. The index then answers a rarer word or phrase from the older
+    documents. It does not know part of a word, which only the recent documents can show."""
     pattern = _pattern(term)
-    out: list[Passage] = []
+    recent = [
+        (facts.iso_date(doc["period_end"]) or "", doc, company)
+        for company in companies
+        for doc in store.documents(issuer_id=company.issuer_id, kinds=_READ_KINDS)[:SCAN_DOCUMENTS]
+    ]
+    found: dict[int, list[Passage]] = defaultdict(list)
+    for ended, doc, company in sorted(recent, key=lambda r: r[0], reverse=True):
+        if sum(map(len, found.values())) >= PASSAGE_HITS:
+            return _newest(found), False
+        held = found[company.issuer_id]
+        for row in store.passages(document_id=int(doc["id"])) if len(held) < COMPANY_HITS else ():
+            if pattern.search(str(row["text"])):
+                held.append(Passage(row, company, str(doc["kind"]), ended))
+                if len(held) == COMPANY_HITS:
+                    break
+    words = re.findall(r"\w+", unicodedata.normalize("NFC", term))
+    match = f'"{" ".join(words)}"'  # one quoted phrase: separate words would match apart
+    indexed = False
     for company in companies if words else ():
-        found = store.search_issuer_passages(match, company.issuer_id, "0000", "9999", limit=6)
-        said_ = [r for r in found if pattern.search(str(r["text"]))][:2]
-        out += [Passage(r, company, str(r["doc_kind"]), str(r["doc_period_end"])) for r in said_]
-    if out:
-        return sorted(out, key=lambda p: p.ended, reverse=True)[:PASSAGE_HITS], False
-    kinds = sorted({*_CORE, *_CALLS})
-    for company in companies:
-        for doc in store.documents(issuer_id=company.issuer_id, kinds=kinds)[:SCAN_DOCUMENTS]:
-            ended = facts.iso_date(doc["period_end"]) or ""
-            out += [
-                Passage(row, company, str(doc["kind"]), ended)
-                for row in store.passages(document_id=int(doc["id"]))
-                if pattern.search(str(row["text"]))
-            ][:2]
-    return sorted(out, key=lambda p: p.ended, reverse=True)[:PASSAGE_HITS], True
+        held = found[company.issuer_id]
+        rows = store.search_issuer_passages(match, company.issuer_id, "0000", "9999", limit=6)
+        indexed = indexed or bool(rows)
+        seen = {int(p.row["id"]) for p in held}
+        held += [
+            Passage(row, company, str(row["doc_kind"]), str(row["doc_period_end"]))
+            for row in rows
+            if int(row["id"]) not in seen and pattern.search(str(row["text"]))
+        ]
+    return _newest(found), not indexed
+
+
+def _newest(found: Mapping[int, Sequence[Passage]]) -> list[Passage]:
+    """The newest ``COMPANY_HITS`` of each company, then the newest of those for the page."""
+
+    def order(hits: Iterable[Passage]) -> list[Passage]:
+        return sorted(
+            sorted(hits, key=lambda p: int(p.row["id"])), key=lambda p: p.ended, reverse=True
+        )
+
+    return order(p for hits in found.values() for p in order(hits)[:COMPANY_HITS])[:PASSAGE_HITS]
+
+
+_BOUNDS = {
+    "ge": "at least",
+    "gt": "more than",
+    "le": "at most",
+    "lt": "less than",
+    "eq": "about",  # met within 5% (``commitments.EQ_TOLERANCE``)
+}
 
 
 def said(claim: commitments.Claim) -> str:
-    """What management said, as a bound: ``ge 9.00B`` or ``between 4 to 5``."""
-    high = f" to {number(claim.high, claim.unit)}" if claim.high is not None else ""
-    return f"{claim.comparator} {number(claim.low, claim.unit)}{high}"
+    """Guidance in words: ``at least 9.00B USD``, ``between 4.00% and 5.00%``. A claim stored
+    with no bound says so: its empty figure reads as 0."""
+    low, unit = number(claim.low, claim.unit), _measure(claim.unit)
+    if claim.comparator == "range" and claim.high is not None:
+        return f"between {low} and {number(claim.high, claim.unit)}{unit}"
+    word = _BOUNDS.get(claim.comparator)
+    return f"{word} {low}{unit}" if word else "no bound on file"
 
 
 def _latest(
@@ -564,10 +744,13 @@ def _latest(
     """(key, letter) -> value, period and the segment or product it is for: the newest figure of
     that letter's own kind, so a derived Q4 never stands as the reported figure."""
     out: dict[tuple[str, str], tuple[str, str, str]] = {}
-    plain = sorted({m.key for m in metrics if m.letter != "M"})
+    wanted = {(m.key, m.letter) for m in metrics}
+    plain = sorted({key for key, letter in wanted if letter != "M"})
+    names = metric_names(store, company.issuer_id) if plain else {}
     best: dict[tuple[str, str], tuple[str, bool, bool]] = {}
     for fact in facts.get(store, company.ticker, plain).facts if plain else []:
-        if fact.kind == "management_claim" or (fact.value is None and not fact.text_value):
+        slot = (fact.metric_key, _letter(fact.kind, fact.metric_key, names))
+        if slot not in wanted or (fact.value is None and not fact.text_value):
             continue
         dims = cast(dict[str, object], json.loads(fact.dims or "{}"))
         rank = (
@@ -575,24 +758,23 @@ def _latest(
             not dims,
             issuers.single_period(company.ticker, fact.period_type, fact.metric_key),
         )
-        for letter in {m.letter for m in metrics if m.key == fact.metric_key}:
-            if letter != _letter(fact.kind, letter == "K"):
-                continue
-            slot = (fact.metric_key, letter)
-            if slot in best and best[slot] >= rank:
-                continue
-            best[slot] = rank
-            shown = (
-                f"{number(fact.value, fact.unit)} "
-                f"{'' if fact.unit == 'percent' else fact.currency or ''}".strip()
-                if fact.value is not None
-                else str(fact.text_value)[:60]
-            )
-            when = f"{fact.period_type or ''} {day(fact.period_end)}".strip()
-            out[slot] = (shown, when, " · ".join(str(v) for v in dims.values()))
-    if any(m.letter == "M" for m in metrics):
+        if slot in best and best[slot] >= rank:
+            continue
+        best[slot] = rank
+        shown = (
+            number(fact.value, fact.unit) + _measure(fact.unit, fact.currency)
+            if fact.value is not None
+            else str(fact.text_value)[:60]
+        )
+        when = f"{fact.period_type or ''} {day(fact.period_end)}".strip()
+        if fact.kind == "management_claim":  # the words hold the bound: "over 121%"
+            shown = str(store.facts_by_id([fact.fact_id])[0]["raw_value_text"] or shown)
+            when += " · management's bound or estimate"
+        out[slot] = (shown, when, " · ".join(str(v) for v in dims.values()))
+    if any(letter == "M" for _, letter in wanted):
         for claim in sorted(commitments.claims(store, company.ticker), key=lambda c: c.made):
-            out[(claim.metric_key, "M")] = (said(claim), f"for {day(claim.target)}", "")
+            when = f"for the {claim.span} to {day(claim.target)}"
+            out[(claim.metric_key, "M")] = (said(claim), when, "")
     return out
 
 
@@ -603,16 +785,19 @@ def _metric_hits(
     term: str,
 ) -> tuple[list[str], int, set[int]]:
     """Rows for metrics and owner notes that hold ``term``, how many matched, and whose."""
-    words = term.casefold().split()
+    words = _bare(term).split()
+
+    def text_of(metric: Metric) -> str:
+        kind = " guidance" if metric.letter == "M" else ""
+        return _bare(f"{metric.label} {metric.key.replace('_', ' ')}{kind}")
+
     rows: list[str] = []
     total, owners = 0, set[int]()
     for company in companies:
-        found = [
-            m
-            for m in held[company.issuer_id].metrics
-            if all(w in f"{m.label} {m.key.replace('_', ' ')}".casefold() for w in words)
-        ]
-        noted = term.casefold() in company.note.casefold()
+        found = [m for m in held[company.issuer_id].metrics if all(w in text_of(m) for w in words)]
+        # The metric of that very name first, so its guidance is not cut behind longer histories.
+        found.sort(key=lambda m: _bare(m.label).split() != words)
+        noted = _bare(term) in _bare(company.note)
         total += len(found) + noted
         if found or noted:
             owners.add(company.issuer_id)
@@ -646,7 +831,7 @@ def _metric_hits(
 
 
 def _passage_hit(hit: Passage, term: str) -> str:
-    kind, ident = hit.kind.removeprefix("legacy:"), int(hit.row["id"])
+    kind, ident = hit.kind.removeprefix(_LEGACY), int(hit.row["id"])
     where = " · ".join(
         filter(
             None,
@@ -710,11 +895,11 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
     elif term:
         rows, total, owners = _metric_hits(store, companies, held, term)
         passages, recent = _passages(store, companies, term)
-        low = term.casefold()
+        low = _bare(term)
         shown = [
             c
             for c in companies
-            if low in f"{c.ticker} {c.name}".casefold()
+            if low in _bare(f"{c.ticker} {c.name}")
             or c.issuer_id in owners
             or c in {p.company for p in passages}
         ]
@@ -958,7 +1143,7 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                 [f"no judged thesis_checks row: {', '.join(unchecked)}"],
             )
         )
-    short = [(c, on_file(store, c).quarters) for c in covered]
+    short = [(c, _revenue_quarters(store, c)) for c in covered]
     short = [(c, n) for c, n in short if n < CORE_QUARTERS]
     limited = {
         c.ticker
@@ -1439,6 +1624,7 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
     found = [
         (job, row)
         for job in (*_STEPS, *(f"dcf_sheet:{c.ticker}" for c in companies))
+        if (last := store.last_run(job)) and str(last["started_at"]) >= since
         for row in store.runs(job)
         if str(row["started_at"]) >= since
     ]

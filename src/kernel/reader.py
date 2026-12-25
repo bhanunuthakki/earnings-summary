@@ -895,7 +895,9 @@ def _dismiss_matching(store: KernelStore, form: Mapping[str, str]) -> None:
     store.commit()
 
 
-def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) -> str:
+def _claim_row(
+    claim: commitments.Claim, outcome: commitments.Outcome | None, names: Mapping[str, str]
+) -> str:
     said = reader_v4.said(claim)
     status = outcome.status if outcome else "open"
     reported = (
@@ -906,7 +908,7 @@ def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) ->
     words = commitments.stating(claim) or "No one sentence holds this figure. Open the source."
     return (
         f"<tr><td class='num'>{escape(claim.made)}</td><td class='num'>{escape(claim.target)}</td>"
-        f"<td>{escape(claim.metric_key)}</td>"
+        f"<td>{escape(reader_v4.metric_name(claim.metric_key, None, names))}</td>"
         f"<td><a href='/s/f{claim.fact_id}' title='{escape(words)}'>{escape(said)}</a></td>"
         f"<td>{_pill(status)}{reported}</td></tr>"
     )
@@ -1066,6 +1068,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     body += _guard_check(store, ticker, owner)
     said = commitments.claims(store, ticker)
     if said:
+        names = reader_v4.metric_names(store, issuer_id)
         outcomes = {
             o.claim.fact_id: o
             for target in {c.target for c in said}
@@ -1074,7 +1077,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         shown, folded = (
             _table(
                 ["Made", "About", "Metric", "Said", "Outcome"],
-                [_claim_row(c, outcomes.get(c.fact_id)) for c in reversed(part)],
+                [_claim_row(c, outcomes.get(c.fact_id), names) for c in reversed(part)],
             )
             if part
             else ""
