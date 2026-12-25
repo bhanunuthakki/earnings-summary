@@ -22,7 +22,7 @@ if "%CASES%"=="" set "CASES=%KHOME%\eval_cases"
 set "DB=%KHOME%\counterread.db"
 set "LOG=%KHOME%\eval.log"
 for /f %%D in ('powershell -NoProfile -Command "Get-Date -Format yyyy-MM"') do set "MONTH=%%D"
-"%PY%" -m kernel eval capture --db "%DB%" --cases "%CASES%\%MONTH%" >> "%LOG%" 2>&1
+"%PY%" -m kernel eval capture --db "%DB%" --cases "%CASES%\%MONTH%" --per-purpose 4 >> "%LOG%" 2>&1
 if errorlevel 2 exit /b %ERRORLEVEL%
 "%PY%" -m kernel eval run --db "%DB%" --cases "%CASES%\%MONTH%" --candidate "%CANDIDATE%" --spend-cap 25 >> "%LOG%" 2>&1
 set "RUN=%ERRORLEVEL%"
