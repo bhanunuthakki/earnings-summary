@@ -1,0 +1,40 @@
+{
+  "timezone": "America/Los_Angeles",
+  "protected_windows": {
+    "daily": {
+      "start": "03:55",
+      "end": "05:05"
+    },
+    "monthly_day_1": {
+      "day": 1,
+      "start": "19:55",
+      "end": "23:35"
+    }
+  },
+  "tasks": {
+    "counterread_loop": {
+      "start_time": "01:20:00",
+      "interval": "PT4H",
+      "execution_time_limit": "PT60M",
+      "uses_llm": true,
+      "logon_type": "S4U",
+      "multiple_instances": "IgnoreNew"
+    },
+    "counterread_backup": {
+      "start_time": "02:40:00",
+      "interval": null,
+      "execution_time_limit": "PT1H",
+      "uses_llm": false,
+      "logon_type": "S4U",
+      "multiple_instances": "IgnoreNew"
+    },
+    "counterread_eval": {
+      "start_time": "20:00:00",
+      "interval": null,
+      "execution_time_limit": "PT3H30M",
+      "uses_llm": true,
+      "logon_type": "S4U",
+      "multiple_instances": "IgnoreNew"
+    }
+  }
+}

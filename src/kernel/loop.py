@@ -80,6 +80,8 @@ from kernel import (
 from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
+COVERAGE_MIN_QUARTERS = 6
+COVERAGE_TARGET_QUARTERS = 8
 DECK_PROMPT_VERSION = "kernel-loop-readout@12"  # 12: 10 plus deck notes, named as slides
 PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
 SOURCE_KINDS = {
