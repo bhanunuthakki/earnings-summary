@@ -47,6 +47,7 @@ SECTIONS = {
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
+Lines = dict[str, facts.ResolvedFact]  # member name -> its figure
 
 REVENUE, GROSS, OPERATING = "fin:revenue", "fin:gross_profit", "fin:operating_income"
 RND, SBC = "fin:research_and_development", "fin:stock_based_compensation"
@@ -227,54 +228,110 @@ def _segment(fact: facts.ResolvedFact) -> tuple[str, str] | None:
     return None if one_off or name in CONTAINERS else (str(axis), str(name))
 
 
-def _latest_filing(
-    store: KernelStore, lines: dict[str, facts.ResolvedFact]
-) -> dict[str, facts.ResolvedFact]:
-    """The members the newest filing presents: one an older filing named may sit in others."""
-    ids = sorted({f.document_id for f in lines.values() if f.document_id is not None})
-    if len(ids) < 2:
-        return lines
-    newest = max(
-        store.documents_by_id(ids),
-        key=lambda d: (str(d["filed_at"] or d["fetched_at"] or ""), int(d["id"])),
-    )
-    return {name: f for name, f in lines.items() if f.document_id == int(newest["id"])}
+def _segment_figures(
+    store: KernelStore, ticker: str
+) -> tuple[list[facts.ResolvedFact], list[facts.ResolvedFact]]:
+    """The stored segment figures, and the derived quarters ``segments.history`` withholds: an
+    input was rejected, restated or regrouped since, and ``facts.get`` still gives the old one."""
+    shown = {
+        cell.cite
+        for table in segments.history(store, ticker)
+        for _, cells in table.rows
+        for cell in cells
+        if cell.value is not None
+    }
+    usable: list[facts.ResolvedFact] = []
+    withheld: list[facts.ResolvedFact] = []
+    for fact in facts.get(store, ticker, [segments.REVENUE, *SEGMENT_MARGINS.values()]).facts:
+        stale = fact.formula_id == segments.DERIVE_FORMULA and fact.cite not in shown
+        if fact.value is not None:
+            (withheld if stale else usable).append(fact)
+    return usable, withheld
 
 
-def segment_economics(store: KernelStore, ticker: str) -> dict[str, Any]:
-    """Each segment, product and area line of the latest period on its axis: amount, share of
-    revenue, year-over-year growth (none across a break) and margin when stored."""
-    axes: dict[str, dict[Period, dict[str, facts.ResolvedFact]]] = {}
-    found = facts.get(store, ticker, [segments.REVENUE]).facts
+def _axes(ticker: str, found: Sequence[facts.ResolvedFact]) -> dict[str, dict[Period, Lines]]:
+    """The revenue lines of each year and single period, by axis."""
+    axes: dict[str, dict[Period, Lines]] = {}
     for fact in sorted(found, key=lambda f: len(f.dims)):  # a plain line before one in a total
         member, kind = _segment(fact), fact.period_type or ""
-        if member is None or fact.value is None:
+        if member is None or fact.metric_key != segments.REVENUE:
             continue
         if kind == "FY" or issuers.single_period(ticker, kind, REVENUE):
             lines = axes.setdefault(member[0], {}).setdefault((fact.period_end, kind), {})
             lines.setdefault(member[1], fact)
+    return axes
+
+
+def _latest_filing(store: KernelStore, lines: Lines) -> tuple[Lines, list[str]]:
+    """The lines the newest filing presents, and the names of the others: one only an older
+    filing named may sit in others now. The filing presents a line whichever figure won, so an
+    owner's pick or rejection does not take the line out."""
+    names = {
+        fact_id: name
+        for name, f in lines.items()
+        for fact_id in (f.fact_id, *(a.fact_id for a in f.alternates), *f.rejected)
+    }
+    filed = {
+        int(r["id"]): (str(r["doc_filed_at"] or r["doc_fetched_at"] or ""), int(r["document_id"]))
+        for r in store.resolution_rows(sorted(names))
+        if r["document_id"] is not None
+    }
+    if len(set(filed.values())) < 2:
+        return lines, []
+    newest = max(filed.values())
+    given = {names[fact_id] for fact_id, filing in filed.items() if filing == newest}
+    return {n: f for n, f in lines.items() if n in given}, sorted(lines.keys() - given)
+
+
+def segment_economics(store: KernelStore, ticker: str) -> dict[str, Any]:
+    """Each segment, product and area line of the latest period on its axis: amount, share of
+    revenue, year-over-year growth (none across a break) and margin when stored.
+    ``undisclosed`` names every split, line and figure left out."""
+    usable, stale = _segment_figures(store, ticker)
+    axes, withheld = _axes(ticker, usable), _axes(ticker, stale)
+    held = {(f.metric_key, f.dims, f.period_end, f.period_type) for f in usable}
+    ends = [e for (e, _), f in calc.series(store, ticker, REVENUE).items() if f.value is not None]
+    newest = max([*ends, *(e for periods in axes.values() for e, _ in periods)], default="")
     break_axis = {
         f.cite: json.loads(f.dims).get("axis")
         for f in facts.get(store, ticker, [segments.BREAK]).facts
     }
     rows: list[dict[str, Any]] = []
-    undisclosed: list[str] = [] if axes else ["segment revenue: not stored"]
-    for axis in (a for a in segments.AXIS_ORDER if a in axes):
-        end = max(e for e, _ in axes[axis])
-        at_end = {
-            k: _latest_filing(store, lines) for (e, k), lines in axes[axis].items() if e == end
-        }
-        kind = max(at_end, key=lambda k: k != "FY")
-        if short := sorted(at_end.get("FY", {}).keys() - at_end[kind].keys()):
+    undisclosed: list[str] = [] if axes or withheld else ["segment revenue: not stored"]
+    for axis in (a for a in segments.AXIS_ORDER if a in axes or a in withheld):
+        periods = axes.get(axis, {})
+        end = max((e for e, _ in periods), default="")
+        for (e, k), lines in sorted(withheld.get(axis, {}).items()):
+            names = sorted(lines.keys() - periods.get((e, k), {}).keys())
+            if names and (e >= end or facts.same_quarter(e, facts.months_back(end, 12))):
+                undisclosed.append(
+                    f"{axis} split for {k} {e}: withheld for {', '.join(names)}; the derived "
+                    "quarter no longer holds (an input was rejected, restated or regrouped)"
+                )
+        if not end:
+            continue
+        year_back = facts.months_back(newest, 12)
+        if end < year_back and not facts.same_quarter(end, year_back):
             undisclosed.append(
-                f"{axis} split for {kind} {end}: not stored for {', '.join(short)}; the full-year "
+                f"{axis} split: last stored for {end}, more than a year before the latest figures "
+                f"({newest}); left out as not current"
+            )
+            continue
+        at_end = {k: _latest_filing(store, lines) for (e, k), lines in periods.items() if e == end}
+        kind = max(at_end, key=lambda k: k != "FY")
+        if "FY" in at_end and (short := sorted(at_end["FY"][0].keys() - at_end[kind][0].keys())):
+            undisclosed.append(
+                f"{axis} split for {kind} {end}: unavailable for {', '.join(short)}; the full-year "
                 "lines are given"
             )
             kind = "FY"
-        period, lines = (end, kind), at_end[kind]
-        prior = facts.nearest_end(
-            [e for e, k in axes[axis] if k == kind], facts.months_back(end, 12)
-        )
+        period, (lines, older) = (end, kind), at_end[kind]
+        if older:
+            undisclosed.append(
+                f"{axis} lines for {kind} {end}: {', '.join(older)} left out; the newest filing "
+                "for the period does not give them"
+            )
+        prior = facts.nearest_end([e for e, k in periods if k == kind], facts.months_back(end, 12))
         broken = [
             b
             for b in segments.breaks_overlapping(
@@ -285,18 +342,23 @@ def segment_economics(store: KernelStore, ticker: str) -> dict[str, Any]:
         absent: dict[str, list[str]] = {}
         shown: list[dict[str, Any]] = []
         for name, fact in sorted(lines.items(), key=lambda kv: -(kv[1].value or 0.0)):
-            dims = ";".join(f"{k}={v}" for k, v in json.loads(fact.dims).items())
+            named = json.loads(fact.dims)
+            dims = ";".join(f"{k}={v}" for k, v in named.items())
+            readable = dims.count(";") == len(named) - 1  # ``calc.member`` splits a name at ";"
             own = f"{segments.REVENUE}[{dims}]"
             row = {"axis": axis, "name": name, "period_end": end, "period_type": kind}
             row |= _cell(fact) | {"share_pct": None, "yoy_pct": None}
-            wanted = {"share_pct": _ratio(own, REVENUE)}
+            wanted = {"share_pct": (_ratio(own, REVENUE), True)}  # formula, its input is usable
             if broken:
                 row["yoy_note"] = f"not comparable: {segments.format_break_warning(broken)}"
             else:
-                wanted["yoy_pct"] = f"yoy@1:{own}"
-            wanted |= {k: _ratio(f"{m}[{dims}]", own) for k, m in SEGMENT_MARGINS.items()}
-            for key, formula_id in wanted.items():
-                got = _calculated(store, ticker, formula_id, period)
+                then = (segments.REVENUE, fact.dims, prior, kind)
+                wanted["yoy_pct"] = (f"yoy@1:{own}", then in held)
+            for key, metric in SEGMENT_MARGINS.items():
+                known = (metric, fact.dims, end, kind) in held
+                wanted[key] = (_ratio(f"{metric}[{dims}]", own), known)
+            for key, (formula_id, known) in wanted.items():
+                got = _calculated(store, ticker, formula_id, period) if known and readable else ""
                 if isinstance(got, str):
                     absent.setdefault(key, []).append(name)
                 else:
@@ -309,7 +371,7 @@ def segment_economics(store: KernelStore, ticker: str) -> dict[str, Any]:
                 )
         rows += shown
         undisclosed += [
-            f"{axis} {key}: not stored for {', '.join(names)} ({kind} {end}); unavailable, not zero"
+            f"{axis} {key}: none for {', '.join(names)} ({kind} {end}); unavailable, not zero"
             for key, names in absent.items()
         ]
     return {"segments": rows, "undisclosed": undisclosed}

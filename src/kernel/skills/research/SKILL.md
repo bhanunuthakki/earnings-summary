@@ -20,13 +20,14 @@ Include: earnings-summary-investing/references/research-bar.md
   `annual_mdna`) and any later 10-Q (`quarter_mdna`, `quarter_risk_factors`), each with a
   `[p:id]` cite. They are the company's own words.
 - `financials`: admitted reported and calculated facts for the last five fiscal years and
-  eight quarters, each with a `[f:id]` cite. The figures of the next two blocks are not here.
+  eight quarters, each with a `[f:id]` cite. The figures calculated for the next two blocks
+  are only in those blocks.
 - `segment_economics`: calculated by code. `segments` lists each segment, product or area
   line of the latest period: its amount (`cite`), `share_pct` of revenue (`share_cite`),
   `yoy_pct` (`yoy_cite`), and gross or operating margin when stored. Lines on different
   `axis` values cut the same revenue in different ways; never add them. `share_note` marks
   lines on one axis that overlap, such as a subtotal beside its parts. `yoy_note` says why
-  growth is not comparable. `undisclosed` lists each absent split.
+  growth is not comparable. `undisclosed` lists each absent, withheld or outdated split.
 - `margin_bridge`: calculated by code. `annual` (up to three fiscal years) and
   `latest_quarter` (against the same quarter a year earlier) give each `reported` line, each
   line as a `pct_of_revenue`, `cash` (free cash flow before and after stock-based
@@ -87,7 +88,8 @@ Use these exact `##` and `###` headings, in this order.
    reinvestment return). Test both where optimism outruns evidence and where the market may
    lack imagination, and call out low-confidence assumptions and `valuation_gaps` plainly.
 5. `## Risks that matter`: the three company-stated risks that would most change the case,
-   each with its passage cite, in your words with a short quoted phrase.
+   each with its passage cite, in your words with a short quoted phrase. Say once, in one
+   sentence, that the evidence does not list the owner's holdings, so overlap is not assessed.
 6. `## What to watch`: the two or three reported metrics that would confirm or break the
    case next quarter, including the margin driver with room left and the price-implied
    assumption.

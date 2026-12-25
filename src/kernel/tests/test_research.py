@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, loop, research, segments, valuation
+from kernel import artifacts, calc, facts, loop, research, segments, valuation
 from kernel.store import KernelStore
 
 DAY = dt.date(2026, 12, 24)
@@ -59,6 +59,16 @@ def _add(
             }
             for (metric, end, kind), value in rows.items()
         ],
+    )
+    store.commit()
+
+
+def _filings(store: KernelStore, ticker: str, *filed: str) -> None:
+    """Filings 1, 2, ... of the issuer, filed on these days."""
+    store.begin()
+    every = {"issuer_id": store.issuer_id(ticker), "kind": "sec_annual_report"}
+    store.insert_rows(
+        "documents", [every | {"id": i, "filed_at": day} for i, day in enumerate(filed, 1)]
     )
     store.commit()
 
@@ -185,7 +195,7 @@ def test_a_partial_fourth_quarter_gives_way_to_the_full_year(store: KernelStore)
         "New": ("FY", pytest.approx(40.0)),
     }
     assert any(
-        g.startswith(f"product split for Q4 {FY26}: not stored for New")
+        g.startswith(f"product split for Q4 {FY26}: unavailable for New")
         for g in economics["undisclosed"]
     )
 
@@ -201,16 +211,7 @@ def test_overlapping_lines_are_marked_and_a_slash_in_a_name_is_read(store: Kerne
 
 def test_segment_economics_falls_back_to_the_year_and_the_newest_filing(store: KernelStore) -> None:
     _add(store, "ANNUAL", {("fin:revenue", FY26, "FY"): 100e6})
-    store.begin()
-    issuer_id = store.issuer_id("ANNUAL")
-    store.insert_rows(
-        "documents",
-        [
-            {"id": i, "issuer_id": issuer_id, "kind": "sec_annual_report", "filed_at": day}
-            for i, day in ((1, "2026-03-01"), (2, "2026-09-01"))
-        ],
-    )
-    store.commit()
+    _filings(store, "ANNUAL", "2026-03-01", "2026-09-01")
     for name, value, filing in (("Old", 100e6, 1), ("Brazil", 80e6, 2), ("Mexico", 20e6, 2)):
         line = {(segments.REVENUE, FY26, "FY"): value}
         _add(store, "ANNUAL", line, {"geography": name}, document_id=filing)
@@ -222,7 +223,110 @@ def test_segment_economics_falls_back_to_the_year_and_the_newest_filing(store: K
     assert (
         economics["segments"][0]["yoy_pct"] is None and "yoy_note" not in economics["segments"][0]
     )
-    assert research.segment_economics(store, "ANNUAL")["segments"][0]["period_type"] == "FY"
+    assert economics["segments"][0]["period_type"] == "FY"
+    assert any(f"FY {FY26}: Old left out" in g for g in economics["undisclosed"])
+
+
+def test_an_owner_pick_of_an_older_filing_keeps_the_line(store: KernelStore) -> None:
+    _add(store, "ANNUAL", {("fin:revenue", FY26, "FY"): 100e6})
+    _filings(store, "ANNUAL", "2026-03-01", "2026-09-01")
+    for name, first, second in (("Brazil", 75e6, 80e6), ("Mexico", 25e6, 20e6)):
+        for filing, value in ((1, first), (2, second)):
+            line = {(segments.REVENUE, FY26, "FY"): value}
+            _add(store, "ANNUAL", line, {"geography": name}, document_id=filing)
+    found = facts.get(store, "ANNUAL", [segments.REVENUE]).facts
+    (brazil,) = [f for f in found if "Brazil" in f.dims]
+    facts.override(store, brazil.alternates[0].fact_id, "pick", "the first filing is right")
+    economics = research.segment_economics(store, "ANNUAL")
+    values = {name: row["value"] for name, row in _by_name(economics).items()}
+    assert values == {"Brazil": 75e6, "Mexico": 20e6}
+    assert not any("left out" in g for g in economics["undisclosed"])
+
+
+def _derived_fourth_quarters(store: KernelStore) -> None:
+    """Two years whose fourth quarters exist only as the year less nine months."""
+    _add(
+        store,
+        "SPLIT",
+        {
+            ("fin:revenue", "2024-12-31", "Q4"): 100e6,
+            ("fin:revenue", "2024-12-31", "FY"): 400e6,
+            ("fin:revenue", "2025-12-31", "Q4"): 150e6,
+            ("fin:revenue", "2025-12-31", "FY"): 600e6,
+        },
+    )
+    _filings(store, "SPLIT", "2024-10-30", "2025-02-10", "2025-10-30", "2026-02-10", "2026-06-01")
+    spans = (
+        ("2024-09-30", "9M", 300e6),
+        ("2024-12-31", "FY", 400e6),
+        ("2025-09-30", "9M", 450e6),
+        ("2025-12-31", "FY", 600e6),
+    )
+    for name, part in (("Core", 0.6), ("Other", 0.4)):
+        for filing, (end, kind, total) in enumerate(spans, 1):
+            line = {(segments.REVENUE, end, kind): total * part}
+            _add(store, "SPLIT", line, {"product": name}, document_id=filing)
+    assert segments.derive(store, store.ensure_issuer("SPLIT")) == 4
+    store.commit()
+
+
+def _core(store: KernelStore, end: str, kind: str) -> int:
+    found = facts.get(store, "SPLIT", [segments.REVENUE], periods=[end], period_type=kind).facts
+    return next(f.fact_id for f in found if "Core" in f.dims)
+
+
+@pytest.mark.parametrize("how", ["rejected", "restated"])
+def test_a_derived_quarter_the_reader_withholds_is_not_cited(store: KernelStore, how: str) -> None:
+    _derived_fourth_quarters(store)
+    quarter = _by_name(research.segment_economics(store, "SPLIT"))["Core"]
+    assert quarter["cite"] == f"[f:{_core(store, '2025-12-31', 'Q4')}]"
+    assert (quarter["period_type"], quarter["yoy_pct"]) == ("Q4", pytest.approx(50.0))
+    if how == "rejected":
+        facts.override(store, _core(store, "2025-09-30", "9M"), "reject", "misread table")
+    else:
+        line = {(segments.REVENUE, "2025-09-30", "9M"): 240e6}
+        _add(store, "SPLIT", line, {"product": "Core"}, document_id=5)
+    economics = research.segment_economics(store, "SPLIT")
+    assert quarter["cite"] not in json.dumps(economics)
+    assert {n: r["period_type"] for n, r in _by_name(economics).items()} == {
+        "Core": "FY",
+        "Other": "FY",
+    }
+    withheld = "product split for Q4 2025-12-31: withheld for Core;"
+    assert any(g.startswith(withheld) for g in economics["undisclosed"])
+
+
+def test_growth_on_a_withheld_year_earlier_quarter_is_a_gap(store: KernelStore) -> None:
+    _derived_fourth_quarters(store)
+    facts.override(store, _core(store, "2024-09-30", "9M"), "reject", "misread table")
+    economics = research.segment_economics(store, "SPLIT")
+    rows, gaps = _by_name(economics), economics["undisclosed"]
+    assert (rows["Core"]["period_type"], rows["Core"]["yoy_pct"]) == ("Q4", None)
+    assert rows["Other"]["yoy_pct"] == pytest.approx(50.0)
+    assert any(g.startswith("product split for Q4 2024-12-31: withheld for Core;") for g in gaps)
+    assert any(g.startswith("product yoy_pct: none for Core (Q4") for g in gaps)
+
+
+def test_a_split_no_longer_given_is_not_shown_as_current(store: KernelStore) -> None:
+    _software(store)
+    _add(store, "SOFT", {(segments.REVENUE, FY25, "FY"): 900e6}, {"geography": "Europe"})
+    economics = research.segment_economics(store, "SOFT")
+    assert "Europe" not in _by_name(economics)
+    left_out = f"geography split: last stored for {FY25}"
+    assert any(g.startswith(left_out) for g in economics["undisclosed"])
+    # An area split given once a year stays current until the next year is due.
+    _add(store, "SOFT", {(segments.REVENUE, FY26, "FY"): 990e6}, {"geography": "Europe"})
+    assert _by_name(research.segment_economics(store, "SOFT"))["Europe"]["period_end"] == FY26
+
+
+def test_a_semicolon_in_a_name_keeps_the_amount_and_states_the_gap(store: KernelStore) -> None:
+    _software(store)
+    _add(store, "SOFT", {(segments.REVENUE, Q_NOW, "Q3"): 50e6}, {"product": "Sales; Marketing"})
+    economics = research.segment_economics(store, "SOFT")
+    row = _by_name(economics)["Sales; Marketing"]
+    assert row["value"] == 50e6 and row["share_pct"] is None
+    gap = "product share_pct: none for Sales; Marketing"
+    assert any(g.startswith(gap) for g in economics["undisclosed"])
 
 
 def test_margin_bridge_adds_up_and_names_each_gap(store: KernelStore) -> None:
