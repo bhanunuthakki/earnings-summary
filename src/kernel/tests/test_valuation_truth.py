@@ -642,6 +642,102 @@ def test_a_quarter_reported_after_the_split_that_followed_it_is_not_moved(
     assert "split_factor" not in detail
 
 
+# --- one current figure for a day ------------------------------------------------------------
+
+
+def test_a_same_day_correction_supersedes_the_figure_it_replaces(store: KernelStore) -> None:
+    day, key = dt.date(2026, 11, 20), "valuation:ACME:trailing_pe_percentile"
+    old = _split_history(store, "2026-11-02", {}, None)
+    (before,) = store.series(key)
+    assert json.loads(before["detail_json"])["split_basis"] == [["2026-11-02", 10.0]]
+    valuation.trailing_pe(store, "ACME", day)
+    assert [r["id"] for r in store.series(key)] == [before["id"]]  # nothing changed: reused
+    store.add_series(  # the publisher corrects the split to 5-for-1
+        [_split("2026-11-02", 5.0) | {"captured_at": "2026-11-20T00:00:00+00:00"}]
+    )
+    rows, _ = valuation.trailing_pe(store, "ACME", day)
+    after = rows["trailing_pe_percentile"]
+    assert after["supersedes_id"] == before["id"] and after["detail_json"] != before["detail_json"]
+    assert old["split_factor"] == 10.0
+    marks = store.conn.execute(
+        "SELECT COUNT(*) FROM series s WHERE series_key = ? AND NOT EXISTS "
+        "(SELECT 1 FROM series n WHERE n.supersedes_id = s.id)",
+        (key,),
+    ).fetchone()
+    assert marks[0] == 1 and store.series(key)[0]["id"] == after["id"]
+    assert store.series_by_id([before["id"]])[0]["value"] == before["value"]  # kept as evidence
+
+
+# --- the peer median -------------------------------------------------------------------------
+
+
+def _peer_group(store: KernelStore, monkeypatch: pytest.MonkeyPatch, priced: dict[str, float]):
+    """ACME's curated set (AA, BB, CC and DD in the median, EE beside it); ``priced`` gives the
+    forward P/E of the names that have one."""
+    entry = {
+        "basis": "widget makers",
+        "median": ["AA", "BB", "CC", "DD"],
+        "shown": [{"ticker": "EE", "reason": "half the size"}],
+        "excluded_sectors": ["gadgets"],
+    }
+    monkeypatch.setattr(valuation, "_peer_file", lambda: {"ACME": entry, "FLAT": ["AA", "BB"]})
+    day = "2026-11-20"
+    for name, multiple in priced.items():
+        store.add_series(
+            [
+                series_row(f"price:{name}", multiple, day, "price"),
+                series_row(f"consensus:{name}:eps:2027-12-31", 1.0, day)
+                | {"period_end": "2027-12-31"},
+            ]
+        )
+    return valuation.compute(store, "ACME", dt.date.fromisoformat(day))
+
+
+def test_the_peer_median_names_who_is_in_it_and_who_is_beside_it(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v = _peer_group(store, monkeypatch, {"AA": 10.0, "BB": 20.0, "DD": 40.0, "EE": 90.0})
+    row = v.rows["peer_median"]
+    detail = json.loads(row["detail_json"])
+    assert row["value"] == 20.0 and [p["ticker"] for p in v.shown] == ["EE"]
+    assert (detail["used"], detail["missing"]) == (["AA", "BB", "DD"], ["CC"])
+    assert detail["basis"] == "widget makers" and detail["shown"] == {"EE": "half the size"}
+    section = valuation.line(store, "ACME", dt.date(2026, 11, 20))
+    assert "median 20.0x" in section and "Shown beside that median, not in it: EE 90.0x" in section
+    assert artifacts.check(store, section, require_case=False)[0] == []
+
+
+def test_two_peers_make_no_median(store: KernelStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    v = _peer_group(store, monkeypatch, {"AA": 10.0, "BB": 20.0, "EE": 90.0})
+    evidence = valuation.cited(v.rows["peer_median"])
+    assert evidence["value"] is None and evidence["unavailable"]["reason"] == "too_few_peers"
+    assert evidence["unavailable"]["used"] == ["AA", "BB"]
+    assert evidence["unavailable"]["missing"] == ["CC", "DD"]
+    section = valuation.line(store, "ACME", dt.date(2026, 11, 20))
+    assert "fewer than three peers have a stored multiple" in section and "median" not in section
+    assert artifacts.check(store, section, require_case=False)[0] == []
+
+
+def test_the_market_sync_reads_the_median_and_the_shown_peers(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _peer_group(store, monkeypatch, {})
+    asked: list[tuple[str, bool]] = []
+
+    def sync(_: KernelStore, ticker: str, *__: Any, peer: bool = False, **___: Any) -> Any:
+        asked.append((ticker, peer))
+        return market.Synced(ticker, "ok")
+
+    monkeypatch.setattr(market, "Yahoo", lambda: None)
+    monkeypatch.setattr(market, "sync", sync)
+    valuation.sync_market(store, ["ACME", "AA"], dt.date(2026, 11, 20))
+    assert asked == [("ACME", False), ("AA", False), *((p, True) for p in ("BB", "CC", "DD", "EE"))]
+    assert valuation.peers("FLAT") == ["AA", "BB"]  # a plain list still works
+    assert valuation.peer_set("FLAT") == {
+        "basis": None, "median": ["AA", "BB"], "shown": [], "excluded_sectors": [],
+    }  # fmt: skip
+
+
 # --- free cash flow of a lender --------------------------------------------------------------
 
 

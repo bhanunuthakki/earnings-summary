@@ -1,5 +1,5 @@
 {
- "_source": "legacy comparable_set_members, snapshot 0084, harvested 2026-11-29: llm_ratified, then llm_ratified context-only, then industry_seed; at most six; owner-editable",
+ "_source": "legacy comparable_set_members, snapshot 0084, harvested 2026-11-29: llm_ratified, then llm_ratified context-only, then industry_seed; at most six; owner-editable; an entry with a basis is the owner's own set (2026-12-25)",
  "ABNB": [
   "ETSY",
   "UBER",
@@ -477,14 +477,31 @@
   "DNNGY",
   "EDPFY"
  ],
- "NOW": [
-  "FRSH",
-  "PEGA",
-  "APPN",
-  "CRM",
-  "MNDY",
-  "PATH"
- ],
+ "NOW": {
+  "basis": "large-cap enterprise workflow and application software",
+  "median": [
+   "CRM",
+   "SAP",
+   "VEEV",
+   "WDAY",
+   "ADBE",
+   "INTU",
+   "TEAM"
+  ],
+  "shown": [
+   {
+    "ticker": "MNDY",
+    "reason": "mid-cap work management; tested beside median"
+   },
+   {
+    "ticker": "ORCL",
+    "reason": "AI capex distorts multiple; tested beside median"
+   }
+  ],
+  "excluded_sectors": [
+   "cybersecurity"
+  ]
+ },
  "NSP": [
   "ADP",
   "PAYC",
