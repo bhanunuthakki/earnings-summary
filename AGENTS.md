@@ -22,6 +22,15 @@ Pull-only localhost equity-research platform. All product code lives in `src/ker
 - Follow [financial narrative grounding](directives/llm_calls.md#financial-narrative-grounding) for every financial LLM answer. `directives/directive_manifest.json` classifies directives: Only `canonical` entries own active policy.
 - `MODEL` in `src/kernel/llm.py` is owner-changed (`directives/model_eval_loop.md`). Explicit Judge selection and independence remain separate. Check `directives/llm_quota_scheduling.md` before scheduled or burst LLM jobs. Pass keys via env vars or the external env file, never CLI args.
 
+## External source limits
+
+If a limit below, or one you find in a new source, prevents an answer, stop and report it. Never substitute a proxy silently.
+
+- `src/kernel/market.py` (`yfinance`): unofficial third-party observations in `series` only (never `facts`); consensus keeps publisher currency (e.g. DKK for USD ADRs); use `adjusted` for returns and plain close for multiples/DCF (`src/kernel/tests/test_prices.py`).
+- `src/kernel/insiders.py` (SEC Forms 4/5): US SEC XML filings only; does not cover Canadian SEDI filings, so no result does not mean no insider trades (`src/kernel/tests/test_feeds.py`).
+- `src/kernel/transcripts.py`: `aggregator:roic` is fallback-only when no issuer transcript exists and never ranks as an issuer document (`src/kernel/tests/test_transcripts.py`).
+- `src/kernel/etf.py`: static snapshots (fetcher retired): state the snapshot date and never call the holdings current; snapshots summing below 98% are partial and cannot support a full look-through total (`src/kernel/tests/test_feeds.py`).
+
 ## Checks
 
 - Iteration: `make check-fast` (format, Ruff, public tree, instruction/rule checks). Typecheck: `make typecheck` (strict Pyright). Targeted `pytest` runs serially with hermetic temp kernel DBs. Keep PRs small enough to review schema and reader changes together.
