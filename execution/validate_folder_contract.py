@@ -9,20 +9,11 @@ from pathlib import Path
 from typing import cast
 
 ROOT = Path(__file__).resolve().parents[1]
-CONTRACT_PATH = ROOT / "directives" / "folder_structure.md"
-START = "<!-- folder-contract:start -->"
-END = "<!-- folder-contract:end -->"
+CONTRACT_PATH = ROOT / "execution" / "folder_contract.json"
 
 
 def _load_contract() -> dict[str, object]:
-    text = CONTRACT_PATH.read_text(encoding="utf-8")
-    try:
-        block = text.split(START, 1)[1].split(END, 1)[0].strip()
-    except IndexError as exc:
-        raise ValueError("folder contract markers are missing") from exc
-    if not block.startswith("```json") or not block.endswith("```"):
-        raise ValueError("folder contract must be a fenced JSON block")
-    payload: object = json.loads(block.removeprefix("```json").removesuffix("```").strip())
+    payload: object = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
     if not isinstance(payload, dict):
         raise ValueError("folder contract root must be an object")
     payload_dict = cast(dict[object, object], payload)
@@ -65,13 +56,20 @@ def validate() -> list[str]:
         return [str(exc)]
 
     required_source = _string_set(payload, "required_source_directories", errors)
+    optional_source: set[str] = (
+        _string_set(payload, "optional_source_directories", errors)
+        if "optional_source_directories" in payload
+        else set()
+    )
     required_state = _string_set(payload, "required_state_directories", errors)
     optional_runtime = _string_set(payload, "optional_runtime_directories", errors)
     tooling = _string_set(payload, "tooling_directories", errors)
     exceptions = _string_set(payload, "registered_exception_directories", errors)
     forbidden = _string_set(payload, "forbidden_top_level_directories", errors)
     forbidden_paths = _string_set(payload, "forbidden_paths", errors)
-    registered = required_source | required_state | optional_runtime | tooling | exceptions
+    registered = (
+        required_source | optional_source | required_state | optional_runtime | tooling | exceptions
+    )
 
     overlap = (required_source & optional_runtime) | (required_state & optional_runtime)
     if overlap:

@@ -31,6 +31,15 @@ def _load_manifest() -> dict[str, object]:
 
 def validate() -> list[str]:
     errors: list[str] = []
+    actual: set[str] = (
+        {path.relative_to(DIRECTIVES).as_posix() for path in DIRECTIVES.rglob("*.md")}
+        if DIRECTIVES.is_dir()
+        else set()
+    )
+    if not MANIFEST.exists():
+        if actual:
+            return [f"missing manifest for directives: {sorted(actual)}"]
+        return []
     try:
         payload = _load_manifest()
     except ValueError as exc:
@@ -48,7 +57,6 @@ def validate() -> list[str]:
         return errors
     entries = cast(dict[str, object], entries_dict)
 
-    actual = {path.relative_to(DIRECTIVES).as_posix() for path in DIRECTIVES.rglob("*.md")}
     declared = set(entries)
     for missing in sorted(actual - declared):
         errors.append(f"unclassified directive: directives/{missing}")
@@ -142,13 +150,14 @@ def validate() -> list[str]:
                 )
 
     readme = DIRECTIVES / "README.md"
-    try:
-        readme_text = readme.read_text(encoding="utf-8")
-    except OSError as exc:
-        errors.append(f"cannot read directives/README.md: {exc}")
-    else:
-        if "directive_manifest.json" not in readme_text:
-            errors.append("directives/README.md must link the complete manifest")
+    if readme.exists() or entries:
+        try:
+            readme_text = readme.read_text(encoding="utf-8")
+        except OSError as exc:
+            errors.append(f"cannot read directives/README.md: {exc}")
+        else:
+            if "directive_manifest.json" not in readme_text:
+                errors.append("directives/README.md must link the complete manifest")
 
     return errors
 
@@ -159,6 +168,9 @@ def main() -> int:
         for error in errors:
             print(f"directive-manifest: {error}", file=sys.stderr)
         return 1
+    if not MANIFEST.exists():
+        print("directive-manifest: ok (0 Markdown directives)")
+        return 0
     entries = _load_manifest().get("directives")
     if not isinstance(entries, dict):
         print("directive-manifest: directives disappeared after validation", file=sys.stderr)
