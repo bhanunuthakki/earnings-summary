@@ -193,10 +193,21 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         if last is not None
         else None
     )
-    evidence["owner_open_items"] = [
-        {"kind": row["kind"], "body": row["body"], "created_at": row["created_at"]}
+    from kernel import lenses
+
+    open_questions = [
+        row
         for row in store.journal(issuer_id=issuer_id, status="open")
         if row["kind"] == "question"
+    ]
+    stale_rt = [
+        row for row in open_questions if lenses.is_earlier_quarter(dict(row), plan.last_period)
+    ]
+    stale_ids = {int(row["id"]) for row in stale_rt}
+    evidence["owner_open_items"] = [
+        {"kind": row["kind"], "body": row["body"], "created_at": row["created_at"]}
+        for row in open_questions
+        if int(row["id"]) not in stale_ids
     ] + [
         {
             "kind": "decision",
@@ -206,6 +217,8 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         for row in store.decisions(issuer_id=issuer_id, status="active")[:1]
         if row["notes"]
     ]
+    if stale_rt:
+        evidence["earlier_red_team_count"] = len(stale_rt)
     evidence["open_claims"] = commitments.open_claims(store, plan.ticker, plan.period_end)
     evidence["print"] = asdict(plan) | {"days_until": (_date(plan.expected_print) - as_of).days}
     evidence["consensus"] = [

@@ -395,3 +395,50 @@ def test_non_sec_ir_release_and_yahoo_estimated_schedule(store: KernelStore) -> 
         "2027-02-04",
         "yahoo_estimated",
     )
+
+
+def test_prebrief_omits_earlier_quarter_red_team_and_keeps_current_cycle(
+    store: KernelStore,
+) -> None:
+    """M-75: pre-brief bundles include current-cycle red-team questions and non-red-team owner
+    questions, omit earlier-quarter unanswered red-team items, and record earlier_red_team_count."""
+    store.begin()
+    store.insert_rows(
+        "journal",
+        [
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Stale Q2 red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-08"}),
+                "created_at": "2026-08-15T00:00:00+00:00",
+            },
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Current-cycle red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-11"}),
+                "created_at": "2026-11-10T00:00:00+00:00",
+            },
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Owner personal question",
+                "detail_json": "{}",
+                "created_at": "2026-07-01T00:00:00+00:00",
+            },
+        ],
+    )
+    store.commit()
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    b = prebrief.bundle(store, plan, dt.date(2027, 1, 25))
+    bodies = {item["body"] for item in b["owner_open_items"]}
+    assert "Stale Q2 red-team challenge" not in bodies
+    assert {"Current-cycle red-team challenge", "Owner personal question"} <= bodies
+    assert b["earlier_red_team_count"] == 1
+    # Stale red-team item stays open in journal
+    assert len(store.journal(issuer_id=1, status="open")) == 3
