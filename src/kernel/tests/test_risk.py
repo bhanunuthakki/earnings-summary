@@ -766,7 +766,7 @@ def test_what_if_targeted_swap_and_sleeve_funding_deltas(
         risk.what_if(store, "NEW", 0.25, ON, funding="cash")
 
 
-def test_risk_page_4act_presentation_parity_and_tax_quarantine(
+def test_risk_page_sections_presentation_parity_and_tax_quarantine(
     store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     store.ensure_issuer("AAA", list_type="portfolio")
@@ -818,13 +818,13 @@ def test_risk_page_4act_presentation_parity_and_tax_quarantine(
     monkeypatch.setattr(risk, "live_tax_ladder", _fake_tax)
     html = reader.risk_page(store, tmp_path, {})
     for token in (
-        "id='act-1'",
-        "id='act-2'",
-        "id='act-3'",
-        "id='act-4'",
+        "id='regimes'",
+        "id='clusters'",
+        "id='funding'",
+        "id='holdings'",
         "PM Triage Queue",
-        "Act I →",
-        "Act IV →",
+        "<a href='#regimes'>",
+        "<a href='#holdings'>",
         "STRUCTURAL",
         "Historical Crisis Reality Check (Book vs SPY)",
         "data-crisis-tab='bear_2022'",
