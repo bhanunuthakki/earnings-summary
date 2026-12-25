@@ -1164,3 +1164,50 @@ def test_non_usd_quote_dcf_seed_quarterly_share_fallback_and_fx_consensus(
     saved = dcf.new(store, "1548.HK", on="2026-12-01")
     assert not isinstance(saved, dict) and saved["currency"] == "HKD"
     store.close()
+
+
+def test_financial_lender_rebuild_refreshes_actuals_and_new_guards_fcff(
+    store: KernelStore,
+) -> None:
+    """M-73: platform_fcfe / lender engines refresh reported equity & shares on rebuild while
+    keeping owner assumptions untouched, and dcf.new() guards credit/financial issuers from
+    blind FCFF seeding."""
+    # Guard in dcf.new() for known credit/financial issuers (e.g. JPM, NU, SOFI)
+    with pytest.raises(dcf.DcfError, match="credit/financial issuer"):
+        dcf.new(store, "JPM", on="2026-12-01")
+
+    # platform_fcfe rebuild refreshes eq0 and shares while keeping owner ROE/ARPAC assumptions
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:total_stockholders_equity", "family": "financial", "label": "equity"},
+            {"key": "fin:weighted_avg_shares_diluted", "family": "financial", "label": "shares"},
+        ]
+    )
+    store.insert_one(
+        "facts",
+        _reported("fin:total_stockholders_equity", "Q3", "2026-09-30", 8_500e6)
+        | {"document_id": None},
+    )
+    store.insert_one(
+        "facts",
+        _reported("fin:weighted_avg_shares_diluted", "Q3", "2026-09-30", 4_900e6)
+        | {"unit": "shares", "currency": None, "document_id": None},
+    )
+    store.commit()
+    dcf.save(
+        store,
+        "ACME",
+        "platform_fcfe",
+        PLATFORM,
+        on="2026-08-01",
+        source={"inputs_as_of": "2026-08-01"},
+    )
+    store.commit()
+    _price(store, PLATFORM["price"] * 1.02)
+    rebuilt = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
+    assert isinstance(rebuilt, dict)
+    assert rebuilt["inputs"]["eq0"] == pytest.approx(8_500.0)
+    assert rebuilt["inputs"]["shares"] == pytest.approx(4_900.0)
+    assert rebuilt["inputs"]["terminal_roe"] == PLATFORM["terminal_roe"]
+    assert "eq0" in rebuilt["source"]["refreshed"] and "shares" in rebuilt["source"]["refreshed"]

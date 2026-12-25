@@ -1649,6 +1649,27 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     return inputs, {"source": source, "price_cite": price_cite}
 
 
+FINANCIAL_ENGINES = frozenset(
+    {"bank_excess_return", "platform_fcfe", "meli_sotp", "fintech_sotp", "holdco_sotp"}
+)
+CREDIT_ISSUERS = frozenset({"JPM", "HDB", "NU", "SOFI", "BN", "MELI", "COIN"})
+
+
+def _is_credit_issuer(store: KernelStore, ticker: str) -> bool:
+    """Whether ``ticker`` is a bank, lender, or financial holding company where FCFF is inappropriate."""
+    symbol = issuers.kernel_ticker(ticker)
+    if symbol in CREDIT_ISSUERS:
+        return True
+    if any(k.rpartition(":")[2] in FINANCIAL_ENGINES for k in store.series_keys(symbol, "dcf")):
+        return True
+    quoted = store.series(f"multiples:{symbol}", latest_only=True)
+    if quoted:
+        sector = json.loads(quoted[0]["detail_json"] or "{}").get("sector")
+        if sector == "Financial Services":
+            return True
+    return False
+
+
 def new(
     store: KernelStore,
     ticker: str,
@@ -1656,9 +1677,17 @@ def new(
     *,
     on: str,
     preview: bool = False,
+    allow_fcff: bool = False,
 ) -> dict[str, Any] | sqlite3.Row:
     """Start an FCFF run for a name with none: seed it, apply owner edits, preview or save.
-    Refused while cash or debt has no balance-sheet row and no owner value."""
+    Refused while cash or debt has no balance-sheet row and no owner value, and refused for
+    credit/financial issuers unless ``allow_fcff=True``."""
+    if not allow_fcff and _is_credit_issuer(store, ticker):
+        raise DcfError(
+            f"{issuers.kernel_ticker(ticker)}: credit/financial issuer — FCFF is not appropriate "
+            "for banks or lenders; start an equity/financial engine (bank_excess_return, "
+            "platform_fcfe, holdco_sotp, or fintech_sotp) or pass allow_fcff=True"
+        )
     inputs, meta = seed(store, ticker, on=on)
     missing = cast(list[str], meta["source"].get("balance_missing", []))
     if refused := [key for key in missing if key not in (changes or {})]:
@@ -1763,15 +1792,14 @@ _DATA = ("price", "fx_to_usd", "cash_m", "total_debt_m", "diluted_shares_m", "da
 # owner-reviewed period); the bank builder also re-read the credit book from FMP, which the
 # kernel facts have no line for. The rebuild keeps them and says so.
 NOT_REFRESHED = {
-    "platform_fcfe": "every input but the price is owner-entered (legacy "
-    "<T>_platform.json); legacy refreshed only the price",
-    "holdco_sotp": "every mark is owner-entered with its note (legacy sotp marks); legacy "
-    "refreshed only the price",
-    "fintech_sotp": "segment contribution profits, multiples and corporate costs are "
-    "owner-entered (legacy <T>_sotp.json); legacy refreshed only the price",
-    "meli_sotp": "segment revenue, the credit book, net cash and shares come from an "
-    "owner-reviewed period (legacy input recipe); a new period needs a new review: set them "
-    "with kernel dcf edit",
+    "platform_fcfe": "book equity (eq0), diluted shares and price refresh from reported facts; "
+    "customers, ARPAC, credit book and margins are owner-entered (legacy <T>_platform.json)",
+    "holdco_sotp": "diluted shares (shares_m) and price refresh from reported facts; segment "
+    "marks are owner-entered with notes (legacy sotp marks)",
+    "fintech_sotp": "diluted shares (shares_m) and price refresh from reported facts; segment "
+    "contribution profits, multiples and corporate costs are owner-entered (legacy <T>_sotp.json)",
+    "meli_sotp": "diluted shares and price refresh from reported facts; segment revenue, credit "
+    "book and net cash come from an owner-reviewed period (set them with kernel dcf edit)",
     "onon_economic_fcff": "the reported drivers and the CHF rate come from an owner-reviewed "
     "period (legacy input recipe); a new period needs a new review: set them with kernel dcf edit",
     "bank_excess_return": "the credit book and earning assets have no reported line in the "
@@ -1784,8 +1812,9 @@ _BANK = {"equity": "fin:total_stockholders_equity", "shares": "fin:weighted_avg_
 def _bank_facts(
     store: KernelStore, ticker: str, old: Inputs, on: str
 ) -> tuple[dict[str, tuple[float, str]], list[str], str | None]:
-    """Legacy ``load_actuals``' reported lines that the kernel holds: the latest fiscal year's
-    book equity and diluted shares (millions), with the FX rate of a non-USD reporter."""
+    """Reported actuals for financial/lender engines: latest book equity (``equity`` or ``eq0``)
+    and diluted shares (``shares`` or ``shares_m``, with quarterly fallback when annual is missing),
+    plus ``fx_to_usd`` for non-USD reporters. Keeps all owner valuation assumptions untouched."""
     from kernel import facts  # facts does not import dcf; kept local, as in seed
 
     plain = [
@@ -1794,28 +1823,44 @@ def _bank_facts(
         if f.dims == "{}" and f.value is not None and f.period_end <= on
     ]
     found = [f for f in plain if f.period_type == "FY"]
-    if not found:
-        return {}, ["no annual reported equity or shares: both kept"], None
-    end = max(f.period_end for f in found)
+    quarterly = [
+        f for f in plain if (f.period_type or "").startswith("Q") or f.period_type in {"6M", "H2"}
+    ]
+    if not found and not quarterly:
+        return {}, ["no reported equity or shares on file: both kept"], None
+    end = max(f.period_end for f in (found or quarterly))
     _check_age(ticker, "equity or share count", end, on)
     year = {f.metric_key: f for f in found if f.period_end == end}
     got: dict[str, tuple[float, str]] = {}
     notes: list[str] = []
-    if (shares := year.get(_BANK["shares"])) is not None and shares.value:
+    share_key = next((k for k in ("shares", "shares_m", "diluted_shares_m") if k in old), "shares")
+    shares = year.get(_BANK["shares"])
+    if shares is None or not shares.value:
+        q_sh = [f for f in quarterly if f.metric_key == _BANK["shares"] and f.value and f.value > 0]
+        if q_sh:
+            shares = max(q_sh, key=lambda f: f.period_end)
+    if shares is not None and shares.value:
         shares, split = _current_shares(ticker, shares, plain)
         notes += [split] if split else []
-        got["shares"] = (float(shares.value or 0) / 1e6, shares.cite)
-    if (equity := year.get(_BANK["equity"])) is not None:
-        unit = equity.unit or "USD"
-        if (unit == "USD") != (float(old.get("fx_to_usd", 1.0)) == 1.0):
-            notes.append(f"equity is reported in {unit} and the run is not: equity kept")
-        else:
-            got["equity"] = (float(equity.value or 0.0) / 1e6, equity.cite)
-            fx = None if unit == "USD" else market.to_currency(store, 1.0, unit, "USD", on)
-            if fx is not None:
-                got["fx_to_usd"] = (fx[0], f"[s:{fx[1]}]" if fx[1] is not None else equity.cite)
-            elif unit != "USD":
-                notes.append(f"no stored {unit}USD rate: fx_to_usd kept")
+        got[share_key] = (float(shares.value or 0) / 1e6, shares.cite)
+    eq_key = next((k for k in ("equity", "eq0") if k in old), None)
+    if eq_key is not None:
+        equity = year.get(_BANK["equity"])
+        if equity is None:
+            q_eq = [f for f in quarterly if f.metric_key == _BANK["equity"] and f.value is not None]
+            if q_eq:
+                equity = max(q_eq, key=lambda f: f.period_end)
+        if equity is not None:
+            unit = equity.unit or "USD"
+            if (unit == "USD") != (float(old.get("fx_to_usd", 1.0)) == 1.0):
+                notes.append(f"equity is reported in {unit} and the run is not: equity kept")
+            else:
+                got[eq_key] = (float(equity.value or 0.0) / 1e6, equity.cite)
+                fx = None if unit == "USD" else market.to_currency(store, 1.0, unit, "USD", on)
+                if fx is not None:
+                    got["fx_to_usd"] = (fx[0], f"[s:{fx[1]}]" if fx[1] is not None else equity.cite)
+                elif unit != "USD":
+                    notes.append(f"no stored {unit}USD rate: fx_to_usd kept")
     return got, notes, end
 
 
@@ -1878,7 +1923,7 @@ def _rebuild_other(
         "price": (float(quote[0]["value"]), f"[s:{quote[0]['id']}]")
     }
     notes, end = [NOT_REFRESHED[engine]], None
-    if engine == "bank_excess_return":
+    if engine in FINANCIAL_ENGINES:
         reported, more, end = _bank_facts(store, ticker, old, on)
         got, notes = got | reported, notes + more
     price_cite = got["price"][1]  # kept when the engine has no price input
