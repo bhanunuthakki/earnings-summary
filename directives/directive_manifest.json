@@ -1,0 +1,25 @@
+{
+  "schema_version": 2,
+  "class_definitions": {
+    "canonical": "Current decision or product contract; may govern implementation.",
+    "runbook": "Current execution procedure; governs only when its task is invoked.",
+    "draft": "Exploration or proposal; non-governing until explicitly promoted.",
+    "history": "Retained decision/build evidence; never current authority."
+  },
+  "directives": {
+    "README.md": {
+      "class": "canonical",
+      "summary": "Human routing guide to the machine-readable authority graph.",
+      "authority_domains": [
+        "directive_authority"
+      ]
+    },
+    "agent_host_operations.md": {
+      "class": "canonical",
+      "summary": "Host write, Tailscale Serve, snapshot restore, release, and handoff runbook.",
+      "authority_domains": [
+        "host_operations"
+      ]
+    }
+  }
+}

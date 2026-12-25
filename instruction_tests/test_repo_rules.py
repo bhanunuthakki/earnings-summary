@@ -410,6 +410,16 @@ def test_yfinance_writes_series_only_never_facts() -> None:
     )
 
 
+def test_agents_md_stays_within_minimal_budget() -> None:
+    agents = ROOT / "AGENTS.md"
+    size = agents.stat().st_size
+    assert size <= 1000, (
+        f"AGENTS.md is {size} bytes (budget <= 1000 bytes). Enforce new rules as deterministic "
+        "checks in instruction_tests/test_repo_rules.py or place human/chat runbooks outside "
+        "AGENTS.md rather than growing root prompt prose."
+    )
+
+
 def _check_expression(expr: object, where: str, errors: list[str]) -> None:
     if not isinstance(expr, dict):
         errors.append(f"{where}: expression must be an object")
