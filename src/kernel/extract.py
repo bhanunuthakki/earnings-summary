@@ -315,6 +315,18 @@ def _quarters_from_ytd(
                 period_type = _QUARTER_BY_OFFSET.get((_month(_date(end)) - month) % 12)
                 if period_type is not None:
                     quarters[(end, period_type)] = (earlier, later)
+            elif (
+                170 <= days <= 200
+                and other_end == end
+                and 80 <= (_date(other_end) - _date(other_start)).days <= 100
+                and earlier[0] == later[0]
+            ):
+                # M-54: same-end 6M - Q2 -> Q1 stamped at Q2.start - 1 day.
+                q1_end = (_date(other_start) - dt.timedelta(days=1)).isoformat()
+                month = fye_month if isinstance(fye_month, int) else _fye_for(q1_end, fye_month)
+                period_type = _QUARTER_BY_OFFSET.get((_month(_date(q1_end)) - month) % 12)
+                if period_type is not None and (q1_end, period_type) not in quarters:
+                    quarters[(q1_end, period_type)] = (earlier, later)
     return quarters
 
 
@@ -344,7 +356,12 @@ def _derived_row(
         captured_at=captured_at,
         latest=True,
     )
-    row["period_start"] = (_date(str(earlier["end"])) + dt.timedelta(days=1)).isoformat()
+    same_end = str(earlier.get("end") or "")[:10] == str(later.get("end") or "")[:10]
+    row["period_start"] = (
+        str(later.get("start") or "")[:10]
+        if same_end
+        else (_date(str(earlier["end"])) + dt.timedelta(days=1)).isoformat()
+    )
     row["kind"] = "derived"
     row["formula_id"] = "quarter_from_ytd@1"
     row["inputs_json"] = json.dumps(
@@ -1402,11 +1419,20 @@ def document(store: KernelStore, document_id: int) -> Extracted:
                 ]
             )
             store.insert_rows("facts", unheld)
+            derived_q = release.derive_quarters(
+                store,
+                int(doc["issuer_id"]),
+                store.fiscal_year_end_month(int(doc["issuer_id"])),
+            )
             result = Extracted(
                 document_id,
                 "extracted" if stated else "failed",
-                facts=len(unheld),
-                reason=None if unheld else "no_new_facts" if stated else "no_ladder_facts",
+                facts=len(unheld) + derived_q,
+                reason=None
+                if (unheld or derived_q)
+                else "no_new_facts"
+                if stated
+                else "no_ladder_facts",
             )
     elif doc["kind"] == acquire.INSTANCE_KIND:
         result = _instance(store, doc, content)

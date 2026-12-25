@@ -631,6 +631,8 @@ def test_equity_is_checked_against_the_release_s_own_balance_sheet() -> None:
     )
     equity = "fin:total_stockholders_equity"
     assert _admission(page, filed_at="2025-11-12") == {
+        ("fin:total_assets", "2025-09-30", "Q3"): [(1_408_753e3, "admitted", None)],
+        ("fin:total_assets", "2024-12-31", "Q4"): [(1_171_159e3, "admitted", None)],
         (equity, "2025-09-30", "Q3"): [(1_408_753e3, "candidate", "equity_equals_total_assets")],
         (equity, "2024-12-31", "Q4"): [(457_006e3, "admitted", None)],
     }
@@ -957,6 +959,8 @@ def test_money_rows_after_the_rows_of_a_per_share_heading_are_admitted() -> None
         unit="in millions",
     )
     assert _admission(page, filed_at="2025-11-05", fye_month=9) == {
+        ("fin:eps_diluted", "2025-09-28", "Q4"): [(1.38, "admitted", None)],
+        ("fin:eps_diluted", "2024-09-29", "Q4"): [(1.28, "admitted", None)],
         ("fin:net_income", "2025-09-28", "Q4"): [(1_512e6, "admitted", None)],
         ("fin:net_income", "2024-09-29", "Q4"): [(998e6, "admitted", None)],
         ("fin:net_cash_from_operating", "2025-09-28", "Q4"): [(3_012e6, "admitted", None)],
@@ -1049,3 +1053,162 @@ def test_net_revenues_still_admits_when_sole_top_line() -> None:
     )
     got = _admission(page, filed_at="2025-11-05", fye_month=12)
     assert got[("fin:revenue", "2025-09-30", "Q3")] == [(900e6, "admitted", None)]
+
+
+def test_cross_source_q4_derivation_and_same_end_q1_and_non_flow_guards(tmp_path: Path) -> None:
+    """M-54: FY (companyfacts 20-F) minus Q1+Q2+Q3 (6-K releases) derives Q4 for flow metrics,
+    skips per-share/instant items and basis mismatches, and extract._quarters_from_ytd derives
+    Q1 = 6M - Q2 when 6M and Q2 share the same period_end."""
+    store = KernelStore.create(tmp_path / "m54.db")
+    store.begin()
+    iid = store.ensure_issuer("FNV")
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "fin:eps_diluted", "family": "financial", "label": "eps_diluted"},
+            {"key": "fin:cash_and_equivalents", "family": "financial", "label": "cash"},
+        ]
+    )
+    # 6-K release Q1-Q3 revenue + 20-F companyfacts FY revenue -> derives Q4 = 400
+    for end, pt, val, ext in (
+        ("2025-03-31", "Q1", 300e6, release.EXTRACTOR),
+        ("2025-06-30", "Q2", 310e6, release.EXTRACTOR),
+        ("2025-09-30", "Q3", 320e6, release.EXTRACTOR),
+        ("2025-12-31", "FY", 1_330e6, extract.COMPANYFACTS_EXTRACTOR),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": "USD",
+                "currency": "USD",
+                "basis": "IFRS",
+                "kind": "reported",
+                "extractor": ext,
+                "status": "admitted",
+                "captured_at": "2026-03-01",
+            },
+        )
+    # Non-flow EPS must NEVER be subtracted to derive Q4
+    for end, pt, val in (
+        ("2025-03-31", "Q1", 1.0),
+        ("2025-06-30", "Q2", 1.1),
+        ("2025-09-30", "Q3", 1.2),
+        ("2025-12-31", "FY", 4.5),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:eps_diluted",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": "USD/shares",
+                "currency": "USD",
+                "basis": "IFRS",
+                "kind": "reported",
+                "extractor": release.EXTRACTOR,
+                "status": "admitted",
+                "captured_at": "2026-03-01",
+            },
+        )
+    store.commit()
+    assert release.derive_quarters(store, iid, 12) == 1
+    q4 = store.conn.execute(
+        "SELECT metric_key, period_end, period_type, value, status FROM facts "
+        "WHERE issuer_id = ? AND kind = 'derived'",
+        (iid,),
+    ).fetchall()
+    assert len(q4) == 1
+    assert (q4[0]["metric_key"], q4[0]["period_end"], q4[0]["period_type"]) == (
+        "fin:revenue",
+        "2025-12-31",
+        "Q4",
+    )
+    assert q4[0]["value"] == pytest.approx(400e6)
+    assert q4[0]["status"] == "admitted"
+    store.close()
+
+    # Same-end 6M - Q2 -> Q1 via public extract.companyfacts_rows
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2025-01-01",
+                                "end": "2025-06-30",
+                                "val": 250.0,
+                                "form": "10-Q",
+                                "filed": "2025-08-01",
+                                "accn": "0001-25-000001",
+                            },
+                            {
+                                "start": "2025-04-01",
+                                "end": "2025-06-30",
+                                "val": 130.0,
+                                "form": "10-Q",
+                                "filed": "2025-08-01",
+                                "accn": "0001-25-000001",
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    cf_rows = extract.companyfacts_rows(
+        payload, issuer_id=1, document_id=1, captured_at="2025-08-02", stated_fye_month=12
+    )
+    q1 = next(
+        r
+        for r in cf_rows
+        if r["metric_key"] == "fin:revenue"
+        and r["period_end"] == "2025-03-31"
+        and r["period_type"] == "Q1"
+    )
+    assert q1["kind"] == "derived" and q1["period_start"] == "2025-01-01"
+    assert q1["value"] == pytest.approx(120.0) and q1["status"] == "admitted"
+
+
+def test_generic_release_lines_extract_eps_shares_cash_assets_sbc_safely() -> None:
+    """M-55: diluted EPS stays 1.0 scale and skips basic; diluted shares scale with table;
+    cash reads balance sheet only; assets and SBC extract cleanly."""
+    income = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Total revenues | 2,000 | 1,800",
+        "Stock-based compensation | 120 | 100",
+        "Basic earnings per share | 2.10 | 1.90",
+        "Net income per share | 2.10 | 1.90",
+        "Diluted earnings per share | 2.05 | 1.85",
+        "Weighted average common shares | 100 | 98",
+        "Weighted average shares — diluted | 105 | 102",
+        unit="in millions",
+    )
+    balance = _page(
+        "Consolidated Balance Sheets",
+        "As of September 30, 2025 | As of December 31, 2024",
+        "Cash and cash equivalents | 4,500 | 4,100",
+        "Total assets | 15,000 | 14,200",
+        unit="in millions",
+    )
+    got_inc = _admission(income, filed_at="2025-11-05", fye_month=12)
+    assert got_inc[("fin:eps_diluted", "2025-09-30", "Q3")] == [(2.05, "admitted", None)]
+    assert got_inc[("fin:weighted_avg_shares_diluted", "2025-09-30", "Q3")] == [
+        (105e6, "admitted", None)
+    ]
+    assert got_inc[("fin:stock_based_compensation", "2025-09-30", "Q3")] == [
+        (120e6, "admitted", None)
+    ]
+    got_bs = _admission(balance, filed_at="2025-11-05", fye_month=12)
+    assert got_bs[("fin:cash_and_equivalents", "2025-09-30", "Q3")] == [(4_500e6, "admitted", None)]
+    assert got_bs[("fin:total_assets", "2025-09-30", "Q3")] == [(15_000e6, "admitted", None)]

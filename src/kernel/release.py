@@ -306,6 +306,8 @@ def _matches(line: Line, table: Table, cell: Cell, row: Sequence[Cell], *, gener
         return False
     if line.unit == "currency" and line.scale is None and _per_share(cell, row):
         return False  # "Net income (2.89)" below "Net loss per share" is no money total
+    if line.unit == "per_share" and not _per_share(cell, row):
+        return False
     if generic and (
         _NOT_CONSOLIDATED.search(cell.section) or _NOT_CONSOLIDATED.search(cell.header)
     ):
@@ -333,14 +335,19 @@ def _cell_period(cell: Cell, row: Sequence[Cell]) -> tuple[int | None, str | Non
 def _base(
     line: Line, *, issuer_id: int, document_id: int, captured_at: str, currency: str
 ) -> dict[str, Any]:
-    unit = currency if line.unit == "currency" else line.unit
+    if line.unit == "currency":
+        unit, ccy = currency, currency
+    elif line.unit == "per_share":
+        unit, ccy = f"{currency}/shares", currency
+    else:
+        unit, ccy = line.unit, None
     return {
         "issuer_id": issuer_id,
         "metric_key": line.metric,
         "period_start": None,
         "dims_json": "{}",
         "unit": unit,
-        "currency": currency if line.unit == "currency" else None,
+        "currency": ccy,
         "basis": line.basis,
         "scope": "consolidated"
         if line.metric.removeprefix(EX_ITEMS).startswith("fin:")
@@ -462,6 +469,10 @@ def _readings(
                 scale = (
                     line.scale
                     if line.scale is not None
+                    else 1.0
+                    if line.unit == "per_share"
+                    else (cell.scale if cell.scale != 1.0 else table_scale)
+                    if line.unit == "shares"
                     else 1.0
                     if line.unit != "currency"
                     else _money_scale(cell, row, table_scale)
@@ -644,24 +655,64 @@ def metric_rows(ticker: str, issuer_id: int, keys: set[str]) -> list[dict[str, A
 
 
 _SPAN = {"6M": 6, "9M": 9, "FY": 12}
+_NON_FLOW_METRICS = frozenset(
+    {
+        "fin:cash_and_equivalents",
+        "fin:short_term_investments",
+        "fin:total_assets",
+        "fin:total_liabilities",
+        "fin:total_stockholders_equity",
+        "fin:total_equity",
+        "fin:short_term_debt",
+        "fin:long_term_debt",
+        "fin:finance_lease_liability",
+        "fin:eps_basic",
+        "fin:eps_diluted",
+        "fin:weighted_avg_shares_basic",
+        "fin:weighted_avg_shares_diluted",
+        "fin:shares_outstanding",
+    }
+)
+_NON_FLOW_UNITS = frozenset({"percent", "per_share", "shares", "count"})
+
+
+def _flow_compatible(a: Any, b: Any) -> bool:
+    """Whether two flow rows agree on unit/currency and do not conflict on accounting basis."""
+    if a["unit"] != b["unit"]:
+        return False
+    if (a["currency"] or a["unit"]) != (b["currency"] or b["unit"]):
+        return False
+    ba = str(a["basis"] or "").strip().lower()
+    bb = str(b["basis"] or "").strip().lower()
+    return not (ba and bb and ba != bb)
+
+
+def _is_flow(row: Any) -> bool:
+    metric = str(row["metric_key"])
+    unit = str(row["unit"] or "")
+    if metric in _NON_FLOW_METRICS or unit in _NON_FLOW_UNITS or unit.endswith("/shares"):
+        return False
+    return str(row["dims_json"] or "{}") == "{}"
 
 
 def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
-    """Quarters the releases give only as year-to-date. The earlier span ends within a few days
-    of the month end three months back (52/53-week years). A line stated only as an interim and a
-    year (no nine months and no quarter in the second half) gives the half ``H2``: FY - 6M.
+    """Quarters given only as year-to-date across admitted release and SEC XBRL flow facts:
+    6M - Q1, 9M - 6M, FY - 9M, cross-source FY - (Q1+Q2+Q3), or FY - 6M (``H2``) for
+    semiannual lines. Instant and per-share lines are never summed or subtracted.
     A quarter ``implausible_quarter`` refuses is kept, once, as a candidate.
     Returns the number of rows written."""
-    rows = store.release_facts(issuer_id, (EXTRACTOR, DERIVE_FORMULA))
+    rows = store.release_facts(
+        issuer_id, (EXTRACTOR, DERIVE_FORMULA, "kernel.extract.companyfacts")
+    )
     refused = {row["inputs_json"] for row in rows if row["status"] == "candidate"}
     reported: dict[tuple[str, str], list[str]] = {}  # (metric, period type) -> ends on file
     for r in rows:
-        if r["status"] == "admitted":
+        if r["status"] == "admitted" and str(r["dims_json"] or "{}") == "{}":
             held = reported.setdefault((str(r["metric_key"]), str(r["period_type"])), [])
             held.append(str(r["period_end"]))
     spans: dict[tuple[str, str, int], Any] = {}
     for row in rows:
-        if row["status"] != "admitted" or row["kind"] != "reported" or row["unit"] == "percent":
+        if row["status"] != "admitted" or row["kind"] != "reported" or not _is_flow(row):
             continue
         kind = str(row["period_type"])
         months = _SPAN.get(kind, 3 if kind.startswith("Q") else 0)
@@ -677,8 +728,20 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
         step, formula = 3, DERIVE_FORMULA
         back = nearest_end(ends.get((metric, months - step), []), months_back(end, step))
         kind = period_type(3, end, fye_month)
+        three_quarters: list[Any] | None = None
+        if back is None and months == 12 and kind is not None:
+            # M-54: cross-source Q4 = FY - (Q1 + Q2 + Q3) when FY and all 3 quarters exist.
+            q_ends = [
+                nearest_end(ends.get((metric, 3), []), months_back(end, offset))
+                for offset in (9, 6, 3)
+            ]
+            if all(q is not None for q in q_ends):
+                q_rows = [spans[(metric, str(q), 3)] for q in q_ends]
+                if all(_flow_compatible(later, qr) for qr in q_rows):
+                    three_quarters = q_rows
         if (
             back is None
+            and three_quarters is None
             and months == 12
             and not any(
                 nearest_end(ends.get((metric, 3), []), quarter)
@@ -687,17 +750,40 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
         ):
             step, formula, kind = 6, HALF_FORMULA, "H2"
             back = nearest_end(ends.get((metric, 6), []), months_back(end, step))
-        if back is None or kind is None:
+        if (back is None and three_quarters is None) or kind is None:
             continue
         held = reported.setdefault((metric, kind), [])
         if nearest_end(held, end) is not None:
             continue
-        earlier = spans[(metric, back, months - step)]
-        pair = float(later["value"]), float(earlier["value"])
-        value = pair[0] - pair[1]
-        inputs = json.dumps(
-            [{"fact_id": int(later["id"])}, {"fact_id": int(earlier["id"])}], sort_keys=True
-        )
+        if three_quarters is not None:
+            sum_q = sum(float(r["value"]) for r in three_quarters)
+            pair = (float(later["value"]), sum_q)
+            value = pair[0] - pair[1]
+            inputs = json.dumps(
+                [{"fact_id": int(later["id"])}]
+                + [{"fact_id": int(r["id"])} for r in three_quarters],
+                sort_keys=True,
+            )
+            raw_text = (
+                f"{later['raw_value_text']} - ("
+                + " + ".join(str(r["raw_value_text"]) for r in three_quarters)
+                + ")"
+            )
+            captured = max(
+                str(later["captured_at"]), *(str(r["captured_at"]) for r in three_quarters)
+            )
+        else:
+            assert back is not None
+            earlier = spans[(metric, back, months - step)]
+            if not _flow_compatible(later, earlier):
+                continue
+            pair = float(later["value"]), float(earlier["value"])
+            value = pair[0] - pair[1]
+            inputs = json.dumps(
+                [{"fact_id": int(later["id"])}, {"fact_id": int(earlier["id"])}], sort_keys=True
+            )
+            raw_text = f"{later['raw_value_text']} - {earlier['raw_value_text']}"
+            captured = max(str(later["captured_at"]), str(earlier["captured_at"]))
         reason = implausible_quarter(metric, value, pair, end, kind, later["unit"])
         if reason and inputs in refused:
             continue
@@ -716,7 +802,7 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
                 "basis": later["basis"],
                 "scope": later["scope"],
                 "raw_label": later["raw_label"],
-                "raw_value_text": f"{later['raw_value_text']} - {earlier['raw_value_text']}",
+                "raw_value_text": raw_text,
                 "kind": "derived",
                 "formula_id": formula,
                 "inputs_json": inputs,
@@ -725,7 +811,7 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
                 "locator_json": later["locator_json"],
                 "extractor": DERIVE_FORMULA,
                 "extractor_version": EXTRACTOR_VERSION,
-                "captured_at": max(str(later["captured_at"]), str(earlier["captured_at"])),
+                "captured_at": captured,
                 "status": "candidate" if reason else "admitted",
                 "reason_code": reason,
             }
