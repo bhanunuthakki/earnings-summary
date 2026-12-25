@@ -21,7 +21,7 @@
   {"quarter": "4", "page": "https://www.lvmh.com/en/financial-calendar/{year}-full-year-results", "link": "^access the press release$"}], "segment_tables": [
   {"axis": "segment", "section": "revenue by business group changed as follows", "skip": "^total lvmh$", "basis": "IFRS"},
   {"axis": "segment", "metric": "operating_income", "section": "profit from recurring operations by business group changed as follows", "skip": "^total lvmh$", "basis": "IFRS recurring"}]},
- "MBGL": {"exchange": "NASDAQ"},
+ "MBGL": {"exchange": "NYSE"},
  "MELI": {"exchange": "NASDAQ"},
  "META": {"exchange": "NASDAQ", "q4_feed": "investor.atmeta.com"},
  "NOW": {"exchange": "NYSE", "q4_feed": "investor.servicenow.com"},
