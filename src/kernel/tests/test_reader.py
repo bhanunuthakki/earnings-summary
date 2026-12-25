@@ -365,6 +365,41 @@ def test_source_pages_render_list_inputs_and_record_cells(db: Path, tmp_path: Pa
         store.close()
 
 
+def test_a_companyfacts_figure_links_the_filing_it_came_from(db: Path) -> None:
+    """The snapshot URL names no one filing; the figure's accession does. Without a usable
+    accession the snapshot stays the source."""
+    snapshot = "https://data.sec.gov/api/xbrl/companyfacts/CIK0000012345.json"
+    filing = "https://www.sec.gov/Archives/edgar/data/12345/000001234526000009/0000012345-26-000009-index.htm"
+    store = KernelStore.open(db)
+    store.begin()
+    store.insert_rows("documents", [{
+        "id": 2, "issuer_id": 1, "kind": "sec_companyfacts_snapshot", "source": "sec_xbrl",
+        "url": snapshot, "fetched_at": "2026-12-01T00:00:00+00:00",
+    }])  # fmt: skip
+    locators = [
+        {"accn": "0000012345-26-000009", "form": "10-Q", "filed": "2026-10-30"},
+        {"form": "10-Q"},
+        {"accn": "'><script>"},
+    ]
+    store.insert_rows("facts", [
+        {
+            "id": 10 + i, "issuer_id": 1, "metric_key": "fin:revenue", "period_end": "2026-09-30",
+            "period_type": "Q3", "value": 1.2e9, "unit": "USD", "kind": "reported",
+            "status": "admitted", "document_id": 2, "locator_json": json.dumps(locator),
+        }
+        for i, locator in enumerate(locators)
+    ])  # fmt: skip
+    store.commit()
+    exact = reader.source(store, "f10")
+    assert f"href='{filing}'" in exact and snapshot not in exact
+    assert "0000012345-26-000009</dd>" in exact and "2026-10-30</dd>" in exact
+    for token in ("f11", "f12", "d2"):
+        html = reader.source(store, token)
+        assert f"href='{snapshot}'" in html and "-index.htm" not in html
+    assert "https://example.com/x.htm" in reader.source(store, "f1")  # its own document
+    store.close()
+
+
 def _queues(db: Path) -> tuple[list[int], list[int]]:
     """Two unexplained trades, two red-team challenges and four alerts (two old) on file."""
     store = KernelStore.open(db)

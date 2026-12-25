@@ -12,10 +12,11 @@ the newest annual instance when the loop has not. The axis is the geographic one
 reports revenue by country segments instead (every member an area or "Other ...") is read
 from its segment axis (legacy's "Brazil Segment" is "Brazil").
 
-``mix`` reads the facts back through the shared resolver (``facts.resolve``). Areas often
-nest (US, Non-US and the Netherlands inside Non-US): the mix is the largest set of members
-that adds to reported revenue within 1%; with no such set the year is not a mix and comes
-back with its reason, never rescaled (legacy reported partial disclosures the same way).
+``mix`` reads the facts back through the shared resolver (``facts.get``), so owner picks and
+rejects hold here too. Areas often nest (US, Non-US and the Netherlands inside Non-US): the
+mix is the largest set of members that adds to reported revenue within 1%; with no such set
+the year is not a mix and comes back with its reason, never rescaled (legacy reported
+partial disclosures the same way).
 """
 
 from __future__ import annotations
@@ -243,10 +244,7 @@ def sync(store: KernelStore, tickers: Sequence[str], *, get: Any = acquire.get) 
 def mix(store: KernelStore, ticker: str) -> dict[str, Any] | None:
     """The latest fiscal year's revenue shares by area, or ``None`` with no facts; a year
     that is not a mix comes back with ``reason`` and no shares."""
-    issuer_id = store.issuer_id(ticker)
-    if issuer_id is None:
-        return None
-    found = list(facts.resolve(store.admitted_facts(issuer_id, [METRIC]), ticker))
+    found = facts.get(store, ticker, [METRIC]).facts
     if not found:
         return None
     end = max(f.period_end for f in found)

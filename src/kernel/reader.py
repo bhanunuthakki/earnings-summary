@@ -1056,8 +1056,29 @@ def artifact_page(store: KernelStore, artifact_id: int) -> str:
     )
 
 
-def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
-    sha = doc["sha256"]
+_SNAPSHOT_CIK = re.compile(r"/companyfacts/CIK0*(\d+)\.json$")
+_ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
+
+
+def _snapshot_filing(doc: sqlite3.Row, locator: Mapping[str, Any]) -> tuple[str, str] | None:
+    """(accession, EDGAR index page) of the filing a companyfacts figure came from: the
+    snapshot holds the figures of every filing, so its own URL names none of them."""
+    cik = _SNAPSHOT_CIK.search(str(doc["url"] or ""))
+    accession = str(locator.get("accn") or locator.get("accession") or "")
+    if cik is None or not _ACCESSION.fullmatch(accession):
+        return None
+    folder = acquire.SEC_ARCHIVE_URL.format(cik=cik[1], folder=accession.replace("-", ""))
+    return accession, f"{folder}{accession}-index.htm"
+
+
+def _document_block(doc: sqlite3.Row, locator: Mapping[str, Any] | None = None) -> str:
+    """The stored document; ``locator`` says where in it a figure or passage is."""
+    locator = locator or {}
+    page, sha = locator.get("page"), doc["sha256"]
+    accession, url, filed = doc["accession"], doc["url"], doc["filed_at"] or doc["fetched_at"]
+    if filing := _snapshot_filing(doc, locator):
+        accession, url = filing
+        filed = locator.get("filed") or filed
     link = (
         f"<a class='k-btn k-btn-quiet k-btn-sm' href='/b/{sha}{f'#page={page}' if page else ''}'>"
         "Open stored bytes</a>"
@@ -1068,9 +1089,9 @@ def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
         "<dl class='kv'>"
         f"<dt>Document</dt><dd class='mono'><a href='/s/d{doc['id']}'>d{doc['id']}</a> {escape(str(doc['kind']))}</dd>"
         f"<dt>Period</dt><dd class='mono'>{escape(str(doc['period_end'] or '—'))}</dd>"
-        f"<dt>Filed</dt><dd class='mono'>{escape(str(doc['filed_at'] or doc['fetched_at'] or '—'))}</dd>"
-        f"<dt>Accession</dt><dd class='mono'>{escape(str(doc['accession'] or '—'))}</dd>"
-        f"<dt>Source</dt><dd>{_source_link(str(doc['url'] or ''))}</dd></dl><p>{link}</p>"
+        f"<dt>Filed</dt><dd class='mono'>{escape(str(filed or '—'))}</dd>"
+        f"<dt>Accession</dt><dd class='mono'>{escape(str(accession or '—'))}</dd>"
+        f"<dt>Source</dt><dd>{_source_link(str(url or ''))}</dd></dl><p>{link}</p>"
     )
 
 
@@ -1220,12 +1241,12 @@ def source(store: KernelStore, token: str) -> str:
             raise NotFoundError(token)
         passage = found[0]
         doc = store.documents_by_id([int(passage["document_id"])])[0]
-        page = json.loads(passage["locator_json"] or "{}").get("page")
+        where = json.loads(passage["locator_json"] or "{}")
         return _page(
             token,
             _mast(f"Passage p{ident}", "Source")
             + _passage_block(passage)
-            + _section("Document", _document_block(doc, page)),
+            + _section("Document", _document_block(doc, where)),
         )
     rows = store.facts_by_id([ident])
     if not rows:
@@ -1288,7 +1309,7 @@ def source(store: KernelStore, token: str) -> str:
     if fact["document_id"]:
         doc = store.documents_by_id([int(fact["document_id"])])
         if doc:
-            body += _section("Document", _document_block(doc[0], locator.get("page")))
+            body += _section("Document", _document_block(doc[0], locator))
     return _page(token, body)
 
 

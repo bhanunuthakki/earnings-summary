@@ -264,6 +264,283 @@ def test_two_axis_contexts_and_member_labels() -> None:
     assert segments.label("acme:ComputeAndNetworkingSegmentMember") == "Compute And Networking"
 
 
+def _table(store: KernelStore, ticker: str) -> dict[str, dict[str, segments.Cell]]:
+    """The revenue-by-segment history: member -> quarter end -> cell."""
+    (table,) = [h for h in segments.history(store, ticker) if h.axis == "segment"]
+    ends = [end for end, _ in table.periods]
+    return {name: dict(zip(ends, cells, strict=True)) for name, cells in table.rows}
+
+
+def _breaks(store: KernelStore, ticker: str) -> list[dict[str, Any]]:
+    found = facts.get(store, ticker, [segments.BREAK]).facts
+    return [b for f in found if (b := json.loads(f.text_value or ""))["kind"] != "withdrawn"]
+
+
+def _pass(store: KernelStore, ticker: str) -> tuple[int, int]:
+    """What the next extraction does after its own rows: (quarters derived, breaks written)."""
+    issuer = store.issuer_id(ticker) or 0
+    store.begin()
+    done = segments.derive(store, issuer), segments.record_breaks(store, issuer)
+    store.commit()
+    return done
+
+
+@pytest.mark.parametrize(
+    "member",
+    [
+        "us-gaap:ReportableSegmentsMember",
+        "us-gaap:ReportableSegmentMember",
+        "us-gaap:ReportableSegmentAggregationBeforeOtherOperatingSegmentMember",
+        "acme:OperatingSegmentMember",
+    ],
+)
+def test_a_total_member_is_no_segment_in_either_number(member: str) -> None:
+    content = _instance([
+        ("Revenues", "2026-07-01", "2026-09-30", {SEG: member}, 16 * M),
+        ("Revenues", "2026-07-01", "2026-09-30", {SEG: "acme:AlphaSegmentMember"}, 7 * M),
+        ("Revenues", "2026-07-01", "2026-09-30", {SEG: member, GEO: "country:BR"}, 9 * M),
+    ])  # fmt: skip
+    rows = segments.instance_rows(
+        content, issuer_id=1, document_id=1, fye_month=12, captured_at="t"
+    )
+    assert sorted(r["dims_json"] for r in rows) == [
+        '{"geography": "Brazil"}',
+        '{"segment": "Alpha"}',
+    ]
+    annual = _instance([
+        ("Revenues", "2025-01-01", "2025-12-31", {SEG: member}, 40 * M),
+        ("Revenues", "2025-01-01", "2025-12-31", {SEG: member, GEO: "country:BR"}, 40 * M),
+    ])  # fmt: skip
+    (area,) = geography.rows(geography.parse(annual), issuer_id=1, document_id=1)
+    assert (area["dims_json"], area["value"]) == ('{"geography": "Brazil"}', 40 * M)
+
+
+TOTAL = "us-gaap:ReportableSegmentMember"
+WIDGET = {"srt:ProductOrServiceAxis": "acme:WidgetMember"}
+
+
+def _before_the_fix(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read filings as the kernel did when it took the singular total for a segment."""
+    known = segments.TOTAL_MEMBERS - {"ReportableSegmentMember"}
+    monkeypatch.setattr(segments, "TOTAL_MEMBERS", known)
+
+
+def _widget(store: KernelStore, ticker: str) -> list[tuple[float | None, str | None]]:
+    """The product history, whose one member is Widget: (value, note) per quarter."""
+    (table,) = [h for h in segments.history(store, ticker) if h.axis == "product"]
+    ((name, cells),) = table.rows
+    assert name == "Widget"
+    return [(c.value, c.note) for c in cells]
+
+
+def test_totals_stored_as_a_segment_before_the_fix_are_not_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Stored rows stay; the history leaves the total out, with no "removed" break where the
+    filings read after the fix begin. A product's own figure wins over the one within the
+    total, as in a new extraction, and a quarter derived across the fix uses it."""
+
+    def with_total(filing: tuple[str, str, list[Any]]) -> tuple[str, str, list[Any]]:
+        end, filed, points = filing
+        extra: list[Any] = []
+        for start, stop in sorted({(start, stop) for _, start, stop, _, _ in points}):
+            months = int(stop[5:7]) - int(start[5:7]) + 1
+            extra += [
+                ("Revenues", start, stop, {SEG: TOTAL}, 1_000 * M),
+                ("Revenues", start, stop, WIDGET, 10 * months * M),
+                ("Revenues", start, stop, {SEG: TOTAL, **WIDGET}, 9 * months * M),
+            ]
+        return end, filed, [*points, *extra]
+
+    store = KernelStore.create(tmp_path / "k.db")
+    _before_the_fix(monkeypatch)
+    _load(store, "ACME", [with_total(f) for f in FILINGS[:3]])
+    assert "Reportable" in _table(store, "ACME")
+    monkeypatch.undo()
+    _load(store, "ACME", [with_total(f) for f in FILINGS[3:4]])
+    assert set(_table(store, "ACME")) == {"Alpha", "Beta"}
+    assert _widget(store, "ACME") == [(30 * M, None)] * 3 + [(30 * M, "derived")]
+    assert _breaks(store, "ACME") == []
+
+    found = facts.get(store, "ACME", [segments.REVENUE]).facts
+    (q4,) = [
+        f for f in found if json.loads(f.dims) == {"product": "Widget"} and f.period_type == "Q4"
+    ]
+    assert q4.value == 30 * M  # stored on the product's own basis, for every other reader
+    (within,) = [
+        f
+        for f in found
+        if json.loads(f.dims) == {"product": "Widget", "segment": "Reportable"}
+        and f.period_type == "Q3"
+    ]
+    facts.override(store, within.fact_id, "pick", "the segment note's own figure")
+    assert _widget(store, "ACME")[2][0] == 27 * M  # the owner can still choose it
+    store.close()
+
+
+def test_a_reported_figure_within_a_stored_total_beats_a_derived_one(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A filing that gives the product's quarter only within the total: a new extraction
+    reads that reported figure, so the quarter derived from the year to date gives way."""
+    store = KernelStore.create(tmp_path / "k.db")
+    _before_the_fix(monkeypatch)
+    _load(store, "ONLY", [
+        ("2025-03-31", "2025-04-30T20:00:00+00:00",
+         [("Revenues", "2025-01-01", "2025-03-31", WIDGET, 10 * M)]),
+        ("2025-06-30", "2025-07-30T20:00:00+00:00",
+         [("Revenues", "2025-01-01", "2025-06-30", WIDGET, 25 * M),
+          ("Revenues", "2025-04-01", "2025-06-30", {SEG: TOTAL, **WIDGET}, 14 * M)]),
+    ])  # fmt: skip
+    stored = facts.get(store, "ONLY", [segments.REVENUE], period_type="Q2").facts
+    assert {(f.kind, f.value) for f in stored} == {("reported", 14 * M), ("derived", 15 * M)}
+    monkeypatch.undo()
+    assert [value for value, _ in _widget(store, "ONLY")] == [10 * M, 14 * M]
+    store.close()
+
+
+def test_a_segment_that_shares_a_total_members_label_is_kept(tmp_path: Path) -> None:
+    """``acme:OperatingMember`` is a segment; only its label is that of a total member."""
+    store = KernelStore.create(tmp_path / "k.db")
+    member = {
+        SEG: "acme:OperatingMember",
+        "srt:ConsolidationItemsAxis": "us-gaap:OperatingSegmentsMember",
+    }
+    _load(store, "OPER", [
+        ("2025-09-30", "2025-10-30T20:00:00+00:00",
+         [("Revenues", "2025-01-01", "2025-09-30", member, 30 * M)]),
+        ("2025-12-31", "2026-02-10T20:00:00+00:00",
+         [("Revenues", "2025-01-01", "2025-12-31", member, 42 * M)]),
+    ])  # fmt: skip
+    cell = _table(store, "OPER")["Operating"]["2025-12-31"]
+    assert (cell.value, cell.note) == (12 * M, "derived")
+    store.close()
+
+
+def test_a_rejected_segment_figure_is_a_gap_everywhere(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    _load(store, "ACME", FILINGS[:4])
+    got = _by(store, "ACME")
+    q2 = got["2025-06-30", "Q2", "Beta"].fact_id
+    facts.override(store, q2, "reject", "wrong context")
+    beta = _table(store, "ACME")["Beta"]["2025-06-30"]
+    assert beta == segments.Cell(None, note="rejected by the owner")
+    # the year to date still gives the quarter, and Beta never left: no break
+    assert _pass(store, "ACME") == (1, 0)
+    assert _table(store, "ACME")["Beta"]["2025-06-30"].value == 55 * M
+    assert _breaks(store, "ACME") == []
+
+    # a quarter derived from a rejected year goes with it; the other member keeps its own
+    year = got["2025-12-31", "FY", "Beta"].fact_id
+    facts.override(store, year, "reject", "wrong context")
+    shown = _table(store, "ACME")
+    assert shown["Beta"]["2025-12-31"] == segments.Cell(None, note="not presented")
+    assert shown["Alpha"]["2025-12-31"].value == 130 * M
+    assert _pass(store, "ACME") == (0, 0)
+    facts.override(store, year, "clear", "it was right")
+    assert _table(store, "ACME")["Beta"]["2025-12-31"].value == 65 * M
+    store.close()
+
+
+def test_a_member_with_every_figure_rejected_is_no_member(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    _load(store, "ACME", [
+        FILINGS[0],
+        (*FILINGS[1][:2], [*FILINGS[1][2], _seg("2025-04-01", "2025-06-30", "Bogus", 9 * M)]),
+    ])  # fmt: skip
+    (added,) = _breaks(store, "ACME")
+    assert added["after"] == ["Bogus"]
+    facts.override(
+        store, _by(store, "ACME")["2025-06-30", "Q2", "Bogus"].fact_id, "reject", "not a segment"
+    )
+    assert set(_table(store, "ACME")) == {"Alpha", "Beta"}
+    assert _pass(store, "ACME") == (0, 1) and _breaks(store, "ACME") == []  # withdrawn
+    store.close()
+
+
+def test_owner_decisions_on_a_break_outlast_the_next_extraction(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    _load(store, "ACME", FILINGS)
+    (rename,) = facts.get(store, "ACME", [segments.BREAK]).facts
+    facts.override(store, rename.fact_id, "reject", "not a rename")
+    assert _pass(store, "ACME") == (0, 0) and _breaks(store, "ACME") == []
+    facts.override(store, rename.fact_id, "pick", "it is a rename after all")
+    for key, fact in _by(store, "ACME").items():
+        if key[2] == "Gamma":  # the figures behind it are gone; the pick stays
+            facts.override(store, fact.fact_id, "reject", "test")
+    assert _pass(store, "ACME")[1] == 0
+    assert [b["kind"] for b in _breaks(store, "ACME")] == ["rename"]
+    store.close()
+
+
+def test_a_picked_figure_wins_the_segment_history(tmp_path: Path) -> None:
+    """A pick can be the figure the extractor left out as a conflicting context."""
+    store = KernelStore.create(tmp_path / "k.db")
+    two = [
+        _seg("2026-07-01", "2026-09-30", "Alpha", 120 * M),
+        ("Revenues", "2026-07-01", "2026-09-30",
+         {SEG: "acme:AlphaSegmentMember", "srt:ConsolidationItemsAxis": "us-gaap:OperatingSegmentsMember"},
+         125 * M),
+    ]  # fmt: skip
+    _load(store, "PICK", [("2026-09-30", "2026-10-30T20:00:00+00:00", two)])
+    assert _table(store, "PICK")["Alpha"]["2026-09-30"].value == 120 * M
+    left_out = store.conn.execute("SELECT id FROM facts WHERE status = 'candidate'").fetchone()
+    facts.override(store, int(left_out["id"]), "pick", "before eliminations")
+    assert _table(store, "PICK")["Alpha"]["2026-09-30"].value == 125 * M
+    store.close()
+
+
+def test_sibling_dates_of_a_52_53_week_quarter_are_one_quarter(tmp_path: Path) -> None:
+    """The first filing dates the quarter 09-27, the next year's comparative 09-30."""
+    store = KernelStore.create(tmp_path / "k.db")
+    _load(store, "WEEK", [
+        ("2025-09-27", "2025-10-30T20:00:00+00:00",
+         [_seg("2025-06-29", "2025-09-27", "Alpha", 100 * M)]),
+        ("2026-09-30", "2026-10-30T20:00:00+00:00",
+         [_seg("2026-07-01", "2026-09-30", "Alpha", 120 * M),
+          _seg("2025-07-01", "2025-09-30", "Alpha", 100 * M)]),
+    ])  # fmt: skip
+    alpha = _table(store, "WEEK")["Alpha"]
+    assert [c.value for c in alpha.values()] == [100 * M, 120 * M]
+    store.close()
+
+
+def test_a_break_at_conflicting_sibling_dates_is_stored_once(tmp_path: Path) -> None:
+    """One filing gives two figures, days apart, for the quarter its new member joins."""
+    store = KernelStore.create(tmp_path / "k.db")
+    _load(store, "TWIN", [
+        ("2025-06-30", "2025-07-30T20:00:00+00:00",
+         [_seg("2025-04-01", "2025-06-30", "Alpha", 90 * M)]),
+        ("2025-09-30", "2025-10-30T20:00:00+00:00",
+         [_seg("2025-06-28", "2025-09-27", "Alpha", 100 * M),
+          _seg("2025-06-28", "2025-09-27", "Beta", 50 * M),
+          _seg("2025-07-01", "2025-09-30", "Alpha", 110 * M),
+          _seg("2025-07-01", "2025-09-30", "Beta", 60 * M),
+          _seg("2025-06-28", "2025-09-27", "Gamma", 5 * M)]),
+    ])  # fmt: skip
+    assert [b["after"] for b in _breaks(store, "TWIN")] == [["Beta", "Gamma"]]
+    assert _pass(store, "TWIN") == (0, 0)
+    store.close()
+
+
+def test_a_rejected_area_leaves_the_geography_mix(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    points = [
+        *ANNUAL,
+        ("Revenues", "2025-01-01", "2025-12-31", {GEO: "acme:AmericasMember"}, 690 * M),
+    ]
+    _load(store, "AREA", [("2025-12-31", "2026-02-10T20:00:00+00:00", points)])
+    mix = geography.mix(store, "AREA")
+    assert mix is not None and set(mix["shares"]) == {"United States", "Brazil"}
+    for fact in facts.get(store, "AREA", [geography.METRIC]).facts:
+        if json.loads(fact.dims)["geography"] == "Brazil":
+            facts.override(store, fact.fact_id, "reject", "wrong context")
+    mix = geography.mix(store, "AREA")
+    assert mix is not None and mix["shares"] == {"Americas": 1.0}
+    assert geography.mix(store, "NONE") is None
+    store.close()
+
+
 RELEASE = """<html><body><p>Sales by product (in millions)</p>
 <table>
 <tr><td></td><td>Three months ended September 30, 2026</td><td>Three months ended September 30, 2025</td></tr>
