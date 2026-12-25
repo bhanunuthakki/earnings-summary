@@ -1,4 +1,4 @@
-"""4-Act IC Memo + Visual Bars presentation for ``/risk`` (Editorial Ledger, ratios only)."""
+"""4-Act IC Memo + Visual Bars presentation for ``/risk`` (Option B v4, ratios only)."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import risk
+from kernel.reader_style import drawer, pinned_drawer
 from kernel.store import KernelStore
 
 _SEVERITY = {"bad": "bad", "warn": "warn", "ok": "ok", "BREACH": "bad", "WARN": "warn", "OK": "ok"}
@@ -85,12 +86,15 @@ _TIPS: dict[str, tuple[str, str]] = {
     ),
 }
 
+TAX_OFFLINE = "Live tracker only — reconnect Portfolio Tracker for lot tax"
+
 _RISK_CSS = """
 .rk-wrap { max-width: 1380px; margin: 0 auto; }
+.rk-wrap .k-stat-grid { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .rk-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin: 0 0 var(--sp-3); align-items: center; }
 .rk-shell { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: var(--sp-5); align-items: start; margin-top: var(--sp-4); }
 .rk-main { min-width: 0; }
-.rk-rail { position: sticky; top: var(--sp-3); display: grid; gap: var(--sp-3); }
+.rk-rail { position: sticky; top: calc(var(--header-height) + var(--sp-3)); display: grid; gap: var(--sp-3); }
 .rk-rail-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--sp-3); }
 .rk-rail-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); }
 .rk-jump-bar { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-bottom: var(--sp-2); padding-bottom: var(--sp-2); border-bottom: 1px solid var(--hairline); }
@@ -100,7 +104,7 @@ _RISK_CSS = """
 .rk-q-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-1); flex-wrap: wrap; }
 .rk-q-head { font-size: var(--fs-body); font-weight: 600; color: var(--fg); line-height: 1.3; }
 .rk-q-detail { font-size: var(--fs-caption); color: var(--fg-soft); line-height: 1.35; }
-.rk-act { margin-top: var(--sp-5); padding-top: var(--sp-4); border-top: 2px solid var(--border); scroll-margin-top: var(--sp-4); }
+.rk-act { margin-top: var(--sp-5); padding-top: var(--sp-4); border-top: 1px solid var(--border); scroll-margin-top: var(--header-height); }
 .rk-act:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
 .rk-act-kicker { display: block; font-size: var(--fs-caption); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--mark); margin-bottom: 2px; }
 .rk-act-title { margin: 0 0 var(--sp-3); font-size: var(--fs-title); color: var(--fg); }
@@ -149,12 +153,6 @@ _RISK_CSS = """
 .rk-tier { background: var(--paper); border: 1px solid var(--hairline); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: grid; gap: 2px; }
 .rk-tier-v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: var(--fs-title); font-weight: 700; }
 .rk-tier-s { font-size: var(--fs-caption); color: var(--muted); }
-details.rk-details { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); background: var(--paper); margin-top: var(--sp-2); }
-details.rk-details > summary { cursor: pointer; font-size: var(--fs-caption); font-weight: 600; color: var(--fg-soft); list-style: none; display: flex; align-items: center; gap: 6px; }
-details.rk-details > summary::-webkit-details-marker { display: none; }
-details.rk-details > summary::before { content: "▸"; font-family: var(--mono); color: var(--muted); }
-details.rk-details[open] > summary::before { content: "▾"; }
-details.rk-details[open] > summary { margin-bottom: var(--sp-2); color: var(--fg); }
 .rk-tip-btn { display: inline-flex; align-items: center; justify-content: center; width: 16px; height: 16px; padding: 0; margin-left: 3px; border: 1px solid var(--border-2); border-radius: var(--radius-full); background: var(--surface); color: var(--muted); font-family: var(--mono); font-size: 10px; font-weight: 700; line-height: 1; cursor: pointer; vertical-align: middle; }
 .rk-tip-btn:hover, .rk-tip-btn:focus-visible { color: var(--accent); border-color: var(--accent); outline: none; }
 .rk-tip-pop[popover] { max-width: min(300px, 88vw); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border-2); border-radius: var(--radius); background: var(--surface); color: var(--fg); font-family: var(--sans); font-size: var(--fs-caption); font-weight: 400; line-height: 1.45; text-align: left; white-space: normal; }
@@ -269,8 +267,11 @@ def _move(value: object, unit: str) -> str:
 
 
 def _tone(label: str, tone: str) -> str:
-    cls = f" k-pill-{_SEVERITY[tone]}" if tone in _SEVERITY else ""
-    return f"<span class='k-pill{cls}'>{escape(label)}</span>"
+    """A badge for an exception; a normal reading is plain text."""
+    kind = _SEVERITY.get(tone, "")
+    if kind not in {"warn", "bad"}:
+        return f"<span class='k-state'>{escape(label)}</span>"
+    return f"<span class='k-pill k-pill-{kind}'>{escape(label)}</span>"
 
 
 def _empty(line: str) -> str:
@@ -350,7 +351,7 @@ def _band(band: Mapping[str, Any], tip: _TipSeq) -> str:
             "$0-tax dry powder",
             "dry_powder",
             _pct(powder, False),
-            "cash, sheltered & verified tax-loss" if powder is not None else "tracker unreachable",
+            "cash, sheltered & verified tax-loss" if powder is not None else "Live tracker only",
         ),
     )
     inner = "".join(
@@ -605,8 +606,7 @@ def _macro_regime(reg: Mapping[str, Any], macro: Mapping[str, Any], tip: _TipSeq
         f"<div>{pills}</div></div>"
         f"<div class='rk-macro-grid'>{tiles}</div>"
         f"{_empty(str(reg['summary']))}"
-        "<details class='rk-details'><summary>Macro OLS scenarios & index technicals</summary>"
-        f"{shocks}{tech}</details></div>"
+        f"{drawer('Diagnostics', 'Macro OLS scenarios &amp; index technicals', shocks + tech)}</div>"
     )
 
 
@@ -727,7 +727,7 @@ def _act2(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq) -> 
         f"{_empty(rates)}{_grid(['Sleeve', 'Held', 'P/E', 'EY', 'ERP vs 10y', 'Real ERP', ''], passive_rows)}</div>"
         "<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>ETF Look-Through, Geography & Down-Day Correlation</h3></div>"
         f"{_empty(geo_line)}{through}"
-        f"<details class='rk-details'><summary>Down-day correlation matrix (worst 10% SPY days)</summary>{down}</details></div>"
+        f"{drawer('Diagnostics', 'Down-day correlation matrix (worst 10% SPY days)', down)}</div>"
         "</section>"
     )
 
@@ -875,11 +875,20 @@ def _act3(
 
 def _tax_act(tax: Mapping[str, Any], tip: _TipSeq) -> str:
     if not tax.get("available"):
-        reason = tax.get("reason")
+        reason = str(tax.get("reason") or "no reason given")
+        offline = reason.startswith("tracker unreachable")
+        # Lot data stays in the tracker: an unread tracker says nothing about cost basis.
+        why = TAX_OFFLINE if offline else reason
         return (
             "<div class='rk-card'><div class='rk-card-head'>"
             f"<h3 class='rk-card-title'>Normalized Tax Funding Order{tip('tax_order')}</h3></div>"
-            f"{_empty(f'Tax funding ladder unavailable: {reason}.')}</div>"
+            f"{_empty(f'Tax funding ladder unavailable. {why}.')}"
+            + (
+                drawer("Technical details", "Why it was not read", f"<p>{escape(reason)}</p>")
+                if offline
+                else ""
+            )
+            + "</div>"
         )
     tiers = cast(dict[str, list[dict[str, Any]]], tax.get("tiers") or {})
 
@@ -946,12 +955,16 @@ def _tax_act(tax: Mapping[str, Any], tip: _TipSeq) -> str:
     detail_tbl = _grid(
         ["Name", "Tier", "Weight", "Trim", "Tax / $1k", "Hurdle", "Days LT", "Notes"], rows
     )
+    fold = (
+        "<details class='rk-details'><summary>Per-holding tax friction details "
+        f"({len(rows)} row(s))</summary>{detail_tbl}</details>"
+    )
     warn = _tone("default tax rates", "warn") if tax.get("profile_default") else ""
     return (
         "<div class='rk-card'><div class='rk-card-head'>"
         f"<h3 class='rk-card-title'>Normalized Tax Funding Order{tip('tax_order')}</h3>{warn}</div>"
         f"<div class='rk-tiers'>{cards}</div>{unv_alert}"
-        f"<details class='rk-details'><summary>Per-holding tax friction details ({len(rows)} row(s))</summary>{detail_tbl}</details>"
+        f"{pinned_drawer('Supporting data', fold)}"
         f"{_empty(str(tax['profile']) + ' ' + ' '.join(tax.get('notes', [])))}</div>"
     )
 
