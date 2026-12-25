@@ -1,8 +1,10 @@
 """``kernel research``: one gated research memo on a company from its own SEC reports.
 
 The evidence is the issuer's latest annual report and any later 10-Q, as item-section passages
-(business, risk factors, MD&A), its admitted annual and quarterly facts, and its dated
-valuation rows. One membership call writes the memo; ``artifacts.save`` gates it (one
+(business, risk factors, MD&A), its admitted annual and quarterly facts, the segment economics
+and margin bridge calculated from them, and its dated valuation rows. Each calculated figure
+is a stored ``calc:`` fact with its own cite: the gate refuses a percentage that cites only
+the amounts behind it. One membership call writes the memo; ``artifacts.save`` gates it (one
 revision); the valuation section is code-written, as in readouts.
 """
 
@@ -10,16 +12,29 @@ from __future__ import annotations
 
 import datetime as dt
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from kernel import acquire, artifacts, extract, facts, loop, market, thesis, valuation
+from kernel import (
+    acquire,
+    artifacts,
+    calc,
+    dcf,
+    extract,
+    facts,
+    issuers,
+    loop,
+    market,
+    segments,
+    thesis,
+    valuation,
+)
 from kernel.store import KernelStore
 
 KIND = "research_memo"
 PROMPT_VERSION = (
-    "kernel-research@4"  # 4: 5Y/8Q financials, call Q&A, 2500-word cap; 3: owner bar, drivers table
+    "kernel-research@5"  # 5: segment economics, margin bridge, breaks; 4: 5Y/8Q financials, Q&A
 )
 # (report kind, part, item) -> evidence key and the passages it keeps (first N of the item).
 SECTIONS = {
@@ -31,6 +46,114 @@ SECTIONS = {
 }
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
+Period = tuple[str, str]  # (period end, period type)
+
+REVENUE, GROSS, OPERATING = "fin:revenue", "fin:gross_profit", "fin:operating_income"
+RND, SBC = "fin:research_and_development", "fin:stock_based_compensation"
+SGA = ("fin:sga", "fin:selling_general_and_administrative")
+OCF, CAPEX = "fin:net_cash_from_operating", "fin:capital_expenditure"
+CASH_LINES = (OCF, CAPEX, "fin:acquisitions_net")
+SEGMENT_MARGINS = {
+    "gross_margin_pct": "segment:gross_profit",
+    "operating_margin_pct": segments.OPERATING,
+}
+# The names rows stored before ``segments.TOTAL_MEMBERS`` give the total of all segments.
+CONTAINERS = frozenset(segments.label(member) for member in segments.TOTAL_MEMBERS)
+RATIOS = {
+    "gross_margin_pct": "gross_margin@1",
+    "research_and_development_pct": f"ratio@1:{RND}/{REVENUE}",
+    "sga_pct": f"ratio@1:{SGA[0]}/{REVENUE}",
+    "other_opex_pct": "other_opex_pct_revenue@1",
+    "operating_margin_pct": "operating_margin@1",
+    "sbc_pct": "sbc_pct_revenue@1",
+}
+CASH_RATIOS = {
+    "headline_fcf_margin_pct": "headline_fcf_margin@1",
+    "post_sbc_fcf_margin_pct": "post_sbc_fcf_margin@1",
+}
+CASH = {"headline_fcf": "headline_fcf@1", "post_sbc_fcf": "post_sbc_fcf@1"}
+# A lender's profitability line -> the KPI names its figures are stored under.
+LENDER_KPIS = {
+    "risk_adjusted_nim": ("risk_adjusted_nim", "nimal"),
+    "npl_15_90d": ("npl_15_90", "npl_15_90d"),
+    "npl_90d": ("npl_90", "npl_90d"),
+    "roe": ("roe", "roe_annualized_consolidated"),
+    "car": ("capital_adequacy_ratio",),
+}
+CREDIT_LINES = ("risk_adjusted_nim", "npl_15_90d", "npl_90d")  # any of them marks a lender
+
+
+def _formula(
+    inputs: tuple[str, ...], display: str, combine: Callable[[list[float]], float]
+) -> calc.Formula:
+    """One period's ``combine`` of the inputs, as a percent of revenue when that comes last."""
+
+    def compute(
+        series: Sequence[calc.Series], period_end: str, period_type: str | None
+    ) -> tuple[float, calc.Inputs] | str:
+        used: calc.Inputs = []
+        for metric, level in zip(inputs, series, strict=True):
+            fact = level.get((period_end, period_type))
+            if fact is None or fact.value is None:
+                return f"no_{metric.removeprefix('fin:')}"
+            used.append((metric.removeprefix("fin:"), fact))
+        values = [float(fact.value or 0.0) for _, fact in used]
+        if inputs[-1] != REVENUE:
+            return combine(values), used
+        if values[-1] <= 0:
+            return "nonpositive_denominator"
+        return combine(values) / values[-1] * 100.0, used
+
+    return calc.Formula(
+        inputs, "percent" if inputs[-1] == REVENUE else calc.CURRENCY, display, compute
+    )
+
+
+def _two_year_bps(
+    series: Sequence[calc.Series], period_end: str, period_type: str | None
+) -> tuple[float, calc.Inputs] | str:
+    ends = [end for end, kind in series[0] if kind == period_type]
+    back = facts.nearest_end(ends, facts.months_back(period_end, 24))
+    now, then = (series[0].get((end or "", period_type)) for end in (period_end, back))
+    if now is None or now.value is None or then is None or then.value is None:
+        return "no_two_years_ago_value"
+    return (now.value - then.value) * 100.0, [("value", now), ("two_years_ago", then)]
+
+
+# The bridge's own formulas join the registry, so ``calc.derive`` stores and cites them.
+_FCF, _AFTER_SBC = "operating cash flow - |capital expenditure|", " - stock-based compensation"
+calc.FORMULAS.update(
+    {
+        "headline_fcf@1": _formula((OCF, CAPEX), _FCF, lambda v: v[0] - abs(v[1])),
+        "headline_fcf_margin@1": _formula(
+            (OCF, CAPEX, REVENUE), f"({_FCF}) / revenue x 100", lambda v: v[0] - abs(v[1])
+        ),
+        "post_sbc_fcf@1": _formula(
+            (OCF, CAPEX, SBC), _FCF + _AFTER_SBC, lambda v: v[0] - abs(v[1]) - v[2]
+        ),
+        "post_sbc_fcf_margin@1": _formula(
+            (OCF, CAPEX, SBC, REVENUE),
+            f"({_FCF}{_AFTER_SBC}) / revenue x 100",
+            lambda v: v[0] - abs(v[1]) - v[2],
+        ),
+        "other_opex_pct_revenue@1": _formula(
+            (GROSS, RND, OPERATING, REVENUE),
+            "(gross profit - R&D - operating income) / revenue x 100: all other operating expense",
+            lambda v: v[0] - v[1] - v[2],
+        ),
+    }
+)
+calc.FORMULAS.update(
+    {
+        f"change_bps_2y@1:{calc.metric_key(ratio)}": calc.Formula(
+            (calc.metric_key(ratio),),
+            "bps",
+            "(value - value two years earlier) x 100",
+            _two_year_bps,
+        )
+        for ratio in (*RATIOS.values(), *CASH_RATIOS.values(), f"ratio@1:{SGA[1]}/{REVENUE}")
+    }
+)
 
 
 @dataclass
@@ -55,6 +178,225 @@ def acquire_sources(store: KernelStore, ticker: str, today: dt.date) -> list[dic
     return [*out, {"market": synced.status, "reasons": synced.reasons}]
 
 
+def _cell(fact: facts.ResolvedFact) -> dict[str, Any]:
+    return {"cite": fact.cite, "value": fact.value, "unit": fact.unit}
+
+
+def _calculated(
+    store: KernelStore, ticker: str, formula_id: str, period: Period
+) -> dict[str, Any] | str:
+    """A stored calculation as a cited cell, or why there is none."""
+    got = calc.derive(store, ticker, formula_id, *period)
+    if isinstance(got, calc.Failure):
+        return got.reason
+    return {"cite": f"[f:{got[0]}]", "value": round(got[1].value, 4), "unit": got[1].unit}
+
+
+def _segment(fact: facts.ResolvedFact) -> tuple[str, str] | None:
+    """(axis, member) of a plain segment, product or area line. None for the total of all
+    segments, a member within one segment (its parent holds it) and a one-off item."""
+    dims: dict[str, Any] = json.loads(fact.dims)
+    if dims.get("segment") in CONTAINERS:
+        del dims["segment"]
+    if len(dims) != 1:
+        return None
+    axis, name = next(iter(dims.items()))
+    one_off = axis == "product" and segments.is_one_off_member(str(name))
+    return None if one_off or name in CONTAINERS else (str(axis), str(name))
+
+
+def _latest_filing(
+    store: KernelStore, lines: dict[str, facts.ResolvedFact]
+) -> dict[str, facts.ResolvedFact]:
+    """The members the newest filing presents: one an older filing named may sit in others."""
+    ids = sorted({f.document_id for f in lines.values() if f.document_id is not None})
+    if len(ids) < 2:
+        return lines
+    newest = max(
+        store.documents_by_id(ids),
+        key=lambda d: (str(d["filed_at"] or d["fetched_at"] or ""), int(d["id"])),
+    )
+    return {name: f for name, f in lines.items() if f.document_id == int(newest["id"])}
+
+
+def segment_economics(store: KernelStore, ticker: str) -> dict[str, Any]:
+    """Each segment, product and area line of the latest period on its axis: amount, share of
+    revenue, year-over-year growth (none across a break) and margin when stored."""
+    axes: dict[str, dict[Period, dict[str, facts.ResolvedFact]]] = {}
+    found = facts.get(store, ticker, [segments.REVENUE]).facts
+    for fact in sorted(found, key=lambda f: len(f.dims)):  # a plain line before one in a total
+        member, kind = _segment(fact), fact.period_type or ""
+        if member is None or fact.value is None:
+            continue
+        if kind == "FY" or issuers.single_period(ticker, kind, REVENUE):
+            lines = axes.setdefault(member[0], {}).setdefault((fact.period_end, kind), {})
+            lines.setdefault(member[1], fact)
+    break_axis = {
+        f.cite: json.loads(f.dims).get("axis")
+        for f in facts.get(store, ticker, [segments.BREAK]).facts
+    }
+    rows: list[dict[str, Any]] = []
+    undisclosed: list[str] = [] if axes else ["segment revenue: not stored"]
+    for axis in (a for a in segments.AXIS_ORDER if a in axes):
+        end, kind = period = max(axes[axis], key=lambda p: (p[0], p[1] != "FY"))
+        prior = facts.nearest_end(
+            [e for e, k in axes[axis] if k == kind], facts.months_back(end, 12)
+        )
+        broken = [
+            b
+            for b in segments.breaks_overlapping(
+                store, ticker, metrics={segments.REVENUE, REVENUE}, start=prior or end, end=end
+            )
+            if break_axis.get(b["cite"]) in (None, axis)
+        ]
+        absent: dict[str, list[str]] = {}
+        lines = _latest_filing(store, axes[axis][period])
+        for name, fact in sorted(lines.items(), key=lambda kv: -(kv[1].value or 0.0)):
+            dims = ";".join(f"{k}={v}" for k, v in json.loads(fact.dims).items())
+            own = f"{segments.REVENUE}[{dims}]"
+            row = {"axis": axis, "name": name, "period_end": end, "period_type": kind}
+            row |= _cell(fact) | {"share_pct": None, "yoy_pct": None}
+            wanted = {"share_pct": f"ratio@1:{own}/{REVENUE}"}
+            if broken:
+                row["yoy_note"] = f"not comparable: {segments.format_break_warning(broken)}"
+            else:
+                wanted["yoy_pct"] = f"yoy@1:{own}"
+            wanted |= {
+                k: f"ratio@1:{metric}[{dims}]/{own}" for k, metric in SEGMENT_MARGINS.items()
+            }
+            for key, formula_id in wanted.items():
+                got = _calculated(store, ticker, formula_id, period)
+                if isinstance(got, str):
+                    absent.setdefault(key, []).append(name)
+                else:
+                    row |= {key: got["value"], key.replace("_pct", "_cite"): got["cite"]}
+            rows.append(row)
+        undisclosed += [
+            f"{axis} {key}: not stored for {', '.join(names)} ({kind} {end}); unavailable, not zero"
+            for key, names in absent.items()
+        ]
+    return {"segments": rows, "undisclosed": undisclosed}
+
+
+def _lender_lines(store: KernelStore, ticker: str) -> dict[str, dict[str, Any]]:
+    """The latest and year-earlier figure of each ``LENDER_KPIS`` line on file."""
+    out: dict[str, dict[str, Any]] = {}
+    for name, suffixes in LENDER_KPIS.items():
+        levels = {
+            key: {
+                (end, kind or ""): fact
+                for (end, kind), fact in calc.series(store, ticker, key).items()
+                if fact.value is not None and issuers.single_period(ticker, kind)
+            }
+            for key in (f"kpi:{ticker}:{suffix}" for suffix in suffixes)
+        }
+        key = max(levels, key=lambda k: max(levels[k], default=("", "")))  # the one kept current
+        level = levels[key]
+        if not level:
+            continue
+        end, kind = latest = max(level)
+        prior = facts.nearest_end([e for e, k in level if k == kind], facts.months_back(end, 12))
+        out[name] = {"metric": level[latest].metric_label, "period_end": end, "period_type": kind}
+        out[name] |= _cell(level[latest])
+        if prior is not None:
+            out[name]["year_ago"] = {"period_end": prior} | _cell(level[(prior, kind)])
+            if level[latest].unit == level[(prior, kind)].unit == "percent":
+                change = _calculated(store, ticker, f"change_bps@1:{key}", latest)
+                if not isinstance(change, str):
+                    out[name]["delta_bps"] = change
+    return out
+
+
+def margin_bridge(store: KernelStore, ticker: str) -> dict[str, Any]:
+    """What moved the operating margin over up to three fiscal years and over the year to the
+    latest quarter: each line as a percent of revenue, its change in basis points, and free
+    cash flow before and after stock pay. A lender gets its credit lines, and no free cash
+    flow. ``gaps`` names every absent line."""
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    stored = set(store.issuer_metric_keys(issuer_id))
+    credit = _lender_lines(store, ticker)
+    lender = (
+        ticker in dcf.CREDIT_ISSUERS
+        or valuation.is_lender(store, ticker)
+        or any(name in credit for name in CREDIT_LINES)
+    )
+    sga = next((key for key in SGA if key in stored), SGA[0])
+    ratios = RATIOS | {"sga_pct": f"ratio@1:{sga}/{REVENUE}"} | ({} if lender else CASH_RATIOS)
+    metrics = (REVENUE, GROSS, RND, sga, OPERATING, SBC, *(() if lender else CASH_LINES))
+    held = {metric: calc.series(store, ticker, metric) for metric in metrics}
+    dated = sorted((end, kind or "") for (end, kind), f in held[REVENUE].items() if f.value)
+    years = [p for p in dated if p[1] == "FY"][-3:]
+    latest = [p for p in dated if issuers.single_period(ticker, p[1], REVENUE)][-1:]
+    if latest:
+        end, kind = latest[0]
+        prior = facts.nearest_end([e for e, k in dated if k == kind], facts.months_back(end, 12))
+        latest = [(prior, kind), *latest] if prior else latest
+    out: dict[str, Any] = {}
+    gaps: list[str] = []
+    absent: dict[str, list[str]] = {}  # a reported line -> the shown periods without it
+    for view, periods in (("annual", years), ("latest_quarter", latest)):
+        if not periods:
+            gaps.append(f"{view}: no revenue stored")
+            continue
+        shown: list[dict[str, Any]] = []
+        for period in periods:
+            when = f"{period[1]} {period[0]}"
+            reported = {m: f for m in metrics if (f := held[m].get(period)) and f.value is not None}
+            for metric in (m for m in metrics if m not in reported):
+                absent.setdefault(metric.removeprefix("fin:"), []).append(when)
+            row: dict[str, Any] = {"period_end": period[0], "period_type": period[1]}
+            row["reported"] = {m.removeprefix("fin:"): _cell(f) for m, f in reported.items()}
+            for block, formulas in (("pct_of_revenue", ratios), ("cash", {} if lender else CASH)):
+                cells = {n: _calculated(store, ticker, f, period) for n, f in formulas.items()}
+                row[block] = {n: c for n, c in cells.items() if not isinstance(c, str)}
+                gaps += [  # an absent input is named in ``absent``, any other reason here
+                    f"{n}: unavailable for {when} ({c})"
+                    for n, c in cells.items()
+                    if isinstance(c, str) and not c.startswith("no_")
+                ]
+            shown.append(row)
+        out[view] = {"periods": shown}
+        if len(periods) < 2:
+            gaps.append(f"{view}: no earlier period to compare with")
+            continue
+        first, last = shown[0]["pct_of_revenue"], shown[-1]["pct_of_revenue"]
+        family = "change_bps_2y@1" if len(periods) == 3 else "change_bps@1"
+        changes: dict[str, Any] = {}
+        for name in (n for n in ratios if n in first and n in last):
+            got = _calculated(
+                store, ticker, f"{family}:{calc.metric_key(ratios[name])}", periods[-1]
+            )
+            if isinstance(got, str):
+                gaps.append(f"{name}: no {view} change ({got})")
+            else:
+                changes[name] = got
+        out[view] |= {"from": periods[0][0], "to": periods[-1][0], "delta_bps": changes}
+        broken = [
+            b
+            for b in segments.breaks_overlapping(
+                store, ticker, metrics=metrics, start=periods[0][0], end=periods[-1][0]
+            )
+            if b["type"] == segments.BASIS_BREAK
+        ]
+        if broken:
+            out[view]["break_note"] = segments.format_break_warning(broken)
+    if not any(key.startswith("fin:") and "marketing" in key for key in stored):
+        gaps.append("sales and marketing vs general and administrative: no separate lines stored")
+    if lender:
+        out["lender"] = credit
+        gaps.append(
+            "fcf_not_applicable_lender: loans and deposits run through operating cash flow, so "
+            "no free cash flow is calculated"
+        )
+        absent |= {name: ["any quarter"] for name in LENDER_KPIS if name not in credit}
+    gaps += [
+        f"{name}: not stored for {', '.join(when)}; unavailable, not zero"
+        for name, when in absent.items()
+    ]
+    return out | {"gaps": gaps}
+
+
 def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
@@ -62,9 +404,15 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     latest = {
         kind: next((d for d in reports if d["kind"] == kind), None) for kind in extract.REPORT_KINDS
     }
-    out: dict[str, Any] = {
-        "ticker": ticker,
-        "as_of": today.isoformat(),
+    out: dict[str, Any] = {"ticker": ticker, "as_of": today.isoformat()}
+    # The calculated blocks come first: they store facts that ``financials`` then reads, so an
+    # unchanged issuer gives the same bundle twice, and a judge that sees only the head of the
+    # prompt sees them.
+    if breaks := segments.breaks_overlapping(store, ticker, end=today.isoformat()):
+        out["accounting_breaks"] = breaks
+    out |= {
+        "segment_economics": segment_economics(store, ticker),
+        "margin_bridge": margin_bridge(store, ticker),
         "sources": [],
         "sections": {},
     }
