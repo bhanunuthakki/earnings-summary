@@ -20,11 +20,12 @@ Include: earnings-summary-investing/references/research-bar.md
   `annual_mdna`) and any later 10-Q (`quarter_mdna`, `quarter_risk_factors`), each with a
   `[p:id]` cite. They are the company's own words.
 - `financials`: admitted reported and calculated facts for the last five fiscal years and
-  eight quarters, each with a `[f:id]` cite.
+  eight quarters, each with a `[f:id]` cite. The figures of the next two blocks are not here.
 - `segment_economics`: calculated by code. `segments` lists each segment, product or area
   line of the latest period: its amount (`cite`), `share_pct` of revenue (`share_cite`),
   `yoy_pct` (`yoy_cite`), and gross or operating margin when stored. Lines on different
-  `axis` values cut the same revenue in different ways; never add them. `yoy_note` says why
+  `axis` values cut the same revenue in different ways; never add them. `share_note` marks
+  lines on one axis that overlap, such as a subtotal beside its parts. `yoy_note` says why
   growth is not comparable. `undisclosed` lists each absent split.
 - `margin_bridge`: calculated by code. `annual` (up to three fiscal years) and
   `latest_quarter` (against the same quarter a year earlier) give each `reported` line, each

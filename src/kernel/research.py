@@ -81,6 +81,17 @@ LENDER_KPIS = {
     "car": ("capital_adequacy_ratio",),
 }
 CREDIT_LINES = ("risk_adjusted_nim", "npl_15_90d", "npl_90d")  # any of them marks a lender
+# Stored figures only the calculated blocks may show: a break recorded later withholds one
+# there, and the stored fact stays admitted.
+BLOCK_ROWS = (
+    "calc:yoy:segment:",
+    "calc:ratio:segment:",
+    "calc:headline_fcf",
+    "calc:post_sbc_fcf",
+    "calc:other_opex_pct_revenue",
+    "calc:change_bps_2y:",
+    "calc:change_bps:calc:",
+)
 
 
 def _formula(
@@ -192,6 +203,17 @@ def _calculated(
     return {"cite": f"[f:{got[0]}]", "value": round(got[1].value, 4), "unit": got[1].unit}
 
 
+def _ratio(top: str, bottom: str) -> str:
+    """The ``ratio@1`` formula id of two series, registered whole: a member name may hold the
+    ``/`` that the parametric form splits its inputs on."""
+    formula_id = f"ratio@1:{top}/{bottom}"
+    compute = calc.FORMULAS["operating_margin@1"].compute
+    calc.FORMULAS.setdefault(
+        formula_id, calc.Formula((top, bottom), "percent", f"{top} / {bottom} x 100", compute)
+    )
+    return formula_id
+
+
 def _segment(fact: facts.ResolvedFact) -> tuple[str, str] | None:
     """(axis, member) of a plain segment, product or area line. None for the total of all
     segments, a member within one segment (its parent holds it) and a one-off item."""
@@ -238,7 +260,18 @@ def segment_economics(store: KernelStore, ticker: str) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     undisclosed: list[str] = [] if axes else ["segment revenue: not stored"]
     for axis in (a for a in segments.AXIS_ORDER if a in axes):
-        end, kind = period = max(axes[axis], key=lambda p: (p[0], p[1] != "FY"))
+        end = max(e for e, _ in axes[axis])
+        at_end = {
+            k: _latest_filing(store, lines) for (e, k), lines in axes[axis].items() if e == end
+        }
+        kind = max(at_end, key=lambda k: k != "FY")
+        if short := sorted(at_end.get("FY", {}).keys() - at_end[kind].keys()):
+            undisclosed.append(
+                f"{axis} split for {kind} {end}: not stored for {', '.join(short)}; the full-year "
+                "lines are given"
+            )
+            kind = "FY"
+        period, lines = (end, kind), at_end[kind]
         prior = facts.nearest_end(
             [e for e, k in axes[axis] if k == kind], facts.months_back(end, 12)
         )
@@ -250,27 +283,31 @@ def segment_economics(store: KernelStore, ticker: str) -> dict[str, Any]:
             if break_axis.get(b["cite"]) in (None, axis)
         ]
         absent: dict[str, list[str]] = {}
-        lines = _latest_filing(store, axes[axis][period])
+        shown: list[dict[str, Any]] = []
         for name, fact in sorted(lines.items(), key=lambda kv: -(kv[1].value or 0.0)):
             dims = ";".join(f"{k}={v}" for k, v in json.loads(fact.dims).items())
             own = f"{segments.REVENUE}[{dims}]"
             row = {"axis": axis, "name": name, "period_end": end, "period_type": kind}
             row |= _cell(fact) | {"share_pct": None, "yoy_pct": None}
-            wanted = {"share_pct": f"ratio@1:{own}/{REVENUE}"}
+            wanted = {"share_pct": _ratio(own, REVENUE)}
             if broken:
                 row["yoy_note"] = f"not comparable: {segments.format_break_warning(broken)}"
             else:
                 wanted["yoy_pct"] = f"yoy@1:{own}"
-            wanted |= {
-                k: f"ratio@1:{metric}[{dims}]/{own}" for k, metric in SEGMENT_MARGINS.items()
-            }
+            wanted |= {k: _ratio(f"{m}[{dims}]", own) for k, m in SEGMENT_MARGINS.items()}
             for key, formula_id in wanted.items():
                 got = _calculated(store, ticker, formula_id, period)
                 if isinstance(got, str):
                     absent.setdefault(key, []).append(name)
                 else:
                     row |= {key: got["value"], key.replace("_pct", "_cite"): got["cite"]}
-            rows.append(row)
+            shown.append(row)
+        if sum(row["share_pct"] or 0.0 for row in shown) > 100.0 * (1.0 + segments.TOLERANCE):
+            for row in shown:  # a subtotal beside its parts, or sales between segments
+                row["share_note"] = (
+                    f"the {axis} lines overlap: together they exceed total revenue; never add them"
+                )
+        rows += shown
         undisclosed += [
             f"{axis} {key}: not stored for {', '.join(names)} ({kind} {end}); unavailable, not zero"
             for key, names in absent.items()
@@ -316,9 +353,8 @@ def margin_bridge(store: KernelStore, ticker: str) -> dict[str, Any]:
     assert issuer_id is not None
     stored = set(store.issuer_metric_keys(issuer_id))
     credit = _lender_lines(store, ticker)
-    lender = (
-        ticker in dcf.CREDIT_ISSUERS
-        or valuation.is_lender(store, ticker)
+    lender = (  # the rule that refuses an FCFF model: named issuer, DCF engine or stored sector
+        dcf._is_credit_issuer(store, ticker)  # pyright: ignore[reportPrivateUsage]
         or any(name in credit for name in CREDIT_LINES)
     )
     sga = next((key for key in SGA if key in stored), SGA[0])
@@ -386,8 +422,8 @@ def margin_bridge(store: KernelStore, ticker: str) -> dict[str, Any]:
     if lender:
         out["lender"] = credit
         gaps.append(
-            "fcf_not_applicable_lender: loans and deposits run through operating cash flow, so "
-            "no free cash flow is calculated"
+            "fcf_not_applicable_lender: a credit or financial business runs loans, deposits or "
+            "client money through operating cash flow, so no free cash flow is calculated"
         )
         absent |= {name: ["any quarter"] for name in LENDER_KPIS if name not in credit}
     gaps += [
@@ -405,17 +441,13 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         kind: next((d for d in reports if d["kind"] == kind), None) for kind in extract.REPORT_KINDS
     }
     out: dict[str, Any] = {"ticker": ticker, "as_of": today.isoformat()}
-    # The calculated blocks come first: they store facts that ``financials`` then reads, so an
-    # unchanged issuer gives the same bundle twice, and a judge that sees only the head of the
-    # prompt sees them.
+    # The calculated blocks come first: a judge that sees only the head of the prompt sees them,
+    # and ``financials`` leaves out the calculated rows they own.
     if breaks := segments.breaks_overlapping(store, ticker, end=today.isoformat()):
         out["accounting_breaks"] = breaks
-    out |= {
-        "segment_economics": segment_economics(store, ticker),
-        "margin_bridge": margin_bridge(store, ticker),
-        "sources": [],
-        "sections": {},
-    }
+    economics, bridge = segment_economics(store, ticker), margin_bridge(store, ticker)
+    given, lender = json.dumps([economics, bridge]), "lender" in bridge
+    out |= {"segment_economics": economics, "margin_bridge": bridge, "sources": [], "sections": {}}
     for kind, doc in sorted(latest.items()):
         if doc is None:
             continue
@@ -428,7 +460,16 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
             kept = out["sections"].setdefault(key[0], [])
             if len(kept) < key[1]:
                 kept.append({"cite": f"[p:{row['id']}]", "text": row["text"]})
-    found = facts.get(store, ticker, store.issuer_metric_keys(issuer_id)).facts
+    found = [
+        f
+        for f in facts.get(store, ticker, store.issuer_metric_keys(issuer_id)).facts
+        if not f.metric_key.startswith("calc:")
+        or not (
+            f.metric_key.startswith(BLOCK_ROWS)
+            or f.cite in given
+            or (lender and ("fcf" in f.metric_key or "free_cash_flow" in f.metric_key))
+        )
+    ]
     ends = {
         prefix: sorted({f.period_end for f in found if (f.period_type or "").startswith(prefix)})[
             -n:
@@ -451,6 +492,8 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         and f.period_end in ends["FY" if (f.period_type or "").startswith("FY") else "Q"]
     ]
     v = valuation.compute(store, ticker, today)
+    if lender and v.rows.pop("fcf_yield", None) is not None:  # its own test misses the sector
+        v.gaps.append("FCF yield: not_meaningful_for_a_lender")
     out["valuation"] = {name: valuation.cited(row) for name, row in v.rows.items()}
     out["valuation_gaps"] = v.gaps
     calls = sorted(

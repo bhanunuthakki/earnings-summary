@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, loop, research, segments
+from kernel import artifacts, calc, loop, research, segments, valuation
 from kernel.store import KernelStore
 
 DAY = dt.date(2026, 12, 24)
@@ -152,7 +152,9 @@ def test_segment_economics_gives_cited_shares_growth_and_stated_gaps(store: Kern
 def test_a_segment_break_withholds_growth_on_its_own_axis_only(store: KernelStore) -> None:
     _software(store)
     _break(store, "geography", Q_NOW)
-    assert _by_name(research.segment_economics(store, "SOFT"))["Services"]["yoy_pct"] is not None
+    before = _by_name(research.segment_economics(store, "SOFT")).values()
+    withheld = {row["yoy_cite"] for row in before}
+    assert len(withheld) == 2 and all(row["yoy_pct"] is not None for row in before)
     _break(store, "product", Q_NOW)
     rows = _by_name(research.segment_economics(store, "SOFT"))
     for row in rows.values():
@@ -163,6 +165,38 @@ def test_a_segment_break_withholds_growth_on_its_own_axis_only(store: KernelStor
         assert row["share_pct"] is not None
     bundle = research.evidence(store, "SOFT", DAY)
     assert {b["type"] for b in bundle["accounting_breaks"]} == {segments.BREAK}
+    # The growth stored before the break is still an admitted fact; the writer never sees it.
+    assert not any(cite in json.dumps(bundle) for cite in withheld)
+
+
+def test_a_partial_fourth_quarter_gives_way_to_the_full_year(store: KernelStore) -> None:
+    _add(store, "SOFT", {("fin:revenue", FY26, "FY"): 100e6, ("fin:revenue", FY26, "Q4"): 30e6})
+    _add(
+        store,
+        "SOFT",
+        {(segments.REVENUE, FY26, "FY"): 60e6, (segments.REVENUE, FY26, "Q4"): 20e6},
+        {"product": "Core"},
+    )
+    assert _by_name(research.segment_economics(store, "SOFT"))["Core"]["period_type"] == "Q4"
+    _add(store, "SOFT", {(segments.REVENUE, FY26, "FY"): 40e6}, {"product": "New"})
+    economics = research.segment_economics(store, "SOFT")
+    assert {n: (r["period_type"], r["share_pct"]) for n, r in _by_name(economics).items()} == {
+        "Core": ("FY", pytest.approx(60.0)),
+        "New": ("FY", pytest.approx(40.0)),
+    }
+    assert any(
+        g.startswith(f"product split for Q4 {FY26}: not stored for New")
+        for g in economics["undisclosed"]
+    )
+
+
+def test_overlapping_lines_are_marked_and_a_slash_in_a_name_is_read(store: KernelStore) -> None:
+    _software(store)
+    assert not any("share_note" in r for r in research.segment_economics(store, "SOFT")["segments"])
+    _add(store, "SOFT", {(segments.REVENUE, Q_NOW, "Q3"): 300e6}, {"product": "Data/AI"})
+    rows = _by_name(research.segment_economics(store, "SOFT"))
+    assert rows["Data/AI"]["share_pct"] == pytest.approx(30.0)  # a part of Subscription
+    assert all("never add them" in row["share_note"] for row in rows.values())
 
 
 def test_segment_economics_falls_back_to_the_year_and_the_newest_filing(store: KernelStore) -> None:
@@ -286,6 +320,43 @@ def test_a_lender_gets_credit_lines_and_no_free_cash_flow(store: KernelStore) ->
         assert not any("fcf" in name for name in period["pct_of_revenue"])
     assert any(g.startswith("fcf_not_applicable_lender") for g in bridge["gaps"])
     assert not any(g.startswith("capital_expenditure") for g in bridge["gaps"])
+
+
+def test_a_bank_known_only_by_its_sector_gets_no_free_cash_flow(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _software(store)
+    year = research.margin_bridge(store, "SOFT")["annual"]["periods"][-1]
+    calculated = calc.derive(store, "SOFT", "fcf_margin@1", FY26, "FY")
+    assert year["cash"] and not isinstance(calculated, calc.Failure)
+    assert f"[f:{calculated[0]}]" in json.dumps(research.evidence(store, "SOFT", DAY)["financials"])
+    store.insert_one(
+        "series",
+        {
+            "series_key": "multiples:SOFT",
+            "ticker": "SOFT",
+            "kind": "valuation",
+            "observed_on": "2026-12-23",
+            "publisher": "synthetic",
+            "captured_at": "2026-12-23T00:00:00",
+            "detail_json": json.dumps({"sector": "Financial Services"}),
+        },
+    )
+    store.commit()
+    priced = valuation.Valuation("SOFT", DAY.isoformat())
+    priced.rows["fcf_yield"] = store.series("multiples:SOFT", latest_only=True)[0]
+
+    def compute(*_: object) -> valuation.Valuation:
+        return priced
+
+    monkeypatch.setattr(valuation, "compute", compute)
+    bundle = research.evidence(store, "SOFT", DAY)  # free cash flow stored earlier stays hidden
+    assert bundle["margin_bridge"]["lender"] == {}
+    assert all(not p["cash"] for p in bundle["margin_bridge"]["annual"]["periods"])
+    assert any(g.startswith("fcf_not_applicable_lender") for g in bundle["margin_bridge"]["gaps"])
+    assert not any("fcf" in f["metric"] for f in bundle["financials"])
+    assert bundle["valuation"] == {}
+    assert bundle["valuation_gaps"] == ["FCF yield: not_meaningful_for_a_lender"]
 
 
 def test_evidence_keeps_its_keys_and_is_the_same_on_a_second_read(store: KernelStore) -> None:
