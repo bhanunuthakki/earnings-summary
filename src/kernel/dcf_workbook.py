@@ -3,7 +3,8 @@
 ``build`` lays the tabs out, runs the run's own engine over the input cells (``dcf_cells``) and
 saves every formula with its figure. The result is the file and a cell map: each input cell by
 section, heading, label, case and year, so an edited workbook can be read back. This module holds
-what every model type shares; the rows of a driver model are in ``dcf_tabs_driver``.
+what every model type shares; the rows of a driver model are in ``dcf_tabs_driver`` and those of
+every other model in ``dcf_tabs_other``.
 """
 
 from __future__ import annotations
@@ -18,7 +19,14 @@ from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf_changes, dcf_drivers, dcf_readiness, dcf_tabs_driver
+from kernel import (
+    dcf,
+    dcf_changes,
+    dcf_drivers,
+    dcf_readiness,
+    dcf_tabs_driver,
+    dcf_tabs_other,
+)
 from kernel.dcf_book import (
     BLACK,
     BLUE,
@@ -39,7 +47,7 @@ from kernel.dcf_book import (
     a1,
     formula,
 )
-from kernel.dcf_cells import X, iff, now, recording, section
+from kernel.dcf_cells import X, iff, now, recording
 from kernel.dcf_draft import (
     CASES,
     HISTORY_NOTES,
@@ -70,43 +78,58 @@ class Built:
     cell_map: dict[str, Any]
 
 
-def layout_supported(engine: str) -> bool:
-    return engine in dcf_drivers.ENGINES
+def has_model(engine: str) -> bool:
+    """Whether a run of ``engine`` can be worked out again, and so read back from a workbook."""
+    return engine in dcf.ENGINES and engine != dcf_tabs_other.LEGACY
+
+
+def _first_year(d: sqlite3.Row, detail: Mapping[str, Any], store: KernelStore | None) -> dt.date:
+    """The end of the first forecast year: stated by the run, else a year after the last
+    reported one, else the end of the run's own year."""
+    inputs = cast(dict[str, Any], detail["inputs"])
+    if stated := inputs.get("fiscal_year_end"):
+        return dt.date.fromordinal(int(stated))
+    on = dt.date.fromisoformat(str(d["observed_on"])[:10])
+    if start := inputs.get("forecast_start_year"):
+        return dt.date(int(start), 12, 31)
+    found = dcf_readiness.reported(store, d["ticker"], ["revenue"], on.isoformat()) if store else []
+    ends = [str(f.period_end)[:10] for f in found if f.period_type == "FY"]
+    if not ends:
+        return dt.date(on.year, 12, 31)
+    last = dt.date.fromisoformat(max(ends))
+    return dcf_readiness.year_ends(last)[1]
 
 
 def build(row: sqlite3.Row, store: KernelStore | None = None, on: str | None = None) -> Built:
     """The workbook of a stored run. Without a store the reported history, the consensus and the
     peers are ``n/a``; nothing is fetched and nothing is written."""
     detail = json.loads(row["detail_json"])
-    engine = str(detail["engine"])
-    if not layout_supported(engine):
-        raise ValueError(f"no five-tab layout for engine {engine!r}")
-    first = dt.date.fromordinal(int(detail["inputs"]["fiscal_year_end"]))
+    tabs = dcf_tabs_driver if detail["engine"] in dcf_drivers.ENGINES else dcf_tabs_other
+    first = _first_year(row, detail, store)
     started = float(detail["inputs"].get("ytd:quarters") or 0) > 0
     today = on or dt.datetime.now(dt.UTC).date().isoformat()
-    d = Draft(row, store, _tabs(str(row["ticker"]), store, first, started=started), today)
+    d = Draft(row, store, _tabs(row, detail, store, first, started=started), today)
     years = {n: f"FY{end.year}E" for n, end in enumerate(dcf_readiness.year_ends(first), 1)}
     _selector(d)
-    dcf_tabs_driver.market(d)
+    tabs.market(d)
     history(d, first)
-    dcf_tabs_driver.model(d)
-    dcf_tabs_driver.flows(d, years)
-    dcf_tabs_driver.values(d)
-    dcf_tabs_driver.returns(d, years)
-    dcf_tabs_driver.implied(d)
-    dcf_tabs_driver.grids(d)
+    tabs.model(d)
+    tabs.flows(d, years)
+    tabs.values(d)
+    tabs.returns(d, years)
+    tabs.implied(d)
+    tabs.grids(d)
     d.section(_V, "9. Tests and open points")
-    dcf_tabs_driver.tests(d)
+    tabs.tests(d)
     _shown_test(d)
     held = dcf_readiness.estimates(store, d.ticker, first, today) if _dollars(d) else []
     _open_points(d, years, held)
     _outside(d, years, held, first)
     _changes(d)
+    _how_to_use(d)
     names = {"Model": "base", "Bear": "bear", "Base": "base", "Bull": "bull"}
     with recording(Layout(d.book, d.slots, names)):
-        with section("Model"):
-            d.out = dcf_drivers.ENGINES[engine](d.refs)
-        _how_to_use(d)
+        d.out = tabs.run(d)
         _color_code(d)
         _mark_unused(d)
         _explain_gaps(d)
@@ -140,14 +163,20 @@ def write(row: sqlite3.Row, path: Path, store: KernelStore | None = None) -> dic
 def _named(ticker: str, store: KernelStore | None) -> str:
     if store is None or (issuer := store.issuer_id(ticker)) is None:
         return ticker
-    held = store.conn.execute("SELECT name FROM issuers WHERE id = ?", (issuer,)).fetchone()
-    return f"{held['name']} ({ticker})" if held is not None and held["name"] else ticker
+    return f"{name} ({ticker})" if (name := store.issuer_name(issuer)) else ticker
 
 
 def _tabs(
-    ticker: str, store: KernelStore | None, first: dt.date, *, started: bool
+    row: sqlite3.Row,
+    detail: Mapping[str, Any],
+    store: KernelStore | None,
+    first: dt.date,
+    *,
+    started: bool,
 ) -> tuple[Tab, ...]:
-    name = _named(ticker, store)
+    name, engine = _named(str(row["ticker"]), store), str(detail["engine"])
+    units = dcf_tabs_other.UNITS.get(engine, "Millions, reporting currency")
+    kind = "driver model" if engine in dcf_drivers.ENGINES else "model"
     year, notes = first.year, "Notes / sources"
     model = tuple(f"FY{year - n}A" for n in range(5, 0, -1))
     ahead = tuple(f"FY{year + n}E" for n in range(10))
@@ -158,8 +187,8 @@ def _tabs(
         Tab("Color Code", "Color code", ("Color", "Meaning"), (26.0, 100.0)),
         Tab(
             _M,
-            f"{name}: driver model",
-            ("Millions, reporting currency", *model, *ahead, notes),
+            f"{name}: {kind}",
+            (units, *model, *ahead, notes),
             (57.0, *[11.4] * 15, 142.0),
             cream=range(7, 17),
             partial=(7,) if started else (),
@@ -208,7 +237,8 @@ def _selector(d: Draft) -> None:
     here = d.book.ref(_M, 3, 2)
     d.book.set(_M, 3, 3, formula('CHOOSE({0},"Bear","Base","Bull")', _name, here))
     d.book.set(_M, 2, 1, "Reported years, then the forecast of the scenario in use")
-    d.book.set(_V, 2, 1, "Millions in the reporting currency unless a row says otherwise")
+    units = dcf_tabs_other.UNITS.get(d.engine, "Millions in the reporting currency")
+    d.book.set(_V, 2, 1, f"{units} unless a row says otherwise")
     d.book.set("Historicals", 2, 1, "Reported figures; costs and payments are shown as positive")
 
 
@@ -273,13 +303,14 @@ def _open_points(
     ranked = dcf_readiness.judgments(d.engine, d.inputs)
     for j in ranked:
         number = d.line(_V, j.label, {2: j.effect}, fmt="usd", note=j.how, name=f"rests:{j.key}")
-        share = d.book.ref(_V, number, 2) / d.ref("price", fixed=True)
+        price = d.ref("price", fixed=True)
+        share = d.book.ref(_V, number, 2) / price if price.v else None
         d.book.set(_V, number, 3, share, Look("p"))
-    if ranked:
+    if ranked and d.engine in dcf_drivers.ENGINES:
         words = "Fade years, return on new capital and long-run growth are judgments too"
         _spoken(d, "Inside the tests", f"{words}; they test the exit multiple.")
-    else:
-        d.line(_V, "Ranking", {2: None}, note="No lever of this model type can be ranked")
+    if not ranked:
+        d.line(_V, "Ranking", {2: None}, note="The run has no lever to rank")
 
     d.sub(_V, "Not modeled")
     spec = dcf_drivers.load_spec(d.ticker)
@@ -312,7 +343,7 @@ def _open_points(
 
 def _dollars(d: Draft) -> bool:
     """Whether the model is in the units of the stored consensus."""
-    return all(d.inputs.get(k) in (None, 1, 1.0) for k in ("adr_ratio", "fx_to_usd"))
+    return all(d.inputs.get(k) in (None, 1, 1.0) for k in ("adr_ratio", "fx_to_usd", "chf_per_usd"))
 
 
 def _outside(
@@ -326,11 +357,19 @@ def _outside(
     d.line(_V, "Gap limit", cells, fmt="p0", note=limit, name="gap_limit", fill=FORECAST)
     why = "No consensus is stored for the model's fiscal years"
     why = why if _dollars(d) else "The share or currency units differ from the consensus"
+    revenue: str | None = "revenue"
+    if d.engine not in dcf_drivers.ENGINES:
+        revenue = dcf_tabs_other.consensus_line(d)
     for measure, words, line, fmt in (
-        ("revenue", "Revenue", "revenue", "n"),
+        ("revenue", "Revenue", revenue, "n"),
         ("eps", "Non-GAAP earnings per share", "non_gaap_eps", "d2"),
     ):
-        _consensus(d, words, line, fmt, [e for e in held if e.measure == measure], measure, why)
+        found = [
+            e for e in held if e.measure == measure and ("base", line, e.year) in d.slots and line
+        ]
+        no_line = f"The model has no line for {words[:1].lower()}{words[1:]} as analysts state it"
+        planned = any(k[1] == line for k in d.slots)
+        _consensus(d, words, str(line), fmt, found, measure, why if planned else no_line)
     _guidance(d, dcf_readiness.guidance(d.store, d.ticker, first))
     _peers(d)
 
@@ -434,6 +473,8 @@ def _guided_line(d: Draft, key: str) -> Any:
 
 def _inside(d: Draft, number: int) -> Any:
     model, low, high, room = (d.book.ref(_V, number, c) for c in (2, 3, 4, 5))
+    if model.v is None:
+        return None
     return iff(model < low - room, "REVIEW", lambda: iff(model > high + room, "REVIEW", "OK"))
 
 
@@ -559,13 +600,15 @@ def _how_to_use(d: Draft) -> None:
     say("Valuation", "Market data, discounted cash flow, tests of the end value, returns and gaps")
     say("Historicals", "Reported years and quarters with their sources")
     say("Change a number", "Edit a yellow cell in Model or Valuation; keep the labels as they are")
-    say("A year between", "Type over a year between two yellow cells to set that year alone")
+    if d.engine in dcf_drivers.ENGINES:
+        say("A year between", "Type over a year between two yellow cells to set that year alone")
     say(
         "Give a reason",
         "Write it in the notes cell of the row; it is stored with the number",
     )
     say("Scenario", "Choose the scenario in Valuation, cell B6; the three values do not move")
-    for topic, words in dcf_tabs_driver.headline(d).items():
+    tabs = dcf_tabs_driver if d.engine in dcf_drivers.ENGINES else dcf_tabs_other
+    for topic, words in tabs.headline(d).items():
         say(topic, words)
     if ranked := dcf_readiness.judgments(d.engine, d.inputs):
         say("Rests most on", partial(_first_judgment, d, ranked[0]))
@@ -573,13 +616,12 @@ def _how_to_use(d: Draft) -> None:
     crossed = sum(bool(x.crossed) for x in limits)
     status = f"{crossed} of {len(limits)} thesis limits are crossed; see section 9 of Valuation"
     say("Thesis limits", status if limits else "No thesis with limits is stored")
-    say("Stock compensation", "A real cost: charged once in operating income and never added back")
-    say("Debt", "Funded debt with commercial paper; operating leases stay in operating cost")
-    say("Buybacks", "Bought at a price path set by input, so they create no value by themselves")
+    for topic, words in tabs.said(d).items():
+        say(topic, words)
     say("Ticker", d.ticker)
     say("Run number", int(d.row["id"]))
     say("Run date", str(d.row["observed_on"])[:10])
-    say("Model type", dcf_tabs_driver.TITLES.get(d.engine, "Discounted cash flow"))
+    say("Model type", dcf_changes.TITLES.get(d.engine, "Discounted cash flow"))
     say("Layout version", LAYOUT_VERSION)
 
 

@@ -4,6 +4,7 @@ Synthetic inputs only; the legacy parity values were computed from legacy ``onon
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -11,9 +12,10 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, dcf_assume, dcf_sheets, llm
+from kernel import dcf, dcf_assume, dcf_sheets, dcf_workbook, llm
+from kernel.dcf_reading import Reading
 from kernel.store import KernelStore
-from kernel.tests.dcf_sheet_kit import Drive
+from kernel.tests.dcf_sheet_kit import Drive, cells_of, edited, edited_file, saved
 from kernel.tests.dcf_synthetic import FCFF, ONON
 from kernel.tests.test_k7 import seedable, series_row
 
@@ -45,18 +47,24 @@ def test_onon_matches_legacy_replay() -> None:
         dcf.run("onon_economic_fcff", {**ONON, "base_terminal_g": 0.2})
 
 
-def test_onon_and_carried_runs_round_trip_through_the_sheet(
+def test_an_onon_edit_comes_back_and_a_carried_value_has_nothing_to_edit(
     store: KernelStore, tmp_path: Path
 ) -> None:
-    for ticker, engine, inputs in (
-        ("ONX", "onon_economic_fcff", ONON),
-        ("OLDV", "legacy_value", {"value_per_share": 5.0, "bull": None, "bear": 4.0}),
-    ):
-        row = dcf.save(store, ticker, engine, inputs, on="2026-11-01", source={})
-        store.commit()
-        path = dcf.export_sheet(row, tmp_path / f"{ticker}.xlsx")
-        back = dcf.import_sheet(store, ticker, path, on="2026-11-02")
-        assert back["value"] == pytest.approx(row["value"], rel=1e-12)
+    row = saved(store, "ONX", "onon_economic_fcff", ONON)
+    path = edited_file(row, store, tmp_path / "onx.xlsx", {"wacc": 0.11})
+    back = dcf.import_sheet(store, "ONX", path, on="2026-11-21")
+    want = dcf.run("onon_economic_fcff", {**ONON, "wacc": 0.11})["outputs"]["value_per_share"]
+    assert back["id"] != row["id"] and back["value"] == pytest.approx(want, rel=1e-12)
+    old = saved(store, "OLDV", "legacy_value", {"value_per_share": 5.0, "bull": None, "bear": 4.0})
+    path = dcf.export_sheet(old, tmp_path / "oldv.xlsx", store)
+    read = Reading(path.read_bytes())
+    value = next(
+        x for x in read.lines if (x.tab, x.label) == ("Valuation", "Value per share (US$)")
+    )
+    assert [read.figures["Valuation", value.number, c] for c in (2, 3, 4)] == [4.0, 5.0, "n/a"]
+    assert "No model is stored" in {str(v) for v in read.figures.values()}
+    with pytest.raises(dcf.DcfError, match="no model to read a workbook into"):
+        dcf.import_sheet(store, "OLDV", path, on="2026-11-21")
 
 
 def test_a_carried_legacy_value_has_no_model(store: KernelStore) -> None:
@@ -86,8 +94,12 @@ def test_push_creates_once_and_refuses_over_owner_edits_until_pulled_or_overwrit
     assert fake.calls == ["create", "share", "update:sheet-1"]  # the refused push sent nothing
     with pytest.raises(dcf.DcfError, match="push one first"):
         dcf_sheets.pull(store, "OTHER", fake, on="2026-11-02")
+    (row,), day = store.series("dcf:ACME:fcff"), dt.datetime.now(dt.UTC).date().isoformat()
+    why = {"exit_multiple": "A richer exit"}
+    fake.data = edited(row, store, fake.data, {"exit_multiple": 20.0}, why, day=day)
     back = dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
-    assert json.loads(back["detail_json"])["source"]["kind"] == "sheet_import"
+    detail = json.loads(back["detail_json"])
+    assert detail["source"]["kind"] == "sheet_import" and detail["inputs"]["exit_multiple"] == 20
     dcf_sheets.push(store, "ACME", fake, media=str)  # the pull recorded Drive's time
     fake.owner_edits()
     dcf_sheets.push(store, "ACME", fake, media=str, overwrite=True)
@@ -204,11 +216,9 @@ def test_dcf_new_seeds_an_adr_from_local_currency_facts(
     assert detail["outputs"]["value_per_share"] == pytest.approx(
         detail["outputs"]["value_per_share_reporting"] * 0.3
     )
-    path = dcf.export_sheet(two, tmp_path / "nvo.xlsx")
-    from openpyxl import load_workbook
-
-    rows = {r[0].value: r[1] for r in load_workbook(path)["Inputs"].iter_rows(min_row=2)}
-    assert rows["adr_ratio"].value == 2.0 and rows["adr_ratio"].fill.fgColor.rgb.endswith("FFF2CC")
+    tab, cell = cells_of(dcf_workbook.build(two, store), "adr_ratio")
+    path = dcf.export_sheet(two, tmp_path / "nvo.xlsx", store)
+    assert Reading(path.read_bytes()).book[tab][cell].value == 2.0  # a cell, not a formula
     rebuilt = dcf.rebuild(store, "NVO", on="2026-11-21", preview=True)
     assert isinstance(rebuilt, dict) and rebuilt["inputs"]["adr_ratio"] == 2.0  # owner's ratio kept
     monkeypatch.setattr(dcf.issuers, "adr_ratio", _no_ratio)

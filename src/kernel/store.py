@@ -368,6 +368,11 @@ class KernelStore:
         row = self.conn.execute("SELECT ticker FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
         return str(row["ticker"])
 
+    def issuer_name(self, issuer_id: int) -> str | None:
+        """The issuer's name; None when none is held."""
+        row = self.conn.execute("SELECT name FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
+        return str(row["name"]) if row and row["name"] else None
+
     def metric_keys(self, issuer_id: int, name: str) -> list[str]:
         """Keys whose key equals ``name``, or whose label matches it for this issuer."""
         rows = self.conn.execute(

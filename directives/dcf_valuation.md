@@ -89,6 +89,8 @@ The gate (`kernel dcf check`) gives two results. A **block** means that the file
 push it or use it. A **flag** means that the file is correct and the owner must know something.
 
 - Data older than its limit, or missing, is a flag.
+- A bear, base and bull value that do not rise in that order are a block for a model built from
+  business drivers. For another model type they are a flag: its case steps can offset.
 - A value further from the latest price than the review limit is `unreviewed`. Without a price it
   is `cannot_judge`. Each reader of the value states this. Return and risk totals leave out an
   `unreviewed` value.

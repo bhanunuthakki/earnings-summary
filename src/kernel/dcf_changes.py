@@ -16,7 +16,7 @@ import textwrap
 from collections.abc import Iterable, Mapping
 from typing import Any, cast
 
-from kernel import dcf, dcf_drivers, dcf_tabs_driver
+from kernel import dcf, dcf_drivers, dcf_tabs_driver, dcf_tabs_other
 
 ENGINE_STEP = "Model or calculation rule"
 _CASE = re.compile(r"^(?:bear|base|bull)[:_]")
@@ -222,8 +222,11 @@ def _step(groups: Iterable[int], effect: float, why: str, keys: Iterable[str]) -
     return {"label": label, "effect": effect, "why": why, "inputs": list(keys)}
 
 
+TITLES = dcf_tabs_driver.TITLES | dcf_tabs_other.TITLES
+
+
 def _title(engine: str) -> str:
-    return dcf_tabs_driver.TITLES.get(engine, engine.replace("_", " ")).lower()
+    return TITLES.get(engine, engine.replace("_", " ")).lower()
 
 
 def _rules(old: _Run, new: _Run) -> str:

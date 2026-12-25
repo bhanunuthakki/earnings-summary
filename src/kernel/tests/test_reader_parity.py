@@ -3,8 +3,8 @@ responses and tenets work from the page, as legacy's controls did. Synthetic dat
 
 from __future__ import annotations
 
+import datetime as dt
 import html
-import io
 import json
 import urllib.error
 import urllib.request
@@ -14,12 +14,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from openpyxl import load_workbook
 
 from kernel import dcf, dcf_assume, dcf_sheets, llm, reader
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
 from kernel.tests.dcf_sheet_kit import Drive
+from kernel.tests.dcf_sheet_kit import edited as edited_book
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_k7 import seedable
 
@@ -115,23 +115,19 @@ def test_workbook_download_upload_and_the_sheet_round_trip(db: Path, tmp_path: P
             and "attachment" in headers["Content-Disposition"]
         )
         assert len(_runs(db)) == 1  # the download stored nothing
-        book = load_workbook(io.BytesIO(data))
-        sheet = book["Inputs"]
-        row = next(
-            r for r in range(2, sheet.max_row + 1) if sheet.cell(r, 1).value == "exit_multiple"
-        )
-        sheet.cell(row, 2, 20.0)
-        edited = io.BytesIO()
-        book.save(edited)
-        body, ctype = _multipart("workbook", "ACME edited.xlsx", edited.getvalue())
+        store = KernelStore.open(db)
+        day, why = dt.date.today().isoformat(), {"exit_multiple": "A richer exit"}
+        edited = edited_book(_runs(db)[0], store, data, {"exit_multiple": 20.0}, why, day=day)
+        store.close()
+        body, ctype = _multipart("workbook", "ACME edited.xlsx", edited)
         assert _call(base + "/dcf/ACME/import", body, base, ctype)[0] == 303
         detail = json.loads(_runs(db)[-1]["detail_json"])
         assert (
             detail["source"]["kind"] == "sheet_import" and detail["inputs"]["exit_multiple"] == 20
         )
         assert detail["source"]["path"] == "ACME_edited.xlsx"
-        wrong, _ = _multipart("workbook", "x.xlsx", edited.getvalue())
-        assert _call(base + "/dcf/OTHER/import", wrong, base, ctype)[0] == 400  # header names ACME
+        wrong, _ = _multipart("workbook", "x.xlsx", edited)
+        assert _call(base + "/dcf/OTHER/import", wrong, base, ctype)[0] == 400  # it names ACME
         junk, _ = _multipart("workbook", "x.xlsx", b"not a workbook")
         status, page, _ = _call(base + "/dcf/ACME/import", junk, base, ctype)
         assert status == 400 and b"not a kernel DCF workbook" in page
@@ -150,6 +146,11 @@ def test_workbook_download_upload_and_the_sheet_round_trip(db: Path, tmp_path: P
         assert _call(base + "/dcf/ACME/push", b"overwrite=1", base)[0] == 303
         assert drive.calls == ["create", "share", "update:sheet-1"]
         drive.owner_edits()
+        store = KernelStore.open(db)
+        day = dt.datetime.now(dt.UTC).date().isoformat()  # the push dates its tests so
+        richer = {"exit_multiple": 22.0}
+        drive.data = edited_book(_runs(db)[-1], store, drive.data, richer, why, day=day)
+        store.close()
         assert _call(base + "/dcf/ACME/pull", b"x=1", base)[0] == 303
     assert len(_runs(db)) == 3
     with _serve(db, tmp_path) as base:  # no Sheets tool wired: refused, said plainly

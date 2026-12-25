@@ -106,10 +106,13 @@ A pull that finds one of these saves nothing and names the cell:
 - an input cell is empty, holds words, or holds a formula without a saved figure;
 - a number is outside the range of its lever, or the case weights are negative or all zero;
 - a number is typed over a result;
+- an input that sets the rows of the workbook is changed (the number of forecast years, the
+  first forecast year). Change it with `kernel dcf edit`, then push again;
 - the ticker, the run or the layout version is not that of the last push;
 - the bear, base or bull value of the Sheet is not what the kernel gives for the inputs it
   read. A formula was changed, or the Sheet was not recalculated;
 - an edit has no reason.
 
+The workbook of a `legacy_value` run shows a carried value and has no input to pull.
 A workbook from before the five tabs has one `Inputs` tab. The kernel still reads it back
 through that tab, without the rules above.

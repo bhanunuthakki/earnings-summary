@@ -268,6 +268,17 @@ def edited(
     return changed(content, typed, figures={k: v for k, v in held.items() if k not in typed})
 
 
+def edited_file(
+    row: sqlite3.Row, store: KernelStore, path: Path, values: Mapping[str, Any], *, day: str = ON
+) -> Path:
+    """Export ``row`` to ``path``, as the kernel does, and type ``values`` with a reason beside
+    each."""
+    dcf.export_sheet(row, path, store)
+    notes = dict.fromkeys(values, "Typed by the owner")
+    path.write_bytes(edited(row, store, path.read_bytes(), values, notes, day=day))
+    return path
+
+
 def with_a_row(content: bytes, tab: str, at: int) -> bytes:
     """The workbook after the owner inserts a blank row before row ``at``."""
     read = Reading(content)

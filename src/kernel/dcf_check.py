@@ -503,11 +503,20 @@ def _steady(s: _Subject) -> Found:
         yield s.values.values(), "The scenario choice moves the value of a case"
 
 
+def _rising(s: _Subject) -> bool:
+    held = [v for v in (s.read.figures.get(c) for c in s.values.values()) if is_number(v)]
+    return len(held) < len(CASE_COL) or held[0] < held[1] < held[2]
+
+
 def _ordered(s: _Subject) -> Found:
-    figures = [s.read.figures.get(c) for c in s.values.values()]
-    held = [v for v in figures if is_number(v)]
-    if len(held) == len(CASE_COL) and not held[0] < held[1] < held[2]:
+    if s.is_driver and not _rising(s):
         yield s.values.values(), "The bear, base and bull values are not in rising order"
+
+
+def _crossing(s: _Subject) -> Found:
+    """Another model type moves its base by fixed steps, which can cross in a correct file."""
+    if not s.is_driver and not _rising(s):
+        yield s.values.values(), "The case steps of this run do not give rising values"
 
 
 # --- accounting ------------------------------------------------------------------------------
@@ -540,6 +549,11 @@ def _charged_once(s: _Subject) -> Found:
             if abs(cash - at("owner_unlevered_fcf", y)) > room:
                 cell = _case_cell(s, case, "owner_unlevered_fcf", y)
                 yield [cell], "Owner free cash flow adds back a cost it must keep"
+
+
+def _twice(s: _Subject) -> Found:
+    for words in cast(list[str], s.source.get("sbc_check") or []) if not s.is_driver else ():
+        yield (), words[:1].upper() + words[1:]
 
 
 def _paper(s: _Subject) -> Found:
@@ -777,6 +791,7 @@ CHECKS: tuple[tuple[str, str, Callable[[_Subject], Found]], ...] = (
     ("A5", "block", _fourth),
     ("A6", "block", _adds_up),
     ("A7", "block", _parity),
+    ("A8", "flag", _twice),
     ("R1", "flag", _fresh),
     ("R2", "flag", _reviewed("Implied growth test", "implies growth above the Treasury yield")),
     ("R3", "flag", _reviewed("Fade range test", "ends at a multiple outside the fade range")),
@@ -788,6 +803,7 @@ CHECKS: tuple[tuple[str, str, Callable[[_Subject], Found]], ...] = (
     ("R9", "block", _judged),
     ("R10", "block", _steps),
     ("R11", "block", _kept),
+    ("R12", "flag", _crossing),
 )
 
 

@@ -51,6 +51,39 @@ GROUPS = {
     "margin": "Operating margin",
     "terminal_g": "Long-run growth",
 }
+_STEPS = {  # the six levers a bear and a bull case move together
+    "growth_near": "Growth in the first year",
+    "growth_term": "Growth in the last year",
+    "margin_near": "Margin in the first year",
+    "margin_term": "Margin in the last year",
+    "exit_multiple": "Exit multiple",
+    "terminal_g": "Long-run growth",
+}
+_LEVELS = {  # single inputs a bear or a bull case sets
+    "holdco_sotp": {
+        "carry_accrued_gross": "Carried interest earned, not yet paid",
+        "carry_haircut": "Discount on that carried interest",
+        "carry_future_net_annual": "Future carried interest",
+        "ic_private": "Private and property investments",
+        "ic_re_haircut": "Discount on those investments",
+    },
+    "fintech_sotp": {
+        "lending_mult": "Multiple of the lending profit",
+        "fs_mult": "Multiple of the financial services profit",
+        "tech_mult": "Multiple of the technology profit",
+    },
+    "onon_economic_fcff": {
+        "growth": "Revenue growth",
+        "ebitda_margin": "EBITDA margin",
+        "sbc": "Stock compensation",
+        "rent": "Rent",
+        "nonlease_da": "Depreciation without leases",
+        "capex": "Capital expenditure",
+        "incremental_nwc": "Working capital",
+        "tax": "Tax rate",
+        "terminal_g": "Long-run growth",
+    },
+}
 
 
 # --- the age of the evidence -----------------------------------------------------------------
@@ -182,9 +215,45 @@ def _driver_judgments(engine: str, i: Mapping[str, Any]) -> list[Judgment]:
     return out
 
 
+def _level(engine: str, i: Mapping[str, Any], case: str, key: str) -> dict[str, Any]:
+    """The base inputs that ``key`` stands for, at their level in ``case``."""
+    if engine == "holdco_sotp":
+        return {key: dcf.shift(engine, i, case, {})[key]}
+    if engine == "fintech_sotp":
+        at = [f"{s}_mult" for s in dcf.FINTECH_SEGMENTS].index(key)
+        return {key: i.get(f"{case}:{key}", dcf.FINTECH_CASES[case][at])}
+    held = {k.removeprefix(f"{case}_"): v for k, v in i.items() if k.startswith(f"{case}_{key}")}
+    return {f"base_{k}": v for k, v in held.items()}
+
+
+def _other_judgments(engine: str, i: Mapping[str, Any]) -> list[Judgment]:
+    """The six levers of a model whose cases move them all, one at a time; else each input that
+    a case sets. A lever the value does not use is left out."""
+    if engine in dcf.SHIFTED:
+        own = {"exit_multiple": "Return on new equity"} if engine == "platform_fcfe" else {}
+        labels, how = _STEPS | own, "Base moved by the bear or bull step of this lever alone"
+    else:
+        labels, how = _LEVELS.get(engine, {}), "Base set to its bear or bull level"
+
+    def moved(case: str, key: str) -> dict[str, Any]:
+        if engine not in dcf.SHIFTED:
+            return {**i, **_level(engine, i, case, key)}
+        seed = dcf.BEAR_SEED if case == "bear" else dcf.BULL_SEED
+        return dcf.shift(engine, i, case, {key: i.get(f"{case}:{key}", seed[key])})
+
+    start = dcf.value_of(engine, i)
+    out: list[Judgment] = []
+    for key, label in labels.items() if start is not None else ():
+        values = [dcf.value_of(engine, moved(case, key)) for case in ("bear", "bull")]
+        effect = max((v - start for v in values if v is not None and start), key=abs, default=0.0)
+        if effect:
+            out.append(Judgment(key, label, effect, how))
+    return out
+
+
 def judgments(engine: str, i: Mapping[str, Any]) -> list[Judgment]:
     """Each group of levers by what it is worth in dollars per share, largest first."""
-    found = _driver_judgments(engine, i) if engine in dcf_drivers.ENGINES else []
+    found = (_driver_judgments if engine in dcf_drivers.ENGINES else _other_judgments)(engine, i)
     return sorted(found, key=lambda j: -abs(j.effect))
 
 
@@ -269,6 +338,8 @@ def line_of(kpi: str) -> str | None:
 
 def forecast(engine: str, i: Mapping[str, Any], case: str) -> list[dict[str, float]]:
     """The forecast ratios of one case a thesis limit can be read against, first year first."""
+    if engine == "fcff":
+        return _fcff_forecast(i, case)
     if engine not in dcf_drivers.ENGINES:
         return []
     before = float(i["open:revenue_m"])
@@ -286,6 +357,28 @@ def forecast(engine: str, i: Mapping[str, Any], case: str) -> list[dict[str, flo
                 "sbc_share": r["sbc"] / revenue,
             }
         )
+        before = revenue
+    return out
+
+
+def _fcff_forecast(i: Mapping[str, Any], case: str) -> list[dict[str, float]]:
+    """The model holds no gross profit. Its margin is GAAP, or gives it less the stated rate."""
+    if case != "base":
+        seed = dcf.BEAR_SEED if case == "bear" else dcf.BULL_SEED
+        deltas = {k: i.get(f"{case}:{k}", v) for k, v in seed.items()}
+        i = dcf.shift("fcff", i, case, deltas)
+    first, last = (float(i.get(k) or 0.0) for k in ("near_sbc_pct", "terminal_sbc_pct"))
+    before = sum(float(i[f"seg:{s}:base"]) for s in dcf.segments(i))
+    out: list[dict[str, float]] = []
+    for n, r in enumerate(dcf.fcff(i)["rows"]):
+        revenue, margin = float(r["revenue"]), r["ebit"] / r["revenue"]
+        rate = first + (last - first) * n / (dcf.YEARS - 1)
+        held = {"revenue_growth": revenue / before - 1, "capex_share": r["capex"] / revenue}
+        if i.get("margin_basis") == "gaap":
+            held["operating_margin"] = margin
+        else:
+            held |= {"non_gaap_operating_margin": margin, "operating_margin": margin - rate}
+        out.append(held)
         before = revenue
     return out
 
@@ -314,7 +407,7 @@ def thesis_limits(ticker: str, engine: str, i: Mapping[str, Any]) -> list[Limit]
         text = f"{rule.kpi_name} {SIGNS.get(rule.comparator, rule.comparator)} {rule.threshold:g}"
         text += "%" if rule.unit == "percent" else f" {rule.unit}"
         crossed: dict[str, tuple[int, float]] = {}
-        if line is None or past is None or not all(paths.values()):
+        if line is None or past is None or any(not p or line not in p[0] for p in paths.values()):
             if rule.kpi_name:
                 out.append(Limit(rule.rule_id, rule.kpi_name, text, crossed, tested=False))
             continue

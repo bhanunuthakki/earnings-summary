@@ -1,23 +1,23 @@
 """``dcf_cells``: one engine code path that values a run or writes it as live sheet formulas.
 
-The engines in ``dcf`` and ``dcf_onon`` use plain arithmetic plus the helpers here (``iff``,
-``vmin``, ``vmax``, ``both``, ``either``, ``same``, ``line``). Called with numbers they value a
-run. Called inside a ``Tape`` with ``X`` cell references, the same code, in the same order of
-operations, writes Excel formulas into a workbook, so the exported sheet recalculates as the
-kernel does. ``line`` places a labelled value on the current sheet (a model row by year); any
-other long expression goes to the ``Calc`` sheet, and an expression already written is reused.
+The engines in ``dcf``, ``dcf_onon`` and ``dcf_drivers`` use plain arithmetic plus the helpers
+here (``iff``, ``vmin``, ``vmax``, ``both``, ``same``, ``line``). Called with numbers they value a
+run. Called while a ``Tape`` records, with ``X`` cell references, the same code, in the same order
+of operations, gives Excel formulas, so the workbook recalculates as the kernel does. ``line``
+hands a labelled value to the tape, which has a cell for it (``dcf_book.Layout``).
 """
 
 from __future__ import annotations
 
 import math
 import operator
+from abc import ABC, abstractmethod
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, TypeVar
 
-FOLD = 160  # longer formulas are written to their own cell
+MISSING = "n/a"  # what a cell without a figure shows
 ATOM = 9  # the rank of a reference, a call or a literal: it never needs parentheses
 _RANK = {"^": 4, "*": 3, "/": 3, "+": 2, "-": 2}  # a comparison is 1
 
@@ -70,7 +70,7 @@ class X:
 
     def __neg__(self) -> X:
         inner = self.f if self.rank == ATOM else f"({self.f})"
-        return _fold(X(f"(-{inner})", ATOM, figure(operator.neg, self)))
+        return X(f"(-{inner})", ATOM, figure(operator.neg, self))
 
     def __abs__(self) -> X:
         return call("ABS", self)
@@ -113,7 +113,7 @@ def lit(v: Any) -> str:
     if isinstance(v, X):
         return v.f
     if v is None:
-        return _missing()
+        return f'"{MISSING}"'
     if isinstance(v, bool):
         return "TRUE" if v else "FALSE"
     if isinstance(v, str):
@@ -156,11 +156,7 @@ def _compare(a: Any, op: str, b: Any) -> X:
         left = f"({left})"
     if isinstance(b, X) and b.rank <= rank:
         right = f"({right})"
-    return _fold(X(f"{left}{op}{right}", rank, figure(_MATH[op], a, b)))
-
-
-def _is_number(v: Any) -> bool:
-    return isinstance(v, (int, float))
+    return X(f"{left}{op}{right}", rank, figure(_MATH[op], a, b))
 
 
 def _is_known(v: Any) -> bool:
@@ -170,16 +166,13 @@ def _is_known(v: Any) -> bool:
 _CALLS: dict[str, Callable[..., Any]] = {
     "ABS": abs,
     "AND": lambda *v: all(v),
-    "OR": lambda *v: any(v),
     "MIN": lambda *v: min(v),
     "MAX": lambda *v: max(v),
-    "ISNUMBER": _is_number,
 }
 
 
 def call(name: str, *args: Any) -> X:
-    v = figure(_CALLS[name], *args) if name in _CALLS else FAULT
-    return _fold(X(f"{name}({','.join(lit(a) for a in args)})", ATOM, v))
+    return X(f"{name}({','.join(lit(a) for a in args)})", ATOM, figure(_CALLS[name], *args))
 
 
 def sym(*values: Any) -> bool:
@@ -202,7 +195,7 @@ def iff(test: Any, yes: Any, no: Any) -> Any:
         if sym(a, b) and lit(a) == lit(b):
             return a
         chosen = FAULT if test.v is FAULT else now(a if test.v else b)
-        return _fold(X(f"IF({test.f},{lit(a)},{lit(b)})", ATOM, chosen))
+        return X(f"IF({test.f},{lit(a)},{lit(b)})", ATOM, chosen)
     return _force(yes) if test else _force(no)
 
 
@@ -218,10 +211,6 @@ def both(*tests: Any) -> Any:
     return call("AND", *tests) if sym(*tests) else all(bool(t) for t in tests)
 
 
-def either(a: Any, b: Any) -> Any:
-    return call("OR", a, b) if sym(a, b) else bool(a) or bool(b)
-
-
 def same(a: Any, b: Any) -> Any:
     return _compare(a, "=", b) if sym(a, b) else a == b
 
@@ -230,9 +219,12 @@ def known(v: Any) -> Any:
     """Whether a value has a figure: a missing one is None in numbers and ``n/a`` on a sheet."""
     if not isinstance(v, X):
         return v is not None
-    if _missing() == "NA()":
-        return call("ISNUMBER", v)
-    return X(f"{v.f}<>{_missing()}", 1, figure(_is_known, v))
+    return X(f"{v.f}<>{lit(None)}", 1, figure(_is_known, v))
+
+
+def part(a: int, b: int) -> Any:
+    """``a / b`` of two counts. A formula shows the division, not its rounded result."""
+    return X(f"{a}/{b}", 3, a / b) if _TAPES.get() else a / b
 
 
 def flag(f: dict[str, Any], key: str) -> Any:
@@ -247,80 +239,17 @@ def flag(f: dict[str, Any], key: str) -> Any:
 _TAPES: ContextVar[tuple[Tape, ...]] = ContextVar("dcf_cells_tapes", default=())
 
 
-class Tape:
-    """Writes expressions into an openpyxl workbook while an engine runs over ``X`` inputs."""
+class Tape(ABC):
+    """Takes the labelled lines of an engine while it runs over ``X`` inputs."""
 
-    missing = "NA()"  # the formula text of a figure that does not exist
+    sheet: str | None = "Model"  # the section that is open; None: an unlabelled one
 
-    def __init__(self, book: Any) -> None:
-        self.book, self.seen = book, dict[str, str]()
-        self.sheet: str | None = "Model"
-        self.rows: dict[str, dict[str, int]] = {}
-        self.calc = 1
-
-    def ref(self, title: str, row: int, col: int) -> str:
-        from openpyxl.utils import get_column_letter
-
-        return f"'{title}'!${get_column_letter(col)}${row}"
-
-    def _sheet(self, title: str) -> Any:
-        if title not in self.book.sheetnames:
-            ws = self.book.create_sheet(title)
-            if title != "Calc":
-                ws.append(["line", "scalar", *range(1, 11)])
-            self.rows[title] = {}
-        return self.book[title]
-
-    def put(self, title: str, row: int, col: int, v: Any) -> X:
-        """Write ``v`` at a cell; an expression written before is linked, not repeated."""
-        ws = self._sheet(title)
-        if not isinstance(v, X):
-            ws.cell(row, col).value = v
-            return X(self.ref(title, row, col))
-        if v.f in self.seen:
-            ws.cell(row, col).value = "=" + self.seen[v.f]
-            return X(self.seen[v.f])
-        here = self.ref(title, row, col)
-        ws.cell(row, col).value = "=" + v.f
-        self.seen[v.f] = here
-        return X(here)
-
+    @abstractmethod
     def line(self, label: str, col: int | None, v: Any) -> Any:
-        if self.sheet is None or not sym(v):  # an unlabelled section: solver steps, the grid
-            return v
-        ws = self._sheet(self.sheet)  # first: a new sheet starts its own row map
-        rows = self.rows.setdefault(self.sheet, {})
-        if label not in rows:
-            rows[label] = ws.max_row + 1
-            ws.cell(rows[label], 1).value = label
-        row, column = rows[label], 2 if col is None else 2 + col
-        if ws.cell(row, column).value is not None:
-            here = self.ref(self.sheet, row, column)
-            if isinstance(v, X) and here in (v.f, self.seen.get(v.f)):
-                return X(here)
-            raise RuntimeError(f"sheet line {label} is written twice on {self.sheet}")
-        return self.put(self.sheet, row, column, v)
-
-    def anon(self, v: X) -> X:
-        if v.f in self.seen:
-            return X(self.seen[v.f])
-        self._sheet("Calc")
-        got = self.put("Calc", self.calc, 1, v)
-        self.calc += 1
-        return got
+        """What the engine goes on with: the cell the line was written to, or ``v`` itself."""
 
 
 _T = TypeVar("_T", bound=Tape)
-
-
-def _missing() -> str:
-    tapes = _TAPES.get()
-    return tapes[-1].missing if tapes else "NA()"
-
-
-def _fold(x: X) -> X:
-    tapes = _TAPES.get()
-    return tapes[-1].anon(x) if tapes and len(x.f) > FOLD else x
 
 
 def line(label: str, col: int | None, v: Any) -> Any:
@@ -331,14 +260,14 @@ def line(label: str, col: int | None, v: Any) -> Any:
 
 @contextmanager
 def section(title: str, *, labelled: bool = True) -> Generator[None]:
-    """Model lines written meanwhile go to sheet ``title``; an unlabelled section keeps only
-    the cells its formulas need (a no-op without a tape)."""
+    """Lines written meanwhile belong to ``title``, a case of the model; those of an unlabelled
+    section have no cell (a no-op without a tape)."""
     tapes = _TAPES.get()
     if not tapes:
         yield
         return
     tape, before = tapes[-1], tapes[-1].sheet
-    tape.sheet = title[:31] if labelled and before is not None else None  # nested stays off
+    tape.sheet = title if labelled and before is not None else None  # nested stays off
     try:
         yield
     finally:

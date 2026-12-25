@@ -11,7 +11,7 @@ from typing import Any, cast
 
 import pytest
 
-from kernel import dcf, dcf_drivers, dcf_workbook
+from kernel import dcf, dcf_check, dcf_drivers, dcf_workbook
 from kernel.dcf_book import MISSING, TABS, a1
 from kernel.dcf_draft import CASE_COL
 from kernel.dcf_reading import Reading, is_formula, is_number
@@ -114,11 +114,20 @@ def test_a_run_without_evidence_says_so(made: dict[str, Made]) -> None:
         assert cells <= {MISSING} and read.note(x), x.label
 
 
-def test_an_engine_without_a_layout_is_refused(tmp_path: Path) -> None:
+def test_a_carried_value_shows_itself_and_no_invented_row(tmp_path: Path) -> None:
     store = kit.store_for(tmp_path, "ACME")
-    row = kit.saved(store, "ACME", "legacy_value", {"value_per_share": 5.0})
-    with pytest.raises(ValueError, match="no five-tab layout"):
-        dcf_workbook.build(row, store)
+    row = kit.saved(store, "ACME", "legacy_value", {"value_per_share": 5.0, "bull": 7.0})
+    built = dcf_workbook.build(row, store, DAY)
+    read = Reading(built.content)
+    assert tuple(read.book.sheetnames) == TABS and not dcf_workbook.has_model("legacy_value")
+    model = [x for x in read.lines if (x.tab, x.kind) == ("Model", "line")]
+    assert model and all(read.figure(x, c) is None for x in model for c in range(3, 8))
+    value = next(
+        x for x in read.lines if (x.tab, x.label) == ("Valuation", "Value per share (US$)")
+    )
+    assert [read.figure(value, c) for c in (2, 3, 4)] == [None, 5.0, 7.0]
+    (file := tmp_path / "acme.xlsx").write_bytes(built.content)
+    assert not dcf_check.check(store, row, file).blocks
 
 
 # --- the formulas in a second engine -----------------------------------------------------------

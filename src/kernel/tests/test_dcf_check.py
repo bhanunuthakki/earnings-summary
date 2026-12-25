@@ -363,6 +363,49 @@ def test_a_stored_reason_closes_the_gap_flags(sample: Sample, tmp_path: Path) ->
     assert why in str(Reading(content).figures.values())
 
 
+# --- a model without business drivers ----------------------------------------------------------
+
+
+def _other(
+    path: Path, inputs: dict[str, Any], source: dict[str, Any] | None = None
+) -> dict[str, dcf_check.Finding]:
+    store = kit.store_for(path, "ACME")
+    kit.evidence(store, "ACME")
+    row = kit.saved(store, "ACME", "fcff", inputs, source=source)
+    (file := path / "acme.xlsx").write_bytes(dcf_workbook.build(row, store, DAY).content)
+    return {f.id: f for f in dcf_check.check(store, row, file).findings}
+
+
+def test_cases_out_of_order_flag_a_model_with_shifted_cases(tmp_path: Path) -> None:
+    """The steps of its cases can offset; only a driver model states each case by itself."""
+    crossed = {f"bear:{k}": -v for k, v in dcf.BEAR_SEED.items()}
+    found = _other(tmp_path, {**synthetic.FCFF, **crossed})
+    assert found["R12"].severity == "flag" and "F10" not in found
+    assert not [f for f in found.values() if f.severity == "block"]
+
+
+def test_a_doubtful_stock_compensation_basis_flags(tmp_path: Path) -> None:
+    said = "near_op_margin 12.0% is not clear of the GAAP operating margin 20.0%"
+    found = _other(tmp_path, synthetic.FCFF, {"sbc_check": [said]})
+    assert found["A8"].severity == "flag"
+
+
+def test_the_levers_of_a_shifted_model_are_ranked(tmp_path: Path) -> None:
+    got = dcf_readiness.judgments("fcff", synthetic.FCFF)
+    effects = [abs(j.effect) for j in got]
+    assert effects and effects == sorted(effects, reverse=True)
+    start = dcf.value_of("fcff", synthetic.FCFF)
+    (exit_,) = [j for j in got if j.key == "exit_multiple"]
+    moved = [
+        dcf.value_of(
+            "fcff", {**synthetic.FCFF, "exit_multiple": synthetic.FCFF["exit_multiple"] + d}
+        )
+        for d in (-2.0, 2.0)
+    ]
+    assert start is not None and None not in moved
+    assert abs(exit_.effect) == pytest.approx(max(abs(cast(float, m) - start) for m in moved))
+
+
 # --- the verb and the directive ----------------------------------------------------------------
 
 

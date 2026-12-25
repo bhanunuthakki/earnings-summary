@@ -23,11 +23,10 @@ from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.datavalidation import DataValidation
 
-from kernel.dcf_cells import FAULT, Tape, X, figure, now
+from kernel.dcf_cells import FAULT, MISSING, Tape, X, figure, now
 from kernel.safe_xml import fromstring
 
 TABS = ("How to Use", "Color Code", "Model", "Valuation", "Historicals")
-MISSING = "n/a"
 ROW_HEIGHT, FIRST_ROW, HEAD_ROW = 20.0, 5, 4
 BLACK, BLUE, GREEN, GREY, WHITE = "000000", "0000FF", "008000", "7F7F7F", "FFFFFF"
 HEADER, PARTIAL, SECTION, SUBSECTION = "305496", "BF8F00", "1F3864", "D9E1F2"
@@ -43,6 +42,7 @@ FORMATS = {
     "d6": "0.000000",
     "x": '0.00"x"',
     "x1": '0.0"x"',
+    "year": "0",
     "date": "yyyy-mm-dd",
     "text": "General",
 }
@@ -177,16 +177,13 @@ class Layout(Tape):
     """The tape of a planned workbook: a labelled line goes to its slot, a long expression stays
     in the formula that needs it, and a line planned without a case is written once."""
 
-    missing = f'"{MISSING}"'
-
     def __init__(
         self,
         book: Book,
         slots: Mapping[tuple[str, str, int | None], Key],
         cases: Mapping[str, str],
     ) -> None:
-        super().__init__(book)
-        self.slots, self.cases, self.filled = slots, cases, set[Key]()
+        self.book, self.slots, self.cases, self.filled = book, slots, cases, set[Key]()
 
     def line(self, label: str, col: int | None, v: Any) -> Any:
         if self.sheet is None:
@@ -195,21 +192,17 @@ class Layout(Tape):
         at = self.slots.get((case, label, col)) or self.slots.get(("", label, col))
         if at is None:
             raise RuntimeError(f"no cell is planned for {label} {col or ''} of {self.sheet}")
-        book: Book = self.book
         if not isinstance(v, X):  # an input the run does not have: a constant, not a forecast
             return v
         fixed = col is None
         if v.f.replace("$", "") != address(*at):
             if at in self.filled:
-                if cast(X, book.cells[at]).f != v.f:
+                if cast(X, self.book.cells[at]).f != v.f:
                     raise RuntimeError(f"{label} is written twice on {self.sheet}")
             else:
-                book.set(*at, v)
+                self.book.set(*at, v)
                 self.filled.add(at)
-        return book.ref(*at, fixed=fixed)
-
-    def anon(self, v: X) -> X:
-        return v
+        return self.book.ref(*at, fixed=fixed)
 
 
 # --- the house style -------------------------------------------------------------------------

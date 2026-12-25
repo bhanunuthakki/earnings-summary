@@ -227,10 +227,6 @@ def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
 def _workbook(store: KernelStore, row: sqlite3.Row, path: Path) -> dict[str, Any]:
     """Write the workbook of a run and what the record keeps of it. A workbook with a blocking
     finding is not sent."""
-    engine = str(dcf.detail_of(row)["engine"])
-    if not dcf_workbook.layout_supported(engine):
-        dcf.export_sheet(row, path, store)
-        return {}
     cell_map = dcf_workbook.write(row, path, store)
     if blocks := dcf_check.check(store, row, path).blocks:
         more = f" (and {len(blocks) - 1} more)" if blocks[1:] else ""

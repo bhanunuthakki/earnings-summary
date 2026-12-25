@@ -13,6 +13,7 @@ import pytest
 
 from kernel import __main__ as cli
 from kernel import dcf, dcf_assume, extract, llm, reader
+from kernel.dcf_reading import Reading
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import BANK, FCFF
 from kernel.tests.test_dcf_edges import DRIVERS, assumption_answer, assumption_record
@@ -368,14 +369,13 @@ def test_a_proposed_margin_is_put_on_the_basis_of_a_gaap_run(store: KernelStore)
         dcf_assume.save(store, "ACME", got, on=ON)
 
 
-def test_the_sheet_simulation_takes_no_rate_from_a_gaap_margin(
+def test_the_workbook_takes_no_stock_compensation_from_a_gaap_margin(
     store: KernelStore, tmp_path: Path
 ) -> None:
-    from openpyxl import load_workbook
-
     for basis in (None, "gaap"):
         inputs = FCFF if basis is None else {**FCFF, "margin_basis": basis}
         row = dcf.save(store, "ACME", "fcff", inputs, on=ON, source={})
-        book = load_workbook(dcf.export_sheet(row, tmp_path / "acme.xlsx"))
-        formula = str(book["Monte Carlo"]["I9"].value)
-        assert ('="gaap",0,' in formula) == (basis is not None), formula
+        read = Reading(dcf.export_sheet(row, tmp_path / "acme.xlsx").read_bytes())
+        rows = {x.label: x for x in read.under("Model", "Figures that follow from the inputs")}
+        charged = read.figure(rows["Stock compensation charged, first year"], 3)
+        assert charged == (0 if basis else FCFF["near_sbc_pct"])

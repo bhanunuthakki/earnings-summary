@@ -73,7 +73,7 @@ def edits(
     run = run_of(store, ticker, read)
     detail = dcf.detail_of(run)
     engine = str(detail["engine"])
-    if not dcf_workbook.layout_supported(engine):
+    if not dcf_workbook.has_model(engine):
         raise dcf.DcfError(f"{ticker}: run {run['id']} has no model to read a workbook into")
     built = dcf_workbook.build(run, store)
     known = cell_map or built.cell_map
@@ -175,6 +175,9 @@ def _values(sheet: _Sheet, rows: Mapping[int, int], out: Edits) -> dict[str, Any
 
 def _changed(sheet: _Sheet, out: Edits, e: Mapping[str, Any], got: Any, row: int) -> None:
     key, cell = str(e["key"]), (str(e["tab"]), row, int(e["col"]))
+    if key in dcf.STRUCTURAL:
+        words = f"{shown(cell)} ({_name(e)}) sets the rows of the workbook"
+        raise sheet.stop(f"{words}; change it with kernel dcf edit and export again")
     out.values[key], out.cells[key] = got, shown(cell)
     if is_formula(typed := sheet.read.typed.get(cell)):
         out.formulas[key] = str(typed)
