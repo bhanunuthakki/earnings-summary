@@ -1419,9 +1419,6 @@ p.k-label { font-weight: 400; letter-spacing: 0; text-transform: none; }
 .sec-head h2 { margin: 0; font-size: 14.5px; font-weight: 650; }
 .box { min-width: 0; background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); overflow-x: auto; }
-.box-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
-  padding: 9px 14px; background: var(--paper); border-bottom: 1px solid var(--border); }
-.box-head h2 { margin: 0; font-size: 12.5px; font-weight: 640; }
 .find { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); padding: var(--sp-3) 14px;
   margin-bottom: 14px; background: var(--surface); border: 1px solid var(--border);
   border-radius: var(--radius); }

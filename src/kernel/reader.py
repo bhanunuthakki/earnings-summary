@@ -1155,7 +1155,7 @@ def _rule_panels(store: KernelStore, row: sqlite3.Row, root: Path) -> str:
     if ended is None:
         return ""
     checks = {str(c["line_key"]): c for c in store.thesis_checks(issuer_id, ended)}
-    owner = thesis.get(str(row["ticker"]), root)
+    owner = reader_v4.owner_thesis(str(row["ticker"]), root)
     out: list[str] = []
     for ref in sorted(refs):
         key = ref if ref in checks else next((k for k in checks if k.split("@")[0] == ref), None)

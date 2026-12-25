@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import html
+import importlib
 import json
 import re
 import urllib.error
@@ -17,7 +18,18 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, loop, reader, reader_style, reader_v4, risk, risk_view, segments
+from kernel import (
+    dcf,
+    llm,
+    loop,
+    reader,
+    reader_style,
+    reader_v4,
+    risk,
+    risk_view,
+    segments,
+    thesis,
+)
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
 from kernel.tests.dcf_synthetic import FCFF
@@ -502,6 +514,62 @@ def test_guidance_is_shown_as_a_bound_and_never_as_a_result(base: str) -> None:
     assert "1.20B USD" in reported and "1.30B" not in reported
 
 
+def test_a_reported_and_a_derived_figure_of_one_metric_stay_apart(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """After an annual report Q3 is reported and Q4 is derived: neither letter shows the other's."""
+    q4 = {"kind": "derived", "formula_id": "quarter_from_ytd@1", "document_id": None}
+    store.begin()
+    store.insert_one("facts", _fact(40, 1, "fin:revenue", "2026-12-31", 1.5e9, **q4))
+    store.insert_one("facts", _fact(41, 1, "calc:gross_margin", ENDS[-2], 58.0, unit="percent"))
+    store.commit()
+
+    def rows(term: str) -> dict[str, tuple[str, str]]:
+        page = reader_v4.explorer(store, tmp_path / "holdings", term)
+        found = _section(page, "Matching company metrics").split("<tr data-href='/c/ACME'>")[1:]
+        shown = {re.search(r"title='([^']+)'", row): row for row in found}
+        return {
+            tag[1]: (_words(row), html.unescape(row.split("data-copy='", 1)[1].split("'", 1)[0]))
+            for tag, row in shown.items()
+            if tag
+        }
+
+    revenue = rows("fin revenue")
+    for letter, own, other in (("Reported", "1.20B", "1.50B"), ("Derived", "1.50B", "1.20B")):
+        for text in revenue[letter]:
+            assert own in text and other not in text, (letter, text)
+        assert f"; {letter.lower()})" in revenue[letter][1]
+    assert "Q3 Sep 30, 2026" in revenue["Reported"][0]
+    assert "Q4 Dec 31, 2026" in revenue["Derived"][0]
+    margin = rows("gross margin")  # the other way round: the reported figure is the older one
+    assert "58.00%" in margin["Reported"][0] and "60.00%" in margin["Derived"][0]
+
+
+def test_a_phrase_is_found_behind_newer_passages_with_the_words_apart(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """BETA has a hit, so the scan that runs when nobody has one cannot hide a loss at ACME."""
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [{"id": 50 + n, "issuer_id": n, "kind": "ir_transcript", "period_end": "2026-12-31"}
+         for n in (1, 2)],
+    )  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [{"id": 50 + n, "document_id": 51 if n else 52, "kind": "turn", "locator_json": "{}",
+          "speaker": "CEO", "text": f"Gross profit grew and the operating margin held, point {n}."
+          if n else "Our gross margin is 40%."} for n in range(9)],
+    )  # fmt: skip
+    store.index_passages(51)
+    store.index_passages(52)
+    store.commit()
+    page = reader_v4.explorer(store, tmp_path / "holdings", "gross margin")
+    passages = _section(page, "Matching filing")
+    assert re.findall(r"class='sub' href='/s/(p\d+)'", passages) == ["p50", "p1", "p2"]
+    assert "No whole-word match." not in passages
+
+
 # --- Library ---------------------------------------------------------------------------------
 
 
@@ -579,6 +647,39 @@ def test_a_source_that_did_not_answer_is_a_source_limit(store: KernelStore, tmp_
     assert found["Portfolio Tracker did not answer"].bucket == reader_v4.SOURCE
 
 
+def test_one_unreadable_thesis_file_stops_no_page_that_does_not_need_it(
+    base: str, tmp_path: Path
+) -> None:
+    for bad in ('{"name": "Acme', '["not", "an", "object"]'):
+        (tmp_path / "holdings" / "ACME.json").write_text(bad, encoding="utf-8")
+        for path in ("/s/f1", "/review", "/triage", "/a", "/p", "/r/1", "/library", "/explorer",
+                     "/trust", "/c/BETA"):  # fmt: skip
+            assert "<option value='ACME' data-search-aliases='Portfolio'>ACME</option>" in _get(
+                base + path
+            ), path
+        trust = _content(_get(base + "/trust"))
+        assert "1 thesis file cannot be read" in trust
+        assert "2 tracked companies show no name" in trust  # BETA and WCH, not ACME
+
+
+def test_a_thesis_file_is_read_once_until_it_changes(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, read = tmp_path / "holdings", list[str]()
+    real = thesis.get
+
+    def counted(ticker: str, where: Path) -> thesis.Thesis | None:
+        read.append(ticker)
+        return real(ticker, where)
+
+    monkeypatch.setattr(thesis, "get", counted)
+    assert "Acme &lt;Works&gt;" in reader_v4.jump(store, root)
+    reader_v4.jump(store, root)
+    assert read == ["ACME"]
+    (root / "ACME.json").write_text('{"name": "Acme Renamed"}', encoding="utf-8")
+    assert "Acme Renamed" in reader_v4.jump(store, root) and read == ["ACME", "ACME"]
+
+
 def test_trust_separates_automations_from_the_step_log(base: str) -> None:
     page = _content(_get(base + "/trust"))
     automations = _section(page, "Scheduled Automations (4)")
@@ -597,7 +698,7 @@ def test_trust_separates_automations_from_the_step_log(base: str) -> None:
     log = _section(page, "Recent Step &amp; Call Logs")
     rows = re.findall(r"<td class='name'>([^<]+)</td><td>(.*?)</td><td class='num'>(\d+)", log)
     assert {(step, _words(status), int(n)) for step, status, n in rows} == {
-        ("AI call", "Did not finish", 1),
+        ("AI call", "No answer", 1),
         ("Holdings sync", "Completed", 1),
         ("Main loop pass", "Completed", 1),
         ("Main loop pass", "Partial pass", 1),
@@ -624,6 +725,40 @@ def test_trust_separates_automations_from_the_step_log(base: str) -> None:
 def test_run_statuses_are_plain(status: str, detail: dict[str, str], plain: str) -> None:
     row = {"status": status, "detail_json": json.dumps(detail)}
     assert reader_v4.plain_status(row) == plain
+
+
+def test_a_failed_ai_call_is_not_called_a_stopped_step(store: KernelStore, tmp_path: Path) -> None:
+    """The rows ``llm.record`` writes. Their cause is in ``runs.reason_code``, which
+    ``KernelStore.runs`` leaves out, so the page says it does not show the cause."""
+    for reason in ("quota", "quota_no_api_key", "timeout"):
+        llm.record(store, llm.LLMError(reason), ticker="ACME", purpose="readout", prompt="x")
+    llm.record(store, llm.Completion("x", "m"), ticker="ACME", purpose="readout", prompt="x")
+    log = _content(reader.trust_page(store, tmp_path)).split("<h2>Recent Step", 1)[1]
+    rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
+    assert {(_words(status), int(n)) for status, n in rows} == {("Completed", 1), ("No answer", 4)}
+    assert "The cause is stored but not shown here" in log
+
+
+def test_other_failed_words_fit_their_job() -> None:
+    row = {"status": "failed", "detail_json": "{}"}
+    assert reader_v4.plain_status(row, "decision_clarity_eval") == "Below the bar"
+    assert reader_v4.plain_status(row, "roster") == "Did not finish"
+    row = {"status": "text_only", "detail_json": "{}"}
+    assert reader_v4.plain_status(row, "release_text_only") == "Completed"
+
+
+def test_the_log_names_every_job_the_kernel_writes() -> None:
+    """A job missing from the list would leave the log with no warning."""
+    written: set[str] = set()
+    for path in Path(loop.__file__).parent.glob("*.py"):
+        for literal, constant in re.findall(
+            r"""["']job["']: (?:"([a-z_]+)"|([A-Z_]+)\b)""", path.read_text(encoding="utf-8")
+        ):
+            module = importlib.import_module(f"kernel.{path.stem}") if constant else None
+            written.add(literal or str(getattr(module, constant)))
+    named = set(reader_v4._STEPS)  # pyright: ignore[reportPrivateUsage]
+    assert {"llm_call", "owner_bar_grade", "style_drift_grade"} <= written
+    assert written <= named
 
 
 def test_the_automations_named_here_are_the_ones_in_the_repository() -> None:

@@ -7,6 +7,7 @@ Each page function returns HTML for ``reader._page``. Nothing here writes. Every
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import re
 import sqlite3
@@ -30,6 +31,7 @@ from kernel import (
     issuers,
     loop,
     modeleval,
+    ownerbar,
     prebrief,
     research,
     review,
@@ -151,6 +153,26 @@ class Company(NamedTuple):
         return f"{self.ticker} ({self.name})" if self.name else self.ticker
 
 
+@functools.lru_cache(maxsize=512)
+def _thesis_at(ticker: str, root: Path, _stamp: tuple[int, int]) -> thesis.Thesis | None:
+    return thesis.get(ticker, root)
+
+
+def _thesis_path(ticker: str, root: Path) -> Path:
+    return root / f"{issuers.thesis_file(ticker)}.json"
+
+
+def owner_thesis(ticker: str, root: Path) -> thesis.Thesis | None:
+    """The owner's thesis file, read again only when it changes. None when there is none or it
+    cannot be read: every page names companies, so one bad file must not stop them. Trust lists
+    a file that cannot be read."""
+    try:
+        at = _thesis_path(ticker, root).stat()
+        return _thesis_at(ticker, root, (at.st_mtime_ns, at.st_size))
+    except (OSError, TypeError, ValueError):
+        return None
+
+
 def tracked(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[Company]:
     """Every name on the owner's three lists, once: holdings, then evaluation, then watchlist.
     The name is the one in the owner's thesis file; a company without one shows its ticker."""
@@ -163,7 +185,7 @@ def tracked(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[Compan
     for ticker in [*held, *(t for t in noted if t not in held)]:
         issuer_id = store.issuer_id(ticker)
         assert issuer_id is not None
-        owner = thesis.get(ticker, root)
+        owner = owner_thesis(ticker, root)
         name = str(owner.document.get("name") or "").strip() if owner else ""
         notes = dict.fromkeys(note for _, note in noted[ticker] if note)
         group = "Portfolio" if ticker in held else noted[ticker][0][0]
@@ -508,10 +530,11 @@ def _passages(
     """Passages of tracked companies that hold ``term``, newest filing or call first, at most
     two a company; and whether only recent documents were read. The word index answers a whole
     word or phrase; part of a word is looked for in each company's newest documents."""
-    match = " ".join(f'"{word}"' for word in re.findall(r"\w+", term))
+    words = re.findall(r"\w+", term)
+    match = f'"{" ".join(words)}"'  # one quoted phrase: separate words would match apart
     pattern = _pattern(term)
     out: list[Passage] = []
-    for company in companies if match else ():
+    for company in companies if words else ():
         found = store.search_issuer_passages(match, company.issuer_id, "0000", "9999", limit=6)
         said_ = [r for r in found if pattern.search(str(r["text"]))][:2]
         out += [Passage(r, company, str(r["doc_kind"]), str(r["doc_period_end"])) for r in said_]
@@ -538,7 +561,8 @@ def said(claim: commitments.Claim) -> str:
 def _latest(
     store: KernelStore, company: Company, metrics: Sequence[Metric]
 ) -> dict[tuple[str, str], tuple[str, str, str]]:
-    """(key, letter) -> value, period and the segment or product it is for, newest first."""
+    """(key, letter) -> value, period and the segment or product it is for: the newest figure of
+    that letter's own kind, so a derived Q4 never stands as the reported figure."""
     out: dict[tuple[str, str], tuple[str, str, str]] = {}
     plain = sorted({m.key for m in metrics if m.letter != "M"})
     best: dict[tuple[str, str], tuple[str, bool, bool]] = {}
@@ -552,7 +576,7 @@ def _latest(
             issuers.single_period(company.ticker, fact.period_type, fact.metric_key),
         )
         for letter in {m.letter for m in metrics if m.key == fact.metric_key}:
-            if (letter == "T") != (fact.kind == "consensus"):
+            if letter != _letter(fact.kind, letter == "K"):
                 continue
             slot = (fact.metric_key, letter)
             if slot in best and best[slot] >= rank:
@@ -596,7 +620,9 @@ def _metric_hits(
         shown = found[:3] if len(rows) < METRIC_HITS else []
         values = _latest(store, company, shown) if shown else {}
         for metric in shown:
-            value, when, member = values.get((metric.key, metric.letter), ("—", "no value", ""))
+            value, when, member = values.get(
+                (metric.key, metric.letter), ("—", "no figure in use", "")
+            )
             label = metric.label + (f" · {member}" if member else "")
             text = (
                 f"{company.title}: {label} {value} ({when}; {SOURCE_TAGS[metric.letter].lower()}). "
@@ -882,7 +908,24 @@ def _split_quarters(store: KernelStore, companies: Sequence[Company]) -> list[Is
 
 def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Path) -> list[Issue]:
     out: list[Issue] = []
-    blank = [c.ticker for c in companies if not c.name]
+    broken = [
+        c.ticker
+        for c in companies
+        if _thesis_path(c.ticker, root).is_file() and owner_thesis(c.ticker, root) is None
+    ]
+    if broken:
+        out.append(
+            Issue(
+                DATA,
+                f"{_many(len(broken), 'thesis file')} cannot be read",
+                _names(broken),
+                "The file is damaged, so its name and its rules are not available.",
+                "Yes. The rules of these companies cannot be checked until the file is repaired.",
+                "Nothing now. An agent can repair the file.",
+                [str(_thesis_path(t, root)) for t in broken],
+            )
+        )
+    blank = [c.ticker for c in companies if not c.name and c.ticker not in broken]
     if blank:
         out.append(
             Issue(
@@ -901,7 +944,7 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
         for c in covered
         if store.artifacts_for(c.issuer_id, loop.KIND)
         and not store.thesis_periods(c.issuer_id)
-        and thesis.get(c.ticker, root) is not None
+        and owner_thesis(c.ticker, root) is not None
     ]
     if unchecked:
         out.append(
@@ -1275,6 +1318,9 @@ _STEPS = {
     "deck_notes": "Slide deck notes",
     guards.JOB: "Thesis rule audit",
     modeleval.JOB: "Model comparison",
+    ownerbar.JOB: "Report grade",
+    "style_drift_grade": "Style review grade",
+    "decision_clarity_eval": "Decision note test",
     extract.TEXT_ONLY_JOB: "Release with no table",
 }
 _FINE = "Completed"
@@ -1284,12 +1330,17 @@ _STATUSES = {
     "reused": _FINE,
     "extracted": _FINE,
     "graded": _FINE,
+    extract.TEXT_ONLY: _FINE,  # read again: it holds no table
     "partial": "Partial pass",
     "refused": "Sent back for rewrite",
     "gate_refused": "Sent back for rewrite",
     "quota": "Quota pause",
     "running": "Running",
     "skipped": "Skipped",
+}
+_FAILED = {  # what ``failed`` means for a job where it is not a step that stopped
+    "llm_call": "No answer",
+    "decision_clarity_eval": "Below the bar",
 }
 
 
@@ -1300,9 +1351,11 @@ def step_name(job: str) -> str:
     return _STEPS.get(head) or head.replace("_", " ").capitalize()
 
 
-def plain_status(row: Mapping[str, Any] | sqlite3.Row) -> str:
+def plain_status(row: Mapping[str, Any] | sqlite3.Row, job: str = "") -> str:
     """A run's status in plain words; a status this page does not know did not finish. A pass
-    whose AI calls met the subscription limit is a quota pause, whatever status it ended in."""
+    whose AI calls met the subscription limit is a quota pause, whatever status it ended in. An
+    AI call's own row keeps its cause in ``reason_code``, which ``KernelStore.runs`` does not
+    return, so a failed call is only said to have given no answer."""
     status, text = str(row["status"]), str(row["detail_json"] or "{}")
     if _STATUSES.get(status) == _FINE:
         return _FINE
@@ -1311,6 +1364,8 @@ def plain_status(row: Mapping[str, Any] | sqlite3.Row) -> str:
     reason = str(detail.get("reason") or "")
     if reason.startswith("quota") or "LLMError: quota" in text:
         return _STATUSES["quota"]
+    if status == "failed" and job in _FAILED:
+        return _FAILED[job]
     return _STATUSES.get(status) or _STATUSES.get(reason, "Did not finish")
 
 
@@ -1324,10 +1379,10 @@ def _status_html(said_: str) -> str:
 def _last_result(store: KernelStore, task: Automation) -> str:
     if not task.job:
         return f"{escape(task.unlogged)}<div class='sub'>It keeps its own log on the host</div>"
-    found = store.runs(task.job)
-    if not found:
+    last, detail = store.last_run(task.job), store.last_detail(task.job)
+    if last is None or detail is None:
         return "No run on file"
-    row = found[-1]
+    row = {**last, "detail_json": detail["detail_json"]}
     if task.job == "roster":
         shown = "Answered" if row["status"] == "ok" else _status_html("Did not answer")
     else:
@@ -1393,7 +1448,7 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
         return head + f"<p class='k-empty'>No step was logged in the last {RUN_DAYS} days.</p>"
     grouped: dict[tuple[str, str], tuple[int, str]] = {}
     for job, row in found:
-        slot = (step_name(job), plain_status(row))
+        slot = (step_name(job), plain_status(row, job))
         held, last = grouped.get(slot, (0, ""))
         grouped[slot] = (held + 1, max(last, str(row["started_at"])))
     stored = Counter((job, str(row["status"])) for job, row in found)
@@ -1410,7 +1465,9 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
         "<p><b>Quota pause:</b> the AI subscription limit was reached; the next pass tries again. "
         "<b>Sent back for rewrite:</b> a draft did not pass the fact check. <b>Partial pass:</b> "
         "some items finished and some wait for the next pass. <b>Did not finish:</b> the step "
-        "stopped, and the next pass tries it again.</p>"
+        "stopped, and the next pass tries it again. <b>No answer:</b> an AI call failed. The cause "
+        "is stored but not shown here, and it can be the subscription limit. <b>Below the bar:</b> "
+        "a test ran and some cases did not pass.</p>"
     )
     return (
         head
