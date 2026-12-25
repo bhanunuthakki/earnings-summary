@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import datetime as dt
+import io
 import json
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import pytest
+from pypdf import PdfReader
 
 from kernel import acquire, artifacts, deck_notes, extract, llm, loop
 from kernel.store import KernelStore
@@ -104,6 +107,24 @@ class Model:
         ("Margin of 12", "Margin of 12 % and 12", False),
         ("Margin of 12", "Margin of 12.5% and 12", False),
         ("Margin of 12%", "Margin of 12% in 2028", True),
+        ("Margin of 12.", "Margin of 12.5% in 2028", False),  # punctuation hides no cut
+        ("Margin of 12.", "Margin of 12. Costs fell", True),
+        (".5% margin", "a 12.5% margin", False),
+        ("30% of sales", "20 to 30% of sales", False),  # half a range
+        ("Churn's 2%", "Churn\u2019s 2% now", True),
+        ("expect 5% growth", "We do not\nexpect 5% growth", False),  # its denial left outside
+        ("We expect 5% growth", "Prices did not rise. We expect 5% growth", True),
+        ("We expect 5% growth", "No change to outlook\nWe expect 5% growth", True),
+        ("We target ARR of $4.2", "We target ARR of $4.2\nB by 2028", False),  # a unit further on
+        ("Margin of 12", "Margin of 12\n%", False),
+        ("Margin of 12", "Margin of 12    to 14%", False),
+        ("Sales of $4.2", "Sales of $4.2   B", False),
+        ("12.5% margin", "We reached a 12.5% margin", True),  # "a" is no currency
+        ("$1.2 billion", "about US$1.2 billion", False),
+        ("3.5% margin", "Operating -  3.5% margin", False),  # a sign, bound or range padded
+        ("5% growth", "<\t\t5% growth", False),
+        ("4.2 billion revenue", "$  4.2 billion revenue", False),
+        ("30% of sales", "20 -  30% of sales", False),
     ],
 )
 def test_a_quote_must_be_the_page_words_with_whole_numbers(
@@ -287,23 +308,80 @@ def test_a_count_on_a_slide_does_not_support_a_percentage(store: KernelStore) ->
     store.close()
 
 
-def test_a_deck_waits_for_the_call_and_a_large_one_is_skipped_with_the_reason(
+@pytest.mark.parametrize(
+    "figure",
+    ["12.5%", "$12,500", "(2.0)%", "-3.5%", "$4.2 billion", "25-30%", "$25M-$30M", "1.5x", "~2%",
+     "R$ 1.2 billion", "2.1 pp", "$125B+", "12 to 14%", "2.5 percentage points", "3Q26", "FY28",
+     "12\u201114%", "$1.2-1.4 billion", "+2.5 million", "1.25%/year"],
+)  # fmt: skip
+def test_no_quote_that_cuts_through_a_figure_is_ever_held(figure: str) -> None:
+    page = f"Revenue margin reached {figure} by year end."
+    start, end = page.index(figure), page.index(figure) + len(figure)
+    held = [
+        page[i:j]
+        for i in range(end)
+        for j in range(start + 1, len(page) + 1)
+        if (i > start or j < end)
+        and any(c.isdigit() for c in page[i:j])
+        and deck_notes.quoted(page[i:j], page)
+    ]
+    assert held == [] and deck_notes.quoted(page, page)
+
+
+def test_odd_page_text_does_not_stall_the_check() -> None:
+    begun = time.monotonic()
+    for run in ("-", "(", "$ ", "a", "1", "1-", "1 000 ", "-" + " " * 8, "$" + " " * 8):
+        page = f"{run * 20_000} growth of 5% in all"
+        assert deck_notes.quoted("growth of 5% in", page)
+    assert time.monotonic() - begun < 5
+
+
+def test_a_deck_waits_for_the_call_and_a_large_one_is_read_in_parts(
     store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     add(store, "ir_press_release", b"<html><p>Acme release.</p></html>")
     add(store, "ir_presentation", pdf(CASE["pages"]))
-    model = Model()
-    early = reader(store, model)
+    early = reader(store, Model())
     early.read("ACME", END)
     assert [s["status"] for s in early.said] == ["waiting_for_call_and_release"]
     add(store, "ir_transcript", b"Acme call.\n\nJane Roe, CFO\n\nA good quarter.\n")
-    monkeypatch.setattr(deck_notes, "MAX_PAGES", 5)
+    whole, _ = deck_notes.items("ACME", END, pdf(CASE["pages"]), "c", "r", Model(FIRST, SECOND))
+    monkeypatch.setattr(deck_notes, "MAX_PAGES", 3)
+    first = [i for i in FIRST if i["pdf_page"] <= 3]
+    rest = [i | {"pdf_page": i["pdf_page"] - 3} for i in FIRST if i["pdf_page"] > 3]
+    model = Model(first, rest, SECOND)
     big = reader(store, model)
     big.read("ACME", END)
-    assert [(s["status"], s["reason"]) for s in big.said] == [("skipped", "over_100_pages")]
-    big.read("ACME", END)
-    assert len(big.said) == 1 and model.asked == []  # recorded, so not looked at again
+    (said,) = big.said
+    assert (said["status"], said["parts"], said["pages_too_large"]) == ("read", 2, 0)
+    assert big.left == deck_notes.PER_PASS - 2  # each part counts against the pass
+    asked, sent = [p for p, _ in model.asked], [d for _, d in model.asked]
+    assert "part 1 of 2 of ACME" in asked[0] and "part 2 of 2 of ACME" in asked[1]
+    assert [len(PdfReader(io.BytesIO(d)).pages) for (d,) in sent[:2]] == [3, 3]
+    issuer = store.issuer_id("ACME")
+    assert issuer is not None
+    notes = deck_notes.evidence(store, issuer, END)
+    assert len(notes) == said["admitted"] > 0
+    assert {n["text"] for n in notes} <= {deck_notes.note_text(i) for i in whole}
     store.close()
+
+
+def test_a_page_too_large_for_any_request_is_left_out_and_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    content = pdf(CASE["pages"])
+    one = max(len(deck_notes.subset(content, [n])) for n in range(1, 7))
+    monkeypatch.setattr(llm, "MAX_DOCUMENT_BYTES", one)
+    held = [n for pages, _ in deck_notes.parts(content, range(1, 7)) for n in pages]
+    assert held == [1, 2, 3, 4, 5, 6]  # split down to single pages, in order, none lost
+    monkeypatch.setattr(llm, "MAX_DOCUMENT_BYTES", one - 1)
+    assert len([n for pages, _ in deck_notes.parts(content, range(1, 7)) for n in pages]) < 6
+    _, counts = deck_notes.items("ACME", END, content, "c", "r", Model(*["[]"] * 6))
+    assert counts["pages_too_large"] >= 1
+    monkeypatch.setattr(llm, "MAX_DOCUMENT_BYTES", 10)
+    with pytest.raises(llm.LLMError) as caught:  # no page fits: failed, never "read"
+        deck_notes.items("ACME", END, content, "c", "r", Model())
+    assert caught.value.reason == "pages_too_large"
 
 
 def test_the_usage_limit_stops_the_pass_and_two_other_failures_stop_the_deck(
@@ -387,6 +465,22 @@ def _saved(prompts: list[str]) -> loop.Writer:
     return writer
 
 
+def test_a_report_with_one_figure_left_after_a_revision_gets_a_second(store: KernelStore) -> None:
+    quarter(store)
+    bodies = ["Margin was 30%. Churn was 9%.", "Margin was 30%.", "A good quarter."]
+    asked: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        asked.append(prompt)
+        return bodies[len(asked) - 1]
+
+    done = loop.write_readout(store, "ACME", END, writer, model="fake")
+    assert (done.status, done.revisions, len(asked)) == ("saved", 2, 3)
+    assert "9%" in asked[1] and "<first_body>\nMargin was 30%." in asked[2]
+    assert [f["figure"] for f in done.first_draft] == ["30%", "9%"]
+    store.close()
+
+
 def test_notes_never_rewrite_a_report_or_retry_a_refused_one(
     store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -455,7 +549,7 @@ def test_the_loop_reads_a_deck_before_its_report_and_backlog_decks_after_every_r
     named = [o for o in order if o.startswith("deck") or o == "report BETA"]
     assert named[:3] == ["deck BETA", "deck BETA", "report BETA"] and named[-1] == "deck ACME"
     (asked,) = [p for p in prompts if '"deck_notes"' in p]
-    assert TARGET in asked and "Cite the note's own" in asked
+    assert TARGET in asked and "cite the note's own" in asked
     versions = [
         r["prompt_version"]
         for r in store.conn.execute("SELECT prompt_version FROM artifacts ORDER BY id")

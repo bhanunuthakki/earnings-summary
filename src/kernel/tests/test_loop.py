@@ -701,6 +701,32 @@ def test_a_second_pass_skips_while_one_is_running(tmp_path: Path) -> None:
     store.close()
 
 
+def test_revision_drops_a_figure_whose_table_has_no_scale(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "rev.db")
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.insert_rows("documents", [{"id": 1, "issuer_id": iid, "kind": "sec_earnings_filing"}])
+    cells = [
+        {"label": "Diluted shares", "raw": "232,216", "value": 232216.0, "scale": 1.0},
+        {"label": "Revenue", "raw": "439,370", "value": 439370.0, "scale": 1000.0},
+        {"label": "Margin", "raw": "25%", "value": 25.0, "scale": 1.0, "percent": True},
+    ]
+    table = {"id": 99, "document_id": 1, "kind": "table", "locator_json": "{}", "text": "t"}
+    store.insert_rows("passages", [table | {"cells_json": json.dumps(cells)}])
+    store.commit()
+
+    def asked(figure: str) -> str:
+        said = f"It shows {figure} [p:99]."
+        failed = artifacts.GateFailure(figure, said, "figure_not_in_cited_source")
+        return loop.revision("body", [failed], "orig", store=store)
+
+    assert "Leave these figures out: 232.2 million" in asked("232.2 million")
+    # no such digits, a scale on file, no scale word, a percent row
+    for other in ("240.2 million", "439.4 billion", "232.2", "25 million"):
+        assert "Leave these figures out" not in asked(other)
+    store.close()
+
+
 def test_revision_includes_table_cell_ambiguous_row_labels(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "rev.db")
     store.begin()

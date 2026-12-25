@@ -24,6 +24,7 @@ from kernel import (
     portfolio,
     risk,
     roster,
+    transcripts,
     valuation,
 )
 from kernel.store import KernelStore
@@ -187,35 +188,39 @@ def test_the_tax_ladder_and_look_through_follow_the_book(store: KernelStore) -> 
     assert [s["ticker"] for s in etf.overlap(store, "FUND")["shared"]] == ["GOOGL"]
 
 
-Pages = dict[str, list[ir_docs.QuarterRow] | str]  # symbol -> its rows, or why the look failed
+def test_ir_docs_reads_either_share_class_as_the_kernel_ticker(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    asked: list[str] = []
 
+    def feed(host: str, *_args: object) -> list[str]:
+        asked.append(host)
+        return ["https://cdn.example.com/q3.pdf"]
 
-def _look(calls: list[str], pages: Pages) -> ir_docs.RowFetcher:
-    def fetch(url: str, timeout_ms: int) -> list[ir_docs.QuarterRow]:
-        symbol = url.rsplit("/", 1)[1].split(":")[0]
-        calls.append(symbol)
-        page = pages[symbol]
-        if isinstance(page, str):
-            raise RuntimeError(page)
-        return page
+    def refused(url: str, _timeout: float) -> bytes:
+        return b"<html>Access Denied</html>"
 
-    return fetch
-
-
-def test_ir_docs_reads_the_other_share_class_only_after_an_empty_page(store: KernelStore) -> None:
-    link = ir_docs.QuarterLink("External", "https://files.quartr.com/a/audio.mp3")
-    listed = [ir_docs.QuarterRow("Q3 2026", (link,))]
-    cases: list[tuple[Pages, list[str], list[str]]] = [
-        ({"GOOGL": [], "GOOG": listed}, ["GOOGL", "GOOG"], []),
-        ({"GOOGL": listed}, ["GOOGL"], []),  # links there: no second look
-        ({"GOOGL": ir_docs.BLOCKED}, ["GOOGL"], [ir_docs.BLOCKED]),  # refused: stop at once
-        ({"GOOGL": [], "GOOG": ir_docs.BLOCKED}, ["GOOGL", "GOOG"], [ir_docs.BLOCKED]),
+    monkeypatch.setattr(transcripts, "feed_links", feed)
+    store.begin()
+    acquire.store_bytes(
+        store, ticker="GOOGL", source="sec_edgar", kind=acquire.EARNINGS_KIND,
+        url="https://www.sec.gov/synthetic.htm", filed_at="2026-10-29T20:00:00+00:00",
+        content=b"synthetic release", period_end="2026-09-30",
+    )  # fmt: skip
+    store.commit()
+    (listed,) = ir_docs.missing(store, ["GOOG", "GOOGL"], since="2026-07-01")  # one name, once
+    assert (listed["ticker"], listed["quarters"]) == ("GOOGL", ["Q3 2026"])
+    assert listed["pages"] == [
+        f"https://www.google.com/finance/quote/{name}:NASDAQ/earnings" for name in ("GOOGL", "GOOG")
     ]
-    for pages, looked, status in cases:
-        calls: list[str] = []
-        got = ir_docs.sync(store, "GOOG", since="2026-07-01", fetch_rows=_look(calls, pages))
-        assert calls == looked and [s.reason for s in got] == status
-        assert all(s.ticker == "GOOGL" for s in got)
+    (synced,) = ir_docs.sync(store, "GOOG", since="2026-07-01", fetch_bytes=refused)
+    assert (synced.ticker, synced.reason, asked) == ("GOOGL", "not_a_pdf", ["abc.xyz"])
+    look = {"ticker": "goog", "quarter": "Q3 2026", "url": None}
+    (added,) = ir_docs.add(store, [look], since="2026-07-01")
+    assert (added.ticker, added.status) == ("GOOGL", ir_docs.NOT_LISTED)
+    assert ir_docs.missing(store, ["GOOG"], since="2026-07-01") == []
+    (blank,) = ir_docs.add(store, [look | {"ticker": ""}], since="2026-07-01")
+    assert (blank.ticker, blank.reason) == ("", "unknown_ticker")
 
 
 # --- option symbols --------------------------------------------------------------------------
@@ -374,11 +379,10 @@ def test_occ_dotted_adjusted_multi_alias_cadence_non_sec_and_etf_guard(store: Ke
     assert issuers.adr_ratio("LVMUY") == pytest.approx(0.2)
     assert issuers.adr_ratio("NTDOY") == pytest.approx(0.25)
 
-    # M-64: verified US exchanges & non-route ir_docs skip
+    # M-64: verified US exchanges; no direct issuer feed, and sync never guesses a Google URL
     assert issuers.exchange("AVGO") == "NASDAQ"
     assert issuers.exchange("ORCL") == "NYSE"
-    skipped_decks = ir_docs.sync(store, "1548.HK", since="2026-01-01")
-    assert [(r.status, r.reason) for r in skipped_decks] == [("skipped", "no_deck_route")]
+    assert ir_docs.sync(store, "1548.HK", since="2026-01-01") == []
 
     # M-62: LVMUY per-metric cadence (revenue quarterly, operating/net income semiannual)
     assert issuers.cadence("LVMUY", "fin:revenue") == "quarterly"

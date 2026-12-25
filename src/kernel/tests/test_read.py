@@ -278,6 +278,15 @@ def test_gate_parses_figures_and_skips_years_and_quarters() -> None:
     window = "Over 90 days that estimate rose 0.4% [s:1], and over the past 12 months it fell."
     assert [f.text for f in artifacts.figures(window)] == ["0.4%"]
     assert [f.text for f in artifacts.figures("DSO was 45 days [f:1].")] == ["45"]
+    slides = (
+        "The phase 3 trial read out; margin was 48% in Q3-26 against 52% in Q3'25 and Sep\u201124."
+    )
+    assert [f.text for f in artifacts.figures(slides)] == ["48%", "52%"]
+    for kept in ("Q3\u201315 points", "Q3\u201350 million", "phase 40%", "phase 250 stores", "Q3-26%",
+                 "phase 3%", "26 units", "Q3\u201350 Million", "Q3-50 BPS", "Q3\u201350 Percent"):  # fmt: skip
+        assert len(list(artifacts.figures(f"It moved {kept} [f:1]."))) == 1
+    for name in ("PP&E", "M&A", "B2B", "Xbox"):  # a capital after the period is not always a unit
+        assert list(artifacts.figures(f"Q3-26 {name} spend rose.")) == []
 
 
 def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: KernelStore) -> None:
