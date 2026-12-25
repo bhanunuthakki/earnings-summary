@@ -620,6 +620,8 @@ def sec_filings(
     """
     if issuers.results_pages(ticker):
         return ir_releases(store, ticker=ticker, since=since, today=dt.date.today())
+    if not issuers.is_sec_filer(ticker):
+        return [Acquired(None, False, "skipped", reason="manual_non_sec_issuer")]
     loaded = _submissions(store, ticker, since, EARNINGS_KIND, cik)
     if isinstance(loaded, Acquired):
         return [loaded]
@@ -771,6 +773,8 @@ def sec_sync(
     file, so with ``if_filed`` it is ``unchanged`` and not fetched until SEC lists a new XBRL
     filing. It is still read once a day, because SEC can correct it with no new filing."""
     kind, now = COMPANYFACTS_KIND, dt.datetime.now(dt.UTC)
+    if not issuers.is_sec_filer(ticker):
+        return Acquired(None, False, "skipped", reason="non_sec_issuer")
     try:
         cik = cik or cik_for(ticker)
         if cik is None:

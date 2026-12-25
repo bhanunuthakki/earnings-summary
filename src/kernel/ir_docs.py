@@ -840,6 +840,13 @@ def sync(
     symbol = issuers.kernel_ticker(ticker)
     page_url = earnings_url(symbol, exchange=exchange)
     if page_url is None:
+        held = issuers.profile(symbol)
+        if not held.keys() & {"q4_feed", "deck_page"}:
+            return (
+                []
+                if optional_browser
+                else [Synced(symbol, since, PRESENTATION_KIND, "skipped", reason="no_deck_route")]
+            )
         return []
     downloader = fetch_bytes or fetch_public_bytes
     own = not store.in_transaction
@@ -864,6 +871,8 @@ def sync(
         fetch_rows=fetch_rows,
     )
     for alias in issuers.ticker_aliases(symbol)[1:]:
+        if not alias.isalpha():
+            continue
         other = earnings_url(alias, exchange=exchange or issuers.exchange(symbol))
         if other is None or not found.ok or found.anchor_count:
             break

@@ -357,3 +357,55 @@ def test_the_tracker_names_held_issuers(
     monkeypatch.setattr(roster, "fetch", fetch)
     assert roster.sync_portfolio(store, "http://127.0.0.1:1")["status"] == "ok"
     assert _name(store, "ACME") == "Acme Widgets" and store.issuer_id("SOLD") is None
+
+
+def test_occ_dotted_adjusted_multi_alias_cadence_non_sec_and_etf_guard(store: KernelStore) -> None:
+    """M-62..M-66: dotted/adjusted OCC options, multi-alias & ADR ratios, per-metric cadence,
+    manual non-SEC skip, verified US exchanges, and ETF bare foreign collision guard."""
+    # M-66: dotted & adjusted OCC option symbols
+    assert issuers.is_option_symbol("BRK.B270115C00500000")
+    assert issuers.is_option_symbol("NVO1270319C00055000")
+    assert not issuers.is_option_symbol("BRK.B")
+
+    # M-65: multi-alias & verified ADR ratios
+    assert issuers.kernel_ticker("2330.TW") == "TSM"
+    assert issuers.kernel_ticker("MC.PA") == "LVMUY"
+    assert issuers.kernel_ticker("7974.T") == "NTDOY"
+    assert issuers.adr_ratio("LVMUY") == pytest.approx(0.2)
+    assert issuers.adr_ratio("NTDOY") == pytest.approx(0.25)
+
+    # M-64: verified US exchanges & non-route ir_docs skip
+    assert issuers.exchange("AVGO") == "NASDAQ"
+    assert issuers.exchange("ORCL") == "NYSE"
+    skipped_decks = ir_docs.sync(store, "1548.HK", since="2026-01-01")
+    assert [(r.status, r.reason) for r in skipped_decks] == [("skipped", "no_deck_route")]
+
+    # M-62: LVMUY per-metric cadence (revenue quarterly, operating/net income semiannual)
+    assert issuers.cadence("LVMUY", "fin:revenue") == "quarterly"
+    assert issuers.cadence("LVMUY", "fin:operating_income") == "semiannual"
+    assert issuers.single_period("LVMUY", "6M", "fin:operating_income") is True
+    assert issuers.single_period("LVMUY", "6M", "fin:revenue") is False
+
+    # M-63: non-SEC manual issuer skips EDGAR cleanly
+    res = acquire.sec_filings(store, ticker="1548.HK", since="2026-01-01")
+    assert len(res) == 1 and res[0].status == "skipped" and res[0].reason == "manual_non_sec_issuer"
+    cf = acquire.sec_sync(store, ticker="1548.HK", period_end="2026-06-30")
+    assert cf.status == "skipped" and cf.reason == "non_sec_issuer"
+
+    # M-65: ETF overlap skips bare non-US symbol colliding with US holding (e.g. UK PRU vs US ORCL)
+    store.begin()
+    store.ensure_issuer("ORCL")
+    store.add_series(
+        [
+            _series("weight:ORCL", "ORCL", "weight", 0.05),
+            _series("holding:EFA:ORCL", "EFA", "weight", 0.02)
+            | {
+                "detail_json": json.dumps(
+                    {"constituent_ticker": "ORCL", "country": "United Kingdom"}
+                )
+            },
+        ]
+    )
+    store.commit()
+    ov = etf.overlap(store, "EFA")
+    assert ov["shared"] == []

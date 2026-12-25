@@ -332,3 +332,66 @@ def test_a_semi_annual_reporter_s_next_period_is_the_next_half(store: KernelStor
     store.commit()
     assert prebrief.quarters(store, "1548.HK") == ("2026-06-30", "2026-12-31", "2025-12-31")
     assert prebrief.quarters(store, "ACME") == ("2026-09-30", "2026-12-31", "2025-12-31")
+
+
+def test_non_sec_ir_release_and_yahoo_estimated_schedule(store: KernelStore) -> None:
+    """M-61: non-SEC issuers schedule pre-briefs from ir_press_release and fall back cleanly
+    to a labelled Yahoo estimated earnings date when no year-ago filing exists."""
+    store.begin()
+    lvmh = store.ensure_issuer("LVMUY")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": lvmh,
+                "kind": "ir_press_release",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-01-28T17:00:00+00:00",
+            },
+            {
+                "issuer_id": lvmh,
+                "kind": "ir_press_release",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-10-15T17:00:00+00:00",
+            },
+        ],
+    )
+    ntd = store.ensure_issuer("NTDOY")
+    store.insert_one(
+        "documents",
+        {
+            "issuer_id": ntd,
+            "kind": "ir_press_release",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-11-05T07:00:00+00:00",
+        },
+    )
+    store.add_series(
+        [
+            {
+                "series_key": "multiples:NTDOY",
+                "ticker": "NTDOY",
+                "kind": "valuation",
+                "observed_on": "2026-12-01",
+                "value": 20.0,
+                "unit": "ratio",
+                "currency": "USD",
+                "publisher": "yahoo",
+                "detail_json": json.dumps({"earnings_date": "2027-02-04"}),
+                "captured_at": "2026-12-01T00:00:00+00:00",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.commit()
+    plan_lvmh = prebrief.schedule(store, "LVMUY")
+    assert plan_lvmh is not None
+    assert (plan_lvmh.period_end, plan_lvmh.expected_print) == ("2026-12-31", "2027-01-27")
+    assert prebrief.printed(store, plan_lvmh) is False
+
+    plan_ntd = prebrief.schedule(store, "NTDOY")
+    assert plan_ntd is not None
+    assert (plan_ntd.expected_print, plan_ntd.year_ago_accepted) == (
+        "2027-02-04",
+        "yahoo_estimated",
+    )

@@ -200,12 +200,14 @@ def evidence(
             "agreement": f.agreement,
         }
         for f in found.facts
-        if f.dims == "{}" and issuers.single_period(ticker, f.period_type)
+        if f.dims == "{}" and issuers.single_period(ticker, f.period_type, f.metric_key)
     ]
     by_period = {
         (f.period_end, f.period_type)
         for f in found.facts
-        if f.dims == "{}" and f.period_type and issuers.single_period(ticker, f.period_type)
+        if f.dims == "{}"
+        and f.period_type
+        and issuers.single_period(ticker, f.period_type, f.metric_key)
     }
     for end, period_type in sorted(by_period):
         for formula_id in FORMULAS:

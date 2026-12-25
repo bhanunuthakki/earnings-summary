@@ -117,7 +117,9 @@ def _rows(
     quarters = [
         f
         for f in found
-        if f.dims == "{}" and issuers.single_period(ticker, f.period_type) and f.value is not None
+        if f.dims == "{}"
+        and issuers.single_period(ticker, f.period_type, f.metric_key)
+        and f.value is not None
     ]
     period_types = {f.period_end: str(f.period_type) for f in reversed(quarters)}
     for label, key in CORE_ROWS:

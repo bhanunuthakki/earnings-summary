@@ -51,6 +51,12 @@ NO_CONSENSUS = (
 TONE_CALLS, TONE_PER_CALL = 5, 6  # the last call and up to four before it, as legacy compared
 TONE_TERMS = "confident demand pressure headwind tailwind uncertain expect momentum cautious"
 _SECTIONS = ("What to verify next quarter", "What management said")
+RELEASE_KINDS = (
+    "sec_earnings_filing",
+    "ir_press_release",
+    "ir_earnings_release",
+    "legacy:ir_press_release",
+)
 
 
 @dataclass(frozen=True)
@@ -81,15 +87,13 @@ def _period_after(ticker: str, period_end: str) -> str:
 
 def quarters(store: KernelStore, ticker: str) -> tuple[str, str, str] | None:
     """(last judged quarter, the coming quarter, the coming quarter a year earlier); a half for
-    a semi-annual reporter. The last
-    quarter is the newest readout's, else the newest quarter an SEC earnings filing reports
-    (a new holding before its first kernel readout)."""
+    a semi-annual reporter. Accepts both SEC earnings filings and non-SEC IR press releases."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return None
     filed = [
         str(doc["period_end"])[:10]
-        for doc in store.documents(issuer_id=issuer_id, kinds=["sec_earnings_filing"])
+        for doc in store.documents(issuer_id=issuer_id, kinds=list(RELEASE_KINDS))
         if doc["period_end"]
     ]
     last = ask.latest_period(store, issuer_id) or (max(filed) if filed else None)
@@ -99,22 +103,55 @@ def quarters(store: KernelStore, ticker: str) -> tuple[str, str, str] | None:
     return last, upcoming, loop.quarter_before(upcoming, 12)
 
 
+def _yahoo_earnings_date(store: KernelStore, ticker: str, after: str) -> str | None:
+    """Stored Yahoo earnings date as a labelled estimated fallback when no prior filing or
+    issuer calendar exists."""
+    for key in (f"earnings_date:{ticker}", f"multiples:{ticker}"):
+        rows = store.series(key, latest_only=True)
+        if not rows:
+            continue
+        detail = json.loads(rows[0]["detail_json"] or "{}")
+        cand = str(detail.get("earnings_date") or detail.get("next_earnings_date") or "")[:10]
+        if cand and cand > after:
+            return cand
+    return None
+
+
 def schedule(store: KernelStore, ticker: str) -> Schedule | None:
     found = quarters(store, ticker)
     issuer_id = store.issuer_id(ticker)
     if found is None or issuer_id is None:
         return None
     last, upcoming, year_ago = found
+    # 1. Explicit issuer calendar in issuers.json when configured
+    cal_date = issuers.calendar(ticker).get(upcoming)
+    if cal_date:
+        printed_day = dt.date.fromisoformat(cal_date[:10])
+        due = printed_day - dt.timedelta(days=DUE_DAYS)
+        return Schedule(
+            ticker, upcoming, last, "issuer_calendar", printed_day.isoformat(), due.isoformat()
+        )
+    # 2. Same-quarter release a year earlier (SEC filing or non-SEC IR press release)
     accepted = sorted(
-        str(doc["filed_at"])
+        str(doc["filed_at"] or doc["fetched_at"])
         for doc in store.period_documents(issuer_id, year_ago)
-        if doc["kind"] == "sec_earnings_filing" and doc["filed_at"]
+        if doc["kind"] in RELEASE_KINDS and (doc["filed_at"] or doc["fetched_at"])
     )
-    if not accepted:
-        return None
-    printed = dt.date.fromisoformat(accepted[0][:10]) + dt.timedelta(days=PRINT_LAG_DAYS)
-    due = printed - dt.timedelta(days=DUE_DAYS)
-    return Schedule(ticker, upcoming, last, accepted[0], printed.isoformat(), due.isoformat())
+    if accepted:
+        printed_day = dt.date.fromisoformat(accepted[0][:10]) + dt.timedelta(days=PRINT_LAG_DAYS)
+        due = printed_day - dt.timedelta(days=DUE_DAYS)
+        return Schedule(
+            ticker, upcoming, last, accepted[0], printed_day.isoformat(), due.isoformat()
+        )
+    # 3. Labelled Yahoo estimated earnings date fallback
+    est = _yahoo_earnings_date(store, ticker, last)
+    if est:
+        printed_day = dt.date.fromisoformat(est)
+        due = printed_day - dt.timedelta(days=DUE_DAYS)
+        return Schedule(
+            ticker, upcoming, last, "yahoo_estimated", printed_day.isoformat(), due.isoformat()
+        )
+    return None
 
 
 def _section(body: str, title: str) -> str:
@@ -229,12 +266,11 @@ def call_tone(
 
 
 def printed(store: KernelStore, plan: Schedule) -> bool:
-    """The coming quarter's SEC earnings filing is in. The expected date is only an estimate
-    (VEEV printed 2025-11-20 but 2026-12-03), so a passed date alone is not a print."""
+    """The coming quarter's earnings filing or IR press release is in."""
     issuer_id = store.issuer_id(plan.ticker)
     return issuer_id is not None and any(
         str(doc["period_end"])[:10] == plan.period_end
-        for doc in store.documents(issuer_id=issuer_id, kinds=["sec_earnings_filing"])
+        for doc in store.documents(issuer_id=issuer_id, kinds=list(RELEASE_KINDS))
     )
 
 

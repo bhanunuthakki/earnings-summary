@@ -40,7 +40,20 @@ def overlap(store: KernelStore, etf: str) -> dict[str, Any]:
         total += weight
         country = str(detail.get("country") or "unknown")
         countries[country] = countries.get(country, 0.0) + weight
-        held = issuers.kernel_ticker(str(detail.get("constituent_ticker") or ""))
+        raw_ticker = str(detail.get("constituent_ticker") or "").strip().upper()
+        held = issuers.kernel_ticker(raw_ticker)
+        # M-65: prevent bare foreign tickers (e.g. UK PRU) from colliding with unrelated US holdings.
+        is_foreign_country = country.lower() not in {"", "unknown", "united states", "us", "usa"}
+        if (
+            held in book
+            and is_foreign_country
+            and "." not in raw_ticker
+            and raw_ticker == held
+            and issuers.exchange(held) in {"NYSE", "NASDAQ"}
+            and issuers.currency(held) == "USD"
+            and issuers.adr_ratio(held) is None
+        ):
+            continue
         if held in book:
             shared.append(
                 {

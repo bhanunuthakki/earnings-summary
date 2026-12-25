@@ -8,23 +8,24 @@ from functools import cache
 from importlib import resources
 from typing import Any, cast
 
-OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")  # root, expiry, call or put, strike
+# root (optionally dotted like BRK.B or adjusted numeric suffix like NVO1), expiry, call/put, strike
+OCC_RE = re.compile(r"^[A-Z]{1,6}(?:\.[A-Z])?\d?\d{6}[CP]\d{8}$")
 
 
 @cache
-def _all() -> dict[str, dict[str, str]]:
+def _all() -> dict[str, dict[str, Any]]:
     text = resources.files("kernel").joinpath("issuers.json").read_text("utf-8")
     loaded = cast(dict[str, Any], json.loads(text))
-    return {key: cast(dict[str, str], value) for key, value in loaded.items() if key != "_doc"}
+    return {key: cast(dict[str, Any], value) for key, value in loaded.items() if key != "_doc"}
 
 
-def profile(ticker: str) -> dict[str, str]:
+def profile(ticker: str) -> dict[str, Any]:
     return _all().get(ticker.upper(), {})
 
 
 def currency(ticker: str) -> str:
     """The reporting currency for a table that states none."""
-    return profile(ticker).get("currency", "USD")
+    return str(profile(ticker).get("currency", "USD"))
 
 
 def exchange(ticker: str) -> str | None:
@@ -33,10 +34,27 @@ def exchange(ticker: str) -> str | None:
     return value.strip().upper() if isinstance(value, str) and value.strip() else None
 
 
+def is_sec_filer(ticker: str) -> bool:
+    """Whether the issuer files with SEC EDGAR (False for OTC/HKEX non-SEC reporters)."""
+    return bool(profile(ticker).get("sec_filer", True))
+
+
+def calendar(ticker: str) -> dict[str, str]:
+    """Optional issuer-published print calendar: ``{period_end: expected_print_date}``."""
+    found = profile(ticker).get("calendar")
+    return (
+        {str(k): str(v) for k, v in cast(dict[object, object], found).items()}
+        if isinstance(found, dict)
+        else {}
+    )
+
+
 def results_exhibit(ticker: str, url: str) -> bool:
     """True when the exhibit filename is one the issuer uses for quarterly results."""
     pattern = profile(ticker).get("results_exhibit")
-    return bool(pattern) and re.search(pattern, url.rsplit("/", 1)[-1], re.IGNORECASE) is not None
+    return (
+        bool(pattern) and re.search(str(pattern), url.rsplit("/", 1)[-1], re.IGNORECASE) is not None
+    )
 
 
 def adr_ratio(ticker: str) -> float | None:
@@ -50,51 +68,66 @@ def adr_ratio(ticker: str) -> float | None:
 
 def segment_tables(ticker: str) -> list[dict[str, str]]:
     """6-K release tables that hold quarterly segment figures (``segments.table_rows``)."""
-    found: object = cast(dict[str, object], profile(ticker)).get("segment_tables")
+    found: object = profile(ticker).get("segment_tables")
     return cast(list[dict[str, str]], found) if isinstance(found, list) else []
 
 
 def results_pages(ticker: str) -> list[dict[str, str]]:
     """An issuer outside SEC: per fiscal quarter, its results page and the link to keep
     (``acquire.ir_releases``)."""
-    found: object = cast(dict[str, object], profile(ticker)).get("results_pages")
+    found: object = profile(ticker).get("results_pages")
     return cast(list[dict[str, str]], found) if isinstance(found, list) else []
 
 
-def cadence(ticker: str) -> str:
+def cadence(ticker: str, metric: str | None = None) -> str:
     """How often the issuer reports: ``quarterly``, or ``semiannual`` for an interim and a
-    final report a year (HKEX), which has no first or third quarter to miss."""
-    return profile(ticker).get("cadence", "quarterly")
+    final report a year (HKEX, or LVMH profit lines while revenue is quarterly)."""
+    held = profile(ticker)
+    if metric is not None:
+        overrides = held.get("metric_cadence")
+        if isinstance(overrides, dict) and metric in overrides:
+            return str(cast(dict[object, object], overrides)[metric])
+    return str(held.get("cadence", "quarterly"))
 
 
-def period_months(ticker: str) -> int:
+def period_months(ticker: str, metric: str | None = None) -> int:
     """The months between two reports of the issuer."""
-    return 6 if cadence(ticker) == "semiannual" else 3
+    return 6 if cadence(ticker, metric) == "semiannual" else 3
 
 
-def single_period(ticker: str, period_type: str | None) -> bool:
+def single_period(ticker: str, period_type: str | None, metric: str | None = None) -> bool:
     """True for a figure of one reporting period: a quarter, or a half (``6M``, ``H2``) of a
-    semi-annual reporter, whose balance-sheet dates keep their quarter names."""
-    halves = {"6M", "H2"} if cadence(ticker) == "semiannual" else set[str]()
+    semi-annual reporter (or a semi-annual metric of a mixed reporter)."""
+    halves = {"6M", "H2"} if cadence(ticker, metric) == "semiannual" else set[str]()
     return (period_type or "").startswith("Q") or period_type in halves
 
 
 def thesis_file(ticker: str) -> str:
-    return profile(ticker).get("thesis_file", ticker.upper())
+    return str(profile(ticker).get("thesis_file", ticker.upper()))
+
+
+def _raw_aliases(entry: dict[str, Any]) -> list[str]:
+    out: list[str] = []
+    if isinstance(entry.get("thesis_file"), str):
+        out.append(entry["thesis_file"].upper())
+    raw = entry.get("aliases")
+    if isinstance(raw, list):
+        out.extend(str(a).strip().upper() for a in cast(list[object], raw) if str(a).strip())
+    return out
 
 
 def kernel_ticker(legacy_ticker: str) -> str:
-    """The kernel's ticker for a legacy one (legacy kept GOOGL as GOOG)."""
+    """The kernel's ticker for any known share class or foreign-exchange alias."""
     name = legacy_ticker.strip().upper()
     if name in _all():
         return name
-    return next((key for key, value in _all().items() if value.get("thesis_file") == name), name)
+    return next((key for key, value in _all().items() if name in _raw_aliases(value)), name)
 
 
 def ticker_aliases(ticker: str) -> tuple[str, ...]:
-    """The kernel's ticker, then the issuer's other share classes (``GOOGL``, ``GOOG``)."""
+    """The kernel's ticker, then all known share-class and exchange aliases."""
     name = kernel_ticker(ticker)
-    return tuple(dict.fromkeys((name, profile(name).get("thesis_file", name))))
+    return tuple(dict.fromkeys((name, *_raw_aliases(profile(name)))))
 
 
 def is_option_symbol(ticker: str) -> bool:
