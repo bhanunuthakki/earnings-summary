@@ -1346,6 +1346,42 @@ def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted
             geography.parse(content), issuer_id=issuer_id, document_id=document_id
         )
         added += store.insert_rows("facts", areas)
+    if not store.document_has_content(document_id, segments.TOTALS_EXTRACTOR):
+        # M-59: fill undimensioned company totals only when missing from SEC companyfacts.
+        totals = segments.company_total_rows(
+            content,
+            issuer_id=issuer_id,
+            document_id=document_id,
+            fye_month=store.fiscal_year_end_month(issuer_id),
+            captured_at=str(doc["fetched_at"]),
+            accession=doc["accession"],
+        )
+        if totals:
+            metric_keys = sorted({str(r["metric_key"]) for r in totals})
+            present = {
+                (str(r["metric_key"]), str(r["period_end"])[:10], str(r["period_type"] or ""))
+                for r in store.admitted_facts(issuer_id, metric_keys)
+                if str(r["dims_json"] or "{}") == "{}"
+            }
+            missing = [
+                r
+                for r in totals
+                if (str(r["metric_key"]), str(r["period_end"])[:10], str(r["period_type"] or ""))
+                not in present
+            ]
+            if missing:
+                store.ensure_metrics(
+                    [
+                        {
+                            "key": key,
+                            "family": "financial",
+                            "label": key[4:],
+                            "origin": "xbrl_ladder",
+                        }
+                        for key in sorted({str(r["metric_key"]) for r in missing})
+                    ]
+                )
+                added += store.insert_rows("facts", missing)
     derived = segments.derive(store, issuer_id)
     segments.record_breaks(store, issuer_id)
     kept = store.document_has_content(document_id, segments.EXTRACTOR)

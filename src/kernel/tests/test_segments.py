@@ -862,3 +862,72 @@ def test_basis_break_proposal_one_off_segment_and_accounting_metadata(tmp_path: 
     ).fetchone()
     assert (meta["accounting_standard"], meta["filing_regime"]) == ("US-GAAP", "10-K/10-Q")
     store.close()
+
+
+def test_xbrl_instance_company_totals_fallback_fills_only_missing_companyfacts(
+    tmp_path: Path,
+) -> None:
+    """M-59: undimensioned XBRL instance totals fill periods missing from SEC companyfacts
+    (e.g. FY 2025 for TSM/NU) without overwriting existing companyfacts rows."""
+    from kernel import acquire, extract
+
+    xbrl = (
+        b'<xbrli:xbrl xmlns:xbrli="http://www.xbrl.org/2003/instance"'
+        b' xmlns:ifrs-full="http://xbrl.ifrs.org/taxonomy/2023-03-23/ifrs-full">'
+        b'<xbrli:context id="c24"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier>'
+        b"</xbrli:entity><xbrli:period><xbrli:startDate>2024-01-01</xbrli:startDate>"
+        b"<xbrli:endDate>2024-12-31</xbrli:endDate></xbrli:period></xbrli:context>"
+        b'<xbrli:context id="c25"><xbrli:entity><xbrli:identifier scheme="x">1</xbrli:identifier>'
+        b"</xbrli:entity><xbrli:period><xbrli:startDate>2025-01-01</xbrli:startDate>"
+        b"<xbrli:endDate>2025-12-31</xbrli:endDate></xbrli:period></xbrli:context>"
+        b'<xbrli:unit id="u"><xbrli:measure>iso4217:USD</xbrli:measure></xbrli:unit>'
+        b'<ifrs-full:Revenue contextRef="c24" unitRef="u">1000000000</ifrs-full:Revenue>'
+        b'<ifrs-full:Revenue contextRef="c25" unitRef="u">1250000000</ifrs-full:Revenue>'
+        b"</xbrli:xbrl>"
+    )
+    store = KernelStore.create(tmp_path / "m59.db")
+    store.begin()
+    iid = store.ensure_issuer("NU")
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    # FY 2024 already exists from companyfacts; FY 2025 is missing.
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "fin:revenue",
+            "period_end": "2024-12-31",
+            "period_type": "FY",
+            "dims_json": "{}",
+            "value": 999_000_000.0,
+            "unit": "USD",
+            "currency": "USD",
+            "basis": "IFRS",
+            "kind": "reported",
+            "extractor": extract.COMPANYFACTS_EXTRACTOR,
+            "status": "admitted",
+            "captured_at": "2025-03-01",
+        },
+    )
+    store.commit()
+    stored = acquire.store_bytes(
+        store,
+        ticker="NU",
+        source="sec_edgar",
+        kind="sec_xbrl_instance",
+        url="https://sec.gov/nu2025.xml",
+        content=xbrl,
+        period_end="2025-12-31",
+        filed_at="2026-03-01",
+    )
+    assert stored.document_id is not None
+    extract.document(store, stored.document_id)
+    rows = store.conn.execute(
+        "SELECT period_end, value, extractor FROM facts "
+        "WHERE issuer_id = ? AND metric_key = 'fin:revenue' ORDER BY period_end",
+        (iid,),
+    ).fetchall()
+    assert [(r["period_end"], r["value"], r["extractor"]) for r in rows] == [
+        ("2024-12-31", 999_000_000.0, extract.COMPANYFACTS_EXTRACTOR),
+        ("2025-12-31", 1_250_000_000.0, segments.TOTALS_EXTRACTOR),
+    ]
+    store.close()

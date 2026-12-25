@@ -963,3 +963,109 @@ def test_the_assumption_pass_states_a_metric_with_no_figure(store: KernelStore) 
     store.commit()
     _, seen = _propose(store, assumption_answer(""))
     assert "fin:capital_expenditure: no reported figure on file" in seen[0]
+
+
+def test_finance_leases_added_to_debt_only_when_not_bundled_and_ifrs_capex_ladders_extract(
+    store: KernelStore,
+) -> None:
+    """M-56, M-57, M-58: finance leases add to total_debt_m when debt tag excludes leases,
+    never double-count LongTermDebtAndCapitalLeaseObligations, and new capex/IFRS rungs extract."""
+    from kernel import extract
+
+    # M-56 & M-57: extract.companyfacts_rows extracts new US-GAAP capex & IFRS investment/debt rungs
+    cf_payload = {
+        "facts": {
+            "us-gaap": {
+                "PaymentsToDevelopSoftware": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2025-01-01",
+                                "end": "2025-12-31",
+                                "val": 420e6,
+                                "form": "10-K",
+                                "filed": "2026-02-20",
+                                "accn": "0001-26-000001",
+                            }
+                        ]
+                    }
+                }
+            },
+            "ifrs-full": {
+                "OtherCurrentFinancialAssets": {
+                    "units": {
+                        "EUR": [
+                            {
+                                "end": "2025-12-31",
+                                "val": 800e6,
+                                "form": "20-F",
+                                "filed": "2026-03-01",
+                                "accn": "0001-26-000002",
+                            }
+                        ]
+                    }
+                },
+                "ShorttermBorrowings": {
+                    "units": {
+                        "EUR": [
+                            {
+                                "end": "2025-12-31",
+                                "val": 300e6,
+                                "form": "20-F",
+                                "filed": "2026-03-01",
+                                "accn": "0001-26-000002",
+                            }
+                        ]
+                    }
+                },
+            },
+        }
+    }
+    rows = extract.companyfacts_rows(
+        cf_payload, issuer_id=1, document_id=1, captured_at="2026-03-02", stated_fye_month=12
+    )
+    by_metric = {r["metric_key"]: r["value"] for r in rows}
+    assert by_metric["fin:capital_expenditure"] == pytest.approx(-420e6)
+    assert by_metric["fin:short_term_investments"] == pytest.approx(800e6)
+    assert by_metric["fin:short_term_debt"] == pytest.approx(300e6)
+
+    # M-58 case 1: LongTermDebtNoncurrent (no leases bundled) + FinanceLeaseLiability -> summed
+    seedable(store, "ACME", 1, 2_400e6)
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:finance_lease_liability", "family": "financial", "label": "fin lease"},
+        ]
+    )
+    old_debt = store.conn.execute(
+        "SELECT id FROM facts WHERE issuer_id = 1 AND metric_key = 'fin:long_term_debt' "
+        "AND status = 'admitted'"
+    ).fetchone()
+    assert old_debt is not None
+    store.supersede_fact(int(old_debt["id"]), "test_replace")
+    lt_id = store.insert_one(
+        "facts",
+        _reported("fin:long_term_debt", "Q4", "2025-12-31", 3_000e6)
+        | {"raw_label": "us-gaap:LongTermDebtNoncurrent", "supersedes_id": int(old_debt["id"])},
+    )
+    store.insert_one(
+        "facts",
+        _reported("fin:finance_lease_liability", "Q4", "2025-12-31", 1_500e6)
+        | {"raw_label": "us-gaap:FinanceLeaseLiability"},
+    )
+    store.commit()
+    inputs, _ = dcf.seed(store, "ACME", on="2026-12-01")
+    # seedable debt is 3,000m + 1,500m finance leases = 4,500m
+    assert inputs["total_debt_m"] == pytest.approx(4_500.0)
+
+    # M-58 case 2: LongTermDebtAndCapitalLeaseObligations already bundles leases -> no double-count
+    store.begin()
+    store.supersede_fact(lt_id, "test_replace_bundled")
+    store.insert_one(
+        "facts",
+        _reported("fin:long_term_debt", "Q4", "2025-12-31", 3_000e6)
+        | {"raw_label": "us-gaap:LongTermDebtAndCapitalLeaseObligations", "supersedes_id": lt_id},
+    )
+    store.commit()
+    inputs_bundled, _ = dcf.seed(store, "ACME", on="2026-12-01")
+    assert inputs_bundled["total_debt_m"] == pytest.approx(3_000.0)

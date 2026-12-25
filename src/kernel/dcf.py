@@ -1046,9 +1046,19 @@ _CASH_TOTAL = "fin:cash_and_short_term_investments"
 _DEBT_TOTAL, _LONG_DEBT = "fin:total_debt", "fin:long_term_debt"
 _SHORT_DEBT = "fin:short_term_debt"  # includes the current part of long-term debt
 _CURRENT_LONG_DEBT = "fin:long_term_debt_current_excluding_leases"
+_FIN_LEASE = "fin:finance_lease_liability"
+_FIN_LEASE_CUR = "fin:finance_lease_liability_current"
+_FIN_LEASE_NC = "fin:finance_lease_liability_non_current"
+_LEASE_BUNDLED_TAGS = frozenset(
+    {
+        "us-gaap:LongTermDebtAndCapitalLeaseObligations",
+        "us-gaap:DebtAndCapitalLeaseObligations",
+    }
+)
 _BALANCE = (
     *(_CASH, _SHORT_INVESTMENTS, _CASH_TOTAL),
     *(_DEBT_TOTAL, _LONG_DEBT, _SHORT_DEBT, _CURRENT_LONG_DEBT),
+    *(_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC),
 )
 _MAIN_DEBT = (_DEBT_TOTAL, _LONG_DEBT)
 _SIDES = {"cash_m": f"{_CASH} or {_CASH_TOTAL}", "total_debt_m": " or ".join(_MAIN_DEBT)}
@@ -1249,7 +1259,19 @@ def _bridge(
         store.resolution_rows([long[0][1].fact_id])[0]["raw_label"] == "us-gaap:LongTermDebt"
     ):  # the one long-term tag that already includes the current part
         debt = long + (short and short + held(_CURRENT_LONG_DEBT, -1))
-    return {"cash_m": cash, "total_debt_m": held(_DEBT_TOTAL) or debt}
+    total_debt = held(_DEBT_TOTAL) or debt
+    # M-58: include finance-lease liabilities when the selected debt tag does not already bundle them.
+    leases = held(_FIN_LEASE) or (held(_FIN_LEASE_CUR) + held(_FIN_LEASE_NC))
+    if leases and total_debt:
+        labels = {
+            str(r["raw_label"] or "")
+            for r in store.resolution_rows([f.fact_id for _, f in total_debt])
+        }
+        if not (labels & _LEASE_BUNDLED_TAGS):
+            total_debt = total_debt + leases
+    elif leases and not total_debt:
+        total_debt = leases
+    return {"cash_m": cash, "total_debt_m": total_debt}
 
 
 def _check_age(ticker: str, what: str, end: str, on: str) -> None:

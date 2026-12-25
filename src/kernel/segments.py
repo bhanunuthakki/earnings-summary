@@ -47,6 +47,7 @@ from kernel.store import KernelStore
 from kernel.tables import Table
 
 EXTRACTOR, VERSION = "kernel.segments", "1"
+TOTALS_EXTRACTOR = "kernel.segments.xbrl_instance_totals"
 TABLE_EXTRACTOR = "kernel.segments.release_table"
 DERIVE_FORMULA, BREAK_FORMULA = "segment_quarter_from_ytd@1", "segment_break@1"
 REVENUE, OPERATING, BREAK = "segment:revenue", "segment:operating_income", "segment:break"
@@ -191,9 +192,24 @@ def instance(content: bytes, concepts: frozenset[str] | None = None) -> list[Poi
         contexts[str(ctx.get("id"))] = (start.strip() if start else None, end.strip(), members)
     units: dict[str, str] = {}
     for unit in root.iter(f"{_XBRLI}unit"):
+        div = unit.find(f"{_XBRLI}divide")
+        if div is not None:
+            num = [
+                (m.text or "").strip()
+                for m in div.findall(f"{_XBRLI}unitNumerator/{_XBRLI}measure")
+            ]
+            den = [
+                (m.text or "").strip()
+                for m in div.findall(f"{_XBRLI}unitDenominator/{_XBRLI}measure")
+            ]
+            if len(num) == 1 and len(den) == 1:
+                units[str(unit.get("id"))] = (
+                    f"{num[0].removeprefix('iso4217:')}/{den[0].removeprefix('xbrli:')}"
+                )
+            continue
         measures = [(m.text or "").strip() for m in unit.iter(f"{_XBRLI}measure")]
         if len(measures) == 1:
-            units[str(unit.get("id"))] = measures[0].removeprefix("iso4217:")
+            units[str(unit.get("id"))] = measures[0].removeprefix("iso4217:").removeprefix("xbrli:")
     out: list[Point] = []
     for node in root:
         ref = node.get("contextRef")
@@ -1041,3 +1057,92 @@ def format_break_warning(breaks: Sequence[dict[str, Any]]) -> str:
             part += f" {cite}"
         parts.append(part)
     return "; ".join(parts)
+
+
+def company_total_rows(
+    content: bytes,
+    *,
+    issuer_id: int,
+    document_id: int,
+    fye_month: int,
+    captured_at: str,
+    accession: str | None = None,
+) -> list[dict[str, Any]]:
+    """M-59: undimensioned entity-total facts from one XBRL instance XML mapped through
+    ``xbrl_ladders.json``, used as a fallback only for periods/metrics missing from SEC
+    ``companyfacts``."""
+    from kernel import extract
+
+    ladders = extract.ladders()
+    wanted = frozenset(tag for lad in ladders for _, tag in lad["rungs"])
+    plain = [p for p in instance(content, wanted) if not p.members]
+    if not plain:
+        return []
+    by_concept: dict[str, list[Point]] = {}
+    for pt in plain:
+        by_concept.setdefault(pt.concept, []).append(pt)
+    rows: list[dict[str, Any]] = []
+    for lad in ladders:
+        metric = f"fin:{lad['line_item']}"
+        kind_unit = lad["kind"]
+        sign = float(lad["sign"])
+        magnitude = bool(lad.get("magnitude"))
+        claimed: set[tuple[str, str]] = set()
+        for taxonomy, tag in lad["rungs"]:
+            pts = by_concept.get(f"{taxonomy}:{tag}")
+            if not pts:
+                continue
+            basis = {"us-gaap": "GAAP", "ifrs-full": "IFRS"}.get(taxonomy)
+            for pt in pts:
+                unit = pt.unit or ""
+                if kind_unit == "shares" and unit != "shares":
+                    continue
+                if kind_unit == "per_share" and not unit.endswith("/shares"):
+                    continue
+                if kind_unit == "monetary" and not re.fullmatch(r"[A-Z]{3}", unit):
+                    continue
+                if pt.start is not None:
+                    months = _months(pt.start, pt.end)
+                    ptype = release.period_type(months, pt.end, fye_month) if months else None
+                else:
+                    ptype = release.period_type(3, pt.end, fye_month)
+                if ptype is None:
+                    continue
+                key = (pt.end, ptype)
+                if key in claimed:
+                    continue
+                claimed.add(key)
+                value = abs(pt.value) * sign if magnitude else pt.value * sign
+                currency = unit.split("/")[0] if unit != "shares" else None
+                rows.append(
+                    {
+                        "issuer_id": issuer_id,
+                        "metric_key": metric,
+                        "period_start": pt.start,
+                        "period_end": pt.end,
+                        "period_type": ptype,
+                        "dims_json": "{}",
+                        "value": value,
+                        "unit": unit,
+                        "currency": currency,
+                        "basis": basis,
+                        "scope": "consolidated",
+                        "raw_label": pt.concept,
+                        "raw_value_text": pt.raw,
+                        "kind": "reported",
+                        "document_id": document_id,
+                        "locator_json": json.dumps(
+                            {
+                                "context": pt.context,
+                                **({"id": pt.fact} if pt.fact else {}),
+                                **({"accn": accession} if accession else {}),
+                            },
+                            sort_keys=True,
+                        ),
+                        "extractor": TOTALS_EXTRACTOR,
+                        "extractor_version": VERSION,
+                        "captured_at": captured_at,
+                        "status": "admitted",
+                    }
+                )
+    return rows
