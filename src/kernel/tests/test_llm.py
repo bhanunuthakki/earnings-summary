@@ -42,7 +42,7 @@ def test_success_parses_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake(monkeypatch, seen, out=json.dumps(envelope))
     done = llm.complete(PRIVATE_PROMPT)
     assert (done.text, done.input_tokens, done.output_tokens, done.cost_usd) == ("hello", 7, 3, 0.5)
-    assert (done.model, done.transport) == ("claude-sonnet-5-5", "subscription_cli")
+    assert (done.model, done.transport) == ("claude-opus-5-6", "subscription_cli")
     assert seen["input"] == PRIVATE_PROMPT and "-p" in seen["argv"]
 
 

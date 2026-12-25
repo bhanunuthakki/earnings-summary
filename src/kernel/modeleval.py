@@ -43,7 +43,7 @@ SWITCH, KEEP, HOLD = "SWITCH_DOWN", "KEEP_INCUMBENT", "HOLD"
 NEUTRAL = {"no_cases", "candidate_errored", "judge_degraded", "insufficient_data"}
 MIN_N, PARITY, AGREEMENT, ERROR_RATE = 4, 0.8, 0.6, 0.5
 STREAK, WILSON_LB = 3, 0.70
-JUDGE_MODEL = "claude-opus-5-5"
+JUDGE_MODEL = "claude-opus-5-6"
 TASK_CHARS = 30_000  # the judge sees the head of the task prompt
 Complete = Callable[[str, str, str], llm.Completion]  # (prompt, model, ticker); raises LLMError
 
