@@ -23,6 +23,9 @@ Engines (legacy name):
 - ``bank_excess_return`` (``bank_excess_return_v1``): residual income on book equity.
 - ``onon_economic_fcff`` (``onon_economic_fcff_v1``): ON's five-year economic FCFF
   (``dcf_onon``), with its own bear/base/bull cases, Gordon grid and stresses.
+- ``driver:<archetype>`` (``dcf_drivers``): a forecast from business drivers with its own
+  bear/base/bull cases, the terminal policy of the company's class and its checks
+  (``dcf_terminal``). ``driver:acv`` is a company that sells yearly contracts.
 - ``legacy_value``: a legacy run's stored values carried over when its inputs cannot be
   rebuilt to the cent (the K8 import recorded why); edits start a new FCFF run.
 """
@@ -42,7 +45,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
-from kernel import dcf_montecarlo, dcf_onon, issuers, market
+from kernel import dcf_drivers, dcf_montecarlo, dcf_onon, issuers, market
 from kernel.dcf_cells import (
     X,
     both,
@@ -58,6 +61,16 @@ from kernel.dcf_cells import (
     sym,
     vmax,
     vmin,
+)
+from kernel.dcf_terminal import (
+    FADE_YEARS,
+    LONG_RUN_G,
+    RONIC,
+    fade_check,
+    fade_range,
+    growth_check,
+    implied_growth,
+    terminal_policy,
 )
 from kernel.store import KernelStore
 
@@ -665,6 +678,24 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             (-0.10, 0.05),
         ),
     ),
+    "driver:acv": (
+        Lever(
+            "core_expansion_shift",
+            "Implied shift in the base core expansion path",
+            "pct",
+            lambda i: 0.0,
+            dcf_drivers.growth_lever,
+            (-0.10, 0.10),
+        ),
+        Lever(
+            "exit_multiple",
+            "Implied exit multiple",
+            "turns",
+            lambda i: num(i["base:exit_multiple"]),
+            _set("base:exit_multiple"),
+            (0.5, 75.0),
+        ),
+    ),
 }
 TERMINAL_G = Lever(
     "terminal_growth_g",
@@ -681,6 +712,16 @@ def onon(i: Mapping[str, Any]) -> dict[str, Any]:
         return dcf_onon.onon(i)
     except ValueError as error:
         raise DcfError(str(error)) from error
+
+
+def driver(engine: str) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    def valued(i: Mapping[str, Any]) -> dict[str, Any]:
+        try:
+            return dcf_drivers.ENGINES[engine](i)
+        except ValueError as error:
+            raise DcfError(str(error)) from error
+
+    return valued
 
 
 def legacy_value(i: Mapping[str, Any]) -> dict[str, Any]:
@@ -701,12 +742,14 @@ ENGINES: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {
     "fintech_sotp": fintech_sotp,
     "onon_economic_fcff": onon,
     "legacy_value": legacy_value,
+    **{name: driver(name) for name in dcf_drivers.ENGINES},
 }
 
 
 def _value(engine: str, i: Mapping[str, Any]) -> Any:
     try:
-        got = ENGINES[engine](i)["value_per_share"]
+        drivers = engine in dcf_drivers.ENGINES  # its value alone: the checks cost more
+        got = dcf_drivers.value(engine, i) if drivers else ENGINES[engine](i)["value_per_share"]
         if isinstance(got, X):
             return got
         got = float(got)
@@ -833,7 +876,9 @@ def residuals(
 
 def grid(engine: str, i: Inputs) -> dict[str, Any] | None:
     """Value per share over discount rate +/-1.5% and terminal multiple +/-3 (FCFF only,
-    as legacy drew it; other engines show their scenario range)."""
+    as legacy drew it; a driver model has its own, other engines show their scenario range)."""
+    if engine in dcf_drivers.ENGINES:
+        return dcf_drivers.grid(engine, i)
     if engine != "fcff":
         return None
     wacc = fcff_wacc(i)
@@ -955,6 +1000,9 @@ def run(
         with section("Grid", labelled=False):
             sensitivity = grid(engine, i)
     fcff_run = engine == "fcff" and not sym(*i.values())
+    ranked: dict[str, Any] = {}
+    if engine in dcf_drivers.ENGINES and full and not sym(*i.values()):
+        ranked["sensitivity"] = dcf_drivers.ranking(engine, i)
     return {
         "engine": engine,
         "inputs": i,
@@ -964,10 +1012,59 @@ def run(
         "levers": levers,
         "grid": sensitivity,
         "monte_carlo": monte_carlo(i, market) if fcff_run and full else None,
+        **ranked,
     }
 
 
 # --- storage ---------------------------------------------------------------------------------
+
+
+def terminal_checks(detail: Mapping[str, Any]) -> dict[str, Any] | None:
+    """What a stored run's exit multiple assumes, from its own figures: nothing is revalued and
+    the run is not changed. A driver run holds its checks. An FCFF run states no return on new
+    capital, long-run growth or fade, so the ``dcf_terminal`` defaults stand in and are named in
+    ``assumed``. None for a run without an exit value (a perpetuity, another engine)."""
+    engine, i = str(detail.get("engine")), cast(Inputs, detail.get("inputs") or {})
+    out = cast(dict[str, Any], detail.get("outputs") or {})
+    policy = terminal_policy(i.get("company_class"))
+    keys = ("implied_g", "fade_low", "fade_high", "implied_g_check", "fade_check")
+    if engine in dcf_drivers.ENGINES:
+        held = {k: cast(dict[str, Any], out.get(k) or {}).get("base") for k in keys}
+        multiple = i.get("base:exit_multiple")
+        return held | {"exit_multiple": multiple, "policy": policy.primary, "assumed": {}}
+    rows = cast(list[dict[str, Any]], out.get("rows") or [])
+    exit_run = i.get("terminal_method") != "Perpetuity" and i.get("terminal_basis") == BASES[0]
+    if engine != "fcff" or not exit_run or len(rows) < 2:
+        return None
+    f, wacc = _nums(i), float(out["wacc"])
+    sbc = _sbc_rates(i)
+
+    def profit(row: Mapping[str, Any], year: int) -> float:
+        rate = sbc[0] + (sbc[1] - sbc[0]) * (year - 1) / (YEARS - 1)
+        return float(row["ebit"]) - rate * float(row["revenue"])  # after stock compensation
+
+    (prior, last), n = rows[-2:], len(rows)
+    ebit, before = profit(last, n), profit(prior, n - 1)
+    metric, nopat = ebit + float(last["da"]), ebit * (1 - f["tax_rate"])
+    given = {"ronic": RONIC, "long_run_g": LONG_RUN_G, "fade_years": FADE_YEARS}
+    assumed = {k: v for k, v in given.items() if k not in f}
+    ronic, long_run_g, years = (f.get(k, v) for k, v in given.items())
+    implied = implied_growth(metric * f["exit_multiple"], nopat, wacc, ronic, mid_year=False)
+    growth = float(last["revenue"]) / float(prior["revenue"]) - 1
+    profit_growth = ebit / before - 1 if before > 0 else growth
+    low, high = fade_range(
+        nopat, growth, profit_growth, long_run_g, years, wacc, ronic, metric, mid_year=False
+    )
+    return {
+        "implied_g": implied,
+        "fade_low": low,
+        "fade_high": high,
+        "implied_g_check": growth_check(implied, f["risk_free_rate"]),
+        "fade_check": fade_check(f["exit_multiple"], low, high),
+        "exit_multiple": f["exit_multiple"],
+        "policy": policy.primary,
+        "assumed": assumed,
+    }
 
 
 def save(
@@ -988,6 +1085,13 @@ def save(
     if rules is None:
         base = latest(store, ticker)
         rules = max(RULES) if base is None else _rules(json.loads(base["detail_json"] or "{}"))
+    try:
+        terminal_policy(inputs.get("company_class"))
+        spec = dcf_drivers.load_spec(ticker) if engine in dcf_drivers.ENGINES else None
+        if spec is not None:
+            dcf_drivers.spec_check(spec, engine, inputs)
+    except ValueError as error:
+        raise DcfError(str(error)) from error
     result, source = run(engine, inputs), dict(source)
     if (currency := _quote_currency(store, source, price_cite)) != "USD":
         source["quote_currency"] = currency
@@ -1268,6 +1372,7 @@ SHARED_TAX = {
     "platform_fcfe": "tax",
     "meli_sotp": "tax",
     "fintech_sotp": None,
+    "driver:acv": None,  # its tax path is the company's; only the two CAPM rates are shared
 }
 
 
@@ -1998,9 +2103,9 @@ def _checks(
             out["amortization_check"] = amortized
         if paper := debt_check(store, ticker, inputs, on):
             out["debt_check"] = paper
-    if engine == "onon_economic_fcff":
-        out["lease_basis"] = "in_opex"  # it charges rent
-    if engine in {"fcff", "onon_economic_fcff"} and (
+    if engine == "onon_economic_fcff" or engine in dcf_drivers.ENGINES:
+        out["lease_basis"] = "in_opex"  # it charges rent, or GAAP lease cost in its cost ratios
+    if engine in {"fcff", "onon_economic_fcff", *dcf_drivers.ENGINES} and (
         twice := lease_check(store, ticker, engine, inputs, on)
     ):
         out["lease_check"] = twice
@@ -2351,6 +2456,8 @@ NOT_REFRESHED = {
     "book and net cash come from an owner-reviewed period (set them with kernel dcf edit)",
     "onon_economic_fcff": "the reported drivers and the CHF rate come from an owner-reviewed "
     "period (legacy input recipe); a new period needs a new review: set them with kernel dcf edit",
+    "driver:acv": "the opening contract value, balances and year-to-date figures come from a "
+    "reviewed quarter; a new quarter needs a new review: set them with kernel dcf edit",
     "bank_excess_return": "the credit book and earning assets have no reported line in the "
     "kernel facts (legacy read them from FMP), so they are kept from the last run; set them by "
     "hand: kernel dcf edit --set book=<millions> --set earning_assets=<millions>",

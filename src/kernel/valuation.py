@@ -599,6 +599,33 @@ def _add_peers(store: KernelStore, ticker: str, result: Valuation, as_of: dt.dat
         result.gaps.append("peer forward P/E: fewer than three peers have a stored multiple")
 
 
+_TERMINAL_ROWS = (
+    ("implied_g", "ratio", "terminal growth for ever that the DCF exit multiple implies"),
+    ("fade_low", "x", "lowest DCF exit multiple that a fade to long-run growth supports"),
+    ("fade_high", "x", "highest DCF exit multiple that a fade to long-run growth supports"),
+)
+
+
+def _add_terminal_checks(
+    store: KernelStore, ticker: str, result: Valuation, run: sqlite3.Row, detail: dict[str, Any]
+) -> None:
+    """What the run's exit multiple assumes (``dcf.terminal_checks``), as cited rows beside its
+    value. They read the stored run and change nothing in it."""
+    found = dcf.terminal_checks(detail)
+    if found is None:
+        return
+    for name, unit, formula in _TERMINAL_ROWS:
+        if found[name] is None:
+            continue
+        result.rows[f"dcf_{name}"] = _save(
+            store, ticker, f"dcf_{name}", result.as_of, float(found[name]), unit,
+            [_cite(run)], formula, assumed=found["assumed"],
+            check=found["implied_g_check" if name == "implied_g" else "fade_check"],
+        )  # fmt: skip
+    if found["implied_g"] is None or found["fade_low"] is None:
+        result.gaps.append("DCF terminal check: the run's terminal profit or rates give none")
+
+
 _LEVER_UNITS = {"pct": "ratio", "turns": "x"}
 
 
@@ -607,6 +634,7 @@ def _add_dcf_details(
 ) -> None:
     """Expose stored DCF bull/bear values and price-implied reverse-DCF levers as cited rows."""
     detail: dict[str, Any] = json.loads(run["detail_json"] or "{}")
+    _add_terminal_checks(store, ticker, result, run, detail)
     scenarios: dict[str, Any] = detail.get("scenarios") or {}
     for which in ("bull", "bear"):
         entry: dict[str, Any] = scenarios.get(which) or {}
@@ -640,6 +668,27 @@ def _add_dcf_details(
 
 def _pct(value: float) -> str:
     return f"{abs(value) * 100:.1f}%"
+
+
+def _terminal_lines(v: Valuation) -> list[str]:
+    """The checks of the DCF's exit multiple in words; the value itself stands."""
+    r, out = v.rows, list[str]()
+    if "dcf_implied_g" in r:
+        over = json.loads(r["dcf_implied_g"]["detail_json"])["check"] == "REVIEW"
+        out.append(
+            f"Its exit multiple needs growth for ever of {r['dcf_implied_g']['value'] * 100:.1f}% "
+            f"{v.cite('dcf_implied_g')}, {'above' if over else 'not above'} its risk-free rate"
+            f"{', so review it' if over else ''}."
+        )
+    if "dcf_fade_low" in r and "dcf_fade_high" in r:
+        out_of = json.loads(r["dcf_fade_low"]["detail_json"])["check"] == "REVIEW"
+        out.append(
+            f"A fade to long-run growth supports {r['dcf_fade_low']['value']:.1f}x "
+            f"{v.cite('dcf_fade_low')} to {r['dcf_fade_high']['value']:.1f}x "
+            f"{v.cite('dcf_fade_high')}, and the exit multiple is "
+            f"{'outside' if out_of else 'inside'} that range."
+        )
+    return out
 
 
 def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | None = None) -> str:
@@ -717,6 +766,7 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
             f"{', before the latest print, so stale' if stale else ''}) values the share at "
             f"{run['value']:.2f} {v.cite('dcf')}{against}."
         )
+        out += _terminal_lines(v)
     if v.gaps:
         out.append("Not calculated: " + "; ".join(g.replace("_", " ") for g in v.gaps) + ".")
     return "\n".join(out[:1]) + "\n" + " ".join(out[1:])
