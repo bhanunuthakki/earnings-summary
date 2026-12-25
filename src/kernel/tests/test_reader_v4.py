@@ -1,0 +1,686 @@
+"""Option B v4 reader: report spine and side panel, Explorer, Library, Trust and Risk. Synthetic
+data only. The rules here are the owner's: no coloured left rule, no white folded card, no
+absent figure shown as zero, no stored token in the reading text."""
+
+from __future__ import annotations
+
+import datetime as dt
+import html
+import json
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import dcf, loop, reader, reader_style, reader_v4, risk, risk_view, segments
+from kernel.store import KernelStore
+from kernel.tests.conftest import serve_http
+from kernel.tests.dcf_synthetic import FCFF
+
+NOW = dt.datetime.now(dt.UTC)
+ENDS = ("2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30")
+BRIEF = """# Acme earns more from each seat
+
+## The case in brief
+
+Revenue was **$1.2 billion** [f:5][p:1] and the case holds [t:growth].
+
+## How it makes money
+
+Acme sells seats [p:1].
+
+### Revenue segments and billing
+
+- Alpha is the larger part [f:20].
+
+### Moat and switching-cost test
+
+Unverified hypothesis: customers stay.
+
+## What to watch
+
+| Metric | Now |
+|---|---|
+| Revenue | $1.2 billion [f:5] |
+"""
+
+
+def _stamp(days: float) -> str:
+    return (NOW - dt.timedelta(days=days)).isoformat(timespec="seconds")
+
+
+def _fact(
+    ident: int, issuer: int, key: str, end: str, value: float | None, **more: Any
+) -> dict[str, Any]:
+    quarter = {"03": "Q1", "06": "Q2", "09": "Q3", "12": "Q4"}[end[5:7]]
+    row: dict[str, Any] = {
+        "id": ident, "issuer_id": issuer, "metric_key": key, "period_end": end, "value": value,
+        "period_type": quarter, "unit": "USD", "currency": "USD", "kind": "reported",
+        "status": "admitted", "basis": "GAAP", "dims_json": None, "text_value": None,
+        "document_id": 1, "passage_id": 1,
+    }  # fmt: skip
+    return row | more
+
+
+def _run(job: str, status: str, days: float, **detail: Any) -> dict[str, Any]:
+    return {
+        "job": job, "started_at": _stamp(days), "status": status, "detail_json": json.dumps(detail),
+    }  # fmt: skip
+
+
+def seed(path: Path, root: Path) -> None:
+    """ACME held with everything on file, BETA evaluated with little, WCH only watched."""
+    root.mkdir(parents=True, exist_ok=True)
+    rule = {"rule_id": "growth", "kpi_name": "growth", "comparator": "lt", "threshold": 10.0,
+            "unit": "percent", "narrative": "Revenue growth stays above 10%"}  # fmt: skip
+    document = {"ticker": "ACME", "name": "Acme <Works>", "break_rules": [rule]}
+    (root / "ACME.json").write_text(json.dumps(document), encoding="utf-8")
+    store = KernelStore.create(path)
+    store.begin()
+    store.insert_rows(
+        "issuers",
+        [
+            {"id": 1, "ticker": "ACME", "list_type": "portfolio"},
+            {"id": 2, "ticker": "BETA", "list_type": None},
+            {"id": 3, "ticker": "WCH", "list_type": None},
+            {"id": 4, "ticker": "PEER", "list_type": "peer"},
+        ],
+    )
+    store.add_to_list("evaluation", "BETA", added_at="2026-11-01", note="Cheap on cash flow")
+    store.add_to_list("watchlist", "WCH", added_at="2026-11-01", note="Gross margin <ramp>")
+    store.insert_rows(
+        "documents",
+        [
+            {"id": 1, "issuer_id": 1, "kind": "sec_quarterly_report", "period_end": "2026-09-30"},
+            {"id": 2, "issuer_id": 1, "kind": "ir_transcript", "period_end": "2026-09-30"},
+            {"id": 3, "issuer_id": 4, "kind": "ir_transcript", "period_end": "2026-09-30"},
+            {"id": 4, "issuer_id": 1, "kind": "sec_insider_filing", "period_end": "2026-09-30"},
+        ],
+    )
+    spoken = "We expect gross margin <of> 61% next year, and the ramp continues."
+    store.insert_rows(
+        "passages",
+        [
+            {"id": 1, "document_id": 1, "kind": "page_text", "locator_json": '{"page": 2}',
+             "speaker": None, "text": "Revenue <b>rose</b>. Subscription gross margin was 60%."},
+            {"id": 2, "document_id": 2, "kind": "turn", "locator_json": "{}",
+             "speaker": "CFO", "text": spoken},
+            {"id": 3, "document_id": 3, "kind": "turn", "locator_json": "{}",
+             "speaker": "CEO", "text": "A peer's gross margin fell."},
+        ],
+    )  # fmt: skip
+    store.index_passages()
+    store.insert_rows(
+        "metrics",
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue", "issuer_id": None},
+            {"key": "calc:gross_margin", "family": "financial", "label": "gross_margin",
+             "issuer_id": None},
+            {"key": "kpi:ACME:seats", "family": "kpi", "label": "Paid seats", "issuer_id": 1},
+            {"key": segments.REVENUE, "family": "financial", "label": "segment revenue",
+             "issuer_id": None},
+            {"key": segments.BREAK, "family": "financial", "label": "segment break",
+             "issuer_id": None},
+        ],
+    )  # fmt: skip
+    changed = json.dumps({"kind": "rename", "before": ["Beta"], "after": ["Gamma"]})
+    alpha, axis = (
+        '{"segment": "Alpha"}',
+        json.dumps({"axis": "segment", "metric": segments.REVENUE}),
+    )
+    store.insert_rows(
+        "facts",
+        [
+            *(_fact(i, 1, "fin:revenue", e, (0.8 + i / 12.5) * 1e9) for i, e in enumerate(ENDS, 1)),
+            _fact(10, 1, "calc:gross_margin", ENDS[-1], 60.0, unit="percent", kind="derived"),
+            _fact(11, 1, "kpi:ACME:seats", ENDS[-1], 4.2e6, unit="count", currency=None),
+            _fact(20, 1, segments.REVENUE, ENDS[-1], 7e8, dims_json=alpha),
+            _fact(21, 1, segments.BREAK, ENDS[-1], None, text_value=changed,
+                  dims_json=axis, kind="derived"),
+            _fact(30, 1, "fin:revenue", "2026-12-31", 1.3e9, kind="management_claim"),
+        ],
+    )  # fmt: skip
+    store.insert_rows(
+        "artifacts",
+        [
+            {"id": n, "issuer_id": issuer, "kind": kind, "period_end": end, "body_md": body,
+             "citations_json": "{}", "input_sha256": str(n), "verification": "gate-v11",
+             "created_at": "2026-11-01T00:00:00+00:00"}
+            for n, issuer, kind, end, body in (
+                (1, 1, "research_memo", "2026-09-30", BRIEF),
+                (2, 1, "post_earnings_readout", "2026-06-30", "## Quarter\n\nOld.\n"),
+                (3, 1, "post_earnings_readout", "2026-09-30", "## Quarter\n\nNew.\n"),
+                (4, 1, "pre_earnings_brief", "2026-12-31", "## Quarter\n\nNext.\n"),
+                (5, None, "red_team", "2026-09-30", "No heading here.\n"),
+            )
+        ],
+    )  # fmt: skip
+    store.insert_rows(
+        "thesis_checks",
+        [
+            {"issuer_id": 1, "checked_at": "2026-11-01", "line_key": key, "status": status,
+             "period_end": "2026-09-30", "citations_json": '{"quarters": []}'}
+            for key, status in (("growth", "met"), ("case", "intact"))
+        ],
+    )  # fmt: skip
+    store.insert_rows(
+        "runs",
+        [
+            _run("earnings_loop", "failed", 0.2, readouts=[{"reason": "LLMError: quota"}]),
+            _run("earnings_loop", "partial", 0.4),
+            _run("earnings_loop", "ok", 0.6),
+            _run("deck_notes", "failed", 1, reason="quota"),
+            _run("readout", "refused", 1, ticker="BETA", period_end="2026-09-30",
+                 failures=[{"reason": "uncited_figure", "figure": "$1"}]),
+            _run("llm_call", "failed", 2),
+            _run("roster", "ok", 0.2),
+            _run("tone", "ok", 30),
+        ],
+    )  # fmt: skip
+    store.commit()
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
+    store.commit()
+    store.close()
+
+
+@pytest.fixture
+def db(tmp_path: Path) -> Path:
+    seed(tmp_path / "k.db", tmp_path / "holdings")
+    return tmp_path / "k.db"
+
+
+@pytest.fixture
+def base(db: Path, tmp_path: Path) -> Iterator[str]:
+    root = tmp_path / "holdings"
+    with serve_http(lambda port: reader.make_handler(db, root, "2026-09-30", port)) as url:
+        yield url
+
+
+@pytest.fixture
+def store(db: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.open(db)
+    yield kernel
+    kernel.close()
+
+
+def _get(url: str) -> str:
+    with urllib.request.urlopen(url) as response:
+        return response.read().decode(errors="replace")  # a workbook link is followed too
+
+
+def _content(page: str) -> str:
+    """The page between the topbar and the scripts, as the reader sees it."""
+    return page[page.index("<div class='view'") : page.index("<script data-k-select-runtime>")]
+
+
+def _words(markup: str) -> str:
+    return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
+
+
+def _css(page: str) -> str:
+    return "".join(re.findall(r"<style>(.*?)</style>", page, re.S))
+
+
+def _section(page: str, title: str) -> str:
+    """From one directory heading to the next."""
+    return page.split(f"<h2>{title}", 1)[1].split("<div class='sec-head'>", 1)[0]
+
+
+PAGES = ("/", "/p", "/risk", "/library", "/explorer", "/explorer?q=gross+margin", "/trust",
+         "/c/ACME", "/c/BETA", "/r/1", "/a", "/review", "/triage", "/s/f1", "/s/p1",
+         "/dcf/assumptions")  # fmt: skip
+
+
+# --- shell -----------------------------------------------------------------------------------
+
+
+def test_every_page_has_one_shell_a_closed_panel_and_a_theme_choice(base: str) -> None:
+    for path in PAGES:
+        page = _get(base + path)
+        rail = page[page.index("<aside class='rail'>") : page.index("<div class='main'>")]
+        assert re.findall(r"href='([^']*)'", rail) == [
+            "/", "/", "/risk", "/library", "/explorer", "/trust", "/p", "/a", "/review",
+        ]  # fmt: skip
+        assert page.count("id='side-panel'") == 1, path
+        assert re.search(r"<aside class='side-panel'[^>]* hidden></aside>", page), path
+        assert "class='k-btn k-btn-quiet k-btn-sm theme'" in page
+        assert "localStorage.getItem('counterread-theme')" in page
+        assert "localStorage.setItem('counterread-theme'" in page
+        assert "<option value='ACME'" in page and "<option value='WCH'" in page
+        assert "<option value='PEER'" not in page  # not on a list of the owner
+    current = {"/": "/", "/risk": "/risk", "/library": "/library", "/explorer": "/explorer",
+               "/trust": "/trust", "/p": "/p", "/review": "/review"}  # fmt: skip
+    for path, marked in current.items():
+        found = re.findall(r"href='([^']*)' aria-current='page'", _get(base + path))
+        assert found == [marked]
+
+
+def test_no_coloured_left_rule_and_no_white_folded_card(base: str) -> None:
+    neutral = re.compile(r"(0|1px solid var\(--(border|hairline)\))$")
+    for path in PAGES:
+        page = _get(base + path)
+        for value in re.findall(r"border-(?:left|inline-start)\s*:\s*([^;}]+)", page):
+            assert neutral.match(value.strip()), (path, value)
+        content = _content(page)
+        for details in re.finditer(r"<details([^>]*)>", content):
+            before = content[: details.start()]
+            pinned = re.search(
+                r"<div class='qdrawer qdrawer-pin'><span class='role-tag'>[^<]+</span>$", before
+            )
+            assert "qdrawer" in details[1] or pinned, (path, details[0])
+        roles = set(re.findall(r"<span class='role-tag'>([^<]+)</span>", content))
+        assert roles <= {
+            "Methodology", "Supporting data", "Diagnostics", "Technical details", "Coverage note",
+        }  # fmt: skip
+        assert content.count("<details") == content.count("class='role-tag'"), path
+    drawer = re.search(r"\.qdrawer \{([^}]*)\}", reader_style.shell_css())
+    assert drawer and "background: var(--drawer-bg)" in drawer[1] and "border:" not in drawer[1]
+    for palette in (reader_style.PALETTE_LIGHT, reader_style.PALETTE_DARK):
+        assert palette["drawer-bg"] not in {palette["surface"], "#ffffff"}
+
+
+def _luminance(colour: str) -> float:
+    parts = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
+    r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in parts)
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+
+def test_text_colours_meet_the_contrast_floor_in_both_themes() -> None:
+    pairs = [
+        (ink, ground)
+        for ink in ("fg", "fg-soft", "muted", "link", "accent", "ok", "warn", "bad")
+        for ground in ("bg", "surface", "paper", "drawer-bg")
+    ]
+    pairs += [("accent", "accent-soft"), ("accent-contrast", "accent"), ("info", "info-soft"),
+              ("kpi", "kpi-soft"), ("third", "third-soft"), ("fg", "find"),
+              ("sidebar-fg", "sidebar-bg"), ("sidebar-ink", "sidebar-on")]  # fmt: skip
+    light, dark = reader_style.PALETTE_LIGHT, reader_style.PALETTE_DARK
+    assert (light["bg"], light["surface"], light["accent"]) == ("#eef2f6", "#ffffff", "#0c665f")
+    assert (dark["bg"], dark["surface"], dark["accent"]) == ("#0b1220", "#131c2b", "#63d2c6")
+    for palette in (light, dark):
+        for ink, ground in pairs:
+            high, low = sorted(
+                (_luminance(palette[ink]), _luminance(palette[ground])), reverse=True
+            )
+            assert (high + 0.05) / (low + 0.05) >= 4.5, (ink, ground, palette["bg"])
+
+
+def test_every_reader_link_opens_and_every_page_anchor_exists(base: str) -> None:
+    seen: set[str] = set()
+    for path in PAGES:
+        page = _get(base + path)
+        ids = set(re.findall(r"\sid='([^']+)'", page))
+        for raw in re.findall(r"<a[^>]*\shref='([^']+)'", page):
+            href = html.unescape(raw)
+            if href.startswith("#"):
+                assert href[1:] in ids, (path, href)
+            elif href.startswith("/"):
+                seen.add(href)
+    for href in sorted(seen):
+        target, _, anchor = href.partition("#")
+        try:
+            page = _get(base + target)
+        except urllib.error.HTTPError as error:
+            raise AssertionError(f"{href} answers {error.code}") from error
+        assert not anchor or f"id='{anchor}'" in page, href
+
+
+# --- reports ---------------------------------------------------------------------------------
+
+
+def test_a_report_has_a_nested_spine_an_audit_and_the_narrow_rail(base: str) -> None:
+    page = _get(base + "/r/1")
+    shell = page[page.index("<div class='report-shell'>") :]
+    spine = shell[: shell.index("</aside>")]
+    assert re.findall(r"<a class='spine-item' href='#([^']+)'", spine) == [
+        "the-case-in-brief", "how-it-makes-money", "what-to-watch",
+    ]  # fmt: skip
+    nested = re.search(r"href='#how-it-makes-money'.*?<div class='spine-sub'>(.*?)</div>", spine)
+    assert nested and re.findall(r"href='#([^']+)'", nested[1]) == [
+        "revenue-segments-and-billing", "moat-and-switching-cost-test",
+    ]  # fmt: skip
+    assert (
+        "<h2 id='how-it-makes-money'>" in shell
+        and "<h3 id='moat-and-switching-cost-test'>" in shell
+    )
+    audit = _words(spine[spine.index("<div class='spine-audit'>") :])
+    assert audit == "Edition Audit Verification gate-v11 Segment breaks 1 · Sep 2026 Basis GAAP"
+    rail = shell[shell.index("<aside class='spine-rail'") :]
+    assert re.findall(r"class='rail-tick' href='#([^']+)'", rail) == [
+        "the-case-in-brief", "how-it-makes-money", "what-to-watch",
+    ]  # fmt: skip
+    assert "<h1 class='rep-h1'>Acme earns more from each seat</h1>" in shell
+    css, script = _css(page), page[page.index("<script data-k-select-runtime>") :]
+    assert "--spine-width: 238px" in css and "--spine-rail-width: 56px" in css
+    assert "--panel-width: 410px" in css
+    opened = re.search(r"\.report-shell\.panel-open \{([^}]*)\}", css)
+    assert opened and "var(--spine-rail-width) minmax(0, 1fr)" in opened[1]
+    assert "body.panel-open .view { margin-right: var(--panel-width); }" in css
+    assert "shell.classList.add('panel-open')" in script and "IntersectionObserver" in script
+    assert "e.key === 'Escape'" in script and "if (shown === href) close()" in script
+
+
+def test_prose_is_never_narrower_than_its_column(base: str) -> None:
+    css = _css(_get(base + "/r/1"))
+    prose = re.search(r"\n\.prose \{([^}]*)\}", css)
+    assert prose and "max-width: none" in prose[1]
+    assert "--col: 95ch" in css and "66ch" not in css and "74ch" not in css
+    assert not re.search(r"\.prose[^{}]*\{[^}]*max-width: (?!none)", css)
+
+
+def test_cites_are_numbered_and_lead_to_their_source(base: str) -> None:
+    content = _content(_get(base + "/r/1"))
+    cites = re.findall(
+        r"<a class='k-fn' href='([^']+)' aria-label='Source (\d+)'>\[(\d+)\]</a>", content
+    )
+    assert [(href, n) for href, n, _ in cites] == [
+        ("/s/f5", "1"), ("/s/p1", "2"), ("/c/ACME#t-growth", "3"), ("/s/p1", "2"),
+        ("/s/f20", "4"), ("/s/f5", "1"),
+    ]  # fmt: skip
+    assert all(said == shown for _, said, shown in cites)
+    panel = content[content.index("<template id='panel-rule-growth'") :]
+    assert "Revenue growth stays above 10%" in panel and "met" in panel
+    assert not re.search(r"\b[fps]\d+\b|\bt:\w|the packet", _words(content))
+
+
+def test_audit_never_shows_an_unasked_count_as_zero(store: KernelStore, tmp_path: Path) -> None:
+    loose = store.artifact_by_id(5)
+    assert loose is not None
+    audit = {a.label: a.value for a in reader_v4.edition(store, loose)}
+    assert audit["Segment breaks"] == "Not checked" and audit["Basis"] == "Not checked"
+    page = _content(reader.artifact_page(store, 5, tmp_path))
+    assert "spine-item" not in page and "No heading here." in page
+    store.insert_rows(
+        "artifacts",
+        [{"id": 9, "issuer_id": 2, "kind": "research_memo", "period_end": None, "body_md": "Text.",
+          "citations_json": "{}", "input_sha256": "9", "verification": "gate-v11",
+          "created_at": "2026-11-01"}],
+    )  # fmt: skip
+    asked = store.artifact_by_id(9)
+    assert asked is not None
+    audit = {a.label: a.value for a in reader_v4.edition(store, asked)}
+    assert audit["Segment breaks"] == "0" and audit["Basis"] == "Not stated"
+
+
+def test_heading_ids_are_unique_and_stable() -> None:
+    body = "### Early [f:1]\n\n## Same\n\n### Same\n\n## Same\n\n### **Late**\n"
+    outline: list[reader_v4.Heading] = []
+    first = reader.markdown(body, outline)
+    assert [h.slug for h in outline] == ["early", "same", "same-2", "same-3", "late"]
+    assert outline[0].text == "Early" and outline[-1].text == "Late"
+    assert first.count("<section") == first.count("</section>") == 5
+    assert first == reader.markdown(body, [])
+    plain = reader.markdown(body)
+    assert "id=" not in plain and "<section" not in plain
+
+
+def test_a_shared_number_opens_the_conversation_and_a_free_one_the_report(
+    base: str, db: Path
+) -> None:
+    assert "<div class='report-shell'>" in _get(base + "/a/1")
+    kernel = KernelStore.open(db)
+    kernel.add_conversation("ACME", [{"role": "user", "body": "Why?"}])  # conversation 1
+    kernel.close()
+    assert "Follow up (ACME)" in _get(base + "/a/1")
+    assert "<div class='report-shell'>" in _get(base + "/r/1")
+    with pytest.raises(urllib.error.HTTPError):
+        _get(base + "/a/77")
+
+
+def test_the_side_panel_leaves_the_write_form_on_the_source_page(base: str) -> None:
+    page = _get(base + "/s/f1")
+    kept = page[page.index("<div data-audit-only>") :]
+    assert "action='/fact/1/override'" in kept
+    assert "[data-audit-only]" in reader_style.shell_js()
+
+
+# --- Explorer --------------------------------------------------------------------------------
+
+
+def test_explorer_lists_what_is_on_file_by_the_owners_lists(base: str) -> None:
+    page = _content(_get(base + "/explorer"))
+    assert "Shared financials" not in page and "hared metrics" not in page
+    order = [
+        page.index(f"<h2>{name} (1)</h2>") for name in ("Portfolio", "Evaluation", "Watchlist")
+    ]
+    assert order == sorted(order) and "PEER" not in page
+    held = _section(page, "Portfolio")
+    assert "Acme &lt;Works&gt;" in held and "5Q revenue history" in held
+    assert "Paid seats" in held and "Alpha revenue" in held and "Revenue guidance" in held
+    assert "1 call · 1 document" in _words(held)  # an insider filing is no core document
+    copied = html.unescape(re.findall(r"data-copy='([^']*)'", held)[0])
+    assert "ACME (Acme <Works>)" in copied and "Paid seats, Alpha revenue" in copied
+    assert "0Q revenue history" in _section(page, "Evaluation")
+    watched = _section(page, "Watchlist")
+    assert "0Q ingested · Watchlist" in watched and "Gross margin &lt;ramp&gt;" in watched
+    assert "Copy thesis prompt" in watched and "$0" not in page and "k-pill-bad" not in page
+    legend = _words(page[page.index("class='legend'") : page.index("class='find'")])
+    assert "R Reported D Derived T Third-party M Guidance K Company KPI" in legend
+    assert "<span class='role-tag'>Coverage note</span>" in page
+
+
+def test_explorer_filters_by_list(base: str) -> None:
+    page = _content(_get(base + "/explorer?list=watchlist"))
+    assert "<h2>Watchlist (1)</h2>" in page and "<h2>Portfolio" not in page
+    assert "aria-current='true' href='/explorer?list=watchlist'>Watchlist 1</a>" in page
+    assert "<h2>Portfolio (1)</h2>" in _get(base + "/explorer?list=nonsense")
+
+
+def test_search_finds_metrics_notes_and_exact_passages(base: str) -> None:
+    page = _content(_get(base + "/explorer?q=gross+margin"))
+    metrics = _section(page, "Matching company metrics")
+    assert "60.00%" in metrics and "Q3 Sep 30, 2026" in metrics
+    assert "<mark>Gross margin</mark>" in metrics and "Your note:" in metrics
+    passages = _section(page, "Matching filing")
+    assert "href='/s/p1'" in passages and "href='/s/p2'" in passages and "/s/p3" not in passages
+    assert "We expect <mark>gross margin</mark> &lt;of&gt; 61% next year" in passages
+    assert "Earnings call · Sep 30, 2026 · CFO" in passages and "Quarterly report" in passages
+    copied = html.unescape(re.findall(r"data-copy='([^']*)'", passages)[0])
+    assert copied.startswith('"') and "Counterread source /s/p" in copied
+    assert "<h2>Evaluation" not in page  # BETA matches nothing, so it leaves the directory
+    assert "<h2>Portfolio (1)</h2>" in page and "<h2>Watchlist (1)</h2>" in page
+
+
+def test_search_reads_part_of_a_word_and_treats_the_term_as_text(base: str) -> None:
+    page = _content(_get(base + "/explorer?q=ubscript"))
+    assert "S<mark>ubscript</mark>ion" in page and "No whole-word match." in page
+    for term in ('""', "%%", "a OR b*", "<script>x</script>", "''", "__"):
+        page = _content(_get(f"{base}/explorer?{urllib.parse.urlencode({'q': term})}"))
+        assert "<script>x" not in page and "Matching filing" in page
+    assert "at least two characters" in _get(base + "/explorer?q=a")
+    assert "No company you track matches." in _get(base + "/explorer?q=zzzz")
+
+
+def test_guidance_is_shown_as_a_bound_and_never_as_a_result(base: str) -> None:
+    metrics = _section(_content(_get(base + "/explorer?q=revenue")), "Matching company metrics")
+    reported = metrics.split("title='Reported'", 1)[1].split("</tr>", 1)[0]
+    assert "1.20B USD" in reported and "1.30B" not in reported
+
+
+# --- Library ---------------------------------------------------------------------------------
+
+
+def test_library_links_the_latest_of_each_report(base: str) -> None:
+    page = _content(_get(base + "/library"))
+    assert "Next." not in page and "Old." not in page and "<details" not in page
+    row = page.split("data-href='/c/ACME'", 1)[1].split("</tr>", 1)[0]
+    assert re.findall(r"href='(/r/\d+)'", row) == ["/r/4", "/r/3", "/r/1"]
+    assert "Copy kernel dcf push" in row and "dcf push --ticker ACME" in row
+    beta = page.split("data-href='/c/BETA'", 1)[1].split("</tr>", 1)[0]
+    assert beta.count("None yet") == 4 and "WCH" not in page
+    assert page.count("aria-sort='none'") == 6 and "data-sort" in page
+
+
+def test_library_links_the_sheet_when_one_is_stored(db: Path, base: str) -> None:
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows("runs", [_run("dcf_sheet:ACME", "ok", 0, sheet_id="sheet-1", from_run="")])
+    kernel.commit()
+    kernel.close()
+    page = _content(_get(base + "/library"))
+    assert "href='https://docs.google.com/spreadsheets/d/sheet-1/edit'" in page
+    assert "Sheet behind" in page and "Copy kernel dcf push" not in page
+
+
+# --- Trust -----------------------------------------------------------------------------------
+
+
+def test_trust_sorts_issues_into_four_plain_buckets(store: KernelStore, tmp_path: Path) -> None:
+    store.begin()
+    store.insert_rows(
+        "artifacts",
+        [{"issuer_id": 1, "kind": "post_earnings_readout", "period_end": "2026-09-27",
+          "body_md": "x", "citations_json": "{}", "input_sha256": "z", "verification": "v",
+          "created_at": "2026-10-01"}],
+    )  # fmt: skip
+    store.insert_rows(
+        "decisions",
+        [{"issuer_id": 1, "decided_on": "2026-11-01", "action": "buy", "status": "needs_why",
+          "created_at": "2026-11-01"}],
+    )  # fmt: skip
+    store.insert_rows(
+        "alerts",
+        [{"issuer_id": 1, "kind": "disclosure:item_removed", "body": "x", "created_at": "2026-11-01",
+          "resolved_at": _stamp(days)} for days in (2, 90)],
+    )  # fmt: skip
+    store.commit()
+    root = tmp_path / "holdings"
+    page = _content(reader.trust_page(store, root))
+    strip = _words(page[page.index("<dl class='strip'>") : page.index("</dl>")])
+    for bucket in ("Data error", "Model / mapping gap", "Source limit", "Waiting on you"):
+        assert bucket in strip
+    assert "Resolved 1 Closed in the last 30 days" in strip
+    waiting = {"trades": 1, "challenges": 0, "alerts": 0}
+    found = {i.title: i for i in reader_v4.issues(store, root, waiting)}
+    assert found["The same quarter's report is saved under two dates"].bucket == reader_v4.DATA
+    assert found["2 tracked companies show no name"].scope == "BETA, WCH"
+    assert found["1 readout did not pass the fact check"].bucket == reader_v4.MODEL
+    assert found["1 DCF model is not up to date in Google Sheets"].bucket == reader_v4.MODEL
+    assert found["No DCF model for 1 company"].scope == "BETA"
+    assert found["1 trade has no written reason"].bucket == reader_v4.OWNER
+    table = page.split("<h2>Open issues", 1)[1].split("<template", 1)[0]
+    assert "BUG-" not in page and "uncited_figure" not in table and "dcf push" not in table
+    drawer = page.split("Each issue", 1)[0].split("class='role-tag'>Technical details", 1)[1]
+    assert "<code>" in drawer
+    assert table.count("<tr data-panel=") == len(found) == page.count("<template id='panel-issue-")
+    assert "<details" not in table  # an open issue is never folded
+
+
+def test_a_source_that_did_not_answer_is_a_source_limit(store: KernelStore, tmp_path: Path) -> None:
+    store.begin()
+    store.insert_rows("runs", [_run("roster", "failed", 0)])
+    store.commit()
+    found = {i.title: i for i in reader_v4.issues(store, tmp_path / "holdings", {})}
+    assert found["Portfolio Tracker did not answer"].bucket == reader_v4.SOURCE
+
+
+def test_trust_separates_automations_from_the_step_log(base: str) -> None:
+    page = _content(_get(base + "/trust"))
+    automations = _section(page, "Scheduled Automations (4)")
+    for task in (
+        "counterread_loop",
+        "counterread_backup",
+        "counterread_eval",
+        "portfolio_tracker_api",
+    ):
+        assert f"<tr data-panel='panel-{task}'>" in automations
+        panel = automations.split(f"<template id='panel-{task}'", 1)[1].split("</template>", 1)[0]
+        assert "What is included" in panel and panel.count("<li><b>") >= 3
+        assert "Why runs are not scheduled tasks" in panel
+        assert "<span class='role-tag'>Technical details</span>" in panel
+    assert "Not logged here" in automations  # the backup keeps no row here: say so
+    log = _section(page, "Recent Step &amp; Call Logs")
+    rows = re.findall(r"<td class='name'>([^<]+)</td><td>(.*?)</td><td class='num'>(\d+)", log)
+    assert {(step, _words(status), int(n)) for step, status, n in rows} == {
+        ("AI call", "Did not finish", 1),
+        ("Holdings sync", "Completed", 1),
+        ("Main loop pass", "Completed", 1),
+        ("Main loop pass", "Partial pass", 1),
+        ("Main loop pass", "Quota pause", 1),
+        ("Readout fact check", "Sent back for rewrite", 1),
+        ("Slide deck notes", "Quota pause", 1),
+    }  # a run 30 days old is outside the window
+    assert "k-pill-bad" not in log and "failed" not in log.split("<details", 1)[0]
+
+
+@pytest.mark.parametrize(
+    ("status", "detail", "plain"),
+    [
+        ("quota", {}, "Quota pause"),
+        ("failed", {"reason": "quota_no_api_key"}, "Quota pause"),
+        ("gate_refused", {}, "Sent back for rewrite"),
+        ("refused", {}, "Sent back for rewrite"),
+        ("partial", {}, "Partial pass"),
+        ("ok", {"note": "LLMError: quota"}, "Completed"),
+        ("failed", {"reason": "timeout"}, "Did not finish"),
+        ("parse_failed", {}, "Did not finish"),
+    ],
+)
+def test_run_statuses_are_plain(status: str, detail: dict[str, str], plain: str) -> None:
+    row = {"status": status, "detail_json": json.dumps(detail)}
+    assert reader_v4.plain_status(row) == plain
+
+
+def test_the_automations_named_here_are_the_ones_in_the_repository() -> None:
+    schedule = Path(loop.__file__).parent / "schedule"
+    tasks = {p.name.removesuffix(".task.xml") for p in schedule.glob("*.task.xml")}
+    named = {a.task for a in reader_v4.AUTOMATIONS}
+    assert named == tasks | {"portfolio_tracker_api"}
+
+
+# --- Risk ------------------------------------------------------------------------------------
+
+
+def _risk(
+    store: KernelStore, root: Path, monkeypatch: pytest.MonkeyPatch, tax: dict[str, Any]
+) -> str:
+    def ladder(*_a: object, **_k: object) -> dict[str, Any]:
+        return tax
+
+    store.add_series(
+        [
+            {"series_key": f"weight:{t}", "ticker": "BOOK", "kind": "weight", "value": w,
+             "observed_on": "2026-11-27", "unit": "ratio", "publisher": "test",
+             "captured_at": "2026-11-27T00:00:00+00:00"}
+            for t, w in (("ACME", 0.8), ("SGOV", 0.2))
+        ]
+    )  # fmt: skip
+    monkeypatch.setattr(risk, "live_tax_ladder", ladder)
+    return _content(reader.risk_page(store, root, {}))
+
+
+def test_an_unread_tracker_is_not_a_missing_cost_basis(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offline = {"available": False, "reason": "tracker unreachable: positions: URLError"}
+    page = _risk(store, tmp_path, monkeypatch, offline)
+    card = page.split("Normalized Tax Funding Order", 1)[1].split("Weakest Held", 1)[0]
+    card = re.sub(r"<div id='rk-tip[^>]*>.*?</div>", "", card)  # the help text
+    assert risk_view.TAX_OFFLINE == "Live tracker only — reconnect Portfolio Tracker for lot tax"
+    assert risk_view.TAX_OFFLINE in card and "cost basis" not in card.lower() and "$" not in card
+    assert "No cost basis" not in page and "TAX UNVERIFIED" not in card
+    assert "URLError" not in card.split("<details", 1)[0]  # the cause stays in the drawer
+
+
+def test_a_lot_with_no_basis_stays_quarantined_and_no_amount_is_shown(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    account = {"account_id": 1, "quantity": 10, "market_value": 456789, "tax_treatment": "taxable"}
+    held = {
+        "ticker": "ACME",
+        "market_value": 456789,
+        "percent_of_portfolio": 80,
+        "accounts": [account],
+    }
+    ladder = risk.tax_ladder({"positions": [held]}, [], today=dt.date(2026, 11, 29), root=tmp_path)
+    page = _risk(store, tmp_path, monkeypatch, ladder)
+    row = page.split("Per-holding tax friction details", 1)[1]
+    assert "TAX UNVERIFIED" in row and "never assume $0 tax" in page
+    assert "456789" not in page and "456,789" not in page
+    drawers = re.findall(r"class='role-tag'>([^<]+)<", page)
+    assert drawers.count("Diagnostics") == 2 and "Supporting data" in drawers

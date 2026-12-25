@@ -1,9 +1,10 @@
 """``kernel serve``: the owner's read-only reader over a kernel database (loopback only).
 
-Today lists each portfolio issuer with its case and what changed; Company shows the readout
-with every cite linked and the code verdicts; ``/s/<f|p|d><id>`` is the one
-source panel; ``/b/<sha>`` serves stored bytes. Writes are owner actions only (POST, same
-origin, loopback): lists, the DCF editor and its workbook (download, upload, Google Sheets
+Home lists each portfolio issuer with its case and what changed; Company shows the readout
+with every cite linked and the code verdicts; ``/r/<id>`` is a full report beside its reading
+spine; ``reader_v4`` builds Library, Explorer and Trust; ``/s/<f|p|d><id>`` is the one source
+page, which a cite also opens in the side panel; ``/b/<sha>`` serves stored bytes. Writes are
+owner actions only (POST, same origin, loopback): lists, the DCF editor and its workbook (download, upload, Google Sheets
 push and pull, rebuild, assumption pass), Ask with follow-up turns, answers to agents'
 open questions (``/review``), and the owner's queues (``/triage``: trades without a reason,
 red-team challenges, alerts). Calls outside the database come in as ``Tools``.
@@ -12,6 +13,7 @@ red-team challenges, alerts). Calls outside the database come in as ``Tools``.
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import json
 import mimetypes
 import os
@@ -45,6 +47,7 @@ from kernel import (
     loop,
     portfolio,
     prebrief,
+    reader_v4,
     review,
     risk,
     risk_view,
@@ -55,7 +58,17 @@ from kernel import (
     valuation,
 )
 from kernel.artifacts import GATE_VERSION
-from kernel.reader_style import controls_css, controls_js, palette_css
+from kernel.reader_style import (
+    THEME_JS,
+    controls_css,
+    controls_js,
+    drawer,
+    palette_css,
+    pinned_drawer,
+    shell_css,
+    shell_js,
+)
+from kernel.reader_v4 import number as _number
 from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
 
 PORT = 7431
@@ -74,20 +87,12 @@ _TONE = {
     "naked_position": "bad",
 }
 _LOCAL_CSS = """
-body { margin: 0; background: var(--bg); color: var(--fg); font-family: var(--sans); }
-header.top { display: flex; gap: var(--sp-4); align-items: baseline; flex-wrap: wrap;
-  padding: var(--sp-3) var(--sp-4); border-bottom: 1px solid var(--border); }
-header.top a { color: var(--fg-soft); text-decoration: none; font-weight: 600; }
-header.top a:hover { color: var(--accent); }
-main { padding: var(--sp-4); }
 .k-doc { margin: 0 auto; }
-.prose { font-family: var(--serif); line-height: 1.6; }
-.prose h2 { font-family: var(--sans); font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
+.prose h2 { font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
 .nowrap { white-space: nowrap; }
 .wrap { overflow-wrap: anywhere; }
-.mono, td.num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--mono); }
 td.num { white-space: nowrap; }
-a.k-fn { text-decoration: none; }
 a.k-fn + a.k-fn { margin-left: 3px; }
 table.t { width: 100%; border-collapse: collapse; font-size: var(--fs-body); }
 table.t th, table.t td { text-align: left; padding: 6px 10px; border-bottom: 1px solid var(--hairline);
@@ -97,7 +102,7 @@ table.t td.cited { outline: 2px solid var(--accent); outline-offset: -2px; }
 table.t tr:target { background: color-mix(in srgb, var(--accent) 10%, transparent); }
 section { margin-top: var(--sp-5); }
 form.inline { display: inline-flex; gap: 4px; margin: 0; }
-form.add { display: grid; gap: var(--sp-2); grid-template-columns: 8rem 6rem 1fr auto; }
+form.add { display: grid; gap: var(--sp-2); grid-template-columns: 8rem minmax(0, 1fr) auto; }
 form.add textarea { min-height: 2.4rem; font: inherit; }
 input, select, textarea { font: inherit; background: var(--surface); color: var(--fg);
   border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 3px 6px; }
@@ -105,7 +110,7 @@ input, select, textarea { font: inherit; background: var(--surface); color: var(
 dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px var(--sp-3); margin: 0; }
 dl.kv dt { color: var(--muted); font-size: var(--fs-caption); }
 dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-pre.passage { white-space: pre-wrap; font-family: var(--serif); background: var(--paper);
+pre.passage { white-space: pre-wrap; font-family: var(--sans); line-height: 1.5; background: var(--paper);
   padding: var(--sp-3); border-radius: var(--radius); max-height: 32rem; overflow: auto; }
 .dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
   margin-top: var(--sp-2); }
@@ -119,20 +124,44 @@ form.add[hidden] { display: none; }
 tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
 form.upload input[type=file] { max-width: 100%; }
 @media (max-width: 720px) {
-  main { padding: var(--sp-3); }
-  form.add { grid-template-columns: 1fr 1fr; }
+  form.add { grid-template-columns: 1fr; }
   form.add textarea, form.add button { grid-column: 1 / -1; }
   form.add.ask-more { grid-template-columns: 1fr; }
   .hide-narrow { display: none; }
 }
 """
-_THEME = (
-    "<script>if(matchMedia('(prefers-color-scheme: dark)').matches)"
-    "document.documentElement.dataset.theme='dark'</script>"
-)
 
 
 _TRIAGE_LINK = "<a href='/triage'>Triage</a>"
+_JUMP_SLOT = "<!--company-->"  # ``_with_count`` puts the company picker here
+_RAIL = (  # (path, name, icon)
+    ("", "Home", "<path d='M3 9.5 10 3.5l7 6V17h-5v-4.5H8V17H3z'/>"),
+    (
+        "risk",
+        "Risk",
+        "<path d='M10 2.8 16.5 5v4.7c0 3.9-2.8 6.4-6.5 7.6-3.7-1.2-6.5-3.7-6.5-7.6V5z'/>"
+        "<path d='M10 6.8v3.8M10 13.2v.1'/>",
+    ),
+    (
+        "library",
+        "Library",
+        "<path d='M3.5 3.5H7v13H3.5zM8.5 3.5H12v13H8.5zM13.3 4.3l3-.7 2 12-3 .8z'/>",
+    ),
+    (
+        "explorer",
+        "Explorer",
+        "<circle cx='8.7' cy='8.7' r='5.2'/>"
+        "<path d='m12.6 12.6 4.4 4.4M6.5 10V8.5M8.7 10V6.5M10.9 10V7.7'/>",
+    ),
+    (
+        "trust",
+        "Trust",
+        "<circle cx='4.5' cy='5' r='2'/><circle cx='4.5' cy='15' r='2'/>"
+        "<circle cx='15.5' cy='10' r='2'/><path d='M6.4 5.8 13.7 9.3M6.4 14.2l7.3-3.5'/>",
+    ),
+)
+_RAIL_MORE = (("p", "Portfolio"), ("a", "Ask"), ("review", "Questions"))
+_NOTE_MARK = re.compile(r"<a class='k-fn' href='([^']+)'>[^<]*</a>")
 
 
 class NotFoundError(Exception):
@@ -142,24 +171,64 @@ class NotFoundError(Exception):
 # --- small HTML helpers ----------------------------------------------------------------------
 
 
-def _page(title: str, body: str, *, fluid: bool = False) -> str:
+def _numbered(body: str) -> str:
+    """Number the page's cites in reading order, one number per source. The stored token stays
+    in the link's address and on the source page; the reading text shows ``[1]``."""
+    seen: dict[str, int] = {}
+
+    def mark(match: re.Match[str]) -> str:
+        n = seen.setdefault(match[1], len(seen) + 1)
+        return f"{match[0].partition('>')[0]} aria-label='Source {n}'>[{n}]</a>"
+
+    return _NOTE_MARK.sub(mark, body)
+
+
+def _page(
+    title: str, body: str, *, fluid: bool = False, active: str | None = None, report: bool = False
+) -> str:
+    """The one page shell: rail, topbar, content and the side panel (closed). ``active`` is the
+    rail path to mark; a ``report`` brings its own column."""
+
+    def here(path: str) -> str:
+        return " aria-current='page'" if path == active else ""
+
+    rail = "".join(
+        f"<a href='/{path}'{here(path)}><svg viewBox='0 0 20 20' fill='none' stroke='currentColor' "
+        f"stroke-width='1.6' aria-hidden='true'>{icon}</svg>{name}</a>"
+        for path, name, icon in _RAIL
+    )
+    more = "".join(f"<a href='/{path}'{here(path)}>{name}</a>" for path, name in _RAIL_MORE)
     cls = "k-doc k-doc-fluid" if fluid else "k-doc"
+    content = _numbered(body)
+    if not report:
+        content = f"<main><div class='{cls}'>{content}</div></main>"
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
-        f"{_LOCAL_CSS}</style></head><body><header class='top'>"
-        "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/risk'>Risk</a>"
-        f"<a href='/a'>Ask history</a><a href='/review'>Questions</a>{_TRIAGE_LINK}</header>"
-        f"<main><div class='{cls}'>{body}</div></main>"
-        f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
+        f"<title>{escape(title)} · Counterread</title><script>{THEME_JS}</script>"
+        f"<style>{palette_css()}{controls_css()}{shell_css()}{_LOCAL_CSS}</style></head><body>"
+        "<a class='skip' href='#content'>Skip to the content</a>"
+        "<aside class='rail'><a class='brand' href='/'>Counterread</a>"
+        f"<nav aria-label='Main'>{rail}</nav>"
+        f"<nav class='rail-more' aria-label='More'>{more}</nav></aside>"
+        f"<div class='main'><header class='topbar'>{_JUMP_SLOT}"
+        f"<span class='page-title'>{escape(title)}</span>"
+        f"<span class='triage'>{_TRIAGE_LINK}</span>"
+        "<button type='button' class='k-btn k-btn-quiet k-btn-sm theme'>Theme</button></header>"
+        f"<div class='view' id='content'>{content}</div></div>"
+        "<aside class='side-panel' id='side-panel' aria-label='Details' tabindex='-1' hidden></aside>"
+        f"<script data-k-select-runtime>{controls_js()}</script><script>{shell_js()}</script>"
+        "</body></html>"
     )
 
 
 def _pill(status: str | None) -> str:
-    label = (status or "none").replace("_", " ")
+    """A badge for an exception; a normal or neutral state is plain text."""
+    label = escape((status or "none").replace("_", " "))
     tone = _TONE.get(status or "", "")
-    return f"<span class='k-pill{' k-pill-' + tone if tone else ''}'>{escape(label)}</span>"
+    if tone not in {"warn", "bad"}:
+        return f"<span class='k-state'>{label}</span>"
+    return f"<span class='k-pill k-pill-{tone}'>{label}</span>"
 
 
 def _mast(title: str, meta: str = "") -> str:
@@ -169,8 +238,9 @@ def _mast(title: str, meta: str = "") -> str:
     )
 
 
-def _section(title: str, inner: str) -> str:
-    return f"<section><h2 class='k-section-title'>{escape(title)}</h2>{inner}</section>"
+def _section(title: str, inner: str, ident: str = "") -> str:
+    where = f" id='{ident}'" if ident else ""
+    return f"<section{where}><h2 class='k-section-title'>{escape(title)}</h2>{inner}</section>"
 
 
 def _empty(line: str) -> str:
@@ -222,10 +292,12 @@ def _bold(text: str) -> str:
     return re.sub(r"\*\*(.+?)\*\*", r"<strong>\1</strong>", escape(text))
 
 
-def markdown(body: str) -> str:
+def markdown(body: str, outline: list[reader_v4.Heading] | None = None) -> str:
     """The readout's Markdown subset: ``##`` headings, ``-`` bullets, paragraphs, bold and
-    pipe tables (the code-written drivers table)."""
+    pipe tables (the code-written drivers table). With ``outline``, each ``##`` and ``###``
+    opens a section with an id, and the list receives them for the reading spine."""
     html: list[str] = []
+    nested: list[str] = []  # the open sections: "rep-sec", then "sub-sec" inside it
     in_list = False
     grid: list[list[str]] = []  # a pipe table being read: its header, then its rows
     lines = body.splitlines()
@@ -258,27 +330,30 @@ def markdown(body: str) -> str:
         if not stripped:
             continue
         if stripped.startswith("#"):
-            level = min(len(stripped) - len(stripped.lstrip("#")) + 1, 4)
-            html.append(f"<h{level}>{_cites(stripped.lstrip('# '))}</h{level}>")
+            depth = len(stripped) - len(stripped.lstrip("#"))
+            words = stripped.lstrip("# ")
+            if outline is None or depth not in (2, 3):
+                level = min(depth + 1, 4)
+                html.append(f"<h{level}>{_cites(words)}</h{level}>")
+                continue
+            found = reader_v4.heading(depth, words, outline)
+            inside = depth == 3 and any(h.level == 2 for h in outline)
+            while len(nested) > inside:
+                html.append("</section>")
+                nested.pop()
+            nested.append("sub-sec" if inside else "rep-sec")
+            outline.append(found)
+            html.append(
+                f"<section class='{nested[-1]}' data-spy='{found.slug}'>"
+                f"<h{depth} id='{found.slug}'>{_cites(words)}</h{depth}>"
+            )
         elif stripped.startswith("- "):
             html.append(f"<li>{_cites(stripped[2:])}</li>")
         else:
             html.append(f"<p>{_cites(stripped)}</p>")
     if in_list:
         html.append("</ul>")
-    return "".join(html)
-
-
-def _number(value: float | None, unit: str | None) -> str:
-    if value is None:
-        return "—"
-    if unit == "percent":
-        return f"{value:,.2f}%"
-    if abs(value) >= 1e9:
-        return f"{value / 1e9:,.2f}B"
-    if abs(value) >= 1e6:
-        return f"{value / 1e6:,.1f}M"
-    return f"{value:,.4g}"
+    return "".join(html) + "</section>" * len(nested)
 
 
 # --- pages -----------------------------------------------------------------------------------
@@ -348,10 +423,12 @@ def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
             f" · quarter ending {escape(end)}</h3>" + _table(head, [line(r) for r in top])
         )
         if rest:
+            fold = _table(head, [line(r) for r in rest])
             out.append(
-                f"<details><summary class='k-label'>{len(rest)} more</summary>"
-                + _table(head, [line(r) for r in rest])
-                + "</details>"
+                pinned_drawer(
+                    "Supporting data",
+                    f"<details><summary class='k-label'>{len(rest)} more</summary>{fold}</details>",
+                )
             )
     meanings = "".join(
         f"<dt>{escape(sweep.label(k))}</dt><dd>{escape(sweep.definition(k))}</dd>"
@@ -359,8 +436,7 @@ def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
         if sweep.definition(k)
     )
     return "".join(out) + (
-        "<details><summary class='k-label'>What these measure</summary>"
-        f"<dl class='kv'>{meanings}</dl></details>"
+        drawer("Methodology", "What these measure", f"<dl class='kv'>{meanings}</dl>")
         if meanings
         else ""
     )
@@ -498,9 +574,10 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         case, moved = _changes(store, issuer_id)
         period = str(readout["period_end"])[:10] if readout else "—"
         rows.append(
-            f"<tr><td><a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a></td>"
+            f"<tr data-href='/c/{quote(ticker)}'>"
+            f"<td><a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a></td>"
             f"<td class='num'>{escape(period)}</td><td>{_pill(case)}</td>"
-            f"<td>{escape('; '.join(moved)) or '<span class=k-empty>no change</span>'}</td></tr>"
+            f"<td>{escape('; '.join(moved).replace('_', ' ')) or '<span class=sub>no change</span>'}</td></tr>"
         )
     covered = loop.coverage(store, since=since, root=root)
     due = [r for r in covered if r.get("status") == "due"]
@@ -547,8 +624,8 @@ def today(store: KernelStore, since: str, root: Path) -> str:
     asked = sum(q["answer"] is None for q in review.questions(store))
     asked_html = f"<p><a href='/review'>Open questions for you: {asked}</a></p>" if asked else ""
     return _page(
-        "Today",
-        _mast("Today", dt.date.today().isoformat())
+        "Home",
+        _mast("Home", reader_v4.day(dt.date.today().isoformat()))
         + asked_html
         + _section(
             "Portfolio", _table(["Ticker", "Quarter", "Case", "Changed since prior quarter"], rows)
@@ -559,7 +636,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + (
             _section(
                 "Readouts refused",
-                "<p>The gate refused a newer draft, so these pages show an older one or none.</p>"
+                "<p>The fact check refused a newer draft, so these pages show an older one or none.</p>"
                 + _table(["Ticker", "Quarter", "Refused", "Why"], [stuck_html]),
             )
             if stuck_html
@@ -568,6 +645,7 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         + _section("Disclosure changes", _alerts(store.alerts(limit=10_000), "/"))
         + _section("Evaluation list", _owner_list(store, "evaluation"))
         + _section("Watchlist", _owner_list(store, "watchlist")),
+        active="",
     )
 
 
@@ -578,9 +656,9 @@ def review_page(store: KernelStore) -> str:
     for q in found:
         title = _anchor(q.get("link"), escape(str(q["title"])))
         said = (
-            f"<p><span class='k-pill k-pill-ok'>answered</span> {escape(str(q['answer']))}</p>"
+            f"<p><span class='k-state'>answered</span> {escape(str(q['answer']))}</p>"
             if q["answer"] is not None
-            else "<form class='add' method='post' action='/review'>"
+            else "<form class='add ask-more' method='post' action='/review'>"
             f"<input type='hidden' name='key' value='{escape(q['key'])}'>"
             "<textarea name='answer' required aria-label='Answer' placeholder='Answer'></textarea>"
             "<button class='k-btn k-btn-primary'>Answer</button></form>"
@@ -595,6 +673,7 @@ def review_page(store: KernelStore) -> str:
         _mast("Questions from agents", f"{asked} open")
         + "<p class='k-label'>Your answer is recorded for the agent that asked; nothing runs.</p>"
         + (_table(["Question", "Asked"], rows) if rows else _empty("No question is waiting.")),
+        active="review",
     )
 
 
@@ -623,8 +702,9 @@ def queues(store: KernelStore) -> Queues:
     return Queues(store.decisions(status="needs_why"), challenges, alerts)
 
 
-def _with_count(store: KernelStore, html: str) -> str:
-    """A page with the open triage count beside its header link."""
+def _with_count(store: KernelStore, html: str, root: Path) -> str:
+    """A page with the company picker and the open triage count beside its header link."""
+    html = html.replace(_JUMP_SLOT, reader_v4.jump(store, root), 1)
     total = queues(store).total
     if not total:
         return html
@@ -691,8 +771,8 @@ def _bulk(button: str, warning: str, **fields: str) -> str:
 
 
 def _alert_queue(rows: Sequence[sqlite3.Row]) -> str:
-    """Open alerts by name, then kind, each group folded with its own dismiss button; above
-    them, one kind or one age across every name."""
+    """Open alerts by name, then kind, each group open with its own dismiss button (they wait
+    for the owner, so none is folded); above them, one kind or one age across every name."""
     if not rows:
         return _empty("No open alert.")
     named: dict[str, dict[str, list[sqlite3.Row]]] = {}
@@ -737,8 +817,8 @@ def _alert_queue(rows: Sequence[sqlite3.Row]) -> str:
                 for r in found
             ]
             out.append(
-                f"<details><summary class='k-label' title='{escape(sweep.definition(kind))}'>"
-                f"{escape(label)} ({len(found)})</summary>"
+                f"<p class='k-label' title='{escape(sweep.definition(kind))}'>"
+                f"{escape(label)} ({len(found)})</p>"
                 + _table(["Quarter", "What", ""], lines)
                 + (
                     _bulk(
@@ -750,7 +830,6 @@ def _alert_queue(rows: Sequence[sqlite3.Row]) -> str:
                     if ticker and len(found) > 1
                     else ""
                 )
-                + "</details>"
             )
     return "".join(out)
 
@@ -817,9 +896,7 @@ def _dismiss_matching(store: KernelStore, form: Mapping[str, str]) -> None:
 
 
 def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) -> str:
-    said = f"{claim.comparator} {_number(claim.low, claim.unit)}" + (
-        f" to {_number(claim.high, claim.unit)}" if claim.high is not None else ""
-    )
+    said = reader_v4.said(claim)
     status = outcome.status if outcome else "open"
     reported = (
         f" <a href='/s/f{outcome.reported_fact_id}'>{_number(outcome.reported, claim.unit)}</a>"
@@ -839,9 +916,9 @@ def _gate_failures(failures: Sequence[Mapping[str, str]]) -> str:
     items = "".join(
         f"<li>{escape(f.get('reason', ''))} {escape(f.get('figure', ''))}</li>" for f in failures
     )
-    return (
-        f"<details><summary>{_pill('refused')} {len(failures)} gate failures"
-        f"</summary><ul>{items}</ul></details>"
+    count = f"{len(failures)} fact check{'' if len(failures) == 1 else 's'} failed"
+    return f"<p>{_pill('refused')} {count}</p>" + drawer(
+        "Technical details", "Each failed check", f"<ul>{items}</ul>"
     )
 
 
@@ -891,11 +968,11 @@ def _rule_rows(checks: Sequence[sqlite3.Row], owner: thesis.Thesis | None) -> li
             else escape(str(q[1]))
             for q in cited.get("quarters", [])
         )
-        label = escape(rule.narrative if rule and rule.narrative else key)
+        label = escape(rule.narrative if rule and rule.narrative else key.replace("_", " "))
         soft = " <span class='k-chip'>soft</span>" if rule and rule.soft else ""
         rows.append(
-            f"<tr id='t-{escape(key)}'><td><span class='mono'>{escape(key)}</span>{soft}"
-            f"<br><small>{label}</small></td><td>{_pill(str(check['status']))}"
+            f"<tr id='t-{escape(key)}'><td title='{escape(key)}'>{label}{soft}</td>"
+            f"<td>{_pill(str(check['status']))}"
             f"<br><small>{escape(str(check['reason'] or '').replace('_', ' '))}</small></td>"
             f"<td class='num nowrap'>{quarters}</td></tr>"
         )
@@ -936,9 +1013,8 @@ def _guard_check(store: KernelStore, ticker: str, owner: thesis.Thesis | None) -
             for hit in hits
         )
         if found:  # the evidence stays folded behind the finding
-            found = (
-                f"<details><summary class='k-label'>Where the wording is ({len(hits)})</summary>"
-                f"<ul>{found}</ul></details>"
+            found = drawer(
+                "Supporting data", f"Where the wording is ({len(hits)})", f"<ul>{found}</ul>"
             )
         valued = sum(value is not None for value in item.get("values", []))
         items.append(
@@ -965,7 +1041,8 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     if readout:
         body += (
             f"<p class='k-label'>Readout · {escape(str(readout['period_end'])[:10])} · "
-            f"{escape(str(readout['verification']))} · {escape(str(readout['model'] or ''))}</p>"
+            f"{escape(' · '.join(filter(None, (readout['verification'], readout['model']))))} · "
+            f"<a href='/r/{readout['id']}'>Open the full report</a></p>"
             f"<div class='prose'>{markdown(str(readout['body_md']))}</div>"
         )
     else:
@@ -976,7 +1053,7 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
             str(readout["period_end"])[:10] if readout else ""
         ):
             body += (
-                f"<p>The gate refused a newer draft for {escape(quarter)} on "
+                f"<p>The fact check refused a newer draft for {escape(quarter)} on "
                 f"{escape(str(stuck['started_at'])[:10])}.</p>"
                 + _gate_failures(json.loads(stuck["failures"] or "[]"))
             )
@@ -1010,21 +1087,17 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
         body += _section(
             f"Management commitments ({len(said)})",
             (shown or _empty("No open or recent commitment on a material metric."))
-            + (
-                "<details><summary class='k-label'>Older and minor commitments</summary>"
-                f"{folded}</details>"
-                if folded
-                else ""
-            ),
+            + (drawer("Supporting data", "Older and minor commitments", folded) if folded else ""),
         )
     others = [a for a in store.artifact_list(issuer_id) if not readout or a["id"] != readout["id"]]
     if others:
         body += _section(
-            "Other artifacts",
+            "Other reports",
             "<ul>"
             + "".join(
-                f"<li><a href='/r/{a['id']}'>{escape(str(a['kind']))} {escape(str(a['period_end'])[:10])}</a> "
-                f"<span class='k-label'>{escape(str(a['created_at'])[:16])}</span></li>"
+                f"<li><a href='/r/{a['id']}'>{escape(reader_v4.kind_name(a['kind']))} · "
+                f"{escape(reader_v4.day(a['period_end']))}</a> "
+                f"<span class='sub'>saved {escape(reader_v4.day(a['created_at']))}</span></li>"
                 for a in others
             )
             + "</ul>",
@@ -1032,28 +1105,70 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
     here = f"/c/{quote(ticker)}"
     body += _section("Insider trades", _insiders(store, ticker))
     body += _section("Business factors", _factors(store, ticker))
-    body += _section("Segment history", _segment_history(store, ticker))
+    body += _section("Segment history", _segment_history(store, ticker), "segment-history")
     body += _section(
         "Disclosure changes", _alerts(store.alerts(issuer_id=issuer_id, limit=10_000), here)
     )
     body += _fact_decisions(store, issuer_id)
     body += _section("Add an issuer document", _upload_form(ticker))
     body += _section("Valuation", _stored_valuation(store, issuer_id))
-    body += _section("DCF", dcf_panel(store, ticker))
+    body += _section("DCF", dcf_panel(store, ticker), "dcf")
     body += _section("Ask", _ask_form(ticker))
-    return _page(ticker.upper(), body)
+    return _page(ticker.upper(), body, active="library")
 
 
-def artifact_page(store: KernelStore, artifact_id: int) -> str:
+def artifact_page(store: KernelStore, artifact_id: int, root: Path = thesis.DEFAULT_ROOT) -> str:
+    """One stored report, whatever its kind, beside its reading spine and edition audit."""
     row = store.artifact_by_id(artifact_id)
     if row is None:
         raise NotFoundError(str(artifact_id))
-    title = f"{row['ticker'] or ''} {row['kind']} {str(row['period_end'])[:10]}"
-    return _page(
-        title,
-        _mast(title, str(row["verification"]))
-        + f"<div class='prose'>{markdown(str(row['body_md']))}</div>",
+    ticker, name = str(row["ticker"] or ""), reader_v4.kind_name(row["kind"])
+    ended = reader_v4.day(row["period_end"])
+    body = str(row["body_md"]).strip()
+    title = " · ".join(filter(None, (ticker, name)))
+    kicker = " · ".join(filter(None, (name, ticker, ended)))
+    if body.startswith("# "):  # the report's own headline
+        first, _, body = body.partition("\n")
+        title = reader_v4.heading(2, first[2:], []).text
+    outline: list[reader_v4.Heading] = []
+    prose = markdown(body, outline)
+    panels = ""
+    if ticker:  # the verdict table is on the company page, so a rule cite leads there
+        prose = prose.replace("href='#t-", f"href='/c/{quote(ticker)}#t-")
+        panels = _rule_panels(store, row, root)
+    shown = reader_v4.report(
+        kicker=kicker,
+        title=title,
+        prose=prose,
+        outline=outline,
+        audit=reader_v4.edition(store, row),
     )
+    page_title = " ".join(filter(None, (ticker, name.lower() if ticker else name)))
+    return _page(page_title, shown + panels, active="library", report=True)
+
+
+def _rule_panels(store: KernelStore, row: sqlite3.Row, root: Path) -> str:
+    """The verdict behind each thesis rule a report cites, for the side panel."""
+    refs = {ref for kind, ref in _CITE.findall(str(row["body_md"])) if kind == "t"}
+    issuer_id, wanted = int(row["issuer_id"]), facts.iso_date(row["period_end"])
+    ended = facts.nearest_end(store.thesis_periods(issuer_id), wanted) if refs and wanted else None
+    if ended is None:
+        return ""
+    checks = {str(c["line_key"]): c for c in store.thesis_checks(issuer_id, ended)}
+    owner = thesis.get(str(row["ticker"]), root)
+    out: list[str] = []
+    for ref in sorted(refs):
+        key = ref if ref in checks else next((k for k in checks if k.split("@")[0] == ref), None)
+        if key is None:
+            continue
+        cells = "".join(_rule_rows([checks[key]], owner)).replace(f" id='t-{escape(key)}'", "")
+        link = f"<a href='/c/{quote(str(row['ticker']))}'>All thesis rules</a>"
+        out.append(
+            f"<template id='panel-rule-{escape(ref)}' data-title='Thesis rule' "
+            f"data-kicker='Checked in code · quarter ended {escape(reader_v4.day(ended))}'>"
+            f"{_table(['Rule', 'Verdict', 'Quarters'], [cells])}<p>{link}</p></template>"
+        )
+    return "".join(out)
 
 
 _SNAPSHOT_CIK = re.compile(r"/companyfacts/CIK0*(\d+)\.json$")
@@ -1298,7 +1413,8 @@ def source(store: KernelStore, token: str) -> str:
         f"<dt>Captured</dt><dd class='mono'>{escape(str(fact['captured_at'] or 'unknown'))}</dd>"
         f"{agreement}{formula}</dl>"
     )
-    body += _section("Owner decision", _fact_decision(store, fact))
+    decision = _section("Owner decision", _fact_decision(store, fact))
+    body += f"<div data-audit-only>{decision}</div>"  # its form stays out of the side panel
     if fact["excerpt"]:
         body += _section("Excerpt", f"<pre class='passage'>{escape(str(fact['excerpt']))}</pre>")
     locator = json.loads(fact["locator_json"] or "{}")
@@ -1500,12 +1616,13 @@ def _editor(ticker: str, inputs: dict[str, Any], *, open_: bool = False) -> str:
         for k, v in sorted(inputs.items())
         if isinstance(v, (int, float, str)) and not isinstance(v, bool)
     )
-    return (
-        f"<details{' open' if open_ else ''}><summary class='k-label'>Edit inputs</summary><form method='post' action='/dcf/{quote(ticker)}'>"
+    form = (
+        f"<form method='post' action='/dcf/{quote(ticker)}'>"
         f"{_table(['Input', 'Value'], [fields])}"
         "<button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
-        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form></details>"
+        "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form>"
     )
+    return drawer("Supporting data", "Edit inputs", form, open_=open_)
 
 
 def _seed_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None) -> str:
@@ -1619,7 +1736,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
             + _armed(
                 f"{base}/push",
                 "Push to the Sheet",
-                f"This replaces the Sheet's contents with run s{row['id']}. If the Sheet was "
+                "This replaces the Sheet's contents with the newest run. If the Sheet was "
                 "edited since the last push or pull, the push stops and asks you to pull first.",
             )
         )
@@ -2031,6 +2148,7 @@ def portfolio_page(store: KernelStore) -> str:
             f"<ul>{''.join(limits)}</ul>" if limits else _empty("No affirmed owner limits stored."),
         )
         + _section("Ask about the book", _ask_form(PORTFOLIO_SCOPE)),
+        active="p",
     )
 
 
@@ -2118,12 +2236,26 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
         store,
         root,
         query,
-        page=_page,
+        page=functools.partial(_page, active="risk"),
         mast=_mast,
         holding_link=holding_link,
         cites=_cites,
         what_if_block=_what_if,
     )
+
+
+def explorer_page(store: KernelStore, root: Path, query: Mapping[str, str]) -> str:
+    body = reader_v4.explorer(store, root, query.get("q", ""), query.get("list", ""))
+    return _page("Explorer", body, active="explorer", fluid=True)
+
+
+def library_page(store: KernelStore, root: Path) -> str:
+    return _page("Library", reader_v4.library(store, root), active="library", fluid=True)
+
+
+def trust_page(store: KernelStore, root: Path) -> str:
+    waiting = {name: len(rows) for name, rows in queues(store)._asdict().items()}
+    return _page("Trust", reader_v4.trust(store, root, waiting), active="trust", fluid=True)
 
 
 def _owner_list(store: KernelStore, name: str) -> str:
@@ -2202,7 +2334,9 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
             for c in store.conversations()
         ]
         inner = _table(["Scope", "Question", "Asked"], rows) if rows else _empty("No question yet.")
-        return _page("Ask history", _mast("Ask history", "Ask") + _ask_form(None) + inner)
+        return _page(
+            "Ask history", _mast("Ask history", "Ask") + _ask_form(None) + inner, active="a"
+        )
     messages = store.messages(conversation_id)
     if not messages:
         raise NotFoundError(str(conversation_id))
@@ -2227,7 +2361,16 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
         _mast(f"Conversation {conversation_id}", meta)
         + body
         + _section(f"Follow up ({scope or 'same scope'})", more),
+        active="a",
     )
+
+
+def ask_or_report(store: KernelStore, ident: int | None, root: Path) -> str:
+    """``/a/<id>``: the conversation with that id. A report's own address is ``/r/<id>``; one
+    asked for here is shown when no conversation holds the number."""
+    if ident is not None and not store.messages(ident) and store.artifact_by_id(ident):
+        return artifact_page(store, ident, root)
+    return ask_history(store, ident)
 
 
 # --- server ----------------------------------------------------------------------------------
@@ -2368,7 +2511,7 @@ def make_handler(
         def _with_store(self, render: Callable[[KernelStore], str]) -> None:
             store = KernelStore.open(db)
             try:
-                html = _with_count(store, render(store))
+                html = _with_count(store, render(store), root)
                 self._send(HTTPStatus.OK, html.encode(), "text/html; charset=utf-8")
             except NotFoundError as missing:
                 self._send(
@@ -2382,6 +2525,7 @@ def make_handler(
         def do_GET(self) -> None:
             path = urlsplit(self.path).path.rstrip("/") or "/"
             parts = path.strip("/").split("/")
+            query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
             if path == "/":
                 self._with_store(lambda s: today(s, since, root))
             elif parts[0] == "c" and len(parts) == 2:
@@ -2389,15 +2533,20 @@ def make_handler(
             elif parts[0] == "s" and len(parts) == 2:
                 self._with_store(lambda s: source(s, parts[1]))
             elif parts[0] == "r" and len(parts) == 2 and parts[1].isdigit():
-                self._with_store(lambda s: artifact_page(s, int(parts[1])))
+                self._with_store(lambda s: artifact_page(s, int(parts[1]), root))
             elif path == "/p":
                 self._with_store(portfolio_page)
             elif path == "/risk":
-                query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
                 self._with_store(lambda s: risk_page(s, root, query))
+            elif path == "/library":
+                self._with_store(lambda s: library_page(s, root))
+            elif path == "/explorer":
+                self._with_store(lambda s: explorer_page(s, root, query))
+            elif path == "/trust":
+                self._with_store(lambda s: trust_page(s, root))
             elif parts[0] == "a" and len(parts) <= 2:
                 cid = int(parts[1]) if len(parts) == 2 and parts[1].isdigit() else None
-                self._with_store(lambda s: ask_history(s, cid))
+                self._with_store(lambda s: ask_or_report(s, cid, root))
             elif parts[0] == "b" and len(parts) == 2 and _SHA.fullmatch(parts[1]):
                 self._bytes(parts[1])
             elif path == "/dcf/assumptions":

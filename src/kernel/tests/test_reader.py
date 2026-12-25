@@ -556,6 +556,7 @@ def test_latest_readout_uses_newest_period_over_higher_id(db: Path, tmp_path: Pa
         assert "Readout · 2026-09-30" in company_html
         assert "<strong>$1.2 billion</strong>" in company_html
         assert "Backfilled Q2 prose." not in company_html
-        assert "href='/r/2'" in company_html and "post_earnings_readout 2026-06-30" in company_html
+        assert "href='/r/2'" in company_html
+        assert "Post-earnings readout · Jun 30, 2026" in company_html
     finally:
         store.close()

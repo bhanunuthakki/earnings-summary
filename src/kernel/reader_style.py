@@ -1,102 +1,133 @@
-"""The reader's page style: palette tokens, the control kit CSS and the select runtime.
+"""The reader's page style (Option B v4): palette tokens, the control kit, the page shell
+(rail, topbar, report spine, side panel, quiet drawers) and the runtimes that drive them.
 
-Copied verbatim from the former ``ui.tokens`` and ``ui.controls`` (only the symbols
-the reader emits) so the kernel imports nothing outside ``src/kernel``. The output of
-``palette_css()``, ``controls_css()`` and ``controls_js()`` is byte-identical to the
-legacy functions at the copy.
+Every colour is a token here; pages use the tokens and the small HTML helpers below
+(``drawer``, ``pinned_drawer``, ``source_tag``) and define no colour of their own.
 """
 
 from __future__ import annotations
+
+from html import escape
+from typing import Literal
 
 # ---------------------------------------------------------------------------
 # Palettes. Keys become CSS custom properties: "bg" -> --bg.
 # ---------------------------------------------------------------------------
 
-# Light ("paper") — default Editorial Ledger reading & decision surface.
+# Light: the default reading and decision surface (slate canvas, white primary surfaces).
 PALETTE_LIGHT: dict[str, str] = {
-    "bg": "#f6f4ee",
+    "bg": "#eef2f6",
     "surface": "#ffffff",
-    "paper": "#efece4",
-    "sidebar-bg": "#f1efe8",
-    "fg": "#141311",
-    "fg-soft": "#3d3a33",
-    "muted": "#635e54",
-    "border": "#dfdcd2",
-    "border-2": "#c9c4b6",
-    "hairline": "#ece9e0",
-    "accent": "#1d4ed8",
-    "accent-soft": "#eaf0ff",
+    "paper": "#f4f7fa",
+    "drawer-bg": "#e7edf3",
+    "sidebar-bg": "#0f172a",
+    "sidebar-fg": "#cbd5e1",
+    "sidebar-on": "#1e293b",
+    "sidebar-ink": "#ffffff",
+    "fg": "#0f172a",
+    "fg-soft": "#334155",
+    "muted": "#536276",
+    "border": "#d5dde7",
+    "border-2": "#b4c0ce",
+    "hairline": "#e4eaf1",
+    "accent": "#0c665f",
+    "accent-soft": "#e1f2f0",
     "accent-contrast": "#ffffff",
-    "ok": "#15803d",
-    "warn": "#a16207",
-    "bad": "#b91c1c",
-    "mark": "#7c5129",
-    "mark-soft": "#cbb396",
+    "link": "#0b5c94",
+    "ok": "#146c35",
+    "warn": "#8a4600",
+    "bad": "#b3201f",
+    "info": "#1d4f91",
+    "info-soft": "#e5eefb",
+    "kpi": "#4338ca",
+    "kpi-soft": "#e6e4fd",
+    "third": "#8a4600",
+    "third-soft": "#fcefd9",
+    "find": "#fef3c7",
+    "tint": "rgba(15, 23, 42, 0.06)",
+    "mark": "#0c665f",
+    "mark-soft": "#d5dde7",
     "series-spy": "#de8f05",
     "series-qqq": "#5b8def",
     "series-policy": "#949494",
-    "seg-1": "#141311",
-    "seg-2": "#443f34",
-    "seg-3": "#7d7869",
-    "seg-4": "#b5b0a4",
-    "seg-5": "#dcdcd7",
-    "shadow-pop": "0 10px 28px rgba(20, 19, 17, 0.14)",
-    "scrim": "rgba(20, 19, 17, 0.42)",
+    "seg-1": "#0f172a",
+    "seg-2": "#334155",
+    "seg-3": "#64748b",
+    "seg-4": "#94a3b8",
+    "seg-5": "#cbd5e1",
+    "shadow-pop": "0 10px 28px rgba(15, 23, 42, 0.14)",
+    "shadow-side": "-2px 0 6px rgba(15, 23, 42, 0.05), -14px 0 36px rgba(15, 23, 42, 0.12)",
+    "scrim": "rgba(15, 23, 42, 0.42)",
     "glass-bg": "rgba(255, 255, 255, 0.94)",
-    "glass-border": "rgba(20, 19, 17, 0.08)",
+    "glass-border": "rgba(15, 23, 42, 0.08)",
 }
 
 PALETTE_WHITE_OVERRIDES: dict[str, str] = {
     "bg": "#ffffff",
-    "paper": "#f6f4ee",
-    "hairline": "#efeeea",
+    "paper": "#eef2f6",
+    "hairline": "#e7ecf2",
 }
 
-# Dark ("ink") — warm charcoal counterpart for evening review.
+# Dark: the same roles on a deep slate canvas.
 PALETTE_DARK: dict[str, str] = {
-    "bg": "#121210",
-    "surface": "#191815",
-    "paper": "#22201c",
-    "sidebar-bg": "#151412",
-    "fg": "#f2efe8",
-    "fg-soft": "#cbc6ba",
-    "muted": "#8e897d",
-    "border": "#2b2924",
-    "border-2": "#3d3a33",
-    "hairline": "#23211d",
-    "accent": "#7ba4ff",
-    "accent-soft": "#1c263b",
-    "accent-contrast": "#121210",
-    "ok": "#4ade80",
-    "warn": "#fbbf24",
-    "bad": "#f87171",
-    "mark": "#c49a6c",
-    "mark-soft": "#6c553c",
+    "bg": "#0b1220",
+    "surface": "#131c2b",
+    "paper": "#182334",
+    "drawer-bg": "#1c293b",
+    "sidebar-bg": "#0f172a",
+    "sidebar-fg": "#cbd5e1",
+    "sidebar-on": "#1e293b",
+    "sidebar-ink": "#ffffff",
+    "fg": "#e8eef6",
+    "fg-soft": "#c5d0dd",
+    "muted": "#9fadbf",
+    "border": "#2c3a4e",
+    "border-2": "#43546b",
+    "hairline": "#223044",
+    "accent": "#63d2c6",
+    "accent-soft": "#12383a",
+    "accent-contrast": "#0b1220",
+    "link": "#82c4f5",
+    "ok": "#63d18d",
+    "warn": "#f2b45f",
+    "bad": "#ff9691",
+    "info": "#93bdf7",
+    "info-soft": "#172a47",
+    "kpi": "#b3adfb",
+    "kpi-soft": "#26234f",
+    "third": "#f2b45f",
+    "third-soft": "#3a2a10",
+    "find": "#5a4410",
+    "tint": "rgba(232, 238, 246, 0.08)",
+    "mark": "#63d2c6",
+    "mark-soft": "#2c3a4e",
     "series-spy": "#de8f05",
     "series-qqq": "#5b8def",
     "series-policy": "#949494",
-    "seg-1": "#f2efe8",
-    "seg-2": "#b5b0a4",
-    "seg-3": "#7d7869",
-    "seg-4": "#443f34",
-    "seg-5": "#262219",
+    "seg-1": "#e8eef6",
+    "seg-2": "#c5d0dd",
+    "seg-3": "#94a3b8",
+    "seg-4": "#64748b",
+    "seg-5": "#334155",
     "shadow-pop": "0 14px 36px rgba(0, 0, 0, 0.55)",
+    "shadow-side": "-2px 0 6px rgba(0, 0, 0, 0.35), -14px 0 36px rgba(0, 0, 0, 0.45)",
     "scrim": "rgba(0, 0, 0, 0.62)",
-    "glass-bg": "rgba(25, 24, 21, 0.94)",
+    "glass-bg": "rgba(19, 28, 43, 0.94)",
     "glass-border": "rgba(255, 255, 255, 0.06)",
 }
 
 FONT_TOKENS: dict[str, str] = {
-    "sans": "'Inter', -apple-system, BlinkMacSystemFont, system-ui, sans-serif",
+    "sans": "-apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', system-ui, sans-serif",
     "serif": "'Source Serif 4', 'Iowan Old Style', Georgia, serif",
     "mono": "'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace",
 }
 
 TYPE_SCALE: dict[str, str] = {
     "fs-display": "24px",
-    "fs-title": "16px",
-    "fs-body": "13.5px",
-    "fs-caption": "11px",
+    "fs-title": "15px",
+    "fs-body": "13px",
+    "fs-caption": "11.5px",
+    "fs-prose": "14.5px",
 }
 
 SPACING_SCALE: dict[str, str] = {
@@ -111,9 +142,14 @@ SPACING_SCALE: dict[str, str] = {
 
 # Shared shell, geometry, motion, and elevation tokens (3 radii, flat cards).
 CHROME_TOKENS: dict[str, str] = {
-    "sidebar-width": "240px",
+    "sidebar-width": "176px",
     "sidebar-collapsed-width": "72px",
     "main-max-width": "1240px",
+    "spine-width": "238px",
+    "spine-rail-width": "56px",
+    "panel-width": "410px",
+    "col": "95ch",
+    "page-width": "1120px",
     "drawer-width": "540px",
     "header-height": "48px",
     "nav-item-height": "32px",
@@ -121,7 +157,8 @@ CHROME_TOKENS: dict[str, str] = {
     "icon-button-size": "32px",
     "mobile-control-font-size": "16px",
     "touch-target-size": "44px",
-    "reading-measure": "66ch",
+    "reading-measure": "var(--col)",
+    "z-popover": "60",
     "z-scrim": "80",
     "z-drawer": "90",
     "z-modal": "300",
@@ -132,7 +169,7 @@ CHROME_TOKENS: dict[str, str] = {
     "transition-fluid": "220ms cubic-bezier(0.16, 1, 0.3, 1)",
     "shadow-card": "none",
     "shadow-card-hover": "none",
-    "shadow-drawer": "-12px 0 32px rgba(20, 19, 17, 0.18)",
+    "shadow-drawer": "-12px 0 32px rgba(15, 23, 42, 0.18)",
 }
 
 _SCALE_TOKENS: dict[str, str] = {
@@ -149,9 +186,9 @@ def _vars(palette: dict[str, str], indent: str = "  ") -> str:
 def palette_css(default: str = "paper") -> str:
     """Emit the shared palette and scale tokens as CSS custom-property blocks.
 
-    ``default="paper"`` emits Editorial Ledger light paper ``:root`` plus
+    ``default="paper"`` emits the light slate ``:root`` plus
     ``[data-theme="white"]`` and ``[data-theme="dark"]`` overrides.
-    ``default="dark"`` emits a warm-charcoal dark-only ``:root``.
+    ``default="dark"`` emits a dark-only ``:root``.
     """
     if default == "dark":
         return ":root {\n" + _vars({**PALETTE_DARK, **FONT_TOKENS, **_SCALE_TOKENS}) + "\n}\n"
@@ -610,9 +647,10 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
   padding: var(--sp-1) 0; margin-bottom: var(--sp-2);
 }
 
-/* ---- rendered prose: editorial serif voice for analytical narrative, crisp
-   sans for headings/tables, mono for inline code ---- */
-.prose { font-family: var(--serif); font-size: 14px; line-height: 1.65; color: var(--fg-soft); }
+/* ---- rendered prose. It fills its column (max-width: none), so paragraphs, headings,
+   stat strips and tables all end at the same right edge. ---- */
+.prose { font-family: var(--sans); font-size: var(--fs-prose); line-height: 1.55;
+  color: var(--fg-soft); max-width: none; }
 .prose > :first-child { margin-top: 0; }
 .prose > :last-child { margin-bottom: 0; }
 .prose p { margin: 0 0 var(--sp-3); }
@@ -640,55 +678,35 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 /* ---- the research document (design_language §6.3). A reading surface, not a
    panel grid: hairline rules and whitespace instead of cards, because a
    document that grows boxes starts reading as a dashboard — which is where a
-   research surface loses its seriousness. Warmth comes from --mark on the
-   furniture (labels, masthead rule, footnote marks, note keylines), never from
-   a fill.
+   research surface loses its seriousness. --mark is ink for labels only, never
+   a fill or a rule beside text.
 
    .k-doc-row is the load-bearing idea. A margin note attaches to the ONE
    section it annotates rather than living in a standing gutter column: a
    reserved rail is empty everywhere a note isn't, which on a long page is a
    dead strip down the whole surface. Sections with nothing to annotate are
    full-bleed and use the entire measure. ---- */
-/* The master reading measure defines the document column; the document is that column
-   PLUS the note rail, so prose keeps a real measure whether or not a section
-   carries a note, and full-bleed sections (tables, bands) still get the whole
-   width. Setting .k-doc to a flat 76ch was wrong and browser measurement caught
-   it: the 13.5rem note rail ate the measure from the inside, leaving ~40ch of
-   prose in every annotated section. Prose is capped independently so a
-   full-bleed section does not run to a 100ch line. */
-.k-doc {
-  max-width: calc(var(--reading-measure) + 13.5rem + var(--sp-5)); }
-.k-doc .prose > :not(.k-table-shell) { max-width: var(--reading-measure); }
-/* A document that inherits its host's width. The workspace report owns its own
-   page width (--pad-x) and spans wide financial tables, so it takes the
-   document SEMANTICS — prose capped at the measure, notes, section rhythm —
-   without the outer clamp. Everything else about .k-doc still applies. */
+/* One column for the whole document: prose, tables and strips share its right edge. */
+.k-doc { max-width: max(var(--reading-measure), var(--page-width)); }
+/* A document that takes its host's width (the risk page's wide grids). */
 .k-doc-fluid { max-width: none; }
 .k-doc-row { display: grid;
   grid-template-columns: minmax(0, 1fr) 13.5rem;
   gap: 0 var(--sp-5); align-items: start; }
 
-/* Masthead: identity + stamps over one rule, with the mark as a short accent
-   under its left edge (the document's one branded pixel). */
-.k-doc-mast { position: relative; padding-bottom: var(--sp-3);
-  margin-bottom: var(--sp-5); border-bottom: 1px solid var(--border); }
-/* Drawn as a border, not a background fill: --mark is ink and furniture, and
-   test_mark_never_fills_a_control keeps that absolute rather than "absolute
-   except this one 1px case". */
-.k-doc-mast::after { content: ""; position: absolute; left: 0; bottom: -1px;
-  width: 72px; border-top: 2px solid var(--mark); }
+/* Masthead: identity and stamps over the page's sections. */
+.k-doc-mast { margin-bottom: var(--sp-4); }
 
-/* The margin note. --mark-soft is a KEYLINE token (below the text floor by
-   design) so it is legal here on the 1px rule and nowhere on the type. */
-.k-note { font-size: var(--fs-caption); line-height: 1.55; color: var(--muted);
-  padding-left: var(--sp-3); border-left: 1px solid var(--mark-soft); }
+/* A side remark: small, muted, set off by a tint and never by a coloured rule. */
+.k-note { font-size: var(--fs-caption); line-height: 1.55; color: var(--fg-soft);
+  padding: var(--sp-2) var(--sp-3); background: var(--drawer-bg); border-radius: var(--radius); }
 .k-note-title { display: block; color: var(--mark); font-size: var(--fs-caption);
   font-weight: 600; text-transform: uppercase; letter-spacing: 0.14em;
   margin-bottom: var(--sp-1); }
 
 /* Footnote marker. Sized in em, not px: a reference mark must scale with the
    prose it sits in rather than pin to a UI step. */
-.k-fn { font-size: var(--fs-caption); font-weight: 600; color: var(--mark);
+.k-fn { font-size: 10.5px; font-weight: 600; line-height: 0; color: var(--link);
   vertical-align: super; margin-left: 1px; }
 
 /* The stat band: a full-bleed strip of read-only figures between two rules.
@@ -706,9 +724,9 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
    under its question by a hairline, so a dodge reads as a dodge. */
 .k-qa { border-top: 1px solid var(--hairline); padding: var(--sp-2) 0 var(--sp-1); }
 .k-qa:first-child { border-top: 0; padding-top: 0; }
-.k-qa-q { font-family: var(--serif); font-size: var(--fs-body); line-height: 1.55;
+.k-qa-q { font-family: var(--sans); font-size: var(--fs-body); line-height: 1.55;
   color: var(--fg); }
-.k-qa-a { font-family: var(--serif); font-size: var(--fs-body); line-height: 1.6;
+.k-qa-a { font-family: var(--sans); font-size: var(--fs-body); line-height: 1.6;
   color: var(--muted); margin-top: var(--sp-1); padding-left: var(--sp-4);
   border-left: 1px solid var(--hairline); }
 .k-qa-who { font-family: var(--sans); font-size: var(--fs-caption); font-weight: 600;
@@ -755,7 +773,7 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
   padding: var(--sp-1) 0; }
 .k-prov-drawer > summary:hover, .k-prov-case > summary:hover { color: var(--fg); }
 .k-prov-case { margin: var(--sp-1) 0; padding-left: var(--sp-3);
-  border-left: 2px solid var(--border); }
+  border-left: 1px solid var(--border); }
 .k-prov-case > summary { display: flex; align-items: baseline; gap: var(--sp-2); }
 .k-prov-rationale { font-size: var(--fs-caption); color: var(--fg-soft);
   margin: var(--sp-1) 0; }
@@ -1294,3 +1312,576 @@ def controls_js() -> str:
     """
 
     return _CONTROLS_JS + _READ_REQUEST_JS
+
+
+# ---------------------------------------------------------------------------
+# The page shell: rail, topbar, report spine, side panel, quiet drawers.
+# ---------------------------------------------------------------------------
+
+_SHELL_CSS = """
+*, *::before, *::after { box-sizing: border-box; }
+html { scroll-behavior: smooth; }
+body { margin: 0; line-height: 1.5; font-variant-numeric: tabular-nums; }
+a { color: var(--link); text-decoration: none; }
+a:hover { text-decoration: underline; }
+a.k-btn, a.k-btn:hover, a.k-chip, a.k-chip:hover { text-decoration: none; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.sub { color: var(--muted); font-size: 12px; line-height: 1.45; }
+.k-state { color: var(--fg-soft); }
+section > .k-section-title { margin-bottom: var(--sp-2); }
+p.k-empty { margin: 0; padding: var(--sp-2) 0; }
+p.k-label { font-weight: 400; letter-spacing: 0; text-transform: none; }
+.prose td.num { white-space: normal; }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: var(--sp-2); top: var(--sp-2); z-index: var(--z-modal); padding: var(--sp-2);
+  background: var(--surface); }
+
+/* ---- rail and topbar ---- */
+.rail { position: fixed; inset: 0 auto 0 0; width: var(--sidebar-width); z-index: 40;
+  display: flex; flex-direction: column; background: var(--sidebar-bg); color: var(--sidebar-fg);
+  border-right: 1px solid var(--sidebar-on); }
+.rail .brand { display: flex; align-items: center; height: var(--header-height);
+  padding: 0 var(--sp-4); font-size: 14px; font-weight: 650; color: var(--sidebar-ink); }
+.rail nav { display: grid; gap: 2px; margin-top: var(--sp-2); }
+.rail nav a { display: flex; align-items: center; gap: 11px; min-height: 36px;
+  margin-inline: 6px; padding: 0 var(--sp-3); border-radius: var(--radius); font-weight: 500;
+  color: var(--sidebar-fg); text-decoration: none; }
+.rail nav a:hover, .rail nav a[aria-current] { background: var(--sidebar-on); color: var(--sidebar-ink); }
+.rail nav svg { width: 18px; height: 18px; flex: none; }
+.rail nav.rail-more { margin-top: auto; padding: var(--sp-2) 0 var(--sp-3);
+  border-top: 1px solid var(--sidebar-on); }
+.rail nav.rail-more a { min-height: 28px; font-size: 12px; }
+.main { margin-left: var(--sidebar-width); min-width: 0; }
+.topbar { position: sticky; top: 0; z-index: 30; display: flex; align-items: center;
+  gap: var(--sp-3); height: var(--header-height); padding: 0 var(--sp-5);
+  background: var(--surface); border-bottom: 1px solid var(--border); }
+.topbar .jump { min-width: 190px; }
+.topbar .jump .k-select-trigger { min-block-size: 30px; padding-block: 4px;
+  background-color: var(--paper); font-weight: 600; }
+.topbar .page-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font-size: 14px; font-weight: 650; }
+.topbar .triage { margin-left: auto; white-space: nowrap; }
+.topbar .triage a { color: var(--fg-soft); font-weight: 550; }
+.view > main { padding: 18px var(--sp-5) 36px; }
+.k-doc-mast .k-section-title { font-size: 19px; line-height: 1.35; letter-spacing: -0.015em; }
+.lede { margin: 3px 0 0; color: var(--muted); }
+
+/* ---- quiet drawer: a secondary layer, tinted into the canvas, its role stated ---- */
+.qdrawer { margin-top: var(--sp-3); background: var(--drawer-bg); border-radius: var(--radius); }
+.qdrawer > summary { display: flex; align-items: center; gap: var(--sp-2); padding: var(--sp-2) 14px;
+  color: var(--fg-soft); font-size: 12.5px; }
+.qdrawer summary::before { content: none; }
+.qdrawer summary::after { content: ""; width: 12px; height: 12px; margin-left: auto; flex: none;
+  background: var(--k-chevron) center / 12px no-repeat; transition: transform var(--transition); }
+.qdrawer[open] > summary::after, .qdrawer-pin > details[open] > summary::after {
+  transform: rotate(180deg); }
+.qdrawer summary:hover { color: var(--fg); }
+.qdrawer-body { padding: 10px 14px var(--sp-3); border-top: 1px solid var(--border);
+  font-size: 12.5px; color: var(--fg-soft); }
+.qdrawer-body > :first-child { margin-top: 0; }
+.qdrawer-body > :last-child { margin-bottom: 0; }
+.qdrawer .k-table-shell { background: transparent; border: 0; }
+.role-tag { flex: none; padding: 1px 6px; border-radius: 3px; background: var(--tint);
+  color: var(--fg-soft); font-size: 10.5px; font-weight: 650; line-height: 1.5; letter-spacing: 0.04em;
+  text-transform: uppercase; white-space: nowrap; }
+.qdrawer-pin > .role-tag { float: left; margin: 9px var(--sp-2) 0 14px; }
+.qdrawer-pin > details > summary { display: flex; align-items: center; overflow: hidden;
+  padding: var(--sp-2) 14px var(--sp-2) 0; font-size: 12.5px; color: var(--fg-soft);
+  text-transform: none; letter-spacing: 0; font-weight: 400; }
+.qdrawer-pin > details > :not(summary) { clear: both; }
+
+/* ---- source tags, stat strip, boxed lists ---- */
+.src { display: inline-grid; place-items: center; width: 15px; height: 15px; flex: none;
+  border-radius: 3px; font-size: 9.5px; font-weight: 700; line-height: 1; }
+.src-R { background: var(--info-soft); color: var(--info); }
+.src-D { background: var(--accent-soft); color: var(--accent); }
+.src-T { background: var(--third-soft); color: var(--third); }
+.src-M { background: var(--fg); color: var(--surface); }
+.src-K { background: var(--kpi-soft); color: var(--kpi); }
+.legend { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-3); color: var(--muted);
+  font-size: 12px; }
+.legend > span, .metric { display: inline-flex; align-items: center; gap: 5px; }
+.metrics { display: flex; flex-wrap: wrap; gap: 5px; }
+.metrics .metric { padding: 2px 6px; background: var(--paper); border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm); color: var(--fg-soft); font-size: 11.5px; }
+.strip { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(0, 1fr);
+  margin: 0 0 var(--sp-4); background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); overflow: hidden; }
+.strip > div { min-width: 0; padding: 10px 14px; box-shadow: 1px 0 0 var(--hairline); }
+.strip dt { color: var(--muted); font-size: 11.5px; font-weight: 500; }
+.strip dd { margin: 0; font-size: 18px; font-weight: 650; line-height: 1.3; }
+.strip dd.sub { font-size: 12px; font-weight: 400; line-height: 1.4; }
+.head-row { display: flex; align-items: flex-end; justify-content: space-between; flex-wrap: wrap;
+  gap: var(--sp-2) var(--sp-4); margin-bottom: 14px; }
+.head-row .k-doc-mast { margin: 0; }
+.sec-head { display: flex; align-items: baseline; flex-wrap: wrap; gap: var(--sp-1) 10px;
+  margin: var(--sp-5) 0 var(--sp-2); }
+.sec-head h2 { margin: 0; font-size: 14.5px; font-weight: 650; }
+.box { min-width: 0; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); overflow-x: auto; }
+.box-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+  padding: 9px 14px; background: var(--paper); border-bottom: 1px solid var(--border); }
+.box-head h2 { margin: 0; font-size: 12.5px; font-weight: 640; }
+.find { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); padding: var(--sp-3) 14px;
+  margin-bottom: 14px; background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--radius); }
+.find form { display: flex; flex: 1 1 320px; gap: var(--sp-2); }
+.find input[type="search"] { flex: 1; min-width: 0; height: 34px; background: var(--paper); }
+.k-btn[aria-current] { background: var(--accent-soft); color: var(--accent);
+  border-color: var(--accent); }
+.hits { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 14px;
+  align-items: start; }
+.hits > section, .hits .sec-head { margin-top: 0; }
+.hit { padding: 11px 14px; border-bottom: 1px solid var(--hairline); }
+.hit:last-child { border-bottom: 0; }
+.hit-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2);
+  margin-bottom: 4px; }
+.hit p { margin: 0; color: var(--fg-soft); line-height: 1.5; overflow-wrap: anywhere; }
+mark { padding: 0 2px; border-radius: 2px; background: var(--find); color: var(--fg); }
+
+/* ---- data table: headers and figures share one alignment ---- */
+.tbl { width: 100%; border-collapse: collapse; }
+.tbl th { padding: var(--sp-2) var(--sp-3); background: var(--paper); color: var(--muted);
+  border-bottom: 1px solid var(--border); font-size: 11.5px; font-weight: 600; text-align: left;
+  white-space: nowrap; }
+.tbl td { padding: 9px var(--sp-3); border-bottom: 1px solid var(--hairline); vertical-align: middle;
+  line-height: 1.4; }
+.tbl tr:last-child td { border-bottom: 0; }
+.tbl th.num, .tbl td.num { text-align: right; white-space: nowrap; }
+.tbl td.act { text-align: right; white-space: nowrap; }
+.tbl .name { font-weight: 640; color: var(--fg); }
+tr[data-href], tr[data-panel] { cursor: pointer; }
+tr[data-href]:hover, tr[data-panel]:hover { background: var(--paper); }
+tr[data-panel].on { background: var(--accent-soft); }
+button.th, button.row { padding: 0; border: 0; background: none; color: inherit; font: inherit;
+  text-align: inherit; cursor: pointer; }
+button.row { font-weight: 640; color: var(--fg); }
+button.th::after { content: "↕"; margin-left: 4px; font-size: 10px; }
+button.th:hover, th[aria-sort="ascending"] button.th, th[aria-sort="descending"] button.th {
+  color: var(--fg); }
+th[aria-sort="ascending"] button.th::after { content: "↑"; }
+th[aria-sort="descending"] button.th::after { content: "↓"; }
+
+/* ---- side panel: one docked panel, closed by default ---- */
+.side-panel { position: fixed; top: var(--header-height); right: 0; bottom: 0; z-index: 35;
+  width: var(--panel-width); padding: 18px 20px; overflow-y: auto; background: var(--surface);
+  border-left: 1px solid var(--border); box-shadow: var(--shadow-side); }
+.side-panel:focus { outline: none; }
+body.panel-open .view { margin-right: var(--panel-width); }
+.panel-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 10px;
+  padding-bottom: var(--sp-3); border-bottom: 1px solid var(--hairline); }
+.panel-head h2 { margin: 0; font-size: 15.5px; font-weight: 650; line-height: 1.35;
+  overflow-wrap: anywhere; }
+.panel-close { flex: none; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 5px;
+  background: none; color: var(--muted); font-size: 18px; line-height: 1; cursor: pointer; }
+.panel-close:hover { background: var(--paper); color: var(--fg); }
+.panel-nav { display: flex; align-items: center; gap: var(--sp-2); margin: var(--sp-3) 0; }
+.side-panel h3, .side-panel section > h2 { margin: 14px 0 6px; color: var(--muted); font-size: 11px;
+  font-weight: 650; letter-spacing: 0.05em; text-transform: uppercase; }
+.side-panel section { margin-top: 0; }
+.side-panel p { margin: 6px 0; }
+.side-panel pre.passage { max-height: 24rem; font-size: 12.5px; }
+.check-list { display: grid; gap: 6px; margin: 0; padding: 0; list-style: none; font-size: 12.5px; }
+.check-list li { padding-left: 15px; position: relative; }
+.check-list li::before { content: ""; position: absolute; left: 0; top: 7px; width: 6px; height: 6px;
+  border-radius: var(--radius-full); background: var(--muted); }
+.k-fn.on { padding: 0 3px; border-radius: 3px; background: var(--accent-soft); color: var(--accent); }
+
+/* ---- report: the reading spine beside one column ---- */
+.report-shell { display: grid; grid-template-columns: var(--spine-width) minmax(0, 1fr);
+  min-height: calc(100vh - var(--header-height)); }
+.report-shell.panel-open { grid-template-columns: var(--spine-rail-width) minmax(0, 1fr); }
+.spine, .spine-rail { background: var(--paper); border-right: 1px solid var(--border); }
+.spine { padding: 0 var(--sp-3); }
+.spine-rail { padding: 0 6px; }
+.report-shell.panel-open .spine, .report-shell:not(.panel-open) .spine-rail { display: none; }
+.spine-stick { position: sticky; top: var(--header-height); display: flex; flex-direction: column;
+  justify-content: space-between; gap: var(--sp-4); height: calc(100vh - var(--header-height));
+  padding: 16px 0 18px; overflow-y: auto; scrollbar-width: none; }
+.spine-label { padding: 0 var(--sp-2) var(--sp-2); color: var(--muted); font-size: 10.5px;
+  font-weight: 650; letter-spacing: 0.06em; text-transform: uppercase; }
+.spine a, .spine-rail a { text-decoration: none; }
+.spine-item { display: flex; align-items: baseline; gap: var(--sp-2); padding: 5px var(--sp-2);
+  border-radius: 5px; color: var(--fg-soft); font-size: 12.5px; font-weight: 500; }
+.spine-item .n { flex: none; width: 18px; color: var(--muted); font-size: 11px; }
+.spine-sub { display: grid; gap: 2px; margin: 2px 0 6px; padding-left: 28px; }
+.spine-sub a { padding: 2px 6px; border-radius: var(--radius-sm); color: var(--muted); font-size: 11.5px; }
+.spine-item:hover, .spine-sub a:hover, .rail-tick:hover { background: var(--drawer-bg); }
+.spine-item.active, .rail-tick.active { background: var(--accent-soft); color: var(--accent);
+  font-weight: 640; }
+.spine-item.active .n { color: var(--accent); }
+.spine-sub a.active { background: var(--tint); color: var(--fg); font-weight: 600; }
+.spine-audit { padding-top: var(--sp-3); border-top: 1px solid var(--border); }
+.spine-audit dl { margin: 0; }
+.audit-row { display: flex; justify-content: space-between; gap: var(--sp-2); padding: 2.5px var(--sp-2);
+  color: var(--muted); font-size: 11.5px; }
+.audit-row dd { margin: 0; color: var(--fg-soft); font-weight: 600; text-align: right; }
+.audit-row dd.flag, .audit-row dd.flag a { color: var(--warn); }
+.spine-rail .spine-stick { align-items: center; }
+.rail-tick, .rail-expand, .audit-pip { display: grid; place-items: center; width: 34px; height: 28px;
+  margin-bottom: 4px; border-radius: 5px; color: var(--muted); font-size: 11.5px; font-weight: 600; }
+.rail-expand { padding: 0; border: 0; background: none; cursor: pointer; }
+.audit-pip { background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--warn); }
+.report-main { width: 100%; max-width: max(var(--col), var(--page-width)); margin-inline: auto;
+  padding: 20px 32px 36px; }
+.report-shell.panel-open .report-main { padding: 18px 26px 32px; }
+.kicker { margin-bottom: 4px; color: var(--accent); font-size: 11px; font-weight: 650;
+  letter-spacing: 0.06em; text-transform: uppercase; }
+.rep-h1 { margin: 0 0 6px; font-size: 24px; font-weight: 700; line-height: 1.25; letter-spacing: -0.02em; }
+.rep-sec { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
+.sub-sec { margin-top: 0; }
+.prose .rep-sec h2 { margin: 0 0 6px; font-size: 17.5px; font-weight: 700; line-height: 1.3;
+  color: var(--fg); letter-spacing: -0.012em; }
+.prose .rep-sec h3 { margin: 18px 0 6px; font-size: 14.5px; font-weight: 650; }
+.rep-sec h2, .rep-sec h3 { scroll-margin-top: calc(var(--header-height) + 14px); }
+.end-mark { height: 1px; }
+
+@media (max-width: 1100px) {
+  :root { --panel-width: 340px; --spine-width: 200px; }
+  .hits { grid-template-columns: minmax(0, 1fr); }
+}
+/* Phone: the rail is a strip, the spine a sticky strip, the panel a bottom sheet. */
+@media (max-width: 760px) {
+  .rail { position: static; width: auto; flex-direction: row; align-items: center; overflow-x: auto;
+    scrollbar-width: none; border-right: 0; }
+  .rail .brand { height: 44px; padding-right: var(--sp-2); }
+  .rail nav, .rail nav.rail-more { display: flex; margin: 0; padding: 0; border: 0; }
+  .rail nav a, .rail nav.rail-more a { min-height: 44px; margin: 0; white-space: nowrap; }
+  .rail nav svg { display: none; }
+  .main { margin-left: 0; }
+  .topbar { gap: var(--sp-2); padding: 0 14px; }
+  .topbar .jump { min-width: 0; flex: 0 1 150px; }
+  .topbar .jump .k-select-trigger { min-block-size: 36px; }
+  .topbar .page-title { display: none; }
+  .view > main { padding: 14px 14px 28px; }
+  body.panel-open .view { margin-right: 0; padding-bottom: 62vh; }
+  .side-panel { top: auto; left: 0; width: 100%; height: 62vh; border-left: 0;
+    border-top: 1px solid var(--border); border-radius: var(--sp-3) var(--sp-3) 0 0; }
+  .strip { grid-auto-flow: row; grid-template-columns: 1fr 1fr; }
+  .strip > div { box-shadow: 1px 0 0 var(--hairline), 0 1px 0 var(--hairline); }
+  .tbl { min-width: 640px; }
+  .k-chip { white-space: normal; }
+  .report-shell, .report-shell.panel-open { display: flex; flex-direction: column; }
+  .report-shell .spine, .report-shell.panel-open .spine, .spine .spine-stick { display: contents; }
+  .report-shell .spine-rail { display: none; }
+  .spine-nav { order: 0; position: sticky; top: var(--header-height); z-index: 20; display: flex;
+    gap: 4px; padding: 7px 14px; overflow-x: auto; scrollbar-width: none; background: var(--paper);
+    border-bottom: 1px solid var(--border); }
+  .spine-nav .spine-label, .spine-nav .spine-sub { display: none; }
+  .spine-item { flex: none; align-items: center; min-height: 32px; white-space: nowrap; }
+  .report-shell .report-main, .report-shell.panel-open .report-main { order: 1;
+    padding: 16px 14px 24px; }
+  .spine-audit { order: 2; margin: 0 14px 24px; }
+  .rep-h1 { font-size: 21px; }
+  .prose { overflow-wrap: anywhere; }
+  .rep-sec h2, .rep-sec h3 { scroll-margin-top: calc(var(--header-height) + 60px); }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  .qdrawer summary::after { transition: none; }
+}
+"""
+
+
+def shell_css() -> str:
+    """The Option B v4 page shell; compose after ``controls_css``."""
+    return _SHELL_CSS
+
+
+THEME_KEY = "counterread-theme"
+# Runs in the head, before the first paint: the saved choice, else the system's.
+THEME_JS = (
+    "(()=>{let t=null;try{t=localStorage.getItem('" + THEME_KEY + "')}catch{}"
+    "if(t!=='light'&&t!=='dark')t=matchMedia('(prefers-color-scheme: dark)').matches"
+    "?'dark':'light';document.documentElement.dataset.theme=t})()"
+)
+
+_SHELL_JS = r"""
+(() => {
+  'use strict';
+  const $ = (q, from = document) => from.querySelector(q);
+  const $$ = (q, from = document) => [...from.querySelectorAll(q)];
+  const root = document.documentElement, body = document.body;
+  const el = (tag, cls, ...kids) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    node.append(...kids);
+    return node;
+  };
+
+  /* Theme: the choice is kept on this device. */
+  const theme = $('.theme');
+  const nameTheme = () => {
+    const next = root.dataset.theme === 'dark' ? 'Light' : 'Dark';
+    theme.textContent = next;
+    theme.setAttribute('aria-label', `Use the ${next.toLowerCase()} theme`);
+  };
+  if (theme) {
+    nameTheme();
+    theme.addEventListener('click', () => {
+      root.dataset.theme = root.dataset.theme === 'dark' ? 'light' : 'dark';
+      try { localStorage.setItem('counterread-theme', root.dataset.theme); } catch {}
+      nameTheme();
+    });
+  }
+
+  /* Company jump */
+  const jump = $('select.jump');
+  if (jump) jump.addEventListener('change', () => {
+    if (jump.value) location.href = '/c/' + encodeURIComponent(jump.value);
+  });
+
+  /* Copy buttons */
+  async function copy(text) {
+    try { await navigator.clipboard.writeText(text); return true; } catch {}
+    const area = el('textarea');
+    area.value = text;
+    body.append(area);
+    area.select();
+    let done = false;
+    try { done = document.execCommand('copy'); } catch {}
+    area.remove();
+    return done;
+  }
+  async function copied(button) {
+    const label = button.dataset.label || (button.dataset.label = button.textContent);
+    button.textContent = await copy(button.dataset.copy) ? 'Copied' : 'Copy failed';
+    setTimeout(() => { button.textContent = label; }, 1600);
+  }
+
+  /* The one side panel: a source, a rule verdict, an automation or an issue. */
+  const panel = $('#side-panel'), shell = $('.report-shell');
+  const onSource = location.pathname.startsWith('/s/');
+  let shown = '', opener = null;
+  function kept(id) {
+    const held = id && document.getElementById(id);
+    return held instanceof HTMLTemplateElement ? held : null;
+  }
+  const ruleOf = (href) => href.includes('#t-') ? kept('panel-rule-' + href.split('#t-')[1]) : null;
+  const opens = (href) => (href.startsWith('/s/') && !onSource) || Boolean(ruleOf(href));
+  const cites = shell
+    ? [...new Set($$('.report-main a.k-fn').map((a) => a.getAttribute('href')))].filter(opens) : [];
+
+  /* Opening the panel narrows the column: keep the line being read where it was. */
+  function hold(node, change) {
+    const before = node && node.isConnected ? node.getBoundingClientRect().top : null;
+    change();
+    if (before !== null) {
+      scrollTo({ top: scrollY + node.getBoundingClientRect().top - before, behavior: 'instant' });
+    }
+  }
+  /* A bottom sheet, or a new line break, can cover the line that was pressed. */
+  function reveal(node) {
+    const at = node.getBoundingClientRect();
+    const floor = panel.offsetWidth >= innerWidth ? panel.getBoundingClientRect().top : innerHeight;
+    if (at.width && (at.top < 110 || at.bottom > floor - 20)) {
+      scrollTo({ top: scrollY + at.top - floor * 0.4, behavior: 'instant' });
+    }
+  }
+  function close() {
+    if (!panel || panel.hidden) return;
+    const from = opener;
+    hold(from, () => {
+      panel.hidden = true;
+      body.classList.remove('panel-open');
+      if (shell) shell.classList.remove('panel-open');
+    });
+    $$('.on').forEach((n) => { n.classList.remove('on'); n.removeAttribute('aria-current'); });
+    if (from && from.isConnected) from.focus({ preventScroll: true });
+    shown = '';
+    opener = null;
+  }
+  function draw(kicker, title, ...parts) {
+    const shut = el('button', 'panel-close', '\u00d7');
+    shut.type = 'button';
+    shut.setAttribute('aria-label', 'Close');
+    const head = el('div', 'panel-head', el('div', '', el('div', 'sub', kicker), el('h2', '', title)), shut);
+    const at = cites.indexOf(shown);
+    if (at >= 0) {
+      const step = (label, to) => {
+        const b = el('button', 'k-btn k-btn-quiet k-btn-sm', label);
+        b.type = 'button';
+        b.disabled = !cites[to];
+        b.addEventListener('click', () => {
+          const next = $$('.report-main a.k-fn').find((a) => a.getAttribute('href') === cites[to]);
+          open(cites[to], next);
+          next.scrollIntoView({ block: 'center' });
+        });
+        return b;
+      };
+      parts.unshift(el('div', 'panel-nav', step('← Previous', at - 1),
+        el('span', 'sub', `${at + 1} of ${cites.length}`), step('Next →', at + 1)));
+    }
+    panel.replaceChildren(head, ...parts);
+    panel.scrollTop = 0;
+  }
+
+  function open(key, from) {
+    hold(from, () => {
+      panel.hidden = false;
+      body.classList.add('panel-open');
+      if (shell) shell.classList.add('panel-open');
+    });
+    if (from && !panel.contains(from)) {
+      opener = from;
+      reveal(from);
+    }
+    shown = key;
+    $$('.on').forEach((n) => { n.classList.remove('on'); n.removeAttribute('aria-current'); });
+    $$('a.k-fn, tr[data-panel]').forEach((n) => {
+      if ((n.dataset.panel || n.getAttribute('href')) !== key) return;
+      n.classList.add('on');
+      n.setAttribute('aria-current', 'true');
+    });
+    const held = kept(key) || ruleOf(key);
+    if (held) draw(held.dataset.kicker || '', held.dataset.title || '', held.content.cloneNode(true));
+    else source(key);
+    panel.focus({ preventScroll: true });
+  }
+  async function source(href) {
+    const full = el('a', 'k-btn k-btn-quiet k-btn-sm', 'Open the full source page');
+    full.href = href;
+    full.dataset.full = '1';
+    draw('Source', 'Loading…', el('p', '', full));
+    try {
+      const answer = await window.uiFetch(href, { headers: { Accept: 'text/html' } });
+      const doc = new DOMParser().parseFromString(await answer.text(), 'text/html');
+      const found = $('.k-doc', doc);
+      if (shown !== href) return;                     /* another source was opened meanwhile */
+      const title = $('h1', found), kicker = $('.k-label-mark', found);
+      const words = [kicker ? kicker.textContent : 'Source', title ? title.textContent : ''];
+      $$('.k-doc-mast, script, style, [data-audit-only]', found).forEach((n) => n.remove());
+      draw(words[0], words[1], ...found.childNodes, el('p', '', full));
+    } catch {
+      if (shown === href) draw('Source', 'This source could not be loaded here', el('p', '', full));
+    }
+  }
+
+  document.addEventListener('click', (e) => {
+    if (e.defaultPrevented || e.button || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+    if (!(e.target instanceof Element)) return;
+    const button = e.target.closest('[data-copy]');
+    if (button) { copied(button); return; }
+    if (e.target.closest('.panel-close, .rail-expand')) { close(); return; }
+    const link = e.target.closest('a[href]');
+    if (link) {
+      const href = link.getAttribute('href');
+      if (!panel || link.dataset.full || !opens(href)) return;
+      e.preventDefault();
+      if (shown === href) close(); else open(href, link);
+      return;
+    }
+    const row = e.target.closest('tr[data-panel], tr[data-href]');
+    if (!row || String(getSelection())) return;
+    if (e.target.closest('button:not(.row), input, select, textarea, form, summary')) return;
+    if (row.dataset.href) location.href = row.dataset.href;
+    else if (shown === row.dataset.panel) close();
+    else open(row.dataset.panel, $('button.row', row) || row);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.defaultPrevented) close();
+  });
+
+  /* Sortable tables: ascending, descending, then the order they came in. */
+  $$('table[data-sort]').forEach((table) => {
+    const rows = [...table.tBodies[0].rows], heads = [...table.tHead.rows[0].cells];
+    const key = (row, i) => row.cells[i].dataset.v ?? row.cells[i].textContent.trim();
+    heads.forEach((th, i) => {
+      const b = $('button.th', th);
+      if (!b) return;
+      b.addEventListener('click', () => {
+        const next = { none: 'ascending', ascending: 'descending', descending: 'none' }[
+          th.getAttribute('aria-sort')];
+        heads.forEach((h) => { if (h.hasAttribute('aria-sort')) h.setAttribute('aria-sort', 'none'); });
+        th.setAttribute('aria-sort', next);
+        const sign = next === 'descending' ? -1 : 1;
+        const order = next === 'none' ? rows : [...rows].sort((x, y) => {
+          const a = key(x, i), c = key(y, i);
+          if (!a || !c) return !a - !c;               /* an absent value stays last */
+          return sign * a.localeCompare(c, 'en', { numeric: true });
+        });
+        table.tBodies[0].append(...order);
+      });
+    });
+  });
+
+  /* Reading spine: a section is active while it crosses a line 28% down the window. */
+  const spots = $$('[data-spy]');
+  if (shell && spots.length) {
+    const links = $$('.spine-item, .spine-sub a, .rail-tick'), crossing = new Set();
+    const last = spots.filter((s) => s.matches('.rep-sec')).pop() || spots[spots.length - 1];
+    let held = 0, atEnd = false;
+    const mark = (ids) => links.forEach((a) => {
+      const on = ids.includes(a.getAttribute('href').slice(1));
+      const strip = a.closest('.spine-nav');
+      if (on && !a.classList.contains('active') && strip && innerWidth <= 760) {
+        strip.scrollTo({ left: a.offsetLeft - 14 });
+      }
+      a.classList.toggle('active', on);
+      if (on) a.setAttribute('aria-current', 'location'); else a.removeAttribute('aria-current');
+    });
+    const spy = () => {
+      if (held) return;
+      const ids = atEnd ? [last.dataset.spy]
+        : spots.filter((s) => crossing.has(s)).map((s) => s.dataset.spy);
+      mark(ids.length ? ids : [spots[0].dataset.spy]);
+    };
+    const line = new IntersectionObserver((seen) => {
+      seen.forEach((x) => { if (x.isIntersecting) crossing.add(x.target); else crossing.delete(x.target); });
+      spy();
+    }, { rootMargin: '-28% 0px -71.9% 0px' });
+    spots.forEach((s) => line.observe(s));
+    new IntersectionObserver(([x]) => { atEnd = x.isIntersecting && scrollY > 0; spy(); })
+      .observe($('.end-mark'));
+    links.forEach((a) => a.addEventListener('click', () => {
+      /* keep the chosen link active while the page moves to it */
+      const spot = document.getElementById(a.getAttribute('href').slice(1)).closest('[data-spy]');
+      const parent = spot.parentElement.closest('[data-spy]');
+      mark([spot, parent].filter(Boolean).map((s) => s.dataset.spy));
+      clearTimeout(held);
+      held = setTimeout(() => { held = 0; }, 1200);
+    }));
+  }
+})();
+"""
+
+
+def shell_js() -> str:
+    """The shell's runtime: theme, company jump, copy buttons, sortable tables, the one side
+    panel and the reading spine. Every link it enhances also works without it."""
+    return _SHELL_JS
+
+
+Role = Literal[
+    "Methodology", "Supporting data", "Diagnostics", "Technical details", "Coverage note"
+]
+
+
+def drawer(role: Role, label: str, body: str, *, open_: bool = False) -> str:
+    """A quiet drawer for a secondary layer, with a pill that says why it is folded. ``label``
+    and ``body`` are HTML. Errors, broken checks and owner actions are never put in one."""
+    return (
+        f"<details class='qdrawer'{' open' if open_ else ''}><summary>"
+        f"<span class='role-tag'>{role}</span><span>{label}</span></summary>"
+        f"<div class='qdrawer-body'>{body}</div></details>"
+    )
+
+
+def pinned_drawer(role: Role, details: str) -> str:
+    """``drawer`` around a ``<details>`` whose own markup other modules' tests pin."""
+    return f"<div class='qdrawer qdrawer-pin'><span class='role-tag'>{role}</span>{details}</div>"
+
+
+SOURCE_TAGS = {
+    "R": "Reported",
+    "D": "Derived",
+    "T": "Third-party",
+    "M": "Guidance",
+    "K": "Company KPI",
+}
+
+
+def source_tag(letter: str) -> str:
+    """The one-letter mark that says where a figure comes from."""
+    name = escape(SOURCE_TAGS[letter])
+    return f"<span class='src src-{letter}' title='{name}'>{letter}</span>"
