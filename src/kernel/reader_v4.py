@@ -1606,6 +1606,153 @@ AUTOMATIONS = (
         "roster",
     ),
 )
+
+
+class ChatTool(NamedTuple):
+    tool: str
+    title: str
+    saves: str
+    summary: str
+    included: Sequence[tuple[str, str]]
+    why: str
+    technical: Sequence[str]
+
+
+CHAT_TOOLS = (
+    ChatTool(
+        "ownership_disclosure_scan",
+        "13F & Congress ownership scan",
+        "Nothing",
+        "Shows what 20 well-known growth, technology and macro investors bought and sold in the "
+        "latest reported quarter, and what members of Congress reported trading.",
+        (
+            (
+                "Agreement and divergent positioning",
+                "lists the names where investors moved the same way apart from the names where some "
+                "bought and others sold. Their mandates differ: a macro fund can hedge what a "
+                "long-term holder adds to.",
+            ),
+            (
+                "13F limits",
+                "holdings are as of quarter end and arrive up to 45 days later. Short positions are "
+                "not reported.",
+            ),
+            (
+                "House trades",
+                "are downloaded automatically from the House Clerk. A scanned paper report is "
+                "listed with its link, not read.",
+            ),
+            (
+                "Senate trades",
+                "need a visible browser, because the Senate site blocks automatic downloads. If that "
+                "check is skipped, the answer says the Senate was not checked.",
+            ),
+        ),
+        "It is background on what other people did, not evidence about your companies. So it is "
+        "never scheduled, and nothing from it is stored in the database.",
+        (
+            "src/kernel/skills/ownership-disclosure-scan/SKILL.md",
+            "src/kernel/skills/ownership-disclosure-scan/scripts/ownership_scan.py 13f --all",
+            "src/kernel/skills/ownership-disclosure-scan/scripts/ownership_scan.py house --days 60",
+            "https://efdsearch.senate.gov/search/",
+        ),
+    ),
+    ChatTool(
+        "kernel_operate",
+        "On-demand lenses & kernel jobs",
+        "Reports, factors and model runs",
+        "Writes a deeper review of a company, or refreshes one part of the research, when you ask.",
+        (
+            ("Bear case and red team", "argue against a company you hold, or the whole portfolio."),
+            ("Executive pay", "reads the latest proxy statement and reviews how leaders are paid."),
+            ("Research memo", "writes a full memo from the company's SEC reports."),
+            (
+                "Tenets",
+                "proposes investing rules from your past decisions. None applies until you approve it.",
+            ),
+            ("Business factors", "scores what drives each company you hold."),
+            (
+                "DCF re-pricing",
+                "previews every model on new shared assumptions, and saves only after you say yes. "
+                "The Shared DCF assumptions page does this too.",
+            ),
+            ("Limits", "most of these use AI calls, and they do not run in the protected hours."),
+        ),
+        "Each job answers one question you have now, and most share your AI subscription limit with "
+        "the scheduled work. Saved reports open in this reader.",
+        (
+            "src/kernel/skills/operate/SKILL.md",
+            "python -m kernel lens bear_case|red_team|exec_pay",
+            "python -m kernel research",
+            "python -m kernel tenets distill",
+            "python -m kernel feeds factors",
+            "python -m kernel dcf shared",
+            "python -m kernel dcf reprice-all",
+        ),
+    ),
+    ChatTool(
+        "process_scorecard",
+        "Decision journal & process scorecard",
+        "Your notes, grades and tenets",
+        "Records why you made a decision before the result is known, and later compares the quality "
+        "of your reasoning with the result.",
+        (
+            (
+                "Trade notes",
+                "keeps your own words. Later thoughts are added below, never over them.",
+            ),
+            (
+                "Clarity check",
+                "asks what would prove you wrong, and sends a vague note back before it is saved. "
+                "You can choose to save it as it is.",
+            ),
+            (
+                "Scorecard",
+                "sorts decisions into four groups: clear or thin reasoning, ahead of or behind SPY.",
+            ),
+            (
+                "Tenets",
+                "lists your investing rules, and adds, approves or retires one when you say so.",
+            ),
+            ("Limits", "a decision with no grade is counted apart, not guessed."),
+        ),
+        "A note gets better in conversation, and only you can supply the reason. This reader shows "
+        "the trades that still need one in Triage.",
+        (
+            "src/kernel/skills/process/SKILL.md",
+            "python -m kernel decisions record|explain|revise|grade|review",
+            "python -m kernel decisions scorecard",
+            "python -m kernel tenets list|add|approve|reject|revert",
+        ),
+    ),
+    ChatTool(
+        "positioning_audit",
+        "Ex-post positioning audit",
+        "Nothing",
+        "Looks back at how the portfolio really behaved, and whether your sizing decisions helped.",
+        (
+            (
+                "Drawdown",
+                "finds the largest fall in the period, the holdings that caused it, and whether it "
+                "was worse than the risk model expected.",
+            ),
+            (
+                "Sizing calls",
+                "checks whether you followed through on each call, and how often it was right "
+                "against SPY.",
+            ),
+            ("Unrecorded changes", "lists large weight changes that have no decision on file."),
+            (
+                "Limits",
+                "it uses stored weights and prices, so a period without them is not judged. It shows "
+                "percentages, never dollar amounts.",
+            ),
+        ),
+        "Risk shows the portfolio you hold now. This judges past decisions, so it stays off that "
+        "page and runs when you want a review.",
+        ("python -m kernel risk audit", "src/kernel/audit.py"),
+    ),
+)
 _WHY_RUNS = (
     "An automation is one timer on the host. Each time the main loop fires it writes many rows to "
     "the runs log: one for the pass, one for each AI call, one for each check. So the log has many "
@@ -1741,6 +1888,39 @@ def _automations(store: KernelStore) -> str:
     )
 
 
+def _chat_tools() -> str:
+    rows: list[str] = []
+    panels: list[str] = []
+    for tool in CHAT_TOOLS:
+        ident = f"panel-{tool.tool}"
+        rows.append(
+            f"<tr data-panel='{ident}'><td><button type='button' class='row'>{escape(tool.title)}"
+            f"</button><div class='sub'>{escape(tool.tool)}</div></td><td>{escape(tool.saves)}</td>"
+            f"<td class='sub'>{escape(tool.summary)}</td></tr>"
+        )
+        included = "".join(f"<li><b>{escape(a)}:</b> {escape(b)}</li>" for a, b in tool.included)
+        lines = "".join(f"<li><code>{escape(line)}</code></li>" for line in tool.technical)
+        panels.append(
+            _panel(
+                ident,
+                "Chat-only tool · On request",
+                tool.title,
+                f"<p>{escape(tool.summary)}</p><h3>What is included</h3>"
+                f"<ul class='check-list'>{included}</ul>"
+                f"<h3>Why it stays in chat</h3><p>{escape(tool.why)}</p>"
+                + drawer("Technical details", "Skill and commands", f"<ul>{lines}</ul>"),
+            )
+        )
+    return (
+        _sub_head(
+            f"Chat-only & On-demand Tools ({len(CHAT_TOOLS)})",
+            "These never run on a timer. Ask for one in chat; press one to see what it does.",
+        )
+        + _grid([_head(h) for h in ("Tool", "What it saves", "What it does")], rows)
+        + "".join(panels)
+    )
+
+
 def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
     since = (dt.datetime.now(dt.UTC) - dt.timedelta(days=RUN_DAYS)).isoformat(timespec="seconds")
     found = [
@@ -1786,7 +1966,8 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
 
 
 def trust(store: KernelStore, root: Path, waiting: Mapping[str, int]) -> str:
-    """What is wrong, what a source does not give, what waits for the owner, and what runs."""
+    """What is wrong, what a source does not give, what waits for the owner, what runs, and what
+    runs only when asked in chat."""
     found = issues(store, root, waiting)
     closed = _resolved(store)
     cells = "".join(
@@ -1842,5 +2023,6 @@ def trust(store: KernelStore, root: Path, waiting: Mapping[str, int]) -> str:
             else ""
         )
         + _automations(store)
+        + _chat_tools()
         + _run_log(store, tracked(store, root))
     )

@@ -9,6 +9,8 @@ import html
 import importlib
 import json
 import re
+import subprocess
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1447,6 +1449,62 @@ def test_trust_separates_automations_from_the_step_log(base: str) -> None:
         ("Slide deck notes", "Quota pause", 1),
     }  # a run 30 days old is outside the window
     assert "k-pill-bad" not in log and "failed" not in log.split("<details", 1)[0]
+
+
+def test_trust_lists_the_chat_only_tools_with_a_side_panel_each(base: str) -> None:
+    page = _content(_get(base + "/trust"))
+    order = ("Scheduled Automations", "Chat-only &amp; On-demand Tools", "Recent Step &amp; Call")
+    places = [page.index(f"<h2>{title}") for title in order]
+    assert places == sorted(places)
+    tools = _section(page, "Chat-only &amp; On-demand Tools (4)")
+    panels: dict[str, str] = {}
+    for tool, title, command in (
+        ("ownership_disclosure_scan", "13F & Congress ownership scan", "ownership_scan.py 13f"),
+        ("kernel_operate", "On-demand lenses & kernel jobs", "skills/operate/SKILL.md"),
+        ("process_scorecard", "Decision journal & process scorecard", "skills/process/SKILL.md"),
+        ("positioning_audit", "Ex-post positioning audit", "python -m kernel risk audit"),
+    ):
+        assert f"<tr data-panel='panel-{tool}'>" in tools
+        assert f"<button type='button' class='row'>{html.escape(title)}</button>" in tools
+        head, panel = tools.split(f"<template id='panel-{tool}'", 1)[1].split(">", 1)
+        panel = panel.split("</template>", 1)[0]
+        assert f"data-title='{html.escape(title)}'" in head
+        assert "What is included" in panel and panel.count("<li><b>") >= 4
+        assert "Why it stays in chat" in panel
+        shown, details = panel.split("<details class='qdrawer'>", 1)  # closed until pressed
+        assert "<span class='role-tag'>Technical details</span>" in details
+        assert command in details and "python -m" not in shown and "SKILL.md" not in shown
+        panels[tool] = _words(shown)
+    ownership = panels["ownership_disclosure_scan"]
+    for said in (
+        "divergent positioning",
+        "mandates differ",
+        "45 days",
+        "Short positions are not reported",
+        "downloaded automatically from the House Clerk",
+        "Senate trades: need a visible browser",
+        "never scheduled",
+        "nothing from it is stored in the database",
+    ):
+        assert said in ownership
+
+
+def test_every_command_the_chat_tools_name_exists() -> None:
+    """A command shown in a popout must parse, and a file it names must be in the repository."""
+    root = Path(loop.__file__).parents[2]
+    for tool in reader_v4.CHAT_TOOLS:
+        for line in tool.technical:
+            first, *rest = line.split()
+            if first.startswith("src/"):
+                assert (root / first).is_file(), line
+            elif first == "python":
+                command, *verbs = rest[2:]
+                shown = subprocess.run(
+                    [sys.executable, "-m", "kernel", command, "--help"],
+                    cwd=root / "src", capture_output=True, text=True, check=True,
+                )  # fmt: skip
+                for verb in "|".join(verbs).split("|") if verbs else ():
+                    assert re.search(rf"\b{verb}\b", shown.stdout), line
 
 
 @pytest.mark.parametrize(

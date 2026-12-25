@@ -33,10 +33,24 @@ python src/kernel/skills/ownership-disclosure-scan/scripts/ownership_scan.py hou
 1. Run `ownership_scan.py 13f` on the requested manager(s) or `--all` (uses `EDGAR_USER_AGENT`,
    auto-scales thousands-denominated XML filings, reconciles cover totals, applies `13F-HR/A`
    amendments chronologically, separates Calls/Puts from equity, and maps CUSIP/CINS via OpenFIGI).
-2. Present: (a) consensus overlap across managers when scanning multiple funds, (b) top new,
-   added, trimmed, and exited moves per manager, (c) options separately as underlying notional,
-   and (d) filing periods, official SEC links, and coverage status (`complete`/`partial`/`failed`).
+2. Present: (a) `consensus` names, where every manager who moved went the same way, (b)
+   `divergences`, the battleground names with at least one buyer and one seller, (c) top new,
+   added, trimmed, and exited moves per manager, (d) options separately as underlying notional,
+   and (e) filing periods, official SEC links, and coverage status (`complete`/`partial`/`failed`).
 3. Note the 45-day quarter-end reporting lag and omission of short positions.
+
+### Divergent beliefs and mandates
+
+Top investors run different mandates, horizons, and beliefs (`style` in `watchlist.json`).
+
+- Always report consensus and divergences as separate lists. Never flatten opposite moves into
+  one herd signal such as "smart money is buying" or a net buyer count.
+- For each divergence, name both sides with their `style` and `move`, then say why they can
+  differ: a macro tactical hedge vs. a long-term compounder, a risk-management trim vs. a thesis
+  exit, an option hedge vs. equity conviction, or a position changed since quarter-end (45-day lag).
+- Label that reason as inference unless the manager stated it: a 13F shows the move, not the motive.
+- Both lists use only each manager's largest moves (`--top`, default 8 per bucket). Before saying
+  that nobody took the other side of a name, scan it with `--ticker`.
 
 ## Workflow B — Policy-driven congressional trades (House + Senate)
 

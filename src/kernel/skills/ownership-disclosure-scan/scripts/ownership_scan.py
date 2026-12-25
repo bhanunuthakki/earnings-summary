@@ -17,14 +17,15 @@ import os
 import re
 import statistics
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NoReturn, cast
+from xml.parsers import expat
 
 import requests
-from defusedxml import ElementTree
 from pypdf import PdfReader
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
@@ -191,6 +192,36 @@ def _default_fetch(url: str, headers: Mapping[str, str]) -> bytes:
     raise last_exc
 
 
+class _PrologClearError(Exception):
+    """Raised on the root element once the XML prolog passes without entities."""
+
+
+def _forbid(*_args: object) -> NoReturn:
+    raise ET.ParseError("XML entity declarations and external references are forbidden")
+
+
+def _prolog_done(_name: str, _attrs: object) -> NoReturn:
+    raise _PrologClearError
+
+
+def parse_xml(data: bytes) -> ET.Element:
+    """Parse XML, rejecting entities: the ``kernel.safe_xml`` guard, inline so this script
+    also runs without ``PYTHONPATH=src``."""
+    guard = expat.ParserCreate()
+    guard.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
+    guard.EntityDeclHandler = _forbid
+    guard.UnparsedEntityDeclHandler = _forbid
+    guard.ExternalEntityRefHandler = _forbid
+    guard.StartElementHandler = _prolog_done
+    try:
+        guard.Parse(data, True)
+    except _PrologClearError:
+        pass
+    except expat.ExpatError as err:
+        raise ET.ParseError(str(err)) from err
+    return ET.fromstring(data)
+
+
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -204,7 +235,7 @@ def _text_of(elem: Any, names: Sequence[str]) -> str:
 
 
 def parse_cover_xml(xml_bytes: bytes) -> CoverMeta:
-    root = ElementTree.fromstring(xml_bytes)
+    root = parse_xml(xml_bytes)
     period = _text_of(root, ("periodOfReport",))
     amend = _text_of(root, ("amendmentType",)).upper()
     entry_raw = _text_of(root, ("tableEntryTotal",))
@@ -225,7 +256,7 @@ def parse_cover_xml(xml_bytes: bytes) -> CoverMeta:
 
 def parse_info_table_xml(xml_bytes: bytes) -> tuple[list[Position], int]:
     """Parse 13F informationTable XML, returning raw positions and row count."""
-    root = ElementTree.fromstring(xml_bytes)
+    root = parse_xml(xml_bytes)
     rows: list[Position] = []
     for elem in root.iter():
         if _local(str(elem.tag)).lower() != "infotable":
@@ -643,7 +674,7 @@ def parse_house_index_xml(
     xml_bytes: bytes, *, since: dt.date, member_filter: str | None = None
 ) -> list[dict[str, str]]:
     """Parse House Clerk {year}FD.xml and return PTR rows filed on or after ``since``."""
-    root = ElementTree.fromstring(xml_bytes)
+    root = parse_xml(xml_bytes)
     needle = (member_filter or "").strip().lower()
     rows: list[dict[str, str]] = []
     for member in root.findall(".//Member"):
@@ -835,31 +866,48 @@ def scan_house_ptrs(
     }
 
 
-def _consensus_moves(results: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
-    by_ticker: dict[str, dict[str, list[str]]] = {}
+def _cross_fund_positioning(
+    results: Sequence[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split names that two or more managers moved into ``(consensus, divergences)``.
+
+    Consensus is every mover on one side; a divergence has at least one buyer and one
+    seller. A manager on both sides of one ticker (a CUSIP change, two share lines) shows
+    no clear direction and is left out. Options never count as equity conviction.
+    """
+    by_ticker: dict[str, dict[str, dict[str, dict[str, str]]]] = {}
     for res in results:
         inv = cast(dict[str, Any], res.get("investor") or {})
-        label = str(inv.get("person") or inv.get("firm") or "")
+        who = {k: str(inv.get(k) or "") for k in ("person", "firm", "style")}
+        manager = str(inv.get("cik") or who["person"] or who["firm"])
         moves = cast(dict[str, list[dict[str, Any]]], res.get("moves") or {})
         for bucket in ("new", "add", "trim", "exit"):
+            side = "buy" if bucket in ("new", "add") else "sell"
             for item in moves.get(bucket, []):
-                if item.get("kind") != "Equity":
-                    continue
                 sym = str(item.get("ticker") or item.get("cusip") or "")
-                if not sym:
+                if item.get("kind") != "Equity" or not sym:
                     continue
-                by_ticker.setdefault(sym, {"buy": [], "sell": []})
-                side = "buy" if bucket in ("new", "add") else "sell"
-                entry = f"{label} ({bucket})"
-                if entry not in by_ticker[sym][side]:
-                    by_ticker[sym][side].append(entry)
-    shared = [
-        {"ticker": sym, "buyers": sides["buy"], "sellers": sides["sell"]}
-        for sym, sides in by_ticker.items()
-        if len(sides["buy"]) + len(sides["sell"]) >= 2
-    ]
-    shared.sort(key=lambda row: -(len(row["buyers"]) + len(row["sellers"])))
-    return shared[:25]
+                sides = by_ticker.setdefault(sym, {"buy": {}, "sell": {}})
+                sides[side].setdefault(manager, {**who, "move": bucket})
+
+    consensus: list[dict[str, Any]] = []
+    divergences: list[dict[str, Any]] = []
+    for sym, sides in by_ticker.items():
+        buyers = [row for m, row in sides["buy"].items() if m not in sides["sell"]]
+        sellers = [row for m, row in sides["sell"].items() if m not in sides["buy"]]
+        if buyers and sellers:
+            divergences.append({"ticker": sym, "buyers": buyers, "sellers": sellers})
+        elif len(buyers) + len(sellers) >= 2:
+            consensus.append(
+                {
+                    "ticker": sym,
+                    "direction": "buying" if buyers else "selling",
+                    "managers": buyers or sellers,
+                }
+            )
+    consensus.sort(key=lambda row: (-len(row["managers"]), row["ticker"]))
+    divergences.sort(key=lambda row: (-len(row["buyers"]) - len(row["sellers"]), row["ticker"]))
+    return consensus, divergences
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -917,10 +965,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                         "reason": f"{type(exc).__name__}: {exc}",
                     }
                 )
+        consensus, divergences = _cross_fund_positioning(results)
         out = {
             "as_of": dt.date.today().isoformat(),
             "managers_requested": len(managers),
-            "consensus": _consensus_moves(results) if len(results) > 1 else [],
+            "consensus": consensus,
+            "divergences": divergences,
             "results": results,
         }
         print(json.dumps(out, indent=2))

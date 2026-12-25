@@ -26,6 +26,33 @@ or principal quantity—not market value—to classify `new`, `add`, `trim`, `ex
 offshore letter-prefixed CUSIPs via `ID_CINS` alongside `ID_CUSIP`. Do not infer shorts,
 net exposure, or an executed trade from long holdings snapshots.
 
+### Consensus and divergence across managers
+
+Managers hold the same name for different reasons. `style` in `watchlist.json` records the
+mandate (for example `macro/tech`, `growth/tech`, `quality/growth`, `macro/event`); read every
+move against it. Compare equity moves only, and keep two separate lists:
+
+- **Consensus:** two or more managers moved, and all moved the same way (`new`/`add`, or
+  `trim`/`exit`). Agreement between different styles is broader evidence than agreement
+  within one style, where funds often share the same factor exposure.
+- **Divergence (battleground):** at least one manager bought and at least one sold. Show both
+  sides with person, firm, style, and move. Never net them into one score or herd signal.
+
+Opposite moves can be consistent with each other. Consider, and label as inference:
+
+- **Mandate and horizon:** a macro fund can cut a tactical position or hedge while a long-term
+  compounder adds to the same business.
+- **Trim vs. exit:** a trim after a rise can be risk management or a position limit; only a
+  full `exit` is consistent with a dropped thesis, and it does not prove one.
+- **Options vs. equity:** a put can hedge a long position, and a call can replace shares. Do not
+  count either as equity conviction.
+- **Timing:** both sides are quarter-end snapshots filed up to 45 days later. Either manager may
+  have reversed since, and the trades may have been weeks apart at different prices.
+
+A manager who appears on both sides of one ticker (a CUSIP change, two share lines) has no clear
+direction and is left out of both lists. The lists cover the largest moves per bucket (`--top`),
+so a name absent from them is unexamined, not agreed on; check it with `--ticker`.
+
 Report each package's report period, filed date, accession, form, official URL,
 amendment disposition, reconciliation result, and ticker-mapping coverage by row
 count and reported value. Call out the usual reporting lag and securities omitted

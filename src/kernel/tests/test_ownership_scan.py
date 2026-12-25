@@ -2,12 +2,20 @@
 
 from __future__ import annotations
 
+import ast
 import datetime as dt
 import importlib.util
 import io
+import json
+import os
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any
+
+import pytest
 
 SCRIPT_PATH = (
     Path(__file__).resolve().parents[1]
@@ -22,8 +30,6 @@ def _load_module() -> Any:
     spec = importlib.util.spec_from_file_location("ownership_scan", SCRIPT_PATH)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    import sys
-
     sys.modules["ownership_scan"] = mod
     spec.loader.exec_module(mod)
     return mod
@@ -192,3 +198,119 @@ def test_house_ptr_strips_nul_bytes_flags_scans_and_marks_senate_unchecked() -> 
         "S",
         "$1,001 - $15,000",
     )
+
+
+def _result(key: str, style: str, **moves: list[str]) -> dict[str, Any]:
+    """One manager's scan: ``new=["NVDA"]``; a ``:Put`` suffix makes the row an option."""
+    rows = {
+        bucket: [
+            {"ticker": t.partition(":")[0], "cusip": "", "kind": t.partition(":")[2] or "Equity"}
+            for t in tickers
+        ]
+        for bucket, tickers in moves.items()
+    }
+    investor = {"key": key, "person": key.title(), "firm": f"{key} LP", "cik": key, "style": style}
+    return {"investor": investor, "moves": rows}
+
+
+def test_consensus_and_divergences_are_separate_and_carry_each_mandate() -> None:
+    results = [
+        _result("macro", "macro/tech", trim=["NVDA"], new=["AMZN"], exit=["META"]),
+        _result("growth", "growth/tech", add=["NVDA", "AMZN"], trim=["META"]),
+        _result("quality", "quality/growth", new=["NVDA"], add=["MSFT"]),
+        {"investor": {"person": "Down"}, "coverage": "failed", "reason": "timeout"},
+    ]
+    consensus, divergences = scan._cross_fund_positioning(results)
+
+    def who(key: str, style: str, move: str) -> dict[str, str]:
+        return {"person": key.title(), "firm": f"{key} LP", "style": style, "move": move}
+
+    assert consensus == [
+        {
+            "ticker": "AMZN",
+            "direction": "buying",
+            "managers": [who("macro", "macro/tech", "new"), who("growth", "growth/tech", "add")],
+        },
+        {
+            "ticker": "META",
+            "direction": "selling",
+            "managers": [who("macro", "macro/tech", "exit"), who("growth", "growth/tech", "trim")],
+        },
+    ]  # one mover (MSFT) is neither
+    assert divergences == [
+        {
+            "ticker": "NVDA",
+            "buyers": [
+                who("growth", "growth/tech", "add"),
+                who("quality", "quality/growth", "new"),
+            ],
+            "sellers": [who("macro", "macro/tech", "trim")],
+        }
+    ]
+
+
+def test_options_and_one_manager_on_both_sides_make_no_divergence() -> None:
+    results = [
+        _result("macro", "macro/tech", new=["NVDA:Put", "FOO"], exit=["FOO"]),
+        _result("growth", "growth/tech", trim=["NVDA"], add=["FOO"]),
+    ]
+    assert scan._cross_fund_positioning(results) == ([], [])
+
+
+def test_13f_output_emits_both_lists(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    moves: dict[str, dict[str, list[str]]] = {
+        "tepper": {"trim": ["NVDA"], "add": ["AMZN"]},
+        "altimeter": {"add": ["NVDA", "AMZN"]},
+    }
+
+    def fake_scan(inv: Any, **_kwargs: object) -> dict[str, Any]:
+        return _result(inv.key, inv.style, **moves[inv.key])
+
+    monkeypatch.setenv("EDGAR_USER_AGENT", "test")
+    monkeypatch.setattr(scan, "scan_manager_13f", fake_scan)
+    assert scan.main(["13f", "--manager", "tepper", "--manager", "altimeter"]) == 0
+    out = json.loads(capsys.readouterr().out)
+    assert [(row["ticker"], row["direction"]) for row in out["consensus"]] == [("AMZN", "buying")]
+    (split,) = out["divergences"]
+    assert split["ticker"] == "NVDA"
+    assert (split["buyers"][0]["style"], split["sellers"][0]["style"]) == (
+        "growth/tech",
+        "macro/tech",
+    )
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        b'<!DOCTYPE z [<!ENTITY a "a"><!ENTITY b "&a;&a;">]><z>&b;</z>',
+        b'<!DOCTYPE x [<!ENTITY e SYSTEM "file:///etc/passwd">]><x>&e;</x>',
+        b'<!DOCTYPE x [<!ENTITY % p SYSTEM "http://127.0.0.1:1/p"> %p;]><x/>',
+        b'<!DOCTYPE x [<!NOTATION n SYSTEM "cmd"><!ENTITY u SYSTEM "f" NDATA n>]><x/>',
+        b"not xml",
+        b"",
+    ],
+)
+def test_every_parser_rejects_entities_and_bad_xml(payload: bytes) -> None:
+    for parse in (scan.parse_cover_xml, scan.parse_info_table_xml):
+        with pytest.raises(ET.ParseError):
+            parse(payload)
+    with pytest.raises(ET.ParseError):
+        scan.parse_house_index_xml(payload, since=dt.date(2026, 1, 1))
+
+
+def test_script_needs_no_xml_package_and_runs_standalone() -> None:
+    roots: set[str] = set()
+    for node in ast.walk(ast.parse(SCRIPT_PATH.read_text(encoding="utf-8"))):
+        if isinstance(node, ast.Import):
+            roots |= {alias.name.partition(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            roots.add(str(node.module).partition(".")[0])
+    assert roots - sys.stdlib_module_names == {"requests", "pypdf"}
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    done = subprocess.run(
+        [sys.executable, str(SCRIPT_PATH), "watchlist"],
+        env=env, capture_output=True, text=True, check=True,
+    )  # fmt: skip
+    assert len(json.loads(done.stdout)) == 20
