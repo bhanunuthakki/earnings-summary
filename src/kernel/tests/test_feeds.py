@@ -456,6 +456,22 @@ def test_etf_overlap_marks_missing_weight_rows_as_partial(store: KernelStore) ->
     assert got["missing_weights"] == 1
 
 
+def test_issuers_is_foreign_handles_regimes_and_usd_fpi_profiles() -> None:
+    from kernel import issuers
+
+    assert issuers.is_foreign("SHOP", "foreign_private_issuer") is True
+    assert issuers.is_foreign("SHOP", "non_us") is True
+    assert issuers.is_foreign("SHOP", "40-F") is True
+    assert issuers.is_foreign("ACME", "domestic_us") is False
+    assert issuers.is_foreign("ACME", "10-K") is False
+    # USD-reporting foreign private issuers (Brookfield, Nu, Wix) and HKEX ticker
+    assert issuers.is_foreign("BN") is True
+    assert issuers.is_foreign("NU") is True
+    assert issuers.is_foreign("WIX") is True
+    assert issuers.is_foreign("1548.HK") is True
+    assert issuers.is_foreign("AMZN") is False
+
+
 def _turn(pid: int, speaker: str, text: str, role: str | None = None) -> dict[str, Any]:
     locator = json.dumps({"speaker_role": role} if role else {})
     return {"id": pid, "speaker": speaker, "text": text, "locator_json": locator}
