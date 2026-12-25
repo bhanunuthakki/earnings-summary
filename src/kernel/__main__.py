@@ -248,7 +248,10 @@ def _command(argv: list[str] | None) -> int:
         ],
     )
     model.add_argument(
-        "--reason", default="", help="signoff: why the value stands; set-basis: why it is right"
+        "--reason",
+        default="",
+        help="signoff: why the value stands; set-basis: why it is right; edit/import/pull: why "
+        "the owner changed the numbers",
     )
     model.add_argument(
         "--basis",
@@ -264,6 +267,13 @@ def _command(argv: list[str] | None) -> int:
     )
     model.add_argument(
         "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
+    )
+    model.add_argument(
+        "--release",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="edit: give a number the owner set back to the evidence",
     )
     model.add_argument("--preview", action="store_true", help="new/edit: value it without saving")
     model.add_argument(
@@ -780,13 +790,14 @@ def _command(argv: list[str] | None) -> int:
             return got.conversation_id
 
         def sheets(
-            store: KernelStore, ticker: str, share: str | None, pull: bool, overwrite: bool
+            store: KernelStore, ticker: str, text: str | None, pull: bool, overwrite: bool
         ) -> Any:
             try:
                 client = dcf_sheets.drive()
                 if pull:
-                    return dcf_sheets.pull(store, ticker, client, on=dt.date.today().isoformat())
-                return dcf_sheets.push(store, ticker, client, share_with=share, overwrite=overwrite)
+                    day = dt.date.today().isoformat()
+                    return dcf_sheets.pull(store, ticker, client, on=day, reason=text)
+                return dcf_sheets.push(store, ticker, client, share_with=text, overwrite=overwrite)
             except dcf.DcfError:
                 raise
             except Exception as error:  # a Google API failure: the page gets its kind only
@@ -800,7 +811,7 @@ def _command(argv: list[str] | None) -> int:
         tools = reader.Tools(
             ask=asker,
             push=lambda s, t, share, over: cast(dict[str, Any], sheets(s, t, share, False, over)),
-            pull=lambda s, t: sheets(s, t, None, True, False),
+            pull=lambda s, t, why: sheets(s, t, why, True, False),
             assume=assume,
         )
         reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
@@ -1238,7 +1249,7 @@ def _valuation_command(args: argparse.Namespace) -> int:
                 )
                 print(json.dumps(pushed))
                 return 0
-            row = dcf_sheets.pull(store, ticker, client, on=day)
+            row = dcf_sheets.pull(store, ticker, client, on=day, reason=args.reason or None)
             print(json.dumps(dcf.as_dict(row), indent=2, default=str))
             return 0
         if args.verb == "assume" and args.save:
@@ -1263,8 +1274,19 @@ def _valuation_command(args: argparse.Namespace) -> int:
             return 0
         if args.verb in {"new", "edit", "rebuild"}:
             changes = dict(c.split("=", 1) for c in args.changes)
-            start = {"new": dcf.new, "edit": dcf.edit, "rebuild": dcf.rebuild}[args.verb]
-            got = start(store, ticker, changes, on=day, preview=args.preview)
+            if args.verb == "edit":
+                got = dcf.edit(
+                    store,
+                    ticker,
+                    changes,
+                    on=day,
+                    preview=args.preview,
+                    reason=args.reason or None,
+                    release=args.release,
+                )
+            else:
+                start = {"new": dcf.new, "rebuild": dcf.rebuild}[args.verb]
+                got = start(store, ticker, changes, on=day, preview=args.preview)
             if isinstance(got, dict):
                 print(
                     json.dumps(
@@ -1279,7 +1301,7 @@ def _valuation_command(args: argparse.Namespace) -> int:
         elif args.verb == "refresh":
             row = dcf.refresh(store, ticker, on=day)
         elif args.verb == "import":
-            row = dcf.import_sheet(store, ticker, args.path, on=day)
+            row = dcf.import_sheet(store, ticker, args.path, on=day, reason=args.reason or None)
         else:
             found = dcf.latest(store, ticker)
             if found is None:

@@ -19,6 +19,7 @@ from openpyxl import load_workbook
 from kernel import dcf, dcf_assume, dcf_sheets, llm, reader
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
+from kernel.tests.dcf_sheet_kit import Drive
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_k7 import seedable
 
@@ -78,54 +79,6 @@ def _multipart(name: str, filename: str, data: bytes) -> tuple[bytes, str]:
     return body, f"multipart/form-data; boundary={edge}"
 
 
-class _Request:
-    def __init__(self, result: object) -> None:
-        self.result = result
-
-    def execute(self) -> object:
-        return self.result
-
-
-class _Drive:
-    """A fake Drive v3 client holding one file."""
-
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-        self.data = b""
-        self.minute = 0  # Drive's modifiedTime, in minutes after 2026-11-01
-
-    def stamp(self) -> str:
-        return f"2026-11-01T{self.minute // 60:02d}:{self.minute % 60:02d}:00.000Z"
-
-    def owner_edits(self) -> None:
-        self.minute += 5
-
-    def get(self, **kw: Any) -> _Request:
-        return _Request({"modifiedTime": self.stamp()})
-
-    def files(self) -> _Drive:
-        return self
-
-    def permissions(self) -> _Drive:
-        return self
-
-    def create(self, **kw: Any) -> _Request:
-        self.calls.append("create" if "media_body" in kw else "share")
-        if "media_body" in kw:
-            self.data = Path(kw["media_body"]).read_bytes()
-            self.minute += 1
-        return _Request({"id": "sheet-1", "modifiedTime": self.stamp()})
-
-    def update(self, **kw: Any) -> _Request:
-        self.calls.append(f"update:{kw['fileId']}")
-        self.data = Path(kw["media_body"]).read_bytes()
-        self.minute += 1
-        return _Request({"id": kw["fileId"], "modifiedTime": self.stamp()})
-
-    def export(self, **kw: Any) -> _Request:
-        return _Request(self.data)
-
-
 def _runs(db: Path) -> list[Any]:
     store = KernelStore.open(db)
     try:
@@ -143,12 +96,12 @@ def _save_run(db: Path) -> None:
 
 def test_workbook_download_upload_and_the_sheet_round_trip(db: Path, tmp_path: Path) -> None:
     _save_run(db)
-    drive = _Drive()
+    drive = Drive()
     tools = reader.Tools(
         push=lambda s, t, share, over: dcf_sheets.push(
             s, t, drive, share_with=share, overwrite=over, media=str
         ),
-        pull=lambda s, t: dcf_sheets.pull(s, t, drive, on="2026-11-03"),
+        pull=lambda s, t, why: dcf_sheets.pull(s, t, drive, on="2026-11-03", reason=why),
     )
     with _serve(db, tmp_path, tools) as base:
         company = _page(base + "/c/ACME")

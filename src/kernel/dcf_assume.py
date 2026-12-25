@@ -445,9 +445,13 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
     if proposal.get("record_issues"):
         raise dcf.DcfError(f"{ticker}: the proposal cannot be saved: {proposal['record_issues']}")
     edits = cast(dict[str, Any], proposal.get("changes") or {})
-    changes = {str(k): str(v) for k, v in edits.items()}
-    if not changes:
+    if not edits:
         raise dcf.DcfError(f"{ticker}: the proposal changes no input")
+    held = dcf.owned(json.loads(base["detail_json"]).get("source") or {})
+    kept = {str(k): v for k, v in edits.items() if k in held}
+    changes = {str(k): str(v) for k, v in edits.items() if k not in held}
+    if not changes:
+        raise dcf.DcfError(f"{ticker}: the proposal changes only numbers the owner set")
     prose = cast(dict[str, Any], proposal.get("prose") or {})
     why = cast(dict[str, dict[str, Any]], proposal.get("why") or {})
     texts = [str(v) for k, v in prose.items() if k in PROSE] + [
@@ -456,6 +460,7 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
     if any(_gate(store, text) for text in texts):
         raise dcf.DcfError(f"{ticker}: a released text no longer passes the gate")
     note = {k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")}
+    note |= {"kept_for_owner": kept} if kept else {}
     return cast(
         sqlite3.Row,
         dcf.edit(store, ticker, changes, on=on, note={"assumption_pass": note}),

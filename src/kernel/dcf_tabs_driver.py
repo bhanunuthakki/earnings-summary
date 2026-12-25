@@ -317,6 +317,7 @@ def _scenario_inputs(d: Draft) -> None:
                     d.slots[case, f"lever:{v.key}", y] = ("Model", number, col)
                 else:
                     d.slot("Model", number, col, case, f"lever:{v.key}", y, Look(fmt))
+                    d.entry("Model", number, col, key, fmt, case=case, year=y, linked=True)
 
 
 def _picked_lever(d: Draft, key: str, year: int) -> Callable[[], Any]:

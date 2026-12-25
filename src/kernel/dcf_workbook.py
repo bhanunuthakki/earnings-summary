@@ -11,13 +11,14 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
+import textwrap
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf_drivers, dcf_readiness, dcf_tabs_driver
+from kernel import dcf_changes, dcf_drivers, dcf_readiness, dcf_tabs_driver
 from kernel.dcf_book import (
     BLACK,
     BLUE,
@@ -110,15 +111,23 @@ def build(row: sqlite3.Row, store: KernelStore | None = None, on: str | None = N
         _mark_unused(d)
         _explain_gaps(d)
         content = d.book.save()
-    results = {c: a1(d.at["value_per_share"][1], n) for c, n in zip(CASES, (2, 3, 4), strict=True)}
-    return Built(
-        content,
-        {
-            "layout_version": LAYOUT_VERSION,
-            "entries": d.entries,
-            "results": {"tab": _V, "label": RESULT_LABEL, "cells": results},
-        },
-    )
+    return Built(content, _cell_map(d))
+
+
+def _cell_map(d: Draft) -> dict[str, Any]:
+    """Where each input and the three values are, with the notes beside the inputs: a changed
+    note is the owner's reason."""
+    tab, number, _ = d.at["value_per_share"]
+    rows = {(t.name, r.number): r for t in d.book.tabs.values() for r in t.rows}
+    place = {"tab": tab, "section": rows[tab, number].section, "heading": rows[tab, number].heading}
+    cells = {c: a1(number, n) for c, n in zip(CASES, (2, 3, 4), strict=True)}
+    notes = {(e["tab"], e["row"]): now(rows[e["tab"], e["row"]].note) for e in d.entries}
+    return {
+        "layout_version": LAYOUT_VERSION,
+        "entries": d.entries,
+        "notes": {f"{t}!{n}": str(words) for (t, n), words in notes.items() if words},
+        "results": {**place, "label": RESULT_LABEL, "cells": cells},
+    }
 
 
 def write(row: sqlite3.Row, path: Path, store: KernelStore | None = None) -> dict[str, Any]:
@@ -492,9 +501,14 @@ def _changes(d: Draft) -> None:
     """The stored steps from the earlier run's value to this one (``detail_json.changes``)."""
     d.section(_V, "11. Change from the earlier run")
     held = cast(dict[str, Any], d.detail.get("changes") or {})
-    if not held:
+    if held:
+        _steps(d, held)
+    else:
         d.line(_V, "Steps", {2: None}, note="No comparison with an earlier run is stored")
-        return
+    _owned(d)
+
+
+def _steps(d: Draft, held: Mapping[str, Any]) -> None:
     d.sub(_V, BRIDGE, {2: "US$ a share"})
     first = d.line(_V, f"Value per share, run of {held['from_on']}", {2: held["before"]}, fmt="usd")
     for x in cast(list[dict[str, Any]], held["steps"]):
@@ -507,7 +521,28 @@ def _changes(d: Draft) -> None:
         whole = X(f"{cells[0].f}:{cells[-1].f.rpartition('!')[2]}", v=[c.v for c in cells])
         return d.book.ref(_V, end, 2) - added(whole)
 
-    d.line(_V, "Change without a cause", {2: left}, fmt="usd", note="Zero: the steps add up")
+    note = "Zero: the steps add up. Their order sets the size of each step, never the sum"
+    d.line(_V, "Change without a cause", {2: left}, fmt="usd", note=note)
+
+
+def _owned(d: Draft) -> None:
+    """The inputs the owner set, with the value the evidence or the model had first."""
+    d.sub(_V, "Numbers the owner set", {2: "Before", 3: "Set to", 4: "Date"})
+    source = cast(dict[str, Any], d.detail.get("source") or {})
+    held: dict[str, list[dict[str, Any]]] = {}
+    for x in cast(list[dict[str, Any]], source.get("overrides") or []):
+        held.setdefault(str(x["key"]), []).append(x)
+    formats = {str(e["key"]): str(e["fmt"]) for e in d.entries}
+    for key, entries in sorted(held.items()):
+        last, fmt = entries[-1], formats.get(key, "d2")
+        note = textwrap.shorten(str(last["reason"] or "No reason is stored"), 128, placeholder="…")
+        number = d.line(_V, dcf_changes.words(d.ticker, d.engine, key, d.inputs), note=note)
+        for col, value in ((2, entries[0]["from"]), (3, last["to"])):
+            shown = dt.date.fromordinal(int(value)) if fmt == "date" and value else value
+            d.book.set(_V, number, col, shown, Look(fmt))
+        d.book.set(_V, number, 4, dt.date.fromisoformat(str(last["at"])[:10]), Look("date"))
+    if not held:
+        d.line(_V, "Numbers", {2: None}, note="The owner changed no number of this model")
 
 
 # --- the first two tabs ----------------------------------------------------------------------
@@ -524,6 +559,11 @@ def _how_to_use(d: Draft) -> None:
     say("Valuation", "Market data, discounted cash flow, tests of the end value, returns and gaps")
     say("Historicals", "Reported years and quarters with their sources")
     say("Change a number", "Edit a yellow cell in Model or Valuation; keep the labels as they are")
+    say("A year between", "Type over a year between two yellow cells to set that year alone")
+    say(
+        "Give a reason",
+        "Write it in the notes cell of the row; it is stored with the number",
+    )
     say("Scenario", "Choose the scenario in Valuation, cell B6; the three values do not move")
     for topic, words in dcf_tabs_driver.headline(d).items():
         say(topic, words)

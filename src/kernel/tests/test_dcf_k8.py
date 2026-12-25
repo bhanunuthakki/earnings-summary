@@ -13,6 +13,7 @@ import pytest
 
 from kernel import dcf, dcf_assume, dcf_sheets, llm
 from kernel.store import KernelStore
+from kernel.tests.dcf_sheet_kit import Drive
 from kernel.tests.dcf_synthetic import FCFF, ONON
 from kernel.tests.test_k7 import seedable, series_row
 
@@ -69,60 +70,12 @@ def test_a_carried_legacy_value_has_no_model(store: KernelStore) -> None:
         dcf.edit(store, "ACME", {"value_per_share": "60"}, on="2026-11-29")
 
 
-class _Request:
-    def __init__(self, result: object) -> None:
-        self.result = result
-
-    def execute(self) -> object:
-        return self.result
-
-
-class _Drive:
-    """A fake Drive v3 client: one stored file; ``export`` returns its bytes."""
-
-    def __init__(self) -> None:
-        self.calls: list[str] = []
-        self.data = b""
-        self.minute = 0  # Drive's modifiedTime, in minutes after 2026-11-01
-
-    def stamp(self) -> str:
-        return f"2026-11-01T{self.minute // 60:02d}:{self.minute % 60:02d}:00.000Z"
-
-    def owner_edits(self) -> None:
-        self.minute += 5
-
-    def get(self, **kw: Any) -> _Request:
-        return _Request({"modifiedTime": self.stamp()})
-
-    def files(self) -> _Drive:
-        return self
-
-    def permissions(self) -> _Drive:
-        return self
-
-    def create(self, **kw: Any) -> _Request:
-        self.calls.append("create" if "media_body" in kw else "share")
-        if "media_body" in kw:
-            self.data = Path(kw["media_body"]).read_bytes()
-            self.minute += 1
-        return _Request({"id": "sheet-1", "modifiedTime": self.stamp()})
-
-    def update(self, **kw: Any) -> _Request:
-        self.calls.append(f"update:{kw['fileId']}")
-        self.data = Path(kw["media_body"]).read_bytes()
-        self.minute += 1
-        return _Request({"id": kw["fileId"], "modifiedTime": self.stamp()})
-
-    def export(self, **kw: Any) -> _Request:
-        return _Request(self.data)
-
-
 def test_push_creates_once_and_refuses_over_owner_edits_until_pulled_or_overwritten(
     store: KernelStore,
 ) -> None:
     dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
     store.commit()
-    fake = _Drive()
+    fake = Drive()
     first = dcf_sheets.push(store, "ACME", fake, share_with="owner@example.com", media=str)
     assert first["created"] and first["sheet_id"] == "sheet-1"
     second = dcf_sheets.push(store, "ACME", fake, media=str)  # nobody edited: updates in place

@@ -234,3 +234,93 @@ def differences(path: Path) -> list[str]:
                 if not close and str(got) != str(want):
                     out.append(f"{ws.title}!{c.coordinate} {want!r} {got!r} {c.value}")
     return out
+
+
+def edited(
+    row: sqlite3.Row,
+    store: KernelStore,
+    content: bytes,
+    values: Mapping[str, Any],
+    notes: Mapping[str, str] | None = None,
+    *,
+    day: str,
+) -> bytes:
+    """The workbook of ``row`` after the owner types ``values`` (by input) and ``notes`` beside
+    them, with every formula worked out again: the figures are those of the same workbook built
+    for the new inputs, whose rows are in the same places."""
+    built = dcf_workbook.build(row, store, day)
+    detail = json.loads(row["detail_json"])
+    inputs = {**detail["inputs"], **values}
+    detail |= {"inputs": inputs, **dcf.run(detail["engine"], inputs)}
+    after: Any = {**dict(row), "detail_json": json.dumps(detail, default=float)}
+    figures = Reading(dcf_workbook.build(after, store, day).content).figures
+    first = Reading(content)
+    cells = {e["key"]: e for e in built.cell_map["entries"]}
+    typed: dict[Place, Any] = {(cells[k]["tab"], cells[k]["cell"]): v for k, v in values.items()}
+    for key, words in (notes or {}).items():
+        tab, number = cells[key]["tab"], cells[key]["row"]
+        typed[tab, a1(number, max(c for t, r, c in first.typed if (t, r) == (tab, 4)))] = words
+    held = {
+        (t, a1(r, c)): figures.get((t, r, c))
+        for (t, r, c), v in first.typed.items()
+        if is_formula(v)
+    }
+    return changed(content, typed, figures={k: v for k, v in held.items() if k not in typed})
+
+
+def with_a_row(content: bytes, tab: str, at: int) -> bytes:
+    """The workbook after the owner inserts a blank row before row ``at``."""
+    read = Reading(content)
+    read.book[tab].insert_rows(at)
+    by_tab: dict[str, dict[str, Any]] = {}
+    for (t, r, c), v in read.figures.items():
+        by_tab.setdefault(t, {})[a1(r + (t == tab and r >= at), c)] = v
+    return with_figures(read.book, by_tab)
+
+
+class _Request:
+    def __init__(self, result: object) -> None:
+        self.result = result
+
+    def execute(self) -> object:
+        return self.result
+
+
+class Drive:
+    """A fake Drive v3 client: one stored file; ``export`` returns its bytes."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        self.data = b""
+        self.minute = 0  # Drive's modifiedTime, in minutes after 2026-11-01
+
+    def stamp(self) -> str:
+        return f"2026-11-01T{self.minute // 60:02d}:{self.minute % 60:02d}:00.000Z"
+
+    def owner_edits(self) -> None:
+        self.minute += 5
+
+    def get(self, **kw: Any) -> _Request:
+        return _Request({"modifiedTime": self.stamp()})
+
+    def files(self) -> Drive:
+        return self
+
+    def permissions(self) -> Drive:
+        return self
+
+    def create(self, **kw: Any) -> _Request:
+        self.calls.append("create" if "media_body" in kw else "share")
+        if "media_body" in kw:
+            self.data = Path(kw["media_body"]).read_bytes()
+            self.minute += 1
+        return _Request({"id": "sheet-1", "modifiedTime": self.stamp()})
+
+    def update(self, **kw: Any) -> _Request:
+        self.calls.append(f"update:{kw['fileId']}")
+        self.data = Path(kw["media_body"]).read_bytes()
+        self.minute += 1
+        return _Request({"id": kw["fileId"], "modifiedTime": self.stamp()})
+
+    def export(self, **kw: Any) -> _Request:
+        return _Request(self.data)

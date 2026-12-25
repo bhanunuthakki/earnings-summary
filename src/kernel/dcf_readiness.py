@@ -146,7 +146,8 @@ class Judgment:
 def _base_as(i: Mapping[str, Any], case: str) -> dict[str, Any]:
     """The inputs with ``case`` in the place of the base case."""
     head = f"{case}:"
-    return {**i} | {f"base:{k.removeprefix(head)}": v for k, v in i.items() if k.startswith(head)}
+    rest = {k: v for k, v in i.items() if not (k.startswith("base:") and ":y" in k)}
+    return rest | {f"base:{k.removeprefix(head)}": v for k, v in i.items() if k.startswith(head)}
 
 
 def _driver_judgments(engine: str, i: Mapping[str, Any]) -> list[Judgment]:

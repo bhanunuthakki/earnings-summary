@@ -759,6 +759,11 @@ def _value(engine: str, i: Mapping[str, Any]) -> Any:
     return got if math.isfinite(got) else None
 
 
+def value_of(engine: str, i: Mapping[str, Any]) -> float | None:
+    """The value per share of a run's inputs, or None where the model cannot give one."""
+    return cast(float | None, _value(engine, i))
+
+
 STEPS = 16  # Illinois steps: a linear lever lands in one, a curved one in a few
 
 
@@ -1017,6 +1022,17 @@ def run(
     }
 
 
+def case_values(engine: str, i: Mapping[str, Any]) -> dict[str, float | None]:
+    """The bear, base and bull value per share alone, without the solves and grids of ``run``."""
+    held = cast(dict[str, Any], run(engine, i, full=False)["scenarios"])
+    out = {k: v["value_per_share"] for k, v in held.items() if k in WEIGHTS}
+    for case, seed in (("bull", BULL_SEED), ("bear", BEAR_SEED)):
+        if case not in out:
+            deltas = {k: i.get(f"{case}:{k}", seed[k]) for k in LEVERS}
+            out[case] = value_of(engine, shift(engine, i, case, deltas))
+    return out
+
+
 # --- storage ---------------------------------------------------------------------------------
 
 
@@ -1096,18 +1112,17 @@ def save(
     result, source = run(engine, inputs), dict(source)
     if (currency := _quote_currency(store, source, price_cite)) != "USD":
         source["quote_currency"] = currency
-    body = json.dumps(
-        {**result, "source": source, "price_cite": price_cite, "rules": rules},
-        sort_keys=True,
-        default=float,
-    )
+    whole = {**result, "source": source, "price_cite": price_cite, "rules": rules}
+    fresh = json.loads(json.dumps(whole, default=float))
     key = f"dcf:{ticker}:{engine}"
-    fresh = json.loads(body)
     for row in store.series(key, start=on, end=on):
         stored = json.loads(row["detail_json"] or "{}")
         same = (stored.get("inputs"), stored.get("source")) == (fresh["inputs"], fresh["source"])
         if same and _rules(stored) == rules:
             return row
+    value = result["outputs"]["value_per_share"]
+    if (steps := _changes(store, ticker, fresh, value, on)) is not None:
+        fresh["changes"] = steps
     row_id = store.add_series(
         [
             {
@@ -1116,11 +1131,11 @@ def save(
                 "kind": "dcf",
                 "observed_on": on,
                 "period_end": None,
-                "value": result["outputs"]["value_per_share"],
+                "value": value,
                 "unit": "per_share",
                 "currency": currency,
                 "publisher": PUBLISHER,
-                "detail_json": body,
+                "detail_json": json.dumps(fresh, sort_keys=True),
                 "captured_at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
                 "supersedes_id": None,
             }
@@ -1148,6 +1163,18 @@ def _quote_currency(store: KernelStore, source: Mapping[str, Any], price_cite: s
     cited = re.fullmatch(r"\[s:(\d+)\]", price_cite or "")
     price = store.series_by_id([int(cited[1])]) if cited else []
     return str((price[0]["currency"] if price else None) or "USD")
+
+
+def _changes(
+    store: KernelStore, ticker: str, fresh: Mapping[str, Any], value: Any, on: str
+) -> dict[str, Any] | None:
+    """The steps from the run a new one was made from (``from_run``, else the latest) to it."""
+    from kernel import dcf_changes  # it values each step through this module
+
+    base = _made_from(store, fresh["source"]) or latest(store, ticker, on)
+    if base is None or base["value"] is None or value is None:
+        return None
+    return dcf_changes.bridge(base, {"value": value, "detail_json": json.dumps(fresh)})
 
 
 def detail_of(row: sqlite3.Row) -> dict[str, Any]:
@@ -1291,13 +1318,95 @@ def signoff(
             "state": review.state, "why": review.why}  # fmt: skip
 
 
-def _apply(inputs: Inputs, changes: Mapping[str, str]) -> Inputs:
+def _apply(engine: str, inputs: Inputs, changes: Mapping[str, str]) -> Inputs:
+    """The inputs with the owner's text values. A driver run also takes a lever's year between
+    its anchors, and drops one again when the text is empty."""
     out: Inputs = dict(inputs)
     for key, text in changes.items():
-        if key not in out:
+        between = dcf_drivers.between_anchors(engine, key)
+        if between and not text.strip():
+            out.pop(key, None)
+        elif key in out or between:
+            out[key] = text if isinstance(out.get(key), str) else float(text)
+        else:
             raise DcfError(f"unknown input {key!r}")
-        out[key] = text if isinstance(out[key], str) else float(text)
     return out
+
+
+# --- the owner's own numbers (``source.overrides``) -------------------------------------------
+
+
+def owned(source: Mapping[str, Any]) -> dict[str, Any]:
+    """The inputs the owner set, at the last value they gave: no refresh or rebuild moves them."""
+    held = cast(list[dict[str, Any]], source.get("overrides") or [])
+    return {str(x["key"]): x["to"] for x in held}
+
+
+SHEET_OWNER = "owner (Sheet)"  # who typed a number in the workbook, against the editor
+
+
+def _overrides(
+    base: sqlite3.Row,
+    inputs: Mapping[str, Any],
+    changed: Iterable[str] = (),
+    *,
+    on: str,
+    actor: str = "owner (editor)",
+    reasons: Mapping[str, str | None] | None = None,
+    released: Iterable[str] = (),
+    undone: Iterable[str] = (),
+    seen: str | None = None,
+    formulas: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """The owner's numbers of ``base``, carried to a run made from it, and one entry for each
+    input in ``changed`` that moved. ``seen`` is the run the owner looked at, where that is not
+    the base. An input given back to the evidence (``released``) or left out has none, and one
+    the owner took back in the workbook of ``seen`` (``undone``) loses what that workbook set."""
+    detail = json.loads(base["detail_json"])
+    old, given, typed = detail["inputs"], reasons or {}, formulas or {}
+    gone = {*released, *(k for k in changed if k not in inputs)}
+    source = cast(dict[str, Any], detail.get("source") or {})
+    held = [x for x in source.get("overrides") or () if x["key"] not in gone]
+    held = [x for x in held if x["key"] not in {*undone} or x["from_run"] != seen]
+    said = {x["key"]: x.get("reason") for x in held}
+    for key in sorted(set(changed) - gone):
+        if inputs[key] != old.get(key):
+            entry = {
+                "key": key,
+                "from": old.get(key),
+                "to": inputs[key],
+                "actor": actor,
+                "at": on,
+                "reason": given.get(key) or said.get(key),
+                "from_run": seen or f"[s:{base['id']}]",
+            }
+            held.append(entry | ({"formula": typed[key]} if key in typed else {}))
+    return {"overrides": held} if held else {}
+
+
+def _keep_owned(
+    source: Mapping[str, Any], fresh: Mapping[str, tuple[Any, str]]
+) -> tuple[dict[str, tuple[Any, str]], list[str]]:
+    """Fresh evidence (value and cite) without the inputs the owner set, and a sentence for
+    each one that disagrees with them."""
+    held = {k: v for k, v in owned(source).items() if k != "price"}
+    notes = [
+        f"{key} kept at the owner's {_shown(held[key])}; the evidence gives {_shown(value)} {cite}"
+        for key, (value, cite) in fresh.items()
+        if key in held and held[key] != value
+    ]
+    return {k: v for k, v in fresh.items() if k not in held}, notes
+
+
+def _priced(kept: Mapping[str, Any], price: Any, cite: str, on: str, run: str) -> dict[str, Any]:
+    """Carried overrides after a new stored price: a price the owner typed gives way to it, and
+    the record says so. The price is market data, not a view."""
+    held = cast(list[dict[str, Any]], kept.get("overrides") or [])
+    if (typed := owned(kept).get("price", price)) == price:
+        return dict(kept)
+    entry = {"key": "price", "from": typed, "to": price, "actor": "market data", "at": on}
+    entry |= {"reason": f"The stored price {cite} replaces a typed price", "from_run": run}
+    return {"overrides": [*held, entry]}
 
 
 # Engine defaults for a new FCFF run. Each is an assumption the owner edits, never a fact.
@@ -1489,7 +1598,12 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
         detail = json.loads(base["detail_json"])
         engine, inputs = str(detail["engine"]), cast(Inputs, dict(detail["inputs"]))
         line: dict[str, Any] = {"ticker": ticker, "engine": engine, "from_run": f"[s:{base['id']}]"}
-        wanted = shared_inputs(engine, inputs, current["values"])
+        source = cast(dict[str, Any], detail.get("source") or {})
+        cite = f"(shared set {current['version']})"
+        common = shared_inputs(engine, inputs, current["values"])
+        free, conflicts = _keep_owned(source, {k: (v, cite) for k, v in common.items()})
+        wanted: Inputs = {k: v for k, (v, _) in free.items()}
+        line |= {"kept": conflicts} if conflicts else {}
         moved = {k: [inputs[k], v] for k, v in wanted.items() if float(inputs[k]) != v}
         if engine not in SHARED_TAX:
             out.append(line | {"status": "not_shared", "why": "this model reads no shared input"})
@@ -1509,18 +1623,20 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
             "after": result["outputs"]["value_per_share"],
         }
         if save_runs:
-            source = {
+            made = {
                 "kind": "shared_reprice",
                 "from_run": line["from_run"],
                 "shared": {"version": current["version"]},
                 "edited": sorted(moved),
                 "inputs_as_of": inputs_as_of(base),
-                **_kept_basis(detail.get("source") or {}),
+                **({"not_refreshed": conflicts} if conflicts else {}),
+                **_kept_basis(source),
                 **_checks(store, ticker, engine, new_inputs, on),
-                **_missing_facts(detail.get("source") or {}),
+                **_missing_facts(source),
+                **_overrides(base, new_inputs, on=on),
             }
             row = save(
-                store, ticker, engine, new_inputs, on=on, source=source,
+                store, ticker, engine, new_inputs, on=on, source=made,
                 price_cite=detail.get("price_cite"),
             )  # fmt: skip
             line["run"] = f"[s:{row['id']}]"
@@ -1641,6 +1757,7 @@ def set_basis(
         **checks,
         **_missing_facts(held),
         **_shared_from(detail),
+        **_overrides(base, inputs, ["margin_basis"], on=on, reasons={"margin_basis": reason}),
     }
     row = save(
         store, ticker, engine, inputs, on=on, source=source, price_cite=detail.get("price_cite")
@@ -2345,7 +2462,8 @@ def new(
             f"{ticker}: no balance-sheet row at {meta['source']['balance_as_of']} for {rows}. A "
             f"missing row is not zero: load it, or give the value with kernel dcf new {sets}"
         )
-    inputs = _apply({**inputs, **dict.fromkeys(missing, 0.0)}, changes or {})  # each is in changes
+    held = {**inputs, **dict.fromkeys(missing, 0.0)}  # each is in changes
+    inputs = _apply("fcff", held, changes or {})
     base = {**meta["source"], **_checks(store, ticker, "fcff", inputs, on)}
     base.pop("missing_facts", None)
     base |= _missing_facts(meta["source"], changes or {})  # an owner value fills its gap
@@ -2372,9 +2490,13 @@ def edit(
     on: str,
     preview: bool = False,
     note: Mapping[str, Any] | None = None,
+    reason: str | None = None,
+    release: Iterable[str] = (),
 ) -> dict[str, Any] | sqlite3.Row:
     """The editor: apply owner field edits to the latest run and save (or only preview) it.
-    ``note`` joins the run's source (the assumption pass keeps its prose and records there)."""
+    Each edited input is kept in ``source.overrides`` with its ``reason``, and no refresh moves
+    it until ``release`` gives it back to the evidence. ``note`` joins the run's source (the
+    assumption pass keeps its prose and records there): those changes are not the owner's own."""
     ticker = issuers.kernel_ticker(ticker)
     base = latest(store, ticker)
     if base is None:
@@ -2384,11 +2506,17 @@ def edit(
         raise DcfError(
             f"{ticker}: a carried-over legacy value has no model; start one with kernel dcf new"
         )
-    inputs = _apply(dict(detail["inputs"]), changes)
+    held, given = owned(detail.get("source") or {}), tuple(release)
+    if unset := [k for k in given if k not in held]:
+        raise DcfError(f"{ticker}: {unset[0]} is not a number the owner set")
+    inputs = _apply(detail["engine"], dict(detail["inputs"]), changes)
+    own = () if note else tuple(changes)
+    told = {k: " ".join((reason or "").split()) or None for k in own}
     checks = {
         **_kept_basis(detail.get("source") or {}),
         **_checks(store, ticker, detail["engine"], inputs, on),
         **_missing_facts(detail.get("source") or {}, changes),
+        **_overrides(base, inputs, own, on=on, reasons=told, released=given),
     }
     _refuse_leases(ticker, checks, changes)
     if preview:
@@ -2420,23 +2548,25 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
     if base is None or not quote or quote[0]["value"] is None:
         raise DcfError(f"{ticker}: refresh needs a stored DCF and a stored price")
     detail = json.loads(base["detail_json"])
-    inputs = {**detail["inputs"], "price": float(quote[0]["value"])}
+    price, cite, made_from = float(quote[0]["value"]), f"[s:{quote[0]['id']}]", f"[s:{base['id']}]"
+    inputs = {**detail["inputs"], "price": price}
     return save(
         store,
         ticker,
         detail["engine"],
         inputs,
         on=on,
-        price_cite=f"[s:{quote[0]['id']}]",
+        price_cite=cite,
         source={
             "kind": "price_refresh",
-            "from_run": f"[s:{base['id']}]",
+            "from_run": made_from,
             "inputs_from": detail.get("source"),
             "inputs_as_of": inputs_as_of(base),
             **_kept_basis(detail.get("source") or {}),
             **_checks(store, ticker, detail["engine"], inputs, on),
             **_missing_facts(detail.get("source") or {}),
             **_shared_from(detail),
+            **_priced(_overrides(base, inputs, on=on), price, cite, on, made_from),
         },
     )
 
@@ -2631,9 +2761,11 @@ def _rebuild_other(
     if engine in FINANCIAL_ENGINES:
         reported, more, end = _bank_facts(store, ticker, old, on)
         got, notes = got | reported, notes + more
-    price_cite = got["price"][1]  # kept when the engine has no price input
-    got = {k: v for k, v in got.items() if k in old}
-    inputs = _apply({**old, **{k: v for k, (v, _) in got.items()}}, changes)
+    price, price_cite = got["price"]  # the cite is kept when the engine has no price input
+    held = cast(dict[str, Any], detail.get("source") or {})
+    got, kept = _keep_owned(held, {k: v for k, v in got.items() if k in old and k not in changes})
+    notes += kept
+    inputs = _apply(engine, {**old, **{k: v for k, (v, _) in got.items()}}, changes)
     if drift := _shared_drift(store, engine, inputs, on):
         notes.append(drift)
     result = run(engine, inputs)
@@ -2649,7 +2781,10 @@ def _rebuild_other(
         **_checks(store, ticker, engine, inputs, on),
         **_jump(base, result),
         **_shared_from(detail, changes),
+        **_overrides(base, inputs, changes, on=on),
     }
+    if "price" in got:
+        source |= _priced(source, price, price_cite, on, f"[s:{base['id']}]")
     _refuse_leases(ticker, source, changes)
     if preview:
         return {**result, "source": source}
@@ -2754,6 +2889,7 @@ def rebuild(
     fresh, meta = seed(store, ticker, on=on)
     cites = cast(dict[str, str], meta["source"]["from_facts"])
     old: Inputs = dict(detail["inputs"])
+    held = {k for k in owned(detail.get("source") or {}) if k != "price"} - {*(changes or {})}
     keys = [k for k in _DATA if k in cites and k in old]
     notes = [str(meta["source"][k]) for k in ("balance_gap", "share_basis") if k in meta["source"]]
     notes += [
@@ -2781,11 +2917,14 @@ def rebuild(
                 f"{total:,.0f}m {revenue_cite}): {why}; set each with --set "
                 "seg:<name>:base=<millions>"
             )
-    inputs = _apply({**old, **{k: fresh[k] for k in keys}}, changes or {})
+    evidence = {k: (fresh[k], cites.get(k, "")) for k in keys if k not in (changes or {})}
+    notes += _keep_owned(detail.get("source") or {}, evidence)[1]
+    keys = [k for k in keys if k not in held]
+    inputs = _apply("fcff", {**old, **{k: fresh[k] for k in keys}}, changes or {})
     refreshed = {k: cites.get(k, cites["seg:Total company:base"]) for k in keys}
     was, now = _capex_revenue(store, base), _base_revenue(inputs)
     moved = min(was, now) > 0 and not math.isclose(was, now, rel_tol=1e-6)
-    if moved and "capex_y1_m" not in (changes or {}):
+    if moved and "capex_y1_m" not in {*(changes or {}), *held}:
         inputs["capex_y1_m"] = float(old["capex_y1_m"]) * now / was
         refreshed["capex_y1_m"] = (
             f"scaled from {old['capex_y1_m']:,.0f}m to {inputs['capex_y1_m']:,.0f}m with base "
@@ -2857,12 +2996,15 @@ def rebuild(
         "inputs_as_of": inputs_as_of(base),
         **_jump(base, result),
         **_shared_from(detail, changes or {}),
+        **_overrides(base, inputs, changes or {}, on=on),
     }
+    cite = meta["price_cite"]
+    if "price" in keys and "price" not in (changes or {}):
+        source |= _priced(source, inputs["price"], cite, on, f"[s:{base['id']}]")
     _refuse_leases(ticker, source, changes or {})
     if preview:
         return {**result, "source": source}
     _refuse_jump(ticker, source, allow_jump)
-    cite = meta["price_cite"]
     return save(
         store, ticker, "fcff", inputs, on=on, source=source, price_cite=cite, rules=max(RULES)
     )
@@ -2983,13 +3125,75 @@ def export_sheet(row: sqlite3.Row, path: Path, store: KernelStore | None = None)
     return path
 
 
-def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sqlite3.Row:
-    """Read an exported workbook's Inputs back (the owner edits yellow cells) and save a run."""
+def import_sheet(
+    store: KernelStore,
+    ticker: str,
+    path: Path,
+    *,
+    on: str,
+    reason: str | None = None,
+    cell_map: Mapping[str, Any] | None = None,
+    pushed: str | None = None,
+) -> sqlite3.Row:
+    """Save the owner's edits of an exported workbook as a run (``dcf_import``). They are made to
+    the latest run, so a price or a rebuild stored after the export stays; a workbook without
+    edits returns that run."""
     from openpyxl import load_workbook
 
     book = load_workbook(path, data_only=True)
-    if "Inputs" not in book.sheetnames:
-        raise DcfError("this workbook has no Inputs tab, so its edits cannot be read back")
+    if "Inputs" in book.sheetnames:
+        return _import_inputs(store, ticker, path, book, on=on, reason=reason)
+    from kernel import dcf_import
+
+    ticker = issuers.kernel_ticker(ticker)
+    got = dcf_import.edits(store, ticker, path, reason=reason, cell_map=cell_map, pushed=pushed)
+    base = latest(store, ticker) or got.run
+    detail, engine = detail_of(base), str(detail_of(got.run)["engine"])
+    if detail["engine"] != engine:
+        raise DcfError(
+            f"{ticker}: the latest run is a {detail['engine']} model and the workbook a {engine} "
+            "model; push the latest run, then edit it"
+        )
+    inputs: Inputs = {**detail["inputs"], **got.back, **got.values}
+    inputs = {k: v for k, v in inputs.items() if v is not None or k not in got.back}
+    changed = sorted({*got.back, *got.values})
+    if not changed:
+        return base
+    source, seen = cast(dict[str, Any], detail.get("source") or {}), f"[s:{got.run['id']}]"
+    checks = {
+        **_kept_basis(source),
+        **_checks(store, ticker, engine, inputs, on),
+        **_missing_facts(source, changed),
+        **_shared_from(detail, changed),
+        **_overrides(
+            base,
+            inputs,
+            got.values,
+            on=on,
+            actor=SHEET_OWNER,
+            reasons=got.reasons,
+            undone=got.back,
+            seen=seen,
+            formulas=got.formulas,
+        ),
+    }
+    _refuse_leases(ticker, checks, changed)
+    made = {
+        "kind": "sheet_import",
+        "path": path.name,
+        "sha256": got.digest,
+        "from_run": f"[s:{base['id']}]",
+        "workbook_run": seen,
+        "edited": changed,
+        "inputs_as_of": on,
+    }
+    return save(store, ticker, engine, inputs, on=on, source=made | checks)
+
+
+def _import_inputs(
+    store: KernelStore, ticker: str, path: Path, book: Any, *, on: str, reason: str | None
+) -> sqlite3.Row:
+    """An older workbook, with every input on one ``Inputs`` tab."""
     sheet = book["Inputs"]
     header = str(sheet.cell(1, 3).value or "")
     engine = next((e for e in ENGINES if f" {e} DCF" in header), None)
@@ -3006,10 +3210,13 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
     old: Inputs = detail.get("inputs") or {}
     changed = [k for k in inputs if inputs[k] != old.get(k)]
     checks = {
-        **(_kept_basis(detail.get("source") or {}) if detail.get("engine") == engine else {}),
         **_checks(store, ticker, engine, inputs, on),
         **_missing_facts(detail.get("source") or {}, changed),
     }
+    if base is not None and detail["engine"] == engine:
+        own, why = [k for k in changed if k in old], dict.fromkeys(changed, reason)
+        checks = _kept_basis(detail.get("source") or {}) | checks
+        checks |= _overrides(base, inputs, own, on=on, actor=SHEET_OWNER, reasons=why)
     _refuse_leases(ticker, checks, changed)
     return save(
         store,

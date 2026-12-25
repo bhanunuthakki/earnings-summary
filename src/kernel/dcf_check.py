@@ -406,12 +406,13 @@ _FIGURE = re.compile(r"(?<![\w.])-?\d[\d,]*(?:\.\d+)?%?")
 
 
 def _unmatched(s: _Subject) -> Found:
-    """A note without a citation that states a figure no cell shows."""
+    """A note without a citation that states a figure no cell shows. The change section tells what
+    an earlier run held, so its figures are of no cell."""
     held = {round(abs(float(v)), 6) for v in s.read.figures.values() if is_number(v)}
     odd: dict[Cell, str] = {}
     for x in s.read.lines:
         note = s.read.note(x) if x.kind == "line" and x.tab in _NOTES else ""
-        if not note or _CITED.search(note):
+        if not note or _CITED.search(note) or x.section.startswith("11."):
             continue
         for text in _FIGURE.findall(_NOT_A_FIGURE.sub("", note)):
             digits = text.rstrip("%").replace(",", "").lstrip("-")

@@ -354,6 +354,37 @@ def _lever_inputs(kind: Archetype, overlay: bool) -> Iterable[tuple[str, DriverL
                 yield f"{case}:{v.key}", v
 
 
+def lever_of(engine: str, key: str) -> DriverLever | None:
+    """The lever an input of a case belongs to, or None for another input."""
+    kind = ARCHETYPES.get(engine.removeprefix(PREFIX)) if engine in ENGINES else None
+    case, _, rest = key.partition(":")
+    if kind is None or case not in CASES:
+        return None
+    return next((v for v in kind.levers if v.key == rest.partition(":")[0]), None)
+
+
+def lever_year(engine: str, key: str) -> tuple[str, DriverLever, int] | None:
+    """The case, lever and forecast year of a yearly lever input, or None for another input. A
+    run needs the anchor years only; it can state a year between them, which the straight line
+    then gives way to."""
+    lever, year = lever_of(engine, key), key.rpartition(":y")[2]
+    if lever is None or not lever.anchors or not year.isdecimal() or not 1 <= int(year) <= YEARS:
+        return None
+    return key.partition(":")[0], lever, int(year)
+
+
+def between_anchors(engine: str, key: str) -> bool:
+    """Whether an input is a lever's year between its anchors: one a run may leave out."""
+    got = lever_year(engine, key)
+    return got is not None and got[2] not in got[1].anchors
+
+
+def _path_keys(case: str, v: DriverLever) -> list[str]:
+    """Every input that can state the lever's path in a case."""
+    whole = [f"{case}:{v.key}"]
+    return [f"{whole[0]}:y{y}" for y in range(1, YEARS + 1)] if v.anchors else whole
+
+
 def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     """The numeric inputs of a run; a missing or impossible one fails closed. On a sheet only
     their presence is checked: the kernel checks the values when it reads the sheet back."""
@@ -389,14 +420,16 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         raise ValueError("the balance date, valuation date and fiscal year end must be in order")
     if f["fiscal_year_end"] - f["balance_date"] > DAYS + 1:
         raise ValueError("the balance sheet is more than a year before the fiscal year end")
-    for key, v in levers.items():
+    stated = {k: v for x, v in levers.items() for k in _path_keys(x.partition(":")[0], v) if k in f}
+    for key, v in stated.items():
         if not v.low <= f[key] <= v.high:
             raise ValueError(f"{key} is outside {v.low:g} to {v.high:g}")
     return f
 
 
 def _levers(f: Numbers, kind: Archetype, case: str) -> dict[str, list[Any]]:
-    """Each lever's ten yearly values: straight lines between its anchor years."""
+    """Each lever's ten yearly values: straight lines between its anchor years, and the year's
+    own value where the run states one between them."""
     out: dict[str, list[Any]] = {}
     for v in kind.levers:
         if not v.anchors or (v.overlay and not f["overlay_built"]):
@@ -405,7 +438,8 @@ def _levers(f: Numbers, kind: Archetype, case: str) -> dict[str, list[Any]]:
         years = [at[0]]
         for (a, b), (low, high) in zip(pairwise(v.anchors), pairwise(at), strict=True):
             years += [low + (high - low) * n / (b - a) for n in range(1, b - a)] + [high]
-        out[v.key] = [line(f"lever:{v.key}", k + 1, x) for k, x in enumerate(years)]
+        path = zip(_path_keys(case, v), years, strict=True)
+        out[v.key] = [line(f"lever:{v.key}", k + 1, f.get(*x)) for k, x in enumerate(path)]
     return out
 
 
@@ -741,12 +775,19 @@ def ranking(engine: str, i: Mapping[str, Any]) -> list[dict[str, Any]]:
     start, out = value(engine, i), list[dict[str, Any]]()
     groups = dict.fromkeys(v.group for v in kind.levers if i.get("overlay") or not v.overlay)
     for group in groups:
-        keys = [k for k, v in _lever_inputs(kind, bool(i.get("overlay"))) if v.group == group]
+        levers = [v for v in kind.levers if v.group == group]
+        held = {k for v in levers for k in _path_keys("base", v)}
+        rest = {k: x for k, x in i.items() if k not in held}
         moved = {
             case: value(
                 engine,
-                {**i}
-                | {f"base:{k.partition(':')[2]}": i[k] for k in keys if k.startswith(f"{case}:")},
+                rest
+                | {
+                    f"base:{k.partition(':')[2]}": i[k]
+                    for v in levers
+                    for k in _path_keys(case, v)
+                    if k in i
+                },
             )
             - start
             for case in ("bear", "bull")

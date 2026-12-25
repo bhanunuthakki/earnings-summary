@@ -118,7 +118,7 @@ class Reading:
                 kind = {SECTION: "section", SUBSECTION: "sub"}.get(
                     fill(ws.cell(number, 1)) or "", "line"
                 )
-                if ws.title == "Color Code":
+                if ws.title == "Color Code" or not text:  # an inserted row takes the fill above it
                     kind = "line"
                 if kind == "section":
                     section, heading = text, ""

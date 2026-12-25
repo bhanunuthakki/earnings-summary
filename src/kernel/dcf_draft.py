@@ -137,7 +137,7 @@ class Draft:
         fill = FORECAST if cross else COMPARISON if case and not owner else None
         self.book.set(tab, number, col, cell, Look(fmt, owner=owner, fill=fill))
         self.entry(tab, number, col, key, fmt, owner=owner, case=case, year=year)
-        self.entries[-1]["default"] = held is None
+        self.entries[-1] |= {"default": held is None, "value": value}
         if value is not None:
             self.refs[reads or key] = self.book.ref(tab, number, col, fixed=fixed)
 
@@ -154,8 +154,8 @@ class Draft:
         year: int | None = None,
         linked: bool = False,
     ) -> None:
-        """Map a cell for the way back: a typed number in it is the run's input ``key``. A
-        ``linked`` cell holds a formula until the owner types over it."""
+        """Map a cell for the way back: a typed number in it is the run's input ``key``, now
+        ``value``. A ``linked`` cell holds a formula until the owner types over it."""
         row = self._row(tab, number)
         where = {"tab": tab, "section": row.section, "heading": row.heading, "label": row.label}
         self.entries.append(
@@ -168,9 +168,11 @@ class Draft:
                 "row": number,
                 "col": col,
                 "kind": fmt if fmt in ("date", "text") else "number",
+                "fmt": fmt,
                 "owner": owner,
                 "default": linked,
                 "linked": linked,
+                "value": None,
             }
         )
 
