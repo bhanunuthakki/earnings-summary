@@ -653,7 +653,8 @@ def _color_code(d: Draft) -> None:
 
 
 def _mark_unused(d: Draft) -> None:
-    """An input that moves no value and no return of this run is a cross-check, not yellow."""
+    """An input that moves no value and no return of this run is a cross-check, not yellow. The
+    note says so only on a row where no input does."""
     ends = [k for name in ("value_per_share", *_RETURNS) for k in _cells_of(d, name)]
     seen, todo = set[Key](), ends
     while todo:
@@ -662,13 +663,15 @@ def _mark_unused(d: Draft) -> None:
         seen |= fresh
         todo += fresh
     unused = [e for e in d.entries if e["owner"] and (e["tab"], e["row"], e["col"]) not in seen]
+    used = {(tab, row) for tab, row, _ in seen}
     for e in unused:
         key = e["tab"], e["row"], e["col"]
         d.book.looks[key] = replace(d.book.looks[key], owner=False, fill=FORECAST)
         e["owner"] = False
         rows = d.book.tabs[str(e["tab"])].rows
         row = rows[int(e["row"]) - rows[0].number]
-        row.note = row.note or "No value and no return of this run uses it"
+        if (e["tab"], e["row"]) not in used:
+            row.note = row.note or "No value and no return of this run uses it"
 
 
 _RETURNS = ("yearly_return", "owner_fcf_per_share", "return_year_6", "return_year_10")

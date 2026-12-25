@@ -3,9 +3,9 @@
 This directive owns how the kernel values a company and what a DCF workbook must show. It
 governs the engines (`src/kernel/dcf.py`, `src/kernel/dcf_drivers.py`, `src/kernel/dcf_terminal.py`),
 the workbook (`src/kernel/dcf_workbook.py`), the gate (`src/kernel/dcf_check.py`), the readiness
-tests (`src/kernel/dcf_readiness.py`) and the assumption pass (`src/kernel/dcf_assume.py`, with the
-live writer skill `src/kernel/skills/dcf/SKILL.md`). [`dcf_gsheets_setup.md`](dcf_gsheets_setup.md)
-is the procedure for the Google Sheet.
+tests (`src/kernel/dcf_readiness.py`), the assumption pass (`src/kernel/dcf_assume.py`, with the
+live writer skill `src/kernel/skills/dcf/SKILL.md`) and the blind judge (`src/kernel/dcf_judge.py`).
+[`dcf_gsheets_setup.md`](dcf_gsheets_setup.md) is the procedure for the Google Sheet.
 
 A specification in `src/kernel/dcf_specs/` holds names, units, directions and links only. The
 owner's values, debates and class reasons stay in the stored run. They never go into this
@@ -107,6 +107,10 @@ A workbook is `cleared` only when all of these are true:
 - The gate has no block.
 - An independent judge found no defect that changes a decision (P0 or P1).
 - Each scored dimension is 4.0 or more of 5. An average cannot hide a weak dimension.
+
+The owner can accept a P1 with a reason. It then no longer counts as open, and the finding and the
+reason stay visible. Nobody can accept a P0. A grade is valid for one workbook file. It stays valid
+when only the price changes. It ends when a lever, a note or the structure changes.
 
 Code decides the result from the findings and the scores. A failed or incomplete judgment is a
 hold, never a pass. `cleared` does not replace the owner's sign-off of an `unreviewed` value.

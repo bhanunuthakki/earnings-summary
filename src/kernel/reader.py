@@ -38,6 +38,7 @@ from kernel import (
     dcf,
     dcf_assume,
     dcf_changes,
+    dcf_judge,
     dcf_readiness,
     dcf_sheets,
     decisions,
@@ -1734,6 +1735,7 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         + (f"<p class='k-label'>Expected value weights: {escape(weighted)}</p>" if weighted else "")
         + implied
         + tests
+        + _dcf_grade(store, ticker)
         + shown
         + editor
         + _dcf_tools(store, ticker, row, str(detail.get("engine")))
@@ -1798,6 +1800,38 @@ def _dcf_tests(store: KernelStore, row: sqlite3.Row, detail: dict[str, Any]) -> 
         heads = ["Input", "Before", "Set to", "When, by whom", "Reason"]
         parts.append(_section("Numbers the owner set", _table(heads, rows)))
     return "".join(parts)
+
+
+def _dcf_grade(store: KernelStore, ticker: str) -> str:
+    """The latest grade of the workbook by the independent judge, and what it found."""
+    held = dcf_judge.standing(store, ticker)
+    if held is None:
+        return _section("Workbook grade", _empty("No independent grade is stored."))
+    grade, state = held.detail, str(held.detail["result"]).replace("_", " ")
+    lead = f"**{state.capitalize()}**" if held.valid else f"**Out of date** (it was {state})"
+    head = f"{lead}: {held.words}. Reason: {grade['reason']}. Judge: {grade['judge_model']}."
+    parts = [f"<div class='prose'>{markdown(head)}</div>"]
+    if scores := cast(dict[str, float], grade["scores"]):
+        rows = [
+            f"<tr><td>{escape(k.replace('_', ' ').capitalize())}</td><td>{v:g}</td></tr>"
+            for k, v in scores.items()
+        ]
+        parts.append(_table(["Dimension", "Score of 5"], rows))
+    accepted = {int(a["finding"]): a for a in cast(list[dict[str, Any]], grade["accepted"])}
+    still_open = {n for n, _ in dcf_judge.open_findings(grade)}
+    listed: list[str] = []
+    for n, x in enumerate(cast(list[dict[str, Any]], grade["findings"]), 1):
+        if n not in still_open and n not in accepted:
+            continue
+        status = "Open"
+        if n in accepted:
+            status = f"Accepted on {accepted[n]['on']}: {accepted[n]['reason']}"
+        cells = (n, x["severity"], x["cell"], x["defect"], x["effect"], status)
+        listed.append("<tr>" + "".join(f"<td>{_cites(str(c))}</td>" for c in cells) + "</tr>")
+    if listed:
+        heads = ["No.", "Severity", "Cell", "Defect", "Effect", "Status"]
+        parts.append(_table(heads, listed))
+    return _section("Workbook grade", "".join(parts))
 
 
 def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -> str:
