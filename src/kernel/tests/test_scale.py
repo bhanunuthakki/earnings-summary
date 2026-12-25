@@ -99,7 +99,7 @@ def test_an_evaluation_fit_is_stored_daily_and_shown_on_the_list(tmp_path: Path)
         True,
     )
     page = reader.today(store, "2026-06-30", tmp_path)
-    assert "<th>Fit</th>" in page
+    assert "aria-sort='descending'><button type='button' class='th'>Fit</button></th>" in page
     assert "1.00 <small class='k-label'>neutral partial</small>" in page
     assert "<td class='num'>—</td>" in page  # the fund has no fit, as in legacy
     store.close()

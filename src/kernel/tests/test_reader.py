@@ -162,7 +162,10 @@ def test_pages_render(base: str) -> None:
     status, _, today = _get(base + "/")
     assert status == 200 and "/c/ACME" in today and "broken" in today
     status, _, company = _get(base + "/c/acme")
-    assert status == 200 and "href='/s/f1'" in company and "id='t-case'" in company
+    assert status == 200 and "href='/r/1'" in company and "id='t-case'" in company
+    assert "$1.2 billion" not in company  # the hub links the report and never repeats its prose
+    status, _, report = _get(base + "/r/1")
+    assert status == 200 and "href='/s/f1'" in report and "<strong>$1.2 billion</strong>" in report
     status, _, fact = _get(base + "/s/f1")
     assert status == 200 and "1.20B" in fact and "Revenue &lt;b&gt;rose" in fact
     assert f"/b/{'a' * 64}#page=2" in fact
@@ -553,10 +556,21 @@ def test_latest_readout_uses_newest_period_over_higher_id(db: Path, tmp_path: Pa
         assert "2026-09-30" in today_html
         assert "2026-06-30" not in today_html
         company_html = reader.company(store, "ACME", tmp_path)
-        assert "Readout · 2026-09-30" in company_html
-        assert "<strong>$1.2 billion</strong>" in company_html
+        for page in (today_html, company_html):  # the newest quarter is the latest readout
+            assert "href='/r/1'" in page
+        assert "<a href='/r/1' title='Post-earnings readout, Sep 30, 2026'>Post</a>" in company_html
         assert "Backfilled Q2 prose." not in company_html
-        assert "href='/r/2'" in company_html
-        assert "Post-earnings readout · Jun 30, 2026" in company_html
+        assert "<td data-href='/r/2'>" in company_html  # June has its own column
+        assert company_html.index("href='/r/2'") < company_html.index("<td data-href='/r/1'>")
+        store.insert_one(
+            "artifacts",
+            {"issuer_id": 1, "kind": "post_earnings_readout", "period_end": "2025-06-30",
+             "body_md": "Old.", "citations_json": "{}", "input_sha256": "z", "verification": "v",
+             "created_at": "2026-12-16T00:00:00+00:00"},
+        )  # fmt: skip
+        store.commit()
+        older = reader.company(store, "ACME", tmp_path).split("Older &amp; other reports", 1)[1]
+        assert "href='/r/3'>Post-earnings readout · Jun 30, 2025</a>" in older
+        assert "href='/s/f1'" in reader.artifact_page(store, 1, tmp_path)
     finally:
         store.close()

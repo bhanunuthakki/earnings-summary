@@ -1,16 +1,19 @@
-"""4-Act IC Memo + Visual Bars presentation for ``/risk`` (Option B v4, ratios only)."""
+"""The ``/risk`` page (Option B v4): sections under a section bar, ratios only."""
 
 from __future__ import annotations
 
 import datetime as dt
 import os
+import re
 from collections.abc import Callable, Mapping, Sequence
 from html import escape
 from pathlib import Path
 from typing import Any, cast
+from urllib.parse import quote
 
 from kernel import risk
 from kernel.reader_style import drawer, pinned_drawer
+from kernel.reader_v4 import column, grid, side_panel, tile
 from kernel.store import KernelStore
 
 _SEVERITY = {"bad": "bad", "warn": "warn", "ok": "ok", "BREACH": "bad", "WARN": "warn", "OK": "ok"}
@@ -87,31 +90,55 @@ _TIPS: dict[str, tuple[str, str]] = {
 }
 
 TAX_OFFLINE = "Live tracker only — reconnect Portfolio Tracker for lot tax"
+_JUMPS = {  # where each part of the page is: the section bar's names
+    "regimes": "Regimes & Shocks",
+    "clusters": "Clusters & Exposure",
+    "whatif": "What-If",
+    "funding": "Funding & Rotations",
+    "holdings": "Holdings",
+}
+_WHY = {  # a triage category: the section that shows it, and how the finding comes about
+    "Thesis breach": (
+        "holdings",
+        "A rule you wrote has broken on reported figures. The size of the position does not change "
+        "that: exit, or underwrite the case again.",
+    ),
+    "Macro blind spot": (
+        "regimes",
+        "A modeled shock costs the book 8% or more, and cash and the holdings that gain in it give "
+        "back less than 1%.",
+    ),
+    "Expectation / thesis": (
+        "holdings",
+        "A thesis rule is on watch, or the multiple is high against its own history while the model "
+        "is below the price.",
+    ),
+    "Concentration": (
+        "clusters",
+        "Your direct weight and what your funds hold of the same name add up past 12%, the line "
+        "where a hold-or-trim check is due.",
+    ),
+    "ETF overlap": (
+        "clusters",
+        "The fund holds names you also own directly, so one bet is held twice.",
+    ),
+    "Tax verification": (
+        "funding",
+        "The tracker cannot verify the lots of these holdings. Their tax is unknown, which is not "
+        "the same as zero.",
+    ),
+}
 
 _RISK_CSS = """
-.rk-wrap { max-width: 1380px; margin: 0 auto; }
-.rk-wrap .k-stat-grid { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); }
 .rk-chips { display: flex; flex-wrap: wrap; gap: var(--sp-2); margin: 0 0 var(--sp-3); align-items: center; }
-.rk-shell { display: grid; grid-template-columns: minmax(0, 1fr) 290px; gap: var(--sp-5); align-items: start; margin-top: var(--sp-4); }
-.rk-main { min-width: 0; }
-.rk-rail { position: sticky; top: calc(var(--header-height) + var(--sp-3)); display: grid; gap: var(--sp-3); }
-.rk-rail-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--sp-3); }
-.rk-rail-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); margin-bottom: var(--sp-2); }
-.rk-jump-bar { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-bottom: var(--sp-2); padding-bottom: var(--sp-2); border-bottom: 1px solid var(--hairline); }
-.rk-jump-bar a { text-decoration: none; }
-.rk-q-list { display: grid; gap: var(--sp-2); }
-.rk-q-item { border: 1px solid var(--hairline); border-radius: var(--radius-sm); padding: var(--sp-2); background: var(--paper); display: grid; gap: 4px; }
-.rk-q-top { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-1); flex-wrap: wrap; }
-.rk-q-head { font-size: var(--fs-body); font-weight: 600; color: var(--fg); line-height: 1.3; }
-.rk-q-detail { font-size: var(--fs-caption); color: var(--fg-soft); line-height: 1.35; }
-.rk-act { margin-top: var(--sp-5); padding-top: var(--sp-4); border-top: 1px solid var(--border); scroll-margin-top: var(--header-height); }
-.rk-act:first-child { margin-top: 0; padding-top: 0; border-top: 0; }
-.rk-act-kicker { display: block; font-size: var(--fs-caption); font-weight: 700; text-transform: uppercase; letter-spacing: 0.08em; color: var(--mark); margin-bottom: 2px; }
-.rk-act-title { margin: 0 0 var(--sp-3); font-size: var(--fs-title); color: var(--fg); }
-.rk-card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: var(--sp-3) var(--sp-4); margin-bottom: var(--sp-4); }
-.rk-card-head { display: flex; align-items: center; justify-content: space-between; gap: var(--sp-2); flex-wrap: wrap; margin-bottom: var(--sp-3); }
-.rk-card-title { margin: 0; font-size: var(--fs-body); font-weight: 700; color: var(--fg); display: inline-flex; align-items: center; gap: 4px; }
-.rk-two { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--sp-4); align-items: start; }
+.rk-h { margin: var(--sp-4) 0 var(--sp-2); font-size: var(--fs-body); font-weight: 650; color: var(--fg); }
+.pad > .rk-h:first-child { margin-top: 0; }
+.pad .tbl td:first-child { min-width: 104px; }
+.rk-wi { display: flex; flex-wrap: wrap; align-items: center; gap: var(--sp-2); }
+.rk-wi input { width: 110px; }
+.rk-wi select, .rk-wi .k-select-shell { width: auto; min-width: 90px; }
+.rk-result { margin-top: var(--sp-3); }
+.rk-result .strip { margin-bottom: var(--sp-3); }
 .rk-bars { display: grid; gap: var(--sp-2); }
 .rk-bar-row { display: grid; grid-template-columns: minmax(170px, 1.35fr) minmax(140px, 1.4fr) auto; gap: var(--sp-2) var(--sp-3); align-items: center; padding: var(--sp-2) 0; border-bottom: 1px solid var(--hairline); }
 .rk-bar-row:last-child { border-bottom: 0; }
@@ -128,7 +155,7 @@ _RISK_CSS = """
 .rk-neg { color: var(--bad); font-weight: 600; }
 .rk-pos { color: var(--ok); font-weight: 600; }
 .rk-tabs { display: flex; flex-wrap: wrap; gap: var(--sp-1); margin-bottom: var(--sp-3); }
-.rk-crisis-grid { display: grid; grid-template-columns: minmax(0, 1.35fr) minmax(220px, 1fr); gap: var(--sp-4); align-items: start; }
+.rk-crisis-grid { display: grid; gap: var(--sp-3); }
 .rk-crisis-meta { display: flex; flex-wrap: wrap; gap: var(--sp-2); font-size: var(--fs-caption); color: var(--fg-soft); margin-bottom: var(--sp-2); font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .rk-svg { width: 100%; height: auto; display: block; background: var(--paper); border: 1px solid var(--hairline); border-radius: var(--radius-sm); }
 .rk-wf { display: grid; gap: 6px; }
@@ -145,9 +172,9 @@ _RISK_CSS = """
 .rk-dur-leg { display: flex; flex-wrap: wrap; gap: var(--sp-3); font-size: var(--fs-caption); color: var(--fg-soft); font-family: var(--mono); font-variant-numeric: tabular-nums; }
 .rk-dot-i { display: inline-block; width: 8px; height: 8px; border-radius: var(--radius-full); margin-right: 4px; vertical-align: baseline; }
 .rk-scroll { overflow: auto; max-inline-size: 100%; max-block-size: min(560px, 75vh); }
-.rk-scroll table.t { border-collapse: separate; border-spacing: 0; }
-.rk-scroll thead th { position: sticky; top: 0; z-index: 2; background: var(--surface); border-bottom: 1px solid var(--border); }
-.rk-scroll tbody th { position: sticky; left: 0; z-index: 1; background: var(--surface); text-align: left; font-family: var(--mono); font-weight: 600; border-right: 1px solid var(--hairline); }
+.rk-scroll .tbl { border-collapse: separate; border-spacing: 0; }
+.rk-scroll thead th { position: sticky; top: 0; z-index: 2; }
+.rk-scroll tbody th { position: sticky; left: 0; z-index: 1; background: var(--surface); font-weight: 600; border-right: 1px solid var(--hairline); }
 .rk-scroll thead th:first-child { left: 0; z-index: 3; }
 .rk-tiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: var(--sp-2); margin-bottom: var(--sp-3); }
 .rk-tier { background: var(--paper); border: 1px solid var(--hairline); border-radius: var(--radius-sm); padding: var(--sp-2) var(--sp-3); display: grid; gap: 2px; }
@@ -158,11 +185,6 @@ _RISK_CSS = """
 .rk-tip-pop[popover] { max-width: min(300px, 88vw); padding: var(--sp-2) var(--sp-3); border: 1px solid var(--border-2); border-radius: var(--radius); background: var(--surface); color: var(--fg); font-family: var(--sans); font-size: var(--fs-caption); font-weight: 400; line-height: 1.45; text-align: left; white-space: normal; }
 @supports (position-area: block-end) {
   .rk-tip-pop[popover] { inset: auto; margin: 4px 0 0; position-area: block-end span-inline-end; position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline; }
-}
-@media (max-width: 1080px) {
-  .rk-shell { grid-template-columns: 1fr; }
-  .rk-rail { position: static; order: -1; }
-  .rk-two, .rk-crisis-grid { grid-template-columns: 1fr; }
 }
 @media (max-width: 640px) {
   .rk-bar-row { grid-template-columns: 1fr; gap: 4px; }
@@ -236,7 +258,6 @@ _RISK_JS = """
       const f = btn.dataset.holdFilter;
       document.querySelectorAll('[data-hold-filter]').forEach((b) => {
         const on = b.dataset.holdFilter === f;
-        b.classList.toggle('is-on', on);
         b.setAttribute('aria-pressed', on ? 'true' : 'false');
       });
       document.querySelectorAll('[data-hold-row]').forEach((tr) => {
@@ -279,9 +300,14 @@ def _empty(line: str) -> str:
 
 
 def _grid(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    """A plain table inside a box or a drawer. A cell that starts with '#' is a figure, and its
+    header takes the same side."""
     if not rows:
         return _empty("None.")
-    head = "".join(f"<th>{h if h.startswith('<') else escape(h)}</th>" for h in headers)
+    head = "".join(
+        column(h, num=any(len(r) > i and r[i].startswith("#") for r in rows))
+        for i, h in enumerate(headers)
+    )
     body = "".join(
         "<tr>"
         + "".join(
@@ -290,10 +316,27 @@ def _grid(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
         + "</tr>"
         for r in rows
     )
+    slim = " slim" if len(headers) < 4 else ""
     return (
-        "<div class='k-table-shell scroll'><table class='t'><thead><tr>"
-        f"{head}</tr></thead><tbody>{body}</tbody></table></div>"
+        f"<div class='scroll'><table class='tbl dense{slim}'><thead><tr>{head}</tr></thead>"
+        f"<tbody>{body}</tbody></table></div>"
     )
+
+
+def _part(title: str, inner: str, *, ident: str = "", note: str = "", tip: str = "") -> str:
+    """One titled section. ``note`` and ``tip`` are HTML."""
+    where = f" id='{ident}'" if ident else ""
+    return (
+        f"<section{where}><div class='sec-head'><h2>{escape(title)}{tip}</h2>"
+        f"<span class='sub'>{note}</span></div>{inner}</section>"
+    )
+
+
+def _h(title: str, tip: str = "") -> str:
+    return f"<h3 class='rk-h'>{escape(title)}{tip}</h3>"
+
+
+_ORDER = {"BREACH": 0, "WARN": 1, "OK": 2}
 
 
 class _TipSeq:
@@ -313,17 +356,6 @@ class _TipSeq:
             f"<div id='{dom_id}' class='rk-tip-pop' popover='hint' role='tooltip'>"
             f"<strong>{escape(title)}</strong><br>{escape(body)}</div>"
         )
-
-
-def _jump_for(category: str) -> tuple[str, str]:
-    c = category.lower()
-    if "blind" in c or "macro" in c:
-        return "act-1", "Act I →"
-    if "overlap" in c or "concentration" in c:
-        return "act-2", "Act II →"
-    if "tax" in c:
-        return "act-4", "Act IV →"
-    return "act-3", "Act III →"
 
 
 def _band(band: Mapping[str, Any], tip: _TipSeq) -> str:
@@ -354,56 +386,81 @@ def _band(band: Mapping[str, Any], tip: _TipSeq) -> str:
             "cash, sheltered & verified tax-loss" if powder is not None else "Live tracker only",
         ),
     )
-    inner = "".join(
-        f"<div class='k-stat-cell'><span class='k-label'>{escape(k)}{tip(tk)}</span>"
-        f"<span class='k-band-v'>{escape(v)}</span><span class='k-band-x'>{escape(x)}</span></div>"
-        for k, tk, v, x in cells
-    )
-    return f"<div class='k-stat-grid'>{inner}</div>"
-
-
-def _rail(
-    items: Sequence[Mapping[str, Any]], catalysts: Sequence[Mapping[str, Any]], tip: _TipSeq
-) -> str:
-    jumps = "".join(
-        f"<a class='k-chip k-chip-btn' href='#{act}'>{lbl}</a>"
-        for act, lbl in (
-            ("act-1", "Act I →"),
-            ("act-2", "Act II →"),
-            ("act-3", "Act III →"),
-            ("act-4", "Act IV →"),
-        )
-    )
-    cards = "".join(
-        f"<div class='rk-q-item'><div class='rk-q-top'>"
-        f"{_tone(str(i['category']), str(i['severity']))}"
-        f"<a class='k-chip k-chip-btn' href='#{_jump_for(str(i['category']))[0]}'>"
-        f"{_jump_for(str(i['category']))[1]}</a></div>"
-        f"<div class='rk-q-head'>{escape(str(i['headline']))}</div>"
-        f"<div class='rk-q-detail'>{escape(str(i['detail']))}</div></div>"
-        for i in items
-    )
-    cat_html = ""
-    if catalysts:
-        rows = "".join(
-            f"<div class='rk-q-item'><div class='rk-q-top'>"
-            f"<span class='mono'>{escape(str(r['ticker']))} ({_pct(r['weight_pct'], False)})</span>"
-            f"{_tone(str(r['verdict']), str(r['verdict']))}</div>"
-            f"<div class='rk-q-detail'>{escape(str(r['catalyst']))}</div></div>"
-            for r in catalysts[:5]
-        )
-        cat_html = (
-            "<div class='rk-rail-card'><div class='rk-rail-head'>"
-            "<span class='k-label'>Catalysts (90d)</span></div>"
-            f"<div class='rk-q-list'>{rows}</div></div>"
-        )
     return (
-        "<aside class='rk-rail' aria-label='PM Triage Queue'>"
-        "<div class='rk-rail-card'><div class='rk-rail-head'>"
-        f"<span class='k-label'>PM Triage Queue{tip('triage_queue')}</span></div>"
-        f"<nav class='rk-jump-bar' aria-label='Memo acts'>{jumps}</nav>"
-        f"<div class='rk-q-list'>{cards}</div></div>{cat_html}</aside>"
+        "<dl class='strip' aria-label='Risk summary'>"
+        + "".join(
+            tile(k, escape(v), escape(x)).replace("</dt>", f"{tip(tk)}</dt>", 1)
+            for k, tk, v, x in cells
+        )
+        + "</dl>"
     )
+
+
+_LEVEL = {"bad": "High", "warn": "Medium"}
+
+
+def _queue(
+    items: Sequence[Mapping[str, Any]],
+    catalysts: Sequence[Mapping[str, Any]],
+    held: Sequence[str],
+    tip: _TipSeq,
+) -> str:
+    """What to look at first, one line each; a row opens how the finding comes about."""
+    rows: list[str] = []
+    panels: list[str] = []
+    for n, item in enumerate(items):
+        ident, category = f"panel-risk-{n}", str(item["category"])
+        head, detail = str(item["headline"]), str(item["detail"])
+        level = _LEVEL.get(str(item["severity"]))
+        mark = (
+            _tone(level, str(item["severity"])) if level else "<span class='k-state'>Clear</span>"
+        )
+        rows.append(
+            f"<tr data-panel='{ident}'><td>{mark}</td>"
+            f"<td><button type='button' class='row say'>{escape(head)}</button></td>"
+            f"<td class='nw'>{escape(category)}</td><td>{escape(detail)}</td></tr>"
+        )
+        where, why = _WHY.get(category, ("", ""))
+        named = next((t for t in held if re.search(rf"(?<!\w){re.escape(t)}(?!\w)", head)), "")
+        links = (
+            f"<a class='k-btn k-btn-quiet k-btn-sm' href='#{where}'>Go to {escape(_JUMPS[where])}</a> "
+            if where
+            else ""
+        ) + (
+            f"<a class='k-btn k-btn-quiet k-btn-sm' href='/c/{quote(named)}'>Open {escape(named)}</a>"
+            if named
+            else ""
+        )
+        panels.append(
+            side_panel(
+                ident,
+                f"Risk triage · {category}",
+                head,
+                f"<p>{mark}</p><h3>Finding</h3><p>{escape(detail)}</p>"
+                + (f"<h3>How it comes about</h3><p>{escape(why)}</p>" if why else "")
+                + (f"<p>{links}</p>" if links else ""),
+            )
+        )
+    heads = [column(h) for h in ("Severity", "Finding", "Category", "Detail")]
+    table = grid(heads, rows, cls="text") + "".join(panels)
+    if catalysts:
+        table += _h("Catalysts (90d)") + (
+            "<div class='box'>"
+            + _grid(
+                ["Name", "Weight", "Thesis", "Catalyst"],
+                [
+                    [
+                        escape(str(r["ticker"])),
+                        "#" + _pct(r["weight_pct"], False),
+                        _tone(str(r["verdict"]), str(r["verdict"])),
+                        escape(str(r["catalyst"])),
+                    ]
+                    for r in catalysts[:5]
+                ],
+            )
+            + "</div>"
+        )
+    return _part("PM Triage Queue", table, ident="triage", tip=tip("triage_queue"))
 
 
 def _stress_bars(hybrid: Sequence[Mapping[str, Any]], tip: _TipSeq) -> str:
@@ -431,7 +488,7 @@ def _stress_bars(hybrid: Sequence[Mapping[str, Any]], tip: _TipSeq) -> str:
             f"<div class='rk-track' title='Drawdown {_pct(hit)}'><div class='rk-fill-bad' style='width:{hit_w:.1f}%'></div></div>"
             f"<div class='rk-track' title='Stabilizer cushion +{off:.1f}%'><div class='rk-fill-ok' style='width:{off_w:.1f}%'></div></div>"
             "</div>"
-            f"<div class='rk-bar-nums'><span class='rk-neg'>{_pct(hit)}</span>"
+            f"<div class='rk-bar-nums'><span class='{'rk-neg' if hit < 0 else 'rk-pos'}'>{_pct(hit)}</span>"
             f"<span class='rk-pos'>+{off:.1f}% off</span></div></div>"
         )
     return (
@@ -486,7 +543,7 @@ def _crisis_svg(c: Mapping[str, Any]) -> str:
     )
 
 
-def _crisis_lab(crises: Sequence[Mapping[str, Any]], tip: _TipSeq) -> str:
+def _crisis_lab(crises: Sequence[Mapping[str, Any]]) -> str:
     if not crises:
         return _empty("No crisis windows configured.")
     default_id = next((str(c["id"]) for c in crises if c.get("available")), str(crises[0]["id"]))
@@ -542,15 +599,13 @@ def _crisis_lab(crises: Sequence[Mapping[str, Any]], tip: _TipSeq) -> str:
             "</div></div>"
         )
     return (
-        f"<div class='rk-card'><div class='rk-card-head'>"
-        f"<h3 class='rk-card-title'>Historical Crisis Reality Check (Book vs SPY){tip('crisis_replay')}</h3></div>"
         f"<div class='rk-tabs' role='group' aria-label='Crisis windows'>{tabs}</div>"
-        f"{''.join(panels)}</div>"
+        f"{''.join(panels)}"
     )
 
 
 def _macro_regime(reg: Mapping[str, Any], macro: Mapping[str, Any], tip: _TipSeq) -> str:
-    pills = " ".join(
+    pills = " · ".join(
         _tone(f"{lbl}: {str(val).replace('_', ' ')}", _REGIME_TONE.get(str(val), ""))
         for lbl, val in (
             ("Factor", reg["factor_regime"]),
@@ -600,17 +655,14 @@ def _macro_regime(reg: Mapping[str, Any], macro: Mapping[str, Any], tip: _TipSeq
             for r in reg.get("technical", [])
         ],
     )
-    return (
-        "<div class='rk-card'><div class='rk-card-head'>"
-        "<h3 class='rk-card-title'>Tactical Macro Regime</h3>"
-        f"<div>{pills}</div></div>"
-        f"<div class='rk-macro-grid'>{tiles}</div>"
-        f"{_empty(str(reg['summary']))}"
-        f"{drawer('Diagnostics', 'Macro OLS scenarios &amp; index technicals', shocks + tech)}</div>"
+    return f"<p class='note'>{pills}</p>" + drawer(
+        "Diagnostics",
+        "Macro regime, OLS scenarios &amp; index technicals",
+        f"<div class='rk-macro-grid'>{tiles}</div>{_empty(str(reg['summary']))}{shocks}{tech}",
     )
 
 
-def _act2(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq) -> str:
+def _clusters(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq) -> str:
     share, groups = got["risk_share"], got["clusters"]
     look, geo, dd, mos = (
         got["look_through"],
@@ -658,7 +710,7 @@ def _act2(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq) -> 
     active = mos["active"]
     passive_rows = [
         [
-            escape(str(r["label"])),
+            f"{escape(str(r['label']))} {cites(str(r['cite'] or ''))}",
             "#" + _pct(r["held_pct"], False),
             "#"
             + (
@@ -669,19 +721,18 @@ def _act2(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq) -> 
             "#" + _pct(r["ey_pct"], False, 2),
             "#" + _pct(r["erp_pct"], True, 2),
             "#" + _pct(r["real_erp_pct"], True, 2),
-            cites(str(r["cite"] or "")),
         ]
         for r in mos["passive"]
     ]
     passive_rows.append(
         [
-            "Active book: weighted DCF expected upside",
+            "Active book: weighted DCF expected upside "
+            + cites(" ".join(u["cite"] for u in active["names"].values())),
             "#" + _pct(active["weight_pct"], False),
             f"modeled {_pct(active['modeled_pct'], False)}",
             "#" + _pct(active["expected_upside_pct"]),
             f"#vs SPY EY {_pct(active['spread_vs_spy_ey_pp'], True, 2)}",
             f"#bear {_pct(active['bear_pct'])}",
-            cites(" ".join(u["cite"] for u in active["names"].values())),
         ]
     )
     rates = (
@@ -716,23 +767,22 @@ def _act2(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq) -> 
         if dd["available"]
         else _empty(str(dd["reason"]))
     )
+    left = f"<div class='box pad'>{rs_bars}{_h('Failure-Mode Clusters')}{cl_tbl}</div>"
+    right = (
+        f"<div class='box pad'>{_h('Geography and currency')}{_empty(geo_line)}"
+        f"{_h('ETF look-through')}{through}{_h('Margin of safety')}{_empty(rates)}"
+        f"{_grid(['Sleeve', 'Held', 'P/E', 'EY', 'ERP vs 10y', 'Real ERP'], passive_rows)}</div>"
+        f"{drawer('Diagnostics', 'Down-day correlation matrix (worst 10% SPY days)', down)}"
+    )
     return (
-        "<section class='rk-act' id='act-2'>"
-        "<span class='rk-act-kicker'>Act II</span><h2 class='rk-act-title'>Concentration, Factors & Margin of Safety</h2>"
-        "<div class='rk-two'>"
-        f"<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>Risk Share vs Weight{tip('risk_share')}</h3></div>{rs_bars}</div>"
-        f"<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>Failure-Mode Clusters</h3></div>{cl_tbl}</div>"
-        "</div>"
-        "<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>Margin of safety</h3></div>"
-        f"{_empty(rates)}{_grid(['Sleeve', 'Held', 'P/E', 'EY', 'ERP vs 10y', 'Real ERP', ''], passive_rows)}</div>"
-        "<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>ETF Look-Through, Geography & Down-Day Correlation</h3></div>"
-        f"{_empty(geo_line)}{through}"
-        f"{drawer('Diagnostics', 'Down-day correlation matrix (worst 10% SPY days)', down)}</div>"
-        "</section>"
+        "<section class='two' id='clusters'>"
+        + _part("Risk Share vs Weight", left, tip=tip("risk_share"))
+        + _part("Exposure & Margin of Safety", right)
+        + "</section>"
     )
 
 
-def _act3(
+def _holdings(
     got: Mapping[str, Any],
     holding_link: Callable[[str], str],
     cites: Callable[[str], str],
@@ -797,7 +847,7 @@ def _act3(
                 else ""
             )
             if h
-            else f"<span class='k-chip'>{escape(sl)}</span>"
+            else "—"
         )
         zone_cell = (
             escape(str(h["zone"]).replace("_", " "))
@@ -810,26 +860,36 @@ def _act3(
             else "—"
         )
         name_cell = holding_link(tk) if sl == "active" else escape(tk)
+        opens = f" data-href='/c/{quote(tk)}'" if "href=" in name_cell else ""
+        figures = "".join(
+            f"<td class='num' data-v='{'' if value is None else value}'>{shown}</td>"
+            for value, shown in (
+                (row["weight_pct"], _pct(row["weight_pct"], False)),
+                (rs, _pct(rs, False)),
+                (row["value"], escape(prim)),
+                (row["forward_pe"], _x(row["forward_pe"])),
+                (row["peg"], _x(row["peg"])),
+                (row["ev_to_fcf"], _x(row["ev_to_fcf"])),
+                (row["base_pct"], _pct(row["base_pct"], True, 0)),
+            )
+        )
+        rank = _ORDER.get(str(h["verdict"]), 3) if h else ""
+        days = h["catalyst_days"] if h and h["catalyst_days"] is not None else ""
+        gap = h["gap_pp"] if h and h["gap_pp"] is not None else ""
+        why = escape("; ".join(h["reasons"])) if h else ""
         tr_html.append(
-            f"<tr data-hold-row data-sleeve='{escape(sl)}' data-flagged='{'1' if flagged else '0'}'>"
-            f"<th scope='row'>{name_cell}</th>"
-            f"<td><span class='k-chip'>{escape(sl)}</span></td>"
-            f"<td class='num'>{_pct(row['weight_pct'], False)}</td>"
-            f"<td class='num'>{_pct(rs, False)}</td>"
-            f"<td class='num'>{escape(prim)}</td>"
-            f"<td class='num'>{_x(row['forward_pe'])}</td>"
-            f"<td class='num'>{_x(row['peg'])}</td>"
-            f"<td class='num'>{_x(row['ev_to_fcf'])}</td>"
-            f"<td class='num'>{_pct(row['base_pct'], True, 0)}</td>"
+            f"<tr data-hold-row data-sleeve='{escape(sl)}' data-flagged='{'1' if flagged else '0'}'{opens}>"
+            f"<th scope='row' data-v='{escape(tk)}'>{name_cell}</th>"
+            f"<td>{escape(sl)}</td>{figures}"
             f"<td>{escape(str(h['priced_in'] or '—')) if h else '—'}</td>"
-            f"<td>{thesis_cell}</td>"
-            f"<td>{zone_cell}</td>"
-            f"<td>{escape(str(h['catalyst'] or '—')) if h else '—'}</td>"
-            f"<td>{escape('; '.join(h['reasons']) or '—') if h else '—'} {cites(str(row['cite'] or ''))}</td>"
+            f"<td class='nw' data-v='{rank}'>{thesis_cell}</td>"
+            f"<td class='nw' data-v='{gap}'>{zone_cell}</td>"
+            f"<td class='nw' data-v='{days}'>{escape(str(h['catalyst'] or '—')) if h else '—'}</td>"
+            f"<td data-v='{why}'>{why or '—'} {cites(str(row['cite'] or ''))}</td>"
             "</tr>"
         )
     pills = "".join(
-        f"<button type='button' class='k-chip k-chip-btn{' is-on' if k == 'all' else ''}' "
+        "<button type='button' class='k-btn k-btn-quiet k-btn-sm' "
         f"data-hold-filter='{k}' aria-pressed='{'true' if k == 'all' else 'false'}'>"
         f"{lbl} ({counts[k]})</button>"
         for k, lbl in (
@@ -840,55 +900,53 @@ def _act3(
             ("flagged", "Flagged"),
         )
     )
-    headers = [
-        "Name",
-        "Sleeve",
-        "Weight",
-        f"Risk share{tip('risk_share')}",
-        "Primary",
-        "Fwd P/E",
-        "PEG",
-        "EV/FCF",
-        "DCF base",
-        f"Priced in{tip('priced_in')}",
-        f"Thesis{tip('thesis_col')}",
-        f"Zone / intent{tip('zone_col')}",
-        "Catalyst",
-        "Flags",
-    ]
-    thead = "".join(f"<th scope='col'>{h}</th>" for h in headers)
+    heads = "".join(
+        column(name, num=num, sort=True, first="descending" if name == "Weight" else "").replace(
+            "</button>", f"</button>{tip(key) if key else ''}", 1
+        )
+        for name, num, key in (
+            ("Name", False, ""),
+            ("Sleeve", False, ""),
+            ("Weight", True, ""),
+            ("Risk share", True, "risk_share"),
+            ("Primary", True, ""),
+            ("Fwd P/E", True, ""),
+            ("PEG", True, ""),
+            ("EV/FCF", True, ""),
+            ("DCF base", True, ""),
+            ("Priced in", False, "priced_in"),
+            ("Thesis", False, "thesis_col"),
+            ("Zone / intent", False, "zone_col"),
+            ("Catalyst", False, ""),
+            ("Flags", False, ""),
+        )
+    )
     table = (
-        "<div tabindex='0' role='region' aria-label='All portfolio holdings' class='k-table-shell rk-scroll'>"
-        f"<table class='t'><thead><tr>{thead}</tr></thead><tbody>{''.join(tr_html)}</tbody></table></div>"
+        "<div tabindex='0' role='region' aria-label='All portfolio holdings' class='box rk-scroll'>"
+        f"<table class='tbl dense' data-sort><thead><tr>{heads}</tr></thead>"
+        f"<tbody>{''.join(tr_html)}</tbody></table></div>"
         if tr_html
         else _empty("No holdings stored.")
     )
-    return (
-        "<section class='rk-act' id='act-3'>"
-        "<span class='rk-act-kicker'>Act III</span><h2 class='rk-act-title'>Valuation & All Portfolio Holdings</h2>"
-        f"<div class='rk-card'>{dur_strip}"
-        f"<div class='rk-card-head'><h3 class='rk-card-title'>All Portfolio Holdings</h3>"
-        f"<div class='rk-tabs' role='group' aria-label='Filter holdings'>{pills}</div></div>"
-        f"{table}</div></section>"
+    return _part(
+        "All Portfolio Holdings",
+        f"<div class='box pad rk-dur'>{dur_strip}</div>"
+        f"<div class='filter-bar'><div data-hold-filters role='group' aria-label='Filter holdings'>{pills}</div></div>"
+        f"{table}",
+        ident="holdings",
     )
 
 
-def _tax_act(tax: Mapping[str, Any], tip: _TipSeq) -> str:
+def _tax(tax: Mapping[str, Any]) -> str:
     if not tax.get("available"):
         reason = str(tax.get("reason") or "no reason given")
         offline = reason.startswith("tracker unreachable")
         # Lot data stays in the tracker: an unread tracker says nothing about cost basis.
         why = TAX_OFFLINE if offline else reason
-        return (
-            "<div class='rk-card'><div class='rk-card-head'>"
-            f"<h3 class='rk-card-title'>Normalized Tax Funding Order{tip('tax_order')}</h3></div>"
-            f"{_empty(f'Tax funding ladder unavailable. {why}.')}"
-            + (
-                drawer("Technical details", "Why it was not read", f"<p>{escape(reason)}</p>")
-                if offline
-                else ""
-            )
-            + "</div>"
+        return f"<div class='box pad'>{_empty(f'Tax funding ladder unavailable. {why}.')}</div>" + (
+            drawer("Technical details", "Why it was not read", f"<p>{escape(reason)}</p>")
+            if offline
+            else ""
         )
     tiers = cast(dict[str, list[dict[str, Any]]], tax.get("tiers") or {})
 
@@ -961,11 +1019,9 @@ def _tax_act(tax: Mapping[str, Any], tip: _TipSeq) -> str:
     )
     warn = _tone("default tax rates", "warn") if tax.get("profile_default") else ""
     return (
-        "<div class='rk-card'><div class='rk-card-head'>"
-        f"<h3 class='rk-card-title'>Normalized Tax Funding Order{tip('tax_order')}</h3>{warn}</div>"
-        f"<div class='rk-tiers'>{cards}</div>{unv_alert}"
-        f"{pinned_drawer('Supporting data', fold)}"
+        f"<div class='box pad'>{warn}<div class='rk-tiers'>{cards}</div>{unv_alert}"
         f"{_empty(str(tax['profile']) + ' ' + ' '.join(tax.get('notes', [])))}</div>"
+        f"{pinned_drawer('Supporting data', fold)}"
     )
 
 
@@ -980,7 +1036,7 @@ def render(
     cites: Callable[[str], str],
     what_if_block: Callable[[KernelStore, str, str, str, str], str],
 ) -> str:
-    """Render the 4-Act IC Memo ``/risk`` page."""
+    """The ``/risk`` page. ``page`` takes the title and the body, ``fluid`` and ``secbar``."""
     day = dt.date.today().isoformat()
     got = risk.report(store, day, root, tracker=os.environ.get("PORTFOLIO_TRACKER_URL"))
     tip = _TipSeq()
@@ -1028,44 +1084,71 @@ def render(
         f"<option value='{w}'{' selected' if str(w) == raw_weight else ''}>{w}%</option>"
         for w in risk.WHAT_IF_PRESETS
     )
-    wf_form = (
-        "<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>Quick What-If</h3>"
-        "<span class='rk-bar-sub'>For targeted multi-leg swaps &amp; tax friction use CLI <code>kernel risk what-if --trim</code></span></div>"
-        "<form class='inline' method='get' action='/risk'>"
+    what_if = _part(
+        "Quick What-If",
+        "<div class='box pad'><form class='rk-wi' method='get' action='/risk#whatif'>"
         f"<input name='t' placeholder='Ticker' aria-label='Ticker' value='{escape(ticker)}' required>"
         f"<select name='w' aria-label='Weight'>{options}</select>"
         f"<select name='f' aria-label='Funding'>{funds}</select>"
-        "<button class='k-btn k-btn-quiet k-btn-sm'>What if</button></form>"
-        + (what_if_block(store, ticker, raw_weight, day, funding) if ticker else "")
-        + "</div>"
+        "<button class='k-btn k-btn-primary k-btn-sm'>What if</button></form>"
+        + (
+            f"<div class='rk-result'>{what_if_block(store, ticker, raw_weight, day, funding)}</div>"
+            if ticker
+            else ""
+        )
+        + "</div>",
+        ident="whatif",
     )
-    act1 = (
-        "<section class='rk-act' id='act-1'>"
-        "<span class='rk-act-kicker'>Act I</span><h2 class='rk-act-title'>Macro Fragility & Stress</h2>"
-        "<div class='rk-card'><div class='rk-card-head'>"
-        "<h3 class='rk-card-title'>Hybrid Stress &amp; Stabilizer Cushion</h3></div>"
-        f"{_stress_bars(got['stresses']['hybrid'], tip)}</div>"
-        f"{_crisis_lab(got['crises'], tip)}"
-        f"{_macro_regime(got['regime'], got['macro'], tip)}"
-        "</section>"
+    regimes = (
+        "<section class='two' id='regimes'>"
+        + _part(
+            "Historical Crisis Reality Check (Book vs SPY)",
+            f"<div class='box pad'>{_crisis_lab(got['crises'])}</div>",
+            tip=tip("crisis_replay"),
+        )
+        + _part(
+            "Forward Structural & Empirical Shocks",
+            f"<div class='box pad'>{_stress_bars(got['stresses']['hybrid'], tip)}</div>"
+            f"{_macro_regime(got['regime'], got['macro'], tip)}",
+        )
+        + "</section>"
     )
-    act4 = (
-        "<section class='rk-act' id='act-4'>"
-        "<span class='rk-act-kicker'>Act IV</span><h2 class='rk-act-title'>Capital Allocation & Tax Funding Order</h2>"
-        f"{_tax_act(got['tax'], tip)}"
-        "<div class='rk-two'>"
-        f"<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>Weakest Held</h3></div>{weak}</div>"
-        f"<div class='rk-card'><div class='rk-card-head'><h3 class='rk-card-title'>Best Unheld</h3></div>{best}</div>"
-        f"</div>{wf_form}</section>"
+    tabs = "".join(
+        f"<button type='button' role='tab' id='tab-{key}' data-tab='{key}' aria-controls='{key}' "
+        f"aria-selected='{'true' if key == 'rot-held' else 'false'}'>{label}</button>"
+        for key, label in (("rot-held", "Weakest Held"), ("rot-unheld", "Best Unheld"))
     )
+    rotations = (
+        "<section><div class='sec-head'><h2>Rotation candidates</h2>"
+        f"<div class='tabs end' role='tablist' aria-label='Rotation candidates'>{tabs}</div></div>"
+        "<div class='box'><div id='rot-held' role='tabpanel' data-tab-panel='rot-held' "
+        f"aria-labelledby='tab-rot-held'>{weak}</div><div id='rot-unheld' role='tabpanel' "
+        f"data-tab-panel='rot-unheld' aria-labelledby='tab-rot-unheld' hidden>{best}</div></div></section>"
+    )
+    funding_part = (
+        "<section class='two' id='funding'>"
+        + _part("Normalized Tax Funding Order", _tax(got["tax"]), tip=tip("tax_order"))
+        + rotations
+        + "</section>"
+    )
+    held = [str(h["ticker"]) for h in got["triage"]]
     body = (
-        f"<style>{_RISK_CSS}</style><div class='rk-wrap'>"
-        + mast("Positioning & risk", f"IC Memo · weights as of {got['as_of'] or 'none'}")
-        + f"<div class='rk-chips'>{chips}</div>"
+        f"<style>{_RISK_CSS}</style><section id='summary'>"
+        + mast("Positioning & risk", f"Weights as of {got['as_of'] or 'none'}")
         + _band(got["band"], tip)
-        + "<div class='rk-shell'>"
-        + f"<div class='rk-main'>{act1}{_act2(got, cites, tip)}{_act3(got, holding_link, cites, tip)}{act4}</div>"
-        + _rail(got["queue"], got["catalysts"], tip)
-        + f"</div></div>{_RISK_JS}"
+        + f"<div class='rk-chips'>{chips}</div></section>"
+        + _queue(got["queue"], got["catalysts"], held, tip)
+        + regimes
+        + _clusters(got, cites, tip)
+        + what_if
+        + funding_part
+        + _holdings(got, holding_link, cites, tip)
+        + _RISK_JS
     )
-    return page("Risk", body, fluid=True)
+    waiting = sum(str(i["severity"]) in _LEVEL for i in got["queue"])
+    bar = (
+        ("#summary", "Summary"),
+        ("#triage", f"Triage ({waiting})"),
+        *((f"#{ident}", label) for ident, label in _JUMPS.items()),
+    )
+    return page("Risk", body, fluid=True, secbar=bar)

@@ -327,8 +327,9 @@ def test_a_restated_material_line_or_a_stated_redefinition_is_one_alert(
     assert f"100 USD before, 98 USD now [f:{fact}]" in bodies[1] and bodies[1].endswith(
         "[q:2025-09-30]"
     )
-    page = reader.today(store, "2026-06-30", tmp_path)
-    assert "definition changed" in page and "Restatements" not in page
+    page = reader.triage_page(store)
+    assert "definition changed" in page.lower() and "Restatements" not in page
+    assert "Disclosure changes" not in reader.today(store, "2026-06-30", tmp_path)
 
 
 def _weights(store: KernelStore, weights: dict[str, float]) -> None:
