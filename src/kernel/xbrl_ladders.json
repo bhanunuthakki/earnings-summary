@@ -858,25 +858,6 @@
   ]
  },
  {
-  "line_item": "operating_cash_flow",
-  "kind": "monetary",
-  "sign": 1,
-  "rungs": [
-   [
-    "us-gaap",
-    "NetCashProvidedByUsedInOperatingActivities"
-   ],
-   [
-    "us-gaap",
-    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"
-   ],
-   [
-    "ifrs-full",
-    "CashFlowsFromUsedInOperatingActivities"
-   ]
-  ]
- },
- {
   "line_item": "net_cash_from_investing",
   "kind": "monetary",
   "sign": 1,
@@ -958,25 +939,6 @@
    [
     "us-gaap",
     "PaymentsToAcquireSoftware"
-   ]
-  ]
- },
- {
-  "line_item": "investments_in_ppe",
-  "kind": "monetary",
-  "sign": -1,
-  "rungs": [
-   [
-    "us-gaap",
-    "PaymentsToAcquirePropertyPlantAndEquipment"
-   ],
-   [
-    "us-gaap",
-    "PaymentsToAcquireProductiveAssets"
-   ],
-   [
-    "ifrs-full",
-    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
    ]
   ]
  },

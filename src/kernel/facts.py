@@ -31,7 +31,7 @@ import functools
 import json
 import sqlite3
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Literal, cast
 
 from kernel.store import FISCAL_WEEK_DAYS, KernelStore
@@ -44,6 +44,24 @@ _VENDOR_SOURCES = frozenset({"fmp"})
 # ``ex_items:<metric>``: the release's own figure for ``<metric>`` excluding the one-time items it
 # discloses ("Excluding this charge, income from operations ... would have been $22.88 billion").
 EX_ITEMS = "ex_items:"
+# M-69: canonical metric alias registry (duplicate legacy/synonym keys -> canonical key).
+METRIC_ALIASES: dict[str, str] = {
+    "fin:operating_cash_flow": "fin:net_cash_from_operating",
+    "fin:investments_in_ppe": "fin:capital_expenditure",
+}
+
+
+def canonical_metric(key: str) -> str:
+    """Canonical kernel metric key for ``key`` (mapping known duplicate/legacy synonyms)."""
+    return METRIC_ALIASES.get(key, key)
+
+
+def metric_aliases(key: str) -> tuple[str, ...]:
+    """Canonical key followed by all known duplicate/legacy aliases sharing its meaning."""
+    canon = canonical_metric(key)
+    extras = [alias for alias, target in METRIC_ALIASES.items() if target == canon]
+    return tuple(dict.fromkeys((canon, *extras)))
+
 
 Agreement = Literal["single", "agree", "conflict"]
 Ends = tuple[tuple[str, int], ...]  # (quarter end, admitted facts): ``KernelStore.fiscal_ends``
@@ -417,11 +435,25 @@ def get(
         result.missing = [Missing(metric, None, "unknown_issuer") for metric in metrics]
         return result
     keys: list[str] = []
+    alias_target: dict[str, str] = {}
     for metric in metrics:
-        found = store.metric_keys(issuer_id, metric)
-        if not found:
+        matched: list[str] = []
+        for candidate in dict.fromkeys((metric, *metric_aliases(metric))):
+            matched.extend(store.metric_keys(issuer_id, candidate))
+        matched = list(dict.fromkeys(matched))
+        if not matched:
             result.missing.append(Missing(metric, None, "unknown_metric"))
-        keys += found
+        else:
+            preferred = (
+                metric
+                if metric in METRIC_ALIASES or metric in matched
+                else canonical_metric(metric)
+            )
+            for k in matched:
+                if k != preferred and canonical_metric(k) == canonical_metric(preferred):
+                    alias_target.setdefault(k, preferred)
+        keys += matched
+    keys = list(dict.fromkeys(keys))
     picked, rejected = owner_decisions(store, issuer_id, as_of=as_of)
     found = store.admitted_facts(issuer_id, keys)
     have = {int(row["id"]) for row in found}
@@ -451,11 +483,31 @@ def get(
     if wanted is not None:
         near = set(wanted.values())
         rows = [r for r in rows if canonical_end(ends, iso_date(r["period_end"]) or "") in near]
-    result.facts = resolve(rows, ticker.upper(), picked=picked, rejected=rejected, ends=ends)
+    resolved = resolve(rows, ticker.upper(), picked=picked, rejected=rejected, ends=ends)
+    if alias_target:
+        # Prefer canonical / directly requested facts over alias duplicates for the same slot.
+        by_slot: dict[tuple[str, str, str | None, str], ResolvedFact] = {}
+        for fact in resolved:
+            target = alias_target.get(fact.metric_key, fact.metric_key)
+            slot = (target, fact.period_end, fact.period_type, fact.dims)
+            prev = by_slot.get(slot)
+            if prev is None or (prev.metric_key != target and fact.metric_key == target):
+                by_slot[slot] = (
+                    fact if fact.metric_key == target else replace(fact, metric_key=target)
+                )
+        resolved = sorted(
+            by_slot.values(),
+            key=lambda f: (f.metric_key, f.period_end, f.period_type or "", f.dims),
+        )
+    result.facts = resolved
     if wanted is not None:
         result.facts = [fact for fact in result.facts if fact.period_end in wanted.values()]
         for metric in metrics:
-            metric_keys = set(store.metric_keys(issuer_id, metric))
+            metric_keys = set[str]()
+            for candidate in dict.fromkeys((metric, *metric_aliases(metric))):
+                metric_keys.update(store.metric_keys(issuer_id, candidate))
+            if metric in METRIC_ALIASES or metric in metric_keys:
+                metric_keys.add(metric)
             for period, end in sorted(wanted.items()):
                 if metric_keys and not any(
                     fact.metric_key in metric_keys and fact.period_end == end

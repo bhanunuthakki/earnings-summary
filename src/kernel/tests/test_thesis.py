@@ -1515,3 +1515,138 @@ def test_prose_kpi_aligns_to_52_53_week_table_end() -> None:
     assert rows[0]["metric_key"] == "kpi:AVGO:ai_semiconductor_revenue_yoy"
     assert (rows[0]["period_end"], rows[0]["period_type"]) == ("2026-11-01", "Q4")
     assert float(rows[0]["value"]) == pytest.approx(245.0)
+
+
+def test_metric_aliases_resolve_legacy_duplicates_and_carried_verdicts_tag_or_retire(
+    tmp_path: Path,
+) -> None:
+    """M-69: facts.get resolves canonical + alias keys preferring canonical native facts and
+    duplicate OCF/PPE ladders are retired. M-70: carried legacy rows are tagged visibly when
+    used (<8 native quarters) and retired as fallbacks once >= 8 native quarters exist."""
+    from kernel import extract
+
+    ladder_names = {lad["line_item"] for lad in extract.ladders()}
+    assert "operating_cash_flow" not in ladder_names and "investments_in_ppe" not in ladder_names
+    assert "net_cash_from_operating" in ladder_names and "capital_expenditure" in ladder_names
+
+    store = KernelStore.create(tmp_path / "m69_m70.db")
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.ensure_metrics(
+        [
+            {"key": "fin:operating_cash_flow", "family": "financial", "label": "ocf legacy"},
+            {"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"},
+            {"key": "kpi:ACME:arr_growth", "family": "kpi", "label": "ARR growth"},
+            {"key": "kpi:ACME:arr_growth_legacy", "family": "kpi", "label": "ARR growth"},
+        ]
+    )
+    # Only legacy alias stored for Q1 -> querying canonical fin:net_cash_from_operating finds it!
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "fin:operating_cash_flow",
+            "period_end": "2025-03-31",
+            "period_type": "Q1",
+            "dims_json": "{}",
+            "value": 500e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "captured_at": "2025-05-01",
+        },
+    )
+    # M-70 part 1: < 8 native quarters -> carried fallback is allowed AND explicitly tagged!
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "kpi:ACME:arr_growth_legacy",
+            "period_end": "2026-06-30",
+            "period_type": "Q2",
+            "dims_json": "{}",
+            "value": 15.0,
+            "unit": "percent",
+            "kind": "reported",
+            "legacy_ref": "legacy:kpi:1",
+            "status": "admitted",
+            "captured_at": "2026-08-01",
+        },
+    )
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "kpi:ACME:arr_growth",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "dims_json": "{}",
+            "value": 18.0,
+            "unit": "percent",
+            "kind": "reported",
+            "extractor": "kernel.extract.release_table",
+            "status": "admitted",
+            "captured_at": "2026-11-01",
+        },
+    )
+    # Add overlapping Q3 carried row so _agrees passes on Q3
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "kpi:ACME:arr_growth_legacy",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "dims_json": "{}",
+            "value": 18.0,
+            "unit": "percent",
+            "kind": "reported",
+            "legacy_ref": "legacy:kpi:2",
+            "status": "admitted",
+            "captured_at": "2026-11-01",
+        },
+    )
+    store.commit()
+    got = facts.get(store, "ACME", ["fin:net_cash_from_operating"])
+    assert got.one("fin:net_cash_from_operating", "2025-03-31", "Q1") is not None
+
+    rule = thesis.Rule("arr_min", "ARR growth", "lt", 20.0, "percent", 2, "", None)
+    spec_dict = {"fact": "kpi:ACME:arr_growth", "also": "kpi:ACME:arr_growth_legacy"}
+    v_carried = thesis.judge(store, "ACME", rule, "2026-09-30", spec_dict)
+    assert v_carried.status == "broken"
+    assert v_carried.note is not None and "[carried legacy fact]" in v_carried.note
+
+    # M-70 part 2: once >= 8 native quarters exist, pure carried legacy fallback is retired!
+    store.begin()
+    for end, pt in (
+        ("2024-06-30", "Q2"),
+        ("2024-09-30", "Q3"),
+        ("2024-12-31", "Q4"),
+        ("2025-03-31", "Q1"),
+        ("2025-06-30", "Q2"),
+        ("2025-09-30", "Q3"),
+        ("2025-12-31", "Q4"),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "kpi:ACME:arr_growth",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": 25.0,
+                "unit": "percent",
+                "kind": "reported",
+                "extractor": "kernel.extract.release_table",
+                "status": "admitted",
+                "captured_at": "2026-02-01",
+            },
+        )
+    store.commit()
+    # Now native_quarters == 8 (Q3 2026 + 7 earlier), Q2 2026 only exists in carried legacy -> retired!
+    v_retired = thesis.judge(store, "ACME", rule, "2026-09-30", spec_dict)
+    assert v_retired.status == "cannot_judge"
+    assert v_retired.note is None or "[carried legacy fact]" not in v_retired.note
+    store.close()

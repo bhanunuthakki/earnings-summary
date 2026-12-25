@@ -560,6 +560,16 @@ def _previous(keys: set[tuple[str, str]], end: str) -> tuple[str, str] | None:
     return None
 
 
+NATIVE_QUARTERS_CUTOFF = 8  # M-70: stop using carried legacy rows once >= 8 native quarters exist
+
+
+def _is_carried(row: Any) -> bool:
+    """Whether a stored fact row is a carried-over legacy row rather than a native kernel extraction."""
+    if row is None:
+        return False
+    return bool(row["legacy_ref"]) or str(row["extractor"] or "").startswith("legacy")
+
+
 @dataclass(frozen=True)
 class _Source:
     name: str  # "fact:<key>" or "calc:<formula>"
@@ -567,6 +577,7 @@ class _Source:
     keys: set[tuple[str, str]]  # quarters on offer
     read: Callable[[str, str], Reading | str]  # one quarter, cited (a calc stores its result)
     peek: Callable[[str, str], float | None]  # one quarter's value, nothing stored
+    native_quarters: int = 0  # count of non-legacy native quarters on offer
 
 
 def _reader(store: KernelStore, ticker: str, spec: dict[str, str]) -> _Source:
@@ -589,7 +600,12 @@ def _reader(store: KernelStore, ticker: str, spec: dict[str, str]) -> _Source:
 
         unit = next((f.unit for f in values.values()), None)
         keys = _quarter_keys(store, ticker, [metric])
-        return _Source(f"fact:{metric}", unit, keys, read_fact, peek_fact)
+        native_q = sum(
+            1
+            for (_, kind), f in values.items()
+            if (kind or "").startswith("Q") and not _is_carried(rows.get(f.fact_id))
+        )
+        return _Source(f"fact:{metric}", unit, keys, read_fact, peek_fact, native_q)
     formula_id = spec["calc"]
     formula = calc.formula(formula_id)
     if formula is None:
@@ -617,10 +633,20 @@ def _reader(store: KernelStore, ticker: str, spec: dict[str, str]) -> _Source:
         return None if isinstance(got, calc.Failure) else got.value
 
     unit = formula.unit
+    primary_series = calc.series(store, ticker, formula.inputs[0])
     if unit == calc.SAME:  # a level, change or trend keeps its input's unit
-        unit = next((f.unit for f in calc.series(store, ticker, formula.inputs[0]).values()), None)
+        unit = next((f.unit for f in primary_series.values()), None)
     keys = _quarter_keys(store, ticker, formula.inputs)
-    return _Source(f"calc:{formula_id}", unit, keys, read_calc, peek_calc)
+    prim_rows = {
+        int(row["id"]): row
+        for row in store.facts_by_id([f.fact_id for f in primary_series.values()])
+    }
+    native_q = sum(
+        1
+        for (_, kind), f in primary_series.items()
+        if (kind or "").startswith("Q") and not _is_carried(prim_rows.get(f.fact_id))
+    )
+    return _Source(f"calc:{formula_id}", unit, keys, read_calc, peek_calc, native_q)
 
 
 def _shown(value: float) -> float:
@@ -687,6 +713,9 @@ def judge(
     unit, sources = first.unit, [first]
     for other in spec.get("also", "").splitlines():
         found = _reader(store, ticker, {"calc" if "@" in other else "fact": other})
+        # M-70: once the primary source has >= 8 native quarters, retire pure legacy carried fallbacks.
+        if first.native_quarters >= NATIVE_QUARTERS_CUTOFF and found.native_quarters == 0:
+            continue
         sources += [found] if _agrees(first, found, rule.unit) else []
     keys = set[tuple[str, str]]().union(*(s.keys for s in sources))
     used = [first.name]
@@ -769,6 +798,10 @@ def judge(
             if hits:
                 warning = segments.format_break_warning(hits)
                 full_note = f"{full_note}; {warning}" if full_note else warning
+        # M-70: never use a carried legacy row silently — tag any verdict backed by one.
+        if seen and any(_is_carried(r) for r in store.facts_by_id([fid for _, _, _, fid in seen])):
+            tag = "[carried legacy fact]"
+            full_note = f"{full_note}; {tag}" if full_note else tag
         return Verdict(
             rule.rule_id,
             status,
