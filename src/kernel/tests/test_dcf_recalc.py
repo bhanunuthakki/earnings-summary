@@ -223,6 +223,20 @@ def test_the_workbook_recalculates_as_the_kernel_values(
     assert float(back["value"]) == pytest.approx(moved["value_per_share"], rel=1e-9)
 
 
+@pytest.mark.parametrize(("engine", "inputs"), [case[:2] for case in CASES])
+def test_every_label_has_one_row_on_its_sheet(
+    store: KernelStore, tmp_path: Path, engine: str, inputs: dict[str, Any]
+) -> None:
+    """A model line keeps all its years on one row, the first line of a new sheet included."""
+    book = load_workbook(_export(store, engine, inputs, tmp_path / "acme.xlsx"))
+    labelled = [ws for ws in book.worksheets if ws["A1"].value in ("key", "output", "line")]
+    assert {"Inputs", "Outputs", "Model"} <= {ws.title for ws in labelled}
+    for ws in labelled:
+        labels = [str(ws.cell(r, 1).value) for r in range(2, ws.max_row + 1)]
+        repeated = {label for label in labels if labels.count(label) > 1}
+        assert not repeated, (ws.title, repeated)
+
+
 @pytest.mark.parametrize(
     ("engine", "values"),
     [
