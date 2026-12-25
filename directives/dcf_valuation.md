@@ -2,9 +2,10 @@
 
 This directive owns how the kernel values a company and what a DCF workbook must show. It
 governs the engines (`src/kernel/dcf.py`, `src/kernel/dcf_drivers.py`, `src/kernel/dcf_terminal.py`),
-the workbook (`src/kernel/dcf_workbook.py`), the gate (`src/kernel/dcf_check.py`) and the readiness
-tests (`src/kernel/dcf_readiness.py`). [`dcf_gsheets_setup.md`](dcf_gsheets_setup.md) is the
-procedure for the Google Sheet.
+the workbook (`src/kernel/dcf_workbook.py`), the gate (`src/kernel/dcf_check.py`), the readiness
+tests (`src/kernel/dcf_readiness.py`) and the assumption pass (`src/kernel/dcf_assume.py`, with the
+live writer skill `src/kernel/skills/dcf/SKILL.md`). [`dcf_gsheets_setup.md`](dcf_gsheets_setup.md)
+is the procedure for the Google Sheet.
 
 A specification in `src/kernel/dcf_specs/` holds names, units, directions and links only. The
 owner's values, debates and class reasons stay in the stored run. They never go into this
