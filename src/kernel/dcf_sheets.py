@@ -22,12 +22,13 @@ import io
 import json
 import operator
 import os
+import re
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf
+from kernel import dcf, issuers
 from kernel.store import KernelStore
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
@@ -136,17 +137,49 @@ class SheetEditedError(dcf.DcfError):
 
 
 def _last(store: KernelStore, ticker: str) -> dict[str, Any] | None:
-    runs = store.runs(f"dcf_sheet:{ticker}")
-    if not runs:
+    canon = issuers.kernel_ticker(ticker)
+    all_runs = [
+        run for alias in issuers.ticker_aliases(canon) for run in store.runs(f"dcf_sheet:{alias}")
+    ]
+    if not all_runs:
         return None
-    loaded: object = json.loads(runs[-1]["detail_json"] or "{}")
+    newest = max(all_runs, key=lambda r: (str(r["started_at"] or ""), int(r["id"])))
+    loaded: object = json.loads(newest["detail_json"] or "{}")
     detail = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
-    return detail | {"at": str(runs[-1]["started_at"] or "")}
+    return detail | {"at": str(newest["started_at"] or "")}
 
 
 def sheet_id(store: KernelStore, ticker: str) -> str | None:
     last = _last(store, ticker)
     return str(last["sheet_id"]) if last else None
+
+
+def _run_id(cite: object) -> int | None:
+    m = re.search(r"\[s:(\d+)\]", str(cite or ""))
+    return int(m.group(1)) if m else None
+
+
+def sheet_status(store: KernelStore, ticker: str) -> dict[str, Any]:
+    """Compare the latest local DCF run against the last Sheet push/pull (manual push only):
+    returns ``synced``, ``behind``, ``pending_push``, or ``unlinked``."""
+    canon = issuers.kernel_ticker(ticker)
+    latest_dcf = dcf.latest(store, canon)
+    last = _last(store, canon)
+    if last is None:
+        return {
+            "status": "pending_push" if latest_dcf is not None else "unlinked",
+            "sheet_id": None,
+            "latest_run": int(latest_dcf["id"]) if latest_dcf is not None else None,
+        }
+    synced_id = _run_id(last.get("from_run")) or _run_id(last.get("to_run"))
+    latest_id = int(latest_dcf["id"]) if latest_dcf is not None else None
+    behind = latest_id is not None and (synced_id is None or latest_id > synced_id)
+    return {
+        "status": "behind" if behind else "synced",
+        "sheet_id": str(last["sheet_id"]),
+        "synced_run": synced_id,
+        "latest_run": latest_id,
+    }
 
 
 def _instant(text: str) -> dt.datetime:
@@ -176,6 +209,7 @@ def edited_since(store: KernelStore, ticker: str, client: Any) -> str | None:
 
 
 def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
+    canon = issuers.kernel_ticker(ticker)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     own = not store.in_transaction
     if own:
@@ -183,7 +217,7 @@ def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
     store.insert_one(
         "runs",
         {
-            "job": f"dcf_sheet:{ticker}",
+            "job": f"dcf_sheet:{canon}",
             "started_at": stamp,
             "ended_at": stamp,
             "status": "ok",
@@ -206,6 +240,7 @@ def push(
 ) -> dict[str, Any]:
     """Export the latest run (live formulas) and upload it; the first push creates the Sheet.
     Refuses when the owner edited the Sheet since the last push or pull, unless ``overwrite``."""
+    ticker = issuers.kernel_ticker(ticker)
     row = dcf.latest(store, ticker)
     if row is None:
         raise dcf.DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -254,6 +289,7 @@ def push(
 def pull(store: KernelStore, ticker: str, client: Any, *, on: str) -> Any:
     """Download the Sheet as xlsx and save its Inputs as a new run (``dcf.import_sheet``);
     the pull is recorded with the Sheet's ``modifiedTime``, so the next push sees it."""
+    ticker = issuers.kernel_ticker(ticker)
     known = sheet_id(store, ticker)
     if known is None:
         raise dcf.DcfError(f"{ticker}: no kernel Sheet yet; push one first")

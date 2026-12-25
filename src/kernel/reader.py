@@ -1601,13 +1601,20 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         "<input type='file' name='workbook' accept='.xlsx' required aria-label='Edited workbook'>"
         "<button class='k-btn k-btn-quiet k-btn-sm'>Upload and revalue</button></form>"
     )
-    sheet = dcf_sheets.sheet_id(store, ticker)
+    sync_state = dcf_sheets.sheet_status(store, ticker)
+    sheet = sync_state["sheet_id"]
     if sheet:
+        behind_pill = (
+            " <span class='k-pill k-pill-warn'>Sheet behind</span>"
+            if sync_state["status"] == "behind"
+            else ""
+        )
         sheets = (
             "<a class='k-btn k-btn-quiet k-btn-sm' "
             f"href='https://docs.google.com/spreadsheets/d/{quote(sheet)}/edit' target='_blank' "
             "rel='noopener noreferrer'>Open the Sheet</a>"
-            f"<form class='inline' method='post' action='{base}/pull'>"
+            + behind_pill
+            + f"<form class='inline' method='post' action='{base}/pull'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
             + _armed(
                 f"{base}/push",
