@@ -644,24 +644,28 @@ def _name(ticker: object) -> str:
     return holding_link(str(ticker)) if ticker else "The book"
 
 
-def _trade_row(row: sqlite3.Row) -> str:
+def _trade_row(row: sqlite3.Row, back: str) -> str:
     base = f"/decision/{row['id']}"
+    hidden = f"<input type='hidden' name='next' value='{escape(back)}'>"
     size = f"${float(row['size_usd']):,.0f}" if row["size_usd"] is not None else "unavailable"
     return (
         f"<tr><td>{_name(row['ticker'])}</td><td>{escape(str(row['action']).capitalize())}</td>"
         f"<td class='nw'>{escape(str(row['decided_on'])[:10])}</td><td class='num'>{size}</td>"
-        f"<td><form class='add fact-decide' method='post' action='{base}/explain'>"
+        f"<td><form class='add fact-decide' method='post' action='{base}/explain'>{hidden}"
         "<textarea name='note' rows='2' required aria-label='Why' placeholder='Why you made "
         "this trade, and what would prove it wrong'></textarea>"
         "<div><button class='k-btn k-btn-primary k-btn-sm'>Save the reason</button></div></form>"
         + _armed(
-            f"{base}/archive", "Archive", "The trade leaves this list with no reason on record."
+            f"{base}/archive",
+            "Archive",
+            "The trade leaves this list with no reason on record.",
+            hidden,
         )
         + "</td></tr>"
     )
 
 
-def _challenge_body(row: sqlite3.Row, detail: Mapping[str, Any], back: str = "/triage") -> str:
+def _challenge_body(row: sqlite3.Row, detail: Mapping[str, Any], back: str) -> str:
     """A challenge in full, and the form that answers it."""
     deferred = bool(detail.get("defer_count"))
     said = "".join(
@@ -687,14 +691,14 @@ def _challenge_body(row: sqlite3.Row, detail: Mapping[str, Any], back: str = "/t
     )
 
 
-def _challenge_row(row: sqlite3.Row, detail: Mapping[str, Any]) -> str:
+def _challenge_row(row: sqlite3.Row, detail: Mapping[str, Any], back: str) -> str:
     lens = str(detail.get("lens") or "unknown lens").replace("_", " ")
     return (
         f"<tr><td>{_name(row['ticker'])}</td><td>{reader_v4.severity(detail)[1]}</td>"
         f"<td>{escape(lens)}</td><td class='nw'>{escape(str(row['created_at'])[:10])}</td>"
         f"<td class='wrap'><strong>{escape(str(detail.get('title') or ''))}</strong>"
         f"{' ' + _pill('deferred') if detail.get('defer_count') else ''}"
-        f"{_challenge_body(row, detail)}</td></tr>"
+        f"{_challenge_body(row, detail, back)}</td></tr>"
     )
 
 
@@ -753,6 +757,7 @@ def _alert_queue(rows: Sequence[sqlite3.Row], back: str, *, only: bool) -> str:
                     f"{ticker} {label}. {gone}",
                     ticker=ticker,
                     kind=kind,
+                    next=back,
                 )
                 if ticker and len(found) > 1
                 else ""
@@ -769,7 +774,11 @@ def _alert_queue(rows: Sequence[sqlite3.Row], back: str, *, only: bool) -> str:
             ]
         out.append(
             f"<div class='sec-head'><h3 class='k-label'>{_name(ticker)} · {count} open</h3>"
-            + (_bulk(f"Dismiss all for {ticker}", warning, ticker=ticker) if ticker else "")
+            + (
+                _bulk(f"Dismiss all for {ticker}", warning, ticker=ticker, next=back)
+                if ticker
+                else ""
+            )
             + "</div>"
             + grid(heads, lines, cls="text")
         )
@@ -806,7 +815,11 @@ def triage_page(store: KernelStore, ticker: str = "") -> str:
         if ticker
         else ""
     )
-    back = f"/triage?t={quote(ticker)}#alerts" if ticker else "/triage"
+
+    def back(part: str) -> str:
+        """Where an answer in queue ``part`` leads: this same view, one company's or all."""
+        return f"/triage?t={quote(ticker)}#{part}" if ticker else "/triage"
+
     return _page(
         "Triage",
         _mast("Triage", f"{found.total} open")
@@ -822,7 +835,7 @@ def triage_page(store: KernelStore, ticker: str = "") -> str:
                     column("Amount", num=True),
                     column("Reason"),
                 ],
-                [_trade_row(r) for r in trades],
+                [_trade_row(r, back("fills")) for r in trades],
                 cls="text",
             )
             + "<p class='note'>A reason is saved as you wrote it. Its clarity is scored later.</p>"
@@ -834,7 +847,7 @@ def triage_page(store: KernelStore, ticker: str = "") -> str:
         + (
             _table(
                 ["Ticker", "Severity", "Lens", "Asked", "Challenge"],
-                [_challenge_row(row, detail) for row, detail in challenges],
+                [_challenge_row(row, detail, back("red-team")) for row, detail in challenges],
             )
             + "<p class='note'>Accepting a challenge to a name records a hold decision with the "
             "proposed change. A challenge can be deferred once.</p>"
@@ -843,7 +856,7 @@ def triage_page(store: KernelStore, ticker: str = "") -> str:
         )
         + "</section><section id='alerts'>"
         + sub_head("Disclosure alerts", str(len(alerts)))
-        + _alert_queue(alerts, back, only=bool(ticker))
+        + _alert_queue(alerts, back("alerts"), only=bool(ticker))
         + "</section>",
         fluid=True,
         secbar=TRIAGE_BAR,
@@ -2601,6 +2614,7 @@ def make_handler(
             back = form.get("next", "/")
             if not _reader_path(back):
                 back = "/"
+            waiting = back if "next" in form else "/triage"  # where an answer in Triage leads
             path = urlsplit(self.path).path.strip("/").split("/")
             store = KernelStore.open(db)
             try:
@@ -2649,17 +2663,17 @@ def make_handler(
                     review.answer(store, form.get("key", ""), form.get("answer", ""))
                     back = "/review"
                 elif len(path) == 3 and path[0] == "decision" and path[1].isdigit():
-                    back = "/triage"
+                    back = waiting
                     _explain_or_archive(store, int(path[1]), path[2], form)
                 elif len(path) == 3 and path[0] == "redteam" and path[1].isdigit():
                     from kernel import lenses  # it loads the lens writers; only an answer needs it
 
-                    back = back if "next" in form else "/triage"
+                    back = waiting
                     if path[2] != "respond":
                         raise ValueError(f"unknown red-team action {path[2]!r}")
                     lenses.respond(store, int(path[1]), form.get("action", ""), form.get("note"))
                 elif path == ["alerts", "dismiss"]:
-                    back = "/triage"
+                    back = waiting
                     _dismiss_matching(store, form)
                 elif path == ["dcf", "assumptions"]:
                     lines = shared_post(store, form)

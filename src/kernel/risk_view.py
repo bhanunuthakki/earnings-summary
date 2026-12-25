@@ -1145,10 +1145,9 @@ def render(
         + _holdings(got, holding_link, cites, tip)
         + _RISK_JS
     )
-    waiting = sum(str(i["severity"]) in _LEVEL for i in got["queue"])
     bar = (
         ("#summary", "Summary"),
-        ("#triage", f"Triage ({waiting})"),
+        ("#triage", f"Triage ({len(got['queue'])})"),
         *((f"#{ident}", label) for ident, label in _JUMPS.items()),
     )
     return page("Risk", body, fluid=True, secbar=bar)

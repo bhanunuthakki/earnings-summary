@@ -672,19 +672,25 @@ def test_the_pipeline_has_two_tabs_with_working_forms(base: str) -> None:
         assert f"action='/l/add'><input type='hidden' name='list' value='{name}'>" in page
 
 
-def _move(base: str, form: dict[str, str], origin: str | None = None) -> tuple[int, str]:
+def _submit(url: str, form: dict[str, str], origin: str) -> tuple[int, str]:
+    """The status of a form post, and where its redirect leads."""
+
     class Stay(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, *args: object, **kwargs: object) -> None:
             return None
 
     data = urllib.parse.urlencode(form).encode()
-    request = urllib.request.Request(base + "/l/move", data=data)
-    request.add_header("Origin", origin or base)
+    request = urllib.request.Request(url, data=data)
+    request.add_header("Origin", origin)
     try:
         with urllib.request.build_opener(Stay).open(request) as response:
             return response.status, ""
     except urllib.error.HTTPError as error:
         return error.code, error.headers.get("Location", "")
+
+
+def _move(base: str, form: dict[str, str], origin: str | None = None) -> tuple[int, str]:
+    return _submit(base + "/l/move", form, origin or base)
 
 
 def test_a_name_moves_between_the_lists_in_one_step_with_its_note(base: str, db: Path) -> None:
@@ -2188,8 +2194,24 @@ def test_risk_is_one_page_of_sections_with_no_rail_and_no_acts(
     bar = reader.risk_page(store, tmp_path, {})
     named = re.search(r"<nav class='secbar'[^>]*>(.*?)</nav>", bar)
     assert named and _words(named[1]) == (
-        "Summary Triage (1) Regimes & Shocks Clusters & Exposure What-If Funding & Rotations Holdings"
+        f"Summary Triage ({len(found)}) Regimes & Shocks Clusters & Exposure What-If "
+        "Funding & Rotations Holdings"
     )
+
+
+def test_the_risk_triage_link_counts_every_line_of_its_queue(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def queue(*_a: object) -> list[dict[str, str]]:
+        return [
+            {"severity": level, "category": "Posture", "headline": f"Line {level}", "detail": "."}
+            for level in ("bad", "warn", "ok")
+        ]
+
+    monkeypatch.setattr(risk, "queue", queue)
+    page = reader.risk_page(store, tmp_path, {})
+    assert "<a href='#triage'>Triage (3)</a>" in page
+    assert len(re.findall(r"<tr data-panel='panel-risk-\d+'>", page)) == 3
 
 
 # --- Triage ----------------------------------------------------------------------------------
@@ -2225,3 +2247,62 @@ def test_triage_shows_one_company_and_leads_back_to_all(base: str, db: Path) -> 
     with pytest.raises(urllib.error.HTTPError) as unknown:
         _get(base + "/triage?t=%3Cscript%3E")
     assert unknown.value.code == 404 and "<script>&" not in unknown.value.read().decode()
+
+
+def test_every_answer_on_one_companys_triage_leads_back_to_it(base: str, db: Path) -> None:
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "alerts",
+        [{"id": n, "issuer_id": 1, "kind": f"disclosure:{kind}", "body": "Gone. [q:2026-09-30]",
+          "created_at": _stamp(2)}
+         for n, kind in ((1, "item_removed"), (2, "item_removed"), (3, "non_answer_rise"),
+                         (4, "non_answer_rise"))],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "decisions",
+        [{"id": n, "issuer_id": 1, "decided_on": "2026-11-01", "action": "buy",
+          "status": "needs_why", "created_at": "2026-11-01"} for n in (91, 92)],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "journal",
+        [{"id": 7, "issuer_id": 1, "kind": "question", "body": "What survives?",
+          "created_at": "2026-11-01", "status": "open",
+          "detail_json": json.dumps({"source": "red_team", "lens": "one_factor"})}],
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+
+    def forms(path: str) -> list[tuple[str, dict[str, str]]]:
+        return [
+            (html.unescape(action), {k: html.unescape(v) for k, v in hidden})
+            for action, inner in re.findall(
+                r"<form[^>]* action='([^']+)'[^>]*>(.*?)</form>", _content(_get(base + path)), re.S
+            )
+            for hidden in [re.findall(r"type='hidden' name='([^']+)' value='([^']*)'", inner)]
+        ]
+
+    only, everyone = forms("/triage?t=ACME"), forms("/triage")
+    part = {"decision": "fills", "redteam": "red-team", "alert": "alerts", "alerts": "alerts"}
+    assert {action.split("/")[1] for action, _ in only} == set(part)
+    for action, hidden in only:
+        assert hidden["next"] == f"/triage?t=ACME#{part[action.split('/')[1]]}", action
+    assert {hidden.get("next", "/triage") for _, hidden in everyone} == {"/triage"}
+
+    said = {
+        "/decision/91/explain": {"note": "Share grows; wrong if it falls twice"},
+        "/decision/92/archive": {},
+        "/redteam/7/respond": {"action": "defer"},
+    }
+    kinds = {hidden.get("kind", ""): hidden for action, hidden in only if "alerts" in action}
+    assert set(kinds) == {"", "disclosure:item_removed", "disclosure:non_answer_rise"}
+    posts = [(action, dict(only)[action] | more) for action, more in said.items()]
+    posts += [("/alerts/dismiss", kinds[k]) for k in ("disclosure:item_removed", "")]
+    for action, form in posts:
+        assert _submit(base + action, form, base) == (303, form["next"]), action
+        assert "/triage?t=ACME#" in form["next"]
+    assert "1 open" in _content(_get(base + "/triage?t=ACME"))  # the deferred challenge
+    # an address off this reader is never followed
+    away = {"action": "accept", "next": "//evil.example"}
+    assert _submit(f"{base}/redteam/7/respond", away, "https://evil.example")[0] == 403
+    assert _submit(f"{base}/redteam/7/respond", away, base) == (303, "/")
