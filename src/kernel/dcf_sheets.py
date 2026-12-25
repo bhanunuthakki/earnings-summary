@@ -17,8 +17,6 @@ edited it), unless the caller says to overwrite; Google's version history keeps 
 from __future__ import annotations
 
 import datetime as dt
-import importlib
-import io
 import json
 import operator
 import os
@@ -28,7 +26,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf, issuers
+from kernel import dcf, gdrive, issuers
 from kernel.store import KernelStore
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
@@ -63,9 +61,9 @@ def drive() -> Any:
     except (OSError, ValueError, AttributeError) as error:
         raise dcf.DcfError(f"unreadable credential file {path}") from error
     try:
+        creds: gdrive.TokenSource
         if kind == "service_account":
-            module = importlib.import_module("google.oauth2.service_account")
-            creds = module.Credentials.from_service_account_file(str(path), scopes=SCOPES)
+            creds = gdrive.ServiceAccountCredentials.from_service_account_file(path, SCOPES)
         else:
             token = (
                 path
@@ -74,25 +72,19 @@ def drive() -> Any:
             )
             if not token.is_file():
                 raise dcf.DcfError(f"no OAuth token at {token}; run kernel dcf auth once")
-            module = importlib.import_module("google.oauth2.credentials")
-            creds = module.Credentials.from_authorized_user_file(str(token), SCOPES)
-            if not creds.valid and creds.refresh_token:
-                creds.refresh(importlib.import_module("google.auth.transport.requests").Request())
-        build = importlib.import_module("googleapiclient.discovery").build
-    except ImportError as error:
-        raise dcf.DcfError(
-            "Google client libraries are not installed (google-api-python-client)"
-        ) from error
+            user_creds = gdrive.UserCredentials.from_authorized_user_file(token, SCOPES)
+            if not user_creds.valid and user_creds.refresh_token:
+                user_creds.refresh()
+            creds = user_creds
     except dcf.DcfError:
         raise
     except Exception as error:  # a Google auth failure; its text never holds the secret
         raise dcf.DcfError(f"Google sign-in failed ({type(error).__name__})") from error
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
+    return gdrive.Client(creds)
 
 
 def _consent(client_secrets: Path) -> Any:
-    flow = importlib.import_module("google_auth_oauthlib.flow").InstalledAppFlow
-    return flow.from_client_secrets_file(str(client_secrets), SCOPES).run_local_server(port=0)
+    return gdrive.consent_local_server(client_secrets, SCOPES)
 
 
 def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
@@ -112,8 +104,6 @@ def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
         raise dcf.DcfError(f"{path} already holds a saved token: no consent is needed")
     try:
         creds = consent(path)
-    except ImportError as error:
-        raise dcf.DcfError("google-auth-oauthlib is not installed") from error
     except Exception as error:  # a Google auth failure; its text never holds the secret
         raise dcf.DcfError(f"Google consent failed ({type(error).__name__})") from error
     token = secret("gsheets_token.json", "DCF_GSHEETS_TOKEN")
@@ -126,10 +116,9 @@ def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
 
 
 def upload_body(path: Path) -> Any:
-    """The upload body from bytes in memory: ``MediaFileUpload`` keeps the file open, and on
-    Windows the open handle stopped the temporary folder's cleanup after the Sheet was made."""
-    http = importlib.import_module("googleapiclient.http")
-    return http.MediaIoBaseUpload(io.BytesIO(path.read_bytes()), mimetype=XLSX, resumable=False)
+    """The upload body from bytes in memory: an open file handle on Windows stopped the
+    temporary folder's cleanup after the Sheet was made."""
+    return gdrive.MemoryUpload(path.read_bytes(), mimetype=XLSX)
 
 
 class SheetEditedError(dcf.DcfError):

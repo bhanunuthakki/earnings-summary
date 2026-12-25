@@ -318,7 +318,6 @@ def test_assumption_pass_previews_in_range_edits_only(store: KernelStore) -> Non
 def test_the_upload_body_does_not_hold_the_workbook_open(tmp_path: Path) -> None:
     """On Windows an open handle stopped the temporary folder's cleanup after the Sheet was
     created, so the Sheet id was never recorded. The body is read into memory instead."""
-    pytest.importorskip("googleapiclient.http")
     path = tmp_path / "ACME.xlsx"
     path.write_bytes(b"PK workbook bytes")
     body = dcf_sheets.upload_body(path)

@@ -26,7 +26,6 @@ import base64
 import binascii
 import datetime as dt
 import hashlib
-import importlib
 import json
 import os
 import re
@@ -40,7 +39,7 @@ from typing import Any, cast
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from kernel import dcf, dcf_sheets
+from kernel import dcf, dcf_sheets, gdrive
 
 MAGIC = b"ESDB\x00"
 VERSION = 1
@@ -187,8 +186,7 @@ def _md5(path: Path) -> str:
 
 
 def _media(path: Path) -> Any:
-    http = importlib.import_module("googleapiclient.http")
-    return http.MediaFileUpload(str(path), mimetype="application/octet-stream", resumable=True)
+    return gdrive.FileUpload(path, mimetype="application/octet-stream")
 
 
 def put(client: Any, parent: str, path: Path, media: Media) -> None:

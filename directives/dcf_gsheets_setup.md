@@ -19,8 +19,9 @@ a local workbook import does.
 
 ## 1. Dependencies
 
-`google-api-python-client`, `google-auth` and `google-auth-oauthlib` are in
-`src/kernel/requirements.txt` and its hashed lock.
+Drive v3 and OAuth2 run over the Python standard library and `cryptography`
+(`src/kernel/gdrive.py`), already in `src/kernel/requirements.txt` and its hashed lock.
+No extra Google client packages are required.
 
 ## 2. Provide credentials
 

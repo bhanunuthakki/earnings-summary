@@ -21,9 +21,8 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from defusedxml import ElementTree
 
-from kernel import host
+from kernel import host, safe_xml
 
 KERNEL = Path(__file__).resolve().parents[1]
 REPO = KERNEL.parents[1]
@@ -47,7 +46,7 @@ def test_three_task_definitions_exist() -> None:
 
 @pytest.mark.parametrize("path", TASKS, ids=lambda path: path.name)
 def test_task_xml_is_valid_and_ignores_overlapping_runs(path: Path) -> None:
-    root = ElementTree.fromstring(path.read_bytes())
+    root = safe_xml.fromstring(path.read_bytes())
     assert root.tag == f"{TASK_NS}Task"
     policy = root.find(f"{TASK_NS}Settings/{TASK_NS}MultipleInstancesPolicy")
     assert policy is not None
@@ -61,7 +60,7 @@ def test_task_xml_is_valid_and_ignores_overlapping_runs(path: Path) -> None:
 
 
 def test_backup_task_runs_at_0240() -> None:
-    root = ElementTree.fromstring((SCHEDULE / "counterread_backup.task.xml").read_bytes())
+    root = safe_xml.fromstring((SCHEDULE / "counterread_backup.task.xml").read_bytes())
     starts = [node.text or "" for node in root.iter(f"{TASK_NS}StartBoundary")]
     assert starts
     assert all(start.endswith("T02:40:00") for start in starts)

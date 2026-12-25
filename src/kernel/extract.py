@@ -1243,22 +1243,22 @@ def _xml_text(node: Any, path: str) -> str | None:
 
 def form4_issuer(content: bytes) -> str | None:
     """The issuer CIK a Form 4 or 5 reports on, without leading zeros (None if unreadable)."""
-    from defusedxml import ElementTree
+    from kernel import safe_xml
 
     try:
-        found = _xml_text(ElementTree.fromstring(content), "issuer/issuerCik")
-    except ElementTree.ParseError:
+        found = _xml_text(safe_xml.fromstring(content), "issuer/issuerCik")
+    except safe_xml.ParseError:
         return None
     return found.lstrip("0") if found else None
 
 
 def form4_rows(content: bytes, *, document_id: int) -> list[dict[str, Any]]:
     """One passage per transaction line of a Form 4 or 5, its fields in ``cells_json``."""
-    from defusedxml import ElementTree
+    from kernel import safe_xml
 
     try:
-        root = ElementTree.fromstring(content)
-    except ElementTree.ParseError:
+        root = safe_xml.fromstring(content)
+    except safe_xml.ParseError:
         return []
     owner = _xml_text(root, "reportingOwner/reportingOwnerId/rptOwnerName")
     title = _xml_text(root, "reportingOwner/reportingOwnerRelationship/officerTitle")
