@@ -26,7 +26,7 @@ from typing import IO, Any, cast
 
 from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
-from kernel import acquire, extract, issuers, transcripts
+from kernel import acquire, extract, facts, issuers, transcripts
 from kernel.store import KernelStore
 
 SOURCE = "aggregator:google_finance_quartr"
@@ -45,6 +45,7 @@ _QUARTR_HOST_SUFFIX = "quartr.com"
 _QUARTER_CELL_RX = re.compile(r"\bQ([1-4])\s+(20\d{2})\b", re.IGNORECASE)
 _PUBLISHED_RX = re.compile(r"-(20\d{2}-\d{2}-\d{2})(?:-\d{2}-\d{2}-\d{2})?\.pdf$", re.IGNORECASE)
 _PUBLISHED_WITHIN = dt.timedelta(days=95)  # later, the file is the next quarter's
+_FOREIGN_RX = re.compile(r"\.[A-Z]{2,}$")  # 1548.HK, not a US share class such as BRK.B
 _SLIDES_LABEL_RX = re.compile(r"(?:presentation|slides?|deck|investor\s+update)", re.IGNORECASE)
 _DECK_TITLES = (  # the slides, else the supplement an issuer files in their place
     re.compile(r"^(?!.*(?:transcript|remarks|script|webcast)).*(?:presentation|slides)", re.I),
@@ -313,10 +314,14 @@ def quarter_period_end(year: int, quarter: int, fye_month: int) -> str:
 
 def _is_quartr_pdf_url(url: str) -> bool:
     try:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.username is not None or parsed.password is not None:
+            return False
+        if parsed.port not in (None, 443):  # a malformed port raises ValueError
+            return False
         ensure_safe_public_url(url)
-    except (UnsafeURLError, ValueError):
+    except ValueError:  # UnsafeURLError is one
         return False
-    parsed = urllib.parse.urlparse(url)
     host = (parsed.hostname or "").lower()
     if parsed.scheme != "https" or not f".{host}".endswith("." + _QUARTR_HOST_SUFFIX):
         return False
@@ -329,8 +334,9 @@ def _commit_if_own(store: KernelStore, own: bool) -> None:
 
 
 def _undecked(store: KernelStore, issuer_id: int, since: str) -> set[str] | None:
-    """Quarters since ``since`` with a release and no slides; ``None`` when no release is on
-    file. A carried legacy deck counts once its file is held."""
+    """Quarters since ``since`` with a release and no slides, each once under a release's date;
+    ``None`` when no release is on file. A deck dated on the calendar quarter end is the deck of
+    a 52/53-week release. A carried legacy deck counts once its file is held."""
     release_periods = {
         str(d["period_end"])[:10]
         for d in store.documents(issuer_id=issuer_id, kinds=[acquire.EARNINGS_KIND, RELEASE_KIND])
@@ -343,7 +349,11 @@ def _undecked(store: KernelStore, issuer_id: int, since: str) -> set[str] | None
         for d in store.documents(issuer_id=issuer_id, kinds=DECK_KINDS)
         if d["period_end"] and _held(d)
     }
-    return release_periods - slide_periods
+    return {
+        dates[-1]
+        for dates in facts.quarters(release_periods)
+        if not any(facts.same_quarter(day, deck) for day in dates for deck in slide_periods)
+    }
 
 
 def _held(document: sqlite3.Row) -> bool:
@@ -448,10 +458,10 @@ def _reported(store: KernelStore, issuer_id: int, period_end: str) -> str:
 def _looked(store: KernelStore, issuer_id: int, period_end: str) -> bool:
     """A look found no deck for the quarter, and it was today or three days or more after its
     release (decks are listed late, so an earlier look does not settle it)."""
-    stamp = next(
+    stamp = max(
         (str(c["checked_at"]) for c in store.coverage(issuer_id)
          if (c["document_kind"], c["reason_code"]) == (PRESENTATION_KIND, NOT_LISTED)
-         and str(c["period_end"])[:10] == period_end), None,
+         and facts.same_quarter(str(c["period_end"]), period_end)), default=None,
     )  # fmt: skip
     if stamp is None:
         return False
@@ -464,7 +474,8 @@ def _looked(store: KernelStore, issuer_id: int, period_end: str) -> bool:
 def missing(store: KernelStore, tickers: Sequence[str], *, since: str) -> list[dict[str, Any]]:
     """Reported quarters still without a deck, each with the Google Finance pages to open in the
     owner's browser (``quarters`` as that page prints them; try ``pages`` in turn). Google can
-    list an issuer's documents under its other share class, so that page comes last."""
+    list an issuer's documents under its other share class, so that page comes last. A name
+    listed only abroad has no page to guess, so it is left out."""
     out: list[dict[str, Any]] = []
     for symbol in dict.fromkeys(issuers.kernel_ticker(ticker) for ticker in tickers):
         issuer_id = store.issuer_id(symbol)
@@ -478,6 +489,10 @@ def missing(store: KernelStore, tickers: Sequence[str], *, since: str) -> list[d
         named = [transcripts.fiscal_quarter(day, fye_month) for day in periods]
         known = issuers.exchange(symbol)
         classes = [symbol, *(a for a in issuers.ticker_aliases(symbol)[1:] if a.isalpha())]
+        if known is None:
+            classes = [name for name in classes if not _FOREIGN_RX.search(name)]
+        if not classes:
+            continue
         pages = list(dict.fromkeys(
             f"https://www.google.com/finance/quote/{name.replace('-', '.')}:{e}/earnings"
             for name in classes for e in ([known] if known else _EXCHANGES)
@@ -526,16 +541,19 @@ def add(
         fye_month = store.fiscal_year_end_month(issuer_id)
         period_end = quarter_period_end(int(named.group(2)), int(named.group(1)), fye_month)
         ended, filed = dt.date.fromisoformat(period_end), _published(url or "")
+        undecked = next(  # the release's own date, days away for a 52/53-week filer
+            (day for day in sorted(_undecked(store, issuer_id, since) or ())
+             if facts.same_quarter(day, period_end)), None,
+        )  # fmt: skip
         documents = store.period_documents(issuer_id, period_end)
         held = {d["kind"] for d in documents if release or _held(d)}
         status, reason = "refused", None
         if url is None and entry.get("url", "") is not None:
             reason = "no_url"
-        elif url is None and (
-            release or period_end not in (_undecked(store, issuer_id, since) or ())
-        ):
+        elif url is None and (release or undecked is None):
             reason = "no_quarter_without_a_deck"
         elif url is None:
+            period_end = undecked or period_end
             own = not store.in_transaction
             acquire.failed(store, symbol, period_end, PRESENTATION_KIND, NOT_LISTED)
             _commit_if_own(store, own)
@@ -544,7 +562,7 @@ def add(
             reason = "not_a_quartr_deck_or_release"
         elif filed is None:
             reason = "no_date_in_link"
-        elif period_end < since or not ended < filed <= ended + _PUBLISHED_WITHIN:
+        elif (undecked or period_end) < since or not ended < filed <= ended + _PUBLISHED_WITHIN:
             reason = "wrong_quarter"
         elif held & set((acquire.EARNINGS_KIND, RELEASE_KIND) if release else DECK_KINDS):
             status = "have"

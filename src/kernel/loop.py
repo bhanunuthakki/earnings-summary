@@ -468,8 +468,15 @@ def candidates(
     return "\n".join(lines[:12])
 
 
+def _is_year(cell: Mapping[str, Any]) -> bool:
+    raw = str(cell.get("raw") or "").strip()
+    return raw.isdigit() and 1900 <= int(raw) <= 2100
+
+
 def _unscaled(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
-    """Failed figures with a scale word whose digits a cited table prints with no scale on file."""
+    """Failed figures with a scale word whose digits a cited table prints with no scale on file.
+    A bare year (``2026``, not ``$2026`` or ``2010.0``) is a date, not the digits of
+    ``$2.0 billion``."""
     found: list[str] = []
     for failure in failures:
         wanted = next(artifacts.figures(failure.figure), None)
@@ -480,7 +487,9 @@ def _unscaled(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> 
             abs(float(cell["value"]))
             for row in store.passages(ids=sorted(pids))
             for cell in json.loads(row["cells_json"] or "[]")
-            if float(cell.get("scale") or 1.0) == 1.0 and not cell.get("percent")
+            if float(cell.get("scale") or 1.0) == 1.0
+            and not cell.get("percent")
+            and not _is_year(cell)
         )
         if any(abs(v * s - wanted.value) <= wanted.tolerance for v in printed for s in (1e3, 1e6)):
             found.append(failure.figure)

@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import datetime as dt
 import io
+import itertools
 import json
 import re
 from collections import Counter
@@ -454,10 +455,18 @@ def parts(content: bytes, pages: Sequence[int]) -> list[tuple[list[int], bytes]]
 
 
 def items(
-    ticker: str, period_end: str, content: bytes, call: str, release: str, writer: loop.PdfWriter
+    ticker: str,
+    period_end: str,
+    content: bytes,
+    call: str,
+    release: str,
+    writer: loop.PdfWriter,
+    *,
+    on_call: Callable[[], None] | None = None,
 ) -> tuple[list[Item], dict[str, Any]]:
     """The admitted items of one deck and the counts for its run record. No database. A deck too
-    large for one request is read in parts, each beside the same call and release."""
+    large for one request is read in parts, each beside the same call and release; ``on_call``
+    runs just before each part's first read."""
     pages = page_texts(content)
     every = list(range(1, len(pages) + 1))
     fits = len(content) <= llm.MAX_DOCUMENT_BYTES and len(pages) <= MAX_PAGES
@@ -470,6 +479,8 @@ def items(
     dropped: Counter[str] = Counter()
     for number, (held, pdf) in enumerate(reads, start=1):
         part = f"part {number} of {len(reads)} of " if len(reads) > 1 else ""
+        if on_call is not None:
+            on_call()
         answer = writer(prompt(ticker, period_end, call, release, part), ticker, [pdf])
         said = call_kpis.parse(answer)
         if not said and not re.search(r"\[\s*\]", answer):  # [] means the deck adds nothing
@@ -553,14 +564,22 @@ class Reader:
 
     def _read(self, head: Mapping[str, Any], deck: Any, call: str, release: str) -> dict[str, Any]:
         store, document_id = self.store, int(deck["id"])
+        started = itertools.count()
+
+        def part_started() -> (
+            None
+        ):  # each part costs what a deck costs, also when a later one fails
+            if next(started):  # the first is paid below
+                self.left = max(0, self.left - 1)
+
         try:
             content = store.blob(str(deck["sha256"])).read_bytes()
-            self.left -= 1
+            self.left -= 1  # before any call, so a damaged or oversized file costs one too
             extract.document(store, document_id)  # the page text, searchable, on first sight
             kept, counts = items(
-                head["ticker"], head["period_end"], content, call, release, self.writer
-            )
-            self.left -= int(counts.get("parts", 1)) - 1  # each part costs what a deck costs
+                head["ticker"], head["period_end"], content, call, release, self.writer,
+                on_call=part_started,
+            )  # fmt: skip
             store.begin()
             _add(store, document_id, kept, self.model)
             _record(store, "ok", {**head, **counts})

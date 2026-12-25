@@ -115,6 +115,11 @@ _PAREN_SCALE = re.compile(
 _YEN_SCALE = re.compile(r"(?i)\b(thousand|million|billion)s?\s+yen\b")
 _THOUSANDS_APOS = re.compile(rf"(?i)(?:({_CCY_TOKEN})\s*['\u2019]000\b|[$€£]\s*['\u2019]000\b)")
 _SCALES = {"thousand": 1e3, "million": 1e6, "billion": 1e9}
+_SCALE_WORD = r"(?:\b(?:thousand|million|billion)s?\b|['\u2019]000\b)"
+# "(in millions) Revenue": the table's scale runs into the label of its first row
+_LEADING_SCALE = re.compile(rf"(?i)^\([^()]*{_SCALE_WORD}[^()]*\)")
+# "(in thousands)", "in US$ millions", "(millions, except ...)", but not "Gain on sale (millions)"
+_TABLE_SCALE = re.compile(rf"(?i)\bexcept\b|\bin\b[^()]*{_SCALE_WORD}")
 _CURRENCY = re.compile(rf"(?i)(?:{_CCY_TOKEN}|[€£])")
 _CURRENCY_NORM = {
     "US$": "USD",
@@ -790,13 +795,20 @@ def _emit_block(
         )
 
     for number, label, section, values in block_rows:
+        # "Diversified revenue (millions)" beside a row of ounces states a scale for itself alone
+        row_scale = _find_scale(label) if table.scale == 1.0 else None
+        # what a scale excepts ("except per share data") is not this row, as in ``text_tables``
+        scaled_by = _LEADING_SCALE.sub("", _ROW_SCALE.sub("", label))
         per_share = _per_share_row(section, label, [raw for _, raw, _, pct in values if not pct])
         cells: list[Cell] = []
         for col, raw, value, percent in values:
             header = col_headers[col]
             found = col_periods[col]
             change, forecast = col_flags[col]
-            scale = _cell_scale(_scale_of(header, table.scale), label, percent)
+            base = _scale_of(header, table.scale)
+            if row_scale and base == 1.0 and "%" not in header:
+                base = row_scale
+            scale = _cell_scale(base, scaled_by, percent)
             cells.append(
                 Cell(
                     row=number,
@@ -842,6 +854,33 @@ def _find_currency(text: str) -> str | None:
     return None
 
 
+def _has_figures(row: list[tuple[int, str]], fye_month: int) -> bool:
+    """A row of data: a number other than a footnote mark ``(1)``, the day of a date split over
+    cells (``Sept | 30, | 2026``) or the column numbers ``1 | 2``."""
+    if _is_header(row, fye_month):
+        return False
+    days = {day for _, day in _MONTH_DAY.findall(" ".join(text for _, text in row[1:]))}
+    raws = [
+        raw
+        for _, raw, _, _ in _numbers(row)
+        if not _FOOTNOTE.match(raw) and raw.rstrip(",") not in days
+    ]
+    return raws != [str(n) for n in range(1, len(raws) + 1)]
+
+
+def _unlabelled(rows: list[list[tuple[int, str]]], fye_month: int) -> str:
+    """The table's text with the labels that state a scale for their own row alone, such as
+    "Diversified revenue (millions)", blanked at their length (``_emit_block`` reads those). A
+    label that opens with the scale, or says "in millions" or "except", speaks for the table."""
+    texts: list[str] = []
+    for row in rows:
+        label = row[0][1]
+        shared = _LEADING_SCALE.match(label) or _TABLE_SCALE.search(label)
+        own = not shared and _has_figures(row, fye_month)
+        texts += ["#" * len(label) if own else label, *(text for _, text in row[1:])]
+    return " ".join(texts)
+
+
 def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     """Tables with at least one number, in document order."""
     grid = _Grid()
@@ -852,7 +891,9 @@ def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     ):
         rows = [row for row in rows if any(text for _, text in row)]
         body_text = " ".join(text for row in rows for _, text in row)
-        scale = _find_scale(body_text[:600]) or _find_scale(context[-600:]) or 1.0
+        scale = (
+            _find_scale(_unlabelled(rows, fye_month)[:600]) or _find_scale(context[-600:]) or 1.0
+        )
         currency = _find_currency(body_text[:600]) or _find_currency(context[-600:])
         table = Table(
             index,
@@ -1070,7 +1111,10 @@ _SUBHEADER_META = re.compile(r"(?i)^\(?(?:(?:un)?audited|restated)\)?$|^notes?$"
 _SECTION_PREFIX = re.compile(r"(?i)^(continuing operations|discontinued operations?)\s+(.+)$")
 _REVENUE_LABEL = re.compile(r"(?i)(?:(?:total|net) )*(?:revenues?|sales)")
 _COST_LABEL = re.compile(r"(?i)(?:total )?costs? of\b")
-_ROW_SCALE = re.compile(r"(?i)\(in (?:[a-z]{0,3}\$ ?)?(thousand|million|billion)s?\)")
+# "(in millions)" or "(In millions, except percentages)" that runs into a row's label
+_ROW_SCALE = re.compile(
+    r"(?i)\(in (?:[a-z]{0,3}\$ ?)?(thousand|million|billion)s?(?:,? except [^()]+)?\)"
+)
 
 
 PER_SHARE = re.compile(r"(?i)per (?:common |ordinary |diluted |basic )?(?:share|ads)|\beps\b")
@@ -1470,7 +1514,8 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
                 eps_label = _per_share_label(section or section_of(heading), leaf)
                 # "Earnings per share: Net income 1,234.5" is money, whatever its heading says
                 money = _PER_SHARE_PART.match(leaf) and "," in " ".join(raws)
-                scaled_by = leaf if money else name
+                # what the heading excepts ("except %", "except per share data") is not this row
+                scaled_by = _ROW_SCALE.sub("", leaf if money else name)
                 cells = [
                     Cell(
                         row=len(table.rows),

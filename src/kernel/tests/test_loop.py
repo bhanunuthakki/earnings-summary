@@ -727,6 +727,37 @@ def test_revision_drops_a_figure_whose_table_has_no_scale(tmp_path: Path) -> Non
     store.close()
 
 
+def test_a_year_in_a_table_is_not_the_digits_of_a_scaled_figure(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "rev.db")
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.insert_rows("documents", [{"id": 1, "issuer_id": iid, "kind": "sec_earnings_filing"}])
+    year = {"label": "Fiscal year", "raw": "2026", "value": 2026.0, "scale": 1.0}
+    count = {"label": "Stores", "raw": "2,026", "value": 2026.0, "scale": 1.0}
+    part = {"label": "Yield", "raw": "2026.4", "value": 2026.4, "scale": 1.0}
+    money = {"label": "Revenue", "raw": "$2026", "value": 2026.0, "scale": 1.0}
+    tenth = {"label": "Revenue", "raw": "2010.0", "value": 2010.0, "scale": 1.0}
+    table = {"document_id": 1, "kind": "table", "locator_json": "{}", "text": "t"}
+    store.insert_rows("passages", [
+        table | {"id": n, "cells_json": json.dumps(cells)}
+        for n, cells in (
+            (97, [year]), (98, [year, count]), (99, [part]), (100, [money]), (101, [tenth])
+        )
+    ])  # fmt: skip
+    store.commit()
+
+    def asked(figure: str, pid: int) -> str:
+        said = f"It shows {figure} [p:{pid}]."
+        failed = artifacts.GateFailure(figure, said, "figure_not_in_cited_source")
+        return loop.revision("body", [failed], "orig", store=store)
+
+    for figure in ("$2.0 billion", "$2.0 million"):
+        assert "Leave these figures out" not in asked(figure, 97)
+        for pid in (98, 99, 100, 101):  # a comma, a "$" or a decimal is a figure, not a date
+            assert f"Leave these figures out: {figure}" in asked(figure, pid)
+    store.close()
+
+
 def test_revision_includes_table_cell_ambiguous_row_labels(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "rev.db")
     store.begin()

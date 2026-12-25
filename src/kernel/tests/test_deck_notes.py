@@ -366,6 +366,44 @@ def test_a_deck_waits_for_the_call_and_a_large_one_is_read_in_parts(
     store.close()
 
 
+@pytest.mark.parametrize(
+    ("answers", "left", "after"),
+    [
+        (["prose"], 5, 4),
+        (["[]", "prose"], 5, 3),
+        (["[]", "[]", "prose"], 5, 2),
+        (["[]", "[]", "[]"], 5, 2),  # a full read costs its parts, failed or not
+        (["[]", "[]", "prose"], 2, 0),  # never below zero
+    ],
+)
+def test_a_deck_that_fails_part_way_costs_the_parts_it_started(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, answers: list[str], left: int, after: int
+) -> None:
+    quarter(store)
+    pages = list(range(1, len(CASE["pages"]) + 1))
+    three = [(pages[:2], b"%PDF a"), (pages[2:4], b"%PDF b"), (pages[4:], b"%PDF c")]
+    monkeypatch.setattr(deck_notes, "MAX_PAGES", 2)
+    monkeypatch.setattr(deck_notes, "parts", lambda *_: three)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    model = Model(*answers)
+    decks = reader(store, model, left=left)
+    decks.read("ACME", END)
+    (said,) = decks.said
+    assert said["status"] == ("failed" if "prose" in answers else "read")
+    assert (len(model.asked), decks.left) == (len(answers), after)
+    store.close()
+
+
+def test_a_deck_that_fails_before_any_call_costs_one(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    quarter(store)
+    monkeypatch.setattr(llm, "MAX_DOCUMENT_BYTES", 10)
+    decks = reader(store, Model(), left=5)
+    decks.read("ACME", END)
+    assert [s["reason"] for s in decks.said] == ["pages_too_large"] and decks.left == 4
+    store.close()
+
+
 def test_a_page_too_large_for_any_request_is_left_out_and_counted(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

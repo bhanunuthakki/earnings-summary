@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import acquire, extract, lenses, llm, modeleval
+from kernel import acquire, extract, lenses, llm, loop, modeleval
 from kernel.store import KernelStore
 
 TODAY = dt.date(2026, 11, 29)
@@ -220,6 +220,37 @@ def test_eval_gate_loss_needs_no_judge_and_ties_switch_down(store: KernelStore) 
         judge="j",
     )
     assert errored[0]["recommendation"] == modeleval.HOLD
+
+
+@pytest.mark.parametrize(
+    ("purpose", "refusals", "calls", "refused"),
+    [
+        ("readout", 0, 1, False),
+        ("readout", 1, 2, False),
+        ("readout", 2, 3, False),
+        ("readout", 99, loop.REVISIONS + 1, True),
+        ("exec_pay", 0, 1, False),
+        ("exec_pay", 1, 2, False),
+        ("exec_pay", 2, 2, True),  # the third draft would pass, but only a readout gets one
+        ("exec_pay", 99, 2, True),
+    ],
+)
+def test_eval_writer_gets_the_revisions_production_gives(
+    store: KernelStore, purpose: str, refusals: int, calls: int, refused: bool
+) -> None:
+    store.ensure_issuer("ACME")
+    store.commit()
+    good, bad = "The pay design rewards the thesis.", "Revenue was $150 million."
+    prompts: list[str] = []
+
+    def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
+        prompts.append(prompt)
+        return llm.Completion(text=bad if len(prompts) <= refusals else good, model=model)
+
+    out = modeleval.write(store, _case(1) | {"purpose": purpose}, "small", complete)
+    assert (out.calls, len(prompts), out.refused) == (calls, calls, refused)
+    assert out.body == (bad if refused else good)
+    assert all(bad in prompt for prompt in prompts[1:])  # each revision sees the refused body
 
 
 def test_a_metered_candidate_records_tokens_cost_and_the_cap(store: KernelStore) -> None:

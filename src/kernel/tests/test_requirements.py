@@ -28,7 +28,7 @@ def imported(*, tests: bool) -> set[str]:
                 found |= {alias.name.split(".")[0] for alias in node.names}
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 found.add(node.module.split(".")[0])
-            elif (  # importlib.import_module("playwright.sync_api") and the like
+            elif (  # importlib.import_module("pkg.sub") and the like
                 isinstance(node, ast.Call)
                 and getattr(node.func, "attr", None) in {"import_module", "importorskip"}
                 and node.args
