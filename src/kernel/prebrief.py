@@ -200,6 +200,7 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         found = passages.search(
             store, GUIDANCE_TERMS, ticker=plan.ticker, limit=200, any_term=True, decks=decks
         )
+        found.sort(key=lambda p: p.kind != "deck_note")  # checked notes before raw page text
         return [
             {"cite": p.cite, "speaker": p.speaker, "kind": p.kind, "text": p.text}
             for p in found
@@ -207,7 +208,6 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         ][:GUIDANCE_LIMIT]
 
     slides = [p | {"source": DECK_SOURCE} for p in guidance(decks=True)]
-    slides.sort(key=lambda p: p["kind"] != "deck_note")  # checked notes before raw page text
     evidence["guidance_passages"] = guidance(decks=False) + slides
     readouts = [
         row

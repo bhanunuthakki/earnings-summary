@@ -201,6 +201,11 @@ def complete(
     return _run(prompt, model=model, timeout_s=timeout_s, key=key, documents=documents)
 
 
+# The CLI drops a message's PDFs over about 19 MB in total and still answers, as if there were none
+# (measured on 2.1.281: 18.7 MB arrives, 19.2 MB does not). A larger file goes in parts.
+MAX_DOCUMENT_BYTES = 17_000_000
+
+
 def _message(prompt: str, documents: Sequence[bytes]) -> str:
     """The CLI's stream-json input: one user message, each PDF first and then the prompt."""
     blocks: list[dict[str, Any]] = [
@@ -244,6 +249,8 @@ def _run(
     binary = shutil.which("claude")
     if binary is None:
         raise LLMError("no_cli", model=model, transport=transport)
+    if sum(map(len, documents)) > MAX_DOCUMENT_BYTES:
+        raise LLMError("documents_too_large", model=model, transport=transport)
     argv = [binary, "-p", "--model", model, "--output-format"]
     argv += ["stream-json", "--verbose", "--input-format", "stream-json"] if documents else ["json"]
     argv += ["--no-session-persistence", "--safe-mode", "--tools", ""]

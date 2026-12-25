@@ -27,9 +27,10 @@ One run, for every portfolio issuer:
    current evidence. What the evidence says is hashed (``readout_key``), so unchanged
    evidence never pays for a second readout.
 3. The writer (an LLM) gets the readout skill, the bundle and the thesis rules. The body
-   goes through ``artifact.save``. A refused body gets one revision with the failure
-   list; a second refusal is recorded, never loosened. The same evidence is tried again a
-   day later, three times in all (``store.refused``); then an ``ops:`` alert says it stopped.
+   goes through ``artifact.save``. A refused body gets up to two revisions (``REVISIONS``),
+   each with the failure list; a last refusal is recorded, never loosened. The same evidence
+   is tried again a day later, three times in all (``store.refused``); then an ``ops:`` alert
+   says it stopped.
    The quarter's slide deck is read once (``deck_notes``) just before its report is written,
    or after all reports when that report exists; its notes inform a new report and never
    cause one.
@@ -79,7 +80,7 @@ from kernel import (
 from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
-DECK_PROMPT_VERSION = "kernel-loop-readout@11"  # 11: 10 plus the quarter's deck notes
+DECK_PROMPT_VERSION = "kernel-loop-readout@12"  # 12: 10 plus deck notes, named as slides
 PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
 SOURCE_KINDS = {
     "ir_transcript",
@@ -422,9 +423,9 @@ DECK_RULE = (
     "The JSON's deck_notes are what the quarter's slide deck says and neither the call nor the "
     "release does, each checked against the slide. Use only those that change a judgment: put "
     "guidance and targets under What management said as management's claims, and a metric or a "
-    "reporting change where it bears on the argument. Cite the note's own [p:] token, keep the "
-    "row label's words when you give a figure from a note with rows, and never list the notes "
-    "or say that a deck was read."
+    "reporting change where it bears on the argument. Say that a figure comes from the slides, "
+    "cite the note's own [p:] token, and keep the row label's words when the note has rows. Where "
+    "a note and the call or the release differ, give both and say so. Never list the notes."
 )
 
 
@@ -445,6 +446,7 @@ def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
     )
 
 
+REVISIONS = 2  # the second is for the one to three figures that a first often leaves
 MISCITED = {"uncited_figure", "figure_not_in_cited_source"}
 
 
@@ -464,6 +466,25 @@ def candidates(
         )
         lines += islice(found, 2)
     return "\n".join(lines[:12])
+
+
+def _unscaled(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
+    """Failed figures with a scale word whose digits a cited table prints with no scale on file."""
+    found: list[str] = []
+    for failure in failures:
+        wanted = next(artifacts.figures(failure.figure), None)
+        pids = {int(m) for m in re.findall(r"\[p:(\d+)\]", failure.sentence)}
+        if failure.reason not in MISCITED or wanted is None or wanted.scale == 1.0 or not pids:
+            continue
+        printed = (
+            abs(float(cell["value"]))
+            for row in store.passages(ids=sorted(pids))
+            for cell in json.loads(row["cells_json"] or "[]")
+            if float(cell.get("scale") or 1.0) == 1.0 and not cell.get("percent")
+        )
+        if any(abs(v * s - wanted.value) <= wanted.tolerance for v in printed for s in (1e3, 1e6)):
+            found.append(failure.figure)
+    return list(dict.fromkeys(found))[:12]
 
 
 def _table_labels(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
@@ -512,6 +533,11 @@ def revision(
         listed += (
             "\nEvidence passages that state these figures (cite one only when it means the same "
             f"metric and period):\n{found}"
+        )
+    if store is not None and (bare := _unscaled(store, failures)):
+        listed += (
+            "\nThe cited table has no scale on file, so thousand or million cannot be checked "
+            f"there. Leave these figures out: {'; '.join(bare)}"
         )
     if ambig := [f for f in failures if f.reason == "table_cell_ambiguous"]:
         listed += (
@@ -595,7 +621,7 @@ def write_readout(
     result = artifacts.SaveResult(saved=False)
     first: list[dict[str, str]] = []  # why the first draft failed: kept in the run record
     stopped = f"The gate refused every draft of the {period_end} readout."  # the alert's key
-    for attempt in range(2):
+    for attempt in range(REVISIONS + 1):
         result = artifacts.save(
             store,
             kind=KIND,
@@ -618,6 +644,7 @@ def write_readout(
             )
         if attempt == 0:
             first = [asdict(f) for f in result.failures][:20]
+        if attempt < REVISIONS:
             revised = writer(
                 revision(body, result.failures, asked, [*bundle["passages"], *notes], store=store),
                 ticker,
@@ -665,7 +692,7 @@ def write_readout(
     if own:
         store.commit()
     return ReadoutResult(
-        ticker, period_end, "refused", revisions=1, failures=failures, first_draft=first
+        ticker, period_end, "refused", revisions=REVISIONS, failures=failures, first_draft=first
     )
 
 
@@ -900,7 +927,7 @@ def acquire_issuer(
         "filings": filings,
         "ir_docs": lambda: [
             f"{item.period_end}:{item.kind}:{item.reason or item.status}"
-            for item in ir_docs.sync(store, ticker, since=since, optional_browser=True)
+            for item in ir_docs.sync(store, ticker, since=since)
         ],
         "transcripts": lambda: [
             f"{f.period_end}:{f.source}:{f.reason or f.status}"

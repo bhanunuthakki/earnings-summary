@@ -367,6 +367,7 @@ def _command(argv: list[str] | None) -> int:
             "factor",
             "etf",
             "ir-docs",
+            "deck-links",
             "deck-notes",
             "releases",
             "sections",
@@ -374,7 +375,9 @@ def _command(argv: list[str] | None) -> int:
         ],
         help="bytes: fetch carried legacy documents again and keep a file only if it hashes to "
         "the stored sha256 (--ticker, --limit); deck-notes: read the slide decks on file from "
-        "--since not read yet (LLM; --limit, default 3 decks); releases: read kept earnings releases again for release lines added since; "
+        "--since not read yet (LLM; --limit, default 3 decks); deck-links: the reported quarters "
+        "without a deck and the Google Finance pages to open in the owner's Chrome, or with --links "
+        "the links read there, to download; releases: read kept earnings releases again for release lines added since; "
         "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
@@ -386,6 +389,8 @@ def _command(argv: list[str] | None) -> int:
     )
     feed.add_argument("--limit", type=int, help="bytes, deck-notes: at most this many documents")
     feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
+    feed.add_argument("--links", type=Path, help="deck-links: a JSON list (- for stdin), each "
+                      '{"ticker", "quarter": "Q3 2026", "label", "url" or null}')  # fmt: skip
     feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     feed.add_argument("--factor", help="factor: the taxonomy label the owner sets")
     feed.add_argument("--loading", type=float, help="factor: the owner's loading, 0 to 1")
@@ -994,6 +999,19 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
     today = dt.date.today()
     if args.feed == "etf":
         return {t: etf.overlap(store, t) for t in names}
+    if args.feed == "deck-links":
+        if args.links is None:
+            return {"missing": ir_docs.missing(store, names, since=args.since)}
+        said = sys.stdin.read() if str(args.links) == "-" else args.links.read_text("utf-8")
+        links: object = json.loads(said)
+        if not isinstance(links, list):
+            raise ValueError("--links must hold a JSON list of objects")
+        entries = cast("list[object]", links)
+        named = [cast("dict[str, Any]", e) for e in entries if isinstance(e, dict)]
+        if len(named) != len(entries):
+            raise ValueError("--links must hold a JSON list of objects")
+        got = ir_docs.add(store, named, since=args.since)
+        return {"links": [asdict(item) for item in got]}
     if args.feed == "factor":
         if len(names) != 1 or args.factor is None or args.loading is None:
             raise ValueError("factor needs one --ticker, --factor and --loading")

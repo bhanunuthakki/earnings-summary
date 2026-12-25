@@ -287,23 +287,13 @@ def restore(source: Path, target: Path, *, owner_to: Path | None = None) -> dict
     return done | {"ok": not problems, "problems": problems}
 
 
-def deck_problems(store: KernelStore) -> list[str]:
-    """Slide decks that no name could get in the newest pass: the browser is missing or broken,
-    or the source refuses it. No single name's record shows that."""
-    last = store.last_detail("earnings_loop")
-    detail = cast(dict[str, Any], json.loads(last["detail_json"] or "{}") if last else {})
-    looks: list[str] = []
-    for said in cast(dict[str, object], detail.get("ir_docs") or {}).values():
-        items = (
-            [str(i).split(":", 2)[-1] for i in cast(list[object], said)]
-            if isinstance(said, list)
-            else []
-        )
-        looks += [reason for reason in items if reason != ir_docs.NOT_LISTED]
-    stopped = (ir_docs.UNAVAILABLE, ir_docs.BLOCKED, "google_finance_error")
-    if len(looks) < 2 or not all(reason.startswith(stopped) for reason in looks):
-        return []
-    return [f"slide decks not collected for {len(looks)} names: {looks[0]}"]
+def deck_problems(store: KernelStore, since: str, clock: dt.datetime) -> list[str]:
+    """Names that reported over three days ago and whose deck still waits for a look in the
+    owner's browser (``kernel feeds deck-links``)."""
+    late = (clock - dt.timedelta(days=3)).date().isoformat()
+    looks = ir_docs.missing(store, loop.covered(store), since=since)
+    waiting = [str(look["ticker"]) for look in looks if look["reported"] < late]
+    return [f"slide decks to look up in Chrome: {', '.join(waiting)}"] if waiting else []
 
 
 def freshness(store: KernelStore, clock: dt.datetime) -> tuple[dict[str, Any], list[str]]:
@@ -363,7 +353,7 @@ def doctor(
     if cli and not signed_in:
         problems.append("claude CLI is not signed in")
     fresh, stale = freshness(store, clock)
-    problems += stale + deck_problems(store)
+    problems += stale + deck_problems(store, since, clock)
     if backup_folder is not None:
         problems += backup_problems(backup_folder, clock)
     return {

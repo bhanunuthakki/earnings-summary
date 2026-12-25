@@ -70,6 +70,13 @@ def test_documents_go_as_pdf_blocks_and_the_answer_is_the_stream_result(
         with pytest.raises(llm.LLMError) as caught:
             llm.complete(PRIVATE_PROMPT, documents=[b"%PDF-1.4 x"])
         assert caught.value.reason == reason
+    monkeypatch.setattr(llm, "MAX_DOCUMENT_BYTES", 9)  # the CLI would drop them and still answer
+    seen.clear()
+    _fake(monkeypatch, seen, out="{}")
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(PRIVATE_PROMPT, documents=[b"%PDF-", b"%PDF-"])
+    assert caught.value.reason == "documents_too_large" and seen == {}
+    monkeypatch.undo()
     # a raw line separator inside the answer does not cut the result line
     answer = json.dumps({"type": "result", "result": "a\u2028b\u0085c"}, ensure_ascii=False)
     _fake(monkeypatch, {}, out=f"{answer}\r\n")
