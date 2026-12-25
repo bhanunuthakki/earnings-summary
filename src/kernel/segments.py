@@ -172,9 +172,9 @@ def _prefix(uri: str) -> str | None:
 def instance(content: bytes, concepts: frozenset[str] | None = None) -> list[Point]:
     """Numeric us-gaap and ifrs-full facts of an XBRL instance (pure). ``concepts`` limits
     them by local name. Contexts with a typed member are left out."""
-    from defusedxml import ElementTree
+    from kernel import safe_xml
 
-    root = ElementTree.fromstring(content)
+    root = safe_xml.fromstring(content)
     contexts: dict[str, tuple[str | None, str, tuple[tuple[str, str], ...]]] = {}
     for ctx in root.iter(f"{_XBRLI}context"):
         if next(ctx.iter(f"{_XBRLDI}typedMember"), None) is not None:
