@@ -355,16 +355,18 @@ def _latest_readout(store: KernelStore, issuer_id: int) -> sqlite3.Row | None:
 
 
 def _changes(store: KernelStore, issuer_id: int) -> tuple[str | None, list[str]]:
-    """The latest quarter's case and the rules whose verdict moved since the prior quarter."""
+    """The latest quarter's case and the rules whose verdict moved since the quarter before. An
+    older quarter is not compared: the page would name it the quarter before."""
     periods = store.thesis_periods(issuer_id)
     if not periods:
         return None, []
     latest = {
         str(r["line_key"]): str(r["status"]) for r in store.thesis_checks(issuer_id, periods[0])
     }
+    before = reader_v4.quarter_checked_before(store, issuer_id)
     prior = (
-        {str(r["line_key"]): str(r["status"]) for r in store.thesis_checks(issuer_id, periods[1])}
-        if len(periods) > 1
+        {str(r["line_key"]): str(r["status"]) for r in store.thesis_checks(issuer_id, before)}
+        if before
         else {}
     )
     moved = [
@@ -1044,7 +1046,7 @@ def _company_tools(store: KernelStore, ticker: str, issuer_id: int) -> str:
     decided = _fact_decisions(store, issuer_id)
     review_why = loop.dcf_review(store).get(ticker)
     return (
-        "<section id='dcf'>"
+        "<section id='dcf' data-unfold>"
         + (
             f"<div class='box notice'><p>{_pill('watch')} The DCF needs your review since the last "
             f"print: {escape(review_why)}</p></div>"

@@ -1853,6 +1853,142 @@ def rule_name(key: str, rule: thesis.Rule | None) -> str:
     return text or _capital(plain.replace("_", " "))
 
 
+class Figure(NamedTuple):
+    """What a stored verdict was read from: the rule, or one part of a compound rule."""
+
+    rule: thesis.Rule | None
+    status: str
+    unit: str | None
+    quarters: Sequence[Sequence[Any]]  # (end, type, value, fact id), newest first
+
+
+class Seen(NamedTuple):
+    """One quarter's value of a rule, in the unit it was judged in."""
+
+    quarter: Sequence[Any]
+    unit: str | None
+
+    @property
+    def text(self) -> str:
+        return _reading(self.quarter[2], self.unit)
+
+    @property
+    def dated(self) -> str:
+        return f"{self.text}, {day(self.quarter[0])}"
+
+
+_PART_READ = re.compile(r"rounded_value|quarter_\d+_of_\d+")  # not judged, yet with a figure
+
+
+def _judged_from(check: sqlite3.Row) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(check["citations_json"] or "{}"))
+
+
+def _figures(
+    check: sqlite3.Row, rule: thesis.Rule | None, owner: thesis.Thesis | None
+) -> list[Figure] | None:
+    """The readings behind a verdict. ``thesis.judge_compound`` stores the quarters of all its
+    parts in one flat list, so they are given back to their parts here: the reason names the parts
+    in turn, and each part's quarters start at the judged one. None when that cannot be done, as
+    after a change of the thesis file: a figure is never shown as another metric's."""
+    loaded = _judged_from(check)
+    quarters = cast(list[list[Any]], loaded.get("quarters") or [])
+    if loaded.get("source") != "compound":
+        unit = check["unit"] or (rule.unit if rule and not rule.children else None)
+        return [Figure(rule, str(check["status"]), unit, quarters)]
+    if not (rule and owner and rule.children and check["thesis_sha256"] == owner.sha256):
+        return None
+    named = "; ".join(rf"{re.escape(part.rule_id)} (\w+) \((.*)\)" for part in rule.children)
+    found = re.fullmatch(f"{rule.op}: {named}", str(check["reason"]), re.S)
+    if found is None:
+        return None
+    runs: list[list[list[Any]]] = []
+    for quarter in quarters:
+        if runs and quarter[0] < runs[-1][-1][0]:
+            runs[-1].append(quarter)
+        else:
+            runs.append([quarter])
+    said_ = list(zip(found.groups()[::2], found.groups()[1::2], strict=True))
+    read = [status != "cannot_judge" or bool(_PART_READ.match(why)) for status, why in said_]
+    if sum(read) != len(runs):
+        return None
+    left = iter(runs)
+    return [
+        Figure(part, status, part.unit, next(left) if has else ())
+        for part, (status, _), has in zip(rule.children, said_, read, strict=True)
+    ]
+
+
+def _two_quarters(now: Figure, then: Sequence[Figure]) -> tuple[Seen | None, Seen | None]:
+    """The judged quarter and the one before it, of the same rule or part: from the verdict when
+    it read both, else from the verdict of the quarter before (``then``)."""
+    latest = Seen(now.quarters[0], now.unit) if now.quarters else None
+    if len(now.quarters) > 1:
+        return latest, Seen(now.quarters[1], now.unit)
+    same = next((f for f in then if f.rule == now.rule and f.quarters), None)
+    return latest, Seen(same.quarters[0], same.unit) if same else None
+
+
+def quarter_checked_before(store: KernelStore, issuer_id: int) -> str | None:
+    """The judged quarter next to the last judged one; None when that quarter was not judged, for
+    an older one is no comparison."""
+    periods = store.thesis_periods(issuer_id)
+    if not periods:
+        return None
+    before = loop.quarter_before(periods[0], issuers.period_months(store.ticker(issuer_id)))
+    return next((p for p in periods[1:] if facts.same_quarter(p, before)), None)
+
+
+def _cited(quarters: Iterable[Sequence[Any]], tip: str = "") -> list[str]:
+    title = f" title='{escape(tip)}'" if tip else ""
+    return [
+        f"<a href='/s/f{q[3]}'{title}>{escape(month(q[0]) or str(q[1]))}</a>"
+        if len(q) > 3 and q[3]
+        else escape(month(q[0]) or str(q[1]))
+        for q in quarters
+    ]
+
+
+def _verdict(status: str) -> str:
+    if status in PRESSED | {"watch"}:
+        return pill(status)
+    return f"<span class='k-state'>{escape(_VERDICTS.get(status, status))}</span>"
+
+
+def _pairs(lines: Iterable[tuple[str, str]]) -> str:
+    """Names and values, the values as HTML."""
+    return (
+        "<dl class='kv'>" + "".join(f"<dt>{escape(k)}</dt><dd>{v}</dd>" for k, v in lines) + "</dl>"
+    )
+
+
+_TOGETHER = {
+    "and": "On watch when every part is past its limit",
+    "or": "On watch when one part is past its limit",
+}
+
+
+def _seen_cell(values: Sequence[Seen | None], names: Sequence[str]) -> str:
+    """A rule's reading. A compound rule has one line for each part, in the order of its limits;
+    its parts are different metrics, so the cell sorts last."""
+    if names:
+        return _cell(
+            "<br>".join(
+                f"<span title='{escape(name)}'>{escape(value.text) if value else '—'}</span>"
+                for name, value in zip(names, values, strict=True)
+            )
+        )
+    value = values[0] if values else None
+    return _cell(escape(value.text), value.quarter[2]) if value else _cell("—")
+
+
+def _seen_lines(latest: Seen | None, old: Seen | None) -> list[tuple[str, str]]:
+    return [
+        ("Latest", escape(latest.dated) if latest else "No value for this quarter"),
+        ("Quarter before", escape(old.dated) if old else "—"),
+    ]
+
+
 def _rules(store: KernelStore, company: Company, state: Standing, parts: HubParts) -> str:
     """The last judged quarter's verdict on each rule; a row opens its full reading."""
     if not state.checked:
@@ -1871,9 +2007,7 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
         ),
         "",
     )
-    periods = store.thesis_periods(company.issuer_id)
-    before = loop.quarter_before(state.checked, issuers.period_months(company.ticker))
-    prior_end = next((p for p in periods[1:] if facts.same_quarter(p, before)), None)
+    prior_end = quarter_checked_before(store, company.issuer_id)
     prior = {
         str(r["line_key"]): r
         for r in (_rule_lines(store, company.issuer_id, prior_end) if prior_end else [])
@@ -1884,23 +2018,28 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
     rows: list[tuple[int, str, str]] = []
     panels: list[str] = []
 
-    def quarters(check: sqlite3.Row) -> list[list[Any]]:
-        return cast(
-            list[list[Any]], json.loads(check["citations_json"] or "{}").get("quarters") or []
-        )
+    def part_name(part: thesis.Rule, n: int) -> str:
+        """The metric of a compound rule's part, and how it is taken (a change, a growth rate)."""
+        named = part.kpi_name if part.kpi_name not in ("", part.rule_id) else f"Part {n}"
+        how = thesis.spec(
+            part, company.ticker, thesis.rule_map(),
+            lambda label: store.metric_keys(company.issuer_id, label),
+        ).get("note")  # fmt: skip
+        return f"{named}, {how}" if how else named
 
     for check in checks:
         key, status = str(check["line_key"]), str(check["status"])
         rule = known.get(key.removesuffix(thesis.EX_ITEMS_BASIS))
-        unit = (rule.unit if rule else None) or check["unit"]
-        name, seen = rule_name(key, rule), quarters(check)
-        old = (
-            seen[1]
-            if len(seen) > 1
-            else next(iter(quarters(prior[key])), None)
-            if key in prior
-            else None
-        )
+        name, loaded = rule_name(key, rule), _judged_from(check)
+        figures = _figures(check, rule, parts.owner)
+        then = (_figures(prior[key], rule, parts.owner) if key in prior else None) or []
+        read = [(f, *_two_quarters(f, then)) for f in figures or []]
+        # a compound rule's parts, each with its name; empty for a rule of one figure
+        named = [
+            part_name(f.rule, n)
+            for n, (f, *_) in enumerate(read, 1)
+            if f.rule is not None and f.rule is not rule
+        ]
         soft = bool(rule.soft if rule else check["soft"])
         limit = _limit(rule, check)
         chips = (" <span class='k-chip'>soft</span>" if soft else "") + (
@@ -1908,20 +2047,14 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
             if key.endswith(thesis.EX_ITEMS_BASIS)
             else ""
         )
-        cited = "<br>".join(
-            f"<a href='/s/f{q[3]}'>{escape(month(q[0]) or str(q[1]))}</a>"
-            if len(q) > 3 and q[3]
-            else escape(month(q[0]) or str(q[1]))
-            for q in seen
-        )
-        mark = (
-            pill(status)
-            if status in PRESSED | {"watch"}
-            else (f"<span class='k-state'>{escape(_VERDICTS.get(status, status))}</span>")
-        )
-        latest = seen[0] if seen else None
-        ident = f"panel-hub-rule-{slugs[key]}"
-        reason = str(check["reason"] or "").replace("_", " ")
+        if named:
+            cited = "<br>".join(
+                " ".join(_cited(f.quarters, tip)) or "—"
+                for tip, (f, *_) in zip(named, read, strict=True)
+            )
+        else:
+            cited = "<br>".join(_cited(loaded.get("quarters") or []))
+        mark, ident = _verdict(status), f"panel-hub-rule-{slugs[key]}"
         rows.append(
             (
                 order.index(status) if status in order else len(order),
@@ -1929,48 +2062,63 @@ def _rules(store: KernelStore, company: Company, state: Standing, parts: HubPart
                 f"<tr id='t-{escape(key)}' data-panel='{ident}'>"
                 f"<td data-v='{escape(name)}'><button type='button' class='row say'>{escape(name)}</button>{chips}</td>"
                 f"<td class='nw' data-v='{order.index(status) if status in order else ''}'>{mark}</td>"
-                + _cell(
-                    escape(_reading(latest[2], unit)) if latest else "—",
-                    latest[2] if latest else "",
-                )
-                + _cell(escape(_reading(old[2], unit)) if old else "—", old[2] if old else "")
+                + _seen_cell([latest for _, latest, _ in read], named)
+                + _seen_cell([old for *_, old in read], named)
                 + f"<td>{('Watch only: ' if soft and limit else '') + escape(limit) or 'Not stated'}</td>"
                 f"<td class='nw'>{cited or '—'}</td></tr>",
             )
         )
-        loaded = cast(dict[str, Any], json.loads(check["citations_json"] or "{}"))
-        lines = [
-            (
-                "Latest",
-                f"{_reading(latest[2], unit)}, {day(latest[0])}"
-                if latest
-                else "No value for this quarter",
-            ),
-            ("Quarter before", f"{_reading(old[2], unit)}, {day(old[0])}" if old else "—"),
-            ("Watch when" if soft else "Breaks when", limit or "Not stated"),
-            ("Measured on", rule.kpi_name if rule and rule.kpi_name else "Not stated"),
-            ("Why", reason or "—"),
-            *([("Note", str(loaded["note"]))] if loaded.get("note") else []),
-        ]
-        audit = next((q[3] for q in seen if len(q) > 3 and q[3]), None)
-        panels.append(
-            side_panel(
-                ident,
-                f"Checked in code · quarter ended {day(state.checked)}",
-                name,
-                f"<p>{mark}{chips}</p><dl class='kv'>"
-                + "".join(f"<dt>{escape(k)}</dt><dd>{escape(v)}</dd>" for k, v in lines)
-                + "</dl>"
+        breaks = ("Watch when" if soft else "Breaks when", escape(limit) or "Not stated")
+        reason = str(check["reason"] or "")
+        if named or figures is None:
+            how = _TOGETHER.get(rule.op if rule else "", "")
+            told = _pairs([breaks, *([("Judged", how)] if how else [])])
+            for title, (part, latest, old) in zip(named, read, strict=True):
+                told += f"<h3>{escape(title)}</h3>" + _pairs([
+                    ("State", _verdict(part.status)),
+                    *_seen_lines(latest, old),
+                    ("Limit", escape(_limit(part.rule, check)) or "Not stated"),
+                    ("Quarters", " ".join(_cited(part.quarters)) or "—"),
+                ])  # fmt: skip
+            if figures is None:
+                told += (
+                    "<p>The stored check does not say which figure belongs to which part of the "
+                    "rule, so no reading is shown. Check the rule again to show them.</p>"
+                    + (f"<h3>Quarters</h3><p>{cited}</p>" if cited else "")
+                )
+        else:
+            (whole, latest, old), *_ = read
+            audit = next((q[3] for q in whole.quarters if len(q) > 3 and q[3]), None)
+            told = (
+                _pairs([
+                    *_seen_lines(latest, old),
+                    breaks,
+                    ("Measured on", escape(rule.kpi_name if rule else "") or "Not stated"),
+                    ("Why", escape(reason.replace("_", " ")) or "—"),
+                    *([("Note", escape(str(loaded["note"])))] if loaded.get("note") else []),
+                ])
                 + (f"<h3>Quarters</h3><p>{cited}</p>" if cited else "")
                 + (
                     f"<p><a class='k-btn k-btn-quiet k-btn-sm' href='/s/f{audit}'>Source audit</a></p>"
                     if audit
                     else ""
                 )
+            )  # fmt: skip
+        panels.append(
+            side_panel(
+                ident,
+                f"Checked in code · quarter ended {day(state.checked)}",
+                name,
+                f"<p>{mark}{chips}</p>{told}"
                 + drawer(
                     "Technical details",
                     "Stored rule",
-                    f"<p><code>{escape(key)}</code> judged from <code>{escape(str(loaded.get('source') or 'none'))}</code></p>",
+                    f"<p><code>{escape(key)}</code> judged from <code>{escape(str(loaded.get('source') or 'none'))}</code></p>"
+                    + (
+                        f"<p><code>{escape(reason)}</code></p>"
+                        if reason and (named or figures is None)
+                        else ""
+                    ),
                 ),
             )
         )
@@ -2028,6 +2176,14 @@ def _decided(store: KernelStore, company: Company) -> str:
                 ),
             )
         )
+        # a weight and an amount are not one scale: each kind sorts among its own
+        rank = (
+            f"target {float(target):.2f}"
+            if target is not None
+            else f"trade {float(dollars):.2f}"
+            if dollars is not None
+            else ""
+        )
         score = (
             "" if waits or row["clarity_score"] is None else f"{float(row['clarity_score']):.2f}"
         )
@@ -2037,9 +2193,7 @@ def _decided(store: KernelStore, company: Company) -> str:
             f"<tr data-panel='{ident}'>"
             + _cell(escape(day(when)), when, num=False)
             + f"<td><button type='button' class='row'>{escape(call)}</button></td>"
-            + _cell(
-                size or "—", float(target if target is not None else dollars or 0) if size else ""
-            )
+            + _cell(size or "—", rank)
             + f"<td class='nw'>{mark}</td>{_cell(score or '—', score)}"
             f"<td class='clip'>{escape(note) or '<span class=sub>No reason written</span>'}</td></tr>"
         )
@@ -2062,7 +2216,7 @@ def _decided(store: KernelStore, company: Company) -> str:
     heads = [
         column("Date", sort=True, first="descending"),
         column("Call", sort=True),
-        column("Size", num=True, sort=True),
+        column("Size", num=True, sort=True, tip="Target weights sort first, then trade amounts"),
         column("State", sort=True),
         column("Clarity", num=True, sort=True, tip="Score of the written reason, 0 to 1"),
         column("Reason", sort=True),

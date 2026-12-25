@@ -9,6 +9,8 @@ import html
 import importlib
 import json
 import re
+import shutil
+import subprocess
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -805,6 +807,219 @@ def test_a_rule_row_opens_its_reading_and_names_no_stored_key(base: str, db: Pat
     )
 
 
+# customers added: 5.5M, 5.1M, 4.5M
+CUSTOMERS: dict[str, float] = dict(zip(ENDS[1:], (110e6, 115.5e6, 120.6e6, 125.1e6), strict=True))
+REACH = {ENDS[2]: 60.0, ENDS[3]: 61.0, ENDS[4]: 62.0}
+
+
+def _compound(
+    store: KernelStore, root: Path, *, op: str = "and", reach_quarters: int = 1,
+    customers: dict[str, float] = CUSTOMERS,
+) -> None:  # fmt: skip
+    """ACME with a soft rule over two metrics, as NU's: customers added, and a share. Judged for
+    the last quarter and the one before it."""
+    parts = [
+        {"type": "series_below", "params": {"metric": "Total customers (millions)", "source": "kpi",
+                                            "derived": "delta", "threshold": 5.0, "periods": 1}},
+        {"type": "series_below", "params": {"metric": "Brazil penetration", "source": "kpi",
+                                            "threshold": 65.0, "periods": reach_quarters}},
+    ]  # fmt: skip
+    rule = {"name": "net_adds_and_reach", "description": "Growth at home runs out",
+            "predicate": {"type": "compound", "params": {"op": op, "predicates": parts}}}  # fmt: skip
+    path = root / "ACME.json"
+    document = json.loads(path.read_text("utf-8")) | {"break_rules_soft": [rule]}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    store.begin()
+    store.insert_rows(
+        "metrics",
+        [{"key": f"kpi:ACME:{key}", "family": "kpi", "label": label, "issuer_id": 1}
+         for key, label in (("customers", "Total customers (millions)"),
+                            ("reach", "Brazil penetration"))],
+    )  # fmt: skip
+    store.insert_rows(
+        "facts",
+        [_fact(first + i, 1, f"kpi:ACME:{key}", end, value, unit=unit, currency=None)
+         for first, key, unit, held in ((100, "customers", "count", customers),
+                                        (110, "reach", "percent", REACH))
+         for i, (end, value) in enumerate(held.items())],
+    )  # fmt: skip
+    store.commit()
+    owner = thesis.get("ACME", root)
+    for end in ENDS[3:]:
+        thesis.check(store, "ACME", end, owner)
+
+
+def _compound_row(store: KernelStore, root: Path) -> tuple[list[str], str, str]:
+    """The Latest and Quarter before cells (a part to a line), the row, and its panel."""
+    page = _content(reader.company(store, "ACME", root))
+    row = page.split("<tr id='t-net_adds_and_reach'", 1)[1].split("</tr>", 1)[0]
+    cells = re.findall(r"<td class='num' data-v='([^']*)'>(.*?)</td>", row)
+    assert [value for value, _ in cells] == ["", ""]  # two metrics have no one place in a sort
+    panel = page.split("<template id='panel-hub-rule-net-adds-and-reach'", 1)[1]
+    return [_words(shown) for _, shown in cells], row, panel.split("</template>", 1)[0]
+
+
+def test_a_compound_rule_shows_each_part_in_its_own_unit(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    _compound(store, tmp_path / "holdings")
+    cells, row, panel = _compound_row(store, tmp_path / "holdings")
+    # one quarter a part: the second stored value is the other metric, never the quarter before
+    assert cells == ["4.5M 62.00%", "5.1M 61.00%"]
+    assert "4.50%" not in row + panel and "Watch only: below 5.0M and below 65.00%" in row
+    assert "title='Total customers (millions), change from the quarter before'>4.5M<" in row
+    said, stored = panel.split("Technical details", 1)
+    adds, reach = (_words(part) for part in said.split("<h3>")[1:])
+    assert "Latest 4.5M, Sep 30, 2026 Quarter before 5.1M, Jun 30, 2026 Limit below 5.0M" in adds
+    assert "Latest 62.00%, Sep 30, 2026 Quarter before 61.00%, Jun 30, 2026" in reach
+    assert "On watch when every part is past its limit" in _words(said)
+    assert "net_adds_and_reach" not in said and "net_adds_and_reach.1" in stored
+    assert "href='/s/f112'>Sep 2026</a>" in said
+
+
+def test_a_compound_part_takes_its_own_earlier_quarter_and_keeps_its_gap(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    held = {end: value for end, value in CUSTOMERS.items() if end != ENDS[4]}
+    _compound(store, tmp_path / "holdings", op="or", reach_quarters=2, customers=held)
+    cells, row, panel = _compound_row(store, tmp_path / "holdings")
+    # customers are not in yet: a dash, and the share is not moved up into their place
+    assert cells == ["— 62.00%", "5.1M 61.00%"]
+    assert "not judged" in panel and "No value for this quarter" in panel
+    assert row.count("href='/s/f") == 2  # the share's two quarters
+
+
+def test_a_compound_check_from_before_a_thesis_change_shows_no_reading(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    path = tmp_path / "holdings" / "ACME.json"
+    _compound(store, path.parent)
+    document = json.loads(path.read_text("utf-8"))
+    document["break_rules_soft"][0]["predicate"]["params"]["predicates"].reverse()
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cells, row, panel = _compound_row(store, path.parent)
+    assert cells == ["—", "—"] and row.count("href='/s/f") == 2  # the sources stay in reach
+    assert "does not say which figure belongs to which part" in panel
+
+
+@pytest.mark.parametrize(("before", "moved"), [("2026-06-30", True), ("2026-03-31", False)])
+def test_only_the_next_quarter_is_called_the_quarter_before(
+    store: KernelStore, tmp_path: Path, before: str, moved: bool
+) -> None:
+    store.begin()
+    store.put_thesis_check(
+        {"issuer_id": 1, "checked_at": "2026-08-01", "line_key": "growth", "period_end": before,
+         "status": "broken", "unit": "percent",
+         "citations_json": json.dumps({"quarters": [[before, "Q2", 8.0, 4]]})}
+    )  # fmt: skip
+    store.commit()
+    page = _content(reader.company(store, "ACME", tmp_path / "holdings"))
+    row = page.split("<tr id='t-growth'", 1)[1].split("</tr>", 1)[0]
+    assert ("Changed since the quarter before" in page) is moved
+    assert ("8.00%" in row) is moved
+
+
+def test_the_forward_multiple_and_its_peers_are_the_stored_ones(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    root, today = tmp_path / "holdings", dt.date.today()
+
+    def shown() -> tuple[str, str, str]:
+        home = _row(_content(reader.today(store, "2026-09-30", root)), "ACME")
+        hub = _content(reader.company(store, "ACME", root))
+        strip = _words(hub[hub.index("<dl class='strip six'") : hub.index("</dl>")])
+        tile = strip.split("Forward P/E ", 1)[1].split(" Stored evidence", 1)[0]
+        peers = hub[hub.index("Valuation &amp; peers") :]
+        return _values(home)[5], tile, _words(peers.split("</table>", 1)[0])
+
+    assert shown()[:2] == ("", "— No peer median")
+    old = (today - dt.timedelta(days=risk.KERNEL_RATIO_DAYS + 5)).isoformat()
+    store.add_series([_series("valuation:ACME:forward_pe", 19.0, old, unit="x")])
+    assert shown()[:2] == ("19.0", "19.0x No peer median")  # old, yet the only one
+    published = json.dumps({"forward_pe": 23.5})
+    store.add_series([
+        _series("multiples:ACME", 23.5, today.isoformat(), kind="valuation", detail_json=published)
+    ])  # fmt: skip
+    assert shown()[:2] == ("23.5", "23.5x No peer median")  # the publisher's is newer
+    store.add_series([
+        _series("valuation:ACME:forward_pe", 21.4, today.isoformat(), unit="x"),
+        _series("valuation:ACME:peer_forward_pe_median", 27.2, today.isoformat(), unit="x"),
+        _series("valuation:ACME:fcf_yield", 0.041, today.isoformat()),
+    ])  # fmt: skip
+    home, tile, table = shown()
+    assert (home, tile) == ("21.4", "21.4x Peers 27.2x")  # the kernel's own, while it is fresh
+    assert "Forward P/E 21.4x 27.2x" in table and "Free cash flow yield 4.1% —" in table
+
+
+def test_only_a_marked_section_opens_its_drawer_for_a_link(base: str) -> None:
+    script = reader_style.shell_js()
+    assert "spot.matches('[data-unfold]') ? $(':scope > details', spot) : null" in script
+    assert "try { id = decodeURIComponent(id); } catch {}" in script  # ``#%`` stops nothing
+    assert script.count("decodeURIComponent") == 1
+    for path in PAGES:
+        page = _content(_get(base + path))
+        marked = re.findall(r"<[^>]*data-unfold[^>]*>", page)
+        assert marked == (["<section id='dcf' data-unfold>"] if path.startswith("/c/") else []), (
+            path
+        )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the shell script")
+def test_the_shell_runs_its_arrival_and_its_sort() -> None:
+    """The two parts of the shell script that need no layout, run as they ship."""
+    script = reader_style.shell_js()
+    arrive = script[script.index("const target = ()") : script.index("arrive();")]
+    compare = script[script.index("const compare = (") : script.index("heads.forEach((th, i)")]
+    stub = """
+      const $ = (q, from) => from.own;
+      const place = (marked, own, around) => ({ own, closest: () => around || null,
+        matches: (q) => q === '[data-unfold]' && marked, scrollIntoView: () => {} });
+      const drawers = { bar: { open: false }, dcf: { open: false }, around: { open: false } };
+      const places = { tools: place(false, drawers.bar), dcf: place(true, drawers.dcf),
+        inner: place(false, null, drawers.around) };
+      const document = { getElementById: (id) => places[id] || null }, location = { hash: '' };
+      const seen = [];
+    """
+    run = """
+      for (const hash of ['', '#%', '#none', '#tools', '#dcf', '#inner']) {
+        location.hash = hash;
+        arrive();
+        seen.push(Object.keys(drawers).filter((d) => drawers[d].open).join());
+      }
+      const sorted = (values, sign) => [...values].sort((a, c) => compare(a, c, sign));
+      const sizes = ['trade 900.00', '', 'target 12.00', 'target 4.50', 'trade 12500.00'];
+      const gaps = ['-5.0', '', '18.5', '-25.0'];
+      console.log(JSON.stringify([seen, sorted(sizes, 1), sorted(gaps, 1), sorted(gaps, -1)]));
+    """
+    done = subprocess.run(
+        ["node", "-e", stub + arrive + compare + run], capture_output=True, text=True, check=True
+    )
+    assert json.loads(done.stdout) == [
+        ["", "", "", "", "dcf", "dcf,around"],  # the section bar's links open nothing
+        ["target 4.50", "target 12.00", "trade 900.00", "trade 12500.00", ""],
+        ["-25.0", "-5.0", "18.5", ""],
+        ["18.5", "-5.0", "-25.0", ""],
+    ]
+
+
+def test_a_target_weight_and_a_trade_amount_do_not_sort_as_one_scale(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    store.begin()
+    store.insert_rows(
+        "decisions",
+        [{"issuer_id": 1, "decided_on": f"2026-10-0{n}", "action": "size", "status": "active",
+          "target_weight_pct": target, "size_usd": dollars, "created_at": "2026-10-01"}
+         for n, (target, dollars) in enumerate(((12.0, None), (None, 50.0), (4.5, 900.0),
+                                                (None, None)), 1)],
+    )  # fmt: skip
+    store.commit()
+    page = _content(reader.company(store, "ACME", tmp_path / "holdings"))
+    calls = page[page.index("<section id='decisions'>") : page.index("<section id='red-team'>")]
+    sizes = [_values(row)[1] for row in calls.split("<tr data-panel=")[1:]]
+    assert sorted(sizes) == ["", "target 12.00", "target 4.50", "trade 50.00"]
+
+
 def test_the_hub_sends_alerts_to_triage_and_answers_a_challenge_in_place(
     base: str, db: Path
 ) -> None:
@@ -864,7 +1079,7 @@ def test_the_tools_are_closed_drawers_and_a_problem_is_never_in_one(base: str, d
     kernel.commit()
     kernel.close()
     page = _content(_get(base + "/c/ACME"))
-    model = page[page.index("<section id='dcf'>") :].split("<details", 1)[0]
+    model = page[page.index("<section id='dcf'") :].split("<details", 1)[0]
     assert "needs your review" in model and "jumped 3x" in model
 
 

@@ -2034,11 +2034,18 @@ _SHELL_JS = r"""
     addEventListener('hashchange', named);
   });
 
-  /* A link to a folded or hidden place opens it first. */
+  /* A link to a folded or hidden place opens it first. A section's own drawer opens only when the
+     section is marked data-unfold: the section bar must leave the other drawers closed. */
+  const target = () => {
+    let id = location.hash.slice(1);
+    try { id = decodeURIComponent(id); } catch {}   /* a stray % is no escape */
+    return id && document.getElementById(id);
+  };
   const arrive = () => {
-    const spot = location.hash && document.getElementById(decodeURIComponent(location.hash.slice(1)));
+    const spot = target();
     if (!spot) return;
-    const folds = [spot.closest('details'), $(':scope > details', spot)].filter((d) => d && !d.open);
+    const own = spot.matches('[data-unfold]') ? $(':scope > details', spot) : null;
+    const folds = [spot.closest('details'), own].filter((d) => d && !d.open);
     folds.forEach((d) => { d.open = true; });
     if (folds.length || spot.matches('[data-tab-panel]')) spot.scrollIntoView({ behavior: 'instant' });
   };
