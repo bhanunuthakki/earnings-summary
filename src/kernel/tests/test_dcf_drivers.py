@@ -35,7 +35,7 @@ ENGINE = "driver:acv"
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[KernelStore]:
     kernel = KernelStore.create(tmp_path / "k.db")
-    tickers = ("ACME", "NOW")
+    tickers = ("ACME", "NOW", "VEEV")
     kernel.insert_rows(
         "issuers",
         [{"id": n, "ticker": t, "list_type": "portfolio"} for n, t in enumerate(tickers, 1)],
@@ -140,6 +140,27 @@ def test_a_run_must_fit_the_spec_of_its_company(store: KernelStore) -> None:
     row = dcf.save(store, "NOW", ENGINE, SETS["NOW"], on="2026-11-20", source={})
     want = GOLDEN["NOW"]["expected"]["value_per_share"]["base"]
     assert row["value"] == pytest.approx(want, abs=1e-6)
+
+
+def test_one_archetype_serves_companies_with_and_without_an_overlay(store: KernelStore) -> None:
+    """The switch is an input any company can set: no code changes between the two."""
+    plain = SETS["VEEV"]
+    assert not any("overlay_" in key for key in plain) and "cost_of_debt" not in plain
+    row = dcf.save(store, "VEEV", ENGINE, plain, on="2026-03-20", source={})
+    want = GOLDEN["VEEV"]["expected"]["value_per_share"]["base"]
+    assert row["value"] == pytest.approx(want, abs=1e-6)
+    terms = {"penetration": 0.2, "uplift": 0.1, "usage": 1.0, "gross_margin": 0.6}
+    sold = {**plain, "overlay": 1} | {
+        f"{case}:overlay_{key}:y{year}": value
+        for case in CASES
+        for key, value in terms.items()
+        for year in dcf_drivers.ANCHORS
+    }
+    with pytest.raises(dcf.DcfError, match="overlay switch differs"):
+        dcf.save(store, "VEEV", ENGINE, sold, on="2026-03-20", source={})
+    assert dcf_drivers.value(ENGINE, sold) > row["value"]
+    unsold = {k: 0.0 if "overlay_penetration" in k else v for k, v in sold.items()}
+    assert dcf_drivers.value(ENGINE, unsold) == pytest.approx(row["value"])
 
 
 def test_a_driver_run_is_shown_and_edited_like_any_other(store: KernelStore) -> None:
