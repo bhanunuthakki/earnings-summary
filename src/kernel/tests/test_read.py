@@ -350,6 +350,35 @@ def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: Ker
     named = "The 15-to-90-day NPL ratio was 4.9% [f:4]. The 30-day one was 4.9% [f:4]."
     assert [f.figure for f in artifacts.check(store, named)[0]] == ["30"]  # names, not figures
 
+    # Range management_claim facts carry `low` in value and `low`/`high` in JSON text_value.
+    store.ensure_metrics([{"key": "claim:fin:revenue", "family": "financial", "label": "guide"}])
+    store.insert_rows(
+        "facts",
+        [
+            _fact(
+                5,
+                value=61_000_000_000.0,
+                metric_key="claim:fin:revenue",
+                unit="USD",
+                kind="management_claim",
+                text_value=json.dumps(
+                    {
+                        "comparator": "range",
+                        "low": 61_000_000_000.0,
+                        "high": 64_000_000_000.0,
+                        "span": "quarter",
+                    }
+                ),
+            )
+        ],
+    )
+    ok_range = "The Q2 guide for Q3 revenue was between $61 billion and $64 billion [f:5]."
+    assert artifacts.check(store, ok_range)[0] == []
+    bad_range = "The Q2 guide for Q3 revenue was between $61 billion and $65 billion [f:5]."
+    assert [(f.figure, f.reason) for f in artifacts.check(store, bad_range)[0]] == [
+        ("$65 billion", "figure_not_in_cited_source")
+    ]
+
 
 def test_gate_reads_the_scale_its_source_declares(store: KernelStore) -> None:
     """Each fault here kept a true readout from being shown; each false twin stays refused."""

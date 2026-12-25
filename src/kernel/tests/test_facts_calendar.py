@@ -721,3 +721,122 @@ def test_repair_facts_does_not_collide_across_span_or_currency(tmp_path: Path) -
     assert preview["counts"] == {}
     assert preview["changes"] == []
     db.close()
+
+
+def test_repair_facts_applies_mixed_extractor_replacements_atomically(tmp_path: Path) -> None:
+    """Mixed companyfacts and release_table replacements with different dict keys apply cleanly."""
+    db = KernelStore.create(tmp_path / "repair_mixed.db")
+    db.begin()
+    iid = db.ensure_issuer("SOFI")
+    db.set_fiscal_year_end(iid, "1231")
+
+    # 1. Companyfacts snapshot (replaces stale FY revenue)
+    cf_payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2024-01-01",
+                                "end": "2024-12-31",
+                                "val": 2_600_000_000,
+                                "form": "10-K",
+                                "fy": 2024,
+                                "fp": "FY",
+                                "filed": "2025-02-20",
+                                "accn": "0001-25-000010",
+                            }
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    cf_bytes = json.dumps(cf_payload).encode()
+    cf_sha = hashlib.sha256(cf_bytes).hexdigest()
+    db.blob(cf_sha).parent.mkdir(parents=True, exist_ok=True)
+    db.blob(cf_sha).write_bytes(cf_bytes)
+    cf_doc = db.insert_one(
+        "documents",
+        {
+            "issuer_id": iid,
+            "kind": "sec_companyfacts_snapshot",
+            "period_end": "2024-12-31",
+            "fetched_at": "2025-03-01T00:00:00Z",
+            "sha256": cf_sha,
+            "bytes_status": "copied",
+        },
+    )
+
+    # 2. Release HTML table (replaces stale Q1 2025 net income; emits different row dict keys)
+    rel_html = (
+        b"<html><body><h3>Consolidated Statements of Operations</h3><p>(in millions)</p><table>"
+        b"<tr><th></th><th colspan='2'>Three Months Ended March 31,</th></tr>"
+        b"<tr><th></th><th>2025</th><th>2024</th></tr>"
+        b"<tr><td>Net income</td><td>$ 71</td><td>$ 50</td></tr>"
+        b"</table></body></html>"
+    )
+    rel_sha = hashlib.sha256(rel_html).hexdigest()
+    db.blob(rel_sha).write_bytes(rel_html)
+    rel_doc = db.insert_one(
+        "documents",
+        {
+            "issuer_id": iid,
+            "kind": "ir_press_release",
+            "period_end": "2025-03-31",
+            "filed_at": "2025-04-29T12:00:00Z",
+            "fetched_at": "2025-04-29T12:00:00Z",
+            "sha256": rel_sha,
+            "bytes_status": "copied",
+        },
+    )
+    db.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "fin:net_income", "family": "financial", "label": "net income"},
+        ]
+    )
+    db.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": "2024-12-31",
+                "period_type": "FY",
+                "dims_json": "{}",
+                "value": 100_000_000.0,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "document_id": cf_doc,
+                "extractor": extract.COMPANYFACTS_EXTRACTOR,
+                "status": "admitted",
+                "captured_at": "2025-03-01T00:00:00Z",
+            },
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:net_income",
+                "period_end": "2025-03-31",
+                "period_type": "Q1",
+                "dims_json": "{}",
+                "value": 60_000_000.0,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "document_id": rel_doc,
+                "extractor": "kernel.extract.release_table",
+                "status": "admitted",
+                "captured_at": "2025-04-29T12:00:00Z",
+            },
+        ],
+    )
+    db.commit()
+
+    applied = extract.repair_facts(db, "SOFI", apply=True)
+    assert applied["applied"] is True
+    assert applied["counts"] == {"replace": 2}
+    # Idempotent after apply
+    assert extract.repair_facts(db, "SOFI", apply=False)["counts"] == {}
+    db.close()

@@ -1217,7 +1217,12 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
                         canonical, issuer_id, {r["metric_key"] for r in replacements}
                     )
                 )
-                store.insert_rows("facts", replacements)
+                batches: dict[tuple[str, ...], list[dict[str, Any]]] = {}
+                for row in replacements:
+                    keys = tuple(sorted(row))
+                    batches.setdefault(keys, []).append({k: row[k] for k in keys})
+                for batch in batches.values():
+                    store.insert_rows("facts", batch)
             if own:
                 store.commit()
         except Exception:

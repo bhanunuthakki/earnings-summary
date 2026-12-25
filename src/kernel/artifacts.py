@@ -191,18 +191,34 @@ def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -
     value = row["value"]
     if value is None:
         return False
-    candidates = [abs(float(value))]
-    if not figure.percent_like and (scale := _SERIES_SCALE.get(str(row["unit"]))):
-        candidates.append(abs(float(value)) * scale)
-    if figure.percent_like and (abs(float(value)) <= 1.5 or row["unit"] == "ratio"):
-        candidates.append(abs(float(value)) * 100.0)  # a fraction shown as a percent
-    if figure.scale == 1.0 and not figure.percent_like:
-        # "$64.6 billion" and "$64,601 million" both match 64,601,000,000; a bare number
-        # may be the value in thousands, millions or billions, or part of the metric's name
-        # (the 15 and 90 of ``kpi:NU:npl_15_90``).
-        candidates += [abs(float(value)) / scale for scale in (1e3, 1e6, 1e9)]
-        if name == "metric_key":  # a series key's digits are its dates, never a value
-            candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
+    raw_values: list[float] = [abs(float(value))]
+    if name == "metric_key" and "text_value" in tuple(row.keys()) and row["text_value"]:
+        try:
+            loaded: object = json.loads(str(row["text_value"]))
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            meta = cast(dict[str, Any], loaded)
+            for bound in ("low", "high"):
+                bound_val = meta.get(bound)
+                if isinstance(bound_val, (int, float)) and not isinstance(bound_val, bool):
+                    raw_values.append(abs(float(bound_val)))
+    candidates: list[float] = []
+    scale = _SERIES_SCALE.get(str(row["unit"])) if not figure.percent_like else None
+    for raw in raw_values:
+        candidates.append(raw)
+        if scale:
+            candidates.append(raw * scale)
+        if figure.percent_like and (raw <= 1.5 or row["unit"] == "ratio"):
+            candidates.append(raw * 100.0)  # a fraction shown as a percent
+        if figure.scale == 1.0 and not figure.percent_like:
+            # "$64.6 billion" and "$64,601 million" both match 64,601,000,000; a bare number
+            # may be the value in thousands, millions or billions, or part of the metric's name
+            # (the 15 and 90 of ``kpi:NU:npl_15_90``).
+            candidates += [raw / factor for factor in (1e3, 1e6, 1e9)]
+    if figure.scale == 1.0 and not figure.percent_like and name == "metric_key":
+        # a series key's digits are its dates, never a value
+        candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
     return any(_matches(figure, candidate) for candidate in candidates)
 
 
