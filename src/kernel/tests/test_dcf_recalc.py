@@ -73,16 +73,6 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
         {k: v for k, v in synthetic.FINTECH.items() if k not in ("risk_free_rate", "beta")},
         {"ke": 0.1},
     ),
-    (  # a driver model: three parallel cases, a part-reported year, an overlay product and debt
-        "driver:acv",
-        synthetic.ACV,
-        {"base:expansion:y5": 0.16, "bull:exit_multiple": 40.0, "beta": 1.0, "ytd:capex_m": 60.0},
-    ),
-    (  # the same archetype with no overlay and no debt, on Gordon growth, then on its multiple
-        "driver:acv",
-        synthetic.ACV_CORE,
-        {"company_class": "growth", "base:lost_customers:y10": 0.03, "price": 35.0},
-    ),
 ]
 
 

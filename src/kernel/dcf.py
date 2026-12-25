@@ -47,6 +47,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from kernel import dcf_drivers, dcf_montecarlo, dcf_onon, issuers, market
 from kernel.dcf_cells import (
+    Tape,
     X,
     both,
     either,
@@ -2918,16 +2919,23 @@ def _scenario_controls(engine: str) -> Inputs:
     return out
 
 
-def export_sheet(row: sqlite3.Row, path: Path) -> Path:
+def export_sheet(row: sqlite3.Row, path: Path, store: KernelStore | None = None) -> Path:
     """A live workbook: yellow input cells drive the model, the bull and bear cases, the
     reverse-DCF solves, the sensitivity grid and every output, written as formulas by the
-    engine itself (``dcf_cells``). Outputs column C holds the kernel's values at export; the
-    seeded Monte Carlo stays values there. ``import_sheet`` reads the Inputs back as a run."""
+    engine itself (``dcf_cells``). A driver model has the five tabs of ``dcf_workbook``, which
+    read their history, consensus and peers from ``store``. For another engine, Outputs column C
+    holds the kernel's values at export; the seeded Monte Carlo stays values there.
+    ``import_sheet`` reads the Inputs back as a run."""
     from openpyxl import Workbook
     from openpyxl.styles import PatternFill
 
+    from kernel import dcf_workbook
+
     detail = json.loads(row["detail_json"])
     engine, book = str(detail["engine"]), Workbook()
+    if dcf_workbook.layout_supported(engine):
+        dcf_workbook.write(row, path, store)
+        return path
     sheet = book.active
     assert sheet is not None
     sheet.title = "Inputs"
@@ -2953,7 +2961,7 @@ def export_sheet(row: sqlite3.Row, path: Path) -> Path:
         for key, value in stored.items():
             outputs.append([key, value, value])
     else:
-        with recording(book):
+        with recording(Tape(book)):
             live = run(engine, refs)
             for key, value in flatten(live).items():
                 outputs.append([key, _cell(value), stored.get(key)])
@@ -2980,6 +2988,8 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
     from openpyxl import load_workbook
 
     book = load_workbook(path, data_only=True)
+    if "Inputs" not in book.sheetnames:
+        raise DcfError("this workbook has no Inputs tab, so its edits cannot be read back")
     sheet = book["Inputs"]
     header = str(sheet.cell(1, 3).value or "")
     engine = next((e for e in ENGINES if f" {e} DCF" in header), None)

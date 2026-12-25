@@ -20,6 +20,13 @@
       "authority_domains": [
         "host_operations"
       ]
+    },
+    "dcf_valuation.md": {
+      "class": "canonical",
+      "summary": "DCF method, presentation, readiness and promotion policy.",
+      "authority_domains": [
+        "dcf_valuation"
+      ]
     }
   }
 }

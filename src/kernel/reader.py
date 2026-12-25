@@ -2426,7 +2426,7 @@ def workbook(store: KernelStore, ticker: str) -> tuple[str, bytes]:
         raise NotFoundError(f"no DCF for {ticker}")
     name = f"{ticker}_dcf_s{row['id']}_{row['observed_on']}.xlsx"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        return name, dcf.export_sheet(row, Path(tmp) / name).read_bytes()
+        return name, dcf.export_sheet(row, Path(tmp) / name, store).read_bytes()
 
 
 def import_workbook(store: KernelStore, ticker: str, filename: str, data: bytes) -> object:

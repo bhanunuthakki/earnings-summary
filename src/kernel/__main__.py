@@ -13,7 +13,9 @@ import argparse
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
+import tempfile
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -30,6 +32,8 @@ from kernel import (
     commitments,
     dcf,
     dcf_assume,
+    dcf_check,
+    dcf_reading,
     dcf_sheets,
     decisions,
     deck_notes,
@@ -220,7 +224,7 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="re-issue the latest readout and brief with the line (gated)",
     )
-    model = commands.add_parser("dcf", help="dated DCF runs: show, new, edit, refresh, sheets")
+    model = commands.add_parser("dcf", help="dated DCF runs: show, new, edit, check, sheets")
     model.add_argument(
         "verb",
         choices=[
@@ -230,6 +234,7 @@ def _command(argv: list[str] | None) -> int:
             "refresh",
             "rebuild",
             "export",
+            "check",
             "import",
             "push",
             "pull",
@@ -268,7 +273,10 @@ def _command(argv: list[str] | None) -> int:
         "signoff: record it; set-basis: save the new run",
     )
     model.add_argument(
-        "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
+        "--path",
+        type=Path,
+        help="export/import: the workbook; check: a saved workbook of the latest run (default a "
+        "new export); assume: the proposal file",
     )
     model.add_argument("--as-of", default=None, help="the run date, YYYY-MM-DD (default today)")
     book = commands.add_parser("portfolio", help="book weights and posture (never market values)")
@@ -1091,6 +1099,20 @@ def _day(text: str | None) -> dt.date:
     return dt.date.fromisoformat(text) if text else dt.date.today()
 
 
+def _dcf_check(store: KernelStore, row: sqlite3.Row, path: Path | None) -> int:
+    """The findings on a saved workbook, or on a new export of the latest run; 1 on a block."""
+    ticker = str(row["ticker"])
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        if path is None:
+            path = dcf.export_sheet(row, Path(tmp) / f"{ticker}.xlsx", store)
+        read = dcf_reading.Reading(path)
+        report = dcf_check.check(store, dcf_reading.run_of(store, ticker, read), path)
+    for finding in report.findings:
+        print(finding)
+    print(f"{ticker}: {len(report.blocks)} blocks, {len(report.flags)} flags")
+    return 0 if report.ok else 1
+
+
 def _valuation_command(args: argparse.Namespace) -> int:
     """``market``, ``value``, ``dcf`` and ``portfolio``. Prints weights and ratios only."""
     store = KernelStore.open(args.db)
@@ -1265,8 +1287,10 @@ def _valuation_command(args: argparse.Namespace) -> int:
                 return 1
             row = found
             if args.verb == "export":
-                print(dcf.export_sheet(row, args.path))
+                print(dcf.export_sheet(row, args.path, store))
                 return 0
+            if args.verb == "check":
+                return _dcf_check(store, row, args.path)
         print(json.dumps(dcf.as_dict(row), indent=2, default=str))
         return 0
     except dcf.DcfError as error:

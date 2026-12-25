@@ -241,7 +241,7 @@ def push(
             "pull first, or push with overwrite to replace those edits"
         )
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        path = dcf.export_sheet(row, Path(tmp) / f"{ticker}.xlsx")
+        path = dcf.export_sheet(row, Path(tmp) / f"{ticker}.xlsx", store)
         body = media(path)
         files = client.files()
         if known:
