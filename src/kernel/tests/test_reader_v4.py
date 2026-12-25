@@ -987,6 +987,74 @@ def test_a_plural_and_its_singular_find_each_other(
     assert "No whole-word match" not in metrics and _listed(page) == {"PYPL", "NOW"}
 
 
+@pytest.mark.parametrize(
+    ("terms", "one", "more"),
+    [
+        (("tax", "taxes", "Tax"), "Income tax expense", "Income taxes paid"),
+        (("fee", "fees", "Fees"), "Take rate per fee", "Service fees"),
+    ],
+)
+def test_a_three_letter_word_and_its_plural_find_each_other(
+    store: KernelStore, tmp_path: Path, terms: tuple[str, ...], one: str, more: str
+) -> None:
+    _on_file(store, "PYPL", {"kpi:PYPL:one": (one, 2)})
+    _on_file(store, "NOW", {"kpi:NOW:more": (more, 2)})
+    for term in terms:
+        page = reader_v4.explorer(store, tmp_path / "holdings", term)
+        assert set(_hits(page)) == {("Company KPI", one), ("Company KPI", more)}, term
+        assert _listed(page) == {"PYPL", "NOW"}, term
+        assert "No whole-word match" not in _section(page, "Matching company metrics")
+
+
+@pytest.mark.parametrize("term", ["deposit", "deposits", "Depósit"])
+def test_a_passage_with_the_plural_is_found_beside_the_singular(
+    store: KernelStore, tmp_path: Path, term: str
+) -> None:
+    """In the newest documents, which are read, and in an older one, which only the index finds."""
+    _on_file(store, "BANK", {"kpi:BANK:deposits": ("Deposits", 2)})
+    _on_file(store, "PEER", {"fin:revenue": ("Revenue", 2)})
+    bank, peer = store.issuer_id("BANK"), store.issuer_id("PEER")
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [{"id": 90 + n, "issuer_id": issuer, "kind": "ir_transcript", "period_end": end}
+         for n, (issuer, end) in enumerate(
+             ((bank, "2026-12-31"), (peer, "2020-12-31"), *[(peer, "2026-12-31")] * 3))],
+    )  # fmt: skip
+    texts = ((90, "One deposit product."), (90, "Our deposits <all> grew."),
+             (91, "Brokered deposits fell."), (91, "The depositary bank."))  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [{"id": 900 + n, "document_id": document, "kind": "turn", "locator_json": "{}", "text": text}
+         for n, (document, text) in enumerate(texts)],
+    )  # fmt: skip
+    store.index_passages(90)
+    store.index_passages(91)
+    store.commit()
+    page = reader_v4.explorer(store, tmp_path / "holdings", term)
+    passages = _section(page, "Matching filing")
+    assert re.findall(r"class='sub' href='/s/(p\d+)'", passages) == ["p900", "p901", "p902"]
+    assert "One <mark>deposit</mark> product." in passages
+    assert "Our <mark>deposits</mark> &lt;all&gt; grew." in passages
+    assert "Brokered <mark>deposits</mark> fell." in passages
+    assert "No whole-word match" not in passages and "as typed" not in passages
+    assert "<mark>Deposits</mark>" in _section(page, "Matching company metrics")
+    assert _listed(page) == {"BANK", "PEER"}
+
+
+@pytest.mark.parametrize("term", ['deposit" OR "x', "deposit*", "text:deposit", "NEAR(deposit"])
+def test_search_text_is_never_read_as_index_syntax(
+    store: KernelStore, tmp_path: Path, term: str
+) -> None:
+    assert "Matching filing" in reader_v4.explorer(store, tmp_path / "holdings", term)
+
+
+def test_a_phrase_says_that_older_documents_match_it_as_typed(base: str) -> None:
+    passages = _section(_content(_get(base + "/explorer?q=gross+margins")), "Matching filing")
+    assert "<mark>gross margin</mark>" in passages  # the newest documents are read in each form
+    assert "Older documents match a phrase as typed" in passages
+
+
 def test_a_note_and_a_phrase_match_in_the_plural(store: KernelStore, tmp_path: Path) -> None:
     store.begin()
     store.add_to_list(
@@ -1021,25 +1089,34 @@ def test_the_words_as_typed_come_before_a_plural(store: KernelStore, tmp_path: P
         ("branch", "branches"),
         ("subsidiary", "subsidiaries"),
         ("survey", "surveys"),
+        ("tax", "taxes"),
+        ("fee", "fees"),
+        ("DAU", "DAUs"),
+        ("KPI", "KPIs"),
+        ("ARR", "ARRs"),
     ],
 )
 def test_a_word_is_read_in_its_plural_and_singular(one: str, more: str) -> None:
     for typed, text in ((one, more), (more, one), (one, one), (more, more)):
         found = reader_v4._pattern(  # pyright: ignore[reportPrivateUsage]
-            typed, whole_word=True, forms=True
+            typed, whole_word=True
         )
         assert found.fullmatch(text), (typed, text)
-        assert not found.search(f"{text}x") and not found.search(f"x{text}")
+        assert not found.search(f"{text}x") and not found.search(f"X{text}")
 
 
 @pytest.mark.parametrize(
     ("typed", "text"),
     [
         ("AI", "AIs"),
-        ("ARR", "ARRs"),
         ("NU", "nus"),
+        ("gas", "GA expense"),
+        ("EPS", "EP"),
+        ("RPO", "Corporate purpose"),
         ("ROAS", "ROA"),
+        ("ROA", "ROAS"),
         ("news", "New products"),
+        ("new", "News revenue"),
         ("earnings", "Interest-earning assets"),
         ("sales", "Securities available for sale"),
         ("business", "busines"),
@@ -1047,7 +1124,7 @@ def test_a_word_is_read_in_its_plural_and_singular(one: str, more: str) -> None:
 )
 def test_an_acronym_or_another_word_is_no_plural(typed: str, text: str) -> None:
     found = reader_v4._pattern(  # pyright: ignore[reportPrivateUsage]
-        typed, whole_word=True, forms=True
+        typed, whole_word=True
     )
     assert not found.search(text)
 

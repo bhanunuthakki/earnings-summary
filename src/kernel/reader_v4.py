@@ -632,16 +632,19 @@ def _accented() -> dict[str, str]:
     return dict(out)
 
 
-# No plural, or one whose singular is another thing: ``ROA``, "interest-earning", "for sale".
-_NOT_PLURAL = {"news", "roas", "earnings", "sales"}
+# An ``s`` makes or leaves another thing: ``ROA``, "new", "interest-earning", "for sale".
+_ALONE = {"news", "new", "roas", "roa", "earnings", "sales"}
 
 
 def _forms(word: str) -> list[str]:
-    """``word`` with its simple plural or singular: ``customer`` and ``customers``. A word of
-    under four letters stands alone, for it is often an acronym (``AI``, ``ARR``)."""
-    if len(word) < 4 or word in _NOT_PLURAL:
+    """``word`` with its simple plural or singular: ``customer`` and ``customers``, ``tax`` and
+    ``taxes``. A word of two letters stands alone (``AI``), and one of three keeps its ``s``
+    (``gas``, ``EPS``)."""
+    if len(word) < 3 or word in _ALONE:
         return [word]
     if word.endswith("s") and not word.endswith("ss"):
+        if len(word) < 4:
+            return [word]
         out = [word, word[:-1]]
         if word.endswith("ies"):
             out.append(word[:-3] + "y")
@@ -654,12 +657,12 @@ def _forms(word: str) -> list[str]:
 
 
 @functools.lru_cache(maxsize=64)
-def _pattern(term: str, *, whole_word: bool = False, forms: bool = False) -> re.Pattern[str]:
+def _pattern(term: str, *, whole_word: bool = False) -> re.Pattern[str]:
     """``term`` in a text whatever its accents and whatever stands between its words (``Itau``
     finds ``Itaú``, ``15-90`` finds ``15–90``). With ``whole_word``, no letter, digit or accent
     may touch it on either side, which is where the word index parts words; but a capital after a
-    small letter starts a word too (``RPO`` in ``cRPO``). With ``forms``, each word also stands
-    for its plural or singular."""
+    small letter starts a word too (``RPO`` in ``cRPO``). Each whole word also stands for its
+    plural or singular (``_forms``)."""
 
     def spelt(word: str) -> str:
         return "".join(
@@ -670,7 +673,7 @@ def _pattern(term: str, *, whole_word: bool = False, forms: bool = False) -> re.
         return f"(?:{'|'.join(map(spelt, _forms(word)))})"
 
     words = re.findall(r"\w+", _bare(term)) or [term]
-    found = "(" + r"[\W_]+".join(map(either if forms else spelt, words)) + ")"
+    found = "(" + r"[\W_]+".join(map(either if whole_word else spelt, words)) + ")"
     if whole_word:
         inside = rf"[^\W_]|{_MARKS.pattern}"
         found = f"(?:(?<!{inside})|(?-i:(?<=[a-z])(?=[A-Z]))){found}(?!{inside})"
@@ -713,8 +716,9 @@ def _passages(
     Each company's newest documents are read first, and the read stops when the page is full: a
     common word (``revenue``) is in the first few, while the word index would join every passage
     that holds it, once a company. The index then answers a rarer word or phrase from the older
-    documents. Part of a word counts only when both find nothing: ``RPO`` is in ``corporate``,
-    and such a hit must not take the place of a real one."""
+    documents: a word in its plural and singular too, a phrase only as typed. Part of a word
+    counts only when both find nothing: ``RPO`` is in ``corporate``, and such a hit must not take
+    the place of a real one."""
     recent = [
         (facts.iso_date(doc["period_end"]) or "", doc, company)
         for company in companies
@@ -741,7 +745,9 @@ def _passages(
     found = scan(whole)
     words = re.findall(r"\w+", unicodedata.normalize("NFC", term))
     if words and sum(map(len, found.values())) < PASSAGE_HITS:
-        match = f'"{" ".join(words)}"'  # one quoted phrase: separate words would match apart
+        # One quoted phrase, for separate words would match apart; or each form of a lone word.
+        either = [*words, *_forms(_bare(words[0]))] if len(words) == 1 else [" ".join(words)]
+        match = " OR ".join(f'"{form}"' for form in dict.fromkeys(either))
         for company in companies:
             rows = store.search_issuer_passages(match, company.issuer_id, "0000", "9999", limit=6)
             held = found[company.issuer_id]
@@ -843,7 +849,7 @@ def _holders(
     """By issuer: the metrics whose plain name holds every word of ``term``, and whether the
     owner's note does. A whole word may stand in its plural or singular. The stored key is not
     read: ``fin`` is in the key of every financial."""
-    words = [_pattern(word, whole_word=whole_word, forms=whole_word) for word in term.split()]
+    words = [_pattern(word, whole_word=whole_word) for word in term.split()]
     typed = set(re.findall(r"\w+", _bare(term)))
 
     def holds(text: str) -> bool:
@@ -890,7 +896,7 @@ def _metric_hits(
     elif not (matched := _holders(companies, held, term, whole_word=True)):
         matched = _holders(companies, held, term, whole_word=False)
         part = bool(matched)
-    mark = _pattern(term, whole_word=not part, forms=not part)
+    mark = _pattern(term, whole_word=not part)
     rows: list[str] = []
     total = 0
     for company in companies:
@@ -1033,6 +1039,7 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
             f"No whole-word match. Read the newest {SCAN_DOCUMENTS} documents of each company."
             if recent
             else f"Newest first, up to {PASSAGE_HITS} excerpts"
+            + (". Older documents match a phrase as typed" if re.search(r"\w\W+\w", term) else "")
         )
         count = ("No whole-word match. " if part else "") + f"{len(rows)} of {total:,}"
         out += (
