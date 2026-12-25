@@ -7,12 +7,29 @@ import datetime as dt
 import json
 import re
 import sqlite3
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from importlib import resources
 from pathlib import Path
 from typing import Any, cast
 
-from kernel.issuers import kernel_ticker
+from kernel.issuers import (
+    OCC_RE,
+    is_option_symbol,
+    issuer_ticker,
+    kernel_ticker,
+    ticker_aliases,
+)
+
+FISCAL_WEEK_DAYS = 10  # a 52/53-week quarter ends up to a week from the calendar month end
+# Documents dated by an event, not by the quarter they report: only their exact date counts.
+_EVENT_KINDS = ("sec_insider_filing", "sec_proxy_statement", "sec_companyfacts_snapshot")
+_COVER_SHARES = "fin:common_shares_outstanding"  # dated by the filing's cover, not by a quarter
+MAX_REFUSAL_RETRIES = 3  # drafts the gate may refuse over one input before the job stops
+REFUSAL_COOLDOWN = dt.timedelta(hours=24)  # between two of those drafts
+
+
+def _today() -> str:
+    return dt.datetime.now(dt.UTC).date().isoformat()
 
 
 def _schema_sql() -> str:
@@ -81,6 +98,10 @@ MIGRATIONS: dict[int, str] = {
     # v7: typed append-only `decisions` table; migrate and merge real historical decisions and
     # open target-weight intents out of `journal`, purging noise rows.
     7: "\n".join(_schema_statements("decisions")),
+    # v8: one artifact per evidence hash and one verdict per thesis slot, stored with its rule's
+    # threshold. ``_migrate_v8`` does all of it: the repeated rows must go before the unique
+    # indexes can be built.
+    8: "",
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 # A filing split again by a newer section parser keeps its earlier ``filing_section``
@@ -142,6 +163,8 @@ def migrate(path: Path) -> list[int]:
                 conn.execute(statement)
             if number == 7:
                 _migrate_v7(conn)
+            if number == 8:
+                _migrate_v8(conn)
             conn.execute(f"PRAGMA user_version = {number}")
         conn.commit()
     except BaseException:
@@ -167,6 +190,8 @@ class KernelStore:
         self.conn = conn
         self.path = path
         self._columns: dict[str, tuple[str, ...]] = {}
+        self._ends: dict[int, tuple[tuple[str, int], ...]] = {}  # see ``fiscal_ends``
+        self._ends_at: tuple[int, int, str] | None = None
 
     @property
     def blobs(self) -> Path:
@@ -310,11 +335,12 @@ class KernelStore:
             yield
         finally:
             if self.conn.in_transaction:  # a failure inside an explicit begin
-                self.conn.rollback()
+                self.rollback()
             self.conn.isolation_level = previous
 
     def rollback(self) -> None:
         self.conn.rollback()
+        self._ends_at = None  # ``total_changes`` does not go back
 
     def check(self) -> list[str]:
         """Return integrity and foreign-key problems; an empty list means clean."""
@@ -444,17 +470,35 @@ class KernelStore:
             (match, issuer_id, first, last, limit),
         ).fetchall()
 
-    def quarter_ends(self, issuer_id: int) -> list[tuple[str, int]]:
-        """(period end, admitted fact count) of an issuer's single-quarter facts, newest first."""
+    def quarter_ends(self, issuer_id: int, as_of: str | None = None) -> list[tuple[str, int]]:
+        """(period end, admitted fact count) of an issuer's single-quarter facts, newest first.
+        A date after ``as_of`` (today, UTC) is guidance, not a quarter that ended. A fact the
+        owner rejected (as ``facts.owner_decisions`` reads it) and the share count on a filing's
+        cover, dated near the filing, make no quarter end."""
         return [
             (str(row[0]), int(row[1]))
             for row in self.conn.execute(
                 "SELECT substr(period_end, 1, 10) AS day, COUNT(*) FROM facts "
                 "WHERE issuer_id = ? AND +status = 'admitted' AND period_type LIKE 'Q%' "
-                "AND period_end IS NOT NULL GROUP BY day ORDER BY day DESC",
-                (issuer_id,),
+                "AND metric_key != ? AND substr(period_end, 1, 10) <= ? AND id NOT IN "
+                "(SELECT COALESCE(json_extract(CASE WHEN json_valid(payload_json) "
+                "THEN payload_json END, '$.fact_id'), 0) FROM fact_decisions "
+                "WHERE issuer_id = ? AND action = 'reject' AND retired_at IS NULL) "
+                "GROUP BY day ORDER BY day DESC",
+                (issuer_id, _COVER_SHARES, as_of or _today(), issuer_id),
             )
         ]
+
+    def fiscal_ends(self, issuer_id: int) -> tuple[tuple[str, int], ...]:
+        """``quarter_ends``, kept until this or another connection changes the file or the day
+        turns: every fact read asks for it."""
+        others = int(self.conn.execute("PRAGMA data_version").fetchone()[0])
+        if self._ends_at != (now := (self.conn.total_changes, others, _today())):
+            self._ends_at = now
+            self._ends.clear()
+        if issuer_id not in self._ends:
+            self._ends[issuer_id] = tuple(self.quarter_ends(issuer_id))
+        return self._ends[issuer_id]
 
     def passages(
         self, *, ids: Sequence[int] = (), document_id: int | None = None
@@ -506,8 +550,9 @@ class KernelStore:
     # ---------------------------------------------------------- acquire writes
 
     def ensure_issuer(self, ticker: str, *, list_type: str | None = None) -> int:
-        """The issuer's id, created when new; a share-class alias lands on the kernel's ticker."""
-        ticker = kernel_ticker(ticker)
+        """The issuer's id, created when new; a share-class alias lands on the kernel's ticker.
+        An option contract is never an issuer: ``ValueError``."""
+        ticker = issuer_ticker(ticker)
         self.conn.execute("INSERT OR IGNORE INTO issuers (ticker) VALUES (?)", (ticker,))
         if list_type is not None:
             self.conn.execute(
@@ -516,6 +561,22 @@ class KernelStore:
         issuer_id = self.issuer_id(ticker)
         assert issuer_id is not None
         return issuer_id
+
+    def set_issuer_name(self, issuer_id: int, name: str, *, overwrite: bool = False) -> bool:
+        """The issuer's name when none is held, or in place of it with ``overwrite`` (SEC's own
+        index). A blank name is ignored. True when written."""
+        name = name.strip()
+        row = self.conn.execute("SELECT name FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
+        held = str(row["name"] or "").strip() if row else ""
+        if row is None or not name or name == held or (held and not overwrite):
+            return False
+        own = not self.in_transaction
+        if own:
+            self.begin()
+        self.conn.execute("UPDATE issuers SET name = ? WHERE id = ?", (name, issuer_id))
+        if own:
+            self.commit()
+        return True
 
     def document_by_sha(self, issuer_id: int, sha256: str) -> sqlite3.Row | None:
         return self.conn.execute(
@@ -547,16 +608,29 @@ class KernelStore:
         ]
 
     def period_documents(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
+        """The documents of the fiscal quarter that ends at ``period_end``. A 52/53-week filer's
+        release (dated 10-31) and filing (dated 11-01) are one quarter's documents."""
+        day, week = dt.date.fromisoformat(period_end[:10]), dt.timedelta(days=FISCAL_WEEK_DAYS)
+        marks = ", ".join("?" for _ in _EVENT_KINDS)
         return self.conn.execute(
-            "SELECT * FROM documents WHERE issuer_id = ? AND substr(period_end, 1, 10) = ? "
+            "SELECT * FROM documents WHERE issuer_id = ? AND (substr(period_end, 1, 10) = ? "
+            f"OR (kind NOT IN ({marks}) AND substr(period_end, 1, 10) BETWEEN ? AND ?)) "  # nosec B608
             "ORDER BY id",
-            (issuer_id, period_end),
+            (
+                issuer_id,
+                day.isoformat(),
+                *_EVENT_KINDS,
+                (day - week).isoformat(),
+                (day + week).isoformat(),
+            ),
         ).fetchall()
 
     def artifacts_for(self, issuer_id: int, kind: str) -> list[sqlite3.Row]:
+        """An issuer's artifacts of one kind: the newest quarter first, and in a quarter the
+        newest version first, so a late backfill of an old quarter never leads."""
         return self.conn.execute(
             "SELECT id, period_end, created_at, input_sha256, supersedes_id FROM artifacts "
-            "WHERE issuer_id = ? AND kind = ? ORDER BY id",
+            "WHERE issuer_id = ? AND kind = ? ORDER BY period_end DESC, id DESC",
             (issuer_id, kind),
         ).fetchall()
 
@@ -576,15 +650,29 @@ class KernelStore:
             (status, ended_at, detail_json, run_id),
         )
 
-    def refused(self, job: str, input_sha256: str, gate: str) -> bool:
-        """True when this gate version already refused ``job`` over exactly this input."""
-        found = self.conn.execute(
-            "SELECT 1 FROM runs WHERE job = ? AND status = 'refused' "
+    def refusal_attempts(self, job: str, input_sha256: str, gate: str) -> tuple[int, str | None]:
+        """How many drafts of ``job`` this gate refused over exactly this input, and when it
+        refused the last one. ``gate`` names the gate, the prompt and the model, so a change of
+        any of them starts again."""
+        row = self.conn.execute(
+            "SELECT COUNT(*), MAX(started_at) FROM runs WHERE job = ? AND status = 'refused' "
             "AND json_extract(detail_json, '$.input_sha256') = ? "
-            "AND json_extract(detail_json, '$.gate') = ? LIMIT 1",
+            "AND json_extract(detail_json, '$.gate') = ?",
             (job, input_sha256, gate),
         ).fetchone()
-        return found is not None
+        return int(row[0]), None if row[1] is None else str(row[1])
+
+    def refused(
+        self, job: str, input_sha256: str, gate: str, *, now: dt.datetime | None = None
+    ) -> bool:
+        """True while ``job`` must not be drafted again over this input: the last refusal is
+        less than ``REFUSAL_COOLDOWN`` old, or ``MAX_REFUSAL_RETRIES`` drafts were refused."""
+        count, last = self.refusal_attempts(job, input_sha256, gate)
+        if last is None or count >= MAX_REFUSAL_RETRIES:
+            return last is not None
+        at = dt.datetime.fromisoformat(last)
+        at = at if at.tzinfo else at.replace(tzinfo=dt.UTC)
+        return (now or dt.datetime.now(dt.UTC)) - at < REFUSAL_COOLDOWN
 
     def refusals(self, job: str, kind: str) -> list[sqlite3.Row]:
         """The latest refused ``job`` draft per issuer and period with no ``kind`` artifact saved
@@ -722,6 +810,42 @@ class KernelStore:
     def set_fiscal_year_end(self, issuer_id: int, mmdd: str) -> None:
         self.conn.execute("UPDATE issuers SET fiscal_year_end = ? WHERE id = ?", (mmdd, issuer_id))
 
+    def set_issuer_accounting(
+        self,
+        issuer_id: int,
+        *,
+        accounting_standard: str | None = None,
+        filing_regime: str | None = None,
+    ) -> None:
+        """Store inferred ``accounting_standard`` (US-GAAP/IFRS) and/or ``filing_regime``."""
+        if accounting_standard is not None:
+            self.conn.execute(
+                "UPDATE issuers SET accounting_standard = ? WHERE id = ?",
+                (accounting_standard, issuer_id),
+            )
+        if filing_regime is not None:
+            self.conn.execute(
+                "UPDATE issuers SET filing_regime = ? WHERE id = ?",
+                (filing_regime, issuer_id),
+            )
+
+    def supersede_fact(self, fact_id: int, reason_code: str) -> None:
+        """Mark an existing fact superseded (allowed by ``facts_values_immutable``)."""
+        self.conn.execute(
+            "UPDATE facts SET status = 'superseded', reason_code = ? WHERE id = ?",
+            (reason_code, fact_id),
+        )
+
+    def metric_dims(self, issuer_id: int, metric_key: str) -> list[str]:
+        """All ``dims_json`` strings stored for ``(issuer_id, metric_key)`` across statuses."""
+        return [
+            str(row[0] or "{}")
+            for row in self.conn.execute(
+                "SELECT dims_json FROM facts WHERE issuer_id = ? AND metric_key = ?",
+                (issuer_id, metric_key),
+            ).fetchall()
+        ]
+
     def blob_hashes(self) -> list[str]:
         """Every sha256 a document says the kernel holds bytes for."""
         return [
@@ -767,11 +891,38 @@ class KernelStore:
         ).fetchone()
 
     def last_thesis_check(self, issuer_id: int) -> str | None:
-        """When the thesis was last judged: the newest stored verdict's time."""
+        """When the thesis was last judged: the newest stored verdict's time. A rule the data
+        cannot judge is not a judgement."""
         row = self.conn.execute(
-            "SELECT MAX(checked_at) AS at FROM thesis_checks WHERE issuer_id = ?", (issuer_id,)
+            "SELECT MAX(checked_at) AS at FROM thesis_checks WHERE issuer_id = ? "
+            "AND status != 'cannot_judge'",
+            (issuer_id,),
         ).fetchone()
         return str(row["at"]) if row and row["at"] else None
+
+    def put_thesis_check(self, row: Mapping[str, Any]) -> None:
+        """Store one verdict in its (issuer, quarter, rule) slot, in place of the one there."""
+        keys = tuple(row)
+        slot = ("issuer_id", "period_end", "line_key")
+        changes = ", ".join(f"{key} = excluded.{key}" for key in keys if key not in slot)
+        self.conn.execute(
+            f"INSERT INTO thesis_checks ({', '.join(keys)}) "  # nosec B608
+            f"VALUES ({', '.join('?' for _ in keys)}) "
+            f"ON CONFLICT ({', '.join(slot)}) DO UPDATE SET {changes}",
+            tuple(row[key] for key in keys),
+        )
+
+    def prune_thesis_checks(
+        self, issuer_id: int, period_end: str, thesis_sha256: str, keep: Collection[str]
+    ) -> int:
+        """Delete the quarter's verdicts judged under another thesis version for a rule not in
+        ``keep``: the owner retired that rule. Returns how many went."""
+        marks = ", ".join("?" for _ in keep)
+        return self.conn.execute(
+            "DELETE FROM thesis_checks WHERE issuer_id = ? AND period_end = ? "
+            f"AND thesis_sha256 IS NOT ? AND line_key NOT IN ({marks})",  # nosec B608
+            (issuer_id, period_end, thesis_sha256, *keep),
+        ).rowcount
 
     def thesis_checks(self, issuer_id: int, period_end: str) -> list[sqlite3.Row]:
         """The latest verdict per rule for one quarter. A case line counts only when a rule
@@ -950,7 +1101,7 @@ class KernelStore:
         cursor = self.conn.execute(
             "DELETE FROM owner_lists WHERE list = ? AND issuer_id = "
             "(SELECT id FROM issuers WHERE ticker = ?)",
-            (name, ticker.upper()),
+            (name, kernel_ticker(ticker)),
         )
         return cursor.rowcount == 1
 
@@ -991,7 +1142,10 @@ class KernelStore:
     def thesis_periods(self, issuer_id: int) -> list[str]:
         """Quarters with a judged verdict, newest first. A quarter where every rule is
         ``cannot_judge`` (not reported yet, or no figure stored) is absent evidence: it must
-        not replace the last judged quarter in the reader."""
+        not replace the last judged quarter in the reader. Judged dates that name one fiscal
+        quarter end are listed once: the date most facts use, else the one with most verdicts."""
+        from kernel import facts  # builds on store
+
         ends = [
             str(row[0])
             for row in self.conn.execute(
@@ -1000,19 +1154,24 @@ class KernelStore:
                 (issuer_id,),
             )
         ]
-        return [
-            end
+        counts = {
+            end: sum(row["status"] != "cannot_judge" for row in self.thesis_checks(issuer_id, end))
             for end in ends
-            if any(row["status"] != "cannot_judge" for row in self.thesis_checks(issuer_id, end))
+        }
+        stored = self.fiscal_ends(issuer_id)
+        return [
+            max(near, key=lambda end: (facts.canonical_end(stored, end) == end, counts[end], end))
+            for near in reversed(facts.quarters(end for end in ends if counts[end]))
         ]
 
-    def alert_exists(self, issuer_id: int, kind: str, key: str) -> bool:
-        """An alert of this kind whose body starts with ``key`` (its stable first sentence)."""
+    def alert_exists(self, issuer_id: int, kind: str, key: str, *, open_only: bool = False) -> bool:
+        """An alert of this kind whose body starts with ``key`` (its stable first sentence),
+        dismissed or not; with ``open_only``, one still open."""
         return (
             self.conn.execute(
                 "SELECT 1 FROM alerts WHERE issuer_id = ? AND kind = ? AND substr(body, 1, ?) = ? "
-                "LIMIT 1",
-                (issuer_id, kind, len(key), key),
+                "AND (? = 0 OR resolved_at IS NULL) LIMIT 1",
+                (issuer_id, kind, len(key), key, int(open_only)),
             ).fetchone()
             is not None
         )
@@ -1048,6 +1207,59 @@ class KernelStore:
 
     def resolve_alert(self, alert_id: int, stamp: str) -> None:
         self.conn.execute("UPDATE alerts SET resolved_at = ? WHERE id = ?", (stamp, alert_id))
+
+    def resolve_alerts(self, issuer_id: int, kind: str, key: str, stamp: str) -> None:
+        """Close the open alerts of this kind whose body starts with ``key``."""
+        self.conn.execute(
+            "UPDATE alerts SET resolved_at = ? WHERE issuer_id = ? AND kind = ? "
+            "AND substr(body, 1, ?) = ? AND resolved_at IS NULL",
+            (stamp, issuer_id, kind, len(key), key),
+        )
+
+    def resolve_alerts_bulk(
+        self,
+        stamp: str,
+        *,
+        ticker: str | None = None,
+        issuer_id: int | None = None,
+        kind: str | None = None,
+        older_than_days: int | None = None,
+        alert_ids: Sequence[int] | None = None,
+    ) -> int:
+        """Close every open alert that meets all the filters given; return how many. No filter
+        at all is refused. An ``ops:`` note says the loop has stopped on a quarter, so only its
+        own kind or id closes it, never a sweep over a name or an age."""
+        clauses: list[str] = ["resolved_at IS NULL"]
+        params: list[Any] = [stamp]
+        if ticker is not None:
+            found = self.issuer_id(ticker)
+            if found is None:
+                raise ValueError(f"unknown issuer {ticker}")
+            clauses.append("issuer_id = ?")
+            params.append(found)
+        if issuer_id is not None:
+            clauses.append("issuer_id = ?")
+            params.append(issuer_id)
+        if kind is not None:
+            clauses.append("kind = ?")
+            params.append(kind)
+        if older_than_days is not None:
+            if not 1 <= older_than_days <= 36_500:
+                raise ValueError("an alert age is 1 to 36,500 days")
+            cutoff = dt.datetime.now(dt.UTC).date() - dt.timedelta(days=older_than_days)
+            clauses.append("substr(created_at, 1, 10) < ?")
+            params.append(cutoff.isoformat())
+        if alert_ids is not None:
+            clauses.append("id IN (SELECT value FROM json_each(?))")
+            params.append(json.dumps(list(alert_ids)))
+        if len(clauses) == 1:
+            raise ValueError("name a ticker, a kind, an age or the alerts to dismiss")
+        if kind is None and alert_ids is None:
+            clauses.append("substr(kind, 1, 4) <> 'ops:'")
+        return self.conn.execute(
+            f"UPDATE alerts SET resolved_at = ? WHERE {' AND '.join(clauses)}",  # nosec B608
+            params,
+        ).rowcount
 
     def artifact_list(self, issuer_id: int) -> list[sqlite3.Row]:
         return self.conn.execute(
@@ -1164,24 +1376,30 @@ class KernelStore:
         return None if row[0] is None else str(row[0])
 
     def series_keys(self, ticker: str, kind: str) -> list[str]:
+        """A ticker's series keys, with those carried under its other share class: legacy kept
+        GOOGL's DCF runs and factor loadings as GOOG, and rows are append-only."""
+        names = ticker_aliases(ticker)
+        marks = ", ".join("?" for _ in names)
         return [
             str(row[0])
             for row in self.conn.execute(
-                "SELECT DISTINCT series_key FROM series WHERE ticker = ? AND kind = ? ORDER BY 1",
-                (ticker, kind),
+                f"SELECT DISTINCT series_key FROM series WHERE ticker IN ({marks}) "  # nosec B608
+                "AND kind = ? ORDER BY 1",
+                (*names, kind),
             )
         ]
 
     def series_tickers(self, kind: str) -> list[str]:
-        """Every ticker with a series of this kind."""
-        return [
-            str(row[0])
-            for row in self.conn.execute(
-                "SELECT DISTINCT ticker FROM series WHERE kind = ? AND ticker IS NOT NULL "
-                "ORDER BY 1",
-                (kind,),
-            )
-        ]
+        """Every ticker with a series of this kind, a share-class alias as the kernel's."""
+        return sorted(
+            {
+                kernel_ticker(str(row[0]))
+                for row in self.conn.execute(
+                    "SELECT DISTINCT ticker FROM series WHERE kind = ? AND ticker IS NOT NULL",
+                    (kind,),
+                )
+            }
+        )
 
     # --- settings: owner state by key (the shared DCF set keeps its versions here) ------------
 
@@ -1210,7 +1428,6 @@ _V7_CASH = frozenset({"FDRXX", "SGOV", "SPAXX", "VMFXX", "CASH"})
 _V7_PASSIVE = frozenset(
     {"VOO", "VTI", "SPY", "RSP", "QNDX", "AVDE", "AVUV", "QQQ", "VUG", "VTV", "IWM", "MTUM"}
 )
-_V7_OCC_RE = re.compile(r"^[A-Z]{1,6}\d{6}[CP]\d{8}$")
 _V7_BARE_FILL_RE = re.compile(
     r"^(buy|sell|add|trim|initiate|hold|pass)\s+[a-z0-9._-]+(\s*\(\$?-?[0-9,]+(?:\.[0-9]+)?\))?$"
 )
@@ -1435,7 +1652,7 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         size_usd = _v7_size_usd(detail, body_obj, body)
         if ticker in _V7_CASH:
             continue
-        if ticker and _V7_OCC_RE.match(ticker):
+        if ticker and is_option_symbol(ticker):
             continue
         if ticker in _V7_PASSIVE and not why and not falsifier:
             continue
@@ -1591,3 +1808,155 @@ def _migrate_v7(conn: sqlite3.Connection) -> None:
         "    AND json_extract(detail_json, '$.source') = 'red_team')"
         ")"
     )
+
+
+# --- Schema v8 migration: one artifact per evidence hash, one verdict per thesis slot ---------
+
+
+_V8_CHECK_COLUMNS = {
+    "unit": "TEXT",
+    "threshold": "REAL",
+    "comparator": "TEXT",
+    "soft": "INTEGER NOT NULL DEFAULT 0",
+}
+
+
+def _v8_judged(rows: Iterable[sqlite3.Row]) -> set[tuple[str, str]]:
+    """The judged rules among ``rows``, each with its verdict: what a case line rolls up."""
+    return {
+        (str(row["line_key"]), str(row["status"]))
+        for row in rows
+        if row["status"] != "cannot_judge" and not str(row["line_key"]).startswith("case")
+    }
+
+
+def _v8_merge_siblings(conn: sqlite3.Connection) -> bool:
+    """Put the verdicts stored at two dates of one fiscal quarter end (2026-09-27 and 2026-09-30)
+    at one of them, one row per rule: the date most facts use, else the one with most verdicts,
+    else the latest. A judged verdict stays before ``cannot_judge``, then the row at that date,
+    then the newest. A case line stays only when the judged rules that stay are the ones it
+    rolled up: no case is a gap, a wrong one is a false verdict. Returns whether rows changed."""
+    from kernel import facts  # builds on store
+
+    store = KernelStore(conn, Path())  # for its reads
+    checks: dict[int, dict[str, list[sqlite3.Row]]] = {}
+    for row in conn.execute("SELECT * FROM thesis_checks WHERE period_end IS NOT NULL"):
+        dates = checks.setdefault(int(row["issuer_id"]), {})
+        dates.setdefault(str(row["period_end"]), []).append(row)
+    drop: list[tuple[int]] = []
+    move: list[tuple[str, int]] = []
+    for issuer_id, dates in checks.items():
+        stored = store.fiscal_ends(issuer_id)
+        judged = {end: _v8_judged(rows) for end, rows in dates.items()}
+        for near in facts.quarters(dates):
+            if len(near) == 1:
+                continue
+            kept = max(
+                near,
+                key=lambda end: (facts.canonical_end(stored, end) == end, len(judged[end]), end),
+            )
+            ranked = sorted(
+                (row for end in near for row in dates[end]),
+                key=lambda row: (
+                    row["status"] != "cannot_judge",
+                    row["period_end"] == kept,
+                    row["id"],
+                ),
+            )
+            rules = _v8_judged({str(row["line_key"]): row for row in ranked}.values())
+            stays = {  # the last, best row of each line
+                str(row["line_key"]): row
+                for row in ranked
+                if not str(row["line_key"]).startswith("case")
+                or judged[str(row["period_end"])] == rules
+            }
+            ids = {int(row["id"]) for row in stays.values()}
+            drop += [(int(row["id"]),) for row in ranked if row["id"] not in ids]
+            move += [(kept, int(r["id"])) for r in stays.values() if r["period_end"] != kept]
+    conn.executemany("DELETE FROM thesis_checks WHERE id = ?", drop)
+    conn.executemany("UPDATE thesis_checks SET period_end = ? WHERE id = ?", move)
+    return bool(drop or move)
+
+
+def _migrate_v8(conn: sqlite3.Connection) -> None:
+    """Drop repeated ``artifacts`` and ``thesis_checks`` rows (one per slot stays), give
+    ``thesis_checks`` the rule's unit, threshold, comparator and softness, build the two unique
+    indexes, and drop option contracts stored as issuers that nothing refers to. A row with no
+    issuer or no quarter has no slot, so it is never a repeat. Safe to run twice."""
+    kept_as = {
+        int(row["id"]): int(row["keep"])
+        for row in conn.execute(
+            "SELECT a.id, k.keep FROM artifacts a JOIN (SELECT issuer_id, kind, period_end, "
+            "input_sha256, MAX(id) AS keep FROM artifacts WHERE issuer_id IS NOT NULL "
+            "AND period_end IS NOT NULL GROUP BY issuer_id, kind, period_end, input_sha256 "
+            "HAVING COUNT(*) > 1) k ON k.issuer_id = a.issuer_id AND k.kind = a.kind "
+            "AND k.period_end = a.period_end AND k.input_sha256 = a.input_sha256 "
+            "WHERE a.id != k.keep"
+        )
+    }
+    before: dict[int, int | None] = {
+        int(row["id"]): row["supersedes_id"]
+        for row in conn.execute("SELECT id, supersedes_id FROM artifacts")
+    }
+    for child, parent in before.items():
+        if child in kept_as or parent not in kept_as:
+            continue
+        # Walk back past the dropped versions. The version that stays can be newer than
+        # ``child``, so pointing at it instead would close a loop.
+        seen: set[int] = set()
+        while parent is not None and parent in kept_as and parent not in seen:
+            seen.add(parent)
+            parent = before.get(parent)
+        if parent == child or parent in kept_as:
+            parent = None
+        conn.execute("UPDATE artifacts SET supersedes_id = ? WHERE id = ?", (parent, child))
+    conn.executemany(
+        "UPDATE thesis_checks SET artifact_id = ? WHERE artifact_id = ?",
+        [(keep, old) for old, keep in kept_as.items()],
+    )
+    conn.executemany("DELETE FROM artifacts WHERE id = ?", [(old,) for old in kept_as])
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS artifacts_unique_input "
+        "ON artifacts (issuer_id, kind, period_end, input_sha256)"
+    )
+
+    conn.execute(
+        "DELETE FROM thesis_checks WHERE period_end IS NOT NULL AND id NOT IN "
+        "(SELECT MAX(id) FROM thesis_checks WHERE period_end IS NOT NULL "
+        "GROUP BY issuer_id, period_end, line_key)"
+    )
+    while _v8_merge_siblings(conn):
+        pass  # the date that stays can itself be near the next one
+    have = {str(row["name"]) for row in conn.execute("PRAGMA table_info(thesis_checks)")}
+    for name, kind in _V8_CHECK_COLUMNS.items():
+        if name not in have:
+            conn.execute(f"ALTER TABLE thesis_checks ADD COLUMN {name} {kind}")
+    conn.execute(
+        "CREATE UNIQUE INDEX IF NOT EXISTS thesis_checks_unique_slot "
+        "ON thesis_checks (issuer_id, period_end, line_key)"
+    )
+
+    # Every table that refers to an issuer, read from the file itself: a coverage row or an
+    # owner decision keeps the issuer too.
+    tables = [
+        str(row["name"])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    ]
+    children = [
+        (table, str(key["from"]))
+        for table in tables
+        for key in conn.execute(f'PRAGMA foreign_key_list("{table}")')
+        if key["table"] == "issuers"
+    ]
+    for issuer in conn.execute("SELECT id, ticker FROM issuers").fetchall():
+        if OCC_RE.match(str(issuer["ticker"])) is None:
+            continue
+        used = any(
+            conn.execute(
+                f'SELECT 1 FROM "{table}" WHERE "{column}" = ? LIMIT 1',  # nosec B608
+                (issuer["id"],),
+            ).fetchone()
+            for table, column in children
+        )
+        if not used:
+            conn.execute("DELETE FROM issuers WHERE id = ?", (issuer["id"],))

@@ -38,9 +38,14 @@ Include: earnings-summary-investing/references/research-bar.md
   hedges, dropped topics), quoting short phrases with their cites. Tone is inference: say so.
 - `valuation` and `valuation_gaps`: dated third-party price, forward/trailing multiples,
   peer median, FCF yield, price-to-sales, and the stored DCF (`dcf`, `dcf_bull`,
-  `dcf_bear`, `dcf_gap`, and reverse-DCF `dcf_base_*` / `dcf_implied_*` levers), each with
-  its `[s:<id>]` cite, as of the brief's date.
+  `dcf_bear`, `dcf_upside`, and reverse-DCF `dcf_base_*` / `dcf_implied_*` levers), each
+  with its `[s:<id>]` cite, as of the brief's date. `dcf_upside` = `DCF / price - 1`:
+  positive means the DCF is above the price, negative below it. Write -20% as "the DCF
+  value is 20% below the price", never as "the price is 20% above the DCF".
 - `gaps`: what is not yet on file. State each one concisely once.
+- `accounting_breaks`: when present, admitted `basis:break` or `segment:break` records.
+  State any active break beside reported growth and never smooth over a definition,
+  segment or accounting-basis change.
 - The code appends `## Drivers` and a dated `## Valuation` section after your body. Do not
   write `## Drivers` or `## Valuation` headings or tables yourself, and never compute
   unstored numbers in prose, but **do** cite the supplied `valuation` `[s:<id>]` rows in
@@ -59,7 +64,7 @@ Include: earnings-summary-investing/references/research-bar.md
   baseline leading into the coming print — connecting the trend shown in the code-appended
   `## Drivers` table to management's `open_claims` guidance and dated `consensus`
   (`[s:<id>]`, or state the missing consensus gap once). Cite the dated `valuation` rows
-  (`[s:<id>]`, including `price`, multiples, `dcf`, `dcf_gap`, and `dcf_implied_*`
+  (`[s:<id>]`, including `price`, multiples, `dcf`, `dcf_upside`, and `dcf_implied_*`
   reverse-DCF levers when available) to state as `Inference:` what the stock price assumes
   both for this quarter and over a multi-year horizon, separating one-quarter timing or FX
   noise from durable expectation shifts.

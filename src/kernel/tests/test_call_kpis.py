@@ -10,7 +10,7 @@ from typing import Any
 
 import pytest
 
-from kernel import call_kpis, facts, loop, sweep, valuation
+from kernel import call_kpis, facts, llm, loop, sweep, valuation
 from kernel.store import KernelStore
 
 SAID = "We continue to see a subscription net retention rate of over 121% this quarter."
@@ -100,6 +100,68 @@ def test_a_grounded_call_figure_is_stored_once_with_its_quote(store: KernelStore
     assert fact.excerpt == "a subscription net retention rate of over 121%"
     again = call_kpis.run(store, "ACME", writer, model="test")
     assert [d["status"] for d in again] == ["reused"] and len(asked) == 1
+
+
+GOOD = json.dumps(
+    [
+        {"metric": "kpi:ACME:subscription_nrr", "passage_id": 2, "quote": SAID,
+         "value_text": "over 121%", "value": 121, "kind": "management_claim"}
+    ]
+)  # fmt: skip
+
+
+@pytest.mark.parametrize("broken", ["I cannot help with that.", GOOD[:-20], ""])
+def test_an_unreadable_answer_is_asked_again_and_never_read_as_no_figure(
+    store: KernelStore, broken: str
+) -> None:
+    with pytest.raises(llm.LLMError, match="bad_output"):
+        call_kpis.parse(broken)
+    answers = [broken, GOOD]
+
+    def writer(_: str) -> str:
+        return answers.pop(0)
+
+    (first,) = call_kpis.run(store, "ACME", writer, model="test")
+    assert first["status"] == "parse_failed" and first["answer"] == broken[:500]
+    assert "admitted" not in first
+    assert [r["status"] for r in store.runs(call_kpis.JOB)] == ["parse_failed"]
+    (again,) = call_kpis.run(store, "ACME", writer, model="test")
+    assert (again["status"], again["admitted"]) == ("extracted", 1)
+    (reused,) = call_kpis.run(store, "ACME", writer, model="test")
+    assert reused["status"] == "reused" and not answers
+
+
+def test_a_stuck_answer_stops_after_three_tries_and_a_true_empty_one_after_one(
+    store: KernelStore,
+) -> None:
+    calls: list[str] = []
+
+    def stuck(prompt: str) -> str:
+        calls.append(prompt)
+        return "no array"
+
+    statuses = [call_kpis.run(store, "ACME", stuck, model=None)[0]["status"] for _ in range(5)]
+    assert statuses == ["parse_failed"] * 3 + ["parse_failed_unchanged"] * 2 and len(calls) == 3
+    store.conn.execute("DELETE FROM runs")
+    store.commit()
+    empty = [call_kpis.run(store, "ACME", lambda _: "[]", model=None)[0] for _ in range(2)]
+    assert [d["status"] for d in empty] == ["extracted", "reused"]
+
+
+def test_an_old_ok_run_that_may_hide_an_unreadable_answer_is_asked_once_more(
+    store: KernelStore,
+) -> None:
+    """NOW, 2026-12-02: the lenient parser recorded any unreadable answer as ``ok``, 0 returned."""
+    old = {"document_id": 2, "prompt": call_kpis.PROMPT_VERSION, "returned": 0, "admitted": 0,
+           "metrics": ["kpi:ACME:subscription_nrr"]}  # fmt: skip
+    store.insert_one(
+        "runs",
+        {"job": call_kpis.JOB, "started_at": "2026-12-02", "status": "ok",
+         "detail_json": json.dumps(old)},
+    )  # fmt: skip
+    store.commit()
+    done = [call_kpis.run(store, "ACME", lambda _: GOOD, model=None)[0] for _ in range(2)]
+    assert [d["status"] for d in done] == ["extracted", "reused"]
 
 
 def test_a_transcript_without_the_kpi_terms_costs_no_call(store: KernelStore) -> None:

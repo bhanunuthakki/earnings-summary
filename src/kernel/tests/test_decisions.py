@@ -620,7 +620,7 @@ def test_migrate_v7_collates_notes_monthly_fills_falsifiers_and_purges_noise(
     conn.commit()
     conn.close()
 
-    assert kernel_store.migrate(db) == [7]
+    assert kernel_store.migrate(db) == [7, 8]
     store = KernelStore.open(db)
     try:
         jrows = store.journal()

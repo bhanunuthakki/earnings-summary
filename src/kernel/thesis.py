@@ -22,7 +22,7 @@ import hashlib
 import json
 import os
 import re
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from importlib import resources
 from pathlib import Path
@@ -276,6 +276,7 @@ STATUSES = ("met", "watch", "broken", "cannot_judge")
 CASE = "case"  # the holding-level rollup line in thesis_checks: intact, pressured or broken
 UNPORTED_NOTE = "soft rules not ported"
 UNJUDGED_NOTE = "break rules not judged"
+SOFT_UNJUDGED_NOTE = "soft rules not judged"
 _COMPARE: dict[str, Callable[[float, float], bool]] = {
     "lt": lambda value, threshold: value < threshold,
     "gt": lambda value, threshold: value > threshold,
@@ -559,6 +560,16 @@ def _previous(keys: set[tuple[str, str]], end: str) -> tuple[str, str] | None:
     return None
 
 
+NATIVE_QUARTERS_CUTOFF = 8  # M-70: stop using carried legacy rows once >= 8 native quarters exist
+
+
+def _is_carried(row: Any) -> bool:
+    """Whether a stored fact row is a carried-over legacy row rather than a native kernel extraction."""
+    if row is None:
+        return False
+    return bool(row["legacy_ref"]) or str(row["extractor"] or "").startswith("legacy")
+
+
 @dataclass(frozen=True)
 class _Source:
     name: str  # "fact:<key>" or "calc:<formula>"
@@ -566,6 +577,7 @@ class _Source:
     keys: set[tuple[str, str]]  # quarters on offer
     read: Callable[[str, str], Reading | str]  # one quarter, cited (a calc stores its result)
     peek: Callable[[str, str], float | None]  # one quarter's value, nothing stored
+    native_quarters: int = 0  # count of non-legacy native quarters on offer
 
 
 def _reader(store: KernelStore, ticker: str, spec: dict[str, str]) -> _Source:
@@ -588,7 +600,12 @@ def _reader(store: KernelStore, ticker: str, spec: dict[str, str]) -> _Source:
 
         unit = next((f.unit for f in values.values()), None)
         keys = _quarter_keys(store, ticker, [metric])
-        return _Source(f"fact:{metric}", unit, keys, read_fact, peek_fact)
+        native_q = sum(
+            1
+            for (_, kind), f in values.items()
+            if (kind or "").startswith("Q") and not _is_carried(rows.get(f.fact_id))
+        )
+        return _Source(f"fact:{metric}", unit, keys, read_fact, peek_fact, native_q)
     formula_id = spec["calc"]
     formula = calc.formula(formula_id)
     if formula is None:
@@ -616,10 +633,20 @@ def _reader(store: KernelStore, ticker: str, spec: dict[str, str]) -> _Source:
         return None if isinstance(got, calc.Failure) else got.value
 
     unit = formula.unit
+    primary_series = calc.series(store, ticker, formula.inputs[0])
     if unit == calc.SAME:  # a level, change or trend keeps its input's unit
-        unit = next((f.unit for f in calc.series(store, ticker, formula.inputs[0]).values()), None)
+        unit = next((f.unit for f in primary_series.values()), None)
     keys = _quarter_keys(store, ticker, formula.inputs)
-    return _Source(f"calc:{formula_id}", unit, keys, read_calc, peek_calc)
+    prim_rows = {
+        int(row["id"]): row
+        for row in store.facts_by_id([f.fact_id for f in primary_series.values()])
+    }
+    native_q = sum(
+        1
+        for (_, kind), f in primary_series.items()
+        if (kind or "").startswith("Q") and not _is_carried(prim_rows.get(f.fact_id))
+    )
+    return _Source(f"calc:{formula_id}", unit, keys, read_calc, peek_calc, native_q)
 
 
 def _shown(value: float) -> float:
@@ -659,11 +686,17 @@ def judge(
 
     Same semantics as the legacy evaluator: ``broken`` (legacy BREACH) needs all of the
     rule's adjacent quarters to breach; ``met`` with reason ``k_of_n_quarters_breach`` is
-    legacy WARN; ``met`` with ``holds`` is OK. A missing quarter that would decide, a
-    rounded figure on the threshold, or a rule no reported figure fits is
-    ``cannot_judge`` (legacy UNRESOLVED). Quarters are always adjacent (80-100 days), so
-    ``require_adjacent_quarters`` holds by construction.
+    legacy WARN; ``met`` with ``holds`` is OK. A soft rule fires only when every quarter
+    breaches; otherwise it is ``met``, with the breach count when its latest quarter is past
+    the line. A missing quarter that would decide, a rounded figure on the threshold, or a
+    rule no reported figure fits is ``cannot_judge`` (legacy UNRESOLVED). Quarters are always
+    adjacent (80-100 days), so ``require_adjacent_quarters`` holds by construction.
+    ``period_end`` may be any date of the quarter end: the verdict carries the issuer's own
+    (``facts.fact_end``).
     """
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is not None:
+        period_end = facts.fact_end(store, issuer_id, period_end)
     note = spec.get("note")
     if rule.unported or rule.malformed or "cannot" in spec or not spec:
         reason = (
@@ -680,6 +713,9 @@ def judge(
     unit, sources = first.unit, [first]
     for other in spec.get("also", "").splitlines():
         found = _reader(store, ticker, {"calc" if "@" in other else "fact": other})
+        # M-70: once the primary source has >= 8 native quarters, retire pure legacy carried fallbacks.
+        if first.native_quarters >= NATIVE_QUARTERS_CUTOFF and found.native_quarters == 0:
+            continue
         sources += [found] if _agrees(first, found, rule.unit) else []
     keys = set[tuple[str, str]]().union(*(s.keys for s in sources))
     used = [first.name]
@@ -699,6 +735,73 @@ def judge(
         return reasons[0] if reasons else "quarter_missing"
 
     def verdict(status: str, reason: str, seen: list[tuple[str, str, float, int]]) -> Verdict:
+        from kernel import segments
+
+        full_note = note
+        if target is not None and (
+            spec.get("calc") in {"revenue_yoy@1", "yoy@1:fin:revenue"}
+            or spec.get("fact") == "calc:revenue_yoy"
+        ):
+            items = segments.one_off_revenue(store, ticker, period_end, target[1])
+            if items:
+                rev_now = next(
+                    (
+                        f.value
+                        for f in facts.get(
+                            store, ticker, ["fin:revenue"], periods=[period_end]
+                        ).facts
+                        if f.period_type == target[1] and f.value is not None
+                    ),
+                    None,
+                )
+                prior_end = facts.months_back(period_end, 12)
+                rev_prev = next(
+                    (
+                        f.value
+                        for f in facts.get(
+                            store, ticker, ["fin:revenue"], periods=[prior_end]
+                        ).facts
+                        if f.period_type == target[1] and f.value is not None
+                    ),
+                    None,
+                )
+                if rev_now is not None and rev_prev:
+                    adj = (rev_now - sum(v for _, v, _ in items) - rev_prev) / rev_prev * 100.0
+                    desc = ", ".join(f"{name} ({v / 1e6:+,.0f}M {c})" for name, v, c in items)
+                    extra = f"ex one-off {desc}: {adj:+.1f}% YoY"
+                    full_note = f"{full_note}; {extra}" if full_note else extra
+        # M-47: surface overlapping admitted basis:break / segment:break without altering verdict.
+        judged_metrics: set[str] = set()
+        if isinstance(spec.get("fact"), str):
+            judged_metrics.add(str(spec["fact"]))
+            if str(spec["fact"]) == "calc:revenue_yoy":
+                judged_metrics.add("fin:revenue")
+        if isinstance(spec.get("calc"), str):
+            found_formula = calc.formula(str(spec["calc"]))
+            if found_formula is not None:
+                judged_metrics.update(found_formula.inputs)
+        if judged_metrics and seen:
+            earliest = min(end[:10] for end, _, _, _ in seen)
+            calc_name = str(spec.get("calc") or spec.get("fact") or "")
+            span_start = (
+                facts.months_back(earliest, 12)
+                if "yoy" in calc_name or "ttm" in calc_name
+                else earliest
+            )
+            hits = segments.breaks_overlapping(
+                store,
+                ticker,
+                metrics=judged_metrics,
+                start=span_start,
+                end=period_end,
+            )
+            if hits:
+                warning = segments.format_break_warning(hits)
+                full_note = f"{full_note}; {warning}" if full_note else warning
+        # M-70: never use a carried legacy row silently — tag any verdict backed by one.
+        if seen and any(_is_carried(r) for r in store.facts_by_id([fid for _, _, _, fid in seen])):
+            tag = "[carried legacy fact]"
+            full_note = f"{full_note}; {tag}" if full_note else tag
         return Verdict(
             rule.rule_id,
             status,
@@ -708,7 +811,7 @@ def judge(
             seen[0][2] if seen else None,
             unit,
             "; ".join(dict.fromkeys(used)),
-            note,
+            full_note,
             tuple(seen),
         )
 
@@ -734,12 +837,16 @@ def judge(
         (raw_value, fact_id, raw_half), factor = got
         assert cursor is not None
         value, half = raw_value * factor, raw_half * factor
+        straddles = bool(half) and abs(value - rule.threshold) <= half
+        if straddles and rule.soft and breaches < index:
+            break  # a quarter that held already decides; the rest only add to the count
         seen.append((cursor[0], cursor[1], value, fact_id))
-        if half and abs(value - rule.threshold) <= half:
+        if straddles:
             return verdict("cannot_judge", "rounded_value_straddles_threshold", seen)
-        if not compare(value, rule.threshold) and rule.soft:
-            return verdict("met", "holds", seen)  # a soft rule fires only if every quarter breaches
-        breaches += 1 if compare(value, rule.threshold) else 0
+        breach = compare(value, rule.threshold)
+        if rule.soft and index == 0 and not breach:
+            return verdict("met", "holds", seen)  # the latest quarter alone clears a soft rule
+        breaches += breach
         cursor = _previous(keys, cursor[0])
     if breaches == periods:  # a soft rule only signals: legacy YELLOW, never a break
         return verdict(
@@ -801,6 +908,7 @@ def check(
     issuer_id = store.issuer_id(ticker)
     if owner is None or issuer_id is None:
         return []
+    period_end = facts.fact_end(store, issuer_id, period_end)
     mapping = rule_map()
     verdicts: list[Verdict] = []
 
@@ -820,16 +928,16 @@ def check(
             verdicts.append(excluded)
     verdicts += rollup(owner.rules, verdicts, period_end)
     if write:
-        record(store, issuer_id, verdicts, owner.sha256)
+        record(store, issuer_id, verdicts, owner.sha256, owner.rules)
     return verdicts
 
 
 def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str) -> list[Verdict]:
     """The holding's case per basis, as legacy ``_rollup_with_soft``: a broken break rule
-    breaks it; a rule on watch, or a soft rule the data cannot judge, presses it; otherwise
-    it is intact. A soft rule the kernel has not ported is named, not counted. A break rule
-    the data cannot judge ranks as OK and is named in the reason. A quarter in which no rule
-    was judged has no case: absent evidence is not a finding."""
+    breaks it; a rule on watch presses it; otherwise it is intact. A rule the data cannot
+    judge, or a soft rule the kernel has not ported, is named in the reason and never counted
+    (owner, 2026-12). A quarter in which no rule was judged has no case: absent evidence is
+    not a finding."""
     reported = {v.rule_id: v for v in verdicts if v.rule_id in rules}
     if reported and all(v.status == "cannot_judge" for v in reported.values()):
         return []
@@ -843,20 +951,17 @@ def rollup(rules: dict[str, Rule], verdicts: Sequence[Verdict], period_end: str)
     for suffix, chosen in bases:
         broken = [rid for rid, v in chosen.items() if v.status == "broken"]
         unported = [rid for rid, v in chosen.items() if v.reason.startswith("not_ported")]
-        pressing = [
-            rid
-            for rid, v in chosen.items()
-            if v.status == "watch"
-            or (rules[rid].soft and v.status == "cannot_judge" and rid not in unported)
-        ]
+        pressing = [rid for rid, v in chosen.items() if v.status == "watch"]
         status = "broken" if broken else "pressured" if pressing else "intact"
         named = broken or pressing
         reason = f"{status}: {', '.join(named)}" if named else "intact: nothing broken or on watch"
-        unjudged = [
-            rid for rid, v in chosen.items() if v.status == "cannot_judge" and not rules[rid].soft
-        ]
-        if unjudged:
-            reason += f"; {UNJUDGED_NOTE}: {', '.join(unjudged)}"
+        unjudged = [rid for rid, v in chosen.items() if v.status == "cannot_judge"]
+        hard = [rid for rid in unjudged if not rules[rid].soft]
+        if hard:
+            reason += f"; {UNJUDGED_NOTE}: {', '.join(hard)}"
+        soft = [rid for rid in unjudged if rules[rid].soft and rid not in unported]
+        if soft:
+            reason += f"; {SOFT_UNJUDGED_NOTE}: {', '.join(soft)}"
         soft_unported = [rid for rid in unported if rules[rid].soft]
         if soft_unported:
             reason += f"; {UNPORTED_NOTE}: {', '.join(soft_unported)}"
@@ -898,13 +1003,46 @@ def _excluding_items(
     return replace(excluded, rule_id=rule.rule_id + EX_ITEMS_BASIS)
 
 
+def _rests_on(citations: object) -> tuple[object, ...]:
+    """What a stored verdict rests on, without fact ids: its quarters (end, type and value), its
+    source and its note."""
+    loaded = cast(dict[str, Any], json.loads(str(citations or "{}")))
+    quarters = cast(list[list[object]], loaded.get("quarters") or [])
+    return [quarter[:3] for quarter in quarters], loaded.get("source"), loaded.get("note")
+
+
+def _stated(rule: Rule | None, verdict: Verdict) -> dict[str, Any]:
+    """What the verdict was judged against. ``judge`` gives a value in the rule's unit, so one
+    unit serves the value and the threshold. A compound, prose or malformed rule states no
+    single threshold; a case line has no rule."""
+    if rule is None:
+        return {"unit": verdict.unit, "threshold": None, "comparator": None, "soft": 0}
+    single = bool(rule.comparator) and not rule.children
+    return {
+        "unit": rule.unit if single else None,
+        "threshold": rule.threshold if single else None,
+        "comparator": rule.comparator if single else None,
+        "soft": int(rule.soft),
+    }
+
+
 def record(
-    store: KernelStore, issuer_id: int, verdicts: Sequence[Verdict], thesis_sha256: str
+    store: KernelStore,
+    issuer_id: int,
+    verdicts: Sequence[Verdict],
+    thesis_sha256: str,
+    rules: Mapping[str, Rule] | None = None,
 ) -> int:
-    """Append the verdicts that differ from the latest stored ones; return how many."""
+    """Store the verdicts that differ from the stored ones, each in its rule's slot for the
+    quarter; return how many. A figure stored again under a new fact id is the same verdict.
+    After a thesis change, the quarter's verdicts of rules the owner retired are dropped.
+    ``rules`` are the thesis's own: a verdict is stored with its rule's threshold."""
     own = not store.in_transaction
     if own:
         store.begin()
+    for period_end in sorted({item.period_end for item in verdicts}):
+        current = {item.rule_id for item in verdicts if item.period_end == period_end}
+        store.prune_thesis_checks(issuer_id, period_end, thesis_sha256, current)
     written = 0
     for item in verdicts:
         citations = json.dumps(
@@ -916,16 +1054,18 @@ def record(
             },
             sort_keys=True,
         )
+        stated = _stated((rules or {}).get(item.rule_id.removesuffix(EX_ITEMS_BASIS)), item)
         latest = store.latest_thesis_check(issuer_id, item.rule_id, item.period_end)
         if latest is not None and (
             latest["status"],
             latest["reason"],
-            latest["citations_json"],
+            latest["value"],
             latest["thesis_sha256"],
-        ) == (item.status, item.reason, citations, thesis_sha256):
+            _rests_on(latest["citations_json"]),
+            {key: latest[key] for key in stated},  # empty in a row from before schema v8
+        ) == (item.status, item.reason, item.value, thesis_sha256, _rests_on(citations), stated):
             continue
-        store.insert_one(
-            "thesis_checks",
+        store.put_thesis_check(
             {
                 "issuer_id": issuer_id,
                 "checked_at": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
@@ -938,7 +1078,8 @@ def record(
                 "period_type": item.period_type,
                 "value": item.value,
                 "thesis_sha256": thesis_sha256,
-            },
+                **stated,
+            }
         )
         written += 1
     if own:

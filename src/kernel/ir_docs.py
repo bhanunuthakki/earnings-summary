@@ -833,10 +833,20 @@ def sync(
     once every quarter with a release since ``since`` already holds a presentation or no look is
     due (``_looked_today``), and treats a missing Playwright runtime as ``skipped`` rather than
     recording a ``coverage`` failure.
+
+    Google can list an issuer's documents under its other share class. That page is read only
+    when the first was read normally and shows no link, never after a failed or refused look.
     """
-    symbol = ticker.strip().upper()
+    symbol = issuers.kernel_ticker(ticker)
     page_url = earnings_url(symbol, exchange=exchange)
     if page_url is None:
+        held = issuers.profile(symbol)
+        if not held.keys() & {"q4_feed", "deck_page"}:
+            return (
+                []
+                if optional_browser
+                else [Synced(symbol, since, PRESENTATION_KIND, "skipped", reason="no_deck_route")]
+            )
         return []
     downloader = fetch_bytes or fetch_public_bytes
     own = not store.in_transaction
@@ -860,6 +870,18 @@ def sync(
         timeout_ms=timeout_ms,
         fetch_rows=fetch_rows,
     )
+    for alias in issuers.ticker_aliases(symbol)[1:]:
+        if not alias.isalpha():
+            continue
+        other = earnings_url(alias, exchange=exchange or issuers.exchange(symbol))
+        if other is None or not found.ok or found.anchor_count:
+            break
+        found = discover(
+            earnings_url=other,
+            include_filings=include_filings,
+            timeout_ms=timeout_ms,
+            fetch_rows=fetch_rows,
+        )
     if not found.ok:
         reason = found.failure_reason or "google_finance_error"
         if optional_browser and reason == UNAVAILABLE:

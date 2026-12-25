@@ -4,8 +4,9 @@ Today lists each portfolio issuer with its case and what changed; Company shows 
 with every cite linked and the code verdicts; ``/s/<f|p|d><id>`` is the one
 source panel; ``/b/<sha>`` serves stored bytes. Writes are owner actions only (POST, same
 origin, loopback): lists, the DCF editor and its workbook (download, upload, Google Sheets
-push and pull, rebuild, assumption pass), Ask with follow-up turns, and answers to agents'
-open questions (``/review``). Calls outside the database come in as ``Tools``.
+push and pull, rebuild, assumption pass), Ask with follow-up turns, answers to agents'
+open questions (``/review``), and the owner's queues (``/triage``: trades without a reason,
+red-team challenges, alerts). Calls outside the database come in as ``Tools``.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 from urllib.parse import parse_qs, quote, urlsplit
 
 from kernel import (
@@ -34,6 +35,7 @@ from kernel import (
     dcf,
     dcf_assume,
     dcf_sheets,
+    decisions,
     etf,
     extract,
     factors,
@@ -130,6 +132,9 @@ _THEME = (
 )
 
 
+_TRIAGE_LINK = "<a href='/triage'>Triage</a>"
+
+
 class NotFoundError(Exception):
     pass
 
@@ -145,7 +150,7 @@ def _page(title: str, body: str, *, fluid: bool = False) -> str:
         f"<title>{escape(title)} · kernel</title>{_THEME}<style>{palette_css()}{controls_css()}"
         f"{_LOCAL_CSS}</style></head><body><header class='top'>"
         "<a href='/'>Today</a><a href='/p'>Portfolio</a><a href='/risk'>Risk</a>"
-        "<a href='/a'>Ask history</a><a href='/review'>Questions</a></header>"
+        f"<a href='/a'>Ask history</a><a href='/review'>Questions</a>{_TRIAGE_LINK}</header>"
         f"<main><div class='{cls}'>{body}</div></main>"
         f"<script data-k-select-runtime>{controls_js()}</script></body></html>"
     )
@@ -308,6 +313,14 @@ def _changes(store: KernelStore, issuer_id: int) -> tuple[str | None, list[str]]
     return latest.get(thesis.CASE), moved
 
 
+def _dismiss(alert_id: int, back: str) -> str:
+    return (
+        f"<form method='post' action='/alert/{alert_id}/dismiss'>"
+        f"<input type='hidden' name='next' value='{escape(back)}'>"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>dismiss</button></form>"
+    )
+
+
 def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
     """Open disclosure changes (``sweep.run``) by name and quarter, newest first: the five
     that matter most shown, the rest behind a fold, each kind defined on hover and below."""
@@ -320,10 +333,8 @@ def _alerts(rows: Sequence[sqlite3.Row], back: str) -> str:
         return (
             f"<tr><td><span title='{escape(sweep.definition(kind))}'>"
             f"{escape(sweep.label(kind))}</span></td>"
-            f"<td class='wrap'>{_cites(sweep.plain(str(r['body'])))}</td><td>"
-            f"<form method='post' action='/alert/{r['id']}/dismiss'>"
-            f"<input type='hidden' name='next' value='{escape(back)}'>"
-            "<button class='k-btn k-btn-quiet k-btn-sm'>dismiss</button></form></td></tr>"
+            f"<td class='wrap'>{_cites(sweep.plain(str(r['body'])))}</td>"
+            f"<td>{_dismiss(int(r['id']), back)}</td></tr>"
         )
 
     out: list[str] = []
@@ -493,11 +504,22 @@ def today(store: KernelStore, since: str, root: Path) -> str:
         )
     covered = loop.coverage(store, since=since, root=root)
     due = [r for r in covered if r.get("status") == "due"]
+    stopped = {
+        (a["ticker"], sweep.period(a))
+        for a in store.alerts(limit=10_000)
+        if a["kind"] == loop.REFUSED_ALERT
+    }
     stuck_html = "".join(
         f"<tr><td><a class='mono' href='/c/{quote(r['ticker'])}'>{escape(r['ticker'])}</a></td>"
         f"<td class='num'>{escape(str(r['period_end']))}</td>"
         f"<td class='num'>{escape(str(r['refused']['at'])[:10])}</td>"
-        f"<td>{_gate_failures(r['refused']['failures'])}</td></tr>"
+        f"<td>{_gate_failures(r['refused']['failures'])}"
+        + (
+            "<p class='k-label'>No more tries on this evidence.</p>"
+            if (r["ticker"], r["period_end"]) in stopped
+            else ""
+        )
+        + "</td></tr>"
         for r in covered
         if "refused" in r
     )
@@ -574,6 +596,224 @@ def review_page(store: KernelStore) -> str:
         + "<p class='k-label'>Your answer is recorded for the agent that asked; nothing runs.</p>"
         + (_table(["Question", "Asked"], rows) if rows else _empty("No question is waiting.")),
     )
+
+
+# --- triage: the owner's three queues --------------------------------------------------------
+
+
+class Queues(NamedTuple):
+    trades: list[sqlite3.Row]  # decisions a tracker fill opened with no reason (``needs_why``)
+    challenges: list[tuple[sqlite3.Row, dict[str, Any]]]  # open red-team question, its detail
+    alerts: list[sqlite3.Row]
+
+    @property
+    def total(self) -> int:
+        return len(self.trades) + len(self.challenges) + len(self.alerts)
+
+
+def queues(store: KernelStore) -> Queues:
+    challenges = [
+        (row, detail)
+        for row in store.journal(status="open")
+        if row["kind"] == "question"
+        for detail in [cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))]
+        if detail.get("source") == "red_team"
+    ]
+    alerts = sweep.shown(store.alerts(limit=10_000))
+    return Queues(store.decisions(status="needs_why"), challenges, alerts)
+
+
+def _with_count(store: KernelStore, html: str) -> str:
+    """A page with the open triage count beside its header link."""
+    total = queues(store).total
+    if not total:
+        return html
+    badge = f"<a href='/triage'>Triage <span class='k-pill k-pill-warn'>{total}</span></a>"
+    return html.replace(_TRIAGE_LINK, badge, 1)
+
+
+def _name(ticker: object) -> str:
+    return holding_link(str(ticker)) if ticker else "The book"
+
+
+def _trade_row(row: sqlite3.Row) -> str:
+    base = f"/decision/{row['id']}"
+    size = f"${float(row['size_usd']):,.0f}" if row["size_usd"] is not None else "unavailable"
+    return (
+        f"<tr><td>{_name(row['ticker'])}</td><td>{escape(str(row['action']))}</td>"
+        f"<td class='num'>{escape(str(row['decided_on'])[:10])}</td><td class='num'>{size}</td>"
+        f"<td><form class='add fact-decide' method='post' action='{base}/explain'>"
+        "<textarea name='note' rows='2' required aria-label='Why' placeholder='Why you made "
+        "this trade, and what would prove it wrong'></textarea>"
+        "<div><button class='k-btn k-btn-primary k-btn-sm'>Save the reason</button></div></form>"
+        + _armed(
+            f"{base}/archive", "Archive", "The trade leaves this list with no reason on record."
+        )
+        + "</td></tr>"
+    )
+
+
+def _challenge_row(row: sqlite3.Row, detail: Mapping[str, Any]) -> str:
+    lens = str(detail.get("lens") or "unknown lens").replace("_", " ")
+    deferred = bool(detail.get("defer_count"))
+    said = "".join(
+        f"<p><span class='k-label'>{label}</span> {_cites(str(text))}</p>"
+        for label, text in (
+            ("Attack", detail.get("attack")),
+            ("Question", row["body"]),
+            ("Proposed change", detail.get("proposed_change")),
+        )
+        if text
+    )
+    buttons = " ".join(
+        f"<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='{action}'>{label}</button>"
+        for action, label in (("accept", "Accept"), ("refute", "Refute"), ("defer", "Defer once"))
+        if not (deferred and action == "defer")
+    )
+    return (
+        f"<tr><td>{_name(row['ticker'])}</td><td>{escape(lens)}</td>"
+        f"<td class='num'>{escape(str(row['created_at'])[:10])}</td>"
+        f"<td class='wrap'><strong>{escape(str(detail.get('title') or ''))}</strong>"
+        f"{' ' + _pill('deferred') if deferred else ''}{said}"
+        f"<form class='add fact-decide' method='post' action='/redteam/{row['id']}/respond'>"
+        "<textarea name='note' rows='2' aria-label='Note' "
+        "placeholder='Your note (needed to refute)'></textarea>"
+        f"<div>{buttons}</div></form></td></tr>"
+    )
+
+
+def _bulk(button: str, warning: str, **fields: str) -> str:
+    hidden = "".join(
+        f"<input type='hidden' name='{name}' value='{escape(value)}'>"
+        for name, value in fields.items()
+    )
+    return _armed("/alerts/dismiss", button, warning, hidden)
+
+
+def _alert_queue(rows: Sequence[sqlite3.Row]) -> str:
+    """Open alerts by name, then kind, each group folded with its own dismiss button; above
+    them, one kind or one age across every name."""
+    if not rows:
+        return _empty("No open alert.")
+    named: dict[str, dict[str, list[sqlite3.Row]]] = {}
+    for row in rows:
+        named.setdefault(str(row["ticker"] or ""), {}).setdefault(str(row["kind"]), []).append(row)
+    kinds = sorted({str(r["kind"]) for r in rows})
+    options = "".join(
+        f"<option value='{escape(k)}'>{escape(sweep.label(k))}</option>" for k in kinds
+    )
+    gone = "They leave every page and stay on record."
+    out = [
+        "<div class='k-toolbar'>"
+        + _armed(
+            "/alerts/dismiss",
+            "Dismiss this kind",
+            f"Every name's open alerts of this kind close. {gone}",
+            f"<select name='kind' aria-label='Alert kind'>{options}</select>",
+        )
+        + "".join(
+            _bulk(
+                f"Dismiss older than {days} days",
+                f"Every name's alerts found more than {days} days ago close. {gone}",
+                older_than_days=str(days),
+            )
+            for days in (90, 180)
+        )
+        + "</div>"
+    ]
+    for ticker, by_kind in sorted(named.items()):
+        count = sum(len(found) for found in by_kind.values())
+        head = f"<h3 class='k-label'>{_name(ticker)} · {count} open</h3>"
+        if ticker:
+            warning = f"All {count} close. {gone}"
+            head += _bulk(f"Dismiss all for {ticker}", warning, ticker=ticker)
+        out.append(head)
+        for kind, found in sorted(by_kind.items(), key=lambda kv: sweep.rank(kv[1][0])):
+            label = sweep.label(kind)
+            lines = [
+                f"<tr><td class='num'>{escape(sweep.period(r))}</td>"
+                f"<td class='wrap'>{_cites(sweep.plain(str(r['body'])))}</td>"
+                f"<td>{_dismiss(int(r['id']), '/triage')}</td></tr>"
+                for r in found
+            ]
+            out.append(
+                f"<details><summary class='k-label' title='{escape(sweep.definition(kind))}'>"
+                f"{escape(label)} ({len(found)})</summary>"
+                + _table(["Quarter", "What", ""], lines)
+                + (
+                    _bulk(
+                        f"Dismiss these {len(found)}",
+                        f"{ticker} {label}. {gone}",
+                        ticker=ticker,
+                        kind=kind,
+                    )
+                    if ticker and len(found) > 1
+                    else ""
+                )
+                + "</details>"
+            )
+    return "".join(out)
+
+
+def triage_page(store: KernelStore) -> str:
+    """What waits for the owner: trades without a reason, red-team challenges, open alerts."""
+    found = queues(store)
+    trades, challenges, alerts = found
+    return _page(
+        "Triage",
+        _mast("Triage", f"{found.total} open")
+        + _section(
+            f"Trades without a reason ({len(trades)})",
+            _table(["Ticker", "Side", "Date", "Amount", "Reason"], [_trade_row(r) for r in trades])
+            + "<p class='k-label'>A reason is saved as you wrote it, not graded; "
+            "<span class='mono'>kernel decisions grade</span> scores its clarity later.</p>"
+            if trades
+            else _empty("Every trade has a reason."),
+        )
+        + _section(
+            f"Red-team challenges ({len(challenges)})",
+            _table(
+                ["Ticker", "Lens", "Asked", "Challenge"],
+                [_challenge_row(row, detail) for row, detail in challenges],
+            )
+            + "<p class='k-label'>Accepting a challenge to a name records a hold decision with the "
+            "proposed change. A challenge can be deferred once.</p>"
+            if challenges
+            else _empty("No open challenge."),
+        )
+        + _section(f"Alerts ({len(alerts)})", _alert_queue(alerts)),
+    )
+
+
+def _explain_or_archive(
+    store: KernelStore, decision_id: int, verb: str, form: Mapping[str, str]
+) -> None:
+    """One action on an unexplained trade. A row that has left the queue is refused: a second
+    press of a stale page must not append a note twice or archive an explained trade."""
+    rows = store.decisions(ids=[decision_id])
+    if not rows or rows[0]["status"] != "needs_why":
+        raise ValueError(f"decision {decision_id} is not waiting for a reason")
+    if verb == "explain":
+        decisions.explain(store, decision_id, note=form.get("note", ""), allow_thin=True)
+    elif verb == "archive":
+        decisions.archive(store, decision_id)
+    else:
+        raise ValueError(f"unknown decision action {verb!r}")
+
+
+def _dismiss_matching(store: KernelStore, form: Mapping[str, str]) -> None:
+    """Close the open alerts that meet every filter the form gives (name, kind, age)."""
+    age = form.get("older_than_days", "").strip()
+    if age and not age.isdecimal():
+        raise ValueError("give the age as a whole number of days")
+    store.begin()
+    store.resolve_alerts_bulk(
+        dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+        ticker=form.get("ticker", "").strip().upper() or None,
+        kind=form.get("kind", "").strip() or None,
+        older_than_days=int(age) if age else None,
+    )
+    store.commit()
 
 
 def _claim_row(claim: commitments.Claim, outcome: commitments.Outcome | None) -> str:
@@ -754,11 +994,27 @@ def company(store: KernelStore, ticker: str, root: Path) -> str:
             for target in {c.target for c in said}
             for o in commitments.judge(store, ticker, target)
         }
-        body += _section(
-            f"Management commitments ({len(said)})",
+        shown, folded = (
             _table(
                 ["Made", "About", "Metric", "Said", "Outcome"],
-                [_claim_row(c, outcomes.get(c.fact_id)) for c in reversed(said)],
+                [_claim_row(c, outcomes.get(c.fact_id)) for c in reversed(part)],
+            )
+            if part
+            else ""
+            for part in commitments.material_claims(
+                said,
+                commitments.targets(store, issuer_id, root),
+                dt.date.today().isoformat(),
+            )
+        )
+        body += _section(
+            f"Management commitments ({len(said)})",
+            (shown or _empty("No open or recent commitment on a material metric."))
+            + (
+                "<details><summary class='k-label'>Older and minor commitments</summary>"
+                f"{folded}</details>"
+                if folded
+                else ""
             ),
         )
     others = [a for a in store.artifact_list(issuer_id) if not readout or a["id"] != readout["id"]]
@@ -800,8 +1056,29 @@ def artifact_page(store: KernelStore, artifact_id: int) -> str:
     )
 
 
-def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
-    sha = doc["sha256"]
+_SNAPSHOT_CIK = re.compile(r"/companyfacts/CIK0*(\d+)\.json$")
+_ACCESSION = re.compile(r"\d{10}-\d{2}-\d{6}")
+
+
+def _snapshot_filing(doc: sqlite3.Row, locator: Mapping[str, Any]) -> tuple[str, str] | None:
+    """(accession, EDGAR index page) of the filing a companyfacts figure came from: the
+    snapshot holds the figures of every filing, so its own URL names none of them."""
+    cik = _SNAPSHOT_CIK.search(str(doc["url"] or ""))
+    accession = str(locator.get("accn") or locator.get("accession") or "")
+    if cik is None or not _ACCESSION.fullmatch(accession):
+        return None
+    folder = acquire.SEC_ARCHIVE_URL.format(cik=cik[1], folder=accession.replace("-", ""))
+    return accession, f"{folder}{accession}-index.htm"
+
+
+def _document_block(doc: sqlite3.Row, locator: Mapping[str, Any] | None = None) -> str:
+    """The stored document; ``locator`` says where in it a figure or passage is."""
+    locator = locator or {}
+    page, sha = locator.get("page"), doc["sha256"]
+    accession, url, filed = doc["accession"], doc["url"], doc["filed_at"] or doc["fetched_at"]
+    if filing := _snapshot_filing(doc, locator):
+        accession, url = filing
+        filed = locator.get("filed") or filed
     link = (
         f"<a class='k-btn k-btn-quiet k-btn-sm' href='/b/{sha}{f'#page={page}' if page else ''}'>"
         "Open stored bytes</a>"
@@ -812,9 +1089,9 @@ def _document_block(doc: sqlite3.Row, page: int | None = None) -> str:
         "<dl class='kv'>"
         f"<dt>Document</dt><dd class='mono'><a href='/s/d{doc['id']}'>d{doc['id']}</a> {escape(str(doc['kind']))}</dd>"
         f"<dt>Period</dt><dd class='mono'>{escape(str(doc['period_end'] or '—'))}</dd>"
-        f"<dt>Filed</dt><dd class='mono'>{escape(str(doc['filed_at'] or doc['fetched_at'] or '—'))}</dd>"
-        f"<dt>Accession</dt><dd class='mono'>{escape(str(doc['accession'] or '—'))}</dd>"
-        f"<dt>Source</dt><dd>{_source_link(str(doc['url'] or ''))}</dd></dl><p>{link}</p>"
+        f"<dt>Filed</dt><dd class='mono'>{escape(str(filed or '—'))}</dd>"
+        f"<dt>Accession</dt><dd class='mono'>{escape(str(accession or '—'))}</dd>"
+        f"<dt>Source</dt><dd>{_source_link(str(url or ''))}</dd></dl><p>{link}</p>"
     )
 
 
@@ -964,21 +1241,19 @@ def source(store: KernelStore, token: str) -> str:
             raise NotFoundError(token)
         passage = found[0]
         doc = store.documents_by_id([int(passage["document_id"])])[0]
-        page = json.loads(passage["locator_json"] or "{}").get("page")
+        where = json.loads(passage["locator_json"] or "{}")
         return _page(
             token,
             _mast(f"Passage p{ident}", "Source")
             + _passage_block(passage)
-            + _section("Document", _document_block(doc, page)),
+            + _section("Document", _document_block(doc, where)),
         )
     rows = store.facts_by_id([ident])
     if not rows:
         raise NotFoundError(token)
     fact = rows[0]
     ticker = store.ticker(int(fact["issuer_id"]))
-    resolved = facts.get(
-        store, ticker, [str(fact["metric_key"])], periods=[str(fact["period_end"])]
-    )
+    resolved = facts.get(store, ticker, [str(fact["metric_key"])])
     winner = next(
         (
             f
@@ -1034,7 +1309,7 @@ def source(store: KernelStore, token: str) -> str:
     if fact["document_id"]:
         doc = store.documents_by_id([int(fact["document_id"])])
         if doc:
-            body += _section("Document", _document_block(doc[0], locator.get("page")))
+            body += _section("Document", _document_block(doc[0], locator))
     return _page(token, body)
 
 
@@ -1188,10 +1463,9 @@ def _scenario_rows(scenarios: dict[str, Any]) -> list[str]:
 
 
 def _stored_valuation(store: KernelStore, issuer_id: int) -> str:
-    """The newest gated artifact's dated Valuation section; a GET never computes or writes."""
-    for listed in sorted(
-        store.artifact_list(issuer_id), key=lambda a: str(a["created_at"]), reverse=True
-    ):
+    """The newest quarter's gated artifact with a dated Valuation section (a late backfill of an
+    old quarter does not replace it); a GET never computes or writes."""
+    for listed in store.artifact_list(issuer_id):
         row = store.artifact_by_id(int(listed["id"]))
         _, found, rest = str(row["body_md"] if row else "").partition(valuation.HEADING)
         if found:
@@ -1327,13 +1601,20 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         "<input type='file' name='workbook' accept='.xlsx' required aria-label='Edited workbook'>"
         "<button class='k-btn k-btn-quiet k-btn-sm'>Upload and revalue</button></form>"
     )
-    sheet = dcf_sheets.sheet_id(store, ticker)
+    sync_state = dcf_sheets.sheet_status(store, ticker)
+    sheet = sync_state["sheet_id"]
     if sheet:
+        behind_pill = (
+            " <span class='k-pill k-pill-warn'>Sheet behind</span>"
+            if sync_state["status"] == "behind"
+            else ""
+        )
         sheets = (
             "<a class='k-btn k-btn-quiet k-btn-sm' "
             f"href='https://docs.google.com/spreadsheets/d/{quote(sheet)}/edit' target='_blank' "
             "rel='noopener noreferrer'>Open the Sheet</a>"
-            f"<form class='inline' method='post' action='{base}/pull'>"
+            + behind_pill
+            + f"<form class='inline' method='post' action='{base}/pull'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
             + _armed(
                 f"{base}/push",
@@ -1403,6 +1684,7 @@ def _source_lines(source: dict[str, Any]) -> str:
         "Refreshed: " + (", ".join(f"{k} {v}" for k, v in refreshed.items()) or "nothing") + ".",
         f"Kept: {', '.join(kept) or 'nothing'}.",
         *(f"Not refreshed: {n}." for n in cast(list[str], source.get("not_refreshed") or [])),
+        *(f"Check: {n}." for n in cast(list[str], source.get("sbc_check") or [])),
     ]
     return "<div class='prose'>" + "".join(f"<p>{_cites(x)}</p>" for x in lines) + "</div>"
 
@@ -1676,6 +1958,17 @@ def holding_link(ticker: str) -> str:
     return f"<a class='mono' href='/c/{quote(ticker)}'>{escape(ticker)}</a>"
 
 
+def _rebuilt_note(detail: Mapping[str, Any]) -> str:
+    """Why a posture reading is the kernel's own rebuild and not the tracker's."""
+    if detail.get("basis") != "holdings_reconstructed_fallback":
+        return ""
+    codes = ", ".join(detail.get("tracker_reason_codes") or []) or "no reason given"
+    return (
+        f"rebuilt from holdings, {detail.get('window_start')} to {detail.get('window_end')}; "
+        f"tracker unavailable: {codes}"
+    )
+
+
 def portfolio_page(store: KernelStore) -> str:
     """Weights, zones and posture as ratios (never market values), the chip and the cash band."""
     day = dt.date.today()
@@ -1687,17 +1980,18 @@ def portfolio_page(store: KernelStore) -> str:
         for t, w in sorted(held["weights"].items(), key=lambda kv: -float(kv[1]["value"]))
     ]
     posture = [
-        f"<tr><td>{escape(k.split(':', 1)[1].replace('_', ' '))}</td><td class='num'>"
+        f"<tr><td>{escape(portfolio.posture_label(str(k)))}"
+        + (f" <span class='k-label'>{escape(note)}</span>" if note else "")
+        + "</td><td class='num'>"
         + (
             _cites(f"{_number(float(r['value']), r['unit'])} [s:{r['id']}]")
             if r["value"] is not None
-            else escape(
-                "unavailable: "
-                + ", ".join(json.loads(r["detail_json"] or "{}").get("reason_codes", []))
-            )
+            else escape("unavailable: " + ", ".join(detail.get("reason_codes", [])))
         )
         + "</td></tr>"
         for k, r in held["posture"].items()
+        for detail in [cast(dict[str, Any], json.loads(r["detail_json"] or "{}"))]
+        for note in [_rebuilt_note(detail)]
     ]
     limits = [
         f"<li>{escape(str(r['body']))} <span class='k-label'>"
@@ -2066,7 +2360,7 @@ def make_handler(
         def _with_store(self, render: Callable[[KernelStore], str]) -> None:
             store = KernelStore.open(db)
             try:
-                html = render(store)
+                html = _with_count(store, render(store))
                 self._send(HTTPStatus.OK, html.encode(), "text/html; charset=utf-8")
             except NotFoundError as missing:
                 self._send(
@@ -2102,6 +2396,8 @@ def make_handler(
                 self._with_store(shared_page)
             elif path == "/review":
                 self._with_store(review_page)
+            elif path == "/triage":
+                self._with_store(triage_page)
             elif len(parts) == 3 and parts[0] == "dcf" and parts[2] == "workbook":
                 self._workbook(parts[1].upper())
             elif path == "/healthz":
@@ -2208,6 +2504,19 @@ def make_handler(
                 elif path == ["review"]:
                     review.answer(store, form.get("key", ""), form.get("answer", ""))
                     back = "/review"
+                elif len(path) == 3 and path[0] == "decision" and path[1].isdigit():
+                    back = "/triage"
+                    _explain_or_archive(store, int(path[1]), path[2], form)
+                elif len(path) == 3 and path[0] == "redteam" and path[1].isdigit():
+                    from kernel import lenses  # it loads the lens writers; only an answer needs it
+
+                    back = "/triage"
+                    if path[2] != "respond":
+                        raise ValueError(f"unknown red-team action {path[2]!r}")
+                    lenses.respond(store, int(path[1]), form.get("action", ""), form.get("note"))
+                elif path == ["alerts", "dismiss"]:
+                    back = "/triage"
+                    _dismiss_matching(store, form)
                 elif path == ["dcf", "assumptions"]:
                     lines = shared_post(store, form)
                     if lines is not None:

@@ -346,6 +346,33 @@
    [
     "us-gaap",
     "AvailableForSaleSecuritiesDebtSecuritiesCurrent"
+   ],
+   [
+    "ifrs-full",
+    "ShorttermDepositsNotClassifiedAsCashEquivalents"
+   ],
+   [
+    "ifrs-full",
+    "OtherCurrentFinancialAssets"
+   ],
+   [
+    "ifrs-full",
+    "CurrentFinancialAssets"
+   ],
+   [
+    "ifrs-full",
+    "CurrentInvestments"
+   ]
+  ]
+ },
+ {
+  "line_item": "cash_and_short_term_investments",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "CashCashEquivalentsAndShortTermInvestments"
    ]
   ]
  },
@@ -519,6 +546,22 @@
    [
     "us-gaap",
     "DebtCurrent"
+   ],
+   [
+    "us-gaap",
+    "ShortTermBorrowings"
+   ],
+   [
+    "ifrs-full",
+    "CurrentBorrowingsAndCurrentPortionOfNoncurrentBorrowings"
+   ],
+   [
+    "ifrs-full",
+    "ShorttermBorrowings"
+   ],
+   [
+    "ifrs-full",
+    "CurrentPortionOfLongtermBorrowings"
    ]
   ]
  },
@@ -542,6 +585,10 @@
    [
     "ifrs-full",
     "LongtermBorrowings"
+   ],
+   [
+    "ifrs-full",
+    "NoncurrentPortionOfNoncurrentBorrowings"
    ]
   ]
  },
@@ -608,6 +655,63 @@
    [
     "us-gaap",
     "OperatingLeaseLiabilityNoncurrent"
+   ]
+  ]
+ },
+ {
+  "line_item": "finance_lease_liability",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "FinanceLeaseLiability"
+   ],
+   [
+    "us-gaap",
+    "CapitalLeaseObligations"
+   ],
+   [
+    "ifrs-full",
+    "LeaseLiabilities"
+   ]
+  ]
+ },
+ {
+  "line_item": "finance_lease_liability_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "FinanceLeaseLiabilityCurrent"
+   ],
+   [
+    "us-gaap",
+    "CapitalLeaseObligationsCurrent"
+   ],
+   [
+    "ifrs-full",
+    "CurrentLeaseLiabilities"
+   ]
+  ]
+ },
+ {
+  "line_item": "finance_lease_liability_non_current",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "FinanceLeaseLiabilityNoncurrent"
+   ],
+   [
+    "us-gaap",
+    "CapitalLeaseObligationsNoncurrent"
+   ],
+   [
+    "ifrs-full",
+    "NoncurrentLeaseLiabilities"
    ]
   ]
  },
@@ -754,25 +858,6 @@
   ]
  },
  {
-  "line_item": "operating_cash_flow",
-  "kind": "monetary",
-  "sign": 1,
-  "rungs": [
-   [
-    "us-gaap",
-    "NetCashProvidedByUsedInOperatingActivities"
-   ],
-   [
-    "us-gaap",
-    "NetCashProvidedByUsedInOperatingActivitiesContinuingOperations"
-   ],
-   [
-    "ifrs-full",
-    "CashFlowsFromUsedInOperatingActivities"
-   ]
-  ]
- },
- {
   "line_item": "net_cash_from_investing",
   "kind": "monetary",
   "sign": 1,
@@ -824,31 +909,36 @@
     "PaymentsToAcquireProductiveAssets"
    ],
    [
+    "us-gaap",
+    "PaymentsToAcquireOtherPropertyPlantAndEquipment"
+   ],
+   [
+    "us-gaap",
+    "PaymentsToAcquireOtherProductiveAssets"
+   ],
+   [
+    "us-gaap",
+    "PaymentsToAcquireMachineryAndEquipment"
+   ],
+   [
+    "us-gaap",
+    "PaymentsForCapitalImprovements"
+   ],
+   [
     "ifrs-full",
     "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
+   ],
+   [
+    "us-gaap",
+    "PaymentsToDevelopSoftware"
    ],
    [
     "us-gaap",
     "PaymentsForSoftware"
-   ]
-  ]
- },
- {
-  "line_item": "investments_in_ppe",
-  "kind": "monetary",
-  "sign": -1,
-  "rungs": [
-   [
-    "us-gaap",
-    "PaymentsToAcquirePropertyPlantAndEquipment"
    ],
    [
     "us-gaap",
-    "PaymentsToAcquireProductiveAssets"
-   ],
-   [
-    "ifrs-full",
-    "PurchaseOfPropertyPlantAndEquipmentClassifiedAsInvestingActivities"
+    "PaymentsToAcquireSoftware"
    ]
   ]
  },
@@ -856,6 +946,7 @@
   "line_item": "stock_based_compensation",
   "kind": "monetary",
   "sign": 1,
+  "magnitude": true,
   "rungs": [
    [
     "us-gaap",

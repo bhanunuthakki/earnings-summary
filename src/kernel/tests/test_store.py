@@ -1,0 +1,143 @@
+"""Store reads and writes: bulk alert dismissal, and which dates are an issuer's quarters."""
+
+from __future__ import annotations
+
+import datetime as dt
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+from kernel import facts
+from kernel.store import KernelStore
+
+NOW = "2026-12-01T00:00:00+00:00"
+TONE, ITEM = "disclosure:abnormal_tone_shift", "disclosure:item_removed"
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    """ACME: 1 tone, 2 old item, 3 loop note. BETA: 4 tone, 5 old tone."""
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.begin()
+    acme, beta = kernel.ensure_issuer("ACME"), kernel.ensure_issuer("BETA")
+    today = dt.datetime.now(dt.UTC)
+    kernel.insert_rows(
+        "alerts",
+        [
+            {
+                "id": ident,
+                "issuer_id": issuer_id,
+                "kind": kind,
+                "body": f"Alert {ident}.",
+                "created_at": (today - dt.timedelta(days=age)).isoformat(timespec="seconds"),
+            }
+            for ident, issuer_id, kind, age in (
+                (1, acme, TONE, 1),
+                (2, acme, ITEM, 100),
+                (3, acme, "ops:readout_refused", 100),
+                (4, beta, TONE, 1),
+                (5, beta, TONE, 100),
+            )
+        ],
+    )
+    kernel.commit()
+    yield kernel
+    kernel.close()
+
+
+def _open(store: KernelStore) -> set[int]:
+    return {int(r["id"]) for r in store.alerts()}
+
+
+def test_each_filter_and_their_combination_narrow_what_closes(store: KernelStore) -> None:
+    assert store.resolve_alerts_bulk(NOW, ticker="BETA", kind=TONE, older_than_days=90) == 1
+    assert _open(store) == {1, 2, 3, 4}
+    assert store.resolve_alerts_bulk(NOW, older_than_days=90) == 1  # the loop's note stays open
+    assert _open(store) == {1, 3, 4}
+    assert store.resolve_alerts_bulk(NOW, issuer_id=store.issuer_id("ACME")) == 1
+    assert _open(store) == {3, 4}
+    assert store.resolve_alerts_bulk(NOW, kind=TONE) == 1
+    assert store.resolve_alerts_bulk(NOW, alert_ids=[]) == 0
+    assert store.resolve_alerts_bulk(NOW, alert_ids=[3, 5]) == 1  # 5 is closed already
+    assert _open(store) == set()
+
+
+def test_no_filter_an_unknown_name_and_a_bad_age_close_nothing(store: KernelStore) -> None:
+    with pytest.raises(ValueError, match="name a ticker"):
+        store.resolve_alerts_bulk(NOW)
+    with pytest.raises(ValueError, match="unknown issuer"):
+        store.resolve_alerts_bulk(NOW, ticker="ZZZZ")
+    for age in (0, -1, 10**9):
+        with pytest.raises(ValueError, match="alert age"):
+            store.resolve_alerts_bulk(NOW, older_than_days=age)
+    assert _open(store) == {1, 2, 3, 4, 5}
+
+
+# --- the issuer's quarters ------------------------------------------------------------------------
+
+
+def _fact(store: KernelStore, end: str, metric: str = "fin:revenue") -> int:
+    store.ensure_metrics([{"key": metric, "family": "financial", "label": metric}])
+    row = {"issuer_id": 1, "metric_key": metric, "period_end": end, "period_type": "Q3"}
+    fact_id = store.insert_one("facts", row | {"kind": "reported", "status": "admitted"})
+    store.commit()
+    return fact_id
+
+
+def test_a_date_that_has_not_come_is_no_quarter_end(store: KernelStore) -> None:
+    for end in ("2026-10-31", "2027-01-31"):  # a release table's rows: ``period_start`` is NULL
+        _fact(store, end)
+    assert store.quarter_ends(1, "2026-12-24") == [("2026-10-31", 1)]
+    assert store.quarter_ends(1, "2027-01-31") == [("2027-01-31", 1), ("2026-10-31", 1)]
+    today = dt.datetime.now(dt.UTC).date()
+    _fact(store, (today + dt.timedelta(days=30)).isoformat())
+    assert all(end <= today.isoformat() for end, _ in store.quarter_ends(1))
+    assert store.fiscal_ends(1) == tuple(store.quarter_ends(1))
+
+
+def test_a_rejected_fact_is_no_quarter_end_until_the_owner_clears_it(store: KernelStore) -> None:
+    kept, wrong = _fact(store, "2026-06-30"), _fact(store, "2026-09-30")
+    both = [("2026-09-30", 1), ("2026-06-30", 1)]
+    # A carried record names no fact, and a pick is not a rejection.
+    for payload in (None, "not json", "[]"):
+        store.insert_one(
+            "fact_decisions", {"issuer_id": 1, "action": "reject", "payload_json": payload}
+        )
+    store.commit()
+    facts.override(store, kept, "pick", "the filing")
+    assert store.quarter_ends(1) == both
+    facts.override(store, wrong, "reject", "guidance, not a result")
+    assert store.quarter_ends(1) == both[1:] and store.fiscal_ends(1) == (both[1],)
+    facts.override(store, wrong, "clear", "it was right")
+    assert store.quarter_ends(1) == both
+
+
+def test_the_share_count_on_a_cover_is_no_quarter_end(store: KernelStore) -> None:
+    shares = "fin:common_shares_outstanding"
+    for end, metric in (
+        ("2026-11-30", "fin:revenue"),
+        ("2026-11-30", shares),
+        ("2026-12-10", shares),
+    ):
+        _fact(store, end, metric)
+    assert store.quarter_ends(1, "2026-12-24") == [("2026-11-30", 1)]
+
+
+def test_two_judged_dates_of_one_quarter_are_listed_once(store: KernelStore) -> None:
+    def judged(end: str, *lines: str, status: str = "met") -> None:
+        for line in lines:
+            store.put_thesis_check(
+                {"issuer_id": 1, "period_end": end, "line_key": line, "status": status}
+                | {"checked_at": NOW}
+            )
+        store.commit()
+
+    judged("2026-09-27", "a", "b")
+    judged("2026-09-30", "a")
+    judged("2026-06-28", "a")
+    judged("2026-06-30", "a", "b", status="cannot_judge")
+    assert store.thesis_periods(1) == ["2026-09-27", "2026-06-28"]  # the most verdicts
+    _fact(store, "2026-09-30")
+    _fact(store, "2026-06-30")  # the facts' own date, but nothing was judged there
+    assert store.thesis_periods(1) == ["2026-09-30", "2026-06-28"]

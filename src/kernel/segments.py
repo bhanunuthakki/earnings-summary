@@ -28,6 +28,8 @@ filers' 6-K notes with an LLM. The kernel reads the filings:
   superseding row.
 - ``history``: the last quarters per axis and metric through ``facts.resolve``. A quarter
   shows the members of the latest filing that presents it; nothing missing is shown as zero.
+- Owner decisions hold in all of these: a rejected figure is a gap, a quarter derived from
+  one does not count, and a member with every figure rejected is no member.
 """
 
 from __future__ import annotations
@@ -36,7 +38,7 @@ import datetime as dt
 import itertools
 import json
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -45,16 +47,30 @@ from kernel.store import KernelStore
 from kernel.tables import Table
 
 EXTRACTOR, VERSION = "kernel.segments", "1"
+TOTALS_EXTRACTOR = "kernel.segments.xbrl_instance_totals"
 TABLE_EXTRACTOR = "kernel.segments.release_table"
 DERIVE_FORMULA, BREAK_FORMULA = "segment_quarter_from_ytd@1", "segment_break@1"
 REVENUE, OPERATING, BREAK = "segment:revenue", "segment:operating_income", "segment:break"
+BASIS_BREAK = "basis:break"
 METRICS = (REVENUE, OPERATING)
 METRIC_ROWS = [
     {"key": REVENUE, "family": "financial", "label": "segment revenue", "origin": EXTRACTOR},
     {"key": OPERATING, "family": "financial", "label": "segment operating income",
      "origin": EXTRACTOR},
     {"key": BREAK, "family": "financial", "label": "segment break", "origin": EXTRACTOR},
+    {"key": BASIS_BREAK, "family": "financial", "label": "accounting or definition break",
+     "origin": EXTRACTOR},
 ]  # fmt: skip
+_ONE_OFF_MEMBER = re.compile(
+    r"(?i)\b(?:matter|settlement|litigation|regulatory|fine|penalty|restructuring|ftc)\b"
+)
+
+
+def is_one_off_member(name: str) -> bool:
+    """Whether a product-axis member names a one-off legal/regulatory item, not a product line."""
+    return bool(_ONE_OFF_MEMBER.search(name))
+
+
 AXES = {
     "StatementBusinessSegmentsAxis": "segment",
     "SegmentsAxis": "segment",
@@ -66,8 +82,15 @@ AXES = {
 AXIS_ORDER = ("segment", "product", "geography")
 # Axes that qualify a concentration-of-risk disclosure; on a revenue amount they change nothing.
 NEUTRAL_AXES = frozenset({"ConcentrationRiskByBenchmarkAxis", "ConcentrationRiskByTypeAxis"})
-TOTAL_MEMBERS = frozenset(
-    {"ReportableSegmentsMember", "OperatingSegmentsMember", "ConsolidatedEntitiesMember"}
+TOTAL_MEMBERS = frozenset(  # filers and taxonomies spell the same total in both numbers
+    {
+        "ReportableSegmentsMember",
+        "ReportableSegmentMember",
+        "ReportableSegmentAggregationBeforeOtherOperatingSegmentMember",
+        "OperatingSegmentsMember",
+        "OperatingSegmentMember",
+        "ConsolidatedEntitiesMember",
+    }
 )
 CONCEPTS = {  # per axis, the first concept with members in the filing is read
     REVENUE: (
@@ -98,6 +121,7 @@ _QUARTER_OF_SPAN = {
     9: ("Q3", "6M"),
     12: ("Q4", "9M"),
 }  # (quarter, the shorter span)
+_TAG = re.compile(r"\[(?:[^]=]*:)?([^]=:]+)=(?:[^]=]*:)?([^]=:]+)\]")  # raw_label's [axis=member]
 _MARKS = re.compile(r"(?<=[a-z®)])\d(?:,\d)*$|\s*\*+$|\s*\((?:\d{1,2}|[a-z]|[iv]{1,3})\)$")
 
 
@@ -168,9 +192,24 @@ def instance(content: bytes, concepts: frozenset[str] | None = None) -> list[Poi
         contexts[str(ctx.get("id"))] = (start.strip() if start else None, end.strip(), members)
     units: dict[str, str] = {}
     for unit in root.iter(f"{_XBRLI}unit"):
+        div = unit.find(f"{_XBRLI}divide")
+        if div is not None:
+            num = [
+                (m.text or "").strip()
+                for m in div.findall(f"{_XBRLI}unitNumerator/{_XBRLI}measure")
+            ]
+            den = [
+                (m.text or "").strip()
+                for m in div.findall(f"{_XBRLI}unitDenominator/{_XBRLI}measure")
+            ]
+            if len(num) == 1 and len(den) == 1:
+                units[str(unit.get("id"))] = (
+                    f"{num[0].removeprefix('iso4217:')}/{den[0].removeprefix('xbrli:')}"
+                )
+            continue
         measures = [(m.text or "").strip() for m in unit.iter(f"{_XBRLI}measure")]
         if len(measures) == 1:
-            units[str(unit.get("id"))] = measures[0].removeprefix("iso4217:")
+            units[str(unit.get("id"))] = measures[0].removeprefix("iso4217:").removeprefix("xbrli:")
     out: list[Point] = []
     for node in root:
         ref = node.get("contextRef")
@@ -261,7 +300,10 @@ def instance_rows(
         if any(abs(v - point.value) <= 1e-9 * max(1.0, abs(point.value)) for v in same):
             continue  # the same figure in another context
         first.setdefault(key, point.value)
-        dims = {axis: label(member), **({"segment": inside} if inside else {})}
+        member_label = label(member)
+        dims: dict[str, Any] = {axis: member_label, **({"segment": inside} if inside else {})}
+        if axis == "product" and is_one_off_member(member_label):
+            dims["one_off"] = True
         raw_label = point.concept + "".join(f" [{d}={m}]" for d, m in point.members)
         rows.append(
             {
@@ -396,7 +438,8 @@ class _Series:
 
     rows: list[Any]
     resolved: dict[tuple[str, str, str, str], facts.ResolvedFact]  # (metric, dims, end, type)
-    shown: dict[tuple[str, str, str, str], dict[int, dict[str, Any]]]  # key -> doc -> label -> row
+    # key -> doc -> label -> row, or None for a figure the owner rejected
+    shown: dict[tuple[str, str, str, str], dict[int, dict[str, Any]]]
     filed: dict[int, str]  # document id -> filed or fetched time
     dims: dict[tuple[str, str], str] = field(default_factory=dict[tuple[str, str], str])
     ends: dict[tuple[str, str, str], list[str]] = field(
@@ -410,28 +453,85 @@ def _norm(dims: object) -> str:
 
 def _dim(dims: str) -> tuple[str, str]:
     """(axis kind, member label); a product or area within a segment is ``X · segment``."""
-    loaded: dict[str, str] = json.loads(dims)
+    loaded: dict[str, Any] = json.loads(dims)
+    loaded.pop("one_off", None)
     within = loaded.pop("segment") if len(loaded) > 1 else None
     kind, name = next(iter(loaded.items()))
-    return kind, f"{name} · {within}" if within else name
+    return str(kind), f"{name} · {within}" if within else str(name)
+
+
+def _slot(row: Any) -> tuple[object, ...]:
+    dims = _norm(row["dims_json"])
+    return row["document_id"], row["metric_key"], row["period_end"], row["period_type"], dims
+
+
+def _total_name(row: Any) -> str | None:
+    """The segment a stored figure names for what ``TOTAL_MEMBERS`` now reads as the total."""
+    tags = _TAG.findall(str(row["raw_label"] or ""))
+    if any(AXES.get(axis) == "segment" and member in TOTAL_MEMBERS for axis, member in tags):
+        return json.loads(str(row["dims_json"] or "{}")).get("segment")
+    return None
+
+
+def _without_totals(found: Sequence[Any], picked: Collection[int]) -> list[Any]:
+    """Stored rows as ``instance_rows`` reads them now: rows kept before a total member was
+    known name it as a segment. The total is no row; a product within it is the product, and
+    gives way to the product's own figure in the same filing unless the owner picked it."""
+    totals = {_total_name(row) for row in found} - {None}
+    own = {_slot(row) for row in found if row["kind"] == "reported"}
+    out: list[Any] = []
+    for row in found:
+        dims: dict[str, str] = json.loads(str(row["dims_json"] or "{}"))
+        derived = row["kind"] == "derived"  # it has no QName, only the label of its inputs
+        if dims.get("segment") in totals and (derived or _total_name(row)):
+            del dims["segment"]
+            if not dims:
+                continue
+            row = {**dict(row), "dims_json": json.dumps(dims)}
+            if not derived and int(row["id"]) not in picked and _slot(row) in own:
+                continue
+        out.append(row)
+    return out
 
 
 def _series(store: KernelStore, issuer_id: int) -> _Series:
-    rows = store.admitted_facts(issuer_id, list(METRICS))
+    picked, rejected = facts.owner_decisions(store, issuer_id)
+    calendar = store.fiscal_ends(issuer_id)
+    found = store.admitted_facts(issuer_id, list(METRICS))
+    have = {int(r["id"]) for r in found}
+    found += [  # a pick can be a fact the extractor left out
+        r for r in store.resolution_rows(sorted(set(picked) - have)) if r["metric_key"] in METRICS
+    ]
+    rows = _without_totals(found, picked)
+    for row in rows:
+        if row["formula_id"] == DERIVE_FORMULA and int(row["id"]) not in picked:
+            inputs = {int(i["fact_id"]) for i in json.loads(row["inputs_json"] or "[]")}
+            if inputs & rejected.keys():
+                rejected.setdefault(int(row["id"]), "derived from a rejected figure")
     resolved = {
         (f.metric_key, f.dims, f.period_end, f.period_type or ""): f
-        for f in facts.resolve(rows, store.ticker(issuer_id))
+        for f in facts.resolve(
+            rows, store.ticker(issuer_id), picked=picked, rejected=rejected, ends=calendar
+        )
     }
+    live = {(metric, *_dim(dims)) for metric, dims, _, _ in resolved}
     shown: dict[tuple[str, str, str, str], dict[int, dict[str, Any]]] = {}
     filed: dict[int, str] = {}
     for row in rows:
         if row["kind"] != "reported" or row["document_id"] is None:
             continue
         axis, name = _dim(str(row["dims_json"]))
+        if (row["metric_key"], axis, name) not in live:
+            continue
         doc = int(row["document_id"])
         filed[doc] = str(row["doc_filed_at"] or row["doc_fetched_at"] or "")
-        key = (str(row["metric_key"]), axis, str(row["period_end"])[:10], str(row["period_type"]))
-        shown.setdefault(key, {}).setdefault(doc, {})[name] = row
+        end = facts.canonical_end(calendar, str(row["period_end"])[:10])
+        key = (str(row["metric_key"]), axis, end, str(row["period_type"]))
+        names = shown.setdefault(key, {}).setdefault(doc, {})
+        if int(row["id"]) in rejected:
+            names.setdefault(name, None)
+        else:
+            names[name] = row
     named = {_dim(f.dims): f.dims for f in resolved.values()}
     ends: dict[tuple[str, str, str], list[str]] = {}
     for metric, dims, end, kind in resolved:
@@ -445,13 +545,6 @@ def _latest(series: _Series, key: tuple[str, str, str, str]) -> tuple[int, dict[
         return None
     doc = max(docs, key=lambda d: (series.filed.get(d, ""), d))
     return doc, docs[doc]
-
-
-def _near_end(ends: Sequence[str], target: str) -> str | None:
-    """The period end within 10 days of ``target`` (52/53-week years end on a weekday)."""
-    day = dt.date.fromisoformat(target)
-    found = [e for e in ends if abs((dt.date.fromisoformat(e) - day).days) <= 10]
-    return min(found, key=lambda e: abs((dt.date.fromisoformat(e) - day).days)) if found else None
 
 
 def _same_basis(
@@ -469,7 +562,7 @@ def _same_basis(
                 seen += [
                     _near(float(mine[n]["value"]), float(names[n]["value"]))
                     for n in members
-                    if n in mine and n in names
+                    if mine.get(n) is not None and names.get(n) is not None
                 ]
     return bool(seen) and all(seen)
 
@@ -484,7 +577,10 @@ def _spans(
     if later is None or later.kind != "reported":
         return "no reported year-to-date figure"
     shorter = _QUARTER_OF_SPAN[_SPAN_MONTHS[kind]][1]
-    back = _near_end(series.ends.get((metric, dims, shorter), []), release.months_back(end, 3))
+    # 52/53-week years end on a weekday, so the shorter span ends near the month end
+    back = facts.nearest_end(
+        series.ends.get((metric, dims, shorter), []), facts.months_back(end, 3)
+    )
     earlier = series.resolved.get((metric, dims, back or "", shorter))
     if back is None or earlier is None or earlier.kind != "reported":
         return "no reported shorter span"
@@ -507,12 +603,7 @@ def derive(store: KernelStore, issuer_id: int) -> int:
     """Quarters the filings give only as year-to-date. Returns the number of rows written."""
     series = _series(store, issuer_id)
     done = {
-        (
-            str(r["metric_key"]),
-            _norm(r["dims_json"]),
-            str(r["period_end"])[:10],
-            str(r["inputs_json"]),
-        )
+        (str(r["metric_key"]), _norm(r["dims_json"]), str(r["inputs_json"]))
         for r in series.rows
         if r["formula_id"] == DERIVE_FORMULA
     }
@@ -530,9 +621,9 @@ def derive(store: KernelStore, issuer_id: int) -> int:
             continue
         earlier, back = spans
         inputs = json.dumps([{"fact_id": later.fact_id}, {"fact_id": earlier.fact_id}])
-        if (metric, dims, end, inputs) in done:
+        if (metric, dims, inputs) in done:
             continue
-        done.add((metric, dims, end, inputs))
+        done.add((metric, dims, inputs))
         out.append(
             {
                 "issuer_id": issuer_id,
@@ -599,7 +690,13 @@ def _mapping(
             continue
         old = [d for d, names in docs.items() if set(names) == before]
         new = [d for d, names in docs.items() if set(names) == after]
-        pairs = [(o, n) for o in old for n in new if series.filed[n] > series.filed[o]]
+        pairs = [
+            (o, n)
+            for o in old
+            for n in new
+            if series.filed[n] > series.filed[o]
+            and None not in [*(docs[o][k] for k in gone), *(docs[n][k] for k in came)]
+        ]
         if not pairs:
             continue
         o, n = pairs[0]
@@ -626,14 +723,29 @@ def _mapping(
 
 def _filing_sets(series: _Series, metric: str, axis: str) -> list[tuple[str, str, set[str]]]:
     """(quarter end, type, members) of each filing's own latest quarter, in filing order.
-    Comparatives that a filing recasts onto its new basis are not a separate change."""
+    Comparatives that a filing recasts onto its new basis are not a separate change. One-off
+    legal/regulatory items on a product axis never trigger a segment break."""
     own: dict[int, tuple[str, str, set[str]]] = {}
     for (m, a, end, kind), docs in series.shown.items():
         if m != metric or a != axis or not kind.startswith("Q"):
             continue
         for doc, names in docs.items():
+            clean = {
+                n
+                for n, row in names.items()
+                if not (
+                    a == "product"
+                    and (
+                        is_one_off_member(n)
+                        or (
+                            row is not None
+                            and json.loads(str(row["dims_json"] or "{}")).get("one_off")
+                        )
+                    )
+                )
+            }
             if doc not in own or end > own[doc][0]:
-                own[doc] = (end, kind, set(names))
+                own[doc] = (end, kind, clean)
     return [own[d] for d in sorted(own, key=lambda d: (series.filed[d], d))]
 
 
@@ -666,6 +778,8 @@ def _recast(series: _Series, metric: str, axis: str) -> tuple[str, str, dict[str
         for old in docs:
             if old == new or set(docs[old]) != set(docs[new]):
                 continue
+            if None in [*docs[old].values(), *docs[new].values()]:
+                continue  # with a rejected figure there is no total to compare
             was = {k: float(r["value"]) for k, r in docs[old].items()}
             now = {k: float(r["value"]) for k, r in docs[new].items()}
             moved = sorted(k for k in now if not _near(was[k], now[k]))
@@ -690,12 +804,25 @@ def _recast(series: _Series, metric: str, axis: str) -> tuple[str, str, dict[str
 
 
 def record_breaks(store: KernelStore, issuer_id: int) -> int:
-    """Store the breaks that hold now; withdraw stored ones that no longer hold."""
+    """Store the breaks that hold now; withdraw stored ones that no longer hold. A break the
+    owner picked stays, and one the owner rejected is not stored again."""
     series = _series(store, issuer_id)
     now = breaks_now(series)
     stored = {
         (f.period_end, f.period_type or "", f.dims): f
-        for f in facts.resolve(store.admitted_facts(issuer_id, [BREAK]), store.ticker(issuer_id))
+        for f in facts.get(store, store.ticker(issuer_id), [BREAK]).facts
+    }
+    _, rejected = facts.owner_decisions(store, issuer_id)
+    calendar = store.fiscal_ends(issuer_id)
+    refused = {
+        (
+            facts.canonical_end(calendar, str(r["period_end"])[:10]),
+            str(r["period_type"] or ""),
+            _norm(r["dims_json"]),
+            str(r["text_value"]),
+        )
+        for r in store.admitted_facts(issuer_id, [BREAK])
+        if int(r["id"]) in rejected
     }
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     out: list[dict[str, Any]] = []
@@ -704,7 +831,9 @@ def record_breaks(store: KernelStore, issuer_id: int) -> int:
         found = now.get(key)
         body = None if found is None else {k: v for k, v in found.items() if k != "inputs"}
         text = json.dumps(body or {"kind": "withdrawn"}, sort_keys=True)
-        if (held is None and found is None) or (held is not None and held.text_value == text):
+        if held is not None and (held.text_value == text or held.override):
+            continue
+        if (*key, text) in refused:
             continue
         out.append(
             {
@@ -792,7 +921,8 @@ def history(store: KernelStore, ticker: str, quarters: int = 8) -> list[History]
                     use, note = renamed[name][0], f"as {renamed[name][0]}"
                 fact = series.resolved.get((metric, series.dims.get((axis, use), ""), end, kind))
                 if fact is None:
-                    cells.append(Cell(None, note="not presented"))
+                    why = "rejected by the owner" if use in present else "not presented"
+                    cells.append(Cell(None, note=why))
                     continue
                 if use not in present:
                     note = "earlier basis"  # the latest filing recast this quarter without it
@@ -813,3 +943,206 @@ def history(store: KernelStore, ticker: str, quarters: int = 8) -> list[History]
         table.rows.sort(key=lambda r: -(r[1][latest].value or float("-inf")))
         out.append(table)
     return out
+
+
+def active_breaks(
+    store: KernelStore, ticker: str, *, metric: str | None = None
+) -> list[dict[str, Any]]:
+    """Admitted ``segment:break`` and ``basis:break`` records for ``ticker`` (honoring owner
+    rejects, excluding withdrawn rows), optionally filtered to a target ``metric``."""
+    out: list[dict[str, Any]] = []
+    for fact in facts.get(store, ticker, [BREAK, BASIS_BREAK]).facts:
+        dims: dict[str, Any] = json.loads(fact.dims or "{}")
+        target_metric = str(dims.get("metric") or "")
+        if metric is not None and target_metric and target_metric != metric:
+            continue
+        if fact.metric_key == BREAK:
+            body: dict[str, Any] = json.loads(fact.text_value or "{}")
+            if body.get("kind") == "withdrawn":
+                continue
+            summary = f"{body.get('kind', 'break')} on {dims.get('axis', 'segment')}"
+            if body.get("before") or body.get("after"):
+                summary += (
+                    f" ({', '.join(body.get('before', []))} -> {', '.join(body.get('after', []))})"
+                )
+            out.append(
+                {
+                    "type": BREAK,
+                    "metric": target_metric or REVENUE,
+                    "period_end": fact.period_end,
+                    "period_type": fact.period_type,
+                    "kind": str(body.get("kind") or "break"),
+                    "summary": summary,
+                    "cite": fact.cite,
+                }
+            )
+        else:
+            out.append(
+                {
+                    "type": BASIS_BREAK,
+                    "metric": target_metric or "fin:revenue",
+                    "period_end": str(dims.get("first_period") or fact.period_end),
+                    "period_type": fact.period_type,
+                    "kind": str(dims.get("kind") or "accounting_basis"),
+                    "summary": str(fact.text_value or ""),
+                    "passage_id": dims.get("passage_id"),
+                    "cite": fact.cite,
+                }
+            )
+    return out
+
+
+def one_off_revenue(
+    store: KernelStore, ticker: str, period_end: str, period_type: str | None = None
+) -> list[tuple[str, float, str]]:
+    """Admitted one-off product-axis revenue items for ``ticker`` in one quarter:
+    ``(member_name, value, cite)``."""
+    found: list[tuple[str, float, str]] = []
+    for fact in facts.get(store, ticker, [REVENUE], periods=[period_end]).facts:
+        if period_type and fact.period_type and fact.period_type != period_type:
+            continue
+        if fact.value is None:
+            continue
+        dims: dict[str, Any] = json.loads(fact.dims or "{}")
+        member = str(dims.get("product") or "")
+        if member and (dims.get("one_off") or is_one_off_member(member)):
+            found.append((member, float(fact.value), fact.cite))
+    return found
+
+
+def breaks_overlapping(
+    store: KernelStore,
+    ticker: str,
+    *,
+    metrics: Collection[str] | None = None,
+    start: str | None = None,
+    end: str | None = None,
+) -> list[dict[str, Any]]:
+    """Admitted ``segment:break`` and ``basis:break`` records overlapping ``(start, end]``
+    (or ``<= end`` when ``start`` is omitted), optionally filtered to ``metrics``."""
+    metric_set = set(metrics) if metrics is not None else None
+    hits: list[dict[str, Any]] = []
+    for item in active_breaks(store, ticker):
+        b_end = str(item.get("period_end") or "")[:10]
+        if not b_end:
+            continue
+        if start is not None and b_end <= start[:10]:
+            continue
+        if end is not None and b_end > end[:10]:
+            continue
+        if metric_set is not None:
+            b_metric = str(item.get("metric") or "")
+            if (
+                b_metric
+                and b_metric not in metric_set
+                and not (
+                    item["type"] == BREAK and b_metric == REVENUE and "fin:revenue" in metric_set
+                )
+            ):
+                continue
+        hits.append(item)
+    return hits
+
+
+def format_break_warning(breaks: Sequence[dict[str, Any]]) -> str:
+    """Compact deterministic warning string for overlapping breaks."""
+    parts: list[str] = []
+    for item in breaks:
+        label_prefix = "basis break" if item.get("type") == BASIS_BREAK else "segment break"
+        period = str(item.get("period_end") or "")[:10]
+        summary = str(item.get("summary") or item.get("kind") or "break").strip()
+        cite = str(item.get("cite") or "")
+        part = f"{label_prefix} ({period}): {summary}"
+        if cite:
+            part += f" {cite}"
+        parts.append(part)
+    return "; ".join(parts)
+
+
+def company_total_rows(
+    content: bytes,
+    *,
+    issuer_id: int,
+    document_id: int,
+    fye_month: int,
+    captured_at: str,
+    accession: str | None = None,
+) -> list[dict[str, Any]]:
+    """M-59: undimensioned entity-total facts from one XBRL instance XML mapped through
+    ``xbrl_ladders.json``, used as a fallback only for periods/metrics missing from SEC
+    ``companyfacts``."""
+    from kernel import extract
+
+    ladders = extract.ladders()
+    wanted = frozenset(tag for lad in ladders for _, tag in lad["rungs"])
+    plain = [p for p in instance(content, wanted) if not p.members]
+    if not plain:
+        return []
+    by_concept: dict[str, list[Point]] = {}
+    for pt in plain:
+        by_concept.setdefault(pt.concept, []).append(pt)
+    rows: list[dict[str, Any]] = []
+    for lad in ladders:
+        metric = f"fin:{lad['line_item']}"
+        kind_unit = lad["kind"]
+        sign = float(lad["sign"])
+        magnitude = bool(lad.get("magnitude"))
+        claimed: set[tuple[str, str]] = set()
+        for taxonomy, tag in lad["rungs"]:
+            pts = by_concept.get(f"{taxonomy}:{tag}")
+            if not pts:
+                continue
+            basis = {"us-gaap": "GAAP", "ifrs-full": "IFRS"}.get(taxonomy)
+            for pt in pts:
+                unit = pt.unit or ""
+                if kind_unit == "shares" and unit != "shares":
+                    continue
+                if kind_unit == "per_share" and not unit.endswith("/shares"):
+                    continue
+                if kind_unit == "monetary" and not re.fullmatch(r"[A-Z]{3}", unit):
+                    continue
+                if pt.start is not None:
+                    months = _months(pt.start, pt.end)
+                    ptype = release.period_type(months, pt.end, fye_month) if months else None
+                else:
+                    ptype = release.period_type(3, pt.end, fye_month)
+                if ptype is None:
+                    continue
+                key = (pt.end, ptype)
+                if key in claimed:
+                    continue
+                claimed.add(key)
+                value = abs(pt.value) * sign if magnitude else pt.value * sign
+                currency = unit.split("/")[0] if unit != "shares" else None
+                rows.append(
+                    {
+                        "issuer_id": issuer_id,
+                        "metric_key": metric,
+                        "period_start": pt.start,
+                        "period_end": pt.end,
+                        "period_type": ptype,
+                        "dims_json": "{}",
+                        "value": value,
+                        "unit": unit,
+                        "currency": currency,
+                        "basis": basis,
+                        "scope": "consolidated",
+                        "raw_label": pt.concept,
+                        "raw_value_text": pt.raw,
+                        "kind": "reported",
+                        "document_id": document_id,
+                        "locator_json": json.dumps(
+                            {
+                                "context": pt.context,
+                                **({"id": pt.fact} if pt.fact else {}),
+                                **({"accn": accession} if accession else {}),
+                            },
+                            sort_keys=True,
+                        ),
+                        "extractor": TOTALS_EXTRACTOR,
+                        "extractor_version": VERSION,
+                        "captured_at": captured_at,
+                        "status": "admitted",
+                    }
+                )
+    return rows

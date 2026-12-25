@@ -517,10 +517,21 @@ def _crisis_lab(crises: Sequence[Mapping[str, Any]], tip: _TipSeq) -> str:
         meta = (
             f"<span>{escape(str(c['start']))} → {escape(str(c['end']))}</span>"
             f"<span>Book {_pct(c.get('book_pct'))}</span>"
-            f"<span>SPY {_pct(c.get('spy_pct'))}</span>"
+            + (
+                f"<span>Trough {_pct(c.get('trough_pct'))}</span>"
+                if c.get("trough_pct") is not None
+                else ""
+            )
+            + f"<span>SPY {_pct(c.get('spy_pct'))}</span>"
             f"<span>QQQ {_pct(c.get('qqq_pct'))}</span>"
             + (f"<span>Spread {c['spread_bps']:+d}bp</span>" if c.get("available") else "")
-            + f"<span>Cov {_pct(c.get('coverage_pct'), False)}</span>"
+            + f"<span>Cov {_pct(c.get('coverage_pct'), False)}"
+            + (
+                f" (direct {_pct(c.get('direct_weight_pct'), False)}, proxy {_pct(c.get('proxy_weight_pct'), False)})"
+                if c.get("proxy_weight_pct")
+                else ""
+            )
+            + "</span>"
         )
         panels.append(
             f"<div data-crisis-panel='{escape(cid)}'{' hidden' if cid != default_id else ''}>"
@@ -964,6 +975,9 @@ def render(
         f"<span class='k-chip'>{escape(k)} {_pct(v, False)}</span>"
         for k, v in got["sleeves"].items()
     )
+    nav = got["weight_basis"]["gross_long_nav_pct"]
+    if abs(nav - 100.0) >= 0.05:
+        chips += f"<span class='k-chip'>weights are shares of gross longs, {nav:.1f}% of NAV</span>"
     rot = got["rotation"]
     weak = _grid(
         ["Weakest held", "Weight", "Case", "DCF base"],

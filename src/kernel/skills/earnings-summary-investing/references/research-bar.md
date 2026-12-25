@@ -21,12 +21,12 @@ file says what to argue. `kernel eval grade` scores the result against the same 
    evidence proved and what it left unproven.
 5. **Say what the price assumes.** Cite the supplied `valuation` rows (`price`,
    `forward_pe`, `peer_median`, `fcf_yield`, `trailing_pe`, `price_to_sales`, `dcf`,
-   `dcf_bull`, `dcf_bear`, `dcf_gap`, and reverse-DCF `dcf_base_*` / `dcf_implied_*`
-   levers, each with `[s:id]`) to state as inference the multi-year operating path the
-   current price implies. Name the one or two lowest-confidence multi-year assumptions.
-   Test both directions: where optimism outruns the evidence, and where the price or a
-   mechanical fade model shows a lack of imagination about how far unit economics can
-   compound.
+   `dcf_bull`, `dcf_bear`, `dcf_upside` = `DCF / price - 1`, and reverse-DCF `dcf_base_*` /
+   `dcf_implied_*` levers, each with `[s:id]`) to state as inference the multi-year
+   operating path the current price implies. Name the one or two lowest-confidence
+   multi-year assumptions. Test both directions: where optimism outruns the evidence, and
+   where the price or a mechanical fade model shows a lack of imagination about how far
+   unit economics can compound.
 6. **Compare management's words with results.** Use earlier guidance and commitments. Note
    concessions in Q&A, changed wording, a changed metric scope and a disclosure that
    disappeared.

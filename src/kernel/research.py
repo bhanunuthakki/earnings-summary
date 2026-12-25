@@ -146,6 +146,10 @@ def write(
         return Memo(ticker, "no_source")
     period_end = str(max(s["period_end"] for s in bundle["sources"]))[:10]
     key = artifacts.input_hash([json.dumps(bundle, sort_keys=True, default=str)])
+    issuer_id = int(store.issuer_id(ticker) or 0)
+    same = store.artifact(kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key)
+    if same is not None:  # unchanged evidence (it is dated today): no new call
+        return Memo(ticker, "reused", int(same["id"]), period_end)
     asked = prompt(bundle)
     priced = valuation.section(store, ticker, period_end, today)
     body = loop.assembled(store, ticker, period_end, writer(asked, ticker), priced)

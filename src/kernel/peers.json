@@ -1,5 +1,12 @@
 {
  "_source": "legacy comparable_set_members, snapshot 0084, harvested 2026-11-29: llm_ratified, then llm_ratified context-only, then industry_seed; at most six; owner-editable",
+ "1548.HK": [
+  "2269.HK",
+  "2359.HK",
+  "LONN.SW",
+  "CRL",
+  "MEDP"
+ ],
  "ABNB": [
   "ETSY",
   "UBER",
@@ -79,6 +86,13 @@
   "SRE",
   "TRP",
   "WMB"
+ ],
+ "BIRK": [
+  "DECK",
+  "ONON",
+  "CROX",
+  "SHOO",
+  "LULU"
  ],
  "BKNG": [
   "ABNB",
@@ -240,12 +254,12 @@
   "DT"
  ],
  "FCX": [
-  "AAL",
-  "ANTO",
-  "FM",
-  "GLEN",
-  "IVN",
-  "LUN"
+  "AAL.L",
+  "ANTO.L",
+  "FM.TO",
+  "GLEN.L",
+  "IVN.TO",
+  "LUN.TO"
  ],
  "FIGR": [
   "LC",
@@ -279,14 +293,6 @@
   "TENB",
   "CRWD"
  ],
- "GOOG": [
-  "AMZN",
-  "MSFT",
-  "ORCL",
-  "BABA",
-  "BIDU",
-  "NAVER"
- ],
  "GOOGL": [
   "AMZN",
   "MSFT",
@@ -299,7 +305,7 @@
   "LULU",
   "RL",
   "AS",
-  "BRBY",
+  "BRBY.L",
   "MONRF",
   "ONON"
  ],
@@ -355,9 +361,9 @@
   "HUBS",
   "AMPL",
   "BRZE",
-  "DOTD",
+  "DOTD.L",
   "RAMP",
-  "SINCH"
+  "SINCH.ST"
  ],
  "LITE": [
   "CIEN",
@@ -383,6 +389,13 @@
   "OSCR",
   "PLMR"
  ],
+ "LVMUY": [
+  "HESAY",
+  "CFRUY",
+  "PPRUY",
+  "MONRF",
+  "BRBY.L"
+ ],
  "MA": [
   "CPAY",
   "FIS",
@@ -390,6 +403,14 @@
   "PYPL",
   "ADYEY",
   "FI"
+ ],
+ "MBGL": [
+  "CARG",
+  "CARS",
+  "ACVA",
+  "VRSK",
+  "SPGI",
+  "FDS"
  ],
  "MDB": [
   "DDOG",
@@ -586,11 +607,18 @@
   "NTNX",
   "RPD"
  ],
+ "RDDT": [
+  "META",
+  "PINS",
+  "SNAP",
+  "GOOGL",
+  "TTD"
+ ],
  "RGEN": [
   "DHR",
   "TMO",
   "BIO",
-  "DIM",
+  "DIM.PA",
   "BAX",
   "COO"
  ],
@@ -674,7 +702,11 @@
   "RXRX"
  ],
  "TJX": [
-  "ROST"
+  "ROST",
+  "BURL",
+  "FIVE",
+  "OLLI",
+  "WMT"
  ],
  "TMO": [
   "BRKR",
@@ -706,6 +738,13 @@
   "TSEM",
   "UMC",
   "AMD"
+ ],
+ "TWST": [
+  "ILMN",
+  "TXG",
+  "TECH",
+  "BRKR",
+  "RGEN"
  ],
  "TXN": [
   "MCHP",

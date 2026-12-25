@@ -106,12 +106,16 @@ def _command(argv: list[str] | None) -> int:
     read.add_argument("--period", action="append", help="period end, YYYY-MM-DD")
     read.add_argument("--period-type")
     read.add_argument("--as-of")
-    decide = commands.add_parser("facts", help="owner decisions the resolver honours")
-    decide.add_argument("verb", choices=["override"])
+    decide = commands.add_parser("facts", help="owner decisions and preview-first fact repair")
+    decide.add_argument("verb", choices=["override", "repair"])
     decide.add_argument("--db", type=Path, required=True)
-    decide.add_argument("--fact", type=int, required=True, help="the fact id (f:<id>)")
-    decide.add_argument("--action", choices=list(facts.ACTIONS), required=True)
-    decide.add_argument("--reason", required=True, help="the owner's reason, kept on record")
+    decide.add_argument("--fact", type=int, help="the fact id (f:<id>), for override")
+    decide.add_argument("--action", choices=list(facts.ACTIONS), help="for override")
+    decide.add_argument("--reason", help="the owner's reason, kept on record, for override")
+    decide.add_argument("--ticker", help="ticker to preview/repair, for repair")
+    decide.add_argument(
+        "--apply", action="store_true", help="write superseding repair rows (default: preview)"
+    )
     text = commands.add_parser("passages", help="search or list passages as JSON")
     text.add_argument("--db", type=Path, required=True)
     text.add_argument("--ticker")
@@ -644,7 +648,7 @@ def _command(argv: list[str] | None) -> int:
                 model=llm.MODEL,
             )
             print(json.dumps(done, indent=2))
-            return 0
+            return 1 if done["status"].startswith("parse_failed") else 0
         finally:
             store.close()
 
@@ -845,8 +849,8 @@ def _command(argv: list[str] | None) -> int:
             store.close()
             print(json.dumps({"saved": False, "failures": [asdict(f) for f in failures]}, indent=2))
             return 1 if failures else 0
-        key = artifacts.input_hash(
-            [json.dumps(citations, sort_keys=True)]
+        key = artifacts.input_hash(  # the body too: an edited text is a new version
+            [body, json.dumps(citations, sort_keys=True)]
             + [path.read_text(encoding="utf-8") for path in args.input_file]
         )
         result = artifacts.save(
@@ -880,7 +884,20 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "facts":
         store = KernelStore.open(args.db)
         try:
-            print(json.dumps(facts.override(store, args.fact, args.action, args.reason)))
+            if args.verb == "repair":
+                if not args.ticker:
+                    raise ValueError("--ticker is required for facts repair")
+                print(
+                    json.dumps(
+                        extract.repair_facts(store, args.ticker, apply=bool(args.apply)),
+                        indent=2,
+                        default=str,
+                    )
+                )
+            else:
+                if args.fact is None or not args.action or not args.reason:
+                    raise ValueError("--fact, --action, and --reason are required for override")
+                print(json.dumps(facts.override(store, args.fact, args.action, args.reason)))
         except ValueError as error:
             print(f"kernel: refused: {error}", file=sys.stderr)
             return 4

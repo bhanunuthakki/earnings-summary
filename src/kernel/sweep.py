@@ -22,8 +22,9 @@ Each alert says what changed with the source's own words and cites it, so it rea
   report. Each names the item's title and quotes the source: a removed item's opening
   sentences, a rewording's most consequential added and removed sentences (the longest novel
   ones with a figure, a risk or outlook word or a named product or regulator). Boilerplate
-  ("None", "Not applicable", a proxy cross-reference) is never a finding. Risk factors and
-  MD&A belong to ``section_similarity_shift``.
+  ("None", "Not applicable", a proxy cross-reference) is never a finding, nor is an item the
+  SEC reserved or a Part III item moved to the proxy statement (``no_content``). Risk factors
+  and MD&A belong to ``section_similarity_shift``.
 - ``executive_speaker_change``: on complete transcripts only (question and answer turns
   held), an executive who answered on each of the two calls before the latest and does not
   speak on it, or one who answers on the latest and spoke on neither call before.
@@ -57,13 +58,18 @@ a prompt to read the source, not a trade signal; ``DEFINITIONS`` says so beside 
 
 Each alert body starts with a stable sentence, cites its evidence (``[f:]``, ``[d:]`` or
 ``[p:]``) and ends with ``[q:<period end>]``, the quarter it belongs to. A finding already
-stored is not added again, and a dismissed one stays dismissed. Views read alerts through
-``grouped``: ranked by ``rank``, five per name and quarter before a "more" fold.
+stored is not added again, and a dismissed one stays dismissed. ``hygiene`` ends each pass: it
+closes cut kinds, rows from before the mark, item alerts today's rules would not raise, alerts
+past ``EXPIRE_DAYS`` and those a newer quarter's alert of the same kind replaces. A
+``definition_changed`` alert is the only record of a restated or redefined measure, so it stays
+open until the owner dismisses it. Views read alerts through ``grouped``: ranked by ``rank``,
+five per name and quarter before a "more" fold.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import itertools
 import json
@@ -79,7 +85,7 @@ from typing import Any, NamedTuple, cast
 
 import requests
 
-from kernel import acquire, extract, thesis
+from kernel import acquire, extract, market, thesis
 from kernel.store import KernelStore
 
 ANNUAL_FORMS = {"10-K", "20-F", "40-F", "10-K/A", "20-F/A"}
@@ -95,6 +101,7 @@ MIN_SHINGLES = 300  # short items (Other information) change wholesale every yea
 NUMBERS_ITEMS = {"8", "15", "16", "18", "19"}  # statements and exhibits: facts cover them
 PARSED_SHARE = 0.8  # fewer items than this share of the other filing's is a parse gap
 SHORT_ITEM = extract.MIN_SECTION  # characters: under this an item is a short statement
+CUT_SHARE = 0.5  # an item cut short keeps at most this share of its earlier length
 QUOTE_CHARS = 280
 TOPIC_CALLS = 2  # calls in a row that named the KPI before the silent one
 GUIDED_MIN, SILENT_MIN, WAVE_OTHERS = 4, 2, 3
@@ -105,6 +112,9 @@ SPEAKER_TURNS = 3  # answer turns that make an executive (an analyst's follow-up
 TONE_PROMPT = "kernel-tone@2"
 NON_ANSWER_MIN, NON_ANSWER_RISE = 3, 2  # a rise: at least three, two above the own mean
 VIEW_CAP = 5  # alerts shown per name and quarter before the "more" fold
+EXPIRE_DAYS = 180  # an open alert older than about two quarters is history
+RESERVED_ITEMS = {"Part II Item 6"}  # Selected Financial Data, which the SEC removed in 2021
+PROXY_ITEMS = {f"Part III Item {n}" for n in range(10, 15)}  # a 10-K may leave to its proxy
 SECTIONS = {  # (form layout, part, item) -> section; an annual report with no Item 1A is a 20-F
     ("10-K", "I", "1A"): "risk factors",
     ("10-K", "II", "7"): "MD&A",
@@ -114,6 +124,7 @@ SECTIONS = {  # (form layout, part, item) -> section; an annual report with no I
     ("10-Q", "I", "2"): "MD&A",
 }
 HIDDEN = {"disclosure:analyst_roster_change", "disclosure:metric_relabeled"}  # cut kinds
+ITEM_KINDS = {"disclosure:item_added", "disclosure:item_removed"}  # rechecked by ``hygiene``
 REWRITTEN = {  # kinds whose stored rows before the [q:] rewrite are superseded by the new text
     "disclosure:metric_discontinued",
     "disclosure:item_added",
@@ -197,6 +208,9 @@ _BOILERPLATE = re.compile(
     r"(?i)^\W*(?:none|not applicable|n/?a|omitted|\[?reserved\]?|not required)\b"
 )
 _CROSS_REFERENCE = re.compile(r"(?i)incorporated\s+(?:herein\s+)?by\s+reference")
+_RESERVED = re.compile(r"(?i)^\W*(?:reserved|not applicable|n/a)\b")
+_INCORPORATED = re.compile(r"(?i)\bincorporated\b.{0,120}?\bby\s+(?:this\s+)?reference\b")
+_PROXY = re.compile(r"(?i)\bproxy\s+statement|\b(?:DEF|schedule|regulation)\s*14A\b")
 _WEIGHTY = re.compile(
     r"(?i)\d|risk|uncertain|adverse|litigation|investigat|regulat|tariff|sanction|impair|"
     r"declin|breach|penalt|antitrust|competit|expect|anticipat|outlook|guidance|forecast|"
@@ -232,12 +246,20 @@ _NOT_PERSON = re.compile(
     r"(?i)transcript|operator|analyst|unidentified|participant|corporate|company|moderator"
 )
 _MARK = re.compile(r"\s*\[q:(\d{4}-\d{2}-\d{2})\]\s*$")
+_CITED = re.compile(r"\[p:(\d+)\]")
+_ITEM_KEY = re.compile(r"Part \S+ Item \w+")
+_CUT_SHORT, _PRIOR_SAID = "is cut to a short statement in", "The prior annual report said:"
 _MEASURE = r"([A-Za-z][\w&'/ -]{2,60}?)"
 _REDEFINED = re.compile(
     rf"(?i)\bdefinitions? of {_MEASURE},? (?:has|have|was|were|is|are) (?:been )?"
     r"(?:updated|changed|revised|modified|amended)\b"
     rf"|\b(?:updated|changed|revised|modified|amended) (?:the|our|its) definitions? of {_MEASURE}"
     r"(?=[,.;:(]| to | for | and | in |$)"
+)
+_BASIS_CHANGE = re.compile(
+    r"(?i)\b(?:business model change|principal[- ]to[- ]agent|agent[- ]to[- ]principal|"
+    r"gross[- ]to[- ]net|net[- ]to[- ]gross|revenue recognition change|"
+    r"change in (?:our |the )?accounting (?:basis|policy|treatment))\b"
 )
 _ABBREVIATED = {"free cash flow": "fcf", "earnings per share": "eps"}
 FILING_KINDS = ("sec_earnings_filing", "sec_filing_other", *sorted(extract.REPORT_KINDS))
@@ -557,17 +579,24 @@ def restated(payload: Mapping[str, Any]) -> list[dict[str, Any]]:
 
 
 def filings(payload: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
-    """Periodic filings in a companyfacts payload: accession -> (filed, latest period end)."""
-    out: dict[str, tuple[str, str]] = {}
+    """Periodic filings in a companyfacts payload: accession -> (filed, latest period end). The
+    cover's share count and some balances are dated between the period end and the filing, so a
+    flow gives the period first, then a balance, and a cover fact only when the filing has no
+    other; a date after the filing never does."""
+    out: dict[str, tuple[str, int, str]] = {}  # filed, rank of the fact (2 is a flow), end
     periodic = ANNUAL_FORMS | QUARTERLY_FORMS
-    for concepts in cast(dict[str, dict[str, Any]], payload.get("facts") or {}).values():
-        for concept in concepts.values():
+    counts = {tag for tag, line in ladder_lines().items() if line == "common_shares_outstanding"}
+    for taxonomy, concepts in cast(dict[str, dict[str, Any]], payload.get("facts") or {}).items():
+        for tag, concept in concepts.items():
+            inside = taxonomy != "dei" and f"{taxonomy}:{tag}" not in counts
             for entries in cast(dict[str, list[dict[str, Any]]], concept.get("units", {})).values():
                 for e in entries:
                     if e.get("form") in periodic and e.get("filed") and e.get("accn"):
-                        held = out.get(str(e["accn"]), (str(e["filed"]), ""))
-                        out[str(e["accn"])] = (held[0], max(held[1], str(e["end"])[:10]))
-    return out
+                        held = out.setdefault(str(e["accn"]), (str(e["filed"]), 0, ""))
+                        rank, end = inside + bool(e.get("start")), str(e["end"])[:10]
+                        if end <= held[0]:
+                            out[str(e["accn"])] = max(held, (held[0], rank, end))
+    return {accn: (filed, end) for accn, (filed, _, end) in out.items()}
 
 
 def measure_words(text: str) -> set[str]:
@@ -667,6 +696,72 @@ def definition_changes(store: KernelStore, issuer_id: int, ticker: str, root: Pa
     return added
 
 
+def propose_basis_breaks(store: KernelStore, issuer_id: int) -> int:
+    """Propose ``basis:break`` candidate facts from filings or call passages that describe an
+    accounting-basis, business-model, or gross/net recognition change. Candidates stay
+    unadmitted until the owner confirms them."""
+    from kernel import segments
+
+    found = store.search_passages(
+        '"business model change" OR "accounting basis" OR "revenue recognition" OR "gross-to-net" OR "net-to-gross" OR "principal to agent" OR "agent to principal"',
+        issuer_id=issuer_id,
+        limit=200,
+        decks=False,
+    )
+    existing = {
+        (
+            int(json.loads(dims_text).get("passage_id") or 0),
+            str(json.loads(dims_text).get("metric") or ""),
+        )
+        for dims_text in store.metric_dims(issuer_id, segments.BASIS_BREAK)
+    }
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    rows: list[dict[str, Any]] = []
+    for passage in sorted(found, key=lambda p: (str(p["doc_period_end"] or ""), int(p["id"]))):
+        period = str(passage["doc_period_end"] or "")[:10]
+        if not period:
+            continue
+        text = " ".join(str(passage["text"]).split())
+        hit = _BASIS_CHANGE.search(text)
+        if hit is None:
+            continue
+        pid = int(passage["id"])
+        metric = "fin:revenue"
+        if (pid, metric) in existing:
+            continue
+        existing.add((pid, metric))
+        said = next((s for s, _ in sentences([(text, 0)]) if hit.group(0) in s), hit.group(0))
+        dims = {
+            "metric": metric,
+            "first_period": period,
+            "kind": "accounting_basis",
+            "passage_id": pid,
+        }
+        rows.append(
+            {
+                "issuer_id": issuer_id,
+                "metric_key": segments.BASIS_BREAK,
+                "period_end": period,
+                "period_type": None,
+                "dims_json": json.dumps(dims, sort_keys=True),
+                "value": None,
+                "text_value": quote(said),
+                "kind": "reported",
+                "document_id": int(passage["document_id"]),
+                "passage_id": pid,
+                "extractor": "kernel.sweep.basis_break",
+                "extractor_version": "1",
+                "captured_at": stamp,
+                "status": "candidate",
+                "reason_code": "awaiting_owner_confirmation",
+            }
+        )
+    if rows:
+        store.ensure_metrics(segments.METRIC_ROWS)
+        store.insert_rows("facts", rows)
+    return len(rows)
+
+
 # --- annual-report items --------------------------------------------------------------------
 
 
@@ -718,6 +813,31 @@ def boilerplate(text: str) -> bool:
         or bool(_BOILERPLATE.match(text) and len(text) < SHORT_ITEM)
         or bool(_CROSS_REFERENCE.search(text) and len(text) < 2 * SHORT_ITEM)
     )
+
+
+def no_content(key: str, item: Item) -> bool:
+    """An item the form leaves empty, which is no disclosure change: reserved, not applicable,
+    or incorporated by reference from the proxy statement (a Part III item at any length)."""
+    text = item.text.strip()
+    if _RESERVED.match(item.title) or (_RESERVED.match(text) and len(text) < SHORT_ITEM):
+        return True
+    to_proxy = bool(_INCORPORATED.search(text) and _PROXY.search(text))
+    return to_proxy and (key in PROXY_ITEMS or len(text) < 2 * SHORT_ITEM)
+
+
+def left_empty(key: str, now: Item | None, before: Item | None) -> bool:
+    """The form, not the company, empties the item in either filing. The parser keeps no text
+    for a bare "Item 6. [Reserved]" heading."""
+    if now is None and before is not None and key in RESERVED_ITEMS:
+        return True
+    return any(item is not None and no_content(key, item) for item in (now, before))
+
+
+def cut_short(now: Item | None, before: Item) -> bool:
+    """A substantive item that lost most of its text, or all of it (``None``). An item already
+    short a year earlier was not cut."""
+    kept = len(now.text) if now is not None else 0
+    return len(before.text) >= SHORT_ITEM and kept <= CUT_SHARE * len(before.text)
 
 
 def consequential(sentence: str) -> bool:
@@ -775,6 +895,8 @@ def items(
     for key, item in current.items():
         if key in prior or boilerplate(item.text) or key.rsplit(" ", 1)[-1] in NUMBERS_ITEMS:
             continue
+        if no_content(key, item):
+            continue
         opening = sentences(item.parts)[:2]
         out.append(
             (
@@ -784,28 +906,25 @@ def items(
             )
         )
     for key, before in prior.items():
-        number = key.rsplit(" ", 1)[-1]
-        if boilerplate(before.text) or number in NUMBERS_ITEMS:
+        number, now = key.rsplit(" ", 1)[-1], current.get(key)
+        if boilerplate(before.text) or number in NUMBERS_ITEMS or left_empty(key, now, before):
             continue
         said = sentences(before.parts)[:2] or [(before.text, before.first)]
-        now = current.get(key)
         if now is not None and len(now.text) >= SHORT_ITEM and not boilerplate(now.text):
             continue
         title = before.title.lower()
+        present = now is not None or bool(title and title in listed.lower())
+        if present and not cut_short(now, before):
+            continue
+        line = f"{name(key, before)} {_CUT_SHORT} the annual report for {end}."
         if now is not None:
-            line = (
-                f"{name(key, before)} is cut to a short statement in the annual report for {end}."
-            )
             detail = f'It now reads: "{quote(now.text)}" [p:{now.first}]. '
-        elif title and title in listed.lower():
-            line = (
-                f"{name(key, before)} is cut to a short statement in the annual report for {end}."
-            )
+        elif present:
             detail = "Its contents still list it, but its text is under 300 characters. "
         else:
             line = f"{name(key, before)} is no longer in the annual report for {end}."
             detail = ""
-        out.append(("item_removed", line, f"{detail}The prior annual report said: {_quoted(said)}"))
+        out.append(("item_removed", line, f"{detail}{_PRIOR_SAID} {_quoted(said)}"))
     for key, item in current.items():
         if key not in prior or key in owned or key.rsplit(" ", 1)[-1] in NUMBERS_ITEMS:
             continue
@@ -1134,12 +1253,13 @@ def guided(store: KernelStore, ticker: str) -> tuple[dict[int, tuple[int, str]],
     from kernel import commitments  # commitments imports loop, which imports this module
 
     made: dict[int, tuple[int, str]] = {}
-    for claim in commitments.claims(store, ticker):
+    for claim in commitments.claims(store, ticker, every=True):
         if claim.made:
             made.setdefault(_quarter(claim.made), (claim.fact_id, claim.made[:10]))
     looked = [
         _quarter(str(d["period_end"]))
         for r in store.runs("commitments")
+        if r["status"] == "ok"  # an unreadable answer looked at nothing
         for d in [json.loads(r["detail_json"] or "{}")]
         if d.get("ticker") == ticker and d.get("period_end")
     ]
@@ -1488,7 +1608,9 @@ def score_tone(store: KernelStore, ticker: str, writer: Callable[[str], str]) ->
 
 def surprise(store: KernelStore, ticker: str, end: str) -> float | None:
     """The published EPS surprise, in percent, for the quarter ending within 45 days of ``end``,
-    capped at 50 points: a near-zero estimate makes the percent meaningless past that."""
+    capped at 50 points: a near-zero estimate makes the percent meaningless past that. None for
+    a surprise that sets GAAP EPS against an adjusted estimate (``market.mixed_basis``), so a
+    false miss never enters the book-wide fit; a row stored before the mark is checked here."""
     day = dt.date.fromisoformat(end[:10])
     for key in store.series_keys(ticker, "consensus"):
         head, _, quarter = key.rpartition(":")
@@ -1498,7 +1620,14 @@ def surprise(store: KernelStore, ticker: str, end: str) -> float | None:
         ):
             got = store.series(key, latest_only=True)
             if got and got[0]["value"] is not None:
-                return max(-SURPRISE_CAP, min(SURPRISE_CAP, float(got[0]["value"])))
+                cut, detail = float(got[0]["value"]), json.loads(got[0]["detail_json"] or "{}")
+                if detail.get("basis_mismatch") or market.mixed_basis(
+                    detail.get("actual"),
+                    cut,
+                    functools.partial(market.gaap_eps, store, ticker, quarter),
+                ):
+                    return None
+                return max(-SURPRISE_CAP, min(SURPRISE_CAP, cut))
     return None
 
 
@@ -1691,6 +1820,7 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
     done: dict[str, int | str] = {
         "tags": stopped_tags(store, issuer_id, ticker, root),
         "definitions": definition_changes(store, issuer_id, ticker, root),
+        "basis_breaks": propose_basis_breaks(store, issuer_id),
         "speakers": speaker_changes(store, issuer_id, calls),
         "topics": _topics(store, issuer_id, ticker, calls),
         "guidance": _guidance(store, issuer_id, ticker),
@@ -1707,7 +1837,78 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
         done["guidance"] = int(done["guidance"]) + _mdna(store, issuer_id, reports)
     except (requests.RequestException, ValueError) as error:
         done["items"] = f"fetch_failed:{type(error).__name__}"
+    closed = hygiene(store)
+    if closed:
+        done["closed"] = closed
     return done
+
+
+def _cited_item(
+    store: KernelStore, key: str, text: str, read: dict[int, dict[str, Item]]
+) -> Item | None:
+    """The whole item ``key`` of the filing that ``text`` cites: the cited passage itself can
+    be only its first words. ``read`` holds the filings this pass has loaded."""
+    cited = store.passages(ids=[int(n) for n in _CITED.findall(text)])
+    if not cited:
+        return None
+    doc = int(cited[0]["document_id"])
+    if doc not in read:
+        read[doc] = _items(store, doc)
+    return read[doc].get(key)
+
+
+def stale_item(store: KernelStore, row: sqlite3.Row, read: dict[int, dict[str, Item]]) -> bool:
+    """A stored item alert that ``items`` no longer raises: an item the form leaves empty
+    (``left_empty``), or a "cut" of one already short or not much shorter now. An alert whose
+    filings no longer hold the item stays."""
+    found = _ITEM_KEY.match(str(row["body"]))
+    if str(row["kind"]) not in ITEM_KINDS or found is None:
+        return False
+    key = found.group()
+    head, _, said = str(row["body"]).partition(_PRIOR_SAID)
+    now, before = _cited_item(store, key, head, read), _cited_item(store, key, said, read)
+    if left_empty(key, now, before):
+        return True
+    return before is not None and _CUT_SHORT in head and not cut_short(now, before)
+
+
+def hygiene(store: KernelStore) -> int:
+    """Close the open alerts, over every name, that no view needs: a cut kind, a row from before
+    the ``[q:]`` rewrite, a ``stale_item``, one past ``EXPIRE_DAYS``, and one whose kind has an
+    open alert on the same name for a later quarter. Nothing is deleted. ``definition_changed``
+    is never closed here: it is the only record of the break, and a closed alert is not raised
+    again. An ``ops:`` note only ages out: each stands for its own quarter's readout, and a
+    saved readout closes it."""
+    rows = store.alerts(limit=-1)  # SQLite reads a negative limit as none
+    cutoff = (dt.datetime.now(dt.UTC).date() - dt.timedelta(days=EXPIRE_DAYS)).isoformat()
+    read: dict[int, dict[str, Item]] = {}
+    kept = {int(r["id"]) for r in shown(rows) if not stale_item(store, r, read)}
+    newest: dict[tuple[int | None, str], str] = {}
+    for row in rows:
+        if int(row["id"]) in kept:
+            slot = (row["issuer_id"], str(row["kind"]))
+            newest[slot] = max(newest.get(slot, ""), bucket(period(row)))
+
+    def done_with(row: sqlite3.Row) -> bool:
+        if str(row["kind"]) == "disclosure:definition_changed":
+            return False
+        if str(row["created_at"])[:10] < cutoff:
+            return True
+        if int(row["id"]) not in kept:
+            return not str(row["kind"]).startswith("ops:")
+        return bucket(period(row)) < newest[(row["issuer_id"], str(row["kind"]))]
+
+    ids = [int(r["id"]) for r in rows if done_with(r)]
+    if not ids:
+        return 0
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    closed = store.resolve_alerts_bulk(stamp, alert_ids=ids)
+    if own:
+        store.commit()
+    return closed
 
 
 # --- views: rank, quarter and the five-per-quarter fold -------------------------------------
@@ -1740,11 +1941,13 @@ def rank(row: sqlite3.Row) -> int:
 
 
 def shown(rows: Iterable[sqlite3.Row]) -> list[sqlite3.Row]:
-    """Alerts a view shows: not a cut kind, and not a row the rewritten detectors replace."""
+    """Disclosure changes a view shows: not a cut kind, not a row the rewritten detectors
+    replace, and not a note on the loop itself (``ops:``), which is no evidence on a company."""
     return [
         r
         for r in rows
         if str(r["kind"]) not in HIDDEN
+        and not str(r["kind"]).startswith("ops:")
         and not (str(r["kind"]) in REWRITTEN and not _MARK.search(str(r["body"])))
     ]
 

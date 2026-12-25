@@ -29,7 +29,7 @@ from typing import Any, cast
 
 from pypdf import PdfReader, PdfWriter
 
-from kernel import call_kpis, extract, llm, loop, tables
+from kernel import call_kpis, extract, facts, llm, loop, tables
 from kernel.ir_docs import DECK_KINDS
 from kernel.store import KernelStore
 
@@ -402,7 +402,7 @@ def _sources(store: KernelStore, issuer_id: int, period_end: str) -> tuple[str, 
     calls = [
         d
         for d in call_kpis.transcripts(store, issuer_id, 1_000)
-        if str(d["period_end"])[:10] == period_end
+        if facts.same_quarter(str(d["period_end"]), period_end)
     ]
     documents = store.period_documents(issuer_id, period_end)
     return _text(store, calls), _text(

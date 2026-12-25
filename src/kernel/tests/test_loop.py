@@ -10,6 +10,7 @@ from typing import Any, cast
 import pytest
 import requests
 
+from kernel import __main__ as cli
 from kernel import acquire, artifacts, extract, facts, loop, market, passages, valuation
 from kernel.store import KernelStore
 
@@ -152,13 +153,14 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         store, db, since="2026-06-30", writer=writer, model="fake", now=noon, root=tmp_path
     )
     assert quoted == [["ACME"]] and result["market"] == "ok"  # prices before readouts
-    assert result["filings"] == {"ACME": ["acquired"]}
+    assert result["filings"] == {"ACME": ["text_only"]}  # kept, and it gave no fact
     assert result["transcripts"] == {"ACME": ["2026-09-30:roic:acquired"]}
     assert result["insiders"] == {"ACME": {"acquired": 0, "failed": 0}}
     assert result["sweep"] == {
         "ACME": {
             "tags": 0,
             "definitions": 0,
+            "basis_breaks": 0,
             "speakers": 0,
             "topics": 0,
             "guidance": 0,
@@ -180,6 +182,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert [c["status"] for c in result["commitments"]] == ["extracted"]
     assert [c["status"] for c in again["commitments"]] == ["reused"]
     assert len(prompts) == 3 and again["filings"] == {"ACME": []}
+    assert again["retried"] == {"ACME": []}  # the same readers do not read it twice
     assert len(quoted) == 2  # each pass refreshes quotes
     assert again["transcripts"] == {"ACME": ["2026-09-30:roic:have"]}
     assert fetched.count(f"{FOLDER}{ACCESSION}-index.htm") == 1
@@ -409,7 +412,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Risk sync, book_cma.json export, material-fill decisions sync, fit, scale, sections,
-    guards and dcf run once per local date. An unreachable tracker or a failing duty runs
+    ratios, guards and dcf run once per local date. An unreachable tracker or a failing duty runs
     again on the next pass; a finished duty waits for the next day."""
     from kernel import decisions, portfolio, risk
 
@@ -461,10 +464,8 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert json.loads((tmp_path / "book_cma.json").read_text())["as_of"] == "2026-11-30"
     tracker_up["up"] = True
     later = daily(dt.datetime(2026, 11, 30, 9, 20))
-    assert (
-        later["done_earlier"] == ["book_cma", "dcf", "fit", "guards", "risk", "scale", "sections"]
-        and "risk" not in later
-    )
+    first_done = ["book_cma", "dcf", "fit", "guards", "ratios", "risk", "scale", "sections"]
+    assert later["done_earlier"] == first_done and "risk" not in later
     assert later["decisions"]["recorded"] == 1
     assert daily(dt.datetime(2026, 11, 30, 13, 20)) == {
         "done_earlier": [
@@ -473,6 +474,7 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
             "decisions",
             "fit",
             "guards",
+            "ratios",
             "risk",
             "scale",
             "sections",
@@ -494,9 +496,9 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
     assert str(tomorrow["risk"]).startswith("failed: ZeroDivisionError")
     runs = store.runs(loop.DAILY)
     assert [json.loads(r["detail_json"])["done"] for r in runs] == [
-        ["risk", "book_cma", "fit", "scale", "sections", "guards", "dcf"],
+        ["risk", "book_cma", "fit", "scale", "sections", "ratios", "guards", "dcf"],
         ["decisions"],
-        ["book_cma", "decisions", "fit", "scale", "sections", "guards", "dcf"],
+        ["book_cma", "decisions", "fit", "scale", "sections", "ratios", "guards", "dcf"],
     ]
     assert [r["status"] for r in runs] == ["partial", "ok", "partial"]
 
@@ -534,6 +536,7 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "fit": {"stored": []},
         "scale": {"marked": [], "already_decided": 0},
         "sections": {},
+        "ratios": {"derived": 0, "failed": {}},
         "guards": {},
         "dcf": {"rebuilt": {}, "needs_review": {}, "current": 0},
     }
@@ -541,10 +544,74 @@ def test_the_loop_runs_the_daily_duties(tmp_path: Path) -> None:
         "fit",
         "scale",
         "sections",
+        "ratios",
         "guards",
         "dcf",
     }
     store.close()
+
+
+@pytest.mark.parametrize(
+    ("readouts", "commitments", "status"),
+    [
+        ({"AAA": "saved", "BBB": "reused"}, "extracted", "ok"),
+        ({"AAA": "failed", "BBB": "reused"}, "reused", "partial"),
+        ({"AAA": "refused", "BBB": "saved"}, "no_source", "partial"),
+        ({"AAA": "saved", "BBB": "saved"}, "parse_failed", "partial"),
+        ({"AAA": "failed", "BBB": "refused"}, "no_source", "failed"),  # nothing finished
+        ({"AAA": "failed", "BBB": "refused"}, "reused", "failed"),  # old claims are no progress
+        ({"AAA": "no_source", "BBB": "refused_unchanged"}, "no_source", "ok"),
+    ],
+)
+def test_one_failed_item_does_not_fail_the_whole_pass(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    readouts: dict[str, str],
+    commitments: str,
+    status: str,
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    store.set_portfolio(list(readouts))
+    store.commit()
+
+    def due(store: KernelStore, ticker: str, since: str) -> list[str]:
+        return ["2026-09-30"]
+
+    def written(store: KernelStore, ticker: str, end: str, *_: Any, **__: Any) -> Any:
+        if readouts[ticker] == "failed":
+            raise ValueError("one issuer's fault")
+        return loop.ReadoutResult(ticker, end, readouts[ticker])
+
+    def claims(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"status": commitments}
+
+    def no_brief(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"status": "not_due"}
+
+    monkeypatch.setattr(loop, "due_periods", due)
+    monkeypatch.setattr(loop, "write_readout", written)
+    monkeypatch.setattr(loop, "_commitments", claims)
+    monkeypatch.setattr(loop, "prebrief_step", no_brief)
+    result = loop.run_once(
+        store, tmp_path / "k.db", since="2026-06-30", writer=lambda p, t: "", model=None,
+        now=lambda: dt.datetime(2026, 11, 30, 12, 0), sec=False, root=tmp_path,
+    )  # fmt: skip
+    last = store.last_run("earnings_loop")
+    assert result["status"] == status and last is not None and last["status"] == status
+    store.close()
+
+
+@pytest.mark.parametrize(("status", "code"), [("ok", 0), ("partial", 1), ("failed", 1)])
+def test_the_loop_command_exits_1_unless_every_item_finished(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: str, code: int
+) -> None:
+    def passed(*_: Any, **__: Any) -> dict[str, Any]:
+        return {"status": status}
+
+    monkeypatch.setattr(loop, "run_once", passed)
+    asked = ["loop", "--db", str(tmp_path / "k.db"), "--since", "2026-06-30", "--no-llm"]
+    assert cli.main([*asked, "--no-sec", "--no-tracker"]) == code
 
 
 def test_a_one_name_refresh_skips_the_roster_scan_and_the_daily_duties(
@@ -668,4 +735,116 @@ def test_revision_includes_table_cell_ambiguous_row_labels(tmp_path: Path) -> No
     assert "table_cell_ambiguous" in prompt
     assert "Weighted average shares — basic" in prompt
     assert "Weighted average shares — diluted" in prompt
+    store.close()
+
+
+def test_accounting_breaks_propagate_across_calc_thesis_loop_ask_and_skills(
+    tmp_path: Path,
+) -> None:
+    """M-47 eval gate: admitted basis:break / segment:break surfaces in calc excerpt (keeping
+    dims_json='{}'), thesis Verdict.note (keeping reported verdict), loop.evidence(), ask.bundle(),
+    and writer skills."""
+    from kernel import ask, calc, segments, thesis
+
+    eval_spec = json.loads(
+        (Path(__file__).resolve().parents[1] / "evals" / "accounting_breaks.json").read_text(
+            "utf-8"
+        )
+    )
+    for skill_name in eval_spec["skills"]:
+        text = " ".join(loop.skill(skill_name).split())
+        for case in eval_spec["cases"]:
+            assert case["required_skill_phrase"] in text
+
+    store = KernelStore.create(tmp_path / "m47.db")
+    store.begin()
+    iid = store.ensure_issuer("UBER")
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "calc:revenue_yoy", "family": "financial", "label": "revenue YoY"},
+            *segments.METRIC_ROWS,
+        ]
+    )
+    for end, pt, val in (
+        ("2025-09-30", "Q3", 10_000.0),
+        ("2026-09-30", "Q3", 10_500.0),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": "USD",
+                "currency": "USD",
+                "basis": "GAAP",
+                "kind": "reported",
+                "status": "admitted",
+                "captured_at": "t",
+            },
+        )
+    store.commit()
+    # Unchanged quarter with no breaks omits accounting_breaks key cleanly.
+    clean_ev = loop.evidence(store, "UBER", "2026-09-30", unpriced=True)
+    assert "accounting_breaks" not in clean_ev
+
+    # Admit a basis:break overlapping (2025-09-30, 2026-09-30].
+    case = eval_spec["cases"][0]
+    store.begin()
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": case["break_type"],
+            "period_end": case["period_end"],
+            "period_type": None,
+            "dims_json": json.dumps(
+                {
+                    "metric": case["metric"],
+                    "first_period": case["period_end"],
+                    "kind": "accounting_basis",
+                }
+            ),
+            "value": None,
+            "text_value": case["summary"],
+            "kind": "reported",
+            "status": "admitted",
+            "captured_at": "t",
+        },
+    )
+    store.commit()
+
+    # 1. calc.derive keeps dims_json="{}" and writes break warning to excerpt
+    got = calc.derive(store, "UBER", "revenue_yoy@1", "2026-09-30", "Q3")
+    assert not isinstance(got, calc.Failure)
+    fid, _ = got
+    row = store.conn.execute("SELECT dims_json, excerpt FROM facts WHERE id = ?", (fid,)).fetchone()
+    assert row["dims_json"] == "{}"
+    assert row["excerpt"] and "basis break (2026-09-30)" in row["excerpt"]
+
+    # 2. thesis.judge keeps reported verdict and notes the break
+    rule = thesis.Rule(
+        rule_id="rev_growth_min",
+        kpi_name="Revenue YoY",
+        comparator="lt",
+        threshold=10.0,
+        unit="percent",
+        consecutive_periods=1,
+        narrative="Revenue YoY below 10%",
+        soft=False,
+    )
+    verdict = thesis.judge(store, "UBER", rule, "2026-09-30", {"calc": "revenue_yoy@1"})
+    assert verdict.status == "broken"
+    assert verdict.note is not None and "basis break (2026-09-30)" in verdict.note
+
+    # 3. loop.evidence and ask.bundle surface accounting_breaks
+    ev = loop.evidence(store, "UBER", "2026-09-30", unpriced=True)
+    assert len(ev["accounting_breaks"]) == 1
+    assert ev["accounting_breaks"][0]["type"] == "basis:break"
+    ask_ev = ask.bundle(store, "UBER", "Why did revenue slow?", "2026-09-30")
+    assert len(ask_ev["accounting_breaks"]) == 1
     store.close()

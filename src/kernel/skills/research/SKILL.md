@@ -24,8 +24,10 @@ Include: earnings-summary-investing/references/research-bar.md
 - `call_qa`: recent earnings-call speaker turns (Q&A) when stored, each with a `[p:id]` cite
   and speaker.
 - `valuation`: dated third-party price and consensus rows, calculated multiples, and the
-  latest DCF value and gap (`dcf`, `dcf_gap` = `price / DCF - 1`, positive when price is
-  above DCF and negative when below) when stored, each with an `[s:id]` cite.
+  latest DCF value and its upside (`dcf`, `dcf_upside` = `DCF / price - 1`) when stored,
+  each with an `[s:id]` cite. A positive `dcf_upside` means the DCF is above the price, a
+  negative one below it: write -20% as "the DCF value is 20% below the price", never as
+  "the price is 20% above the DCF".
   `valuation_gaps` lists what is absent. A `## Valuation` section is appended by code; do
   not write one or build a valuation table.
 - `sources`: the reports the passages come from.
@@ -41,8 +43,8 @@ Include: earnings-summary-investing/references/research-bar.md
 3. `## What the numbers say`: the multi-year and quarterly revenue, margin, cash-flow and
    balance-sheet record from `financials`, latest quarter first; name each fiscal period.
 4. `## What is in the price`: connect the core operating drivers to the cited `valuation`
-   rows (`forward_pe`, `peer_median`, `fcf_yield`, or `dcf` and `dcf_gap`, each with
-   `[s:id]`). State, marked as inference, the key operating assumption the current price
+   rows (`forward_pe`, `peer_median`, `fcf_yield`, or `dcf` and `dcf_upside`, each
+   with `[s:id]`). State, marked as inference, the key operating assumption the current price
    implies (such as sustained growth, margin durability, or reinvestment return) and test
    both where optimism outruns evidence and where the market may lack imagination — calling
    out low-confidence assumptions and gaps in `valuation_gaps` plainly. Cite stored
@@ -63,6 +65,8 @@ Include: earnings-summary-investing/references/research-bar.md
   company's statement. Consensus and prices are third-party, never company-reported; `dcf`
   is the owner's model, not a company-reported fact.
 - Mark inference as inference. Never present absent evidence as zero or as a negative
-  finding; say what is not in the evidence.
+  finding; say what is not in the evidence. When `accounting_breaks` is present in the
+  evidence (`basis:break` or `segment:break`), state the break beside reported growth and
+  never smooth over a definition, segment or accounting-basis change.
 - This is research support, not personalized financial advice; do not tell the owner to
   trade.

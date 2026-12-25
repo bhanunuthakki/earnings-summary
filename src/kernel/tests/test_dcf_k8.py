@@ -324,3 +324,47 @@ def test_the_upload_body_does_not_hold_the_workbook_open(tmp_path: Path) -> None
     body = dcf_sheets.upload_body(path)
     path.unlink()
     assert body.getbytes(0, 17) == b"PK workbook bytes"
+
+
+def test_sheet_keys_canonicalize_aliases_and_mark_behind_in_reader(tmp_path: Path) -> None:
+    """M-74: GOOG and GOOGL share one canonical Sheet key, and a newer local DCF run marks the
+    linked Sheet as 'behind' and surfaces a 'Sheet behind' indicator in reader.dcf_page."""
+    from kernel import reader
+
+    store = KernelStore.create(tmp_path / "m74.db")
+    store.begin()
+    store.ensure_issuer("GOOGL")
+    store.commit()
+    run1 = dcf.save(store, "GOOGL", "fcff", FCFF, on="2026-11-01", source={"kind": "owner"})
+    # Legacy alias run recorded under GOOG is found when looking up GOOGL!
+    store.begin()
+    store.insert_one(
+        "runs",
+        {
+            "job": "dcf_sheet:GOOG",
+            "started_at": "2026-11-02T00:00:00+00:00",
+            "ended_at": "2026-11-02T00:00:00+00:00",
+            "status": "ok",
+            "detail_json": json.dumps(
+                {"sheet_id": "sheet-abc", "op": "push", "from_run": f"[s:{run1['id']}]"}
+            ),
+        },
+    )
+    store.commit()
+    assert dcf_sheets.sheet_id(store, "GOOGL") == "sheet-abc"
+    assert dcf_sheets.sheet_status(store, "GOOGL")["status"] == "synced"
+
+    # A newer local DCF run marks the Sheet as behind (push stays manual)
+    dcf.save(
+        store,
+        "GOOGL",
+        "fcff",
+        {**FCFF, "price": FCFF["price"] * 1.1},
+        on="2026-12-01",
+        source={"kind": "price_refresh"},
+    )
+    status = dcf_sheets.sheet_status(store, "GOOGL")
+    assert status["status"] == "behind" and status["sheet_id"] == "sheet-abc"
+    html = reader.dcf_panel(store, "GOOGL")
+    assert "Sheet behind" in html and "sheet-abc" in html
+    store.close()

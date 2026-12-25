@@ -14,7 +14,9 @@ Two extractors, chosen by document kind:
 - An earnings release (SEC 8-K/6-K exhibit or issuer press release) also gets one ``table``
   passage per table, with ``cells_json``, and reported facts for the rows that
   ``release_lines.json`` maps (``kernel.release``) and the segment tables ``issuers.json``
-  names (``kernel.segments``). Its page text leaves those tables out.
+  names (``kernel.segments``). Its page text leaves those tables out. A release that gives
+  text and no fact is ``extracted`` with the reason ``text_only``: it is prose, or its tables
+  were not understood. ``retry_text_only`` reads it again, once per version of the readers.
 - ``sec_xbrl_instance`` (a periodic report's XBRL instance): segment, product and area
   facts, the quarters they imply and any change of members (``kernel.segments``), and the
   annual revenue-by-geography facts (``kernel.geography``). Each extractor runs once per
@@ -26,19 +28,21 @@ Coverage records acquisition and extraction as separate statuses.
 from __future__ import annotations
 
 import datetime as dt
+import functools
+import hashlib
 import io
 import json
 import re
 import sqlite3
 from collections import Counter
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from html import unescape
 from html.parser import HTMLParser
 from importlib import resources
 from typing import Any, cast
 
-from kernel import acquire, geography, release, segments, tables
+from kernel import acquire, facts, geography, release, segments, tables
 from kernel.store import KernelStore
 
 COMPANYFACTS_EXTRACTOR = "kernel.extract.companyfacts"
@@ -51,6 +55,18 @@ EXTRACTOR_VERSION = "1"
 FILING_FORMS = {"10-Q", "10-K", "10-Q/A", "10-K/A", "20-F", "20-F/A", "40-F", "6-K", "6-K/A"}
 TRANSCRIPT_KINDS = {"ir_transcript", "earnings_call_transcript"}
 RELEASE_KINDS = {"sec_earnings_filing", "ir_press_release"}
+TEXT_ONLY = "text_only"  # the reason of a release with passages and no fact
+TEXT_ONLY_JOB = "release_text_only"  # one run per read of a text-only release
+_RELEASE_READERS = (
+    "extract.py",
+    "facts.py",
+    "issuers.json",
+    "issuers.py",
+    "release.py",
+    "release_lines.json",
+    "segments.py",
+    "tables.py",
+)
 REPORT_KINDS = {"sec_annual_report", "sec_quarterly_report"}
 FORM4_KIND = "sec_insider_filing"  # SEC Form 4 or 5 ownership XML
 FORM4_EXTRACTOR = "kernel.extract.form4"
@@ -78,6 +94,13 @@ def ladders() -> list[dict[str, Any]]:
     return cast(list[dict[str, Any]], json.loads(text))
 
 
+def _ladder_value(ladder: dict[str, Any], entry: dict[str, Any]) -> float:
+    """The filed value in the line's sign. A ``magnitude`` line is never negative: an issuer
+    can file its stock pay as a deduction in one form and as an add-back in the next."""
+    value = float(entry["val"]) * int(ladder["sign"])
+    return abs(value) if ladder.get("magnitude") else value
+
+
 def _date(text: str) -> dt.date:
     return dt.date.fromisoformat(text[:10])
 
@@ -87,8 +110,14 @@ def _month(end: dt.date) -> int:
     return (end - dt.timedelta(days=10)).month
 
 
-def _fiscal_year_end_month(entries: list[dict[str, Any]]) -> int | None:
-    months: dict[int, int] = {}
+def _fye_schedule(
+    entries: list[dict[str, Any]], stated_fye_month: int | None = None
+) -> list[tuple[str, int]]:
+    """Chronological ``(cutoff_end_inclusive, fye_month)`` regimes from annual 10-K/20-F/40-F
+    spans. An issuer that switches fiscal year-end keeps its earlier calendar through the last
+    annual report on that calendar and uses the newer month (preferring ``stated_fye_month`` for
+    the current regime) thereafter."""
+    annual: dict[str, int] = {}
     for entry in entries:
         if (
             entry.get("form") in {"10-K", "20-F", "40-F"}
@@ -96,20 +125,40 @@ def _fiscal_year_end_month(entries: list[dict[str, Any]]) -> int | None:
             and "start" in entry
             and (_date(entry["end"]) - _date(entry["start"])).days >= 350
         ):
-            month = _month(_date(entry["end"]))
-            months[month] = months.get(month, 0) + 1
-    return max(months, key=lambda m: months[m]) if months else None
+            end = str(entry["end"])[:10]
+            annual[end] = _month(_date(end))
+    regimes: list[tuple[str, int]] = []
+    for end, month in sorted(annual.items()):
+        if regimes and regimes[-1][1] == month:
+            regimes[-1] = (end, month)
+        else:
+            regimes.append((end, month))
+    if not regimes:
+        return [("9999-12-31", stated_fye_month)] if stated_fye_month is not None else []
+    if stated_fye_month is not None and regimes[-1][1] != stated_fye_month:
+        regimes.append(("9999-12-31", stated_fye_month))
+    else:
+        regimes[-1] = ("9999-12-31", regimes[-1][1])
+    return regimes
 
 
-def _period_type(entry: dict[str, Any], fye_month: int) -> str | None:
+def _fye_for(end: str, schedule: Sequence[tuple[str, int]]) -> int:
+    for cutoff, month in schedule:
+        if end <= cutoff:
+            return month
+    return schedule[-1][1]
+
+
+def _period_type(entry: dict[str, Any], fye_month: int | Sequence[tuple[str, int]]) -> str | None:
     end = _date(entry["end"])
+    month = fye_month if isinstance(fye_month, int) else _fye_for(end.isoformat(), fye_month)
     if "start" in entry:
         days = (end - _date(entry["start"])).days
         if 350 <= days <= 380:
             return "FY"
         if not 80 <= days <= 100:
             return None  # year-to-date and other spans are not stored
-    return _QUARTER_BY_OFFSET.get((_month(end) - fye_month) % 12)
+    return _QUARTER_BY_OFFSET.get((_month(end) - month) % 12)
 
 
 _Entry = tuple[str, dict[str, Any]]
@@ -144,8 +193,8 @@ def companyfacts_rows(
         ).items()
         for entry in entries
     ]
-    fye_month = _fiscal_year_end_month([entry for _, entry in all_units]) or stated_fye_month
-    if fye_month is None:
+    schedule = _fye_schedule([entry for _, entry in all_units], stated_fye_month)
+    if not schedule:
         return []
     ccy_counts = Counter(
         base
@@ -177,7 +226,7 @@ def companyfacts_rows(
                     continue
                 usable.extend((unit, e) for e in entries if e.get("form") in FILING_FORMS)
             for unit, entry in usable:
-                period_type = _period_type(entry, fye_month)
+                period_type = _period_type(entry, schedule)
                 if period_type is None:
                     continue
                 key = (str(entry["end"])[:10], period_type)
@@ -189,7 +238,7 @@ def companyfacts_rows(
                 candidates.sort(key=lambda item: _entry_rank(item, primary))
                 seen: set[tuple[str, float]] = set()
                 for index, (unit, entry) in enumerate(reversed(candidates)):
-                    value = float(entry["val"]) * int(ladder["sign"])
+                    value = _ladder_value(ladder, entry)
                     if index and (unit, value) in seen:
                         continue  # the same value repeated in a later comparative column
                     seen.add((unit, value))
@@ -212,30 +261,33 @@ def companyfacts_rows(
                     rows.append(row)
             # Only flows add up over time; per-share and share counts never do.
             ytd = (
-                _quarters_from_ytd(usable, fye_month, primary_currency=primary)
+                _quarters_from_ytd(usable, schedule, primary_currency=primary)
                 if ladder["kind"] == "monetary"
                 else {}
             )
             for key, derived in ytd.items():
                 if key not in claimed:
-                    claimed.add(key)
-                    rows.append(
-                        _derived_row(
-                            ladder,
-                            taxonomy,
-                            tag,
-                            key,
-                            derived,
-                            issuer_id=issuer_id,
-                            document_id=document_id,
-                            captured_at=captured_at,
-                        )
+                    row = _derived_row(
+                        ladder,
+                        taxonomy,
+                        tag,
+                        key,
+                        derived,
+                        issuer_id=issuer_id,
+                        document_id=document_id,
+                        captured_at=captured_at,
                     )
+                    rows.append(row)
+                    if row["status"] == "admitted":  # else a later rung can still give it
+                        claimed.add(key)
     return rows
 
 
 def _quarters_from_ytd(
-    usable: list[_Entry], fye_month: int, *, primary_currency: str | None = None
+    usable: list[_Entry],
+    fye_month: int | Sequence[tuple[str, int]],
+    *,
+    primary_currency: str | None = None,
 ) -> dict[tuple[str, str], tuple[_Entry, _Entry]]:
     """Quarters a filing gives only as year-to-date: this span minus the span 3 months shorter.
 
@@ -259,9 +311,22 @@ def _quarters_from_ytd(
             if other_start == start and 80 <= (_date(end) - _date(other_end)).days <= 100:
                 if earlier[0] != later[0]:
                     continue
-                period_type = _QUARTER_BY_OFFSET.get((_month(_date(end)) - fye_month) % 12)
+                month = fye_month if isinstance(fye_month, int) else _fye_for(end, fye_month)
+                period_type = _QUARTER_BY_OFFSET.get((_month(_date(end)) - month) % 12)
                 if period_type is not None:
                     quarters[(end, period_type)] = (earlier, later)
+            elif (
+                170 <= days <= 200
+                and other_end == end
+                and 80 <= (_date(other_end) - _date(other_start)).days <= 100
+                and earlier[0] == later[0]
+            ):
+                # M-54: same-end 6M - Q2 -> Q1 stamped at Q2.start - 1 day.
+                q1_end = (_date(other_start) - dt.timedelta(days=1)).isoformat()
+                month = fye_month if isinstance(fye_month, int) else _fye_for(q1_end, fye_month)
+                period_type = _QUARTER_BY_OFFSET.get((_month(_date(q1_end)) - month) % 12)
+                if period_type is not None and (q1_end, period_type) not in quarters:
+                    quarters[(q1_end, period_type)] = (earlier, later)
     return quarters
 
 
@@ -277,7 +342,7 @@ def _derived_row(
     captured_at: str,
 ) -> dict[str, Any]:
     (unit, earlier), (_, later) = pair
-    value = (float(later["val"]) - float(earlier["val"])) * int(ladder["sign"])
+    value = _ladder_value(ladder, later) - _ladder_value(ladder, earlier)
     row = _fact_row(
         ladder["line_item"],
         taxonomy,
@@ -291,7 +356,12 @@ def _derived_row(
         captured_at=captured_at,
         latest=True,
     )
-    row["period_start"] = (_date(str(earlier["end"])) + dt.timedelta(days=1)).isoformat()
+    same_end = str(earlier.get("end") or "")[:10] == str(later.get("end") or "")[:10]
+    row["period_start"] = (
+        str(later.get("start") or "")[:10]
+        if same_end
+        else (_date(str(earlier["end"])) + dt.timedelta(days=1)).isoformat()
+    )
     row["kind"] = "derived"
     row["formula_id"] = "quarter_from_ytd@1"
     row["inputs_json"] = json.dumps(
@@ -302,6 +372,16 @@ def _derived_row(
         sort_keys=True,
     )
     row["raw_value_text"] = f"{later['val']} - {earlier['val']}"
+    reason = release.implausible_quarter(
+        row["metric_key"],
+        value,
+        (float(later["val"]), float(earlier["val"])),
+        *key,
+        unit,
+        magnitude=bool(ladder.get("magnitude")),
+    )
+    if reason is not None:
+        row["status"], row["reason_code"] = "candidate", reason
     return row
 
 
@@ -352,6 +432,37 @@ def _fact_row(
         "status": "admitted" if latest else "superseded",
         "reason_code": None if latest else "restated_in_later_filing",
     }
+
+
+def _unheld(
+    store: KernelStore, issuer_id: int, rows: Sequence[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """The snapshot rows that say something new. SEC serves the whole history again for one
+    changed figure, so a row an earlier snapshot gave is not stored again under a new id. A
+    current figure is compared only with the newest stored one of its period: when SEC goes
+    back to an earlier value, that value is stored again and wins."""
+
+    def slot(row: Any) -> tuple[object, ...]:
+        return row["metric_key"], row["period_end"], row["period_type"]
+
+    def said(row: Any) -> tuple[object, ...]:
+        return row["raw_label"], row["value"], row["unit"], row["locator_json"], row["kind"]
+
+    seen: set[tuple[object, ...]] = set()
+    newest: dict[tuple[object, ...], tuple[object, ...]] = {}
+    for old in store.release_facts(issuer_id, (COMPANYFACTS_EXTRACTOR,)):  # oldest first
+        seen.add(slot(old) + said(old))
+        if old["status"] == "admitted":
+            newest[slot(old)] = said(old)
+    return [
+        row
+        for row in rows
+        if (
+            newest.get(slot(row)) != said(row)
+            if row["status"] == "admitted"
+            else slot(row) + said(row) not in seen
+        )
+    ]
 
 
 # ------------------------------------------------------------------ transcripts
@@ -691,7 +802,9 @@ def resection_issuer(store: KernelStore, issuer_id: int, *, since: str) -> int:
 # ------------------------------------------------------------------ releases
 
 
-def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Table) -> int:
+def _insert_table_passage(
+    store: KernelStore, document_id: int, table: tables.Table, replaces: Sequence[int] = ()
+) -> int:
     return store.insert_one(
         "passages",
         {
@@ -703,6 +816,7 @@ def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Ta
                     "source": table.source,
                     "current": True,
                     "extractor": f"{release.EXTRACTOR}@{release.EXTRACTOR_VERSION}",
+                    **({"replaces": list(replaces)} if replaces else {}),
                 },
                 sort_keys=True,
             ),
@@ -714,6 +828,7 @@ def _insert_table_passage(store: KernelStore, document_id: int, table: tables.Ta
 
 
 def _release_facts(
+    store: KernelStore,
     found: Sequence[tables.Table],
     table_ids: Sequence[int],
     prose: Sequence[tuple[int, str]],
@@ -723,15 +838,24 @@ def _release_facts(
     fye_month: int,
 ) -> list[dict[str, Any]]:
     document_id, captured_at = int(doc["id"]), str(doc["fetched_at"])
+    ends, filed_at = store.fiscal_ends(issuer_id), doc["filed_at"] or doc["fetched_at"]
+    known = [  # a derived Q4 comes from a stored year, so it is no check on a year
+        release.Figure(fact.metric_key, fact.period_end, fact.period_type, fact.unit, fact.value)
+        for fact in facts.get(store, ticker, release.CHECK_METRICS).facts
+        if fact.value is not None
+        and fact.dims == "{}"
+        and not (fact.formula_id and fact.period_type == "Q4")
+    ]
     rows = release.facts_from_tables(
         found, table_ids, ticker=ticker, issuer_id=issuer_id,
-        document_id=document_id, captured_at=captured_at, fye_month=fye_month,
+        document_id=document_id, captured_at=captured_at, fye_month=fye_month, ends=ends,
+        filed_at=filed_at, known=known,
     )  # fmt: skip
     if doc["period_end"]:
         rows += release.facts_from_prose(
             prose, ticker=ticker, issuer_id=issuer_id, document_id=document_id,
             captured_at=captured_at, period_end=str(doc["period_end"])[:10], fye_month=fye_month,
-            tables=found,
+            tables=found, ends=ends, filed_at=filed_at,
         )  # fmt: skip
     return rows
 
@@ -750,7 +874,7 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     table_ids = [_insert_table_passage(store, document_id, table) for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(pid, str(row["text"])) for pid, row in zip(page_ids, pages, strict=True)]
-    rows = _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    rows = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
     store.ensure_metrics(release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in rows}))
     store.insert_rows("facts", rows)
     derived = release.derive_quarters(store, issuer_id, fye_month)
@@ -764,6 +888,9 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
         derived += len(split) + segments.derive(store, issuer_id)
         segments.record_breaks(store, issuer_id)
     passages = len(page_ids) + len(table_ids)
+    if passages and not rows and not split:
+        _note_text_only(store, document_id, TEXT_ONLY)
+        return Extracted(document_id, "extracted", passages=passages, reason=TEXT_ONLY)
     return Extracted(
         document_id,
         "extracted" if passages else "failed",
@@ -773,12 +900,88 @@ def _release(store: KernelStore, doc: Any, content: bytes) -> Extracted:
     )
 
 
+@functools.cache
+def reader_version() -> str:
+    """A hash of the code and data that read a release: a text-only release is read again when
+    it changes. The issuer's stored year end, quarter ends and figures also bear on a read but
+    are not in the hash, so a release read before they were stored waits for the next version."""
+    root = resources.files("kernel")
+    parts = b"".join(root.joinpath(name).read_bytes() for name in _RELEASE_READERS)
+    return hashlib.sha256(parts).hexdigest()[:16]
+
+
+def _note_text_only(store: KernelStore, document_id: int, status: str) -> None:
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    detail = {"document_id": document_id, "reader": reader_version()}
+    store.insert_one(
+        "runs",
+        {
+            "job": TEXT_ONLY_JOB,
+            "started_at": stamp,
+            "ended_at": stamp,
+            "status": status,
+            "detail_json": json.dumps(detail, sort_keys=True),
+        },
+    )
+
+
+def text_only_due(store: KernelStore, issuer_id: int, *, since: str) -> list[sqlite3.Row]:
+    """The issuer's kept releases with text and no fact that this version of the readers has
+    not read yet. A release that is only prose is therefore read once per version."""
+    noted = [json.loads(row["detail_json"] or "{}") for row in store.runs(TEXT_ONLY_JOB)]
+    read = {n.get("document_id") for n in noted if n.get("reader") == reader_version()}
+    return [
+        doc
+        for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS))
+        if str(doc["period_end"] or "")[:10] >= since
+        and doc["bytes_status"] == "copied"
+        and int(doc["id"]) not in read
+        and store.document_has_content(int(doc["id"]))
+        and not store.document_metric_keys(int(doc["id"]))
+    ]
+
+
+def retry_text_only(store: KernelStore, document_id: int) -> str:
+    """Read a text-only release again: ``extracted``, ``text_only`` or ``failed: ...``. Every
+    read is noted, a failed one too, so the same version does not try it again. It needs no
+    open transaction."""
+    store.begin()
+    added = 0
+    try:
+        added = reread_release(store, document_id)
+        said = "extracted" if added else TEXT_ONLY
+    except Exception as error:
+        said = f"failed: {type(error).__name__}: {str(error)[:200]}"
+        store.rollback()
+        store.begin()
+    _note_text_only(store, document_id, said.partition(":")[0])
+    (doc,) = store.documents_by_id([document_id])
+    for row in store.coverage(int(doc["issuer_id"])):
+        if row["document_id"] == document_id:
+            store.set_coverage({**dict(row), "reason_code": None if added else TEXT_ONLY})
+    store.commit()
+    return said
+
+
+def replaced_tables(store: KernelStore, document_id: int) -> set[int]:
+    """The table passages a later read of the release parsed differently (``reread_release``).
+    They stay, as a readout may cite them by id, but they are no evidence for a new one."""
+    return {
+        passage_id
+        for row in store.passages(document_id=document_id)
+        if row["kind"] == "table"
+        for passage_id in json.loads(row["locator_json"] or "{}").get("replaces", ())
+    }
+
+
 def reread_release(store: KernelStore, document_id: int) -> int:
     """Read a kept release again for lines ``release_lines.json`` or ``tables.parse`` gained
     after it was extracted. Only metrics the document has no fact for are added, cited to kept
-    passages or newly recognized table passages; nothing kept changes. If a previously kept
-    table passage no longer matches the new parse at its index, nothing is added. Returns how
-    many facts were added."""
+    passages or newly recognized table passages; nothing kept changes. A read that finds no
+    such fact adds no passage either, so it moves no readout. If a previously kept table
+    passage no longer matches the new parse at its index, nothing is added, unless the document
+    has no fact: no figure rests on the old parse, so the new tables replace it
+    (``replaced_tables``). Returns how many facts were added."""
     rows = store.documents_by_id([document_id])
     if not rows or rows[0]["kind"] not in RELEASE_KINDS or not rows[0]["sha256"]:
         return 0
@@ -793,7 +996,8 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
     else:
         found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
-    kept = store.passages(document_id=document_id)
+    replaced = replaced_tables(store, document_id)
+    kept = [r for r in store.passages(document_id=document_id) if int(r["id"]) not in replaced]
     kept_tables = {
         idx: (int(row["id"]), str(row["text"]))
         for row in kept
@@ -801,34 +1005,23 @@ def reread_release(store: KernelStore, document_id: int) -> int:
         and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
     }
     found_by_idx = {table.index: table for table in found}
-    if any(
-        idx not in found_by_idx or found_by_idx[idx].text() != text
-        for idx, (_, text) in kept_tables.items()
-    ):
+    by_table = {
+        idx: pid
+        for idx, (pid, text) in kept_tables.items()
+        if idx in found_by_idx and found_by_idx[idx].text() == text
+    }
+    have = store.document_metric_keys(document_id)
+    if have and len(by_table) < len(kept_tables):
         return 0
-    by_table = {idx: pid for idx, (pid, _) in kept_tables.items()}
-    added_tables = [table for table in found if table.index not in by_table]
-    for table in added_tables:
-        by_table[table.index] = _insert_table_passage(store, document_id, table)
-    if added_tables:
-        store.index_passages(document_id, after=max((int(row["id"]) for row in kept), default=0))
-    table_ids = [by_table[table.index] for table in found]
+    fresh = [table for table in found if table.index not in by_table]
+    # A fresh table has no passage until a fact is found: its rows carry a stand-in id.
+    table_ids = [by_table.get(table.index, -1 - table.index) for table in found]
     ticker, captured_at = store.ticker(issuer_id), str(doc["fetched_at"])
     prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
-    have = store.document_metric_keys(document_id)
-    added = [
-        row
-        for row in _release_facts(found, table_ids, prose, doc, ticker, issuer_id, fye_month)
-        if row["metric_key"] not in have
-    ]
-    count = len(added)
-    if added:
-        store.ensure_metrics(
-            release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
-        )
-        store.insert_rows("facts", added)
-        release.derive_quarters(store, issuer_id, fye_month)
-    if added_tables:
+    read = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    added = [row for row in read if row["metric_key"] not in have]
+    split: list[dict[str, Any]] = []
+    if fresh or not have:
         split = [
             row
             for row in segments.table_rows(
@@ -837,13 +1030,195 @@ def reread_release(store: KernelStore, document_id: int) -> int:
             )
             if row["metric_key"] not in have
         ]  # fmt: skip
-        if split:
-            store.ensure_metrics(segments.METRIC_ROWS)
-            store.insert_rows("facts", split)
-            segments.derive(store, issuer_id)
-            segments.record_breaks(store, issuer_id)
-            count += len(split)
-    return count
+    if not added and not split:
+        return 0
+    if fresh:  # the first one names every table this read replaces
+        stale = [pid for idx, (pid, _) in kept_tables.items() if idx not in by_table]
+        ids = {
+            -1 - table.index: _insert_table_passage(store, document_id, table, () if n else stale)
+            for n, table in enumerate(fresh)
+        }
+        store.index_passages(document_id, after=max((int(row["id"]) for row in kept), default=0))
+        for row in (*added, *split):
+            row["passage_id"] = ids.get(row["passage_id"], row["passage_id"])
+    if added:
+        store.ensure_metrics(
+            release.metric_rows(ticker, issuer_id, {r["metric_key"] for r in added})
+        )
+        store.insert_rows("facts", added)
+        release.derive_quarters(store, issuer_id, fye_month)
+    if split:
+        store.ensure_metrics(segments.METRIC_ROWS)
+        store.insert_rows("facts", split)
+        segments.derive(store, issuer_id)
+        segments.record_breaks(store, issuer_id)
+    return len(added) + len(split)
+
+
+def _fresh_release_rows(
+    store: KernelStore, doc: sqlite3.Row, ticker: str, issuer_id: int, fye_month: int
+) -> list[dict[str, Any]]:
+    blob = store.blob(str(doc["sha256"])) if doc["sha256"] else None
+    if blob is None or not blob.is_file():
+        return []
+    content = blob.read_bytes()
+    if content[:5] == b"%PDF-":
+        found = tables.text_tables(" ".join(" ".join(_pages(content)).split()), fye_month=fye_month)
+    else:
+        found = tables.parse(content.decode("utf-8", "replace"), fye_month=fye_month)
+    kept = store.passages(document_id=int(doc["id"]))
+    by_idx = {
+        idx: int(row["id"])
+        for row in kept
+        if row["kind"] == "table"
+        and isinstance(idx := json.loads(row["locator_json"] or "{}").get("table"), int)
+    }
+    table_ids = [by_idx.get(table.index, 0) for table in found]
+    prose = [(int(row["id"]), str(row["text"])) for row in kept if row["kind"] != "table"]
+    rows = _release_facts(store, found, table_ids, prose, doc, ticker, issuer_id, fye_month)
+    for row in rows:
+        if row.get("passage_id") == 0:
+            row["passage_id"] = None
+    return rows
+
+
+def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dict[str, Any]:
+    """Re-read kept companyfacts and releases for ``ticker`` and compare against currently
+    admitted rows. Preview-only unless ``apply=True``; applying marks replaced admitted rows
+    ``superseded`` and inserts replacement rows with ``supersedes_id``."""
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        raise ValueError(f"unknown ticker: {ticker}")
+    canonical = store.ticker(issuer_id)
+    fye_month = store.fiscal_year_end_month(issuer_id)
+    fresh_by_ext: dict[str, list[dict[str, Any]]] = {}
+    snaps = store.documents(issuer_id=issuer_id, kinds=["sec_companyfacts_snapshot"])
+    for doc in snaps:
+        if doc["bytes_status"] == "copied" and doc["sha256"]:
+            blob = store.blob(str(doc["sha256"]))
+            if blob.is_file():
+                payload = cast(dict[str, Any], json.loads(blob.read_bytes()))
+                fresh_by_ext[COMPANYFACTS_EXTRACTOR] = companyfacts_rows(
+                    payload,
+                    issuer_id=issuer_id,
+                    document_id=int(doc["id"]),
+                    captured_at=str(doc["fetched_at"]),
+                    stated_fye_month=fye_month,
+                )
+                break
+    rel_rows: list[dict[str, Any]] = []
+    for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS)):
+        if doc["bytes_status"] == "copied" and doc["sha256"]:
+            rel_rows.extend(_fresh_release_rows(store, doc, canonical, issuer_id, fye_month))
+    if rel_rows:
+        fresh_by_ext[release.PROSE_EXTRACTOR] = [
+            r for r in rel_rows if r.get("extractor") == release.PROSE_EXTRACTOR
+        ]
+        fresh_by_ext[release.EXTRACTOR] = [
+            r for r in rel_rows if r.get("extractor") == release.EXTRACTOR
+        ]
+
+    changes: list[dict[str, Any]] = []
+    to_apply: list[tuple[int, dict[str, Any] | None]] = []
+    for ext, fresh_rows in fresh_by_ext.items():
+        if not fresh_rows:
+            continue
+        admitted = [
+            row for row in store.release_facts(issuer_id, (ext,)) if row["status"] == "admitted"
+        ]
+
+        # Index fresh rows by (metric_key, period_end, dims_json, is_fy) so FY and Q4 stay distinct.
+        def _slot(row: Mapping[str, Any] | sqlite3.Row) -> tuple[str, str, str, bool]:
+            return (
+                str(row["metric_key"]),
+                str(row["period_end"] or ""),
+                str(row["dims_json"] or "{}"),
+                str(row["period_type"] or "") == "FY",
+            )
+
+        fresh_admitted: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
+        fresh_candidate: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
+        for row in fresh_rows:
+            s = _slot(row)
+            if row["status"] == "admitted":
+                fresh_admitted.setdefault(s, row)
+            elif row["status"] == "candidate":
+                fresh_candidate.setdefault(s, row)
+
+        for old in admitted:
+            s = _slot(old)
+            old_id = int(old["id"])
+            old_val = float(old["value"]) if old["value"] is not None else None
+            old_pt = old["period_type"]
+            if s in fresh_admitted:
+                new = fresh_admitted[s]
+                new_val = float(new["value"]) if new["value"] is not None else None
+                new_pt = new["period_type"]
+                same_val = (
+                    old_val is not None
+                    and new_val is not None
+                    and abs(old_val - new_val) <= 1e-9 * max(1.0, abs(new_val))
+                ) or (old_val is None and new_val is None)
+                if same_val and old_pt == new_pt:
+                    continue
+                action = "relabel" if same_val else "replace"
+                changes.append(
+                    {
+                        "action": action,
+                        "old_fact_id": old_id,
+                        "metric_key": s[0],
+                        "period_end": s[1],
+                        "old_period_type": old_pt,
+                        "new_period_type": new_pt,
+                        "old_value": old_val,
+                        "new_value": new_val,
+                        "extractor": ext,
+                    }
+                )
+                to_apply.append((old_id, {**new, "supersedes_id": old_id}))
+            elif s in fresh_candidate:
+                cand = fresh_candidate[s]
+                changes.append(
+                    {
+                        "action": "demote",
+                        "old_fact_id": old_id,
+                        "metric_key": s[0],
+                        "period_end": s[1],
+                        "old_period_type": old_pt,
+                        "new_period_type": cand["period_type"],
+                        "old_value": old_val,
+                        "new_value": cand["value"],
+                        "reason_code": cand.get("reason_code"),
+                        "extractor": ext,
+                    }
+                )
+                to_apply.append((old_id, {**cand, "supersedes_id": old_id}))
+
+    counts = dict(Counter(c["action"] for c in changes))
+    if apply and to_apply:
+        own = not store.in_transaction
+        if own:
+            store.begin()
+        try:
+            replacements: list[dict[str, Any]] = []
+            for old_id, rep in to_apply:
+                store.supersede_fact(old_id, "reextracted_repair")
+                if rep is not None:
+                    replacements.append(rep)
+            if replacements:
+                store.ensure_metrics(
+                    release.metric_rows(
+                        canonical, issuer_id, {r["metric_key"] for r in replacements}
+                    )
+                )
+                store.insert_rows("facts", replacements)
+            if own:
+                store.commit()
+        except Exception:
+            if own:
+                store.rollback()
+            raise
+    return {"ticker": canonical, "applied": apply, "counts": counts, "changes": changes}
 
 
 # ------------------------------------------------------------------ insider filings
@@ -971,6 +1346,42 @@ def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted
             geography.parse(content), issuer_id=issuer_id, document_id=document_id
         )
         added += store.insert_rows("facts", areas)
+    if not store.document_has_content(document_id, segments.TOTALS_EXTRACTOR):
+        # M-59: fill undimensioned company totals only when missing from SEC companyfacts.
+        totals = segments.company_total_rows(
+            content,
+            issuer_id=issuer_id,
+            document_id=document_id,
+            fye_month=store.fiscal_year_end_month(issuer_id),
+            captured_at=str(doc["fetched_at"]),
+            accession=doc["accession"],
+        )
+        if totals:
+            metric_keys = sorted({str(r["metric_key"]) for r in totals})
+            present = {
+                (str(r["metric_key"]), str(r["period_end"])[:10], str(r["period_type"] or ""))
+                for r in store.admitted_facts(issuer_id, metric_keys)
+                if str(r["dims_json"] or "{}") == "{}"
+            }
+            missing = [
+                r
+                for r in totals
+                if (str(r["metric_key"]), str(r["period_end"])[:10], str(r["period_type"] or ""))
+                not in present
+            ]
+            if missing:
+                store.ensure_metrics(
+                    [
+                        {
+                            "key": key,
+                            "family": "financial",
+                            "label": key[4:],
+                            "origin": "xbrl_ladder",
+                        }
+                        for key in sorted({str(r["metric_key"]) for r in missing})
+                    ]
+                )
+                added += store.insert_rows("facts", missing)
     derived = segments.derive(store, issuer_id)
     segments.record_breaks(store, issuer_id)
     kept = store.document_has_content(document_id, segments.EXTRACTOR)
@@ -985,7 +1396,7 @@ def _instance(store: KernelStore, doc: sqlite3.Row, content: bytes) -> Extracted
 def document(store: KernelStore, document_id: int) -> Extracted:
     """``extract.document``: idempotent; a document with content is not re-extracted. A
     companyfacts snapshot gains only the lines of a ladder rung added since (new rows, never
-    a changed one)."""
+    a changed one), and stores only what earlier snapshots did not say (``_unheld``)."""
     rows = store.documents_by_id([document_id])
     if not rows:
         return Extracted(document_id, "failed", reason="unknown_document")
@@ -1010,33 +1421,54 @@ def document(store: KernelStore, document_id: int) -> Extracted:
         if not isinstance(loaded, dict):
             result = Extracted(document_id, "failed", reason="companyfacts_not_object")
         else:
-            facts = [
-                row
-                for row in companyfacts_rows(
-                    cast(dict[str, Any], loaded),
-                    issuer_id=int(doc["issuer_id"]),
-                    document_id=document_id,
-                    captured_at=str(doc["fetched_at"]),
-                    stated_fye_month=store.stated_fiscal_year_end_month(int(doc["issuer_id"])),
-                )
-                if (row["metric_key"], row["raw_label"]) not in held
-            ]
-            if held and not facts:
+            payload = cast(dict[str, Any], loaded)
+            taxonomies = cast(dict[str, Any], payload.get("facts") or {})
+            standard = (
+                "US-GAAP"
+                if taxonomies.get("us-gaap")
+                else "IFRS"
+                if taxonomies.get("ifrs-full")
+                else None
+            )
+            if standard is not None:
+                store.set_issuer_accounting(int(doc["issuer_id"]), accounting_standard=standard)
+            stated = companyfacts_rows(
+                payload,
+                issuer_id=int(doc["issuer_id"]),
+                document_id=document_id,
+                captured_at=str(doc["fetched_at"]),
+                stated_fye_month=store.stated_fiscal_year_end_month(int(doc["issuer_id"])),
+            )
+            unheld = _unheld(
+                store,
+                int(doc["issuer_id"]),
+                [row for row in stated if (row["metric_key"], row["raw_label"]) not in held],
+            )
+            if held and not unheld:
                 if own:
                     store.rollback()
                 return Extracted(document_id, "reused")
             store.ensure_metrics(
                 [
                     {"key": key, "family": "financial", "label": key[4:], "origin": "xbrl_ladder"}
-                    for key in sorted({row["metric_key"] for row in facts})
+                    for key in sorted({row["metric_key"] for row in unheld})
                 ]
             )
-            store.insert_rows("facts", facts)
+            store.insert_rows("facts", unheld)
+            derived_q = release.derive_quarters(
+                store,
+                int(doc["issuer_id"]),
+                store.fiscal_year_end_month(int(doc["issuer_id"])),
+            )
             result = Extracted(
                 document_id,
-                "extracted" if facts else "failed",
-                facts=len(facts),
-                reason=None if facts else "no_ladder_facts",
+                "extracted" if stated else "failed",
+                facts=len(unheld) + derived_q,
+                reason=None
+                if (unheld or derived_q)
+                else "no_new_facts"
+                if stated
+                else "no_ladder_facts",
             )
     elif doc["kind"] == acquire.INSTANCE_KIND:
         result = _instance(store, doc, content)

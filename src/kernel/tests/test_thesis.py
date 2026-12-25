@@ -81,6 +81,40 @@ def test_rule_verdicts(
         assert len(verdict.fact_ids) == 2
 
 
+@pytest.mark.parametrize(
+    ("values", "periods", "status", "reason", "read"),
+    [
+        # BKNG: the latest quarter is past the line, the one before is not
+        ({"2026-09-30": 8.0, "2026-06-30": 12.0}, 2, "met", "1_of_2_quarters_breach", 2),
+        (
+            {"2026-09-30": 8.0, "2026-06-30": 12.0, "2026-03-31": 9.0},
+            3, "met", "2_of_3_quarters_breach", 3,
+        ),
+        ({"2026-09-30": 8.0, "2026-06-30": 9.0}, 2, "watch", "2_consecutive_quarters_breach", 2),
+        ({"2026-09-30": 12.0, "2026-06-30": 8.0}, 2, "met", "holds", 1),
+        ({"2026-09-30": 8.0}, 2, "cannot_judge", "quarter_2_of_2: quarter_missing", 1),
+        # once a quarter held, a missing or rounded older one cannot change the verdict
+        ({"2026-09-30": 8.0, "2026-06-30": 12.0}, 3, "met", "1_of_2_quarters_breach", 2),
+        (
+            {"2026-09-30": 8.0, "2026-06-30": 12.0, "2026-03-31": 10.0},
+            3, "met", "1_of_2_quarters_breach", 2,
+        ),
+    ],
+)  # fmt: skip
+def test_a_soft_rule_states_its_breach_count_when_the_latest_quarter_is_past_the_line(
+    store: KernelStore,
+    values: dict[str, float],
+    periods: int,
+    status: str,
+    reason: str,
+    read: int,
+) -> None:
+    _facts(store, {end: (value, f"{value:g}") for end, value in values.items()})
+    rule = replace(_rule(periods=periods), soft=True)
+    verdict = thesis.judge(store, "ACME", rule, "2026-09-30", {"fact": "kpi:g"})
+    assert (verdict.status, verdict.reason, len(verdict.quarters)) == (status, reason, read)
+
+
 def test_a_rounded_figure_on_the_threshold_cannot_be_judged(store: KernelStore) -> None:
     _facts(store, {"2026-09-30": (3.0, "3"), "2026-06-30": (2.0, "2")})
     verdict = thesis.judge(store, "ACME", _rule(3.0), "2026-09-30", {"fact": "kpi:g"})
@@ -93,6 +127,43 @@ def test_unreported_rule_and_recorded_verdicts(store: KernelStore) -> None:
     assert thesis.record(store, 1, [verdict], "sha") == 1
     assert thesis.record(store, 1, [verdict], "sha") == 0  # unchanged verdicts are not repeated
     assert [row["status"] for row in store.thesis_checks(1, "2026-09-30")] == ["cannot_judge"]
+
+
+def test_a_verdict_is_stored_with_the_threshold_it_was_judged_against(store: KernelStore) -> None:
+    _levels(store, "fin:revenue", {"2026-09-30": 5e6})
+    child = thesis.Rule("both.1", "fin:revenue", "lt", 9.0, "millions", 1, "", soft=True)
+    rules = {
+        "level": thesis.Rule("level", "fin:revenue", "lt", 4.0, "millions", 1, ""),
+        "watch": replace(child, rule_id="watch"),
+        "rate": thesis.Rule("rate", "fin:revenue", "gt", 0.0, "percent", 1, ""),  # USD: a level
+        "both": replace(child, rule_id="both", comparator="or", op="or", children=(child,)),
+        "prose": thesis.Rule("prose", "", "", 0.0, "", 1, "", soft=True, unported="prose"),
+    }
+
+    def stored() -> dict[str, tuple[Any, ...]]:
+        columns = ("status", "value", "unit", "threshold", "comparator", "soft")
+        return {
+            str(row["line_key"]): tuple(row[c] for c in columns)
+            for row in store.thesis_checks(1, "2026-09-30")
+        }
+
+    owner = thesis.Thesis("ACME", "sha", {}, rules)
+    verdicts = thesis.check(store, "ACME", "2026-09-30", owner)
+    want = {
+        "level": ("met", 5.0, "millions", 4.0, "lt", 0),
+        "watch": ("watch", 5.0, "millions", 9.0, "lt", 1),
+        "rate": ("cannot_judge", None, "percent", 0.0, "gt", 0),
+        "both": ("watch", None, None, None, None, 1),
+        "prose": ("cannot_judge", None, None, None, None, 1),
+        "case": ("pressured", None, None, None, None, 0),
+    }
+    assert stored() == want
+    assert thesis.record(store, 1, verdicts, "sha", rules) == 0
+    # A row from before schema v8 has no threshold: the next check fills it in.
+    store.conn.execute("UPDATE thesis_checks SET unit = NULL, threshold = NULL, comparator = NULL")
+    store.commit()
+    assert thesis.record(store, 1, verdicts, "sha", rules) == 3
+    assert stored() == want
 
 
 def test_owner_expression_decides_the_formula() -> None:
@@ -232,6 +303,9 @@ def test_a_disclosed_one_time_item_is_judged_on_both_bases(store: KernelStore) -
         "case": "broken",
         "case@ex_items": "pressured",
     }
+    row = store.latest_thesis_check(1, excluded.rule_id, "2026-09-30")
+    assert row is not None  # one rule, so one threshold on both bases
+    assert (row["unit"], row["threshold"], row["comparator"]) == ("percent", 35.0, "lt")
 
 
 def test_gate_requires_both_bases_when_both_were_judged(store: KernelStore) -> None:
@@ -329,9 +403,15 @@ def test_soft_rules_signal_watch_and_unported_ones_stay_visible(
     (case,) = thesis.rollup(rules, [fired, held], "2026-09-30")
     assert case.status == "pressured"
     assert case.reason == "pressured: soft_level; soft rules not ported: soft_ratio"
-    # legacy: UNRESOLVED is WARN, in a quarter where at least one rule was judged
+    # owner, 2026-12: a rule the data cannot judge is named, and presses nothing
     (case,) = thesis.rollup(owner.rules, [early, held, bad], "2026-09-30")
-    assert case.reason == "pressured: soft_compound; soft rules not ported: soft_ratio"
+    assert (case.status, case.reason) == (
+        "intact",
+        "intact: nothing broken or on watch; soft rules not judged: soft_compound; "
+        "soft rules not ported: soft_ratio",
+    )
+    (case,) = thesis.rollup(owner.rules, [fired, bad], "2026-09-30")
+    assert case.reason == "pressured: soft_level; soft rules not judged: soft_compound"
     assert thesis.rollup(owner.rules, [held, bad], "2026-09-30") == []  # nothing judged: no case
 
 
@@ -351,7 +431,8 @@ def test_case_rollup_follows_legacy_precedence() -> None:
     assert case(("a", "broken"), ("b", "watch")) == "broken"
     assert case(("a", "met"), ("b", "watch")) == "pressured"
     assert case(("a", "met"), ("b", "cannot_judge")) == "intact"  # hard UNRESOLVED ranks as OK
-    assert case(("a", "met"), ("s", "cannot_judge")) == "pressured"  # soft UNRESOLVED is WARN
+    assert case(("a", "met"), ("s", "watch")) == "pressured"
+    assert case(("a", "met"), ("s", "cannot_judge")) == "intact"  # absent evidence is no pressure
 
 
 def test_a_case_names_the_break_rules_it_could_not_judge() -> None:
@@ -699,7 +780,7 @@ def test_series_below_above_and_net_adds(store: KernelStore, tmp_path: Path) -> 
     got = _verdicts(store, owner)
     assert got["adds_low"] == ("watch", "2_consecutive_quarters_breach", [3.0, 3.0])
     assert got["adds_high"] == ("met", "holds", [3.0])
-    assert got["nrr_low"] == ("met", "holds", [119.0, 121.0])
+    assert got["nrr_low"] == ("met", "1_of_2_quarters_breach", [119.0, 121.0])
     assert got["nrr_wide"][:2] == ("watch", "3_consecutive_quarters_breach")
     assert got["no_periods"][:2] == (
         "cannot_judge",
@@ -903,8 +984,10 @@ def test_the_gate_reads_a_52_week_filers_own_quarter_end(store: KernelStore) -> 
     store.commit()
     verdict = thesis.judge(store, "ACME", _rule(), "2026-09-27", {"fact": "kpi:g"})
     assert verdict.status == "broken"
-    stale = thesis.judge(store, "ACME", _rule(), "2026-09-30", {"fact": "kpi:g"})
-    assert stale.status == "cannot_judge"  # an earlier pass judged the calendar end: no facts
+    named = thesis.judge(store, "ACME", _rule(), "2026-09-30", {"fact": "kpi:g"})
+    assert named == verdict  # the calendar end names the same quarter
+    # an earlier pass stored a verdict at the calendar end, with no facts there
+    stale = replace(verdict, status="cannot_judge", period_end="2026-09-30", quarters=())
     thesis.record(store, 1, [stale, verdict], "sha")
     owner = thesis.Thesis("ACME", "sha", {}, {"r": _rule()})
     fact_id = store.release_facts(1, ["kernel.extract.release_table"])[0]["id"]
@@ -1432,3 +1515,138 @@ def test_prose_kpi_aligns_to_52_53_week_table_end() -> None:
     assert rows[0]["metric_key"] == "kpi:AVGO:ai_semiconductor_revenue_yoy"
     assert (rows[0]["period_end"], rows[0]["period_type"]) == ("2026-11-01", "Q4")
     assert float(rows[0]["value"]) == pytest.approx(245.0)
+
+
+def test_metric_aliases_resolve_legacy_duplicates_and_carried_verdicts_tag_or_retire(
+    tmp_path: Path,
+) -> None:
+    """M-69: facts.get resolves canonical + alias keys preferring canonical native facts and
+    duplicate OCF/PPE ladders are retired. M-70: carried legacy rows are tagged visibly when
+    used (<8 native quarters) and retired as fallbacks once >= 8 native quarters exist."""
+    from kernel import extract
+
+    ladder_names = {lad["line_item"] for lad in extract.ladders()}
+    assert "operating_cash_flow" not in ladder_names and "investments_in_ppe" not in ladder_names
+    assert "net_cash_from_operating" in ladder_names and "capital_expenditure" in ladder_names
+
+    store = KernelStore.create(tmp_path / "m69_m70.db")
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.ensure_metrics(
+        [
+            {"key": "fin:operating_cash_flow", "family": "financial", "label": "ocf legacy"},
+            {"key": "fin:net_cash_from_operating", "family": "financial", "label": "ocf"},
+            {"key": "kpi:ACME:arr_growth", "family": "kpi", "label": "ARR growth"},
+            {"key": "kpi:ACME:arr_growth_legacy", "family": "kpi", "label": "ARR growth"},
+        ]
+    )
+    # Only legacy alias stored for Q1 -> querying canonical fin:net_cash_from_operating finds it!
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "fin:operating_cash_flow",
+            "period_end": "2025-03-31",
+            "period_type": "Q1",
+            "dims_json": "{}",
+            "value": 500e6,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "status": "admitted",
+            "captured_at": "2025-05-01",
+        },
+    )
+    # M-70 part 1: < 8 native quarters -> carried fallback is allowed AND explicitly tagged!
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "kpi:ACME:arr_growth_legacy",
+            "period_end": "2026-06-30",
+            "period_type": "Q2",
+            "dims_json": "{}",
+            "value": 15.0,
+            "unit": "percent",
+            "kind": "reported",
+            "legacy_ref": "legacy:kpi:1",
+            "status": "admitted",
+            "captured_at": "2026-08-01",
+        },
+    )
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "kpi:ACME:arr_growth",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "dims_json": "{}",
+            "value": 18.0,
+            "unit": "percent",
+            "kind": "reported",
+            "extractor": "kernel.extract.release_table",
+            "status": "admitted",
+            "captured_at": "2026-11-01",
+        },
+    )
+    # Add overlapping Q3 carried row so _agrees passes on Q3
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": iid,
+            "metric_key": "kpi:ACME:arr_growth_legacy",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "dims_json": "{}",
+            "value": 18.0,
+            "unit": "percent",
+            "kind": "reported",
+            "legacy_ref": "legacy:kpi:2",
+            "status": "admitted",
+            "captured_at": "2026-11-01",
+        },
+    )
+    store.commit()
+    got = facts.get(store, "ACME", ["fin:net_cash_from_operating"])
+    assert got.one("fin:net_cash_from_operating", "2025-03-31", "Q1") is not None
+
+    rule = thesis.Rule("arr_min", "ARR growth", "lt", 20.0, "percent", 2, "", None)
+    spec_dict = {"fact": "kpi:ACME:arr_growth", "also": "kpi:ACME:arr_growth_legacy"}
+    v_carried = thesis.judge(store, "ACME", rule, "2026-09-30", spec_dict)
+    assert v_carried.status == "broken"
+    assert v_carried.note is not None and "[carried legacy fact]" in v_carried.note
+
+    # M-70 part 2: once >= 8 native quarters exist, pure carried legacy fallback is retired!
+    store.begin()
+    for end, pt in (
+        ("2024-06-30", "Q2"),
+        ("2024-09-30", "Q3"),
+        ("2024-12-31", "Q4"),
+        ("2025-03-31", "Q1"),
+        ("2025-06-30", "Q2"),
+        ("2025-09-30", "Q3"),
+        ("2025-12-31", "Q4"),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "kpi:ACME:arr_growth",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": 25.0,
+                "unit": "percent",
+                "kind": "reported",
+                "extractor": "kernel.extract.release_table",
+                "status": "admitted",
+                "captured_at": "2026-02-01",
+            },
+        )
+    store.commit()
+    # Now native_quarters == 8 (Q3 2026 + 7 earlier), Q2 2026 only exists in carried legacy -> retired!
+    v_retired = thesis.judge(store, "ACME", rule, "2026-09-30", spec_dict)
+    assert v_retired.status == "cannot_judge"
+    assert v_retired.note is None or "[carried legacy fact]" not in v_retired.note
+    store.close()

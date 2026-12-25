@@ -5,10 +5,13 @@ press release. ``release_lines.json`` names the rows: the ladder line items for 
 issuer and the KPIs a thesis rule needs. Each fact keeps its table, row, column and
 header, the raw label and the raw value text. The first matching cell per metric and
 period is admitted; a later row in the same document with another value is kept as a
-``candidate`` (``conflicting_row_in_document``), so nothing is merged silently.
+``candidate`` (``conflicting_row_in_document``), so nothing is merged silently. A figure that
+cannot be a reported result (``implausible``, or a period that ends after the filing date) is
+kept as a ``candidate`` with its reason, and does not take the place of a later row.
 
 A quarter a release gives only as year-to-date (cash flows) is derived by
-``derive_quarters``: 6M - Q1, 9M - 6M, FY - 9M, across releases. A quarter the release
+``derive_quarters``: 6M - Q1, 9M - 6M, FY - 9M, across releases (FY - 6M, the second half, for
+a line stated only twice a year). A quarter the release
 states is never replaced; a later 10-Q or 10-K XBRL fact competes with it in ``facts.get``.
 """
 
@@ -21,17 +24,26 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import cache
 from importlib import resources
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from kernel import issuers
-from kernel.facts import EX_ITEMS
+from kernel.facts import (
+    EX_ITEMS,
+    Ends,
+    canonical_end,
+    effective_month_end,
+    months_back,
+    nearest_end,
+    same_quarter,
+)
 from kernel.store import KernelStore
 from kernel.tables import PER_SHARE, Cell, Table
 
 EXTRACTOR = "kernel.extract.release_table"
 PROSE_EXTRACTOR = "kernel.extract.release_prose"
 EXTRACTOR_VERSION = "1"
-DERIVE_FORMULA = "quarter_from_ytd@1"
+DERIVE_FORMULA = "quarter_from_ytd@1"  # also the extractor name of every row derived here
+HALF_FORMULA = "half_from_ytd@1"
 _QUARTER_BY_OFFSET = {3: "Q1", 6: "Q2", 9: "Q3", 0: "Q4"}
 CURRENCIES = {
     "NT$": "TWD",
@@ -56,7 +68,16 @@ _NOT_CONSOLIDATED = re.compile(
     r"family of apps|reality labs|mobility|delivery|freight|brazil|mexico|argentina|"
     r"non-gaap|adjusted|excluding|constant currency|ttm|guidance|outlook"
 )
+# A heading that mentions per-share amounts over rows that are money: "(In millions, except per
+# share amounts)", "Shares used in computing net income per share", a net income to EPS bridge.
+_MONEY_HEADING = re.compile(
+    r"(?i)\bexcept\b|\bother than\b|\bshares\b|\breconcil|\b(?:thousand|million|billion)s?\b"
+)
 _SUPERSCRIPT = re.compile(r"(?<=[a-z)])\d(?:,\d)*$")
+REVENUE, EQUITY = "fin:revenue", "fin:total_stockholders_equity"
+_BALANCE = ("fin:total_equity", "fin:total_assets", "fin:total_liabilities")
+_YEAR_FLOWS = (REVENUE, "fin:operating_income", "fin:net_income")
+CHECK_METRICS = (*_YEAR_FLOWS, *_BALANCE)  # the figures ``implausible`` compares with
 
 
 @dataclass(frozen=True)
@@ -77,6 +98,33 @@ class Line:
     # A stock stated in a trailing column ("Twelve Months Ended July 31": Subscription ARR):
     # the value at that column's end date, read as that quarter.
     at_end: bool = False
+    # A table this line is never read from: by its title or section, or by a header of the row.
+    not_context: re.Pattern[str] | None = None
+    not_header: re.Pattern[str] | None = None
+    # Preferred normalized row label when two definitions of one metric appear in the same release.
+    prefer: re.Pattern[str] | None = None
+
+
+class Figure(NamedTuple):
+    """A figure ``implausible`` compares with: stored, or read from the same document."""
+
+    metric: str
+    end: str
+    kind: str | None
+    unit: str | None
+    value: float
+
+
+class _Reading(NamedTuple):
+    line: Line
+    table: Table
+    passage_id: int
+    cell: Cell
+    end: str
+    kind: str
+    value: float
+    scale: float
+    currency: str
 
 
 def _line(entry: dict[str, Any]) -> Line:
@@ -101,6 +149,9 @@ def _line(entry: dict[str, Any]) -> Line:
         scale=float(entry["scale"]) if "scale" in entry else None,
         instant=bool(entry.get("instant")),
         at_end=bool(entry.get("at_end")),
+        not_context=rx("not_context"),
+        not_header=rx("not_header"),
+        prefer=rx("prefer"),
     )
 
 
@@ -127,8 +178,7 @@ def normalize(label: str) -> str:
 
 
 def period_type(months: int | None, end: str, fye_month: int) -> str | None:
-    day = dt.date.fromisoformat(end)
-    month = (day - dt.timedelta(days=10)).month if day.day < 10 else day.month
+    month = effective_month_end(end).month
     if months == 3:
         return _QUARTER_BY_OFFSET.get((month - fye_month) % 12)
     if months == 12:
@@ -138,24 +188,125 @@ def period_type(months: int | None, end: str, fye_month: int) -> str | None:
     return None
 
 
-def _week_end(end: str, dated: Sequence[str]) -> str:
+def _week_end(end: str, dated: Sequence[str], ends: Ends = ()) -> str:
     """A quarter a release labels only ``Q3 26`` is placed at a month end; a 52/53-week filer's
     own dated column (``Fiscal Quarter Ended August 2, 2026``) in the same document names the
-    true end, up to ten days away, and wins."""
+    true end, up to ten days away, and wins. Without one, the issuer's stored quarter ends
+    (``ends``) name it."""
     day = dt.date.fromisoformat(end)
     if (day + dt.timedelta(days=1)).day != 1:
         return end  # not a month end: the release dated it
+    own = next((d for d in dated if d != end and same_quarter(d, end)), None)
+    return own or canonical_end(ends, end)
+
+
+def _figure(known: Sequence[Figure], metric: str, end: str, unit: str | None) -> float | None:
+    """The first known figure of ``metric`` for the quarter (or quarter end) at ``end``."""
     return next(
-        (d for d in dated if d != end and abs((dt.date.fromisoformat(d) - day).days) <= 10), end
+        (
+            figure.value
+            for figure in known
+            if figure.metric == metric
+            and figure.unit == unit
+            and str(figure.kind).startswith("Q")
+            and same_quarter(figure.end, end)
+        ),
+        None,
     )
 
 
-def _matches(line: Line, table: Table, cell: Cell, *, generic: bool) -> bool:
+def implausible(
+    metric: str,
+    value: float,
+    end: str,
+    kind: str | None,
+    unit: str | None,
+    known: Sequence[Figure] = (),
+) -> str | None:
+    """Why a figure cannot be the reported result it claims to be, or None. The caller keeps a
+    figure that fails as a ``candidate`` with this reason. A check whose other figures are not
+    ``known`` does not fail."""
+    if metric == REVENUE and value <= 0:
+        return "revenue_not_positive"
+    if metric == EQUITY:
+        total, assets, owed = (_figure(known, key, end, unit) for key in _BALANCE)
+        if total is not None and 0 < 1.2 * total < value:
+            return "equity_above_total_equity"
+        # Equity is near total assets only for an issuer that owes almost nothing.
+        if (
+            assets is not None
+            and owed is not None
+            and owed > 0.05 * assets > 0
+            and abs(value - assets) <= 0.02 * assets
+        ):
+            return "equity_equals_total_assets"
+    if metric in _YEAR_FLOWS and kind == "FY" and value > 0:
+        held = [_figure(known, metric, months_back(end, back), unit) for back in (0, 3, 6, 9)]
+        quarters = [quarter for quarter in held if quarter is not None]
+        if metric != REVENUE and any(quarter <= 0 for quarter in quarters):
+            return None  # a loss can bring a year's income down to one quarter's figure
+        material = sum(quarter >= 0.1 * value for quarter in quarters)
+        if material >= 3 and any(abs(quarter - value) <= 0.01 * value for quarter in quarters):
+            return "year_equals_one_quarter"
+        # Revenue is never negative, so three of its quarters are already a floor for the year.
+        if len(quarters) >= (3 if metric == REVENUE else 4) and value < 0.5 * sum(quarters):
+            return "year_below_its_quarters"
+    return None
+
+
+def implausible_quarter(
+    metric: str,
+    value: float,
+    spans: tuple[float, float],
+    end: str,
+    kind: str | None,
+    unit: str | None,
+    *,
+    magnitude: bool = False,
+) -> str | None:
+    """``implausible`` for a quarter derived from two year-to-date ``spans`` (as filed). Spans
+    of opposite sign give no quarter of a line that is never negative (``magnitude``)."""
+    if (magnitude or metric == REVENUE) and spans[0] * spans[1] < 0:
+        return "opposite_sign_spans"
+    if magnitude and value < 0:
+        return "negative_quarter_from_ytd"
+    return implausible(metric, value, end, kind, unit)
+
+
+def _future(end: str, filed_at: str | None) -> str | None:
+    """A period that had not ended when the document was filed is guidance, not a result."""
+    filed = str(filed_at or dt.date.today())[:10]
+    return "period_after_filing_date" if end > filed else None
+
+
+def _excluded(line: Line, table: Table, cell: Cell, row: Sequence[Cell]) -> bool:
+    named = line.not_context
+    if named and any(named.search(t) for t in (table.context, cell.section, cell.header)):
+        return True
+    columns = line.not_header
+    return columns is not None and any(columns.search(c.header) for c in row)
+
+
+def _per_share(cell: Cell, row: Sequence[Cell]) -> bool:
+    """A per-share amount by its own label or by the heading above it ("Net loss per share").
+    The heading can outlast its rows, so a ``row`` that shows a "1,512" below it is money."""
+    return bool(PER_SHARE.search(cell.label)) or bool(
+        PER_SHARE.search(cell.section)
+        and not _MONEY_HEADING.search(cell.section)
+        and not any("," in c.raw for c in row if not c.percent)
+    )
+
+
+def _matches(line: Line, table: Table, cell: Cell, row: Sequence[Cell], *, generic: bool) -> bool:
     if cell.forecast or (cell.change and not line.change):
         return False
     if cell.instant != line.instant and not line.at_end:
         return False
     if cell.percent != (line.unit == "percent"):
+        return False
+    if line.unit == "currency" and line.scale is None and _per_share(cell, row):
+        return False  # "Net income (2.89)" below "Net loss per share" is no money total
+    if line.unit == "per_share" and not _per_share(cell, row):
         return False
     if generic and (
         _NOT_CONSOLIDATED.search(cell.section) or _NOT_CONSOLIDATED.search(cell.header)
@@ -184,14 +335,19 @@ def _cell_period(cell: Cell, row: Sequence[Cell]) -> tuple[int | None, str | Non
 def _base(
     line: Line, *, issuer_id: int, document_id: int, captured_at: str, currency: str
 ) -> dict[str, Any]:
-    unit = currency if line.unit == "currency" else line.unit
+    if line.unit == "currency":
+        unit, ccy = currency, currency
+    elif line.unit == "per_share":
+        unit, ccy = f"{currency}/shares", currency
+    else:
+        unit, ccy = line.unit, None
     return {
         "issuer_id": issuer_id,
         "metric_key": line.metric,
         "period_start": None,
         "dims_json": "{}",
         "unit": unit,
-        "currency": currency if line.unit == "currency" else None,
+        "currency": ccy,
         "basis": line.basis,
         "scope": "consolidated"
         if line.metric.removeprefix(EX_ITEMS).startswith("fin:")
@@ -254,9 +410,9 @@ def _drop_thousandfold(tables: Sequence[Table], scales: list[float | None]) -> l
     return out
 
 
-def _money_scale(cell: Cell, table_scale: float | None) -> float | None:
-    if cell.percent or PER_SHARE.search(cell.label):
-        return cell.scale
+def _money_scale(cell: Cell, row: Sequence[Cell], table_scale: float | None) -> float | None:
+    if cell.percent or _per_share(cell, row):
+        return 1.0
     if table_scale is None:
         return None  # the table's scale is unknown or contradicted: read no money from it
     return cell.scale if cell.scale != 1.0 else table_scale
@@ -275,20 +431,17 @@ def _dated_ends(tables: Sequence[Table]) -> list[str]:
     )
 
 
-def facts_from_tables(
+def _readings(
     tables: Sequence[Table],
     passage_ids: Sequence[int],
+    lines: Sequence[tuple[Line, bool]],
     *,
     ticker: str,
-    issuer_id: int,
-    document_id: int,
-    captured_at: str,
     fye_month: int,
-) -> list[dict[str, Any]]:
-    """Fact rows for every mapped cell (pure). ``passage_ids[i]`` holds ``tables[i]``."""
-    table_lines, _ = lines_for(ticker)
-    rows: list[dict[str, Any]] = []
-    first: dict[tuple[str, str, str], tuple[float, str]] = {}
+    ends: Ends,
+) -> list[_Reading]:
+    """Every cell that one of ``lines`` maps, with its period, value and scale."""
+    out: list[_Reading] = []
     dated = _dated_ends(tables)
     for table, passage_id, table_scale in zip(
         tables, passage_ids, table_scales(tables), strict=True
@@ -300,16 +453,16 @@ def facts_from_tables(
                 line = next(
                     (
                         ln
-                        for ln, generic in table_lines
-                        if _matches(ln, table, cell, generic=generic)
+                        for ln, generic in lines
+                        if _matches(ln, table, cell, row, generic=generic)
                     ),
                     None,
                 )
-                if line is None:
+                if line is None or _excluded(line, table, cell, row):
                     continue
                 at_end = line.instant or (line.at_end and not cell.change)
                 months, end = (3, cell.period_end) if at_end else _cell_period(cell, row)
-                end = _week_end(end, dated) if end else None
+                end = _week_end(end, dated, ends) if end else None
                 kind = period_type(months, end, fye_month) if end else None
                 if kind is None or end is None:
                     continue
@@ -317,56 +470,106 @@ def facts_from_tables(
                     line.scale
                     if line.scale is not None
                     else 1.0
+                    if line.unit == "per_share"
+                    else (cell.scale if cell.scale != 1.0 else table_scale)
+                    if line.unit == "shares"
+                    else 1.0
                     if line.unit != "currency"
-                    else _money_scale(cell, table_scale)
+                    else _money_scale(cell, row, table_scale)
                 )
                 if scale is None:
                     continue  # a money figure whose scale the release does not state
                 value = cell.value * scale
                 if line.negate:
                     value = -abs(value)
-                key = (line.metric, end, kind)
-                section = normalize(cell.section)
-                held = first.get(key)
-                if held is not None and (
-                    abs(held[0] - value) <= 1e-9 * max(1.0, abs(value)) or held[1] != section
-                ):
-                    continue  # the same figure again, or another section's row
-                status = "admitted" if held is None else "candidate"
-                first.setdefault(key, (value, section))
-                rows.append(
-                    {
-                        **_base(
-                            line,
-                            issuer_id=issuer_id,
-                            document_id=document_id,
-                            captured_at=captured_at,
-                            currency=currency,
-                        ),
-                        "period_end": end,
-                        "period_type": kind,
-                        "value": value,
-                        "scale": None if line.unit == "percent" else f"{scale:g}",
-                        "raw_label": f"{cell.section} > {cell.label}"
-                        if cell.section
-                        else cell.label,
-                        "raw_value_text": cell.raw,
-                        "passage_id": passage_id,
-                        "locator_json": json.dumps(
-                            {
-                                "table": table.index,
-                                "source": table.source,
-                                "row": cell.row,
-                                "col": cell.col,
-                                "header": cell.header,
-                            },
-                            sort_keys=True,
-                        ),
-                        "extractor": EXTRACTOR,
-                        "status": status,
-                        "reason_code": None if held is None else "conflicting_row_in_document",
-                    }
+                out.append(
+                    _Reading(line, table, passage_id, cell, end, kind, value, scale, currency)
                 )
+    return out
+
+
+def facts_from_tables(
+    tables: Sequence[Table],
+    passage_ids: Sequence[int],
+    *,
+    ticker: str,
+    issuer_id: int,
+    document_id: int,
+    captured_at: str,
+    fye_month: int,
+    ends: Ends = (),
+    filed_at: str | None = None,
+    known: Sequence[Figure] = (),
+) -> list[dict[str, Any]]:
+    """Fact rows for every mapped cell (pure). ``passage_ids[i]`` holds ``tables[i]``; ``ends``
+    are the issuer's stored quarter ends (``_week_end``). A period that ends after ``filed_at``
+    (today when absent), and a figure that is ``implausible`` beside the stored figures
+    ``known`` and the document's own, stay candidates."""
+    checks = [(line, True) for line in _lines().get("*:check", [])]
+    readings, totals = (
+        _readings(tables, passage_ids, lines, ticker=ticker, fye_month=fye_month, ends=ends)
+        for lines in (lines_for(ticker)[0], checks)
+    )
+    readings.sort(
+        key=lambda r: (
+            not (r.line.prefer is not None and bool(r.line.prefer.search(normalize(r.cell.label))))
+        )
+    )
+    read_here = (
+        Figure(r.line.metric, r.end, r.kind, r.currency, r.value)
+        for r in (*readings, *totals)
+        if r.line.metric in CHECK_METRICS
+    )
+    figures = [  # a stored figure is found before the document's; an impossible one never is
+        f for f in (*known, *read_here) if not implausible(f.metric, f.value, f.end, f.kind, f.unit)
+    ]
+    rows: list[dict[str, Any]] = []
+    first: dict[tuple[str, str, str, str | None], tuple[float, str]] = {}
+    for line, table, passage_id, cell, end, kind, value, scale, currency in readings:
+        reason = _future(end, filed_at) or implausible(
+            line.metric, value, end, kind, currency, figures
+        )
+        key = (line.metric, end, kind, reason)  # a refused row never holds the metric's place
+        section = normalize(cell.section)
+        held = first.get(key)
+        if held is not None and (
+            abs(held[0] - value) <= 1e-9 * max(1.0, abs(value)) or held[1] != section
+        ):
+            continue  # the same figure again, or another section's row
+        if held is not None and reason is None:
+            reason = "conflicting_row_in_document"
+        first.setdefault(key, (value, section))
+        rows.append(
+            {
+                **_base(
+                    line,
+                    issuer_id=issuer_id,
+                    document_id=document_id,
+                    captured_at=captured_at,
+                    currency=currency,
+                ),
+                "period_end": end,
+                "period_type": kind,
+                "value": value,
+                "scale": None if line.unit == "percent" else f"{scale:g}",
+                "raw_label": f"{cell.section} > {cell.label}" if cell.section else cell.label,
+                "raw_value_text": cell.raw,
+                "passage_id": passage_id,
+                "locator_json": json.dumps(
+                    {
+                        "table": table.index,
+                        "source": table.source,
+                        "row": cell.row,
+                        "col": cell.col,
+                        "header": cell.header,
+                    },
+                    sort_keys=True,
+                ),
+                "extractor": EXTRACTOR,
+                "status": "candidate" if reason else "admitted",
+                "reason_code": reason,
+            }
+        )
     return rows
 
 
@@ -380,11 +583,14 @@ def facts_from_prose(
     period_end: str,
     fye_month: int,
     tables: Sequence[Table] = (),
+    ends: Ends = (),
+    filed_at: str | None = None,
 ) -> list[dict[str, Any]]:
     """A release sentence that states this quarter's KPI (``"...an increase of 3% ..."``)."""
     _, prose_lines = lines_for(ticker)
-    period_end = _week_end(period_end, _dated_ends(tables))
+    period_end = _week_end(period_end, _dated_ends(tables), ends)
     kind = period_type(3, period_end, fye_month)
+    reason = _future(period_end, filed_at)
     rows: list[dict[str, Any]] = []
     for line in prose_lines:
         assert line.pattern is not None
@@ -415,8 +621,8 @@ def facts_from_prose(
                         {"passage": passage_id, "start": found.start("value")}, sort_keys=True
                     ),
                     "extractor": PROSE_EXTRACTOR,
-                    "status": "admitted",
-                    "reason_code": None,
+                    "status": "candidate" if reason else "admitted",
+                    "reason_code": reason,
                 }
             )
             break
@@ -448,49 +654,146 @@ def metric_rows(ticker: str, issuer_id: int, keys: set[str]) -> list[dict[str, A
     return out
 
 
-def months_back(end: str, months: int) -> str:
-    day = dt.date.fromisoformat(end)
-    month = (day.month - months - 1) % 12 + 1
-    year = day.year + (day.month - months - 1) // 12
-    following = dt.date(year + (month == 12), month % 12 + 1, 1)
-    return (following - dt.timedelta(days=1)).isoformat()
-
-
 _SPAN = {"6M": 6, "9M": 9, "FY": 12}
+_NON_FLOW_METRICS = frozenset(
+    {
+        "fin:cash_and_equivalents",
+        "fin:short_term_investments",
+        "fin:total_assets",
+        "fin:total_liabilities",
+        "fin:total_stockholders_equity",
+        "fin:total_equity",
+        "fin:short_term_debt",
+        "fin:long_term_debt",
+        "fin:finance_lease_liability",
+        "fin:eps_basic",
+        "fin:eps_diluted",
+        "fin:weighted_avg_shares_basic",
+        "fin:weighted_avg_shares_diluted",
+        "fin:shares_outstanding",
+    }
+)
+_NON_FLOW_UNITS = frozenset({"percent", "per_share", "shares", "count"})
+
+
+def _flow_compatible(a: Any, b: Any) -> bool:
+    """Whether two flow rows agree on unit/currency and do not conflict on accounting basis."""
+    if a["unit"] != b["unit"]:
+        return False
+    if (a["currency"] or a["unit"]) != (b["currency"] or b["unit"]):
+        return False
+    ba = str(a["basis"] or "").strip().lower()
+    bb = str(b["basis"] or "").strip().lower()
+    return not (ba and bb and ba != bb)
+
+
+def _is_flow(row: Any) -> bool:
+    metric = str(row["metric_key"])
+    unit = str(row["unit"] or "")
+    if metric in _NON_FLOW_METRICS or unit in _NON_FLOW_UNITS or unit.endswith("/shares"):
+        return False
+    return str(row["dims_json"] or "{}") == "{}"
 
 
 def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
-    """Quarters the releases give only as year-to-date. Returns the number of rows written."""
-    rows = store.release_facts(issuer_id, (EXTRACTOR, DERIVE_FORMULA))
-    reported = {
-        (str(r["metric_key"]), str(r["period_end"]), str(r["period_type"]))
-        for r in rows
-        if r["status"] == "admitted"
-    }
+    """Quarters given only as year-to-date across admitted release and SEC XBRL flow facts:
+    6M - Q1, 9M - 6M, FY - 9M, cross-source FY - (Q1+Q2+Q3), or FY - 6M (``H2``) for
+    semiannual lines. Instant and per-share lines are never summed or subtracted.
+    A quarter ``implausible_quarter`` refuses is kept, once, as a candidate.
+    Returns the number of rows written."""
+    rows = store.release_facts(
+        issuer_id, (EXTRACTOR, DERIVE_FORMULA, "kernel.extract.companyfacts")
+    )
+    refused = {row["inputs_json"] for row in rows if row["status"] == "candidate"}
+    reported: dict[tuple[str, str], list[str]] = {}  # (metric, period type) -> ends on file
+    for r in rows:
+        if r["status"] == "admitted" and str(r["dims_json"] or "{}") == "{}":
+            held = reported.setdefault((str(r["metric_key"]), str(r["period_type"])), [])
+            held.append(str(r["period_end"]))
     spans: dict[tuple[str, str, int], Any] = {}
     for row in rows:
-        if row["status"] != "admitted" or row["kind"] != "reported" or row["unit"] == "percent":
+        if row["status"] != "admitted" or row["kind"] != "reported" or not _is_flow(row):
             continue
         kind = str(row["period_type"])
         months = _SPAN.get(kind, 3 if kind.startswith("Q") else 0)
         if months:
             spans[(str(row["metric_key"]), str(row["period_end"]), months)] = row
+    ends: dict[tuple[str, int], list[str]] = {}
+    for metric, end, months in spans:
+        ends.setdefault((metric, months), []).append(end)
     out: list[dict[str, Any]] = []
     for (metric, end, months), later in sorted(spans.items()):
         if months == 3:
             continue
-        earlier = spans.get((metric, months_back(end, 3), months - 3))
-        quarter = period_type(3, end, fye_month)
-        if earlier is None or quarter is None or (metric, end, quarter) in reported:
+        step, formula = 3, DERIVE_FORMULA
+        back = nearest_end(ends.get((metric, months - step), []), months_back(end, step))
+        kind = period_type(3, end, fye_month)
+        three_quarters: list[Any] | None = None
+        if back is None and months == 12 and kind is not None:
+            # M-54: cross-source Q4 = FY - (Q1 + Q2 + Q3) when FY and all 3 quarters exist.
+            q_ends = [
+                nearest_end(ends.get((metric, 3), []), months_back(end, offset))
+                for offset in (9, 6, 3)
+            ]
+            if all(q is not None for q in q_ends):
+                q_rows = [spans[(metric, str(q), 3)] for q in q_ends]
+                if all(_flow_compatible(later, qr) for qr in q_rows):
+                    three_quarters = q_rows
+        if (
+            back is None
+            and three_quarters is None
+            and months == 12
+            and not any(
+                nearest_end(ends.get((metric, 3), []), quarter)
+                for quarter in (end, months_back(end, 3))
+            )
+        ):
+            step, formula, kind = 6, HALF_FORMULA, "H2"
+            back = nearest_end(ends.get((metric, 6), []), months_back(end, step))
+        if (back is None and three_quarters is None) or kind is None:
             continue
-        value = float(later["value"]) - float(earlier["value"])
+        held = reported.setdefault((metric, kind), [])
+        if nearest_end(held, end) is not None:
+            continue
+        if three_quarters is not None:
+            sum_q = sum(float(r["value"]) for r in three_quarters)
+            pair = (float(later["value"]), sum_q)
+            value = pair[0] - pair[1]
+            inputs = json.dumps(
+                [{"fact_id": int(later["id"])}]
+                + [{"fact_id": int(r["id"])} for r in three_quarters],
+                sort_keys=True,
+            )
+            raw_text = (
+                f"{later['raw_value_text']} - ("
+                + " + ".join(str(r["raw_value_text"]) for r in three_quarters)
+                + ")"
+            )
+            captured = max(
+                str(later["captured_at"]), *(str(r["captured_at"]) for r in three_quarters)
+            )
+        else:
+            assert back is not None
+            earlier = spans[(metric, back, months - step)]
+            if not _flow_compatible(later, earlier):
+                continue
+            pair = float(later["value"]), float(earlier["value"])
+            value = pair[0] - pair[1]
+            inputs = json.dumps(
+                [{"fact_id": int(later["id"])}, {"fact_id": int(earlier["id"])}], sort_keys=True
+            )
+            raw_text = f"{later['raw_value_text']} - {earlier['raw_value_text']}"
+            captured = max(str(later["captured_at"]), str(earlier["captured_at"]))
+        reason = implausible_quarter(metric, value, pair, end, kind, later["unit"])
+        if reason and inputs in refused:
+            continue
         out.append(
             {
                 "issuer_id": issuer_id,
                 "metric_key": metric,
                 "period_start": None,
                 "period_end": end,
-                "period_type": quarter,
+                "period_type": kind,
                 "dims_json": "{}",
                 "value": value,
                 "unit": later["unit"],
@@ -499,23 +802,21 @@ def derive_quarters(store: KernelStore, issuer_id: int, fye_month: int) -> int:
                 "basis": later["basis"],
                 "scope": later["scope"],
                 "raw_label": later["raw_label"],
-                "raw_value_text": f"{later['raw_value_text']} - {earlier['raw_value_text']}",
+                "raw_value_text": raw_text,
                 "kind": "derived",
-                "formula_id": DERIVE_FORMULA,
-                "inputs_json": json.dumps(
-                    [{"fact_id": int(later["id"])}, {"fact_id": int(earlier["id"])}], sort_keys=True
-                ),
+                "formula_id": formula,
+                "inputs_json": inputs,
                 "document_id": later["document_id"],
                 "passage_id": later["passage_id"],
                 "locator_json": later["locator_json"],
                 "extractor": DERIVE_FORMULA,
                 "extractor_version": EXTRACTOR_VERSION,
-                "captured_at": max(str(later["captured_at"]), str(earlier["captured_at"])),
-                "status": "admitted",
-                "reason_code": None,
+                "captured_at": captured,
+                "status": "candidate" if reason else "admitted",
+                "reason_code": reason,
             }
         )
-        reported.add((metric, end, quarter))
+        held.append(end)
     if out:
         store.insert_rows("facts", out)
     return len(out)

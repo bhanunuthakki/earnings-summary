@@ -468,7 +468,8 @@ def submissions_index(cik: str) -> object:
 def _submissions(
     store: KernelStore, ticker: str, period_end: str, kind: str, cik: str | None
 ) -> tuple[str, dict[str, Any]] | Acquired:
-    """The issuer's SEC submissions index (and its fiscal year end), or a recorded failure."""
+    """The issuer's SEC submissions index, or a recorded failure. The fiscal year end and the
+    name it states are kept on the issuer."""
     try:
         cik = cik or cik_for(ticker)
         if cik is None:
@@ -481,6 +482,21 @@ def _submissions(
     submissions = cast(dict[str, Any], loaded)
     if submissions.get("fiscalYearEnd"):
         store.set_fiscal_year_end(store.ensure_issuer(ticker), str(submissions["fiscalYearEnd"]))
+    if submissions.get("name"):
+        issuer_id = store.ensure_issuer(ticker)
+        store.set_issuer_name(issuer_id, str(submissions["name"]), overwrite=True)
+    forms = set(cast(list[str], submissions.get("filings", {}).get("recent", {}).get("form") or []))
+    regime = (
+        "10-K/10-Q"
+        if forms & {"10-K", "10-Q"}
+        else "40-F/6-K"
+        if "40-F" in forms
+        else "20-F/6-K"
+        if forms & {"20-F", "6-K"}
+        else None
+    )
+    if regime is not None:
+        store.set_issuer_accounting(store.ensure_issuer(ticker), filing_regime=regime)
     return cik, submissions
 
 
@@ -604,6 +620,8 @@ def sec_filings(
     """
     if issuers.results_pages(ticker):
         return ir_releases(store, ticker=ticker, since=since, today=dt.date.today())
+    if not issuers.is_sec_filer(ticker):
+        return [Acquired(None, False, "skipped", reason="manual_non_sec_issuer")]
     loaded = _submissions(store, ticker, since, EARNINGS_KIND, cik)
     if isinstance(loaded, Acquired):
         return [loaded]
@@ -755,6 +773,8 @@ def sec_sync(
     file, so with ``if_filed`` it is ``unchanged`` and not fetched until SEC lists a new XBRL
     filing. It is still read once a day, because SEC can correct it with no new filing."""
     kind, now = COMPANYFACTS_KIND, dt.datetime.now(dt.UTC)
+    if not issuers.is_sec_filer(ticker):
+        return Acquired(None, False, "skipped", reason="non_sec_issuer")
     try:
         cik = cik or cik_for(ticker)
         if cik is None:

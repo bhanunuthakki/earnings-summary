@@ -1,0 +1,33 @@
+{
+  "about": "Gate cases for the one valuation sign: dcf_upside = DCF / price - 1, positive when the DCF is above the price. Before 2026-12-24 the valuation section stored dcf_gap = price / DCF - 1, the other sign and another size. For each synthetic price and DCF value: the upside to store, the words the code-written section must use, and the figure of the old formula, which the gate must refuse beside a dcf_upside cite. Deterministic, no model call; run by src/kernel/tests/test_valuation_truth.py.",
+  "skills": ["research", "readout", "prebrief", "portfolio"],
+  "cases": [
+    {
+      "id": "price_above_dcf",
+      "price": 229.05,
+      "dcf": 150.0,
+      "upside": -0.3451,
+      "says": "values the share at 150.00",
+      "side": "34.5% below the price",
+      "old_figure": "52.7%"
+    },
+    {
+      "id": "price_below_dcf",
+      "price": 100.0,
+      "dcf": 160.0,
+      "upside": 0.6,
+      "says": "values the share at 160.00",
+      "side": "60.0% above the price",
+      "old_figure": "37.5%"
+    },
+    {
+      "id": "price_twice_dcf",
+      "price": 200.0,
+      "dcf": 100.0,
+      "upside": -0.5,
+      "says": "values the share at 100.00",
+      "side": "50.0% below the price",
+      "old_figure": "100.0%"
+    }
+  ]
+}

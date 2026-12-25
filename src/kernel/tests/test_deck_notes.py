@@ -249,6 +249,14 @@ def test_a_deck_is_read_once_and_its_notes_are_cited_passages(store: KernelStore
     store.close()
 
 
+def test_a_deck_is_read_under_the_other_date_of_a_52_53_week_quarter(store: KernelStore) -> None:
+    quarter(store)
+    decks = reader(store, Model(FIRST, SECOND))
+    decks.read("ACME", "2026-10-01")  # ``loop.due_periods`` gives one date for both
+    assert [s["status"] for s in decks.said] == ["read"]
+    store.close()
+
+
 def test_a_figure_in_two_rows_needs_its_row_named(store: KernelStore) -> None:
     quarter(store)
     both = [
@@ -437,6 +445,7 @@ def test_the_loop_reads_a_deck_before_its_report_and_backlog_decks_after_every_r
     done = loop.run_once(
         store, tmp_path / "k.db", since="2026-09-30", writer=write, model="fake",
         deck_writer=read, now=lambda: NOON, sec=False, root=tmp_path,
+        only=["ACME", "BETA"],  # the reported name first; a full pass takes missing readouts first
     )  # fmt: skip
     assert [r["status"] for r in done["readouts"]] == ["reused", "saved"]
     assert [(s["ticker"], s["status"]) for s in done["deck_notes"]] == [

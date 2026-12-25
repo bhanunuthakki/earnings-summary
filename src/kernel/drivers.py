@@ -15,7 +15,7 @@ import re
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
-from kernel import artifacts, calc, facts, thesis
+from kernel import artifacts, calc, facts, issuers, thesis
 from kernel.store import KernelStore
 
 if TYPE_CHECKING:
@@ -108,7 +108,8 @@ def _rows(
     """Each driver as (label, cells by quarter end, forward guidance, bar)."""
     from kernel import commitments  # commitments builds on loop, which imports drivers
 
-    forward = [c for c in commitments.claims(store, ticker) if ends and _given(c, ends[-1])]
+    said = commitments.claims(store, ticker, every=True)  # a later restatement hides none
+    forward = [c for c in said if ends and _given(c, ends[-1])]
     out: list[tuple[str, dict[str, Cell], str, str]] = []
     found = facts.get(
         store, ticker, [k for _, k in CORE_ROWS if "@" not in k], periods=list(ends)
@@ -116,7 +117,9 @@ def _rows(
     quarters = [
         f
         for f in found
-        if f.dims == "{}" and (f.period_type or "").startswith("Q") and f.value is not None
+        if f.dims == "{}"
+        and issuers.single_period(ticker, f.period_type, f.metric_key)
+        and f.value is not None
     ]
     period_types = {f.period_end: str(f.period_type) for f in reversed(quarters)}
     for label, key in CORE_ROWS:
@@ -195,7 +198,21 @@ def section(store: KernelStore, ticker: str, ends: Sequence[str], body: str = ""
     note = (
         "Built by code from reported and calculated figures. n/a means no stored value, not zero."
     )
-    return "\n".join([HEADING, note, "", head, rule, *lines])
+    from kernel import segments
+
+    breaks = segments.breaks_overlapping(store, ticker, start=ends[0], end=ends[-1]) if ends else []
+    break_lines: list[str] = []
+    if breaks:
+        parts = [
+            f"{'basis break' if b['type'] == segments.BASIS_BREAK else 'segment break'} "
+            f"({b['period_end']}, {b['metric']}) {b['cite']}"
+            for b in breaks
+        ]
+        break_lines = [
+            "",
+            "Active breaks in window (do not smooth across boundary): " + "; ".join(parts) + ".",
+        ]
+    return "\n".join([HEADING, note, "", head, rule, *lines, *break_lines])
 
 
 def with_table(body: str, table: str) -> str:

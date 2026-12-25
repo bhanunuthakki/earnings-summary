@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import journal, prebrief
+from kernel import journal, market, prebrief
 from kernel.store import KernelStore
 
 
@@ -308,3 +308,137 @@ def test_historical_prebrief_bundle_respects_as_of_and_caps_future_history(
     assert b["valuation"]["price"]["value"] == 100.0
     assert all(h["period_end"] <= "2026-09-30" for h in b["history"])
     assert [c["period_end"] for c in b["call_tone"]] == ["2026-09-30"]
+
+
+def test_consensus_rows_carry_the_provider_s_publisher() -> None:
+    rows = market.consensus_rows(
+        "ACME",
+        {"eps": [{"period": "0y", "avg": 5.0, "currency": "USD"}]},
+        {"0y": "2026-12-31"},
+        "2026-11-01",
+        "2026-11-01T00:00:00+00:00",
+        publisher="street_feed",
+    )
+    assert [r["publisher"] for r in rows] == ["street_feed"]
+
+
+def test_a_semi_annual_reporter_s_next_period_is_the_next_half(store: KernelStore) -> None:
+    store.begin()
+    issuer_id = store.ensure_issuer("1548.HK")
+    store.insert_one(
+        "documents",
+        {"issuer_id": issuer_id, "kind": "sec_earnings_filing", "period_end": "2026-06-30"},
+    )
+    store.commit()
+    assert prebrief.quarters(store, "1548.HK") == ("2026-06-30", "2026-12-31", "2025-12-31")
+    assert prebrief.quarters(store, "ACME") == ("2026-09-30", "2026-12-31", "2025-12-31")
+
+
+def test_non_sec_ir_release_and_yahoo_estimated_schedule(store: KernelStore) -> None:
+    """M-61: non-SEC issuers schedule pre-briefs from ir_press_release and fall back cleanly
+    to a labelled Yahoo estimated earnings date when no year-ago filing exists."""
+    store.begin()
+    lvmh = store.ensure_issuer("LVMUY")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": lvmh,
+                "kind": "ir_press_release",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-01-28T17:00:00+00:00",
+            },
+            {
+                "issuer_id": lvmh,
+                "kind": "ir_press_release",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-10-15T17:00:00+00:00",
+            },
+        ],
+    )
+    ntd = store.ensure_issuer("NTDOY")
+    store.insert_one(
+        "documents",
+        {
+            "issuer_id": ntd,
+            "kind": "ir_press_release",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-11-05T07:00:00+00:00",
+        },
+    )
+    store.add_series(
+        [
+            {
+                "series_key": "multiples:NTDOY",
+                "ticker": "NTDOY",
+                "kind": "valuation",
+                "observed_on": "2026-12-01",
+                "value": 20.0,
+                "unit": "ratio",
+                "currency": "USD",
+                "publisher": "yahoo",
+                "detail_json": json.dumps({"earnings_date": "2027-02-04"}),
+                "captured_at": "2026-12-01T00:00:00+00:00",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.commit()
+    plan_lvmh = prebrief.schedule(store, "LVMUY")
+    assert plan_lvmh is not None
+    assert (plan_lvmh.period_end, plan_lvmh.expected_print) == ("2026-12-31", "2027-01-27")
+    assert prebrief.printed(store, plan_lvmh) is False
+
+    plan_ntd = prebrief.schedule(store, "NTDOY")
+    assert plan_ntd is not None
+    assert (plan_ntd.expected_print, plan_ntd.year_ago_accepted) == (
+        "2027-02-04",
+        "yahoo_estimated",
+    )
+
+
+def test_prebrief_omits_earlier_quarter_red_team_and_keeps_current_cycle(
+    store: KernelStore,
+) -> None:
+    """M-75: pre-brief bundles include current-cycle red-team questions and non-red-team owner
+    questions, omit earlier-quarter unanswered red-team items, and record earlier_red_team_count."""
+    store.begin()
+    store.insert_rows(
+        "journal",
+        [
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Stale Q2 red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-08"}),
+                "created_at": "2026-08-15T00:00:00+00:00",
+            },
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Current-cycle red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-11"}),
+                "created_at": "2026-11-10T00:00:00+00:00",
+            },
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Owner personal question",
+                "detail_json": "{}",
+                "created_at": "2026-07-01T00:00:00+00:00",
+            },
+        ],
+    )
+    store.commit()
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    b = prebrief.bundle(store, plan, dt.date(2027, 1, 25))
+    bodies = {item["body"] for item in b["owner_open_items"]}
+    assert "Stale Q2 red-team challenge" not in bodies
+    assert {"Current-cycle red-team challenge", "Owner personal question"} <= bodies
+    assert b["earlier_red_team_count"] == 1
+    # Stale red-team item stays open in journal
+    assert len(store.journal(issuer_id=1, status="open")) == 3

@@ -18,9 +18,10 @@ import datetime as dt
 import json
 import os
 import urllib.request
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, cast
 
+from kernel import issuers
 from kernel.store import KernelStore
 
 TRACKER_URL = "http://127.0.0.1:8000"  # the tracker API's loopback address on the host
@@ -60,7 +61,8 @@ def records(payload: Mapping[str, Any], key: str) -> list[dict[str, Any]]:
 
 
 def held_stocks(positions: Mapping[str, Any], securities: Mapping[str, Any]) -> list[str]:
-    """Tickers of held stocks: a positive position, no option contract, asset type Stock."""
+    """Tickers of held stocks: a positive position, no option contract, asset type Stock. An
+    option symbol is left out even when the tracker marks no contract on it."""
     stock_ids = {
         s.get("security_id")
         for s in records(securities, "securities")
@@ -68,14 +70,15 @@ def held_stocks(positions: Mapping[str, Any], securities: Mapping[str, Any]) -> 
     }
     held: set[str] = set()
     for position in records(positions, "positions"):
-        if position.get("option_contract"):
+        ticker = str(position.get("ticker") or "")
+        if position.get("option_contract") or issuers.is_option_symbol(ticker):
             continue
         try:
             quantity = float(position.get("quantity") or 0)
         except (TypeError, ValueError):
             continue
-        if quantity > 0 and position.get("security_id") in stock_ids and position.get("ticker"):
-            held.add(str(position["ticker"]).upper())
+        if quantity > 0 and position.get("security_id") in stock_ids and ticker:
+            held.add(issuers.kernel_ticker(ticker))
     return sorted(held)
 
 
@@ -85,9 +88,11 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
     started = _now()
     detail: dict[str, Any] = {"source": "portfolio_tracker"}
     lagging: list[str] = []
+    securities: dict[str, Any] = {}
     try:
         positions = fetch(base, "/api/v1/portfolio/positions")
-        tickers = held_stocks(positions, fetch(base, "/api/v1/securities"))
+        securities = fetch(base, "/api/v1/securities")
+        tickers = held_stocks(positions, securities)
         if not tickers:
             raise TrackerError("the tracker returned no held stock")
         detail["snapshot_date"] = positions.get("snapshot_date")
@@ -100,10 +105,15 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
         store.begin()
     if status == "ok":
         if lagging:
-            deferred = sorted(set(store.portfolio_tickers()) - set(tickers))
+            deferred = sorted(
+                t
+                for t in set(store.portfolio_tickers()) - set(tickers)
+                if not issuers.is_option_symbol(t)
+            )
             tickers = sorted(set(tickers) | set(deferred))
             detail |= {"partial": lagging, "removal_deferred": deferred}
         added, removed = store.set_portfolio(tickers)
+        _name_issuers(store, tickers, securities)
         detail |= {"portfolio": tickers, "added": added, "removed": removed}
     else:
         detail |= {"portfolio_kept": store.portfolio_tickers()}
@@ -121,6 +131,17 @@ def sync_portfolio(store: KernelStore, base: str | None = None) -> dict[str, Any
     if own:
         store.commit()
     return {"status": status, "reason": reason, **detail}
+
+
+def _name_issuers(
+    store: KernelStore, tickers: Sequence[str], securities: Mapping[str, Any]
+) -> None:
+    """The tracker's security names, for held issuers with no name yet."""
+    for security in records(securities, "securities"):
+        ticker = issuers.kernel_ticker(str(security.get("ticker") or ""))
+        issuer_id = store.issuer_id(ticker) if ticker in tickers else None
+        if issuer_id is not None and not security.get("option_contract"):
+            store.set_issuer_name(issuer_id, str(security.get("name") or ""))
 
 
 def coverage_gap(base: str) -> list[str]:
@@ -164,13 +185,15 @@ def change(
         raise ValueError(f"unknown list {name!r}; one of {', '.join(LISTS)}")
     if not ticker.strip() or not ticker.replace(".", "").replace("-", "").isalnum():
         raise ValueError(f"not a ticker: {ticker!r}")
+    # A removal stays open, so an option symbol listed by mistake can be taken off.
+    symbol = issuers.issuer_ticker(ticker) if add else ticker
     own = not store.in_transaction
     if own:
         store.begin()
     done = (
-        store.add_to_list(name, ticker.strip().upper(), added_at=_now(), note=note)
+        store.add_to_list(name, symbol, added_at=_now(), note=note)
         if add
-        else store.remove_from_list(name, ticker.strip().upper())
+        else store.remove_from_list(name, symbol)
     )
     if own:
         store.commit()

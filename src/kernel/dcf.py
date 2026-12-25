@@ -11,9 +11,11 @@ at the K8 cutover.
 Engines (legacy name):
 - ``fcff`` (``redesign_fcff_v1``): segment revenue with a convex growth fade, margin ramp over
   the consensus window, D&A and capex ratios, 0.5% working capital, after-tax SBC, an exit
-  multiple or perpetuity terminal, CAPM WACC with market-value weights, FX to USD. A US
-  depositary share (NVO) adds ``adr_ratio``: value per ADR = value per ordinary share in the
-  reporting currency x ADR ratio x FX, as legacy's bank model did (legacy FCFF had none).
+  multiple or perpetuity terminal, CAPM WACC with market-value weights, FX to USD. Margins
+  exclude SBC: the engine subtracts it from each year's FCF and from the terminal EBITDA and
+  EBIT that an exit multiple applies to. A US depositary share (NVO) adds ``adr_ratio``: value
+  per ADR = value per ordinary share in the reporting currency x ADR ratio x FX, as legacy's
+  bank model did (legacy FCFF had none).
 - ``meli_sotp`` (``meli_platform_sotp_v1``): Commerce + Fintech-payments FCFF plus the credit
   book's FCFE with a Gordon terminal.
 - ``platform_fcfe`` (``nu_platform_fcfe_v1``): customers x ARPAC, credit-book capital, FCFE.
@@ -38,7 +40,7 @@ import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from kernel import dcf_montecarlo, dcf_onon, issuers, market
 from kernel.dcf_cells import (
@@ -58,6 +60,9 @@ from kernel.dcf_cells import (
     vmin,
 )
 from kernel.store import KernelStore
+
+if TYPE_CHECKING:
+    from kernel.facts import ResolvedFact
 
 PUBLISHER = "kernel.dcf"
 YEARS = 10
@@ -188,9 +193,9 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         return last["fcf"], (1 + g) / (wacc - g)
 
     def exit_multiple() -> tuple[Any, Any]:
-        ebitda = last["ebit"] - term_sbc * last["revenue"] + last["da"]
+        ebit = last["ebit"] - term_sbc * last["revenue"]  # after stock compensation
         metrics: dict[str, Any] = dict(
-            zip(BASES, (ebitda, last["revenue"], last["ebit"], last["fcf"]), strict=True)
+            zip(BASES, (ebit + last["da"], last["revenue"], ebit, last["fcf"]), strict=True)
         )
         basis = i["terminal_basis"]
         if not isinstance(basis, X):
@@ -226,6 +231,17 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         "terminal_share": iff(same(operating, 0), 0.0, lambda: pv_tv / operating),
         "rows": rows,
     }
+
+
+SBC_MATERIAL = 0.01  # of revenue
+SBC_ROOM = 0.015  # a margin before stock compensation sits further than this above GAAP
+
+
+def charges_sbc_twice(margin: float, gaap_margin: float, sbc_pct: float) -> bool:
+    """Whether an input margin is at, near or below the GAAP operating margin, which is already
+    after stock compensation, although the engine subtracts a material ``sbc_pct``. The room is
+    smaller for a small rate, so GAAP plus a 1.2% rate is not itself taken for GAAP."""
+    return sbc_pct > SBC_MATERIAL and margin <= gaap_margin + min(SBC_ROOM, 0.75 * sbc_pct)
 
 
 def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
@@ -939,6 +955,7 @@ def save(
 ) -> sqlite3.Row:
     """Store one dated run. ``source`` says where the inputs came from (an owner edit, a sheet,
     a legacy run); identical inputs on the same date return the stored run."""
+    ticker = issuers.kernel_ticker(ticker)
     result = run(engine, inputs)
     body = json.dumps(
         {**result, "source": dict(source), "price_cite": price_cite}, sort_keys=True, default=float
@@ -959,7 +976,7 @@ def save(
                 "period_end": None,
                 "value": result["outputs"]["value_per_share"],
                 "unit": "per_share",
-                "currency": "USD",
+                "currency": str(source.get("quote_currency") or "USD"),
                 "publisher": PUBLISHER,
                 "detail_json": body,
                 "captured_at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
@@ -971,7 +988,8 @@ def save(
 
 
 def latest(store: KernelStore, ticker: str, end: str | None = None) -> sqlite3.Row | None:
-    """The newest DCF run of any engine on or before ``end``."""
+    """The newest DCF run of any engine on or before ``end``, a run carried under the issuer's
+    other share class (``dcf:GOOG:...``) included."""
     keys = store.series_keys(ticker, "dcf")
     rows = [
         r
@@ -1023,10 +1041,30 @@ _SEED_FACTS = {
     "sbc": "fin:stock_based_compensation",
     "shares": "fin:weighted_avg_shares_diluted",
 }
-_BALANCE = {
-    "cash_m": ("fin:cash_and_equivalents",),
-    "total_debt_m": ("fin:long_term_debt", "fin:short_term_debt"),
-}
+_CASH, _SHORT_INVESTMENTS = "fin:cash_and_equivalents", "fin:short_term_investments"
+_CASH_TOTAL = "fin:cash_and_short_term_investments"
+_DEBT_TOTAL, _LONG_DEBT = "fin:total_debt", "fin:long_term_debt"
+_SHORT_DEBT = "fin:short_term_debt"  # includes the current part of long-term debt
+_CURRENT_LONG_DEBT = "fin:long_term_debt_current_excluding_leases"
+_FIN_LEASE = "fin:finance_lease_liability"
+_FIN_LEASE_CUR = "fin:finance_lease_liability_current"
+_FIN_LEASE_NC = "fin:finance_lease_liability_non_current"
+_LEASE_BUNDLED_TAGS = frozenset(
+    {
+        "us-gaap:LongTermDebtAndCapitalLeaseObligations",
+        "us-gaap:DebtAndCapitalLeaseObligations",
+    }
+)
+_BALANCE = (
+    *(_CASH, _SHORT_INVESTMENTS, _CASH_TOTAL),
+    *(_DEBT_TOTAL, _LONG_DEBT, _SHORT_DEBT, _CURRENT_LONG_DEBT),
+    *(_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC),
+)
+_MAIN_DEBT = (_DEBT_TOTAL, _LONG_DEBT)
+_SIDES = {"cash_m": f"{_CASH} or {_CASH_TOTAL}", "total_debt_m": " or ".join(_MAIN_DEBT)}
+STALE_DAYS = 460  # about 15 months: a fiscal year and the time to file the next one
+REVENUE_GAP = 0.03  # between a year's revenue and the sum of its quarters
+SPLIT_RATIO, UNIT_RATIO = 1.7, 100.0  # a share count change: a split; no split, a wrong unit
 
 
 # --- shared assumptions (legacy global_dcf_assumptions) ----------------------------------
@@ -1034,6 +1072,8 @@ _BALANCE = {
 # Each change is a new ``settings`` row ``dcf:shared:<version>``; no version is overwritten.
 SHARED_PREFIX = "dcf:shared:"
 SHARED_KEYS = ("risk_free_rate", "equity_risk_premium", "tax_rate")
+US_10Y = "macro:us_10y"  # stored in percent
+RATE_DRIFT_BPS = 25
 # The input that carries the shared tax rate, per engine that reads the set (legacy builders):
 # holdco_sotp recorded the set without using it; ON's model and carried values have none.
 SHARED_TAX = {
@@ -1045,17 +1085,40 @@ SHARED_TAX = {
 }
 
 
-def shared_history(store: KernelStore) -> list[dict[str, Any]]:
-    """Every version of the shared set, oldest first."""
-    return [
+def _rate_drift(store: KernelStore, held: Mapping[str, Any], on: str | None) -> str | None:
+    """How far the owner's risk-free rate is from the stored US 10-year yield, once over
+    ``RATE_DRIFT_BPS``. The rate is the owner's: it is named here and never moved."""
+    quote = store.series(US_10Y, end=on, latest_only=True)
+    if not quote or quote[0]["value"] is None:
+        return None
+    rate, treasury = float(held["values"]["risk_free_rate"]), float(quote[0]["value"]) / 100
+    bps = round((rate - treasury) * 1e4, 2)
+    if abs(bps) <= RATE_DRIFT_BPS:
+        return None
+    return (
+        f"shared risk_free_rate {rate:.2%} (set {held['set_on']}) is {abs(bps):.0f} bps "
+        f"{'above' if bps > 0 else 'below'} the US 10-year yield {treasury:.2%} "
+        f"({quote[0]['observed_on']}) [s:{quote[0]['id']}]: it stays as the owner set it; change "
+        "it with kernel dcf shared --set risk_free_rate=<decimal>"
+    )
+
+
+def shared_history(store: KernelStore, on: str | None = None) -> list[dict[str, Any]]:
+    """Every version of the shared set, oldest first. The current one carries ``rate_check``
+    when its risk-free rate has drifted from the US 10-year yield (the latest up to ``on``)."""
+    history: list[dict[str, Any]] = [
         {"version": int(str(row["key"])[len(SHARED_PREFIX) :]), **json.loads(row["value_json"])}
         for row in store.settings(SHARED_PREFIX)
     ]
+    if history and (drift := _rate_drift(store, history[-1], on)):
+        history[-1]["rate_check"] = drift
+    return history
 
 
-def shared(store: KernelStore) -> dict[str, Any] | None:
-    """The current shared set (``version``, ``values``, ``set_on``, ``note``), or None."""
-    history = shared_history(store)
+def shared(store: KernelStore, on: str | None = None) -> dict[str, Any] | None:
+    """The current shared set (``version``, ``values``, ``set_on``, ``note``, and a drifted
+    rate's ``rate_check``), or None."""
+    history = shared_history(store, on)
     return history[-1] if history else None
 
 
@@ -1111,6 +1174,14 @@ def _shared_from(detail: Mapping[str, Any], changed: Iterable[str] = ()) -> dict
     return {"shared": {**held, "overridden": over} if over else held}
 
 
+def _missing_facts(source: Mapping[str, Any], changed: Iterable[str] = ()) -> dict[str, Any]:
+    """The ``missing_facts`` of a run's source, carried to a run made from it until a value is
+    set for the input."""
+    gaps = cast(dict[str, str], source.get("missing_facts") or {})
+    left = {k: why for k, why in gaps.items() if k not in set(changed)}
+    return {"missing_facts": left} if left else {}
+
+
 def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list[dict[str, Any]]:
     """Every name's latest run with the current shared set: one line each with the value per
     share before and after and the inputs that moved. ``save_runs`` stores each moved run as a
@@ -1152,6 +1223,8 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
                 "shared": {"version": current["version"]},
                 "edited": sorted(moved),
                 "inputs_as_of": inputs_as_of(base),
+                **_checks(store, ticker, engine, new_inputs, on),
+                **_missing_facts(detail.get("source") or {}),
             }
             row = save(
                 store, ticker, engine, new_inputs, on=on, source=source,
@@ -1167,16 +1240,244 @@ def _listing(ticker: str, adr: float) -> dict[str, Any]:
     return {"adr_ratio": adr, "from": "issuers.json"} | ({"shares": shares} if shares else {})
 
 
+def _bridge(
+    store: KernelStore, sheet: Mapping[str, ResolvedFact]
+) -> dict[str, list[tuple[int, ResolvedFact]]]:
+    """The signed facts of one balance-sheet date that add up to each bridge input, no amount
+    counted twice. Cash: cash plus short-term investments, or the reported combined line when
+    one of them is missing. Debt: the reported total, else long-term plus current debt."""
+
+    def held(key: str, sign: int = 1) -> list[tuple[int, ResolvedFact]]:
+        return [(sign, sheet[key])] if key in sheet else []
+
+    cash = held(_CASH) and held(_CASH) + held(_SHORT_INVESTMENTS)  # investments alone: no cash
+    if len(cash) < 2:
+        cash = held(_CASH_TOTAL) or cash
+    long, short = held(_LONG_DEBT), held(_SHORT_DEBT)
+    debt = long + (short or held(_CURRENT_LONG_DEBT))
+    if long and (
+        store.resolution_rows([long[0][1].fact_id])[0]["raw_label"] == "us-gaap:LongTermDebt"
+    ):  # the one long-term tag that already includes the current part
+        debt = long + (short and short + held(_CURRENT_LONG_DEBT, -1))
+    total_debt = held(_DEBT_TOTAL) or debt
+    # M-58: include finance-lease liabilities when the selected debt tag does not already bundle them.
+    leases = held(_FIN_LEASE) or (held(_FIN_LEASE_CUR) + held(_FIN_LEASE_NC))
+    if leases and total_debt:
+        labels = {
+            str(r["raw_label"] or "")
+            for r in store.resolution_rows([f.fact_id for _, f in total_debt])
+        }
+        if not (labels & _LEASE_BUNDLED_TAGS):
+            total_debt = total_debt + leases
+    elif leases and not total_debt:
+        total_debt = leases
+    return {"cash_m": cash, "total_debt_m": total_debt}
+
+
+def _check_age(ticker: str, what: str, end: str, on: str) -> None:
+    """Refuse a base year that is out of date."""
+    if (age := (dt.date.fromisoformat(on) - dt.date.fromisoformat(end)).days) > STALE_DAYS:
+        raise DcfError(
+            f"{ticker}: the latest annual {what} on file is for {end}, {age} days before {on}: "
+            f"stale (over {STALE_DAYS} days). Load the newer annual report first"
+        )
+
+
+def _check_revenue(ticker: str, revenue: ResolvedFact, plain: list[ResolvedFact]) -> None:
+    """Refuse a base year that its own quarters contradict. A negative derived quarter (year
+    less nine months) is a sign of a wrong year, not a quarter."""
+    end, year = dt.date.fromisoformat(revenue.period_end), float(revenue.value or 0)
+    quarters = {
+        f.period_type: float(f.value or 0)
+        for f in plain
+        if f.metric_key == revenue.metric_key
+        and (f.period_type or "").startswith("Q")
+        and f.unit == revenue.unit
+        and 0 <= (end - dt.date.fromisoformat(f.period_end)).days < 320
+        and not (f.kind == "derived" and float(f.value or 0) <= 0)
+    }
+    total = sum(quarters.values())
+    if len(quarters) == 4:
+        wrong = abs(year - total) > REVENUE_GAP * total
+    else:  # part of a year cannot exceed it
+        wrong = total > (1 + REVENUE_GAP) * year
+    if quarters and min(quarters.values()) > 0 and wrong:
+        raise DcfError(
+            f"{ticker}: annual revenue for {end} is {year / 1e6:,.0f}m {revenue.cite} but its "
+            f"{len(quarters)} quarters on file add up to {total / 1e6:,.0f}m: correct the wrong "
+            "fact first"
+        )
+
+
+def _current_shares(
+    ticker: str, annual: ResolvedFact, plain: list[ResolvedFact]
+) -> tuple[ResolvedFact, str | None]:
+    """The year's diluted share count, or the newest later quarter's (and a note) when a stock
+    split came between them: the price is quoted on the new count."""
+    newer = [
+        f
+        for f in plain
+        if f.metric_key == annual.metric_key
+        and (f.period_type or "").startswith("Q")
+        and f.kind != "derived"  # an average count does not subtract
+        and f.period_end > annual.period_end
+        and (f.value or 0) > 0
+    ]
+    if not newer:
+        return annual, None
+    latest = max(newer, key=lambda f: f.period_end)
+    before, after = float(annual.value or 0), float(latest.value or 0)
+    ratio = max(before, after) / min(before, after)
+    if ratio <= SPLIT_RATIO:
+        return annual, None
+    moved = (
+        f"diluted shares moved from {before / 1e6:,.1f}m for {annual.period_end} {annual.cite} to "
+        f"{after / 1e6:,.1f}m for {latest.period_end} {latest.cite}"
+    )
+    if ratio > UNIT_RATIO:
+        raise DcfError(f"{ticker}: {moved}: too large for a stock split, check the units")
+    return latest, f"{moved} (a stock split or a like change): the newer count is used"
+
+
+def _totals(store: KernelStore, ticker: str, keys: Iterable[str], on: str) -> list[ResolvedFact]:
+    """The issuer's undivided figures for ``keys``, for periods that ended by ``on``."""
+    from kernel import facts  # facts does not import dcf; kept local, as in _bank_facts
+
+    found = facts.get(store, ticker, list(keys)).facts
+    return [f for f in found if f.dims == "{}" and f.value is not None and f.period_end <= on]
+
+
+@dataclass(frozen=True)
+class Share:
+    """A reported flow over the revenue of the same span, with the cites behind it."""
+
+    value: float
+    cite: str
+    span: str = "the year"
+
+
+def _four_quarters(
+    plain: list[ResolvedFact], key: str, end: str, unit: str | None
+) -> list[ResolvedFact]:
+    """The four quarters of ``key`` that finish on ``end``, or nothing when one is missing."""
+    last = dt.date.fromisoformat(end)
+    got = {
+        f.period_type: f
+        for f in plain
+        if f.metric_key == key
+        and f.period_type in {"Q1", "Q2", "Q3", "Q4"}
+        and f.unit == unit
+        and 0 <= (last - dt.date.fromisoformat(f.period_end)).days < 320
+    }
+    found = list(got.values())
+    return found if len(found) == 4 and any(f.period_end == end for f in found) else []
+
+
+def _over_revenue(plain: list[ResolvedFact], name: str) -> Share | None:
+    """A ``_SEED_FACTS`` flow over revenue: the latest fiscal year's figure, else the sum of that
+    year's four quarters, else the newest four quarters on file over their own revenue."""
+    key, sales = _SEED_FACTS[name], _SEED_FACTS["revenue"]
+    years = sorted(
+        (f for f in plain if f.metric_key == sales and f.period_type == "FY"),
+        key=lambda f: f.period_end,
+    )
+    if not years or not years[-1].value:
+        return None
+    revenue, end = years[-1], years[-1].period_end
+    rows = [f for f in plain if f.metric_key == key and f.period_end >= end]
+    if annual := [f for f in rows if f.period_type == "FY" and f.period_end == end]:
+        return Share(float(annual[-1].value or 0) / float(revenue.value or 0), annual[-1].cite)
+    for last in (end, *sorted({f.period_end for f in rows} - {end}, reverse=True)):
+        parts = _four_quarters(plain, key, last, revenue.unit)
+        over = [revenue] if last == end else _four_quarters(plain, sales, last, revenue.unit)
+        total = sum(float(f.value or 0) for f in over)
+        if parts and total > 0:
+            return Share(
+                sum(float(f.value or 0) for f in parts) / total,
+                " ".join(f.cite for f in (*parts, *over)),
+                f"the year to {last} (four quarters)",
+            )
+    return None
+
+
+def sbc_basis(store: KernelStore, ticker: str, on: str) -> tuple[Share | None, Share | None]:
+    """The reported GAAP operating margin and stock compensation rate an input set is held to."""
+    keys = [_SEED_FACTS[k] for k in ("revenue", "operating_income", "sbc")]
+    plain = _totals(store, issuers.kernel_ticker(ticker), keys, on)
+    return _over_revenue(plain, "operating_income"), _over_revenue(plain, "sbc")
+
+
+def sbc_check(store: KernelStore, ticker: str, inputs: Mapping[str, Any], *, on: str) -> list[str]:
+    """Where an FCFF run's stock compensation rate and margin do not fit the reported ones.
+    They move together (the margin excludes the rate), so this names them and changes neither."""
+    f = _nums(inputs)
+    rate, margin = float(f.get("near_sbc_pct", 0.0)), f.get("near_op_margin")
+    gaap, sbc = sbc_basis(store, ticker, on)
+    out: list[str] = []
+    reported = 0.0 if sbc is None else min(1.0, abs(sbc.value))  # as the seed caps it
+    if sbc is None:
+        out.append(
+            f"near_sbc_pct {rate:.1%} is not checked: no reported stock compensation is on file"
+        )
+    elif abs(rate - reported) > SBC_MATERIAL:
+        out.append(
+            f"near_sbc_pct is kept at {rate:.1%} but {sbc.span} reports {reported:.1%} "
+            f"{sbc.cite}: set it together with near_op_margin, which excludes it"
+        )
+    if margin is None or rate <= SBC_MATERIAL:
+        return out
+    if gaap is None:
+        out.append(
+            f"near_op_margin {margin:.1%} is not checked for stock compensation charged twice: no "
+            "reported operating margin is on file"
+        )
+    elif charges_sbc_twice(margin, gaap.value, rate):
+        before = "" if sbc is None else f" (reported: {gaap.value + reported:.1%})"
+        out.append(
+            f"near_op_margin {margin:.1%} is not clear of the GAAP operating margin "
+            f"{gaap.value:.1%} {gaap.cite} and the model subtracts near_sbc_pct {rate:.1%} again, "
+            "so stock compensation looks charged twice: set the margin before stock "
+            f"compensation{before}"
+        )
+    return out
+
+
+def _shared_drift(
+    store: KernelStore, engine: str, inputs: Mapping[str, Any], on: str
+) -> str | None:
+    """The shared set's ``rate_check``, for a run on its risk-free rate, not on its own."""
+    current = shared(store, on)
+    if current is None or engine not in SHARED_TAX or "risk_free_rate" not in inputs:
+        return None
+    same = float(inputs["risk_free_rate"]) == current["values"]["risk_free_rate"]
+    return current.get("rate_check") if same else None
+
+
+def _checks(
+    store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
+) -> dict[str, Any]:
+    """The warnings a run's source keeps: its stock compensation basis (FCFF) and a drifted
+    shared risk-free rate."""
+    drift = _shared_drift(store, engine, inputs, on)
+    return {
+        **({"sbc_check": sbc_check(store, ticker, inputs, on=on)} if engine == "fcff" else {}),
+        **({"rate_check": drift} if drift else {}),
+    }
+
+
 def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str, Any]]:
     """A starting FCFF input set: the latest fiscal year's reported facts and the stored price,
-    with ``SEED_ASSUMED`` for the rest. The source names each input's cite or marks it assumed."""
-    from kernel import facts  # facts does not import dcf; kept local to this one entry
-
+    with ``SEED_ASSUMED`` for the rest. The source names each input's cite or marks it assumed.
+    Cash or debt with no row on the newest balance sheet is unavailable, never zero: it is named
+    in ``balance_missing`` with no cite, and ``new`` and ``rebuild`` do not use its value. So is
+    debt with only its short-term part there, when an earlier sheet of the year has the rest.
+    A margin or cost rate with no annual figure is named in ``missing_facts``, with the quarters
+    or the assumed value that stands in for it."""
+    ticker = issuers.kernel_ticker(ticker)
     quote = store.series(f"price:{ticker}", end=on, latest_only=True)
     if not quote or quote[0]["value"] is None:
         raise DcfError(f"{ticker}: a new DCF needs a stored price (run kernel market first)")
-    found = facts.get(store, ticker, [*_SEED_FACTS.values(), *sum(_BALANCE.values(), ())]).facts
-    plain = [f for f in found if f.dims == "{}" and f.value is not None]
+    plain = _totals(store, ticker, [*_SEED_FACTS.values(), *_BALANCE], on)
     annual = sorted(
         {f.period_end for f in plain if f.period_type == "FY" and f.metric_key == "fin:revenue"}
     )
@@ -1188,31 +1489,48 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     revenue = year.get(_SEED_FACTS["revenue"])
     if revenue is None or not revenue.value:
         raise DcfError(f"{ticker}: no reported revenue for {annual[-1]}")
+    _check_age(ticker, "revenue", annual[-1], on)
+    _check_revenue(ticker, revenue, plain)
     reported = revenue.unit or "USD"
     adr = issuers.adr_ratio(ticker)
     quoted = str(quote[0]["currency"] or "USD")
-    if reported != quoted and quoted != "USD":
-        raise DcfError(f"{ticker}: reported_currency_differs_from_quote; start it from a sheet")
-    if reported != quoted and adr is None:
-        raise DcfError(
-            f"{ticker}: reports in {reported} but is quoted in USD: set the ADR ratio "
-            '(issuers.json adr_ratio), or listing "ordinary" if its ordinary shares trade in USD'
-        )
+    if reported != quoted:
+        if quoted == "USD" and adr is None:
+            raise DcfError(
+                f"{ticker}: reports in {reported} but is quoted in USD: set the ADR ratio "
+                '(issuers.json adr_ratio), or listing "ordinary" if its ordinary shares trade in USD'
+            )
+        if quoted != "USD" and adr is None:
+            if "." in ticker or issuers.profile(ticker).get("listing") == "ordinary":
+                adr = 1.0
+            else:
+                raise DcfError(
+                    f"{ticker}: reported_currency_differs_from_quote; start it from a sheet"
+                )
     rev = float(revenue.value)
     price_cite = f"[s:{quote[0]['id']}]"
     cites: dict[str, str] = {"seg:Total company:base": revenue.cite, "price": price_cite}
-    fx = market.to_currency(store, 1.0, reported, "USD", on)
+    fx = market.to_currency(store, 1.0, reported, quoted, on)
     if fx is None:
-        raise DcfError(f"{ticker}: no stored {reported}USD rate to seed fx_to_usd")
+        raise DcfError(f"{ticker}: no stored {reported}{quoted} rate to seed fx_to_usd")
     cites["fx_to_usd"] = f"[s:{fx[1]}]" if fx[1] is not None else revenue.cite  # its unit
+
+    gaps: dict[str, str] = {}
+
+    def share(name: str, key: str, default: float) -> float:
+        """A flow as a share of revenue; ``gaps`` names a default or quarters used instead."""
+        got, wanted = _over_revenue(plain, name), f"{_SEED_FACTS[name]} for {annual[-1]}"
+        if got is None:
+            gaps[key] = f"assumed at {default:.1%} of revenue: missing fact {wanted}"
+            return default
+        if got.span != "the year":
+            gaps[key] = f"taken from {got.span}: missing fact {wanted}"
+        cites[key] = got.cite
+        return got.value
 
     def outflow(name: str, key: str, default: float) -> float:
         """A cost as a share of revenue (capex is reported negative, so the size is used)."""
-        fact = year.get(_SEED_FACTS[name])
-        if fact is None or fact.value is None:
-            return default
-        cites[key] = fact.cite
-        return min(1.0, abs(float(fact.value)) / rev)
+        return min(1.0, abs(share(name, key, default)))
 
     before = prior.get(_SEED_FACTS["revenue"])
     if before is not None and before.value:
@@ -1222,15 +1540,12 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         growth = 0.05
     # The engine subtracts stock compensation itself, so the margin excludes it (legacy
     # redesign contract): GAAP operating income plus stock compensation, signed.
-    op, sbc_fact = year.get(_SEED_FACTS["operating_income"]), year.get(_SEED_FACTS["sbc"])
     sbc = outflow("sbc", "near_sbc_pct", 0.0)
-    if op is not None and op.value is not None:
-        margin = min(0.8, max(-0.5, float(op.value) / rev + sbc))
-        cites["near_op_margin"] = " ".join(
-            [op.cite, *([sbc_fact.cite] if sbc_fact is not None and sbc else [])]
-        )
-    else:
-        margin = 0.15
+    margin = share("operating_income", "near_op_margin", 0.15)
+    if "near_op_margin" in cites:
+        margin = min(0.8, max(-0.5, margin + sbc))
+        if sbc:
+            cites["near_op_margin"] += f" {cites['near_sbc_pct']}"
     tax, pretax = year.get(_SEED_FACTS["tax"]), year.get(_SEED_FACTS["pretax"])
     if tax and pretax and tax.value is not None and pretax.value and float(pretax.value) > 0:
         tax_rate = min(0.35, max(0.0, float(tax.value) / float(pretax.value)))
@@ -1239,16 +1554,44 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         tax_rate = 0.21
     shares = year.get(_SEED_FACTS["shares"])
     if shares is None or not shares.value:
-        raise DcfError(f"{ticker}: no reported diluted shares for {annual[-1]}")
+        # M-60: fall back to latest quarterly / half-year diluted shares when FY shares are absent.
+        q_shares = [
+            f
+            for f in plain
+            if f.metric_key == _SEED_FACTS["shares"]
+            and f.value
+            and f.value > 0
+            and ((f.period_type or "").startswith("Q") or f.period_type in {"6M", "H2"})
+            and abs((dt.date.fromisoformat(f.period_end) - dt.date.fromisoformat(annual[-1])).days)
+            <= STALE_DAYS
+        ]
+        if not q_shares:
+            raise DcfError(f"{ticker}: no reported diluted shares for {annual[-1]}")
+        shares = max(q_shares, key=lambda f: f.period_end)
+        gaps["diluted_shares_m"] = (
+            f"taken from {shares.period_type} {shares.period_end}: missing annual fact "
+            f"{_SEED_FACTS['shares']} for {annual[-1]}"
+        )
+    shares, split = _current_shares(ticker, shares, plain)
     cites["diluted_shares_m"] = shares.cite
-    sheet = [f for f in plain if f.metric_key in sum(_BALANCE.values(), ())]
+    sheet = [f for f in plain if f.metric_key in _BALANCE]
     latest_end = max([annual[-1], *(f.period_end for f in sheet)])  # one balance-sheet date
+    at_end = sorted(  # a year end can be on file as Q4 and as FY: the quarter's row is kept
+        (f for f in sheet if f.period_end == latest_end),
+        key=lambda f: (f.period_type or "").startswith("Q"),
+    )
+    bridge = _bridge(store, {f.metric_key: f for f in at_end})
+    missing = {key for key, used in bridge.items() if not used}
+    main = [f for f in sheet if f.metric_key in _MAIN_DEBT and f.period_end >= annual[-1]]
+    last = max((f.period_end for f in main), default=latest_end)
+    if last < latest_end and any(f.value for f in main if f.period_end == last):
+        missing.add("total_debt_m")  # at most its short-term part is on the newest sheet
     balance: dict[str, float] = {}
-    for key, metrics in _BALANCE.items():
-        used = [f for f in sheet if f.metric_key in metrics and f.period_end == latest_end]
-        balance[key] = sum(float(f.value or 0) for f in used) / 1e6
+    for key, used in bridge.items():
         if used:
-            cites[key] = " ".join(f.cite for f in used)
+            balance[key] = sum(sign * float(f.value or 0) for sign, f in used) / 1e6
+        if key not in missing:
+            cites[key] = " ".join(f.cite for _, f in used)
     capex = outflow("capex", "capex_y1_m", 0.04) * rev * (1 + growth) / 1e6
     inputs: Inputs = {
         **SEED_ASSUMED,
@@ -1261,14 +1604,30 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         "capex_y1_m": capex,
         "near_sbc_pct": sbc,
         "terminal_sbc_pct": sbc,
-        "diluted_shares_m": float(shares.value) / 1e6,
+        "diluted_shares_m": float(shares.value or 0) / 1e6,
         "price": float(quote[0]["value"]),
         "fx_to_usd": fx[0],
         **({} if adr is None else {"adr_ratio": adr}),
         **balance,
     }
     common = shared(store)
-    held: dict[str, Any] = {}
+    held: dict[str, Any] = {"share_basis": split} if split else {}
+    if missing:
+        held["balance_missing"] = sorted(missing)
+    for near, term in (
+        ("near_op_margin", "terminal_op_margin"),
+        ("near_sbc_pct", "terminal_sbc_pct"),
+    ):
+        if near in gaps:
+            gaps[term] = gaps[near]
+    if gaps:
+        held["missing_facts"] = gaps
+    recent = [f for f in sheet if f.metric_key == _SHORT_INVESTMENTS and f.period_end >= annual[-1]]
+    if recent and [f.metric_key for _, f in bridge["cash_m"]] == [_CASH]:
+        held["balance_gap"] = (
+            f"no short-term investments are on file for {latest_end}, so cash_m leaves them out "
+            f"(last on file: {recent[-1].period_end} {recent[-1].cite})"
+        )
     if common is not None:  # the shared set replaces the seed rates; the reported rate is kept
         if "tax_rate" in cites:
             held["reported_tax_rate"] = {"value": tax_rate, "cite": cites.pop("tax_rate")}
@@ -1277,6 +1636,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     source = {
         "kind": "seeded",
         **({} if adr is None else {"listing": _listing(ticker, adr)}),
+        **({"quote_currency": quoted} if quoted != "USD" else {}),
         "facts_period_end": annual[-1],
         "balance_as_of": latest_end,
         "from_facts": cites,
@@ -1289,6 +1649,27 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     return inputs, {"source": source, "price_cite": price_cite}
 
 
+FINANCIAL_ENGINES = frozenset(
+    {"bank_excess_return", "platform_fcfe", "meli_sotp", "fintech_sotp", "holdco_sotp"}
+)
+CREDIT_ISSUERS = frozenset({"JPM", "HDB", "NU", "SOFI", "BN", "MELI", "COIN"})
+
+
+def _is_credit_issuer(store: KernelStore, ticker: str) -> bool:
+    """Whether ``ticker`` is a bank, lender, or financial holding company where FCFF is inappropriate."""
+    symbol = issuers.kernel_ticker(ticker)
+    if symbol in CREDIT_ISSUERS:
+        return True
+    if any(k.rpartition(":")[2] in FINANCIAL_ENGINES for k in store.series_keys(symbol, "dcf")):
+        return True
+    quoted = store.series(f"multiples:{symbol}", latest_only=True)
+    if quoted:
+        sector = json.loads(quoted[0]["detail_json"] or "{}").get("sector")
+        if sector == "Financial Services":
+            return True
+    return False
+
+
 def new(
     store: KernelStore,
     ticker: str,
@@ -1296,15 +1677,35 @@ def new(
     *,
     on: str,
     preview: bool = False,
+    allow_fcff: bool = False,
 ) -> dict[str, Any] | sqlite3.Row:
-    """Start an FCFF run for a name with none: seed it, apply owner edits, preview or save."""
+    """Start an FCFF run for a name with none: seed it, apply owner edits, preview or save.
+    Refused while cash or debt has no balance-sheet row and no owner value, and refused for
+    credit/financial issuers unless ``allow_fcff=True``."""
+    if not allow_fcff and _is_credit_issuer(store, ticker):
+        raise DcfError(
+            f"{issuers.kernel_ticker(ticker)}: credit/financial issuer — FCFF is not appropriate "
+            "for banks or lenders; start an equity/financial engine (bank_excess_return, "
+            "platform_fcfe, holdco_sotp, or fintech_sotp) or pass allow_fcff=True"
+        )
     inputs, meta = seed(store, ticker, on=on)
-    inputs = _apply(inputs, changes or {})
+    missing = cast(list[str], meta["source"].get("balance_missing", []))
+    if refused := [key for key in missing if key not in (changes or {})]:
+        rows = ", ".join(f"{key} ({_SIDES[key]})" for key in refused)
+        sets = " ".join(f"--set {key}=<millions>" for key in refused)
+        raise DcfError(
+            f"{ticker}: no balance-sheet row at {meta['source']['balance_as_of']} for {rows}. A "
+            f"missing row is not zero: load it, or give the value with kernel dcf new {sets}"
+        )
+    inputs = _apply({**inputs, **dict.fromkeys(missing, 0.0)}, changes or {})  # each is in changes
+    base = {**meta["source"], **_checks(store, ticker, "fcff", inputs, on)}
+    base.pop("missing_facts", None)
+    base |= _missing_facts(meta["source"], changes or {})  # an owner value fills its gap
     if preview:
-        return {**run("fcff", inputs), "source": meta["source"]}
-    seeded = {"engine": "fcff", "inputs": inputs, "source": meta["source"]}
+        return {**run("fcff", inputs), "source": base}
+    seeded = {"engine": "fcff", "inputs": inputs, "source": base}
     source = {
-        **meta["source"],
+        **base,
         "edited": sorted(changes or {}),
         **_shared_from(seeded, changes or {}),
     }
@@ -1322,6 +1723,7 @@ def edit(
 ) -> dict[str, Any] | sqlite3.Row:
     """The editor: apply owner field edits to the latest run and save (or only preview) it.
     ``note`` joins the run's source (the assumption pass keeps its prose and records there)."""
+    ticker = issuers.kernel_ticker(ticker)
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -1331,8 +1733,12 @@ def edit(
             f"{ticker}: a carried-over legacy value has no model; start one with kernel dcf new"
         )
     inputs = _apply(dict(detail["inputs"]), changes)
+    checks = {
+        **_checks(store, ticker, detail["engine"], inputs, on),
+        **_missing_facts(detail.get("source") or {}, changes),
+    }
     if preview:
-        return run(detail["engine"], inputs)
+        return {**run(detail["engine"], inputs), "source": checks}
     return save(
         store,
         ticker,
@@ -1344,6 +1750,7 @@ def edit(
             "edited": sorted(changes),
             "from_run": f"[s:{base['id']}]",
             "inputs_as_of": on,
+            **checks,
             **_shared_from(detail, changes),
             **(note or {}),
         },
@@ -1353,6 +1760,7 @@ def edit(
 def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
     """Reprice the latest run at the latest stored close. Balance-sheet inputs stay as the
     source run recorded them (the run's source says where they came from)."""
+    ticker = issuers.kernel_ticker(ticker)
     base = latest(store, ticker)
     quote = store.series(f"price:{ticker}", end=on, latest_only=True)
     if base is None or not quote or quote[0]["value"] is None:
@@ -1371,6 +1779,8 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
             "from_run": f"[s:{base['id']}]",
             "inputs_from": detail.get("source"),
             "inputs_as_of": inputs_as_of(base),
+            **_checks(store, ticker, detail["engine"], inputs, on),
+            **_missing_facts(detail.get("source") or {}),
             **_shared_from(detail),
         },
     )
@@ -1382,15 +1792,14 @@ _DATA = ("price", "fx_to_usd", "cash_m", "total_debt_m", "diluted_shares_m", "da
 # owner-reviewed period); the bank builder also re-read the credit book from FMP, which the
 # kernel facts have no line for. The rebuild keeps them and says so.
 NOT_REFRESHED = {
-    "platform_fcfe": "every input but the price is owner-entered (legacy "
-    "<T>_platform.json); legacy refreshed only the price",
-    "holdco_sotp": "every mark is owner-entered with its note (legacy sotp marks); legacy "
-    "refreshed only the price",
-    "fintech_sotp": "segment contribution profits, multiples and corporate costs are "
-    "owner-entered (legacy <T>_sotp.json); legacy refreshed only the price",
-    "meli_sotp": "segment revenue, the credit book, net cash and shares come from an "
-    "owner-reviewed period (legacy input recipe); a new period needs a new review: set them "
-    "with kernel dcf edit",
+    "platform_fcfe": "book equity (eq0), diluted shares and price refresh from reported facts; "
+    "customers, ARPAC, credit book and margins are owner-entered (legacy <T>_platform.json)",
+    "holdco_sotp": "diluted shares (shares_m) and price refresh from reported facts; segment "
+    "marks are owner-entered with notes (legacy sotp marks)",
+    "fintech_sotp": "diluted shares (shares_m) and price refresh from reported facts; segment "
+    "contribution profits, multiples and corporate costs are owner-entered (legacy <T>_sotp.json)",
+    "meli_sotp": "diluted shares and price refresh from reported facts; segment revenue, credit "
+    "book and net cash come from an owner-reviewed period (set them with kernel dcf edit)",
     "onon_economic_fcff": "the reported drivers and the CHF rate come from an owner-reviewed "
     "period (legacy input recipe); a new period needs a new review: set them with kernel dcf edit",
     "bank_excess_return": "the credit book and earning assets have no reported line in the "
@@ -1403,35 +1812,94 @@ _BANK = {"equity": "fin:total_stockholders_equity", "shares": "fin:weighted_avg_
 def _bank_facts(
     store: KernelStore, ticker: str, old: Inputs, on: str
 ) -> tuple[dict[str, tuple[float, str]], list[str], str | None]:
-    """Legacy ``load_actuals``' reported lines that the kernel holds: the latest fiscal year's
-    book equity and diluted shares (millions), with the FX rate of a non-USD reporter."""
+    """Reported actuals for financial/lender engines: latest book equity (``equity`` or ``eq0``)
+    and diluted shares (``shares`` or ``shares_m``, with quarterly fallback when annual is missing),
+    plus ``fx_to_usd`` for non-USD reporters. Keeps all owner valuation assumptions untouched."""
     from kernel import facts  # facts does not import dcf; kept local, as in seed
 
-    found = [
+    plain = [
         f
         for f in facts.get(store, ticker, list(_BANK.values())).facts
-        if f.dims == "{}" and f.value is not None and f.period_type == "FY"
+        if f.dims == "{}" and f.value is not None and f.period_end <= on
     ]
-    if not found:
-        return {}, ["no annual reported equity or shares: both kept"], None
-    end = max(f.period_end for f in found)
+    found = [f for f in plain if f.period_type == "FY"]
+    quarterly = [
+        f for f in plain if (f.period_type or "").startswith("Q") or f.period_type in {"6M", "H2"}
+    ]
+    if not found and not quarterly:
+        return {}, ["no reported equity or shares on file: both kept"], None
+    end = max(f.period_end for f in (found or quarterly))
+    _check_age(ticker, "equity or share count", end, on)
     year = {f.metric_key: f for f in found if f.period_end == end}
     got: dict[str, tuple[float, str]] = {}
     notes: list[str] = []
-    if (shares := year.get(_BANK["shares"])) is not None and shares.value:
-        got["shares"] = (float(shares.value) / 1e6, shares.cite)
-    if (equity := year.get(_BANK["equity"])) is not None:
-        unit = equity.unit or "USD"
-        if (unit == "USD") != (float(old.get("fx_to_usd", 1.0)) == 1.0):
-            notes.append(f"equity is reported in {unit} and the run is not: equity kept")
-        else:
-            got["equity"] = (float(equity.value or 0.0) / 1e6, equity.cite)
-            fx = None if unit == "USD" else market.to_currency(store, 1.0, unit, "USD", on)
-            if fx is not None:
-                got["fx_to_usd"] = (fx[0], f"[s:{fx[1]}]" if fx[1] is not None else equity.cite)
-            elif unit != "USD":
-                notes.append(f"no stored {unit}USD rate: fx_to_usd kept")
+    share_key = next((k for k in ("shares", "shares_m", "diluted_shares_m") if k in old), "shares")
+    shares = year.get(_BANK["shares"])
+    if shares is None or not shares.value:
+        q_sh = [f for f in quarterly if f.metric_key == _BANK["shares"] and f.value and f.value > 0]
+        if q_sh:
+            shares = max(q_sh, key=lambda f: f.period_end)
+    if shares is not None and shares.value:
+        shares, split = _current_shares(ticker, shares, plain)
+        notes += [split] if split else []
+        got[share_key] = (float(shares.value or 0) / 1e6, shares.cite)
+    eq_key = next((k for k in ("equity", "eq0") if k in old), None)
+    if eq_key is not None:
+        equity = year.get(_BANK["equity"])
+        if equity is None:
+            q_eq = [f for f in quarterly if f.metric_key == _BANK["equity"] and f.value is not None]
+            if q_eq:
+                equity = max(q_eq, key=lambda f: f.period_end)
+        if equity is not None:
+            unit = equity.unit or "USD"
+            if (unit == "USD") != (float(old.get("fx_to_usd", 1.0)) == 1.0):
+                notes.append(f"equity is reported in {unit} and the run is not: equity kept")
+            else:
+                got[eq_key] = (float(equity.value or 0.0) / 1e6, equity.cite)
+                fx = None if unit == "USD" else market.to_currency(store, 1.0, unit, "USD", on)
+                if fx is not None:
+                    got["fx_to_usd"] = (fx[0], f"[s:{fx[1]}]" if fx[1] is not None else equity.cite)
+                elif unit != "USD":
+                    notes.append(f"no stored {unit}USD rate: fx_to_usd kept")
     return got, notes, end
+
+
+def _input_date(store: KernelStore, run: sqlite3.Row, key: str) -> str:
+    """The date behind a run's input: the period end of its reported fact, looked up through the
+    runs that kept it, else the date of the run that set it."""
+    while True:
+        source = cast(dict[str, Any], json.loads(run["detail_json"] or "{}").get("source") or {})
+        cites = cast(dict[str, str], source.get("refreshed") or source.get("from_facts") or {})
+        fact = parent = None
+        if key not in (source.get("edited") or ()):
+            fact = re.search(r"\[f:(\d+)\]", str(cites.get(key)))
+            parent = re.search(r"\[s:(\d+)\]", str(source.get("from_run")))
+        if fact and (rows := store.resolution_rows([int(fact[1])])):
+            return str(rows[0]["period_end"])[:10]
+        if not parent or not (older := store.series_by_id([int(parent[1])])):
+            return f"{run['observed_on']} (the run that set it)"
+        run = older[0]
+
+
+def _jump(base: sqlite3.Row, result: Mapping[str, Any]) -> dict[str, str]:
+    """``value_check``: a rebuilt value outside half to twice the run's, which is not saved
+    unless the caller allows it."""
+    old, new = float(base["value"]), float(result["outputs"]["value_per_share"])
+    ratio = new / old if old else math.inf
+    if 0.5 <= ratio <= 2.0:
+        return {}
+    return {
+        "value_check": f"rebuilt value {new:,.2f} is {ratio:.2f}x the {old:,.2f} of run "
+        f"[s:{base['id']}]"
+    }
+
+
+def _refuse_jump(ticker: str, source: Mapping[str, Any], allow_jump: bool) -> None:
+    if "value_check" in source and not allow_jump:
+        raise DcfError(
+            f"{ticker}: {source['value_check']}: not saved. Check its inputs with --preview, set "
+            "the input that moved with kernel dcf edit, then rebuild"
+        )
 
 
 def _rebuild_other(
@@ -1442,6 +1910,7 @@ def _rebuild_other(
     *,
     on: str,
     preview: bool,
+    allow_jump: bool,
 ) -> dict[str, Any] | sqlite3.Row:
     """A rebuild of a non-FCFF engine: what legacy re-read after a print (the price; a bank's
     equity and shares too), every other input kept and named in ``not_refreshed``."""
@@ -1454,12 +1923,14 @@ def _rebuild_other(
         "price": (float(quote[0]["value"]), f"[s:{quote[0]['id']}]")
     }
     notes, end = [NOT_REFRESHED[engine]], None
-    if engine == "bank_excess_return":
+    if engine in FINANCIAL_ENGINES:
         reported, more, end = _bank_facts(store, ticker, old, on)
         got, notes = got | reported, notes + more
     price_cite = got["price"][1]  # kept when the engine has no price input
     got = {k: v for k, v in got.items() if k in old}
     inputs = _apply({**old, **{k: v for k, (v, _) in got.items()}}, changes)
+    if drift := _shared_drift(store, engine, inputs, on):
+        notes.append(drift)
     result = run(engine, inputs)
     source = {
         "kind": "full_refresh",
@@ -1470,10 +1941,12 @@ def _rebuild_other(
         "facts_period_end": end,
         "edited": sorted(changes),
         "inputs_as_of": inputs_as_of(base),
+        **_jump(base, result),
         **_shared_from(detail, changes),
     }
     if preview:
         return {**result, "source": source}
+    _refuse_jump(ticker, source, allow_jump)
     return save(store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite)
 
 
@@ -1521,6 +1994,24 @@ def _segment_bases(
     return got, None
 
 
+def _base_revenue(inputs: Mapping[str, Any]) -> float:
+    return sum(float(inputs[f"seg:{s}:base"]) for s in segments(inputs))
+
+
+def _capex_revenue(store: KernelStore, run: sqlite3.Row) -> float:
+    """The base revenue the run's ``capex_y1_m`` was set against: that of the run that set or
+    scaled it, looked up through the runs that kept it while their revenue moved."""
+    while True:
+        detail = json.loads(run["detail_json"] or "{}")
+        source = cast(dict[str, Any], detail.get("source") or {})
+        moved = {*(source.get("edited") or ()), *(source.get("refreshed") or ())}
+        parent = re.search(r"\[s:(\d+)\]", str(source.get("from_run")))
+        older = store.series_by_id([int(parent[1])]) if parent else []
+        if "capex_y1_m" in moved or not older:
+            return _base_revenue(detail["inputs"])
+        run = older[0]
+
+
 def rebuild(
     store: KernelStore,
     ticker: str,
@@ -1528,14 +2019,20 @@ def rebuild(
     *,
     on: str,
     preview: bool = False,
+    allow_jump: bool = False,
 ) -> dict[str, Any] | sqlite3.Row:
     """The full refresh after a print (legacy ``refresh_dcf``): the latest reported facts and
     price replace the run's data inputs, the WACC weights follow the new price, shares and
-    debt, and the owner's assumptions stay. Consensus revenue is compared with the first two
-    forecast years, never forced. A one-segment run also takes the new reported revenue, and a
-    multi-segment run the reported revenue of each segment (``_segment_bases``); where those do
-    not cover the run's segments it keeps its bases and says why. Other engines:
-    ``_rebuild_other``."""
+    debt, and the owner's assumptions stay (``sbc_check`` names a stock compensation rate or
+    margin that no longer fits). First-year capex is in dollars, so it keeps its share of base
+    revenue: it is scaled, with both figures in ``refreshed``, unless this call sets it.
+    Consensus revenue is compared with the first two forecast years, never forced. A one-segment
+    run also takes the new reported revenue, and a multi-segment run the reported revenue of each
+    segment (``_segment_bases``); where those do not cover the run's segments it keeps its bases
+    and says why. A rate with no annual figure is named with the run's value. A cash or debt side
+    with no row on the newest balance sheet is kept, with its date. A value outside half to twice
+    the run's is not saved without ``allow_jump``. Other engines: ``_rebuild_other``."""
+    ticker = issuers.kernel_ticker(ticker)
     base = latest(store, ticker)
     if base is None:
         raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -1543,12 +2040,20 @@ def rebuild(
     if detail["engine"] == "legacy_value":
         raise DcfError(f"{ticker}: a carried-over legacy value has no model to rebuild")
     if detail["engine"] != "fcff":
-        return _rebuild_other(store, ticker, base, changes or {}, on=on, preview=preview)
+        return _rebuild_other(
+            store, ticker, base, changes or {}, on=on, preview=preview, allow_jump=allow_jump
+        )
     fresh, meta = seed(store, ticker, on=on)
     cites = cast(dict[str, str], meta["source"]["from_facts"])
     old: Inputs = dict(detail["inputs"])
     keys = [k for k in _DATA if k in cites and k in old]
-    notes: list[str] = []
+    notes = [str(meta["source"][k]) for k in ("balance_gap", "share_basis") if k in meta["source"]]
+    notes += [
+        f"kept {key} from {_input_date(store, base, key)}; no balance row at "
+        f"{meta['source']['balance_as_of']} ({_SIDES[key]})"
+        for key in meta["source"].get("balance_missing", ())
+        if key not in (changes or {})
+    ]
     if segments(old) == ["Total company"]:
         keys.append("seg:Total company:base")
     else:
@@ -1563,40 +2068,87 @@ def rebuild(
             fresh[f"seg:{s}:base"], cites[f"seg:{s}:base"] = value, cite
             keys.append(f"seg:{s}:base")
         if why:
-            held = sum(float(old[f"seg:{s}:base"]) for s in segments(old))
             notes.append(
-                f"segment revenue bases kept (sum {held:,.0f}m; reported revenue {total:,.0f}m "
-                f"{revenue_cite}): {why}; set each with --set seg:<name>:base=<millions>"
+                f"segment revenue bases kept (sum {_base_revenue(old):,.0f}m; reported revenue "
+                f"{total:,.0f}m {revenue_cite}): {why}; set each with --set "
+                "seg:<name>:base=<millions>"
             )
     inputs = _apply({**old, **{k: fresh[k] for k in keys}}, changes or {})
+    refreshed = {k: cites.get(k, cites["seg:Total company:base"]) for k in keys}
+    was, now = _capex_revenue(store, base), _base_revenue(inputs)
+    moved = min(was, now) > 0 and not math.isclose(was, now, rel_tol=1e-6)
+    if moved and "capex_y1_m" not in (changes or {}):
+        inputs["capex_y1_m"] = float(old["capex_y1_m"]) * now / was
+        refreshed["capex_y1_m"] = (
+            f"scaled from {old['capex_y1_m']:,.0f}m to {inputs['capex_y1_m']:,.0f}m with base "
+            f"revenue ({was:,.0f}m to {now:,.0f}m)"
+        )
+    fresh_gaps: dict[str, str] = _missing_facts(meta["source"], changes or {}).get(
+        "missing_facts", {}
+    )
+    prior_gaps: dict[str, str] = _missing_facts(detail.get("source") or {}, changes or {}).get(
+        "missing_facts", {}
+    )
+    gaps: dict[str, str] = {}
+    for key, why in fresh_gaps.items():
+        if key in keys:
+            gaps[key] = why
+        else:  # the run's own value, not the seed's
+            held = float(inputs.get(key, 0.0))  # near_sbc_pct is optional: the engine reads 0
+            value = f"{held:,.0f}m" if key == "capex_y1_m" else f"{held:.1%}"
+            gaps[key] = f"{value} rests on no annual figure: {why.partition(': ')[2]}"
+    cite_alias = {"terminal_op_margin": "near_op_margin", "terminal_sbc_pct": "near_sbc_pct"}
+    for key in prior_gaps:
+        if key in keys or key in gaps:
+            continue
+        held = float(inputs.get(key, 0.0))
+        value = f"{held:,.0f}m" if key == "capex_y1_m" else f"{held:.1%}"
+        cite = cites.get(key) or cites.get(cite_alias.get(key, ""))
+        suffix = f" ({cite})" if cite else ""
+        gaps[key] = (
+            f"{value} is still the seed's assumed value; fact for "
+            f"{meta['source']['facts_period_end']} is now on file{suffix}"
+        )
+    notes += [f"{key} {why}" for key, why in gaps.items()]
+    if drift := _shared_drift(store, "fcff", inputs, on):
+        notes.append(drift)
     result = run("fcff", inputs)
     year = int(str(meta["source"]["facts_period_end"])[:4])
     check = []
+    consensus = market.current_consensus(store, ticker, "revenue", on)
+    rep_ccy = issuers.currency(ticker)
     for j, row in enumerate(cast(list[dict[str, float]], result["outputs"]["rows"][:2])):
-        for k in store.series_keys(ticker, "consensus"):
-            if k.startswith(f"consensus:{ticker}:revenue:{year + j + 1}"):
-                got = store.series(k, end=on, latest_only=True)
-                same = float(inputs.get("fx_to_usd", 1.0)) == 1.0  # a USD reporter: comparable
-                if got and got[0]["value"] and same and (got[0]["currency"] or "USD") == "USD":
-                    model = row["revenue"] * 1e6
+        for end, got in consensus.items():
+            if end.startswith(str(year + j + 1)) and got["value"]:
+                cons_ccy = str(got["currency"] or "USD")
+                converted = market.to_currency(store, row["revenue"] * 1e6, rep_ccy, cons_ccy, on)
+                if converted is not None:
                     check.append(
-                        {"year": j + 1, "consensus": f"[s:{got[0]['id']}]", "currency": got[0]["currency"],
-                         "model_over_consensus": model / float(got[0]["value"]) - 1}
-                    )  # fmt: skip
+                        {
+                            "year": j + 1,
+                            "consensus": f"[s:{got['id']}]",
+                            "currency": got["currency"],
+                            "model_over_consensus": converted[0] / float(got["value"]) - 1,
+                        }
+                    )
     source = {
         "kind": "full_refresh",
         "from_run": f"[s:{base['id']}]",
-        "refreshed": {k: cites.get(k, cites.get("seg:Total company:base")) for k in keys},
-        "kept": sorted(k for k in old if k not in keys),
+        "refreshed": refreshed,
+        "kept": sorted(k for k in old if k not in refreshed),
         "not_refreshed": notes,
         "consensus_check": check,
+        "sbc_check": sbc_check(store, ticker, inputs, on=on),
+        **({"missing_facts": gaps} if gaps else {}),
         "facts_period_end": meta["source"]["facts_period_end"],
         "edited": sorted(changes or {}),
         "inputs_as_of": inputs_as_of(base),
+        **_jump(base, result),
         **_shared_from(detail, changes or {}),
     }
     if preview:
         return {**result, "source": source}
+    _refuse_jump(ticker, source, allow_jump)
     return save(store, ticker, "fcff", inputs, on=on, source=source, price_cite=meta["price_cite"])
 
 
@@ -1724,17 +2276,30 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
             text = isinstance(value, str) or value is None  # None: a carried value not recorded
             inputs[str(key)] = value if text else float(cast(float, value))
     digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    base = latest(store, ticker)
+    detail: dict[str, Any] = json.loads(base["detail_json"]) if base is not None else {}
+    old: Inputs = detail.get("inputs") or {}
     return save(
         store,
         ticker,
         engine,
         inputs,
         on=on,
-        source={"kind": "sheet_import", "path": path.name, "sha256": digest, "inputs_as_of": on},
+        source={
+            "kind": "sheet_import",
+            "path": path.name,
+            "sha256": digest,
+            "inputs_as_of": on,
+            **_checks(store, ticker, engine, inputs, on),
+            **_missing_facts(
+                detail.get("source") or {}, [k for k in inputs if inputs[k] != old.get(k)]
+            ),
+        },
     )
 
 
 def as_dict(row: sqlite3.Row) -> dict[str, Any]:
+    """The run as it was saved, with that day's checks. ``shared`` has today's rate drift."""
     detail = json.loads(row["detail_json"])
     return {
         "cite": f"[s:{row['id']}]",

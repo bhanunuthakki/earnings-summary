@@ -23,6 +23,7 @@ class Passage:
     seq: int | None
     current: bool | None
     text: str
+    speaker_title: str | None = None
 
     @property
     def cite(self) -> str:
@@ -42,6 +43,7 @@ def _passage(row: sqlite3.Row) -> Passage:
         seq=int(seq) if isinstance(seq, int) else None,
         current=current if isinstance(current, bool) else None,
         text=str(row["text"]),
+        speaker_title=locator.get("speaker_title"),
     )
 
 

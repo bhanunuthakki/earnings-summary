@@ -174,7 +174,7 @@ Kernel verdicts (`thesis.check`, one per rule and quarter):
   rounded value straddles the threshold. Never shown as met or broken.
 
 The case verdict is `broken` when any chosen rule is broken, `pressured` when a soft rule
-watches or cannot be judged, else `intact`.
+watches, else `intact` (unjudged soft rules stay visible as `cannot_judge` and do not press).
 
 ## Soft rules — `break_rules_soft`
 
@@ -190,9 +190,10 @@ Predicate-style watch signals. Each rule evaluates to one of three statuses:
 The kernel names these `met`, `watch` and `cannot_judge`.
 
 Soft rules never escalate the holding to BREACH on their own. When any soft
-rule is YELLOW **or** UNRESOLVED, and no hard rule breaches, the rollup goes
-to WARN — an unresolved soft rule is itself a signal ("this needs attention,
-the data can't confirm or deny it"), not silence.
+rule is YELLOW (`watch`), and no hard rule breaches, the rollup goes to WARN
+(`pressured`). An UNRESOLVED (`cannot_judge`) soft rule stays visible in the
+reason text as not judged rather than counting as pressure — missing evidence
+is never a negative finding.
 
 ```jsonc
 {
