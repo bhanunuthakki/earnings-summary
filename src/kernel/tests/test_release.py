@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import acquire, calc, extract, facts, release, segments, tables
+from kernel import acquire, calc, extract, facts, loop, release, segments, tables
 from kernel.store import KernelStore
 
 STATEMENT = """<html><body><p>Consolidated Statements of Operations (in millions, except per share)</p>
@@ -176,6 +176,64 @@ def test_derived_quarter_from_year_to_date_across_releases(tmp_path: Path) -> No
     found = facts.get(store, "ACME", ["fin:net_cash_from_operating"], periods=["2026-09-30"])
     quarter = found.one("fin:net_cash_from_operating", "2026-09-30", "Q3")
     assert quarter is not None and quarter.value == 30.0 and quarter.kind == "derived"
+    store.close()
+
+
+def test_a_semi_annual_reporter_s_second_half_is_the_year_less_the_interim(
+    tmp_path: Path,
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    hk, acme = store.ensure_issuer("1548.HK"), store.ensure_issuer("ACME")
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "fin:net_income", "family": "financial", "label": "net income"},
+        ]
+    )
+
+    def fact(issuer: int, metric: str, end: str, kind: str, value: float) -> dict[str, object]:
+        return {
+            "issuer_id": issuer, "metric_key": metric, "period_end": end, "period_type": kind,
+            "value": value, "dims_json": "{}", "kind": "reported", "unit": "USD",
+            "currency": "USD", "extractor": release.EXTRACTOR, "status": "admitted",
+            "raw_value_text": f"{value:g}", "captured_at": "2027-03-20",
+        }  # fmt: skip
+
+    store.insert_rows(
+        "facts",
+        [
+            fact(hk, "fin:revenue", "2025-06-30", "6M", 200.0),
+            fact(hk, "fin:revenue", "2025-12-31", "FY", 450.0),
+            fact(hk, "fin:revenue", "2026-06-30", "6M", 240.0),
+            fact(hk, "fin:revenue", "2026-12-31", "FY", 540.0),
+            # a quarterly reporter: nine months on file, or the fourth quarter itself
+            fact(acme, "fin:revenue", "2026-06-30", "6M", 50.0),
+            fact(acme, "fin:revenue", "2026-09-30", "9M", 80.0),
+            fact(acme, "fin:revenue", "2026-12-31", "FY", 120.0),
+            fact(acme, "fin:net_income", "2026-06-30", "6M", 5.0),
+            fact(acme, "fin:net_income", "2026-12-31", "Q4", 4.0),
+            fact(acme, "fin:net_income", "2026-12-31", "FY", 12.0),
+        ],
+    )
+    assert release.derive_quarters(store, hk, 12) == 2
+    assert release.derive_quarters(store, hk, 12) == 0  # stored once
+    assert release.derive_quarters(store, acme, 12) == 2  # Q3 and Q4 revenue, no half
+    store.commit()
+    found = facts.get(store, "1548.HK", ["fin:revenue"], periods=["2026-12-31"])
+    half = found.one("fin:revenue", "2026-12-31", "H2")
+    assert half is not None and (half.value, half.kind) == (300.0, "derived")
+    assert half.formula_id == release.HALF_FORMULA and len(json.loads(half.inputs or "[]")) == 2
+    growth = calc.derive(store, "1548.HK", "revenue_yoy@1", "2026-12-31", "H2")
+    assert not isinstance(growth, calc.Failure) and growth[1].value == pytest.approx(20.0)
+    quarters = facts.get(store, "ACME", ["fin:revenue", "fin:net_income"]).facts
+    assert {f.period_type for f in quarters} == {"6M", "9M", "FY", "Q3", "Q4"}
+    # a readout of either half compares it with the half before and the year before
+    shown = loop.evidence(store, "1548.HK", "2026-12-31", unpriced=True)["facts"]
+    lines = {(r["period_end"], r["period_type"]) for r in shown if r["metric"] == "fin:revenue"}
+    assert lines == {("2026-12-31", "H2"), ("2026-06-30", "6M"), ("2025-12-31", "H2")}
+    assert all(r["period_type"] != "6M" for r in loop.evidence(store, "ACME", "2026-09-30",
+               unpriced=True)["facts"])  # fmt: skip
     store.close()
 
 
@@ -428,3 +486,729 @@ def test_a_labelled_quarter_takes_the_dated_end_of_a_52_53_week_filer() -> None:
     )
     ends = {(r["period_end"], r["period_type"]) for r in rows if r["metric_key"] == "fin:revenue"}
     assert ends == {("2026-08-02", "Q3"), ("2025-08-03", "Q3")}
+
+
+# --- admission: a figure that cannot be a reported result stays a candidate ------------------
+
+
+def _page(title: str, header: str, *rows: str, unit: str = "in thousands") -> str:
+    body = "".join(
+        "<tr>" + "".join(f"<td>{cell.strip()}</td>" for cell in row.split("|")) + "</tr>"
+        for row in (f"|{header}", *rows)
+    )
+    return f"<html><body><p>{title} ({unit})</p><table>{body}</table></body></html>"
+
+
+def _admission(
+    page: str,
+    *,
+    filed_at: str | None = None,
+    known: tuple[release.Figure, ...] = (),
+    fye_month: int = 12,
+) -> dict[tuple[str, str, str], list[tuple[float, str, str | None]]]:
+    parsed = tables.parse(page, fye_month=fye_month)
+    rows = release.facts_from_tables(
+        parsed, list(range(1, len(parsed) + 1)), ticker="ZZZ", issuer_id=1, document_id=1,
+        captured_at="2026-12-08T00:00:00+00:00", fye_month=fye_month, filed_at=filed_at,
+        known=known,
+    )  # fmt: skip
+    out: dict[tuple[str, str, str], list[tuple[float, str, str | None]]] = {}
+    for r in rows:
+        key = (str(r["metric_key"]), str(r["period_end"]), str(r["period_type"]))
+        out.setdefault(key, []).append((r["value"], r["status"], r["reason_code"]))
+    return out
+
+
+FUTURE = ("candidate", "period_after_filing_date")
+
+
+def test_guidance_for_a_period_after_the_filing_date_is_not_a_result() -> None:
+    """SNPS: a quarter that ends 54 days after filing. TDG: a whole future fiscal year."""
+    quarter = _page(
+        "Financial Targets",
+        "Range for Three Months Ending January 31, 2027",
+        "Revenue | 2,825",
+        unit="in millions",
+    )
+    got = _admission(quarter, filed_at="2026-12-08T21:05:00+00:00", fye_month=10)
+    assert got == {("fin:revenue", "2027-01-31", "Q1"): [(2_825e6, *FUTURE)]}
+    year = _page(
+        "Reconciliation of net income",
+        "Fiscal Year Ended September 30, 2027 | Fiscal Year Ended September 30, 2026",
+        "Net income | 2,466 | 2,107",
+        unit="in millions",
+    )
+    got = _admission(year, filed_at="2026-11-12", fye_month=9)
+    assert got[("fin:net_income", "2027-09-30", "FY")] == [(2_466e6, *FUTURE)]
+    assert got[("fin:net_income", "2026-09-30", "FY")] == [(2_107e6, "admitted", None)]
+
+
+def test_a_period_is_checked_against_today_when_the_filing_date_is_unknown() -> None:
+    page = _page("Results", "Three Months Ended March 31, 2099", "Revenue | 10")
+    assert _admission(page) == {("fin:revenue", "2099-03-31", "Q1"): [(10e3, *FUTURE)]}
+    page = _page("Results", "Three Months Ended March 31, 2026", "Revenue | 10")
+    (row,) = _admission(page, filed_at="2026-03-31")[("fin:revenue", "2026-03-31", "Q1")]
+    assert row == (10e3, "admitted", None)  # filed on the day the quarter ended
+
+
+def test_prose_about_a_period_after_the_filing_date_is_a_candidate() -> None:
+    def status(filed_at: str) -> list[tuple[str, str | None]]:
+        rows = release.facts_from_prose(
+            [(1, "AI semiconductor revenue of $22.3 billion increased 245% year-over-year.")],
+            ticker="AVGO", issuer_id=1, document_id=1, captured_at="2026-12-11",
+            period_end="2026-11-01", fye_month=10, filed_at=filed_at,
+        )  # fmt: skip
+        return [(r["status"], r["reason_code"]) for r in rows]
+
+    assert status("2026-12-11") == [("admitted", None)]
+    assert status("2026-09-10") == [FUTURE]
+
+
+def test_negative_revenue_is_a_candidate_and_leaves_the_place_to_a_later_row() -> None:
+    """DLO: the revenue label took the cost of revenue from the next line."""
+    page = _page(
+        "Statement of profit or loss",
+        "Three Months Ended September 30, 2025",
+        "Revenue | (179,294)",
+        "Gross profit | 103,189",
+        "Revenues | 282,483",
+    )
+    got = _admission(page, filed_at="2025-11-12")
+    assert got[("fin:revenue", "2025-09-30", "Q3")] == [
+        (-179_294e3, "candidate", "revenue_not_positive"),
+        (282_483e3, "admitted", None),
+    ]
+    assert got[("fin:gross_profit", "2025-09-30", "Q3")] == [(103_189e3, "admitted", None)]
+
+
+@pytest.mark.parametrize(
+    ("equity", "total_equity", "assets", "liabilities", "reason"),
+    [
+        (1_408_753e3, 504_665e3, None, None, "equity_above_total_equity"),  # DLO
+        (1_408_753e3, None, 1_408_753e3, 904_088e3, "equity_equals_total_assets"),  # DLO
+        (7_300e3, 7_300e3, 7_400e3, 100e3, None),  # FNV owes almost nothing
+        (-9_686e3, -9_680e3, 22_900e3, 32_580e3, None),  # TDG equity is truly negative
+        (500e3, 520e3, 1_400e3, 880e3, None),
+        (1_408_753e3, None, None, None, None),  # nothing to compare with
+    ],
+)
+def test_equity_is_checked_against_the_stored_balance_sheet(
+    equity: float,
+    total_equity: float | None,
+    assets: float | None,
+    liabilities: float | None,
+    reason: str | None,
+) -> None:
+    shown = f"{equity / 1e3:,.0f}" if equity > 0 else f"({-equity / 1e3:,.0f})"
+    page = _page("Balance sheet", "As of September 30, 2025", f"Total stockholders' equity|{shown}")
+    given = [
+        ("fin:total_equity", total_equity),
+        ("fin:total_assets", assets),
+        ("fin:total_liabilities", liabilities),
+    ]
+    # a 52/53-week filer's stored balance sheet has its own date for the same quarter end
+    known = tuple(
+        release.Figure(key, "2025-09-28", "Q3", "USD", value)
+        for key, value in given
+        if value is not None
+    )
+    key = ("fin:total_stockholders_equity", "2025-09-30", "Q3")
+    got = _admission(page, filed_at="2025-11-12", known=known)
+    assert got == {key: [(equity, "candidate" if reason else "admitted", reason)]}
+    other = tuple(figure._replace(unit="BRL") for figure in known)
+    got = _admission(page, filed_at="2025-11-12", known=other)
+    assert got == {key: [(equity, "admitted", None)]}  # another currency is no comparison
+
+
+def test_equity_is_checked_against_the_release_s_own_balance_sheet() -> None:
+    """At print time nothing is stored for the quarter. The totals are read, never stored."""
+    page = _page(
+        "Balance sheet",
+        "As of September 30, 2025 | As of December 31, 2024",
+        "Total assets | 1,408,753 | 1,171,159",
+        "Total liabilities | 904,088 | 714,153",
+        "Total equity | 1,408,753 | 457,006",
+    )
+    equity = "fin:total_stockholders_equity"
+    assert _admission(page, filed_at="2025-11-12") == {
+        ("fin:total_assets", "2025-09-30", "Q3"): [(1_408_753e3, "admitted", None)],
+        ("fin:total_assets", "2024-12-31", "Q4"): [(1_171_159e3, "admitted", None)],
+        (equity, "2025-09-30", "Q3"): [(1_408_753e3, "candidate", "equity_equals_total_assets")],
+        (equity, "2024-12-31", "Q4"): [(457_006e3, "admitted", None)],
+    }
+
+
+Q1_TO_Q3 = (12_252e6, 10_599e6, 10_100e6)
+
+
+@pytest.mark.parametrize(
+    ("year", "quarters", "reason"),
+    [
+        ("10,322", Q1_TO_Q3, "year_equals_one_quarter"),  # QCOM: the year column holds Q4
+        ("10,322", Q1_TO_Q3[:2], "year_equals_one_quarter"),
+        ("10,322", Q1_TO_Q3[:1], None),  # one other quarter is not enough to tell
+        ("20,000", Q1_TO_Q3, "year_below_its_quarters"),
+        ("43,273", Q1_TO_Q3, None),
+    ],
+)
+@pytest.mark.parametrize(
+    ("metric", "label"),
+    [
+        ("fin:revenue", "Revenues"),
+        ("fin:operating_income", "Operating income"),
+        ("fin:net_income", "Net income"),
+    ],
+)
+def test_a_year_that_holds_one_quarter_is_a_candidate(
+    metric: str, label: str, year: str, quarters: tuple[float, ...], reason: str | None
+) -> None:
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 27, 2026 | Twelve Months Ended September 27, 2026",
+        f"{label} | 10,322 | {year}",
+        unit="in millions",
+    )
+    ends = ("2025-12-28", "2026-03-29", "2026-06-28")
+    known = tuple(
+        release.Figure(metric, end, f"Q{number}", "USD", value)
+        for number, (end, value) in enumerate(zip(ends, quarters, strict=False), start=1)
+    )
+    got = _admission(page, filed_at="2026-11-04", known=known, fye_month=9)
+    assert got[(metric, "2026-09-27", "Q4")] == [(10_322e6, "admitted", None)]
+    ((_, status, code),) = got[(metric, "2026-09-27", "FY")]
+    assert (status, code) == ("candidate" if reason else "admitted", reason)
+
+
+@pytest.mark.parametrize(
+    ("metric", "label", "third", "header", "reason"),
+    [
+        # a loss in the third quarter can bring the year's income to the fourth quarter's figure
+        ("fin:operating_income", "Operating income", -22_851e6, "Q4 and FY", None),
+        ("fin:net_income", "Net income", -22_851e6, "Q4 and FY", None),
+        # revenue cannot fall below zero: that stored quarter is itself a misreading
+        ("fin:revenue", "Revenues", -22_851e6, "Q4 and FY", "year_equals_one_quarter"),
+        # without a fourth quarter, three quarters are a floor for revenue only
+        ("fin:revenue", "Revenues", 10_100e6, "FY", "year_below_its_quarters"),
+        ("fin:net_income", "Net income", 10_100e6, "FY", None),
+    ],
+)
+def test_only_income_can_fall_in_a_later_quarter(
+    metric: str, label: str, third: float, header: str, reason: str | None
+) -> None:
+    year = "Twelve Months Ended September 30, 2026"
+    page = (
+        _page("Statements of Operations", year, f"{label} | 10,322", unit="in millions")
+        if header == "FY"
+        else _page(
+            "Statements of Operations",
+            f"Three Months Ended September 30, 2026 | {year}",
+            f"{label} | 10,322 | 10,322",
+            unit="in millions",
+        )
+    )
+    known = tuple(
+        release.Figure(metric, end, kind, "USD", value)
+        for end, kind, value in (
+            ("2025-12-31", "Q1", 12_252e6),
+            ("2026-03-31", "Q2", 10_599e6),
+            ("2026-06-30", "Q3", third),
+        )
+    )
+    got = _admission(page, filed_at="2026-11-04", known=known, fye_month=9)
+    status = "candidate" if reason else "admitted"
+    assert got[(metric, "2026-09-30", "FY")] == [(10_322e6, status, reason)]
+
+
+def test_an_impossible_stored_quarter_does_not_hide_the_page_s_own() -> None:
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2026 | Twelve Months Ended September 30, 2026",
+        "Revenues | 10,322 | 10,322",
+        unit="in millions",
+    )
+    known = tuple(
+        release.Figure("fin:revenue", end, kind, "USD", value)
+        for end, kind, value in (
+            ("2025-12-31", "Q1", 12_252e6),
+            ("2026-03-31", "Q2", 10_599e6),
+            ("2026-06-30", "Q3", 10_100e6),
+            ("2026-09-30", "Q4", -22_629e6),  # a misread year less its nine months
+        )
+    )
+    got = _admission(page, filed_at="2026-11-04", known=known, fye_month=9)
+    assert got[("fin:revenue", "2026-09-30", "FY")] == [
+        (10_322e6, "candidate", "year_equals_one_quarter")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("metric", "label"),
+    [("fin:revenue", "Revenues"), ("fin:operating_income", "Operating income")],
+)
+def test_a_fourth_quarter_derived_from_a_misread_year_does_not_vouch_for_it(
+    tmp_path: Path, metric: str, label: str
+) -> None:
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2026 | Twelve Months Ended September 30, 2026",
+        f"{label} | 10,322 | 10,322",
+        unit="in millions",
+    )
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer = store.ensure_issuer("ACME")
+    store.set_fiscal_year_end(issuer, "0930")
+    store.ensure_metrics([{"key": metric, "family": "financial", "label": label}])
+    base = {
+        "issuer_id": issuer, "metric_key": metric, "dims_json": "{}", "unit": "USD",
+        "kind": "reported", "status": "admitted", "extractor": release.EXTRACTOR,
+    }  # fmt: skip
+    derived = {
+        "kind": "derived", "formula_id": release.DERIVE_FORMULA,
+        "extractor": release.DERIVE_FORMULA,
+    }  # fmt: skip
+    for end, kind, value, more in (
+        ("2025-12-31", "Q1", 12_252e6, {}),
+        ("2026-03-31", "Q2", 10_599e6, {}),
+        ("2026-06-30", "Q3", 10_100e6, {}),
+        ("2026-09-30", "Q4", -22_629e6, derived),
+    ):
+        store.insert_one(
+            "facts", {**base, **more, "period_end": end, "period_type": kind, "value": value}
+        )
+    store.commit()
+    got = acquire.store_bytes(
+        store, ticker="ACME", source="sec_edgar", kind="sec_earnings_filing",
+        url="https://example.com/a.htm", content=page.encode(),
+        period_end="2026-09-30", filed_at="2026-11-04",
+    )  # fmt: skip
+    assert got.document_id is not None
+    extract.document(store, got.document_id)
+    years = [
+        (r["status"], r["reason_code"])
+        for r in store.release_facts(issuer, (release.EXTRACTOR,))
+        if r["period_type"] == "FY"
+    ]
+    assert years == [("candidate", "year_equals_one_quarter")]
+    store.close()
+
+
+def test_a_release_is_checked_against_the_stored_quarters(tmp_path: Path) -> None:
+    """``extract.document`` passes the filing date and the stored figures. A refused year gives
+    no derived quarter, and a fact the owner rejected is no reference."""
+    page = _page(
+        "Statements of Operations",
+        "Twelve Months Ended September 30, 2026 | Three Months Ending December 31, 2026",
+        "Revenues | 10,322 | 11,000",
+        unit="in millions",
+    )
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer = store.ensure_issuer("ACME")
+    store.set_fiscal_year_end(issuer, "0930")
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    base = {
+        "issuer_id": issuer, "metric_key": "fin:revenue", "dims_json": "{}", "unit": "USD",
+        "kind": "reported", "status": "admitted", "extractor": extract.COMPANYFACTS_EXTRACTOR,
+    }  # fmt: skip
+    ids = [
+        store.insert_one("facts", {**base, "period_end": end, "period_type": kind, "value": value})
+        for end, kind, value in (
+            ("2025-12-31", "Q1", 12_252e6),
+            ("2026-03-31", "Q2", 10_599e6),
+            ("2026-06-30", "Q3", 10_100e6),
+            ("2026-09-30", "Q4", 10_322e6),
+        )
+    ]
+    store.insert_one(
+        "facts",
+        {**base, "period_end": "2026-06-30", "period_type": "9M", "value": 32_951e6,
+         "extractor": release.EXTRACTOR},
+    )  # fmt: skip
+    store.commit()
+
+    def read(name: str) -> list[tuple[str, str, str | None]]:
+        got = acquire.store_bytes(
+            store, ticker="ACME", source="sec_edgar", kind="sec_earnings_filing",
+            url=f"https://example.com/{name}", content=f"{page}<!-- {name} -->".encode(),
+            period_end="2026-09-30", filed_at="2026-11-04T21:05:00+00:00",
+        )  # fmt: skip
+        assert got.document_id is not None
+        extract.document(store, got.document_id)
+        rows = store.release_facts(issuer, (release.EXTRACTOR, release.DERIVE_FORMULA))
+        return [
+            (r["period_type"], r["status"], r["reason_code"])
+            for r in rows
+            if r["document_id"] == got.document_id
+        ]
+
+    assert read("a.htm") == [("FY", "candidate", "year_equals_one_quarter"), ("Q1", *FUTURE)]
+    for fact_id in ids[:2]:
+        facts.override(store, fact_id, "reject", "misread")
+    assert read("b.htm")[0] == ("FY", "admitted", None)
+    store.close()
+
+
+def test_a_derived_quarter_that_cannot_be_is_kept_once_as_a_candidate(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    store.begin()
+    issuer = store.ensure_issuer("ACME")
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    base = {
+        "issuer_id": issuer, "metric_key": "fin:revenue", "kind": "reported", "unit": "USD",
+        "extractor": release.EXTRACTOR, "status": "admitted", "raw_value_text": "x",
+        "captured_at": "2026-10-30",
+    }  # fmt: skip
+    store.insert_rows(
+        "facts",
+        [
+            {**base, "period_end": "2025-06-30", "period_type": "6M", "value": -50.0},
+            {**base, "period_end": "2025-09-30", "period_type": "9M", "value": 40.0},
+            {**base, "period_end": "2026-06-30", "period_type": "6M", "value": 50.0},
+            {**base, "period_end": "2026-09-30", "period_type": "9M", "value": 40.0},
+        ],
+    )
+    assert release.derive_quarters(store, issuer, 12) == 2
+    assert release.derive_quarters(store, issuer, 12) == 0
+    rows = store.release_facts(issuer, (release.DERIVE_FORMULA,))
+    assert [(r["period_end"], r["value"], r["status"], r["reason_code"]) for r in rows] == [
+        ("2025-09-30", 90.0, "candidate", "opposite_sign_spans"),
+        ("2026-09-30", -10.0, "candidate", "revenue_not_positive"),
+    ]
+    store.close()
+
+
+def _income_page(title: str, header: str, value: str) -> str:
+    return _page(title, header, f"Net income (loss) | {value}", unit="in millions")
+
+
+@pytest.mark.parametrize(
+    ("title", "header"),
+    [
+        ("Consolidated interim statements of changes in equity", ""),  # ONON
+        ("CONDENSED CONSOLIDATED STATEMENTS OF SHAREHOLDERS&#8217; EQUITY", ""),
+        ("Statements of Changes in Noncontrolling Interests and Stockholders' Equity", ""),
+        ("Consolidated Statements of Stockholders' (Deficit) Equity", ""),
+        ("Consolidated Statements of Shareowners' Equity", ""),
+        ("Consolidated changes in shareholders' equity", ""),
+        ("Interim financial statements", "Retained earnings"),
+        ("Interim financial statements", "Total shareholders' equity"),
+        ("Interim financial statements", "Statement of changes in equity"),
+    ],
+)
+def test_net_income_is_not_read_from_a_statement_of_changes_in_equity(
+    title: str, header: str
+) -> None:
+    span = "Three Months Ended June 30, 2025"
+    equity = _income_page(title, f"{header} {span}", "105.0")
+    income = _income_page("Condensed consolidated income statement", span, "(40.9)")
+    got = _admission(equity + income, filed_at="2025-08-12")
+    assert got == {("fin:net_income", "2025-06-30", "Q2"): [(-40.9e6, "admitted", None)]}
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Consolidated statements of operations",
+        # the last statement named is the table's own title
+        "Statements of changes in equity. Statements of cash flows. Statements of operations",
+        "See the statement of changes in equity. Condensed consolidated income statement",
+        "Return on equity rose. Reconciliation of net income",
+        "Total equity 900 850 Statements of profit or loss",
+    ],
+)
+def test_net_income_is_read_from_other_tables(title: str) -> None:
+    page = _income_page(title, "Three Months Ended June 30, 2025", "105.0")
+    got = _admission(page, filed_at="2025-08-12")
+    assert got == {("fin:net_income", "2025-06-30", "Q2"): [(105e6, "admitted", None)]}
+
+
+_QUARTERS = "Three Months Ended September 28, 2025 | Three Months Ended September 29, 2024"
+_REVENUE = "Total revenues | 11,270 | 10,244"
+_REVENUE_ONLY = {
+    ("fin:revenue", "2025-09-28", "Q4"): [(11_270e6, "admitted", None)],
+    ("fin:revenue", "2024-09-29", "Q4"): [(10_244e6, "admitted", None)],
+}
+
+
+@pytest.mark.parametrize("heading", ["Net loss per share", "Diluted (loss) earnings per share:"])
+@pytest.mark.parametrize(
+    "row",
+    [
+        "Net income | (2.89) | 2.59",  # QCOM
+        "Net income (loss) | (3) | 2",  # no decimal point tells it from money
+        "Profit attributable to owners of the parent | (2.89) | 2.59",  # IFRS
+        "Operating income | (2.89) | 2.59",
+    ],
+)
+def test_a_row_below_a_per_share_heading_is_no_money_total(heading: str, row: str) -> None:
+    """QCOM: a loss per share of 2.89 was a net income of -2,890,000."""
+    page = _page("Statements of Operations", _QUARTERS, _REVENUE, heading, row, unit="in millions")
+    assert _admission(page, filed_at="2025-11-05", fye_month=9) == _REVENUE_ONLY
+
+
+def test_money_rows_after_the_rows_of_a_per_share_heading_are_admitted() -> None:
+    page = _page(
+        "Results",
+        _QUARTERS,
+        "Earnings per share:",
+        "Basic | 1.40 | 1.30",
+        "Diluted | 1.38 | 1.28",
+        "Net income | 1,512 | 998",  # the comma makes 998 money too
+        "Net cash provided by operating activities | 3,012 | 2,498",
+        unit="in millions",
+    )
+    assert _admission(page, filed_at="2025-11-05", fye_month=9) == {
+        ("fin:eps_diluted", "2025-09-28", "Q4"): [(1.38, "admitted", None)],
+        ("fin:eps_diluted", "2024-09-29", "Q4"): [(1.28, "admitted", None)],
+        ("fin:net_income", "2025-09-28", "Q4"): [(1_512e6, "admitted", None)],
+        ("fin:net_income", "2024-09-29", "Q4"): [(998e6, "admitted", None)],
+        ("fin:net_cash_from_operating", "2025-09-28", "Q4"): [(3_012e6, "admitted", None)],
+        ("fin:net_cash_from_operating", "2024-09-29", "Q4"): [(2_498e6, "admitted", None)],
+    }
+
+
+def test_a_per_share_row_in_flattened_text_is_no_money_total() -> None:
+    page = (
+        "<p>(In millions, except per share data) Three Months Ended September 28, 2025 2024 "
+        "Total revenues 11,270 10,244 Net loss per share: Profit for the period (2.89) 2.59</p>"
+    )
+    got = _admission(page, filed_at="2025-11-05", fye_month=9)
+    assert {key[0] for key in got} == {"fin:revenue"}
+
+
+def test_net_income_per_share_named_in_the_label_is_no_money_total() -> None:
+    row = "Net income attributable to Acme per diluted share | (2.89) | 2.59"
+    page = _page("Statements of Operations", _QUARTERS, _REVENUE, row, unit="in millions")
+    assert _admission(page, filed_at="2025-11-05", fye_month=9) == _REVENUE_ONLY
+
+
+@pytest.mark.parametrize(
+    "heading",
+    [
+        "TOTAL (MILLIONS, EXCEPT PER SHARE AMOUNTS)",  # BN
+        "U.S. dollars in millions and per share data in dollars",
+        "Shares used in computing net income per share",
+        "Reconciliation of net income to diluted earnings per share",
+    ],
+)
+def test_net_income_below_a_heading_that_only_mentions_per_share_is_money(heading: str) -> None:
+    row = "Net income | 512 | 498"  # no comma, so the heading alone decides
+    page = _page("Results", _QUARTERS, _REVENUE, heading, row, unit="in millions")
+    got = _admission(page, filed_at="2025-11-05", fye_month=9)
+    assert got[("fin:net_income", "2025-09-28", "Q4")] == [(512e6, "admitted", None)]
+
+
+def test_attributable_net_income_beats_consolidated_total_and_skips_noncontrolling() -> None:
+    """BN: consolidated net income ($1,518M) sits above attributable ($160M) and NCI ($1,358M)."""
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Total revenues | 2,000 | 1,900",
+        "Net income | 1,518 | 1,400",
+        "Net income attributable to noncontrolling interests | 1,358 | 1,250",
+        "Net income attributable to Brookfield shareholders | 160 | 150",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-10", fye_month=12)
+    q3 = got[("fin:net_income", "2025-09-30", "Q3")]
+    assert q3[0] == (160e6, "admitted", None)
+    assert all(val != 1_358e6 for val, _, _ in q3)
+    assert (1_518e6, "candidate", "conflicting_row_in_document") in q3
+
+
+def test_standard_net_income_still_admits_without_attributable_line() -> None:
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Net income | 500 | 450",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-10", fye_month=12)
+    assert got[("fin:net_income", "2025-09-30", "Q3")] == [(500e6, "admitted", None)]
+
+
+def test_total_revenue_beats_net_revenue_when_both_appear() -> None:
+    """COIN: Net revenue ($1,762.9M) sits above Total revenue ($1,868.7M)."""
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Net revenue | 1,762.9 | 1,130.0",
+        "Other revenue | 105.8 | 75.0",
+        "Total revenue | 1,868.7 | 1,205.0",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-05", fye_month=12)
+    q3 = got[("fin:revenue", "2025-09-30", "Q3")]
+    assert q3[0] == (1_868.7e6, "admitted", None)
+    assert (1_762.9e6, "candidate", "conflicting_row_in_document") in q3
+
+
+def test_net_revenues_still_admits_when_sole_top_line() -> None:
+    page = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Net revenues | 900 | 820",
+        unit="in millions",
+    )
+    got = _admission(page, filed_at="2025-11-05", fye_month=12)
+    assert got[("fin:revenue", "2025-09-30", "Q3")] == [(900e6, "admitted", None)]
+
+
+def test_cross_source_q4_derivation_and_same_end_q1_and_non_flow_guards(tmp_path: Path) -> None:
+    """M-54: FY (companyfacts 20-F) minus Q1+Q2+Q3 (6-K releases) derives Q4 for flow metrics,
+    skips per-share/instant items and basis mismatches, and extract._quarters_from_ytd derives
+    Q1 = 6M - Q2 when 6M and Q2 share the same period_end."""
+    store = KernelStore.create(tmp_path / "m54.db")
+    store.begin()
+    iid = store.ensure_issuer("FNV")
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "fin:eps_diluted", "family": "financial", "label": "eps_diluted"},
+            {"key": "fin:cash_and_equivalents", "family": "financial", "label": "cash"},
+        ]
+    )
+    # 6-K release Q1-Q3 revenue + 20-F companyfacts FY revenue -> derives Q4 = 400
+    for end, pt, val, ext in (
+        ("2025-03-31", "Q1", 300e6, release.EXTRACTOR),
+        ("2025-06-30", "Q2", 310e6, release.EXTRACTOR),
+        ("2025-09-30", "Q3", 320e6, release.EXTRACTOR),
+        ("2025-12-31", "FY", 1_330e6, extract.COMPANYFACTS_EXTRACTOR),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": "USD",
+                "currency": "USD",
+                "basis": "IFRS",
+                "kind": "reported",
+                "extractor": ext,
+                "status": "admitted",
+                "captured_at": "2026-03-01",
+            },
+        )
+    # Non-flow EPS must NEVER be subtracted to derive Q4
+    for end, pt, val in (
+        ("2025-03-31", "Q1", 1.0),
+        ("2025-06-30", "Q2", 1.1),
+        ("2025-09-30", "Q3", 1.2),
+        ("2025-12-31", "FY", 4.5),
+    ):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:eps_diluted",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": "USD/shares",
+                "currency": "USD",
+                "basis": "IFRS",
+                "kind": "reported",
+                "extractor": release.EXTRACTOR,
+                "status": "admitted",
+                "captured_at": "2026-03-01",
+            },
+        )
+    store.commit()
+    assert release.derive_quarters(store, iid, 12) == 1
+    q4 = store.conn.execute(
+        "SELECT metric_key, period_end, period_type, value, status FROM facts "
+        "WHERE issuer_id = ? AND kind = 'derived'",
+        (iid,),
+    ).fetchall()
+    assert len(q4) == 1
+    assert (q4[0]["metric_key"], q4[0]["period_end"], q4[0]["period_type"]) == (
+        "fin:revenue",
+        "2025-12-31",
+        "Q4",
+    )
+    assert q4[0]["value"] == pytest.approx(400e6)
+    assert q4[0]["status"] == "admitted"
+    store.close()
+
+    # Same-end 6M - Q2 -> Q1 via public extract.companyfacts_rows
+    payload = {
+        "facts": {
+            "us-gaap": {
+                "Revenues": {
+                    "units": {
+                        "USD": [
+                            {
+                                "start": "2025-01-01",
+                                "end": "2025-06-30",
+                                "val": 250.0,
+                                "form": "10-Q",
+                                "filed": "2025-08-01",
+                                "accn": "0001-25-000001",
+                            },
+                            {
+                                "start": "2025-04-01",
+                                "end": "2025-06-30",
+                                "val": 130.0,
+                                "form": "10-Q",
+                                "filed": "2025-08-01",
+                                "accn": "0001-25-000001",
+                            },
+                        ]
+                    }
+                }
+            }
+        }
+    }
+    cf_rows = extract.companyfacts_rows(
+        payload, issuer_id=1, document_id=1, captured_at="2025-08-02", stated_fye_month=12
+    )
+    q1 = next(
+        r
+        for r in cf_rows
+        if r["metric_key"] == "fin:revenue"
+        and r["period_end"] == "2025-03-31"
+        and r["period_type"] == "Q1"
+    )
+    assert q1["kind"] == "derived" and q1["period_start"] == "2025-01-01"
+    assert q1["value"] == pytest.approx(120.0) and q1["status"] == "admitted"
+
+
+def test_generic_release_lines_extract_eps_shares_cash_assets_sbc_safely() -> None:
+    """M-55: diluted EPS stays 1.0 scale and skips basic; diluted shares scale with table;
+    cash reads balance sheet only; assets and SBC extract cleanly."""
+    income = _page(
+        "Statements of Operations",
+        "Three Months Ended September 30, 2025 | Three Months Ended September 30, 2024",
+        "Total revenues | 2,000 | 1,800",
+        "Stock-based compensation | 120 | 100",
+        "Basic earnings per share | 2.10 | 1.90",
+        "Net income per share | 2.10 | 1.90",
+        "Diluted earnings per share | 2.05 | 1.85",
+        "Weighted average common shares | 100 | 98",
+        "Weighted average shares — diluted | 105 | 102",
+        unit="in millions",
+    )
+    balance = _page(
+        "Consolidated Balance Sheets",
+        "As of September 30, 2025 | As of December 31, 2024",
+        "Cash and cash equivalents | 4,500 | 4,100",
+        "Total assets | 15,000 | 14,200",
+        unit="in millions",
+    )
+    got_inc = _admission(income, filed_at="2025-11-05", fye_month=12)
+    assert got_inc[("fin:eps_diluted", "2025-09-30", "Q3")] == [(2.05, "admitted", None)]
+    assert got_inc[("fin:weighted_avg_shares_diluted", "2025-09-30", "Q3")] == [
+        (105e6, "admitted", None)
+    ]
+    assert got_inc[("fin:stock_based_compensation", "2025-09-30", "Q3")] == [
+        (120e6, "admitted", None)
+    ]
+    got_bs = _admission(balance, filed_at="2025-11-05", fye_month=12)
+    assert got_bs[("fin:cash_and_equivalents", "2025-09-30", "Q3")] == [(4_500e6, "admitted", None)]
+    assert got_bs[("fin:total_assets", "2025-09-30", "Q3")] == [(15_000e6, "admitted", None)]

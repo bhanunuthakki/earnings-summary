@@ -5,11 +5,12 @@ kernel's LLM purposes: readout, prebrief, research, ask and the lenses.
   rebuilt into the exact writer prompt (Ask: questions from an Ask set), one JSON file per case
   in a folder outside the repository (the prompts hold owner data).
 - ``run`` has the incumbent and the candidate write every case from the same prompt, with the
-  one gate-driven revision production gives. The gate comes first: a refused body is a
-  deterministic loss, judged by no model; a transport failure is an error, not a loss. Pairs
-  that both pass go brand-blind to the judge twice, in both orders. Each (purpose, candidate)
-  gets exactly one recommendation, ``SWITCH_DOWN``, ``KEEP_INCUMBENT`` or ``HOLD``, stored as a
-  ``runs`` row (job ``model_eval``) with its counts, error rates, agreement, latency and cost.
+  gate-driven revisions production gives: up to two for a readout (``loop.REVISIONS``), one for
+  every other purpose. The gate comes first: a refused body is a deterministic loss, judged by
+  no model; a transport failure is an error, not a loss. Pairs that both pass go brand-blind to
+  the judge twice, in both orders. Each (purpose, candidate) gets exactly one recommendation,
+  ``SWITCH_DOWN``, ``KEEP_INCUMBENT`` or ``HOLD``, stored as a ``runs`` row (job
+  ``model_eval``) with its counts, error rates, agreement, latency and cost.
 - ``status`` lists the verdicts and whether a candidate is ready: three SWITCH_DOWN verdicts in
   a row (no-evidence HOLDs are neutral) whose pooled parity has a 95% Wilson lower bound of at
   least 0.70 (legacy ``apply_model_switches``). The kernel never switches its own model; the
@@ -43,7 +44,7 @@ SWITCH, KEEP, HOLD = "SWITCH_DOWN", "KEEP_INCUMBENT", "HOLD"
 NEUTRAL = {"no_cases", "candidate_errored", "judge_degraded", "insufficient_data"}
 MIN_N, PARITY, AGREEMENT, ERROR_RATE = 4, 0.8, 0.6, 0.5
 STREAK, WILSON_LB = 3, 0.70
-JUDGE_MODEL = "claude-opus-5-5"
+JUDGE_MODEL = "claude-opus-5-6"
 TASK_CHARS = 30_000  # the judge sees the head of the task prompt
 Complete = Callable[[str, str, str], llm.Completion]  # (prompt, model, ticker); raises LLMError
 
@@ -204,10 +205,12 @@ def _body(text: str) -> str:
 
 
 def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Complete) -> Written:
-    """One contestant on one case: a draft and, when the gate refuses it, one revision."""
+    """One contestant on one case: a draft and, while the gate refuses it, the revisions
+    production gives: up to ``loop.REVISIONS`` for a readout, one for any other purpose."""
+    revisions = loop.REVISIONS if case.get("purpose") == "readout" else 1
     out = Written()
     asked = str(case["prompt"])
-    for attempt in range(2):
+    for attempt in range(revisions + 1):
         try:
             done = complete(asked, model, str(case["ticker"]))
         except llm.LLMError as error:
@@ -224,7 +227,7 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
         out.body = _body(done.text)
         failures = gate(store, case, out.body)
         out.refused = bool(failures)
-        if not failures or attempt:
+        if not failures or attempt == revisions:
             return out
         asked = loop.revision(out.body, failures, str(case["prompt"]))
     return out

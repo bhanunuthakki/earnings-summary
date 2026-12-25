@@ -11,9 +11,10 @@ import pytest
 from kernel import modeleval, ownerbar
 from kernel.store import KernelStore
 
-# The facet weights the owner set in rubric comments on 2026-11-26 (commit 25015b767).
+# The facet weights the owner set in rubric comments on 2026-11-26 (commit 25015b767); the
+# deep dive's are the split the owner approved on 2026-12-24 with the v4 brief.
 OWNER_WEIGHTS = {
-    "mbi_deep_dive.md": [0.35, 0.25, 0.25, 0.10, 0.05],
+    "mbi_deep_dive.md": [0.20, 0.20, 0.20, 0.15, 0.15, 0.10],
     "pre_earnings_preview.md": [0.30, 0.25, 0.15, 0.20, 0.10],
     "post_earnings_readout.md": [0.30, 0.20, 0.10, 0.20, 0.20],
 }
@@ -36,6 +37,7 @@ def test_rubrics_carry_the_owner_weights_and_the_grounding_gate() -> None:
     for name, weights in OWNER_WEIGHTS.items():
         text, threshold, got, caps = ownerbar.rubric(name)
         assert list(got.values()) == weights
+        assert sum(got.values()) == pytest.approx(1.0)
         assert caps == {"grounding_and_attribution": 0.0}
         assert "Table B (table stakes" in text  # the shared definitions are included
         assert threshold in (0.80, 0.85)
@@ -55,6 +57,24 @@ def test_every_check_holds_the_owner_words_and_every_purpose_resolves() -> None:
     assert "nu_price_and_credit_stress" in ids
     assert "nu_price_and_credit_stress" not in [c["id"] for c in ownerbar.checks("readout", "NU")]
     assert "nu_price_and_credit_stress" not in [c["id"] for c in ownerbar.checks("research", "NOW")]
+
+
+def test_the_deep_brief_checks_apply_to_research_only() -> None:
+    added = {"how_it_makes_money_and_moat_test", "reading_behind_the_numbers_margin_bridge"}
+    assert ownerbar.bar()["version"] == 2 and len(ownerbar.bar()["checks"]) == 11
+    for ticker in ("NU", "VEEV"):
+        assert added <= {c["id"] for c in ownerbar.checks("research", ticker)}
+        for purpose in ("readout", "prebrief"):
+            assert not added & {c["id"] for c in ownerbar.checks(purpose, ticker)}
+    _, threshold, weights, _ = ownerbar.rubric("mbi_deep_dive.md")
+    assert threshold == 0.85 and list(weights) == [
+        "materiality_and_thesis_selection",
+        "how_it_makes_money_and_moat_reality",
+        "reading_behind_the_numbers_margin_bridge",
+        "empirical_thesis_interrogation",
+        "whats_in_the_price_candor_and_imagination",
+        "portfolio_fit_and_independent_voice",
+    ]
 
 
 def test_score_is_weighted_capped_by_the_gate_and_lists_missed_checks() -> None:

@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 from typing import Any
 
-from kernel import portfolio
+from kernel import issuers, portfolio
 from kernel.store import KernelStore
 
 COMPLETE = 0.98
@@ -19,13 +19,7 @@ COMPLETE = 0.98
 
 def snapshot(store: KernelStore, etf: str) -> tuple[str | None, list[Any]]:
     """The latest holdings date of one ETF and its rows on that date."""
-    rows = [
-        found[0]
-        for key in store.series_keys(etf.upper(), "weight")
-        if key.startswith("holding:")
-        for found in [store.series(key, latest_only=True)]
-        if found
-    ]
+    rows = store.latest_series(etf.upper(), "weight", "holding:")
     day = max((str(r["observed_on"]) for r in rows), default=None)
     return day, [r for r in rows if str(r["observed_on"]) == day]
 
@@ -51,7 +45,20 @@ def overlap(store: KernelStore, etf: str) -> dict[str, Any]:
         total += weight
         country = str(detail.get("country") or "unknown")
         countries[country] = countries.get(country, 0.0) + weight
-        held = str(detail.get("constituent_ticker") or "").upper()
+        raw_ticker = str(detail.get("constituent_ticker") or "").strip().upper()
+        held = issuers.kernel_ticker(raw_ticker)
+        # M-65: prevent bare foreign tickers (e.g. UK PRU) from colliding with unrelated US holdings.
+        is_foreign_country = country.lower() not in {"", "unknown", "united states", "us", "usa"}
+        if (
+            held in book
+            and is_foreign_country
+            and "." not in raw_ticker
+            and raw_ticker == held
+            and issuers.exchange(held) in {"NYSE", "NASDAQ"}
+            and issuers.currency(held) == "USD"
+            and issuers.adr_ratio(held) is None
+        ):
+            continue
         if held in book:
             shared.append(
                 {

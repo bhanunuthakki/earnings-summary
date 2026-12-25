@@ -145,7 +145,7 @@ def test_portfolio_sync_zone_and_unavailable_posture(store: KernelStore) -> None
     assert portfolio.zone(0.13)[0] == "concentrated" and portfolio.zone(0.05)[0] == "ordinary"
     assert float(held["posture"]["book:top1_weight"]["value"]) == pytest.approx(0.13)
     assert float(held["posture"]["book:hhi"]["value"]) == pytest.approx(857.8)
-    assert float(held["posture"]["book:correlation_spy"]["value"]) == pytest.approx(0.56)
+    assert float(held["posture"][portfolio.STOCK_CORR]["value"]) == pytest.approx(0.56)
     drawdown = held["posture"]["book:max_drawdown"]
     assert drawdown["value"] is None and "coverage" in drawdown["detail_json"]
 
@@ -402,7 +402,7 @@ def test_an_operating_loss_seeds_a_negative_margin(store: KernelStore) -> None:
     assert seen["inputs"]["near_op_margin"] == pytest.approx(-0.1)  # -15% + 5% compensation
 
 
-def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
+def test_research_memo_cites_valuation_and_dcf_upside_without_prose_arithmetic(
     store: KernelStore,
 ) -> None:
     seedable(store, "ACME", 1, 2_400e6)
@@ -434,11 +434,11 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     dcf.new(store, "ACME", on="2026-11-20")
     day = dt.date(2026, 11, 20)
     bundle = research.evidence(store, "ACME", day)
-    assert {"price", "eps", "forward_pe", "dcf", "dcf_gap"} <= set(bundle["valuation"])
+    assert {"price", "eps", "forward_pe", "dcf", "dcf_upside"} <= set(bundle["valuation"])
     pe = bundle["valuation"]["forward_pe"]
-    gap = bundle["valuation"]["dcf_gap"]
-    gap_pct = abs(float(gap["value"])) * 100.0
-    side = "above" if float(gap["value"]) >= 0 else "below"
+    upside = bundle["valuation"]["dcf_upside"]
+    upside_pct = abs(float(upside["value"])) * 100.0
+    side = "above" if float(upside["value"]) >= 0 else "below"
     seen_prompts: list[str] = []
 
     def writer(asked: str, ticker: str) -> str:
@@ -448,8 +448,8 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
             "## The case in brief\n"
             "ACME sells hospital software [p:1]; inference: the key question is margin durability.\n\n"
             "## What is in the price\n"
-            f"At {pe['value']:.1f}x forward earnings {pe['cite']}, the share price sits "
-            f"{gap_pct:.1f}% {side} the stored DCF {gap['cite']}. Inference: that price assumes "
+            f"At {pe['value']:.1f}x forward earnings {pe['cite']}, the DCF value sits "
+            f"{upside_pct:.1f}% {side} the share price {upside['cite']}. Inference: that price assumes "
             "hospital software demand holds without margin erosion; terminal-margin durability is "
             "the lowest-confidence assumption.\n"
         )
@@ -459,7 +459,7 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     assert "## What is in the price" in seen_prompts[0]
     saved = store.artifact_by_id(memo.artifact_id)
     assert saved is not None
-    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@4"
+    assert saved["prompt_version"] == research.PROMPT_VERSION == "kernel-research@5"
     assert "## Valuation" in str(saved["body_md"])
 
     # Prose-computed valuation spread (not a stored [s:] value) is refused by the gate.
@@ -469,7 +469,7 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     # Readout evidence carries [s:] valuation rows for price-implied inference, while its
     # stable hash ignores valuation ticks so daily prices never trigger duplicate runs.
     readout_bundle = loop.evidence(store, "ACME", "2025-12-31", as_of=day)
-    assert {"price", "eps", "forward_pe", "dcf", "dcf_gap"} <= set(readout_bundle["valuation"])
+    assert {"price", "eps", "forward_pe", "dcf", "dcf_upside"} <= set(readout_bundle["valuation"])
     stable_before = {
         k: v for k, v in readout_bundle.items() if k not in {"valuation", "valuation_gaps"}
     }
@@ -593,8 +593,7 @@ def test_a_past_quarters_readout_is_priced_the_day_after_its_print(store: Kernel
     # Valuation stays out of the input hash: the same evidence priced today has the same key.
     today = loop.evidence(store, "ACME", "2026-06-30")
     assert today["valuation"]["price"]["value"] == 180.0
-    stable = {k: v for k, v in today.items() if k not in {"valuation", "valuation_gaps"}}
-    assert key == artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
+    assert key == loop.readout_key(today)
 
     issuer_id = store.issuer_id("ACME")
     assert issuer_id is not None
@@ -860,6 +859,45 @@ def test_adr_trailing_pe_uses_adr_ratio_fx_and_fy_diluted_shares(store: KernelSt
     assert "trailing P/E is 20.0x" in rendered
     assert artifacts.check(store, rendered, require_case=False)[0] == []
 
-    # NTDOY has no adr_ratio or ordinary listing in issuers.json, so it must refuse to guess.
+    # NTDOY has verified adr_ratio=0.25 in issuers.json, so without JPYUSD FX it hits no_fx_for_earnings.
     ntdoy_rows, ntdoy_gap = valuation.trailing_pe(store, "NTDOY", dt.date(2026, 11, 20))
-    assert ntdoy_rows == {} and ntdoy_gap == "reported_currency_differs_from_quote"
+    assert ntdoy_rows == {} and ntdoy_gap == "no_fx_for_earnings"
+
+    # An unlisted foreign issuer with no adr_ratio or ordinary listing must refuse to guess.
+    store.begin()
+    unk = store.ensure_issuer("UNKN")
+    for end, kind in quarters:
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": unk,
+                "metric_key": "fin:net_income",
+                "period_end": end,
+                "period_type": kind,
+                "dims_json": "{}",
+                "value": 100_000e6,
+                "unit": "JPY",
+                "currency": "JPY",
+                "kind": "reported",
+                "status": "admitted",
+            },
+        )
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": unk,
+            "metric_key": "fin:weighted_avg_shares_diluted",
+            "period_end": "2025-12-31",
+            "period_type": "FY",
+            "dims_json": "{}",
+            "value": 1_000e6,
+            "unit": "shares",
+            "currency": None,
+            "kind": "reported",
+            "status": "admitted",
+        },
+    )
+    store.add_series([{**series_row("price:UNKN", 15.0, "2026-11-19", "price"), "unit": "USD"}])
+    store.commit()
+    unk_rows, unk_gap = valuation.trailing_pe(store, "UNKN", dt.date(2026, 11, 20))
+    assert unk_rows == {} and unk_gap == "reported_currency_differs_from_quote"

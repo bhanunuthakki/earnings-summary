@@ -9,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import journal, prebrief
+from kernel import journal, market, prebrief
 from kernel.store import KernelStore
 
 
@@ -157,6 +157,64 @@ def test_window_gate_reuse_refresh_and_printed(store: KernelStore) -> None:
     assert write("2027-02-03").status == "printed"
 
 
+@pytest.mark.parametrize("passes", [True, False])
+def test_a_slide_deck_informs_a_brief_but_never_causes_one(
+    store: KernelStore, passes: bool
+) -> None:
+    prompts: list[str] = []
+
+    def writer(prompt: str, ticker: str) -> str:
+        prompts.append(prompt)
+        cite = " [f:1]" if passes else ""
+        return f"## What this quarter must show\n\nRevenue was $1.2 billion last quarter{cite}."
+
+    def write(day: str) -> prebrief.BriefResult:
+        as_of = dt.date.fromisoformat(day)
+        return prebrief.write(store, "ACME", writer, as_of=as_of, model="fake")
+
+    def deck(first: int, text: str) -> None:
+        store.begin()
+        if first == 10:
+            store.insert_rows("documents", [
+                {"id": 9, "issuer_id": 1, "kind": "ir_presentation", "sha256": "c" * 64,
+                 "url": "https://example.com/deck.pdf", "period_end": "2026-09-30"},
+            ])  # fmt: skip
+        store.insert_rows("passages", [
+            {"id": first, "document_id": 9, "kind": "deck_note", "text": text,
+             "locator_json": '{"page": 3, "current": true}'},
+        ])  # fmt: skip
+        store.index_passages(9, after=first - 1)
+        store.commit()
+
+    deck(10, 'Slide deck: Targets\n"We target a 25% margin by 2028."')
+    assert write("2027-01-27").status == ("saved" if passes else "refused")
+    assert "25% margin by 2028" in prompts[0] and prebrief.DECK_SOURCE in prompts[0]
+    spent = len(prompts)
+    deck(11, 'Slide deck: Outlook\n"We expect a 30% margin by 2030."')
+    assert write("2027-01-28").status == ("reused" if passes else "refused_unchanged")
+    assert len(prompts) == spent
+
+
+def test_a_checked_deck_note_comes_before_raw_slide_text_in_a_brief(store: KernelStore) -> None:
+    prompts: list[str] = []
+    raw = [{"id": 100 + i, "document_id": 9, "kind": "page", "locator_json": "{}",
+            "text": f"Outlook {i} guidance forecast target expect expects expected"}
+           for i in range(3 * prebrief.GUIDANCE_LIMIT)]  # fmt: skip
+    note = {"id": 500, "document_id": 9, "kind": "deck_note", "locator_json": "{}",
+            "text": "Slide deck: Targets\nWe target a 25% margin by 2028 in every region we serve."}  # fmt: skip
+    store.begin()
+    store.insert_rows("documents", [
+        {"id": 9, "issuer_id": 1, "kind": "ir_presentation", "sha256": "c" * 64,
+         "url": "https://example.com/deck.pdf", "period_end": "2026-09-30"},
+    ])  # fmt: skip
+    store.insert_rows("passages", [*raw, note])
+    store.index_passages(9, after=99)
+    store.commit()
+    prebrief.write(store, "ACME", lambda p, _: prompts.append(p) or "No.",
+                   as_of=dt.date(2027, 1, 27), model="fake")  # fmt: skip
+    assert "25% margin by 2028" in prompts[0]
+
+
 def test_a_refused_brief_is_not_rewritten_on_unchanged_input(store: KernelStore) -> None:
     prompts: list[str] = []
 
@@ -270,3 +328,188 @@ def test_historical_prebrief_bundle_respects_as_of_and_caps_future_history(
     assert b["valuation"]["price"]["value"] == 100.0
     assert all(h["period_end"] <= "2026-09-30" for h in b["history"])
     assert [c["period_end"] for c in b["call_tone"]] == ["2026-09-30"]
+
+
+def test_consensus_rows_carry_the_provider_s_publisher() -> None:
+    rows = market.consensus_rows(
+        "ACME",
+        {"eps": [{"period": "0y", "avg": 5.0, "currency": "USD"}]},
+        {"0y": "2026-12-31"},
+        "2026-11-01",
+        "2026-11-01T00:00:00+00:00",
+        publisher="street_feed",
+    )
+    assert [r["publisher"] for r in rows] == ["street_feed"]
+
+
+def test_a_semi_annual_reporter_s_next_period_is_the_next_half(store: KernelStore) -> None:
+    store.begin()
+    issuer_id = store.ensure_issuer("1548.HK")
+    store.insert_one(
+        "documents",
+        {"issuer_id": issuer_id, "kind": "sec_earnings_filing", "period_end": "2026-06-30"},
+    )
+    store.commit()
+    assert prebrief.quarters(store, "1548.HK") == ("2026-06-30", "2026-12-31", "2025-12-31")
+    assert prebrief.quarters(store, "ACME") == ("2026-09-30", "2026-12-31", "2025-12-31")
+
+
+def test_non_sec_ir_release_and_yahoo_estimated_schedule(store: KernelStore) -> None:
+    """M-61: non-SEC issuers schedule pre-briefs from ir_press_release and fall back cleanly
+    to a labelled Yahoo estimated earnings date when no year-ago filing exists."""
+    store.begin()
+    lvmh = store.ensure_issuer("LVMUY")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": lvmh,
+                "kind": "ir_press_release",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-01-28T17:00:00+00:00",
+            },
+            {
+                "issuer_id": lvmh,
+                "kind": "ir_press_release",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-10-15T17:00:00+00:00",
+            },
+        ],
+    )
+    ntd = store.ensure_issuer("NTDOY")
+    store.insert_one(
+        "documents",
+        {
+            "issuer_id": ntd,
+            "kind": "ir_press_release",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-11-05T07:00:00+00:00",
+        },
+    )
+    store.add_series(
+        [
+            {
+                "series_key": "multiples:NTDOY",
+                "ticker": "NTDOY",
+                "kind": "valuation",
+                "observed_on": "2026-12-01",
+                "value": 20.0,
+                "unit": "ratio",
+                "currency": "USD",
+                "publisher": "yahoo",
+                "detail_json": json.dumps({"earnings_date": "2027-02-04"}),
+                "captured_at": "2026-12-01T00:00:00+00:00",
+                "supersedes_id": None,
+            }
+        ]
+    )
+    store.commit()
+    plan_lvmh = prebrief.schedule(store, "LVMUY")
+    assert plan_lvmh is not None
+    assert (plan_lvmh.period_end, plan_lvmh.expected_print) == ("2026-12-31", "2027-01-27")
+    assert prebrief.printed(store, plan_lvmh) is False
+
+    plan_ntd = prebrief.schedule(store, "NTDOY")
+    assert plan_ntd is not None
+    assert (plan_ntd.expected_print, plan_ntd.year_ago_accepted) == (
+        "2027-02-04",
+        "yahoo_estimated",
+    )
+
+
+def test_backfilled_fetch_date_rejected_and_annual_report_fallback_works(
+    store: KernelStore,
+) -> None:
+    """Late backfilled fetched_at (>150d past period_end) is ignored; SEC annual report
+    filing date schedules issuers lacking a separate year-ago earnings filing (BN/FNV)."""
+    store.begin()
+    hk = store.ensure_issuer("1548.HK")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": hk,
+                "kind": "ir_press_release",
+                "period_end": "2025-12-31",
+                "filed_at": None,
+                "fetched_at": "2026-12-03T04:32:31+00:00",  # 337d late backfill
+            },
+            {
+                "issuer_id": hk,
+                "kind": "ir_press_release",
+                "period_end": "2026-06-30",
+                "filed_at": None,
+                "fetched_at": "2026-12-03T04:32:52+00:00",
+            },
+        ],
+    )
+    bn = store.ensure_issuer("BN")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "issuer_id": bn,
+                "kind": "sec_annual_report",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-03-17T23:34:10+00:00",
+            },
+            {
+                "issuer_id": bn,
+                "kind": "sec_earnings_filing",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-11-16T22:15:17+00:00",
+            },
+        ],
+    )
+    store.commit()
+    assert prebrief.schedule(store, "1548.HK") is None
+    plan_bn = prebrief.schedule(store, "BN")
+    assert plan_bn is not None
+    assert (plan_bn.period_end, plan_bn.expected_print) == ("2026-12-31", "2027-03-16")
+
+
+def test_prebrief_omits_earlier_quarter_red_team_and_keeps_current_cycle(
+    store: KernelStore,
+) -> None:
+    """M-75: pre-brief bundles include current-cycle red-team questions and non-red-team owner
+    questions, omit earlier-quarter unanswered red-team items, and record earlier_red_team_count."""
+    store.begin()
+    store.insert_rows(
+        "journal",
+        [
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Stale Q2 red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-08"}),
+                "created_at": "2026-08-15T00:00:00+00:00",
+            },
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Current-cycle red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-11"}),
+                "created_at": "2026-11-10T00:00:00+00:00",
+            },
+            {
+                "issuer_id": 1,
+                "kind": "question",
+                "status": "open",
+                "body": "Owner personal question",
+                "detail_json": "{}",
+                "created_at": "2026-07-01T00:00:00+00:00",
+            },
+        ],
+    )
+    store.commit()
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    b = prebrief.bundle(store, plan, dt.date(2027, 1, 25))
+    bodies = {item["body"] for item in b["owner_open_items"]}
+    assert "Stale Q2 red-team challenge" not in bodies
+    assert {"Current-cycle red-team challenge", "Owner personal question"} <= bodies
+    assert b["earlier_red_team_count"] == 1
+    # Stale red-team item stays open in journal
+    assert len(store.journal(issuer_id=1, status="open")) == 3

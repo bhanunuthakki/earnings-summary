@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import acquire, extract, lenses, llm, modeleval
+from kernel import acquire, extract, lenses, llm, loop, modeleval
 from kernel.store import KernelStore
 
 TODAY = dt.date(2026, 11, 29)
@@ -142,6 +142,11 @@ def test_exec_pay_through_the_gate_with_one_revision(store: KernelStore) -> None
         store, "exec_pay", "ACME", lambda p, t: " ", today=TODAY, model="m", force=True
     )
     assert (empty.status, empty.reason) == ("refused", "empty reply")
+    body = f"A second reading: the bonus pays on revenue of $120 million {cite}."
+    forced = lenses.write(
+        store, "exec_pay", "ACME", lambda p, t: body, today=TODAY, model="m", force=True
+    )
+    assert forced.status == "saved" and forced.artifact_id != got.artifact_id
 
 
 def test_exec_pay_needs_a_stored_proxy(store: KernelStore) -> None:
@@ -215,6 +220,37 @@ def test_eval_gate_loss_needs_no_judge_and_ties_switch_down(store: KernelStore) 
         judge="j",
     )
     assert errored[0]["recommendation"] == modeleval.HOLD
+
+
+@pytest.mark.parametrize(
+    ("purpose", "refusals", "calls", "refused"),
+    [
+        ("readout", 0, 1, False),
+        ("readout", 1, 2, False),
+        ("readout", 2, 3, False),
+        ("readout", 99, loop.REVISIONS + 1, True),
+        ("exec_pay", 0, 1, False),
+        ("exec_pay", 1, 2, False),
+        ("exec_pay", 2, 2, True),  # the third draft would pass, but only a readout gets one
+        ("exec_pay", 99, 2, True),
+    ],
+)
+def test_eval_writer_gets_the_revisions_production_gives(
+    store: KernelStore, purpose: str, refusals: int, calls: int, refused: bool
+) -> None:
+    store.ensure_issuer("ACME")
+    store.commit()
+    good, bad = "The pay design rewards the thesis.", "Revenue was $150 million."
+    prompts: list[str] = []
+
+    def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
+        prompts.append(prompt)
+        return llm.Completion(text=bad if len(prompts) <= refusals else good, model=model)
+
+    out = modeleval.write(store, _case(1) | {"purpose": purpose}, "small", complete)
+    assert (out.calls, len(prompts), out.refused) == (calls, calls, refused)
+    assert out.body == (bad if refused else good)
+    assert all(bad in prompt for prompt in prompts[1:])  # each revision sees the refused body
 
 
 def test_a_metered_candidate_records_tokens_cost_and_the_cap(store: KernelStore) -> None:
@@ -348,3 +384,39 @@ def test_owner_thesis_derives_live_roster_status_and_drops_stale_json_verdict(
     held_bundle = lenses.evidence(store, "red_team", "ACME", TODAY)
     assert held_bundle["owner_thesis"]["roster_status"] == "portfolio"
     assert "verdict" not in held_bundle["owner_thesis"]
+
+
+def test_earlier_quarter_red_team_items_stay_open_and_carry_age_tag(store: KernelStore) -> None:
+    """M-75: open red-team questions never auto-close; earlier-quarter ones get tagged
+    'from an earlier quarter' while current-cycle ones carry no stale tag."""
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.insert_rows(
+        "journal",
+        [
+            {
+                "issuer_id": iid,
+                "kind": "question",
+                "status": "open",
+                "body": "Old Q2 red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-08"}),
+                "created_at": "2026-08-15T00:00:00+00:00",
+            },
+            {
+                "issuer_id": iid,
+                "kind": "question",
+                "status": "open",
+                "body": "Fresh Q3 red-team challenge",
+                "detail_json": json.dumps({"source": "red_team", "month": "2026-11"}),
+                "created_at": "2026-11-15T00:00:00+00:00",
+            },
+        ],
+    )
+    store.commit()
+    open_rows = store.journal(issuer_id=iid, status="open")
+    tagged = lenses.annotate_quarter_age(open_rows, "2026-09-30")
+    by_body = {r["body"]: r["quarter_age"] for r in tagged}
+    assert by_body["Old Q2 red-team challenge"] == "from an earlier quarter"
+    assert by_body["Fresh Q3 red-team challenge"] is None
+    # Never auto-closed
+    assert len(store.journal(issuer_id=iid, status="open")) == 2

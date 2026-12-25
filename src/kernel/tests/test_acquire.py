@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -12,6 +14,13 @@ import requests
 
 from kernel import acquire, artifacts, calc, extract, facts
 from kernel.store import KernelStore
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    kernel = KernelStore.create(tmp_path / "k.db")
+    yield kernel
+    kernel.close()
 
 
 def _entry(
@@ -398,3 +407,151 @@ def test_restore_bytes_refuses_non_http_and_private_addresses(tmp_path: Path) ->
     with pytest.raises(ValueError, match="not_http"):
         acquire._fetch_public("file:///etc/passwd")  # pyright: ignore[reportPrivateUsage]
     store.close()
+
+
+def test_companyfacts_is_fetched_only_after_a_new_xbrl_filing_or_a_day(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hour = dt.timedelta(hours=1)
+    clock = dt.datetime.now(dt.UTC)
+    accepted, asked = [clock - 60 * hour], list[str]()
+
+    def fake_get(url: str) -> bytes:
+        asked.append(url.split("/")[-2])
+        if "companyfacts" in url:
+            return json.dumps(_payload()).encode()
+        if broken:
+            raise requests.ConnectionError("reset")
+        stamps = [f"{t:%Y-%m-%dT%H:%M:%S}.000Z" for t in accepted]
+        recent = {"isXBRL": [1 for _ in stamps], "acceptanceDateTime": stamps}
+        return json.dumps({"filings": {"recent": recent}}).encode()
+
+    def sync(checked: dt.datetime | None = None) -> str:
+        if checked is not None:
+            stamp = checked.isoformat(timespec="seconds")
+            store.conn.execute("UPDATE coverage SET checked_at = ?", (stamp,))
+        asked.clear()
+        got = acquire.sec_sync(
+            store, ticker="ACME", period_end="2026-09-30", cik="1", if_filed=True
+        )
+        if got.document_id is not None:
+            extract.document(store, got.document_id)
+        return got.status
+
+    broken = False
+    monkeypatch.setattr(acquire, "_get", fake_get)
+    assert sync() == "acquired"
+    assert sync() == "unchanged" and asked == ["submissions"]
+    assert sync(clock - 21 * hour) == "reused" and "companyfacts" in asked  # once a day anyway
+    assert sync() == "unchanged"  # that daily read counts as the last check
+    accepted.append(clock - 5 * hour)  # filed before the last check, but SEC may add facts late
+    assert sync() == "reused"
+    accepted.pop()
+    broken = True
+    assert sync() == "reused"  # the index cannot tell, so the facts are read
+    acquire.sec_sync(store, ticker="ACME", period_end="2026-09-30", cik="1")
+    assert asked[-1] == "companyfacts"  # an explicit request always fetches
+
+
+def test_one_issuers_steps_share_the_sec_index_and_a_failed_fetch_is_not_kept(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    answers: list[bytes | None] = [None, b"{}", b"{}", b"{}"]
+
+    def fake_get(url: str) -> bytes:
+        got = answers.pop(0)
+        if got is None:
+            raise requests.ConnectionError("reset")
+        return got
+
+    monkeypatch.setattr(acquire, "_get", fake_get)
+    with acquire.one_index():
+        with pytest.raises(requests.ConnectionError):
+            acquire.submissions_index("1")
+        assert acquire.submissions_index("1") is acquire.submissions_index("0000000001")
+        assert len(answers) == 2
+        acquire.submissions_index("2")  # another issuer has its own
+    acquire.submissions_index("1")  # outside the block nothing is shared
+    assert answers == []
+
+
+def _stock_pay(year: float, nine_months: float) -> dict[tuple[str, str], dict[str, Any]]:
+    """BIRK-shaped stock pay: an earlier year filed as a deduction, then ``year`` and the
+    ``nine_months`` inside it."""
+    entries = [
+        _entry("2023-10-01", "2024-09-30", -65_393, "20-F", "2024-12-18", fp="FY"),
+        _entry("2024-10-01", "2025-09-30", year, "20-F", "2025-12-18", fp="FY"),
+        _entry("2024-10-01", "2025-06-30", nine_months, "6-K", "2025-08-14"),
+    ]
+    tag = {"AdjustmentsForSharebasedPayments": {"units": {"EUR": entries}}}
+    rows = extract.companyfacts_rows(
+        {"facts": {"ifrs-full": tag}}, issuer_id=1, document_id=1, captured_at="t"
+    )
+    return {(r["period_end"], r["period_type"]): r for r in rows}
+
+
+def test_stock_pay_filed_as_a_deduction_is_a_positive_expense() -> None:
+    rows = _stock_pay(-40_000, -18_085)
+    year = rows["2024-09-30", "FY"]
+    assert (year["value"], year["status"]) == (65_393.0, "admitted")
+    assert year["raw_value_text"] == "-65393"  # the filed text stays
+    fourth = rows["2025-09-30", "Q4"]  # both spans filed as deductions: one basis
+    assert (fourth["value"], fourth["status"]) == (21_915.0, "admitted")
+    assert fourth["raw_value_text"] == "-40000 - -18085"
+
+
+@pytest.mark.parametrize(
+    ("year", "value", "reason"),
+    [
+        (-3_591, 0.0, "opposite_sign_spans"),  # BIRK: never a quarter of -7,182
+        (3_000, -591.0, "negative_quarter_from_ytd"),
+    ],
+)
+def test_stock_pay_that_does_not_subtract_is_a_candidate(
+    year: float, value: float, reason: str
+) -> None:
+    fourth = _stock_pay(year, 3_591)["2025-09-30", "Q4"]
+    assert (fourth["value"], fourth["status"], fourth["reason_code"]) == (
+        value,
+        "candidate",
+        reason,
+    )
+
+
+def _year_and_nine_months(year: float, nine_months: float) -> dict[str, Any]:
+    entries = [
+        _entry("2025-01-01", "2025-09-30", nine_months, "10-Q", "2025-10-30"),
+        _entry("2025-01-01", "2025-12-31", year, "10-K", "2026-02-01", fp="FY"),
+    ]
+    return {"units": {"USD": entries}}
+
+
+def test_a_net_accretion_gain_keeps_its_sign() -> None:
+    """Depreciation net of accretion can be negative, so its line is no ``magnitude``."""
+    tag = {"DepreciationAmortizationAndAccretionNet": _year_and_nine_months(-10, 30)}
+    rows = extract.companyfacts_rows(
+        {"facts": {"us-gaap": tag}}, issuer_id=1, document_id=1, captured_at="t"
+    )
+    got = {r["period_type"]: (r["value"], r["status"]) for r in rows}
+    assert (got["FY"], got["Q4"]) == ((-10.0, "admitted"), (-40.0, "admitted"))
+
+
+def test_a_refused_quarter_leaves_its_place_to_the_next_tag() -> None:
+    concepts = {
+        "Revenues": _year_and_nine_months(280, 300),
+        "SalesRevenueNet": _year_and_nine_months(410, 300),
+        "NetIncomeLoss": _year_and_nine_months(-10, 30),
+    }
+    rows = extract.companyfacts_rows(
+        {"facts": {"us-gaap": concepts}}, issuer_id=1, document_id=1, captured_at="t"
+    )
+    fourth = [
+        (r["metric_key"], r["value"], r["status"], r["reason_code"])
+        for r in rows
+        if r["period_type"] == "Q4"
+    ]
+    assert fourth == [
+        ("fin:revenue", -20.0, "candidate", "revenue_not_positive"),
+        ("fin:revenue", 110.0, "admitted", None),
+        ("fin:net_income", -40.0, "admitted", None),  # a line that can be negative
+    ]

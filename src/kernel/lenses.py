@@ -26,7 +26,7 @@ import re
 import statistics
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from kernel import (
     acquire,
@@ -148,7 +148,7 @@ def _proxy(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any] | 
     words = " ".join([PROXY_TERMS, *(r.kpi_name for r in rules)])
     hits = [
         p
-        for p in passages.search(store, words, ticker=ticker, limit=400, any_term=True)
+        for p in passages.search(store, words, ticker=ticker, limit=400, any_term=True, decks=False)
         if p.document_id == int(doc["id"])
     ]
     kept: list[passages.Passage] = []
@@ -384,6 +384,8 @@ def write(
     same = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period, input_sha256=key)
     if same is not None and not force:  # unchanged evidence: no new call
         return Lensed(kind, ticker, "reused", int(same["id"]), period, bundle.get("lens"))
+    if same is not None:  # a forced run keeps its own version of the same evidence
+        key = artifacts.input_hash([key, dt.datetime.now(dt.UTC).isoformat()])
     asked = prompt(kind, bundle)
     body = writer(asked, ticker).strip()
     if not body:
@@ -454,6 +456,42 @@ def acquire_proxy(store: KernelStore, ticker: str, today: dt.date) -> dict[str, 
 
 
 RESPONSES = ("refute", "accept", "defer")
+EARLIER_QUARTER_TAG = "from an earlier quarter"
+
+
+def is_earlier_quarter(item: Mapping[str, Any], latest_period_end: str | None) -> bool:
+    """Whether an open red-team question predates the latest reported quarter end (never auto-closed)."""
+    if not latest_period_end:
+        return False
+    raw_detail = item.get("detail_json")
+    detail: dict[str, Any] = (
+        json.loads(str(raw_detail))
+        if isinstance(raw_detail, str) and raw_detail.strip()
+        else dict(cast(Mapping[str, Any], raw_detail))
+        if isinstance(raw_detail, Mapping)
+        else {}
+    )
+    if detail.get("source") != "red_team":
+        return False
+    created = str(item.get("created_at") or "")[:10]
+    if not created and detail.get("month"):
+        created = f"{str(detail['month'])[:7]}-28"
+    return bool(created) and created <= latest_period_end[:10]
+
+
+def annotate_quarter_age(
+    items_list: list[Any] | tuple[Any, ...], latest_period_end: str | None
+) -> list[dict[str, Any]]:
+    """Return open red-team items with an explicit ``quarter_age`` tag for earlier-quarter items,
+    keeping every open item open until the owner responds."""
+    out: list[dict[str, Any]] = []
+    for row in items_list:
+        entry = dict(row)
+        entry["quarter_age"] = (
+            EARLIER_QUARTER_TAG if is_earlier_quarter(entry, latest_period_end) else None
+        )
+        out.append(entry)
+    return out
 
 
 def respond(

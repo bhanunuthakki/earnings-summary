@@ -278,6 +278,15 @@ def test_gate_parses_figures_and_skips_years_and_quarters() -> None:
     window = "Over 90 days that estimate rose 0.4% [s:1], and over the past 12 months it fell."
     assert [f.text for f in artifacts.figures(window)] == ["0.4%"]
     assert [f.text for f in artifacts.figures("DSO was 45 days [f:1].")] == ["45"]
+    slides = (
+        "The phase 3 trial read out; margin was 48% in Q3-26 against 52% in Q3'25 and Sep\u201124."
+    )
+    assert [f.text for f in artifacts.figures(slides)] == ["48%", "52%"]
+    for kept in ("Q3\u201315 points", "Q3\u201350 million", "phase 40%", "phase 250 stores", "Q3-26%",
+                 "phase 3%", "26 units", "Q3\u201350 Million", "Q3-50 BPS", "Q3\u201350 Percent"):  # fmt: skip
+        assert len(list(artifacts.figures(f"It moved {kept} [f:1]."))) == 1
+    for name in ("PP&E", "M&A", "B2B", "Xbox"):  # a capital after the period is not always a unit
+        assert list(artifacts.figures(f"Q3-26 {name} spend rose.")) == []
 
 
 def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: KernelStore) -> None:
@@ -350,6 +359,89 @@ def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: Ker
     named = "The 15-to-90-day NPL ratio was 4.9% [f:4]. The 30-day one was 4.9% [f:4]."
     assert [f.figure for f in artifacts.check(store, named)[0]] == ["30"]  # names, not figures
 
+    # Range management_claim facts carry `low` in value and `low`/`high` in JSON text_value.
+    store.ensure_metrics([{"key": "claim:fin:revenue", "family": "financial", "label": "guide"}])
+    store.insert_rows(
+        "facts",
+        [
+            _fact(
+                5,
+                value=61_000_000_000.0,
+                metric_key="claim:fin:revenue",
+                unit="USD",
+                kind="management_claim",
+                text_value=json.dumps(
+                    {
+                        "comparator": "range",
+                        "low": 61_000_000_000.0,
+                        "high": 64_000_000_000.0,
+                        "span": "quarter",
+                    }
+                ),
+            )
+        ],
+    )
+    ok_range = "The Q2 guide for Q3 revenue was between $61 billion and $64 billion [f:5]."
+    assert artifacts.check(store, ok_range)[0] == []
+    bad_range = "The Q2 guide for Q3 revenue was between $61 billion and $65 billion [f:5]."
+    assert [(f.figure, f.reason) for f in artifacts.check(store, bad_range)[0]] == [
+        ("$65 billion", "figure_not_in_cited_source")
+    ]
+
+
+def test_gate_reads_the_scale_its_source_declares(store: KernelStore) -> None:
+    """Each fault here kept a true readout from being shown; each false twin stays refused."""
+
+    def passage(text: str, cells: list[dict[str, object]] | None = None) -> str:
+        kind = "table" if cells else "document_text"
+        row = {"document_id": 4, "kind": kind, "locator_json": "{}", "text": text}
+        return f"[p:{store.insert_one('passages', row | {'cells_json': json.dumps(cells) if cells else None})}]"
+
+    flows = passage("Cash Flows (in millions, except per share data) Debt 48,102 EPS $ 2.53")
+    mixed = passage(
+        "Amount ($ millions) Free cash flow $ 822 Amount ($ billions) cRPO $ 13.65 "
+        "Amount ($ millions) Net income $ 277"
+    )
+    coded = passage("DAP was 3.64&#160;billion on average.")
+    label = "Loans (less allowance of $61,114)"
+    table = passage(
+        "Loans",
+        [
+            {"label": label, "section": "", "value": 1208597.0, "scale": 1000.0},
+            {"label": "Margin - Services(1)", "section": "", "value": 50.0, "scale": 1.0},
+        ],
+    )
+    row = {"kind": "dcf", "ticker": "ACME", "observed_on": "2026-12-19", "publisher": "kernel.dcf"}
+    part = {"series_key": "part", "value": -14310.7, "unit": "usd_m", "captured_at": "x"}
+    dcf = f"[s:{store.insert_one('series', row | part)}]"
+
+    def refused(body: str) -> list[str]:
+        return [f.figure for f in artifacts.check(store, body, require_case=False)[0]]
+
+    for true in (
+        f"Debt raised was $48,102 million {flows}.",
+        f"Debt raised was $48.1 billion {flows}.",
+        f"Free cash flow was $822 million and cRPO $13.65 billion {mixed}.",
+        f"Net income was $277 million {mixed}.",
+        f"DAP was 3.64 billion {coded}.",
+        f"The allowance was $61,114 thousand, or $61.1 million {table}.",
+        f"In the row Margin - Services(1), the margin was 50 {table}.",
+        f"The part is worth negative $14,311 million, or $14.3 billion {dcf}.",
+    ):
+        assert refused(true) == [], true
+    for false, figure in (
+        (f"Debt raised was $48,102 billion {flows}.", "$48,102 billion"),
+        (f"Debt raised was $48,902 million {flows}.", "$48,902 million"),
+        (f"EPS was $2.53 million {flows}.", "$2.53 million"),
+        (f"Free cash flow was $822 billion {mixed}.", "$822 billion"),
+        (f"cRPO was $13.65 million {mixed}.", "$13.65 million"),
+        (f"DAP was 3.64 million {coded}.", "3.64 million"),
+        (f"The allowance was $61,114 million {table}.", "$61,114 million"),
+        (f"In the row Margin - Services(1), the margin rose 1 {table}.", "1"),
+        (f"The part is worth $14,311 billion {dcf}.", "$14,311 billion"),
+    ):
+        assert refused(false) == [figure], false
+
 
 def test_gate_checks_thesis_thresholds(store: KernelStore, tmp_path: Path) -> None:
     (tmp_path / "ACME.json").write_text(
@@ -418,6 +510,9 @@ def test_cli_save_uses_the_thesis_and_reuses_unchanged_inputs(
     assert main(args) == 0
     rows = store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0]
     assert rows == 1
+    body.write_text("The margin of 20.1% [f:1] is below the 35% floor [t:m35].\n")
+    assert main(args) == 0  # an edited text on the same cites is a new version
+    assert store.conn.execute("SELECT COUNT(*) FROM artifacts").fetchone()[0] == 2
 
 
 def test_facts_are_append_only(store: KernelStore, tmp_path: Path) -> None:

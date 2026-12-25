@@ -13,11 +13,7 @@ import sys
 from pathlib import Path
 
 KERNEL = Path(__file__).resolve().parents[1]
-PACKAGE = {  # import name -> distribution
-    "googleapiclient": "google-api-python-client",
-    "google": "google-auth",
-    "google_auth_oauthlib": "google-auth-oauthlib",
-}
+PACKAGE: dict[str, str] = {}  # import name -> distribution when they differ
 TEST_ONLY = {"pytest", "formulas"}  # formulas: `pytest -m recalc`, via importorskip
 
 
@@ -32,7 +28,7 @@ def imported(*, tests: bool) -> set[str]:
                 found |= {alias.name.split(".")[0] for alias in node.names}
             elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
                 found.add(node.module.split(".")[0])
-            elif (  # importlib.import_module("google.oauth2.credentials") and the like
+            elif (  # importlib.import_module("pkg.sub") and the like
                 isinstance(node, ast.Call)
                 and getattr(node.func, "attr", None) in {"import_module", "importorskip"}
                 and node.args

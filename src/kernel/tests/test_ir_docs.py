@@ -1,18 +1,32 @@
-"""Unit tests for Google Finance Beta (files.quartr.com) kernel IR discovery and sync."""
+"""Slide decks from the issuer's own site, and from links the owner's browser read."""
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import socket
+import ssl
 import urllib.request
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, cast
 
 import pytest
 
 from kernel import __main__ as kernel_cli
 from kernel import acquire, ir_docs, transcripts
 from kernel.store import KernelStore
+
+
+@pytest.fixture(autouse=True)
+def _no_company_site(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Offline: the issuer's own feed lists nothing unless a test says so."""
+
+    def nothing(*_args: object) -> list[str]:
+        return []
+
+    monkeypatch.setattr(transcripts, "feed_links", nothing)
+    monkeypatch.setattr(transcripts, "page_links", nothing)
 
 
 def _minimal_pdf(text: str) -> bytes:
@@ -63,26 +77,6 @@ def _mock_public_dns(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(socket, "getaddrinfo", _fake_getaddrinfo)
 
 
-def test_earnings_url_resolves_verified_exchanges_and_never_guesses() -> None:
-    assert (
-        ir_docs.earnings_url("AMZN")
-        == "https://www.google.com/finance/beta/quote/AMZN:NASDAQ?tab=earnings"
-    )
-    assert (
-        ir_docs.earnings_url("UBER")
-        == "https://www.google.com/finance/beta/quote/UBER:NYSE?tab=earnings"
-    )
-    assert (
-        ir_docs.earnings_url("BRK-B", exchange="nyse")
-        == "https://www.google.com/finance/beta/quote/BRK.B:NYSE?tab=earnings"
-    )
-    assert ir_docs.earnings_url("NTDOY") is None
-    assert ir_docs.earnings_url("LVMUY") is None
-    assert ir_docs.earnings_url("1548.HK") is None
-    assert ir_docs.earnings_url("ACME") is None
-    assert ir_docs.earnings_url("NTDOY", exchange="OTCMKTS") is None
-
-
 @pytest.mark.parametrize(
     ("year", "quarter", "fye_month", "expected"),
     [
@@ -101,283 +95,6 @@ def test_quarter_period_end_inverts_fiscal_quarter(
     period_end = ir_docs.quarter_period_end(year, quarter, fye_month)
     assert period_end == expected
     assert transcripts.fiscal_quarter(period_end, fye_month) == (year, quarter)
-
-
-def test_discover_filters_quartr_pdfs_and_classifies_slides_and_releases(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _mock_public_dns(monkeypatch)
-    gf_url = "https://www.google.com/finance/beta/quote/META:NASDAQ?tab=earnings"
-    rows = [
-        ir_docs.QuarterRow(
-            quarter_label="Q3 2026",
-            links=(
-                ir_docs.QuarterLink(
-                    label="account_balanceQuarterly Report (10-Q)",
-                    href="https://files.quartr.com/reports/10q-2026-10-22.pdf?ref=R29vZ2xl",
-                ),
-                ir_docs.QuarterLink(
-                    label="monitoringEarnings Release (8-K)",
-                    href="https://files.quartr.com/reports/pr-2026-10-21.pdf?ref=R29vZ2xl",
-                ),
-                ir_docs.QuarterLink(
-                    label="slide_libraryPresentation Slides",
-                    href="https://files.quartr.com/conference-calls/slides-2026-10-21.pdf?ref=R29vZ2xl",
-                ),
-                ir_docs.QuarterLink(
-                    label="slide_libraryPresentation Slides",
-                    href="https://files.quartr.com/conference-calls/slides-2026-10-21.pdf?ref=R29vZ2xl",
-                ),
-                ir_docs.QuarterLink(
-                    label="External blog",
-                    href="https://example.com/not-quartr.pdf",
-                ),
-                ir_docs.QuarterLink(
-                    label="Loopback blocked",
-                    href="http://127.0.0.1/files.quartr.com/bad.pdf",
-                ),
-                ir_docs.QuarterLink(
-                    label="Non-PDF Quartr link",
-                    href="https://files.quartr.com/conference-calls/audio.mp3",
-                ),
-            ),
-        ),
-        ir_docs.QuarterRow(
-            quarter_label="Q2 2026",
-            links=(
-                ir_docs.QuarterLink(
-                    label="slide_libraryPresentation Slides",
-                    href="https://files.quartr.com/conference-calls/slides-2026-07-29.pdf?ref=R29vZ2xl",
-                ),
-            ),
-        ),
-    ]
-
-    found = ir_docs.discover(earnings_url=gf_url, fetch_rows=lambda _u, _t: rows)
-    assert found.ok is True
-    assert len(found.candidates) == 3
-    by_url = {c.url: c for c in found.candidates}
-    pr = by_url["https://files.quartr.com/reports/pr-2026-10-21.pdf?ref=R29vZ2xl"]
-    assert (pr.kind, pr.year, pr.quarter, pr.label) == (
-        "ir_press_release",
-        2026,
-        3,
-        "Q3 2026 Earnings Release (8-K)",
-    )
-    slides = by_url["https://files.quartr.com/conference-calls/slides-2026-10-21.pdf?ref=R29vZ2xl"]
-    assert (slides.kind, slides.year, slides.quarter) == ("ir_presentation", 2026, 3)
-    assert "https://files.quartr.com/reports/10q-2026-10-22.pdf?ref=R29vZ2xl" not in by_url
-    assert "https://example.com/not-quartr.pdf" not in by_url
-
-    with_filings = ir_docs.discover(
-        earnings_url=gf_url, include_filings=True, fetch_rows=lambda _u, _t: rows
-    )
-    assert len(with_filings.candidates) == 4
-
-
-def test_discover_failure_returns_unhealthy_discovery() -> None:
-    def _boom(_u: str, _t: int) -> list[ir_docs.QuarterRow]:
-        raise RuntimeError("browser timeout")
-
-    found = ir_docs.discover(
-        earnings_url="https://www.google.com/finance/beta/quote/META:NASDAQ?tab=earnings",
-        fetch_rows=_boom,
-    )
-    assert found.ok is False
-    assert found.candidates == ()
-    assert found.failure_reason == "google_finance_error:RuntimeError"
-
-
-def test_pinned_playwright_routing_allows_only_prefixed_public_post_and_blocks_ws(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _mock_public_dns(monkeypatch)
-
-    class _FakeResp:
-        status = 200
-        headers: ClassVar[dict[str, str]] = {"Content-Type": "application/json"}
-
-        def __enter__(self) -> _FakeResp:
-            return self
-
-        def __exit__(self, *_args: object) -> None:
-            return None
-
-        def read(self, _limit: int) -> bytes:
-            return b"[]"
-
-    class _FakeOpener:
-        def __init__(self) -> None:
-            self.requests: list[urllib.request.Request] = []
-
-        def open(self, req: urllib.request.Request, **_kw: object) -> _FakeResp:
-            self.requests.append(req)
-            return _FakeResp()
-
-    class _FakeReq:
-        def __init__(self, url: str, method: str, body: bytes | None = None) -> None:
-            self.url = url
-            self.method = method
-            self.headers = {
-                "Accept": "*/*",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "Cookie": "secret=1",
-                "Authorization": "Bearer secret",
-            }
-            self.post_data_buffer = body
-
-    class _FakeRoute:
-        def __init__(self, request: _FakeReq) -> None:
-            self.request = request
-            self.aborted = False
-            self.fulfilled: dict[str, Any] | None = None
-
-        def abort(self, _reason: str) -> None:
-            self.aborted = True
-
-        def fulfill(self, **kwargs: Any) -> None:
-            self.fulfilled = kwargs
-
-    class _FakeWs:
-        def __init__(self) -> None:
-            self.closed: tuple[int, str] | None = None
-
-        def close(self, *, code: int, reason: str) -> None:
-            self.closed = (code, reason)
-
-    class _FakeContext:
-        def __init__(self) -> None:
-            self.handler: Any = None
-            self.ws_handler: Any = None
-
-        def route(self, _pattern: str, handler: Any) -> None:
-            self.handler = handler
-
-        def route_web_socket(self, _pattern: str, handler: Any) -> None:
-            self.ws_handler = handler
-
-    opener = _FakeOpener()
-    monkeypatch.setattr(ir_docs, "build_public_opener", lambda: opener)
-    ctx = _FakeContext()
-    ir_docs.install_public_only_routing(
-        ctx,
-        timeout_s=5.0,
-        allow_post_prefixes=(ir_docs.GOOGLE_FINANCE_POST_PREFIX,),
-    )
-
-    allowed_post = _FakeRoute(
-        _FakeReq(
-            "https://www.google.com/finance/beta/_/FinHubUi/data/batchexecute",
-            "POST",
-            b"f.req=[]",
-        )
-    )
-    blocked_post = _FakeRoute(_FakeReq("https://example.com/api", "POST", b"{}"))
-    blocked_private = _FakeRoute(_FakeReq("http://private.internal/secret", "GET"))
-    blocked_loopback = _FakeRoute(_FakeReq("http://127.0.0.1:7421/", "GET"))
-
-    for route in (allowed_post, blocked_post, blocked_private, blocked_loopback):
-        ctx.handler(route)
-
-    assert allowed_post.aborted is False and allowed_post.fulfilled is not None
-    assert blocked_post.aborted is True
-    assert blocked_private.aborted is True
-    assert blocked_loopback.aborted is True
-    assert len(opener.requests) == 1
-    assert opener.requests[0].data == b"f.req=[]"
-    assert "Cookie" not in opener.requests[0].headers
-    assert "Authorization" not in opener.requests[0].headers
-
-    ws = _FakeWs()
-    ctx.ws_handler(ws)
-    assert ws.closed == (1008, "blocked")
-
-
-def test_sync_stores_presentations_fills_missing_releases_and_is_idempotent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _mock_public_dns(monkeypatch)
-    store = KernelStore.create(tmp_path / "k.db")
-    try:
-        store.begin()
-        acquire.store_bytes(
-            store,
-            ticker="META",
-            source="sec_edgar",
-            kind=acquire.EARNINGS_KIND,
-            url="https://www.sec.gov/meta-q3-2026-ex99.htm",
-            content=b"<html><p>Meta Q3 2026 results.</p></html>",
-            period_end="2026-09-30",
-        )
-        store.commit()
-
-        q3_slides = "https://files.quartr.com/conference-calls/meta-q3-2026-slides.pdf"
-        q3_pr = "https://files.quartr.com/reports/meta-q3-2026-release.pdf"
-        q2_pr = "https://files.quartr.com/reports/meta-q2-2026-release.pdf"
-        old_slides = "https://files.quartr.com/conference-calls/meta-q4-2024-slides.pdf"
-        rows = [
-            ir_docs.QuarterRow(
-                quarter_label="Q3 2026",
-                links=(
-                    ir_docs.QuarterLink("slide_libraryPresentation Slides", q3_slides),
-                    ir_docs.QuarterLink("monitoringEarnings Release (8-K)", q3_pr),
-                ),
-            ),
-            ir_docs.QuarterRow(
-                quarter_label="Q2 2026",
-                links=(ir_docs.QuarterLink("monitoringEarnings Release (8-K)", q2_pr),),
-            ),
-            ir_docs.QuarterRow(
-                quarter_label="Q4 2024",
-                links=(ir_docs.QuarterLink("slide_libraryPresentation Slides", old_slides),),
-            ),
-        ]
-        blobs = {
-            q3_slides: _minimal_pdf("Meta Q3 2026 Investor Presentation Revenue grew 18 percent."),
-            q2_pr: _minimal_pdf("Meta Reports Second Quarter 2026 Results."),
-        }
-        fetched_urls: list[str] = []
-
-        def _fake_bytes(url: str, _timeout: float) -> bytes:
-            fetched_urls.append(url)
-            return blobs[url]
-
-        first = ir_docs.sync(
-            store,
-            "META",
-            since="2026-01-01",
-            fetch_rows=lambda _u, _t: rows,
-            fetch_bytes=_fake_bytes,
-        )
-        assert [(r.period_end, r.kind, r.status) for r in first] == [
-            ("2026-09-30", "ir_presentation", "acquired"),
-            ("2026-09-30", "ir_press_release", "have"),
-            ("2026-06-30", "ir_press_release", "acquired"),
-        ]
-        assert fetched_urls == [q3_slides, q2_pr]
-
-        slide_doc = store.document_by_url(q3_slides)
-        assert slide_doc is not None
-        assert slide_doc["source"] == ir_docs.SOURCE
-        assert slide_doc["source_path"] == ir_docs.earnings_url("META")
-        assert store.document_has_content(int(slide_doc["id"])) is True
-
-        # Second run fetches nothing and reuses stored URLs.
-        second = ir_docs.sync(
-            store,
-            "META",
-            since="2026-01-01",
-            fetch_rows=lambda _u, _t: rows,
-            fetch_bytes=_fake_bytes,
-        )
-        assert [(r.period_end, r.kind, r.status) for r in second] == [
-            ("2026-09-30", "ir_presentation", "reused"),
-            ("2026-09-30", "ir_press_release", "have"),
-            ("2026-06-30", "ir_press_release", "reused"),
-        ]
-        assert len(fetched_urls) == 2
-    finally:
-        store.close()
 
 
 def test_feeds_cli_dispatches_ir_docs(
@@ -425,116 +142,293 @@ def test_security_guards_reject_multicast_nat64_and_malformed_urls(
         with pytest.raises(ir_docs.UnsafeURLError):
             ir_docs.ensure_safe_public_url(bad)
 
-    rows = [
-        ir_docs.QuarterRow(
-            quarter_label="Q3 2026",
-            links=(
-                ir_docs.QuarterLink(
-                    "slide_libraryPresentation Slides", "https://files.quartr.com:abc/slides.pdf"
-                ),
-                ir_docs.QuarterLink(
-                    "slide_libraryPresentation Slides",
-                    "https://files.quartr.com/conference-calls/ok.pdf",
-                ),
-            ),
-        )
-    ]
-    found = ir_docs.discover(
-        earnings_url="https://www.google.com/finance/beta/quote/META:NASDAQ?tab=earnings",
-        fetch_rows=lambda _u, _t: rows,
+
+def test_downloads_check_certificates_against_the_pinned_roots_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Windows store without a site's root refused one issuer's file server."""
+    monkeypatch.setattr(
+        ssl, "create_default_context", lambda: ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     )
-    assert found.ok is True
-    assert [c.url for c in found.candidates] == ["https://files.quartr.com/conference-calls/ok.pdf"]
+    opener: Any = ir_docs.build_public_opener()
+    (used,) = [
+        cast(ssl.SSLContext, vars(h)["_context"])
+        for h in opener.handlers
+        if isinstance(h, urllib.request.HTTPSHandler)
+    ]
+    assert used.verify_mode == ssl.CERT_REQUIRED and used.check_hostname
+    assert len(used.get_ca_certs()) > 100
 
 
-def test_sync_rejects_non_pdf_commits_directly_and_skips_when_covered(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_call_script_is_not_taken_for_the_deck_and_a_supplement_comes_second() -> None:
+    slides, supplement = ir_docs._DECK_TITLES  # pyright: ignore[reportPrivateUsage]
+    for title, first, second in (
+        ("Q3 Earnings Presentation", True, False),
+        ("Third Quarter Slides", True, False),
+        ("Earnings Presentation Transcript", False, False),
+        ("Presentation Prepared Remarks", False, False),
+        ("Supplemental Information", False, True),
+        ("Financial Supplement", False, True),
+    ):
+        assert (bool(slides.search(title)), bool(supplement.search(title))) == (first, second)
+
+
+class Kept:
+    """A store with one earnings release for the quarter to 2026-09-30, and a counted download."""
+
+    def __init__(self, path: Path) -> None:
+        self.store = KernelStore.create(path / "k.db")
+        self.fetched: list[str] = []
+        self.answers: dict[str, bytes] = {}
+
+    def file(
+        self, ticker: str, kind: str = acquire.EARNINGS_KIND, days: int = 5, end: str = "2026-09-30"
+    ) -> int:
+        filed = (dt.datetime.now(dt.UTC) - dt.timedelta(days=days)).isoformat()
+        self.store.begin()
+        got = acquire.store_bytes(self.store, ticker=ticker, source="sec_edgar", kind=kind,
+                                  url=f"https://www.sec.gov/{ticker}-{kind}-{end}.htm", filed_at=filed,
+                                  content=f"{ticker} {kind} {end}".encode(), period_end=end)  # fmt: skip
+        self.store.commit()
+        assert got.document_id is not None
+        return got.document_id
+
+    def fetch(self, url: str, _timeout: float) -> bytes:
+        self.fetched.append(url)
+        return self.answers.get(url) or _minimal_pdf(url)
+
+    def sync(self, ticker: str) -> list[tuple[str, str, str | None]]:
+        got = ir_docs.sync(self.store, ticker, since=SINCE, fetch_bytes=self.fetch)
+        return [(item.period_end, item.status, item.reason) for item in got]
+
+    def add(self, *links: dict[str, Any]) -> list[tuple[str, str | None]]:
+        got = ir_docs.add(self.store, links, since=SINCE, fetch_bytes=self.fetch)
+        return [(item.status, item.reason) for item in got]
+
+    def missing(self, *tickers: str) -> list[str]:
+        return [str(m["ticker"]) for m in ir_docs.missing(self.store, tickers, since=SINCE)]
+
+
+END, SINCE = "2026-09-30", "2026-01-01"
+QUARTR = "https://files.quartr.com/conference-calls/ab12-2026-11-12-21-16-51.pdf"
+SLIDES = {"ticker": "ACME", "quarter": "Q3 2026", "label": "slide_library Presentation Slides"}
+
+
+@pytest.fixture
+def kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Kept]:
     _mock_public_dns(monkeypatch)
-    db = tmp_path / "k.db"
-    store = KernelStore.create(db)
-    try:
-        store.begin()
-        acquire.store_bytes(
-            store,
-            ticker="META",
-            source="sec_edgar",
-            kind=acquire.EARNINGS_KIND,
-            url="https://www.sec.gov/meta-q3-2026-ex99.htm",
-            content=b"<html><p>Meta Q3 2026 results.</p></html>",
-            period_end="2026-09-30",
-        )
-        store.commit()
-
-        bad_url = "https://files.quartr.com/conference-calls/bad.pdf"
-        ok_url = "https://files.quartr.com/conference-calls/ok.pdf"
-        rows = [
-            ir_docs.QuarterRow(
-                quarter_label="Q2 2026",
-                links=(ir_docs.QuarterLink("Presentation Slides", bad_url),),
-            ),
-            ir_docs.QuarterRow(
-                quarter_label="Q3 2026",
-                links=(ir_docs.QuarterLink("Presentation Slides", ok_url),),
-            ),
-        ]
-        blobs = {
-            bad_url: b"<html>Access Denied</html>",
-            ok_url: _minimal_pdf("Meta Q3 2026 Slides."),
-        }
-        got = ir_docs.sync(
-            store,
-            "META",
-            since="2026-01-01",
-            fetch_rows=lambda _u, _t: rows,
-            fetch_bytes=lambda u, _t: blobs[u],
-        )
-        assert [(r.period_end, r.status, r.reason) for r in got] == [
-            ("2026-06-30", "failed", "not_a_pdf"),
-            ("2026-09-30", "acquired", None),
-        ]
-        assert store.document_by_url(bad_url) is None
-
-        # Covered release quarters skip launching Chromium when optional_browser=True.
-        def _must_not_fetch(_u: str, _t: int) -> list[ir_docs.QuarterRow]:
-            raise AssertionError("browser should not launch when all release quarters have slides")
-
-        assert (
-            ir_docs.sync(
-                store,
-                "META",
-                since="2026-01-01",
-                optional_browser=True,
-                fetch_rows=_must_not_fetch,
-            )
-            == []
-        )
-    finally:
-        store.close()
-
-    # Reopen to verify direct caller commits persisted without an explicit outer commit.
-    reopened = KernelStore.open(db)
-    try:
-        doc = reopened.document_by_url(ok_url)
-        assert doc is not None and reopened.document_has_content(int(doc["id"])) is True
-    finally:
-        reopened.close()
+    held = Kept(tmp_path)
+    yield held
+    held.store.close()
 
 
-def test_sync_optional_browser_skips_missing_playwright_without_failed_coverage(
-    tmp_path: Path,
+def test_the_issuers_own_site_supplies_the_deck(
+    kept: Kept, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    store = KernelStore.create(tmp_path / "k.db")
-    try:
+    deck, page = "https://cdn.acme.example/Q3-26.pdf", "https://ir.acme.example/results.html"
+    listed: list[Exception | list[str]] = [["https://cdn.acme.example/book.xlsx", deck]]
+    asked: list[tuple[object, ...]] = []
 
-        def _missing(_u: str, _t: int) -> list[ir_docs.QuarterRow]:
-            raise RuntimeError("playwright_unavailable")
+    def links(*args: object) -> list[str]:
+        asked.append(args)
+        if isinstance(listed[0], Exception):
+            raise listed[0]
+        return listed[0] if args[-1] != "presentation" else []
 
-        got = ir_docs.sync(
-            store, "META", since="2026-01-01", optional_browser=True, fetch_rows=_missing
-        )
-        assert [(r.status, r.reason) for r in got] == [("skipped", "playwright_unavailable")]
-        rows = store.conn.execute("SELECT * FROM coverage").fetchall()
-        assert rows == []
-    finally:
-        store.close()
+    sites = {"ACME": {"q4_feed": "ir.acme.example"}, "BETA": {"deck_page": page},
+             "DELT": {"deck_feed": "ir.delt.example"}}  # fmt: skip
+    monkeypatch.setattr(transcripts, "feed_links", links)
+    monkeypatch.setattr(transcripts, "page_links", links)
+    monkeypatch.setattr(ir_docs.issuers, "profile", lambda ticker: sites.get(ticker, {}))  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
+    for ticker in ("ACME", "BETA", "CARR", "DELT"):
+        kept.file(ticker)
+    assert kept.sync("ACME") == [(END, "acquired", None)]
+    assert asked[0][:3] == ("ir.acme.example", 2026, 3)  # only the quarter's own entry
+    issuer = kept.store.issuer_id("ACME")
+    assert issuer is not None
+    (doc,) = kept.store.documents(issuer_id=issuer, kinds=[ir_docs.PRESENTATION_KIND])
+    assert (doc["url"], doc["source"]) == (deck, ir_docs.COMPANY_SOURCE)
+    assert kept.sync("ACME") == [] and len(asked) == 1  # held: the site is not asked again
+
+    listed[0] = OSError("down")
+    assert kept.sync("BETA") == [(END, "failed", "company_site:OSError")]
+    listed[0] = ["https://cdn.beta.example/2026/Q3/supplemental.pdf"]
+    assert kept.sync("BETA") == [(END, "acquired", None)]  # no slides, so the supplement
+    assert [a[-1] for a in asked[-2:]] == ["presentation", "supplement"]
+    assert kept.sync("DELT") == [(END, "acquired", None)] and asked[-1][0] == "ir.delt.example"
+    assert kept.sync("CARR") == [] and kept.missing("ACME", "CARR") == ["CARR"]
+
+
+def test_missing_names_the_pages_for_the_owners_browser(kept: Kept) -> None:
+    for ticker in ("META", "ACME"):
+        kept.file(ticker)
+    known, unknown = ir_docs.missing(kept.store, ["META", "ACME", "NONE"], since=SINCE)
+    assert known["pages"] == ["https://www.google.com/finance/quote/META:NASDAQ/earnings"]
+    assert known["quarters"] == ["Q3 2026"]
+    assert [p.split(":")[-1].split("/")[0] for p in unknown["pages"]] == [
+        "NASDAQ", "NYSE", "OTCMKTS",
+    ]  # fmt: skip
+    carried = kept.file("ACME", "legacy:ir_presentation")
+    assert kept.missing("ACME") == []  # a deck held from before counts, while its file is there
+    kept.store.begin()
+    kept.store.conn.execute(
+        "UPDATE documents SET bytes_status = 'missing' WHERE id = ?", (carried,)
+    )
+    kept.store.commit()
+    assert kept.missing("ACME") == ["ACME"]
+
+
+def test_a_look_that_found_no_deck_is_kept_once_the_deck_would_be_listed(kept: Kept) -> None:
+    kept.file("ACME", days=5)
+    kept.file("BETA", days=0)  # just reported: its deck may still come
+    looks = [{"ticker": t, "quarter": "Q3 2026", "url": None} for t in ("ACME", "BETA")]
+    assert kept.add(*looks) == [(ir_docs.NOT_LISTED, None)] * 2
+    assert kept.missing("ACME", "BETA") == []
+    kept.store.begin()
+    stamp = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=21)).isoformat(timespec="seconds")
+    kept.store.conn.execute("UPDATE coverage SET checked_at = ?", (stamp,))
+    kept.store.commit()
+    assert kept.missing("ACME", "BETA") == ["BETA"]
+    kept.file("ACME", days=95, end="2026-06-30")  # another quarter: the look says nothing of it
+    (only,) = ir_docs.missing(kept.store, ["ACME"], since=SINCE)
+    assert only["quarters"] == ["Q2 2026"]
+
+
+def test_a_look_by_the_retired_headless_browser_settles_nothing(kept: Kept) -> None:
+    """It wrote ``not_listed`` under the first day it looked from, which can be a quarter's end."""
+    kept.file("ACME", days=5)
+    kept.store.begin()
+    acquire.failed(kept.store, "ACME", END, ir_docs.PRESENTATION_KIND, "not_listed")
+    kept.store.commit()
+
+    def waiting() -> list[str]:
+        return [m["ticker"] for m in ir_docs.missing(kept.store, ["ACME"], since=END)]
+
+    assert waiting() == ["ACME"]
+    look = {"ticker": "ACME", "quarter": "Q3 2026", "url": None}
+    (said,) = ir_docs.add(kept.store, [look], since=END)
+    issuer = kept.store.issuer_id("ACME")
+    assert issuer is not None
+    (row,) = kept.store.coverage(issuer)
+    assert said.status == row["reason_code"] == "not_listed_in_chrome"
+    kept.store.begin()
+    stamp = (dt.datetime.now(dt.UTC) - dt.timedelta(hours=21)).isoformat(timespec="seconds")
+    kept.store.conn.execute("UPDATE coverage SET checked_at = ?", (stamp,))
+    kept.store.commit()
+    assert waiting() == []  # settled: the look came three days or more after the release
+
+
+@pytest.mark.parametrize(
+    ("change", "outcome"),
+    [
+        ({}, ("acquired", None)),
+        ({"url": QUARTR + "?ref=x"}, ("acquired", None)),
+        ({"ticker": "NONE"}, ("refused", "unknown_ticker")),
+        ({"quarter": "2026"}, ("refused", "no_quarter")),
+        ({"quarter": "Q2 2026"}, ("refused", "wrong_quarter")),  # published 135 days later
+        ({"quarter": "Q4 2026"}, ("refused", "wrong_quarter")),  # published before it ended
+        ({"quarter": "Q3 2025"}, ("refused", "wrong_quarter")),
+        ({"url": QUARTR.replace("2026-11-12", "2024-02-01").replace(".pdf", ".PDF")},
+         ("refused", "wrong_quarter")),
+        ({"url": "https://files.quartr.com/decks/q3-2026.pdf"}, ("refused", "no_date_in_link")),
+        ({"url": QUARTR.replace("2026-11-12", "2026-13-45")}, ("refused", "no_date_in_link")),
+        ({"label": "Q3 Financial Results Presentation"}, ("acquired", None)),  # slides, not a release
+        ({"url": None}, (ir_docs.NOT_LISTED, None)),
+        ({"url": ""}, ("refused", "no_url")),
+        ({"url": None, "quarter": "Q4 2031"}, ("refused", "no_quarter_without_a_deck")),
+        ({"url": None, "label": "Earnings Release"}, ("refused", "no_quarter_without_a_deck")),
+        ({"label": "Quarterly Report (10-Q)"}, ("refused", "not_a_quartr_deck_or_release")),
+        ({"label": "Earnings Release (8-K)"}, ("have", None)),
+        ({"url": "https://quartr.com.evil.example/a.pdf"},
+         ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": "http://files.quartr.com/a.pdf"}, ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": "https://files.quartr.com:abc/a.pdf"},
+         ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace("files.", "user:pw@files.")},
+         ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace("files.", "@files.")}, ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace(".com/", ".com:8443/")},
+         ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": QUARTR.replace(".com/", ".com:99999/")},
+         ("refused", "not_a_quartr_deck_or_release")),
+        ({"url": "https://files.quartr.com/a.html"}, ("refused", "not_a_quartr_deck_or_release")),
+    ],
+)  # fmt: skip
+def test_a_link_read_in_the_browser_is_checked_before_it_is_downloaded(
+    kept: Kept, change: dict[str, str], outcome: tuple[str, str | None]
+) -> None:
+    kept.file("ACME")
+    assert kept.add(SLIDES | {"url": QUARTR} | change) == [outcome]
+    assert kept.fetched == ([QUARTR] if outcome[0] == "acquired" else [])
+
+
+def test_the_https_port_written_out_is_accepted(kept: Kept) -> None:
+    kept.file("ACME")
+    assert kept.add(SLIDES | {"url": QUARTR.replace(".com/", ".com:443/")}) == [("acquired", None)]
+
+
+def test_no_page_is_guessed_for_a_name_listed_only_abroad(kept: Kept) -> None:
+    for ticker in ("9999.HK", "ACME.B"):
+        kept.file(ticker)
+    (only,) = ir_docs.missing(kept.store, ["9999.HK", "ACME.B"], since=SINCE)
+    assert only["ticker"] == "ACME.B"  # a share class is a US listing
+    assert only["pages"][0] == "https://www.google.com/finance/quote/ACME.B:NASDAQ/earnings"
+
+
+@pytest.mark.parametrize("ended", ["2026-09-26", "2026-10-03"])
+@pytest.mark.parametrize("url", [QUARTR, None])
+def test_a_52_53_week_release_is_cleared_by_its_quarters_deck_or_look(
+    kept: Kept, ended: str, url: str | None
+) -> None:
+    kept.file("ACME", end=ended)
+    issuer = kept.store.issuer_id("ACME")
+    assert issuer is not None
+    (waiting,) = ir_docs.missing(kept.store, ["ACME"], since=SINCE)
+    assert waiting["quarters"] == ["Q3 2026"]
+    link = {"ticker": "ACME", "quarter": waiting["quarters"][0], "label": "Slides", "url": url}
+    assert kept.add(link) == [("acquired" if url else ir_docs.NOT_LISTED, None)]
+    assert kept.missing("ACME") == []
+    looks = [(row["period_end"], row["reason_code"]) for row in kept.store.coverage(issuer)
+             if row["document_kind"] == ir_docs.PRESENTATION_KIND and row["reason_code"]]  # fmt: skip
+    assert looks == ([] if url else [(ended, ir_docs.NOT_LISTED)])  # under the release's own date
+    undecked = ir_docs._undecked(kept.store, issuer, SINCE)  # pyright: ignore[reportPrivateUsage]
+    assert undecked == (set() if url else {ended})
+
+
+def test_a_look_on_the_calendar_date_settles_a_52_53_week_release(kept: Kept) -> None:
+    """Looks kept before the release's date was used are still read."""
+    kept.file("ACME", end="2026-09-26")
+    kept.store.begin()
+    acquire.failed(kept.store, "ACME", END, ir_docs.PRESENTATION_KIND, ir_docs.NOT_LISTED)
+    kept.store.commit()
+    assert kept.missing("ACME") == []
+
+
+def test_a_link_is_kept_once_and_a_page_in_its_place_is_not(kept: Kept) -> None:
+    kept.file("ACME")
+    kept.answers[QUARTR] = b"<html>Access Denied</html>"
+    link = SLIDES | {"url": QUARTR}
+    assert kept.add(link) == [("failed", "not_a_pdf")]
+    kept.answers.clear()
+    assert kept.add(link, link) == [("acquired", None), ("have", None)]
+    doc = kept.store.document_by_url(QUARTR)
+    assert doc is not None and kept.store.document_has_content(int(doc["id"]))
+    assert (doc["source"], doc["period_end"]) == (ir_docs.SOURCE, END)
+    assert kept.missing("ACME") == []
+
+
+def test_feeds_deck_links_lists_the_pages_and_takes_the_links(
+    kept: Kept, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    kept.file("ACME")
+    monkeypatch.setattr(ir_docs, "fetch_public_bytes", kept.fetch)
+    base = ["feeds", "deck-links", "--db", str(tmp_path / "k.db"), "--since", SINCE,
+            "--ticker", "ACME"]  # fmt: skip
+    assert kernel_cli.main(base) == 0
+    assert json.loads(capsys.readouterr().out)["missing"][0]["ticker"] == "ACME"
+    said = tmp_path / "links.json"
+    said.write_text(json.dumps([SLIDES | {"url": QUARTR}]), encoding="utf-8")
+    assert kernel_cli.main([*base, "--links", str(said)]) == 0
+    assert json.loads(capsys.readouterr().out)["links"][0]["status"] == "acquired"
+    said.write_text('{"url": 1}', encoding="utf-8")
+    assert kernel_cli.main([*base, "--links", str(said)]) == 4

@@ -10,7 +10,9 @@ edits, each with its record beside it (``why``). Each prose piece passes the cit
 (``artifacts.check``) or is withheld with its failures. Only the ``llm_call`` row is stored
 until the owner saves the reviewed proposal (``save``): a new run whose source keeps the prose
 and the records. As legacy's guard did, a proposal with a missing record for a value-deciding
-driver, or an empty consensus comparison, cannot be saved.
+driver, or an empty consensus comparison, cannot be saved. Nor can one whose near-term margin
+is not clear of the GAAP operating margin: the engine subtracts stock compensation itself. The
+rest of ``dcf.sbc_check`` (a rate the pass cannot set) is shown and does not block.
 """
 
 from __future__ import annotations
@@ -22,10 +24,11 @@ from collections.abc import Callable, Mapping
 from dataclasses import asdict
 from typing import Any, cast
 
-from kernel import artifacts, commitments, dcf, facts, llm
+from kernel import artifacts, commitments, dcf, facts, llm, market
 from kernel.store import KernelStore
 
 PURPOSE = "dcf_assumptions"
+REVENUE, OPERATING, SBC = "fin:revenue", "fin:operating_income", "fin:stock_based_compensation"
 HISTORY = tuple(
     f"fin:{k}"
     for k in (
@@ -74,9 +77,11 @@ def _years_before(day: str, years: int) -> str:
 
 def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict[str, str]]:
     """For every ``HISTORY`` metric: its latest fiscal years, then the quarters and year-to-date
-    figures after the last one. Also the day each metric's fiscal years stop, so a metric with a
-    long history never pushes out another."""
+    figures after the last one, then the operating margin before stock compensation (the model's
+    margin basis) of each period that has all three figures. Also the day each metric's fiscal
+    years stop, so a metric with a long history never pushes out another."""
     lines: list[str] = []
+    periods: dict[tuple[str, str], dict[str, facts.ResolvedFact]] = {}
     closed: dict[str, str] = {}
     for key in HISTORY:
         found = sorted(
@@ -93,10 +98,20 @@ def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict
             if f.period_type != "FY" and f.value is not None and f.period_end > closed[key]
         ]
         shown = [f for f in years if f.period_end > first] + newer
+        for f in shown:
+            periods.setdefault((f.period_end, f.period_type or "period"), {})[key] = f
         lines += [
             f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} {f.cite}"
             for f in shown
         ] or [f"{key}: no reported figure on file"]
+    for (end, kind), got in sorted(periods.items()):
+        if {REVENUE, OPERATING, SBC} <= got.keys() and got[REVENUE].value:
+            op, sbc, rev = got[OPERATING], got[SBC], got[REVENUE]
+            margin = (float(op.value or 0) + abs(float(sbc.value or 0))) / float(rev.value or 1)
+            lines.append(
+                f"ex-SBC operating margin {kind} {end}: {margin:.1%} = (operating income {op.cite} "
+                f"+ stock compensation {sbc.cite}) / revenue {rev.cite}"
+            )
     return lines, closed
 
 
@@ -124,10 +139,10 @@ def context(store: KernelStore, ticker: str, inputs: dict[str, Any], *, on: str)
     the current inputs."""
     lines, closed = _reported(store, ticker, on)
     lines += _stated(store, ticker, closed)
-    for k in store.series_keys(ticker, "consensus"):
-        if ":revenue:" in k and (got := store.series(k, latest_only=True)) and got[0]["value"]:
-            lines.append(f"consensus revenue {k.rsplit(':', 1)[1]}: {got[0]['value']:,.0f} "
-                         f"{got[0]['currency'] or ''} [s:{got[0]['id']}]")  # fmt: skip
+    for end, row in market.current_consensus(store, ticker, "revenue", on).items():
+        lines.append(
+            f"consensus revenue {end}: {row['value']:,.0f} {row['currency'] or ''} [s:{row['id']}]"
+        )
     shown = {k: v for k, v in inputs.items() if not k.startswith(("bull:", "bear:", "weight:"))}
     return "\n".join([*lines, "Current model inputs:", json.dumps(shown, sort_keys=True)])
 
@@ -136,17 +151,19 @@ def prompt(ticker: str, text: str, names: list[str]) -> str:
     segs = ", ".join(f'"{s}": {{"near_term_growth": 0.10, "terminal_growth": 0.03}}' for s in names)
     needed = ", ".join(f'"segments.{s}.near_term_growth"' for s in names)
     record = (
-        '{"field": "near_term_op_margin", "anchor_class": "reported_fact", "anchor": "FY2025 '
-        'operating income [f:ID] over revenue [f:ID].", "counter_argument": "The strongest '
-        'reason it is wrong, and its direction.", "confidence": "medium", "observable": '
-        '"Quarterly release, segment table."}'
+        '{"field": "near_term_op_margin", "anchor_class": "calculation", "anchor": "FY2025 '
+        'operating income [f:ID] plus stock compensation [f:ID], over revenue [f:ID].", '
+        '"counter_argument": "The strongest reason it is wrong, and its direction.", '
+        '"confidence": "medium", "observable": "Quarterly release, segment table."}'
     )
     return f"""You are a valuation analyst setting a 10-year FCFF DCF for {ticker} in the style \
 of Aswath Damodaran. Ground every driver in the reported data below. Fade growth toward a mature \
 terminal rate; let margins normalize through operating leverage; converge capex toward \
-maintenance (capex/D&A near 1.0x) by the terminal year. Margins exclude stock compensation \
-(the model subtracts it). Form your own view first, then compare with consensus in \
-"consensus_comparison": the gap and its reason. Do not move a value only to close a gap.
+maintenance (capex/D&A near 1.0x) by the terminal year. Margins exclude stock compensation: \
+start from the ex-SBC operating margin below, never from GAAP operating income over revenue. The \
+model subtracts stock compensation itself, from each year's cash flow and from the terminal EBIT \
+and EBITDA, so a GAAP margin would charge it twice. Form your own view first, then compare with \
+consensus in "consensus_comparison": the gap and its reason. Do not move a value only to close a gap.
 
 Give one record in "assumption_records" for each of these fields: {needed}, \
 "near_term_op_margin", "terminal_op_margin", and "exit_multiple" (exit-multiple method) or \
@@ -268,6 +285,35 @@ def _prose(
     return shown, withheld, issues
 
 
+def _sbc_issues(
+    store: KernelStore, ticker: str, got: Mapping[str, Any], sbc_pct: float, on: str
+) -> list[str]:
+    """The issue when the proposed near-term margin is a GAAP margin: it is not clear of the
+    reported one, or its anchor cites operating income without stock compensation and the value
+    is nearer the GAAP margin than the margin before stock compensation."""
+    margin = _num(got.get("near_term_op_margin"), BOUNDS["near_op_margin"])
+    reported, _ = dcf.sbc_basis(store, ticker, on)
+    if margin is None or reported is None or sbc_pct <= dcf.SBC_MATERIAL:
+        return []
+    gaap = reported.value
+    found = [f for f in facts.get(store, ticker, [OPERATING, SBC]).facts if f.dims == "{}"]
+    raw = got.get("assumption_records")
+    items = cast(list[object], raw) if isinstance(raw, list) else []
+    records = [cast(dict[str, Any], r) for r in items if isinstance(r, dict)]
+    anchor = " ".join(
+        str(r.get("anchor")) for r in records if r.get("field") == "near_term_op_margin"
+    )
+    cited = {f.metric_key for f in found if f.cite in anchor}
+    on_gaap = OPERATING in cited and SBC not in cited and margin < gaap + sbc_pct / 2
+    if not on_gaap and not dcf.charges_sbc_twice(margin, gaap, sbc_pct):
+        return []
+    return [
+        f"near_term_op_margin {margin:.1%} is not clear of the GAAP operating margin {gaap:.1%}, "
+        "so stock compensation looks charged twice: propose the margin before stock compensation, "
+        "or set a lower margin on purpose with kernel dcf edit"
+    ]
+
+
 def propose(
     store: KernelStore,
     ticker: str,
@@ -326,14 +372,17 @@ def propose(
         else:
             refused[key] = got.get(field)
     changes = {k: v for k, v in changes.items() if str(inputs.get(k)) != v}
+    checks: dict[str, Any] = {}
     try:
         preview = cast(dict[str, Any], dcf.edit(store, ticker, changes, on=on, preview=True))
         valued: dict[str, Any] = {k: v["value_per_share"] for k, v in preview["scenarios"].items()
                                   if isinstance(v, dict)}  # fmt: skip
+        checks = cast(dict[str, Any], preview["source"])
     except dcf.DcfError as error:
         valued = {"error": str(error)}
     method = str(changes.get("terminal_method", inputs.get("terminal_method")))
     why, issues = _records(store, got, names, method)
+    issues += _sbc_issues(store, ticker, got, float(inputs.get("near_sbc_pct", 0.0)), on)
     shown, withheld, prose_issues = _prose(store, got)
     return {
         "from_run": f"[s:{base['id']}]",
@@ -344,6 +393,7 @@ def propose(
         "withheld": withheld,
         "record_issues": prose_issues + issues,
         "preview": valued,
+        **checks,
         "label": "analyst inference: a model proposal for the owner to review, not saved",
         "model": outcome.model,
         "prompt_sha256": hashlib.sha256(asked.encode()).hexdigest(),

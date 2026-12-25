@@ -14,9 +14,10 @@ import datetime as dt
 import json
 import os
 import sys
+from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, Protocol, cast
 
 from kernel import (
     acquire,
@@ -31,6 +32,7 @@ from kernel import (
     dcf_assume,
     dcf_sheets,
     decisions,
+    deck_notes,
     etf,
     extract,
     factors,
@@ -61,14 +63,18 @@ from kernel import store as kernel_store
 from kernel.store import KernelStore
 
 
+class _Write(Protocol):
+    def __call__(self, prompt: str, ticker: str, documents: Sequence[bytes] = ()) -> str: ...
+
+
 def _llm_writer(
     store: KernelStore, *, allow_api_key: bool = False, purpose: str = "post_earnings_readout"
-) -> loop.Writer:
+) -> _Write:
     """Writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
 
-    def write(prompt: str, ticker: str) -> str:
+    def write(prompt: str, ticker: str, documents: Sequence[bytes] = ()) -> str:
         try:
-            done = llm.complete(prompt, allow_api_key=allow_api_key)
+            done = llm.complete(prompt, allow_api_key=allow_api_key, documents=documents)
         except llm.LLMError as error:
             llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
             raise
@@ -100,12 +106,16 @@ def _command(argv: list[str] | None) -> int:
     read.add_argument("--period", action="append", help="period end, YYYY-MM-DD")
     read.add_argument("--period-type")
     read.add_argument("--as-of")
-    decide = commands.add_parser("facts", help="owner decisions the resolver honours")
-    decide.add_argument("verb", choices=["override"])
+    decide = commands.add_parser("facts", help="owner decisions and preview-first fact repair")
+    decide.add_argument("verb", choices=["override", "repair"])
     decide.add_argument("--db", type=Path, required=True)
-    decide.add_argument("--fact", type=int, required=True, help="the fact id (f:<id>)")
-    decide.add_argument("--action", choices=list(facts.ACTIONS), required=True)
-    decide.add_argument("--reason", required=True, help="the owner's reason, kept on record")
+    decide.add_argument("--fact", type=int, help="the fact id (f:<id>), for override")
+    decide.add_argument("--action", choices=list(facts.ACTIONS), help="for override")
+    decide.add_argument("--reason", help="the owner's reason, kept on record, for override")
+    decide.add_argument("--ticker", help="ticker to preview/repair, for repair")
+    decide.add_argument(
+        "--apply", action="store_true", help="write superseding repair rows (default: preview)"
+    )
     text = commands.add_parser("passages", help="search or list passages as JSON")
     text.add_argument("--db", type=Path, required=True)
     text.add_argument("--ticker")
@@ -357,12 +367,17 @@ def _command(argv: list[str] | None) -> int:
             "factor",
             "etf",
             "ir-docs",
+            "deck-links",
+            "deck-notes",
             "releases",
             "sections",
             "bytes",
         ],
         help="bytes: fetch carried legacy documents again and keep a file only if it hashes to "
-        "the stored sha256 (--ticker, --limit); releases: read kept earnings releases again for release lines added since; "
+        "the stored sha256 (--ticker, --limit); deck-notes: read the slide decks on file from "
+        "--since not read yet (LLM; --limit, default 3 decks); deck-links: the reported quarters "
+        "without a deck and the Google Finance pages to open in the owner's Chrome, or with --links "
+        "the links read there, to download; releases: read kept earnings releases again for release lines added since; "
         "sections: split kept reports from --since again with the current section parser",
     )
     feed.add_argument("--db", type=Path, required=True)
@@ -372,8 +387,10 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="default to every covered name (portfolio and evaluation list) when --ticker is omitted",
     )
-    feed.add_argument("--limit", type=int, help="bytes: at most this many documents")
+    feed.add_argument("--limit", type=int, help="bytes, deck-notes: at most this many documents")
     feed.add_argument("--since", default="2025-01-01", help="first period end or filing date")
+    feed.add_argument("--links", type=Path, help="deck-links: a JSON list (- for stdin), each "
+                      '{"ticker", "quarter": "Q3 2026", "label", "url" or null}')  # fmt: skip
     feed.add_argument("--root", type=Path, default=thesis.DEFAULT_ROOT, help="holdings folder")
     feed.add_argument("--factor", help="factor: the taxonomy label the owner sets")
     feed.add_argument("--loading", type=float, help="factor: the owner's loading, 0 to 1")
@@ -495,6 +512,9 @@ def _command(argv: list[str] | None) -> int:
             kpi_writer=None  # membership only: metered spend is not approved for it
             if args.no_llm
             else _llm_writer(store, purpose="call_kpis"),
+            deck_writer=None  # membership only, as call_kpis
+            if args.no_llm
+            else _llm_writer(store, purpose="deck_notes"),
             risk_source=None if args.no_sec else market.Yahoo(),
             grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,
@@ -633,7 +653,7 @@ def _command(argv: list[str] | None) -> int:
                 model=llm.MODEL,
             )
             print(json.dumps(done, indent=2))
-            return 0
+            return 1 if done["status"].startswith("parse_failed") else 0
         finally:
             store.close()
 
@@ -834,8 +854,8 @@ def _command(argv: list[str] | None) -> int:
             store.close()
             print(json.dumps({"saved": False, "failures": [asdict(f) for f in failures]}, indent=2))
             return 1 if failures else 0
-        key = artifacts.input_hash(
-            [json.dumps(citations, sort_keys=True)]
+        key = artifacts.input_hash(  # the body too: an edited text is a new version
+            [body, json.dumps(citations, sort_keys=True)]
             + [path.read_text(encoding="utf-8") for path in args.input_file]
         )
         result = artifacts.save(
@@ -869,7 +889,20 @@ def _command(argv: list[str] | None) -> int:
     if args.command == "facts":
         store = KernelStore.open(args.db)
         try:
-            print(json.dumps(facts.override(store, args.fact, args.action, args.reason)))
+            if args.verb == "repair":
+                if not args.ticker:
+                    raise ValueError("--ticker is required for facts repair")
+                print(
+                    json.dumps(
+                        extract.repair_facts(store, args.ticker, apply=bool(args.apply)),
+                        indent=2,
+                        default=str,
+                    )
+                )
+            else:
+                if args.fact is None or not args.action or not args.reason:
+                    raise ValueError("--fact, --action, and --reason are required for override")
+                print(json.dumps(facts.override(store, args.fact, args.action, args.reason)))
         except ValueError as error:
             print(f"kernel: refused: {error}", file=sys.stderr)
             return 4
@@ -966,12 +999,34 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
     today = dt.date.today()
     if args.feed == "etf":
         return {t: etf.overlap(store, t) for t in names}
+    if args.feed == "deck-links":
+        if args.links is None:
+            return {"missing": ir_docs.missing(store, names, since=args.since)}
+        said = sys.stdin.read() if str(args.links) == "-" else args.links.read_text("utf-8")
+        links: object = json.loads(said)
+        if not isinstance(links, list):
+            raise ValueError("--links must hold a JSON list of objects")
+        entries = cast("list[object]", links)
+        named = [cast("dict[str, Any]", e) for e in entries if isinstance(e, dict)]
+        if len(named) != len(entries):
+            raise ValueError("--links must hold a JSON list of objects")
+        got = ir_docs.add(store, named, since=args.since)
+        return {"links": [asdict(item) for item in got]}
     if args.feed == "factor":
         if len(names) != 1 or args.factor is None or args.loading is None:
             raise ValueError("factor needs one --ticker, --factor and --loading")
         return {"id": factors.edit(store, names[0], args.factor, args.loading, args.note)}
-    if args.feed in {"factors", "tone"} and loop.protected(dt.datetime.now()):
+    if args.feed in {"factors", "tone", "deck-notes"} and loop.protected(dt.datetime.now()):
         raise ValueError("protected LLM window (03:55-05:05 PT)")
+    if args.feed == "deck-notes":
+        decks = deck_notes.Reader(
+            store, _llm_writer(store, purpose="deck_notes"), model="purpose:deck_notes",
+            left=args.limit or deck_notes.PER_PASS,
+        )  # fmt: skip
+        for ticker in names:
+            for period_end in loop.due_periods(store, ticker, args.since):
+                decks.read(ticker, period_end)
+        return {"decks": decks.said}
     out: dict[str, Any] = {}
     written = _llm_writer(
         store,

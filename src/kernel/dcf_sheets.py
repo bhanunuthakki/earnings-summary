@@ -17,17 +17,16 @@ edited it), unless the caller says to overwrite; Google's version history keeps 
 from __future__ import annotations
 
 import datetime as dt
-import importlib
-import io
 import json
 import operator
 import os
+import re
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf
+from kernel import dcf, gdrive, issuers
 from kernel.store import KernelStore
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
@@ -62,9 +61,9 @@ def drive() -> Any:
     except (OSError, ValueError, AttributeError) as error:
         raise dcf.DcfError(f"unreadable credential file {path}") from error
     try:
+        creds: gdrive.TokenSource
         if kind == "service_account":
-            module = importlib.import_module("google.oauth2.service_account")
-            creds = module.Credentials.from_service_account_file(str(path), scopes=SCOPES)
+            creds = gdrive.ServiceAccountCredentials.from_service_account_file(path, SCOPES)
         else:
             token = (
                 path
@@ -73,25 +72,19 @@ def drive() -> Any:
             )
             if not token.is_file():
                 raise dcf.DcfError(f"no OAuth token at {token}; run kernel dcf auth once")
-            module = importlib.import_module("google.oauth2.credentials")
-            creds = module.Credentials.from_authorized_user_file(str(token), SCOPES)
-            if not creds.valid and creds.refresh_token:
-                creds.refresh(importlib.import_module("google.auth.transport.requests").Request())
-        build = importlib.import_module("googleapiclient.discovery").build
-    except ImportError as error:
-        raise dcf.DcfError(
-            "Google client libraries are not installed (google-api-python-client)"
-        ) from error
+            user_creds = gdrive.UserCredentials.from_authorized_user_file(token, SCOPES)
+            if not user_creds.valid and user_creds.refresh_token:
+                user_creds.refresh()
+            creds = user_creds
     except dcf.DcfError:
         raise
     except Exception as error:  # a Google auth failure; its text never holds the secret
         raise dcf.DcfError(f"Google sign-in failed ({type(error).__name__})") from error
-    return build("drive", "v3", credentials=creds, cache_discovery=False)
+    return gdrive.Client(creds)
 
 
 def _consent(client_secrets: Path) -> Any:
-    flow = importlib.import_module("google_auth_oauthlib.flow").InstalledAppFlow
-    return flow.from_client_secrets_file(str(client_secrets), SCOPES).run_local_server(port=0)
+    return gdrive.consent_local_server(client_secrets, SCOPES)
 
 
 def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
@@ -111,8 +104,6 @@ def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
         raise dcf.DcfError(f"{path} already holds a saved token: no consent is needed")
     try:
         creds = consent(path)
-    except ImportError as error:
-        raise dcf.DcfError("google-auth-oauthlib is not installed") from error
     except Exception as error:  # a Google auth failure; its text never holds the secret
         raise dcf.DcfError(f"Google consent failed ({type(error).__name__})") from error
     token = secret("gsheets_token.json", "DCF_GSHEETS_TOKEN")
@@ -125,10 +116,9 @@ def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
 
 
 def upload_body(path: Path) -> Any:
-    """The upload body from bytes in memory: ``MediaFileUpload`` keeps the file open, and on
-    Windows the open handle stopped the temporary folder's cleanup after the Sheet was made."""
-    http = importlib.import_module("googleapiclient.http")
-    return http.MediaIoBaseUpload(io.BytesIO(path.read_bytes()), mimetype=XLSX, resumable=False)
+    """The upload body from bytes in memory: an open file handle on Windows stopped the
+    temporary folder's cleanup after the Sheet was made."""
+    return gdrive.MemoryUpload(path.read_bytes(), mimetype=XLSX)
 
 
 class SheetEditedError(dcf.DcfError):
@@ -136,17 +126,49 @@ class SheetEditedError(dcf.DcfError):
 
 
 def _last(store: KernelStore, ticker: str) -> dict[str, Any] | None:
-    runs = store.runs(f"dcf_sheet:{ticker}")
-    if not runs:
+    canon = issuers.kernel_ticker(ticker)
+    all_runs = [
+        run for alias in issuers.ticker_aliases(canon) for run in store.runs(f"dcf_sheet:{alias}")
+    ]
+    if not all_runs:
         return None
-    loaded: object = json.loads(runs[-1]["detail_json"] or "{}")
+    newest = max(all_runs, key=lambda r: (str(r["started_at"] or ""), int(r["id"])))
+    loaded: object = json.loads(newest["detail_json"] or "{}")
     detail = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
-    return detail | {"at": str(runs[-1]["started_at"] or "")}
+    return detail | {"at": str(newest["started_at"] or "")}
 
 
 def sheet_id(store: KernelStore, ticker: str) -> str | None:
     last = _last(store, ticker)
     return str(last["sheet_id"]) if last else None
+
+
+def _run_id(cite: object) -> int | None:
+    m = re.search(r"\[s:(\d+)\]", str(cite or ""))
+    return int(m.group(1)) if m else None
+
+
+def sheet_status(store: KernelStore, ticker: str) -> dict[str, Any]:
+    """Compare the latest local DCF run against the last Sheet push/pull (manual push only):
+    returns ``synced``, ``behind``, ``pending_push``, or ``unlinked``."""
+    canon = issuers.kernel_ticker(ticker)
+    latest_dcf = dcf.latest(store, canon)
+    last = _last(store, canon)
+    if last is None:
+        return {
+            "status": "pending_push" if latest_dcf is not None else "unlinked",
+            "sheet_id": None,
+            "latest_run": int(latest_dcf["id"]) if latest_dcf is not None else None,
+        }
+    synced_id = _run_id(last.get("from_run")) or _run_id(last.get("to_run"))
+    latest_id = int(latest_dcf["id"]) if latest_dcf is not None else None
+    behind = latest_id is not None and (synced_id is None or latest_id > synced_id)
+    return {
+        "status": "behind" if behind else "synced",
+        "sheet_id": str(last["sheet_id"]),
+        "synced_run": synced_id,
+        "latest_run": latest_id,
+    }
 
 
 def _instant(text: str) -> dt.datetime:
@@ -176,6 +198,7 @@ def edited_since(store: KernelStore, ticker: str, client: Any) -> str | None:
 
 
 def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
+    canon = issuers.kernel_ticker(ticker)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     own = not store.in_transaction
     if own:
@@ -183,7 +206,7 @@ def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
     store.insert_one(
         "runs",
         {
-            "job": f"dcf_sheet:{ticker}",
+            "job": f"dcf_sheet:{canon}",
             "started_at": stamp,
             "ended_at": stamp,
             "status": "ok",
@@ -206,6 +229,7 @@ def push(
 ) -> dict[str, Any]:
     """Export the latest run (live formulas) and upload it; the first push creates the Sheet.
     Refuses when the owner edited the Sheet since the last push or pull, unless ``overwrite``."""
+    ticker = issuers.kernel_ticker(ticker)
     row = dcf.latest(store, ticker)
     if row is None:
         raise dcf.DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
@@ -254,6 +278,7 @@ def push(
 def pull(store: KernelStore, ticker: str, client: Any, *, on: str) -> Any:
     """Download the Sheet as xlsx and save its Inputs as a new run (``dcf.import_sheet``);
     the pull is recorded with the Sheet's ``modifiedTime``, so the next push sees it."""
+    ticker = issuers.kernel_ticker(ticker)
     known = sheet_id(store, ticker)
     if known is None:
         raise dcf.DcfError(f"{ticker}: no kernel Sheet yet; push one first")

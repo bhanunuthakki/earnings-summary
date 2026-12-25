@@ -226,3 +226,25 @@ def test_the_googl_map_binds_every_comparable_link() -> None:
     none = {k.name for k in links if k.comparable == "none"}
     assert none == {"TikTok (ByteDance)", "OpenAI", "Anthropic"}
     assert {k.ticker for k in links if k.role == "supplier"} == {"TSM", "NVDA", "AVGO"}
+
+
+def test_peers_json_keys_are_canonical_complete_and_collision_free() -> None:
+    """M-67: every key in peers.json is canonical, covered names have >= 3 peers, no self
+    references, and known bare London/European collisions are qualified."""
+    import json
+    from typing import cast
+
+    from kernel import issuers, valuation
+
+    raw = cast(
+        dict[str, Any],
+        json.loads((Path(__file__).resolve().parents[1] / "peers.json").read_text("utf-8")),
+    )
+    entries = {k: cast(list[str], v) for k, v in raw.items() if k != "_source"}
+    for key, comps in entries.items():
+        assert issuers.kernel_ticker(key) == key, f"non-canonical peer key {key}"
+        assert len(comps) >= 3, f"{key} has too few peers: {comps}"
+        assert key not in comps, f"{key} lists itself as a peer"
+    for needed in ("1548.HK", "BIRK", "GOOGL", "LVMUY", "MBGL", "RDDT", "TJX", "TWST"):
+        assert len(valuation.peers(needed)) >= 3, f"{needed} missing peers"
+    assert "AAL" not in valuation.peers("FCX") and "AAL.L" in valuation.peers("FCX")

@@ -14,8 +14,9 @@ lay out what the evidence says for each choice.
 - `holdings`: each held name with its `weight` (a share of the book), its sizing `zone`, its
   code `case` verdict (`[t:<TICKER>.case]`) and its `valuation` rows (price, forward P/E on
   the aligned fiscal year, 90-day EPS revision and P/E change, FCF yield, trailing P/E and its
-  five-year percentile, peer median forward P/E, the latest DCF and the gap to it).
-  `valuation_gaps` names what was not calculated.
+  five-year percentile, peer median forward P/E, the latest DCF and its upside:
+  `dcf_upside` = `DCF / price - 1`, positive when the DCF is above the price, negative when
+  below it). `valuation_gaps` names what was not calculated.
 - `posture`: book concentration (top weights, HHI, effective holdings), weighted correlation
   to SPY, drawdown, beta, realized volatility and the wealthplan CMA volatility.
 - `cash_need`: the wealthplan cash-need band (`normal` or `elevated`, with label reasons).

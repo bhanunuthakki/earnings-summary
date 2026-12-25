@@ -19,7 +19,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
-from kernel import artifacts, facts, loop, passages, portfolio, tenets, thesis
+from kernel import artifacts, facts, issuers, loop, passages, portfolio, tenets, thesis
 from kernel.store import KernelStore
 
 PROMPT_VERSION = "kernel-ask@4"
@@ -109,7 +109,7 @@ def bundle(
         {
             f.period_end
             for f in found.facts
-            if (f.period_type or "").startswith("Q") and f.period_end <= period_end
+            if issuers.single_period(ticker, f.period_type) and f.period_end <= period_end
         },
         reverse=True,
     )[:QUARTERS]

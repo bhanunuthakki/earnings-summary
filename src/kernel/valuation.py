@@ -18,6 +18,7 @@ import contextlib
 import datetime as dt
 import functools
 import json
+import math
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -26,6 +27,7 @@ from statistics import median
 from typing import Any, cast
 
 from kernel import artifacts, calc, dcf, issuers, market, thesis
+from kernel.facts import ResolvedFact
 from kernel.store import KernelStore
 
 PUBLISHER = "kernel.valuation"
@@ -33,6 +35,9 @@ HEADING = "## Valuation"
 PUBLISHERS = {"yahoo_finance": "Yahoo Finance", "kernel.dcf": "kernel DCF"}
 LAG_DAYS = 45  # a quarter's figures count from 45 days after it ends
 PERCENTILE_YEARS = 5
+# DCF engines with a loan book. Loans made and deposits taken run through a lender's operating
+# cash flow, so its "free cash flow" is balance-sheet growth, not cash the owner could take.
+CREDIT_ENGINES = frozenset({"meli_sotp", "platform_fcfe", "bank_excess_return", "fintech_sotp"})
 
 
 @dataclass
@@ -72,6 +77,7 @@ def sync_market(
     store: KernelStore, names: Sequence[str], today: dt.date, *, with_peers: bool = True
 ) -> list[market.Synced]:
     """Quotes, consensus and closes for ``names`` and (recent closes only) their peers."""
+    names = list(dict.fromkeys(issuers.kernel_ticker(t) for t in names))
     others = sorted({p for t in names for p in peers(t)} - set(names)) if with_peers else []
     source = market.Yahoo()
     done = [market.sync(store, t, source, today=today) for t in names]
@@ -87,8 +93,12 @@ def _peer_file() -> dict[str, object]:
 
 
 def peers(ticker: str) -> list[str]:
-    found = _peer_file().get(ticker.upper())
-    return [str(p) for p in cast(list[object], found)] if isinstance(found, list) else []
+    found = _peer_file().get(issuers.kernel_ticker(ticker))
+    return (
+        [issuers.kernel_ticker(str(p)) for p in cast(list[object], found)]
+        if isinstance(found, list)
+        else []
+    )
 
 
 def _latest(store: KernelStore, key: str, day: str) -> sqlite3.Row | None:
@@ -141,13 +151,13 @@ def _cite(row: sqlite3.Row) -> str:
 
 
 def aligned_end(ends: Sequence[str], as_of: dt.date) -> str | None:
-    """The fiscal year ending nearest 31 December of next year (VEEV's January year
-    lines up with META's December year), within six months."""
-    target = dt.date(as_of.year + 1, 12, 31)
+    """The fiscal year ending nearest 365 days after ``as_of``, within 198 days: half the
+    longest gap ``market.fiscal_year_ends`` leaves between two years, so one always fits."""
+    target = as_of + dt.timedelta(days=365)
     scored = sorted(ends, key=lambda end: abs((dt.date.fromisoformat(end) - target).days))
     return (
         scored[0]
-        if scored and abs((dt.date.fromisoformat(scored[0]) - target).days) <= 183
+        if scored and abs((dt.date.fromisoformat(scored[0]) - target).days) <= 198
         else None
     )
 
@@ -160,11 +170,7 @@ def forward(
     price = _latest(store, f"price:{ticker}", day)
     if price is None:
         return {}, "no_price"
-    estimates = {
-        str(row["period_end"]): row
-        for key in store.series_keys(ticker, "consensus")
-        if ":eps:" in key and (row := _latest(store, key, day)) is not None
-    }
+    estimates = market.current_consensus(store, ticker, "eps", day)
     end = aligned_end(list(estimates), as_of)
     if end is None:
         return {"price": price}, "no_aligned_consensus"
@@ -262,10 +268,20 @@ def _ttm_vs_cap(
     return None, None, missing_gap
 
 
+def is_lender(store: KernelStore, ticker: str) -> bool:
+    """True when a stored DCF run values the issuer with a loan book (``CREDIT_ENGINES``). It
+    says what the business is, so a run dated after the question still answers it. The limit: a
+    lender with no such run is not recognised, and one run on the wrong engine marks an issuer."""
+    return any(k.rpartition(":")[2] in CREDIT_ENGINES for k in store.series_keys(ticker, "dcf"))
+
+
 def fcf_yield(
     store: KernelStore, ticker: str, as_of: dt.date
 ) -> tuple[sqlite3.Row | None, int | None, str | None]:
-    """Trailing four-quarter free cash flow (a reported-fact calculation) / market cap."""
+    """Trailing four-quarter free cash flow (a reported-fact calculation) / market cap. Not
+    calculated for a lender."""
+    if is_lender(store, ticker):
+        return None, None, "not_meaningful_for_a_lender"
     got, fact_id, gap = _ttm_vs_cap(
         store, ticker, as_of, "fin:net_cash_from_operating", "ttm_free_cash_flow@1",
         "no_fx_for_fcf", "no_ttm_free_cash_flow",
@@ -310,18 +326,48 @@ def _month_ends(prices: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
     return [by_month[m] for m in sorted(by_month)]
 
 
+def _split_adjusted(
+    store: KernelStore, ticker: str, shares: Sequence[ResolvedFact], ratio: float
+) -> list[tuple[ResolvedFact, float]]:
+    """Each diluted share count (oldest first) with the split factor that puts it on the basis
+    of the stored closes, which the publisher restates for every split. A filing restates only
+    the earlier periods it repeats, so a count from before a split may carry it already: of the
+    factors its later splits allow, the one that lands nearest the next newer count is right.
+    The newest count is held against the market cap's own share count."""
+    splits = market.splits(store, ticker)
+    newer: float | None = None
+    if cap := store.series(f"market_cap:{ticker}", latest_only=True):
+        price = _latest(store, f"price:{ticker}", str(cap[0]["observed_on"]))
+        if price is not None and cap[0]["value"]:
+            newer = float(cap[0]["value"]) / float(price["value"]) * ratio
+    out: list[tuple[ResolvedFact, float]] = []
+    for fact in reversed(shares):
+        count, factors = float(fact.value or 0.0), [1.0]
+        for day, split in reversed(splits):
+            if day > fact.period_end:
+                factors.append(factors[-1] * split)
+        factor = factors[-1]
+        if newer is not None:
+            distance = {f: abs(math.log(count * f / newer)) for f in factors}
+            factor = min(factors, key=distance.__getitem__)
+        newer = count * factor
+        out.append((fact, factor))
+    return out[::-1]
+
+
 def trailing_pe(
     store: KernelStore, ticker: str, as_of: dt.date
 ) -> tuple[dict[str, sqlite3.Row], str | None]:
-    """GAAP trailing P/E (four quarters of net income / latest diluted shares) and where
-    today sits among the month-ends of the last five years."""
+    """GAAP trailing P/E (four quarters of net income / latest diluted shares, on the closes'
+    split basis) and where today sits among the month-ends of the last five years."""
     day = as_of.isoformat()
     income = calc.series(store, ticker, "fin:net_income")
     shares = sorted(
         (
             f
             for f in calc.series(store, ticker, "fin:weighted_avg_shares_diluted").values()
-            if ((f.period_type or "").startswith("Q") or f.period_type == "FY") and f.value
+            if ((f.period_type or "").startswith("Q") or f.period_type == "FY")
+            and (f.value or 0) > 0
         ),
         key=lambda f: (f.period_end, (f.period_type or "").startswith("Q")),
     )
@@ -336,15 +382,21 @@ def trailing_pe(
     if len(reporting) != 1:
         return {}, "reported_currency_differs_from_quote"
     rep_ccy = next(iter(reporting))
-    ratio = (
-        1.0 if rep_ccy == quote_ccy else (issuers.adr_ratio(ticker) if quote_ccy == "USD" else None)
-    )
+    if rep_ccy == quote_ccy:
+        ratio: float | None = 1.0
+    elif quote_ccy == "USD":
+        ratio = issuers.adr_ratio(ticker)
+    elif "." in ticker or issuers.profile(ticker).get("listing") == "ordinary":
+        ratio = issuers.adr_ratio(ticker) or 1.0
+    else:
+        ratio = issuers.adr_ratio(ticker)
     if ratio is None:
         return {}, "reported_currency_differs_from_quote"
     if rep_ccy != quote_ccy and market.to_currency(store, 1.0, rep_ccy, quote_ccy, day) is None:
         return {}, "no_fx_for_earnings"
+    counts = _split_adjusted(store, ticker, shares, ratio)
 
-    def eps_at(moment: str) -> tuple[float, list[str]] | None:
+    def eps_at(moment: str) -> tuple[float, list[str], float] | None:
         visible = [
             p
             for (p, kind) in income
@@ -354,18 +406,19 @@ def trailing_pe(
         if not visible:
             return None
         window = calc.ttm_window(income, max(visible))
-        held = [s for s in shares if s.period_end <= max(visible)]
+        held = [c for c in counts if c[0].period_end <= max(visible)]
         if window is None or not held:
             return None
+        count, factor = held[-1]
         total = sum(float(f.value or 0.0) for f in window)
-        per_traded_rep = (total / float(held[-1].value or 1.0)) * ratio
+        per_traded_rep = (total / (float(count.value or 1.0) * factor)) * ratio
         converted = market.to_currency(store, per_traded_rep, rep_ccy, quote_ccy, moment)
         if converted is None:
             return None
-        cites = [f.cite for f in (*window, held[-1])] + (
+        cites = [f.cite for f in (*window, count)] + (
             [f"[s:{converted[1]}]"] if converted[1] is not None else []
         )
-        return converted[0], cites
+        return converted[0], cites, factor
 
     start = dt.date(as_of.year - PERCENTILE_YEARS, as_of.month, 1).isoformat()
     history: list[float] = []
@@ -385,6 +438,8 @@ def trailing_pe(
     extra: dict[str, Any] = (
         {} if rep_ccy == quote_ccy else {"reporting_currency": rep_ccy, "adr_ratio": ratio}
     )
+    if now[2] != 1.0:  # the cited share count is from before a split
+        extra["split_factor"] = now[2]
     out = {
         "trailing_pe": _save(
             store,
@@ -417,7 +472,7 @@ def trailing_pe(
 
 
 def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
-    ticker = ticker.upper()
+    ticker = issuers.kernel_ticker(ticker)
     result = Valuation(ticker, as_of.isoformat())
     rows, gap = forward(store, ticker, as_of)
     result.rows.update(rows)
@@ -456,21 +511,22 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
     price = result.rows.get("price")
     if run is not None and price is not None and float(run["value"]) > 0:
         result.rows["dcf"] = run
-        result.rows["dcf_gap"] = _save(
+        result.rows["dcf_upside"] = _save(
             store,
             ticker,
-            "dcf_gap",
+            "dcf_upside",
             result.as_of,
-            float(price["value"]) / float(run["value"]) - 1,
+            float(run["value"]) / float(price["value"]) - 1,
             "ratio",
-            [_cite(price), _cite(run)],
-            "price / DCF value per share - 1",
+            [_cite(run), _cite(price)],
+            "DCF value per share / price - 1 (positive: the DCF is above the price)",
         )
         _add_dcf_details(store, ticker, result, run, price)
     elif run is None:
         result.gaps.append("DCF: none stored")
     else:
-        result.gaps.append(f"DCF gap: {'no price' if price is None else 'DCF value not positive'}")
+        why = "no price" if price is None else "DCF value not positive"
+        result.gaps.append(f"DCF upside: {why}")
     return result
 
 
@@ -520,7 +576,7 @@ def _pct(value: float) -> str:
 def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | None = None) -> str:
     """The dated valuation section. Every figure cites the row it states."""
     v = compute(store, ticker, as_of)
-    r = v.rows
+    ticker, r = v.ticker, v.rows
     published = sorted({str(r[k]["publisher"]) for k in ("price", "eps") if k in r})
     names = ", ".join(PUBLISHERS.get(p, p) for p in published) or "none stored"
     out = [
@@ -571,7 +627,7 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
             )
         out.append(text + ".")
     if "dcf" in r:
-        run, gap = r["dcf"], r["dcf_gap"]["value"]
+        run, upside = r["dcf"], r["dcf_upside"]["value"]
         set_on = dcf.inputs_as_of(run)
         stale = latest_filed is not None and set_on < latest_filed[:10]
         engine = json.loads(run["detail_json"] or "{}").get("engine", "dcf")
@@ -579,8 +635,8 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
         out.append(
             f"The latest DCF ({engine}, assumptions set {set_on}{priced}"
             f"{', before the latest print, so stale' if stale else ''}) values the share at "
-            f"{run['value']:.2f} {v.cite('dcf')}; the price is {_pct(gap)} "
-            f"{'above' if gap >= 0 else 'below'} it {v.cite('dcf_gap')}."
+            f"{run['value']:.2f} {v.cite('dcf')}, {_pct(upside)} "
+            f"{'above' if upside >= 0 else 'below'} the price {v.cite('dcf_upside')}."
         )
     if v.gaps:
         out.append("Not calculated: " + "; ".join(g.replace("_", " ") for g in v.gaps) + ".")

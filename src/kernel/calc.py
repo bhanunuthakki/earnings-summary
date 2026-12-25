@@ -14,7 +14,7 @@ import statistics
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from itertools import pairwise
-from typing import Any
+from typing import Any, cast
 
 from kernel import facts
 from kernel.facts import EX_ITEMS, ResolvedFact
@@ -28,6 +28,14 @@ Inputs = list[tuple[str, ResolvedFact]]
 Compute = Callable[[Sequence[Series], str, str | None], tuple[float, Inputs] | str]
 # One pick: (input index, years back, role, failure reason, the value must be nonzero).
 Pick = tuple[int, int, str, str, bool]
+# A formula and the input that means something else for a lender: its cost of revenue holds
+# funding and credit losses, and loans and deposits move its operating cash flow.
+NOT_FOR_LENDERS = {
+    "gross_margin@1": "fin:cost_of_revenue",
+    "ocf_to_net_income@1": "fin:net_cash_from_operating",
+}
+# The ``dcf`` engines that value a credit book: they mark a lender its sector does not (MELI).
+CREDIT_ENGINES = frozenset({"bank_excess_return", "fintech_sotp", "meli_sotp", "platform_fcfe"})
 
 
 @dataclass(frozen=True)
@@ -56,6 +64,7 @@ class Derivation:
                         "fact_id": fact.fact_id,
                         "metric_key": fact.metric_key,
                         "period_end": fact.period_end,
+                        "period_type": fact.period_type,
                         "value": fact.value,
                     }
                     for role, fact in self.inputs
@@ -203,6 +212,31 @@ def _numerators_over(v: list[float]) -> float:
 _ratio = _expression(_ratio_picks, _numerators_over)
 _negated_ratio = _expression(_ratio_picks, lambda v: -_numerators_over(v))
 _annualized_roe = _expression(_ratio_picks, lambda v: _numerators_over(v) * 4.0)
+_ratio_over_positive = _expression(  # over a loss the ratio means nothing
+    _ratio_picks, lambda v: "nonpositive_denominator" if v[0] <= 0 else _numerators_over(v)
+)
+
+
+_after_cost = _expression(
+    lambda _: [
+        (1, 0, "denominator", "no_denominator", True),
+        (0, 0, "cost_of_revenue", "no_numerator", False),
+    ],
+    lambda v: "nonpositive_cost_of_revenue" if v[1] <= 0 else (v[0] - v[1]) / v[0] * 100.0,
+)
+
+
+def _gross_margin(
+    series: Sequence[Series], period_end: str, period_type: str | None
+) -> tuple[float, Inputs] | str:
+    """The stated gross profit over revenue; with none stated, revenue less cost of revenue."""
+    revenue, gross, cost = series
+    stated = _ratio((gross, revenue), period_end, period_type)
+    if stated != "no_numerator":
+        return stated
+    return _after_cost((cost, revenue), period_end, period_type)
+
+
 _sum = _expression(lambda n: [(i, 0, "term", "no_input", False) for i in range(n)], sum)
 _sum_change = _expression(  # change in a sum of levels over a year, in the levels' own unit
     lambda n: [
@@ -594,7 +628,10 @@ FORMULAS: dict[str, Formula] = {
         _roe_average,
     ),
     "gross_margin@1": Formula(
-        ("fin:gross_profit", "fin:revenue"), "percent", "gross profit / revenue x 100", _ratio
+        ("fin:revenue", "fin:gross_profit", "fin:cost_of_revenue"),
+        "percent",
+        "gross profit / revenue x 100 (revenue - cost of revenue when no gross profit is stated)",
+        _gross_margin,
     ),
     "net_margin@1": Formula(
         ("fin:net_income", "fin:revenue"), "percent", "net income / revenue x 100", _ratio
@@ -604,6 +641,24 @@ FORMULAS: dict[str, Formula] = {
         "percent",
         "capital expenditure / revenue x 100 (capex is stored negative, so the sign flips)",
         _negated_ratio,
+    ),
+    "sbc_pct_revenue@1": Formula(
+        ("fin:stock_based_compensation", "fin:revenue"),
+        "percent",
+        "stock-based compensation / revenue x 100",
+        _ratio,
+    ),
+    "ocf_to_net_income@1": Formula(
+        ("fin:net_cash_from_operating", "fin:net_income"),
+        "percent",
+        "operating cash flow / net income x 100",
+        _ratio_over_positive,
+    ),
+    "effective_tax_rate@1": Formula(
+        ("fin:income_tax_expense", "fin:income_before_tax"),
+        "percent",
+        "income tax expense / income before tax x 100",
+        _ratio_over_positive,
     ),
     "roe_annualized@1": Formula(
         ("fin:net_income", "fin:total_stockholders_equity"),
@@ -742,9 +797,15 @@ def run(
 
 
 def derived_row(
-    derivation: Derivation, target: Mapping[str, Any] | sqlite3.Row, *, supersedes_id: int | None
+    derivation: Derivation,
+    target: Mapping[str, Any] | sqlite3.Row,
+    *,
+    supersedes_id: int | None,
+    excerpt: str | None = None,
 ) -> dict[str, Any]:
     """A ``facts`` row for a derivation. ``target`` supplies issuer, metric and period identity."""
+    bases = {f.basis for _, f in derivation.inputs if f.basis}
+    basis = next(iter(bases)) if len(bases) == 1 else "mixed" if len(bases) > 1 else None
     return {
         "issuer_id": target["issuer_id"],
         "metric_key": target["metric_key"],
@@ -758,11 +819,11 @@ def derived_row(
         "unit": derivation.unit,
         "currency": derivation.unit if _ISO_CURRENCY.fullmatch(derivation.unit) else None,
         "scale": None,
-        "basis": None,
+        "basis": basis,
         "scope": None,
         "raw_label": None,
         "raw_value_text": None,
-        "excerpt": None,
+        "excerpt": excerpt,
         "speaker": None,
         "kind": "derived",
         "formula_id": derivation.formula_id,
@@ -782,12 +843,49 @@ def derived_row(
     }
 
 
+def _same_inputs(stored: object, derivation: Derivation) -> bool:
+    """Whether a stored row's ``inputs_json`` names the figures ``derivation`` used. Fact ids do
+    not count: a figure stored again under a new id is the same input. A row stored before the
+    inputs carried a period type matches on the rest."""
+    try:
+        loaded: object = json.loads(str(stored or "null"))
+    except ValueError:
+        return False
+    if not isinstance(loaded, dict):  # a carried legacy derivation lists its inputs another way
+        return False
+    spec = cast(dict[str, Any], loaded)
+    if spec.get("formula") != derivation.formula_id:
+        return False
+    given = cast(list[dict[str, Any]], spec.get("inputs") or [])
+    return len(given) == len(derivation.inputs) and all(
+        (old.get("role"), old.get("metric_key"), old.get("period_end"), old.get("value"))
+        == (role, fact.metric_key, fact.period_end, fact.value)
+        and old.get("period_type", fact.period_type) == fact.period_type
+        for old, (role, fact) in zip(given, derivation.inputs, strict=True)
+    )
+
+
+def _lender(store: KernelStore, issuer_id: int) -> str | None:
+    """Why a ratio in ``NOT_FOR_LENDERS`` is withheld, or None for a business that does not
+    lend: the engine of its DCF runs, then the publisher's sector (``risk.sync``). With no
+    sector on file the business is unknown, and the ratio is withheld too."""
+    ticker = store.ticker(issuer_id)
+    runs = store.latest_series(ticker, "dcf", f"dcf:{ticker}:")
+    quoted = store.series(f"multiples:{ticker}", latest_only=True)
+    engines = {json.loads(row["detail_json"] or "{}").get("engine") for row in runs}
+    sector = json.loads(quoted[0]["detail_json"] or "{}").get("sector") if quoted else None
+    if engines & CREDIT_ENGINES or sector == "Financial Services":
+        return "credit_or_financial_business"
+    return None if sector else "business_type_unknown"
+
+
 def derive(
     store: KernelStore, ticker: str, formula_id: str, period_end: str, period_type: str | None
 ) -> tuple[int, Derivation] | Failure:
     """``calc.run`` that stores the result as a citable derived fact (``calc:<formula>``).
 
-    Idempotent: while the inputs stay the same, every call returns the same stored fact.
+    Idempotent: while the input figures stay the same, every call returns the same stored fact.
+    ``period_end`` may be any date of the quarter end; the result carries the issuer's own.
     """
     found = formula(formula_id)
     issuer_id = store.issuer_id(ticker)
@@ -795,26 +893,56 @@ def derive(
         return Failure(
             formula_id, period_end, "unknown_formula" if found is None else "unknown_issuer"
         )
+    period_end = facts.fact_end(store, issuer_id, period_end)
     outcome = run(
         formula_id, [series(store, ticker, m) for m in found.inputs], period_end, period_type
     )
     if isinstance(outcome, Failure):
         return outcome
+    # a wrapper (``yoy_pp@1:``, ``ex_items@1:``) ends with the formula it wraps
+    barred = next((m for name, m in NOT_FOR_LENDERS.items() if formula_id.endswith(name)), None)
+    if any(fact.metric_key.removeprefix(EX_ITEMS) == barred for _, fact in outcome.inputs) and (
+        reason := _lender(store, issuer_id)
+    ):
+        return Failure(formula_id, period_end, reason)
     key = metric_key(formula_id)
+    input_ends = sorted({f.period_end[:10] for _, f in outcome.inputs if f.period_end})
+    break_excerpt: str | None = None
+    if len(input_ends) >= 2:
+        from kernel import segments
+
+        hits = segments.breaks_overlapping(
+            store,
+            ticker,
+            metrics={f.metric_key for _, f in outcome.inputs},
+            start=input_ends[0],
+            end=input_ends[-1],
+        )
+        if hits:
+            break_excerpt = segments.format_break_warning(hits)
     supersedes: int | None = None
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
         # Every stored derivation, best ranked first. When the inputs changed back, the match is
         # not the winner: a new row then supersedes the winner, so readers see current inputs.
-        # An owner pick stays the winner, so its match is returned as it is.
+        # An owner pick, or a carried figure that outranks every derivation, stays the winner, so
+        # its match is returned as it is: a new row would lose again on every pass.
         ids = [fact.fact_id, *(other.fact_id for other in fact.alternates)]
         stored = {int(row["id"]): row for row in store.facts_by_id(ids)}
-        same = [i for i in ids if stored[i]["inputs_json"] == outcome.inputs_json()]
-        match = next((i for i in same if stored[i]["unit"] == outcome.unit), None)
-        if match is not None and (match == fact.fact_id or fact.override):
+        same = [i for i in ids if _same_inputs(stored[i]["inputs_json"], outcome)]
+        match = next(
+            (
+                i
+                for i in same
+                if stored[i]["unit"] == outcome.unit and stored[i]["excerpt"] == break_excerpt
+            ),
+            None,
+        )
+        stays = fact.override or stored[fact.fact_id]["extractor"] != EXTRACTOR
+        if match is not None and (match == fact.fact_id or stays):
             return match, outcome
-        if same:  # the winner, or the same inputs with a corrected unit
+        if same:  # the winner, or the same inputs with a corrected unit or break warning
             supersedes = fact.fact_id if match is not None else same[0]
     own = not store.in_transaction  # decide before any write opens an implicit transaction
     if own:
@@ -835,6 +963,7 @@ def derive(
         outcome,
         {"issuer_id": issuer_id, "metric_key": key, "metric_def_version": formula_id},
         supersedes_id=supersedes,
+        excerpt=break_excerpt,
     )
     fact_id = store.insert_one("facts", row)
     if own:

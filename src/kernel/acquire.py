@@ -22,7 +22,9 @@ import json
 import os
 import re
 import socket
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, cast
@@ -438,15 +440,41 @@ def exhibit_urls(index_html: str) -> list[str]:
     return exhibits or main
 
 
+_INDEXES: ContextVar[dict[str, object] | None] = ContextVar("sec_indexes", default=None)
+
+
+@contextmanager
+def one_index() -> Generator[None]:
+    """Inside this block the steps for one issuer share one fetch of its SEC submissions index.
+    A failed fetch is not kept, so the next step tries again."""
+    token = _INDEXES.set({})
+    try:
+        yield
+    finally:
+        _INDEXES.reset(token)
+
+
+def submissions_index(cik: str) -> object:
+    """An issuer's SEC submissions index as parsed JSON."""
+    url, held = SEC_SUBMISSIONS_URL.format(cik=f"{int(cik):010d}"), _INDEXES.get()
+    if held is not None and url in held:
+        return held[url]
+    loaded: object = json.loads(_get(url))
+    if held is not None:
+        held[url] = loaded
+    return loaded
+
+
 def _submissions(
     store: KernelStore, ticker: str, period_end: str, kind: str, cik: str | None
 ) -> tuple[str, dict[str, Any]] | Acquired:
-    """The issuer's SEC submissions index (and its fiscal year end), or a recorded failure."""
+    """The issuer's SEC submissions index, or a recorded failure. The fiscal year end and the
+    name it states are kept on the issuer."""
     try:
         cik = cik or cik_for(ticker)
         if cik is None:
             return _failed(store, ticker, period_end, kind, "cik_not_found")
-        loaded: object = json.loads(_get(SEC_SUBMISSIONS_URL.format(cik=f"{int(cik):010d}")))
+        loaded = submissions_index(cik)
     except (requests.RequestException, ValueError) as error:
         return _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
     if not isinstance(loaded, dict):
@@ -454,6 +482,21 @@ def _submissions(
     submissions = cast(dict[str, Any], loaded)
     if submissions.get("fiscalYearEnd"):
         store.set_fiscal_year_end(store.ensure_issuer(ticker), str(submissions["fiscalYearEnd"]))
+    if submissions.get("name"):
+        issuer_id = store.ensure_issuer(ticker)
+        store.set_issuer_name(issuer_id, str(submissions["name"]), overwrite=True)
+    forms = set(cast(list[str], submissions.get("filings", {}).get("recent", {}).get("form") or []))
+    regime = (
+        "10-K/10-Q"
+        if forms & {"10-K", "10-Q"}
+        else "40-F/6-K"
+        if "40-F" in forms
+        else "20-F/6-K"
+        if forms & {"20-F", "6-K"}
+        else None
+    )
+    if regime is not None:
+        store.set_issuer_accounting(store.ensure_issuer(ticker), filing_regime=regime)
     return cik, submissions
 
 
@@ -577,6 +620,8 @@ def sec_filings(
     """
     if issuers.results_pages(ticker):
         return ir_releases(store, ticker=ticker, since=since, today=dt.date.today())
+    if not issuers.is_sec_filer(ticker):
+        return [Acquired(None, False, "skipped", reason="manual_non_sec_issuer")]
     loaded = _submissions(store, ticker, since, EARNINGS_KIND, cik)
     if isinstance(loaded, Acquired):
         return [loaded]
@@ -697,20 +742,50 @@ def ir_releases(store: KernelStore, *, ticker: str, since: str, today: dt.date) 
     return out
 
 
+COMPANYFACTS_KIND = "sec_companyfacts_snapshot"
+
+
+def _companyfacts_current(store: KernelStore, ticker: str, cik: str, now: dt.datetime) -> bool:
+    """The held snapshot was checked under 20 hours ago and SEC lists no XBRL filing since a day
+    before that check (SEC can add a filing's facts after it lists the filing)."""
+    checked = store.last_acquired(store.ensure_issuer(ticker), COMPANYFACTS_KIND)
+    if checked is None or now - dt.datetime.fromisoformat(checked) > dt.timedelta(hours=20):
+        return False
+    edge = (dt.datetime.fromisoformat(checked) - dt.timedelta(days=1)).isoformat()[:16]
+    try:
+        index = cast(dict[str, Any], submissions_index(cik))
+        recent = cast(Mapping[str, Sequence[Any]], index["filings"]["recent"])
+        listed = list(zip(recent["isXBRL"], recent["acceptanceDateTime"], strict=True))
+    except (requests.RequestException, ValueError, KeyError, TypeError):
+        return False  # the index cannot tell: read the facts
+    return not any(xbrl and str(accepted)[:16] >= edge for xbrl, accepted in listed)
+
+
 def sec_sync(
-    store: KernelStore, *, ticker: str, period_end: str, cik: str | None = None
+    store: KernelStore,
+    *,
+    ticker: str,
+    period_end: str,
+    cik: str | None = None,
+    if_filed: bool = False,
 ) -> Acquired:
-    """``acquire.sec_sync``: the issuer's SEC XBRL companyfacts snapshot."""
-    kind = "sec_companyfacts_snapshot"
+    """``acquire.sec_sync``: the issuer's SEC XBRL companyfacts snapshot. It is SEC's largest
+    file, so with ``if_filed`` it is ``unchanged`` and not fetched until SEC lists a new XBRL
+    filing. It is still read once a day, because SEC can correct it with no new filing."""
+    kind, now = COMPANYFACTS_KIND, dt.datetime.now(dt.UTC)
+    if not issuers.is_sec_filer(ticker):
+        return Acquired(None, False, "skipped", reason="non_sec_issuer")
     try:
         cik = cik or cik_for(ticker)
         if cik is None:
             return _failed(store, ticker, period_end, kind, "cik_not_found")
+        if if_filed and _companyfacts_current(store, ticker, cik, now):
+            return Acquired(None, True, "unchanged")
         url = SEC_COMPANYFACTS_URL.format(cik=f"{int(cik):010d}")
         content = _get(url)
     except requests.RequestException as error:
         return _failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")
-    return store_bytes(
+    got = store_bytes(
         store,
         ticker=ticker,
         source="sec_xbrl",
@@ -719,6 +794,20 @@ def sec_sync(
         content=content,
         period_end=period_end,
     )
+    if got.reused and got.document_id is not None and store.document_has_content(got.document_id):
+        (held,) = store.documents_by_id([got.document_id])
+        store.set_coverage(
+            {
+                "issuer_id": int(held["issuer_id"]),
+                "period_end": str(held["period_end"]),
+                "document_kind": kind,
+                "acquisition_status": "acquired",
+                "extraction_status": "extracted",
+                "document_id": got.document_id,
+                "checked_at": now.isoformat(timespec="seconds"),
+            }
+        )
+    return got
 
 
 def failed(store: KernelStore, ticker: str, period_end: str, kind: str, reason: str) -> Acquired:

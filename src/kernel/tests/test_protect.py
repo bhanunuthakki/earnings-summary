@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, offsite, protect
+from kernel import acquire, ir_docs, offsite, protect
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -30,15 +30,33 @@ def _columns(path: Path) -> dict[str, list[tuple[str, str]]]:
     return out
 
 
+def _indexes(path: Path) -> dict[str, tuple[str, int, list[str]]]:
+    """Every named index: its table, whether it is unique, and its columns."""
+    conn = sqlite3.connect(path)
+    out: dict[str, tuple[str, int, list[str]]] = {}
+    for table in _columns(path):
+        for row in conn.execute(f'PRAGMA index_list("{table}")').fetchall():
+            columns = [str(c[2]) for c in conn.execute(f'PRAGMA index_info("{row[1]}")')]
+            out[str(row[1])] = (table, int(row[2]), columns)
+    conn.close()
+    return out
+
+
 def _version_one(path: Path) -> None:
     """Turn a new file back into schema version 1, as the host database was."""
     conn = sqlite3.connect(path)
     conn.executescript(
         "CREATE TABLE llm_calls (id INTEGER PRIMARY KEY, called_at TEXT NOT NULL);"
+        "DROP INDEX artifacts_unique_input;"
+        "DROP INDEX thesis_checks_unique_slot;"
         "ALTER TABLE thesis_checks DROP COLUMN period_end;"
         "ALTER TABLE thesis_checks DROP COLUMN period_type;"
         "ALTER TABLE thesis_checks DROP COLUMN value;"
         "ALTER TABLE thesis_checks DROP COLUMN thesis_sha256;"
+        "ALTER TABLE thesis_checks DROP COLUMN unit;"
+        "ALTER TABLE thesis_checks DROP COLUMN threshold;"
+        "ALTER TABLE thesis_checks DROP COLUMN comparator;"
+        "ALTER TABLE thesis_checks DROP COLUMN soft;"
         "DROP TABLE owner_lists;"
         "DROP TABLE decisions;"
         "ALTER TABLE journal DROP COLUMN status;"
@@ -58,8 +76,9 @@ def test_migrations_bring_version_one_to_the_new_schema(tmp_path: Path) -> None:
     _version_one(old)
     with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
         KernelStore.open(old)
-    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6, 7]
+    assert kernel_store.migrate(old) == [2, 3, 4, 5, 6, 7, 8]
     assert _columns(old) == _columns(fresh)
+    assert _indexes(old) == _indexes(fresh)
     KernelStore.open(old).close()
     assert kernel_store.migrate(old) == []
 
@@ -230,6 +249,36 @@ def test_doctor_reports_an_overdue_readout(tmp_path: Path) -> None:
         store, since="2026-06-30", now=dt.datetime(2026, 10, 30, 3, tzinfo=dt.UTC), cli=False
     )
     assert not late["ok"] and late["problems"] == ["readout overdue: ACME 2026-09-30"]
+    detail = {"ticker": "ACME", "period_end": "2026-09-30", "failures": [{"figure": "$7"}]}
+    store.begin()
+    store.insert_one("runs", {"job": "readout", "started_at": "2026-10-30T01:00:00+00:00",
+                              "status": "refused", "detail_json": json.dumps(detail)})  # fmt: skip
+    store.commit()
+    stuck = protect.doctor(
+        store, since="2026-06-30", now=dt.datetime(2026, 10, 30, tzinfo=dt.UTC), cli=False
+    )
+    assert stuck["problems"] == ["readout refused: ACME 2026-09-30 (1 gate failures)"]
+    store.close()
+
+
+def test_doctor_names_decks_that_wait_for_a_look_in_the_owners_browser(tmp_path: Path) -> None:
+    store = _filled(tmp_path)
+    store.begin()
+    acquire.store_bytes(store, ticker="ACME", source="sec_edgar", kind=acquire.EARNINGS_KIND,
+                        url="https://www.sec.gov/r.htm", content=b"<p>Q3</p>",
+                        period_end="2026-09-30", filed_at="2026-10-29T20:00:00+00:00")  # fmt: skip
+    store.set_portfolio(["ACME"])
+    store.commit()
+
+    def slides(day: int) -> list[str]:
+        clock = dt.datetime(2026, 11, day, tzinfo=dt.UTC)
+        got = protect.doctor(store, since="2026-09-30", now=clock, cli=False)["problems"]
+        return [p for p in got if "slide" in p]
+
+    assert slides(1) == []  # decks are listed late: the first days are no problem
+    assert slides(3) == ["slide decks to look up in Chrome: ACME"]
+    ir_docs.add(store, [{"ticker": "ACME", "quarter": "Q3 2026", "url": None}], since="2026-09-30")
+    assert slides(3) == []
     store.close()
 
 

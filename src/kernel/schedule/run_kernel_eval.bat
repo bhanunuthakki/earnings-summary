@@ -15,7 +15,7 @@ setlocal
 set "CASES=%~2"
 set "CANDIDATE=%~3"
 rem Owner decision 2026-11-29: gemini-4-neon (Gemini) is the candidate against
-rem claude-sonnet-5-5 (Claude), capped at $25 a run.
+rem claude-opus-5-6 (Claude; pin changed 2026-12-25), capped at $25 a run.
 if "%CANDIDATE%"=="" set "CANDIDATE=gemini-4-neon"
 call "%~dp0kernel_env.bat" "%~4" || exit /b 2
 if "%CASES%"=="" set "CASES=%KHOME%\eval_cases"

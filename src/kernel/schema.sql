@@ -172,6 +172,9 @@ CREATE TABLE artifacts (
     legacy_ref TEXT UNIQUE
 );
 CREATE INDEX artifacts_issuer_kind ON artifacts (issuer_id, kind, period_end);
+-- One artifact per evidence hash (v8): saving the same inputs again returns the stored one.
+CREATE UNIQUE INDEX artifacts_unique_input
+    ON artifacts (issuer_id, kind, period_end, input_sha256);
 
 CREATE TABLE runs (
     id INTEGER PRIMARY KEY,
@@ -236,8 +239,15 @@ CREATE TABLE thesis_checks (
     period_end TEXT,
     period_type TEXT,
     value REAL,
-    thesis_sha256 TEXT
+    thesis_sha256 TEXT,
+    unit TEXT,  -- the rule's unit: `value` and `threshold` are both stated in it
+    threshold REAL,  -- NULL, as `comparator` is, when the line states no single threshold
+    comparator TEXT,
+    soft INTEGER NOT NULL DEFAULT 0  -- 1: a watch signal, which never breaks the thesis
 );
+-- One current verdict per rule and period end (v8): a changed verdict replaces the stored one.
+CREATE UNIQUE INDEX thesis_checks_unique_slot
+    ON thesis_checks (issuer_id, period_end, line_key);
 
 -- Governance records: investing tenets, affirmed portfolio limits (`constraint`), and open
 -- red-team challenges (`question` with `detail.source = 'red_team'`). Investment decisions

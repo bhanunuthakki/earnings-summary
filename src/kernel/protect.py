@@ -26,7 +26,7 @@ import tarfile
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import llm, loop, offsite, risk, thesis
+from kernel import ir_docs, llm, loop, offsite, risk, thesis
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -287,6 +287,15 @@ def restore(source: Path, target: Path, *, owner_to: Path | None = None) -> dict
     return done | {"ok": not problems, "problems": problems}
 
 
+def deck_problems(store: KernelStore, since: str, clock: dt.datetime) -> list[str]:
+    """Names that reported over three days ago and whose deck still waits for a look in the
+    owner's browser (``kernel feeds deck-links``)."""
+    late = (clock - dt.timedelta(days=3)).date().isoformat()
+    looks = ir_docs.missing(store, loop.covered(store), since=since)
+    waiting = [str(look["ticker"]) for look in looks if look["reported"] < late]
+    return [f"slide decks to look up in Chrome: {', '.join(waiting)}"] if waiting else []
+
+
 def freshness(store: KernelStore, clock: dt.datetime) -> tuple[dict[str, Any], list[str]]:
     """The newest close, macro and book observation and the last daily-duty pass. Missing
     data is a problem only once the loop has run, so a new database is not failed."""
@@ -324,9 +333,10 @@ def doctor(
     clock = now or dt.datetime.now(dt.UTC)
     integrity = store.check()
     blobs = blob_problems(store)
+    covered = loop.coverage(store, since=since, root=root)
     overdue = [
         row
-        for row in loop.coverage(store, since=since, root=root)
+        for row in covered
         if row.get("status") == "due"
         and row.get("arrived_at")
         and (clock - loop.when(str(row["arrived_at"]))).total_seconds() / 3600 > OVERDUE_HOURS
@@ -334,10 +344,16 @@ def doctor(
     signed_in = llm.signed_in() if cli else None
     problems = integrity + [f"{kind}: {sha}" for kind, hashes in blobs.items() for sha in hashes]
     problems += [f"readout overdue: {row['ticker']} {row['period_end']}" for row in overdue]
+    problems += [
+        f"readout refused: {row['ticker']} {row['period_end']} "
+        f"({len(row['refused']['failures'])} gate failures)"
+        for row in covered
+        if "refused" in row
+    ]
     if cli and not signed_in:
         problems.append("claude CLI is not signed in")
     fresh, stale = freshness(store, clock)
-    problems += stale
+    problems += stale + deck_problems(store, since, clock)
     if backup_folder is not None:
         problems += backup_problems(backup_folder, clock)
     return {

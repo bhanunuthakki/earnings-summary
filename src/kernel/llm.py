@@ -14,6 +14,7 @@ code only (HTTP status or exception class), never response text, so nothing echo
 
 from __future__ import annotations
 
+import base64
 import datetime as dt
 import hashlib
 import json
@@ -22,7 +23,7 @@ import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
@@ -31,7 +32,7 @@ import requests
 
 from kernel.store import KernelStore
 
-MODEL = "claude-sonnet-5-5"  # legacy pin for purpose post_earnings_readout
+MODEL = "claude-opus-5-6"  # owner decision 2026-12-25
 TRANSPORT = "subscription_cli"
 API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
 API_KEY_VAR = "CLAUDE_API_KEY"  # pragma: allowlist secret
@@ -176,31 +177,82 @@ def _num(value: object) -> int | None:
 
 
 def complete(
-    prompt: str, *, model: str = MODEL, timeout_s: int = 1200, allow_api_key: bool = False
+    prompt: str,
+    *,
+    model: str = MODEL,
+    timeout_s: int = 1200,
+    allow_api_key: bool = False,
+    documents: Sequence[bytes] = (),
 ) -> Completion:
-    """Run one prompt through ``claude -p`` on the subscription.
+    """Run one prompt through ``claude -p`` on the subscription. ``documents`` are PDFs the
+    model reads as pages (text and image) before the prompt.
 
     With ``allow_api_key`` (the owner's per-run permission), a ``quota`` failure retries once
     on ``CLAUDE_API_KEY``. A missing key fails as ``quota_no_api_key``.
     """
     try:
-        return _run(prompt, model=model, timeout_s=timeout_s, key=None)
+        return _run(prompt, model=model, timeout_s=timeout_s, key=None, documents=documents)
     except LLMError as error:
         if error.reason != "quota" or not allow_api_key:
             raise
     key = api_key()
     if key is None:
         raise LLMError("quota_no_api_key", model=model, transport=API_KEY_TRANSPORT)
-    return _run(prompt, model=model, timeout_s=timeout_s, key=key)
+    return _run(prompt, model=model, timeout_s=timeout_s, key=key, documents=documents)
 
 
-def _run(prompt: str, *, model: str, timeout_s: int, key: str | None) -> Completion:
-    """One ``claude -p`` call (prompt on stdin, JSON envelope on stdout)."""
+# The CLI drops a message's PDFs over about 19 MB in total and still answers, as if there were none
+# (measured on 2.1.281: 18.7 MB arrives, 19.2 MB does not). A larger file goes in parts.
+MAX_DOCUMENT_BYTES = 17_000_000
+
+
+def _message(prompt: str, documents: Sequence[bytes]) -> str:
+    """The CLI's stream-json input: one user message, each PDF first and then the prompt."""
+    blocks: list[dict[str, Any]] = [
+        {
+            "type": "document",
+            "source": {
+                "type": "base64",
+                "media_type": "application/pdf",
+                "data": base64.b64encode(content).decode("ascii"),
+            },
+        }
+        for content in documents
+    ]
+    content = [*blocks, {"type": "text", "text": prompt}]
+    return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
+
+
+def _envelope(stdout: str, streamed: bool) -> object:
+    """The CLI's JSON result: all of stdout, or the ``result`` line of a stream."""
+    if not streamed:
+        return json.loads(stdout)
+    for line in reversed(stdout.split("\n")):  # JSON text may hold other line separators
+        if line.startswith("{") and '"result"' in line:
+            loaded: object = json.loads(line)
+            if isinstance(loaded, dict) and cast("dict[str, Any]", loaded).get("type") == "result":
+                return cast("object", loaded)
+    return None
+
+
+def _run(
+    prompt: str,
+    *,
+    model: str,
+    timeout_s: int,
+    key: str | None,
+    documents: Sequence[bytes] = (),
+) -> Completion:
+    """One ``claude -p`` call (prompt on stdin, JSON envelope on stdout; stream-json both ways
+    when it carries documents)."""
     transport = API_KEY_TRANSPORT if key else TRANSPORT
     binary = shutil.which("claude")
     if binary is None:
         raise LLMError("no_cli", model=model, transport=transport)
-    argv = [binary, "-p", "--model", model, "--output-format", "json"]
+    if sum(map(len, documents)) > MAX_DOCUMENT_BYTES:
+        raise LLMError("documents_too_large", model=model, transport=transport)
+    argv = [binary, "-p", "--model", model, "--output-format"]
+    argv += ["stream-json", "--verbose", "--input-format", "stream-json"] if documents else ["json"]
     argv += ["--no-session-persistence", "--safe-mode", "--tools", ""]
     start = time.monotonic()
 
@@ -214,7 +266,7 @@ def _run(prompt: str, *, model: str, timeout_s: int, key: str | None) -> Complet
         try:
             run = subprocess.run(
                 argv,
-                input=prompt,
+                input=_message(prompt, documents) if documents else prompt,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -230,7 +282,7 @@ def _run(prompt: str, *, model: str, timeout_s: int, key: str | None) -> Complet
             raise fail("spawn") from None
     elapsed_ms = int((time.monotonic() - start) * 1000)
     try:
-        payload = json.loads(run.stdout)
+        payload = _envelope(run.stdout, bool(documents))
     except ValueError:
         payload = None
     body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}

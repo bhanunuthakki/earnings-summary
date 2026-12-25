@@ -382,3 +382,31 @@ def test_constant_currency_growth_guidance_carries_cc_tag_and_passes_gate(
     table = drivers.section(store, "ACME", ENDS)
     assert "FY 2026-12-31: at least 23.0% (CC) [f:" in table
     assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
+
+
+def test_drivers_section_surfaces_active_basis_break_and_passes_gate(store: KernelStore) -> None:
+    from kernel import segments
+
+    store.begin()
+    store.ensure_metrics(segments.METRIC_ROWS)
+    store.insert_one(
+        "facts",
+        {
+            "issuer_id": 1,
+            "metric_key": segments.BASIS_BREAK,
+            "period_end": "2026-09-30",
+            "period_type": None,
+            "dims_json": '{"first_period": "2026-09-30", "kind": "accounting_basis", "metric": "fin:revenue"}',
+            "value": None,
+            "text_value": "UK business model change",
+            "kind": "reported",
+            "status": "admitted",
+            "captured_at": "t",
+        },
+    )
+    store.commit()
+    table = drivers.section(store, "ACME", ENDS)
+    assert (
+        "Active breaks in window (do not smooth across boundary): basis break (2026-09-30" in table
+    )
+    assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []

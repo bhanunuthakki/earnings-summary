@@ -12,6 +12,7 @@ import json
 from collections.abc import Mapping
 from typing import Any
 
+from kernel import issuers
 from kernel.store import KernelStore
 
 KINDS = ("question", "tenet", "constraint")
@@ -37,13 +38,14 @@ def add(
         raise ValueError(f"unknown journal kind {kind!r}; one of {', '.join(KINDS)}")
     if not body.strip():
         raise ValueError("a journal entry needs a body")
+    symbol = issuers.issuer_ticker(ticker) if ticker else None  # refused before any write
     own = not store.in_transaction
     if own:
         store.begin()
     journal_id = store.insert_one(
         "journal",
         {
-            "issuer_id": store.ensure_issuer(ticker) if ticker else None,
+            "issuer_id": store.ensure_issuer(symbol) if symbol else None,
             "kind": kind,
             "body": body.strip(),
             "created_at": _now(),

@@ -12,10 +12,11 @@ the newest annual instance when the loop has not. The axis is the geographic one
 reports revenue by country segments instead (every member an area or "Other ...") is read
 from its segment axis (legacy's "Brazil Segment" is "Brazil").
 
-``mix`` reads the facts back through the shared resolver (``facts.resolve``). Areas often
-nest (US, Non-US and the Netherlands inside Non-US): the mix is the largest set of members
-that adds to reported revenue within 1%; with no such set the year is not a mix and comes
-back with its reason, never rescaled (legacy reported partial disclosures the same way).
+``mix`` reads the facts back through the shared resolver (``facts.get``), so owner picks and
+rejects hold here too. Areas often nest (US, Non-US and the Netherlands inside Non-US): the
+mix is the largest set of members that adds to reported revenue within 1%; with no such set
+the year is not a mix and comes back with its reason, never rescaled (legacy reported
+partial disclosures the same way).
 """
 
 from __future__ import annotations
@@ -46,12 +47,23 @@ CURRENCY = {
     "uruguay": "UYU", "united states": "USD", "u.s.": "USD", "us": "USD", "usa": "USD",
     "united states of america": "USD", "north america": "USD",
     "north america operations": "USD", "us operations": "USD",
-    "united states and canada": "USD", "canada": "CAD", "israel": "ILS", "denmark": "DKK",
-    "china": "CNY", "japan": "JPY", "united kingdom": "GBP", "germany": "EUR",
-    "france": "EUR", "netherlands": "EUR", "ireland": "EUR", "europe": "EUR",
-    "taiwan": "TWD", "south korea": "KRW", "india": "INR", "us canada": "USD",
-    "australia": "AUD", "switzerland": "CHF", "spain": "EUR", "italy": "EUR",
-    "singapore": "SGD", "hong kong": "HKD",
+    "united states and canada": "USD", "us & canada": "USD", "canada": "CAD", "israel": "ILS",
+    "denmark": "DKK", "china": "CNY", "mainland china": "CNY", "greater china": "CNY",
+    "prc": "CNY", "japan": "JPY", "united kingdom": "GBP", "uk": "GBP", "u.k.": "GBP",
+    "britain": "GBP", "great britain": "GBP", "germany": "EUR", "france": "EUR",
+    "netherlands": "EUR", "ireland": "EUR", "europe": "EUR", "austria": "EUR", "belgium": "EUR",
+    "finland": "EUR", "portugal": "EUR", "sweden": "SEK", "norway": "NOK", "poland": "PLN",
+    "taiwan": "TWD", "south korea": "KRW", "korea": "KRW", "republic of korea": "KRW",
+    "india": "INR", "us canada": "USD", "australia": "AUD", "new zealand": "NZD",
+    "switzerland": "CHF", "spain": "EUR", "italy": "EUR", "singapore": "SGD", "hong kong": "HKD",
+    # M-72: multi-currency regional disclosures mapped honestly as named regional baskets.
+    "emea": "EMEA_BASKET", "europe, middle east and africa": "EMEA_BASKET",
+    "europe, middle east, and africa": "EMEA_BASKET",
+    "latin america": "LATAM_BASKET", "latam": "LATAM_BASKET",
+    "asia-pacific": "APAC_BASKET", "asia pacific": "APAC_BASKET", "apac": "APAC_BASKET",
+    "asia": "APAC_BASKET", "americas": "AMERICAS_BASKET",
+    "international": "INTL_BASKET", "rest of world": "ROW_BASKET",
+    "rest of the world": "ROW_BASKET",
 }  # fmt: skip
 UNMAPPED = "UNMAPPED"
 
@@ -243,10 +255,7 @@ def sync(store: KernelStore, tickers: Sequence[str], *, get: Any = acquire.get) 
 def mix(store: KernelStore, ticker: str) -> dict[str, Any] | None:
     """The latest fiscal year's revenue shares by area, or ``None`` with no facts; a year
     that is not a mix comes back with ``reason`` and no shares."""
-    issuer_id = store.issuer_id(ticker)
-    if issuer_id is None:
-        return None
-    found = list(facts.resolve(store.admitted_facts(issuer_id, [METRIC]), ticker))
+    found = facts.get(store, ticker, [METRIC]).facts
     if not found:
         return None
     end = max(f.period_end for f in found)

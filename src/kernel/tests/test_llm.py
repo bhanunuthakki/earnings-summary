@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import subprocess
 from collections.abc import Callable
@@ -41,8 +42,45 @@ def test_success_parses_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake(monkeypatch, seen, out=json.dumps(envelope))
     done = llm.complete(PRIVATE_PROMPT)
     assert (done.text, done.input_tokens, done.output_tokens, done.cost_usd) == ("hello", 7, 3, 0.5)
-    assert (done.model, done.transport) == ("claude-sonnet-5-5", "subscription_cli")
+    assert (done.model, done.transport) == ("claude-opus-5-6", "subscription_cli")
     assert seen["input"] == PRIVATE_PROMPT and "-p" in seen["argv"]
+
+
+def test_documents_go_as_pdf_blocks_and_the_answer_is_the_stream_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: dict[str, Any] = {}
+    lines = [
+        {"type": "system", "subtype": "init"},
+        {"type": "assistant", "message": {"content": [{"type": "text", "text": '"result"'}]}},
+        {"type": "result", "result": " read ", "usage": {"output_tokens": 3}},
+    ]
+    _fake(monkeypatch, seen, out="\n".join(json.dumps(line) for line in lines) + "\n")
+    done = llm.complete(PRIVATE_PROMPT, documents=[b"%PDF-1.4 x"])
+    assert (done.text, done.output_tokens, done.transport) == ("read", 3, "subscription_cli")
+    argv = seen["argv"]
+    assert argv[argv.index("--output-format") + 1] == argv[argv.index("--input-format") + 1]
+    assert argv[argv.index("--tools") + 1] == ""  # text in a deck can start no tool
+    pdf, asked = json.loads(seen["input"])["message"]["content"]
+    assert base64.b64decode(pdf["source"]["data"]) == b"%PDF-1.4 x"
+    assert asked == {"type": "text", "text": PRIVATE_PROMPT}
+    limit = {"type": "result", "is_error": True, "result": "You've hit your usage limit"}
+    for out, code, reason in ((json.dumps(limit), 1, "quota"), ("", 0, "bad_output")):
+        _fake(monkeypatch, {}, out=out, code=code)
+        with pytest.raises(llm.LLMError) as caught:
+            llm.complete(PRIVATE_PROMPT, documents=[b"%PDF-1.4 x"])
+        assert caught.value.reason == reason
+    monkeypatch.setattr(llm, "MAX_DOCUMENT_BYTES", 9)  # the CLI would drop them and still answer
+    seen.clear()
+    _fake(monkeypatch, seen, out="{}")
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(PRIVATE_PROMPT, documents=[b"%PDF-", b"%PDF-"])
+    assert caught.value.reason == "documents_too_large" and seen == {}
+    monkeypatch.undo()
+    # a raw line separator inside the answer does not cut the result line
+    answer = json.dumps({"type": "result", "result": "a\u2028b\u0085c"}, ensure_ascii=False)
+    _fake(monkeypatch, {}, out=f"{answer}\r\n")
+    assert llm.complete(PRIVATE_PROMPT, documents=[b"%PDF-1.4 x"]).text == "a\u2028b\u0085c"
 
 
 def test_nonzero_exit_hides_prompt(monkeypatch: pytest.MonkeyPatch) -> None:

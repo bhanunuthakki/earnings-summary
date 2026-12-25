@@ -9,12 +9,14 @@ Rules (spec P2, with one tightening):
   DCF value), which is never a company-reported fact.
 - The number must match a cited object. A fact matches when its value equals the number
   at the number's shown precision (``64.6 billion`` covers 64.55-64.65 billion). A
-  passage matches when the same number appears in its text.
+  passage matches when the same number appears in its text. In a statement printed as text,
+  the nearest scale heading before a bare number ("(in millions)", "($ billions)") scales it.
 - Tightening: an ``Inference:`` label marks a claim as the analyst's, but a number inside
   it still needs a citation. Every figure comes from ``facts.get`` or ``calc.*``.
 - A ``[p:]`` cite of a release table matches a cell, not the table text. When the number
   sits in more than one row, the sentence must name the row label
-  (``table_cell_ambiguous`` otherwise).
+  (``table_cell_ambiguous`` otherwise). An amount printed inside a row label is source text
+  too, and the digits of a row label quoted in full are part of its name.
 - A sentence that cites ``[t:<rule>]`` and states a verdict must state the one ``thesis.check``
   stored for that rule and quarter: ``met``, ``on watch``, ``broken`` or ``cannot be judged``
   (``verdict_mismatch``). Each cited rule has its verdict stated at least once
@@ -26,17 +28,20 @@ Rules (spec P2, with one tightening):
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 
-Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``), SEC form names (``10-K``),
-accounting-standard names (``IAS 34``, ``ASC 606``) and numbers inside cite
-tokens are not figures.
+Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``, ``Q3-26``), SEC form names
+(``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``) and
+numbers inside cite tokens are not figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
-Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact.
+Saving is idempotent on ``input_sha256``: unchanged inputs return the existing artifact, whatever
+the new body says. A caller that keeps another version of the same evidence puts what differs (the
+body, or a forced run's time) in the hash.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import html
 import json
 import re
 import sqlite3
@@ -48,7 +53,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v11"  # v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v13"  # v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 # A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
@@ -74,6 +79,13 @@ _UNIT = (
     r"%|percent|percentage points?|pp|bps|basis points|x|"
     r"thousand|million|billion|trillion|mn|bn|tn|[kmb](?![a-z])"
 )
+# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period) and "phase 3", "phase 2/3";
+# not "Q3-50 Million", a figure, but still "Q3-26 PP&E", "M&A", "B2B" or "Xbox", which hold no unit.
+_PERIOD_OR_PHASE = re.compile(
+    r"\b(?:(?:Q[1-4]|[1-4]Q|H[12]|[12]H|FY|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
+    r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?)\b"
+    rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))"
+)
 _NUMBER = re.compile(
     r"(?<![\w.:\[])(?P<currency>[$€£])?(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
     rf"(?:\s?(?P<unit>{_UNIT}))?(?![\w])",
@@ -89,6 +101,16 @@ _GLUED_CURRENCY = re.compile(
 # "IAS 34", "IFRS 15", "ASC 606", "Topic 842": a standard's number is part of its name.
 _STANDARD = re.compile(r"\b(?:IAS|IFRS|ASC|SFAS|FAS|Topic)\s*$")
 _LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
+# "(in millions, except per share data)", "($ billions)", "amounts in thousands": the scale of the
+# bare numbers after it, up to the next one (one release passage can hold both kinds of table).
+_SCALE_HEADING = re.compile(
+    r"\((?:[^()\n]{0,60}\b)?in\s+(thousand|million|billion)s\b([^()]{0,80})\)"
+    r"|\(\s*(?:U\.?S\.?)?\s*[$€£]\s?(?:in\s+)?(thousand|million|billion)s?\s*\)"
+    r"|\b(?:amounts?|figures?|dollars)\s+(?:are\s+)?in\s+(thousand|million|billion)s\b",
+    re.IGNORECASE,
+)
+_SERIES_SCALE = {"usd_m": 1e6, "usd_b": 1e9}  # DCF parts are stored in millions or billions
+_DIGIT = re.compile(r"\d")
 _SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
 
 
@@ -146,7 +168,7 @@ def _is_year(match: re.Match[str]) -> bool:
 
 def figures(sentence: str) -> Iterator[Figure]:
     """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
-    text = _CITE.sub(" ", sentence)
+    text = _PERIOD_OR_PHASE.sub(" ", _CITE.sub(" ", sentence))
     text = _GLUED_CURRENCY.sub(r"\1 ", _WINDOW.sub(" ", _ISO_DATE.sub(" ", text)))
     matches = [
         m
@@ -168,43 +190,110 @@ def sentences(body: str) -> list[str]:
     return [part.strip() for part in _SENTENCE.split(body) if part and part.strip()]
 
 
+def _matches(figure: Figure, value: float) -> bool:
+    return abs(value - figure.value) <= figure.tolerance + 1e-9
+
+
 def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -> bool:
     value = row["value"]
     if value is None:
         return False
-    candidates = [abs(float(value))]
-    if figure.percent_like and (abs(float(value)) <= 1.5 or row["unit"] == "ratio"):
-        candidates.append(abs(float(value)) * 100.0)  # a fraction shown as a percent
-    if figure.scale == 1.0 and not figure.percent_like:
-        # "$64.6 billion" and "$64,601 million" both match 64,601,000,000; a bare number
-        # may be the value in thousands, millions or billions, or part of the metric's name
-        # (the 15 and 90 of ``kpi:NU:npl_15_90``).
-        candidates += [abs(float(value)) / scale for scale in (1e3, 1e6, 1e9)]
-        if name == "metric_key":  # a series key's digits are its dates, never a value
-            candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
-    return any(abs(candidate - figure.value) <= figure.tolerance + 1e-9 for candidate in candidates)
+    raw_values: list[float] = [abs(float(value))]
+    if name == "metric_key" and "text_value" in tuple(row.keys()) and row["text_value"]:
+        try:
+            loaded: object = json.loads(str(row["text_value"]))
+        except ValueError:
+            loaded = None
+        if isinstance(loaded, dict):
+            meta = cast(dict[str, Any], loaded)
+            for bound in ("low", "high"):
+                bound_val = meta.get(bound)
+                if isinstance(bound_val, (int, float)) and not isinstance(bound_val, bool):
+                    raw_values.append(abs(float(bound_val)))
+    candidates: list[float] = []
+    scale = _SERIES_SCALE.get(str(row["unit"])) if not figure.percent_like else None
+    for raw in raw_values:
+        candidates.append(raw)
+        if scale:
+            candidates.append(raw * scale)
+        if figure.percent_like and (raw <= 1.5 or row["unit"] == "ratio"):
+            candidates.append(raw * 100.0)  # a fraction shown as a percent
+        if figure.scale == 1.0 and not figure.percent_like:
+            # "$64.6 billion" and "$64,601 million" both match 64,601,000,000; a bare number
+            # may be the value in thousands, millions or billions, or part of the metric's name
+            # (the 15 and 90 of ``kpi:NU:npl_15_90``).
+            candidates += [raw / factor for factor in (1e3, 1e6, 1e9)]
+    if figure.scale == 1.0 and not figure.percent_like and name == "metric_key":
+        # a series key's digits are its dates, never a value
+        candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
+    return any(_matches(figure, candidate) for candidate in candidates)
 
 
-def _passage_supports(figure: Figure, text: str) -> bool:
+def _headed_figures(text: str) -> Iterator[tuple[float, str]]:
+    """Each bare number under a scale heading, scaled, with the line around it. Under "except
+    per share" a number with decimals may be a per-share amount, so it is left out."""
+    headings = list(_SCALE_HEADING.finditer(text))
+    for heading, following in zip(headings, [*headings, None][1:], strict=True):
+        scale = _SCALE[str(heading[1] or heading[3] or heading[4]).lower()]
+        per_share = "per share" in (heading[2] or "").lower()
+        under = text[heading.end() : following.start() if following else len(text)]
+        for found in figures(under):
+            bare = found.scale == 1.0 and not found.percent_like
+            if bare and not (per_share and "." in found.text):
+                yield found.value * scale, f"{heading[0]} … {found.text}"
+
+
+def stated_in(figure: Figure, text: str) -> str | None:
+    """The part of a source text that states the figure, or ``None``."""
+    text = html.unescape(text)  # older extractions kept codes: "3.64&#160;billion"
     for sentence in sentences(text) or [text]:
         for found in figures(sentence):
             if abs(found.value - figure.value) <= max(figure.tolerance, found.tolerance) + 1e-9:
-                return True
-    return False
+                return sentence
+    if figure.scale == 1.0 or figure.percent_like:
+        return None
+    return next((line for value, line in _headed_figures(text) if _matches(figure, value)), None)
 
 
-def _table_support(figure: Figure, cells_json: str, sentence: str) -> str | None:
+def _without_row_labels(sentence: str, cells: Sequence[Mapping[str, Any]]) -> str:
+    """The sentence without the row labels it quotes in full: the 1 of "Margin(1)" is a mark."""
+    labels = {str(cell["label"]) for cell in cells}
+    for label in sorted(labels, key=len, reverse=True):
+        if re.search(r"\d", label) and re.search(r"[A-Za-z]{3}", label):
+            sentence = re.sub(
+                rf"(?<!\w){re.escape(label)}(?!\w)", " ", sentence, flags=re.IGNORECASE
+            )
+    return sentence
+
+
+def _label_states(figure: Figure, cells: Sequence[Mapping[str, Any]]) -> bool:
+    """An amount printed in a row label ("less allowance of $61,114"), at the row's scale."""
+    if figure.percent_like:
+        return False
+    amounts = {
+        (found.value, float(cell.get("scale") or 1.0) if found.text[0] in "$€£" else 1.0)
+        for cell in cells
+        for found in figures(html.unescape(str(cell["label"])))
+        if found.scale == 1.0 and not found.percent_like and len(_DIGIT.findall(found.text)) >= 4
+    }
+    return any(_matches(figure, v) or _matches(figure, v * scale) for v, scale in amounts)
+
+
+_PERCENT_UNITS = {"percent", "percentage_points", "bps"}
+
+
+def _table_support(figure: Figure, cells: Sequence[Mapping[str, Any]], sentence: str) -> str | None:
     """``None`` when one table row holds the number (or the sentence names its row)."""
-    cells = cast(list[dict[str, Any]], json.loads(cells_json))
     rows: dict[str, str] = {}
     for cell in cells:
         value = abs(float(cell["value"]))
-        candidates = [value, value * float(cell.get("scale") or 1.0)]
-        if any(abs(c - figure.value) <= figure.tolerance + 1e-9 for c in candidates):
+        if "unit" in cell and figure.percent_like != (cell["unit"] in _PERCENT_UNITS):
+            continue  # a deck note's row states its unit: a count of 120 is not 120%
+        if any(_matches(figure, c) for c in (value, value * float(cell.get("scale") or 1.0))):
             label = str(cell["label"])
             rows[f"{cell.get('section', '')} > {label}"] = label
     if not rows:
-        return "figure_not_in_cited_source"
+        return None if _label_states(figure, cells) else "figure_not_in_cited_source"
     if len(rows) == 1:
         return None
     lowered = re.sub(r"\s+", " ", sentence.lower())
@@ -273,6 +362,11 @@ def check(
     rule_ids = sorted({i for k, i in _CITE.findall(body) if k == "t"})
     fact_rows = {int(row["id"]): row for row in store.facts_by_id(fact_ids)}
     passage_rows = {int(row["id"]): row for row in store.passages(ids=passage_ids)}
+    tables = {
+        i: cast(list[dict[str, Any]], json.loads(row["cells_json"]))
+        for i, row in passage_rows.items()
+        if row["kind"] in {"table", "deck_note"} and row["cells_json"]
+    }
     failures: list[GateFailure] = []
     for fact_id in fact_ids:
         row = fact_rows.get(fact_id)
@@ -316,7 +410,10 @@ def check(
                 failures.append(
                     GateFailure(f"[t:{i}]", sentence, f"verdict_mismatch: {verdicts[i]}")
                 )
-        for figure in figures(sentence):
+        quoted = [
+            cell for k, i in cites if k == "p" and i.isdigit() for cell in tables.get(int(i), ())
+        ]
+        for figure in figures(_without_row_labels(sentence, quoted)):
             if not cites:
                 failures.append(GateFailure(figure.text, sentence, "uncited_figure"))
                 continue
@@ -330,13 +427,12 @@ def check(
                     if _fact_supports(figure, series_rows[int(i)], "series_key"):
                         break
                 elif kind == "p" and i.isdigit() and int(i) in passage_rows:
-                    passage = passage_rows[int(i)]
-                    if passage["kind"] == "table" and passage["cells_json"]:
-                        reason = _table_support(figure, str(passage["cells_json"]), sentence)
+                    if int(i) in tables:
+                        reason = _table_support(figure, tables[int(i)], sentence)
                         if reason is None:
                             break
                         reasons.add(reason)
-                    elif _passage_supports(figure, str(passage["text"])):
+                    elif stated_in(figure, str(passage_rows[int(i)]["text"])):
                         break
                 elif (
                     kind == "t"
@@ -401,12 +497,17 @@ def check(
 def stored_verdicts(
     store: KernelStore, issuer_id: int, period_end: str, thesis: Thesis | None
 ) -> tuple[dict[str, str], set[str]]:
-    """The code verdicts stored for this quarter and thesis version, and the unported cases."""
-    rows = [
-        row
-        for row in store.thesis_checks(issuer_id, period_end)
-        if thesis is not None and row["thesis_sha256"] == thesis.sha256
-    ]
+    """The code verdicts stored for this quarter and thesis version, and the unported cases.
+    A 52/53-week filer's verdicts sit at its own quarter end (``thesis.check`` runs there), or
+    at a sibling date that stood for the quarter when they were judged."""
+    own = facts.fact_end(store, issuer_id, period_end)
+    rows: list[sqlite3.Row] = []
+    for end in dict.fromkeys((own, period_end, *facts.near_ends(store, issuer_id, period_end))):
+        rows = rows or [
+            row
+            for row in store.thesis_checks(issuer_id, end)
+            if thesis is not None and row["thesis_sha256"] == thesis.sha256
+        ]
     verdicts = {str(row["line_key"]): str(row["status"]) for row in rows}
     unported = {
         str(row["line_key"])
@@ -443,13 +544,11 @@ def save(
     existing = store.artifact(
         kind=kind, issuer_id=issuer_id, period_end=period_end, input_sha256=input_sha256
     )
-    if existing is not None and existing["body_md"] == body_md:
+    if existing is not None:
         return SaveResult(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
-    # A 52/53-week filer's verdicts are stored at its own quarter end (thesis.check runs there)
-    judged = facts.fact_end(store, issuer_id, verdict_period or period_end)
-    verdicts, unported = stored_verdicts(store, issuer_id, judged, thesis)
+    verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
     failures, citations = check(store, body_md, thesis, verdicts, unported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
