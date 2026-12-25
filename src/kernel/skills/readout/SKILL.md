@@ -124,14 +124,16 @@ Include: earnings-summary-investing/references/research-bar.md
   Say whether each buffer improved or narrowed rather than listing generic risks.
 - **What is in the price:** cite the supplied `valuation` rows (`price`, `forward_pe`,
   `peer_median`, `fcf_yield`, `trailing_pe`, `price_to_sales`, `dcf`, `dcf_bull`,
-  `dcf_bear`, `dcf_gap` and reverse-DCF `dcf_base_*` / `dcf_implied_*` levers, each with
+  `dcf_bear`, `dcf_upside` and reverse-DCF `dcf_base_*` / `dcf_implied_*` levers, each with
   `[s:id]`; or state `valuation_gaps` once and reason from operating returns when
-  unpriced). State as `Inference:` what multi-year operating path the live price assumes,
-  candidly flag the one or two lowest-confidence multi-year assumptions, and test both
-  directions — where market optimism outruns evidence and where the price or fade model
-  may lack imagination about long-run unit-economics compounding. Do not write a
-  `## Valuation` heading or valuation table (code appends that section), and never compute
-  unstored spreads or ratios in prose.
+  unpriced). `dcf_upside` = `DCF / price - 1`: positive means the DCF is above the price,
+  negative below it. Write -20% as "the DCF value is 20% below the price", never as "the
+  price is 20% above the DCF". State as `Inference:` what multi-year operating path the
+  live price assumes, candidly flag the one or two lowest-confidence multi-year
+  assumptions, and test both directions — where market optimism outruns evidence and where
+  the price or fade model may lack imagination about long-run unit-economics compounding.
+  Do not write a `## Valuation` heading or valuation table (code appends that section), and
+  never compute unstored spreads or ratios in prose.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
   quarter values and exactly one verdict word: `met`, `on watch`, `broken` or `cannot be judged`
   (with the reason, in plain prose without raw snake_case rule IDs outside cite tokens).

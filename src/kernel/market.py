@@ -37,6 +37,12 @@ CONSENSUS_WINDOW_DAYS = 7  # an estimate the newest syncs no longer publish is n
 # GAAP with an adjusted estimate: the miss or beat is the adjustments, not the quarter.
 MIXED_BASIS = "gaap_actual_vs_adjusted_estimate"
 MIXED_BASIS_SURPRISE_PCT, MIXED_BASIS_EPS = 30.0, 0.02
+# A fourth quarter taken from the year carries the cent rounding of four figures and the
+# publisher's (0.025 at worst), and share counts that moved in the year, which grow with the EPS.
+DERIVED_EPS, DERIVED_EPS_SHARE = 0.03, 0.005
+# How far a mean estimate may sit outside the publisher's own range, and from its own current
+# trend value, before the row contradicts itself. Sound rows agree with their trend within 2%.
+ESTIMATE_RANGE_SHARE, ESTIMATE_TREND_SHARE, ESTIMATE_ROUNDING = 0.01, 0.05, 0.01
 _TREND = {"current": 0, "7daysAgo": 7, "30daysAgo": 30, "60daysAgo": 60, "90daysAgo": 90}
 
 
@@ -46,6 +52,11 @@ class Bar(NamedTuple):
     dividend: float = 0.0  # cash dividend per share that went ex this day
     adj_close: float | None = None  # the publisher's dividend-adjusted close, this capture
     split: float = 0.0  # the split ratio that took effect this day, 0 when none
+
+
+class GaapEps(NamedTuple):
+    value: float
+    tolerance: float  # how far a published actual may sit from it and still be the same figure
 
 
 class ConsensusProvider(Protocol):
@@ -213,7 +224,7 @@ def _row(
     ticker: str,
     kind: str,
     day: str,
-    value: float,
+    value: float | None,
     unit: str,
     *,
     publisher: str = PUBLISHER,
@@ -238,6 +249,24 @@ def _row(
     }
 
 
+def estimate_fault(avg: float, detail: Mapping[str, Any]) -> str | None:
+    """Why an estimate contradicts the rest of its own row, or None. When a year or quarter
+    closes the publisher moves its tables to the next one a column at a time, so the mean can
+    be for one period while the analyst count, the range or the trend is for another."""
+    if detail.get("analysts") == 0:
+        return "no_analysts"
+    low, high = _number(detail.get("low")), _number(detail.get("high"))
+    slack = max(ESTIMATE_RANGE_SHARE * abs(avg), ESTIMATE_ROUNDING)
+    if (low is not None and avg < low - slack) or (high is not None and avg > high + slack):
+        return "outside_own_range"
+    current = _number(cast(dict[str, object], detail.get("trend") or {}).get("0"))
+    if current is not None and abs(avg - current) > max(
+        ESTIMATE_TREND_SHARE * abs(current), ESTIMATE_ROUNDING
+    ):
+        return "differs_from_own_trend"
+    return None
+
+
 def consensus_rows(
     ticker: str,
     estimates: Mapping[str, Sequence[Mapping[str, Any]]],
@@ -246,11 +275,14 @@ def consensus_rows(
     captured: str,
     *,
     publisher: str = PUBLISHER,
-    gaap: Callable[[str], float | None] = lambda _: None,
+    gaap: Callable[[str], GaapEps | None] = lambda _: None,
 ) -> list[dict[str, Any]]:
     """One row per fiscal year and measure: the mean estimate, with the publisher's own
-    currency, analyst count, range and (for EPS) the 7- to 90-day trend. ``gaap`` gives the
-    issuer's reported diluted EPS for a quarter end, to mark a surprise of mixed basis."""
+    currency, analyst count, range and (for EPS) the 7- to 90-day trend. An estimate its own
+    row contradicts (``estimate_fault``) is stored with no value, the published figure and the
+    reason kept in the detail, so no reader takes it, or the row before it, as current.
+    ``gaap`` gives the issuer's reported diluted EPS for a quarter end, to mark a surprise of
+    mixed basis."""
     trend = {str(r["period"]): r for r in estimates.get("eps_trend", [])}
     rows: list[dict[str, Any]] = []
     for measure in ("eps", "revenue"):
@@ -272,13 +304,16 @@ def consensus_rows(
                 detail["trend"] = {
                     str(days): _number(trend[label].get(name)) for name, days in _TREND.items()
                 }
+            fault = estimate_fault(avg, detail)
+            if fault:
+                detail |= {"rejected": fault, "published": avg}
             rows.append(
                 _row(
                     f"consensus:{ticker}:{measure}{'_q' if label.endswith('q') else ''}:{end}",
                     ticker,
                     "consensus",
                     day,
-                    avg,
+                    None if fault else avg,
                     "per_share" if measure == "eps" else "amount",
                     currency=record.get("currency"),
                     period_end=end,
@@ -316,26 +351,71 @@ def consensus_rows(
     return rows
 
 
-def gaap_eps(store: KernelStore, ticker: str, quarter: str) -> float | None:
-    """The issuer's reported diluted EPS for the quarter a publisher dates ``quarter``."""
+def splits(store: KernelStore, ticker: str) -> list[tuple[str, float]]:
+    """The stock splits stored with the closes, (day, ratio), oldest first."""
+    found = [
+        (str(r["observed_on"]), _number(json.loads(r["detail_json"]).get("split")))
+        for r in store.series(f"price:{ticker}")
+        if r["detail_json"]
+    ]
+    return [(day, ratio) for day, ratio in found if ratio is not None and ratio > 0]
+
+
+def gaap_eps(store: KernelStore, ticker: str, quarter: str) -> GaapEps | None:
+    """The issuer's reported diluted EPS for the quarter a publisher dates ``quarter``. An
+    issuer states no fourth quarter of its own: that one is the year less its other three
+    quarters, good for the ``mixed_basis`` check only and never stored."""
     day = dt.date.fromisoformat(quarter[:10])
-    near = {
-        abs((dt.date.fromisoformat(f.period_end) - day).days): f.value
+
+    def distance(fact: facts.ResolvedFact) -> int:
+        return abs((dt.date.fromisoformat(fact.period_end) - day).days)
+
+    held = [
+        f
         for f in facts.get(store, ticker, ["fin:eps_diluted"]).facts
-        if f.dims == "{}" and (f.period_type or "").startswith("Q") and f.value is not None
-    }
-    closest = min(near, default=SAME_END_DAYS + 1)
-    return near[closest] if closest <= SAME_END_DAYS else None
+        if f.dims == "{}" and f.value is not None
+    ]
+    quarters = [f for f in held if (f.period_type or "").startswith("Q")]
+    if stated := [f for f in quarters if distance(f) <= SAME_END_DAYS]:
+        return GaapEps(float(min(stated, key=distance).value or 0.0), MIXED_BASIS_EPS)
+    years = [f for f in held if f.period_type == "FY" and distance(f) <= SAME_END_DAYS]
+    return _fourth_quarter_eps(store, ticker, min(years, key=distance), quarters) if years else None
 
 
-def mixed_basis(actual: object, surprise_pct: float, reported: Callable[[], float | None]) -> bool:
+def _fourth_quarter_eps(
+    store: KernelStore,
+    ticker: str,
+    year: facts.ResolvedFact,
+    quarters: Sequence[facts.ResolvedFact],
+) -> GaapEps | None:
+    """The year's EPS less its first three quarters. None when one is missing, or after a split
+    since the year began: a later filing restates some of the four figures and not the others."""
+    end = dt.date.fromisoformat(year.period_end)
+    first = [
+        f
+        for f in quarters
+        if f.unit == year.unit and 60 <= (end - dt.date.fromisoformat(f.period_end)).days <= 300
+    ]
+    began = (end - dt.timedelta(days=371)).isoformat()  # a 53-week year
+    if len(first) != 3 or any(split_day > began for split_day, _ in splits(store, ticker)):
+        return None
+    total = float(year.value or 0.0)
+    return GaapEps(
+        total - sum(float(f.value or 0.0) for f in first),
+        DERIVED_EPS + DERIVED_EPS_SHARE * abs(total),
+    )
+
+
+def mixed_basis(
+    actual: object, surprise_pct: float, reported: Callable[[], GaapEps | None]
+) -> bool:
     """True when a large published EPS surprise sets the GAAP ``reported`` figure against an
     adjusted estimate (``MIXED_BASIS``). ``reported`` is asked for only when it can matter."""
     stated = _number(actual)
     if stated is None or abs(surprise_pct) <= MIXED_BASIS_SURPRISE_PCT:
         return False
     gaap = reported()
-    return gaap is not None and abs(stated - gaap) <= MIXED_BASIS_EPS + 1e-9
+    return gaap is not None and abs(stated - gaap.value) <= gaap.tolerance + 1e-9
 
 
 def current_consensus(
@@ -343,7 +423,8 @@ def current_consensus(
 ) -> dict[str, sqlite3.Row]:
     """The latest ``measure`` estimate per fiscal year end, as known on ``on``. A key the newest
     syncs stopped writing is not current, and of two keys for one year end (a corrected or
-    drifted 52/53-week date) the newest observation wins."""
+    drifted 52/53-week date) the newest observation wins. A row stored before
+    ``estimate_fault`` was asked at the sync is checked here."""
     ticker = issuers.kernel_ticker(ticker)
     latest = {
         key: found[0]
@@ -363,6 +444,8 @@ def current_consensus(
     ):
         head, _, end = key.rpartition(":")
         if head != f"consensus:{ticker}:{measure}" or row["value"] is None:
+            continue
+        if estimate_fault(float(row["value"]), json.loads(row["detail_json"] or "{}")):
             continue
         day = dt.date.fromisoformat(end)
         if str(row["observed_on"]) >= floor and all(
@@ -435,7 +518,7 @@ def sync(
     )
     if "0y" not in ends:
         result.reasons.append("no_fiscal_year_end")
-    rows += consensus_rows(
+    street = consensus_rows(
         ticker,
         estimates,
         ends,
@@ -444,6 +527,12 @@ def sync(
         publisher=consensus.publisher if consensus else PUBLISHER,
         gaap=lambda quarter: gaap_eps(store, ticker, quarter),
     )
+    result.reasons += [
+        f"estimate_rejected:{r['series_key']}:{json.loads(r['detail_json'])['rejected']}"
+        for r in street
+        if r["value"] is None
+    ]
+    rows += street
     currencies = {str(r["currency"]) for r in rows if r["currency"]}
     financial = str(quote.get("financial_currency") or "")
     currencies |= {financial} if financial else set()

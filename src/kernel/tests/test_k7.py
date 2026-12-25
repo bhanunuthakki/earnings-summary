@@ -402,7 +402,7 @@ def test_an_operating_loss_seeds_a_negative_margin(store: KernelStore) -> None:
     assert seen["inputs"]["near_op_margin"] == pytest.approx(-0.1)  # -15% + 5% compensation
 
 
-def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
+def test_research_memo_cites_valuation_and_dcf_upside_without_prose_arithmetic(
     store: KernelStore,
 ) -> None:
     seedable(store, "ACME", 1, 2_400e6)
@@ -434,11 +434,11 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     dcf.new(store, "ACME", on="2026-11-20")
     day = dt.date(2026, 11, 20)
     bundle = research.evidence(store, "ACME", day)
-    assert {"price", "eps", "forward_pe", "dcf", "dcf_gap"} <= set(bundle["valuation"])
+    assert {"price", "eps", "forward_pe", "dcf", "dcf_upside"} <= set(bundle["valuation"])
     pe = bundle["valuation"]["forward_pe"]
-    gap = bundle["valuation"]["dcf_gap"]
-    gap_pct = abs(float(gap["value"])) * 100.0
-    side = "above" if float(gap["value"]) >= 0 else "below"
+    upside = bundle["valuation"]["dcf_upside"]
+    upside_pct = abs(float(upside["value"])) * 100.0
+    side = "above" if float(upside["value"]) >= 0 else "below"
     seen_prompts: list[str] = []
 
     def writer(asked: str, ticker: str) -> str:
@@ -448,8 +448,8 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
             "## The case in brief\n"
             "ACME sells hospital software [p:1]; inference: the key question is margin durability.\n\n"
             "## What is in the price\n"
-            f"At {pe['value']:.1f}x forward earnings {pe['cite']}, the share price sits "
-            f"{gap_pct:.1f}% {side} the stored DCF {gap['cite']}. Inference: that price assumes "
+            f"At {pe['value']:.1f}x forward earnings {pe['cite']}, the DCF value sits "
+            f"{upside_pct:.1f}% {side} the share price {upside['cite']}. Inference: that price assumes "
             "hospital software demand holds without margin erosion; terminal-margin durability is "
             "the lowest-confidence assumption.\n"
         )
@@ -469,7 +469,7 @@ def test_research_memo_cites_valuation_and_dcf_gap_without_prose_arithmetic(
     # Readout evidence carries [s:] valuation rows for price-implied inference, while its
     # stable hash ignores valuation ticks so daily prices never trigger duplicate runs.
     readout_bundle = loop.evidence(store, "ACME", "2025-12-31", as_of=day)
-    assert {"price", "eps", "forward_pe", "dcf", "dcf_gap"} <= set(readout_bundle["valuation"])
+    assert {"price", "eps", "forward_pe", "dcf", "dcf_upside"} <= set(readout_bundle["valuation"])
     stable_before = {
         k: v for k, v in readout_bundle.items() if k not in {"valuation", "valuation_gaps"}
     }

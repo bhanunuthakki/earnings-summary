@@ -1,5 +1,6 @@
-"""The DCF balance-sheet bridge, the stock compensation basis and the fiscal year of a consensus
-estimate: each amount counted once, on one basis, for the year it belongs to. Synthetic data."""
+"""The DCF balance-sheet bridge, the stock compensation basis, the fiscal year of a consensus
+estimate, the split basis of a share count and the sign of the DCF upside: each amount counted
+once, on one basis, for the year it belongs to. Synthetic data."""
 
 from __future__ import annotations
 
@@ -12,7 +13,19 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, dcf_assume, extract, facts, llm, market, reader, valuation
+from kernel import (
+    artifacts,
+    dcf,
+    dcf_assume,
+    extract,
+    facts,
+    llm,
+    loop,
+    market,
+    reader,
+    sweep,
+    valuation,
+)
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_dcf_edges import assumption_answer, assumption_record
@@ -417,3 +430,280 @@ def test_a_rebuild_compares_revenue_with_the_current_estimate_only(store: Kernel
     assert isinstance(seen, dict)
     (check,) = seen["source"]["consensus_check"]
     assert check["model_over_consensus"] == pytest.approx(0.0)
+
+
+# --- an estimate its own row contradicts -----------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("avg", "detail", "fault"),
+    [
+        # A year that just closed: the mean and trend rolled on, the range and count did not.
+        (19.75, {"analysts": 0, "low": 11.35, "high": 12.38}, "no_analysts"),
+        (19.75, {"analysts": 48, "low": 11.35, "high": 12.38}, "outside_own_range"),
+        (3.0, {"analysts": 9, "low": 3.5}, "outside_own_range"),
+        (3.828, {"analysts": 40, "low": 3.53, "high": 3.91, "trend": {"0": 4.261}},
+         "differs_from_own_trend"),
+        (4.62, {"analysts": 34, "low": 4.43, "high": 4.88, "trend": {"0": 4.62}}, None),
+        (4.62, {"analysts": 34, "trend": {"0": 4.55}}, None),  # within a normal day's drift
+        (0.014, {"analysts": 1, "low": 0.01, "high": 0.01, "trend": {"0": 0.01}}, None),  # cents
+        (5.0, {"analysts": None}, None),  # what the publisher leaves out proves nothing
+        (5.0, {}, None),
+    ],
+)  # fmt: skip
+def test_an_estimate_must_agree_with_its_own_row(
+    avg: float, detail: dict[str, Any], fault: str | None
+) -> None:
+    assert market.estimate_fault(avg, detail) == fault
+
+
+def test_a_half_updated_estimate_is_kept_as_evidence_but_never_current(store: KernelStore) -> None:
+    good = {"avg": 6.0, "low": 5.5, "high": 6.5, "numberOfAnalysts": 20}
+    first = _Publisher("2026-11-01", "2026-08-02", {"0y": good, "+1y": good | {"avg": 6.2}})
+    assert market.sync(store, "ACME", first, today=dt.date(2026, 12, 17)).reasons == []
+    rolled = _Publisher(
+        "2026-11-01", "2026-08-02", {"0y": good, "+1y": good | {"avg": 9.0, "numberOfAnalysts": 0}}
+    )
+    got = market.sync(store, "ACME", rolled, today=dt.date(2026, 12, 18))
+    key = "consensus:ACME:eps:2027-11-01"
+    assert got.status == "ok" and got.reasons == [f"estimate_rejected:{key}:no_analysts"]
+    (last,) = store.series(key, latest_only=True)  # what a direct read of the key now sees
+    detail = json.loads(last["detail_json"])
+    assert last["value"] is None and (detail["published"], detail["rejected"]) == (
+        9.0, "no_analysts",
+    )  # fmt: skip
+    assert _eps(store, "2026-12-18") == {"2026-11-01": 6.0}
+    assert _eps(store, "2026-12-17") == {"2026-11-01": 6.0, "2027-11-01": 6.2}
+
+
+def test_a_half_updated_estimate_stored_before_the_check_is_not_current(store: KernelStore) -> None:
+    bad = _estimate("eps", "2027-11-01", 19.75, "2026-12-18")
+    bad["detail_json"] = json.dumps({"analysts": 0, "low": 11.35, "high": 12.38})
+    store.add_series([series_row("price:ACME", 120.0, "2026-12-18", "price"), bad])
+    rows, gap = valuation.forward(store, "ACME", dt.date(2026, 12, 18))
+    assert "forward_pe" not in rows and gap == "no_aligned_consensus"
+
+
+# --- the fourth quarter's GAAP EPS -----------------------------------------------------------
+
+
+def _facts(store: KernelStore, metric: str, unit: str, rows: list[tuple[str, str, float]]) -> None:
+    store.begin()
+    store.ensure_metrics([{"key": metric, "family": "financial", "label": metric[4:]}])
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": 1,
+                "metric_key": metric,
+                "period_end": end,
+                "period_type": kind,
+                "dims_json": "{}",
+                "value": value,
+                "unit": unit,
+                "kind": "reported",
+                "status": "admitted",
+            }
+            for end, kind, value in rows
+        ],
+    )
+    store.commit()
+
+
+def _split(day: str, ratio: float, close: float = 20.0) -> dict[str, Any]:
+    return series_row("price:ACME", close, day, "price") | {
+        "detail_json": json.dumps({"split": ratio})
+    }
+
+
+YEAR_EPS = [
+    ("2025-03-31", "Q1", 0.83),
+    ("2025-06-30", "Q2", 0.63),
+    ("2025-09-30", "Q3", 3.11),
+    ("2025-12-31", "FY", 4.73),
+]
+
+
+def _gaap(store: KernelStore, quarter: str) -> float | None:
+    found = market.gaap_eps(store, "ACME", quarter)
+    return found and found.value
+
+
+def test_a_fourth_quarter_miss_against_an_adjusted_estimate_is_marked(store: KernelStore) -> None:
+    _facts(store, "fin:eps_diluted", "USD/shares", YEAR_EPS)
+    assert _gaap(store, "2025-12-31") == pytest.approx(0.16)
+    assert _gaap(store, "2025-09-30") == 3.11  # a reported quarter as before
+    assert market.gaap_eps(store, "ACME", "2024-12-31") is None
+    surprise = {"period": "2025-12-31", "epsActual": 0.14, "epsEstimate": 0.775,
+                "surprisePercent": -0.8194}  # fmt: skip
+    (row,) = market.consensus_rows(
+        "ACME", {"surprise": [surprise]}, {}, "2026-11-20", "2026-11-20T00:00:00+00:00",
+        gaap=lambda quarter: market.gaap_eps(store, "ACME", quarter),
+    )  # fmt: skip
+    assert json.loads(row["detail_json"])["basis"] == market.MIXED_BASIS
+    store.add_series([row | {"detail_json": json.dumps({"actual": 0.14})}])  # an unmarked old row
+    assert sweep.surprise(store, "ACME", "2025-12-31") is None
+    assert not facts.get(store, "ACME", ["fin:eps_diluted"], period_type="Q4").facts  # not stored
+
+
+@pytest.mark.parametrize(
+    ("scale", "quarter", "actual", "mixed"),
+    [
+        (1, "2025-12-31", 0.135, True),  # 0.025 from 0.16: rounding alone can do that
+        (1, "2025-12-31", 0.30, False),  # an adjusted actual
+        (10, "2025-12-31", 1.52, True),  # a year of 47.30: shares bought back move it by cents
+        (10, "2025-12-31", 2.00, False),
+        (10, "2025-09-30", 31.12, True),
+        (10, "2025-09-30", 31.18, False),  # a stated quarter keeps the tight match
+    ],
+)
+def test_a_derived_quarter_is_matched_as_loosely_as_it_is_known(
+    store: KernelStore, scale: int, quarter: str, actual: float, mixed: bool
+) -> None:
+    rows = [(end, kind, value * scale) for end, kind, value in YEAR_EPS]
+    _facts(store, "fin:eps_diluted", "USD/shares", rows)
+    found = market.mixed_basis(actual, -40.0, lambda: market.gaap_eps(store, "ACME", quarter))
+    assert found is mixed
+
+
+@pytest.mark.parametrize("day", ["2025-07-15", "2026-04-06"])  # in the year; before a restatement
+def test_a_split_leaves_no_fourth_quarter_figure(store: KernelStore, day: str) -> None:
+    _facts(store, "fin:eps_diluted", "USD/shares", YEAR_EPS)
+    store.add_series([_split("2024-06-03", 2.0)])  # before the year began: no effect
+    assert _gaap(store, "2025-12-31") == pytest.approx(0.16)
+    store.add_series([_split(day, 25.0)])
+    assert market.gaap_eps(store, "ACME", "2025-12-31") is None
+
+
+def test_a_missing_quarter_leaves_no_fourth_quarter_figure(store: KernelStore) -> None:
+    _facts(store, "fin:eps_diluted", "USD/shares", YEAR_EPS[1:])
+    assert market.gaap_eps(store, "ACME", "2025-12-31") is None
+
+
+# --- the trailing P/E across a split ---------------------------------------------------------
+
+QUARTER_ENDS = ("03-31", "06-30", "09-30", "12-31")
+
+
+def _split_history(
+    store: KernelStore, day: str, counts: dict[str, float], cap: float | None
+) -> dict[str, Any]:
+    """A company that earns 1.00 a share a year on 4,000m of today's shares and closes at 20.00
+    (as the publisher rebases it) every month, with a 10-for-1 split on ``day``. Its share
+    counts are 400m unless ``counts`` says otherwise. The stored trailing P/E details."""
+    quarters = [
+        (f"{year}-{end}", f"Q{q}")
+        for year in range(2022, 2027)
+        for q, end in enumerate(QUARTER_ENDS, 1)
+        if f"{year}-{end}" <= Q3
+    ]
+    _facts(store, "fin:net_income", "USD", [(end, kind, 1_000e6) for end, kind in quarters])
+    _facts(
+        store,
+        "fin:weighted_avg_shares_diluted",
+        "shares",
+        [(end, kind, counts.get(end, 400e6)) for end, kind in quarters],
+    )
+    months = [f"{y}-{m:02d}-20" for y in range(2023, 2027) for m in range(1, 13)]
+    store.add_series(
+        [series_row("price:ACME", 20.0, m, "price") for m in months if m <= "2026-11-20"]
+        + [_split(day, 10.0)]
+        + ([series_row("market_cap:ACME", cap, "2026-11-20", "price")] if cap else [])
+    )
+    rows, gap = valuation.trailing_pe(store, "ACME", dt.date(2026, 11, 20))
+    assert gap is None and rows["trailing_pe"]["value"] == pytest.approx(20.0)
+    past = json.loads(rows["trailing_pe_percentile"]["detail_json"])
+    assert (past["low"], past["high"]) == (pytest.approx(20.0), pytest.approx(20.0))
+    return json.loads(rows["trailing_pe"]["detail_json"])
+
+
+@pytest.mark.parametrize("cap", [None, 80_000e6])
+def test_each_share_count_from_before_a_split_is_put_on_the_closes_basis_once(
+    store: KernelStore, cap: float | None
+) -> None:
+    # Later filings restated 2024-06-30 and 2024-12-31 but not the quarters around them.
+    after = ("2024-06-30", "2024-12-31", "2025-06-30", "2025-09-30", "2025-12-31",
+             "2026-03-31", "2026-06-30", Q3)  # fmt: skip
+    detail = _split_history(store, "2025-06-16", dict.fromkeys(after, 4_000e6), cap)
+    assert "split_factor" not in detail  # the latest count is already on it
+
+
+@pytest.mark.parametrize("cap", [None, 80_000e6])
+def test_a_split_after_the_latest_quarter_moves_every_count(
+    store: KernelStore, cap: float | None
+) -> None:
+    assert _split_history(store, "2026-11-02", {}, cap)["split_factor"] == 10.0
+
+
+def test_a_quarter_reported_after_the_split_that_followed_it_is_not_moved(
+    store: KernelStore,
+) -> None:
+    detail = _split_history(store, "2026-10-06", {Q3: 4_000e6}, 80_000e6)
+    assert "split_factor" not in detail
+
+
+# --- free cash flow of a lender --------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("engine", "lends"),
+    [("fcff", False), ("holdco_sotp", False), *((e, True) for e in sorted(valuation.CREDIT_ENGINES))],
+)  # fmt: skip
+def test_a_lender_has_no_free_cash_flow_yield(store: KernelStore, engine: str, lends: bool) -> None:
+    assert engine in dcf.ENGINES
+    for metric, value in (("net_cash_from_operating", 60e6), ("capital_expenditure", -10e6)):
+        rows = [("2025-12-31", "Q4", value), ("2026-03-31", "Q1", value),
+                ("2026-06-30", "Q2", value), (Q3, "Q3", value)]  # fmt: skip
+        _facts(store, f"fin:{metric}", "USD", rows)
+    store.add_series(
+        [
+            series_row("market_cap:ACME", 2_000e6, "2026-11-20", "price"),
+            series_row(f"dcf:ACME:{engine}", 30.0, "2026-12-01", "dcf"),  # it lent before this too
+        ]
+    )
+    row, _, gap = valuation.fcf_yield(store, "ACME", dt.date(2026, 11, 20))
+    if lends:
+        assert row is None and gap == "not_meaningful_for_a_lender"
+        section = valuation.line(store, "ACME", dt.date(2026, 11, 20))
+        assert "FCF yield: not meaningful for a lender" in section
+        assert "free-cash-flow yield on" not in section
+    else:
+        assert gap is None and row is not None and row["value"] == pytest.approx(0.1)
+
+
+# --- one sign for the DCF upside -------------------------------------------------------------
+
+KERNEL = Path(dcf.__file__).parent
+UPSIDE = json.loads((KERNEL / "evals" / "dcf_upside.json").read_text("utf-8"))
+
+
+@pytest.mark.parametrize("case", UPSIDE["cases"], ids=lambda case: case["id"])
+def test_the_dcf_upside_has_one_sign_everywhere(store: KernelStore, case: dict[str, Any]) -> None:
+    day = "2026-11-20"
+    before = store.add_series(  # a figure of the old formula, cited by an older report
+        [series_row("valuation:ACME:dcf_gap", 0.25, "2026-11-01", "valuation")]
+    )
+    store.add_series(
+        [
+            series_row("price:ACME", case["price"], day, "price"),
+            series_row("dcf:ACME:fcff", case["dcf"], day, "dcf"),
+        ]
+    )
+    v = valuation.compute(store, "ACME", dt.date.fromisoformat(day))
+    assert v.rows["dcf_upside"]["value"] == pytest.approx(case["upside"], abs=1e-4)
+    assert v.rows["dcf_upside"]["series_key"] == "valuation:ACME:dcf_upside"
+    section = valuation.line(store, "ACME", dt.date.fromisoformat(day))
+    assert case["says"] in section and case["side"] in section
+    assert artifacts.check(store, section, require_case=False)[0] == []
+    old = f"The price is {case['old_figure']} from the DCF value {v.cite('dcf_upside')}."
+    assert [f.reason for f in artifacts.check(store, old, require_case=False)[0]] == [
+        "figure_not_in_cited_source"
+    ]
+    assert [r["id"] for r in store.series("valuation:ACME:dcf_gap")] == before  # kept, not added to
+
+
+@pytest.mark.parametrize("name", UPSIDE["skills"])
+def test_each_writer_prompt_states_the_upside_formula(name: str) -> None:
+    own = (KERNEL / "skills" / name / "SKILL.md").read_text("utf-8")  # without its includes
+    assert "`dcf_upside` = `DCF / price - 1`" in own
+    assert "dcf_gap" not in loop.skill(name)
