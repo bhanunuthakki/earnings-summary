@@ -245,6 +245,6 @@ def test_peers_json_keys_are_canonical_complete_and_collision_free() -> None:
         assert issuers.kernel_ticker(key) == key, f"non-canonical peer key {key}"
         assert len(comps) >= 3, f"{key} has too few peers: {comps}"
         assert key not in comps, f"{key} lists itself as a peer"
-    for needed in ("1548.HK", "BIRK", "GOOGL", "LVMUY", "MBGL", "RDDT", "TJX", "TWST"):
+    for needed in ("BIRK", "GOOGL", "LVMUY", "MBGL", "RDDT", "TJX", "TWST"):
         assert len(valuation.peers(needed)) >= 3, f"{needed} missing peers"
     assert "AAL" not in valuation.peers("FCX") and "AAL.L" in valuation.peers("FCX")

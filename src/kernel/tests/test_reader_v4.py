@@ -1,5 +1,5 @@
-"""Option B v4 reader: report spine and side panel, Explorer, Library, Trust and Risk. Synthetic
-data only. The rules here are the owner's: no coloured left rule, no white folded card, no
+"""Option B v4 reader: Home, the company hub, report spine and side panel, Explorer, Library,
+Trust, Risk and Triage. Synthetic data only. The rules here are the owner's: no coloured left rule, no white folded card, no
 absent figure shown as zero, no stored token in the reading text."""
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ import html
 import importlib
 import json
 import re
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -23,6 +24,7 @@ import pytest
 from kernel import (
     commitments,
     dcf,
+    guards,
     llm,
     loop,
     reader,
@@ -271,8 +273,8 @@ def _section(page: str, title: str) -> str:
 
 
 PAGES = ("/", "/p", "/risk", "/library", "/explorer", "/explorer?q=gross+margin", "/trust",
-         "/c/ACME", "/c/BETA", "/r/1", "/a", "/review", "/triage", "/s/f1", "/s/p1",
-         "/dcf/assumptions")  # fmt: skip
+         "/c/ACME", "/c/BETA", "/c/WCH", "/r/1", "/a", "/review", "/triage", "/triage?t=ACME",
+         "/s/f1", "/s/p1", "/dcf/assumptions")  # fmt: skip
 
 
 # --- shell -----------------------------------------------------------------------------------
@@ -283,8 +285,9 @@ def test_every_page_has_one_shell_a_closed_panel_and_a_theme_choice(base: str) -
         page = _get(base + path)
         rail = page[page.index("<aside class='rail'>") : page.index("<div class='main'>")]
         assert re.findall(r"href='([^']*)'", rail) == [
-            "/", "/", "/risk", "/library", "/explorer", "/trust", "/p", "/a", "/review",
+            "/", "/", "/risk", "/library", "/explorer", "/trust",
         ]  # fmt: skip
+        assert rail.count("class='rail-tog'") == 1
         assert page.count("id='side-panel'") == 1, path
         assert re.search(r"<aside class='side-panel'[^>]* hidden></aside>", page), path
         assert "class='k-btn k-btn-quiet k-btn-sm theme'" in page
@@ -293,10 +296,12 @@ def test_every_page_has_one_shell_a_closed_panel_and_a_theme_choice(base: str) -
         assert "<option value='ACME'" in page and "<option value='WCH'" in page
         assert "<option value='PEER'" not in page  # not on a list of the owner
     current = {"/": "/", "/risk": "/risk", "/library": "/library", "/explorer": "/explorer",
-               "/trust": "/trust", "/p": "/p", "/review": "/review"}  # fmt: skip
+               "/trust": "/trust"}  # fmt: skip
     for path, marked in current.items():
         found = re.findall(r"href='([^']*)' aria-current='page'", _get(base + path))
         assert found == [marked]
+    for path in ("/p", "/a", "/review"):  # off the rail, and still served
+        assert "aria-current='page'" not in _get(base + path)
 
 
 def test_a_missing_page_and_a_posted_page_keep_the_company_picker(base: str, db: Path) -> None:
@@ -364,6 +369,13 @@ def test_text_colours_meet_the_contrast_floor_in_both_themes() -> None:
         (ink, ground)
         for ink in ("fg", "fg-soft", "muted", "link", "accent", "ok", "warn", "bad")
         for ground in ("bg", "surface", "paper", "drawer-bg")
+    ]
+    pairs += [
+        ("fg", "accent-soft"),
+        ("fg-soft", "accent-soft"),
+        ("muted", "accent-soft"),
+        ("link", "accent-soft"),
+        ("sidebar-fg", "sidebar-on"),
     ]
     pairs += [("accent", "accent-soft"), ("accent-contrast", "accent"), ("info", "info-soft"),
               ("kpi", "kpi-soft"), ("third", "third-soft"), ("fg", "find"),
@@ -530,6 +542,660 @@ def test_the_side_panel_leaves_the_write_form_on_the_source_page(base: str) -> N
     kept = page[page.index("<div data-audit-only>") :]
     assert "action='/fact/1/override'" in kept
     assert "[data-audit-only]" in reader_style.shell_js()
+
+
+# --- shell: rail, section bar, tables, tabs --------------------------------------------------
+
+
+def test_the_rail_choice_is_restored_before_the_first_paint(base: str) -> None:
+    page = _get(base + "/")
+    head = page[: page.index("<style>")]
+    assert "localStorage.getItem('counterread-rail')" in head and "'rail-min'" in head
+    script = reader_style.shell_js()
+    assert "document.documentElement.classList.toggle('rail-min')" in script
+    assert "localStorage.setItem('counterread-rail'" in script
+    css = reader_style.shell_css()
+    assert ":root.rail-min { --sidebar-width: var(--sidebar-collapsed-width); }" in css
+    for name in ("Home", "Risk", "Library", "Explorer", "Trust"):  # named when only icons show
+        assert re.search(rf"title='{name}' aria-label='{name}'><svg", page)
+
+
+def test_the_shell_runtime_sorts_filters_and_tabs() -> None:
+    script = reader_style.shell_js()
+    assert "if (!a || !c) return !a - !c;" in script  # absent last, whichever way it sorts
+    assert "Number.isFinite(x) && Number.isFinite(y)" in script and "x - y" in script
+    for hook in ("data-filter-group", "data-table-search", "data-filter-trigger", "data-tab-panel",
+                 "hashchange", "ArrowRight", ".secbar a"):  # fmt: skip
+        assert hook in script, hook
+
+
+# --- Home ------------------------------------------------------------------------------------
+
+
+def _series(key: str, value: float, on: str, **more: Any) -> dict[str, Any]:
+    kind = key.partition(":")[0]
+    row: dict[str, Any] = {
+        "series_key": key, "ticker": "BOOK" if kind == "weight" else key.split(":")[1],
+        "kind": kind, "value": value, "observed_on": on, "unit": "ratio", "currency": "USD",
+        "publisher": "test", "captured_at": f"{on}T00:00:00+00:00",
+    }  # fmt: skip
+    return row | more
+
+
+def _row(page: str, ticker: str) -> str:
+    return page.split(f"<tr data-href='/c/{ticker}'", 1)[1].split("</tr>", 1)[0]
+
+
+def _values(row: str) -> list[str]:
+    return re.findall(r"<td[^>]* data-v='([^']*)'", row)
+
+
+def test_home_says_what_is_not_stored(base: str) -> None:
+    page = _content(_get(base + "/"))
+    strip = _words(page[page.index("<dl class='strip'") : page.index("</dl>")])
+    assert strip == (
+        "Active Book — 1 holding Passive + Cash — No weights stored "
+        "Thesis Pressure 0 of 1 0 broken · 0 pressured"
+    )
+    assert "0.0%" not in page and "$0" not in page and "Disclosure changes" not in page
+    row = _row(page, "ACME")
+    assert _values(row)[1:3] == ["", ""]  # no weight and no target: a dash, sorted last
+    assert "href='/r/4'>Dec 2026</a>" in row and "href='/r/3'>Sep 2026</a>" in row
+    assert "href='/r/1'>Sep 2026</a>" in row and "/r/2" not in row
+    assert "href='/c/ACME#dcf'" in row and "dcf push --ticker ACME" in html.unescape(row)
+
+
+def test_home_ranks_the_book_and_reads_the_gap_against_the_price(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    root, base_value = tmp_path / "holdings", dcf.latest(store, "ACME")
+    assert base_value is not None
+    fair, today = float(base_value["value"]), dt.date.today().isoformat()
+    for ticker in ("LOWW", "BIGG"):
+        store.ensure_issuer(ticker, list_type="portfolio")
+    store.commit()
+    store.add_series([
+        *(_series(f"weight:{t}", w, today)
+          for t, w in (("ACME", 0.10), ("BIGG", 0.25), ("VTI", 0.40), ("SGOV", 0.08))),
+        _series("price:ACME", fair * 2, today),
+        _series("price:BIGG", 38.1, "2026-11-02", currency="HKD"),
+    ])  # fmt: skip
+    store.insert_rows(
+        "decisions",
+        [{"issuer_id": 1, "decided_on": "2026-11-01", "action": "size", "status": "active",
+          "target_weight_pct": 12.0, "created_at": "2026-11-01"}],
+    )  # fmt: skip
+    store.insert_rows(
+        "thesis_checks",
+        [{"issuer_id": store.issuer_id("BIGG"), "checked_at": "2026-11-01", "line_key": key,
+          "status": status, "period_end": "2026-09-30", "citations_json": "{}"}
+         for key, status in (("r", "broken"), ("case", "broken"))],
+    )  # fmt: skip
+    store.commit()
+    page = _content(reader.today(store, "2026-09-30", root))
+    assert "href='#portfolio'" not in page  # the section bar is in the shell, above the content
+    strip = _words(page[page.index("<dl class='strip'") : page.index("</dl>")])
+    assert "Active Book 35.0% 3 holdings" in strip
+    assert "Passive + Cash 48.0% 40.0% funds · 8.0% cash" in strip
+    assert "Thesis Pressure 1 of 3 1 broken · 0 pressured · 1 not judged" in strip
+    assert "data-filter-trigger='pressure' data-filter-for='portfolio'" in page
+    table = page[page.index("id='portfolio'") : page.index("id='pipeline'")]
+    assert re.findall(r"<tr data-href='/c/(\w+)'", table) == ["BIGG", "ACME", "LOWW"]
+    for name in ("All (3)", "Broken / Pressured (1)", "Stretched vs DCF (1)", "Has Brief (1)"):
+        assert f">{name}</button>" in table
+    acme, bigg = _row(table, "ACME"), _row(table, "BIGG")
+    assert "data-tags='stretched brief'" in acme and "data-tags='pressure'" in bigg
+    # twice the fair value is 50% below the price, never "100% overvalued"
+    assert ">-50.0%</td>" in acme and "-50.0" in _values(acme) and ">-2.0 pp</td>" in acme
+    assert "HKD 38.10" in bigg and "<span class='sub'>Nov 2</span>" in bigg
+    assert "<span class='k-pill k-pill-bad'>broken</span>" in bigg
+    assert "<span class='k-state'>intact</span>" in acme
+    assert "No stored weight for LOWW." in table
+    whole = reader.today(store, "2026-09-30", root)
+    named = re.search(r"<nav class='secbar'[^>]*>(.*?)</nav>", whole)
+    assert named and re.findall(r"href='([^']+)'", named[1]) == ["#portfolio", "#pipeline"]
+
+
+def test_the_pipeline_has_two_tabs_with_working_forms(base: str) -> None:
+    page = _content(_get(base + "/"))
+    assert "data-tab='evals' aria-controls='evals' aria-selected='true'>Evaluation (1)" in page
+    assert "data-tab='watch' aria-controls='watch' aria-selected='false'>Watchlist (1)" in page
+    evals, watch = page.split("<div id='watch'", 1)
+    assert watch.startswith(
+        " role='tabpanel' data-tab-panel='watch' aria-labelledby='tab-watch' hidden>"
+    )
+    beta = _row(evals, "BETA")
+    assert "0Q rev, 0 calls" in beta and beta.count("action='/l/") == 2
+    wch = _row(watch, "WCH")
+    assert (
+        "Gross margin &lt;ramp&gt;" in wch and "Nov 1, 2026" in wch and ">Promote</button>" in wch
+    )
+    for name in ("evaluation", "watchlist"):
+        assert f"action='/l/add'><input type='hidden' name='list' value='{name}'>" in page
+
+
+def _submit(url: str, form: dict[str, str], origin: str) -> tuple[int, str]:
+    """The status of a form post, and where its redirect leads."""
+
+    class Stay(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, *args: object, **kwargs: object) -> None:
+            return None
+
+    data = urllib.parse.urlencode(form).encode()
+    request = urllib.request.Request(url, data=data)
+    request.add_header("Origin", origin)
+    try:
+        with urllib.request.build_opener(Stay).open(request) as response:
+            return response.status, ""
+    except urllib.error.HTTPError as error:
+        return error.code, error.headers.get("Location", "")
+
+
+def _move(base: str, form: dict[str, str], origin: str | None = None) -> tuple[int, str]:
+    return _submit(base + "/l/move", form, origin or base)
+
+
+def test_a_name_moves_between_the_lists_in_one_step_with_its_note(base: str, db: Path) -> None:
+    def lists() -> list[list[tuple[str, str]]]:
+        kernel = KernelStore.open(db)
+        try:
+            return [
+                [(str(r["ticker"]), str(r["note"])) for r in kernel.owner_list(name)]
+                for name in ("evaluation", "watchlist")
+            ]
+        finally:
+            kernel.close()
+
+    before = lists()
+    move = {"ticker": "WCH", "from": "watchlist", "to": "evaluation", "next": "/#watch"}
+    assert _move(base, move, "https://evil.example")[0] == 403
+    for bad in (
+        {"to": "portfolio"},
+        {"from": "evaluation"},  # not on that list, and both ends the same
+        {"ticker": "NONE"},
+        {"ticker": ""},
+    ):
+        assert _move(base, move | bad)[0] == 400
+    assert lists() == before  # a refused move changes neither list
+    assert _move(base, move) == (303, "/#watch")
+    assert lists() == [[("BETA", "Cheap on cash flow"), ("WCH", "Gross margin <ramp>")], []]
+    back = {"ticker": "wch", "from": "evaluation", "to": "watchlist", "next": "//evil.example"}
+    assert _move(base, back) == (303, "/")
+    assert lists() == before
+
+
+# --- company hub -----------------------------------------------------------------------------
+
+
+def test_the_hub_links_its_reports_and_repeats_none_of_their_prose(base: str) -> None:
+    page = _get(base + "/c/ACME")
+    ctx = page[page.index("<nav class='ctx'") :].split("</nav>", 1)[0]
+    assert "<a href='/c/ACME' aria-current='true'>Hub</a>" in ctx
+    assert re.findall(r"href='([^']+)'", ctx) == ["/c/ACME", "/r/4", "/r/3", "/r/1", "#dcf"]
+    report = _get(base + "/r/1")
+    ctx = report[report.index("<nav class='ctx'") :].split("</nav>", 1)[0]
+    assert re.search(r"href='/r/1'[^>]* aria-current='true'>Brief</a>", ctx)
+    assert "href='/c/ACME#dcf'" in ctx
+    assert "<nav class='ctx'" not in _get(base + "/r/5")  # a report on no company
+    named = re.search(r"<nav class='secbar'[^>]*>(.*?)</nav>", page)
+    assert named and re.findall(r"href='#([^']+)'", named[1]) == [
+        "reports", "rules", "decisions", "red-team", "commitments", "segments", "tools",
+    ]  # fmt: skip
+    body = _content(page)
+    for prose in ("New.", "Old.", "Next.", "The case in brief", "Disclosure changes"):
+        assert prose not in body
+    strip = body[body.index("<dl class='strip six'") : body.index("</dl>")]
+    assert re.findall(r"<dt>([^<]+)</dt>", strip) == [
+        "Price", "Weight", "Thesis", "DCF base &amp; gap", "Forward P/E", "Stored evidence",
+    ]  # fmt: skip
+    assert "5Q rev" in strip and "No price stored" in strip and "0.0%" not in strip
+    grid = body[body.index("<table class='q4'>") :].split("</table>", 1)[0]
+    assert re.findall(r"<th scope='col'>([^<]+)<", grid) == [
+        "Report", "Dec 2025", "Mar 2026", "Jun 2026", "Sep 2026", "Next print: Dec 2026",
+    ]  # fmt: skip
+    assert re.findall(r"<td data-href='([^']+)'>", grid) == ["/r/4", "/r/2", "/r/3"]
+    assert "Not due yet" in grid and grid.count("Not written") == 6
+    assert "data-href='/r/1'><a class='k-btn k-btn-primary'" in body  # the brief's card
+
+
+def test_one_quarter_with_two_dates_takes_one_column(store: KernelStore, tmp_path: Path) -> None:
+    store.begin()
+    store.ensure_issuer("WEEK", list_type="portfolio")
+    issuer = store.issuer_id("WEEK")
+    store.insert_rows(
+        "artifacts",
+        [{"id": 50 + n, "issuer_id": issuer, "kind": kind, "period_end": end, "body_md": "Text.",
+          "citations_json": "{}", "input_sha256": str(n), "verification": "v",
+          "created_at": f"2026-11-0{n + 1}"}
+         for n, (kind, end) in enumerate((
+             ("pre_earnings_brief", "2026-10-31"), ("post_earnings_readout", "2026-10-31"),
+             ("post_earnings_readout", "2026-11-01"), ("post_earnings_readout", "2026-08-02"),
+             ("post_earnings_readout", "2024-08-04"), ("exec_pay", "2026-10-31")))],
+    )  # fmt: skip
+    store.commit()
+    page = _content(reader.company(store, "WEEK", tmp_path))
+    grid = page[page.index("<table class='q4'>") :].split("</table>", 1)[0]
+    assert re.findall(r"<th scope='col'>([^<]+)<", grid)[1:] == [
+        "Jan 2026", "Apr 2026", "Jul 2026", "Oct 2026", "Next print: Jan 2027",
+    ]  # fmt: skip
+    assert "Ended Oct 31 / Nov 1" in grid
+    # the newest version stands for the quarter; no stored report is left without a link
+    assert re.findall(r"<td data-href='([^']+)'>", grid) == ["/r/50", "/r/53", "/r/52"]
+    older = page.split("Older &amp; other reports", 1)[1].split("</details>", 1)[0]
+    assert set(re.findall(r"href='(/r/\d+)'", older)) == {"/r/51", "/r/54", "/r/55"}
+    assert "Executive pay review" in older
+    assert "python -m kernel research --ticker WEEK" in html.unescape(page)
+
+
+def test_a_rule_row_opens_its_reading_and_names_no_stored_key(base: str, db: Path) -> None:
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    for end, value, ident in (("2026-09-30", 8.5, 5), ("2026-06-30", 12.0, 4)):
+        kernel.put_thesis_check(
+            {"issuer_id": 1, "checked_at": "2026-11-02", "line_key": "growth", "period_end": end,
+             "status": "broken" if value < 10 else "met", "reason": "1_consecutive_quarters_breach",
+             "citations_json": json.dumps({"quarters": [[end, "Q3", value, ident]],
+                                           "source": "calc:revenue_yoy"})}
+        )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+    page = _content(_get(base + "/c/ACME"))
+    rules = page[page.index("<section id='rules'>") : page.index("<section id='decisions'>")]
+    assert "1 broken · 0 on watch · 0 met · 0 not judged" in rules and "id='t-case'" in rules
+    row = rules.split("<tr id='t-growth' data-panel='panel-hub-rule-growth'>", 1)[1]
+    row = row.split("</tr>", 1)[0]
+    assert "k-pill-bad'>broken" in row and "below 10.00%" in row and "href='/s/f5'>Sep 2026" in row
+    assert _values(row)[2:] == ["8.5", "12.0"]
+    panel = rules.split("<template id='panel-hub-rule-growth'", 1)[1].split("</template>", 1)[0]
+    assert "Revenue growth stays above 10%" in panel and ">Source audit</a>" in panel
+    seen, folded = panel.split("Technical details", 1)
+    assert "calc:revenue_yoy" in folded and not STORED_KEY.search(html.unescape(seen))
+    assert (
+        "Changed since the quarter before: Revenue growth stays above 10% (met → broken)" in rules
+    )
+
+
+def test_a_finding_reads_in_plain_words_and_keeps_its_stored_text_folded(
+    base: str, db: Path
+) -> None:
+    """The naked-position notice, the guard findings and a rule's side panel."""
+    bare = (
+        "no guard is ok (1 not_disclosed); bear case 100.00 is at or above the price 100.00 [s:123]"
+    )
+    whys = {
+        "growth": "fin:revenue is stored only as FY periods, never per quarter",
+        "margin": "the kernel cannot evaluate it: not_reported: fin:ebitda",
+        "cash": "the kernel cannot evaluate it: not_reported: no kernel formula for yoy@1:fin:capex",
+        "seats": "breaches in all 8 quarters with a value",
+    }
+    reason = "no_formula: calc:custom_ratio"
+    note = "basis break (2026-06-30): fin:revenue <restated> [f:5]"
+    flagged = [
+        {"ticker": "ACME", "rule_id": rule, "verdict": "unreachable", "why": why, "hits": [],
+         "values": [None] * 8, "quarters": list(ENDS)}
+        for rule, why in whys.items()
+    ]  # fmt: skip
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "runs",
+        [_run(guards.JOB, "ok", 0.1, tickers=["ACME"], flagged=flagged, naked={"ACME": bare})],
+    )
+    kernel.put_thesis_check(
+        {"issuer_id": 1, "checked_at": "2026-11-02", "line_key": "growth",
+         "period_end": "2026-09-30", "status": "watch", "reason": reason,
+         "citations_json": json.dumps({"quarters": [], "source": "none", "note": note})}
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+    page = _content(_get(base + "/c/ACME"))
+    panel = page.split("<template id='panel-hub-rule-growth'", 1)[1].split("</template>", 1)[0]
+    guard = page.split("Guard check (4)", 1)[1].split("</section>", 1)[0]
+    folded = r"<details class='qdrawer'>.*?</details>"
+    for part, links, words, stored in (
+        (panel, ["f5"], ["no formula: Custom ratio", "Revenue <restated> source"], [reason, note]),
+        (
+            guard,
+            ["s123"],
+            ["(1 not disclosed)", "Revenue is stored only as FY periods", "not reported: EBITDA",
+             "not reported: no formula for Capex growth"],
+            [bare, *(why for rule, why in whys.items() if rule != "seats")],
+        ),
+    ):  # fmt: skip
+        seen, kept = re.sub(folded, "", part, flags=re.S), "".join(re.findall(folded, part, re.S))
+        assert re.findall(r"<a href='/s/(\w+)'>source</a>", seen) == links
+        said = _words(seen)
+        assert all(word in said for word in words), said
+        assert not STORED_KEY.search(said) and not re.search(r"\w_\w|\[[sfpd]:|@1", said), said
+        assert "Technical details" in kept and "Technical details" not in seen
+        assert all(f"<code class='wrap'>{html.escape(raw)}</code>" in kept for raw in stored)
+    assert guard.count(whys["seats"]) == 1  # already plain: not said twice
+    rest = re.sub(folded, "", page, flags=re.S)
+    for raw in ("fin:revenue", "fin:ebitda", "calc:custom_ratio", "not_disclosed", "no_formula",
+                "not_reported", "[s:123]", "[f:5]"):  # fmt: skip
+        assert raw not in rest, raw
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("<script>alert(1)</script> [s:123]",
+         "&lt;script&gt;alert(1)&lt;/script&gt; <a href='/s/s123'>source</a>"),
+        ("[s:1'><b>] [x:5] [d:7]", "[s:1&#x27;&gt;&lt;b&gt;] [x:5] <a href='/s/d7'>source</a>"),
+        ("kpi:ACME:seats, then fin:gross_profit.", "Paid &lt;seats&gt;, then Gross profit."),
+        ("needs ttm_ratio@1:kpi:ACME:seats/fin:revenue",
+         "needs Paid &lt;seats&gt; as a share of revenue, last four quarters"),
+        ("claim:segment:revenue[product=<b>] fell", "&lt;b&gt; revenue fell"),
+        ("quarter_2_of_3: prior_quarter_no_value", "quarter 2 of 3: prior quarter no value"),
+        ("https://a.example/not_reported?x=no_data and a_b.json",
+         "https://a.example/not_reported?x=no_data and a_b.json"),
+        ("Revenue: up 5%, ratio 3:1 at 10:30", "Revenue: up 5%, ratio 3:1 at 10:30"),
+    ],
+)  # fmt: skip
+def test_plain_text_escapes_what_it_does_not_build(text: str, shown: str) -> None:
+    said = reader_v4.plain_text(text, {"kpi:ACME:seats": "Paid <seats>"})
+    assert said == shown
+    assert bool(reader_v4.stored_text(text, said)) is (said != html.escape(text))
+
+
+# customers added: 5.5M, 5.1M, 4.5M
+CUSTOMERS: dict[str, float] = dict(zip(ENDS[1:], (110e6, 115.5e6, 120.6e6, 125.1e6), strict=True))
+REACH = {ENDS[2]: 60.0, ENDS[3]: 61.0, ENDS[4]: 62.0}
+
+
+def _compound(
+    store: KernelStore, root: Path, *, op: str = "and", reach_quarters: int = 1,
+    customers: dict[str, float] = CUSTOMERS,
+) -> None:  # fmt: skip
+    """ACME with a soft rule over two metrics, as NU's: customers added, and a share. Judged for
+    the last quarter and the one before it."""
+    parts = [
+        {"type": "series_below", "params": {"metric": "Total customers (millions)", "source": "kpi",
+                                            "derived": "delta", "threshold": 5.0, "periods": 1}},
+        {"type": "series_below", "params": {"metric": "Brazil penetration", "source": "kpi",
+                                            "threshold": 65.0, "periods": reach_quarters}},
+    ]  # fmt: skip
+    rule = {"name": "net_adds_and_reach", "description": "Growth at home runs out",
+            "predicate": {"type": "compound", "params": {"op": op, "predicates": parts}}}  # fmt: skip
+    path = root / "ACME.json"
+    document = json.loads(path.read_text("utf-8")) | {"break_rules_soft": [rule]}
+    path.write_text(json.dumps(document), encoding="utf-8")
+    store.begin()
+    store.insert_rows(
+        "metrics",
+        [{"key": f"kpi:ACME:{key}", "family": "kpi", "label": label, "issuer_id": 1}
+         for key, label in (("customers", "Total customers (millions)"),
+                            ("reach", "Brazil penetration"))],
+    )  # fmt: skip
+    store.insert_rows(
+        "facts",
+        [_fact(first + i, 1, f"kpi:ACME:{key}", end, value, unit=unit, currency=None)
+         for first, key, unit, held in ((100, "customers", "count", customers),
+                                        (110, "reach", "percent", REACH))
+         for i, (end, value) in enumerate(held.items())],
+    )  # fmt: skip
+    store.commit()
+    owner = thesis.get("ACME", root)
+    for end in ENDS[3:]:
+        thesis.check(store, "ACME", end, owner)
+
+
+def _compound_row(store: KernelStore, root: Path) -> tuple[list[str], str, str]:
+    """The Latest and Quarter before cells (a part to a line), the row, and its panel."""
+    page = _content(reader.company(store, "ACME", root))
+    row = page.split("<tr id='t-net_adds_and_reach'", 1)[1].split("</tr>", 1)[0]
+    cells = re.findall(r"<td class='num' data-v='([^']*)'>(.*?)</td>", row)
+    assert [value for value, _ in cells] == ["", ""]  # two metrics have no one place in a sort
+    panel = page.split("<template id='panel-hub-rule-net-adds-and-reach'", 1)[1]
+    return [_words(shown) for _, shown in cells], row, panel.split("</template>", 1)[0]
+
+
+def test_a_compound_rule_shows_each_part_in_its_own_unit(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    _compound(store, tmp_path / "holdings")
+    cells, row, panel = _compound_row(store, tmp_path / "holdings")
+    # one quarter a part: the second stored value is the other metric, never the quarter before
+    assert cells == ["4.5M 62.00%", "5.1M 61.00%"]
+    assert "4.50%" not in row + panel and "Watch only: below 5.0M and below 65.00%" in row
+    assert "title='Total customers (millions), change from the quarter before'>4.5M<" in row
+    said, stored = panel.split("Technical details", 1)
+    adds, reach = (_words(part) for part in said.split("<h3>")[1:])
+    assert "Latest 4.5M, Sep 30, 2026 Quarter before 5.1M, Jun 30, 2026 Limit below 5.0M" in adds
+    assert "Latest 62.00%, Sep 30, 2026 Quarter before 61.00%, Jun 30, 2026" in reach
+    assert "On watch when every part is past its limit" in _words(said)
+    assert "net_adds_and_reach" not in said and "net_adds_and_reach.1" in stored
+    assert "href='/s/f112'>Sep 2026</a>" in said
+
+
+def test_a_compound_part_takes_its_own_earlier_quarter_and_keeps_its_gap(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    held = {end: value for end, value in CUSTOMERS.items() if end != ENDS[4]}
+    _compound(store, tmp_path / "holdings", op="or", reach_quarters=2, customers=held)
+    cells, row, panel = _compound_row(store, tmp_path / "holdings")
+    # customers are not in yet: a dash, and the share is not moved up into their place
+    assert cells == ["— 62.00%", "5.1M 61.00%"]
+    assert "not judged" in panel and "No value for this quarter" in panel
+    assert row.count("href='/s/f") == 2  # the share's two quarters
+
+
+def test_a_compound_check_from_before_a_thesis_change_shows_no_reading(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    path = tmp_path / "holdings" / "ACME.json"
+    _compound(store, path.parent)
+    document = json.loads(path.read_text("utf-8"))
+    document["break_rules_soft"][0]["predicate"]["params"]["predicates"].reverse()
+    path.write_text(json.dumps(document), encoding="utf-8")
+    cells, row, panel = _compound_row(store, path.parent)
+    assert cells == ["—", "—"] and row.count("href='/s/f") == 2  # the sources stay in reach
+    assert "does not say which figure belongs to which part" in panel
+
+
+@pytest.mark.parametrize(("before", "moved"), [("2026-06-30", True), ("2026-03-31", False)])
+def test_only_the_next_quarter_is_called_the_quarter_before(
+    store: KernelStore, tmp_path: Path, before: str, moved: bool
+) -> None:
+    store.begin()
+    store.put_thesis_check(
+        {"issuer_id": 1, "checked_at": "2026-08-01", "line_key": "growth", "period_end": before,
+         "status": "broken", "unit": "percent",
+         "citations_json": json.dumps({"quarters": [[before, "Q2", 8.0, 4]]})}
+    )  # fmt: skip
+    store.commit()
+    page = _content(reader.company(store, "ACME", tmp_path / "holdings"))
+    row = page.split("<tr id='t-growth'", 1)[1].split("</tr>", 1)[0]
+    assert ("Changed since the quarter before" in page) is moved
+    assert ("8.00%" in row) is moved
+
+
+def test_the_forward_multiple_and_its_peers_are_the_stored_ones(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    root, today = tmp_path / "holdings", dt.date.today()
+
+    def shown() -> tuple[str, str, str]:
+        home = _row(_content(reader.today(store, "2026-09-30", root)), "ACME")
+        hub = _content(reader.company(store, "ACME", root))
+        strip = _words(hub[hub.index("<dl class='strip six'") : hub.index("</dl>")])
+        tile = strip.split("Forward P/E ", 1)[1].split(" Stored evidence", 1)[0]
+        peers = hub[hub.index("Valuation &amp; peers") :]
+        return _values(home)[5], tile, _words(peers.split("</table>", 1)[0])
+
+    assert shown()[:2] == ("", "— No peer median")
+    old = (today - dt.timedelta(days=risk.KERNEL_RATIO_DAYS + 5)).isoformat()
+    store.add_series([_series("valuation:ACME:forward_pe", 19.0, old, unit="x")])
+    assert shown()[:2] == ("19.0", "19.0x No peer median")  # old, yet the only one
+    published = json.dumps({"forward_pe": 23.5})
+    store.add_series([
+        _series("multiples:ACME", 23.5, today.isoformat(), kind="valuation", detail_json=published)
+    ])  # fmt: skip
+    assert shown()[:2] == ("23.5", "23.5x No peer median")  # the publisher's is newer
+    store.add_series([
+        _series("valuation:ACME:forward_pe", 21.4, today.isoformat(), unit="x"),
+        _series("valuation:ACME:peer_forward_pe_median", 27.2, today.isoformat(), unit="x"),
+        _series("valuation:ACME:fcf_yield", 0.041, today.isoformat()),
+    ])  # fmt: skip
+    home, tile, table = shown()
+    assert (home, tile) == ("21.4", "21.4x Peers 27.2x")  # the kernel's own, while it is fresh
+    assert "Forward P/E 21.4x 27.2x" in table and "Free cash flow yield 4.1% —" in table
+
+
+def test_only_a_marked_section_opens_its_drawer_for_a_link(base: str) -> None:
+    script = reader_style.shell_js()
+    assert "spot.matches('[data-unfold]') ? $(':scope > details', spot) : null" in script
+    assert "try { id = decodeURIComponent(id); } catch {}" in script  # ``#%`` stops nothing
+    assert script.count("decodeURIComponent") == 1
+    for path in PAGES:
+        page = _content(_get(base + path))
+        marked = re.findall(r"<[^>]*data-unfold[^>]*>", page)
+        assert marked == (["<section id='dcf' data-unfold>"] if path.startswith("/c/") else []), (
+            path
+        )
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the shell script")
+def test_the_shell_runs_its_arrival_and_its_sort() -> None:
+    """The two parts of the shell script that need no layout, run as they ship."""
+    script = reader_style.shell_js()
+    arrive = script[script.index("const target = ()") : script.index("arrive();")]
+    compare = script[script.index("const compare = (") : script.index("heads.forEach((th, i)")]
+    stub = """
+      const $ = (q, from) => from.own;
+      const place = (marked, own, around) => ({ own, closest: () => around || null,
+        matches: (q) => q === '[data-unfold]' && marked, scrollIntoView: () => {} });
+      const drawers = { bar: { open: false }, dcf: { open: false }, around: { open: false } };
+      const places = { tools: place(false, drawers.bar), dcf: place(true, drawers.dcf),
+        inner: place(false, null, drawers.around) };
+      const document = { getElementById: (id) => places[id] || null }, location = { hash: '' };
+      const seen = [];
+    """
+    run = """
+      for (const hash of ['', '#%', '#none', '#tools', '#dcf', '#inner']) {
+        location.hash = hash;
+        arrive();
+        seen.push(Object.keys(drawers).filter((d) => drawers[d].open).join());
+      }
+      const sorted = (values, sign) => [...values].sort((a, c) => compare(a, c, sign));
+      const sizes = ['trade 900.00', '', 'target 12.00', 'target 4.50', 'trade 12500.00'];
+      const gaps = ['-5.0', '', '18.5', '-25.0'];
+      console.log(JSON.stringify([seen, sorted(sizes, 1), sorted(gaps, 1), sorted(gaps, -1)]));
+    """
+    done = subprocess.run(
+        ["node", "-e", stub + arrive + compare + run], capture_output=True, text=True, check=True
+    )
+    assert json.loads(done.stdout) == [
+        ["", "", "", "", "dcf", "dcf,around"],  # the section bar's links open nothing
+        ["target 4.50", "target 12.00", "trade 900.00", "trade 12500.00", ""],
+        ["-25.0", "-5.0", "18.5", ""],
+        ["18.5", "-5.0", "-25.0", ""],
+    ]
+
+
+def test_a_target_weight_and_a_trade_amount_do_not_sort_as_one_scale(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    store.begin()
+    store.insert_rows(
+        "decisions",
+        [{"issuer_id": 1, "decided_on": f"2026-10-0{n}", "action": "size", "status": "active",
+          "target_weight_pct": target, "size_usd": dollars, "created_at": "2026-10-01"}
+         for n, (target, dollars) in enumerate(((12.0, None), (None, 50.0), (4.5, 900.0),
+                                                (None, None)), 1)],
+    )  # fmt: skip
+    store.commit()
+    page = _content(reader.company(store, "ACME", tmp_path / "holdings"))
+    calls = page[page.index("<section id='decisions'>") : page.index("<section id='red-team'>")]
+    sizes = [_values(row)[1] for row in calls.split("<tr data-panel=")[1:]]
+    assert sorted(sizes) == ["", "target 12.00", "target 4.50", "trade 50.00"]
+
+
+def test_the_hub_sends_alerts_to_triage_and_answers_a_challenge_in_place(
+    base: str, db: Path
+) -> None:
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "alerts",
+        [{"issuer_id": 1, "kind": "disclosure:item_removed", "body": "A quiet change. [q:2026-09-30]",
+          "created_at": _stamp(1)}],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "journal",
+        [{"id": 7, "issuer_id": 1, "kind": "question", "body": "What survives? [p:1]",
+          "created_at": "2026-11-01", "status": "open",
+          "detail_json": json.dumps({"source": "red_team", "severity": "high", "lens": "one_factor",
+                                     "title": "One <driver>", "attack": "Both fall together."})}],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "decisions",
+        [{"issuer_id": 1, "decided_on": "2026-11-01", "action": "buy", "status": "needs_why",
+          "size_usd": 12500.0, "created_at": "2026-11-01"},
+        ],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "decisions",
+        [{"issuer_id": 1, "decided_on": "2026-10-01", "action": "size", "status": "active",
+          "target_weight_pct": 12.0, "notes": "Room <to> grow.", "created_at": "2026-10-01"}],
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+    page = _content(_get(base + "/c/ACME"))
+    red = page[page.index("<section id='red-team'>") : page.index("<section id='commitments'>")]
+    assert "href='/triage?t=ACME#alerts'>1 disclosure alert &rsaquo;</a>" in red
+    assert "A quiet change." not in page
+    row = red.split("<tr data-panel='panel-hub-challenge-7'>", 1)[1].split("</tr>", 1)[0]
+    assert "k-pill-bad'>High" in row and "One &lt;driver&gt;" in row and "[p:1]" not in row
+    assert "action='/redteam/7/respond'" in red and "value='/c/ACME#red-team'" in red
+    calls = page[page.index("<section id='decisions'>") : page.index("<section id='red-team'>")]
+    assert "Needs reason" in calls and "$12,500" in calls and "12.0% target" in calls
+    assert "Room &lt;to&gt; grow." in calls and "href='/triage?t=ACME#fills'" in calls
+
+
+def test_the_tools_are_closed_drawers_and_a_problem_is_never_in_one(base: str, db: Path) -> None:
+    page = _content(_get(base + "/c/ACME"))
+    tools = page[page.index("<section id='tools'>") :]
+    labels = re.findall(r"<details class='qdrawer'><summary><span class='role-tag'>([^<]+)</span>"
+                        r"<span>([^<]+)</span>", tools)  # fmt: skip
+    assert ("Supporting data", "DCF workbench, editor &amp; Google Sheets sync") in labels
+    assert ("Technical details", "Upload issuer document &amp; Ask") in labels
+    assert "<details class='qdrawer' open>" not in tools and "Edit inputs" in tools
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "runs",
+        [_run(loop.DAILY, "ok", 0, results={"dcf": {"needs_review": {"ACME": "jumped 3x"}}})],
+    )
+    kernel.commit()
+    kernel.close()
+    page = _content(_get(base + "/c/ACME"))
+    model = page[page.index("<section id='dcf'") :].split("<details", 1)[0]
+    assert "needs your review" in model and "jumped 3x" in model
+
+
+def test_a_watched_name_with_only_a_note_has_a_short_page(base: str, db: Path) -> None:
+    page = _get(base + "/c/WCH")
+    named = re.search(r"<nav class='secbar'[^>]*>(.*?)</nav>", page)
+    assert named and re.findall(r"href='#([^']+)'", named[1]) == [
+        "watch-note", "promote", "segments", "tools",
+    ]  # fmt: skip
+    body = _content(page)
+    assert "Gross margin &lt;ramp&gt;" in body and "id='rules'" not in body
+    form = body[body.index("action='/l/move'") :].split("</form>", 1)[0]
+    assert re.findall(r"name='(\w+)' value='([^']*)'", form) == [
+        ("ticker", "WCH"), ("from", "watchlist"), ("to", "evaluation"), ("next", "/c/WCH"),
+    ]  # fmt: skip
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "decisions",
+        [{"issuer_id": 3, "decided_on": "2026-11-01", "action": "pass", "status": "active",
+          "created_at": "2026-11-01"}],
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+    assert "id='rules'" in _get(base + "/c/WCH")  # a record on file brings the full page
 
 
 # --- Explorer --------------------------------------------------------------------------------
@@ -1640,3 +2306,144 @@ def test_a_lot_with_no_basis_stays_quarantined_and_no_amount_is_shown(
     assert "456789" not in page and "456,789" not in page
     drawers = re.findall(r"class='role-tag'>([^<]+)<", page)
     assert drawers.count("Diagnostics") == 2 and "Supporting data" in drawers
+    shown = re.sub(r"<div id='rk-tip[^>]*>.*?</div>", "", page)  # without the help texts
+    assert not re.search(r"\$\d[\d,]{3,}", shown)
+
+
+def test_risk_is_one_page_of_sections_with_no_rail_and_no_acts(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    offline = {"available": False, "reason": "tracker unreachable: positions: URLError"}
+    page = _risk(store, tmp_path, monkeypatch, offline)
+    for gone in ("rk-rail", "rk-act", "rk-card", "Act I", "Act IV", "IC Memo"):
+        assert gone not in page
+    order = [page.index(f"id='{part}'") for part in (
+        "summary", "triage", "regimes", "clusters", "whatif", "funding", "holdings")]  # fmt: skip
+    assert order == sorted(order)
+    strip = _words(page[page.index("<dl class='strip'") : page.index("</dl>")])
+    for tile in ("Active risk share", "1-yr 5th pct", "Worst stress", "$0-tax dry powder"):
+        assert tile in strip
+    queue = page[page.index("id='triage'") : page.index("id='regimes'")]
+    found = re.findall(r"<tr data-panel='(panel-risk-\d+)'>", queue)
+    assert found and all(f"<template id='{ident}'" in queue for ident in found)
+    assert "Assess ACME" in queue and "href='#clusters'" in queue and "href='/c/ACME'" in queue
+    for tab, hidden in (("rot-held", ""), ("rot-unheld", " hidden")):
+        assert f"data-tab-panel='{tab}' aria-labelledby='tab-{tab}'{hidden}>" in page
+    held = page[page.index("id='holdings'") :]
+    assert "data-hold-filter='flagged'" in held and "<table class='tbl dense' data-sort>" in held
+    assert "data-sleeve='active' data-flagged='1' data-href='/c/ACME'" in held
+    bar = reader.risk_page(store, tmp_path, {})
+    named = re.search(r"<nav class='secbar'[^>]*>(.*?)</nav>", bar)
+    assert named and _words(named[1]) == (
+        f"Summary Triage ({len(found)}) Regimes & Shocks Clusters & Exposure What-If "
+        "Funding & Rotations Holdings"
+    )
+
+
+def test_the_risk_triage_link_counts_every_line_of_its_queue(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def queue(*_a: object) -> list[dict[str, str]]:
+        return [
+            {"severity": level, "category": "Posture", "headline": f"Line {level}", "detail": "."}
+            for level in ("bad", "warn", "ok")
+        ]
+
+    monkeypatch.setattr(risk, "queue", queue)
+    page = reader.risk_page(store, tmp_path, {})
+    assert "<a href='#triage'>Triage (3)</a>" in page
+    assert len(re.findall(r"<tr data-panel='panel-risk-\d+'>", page)) == 3
+
+
+# --- Triage ----------------------------------------------------------------------------------
+
+
+def test_triage_shows_one_company_and_leads_back_to_all(base: str, db: Path) -> None:
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "alerts",
+        [{"issuer_id": n, "kind": "disclosure:item_removed", "body": f"Gone at {n}. [q:2026-09-30]",
+          "created_at": _stamp(2)} for n in (1, 1, 2)],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "decisions",
+        [{"issuer_id": n, "decided_on": "2026-11-01", "action": "buy", "status": "needs_why",
+          "created_at": "2026-11-01"} for n in (1, 2)],
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+    page = _get(base + "/triage")
+    assert [f"href='#{part}'" in page for part in ("fills", "red-team", "alerts")] == [True] * 3
+    assert "Showing" not in page and "Gone at 1." in page and "Gone at 2." in page
+    assert "Dismiss older than 90 days" in page and "5 open" in page
+    only = _content(_get(base + "/triage?t=acme"))
+    assert "Showing ACME only · <a href='/triage'>Show all</a>" in only and "3 open" in only
+    assert "Gone at 1." in only and "Gone at 2." not in only and "/c/BETA" not in only
+    assert "name='next' value='/triage?t=ACME#alerts'" in only
+    assert "Dismiss these 2" in only and "Dismiss all for ACME" in only
+    # these two close alerts of every company, which this view does not show
+    assert "Dismiss this kind" not in only and "Dismiss older than" not in only
+    assert "<div class='box'><table class='tbl" in only
+    with pytest.raises(urllib.error.HTTPError) as unknown:
+        _get(base + "/triage?t=%3Cscript%3E")
+    assert unknown.value.code == 404 and "<script>&" not in unknown.value.read().decode()
+
+
+def test_every_answer_on_one_companys_triage_leads_back_to_it(base: str, db: Path) -> None:
+    kernel = KernelStore.open(db)
+    kernel.begin()
+    kernel.insert_rows(
+        "alerts",
+        [{"id": n, "issuer_id": 1, "kind": f"disclosure:{kind}", "body": "Gone. [q:2026-09-30]",
+          "created_at": _stamp(2)}
+         for n, kind in ((1, "item_removed"), (2, "item_removed"), (3, "non_answer_rise"),
+                         (4, "non_answer_rise"))],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "decisions",
+        [{"id": n, "issuer_id": 1, "decided_on": "2026-11-01", "action": "buy",
+          "status": "needs_why", "created_at": "2026-11-01"} for n in (91, 92)],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "journal",
+        [{"id": 7, "issuer_id": 1, "kind": "question", "body": "What survives?",
+          "created_at": "2026-11-01", "status": "open",
+          "detail_json": json.dumps({"source": "red_team", "lens": "one_factor"})}],
+    )  # fmt: skip
+    kernel.commit()
+    kernel.close()
+
+    def forms(path: str) -> list[tuple[str, dict[str, str]]]:
+        return [
+            (html.unescape(action), {k: html.unescape(v) for k, v in hidden})
+            for action, inner in re.findall(
+                r"<form[^>]* action='([^']+)'[^>]*>(.*?)</form>", _content(_get(base + path)), re.S
+            )
+            for hidden in [re.findall(r"type='hidden' name='([^']+)' value='([^']*)'", inner)]
+        ]
+
+    only, everyone = forms("/triage?t=ACME"), forms("/triage")
+    part = {"decision": "fills", "redteam": "red-team", "alert": "alerts", "alerts": "alerts"}
+    assert {action.split("/")[1] for action, _ in only} == set(part)
+    for action, hidden in only:
+        assert hidden["next"] == f"/triage?t=ACME#{part[action.split('/')[1]]}", action
+    assert {hidden.get("next", "/triage") for _, hidden in everyone} == {"/triage"}
+
+    said = {
+        "/decision/91/explain": {"note": "Share grows; wrong if it falls twice"},
+        "/decision/92/archive": {},
+        "/redteam/7/respond": {"action": "defer"},
+    }
+    kinds = {hidden.get("kind", ""): hidden for action, hidden in only if "alerts" in action}
+    assert set(kinds) == {"", "disclosure:item_removed", "disclosure:non_answer_rise"}
+    posts = [(action, dict(only)[action] | more) for action, more in said.items()]
+    posts += [("/alerts/dismiss", kinds[k]) for k in ("disclosure:item_removed", "")]
+    for action, form in posts:
+        assert _submit(base + action, form, base) == (303, form["next"]), action
+        assert "/triage?t=ACME#" in form["next"]
+    assert "1 open" in _content(_get(base + "/triage?t=ACME"))  # the deferred challenge
+    # an address off this reader is never followed
+    away = {"action": "accept", "next": "//evil.example"}
+    assert _submit(f"{base}/redteam/7/respond", away, "https://evil.example")[0] == 403
+    assert _submit(f"{base}/redteam/7/respond", away, base) == (303, "/")

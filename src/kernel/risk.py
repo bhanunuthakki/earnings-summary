@@ -115,7 +115,7 @@ CRISIS_PROXIES: dict[str, tuple[str, ...]] = {
         ("NOW", "VEEV", "RBRK", "PCOR", "WIX", "DDOG", "SNOW", "CRWD", "KVYO", "ORCL"),
         ("IGV", "QQQ", "SPY"),
     ),
-    **dict.fromkeys(("MELI", "NU", "DLO", "1548.HK", "VWO", "SE"), ("EEM", "QQQ", "SPY")),
+    **dict.fromkeys(("MELI", "NU", "DLO", "VWO", "SE"), ("EEM", "QQQ", "SPY")),
     **dict.fromkeys(("AMZN", "GOOGL", "META", "UBER", "BKNG", "RDDT", "MSFT"), ("QQQ", "SPY")),
     **dict.fromkeys(("BIRK", "ONON", "LVMUY", "TJX", "VFC", "NTDOY"), ("SPY",)),
     **dict.fromkeys(("SOFI", "COIN", "BN", "JPM", "HDB"), ("XLF", "SPY")),

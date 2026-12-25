@@ -709,11 +709,12 @@ def test_each_writer_prompt_states_the_upside_formula(name: str) -> None:
     assert "dcf_gap" not in loop.skill(name)
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 def test_trailing_pe_converts_non_usd_quote_with_fx_rate(tmp_path: Path) -> None:
-    """M-60: 1548.HK (USD reporting, HKD quote) computes trailing P/E via stored FX rate."""
+    """M-60: 9999.HK (USD reporting, HKD quote) computes trailing P/E via stored FX rate."""
     store = KernelStore.create(tmp_path / "m60_pe.db")
     store.begin()
-    iid = store.ensure_issuer("1548.HK")
+    iid = store.ensure_issuer("9999.HK")
     store.ensure_metrics(
         [
             {"key": "fin:net_income", "family": "financial", "label": "net_income"},
@@ -762,8 +763,8 @@ def test_trailing_pe_converts_non_usd_quote_with_fx_rate(tmp_path: Path) -> None
     store.add_series(
         [
             {
-                "series_key": "price:1548.HK",
-                "ticker": "1548.HK",
+                "series_key": "price:9999.HK",
+                "ticker": "9999.HK",
                 "kind": "price",
                 "observed_on": "2026-12-01",
                 "value": 156.0,
@@ -790,7 +791,7 @@ def test_trailing_pe_converts_non_usd_quote_with_fx_rate(tmp_path: Path) -> None
         ]
     )
     store.commit()
-    rows, gap = valuation.trailing_pe(store, "1548.HK", dt.date(2026, 12, 1))
+    rows, gap = valuation.trailing_pe(store, "9999.HK", dt.date(2026, 12, 1))
     assert gap == "short_multiple_history" and rows["trailing_pe"]["value"] == pytest.approx(
         10.0, rel=1e-4
     )

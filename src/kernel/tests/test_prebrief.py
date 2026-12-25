@@ -342,15 +342,16 @@ def test_consensus_rows_carry_the_provider_s_publisher() -> None:
     assert [r["publisher"] for r in rows] == ["street_feed"]
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 def test_a_semi_annual_reporter_s_next_period_is_the_next_half(store: KernelStore) -> None:
     store.begin()
-    issuer_id = store.ensure_issuer("1548.HK")
+    issuer_id = store.ensure_issuer("9999.HK")
     store.insert_one(
         "documents",
         {"issuer_id": issuer_id, "kind": "sec_earnings_filing", "period_end": "2026-06-30"},
     )
     store.commit()
-    assert prebrief.quarters(store, "1548.HK") == ("2026-06-30", "2026-12-31", "2025-12-31")
+    assert prebrief.quarters(store, "9999.HK") == ("2026-06-30", "2026-12-31", "2025-12-31")
     assert prebrief.quarters(store, "ACME") == ("2026-09-30", "2026-12-31", "2025-12-31")
 
 
@@ -417,13 +418,14 @@ def test_non_sec_ir_release_and_yahoo_estimated_schedule(store: KernelStore) -> 
     )
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 def test_backfilled_fetch_date_rejected_and_annual_report_fallback_works(
     store: KernelStore,
 ) -> None:
     """Late backfilled fetched_at (>150d past period_end) is ignored; SEC annual report
     filing date schedules issuers lacking a separate year-ago earnings filing (BN/FNV)."""
     store.begin()
-    hk = store.ensure_issuer("1548.HK")
+    hk = store.ensure_issuer("9999.HK")
     store.insert_rows(
         "documents",
         [
@@ -462,7 +464,7 @@ def test_backfilled_fetch_date_rejected_and_annual_report_fallback_works(
         ],
     )
     store.commit()
-    assert prebrief.schedule(store, "1548.HK") is None
+    assert prebrief.schedule(store, "9999.HK") is None
     plan_bn = prebrief.schedule(store, "BN")
     assert plan_bn is not None
     assert (plan_bn.period_end, plan_bn.expected_print) == ("2026-12-31", "2027-03-16")
