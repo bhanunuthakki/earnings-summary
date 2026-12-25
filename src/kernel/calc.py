@@ -800,6 +800,8 @@ def derived_row(
     derivation: Derivation, target: Mapping[str, Any] | sqlite3.Row, *, supersedes_id: int | None
 ) -> dict[str, Any]:
     """A ``facts`` row for a derivation. ``target`` supplies issuer, metric and period identity."""
+    bases = {f.basis for _, f in derivation.inputs if f.basis}
+    basis = next(iter(bases)) if len(bases) == 1 else "mixed" if len(bases) > 1 else None
     return {
         "issuer_id": target["issuer_id"],
         "metric_key": target["metric_key"],
@@ -813,7 +815,7 @@ def derived_row(
         "unit": derivation.unit,
         "currency": derivation.unit if _ISO_CURRENCY.fullmatch(derivation.unit) else None,
         "scale": None,
-        "basis": None,
+        "basis": basis,
         "scope": None,
         "raw_label": None,
         "raw_value_text": None,

@@ -256,6 +256,11 @@ _REDEFINED = re.compile(
     rf"|\b(?:updated|changed|revised|modified|amended) (?:the|our|its) definitions? of {_MEASURE}"
     r"(?=[,.;:(]| to | for | and | in |$)"
 )
+_BASIS_CHANGE = re.compile(
+    r"(?i)\b(?:business model change|principal[- ]to[- ]agent|agent[- ]to[- ]principal|"
+    r"gross[- ]to[- ]net|net[- ]to[- ]gross|revenue recognition change|"
+    r"change in (?:our |the )?accounting (?:basis|policy|treatment))\b"
+)
 _ABBREVIATED = {"free cash flow": "fcf", "earnings per share": "eps"}
 FILING_KINDS = ("sec_earnings_filing", "sec_filing_other", *sorted(extract.REPORT_KINDS))
 
@@ -689,6 +694,75 @@ def definition_changes(store: KernelStore, issuer_id: int, ticker: str, root: Pa
                 str(passage["doc_period_end"]),
             )
     return added
+
+
+def propose_basis_breaks(store: KernelStore, issuer_id: int) -> int:
+    """Propose ``basis:break`` candidate facts from filings or call passages that describe an
+    accounting-basis, business-model, or gross/net recognition change. Candidates stay
+    unadmitted until the owner confirms them."""
+    from kernel import segments
+
+    found = store.search_passages(
+        '"business model change" OR "accounting basis" OR "revenue recognition" OR "gross-to-net" OR "net-to-gross" OR "principal to agent" OR "agent to principal"',
+        issuer_id=issuer_id,
+        limit=200,
+        decks=False,
+    )
+    existing = {
+        (
+            int(json.loads(str(row["dims_json"] or "{}")).get("passage_id") or 0),
+            str(json.loads(str(row["dims_json"] or "{}")).get("metric") or ""),
+        )
+        for row in store.conn.execute(
+            "SELECT dims_json FROM facts WHERE issuer_id = ? AND metric_key = ?",
+            (issuer_id, segments.BASIS_BREAK),
+        ).fetchall()
+    }
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    rows: list[dict[str, Any]] = []
+    for passage in sorted(found, key=lambda p: (str(p["doc_period_end"] or ""), int(p["id"]))):
+        period = str(passage["doc_period_end"] or "")[:10]
+        if not period:
+            continue
+        text = " ".join(str(passage["text"]).split())
+        hit = _BASIS_CHANGE.search(text)
+        if hit is None:
+            continue
+        pid = int(passage["id"])
+        metric = "fin:revenue"
+        if (pid, metric) in existing:
+            continue
+        existing.add((pid, metric))
+        said = next((s for s, _ in sentences([(text, 0)]) if hit.group(0) in s), hit.group(0))
+        dims = {
+            "metric": metric,
+            "first_period": period,
+            "kind": "accounting_basis",
+            "passage_id": pid,
+        }
+        rows.append(
+            {
+                "issuer_id": issuer_id,
+                "metric_key": segments.BASIS_BREAK,
+                "period_end": period,
+                "period_type": None,
+                "dims_json": json.dumps(dims, sort_keys=True),
+                "value": None,
+                "text_value": quote(said),
+                "kind": "reported",
+                "document_id": int(passage["document_id"]),
+                "passage_id": pid,
+                "extractor": "kernel.sweep.basis_break",
+                "extractor_version": "1",
+                "captured_at": stamp,
+                "status": "candidate",
+                "reason_code": "awaiting_owner_confirmation",
+            }
+        )
+    if rows:
+        store.ensure_metrics(segments.METRIC_ROWS)
+        store.insert_rows("facts", rows)
+    return len(rows)
 
 
 # --- annual-report items --------------------------------------------------------------------
@@ -1749,6 +1823,7 @@ def run(store: KernelStore, ticker: str, root: Path = thesis.DEFAULT_ROOT) -> di
     done: dict[str, int | str] = {
         "tags": stopped_tags(store, issuer_id, ticker, root),
         "definitions": definition_changes(store, issuer_id, ticker, root),
+        "basis_breaks": propose_basis_breaks(store, issuer_id),
         "speakers": speaker_changes(store, issuer_id, calls),
         "topics": _topics(store, issuer_id, ticker, calls),
         "guidance": _guidance(store, issuer_id, ticker),

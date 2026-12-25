@@ -485,6 +485,18 @@ def _submissions(
     if submissions.get("name"):
         issuer_id = store.ensure_issuer(ticker)
         store.set_issuer_name(issuer_id, str(submissions["name"]), overwrite=True)
+    forms = set(cast(list[str], submissions.get("filings", {}).get("recent", {}).get("form") or []))
+    regime = (
+        "10-K/10-Q"
+        if forms & {"10-K", "10-Q"}
+        else "40-F/6-K"
+        if "40-F" in forms
+        else "20-F/6-K"
+        if forms & {"20-F", "6-K"}
+        else None
+    )
+    if regime is not None:
+        store.set_issuer_accounting(store.ensure_issuer(ticker), filing_regime=regime)
     return cik, submissions
 
 

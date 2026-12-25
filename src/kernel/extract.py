@@ -1368,8 +1368,19 @@ def document(store: KernelStore, document_id: int) -> Extracted:
         if not isinstance(loaded, dict):
             result = Extracted(document_id, "failed", reason="companyfacts_not_object")
         else:
+            payload = cast(dict[str, Any], loaded)
+            taxonomies = cast(dict[str, Any], payload.get("facts") or {})
+            standard = (
+                "US-GAAP"
+                if taxonomies.get("us-gaap")
+                else "IFRS"
+                if taxonomies.get("ifrs-full")
+                else None
+            )
+            if standard is not None:
+                store.set_issuer_accounting(int(doc["issuer_id"]), accounting_standard=standard)
             stated = companyfacts_rows(
-                cast(dict[str, Any], loaded),
+                payload,
                 issuer_id=int(doc["issuer_id"]),
                 document_id=document_id,
                 captured_at=str(doc["fetched_at"]),

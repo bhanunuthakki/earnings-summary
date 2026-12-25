@@ -8,7 +8,19 @@ from typing import Any
 
 import pytest
 
-from kernel import acquire, extract, facts, geography, issuers, reader, segments, tables
+from kernel import (
+    acquire,
+    calc,
+    extract,
+    facts,
+    geography,
+    issuers,
+    reader,
+    segments,
+    sweep,
+    tables,
+    thesis,
+)
 from kernel.store import KernelStore
 
 SEG = "us-gaap:StatementBusinessSegmentsAxis"
@@ -687,4 +699,166 @@ def test_segments_and_geography_share_one_instance_in_either_order(
     q4 = _by(store, "OMNI")["2025-12-31", "Q4", "Alpha"]
     assert (q4.value, q4.kind) == (130 * M, "derived")  # 460 - 330
     assert len(store.admitted_facts(issuer, [geography.METRIC])) == 2  # never twice
+    store.close()
+
+
+def test_basis_break_proposal_one_off_segment_and_accounting_metadata(tmp_path: Path) -> None:
+    """M-46 basis:break proposal, M-48 one-off FTC Matter without false break + ex-item thesis note,
+    and M-49 accounting_standard / filing_regime + calc basis propagation."""
+    store = KernelStore.create(tmp_path / "breaks.db")
+    store.begin()
+    iid = store.ensure_issuer("BKNG")
+    store.ensure_metrics(
+        [
+            {"key": "fin:revenue", "family": "financial", "label": "revenue"},
+            {"key": "calc:revenue_yoy", "family": "financial", "label": "revenue YoY"},
+            *segments.METRIC_ROWS,
+        ]
+    )
+    # 1. M-46: UBER-style business model change passage proposes candidate basis:break (idempotent)
+    doc = store.insert_one(
+        "documents",
+        {
+            "issuer_id": iid,
+            "kind": "ir_transcript",
+            "period_end": "2026-09-30",
+            "fetched_at": "2026-11-01T00:00:00Z",
+        },
+    )
+    pid = store.insert_one(
+        "passages",
+        {
+            "document_id": doc,
+            "kind": "transcript_turn",
+            "speaker": "CFO",
+            "locator_json": "{}",
+            "text": "Our UK business model change created an 8 percentage point headwind to revenue.",
+        },
+    )
+    store.index_passages(doc)
+    assert sweep.propose_basis_breaks(store, iid) == 1
+    assert sweep.propose_basis_breaks(store, iid) == 0  # idempotent
+    prop = store.conn.execute(
+        "SELECT id, status, reason_code, text_value FROM facts WHERE issuer_id = ? AND metric_key = ?",
+        (iid, segments.BASIS_BREAK),
+    ).fetchone()
+    assert prop["status"] == "candidate" and prop["reason_code"] == "awaiting_owner_confirmation"
+    assert "business model change" in prop["text_value"]
+    # Candidate is not active until confirmed; once admitted, active_breaks returns it.
+    assert segments.active_breaks(store, "BKNG") == []
+    store.conn.execute("UPDATE facts SET status = 'admitted' WHERE id = ?", (int(prop["id"]),))
+    active = segments.active_breaks(store, "BKNG", metric="fin:revenue")
+    assert len(active) == 1 and active[0]["passage_id"] == pid
+
+    # 2. M-48: One-off FTC Matter on product axis gets one_off=True and fires no false segment break
+    prod = "srt:ProductOrServiceAxis"
+    xbrl_q2 = _instance(
+        [("Revenues", "2026-04-01", "2026-06-30", {prod: "bkng:AgencyMember"}, 7_000 * M)]
+    )
+    xbrl_q3 = _instance(
+        [
+            (
+                "Revenues",
+                "2026-07-01",
+                "2026-09-30",
+                {prod: "bkng:AgencyMember"},
+                9_793 * M,
+            ),
+            (
+                "Revenues",
+                "2026-07-01",
+                "2026-09-30",
+                {prod: "bkng:FederalTradeCommissionMatterMember"},
+                -900 * M,
+            ),
+        ]
+    )
+    d2 = store.insert_one(
+        "documents",
+        {
+            "issuer_id": iid,
+            "kind": "sec_xbrl_instance",
+            "period_end": "2026-06-30",
+            "filed_at": "2026-08-01",
+            "fetched_at": "2026-08-01",
+        },
+    )
+    d3 = store.insert_one(
+        "documents",
+        {
+            "issuer_id": iid,
+            "kind": "sec_xbrl_instance",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-11-01",
+            "fetched_at": "2026-11-01",
+        },
+    )
+    r2 = segments.instance_rows(
+        xbrl_q2, issuer_id=iid, document_id=d2, fye_month=12, captured_at="t"
+    )
+    r3 = segments.instance_rows(
+        xbrl_q3, issuer_id=iid, document_id=d3, fye_month=12, captured_at="t"
+    )
+    ftc_row = next(r for r in r3 if "Federal Trade Commission" in r["dims_json"])
+    assert json.loads(ftc_row["dims_json"])["one_off"] is True
+    store.insert_rows("facts", [*r2, *r3])
+    assert segments.record_breaks(store, iid) == 0  # one-off legal item is NOT a segment break
+
+    # M-48 thesis note: reported YoY (-1.28%) decides the rule; ex-FTC (+8.7%) shows in Verdict.note
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": pt,
+                "dims_json": "{}",
+                "value": val,
+                "unit": "USD",
+                "currency": "USD",
+                "basis": "GAAP",
+                "kind": "reported",
+                "status": "admitted",
+                "captured_at": "t",
+            }
+            for end, pt, val in (
+                ("2025-06-30", "Q2", 6_500 * M),
+                ("2026-06-30", "Q2", 7_000 * M),
+                ("2025-09-30", "Q3", 9_008 * M),
+                ("2026-09-30", "Q3", 8_893 * M),
+            )
+        ],
+    )
+    store.commit()
+    # M-49: calc.derive propagates shared GAAP basis onto derived YoY row
+    calc.derive(store, "BKNG", "revenue_yoy@1", "2026-09-30", "Q3")
+    yoy_row = store.conn.execute(
+        "SELECT basis, value FROM facts WHERE issuer_id = ? AND metric_key = 'calc:revenue_yoy' AND status = 'admitted'",
+        (iid,),
+    ).fetchone()
+    assert yoy_row["basis"] == "GAAP" and yoy_row["value"] == pytest.approx(-1.2766, abs=0.05)
+
+    rule = thesis.Rule(
+        rule_id="universal_revenue_decline",
+        kpi_name="Revenue YoY growth",
+        comparator="lt",
+        threshold=0.0,
+        unit="percent",
+        consecutive_periods=2,
+        narrative="Revenue YoY growth below zero",
+        soft=False,
+    )
+    verdict = thesis.judge(store, "BKNG", rule, "2026-09-30", {"calc": "revenue_yoy@1"})
+    assert verdict.status == "watch"  # reported -1.28% decides
+    assert verdict.note is not None and "ex one-off" in verdict.note and "+8.7% YoY" in verdict.note
+
+    # M-49: store.set_issuer_accounting persists standard & filing regime
+    store.begin()
+    store.set_issuer_accounting(iid, accounting_standard="US-GAAP", filing_regime="10-K/10-Q")
+    store.commit()
+    meta = store.conn.execute(
+        "SELECT accounting_standard, filing_regime FROM issuers WHERE id = ?", (iid,)
+    ).fetchone()
+    assert (meta["accounting_standard"], meta["filing_regime"]) == ("US-GAAP", "10-K/10-Q")
     store.close()

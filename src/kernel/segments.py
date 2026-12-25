@@ -50,13 +50,26 @@ EXTRACTOR, VERSION = "kernel.segments", "1"
 TABLE_EXTRACTOR = "kernel.segments.release_table"
 DERIVE_FORMULA, BREAK_FORMULA = "segment_quarter_from_ytd@1", "segment_break@1"
 REVENUE, OPERATING, BREAK = "segment:revenue", "segment:operating_income", "segment:break"
+BASIS_BREAK = "basis:break"
 METRICS = (REVENUE, OPERATING)
 METRIC_ROWS = [
     {"key": REVENUE, "family": "financial", "label": "segment revenue", "origin": EXTRACTOR},
     {"key": OPERATING, "family": "financial", "label": "segment operating income",
      "origin": EXTRACTOR},
     {"key": BREAK, "family": "financial", "label": "segment break", "origin": EXTRACTOR},
+    {"key": BASIS_BREAK, "family": "financial", "label": "accounting or definition break",
+     "origin": EXTRACTOR},
 ]  # fmt: skip
+_ONE_OFF_MEMBER = re.compile(
+    r"(?i)\b(?:matter|settlement|litigation|regulatory|fine|penalty|restructuring|ftc)\b"
+)
+
+
+def is_one_off_member(name: str) -> bool:
+    """Whether a product-axis member names a one-off legal/regulatory item, not a product line."""
+    return bool(_ONE_OFF_MEMBER.search(name))
+
+
 AXES = {
     "StatementBusinessSegmentsAxis": "segment",
     "SegmentsAxis": "segment",
@@ -271,7 +284,10 @@ def instance_rows(
         if any(abs(v - point.value) <= 1e-9 * max(1.0, abs(point.value)) for v in same):
             continue  # the same figure in another context
         first.setdefault(key, point.value)
-        dims = {axis: label(member), **({"segment": inside} if inside else {})}
+        member_label = label(member)
+        dims: dict[str, Any] = {axis: member_label, **({"segment": inside} if inside else {})}
+        if axis == "product" and is_one_off_member(member_label):
+            dims["one_off"] = True
         raw_label = point.concept + "".join(f" [{d}={m}]" for d, m in point.members)
         rows.append(
             {
@@ -421,10 +437,11 @@ def _norm(dims: object) -> str:
 
 def _dim(dims: str) -> tuple[str, str]:
     """(axis kind, member label); a product or area within a segment is ``X · segment``."""
-    loaded: dict[str, str] = json.loads(dims)
+    loaded: dict[str, Any] = json.loads(dims)
+    loaded.pop("one_off", None)
     within = loaded.pop("segment") if len(loaded) > 1 else None
     kind, name = next(iter(loaded.items()))
-    return kind, f"{name} · {within}" if within else name
+    return str(kind), f"{name} · {within}" if within else str(name)
 
 
 def _slot(row: Any) -> tuple[object, ...]:
@@ -690,14 +707,29 @@ def _mapping(
 
 def _filing_sets(series: _Series, metric: str, axis: str) -> list[tuple[str, str, set[str]]]:
     """(quarter end, type, members) of each filing's own latest quarter, in filing order.
-    Comparatives that a filing recasts onto its new basis are not a separate change."""
+    Comparatives that a filing recasts onto its new basis are not a separate change. One-off
+    legal/regulatory items on a product axis never trigger a segment break."""
     own: dict[int, tuple[str, str, set[str]]] = {}
     for (m, a, end, kind), docs in series.shown.items():
         if m != metric or a != axis or not kind.startswith("Q"):
             continue
         for doc, names in docs.items():
+            clean = {
+                n
+                for n, row in names.items()
+                if not (
+                    a == "product"
+                    and (
+                        is_one_off_member(n)
+                        or (
+                            row is not None
+                            and json.loads(str(row["dims_json"] or "{}")).get("one_off")
+                        )
+                    )
+                )
+            }
             if doc not in own or end > own[doc][0]:
-                own[doc] = (end, kind, set(names))
+                own[doc] = (end, kind, clean)
     return [own[d] for d in sorted(own, key=lambda d: (series.filed[d], d))]
 
 
@@ -895,3 +927,68 @@ def history(store: KernelStore, ticker: str, quarters: int = 8) -> list[History]
         table.rows.sort(key=lambda r: -(r[1][latest].value or float("-inf")))
         out.append(table)
     return out
+
+
+def active_breaks(
+    store: KernelStore, ticker: str, *, metric: str | None = None
+) -> list[dict[str, Any]]:
+    """Admitted ``segment:break`` and ``basis:break`` records for ``ticker`` (honoring owner
+    rejects, excluding withdrawn rows), optionally filtered to a target ``metric``."""
+    out: list[dict[str, Any]] = []
+    for fact in facts.get(store, ticker, [BREAK, BASIS_BREAK]).facts:
+        dims: dict[str, Any] = json.loads(fact.dims or "{}")
+        target_metric = str(dims.get("metric") or "")
+        if metric is not None and target_metric and target_metric != metric:
+            continue
+        if fact.metric_key == BREAK:
+            body: dict[str, Any] = json.loads(fact.text_value or "{}")
+            if body.get("kind") == "withdrawn":
+                continue
+            summary = f"{body.get('kind', 'break')} on {dims.get('axis', 'segment')}"
+            if body.get("before") or body.get("after"):
+                summary += (
+                    f" ({', '.join(body.get('before', []))} -> {', '.join(body.get('after', []))})"
+                )
+            out.append(
+                {
+                    "type": BREAK,
+                    "metric": target_metric or REVENUE,
+                    "period_end": fact.period_end,
+                    "period_type": fact.period_type,
+                    "kind": str(body.get("kind") or "break"),
+                    "summary": summary,
+                    "cite": fact.cite,
+                }
+            )
+        else:
+            out.append(
+                {
+                    "type": BASIS_BREAK,
+                    "metric": target_metric or "fin:revenue",
+                    "period_end": str(dims.get("first_period") or fact.period_end),
+                    "period_type": fact.period_type,
+                    "kind": str(dims.get("kind") or "accounting_basis"),
+                    "summary": str(fact.text_value or ""),
+                    "passage_id": dims.get("passage_id"),
+                    "cite": fact.cite,
+                }
+            )
+    return out
+
+
+def one_off_revenue(
+    store: KernelStore, ticker: str, period_end: str, period_type: str | None = None
+) -> list[tuple[str, float, str]]:
+    """Admitted one-off product-axis revenue items for ``ticker`` in one quarter:
+    ``(member_name, value, cite)``."""
+    found: list[tuple[str, float, str]] = []
+    for fact in facts.get(store, ticker, [REVENUE], periods=[period_end]).facts:
+        if period_type and fact.period_type and fact.period_type != period_type:
+            continue
+        if fact.value is None:
+            continue
+        dims: dict[str, Any] = json.loads(fact.dims or "{}")
+        member = str(dims.get("product") or "")
+        if member and (dims.get("one_off") or is_one_off_member(member)):
+            found.append((member, float(fact.value), fact.cite))
+    return found

@@ -810,6 +810,25 @@ class KernelStore:
     def set_fiscal_year_end(self, issuer_id: int, mmdd: str) -> None:
         self.conn.execute("UPDATE issuers SET fiscal_year_end = ? WHERE id = ?", (mmdd, issuer_id))
 
+    def set_issuer_accounting(
+        self,
+        issuer_id: int,
+        *,
+        accounting_standard: str | None = None,
+        filing_regime: str | None = None,
+    ) -> None:
+        """Store inferred ``accounting_standard`` (US-GAAP/IFRS) and/or ``filing_regime``."""
+        if accounting_standard is not None:
+            self.conn.execute(
+                "UPDATE issuers SET accounting_standard = ? WHERE id = ?",
+                (accounting_standard, issuer_id),
+            )
+        if filing_regime is not None:
+            self.conn.execute(
+                "UPDATE issuers SET filing_regime = ? WHERE id = ?",
+                (filing_regime, issuer_id),
+            )
+
     def supersede_fact(self, fact_id: int, reason_code: str) -> None:
         """Mark an existing fact superseded (allowed by ``facts_values_immutable``)."""
         self.conn.execute(

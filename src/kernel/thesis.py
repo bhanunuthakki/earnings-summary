@@ -706,6 +706,41 @@ def judge(
         return reasons[0] if reasons else "quarter_missing"
 
     def verdict(status: str, reason: str, seen: list[tuple[str, str, float, int]]) -> Verdict:
+        full_note = note
+        if target is not None and (
+            spec.get("calc") in {"revenue_yoy@1", "yoy@1:fin:revenue"}
+            or spec.get("fact") == "calc:revenue_yoy"
+        ):
+            from kernel import segments
+
+            items = segments.one_off_revenue(store, ticker, period_end, target[1])
+            if items:
+                rev_now = next(
+                    (
+                        f.value
+                        for f in facts.get(
+                            store, ticker, ["fin:revenue"], periods=[period_end]
+                        ).facts
+                        if f.period_type == target[1] and f.value is not None
+                    ),
+                    None,
+                )
+                prior_end = facts.months_back(period_end, 12)
+                rev_prev = next(
+                    (
+                        f.value
+                        for f in facts.get(
+                            store, ticker, ["fin:revenue"], periods=[prior_end]
+                        ).facts
+                        if f.period_type == target[1] and f.value is not None
+                    ),
+                    None,
+                )
+                if rev_now is not None and rev_prev:
+                    adj = (rev_now - sum(v for _, v, _ in items) - rev_prev) / rev_prev * 100.0
+                    desc = ", ".join(f"{name} ({v / 1e6:+,.0f}M {c})" for name, v, c in items)
+                    extra = f"ex one-off {desc}: {adj:+.1f}% YoY"
+                    full_note = f"{full_note}; {extra}" if full_note else extra
         return Verdict(
             rule.rule_id,
             status,
@@ -715,7 +750,7 @@ def judge(
             seen[0][2] if seen else None,
             unit,
             "; ".join(dict.fromkeys(used)),
-            note,
+            full_note,
             tuple(seen),
         )
 
