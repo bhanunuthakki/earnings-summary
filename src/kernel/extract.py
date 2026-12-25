@@ -1127,17 +1127,23 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
             row for row in store.release_facts(issuer_id, (ext,)) if row["status"] == "admitted"
         ]
 
-        # Index fresh rows by (metric_key, period_end, dims_json, is_fy) so FY and Q4 stay distinct.
-        def _slot(row: Mapping[str, Any] | sqlite3.Row) -> tuple[str, str, str, bool]:
+        # Index fresh rows by (metric_key, period_end, dims_json, span, currency/unit) so Q1..Q4
+        # FYE relabels still match while Q vs 6M/9M/FY and USD vs TWD rows never collide.
+        def _period_span(period_type: object) -> str:
+            pt = str(period_type or "")
+            return "Q" if pt in {"Q1", "Q2", "Q3", "Q4"} else pt
+
+        def _slot(row: Mapping[str, Any] | sqlite3.Row) -> tuple[str, str, str, str, str]:
             return (
                 str(row["metric_key"]),
                 str(row["period_end"] or ""),
                 str(row["dims_json"] or "{}"),
-                str(row["period_type"] or "") == "FY",
+                _period_span(row["period_type"]),
+                str(row["currency"] or row["unit"] or ""),
             )
 
-        fresh_admitted: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
-        fresh_candidate: dict[tuple[str, str, str, bool], dict[str, Any]] = {}
+        fresh_admitted: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
+        fresh_candidate: dict[tuple[str, str, str, str, str], dict[str, Any]] = {}
         for row in fresh_rows:
             s = _slot(row)
             if row["status"] == "admitted":

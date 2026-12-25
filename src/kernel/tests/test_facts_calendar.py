@@ -612,3 +612,112 @@ def test_fye_switch_keeps_old_quarters_and_relabels_new_ones_without_duplicates(
     ).fetchall()
     assert [(r["period_type"], r["supersedes_id"]) for r in active] == [("Q1", bad_id)]
     db.close()
+
+
+def test_repair_facts_does_not_collide_across_span_or_currency(tmp_path: Path) -> None:
+    """Q2 vs 6M YTD and USD vs TWD rows on the same period_end never collide in repair_facts."""
+    db = KernelStore.create(tmp_path / "repair_slots.db")
+    db.begin()
+    iid = db.ensure_issuer("TSM")
+    db.set_fiscal_year_end(iid, "1231")
+    payload = {
+        "facts": {
+            "ifrs-full": {
+                "Revenue": {
+                    "units": {
+                        "TWD": [
+                            {
+                                "start": "2024-01-01",
+                                "end": "2024-12-31",
+                                "val": 2_894_307_700_000,
+                                "form": "20-F",
+                                "fy": 2024,
+                                "fp": "FY",
+                                "filed": "2025-04-17",
+                                "accn": "0001-25-000001",
+                            }
+                        ],
+                        "USD": [
+                            {
+                                "start": "2025-01-01",
+                                "end": "2025-06-30",
+                                "val": 30_000_000_000,
+                                "form": "6-K",
+                                "fy": 2025,
+                                "fp": "Q2",
+                                "filed": "2025-07-17",
+                                "accn": "0001-25-000002",
+                            },
+                            {
+                                "start": "2025-04-01",
+                                "end": "2025-06-30",
+                                "val": 16_000_000_000,
+                                "form": "6-K",
+                                "fy": 2025,
+                                "fp": "Q2",
+                                "filed": "2025-07-17",
+                                "accn": "0001-25-000002",
+                            },
+                        ],
+                    }
+                }
+            }
+        }
+    }
+    raw = json.dumps(payload).encode()
+    sha = hashlib.sha256(raw).hexdigest()
+    blob_path = db.blob(sha)
+    blob_path.parent.mkdir(parents=True, exist_ok=True)
+    blob_path.write_bytes(raw)
+    doc_id = db.insert_one(
+        "documents",
+        {
+            "issuer_id": iid,
+            "kind": "sec_companyfacts_snapshot",
+            "period_end": "2025-06-30",
+            "fetched_at": "2025-08-01T00:00:00Z",
+            "sha256": sha,
+            "bytes_status": "copied",
+        },
+    )
+    db.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    db.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": "2024-12-31",
+                "period_type": "FY",
+                "dims_json": "{}",
+                "value": 88_268_000_000.0,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "document_id": doc_id,
+                "extractor": extract.COMPANYFACTS_EXTRACTOR,
+                "status": "admitted",
+                "captured_at": "2025-08-01T00:00:00Z",
+            },
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": "2025-06-30",
+                "period_type": "6M",
+                "dims_json": "{}",
+                "value": 30_000_000_000.0,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "document_id": doc_id,
+                "extractor": extract.COMPANYFACTS_EXTRACTOR,
+                "status": "admitted",
+                "captured_at": "2025-08-01T00:00:00Z",
+            },
+        ],
+    )
+    db.commit()
+    preview = extract.repair_facts(db, "TSM", apply=False)
+    assert preview["counts"] == {}
+    assert preview["changes"] == []
+    db.close()

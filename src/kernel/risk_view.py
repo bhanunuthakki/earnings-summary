@@ -53,7 +53,7 @@ _TIPS: dict[str, tuple[str, str]] = {
     ),
     "crisis_replay": (
         "Historical crisis reality check",
-        "Replays today's normalized weights through four past drawdown windows against SPY and QQQ. Unpriced cash stays flat; names lacking start closes are disclosed and renormalized.",
+        "Replays today's normalized weights through eight past market regimes against SPY and QQQ. Unpriced cash stays flat; names lacking start closes are disclosed and renormalized.",
     ),
     "macro_tile": (
         "Tactical macro series",

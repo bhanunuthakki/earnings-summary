@@ -1729,6 +1729,13 @@ def shared_page(store: KernelStore, preview: Sequence[dict[str, Any]] | None = N
         if current
         else "No shared set is stored yet."
     )
+    rate_check = current.get("rate_check") if current else None
+    rate_banner = (
+        f"<p class='k-note'><span class='k-pill k-pill-warn'>Rate check</span> "
+        f"{escape(str(rate_check))}</p>"
+        if rate_check
+        else ""
+    )
     reprice = (
         "<form method='post' action='/dcf/assumptions'><button class='k-btn k-btn-quiet' "
         "name='action' value='preview'>Preview re-pricing every model</button></form>"
@@ -1754,6 +1761,7 @@ def shared_page(store: KernelStore, preview: Sequence[dict[str, Any]] | None = N
         "Shared DCF assumptions",
         _mast("Shared DCF assumptions", "Valuation")
         + f"<p>{escape(head)}</p>"
+        + rate_banner
         + form
         + _section(
             "History",

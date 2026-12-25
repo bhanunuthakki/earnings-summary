@@ -931,3 +931,115 @@ def test_xbrl_instance_company_totals_fallback_fills_only_missing_companyfacts(
         ("2025-12-31", 1_250_000_000.0, segments.TOTALS_EXTRACTOR),
     ]
     store.close()
+
+
+def test_basis_breaks_skip_pharma_gtn_rebates_and_one_off_dedupes_spans(tmp_path: Path) -> None:
+    """Pharma gross-to-net rebate commentary proposes zero basis breaks; accounting recognition
+    shifts still propose one. one_off_revenue deduplicates overlapping Q3 and 9M rows."""
+    from kernel import sweep
+
+    store = KernelStore.create(tmp_path / "post_audit.db")
+    store.begin()
+    nvo = store.ensure_issuer("NVO")
+    bkng = store.ensure_issuer("BKNG")
+    store.ensure_metrics(
+        [
+            {"key": "segment:revenue", "family": "financial", "label": "segment revenue"},
+            *segments.METRIC_ROWS,
+        ]
+    )
+    doc_nvo = store.insert_one(
+        "documents",
+        {
+            "issuer_id": nvo,
+            "kind": "ir_transcript",
+            "period_end": "2026-06-30",
+            "fetched_at": "2026-08-01T00:00:00Z",
+        },
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "document_id": doc_nvo,
+                "kind": "transcript_turn",
+                "speaker": "CFO",
+                "locator_json": "{}",
+                "text": "Sales were positively impacted by gross-to-net sales adjustments related to prior years.",
+            },
+            {
+                "document_id": doc_nvo,
+                "kind": "transcript_turn",
+                "speaker": "CFO",
+                "locator_json": "{}",
+                "text": "We changed our Ozempic gross-to-net adjustments estimate this quarter.",
+            },
+        ],
+    )
+    store.index_passages(doc_nvo)
+    assert sweep.propose_basis_breaks(store, nvo) == 0
+
+    doc_shift = store.insert_one(
+        "documents",
+        {
+            "issuer_id": nvo,
+            "kind": "ir_transcript",
+            "period_end": "2026-09-30",
+            "fetched_at": "2026-11-01T00:00:00Z",
+        },
+    )
+    store.insert_one(
+        "passages",
+        {
+            "document_id": doc_shift,
+            "kind": "transcript_turn",
+            "speaker": "CFO",
+            "locator_json": "{}",
+            "text": "We transitioned from gross-to-net revenue recognition on marketplace fees.",
+        },
+    )
+    store.index_passages(doc_shift)
+    assert sweep.propose_basis_breaks(store, nvo) == 1
+
+    dims = json.dumps({"one_off": True, "product": "Federal Trade Commission Matter"})
+    id_9m = store.insert_one(
+        "facts",
+        {
+            "issuer_id": bkng,
+            "metric_key": "segment:revenue",
+            "period_end": "2026-09-30",
+            "period_type": "9M",
+            "dims_json": dims,
+            "value": -900_000_000.0,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "extractor": "kernel.segments",
+            "status": "admitted",
+            "captured_at": "2026-11-01T00:00:00Z",
+        },
+    )
+    id_q3 = store.insert_one(
+        "facts",
+        {
+            "issuer_id": bkng,
+            "metric_key": "segment:revenue",
+            "period_end": "2026-09-30",
+            "period_type": "Q3",
+            "dims_json": dims,
+            "value": -900_000_000.0,
+            "unit": "USD",
+            "currency": "USD",
+            "kind": "reported",
+            "extractor": "kernel.segments",
+            "status": "admitted",
+            "captured_at": "2026-11-01T00:00:00Z",
+        },
+    )
+    store.commit()
+
+    deduped = segments.one_off_revenue(store, "BKNG", "2026-09-30")
+    assert deduped == [("Federal Trade Commission Matter", -900_000_000.0, f"[f:{id_q3}]")]
+    explicit_9m = segments.one_off_revenue(store, "BKNG", "2026-09-30", period_type="9M")
+    assert explicit_9m == [("Federal Trade Commission Matter", -900_000_000.0, f"[f:{id_9m}]")]
+    store.close()
