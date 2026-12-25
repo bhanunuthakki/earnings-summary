@@ -237,8 +237,10 @@ def _command(argv: list[str] | None) -> int:
             "auth",
             "shared",
             "reprice-all",
+            "signoff",
         ],
     )
+    model.add_argument("--reason", default="", help="signoff: why the value stands")
     model.add_argument("--note", help="shared: why the shared assumptions changed")
     model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
     model.add_argument("--ticker", default="", help="the issuer (the per-issuer verbs)")
@@ -253,7 +255,8 @@ def _command(argv: list[str] | None) -> int:
     model.add_argument(
         "--save",
         action="store_true",
-        help="assume: save the proposal in --path; reprice-all: save the new runs",
+        help="assume: save the proposal in --path; reprice-all: save the new runs; "
+        "signoff: record it",
     )
     model.add_argument(
         "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
@@ -1180,6 +1183,10 @@ def _valuation_command(args: argparse.Namespace) -> int:
         if not ticker:
             print("kernel: dcf needs --ticker", file=sys.stderr)
             return 2
+        if args.verb == "signoff":
+            signed = dcf.signoff(store, ticker, args.reason, on=day, save_run=args.save)
+            print(json.dumps(signed, indent=2))
+            return 0
         if args.verb in {"push", "pull"}:
             client = dcf_sheets.drive()
             if args.verb == "push":

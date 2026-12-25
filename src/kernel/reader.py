@@ -1695,8 +1695,11 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
             ),
         )
     editor = _editor(ticker, inputs)
+    review = dcf.review_state(store, row, dt.date.today().isoformat())
     head = (
-        f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
+        f"**Review state: {review.state.replace('_', ' ')}**. {review.why[0].upper()}{review.why[1:]}. "
+        + ("Sign it off with kernel dcf signoff. " if review.state == "unreviewed" else "")
+        + f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
         f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
     )
     if why := loop.dcf_review(store).get(ticker):

@@ -790,6 +790,8 @@ def test_the_dcf_upside_has_one_sign_everywhere(store: KernelStore, case: dict[s
     assert v.rows["dcf_upside"]["series_key"] == "valuation:ACME:dcf_upside"
     section = valuation.line(store, "ACME", dt.date.fromisoformat(day))
     assert case["says"] in section and case["side"] in section
+    assert case.get("review", "The latest DCF (") in section
+    assert ("DCF not" in section) == ("review" in case)
     assert artifacts.check(store, section, require_case=False)[0] == []
     old = f"The price is {case['old_figure']} from the DCF value {v.cite('dcf_upside')}."
     assert [f.reason for f in artifacts.check(store, old, require_case=False)[0]] == [

@@ -71,6 +71,9 @@ LEVERS = ("growth_near", "growth_term", "margin_near", "margin_term", "exit_mult
 BULL_SEED = dict(zip(LEVERS, (0.03, 0.01, 0.01, 0.02, 2.0, 0.005), strict=True))
 BEAR_SEED = {k: -v for k, v in BULL_SEED.items()}
 WEIGHTS = {"bull": 0.25, "base": 0.5, "bear": 0.25}
+# The calculation rules a run was made under, kept on it as ``rules`` (none stored: 1). Add an
+# entry when a change here would move a rebuilt value, so ``hold`` can name it.
+RULES = {1: "the rules before they were numbered"}
 Inputs = dict[str, Any]
 
 
@@ -952,19 +955,27 @@ def save(
     on: str,
     source: Mapping[str, Any],
     price_cite: str | None = None,
+    rules: int | None = None,
 ) -> sqlite3.Row:
     """Store one dated run. ``source`` says where the inputs came from (an owner edit, a sheet,
-    a legacy run); identical inputs on the same date return the stored run."""
+    a legacy run); identical inputs on the same date return the stored run. ``rules`` names the
+    ``RULES`` its reported facts were read under; an edit or a reprice keeps those of its base."""
     ticker = issuers.kernel_ticker(ticker)
+    if rules is None:
+        base = latest(store, ticker)
+        rules = max(RULES) if base is None else _rules(json.loads(base["detail_json"] or "{}"))
     result = run(engine, inputs)
     body = json.dumps(
-        {**result, "source": dict(source), "price_cite": price_cite}, sort_keys=True, default=float
+        {**result, "source": dict(source), "price_cite": price_cite, "rules": rules},
+        sort_keys=True,
+        default=float,
     )
     key = f"dcf:{ticker}:{engine}"
     fresh = json.loads(body)
     for row in store.series(key, start=on, end=on):
         stored = json.loads(row["detail_json"] or "{}")
-        if (stored.get("inputs"), stored.get("source")) == (fresh["inputs"], fresh["source"]):
+        same = (stored.get("inputs"), stored.get("source")) == (fresh["inputs"], fresh["source"])
+        if same and _rules(stored) == rules:
             return row
     row_id = store.add_series(
         [
@@ -987,6 +998,10 @@ def save(
     return store.series_by_id([row_id])[0]
 
 
+def _rules(detail: Mapping[str, Any]) -> int:
+    return int(detail.get("rules") or 1)
+
+
 def latest(store: KernelStore, ticker: str, end: str | None = None) -> sqlite3.Row | None:
     """The newest DCF run of any engine on or before ``end``, a run carried under the issuer's
     other share class (``dcf:GOOG:...``) included."""
@@ -1004,6 +1019,120 @@ def inputs_as_of(row: sqlite3.Row) -> str:
     """The date the run's assumptions were set (a reprice keeps its source's date)."""
     source = cast(dict[str, Any], json.loads(row["detail_json"] or "{}").get("source") or {})
     return str(source.get("inputs_as_of") or row["observed_on"])[:10]
+
+
+# --- owner review ----------------------------------------------------------------------------
+
+REVIEW_GAP = 0.60  # a value further than this from the price needs the owner's sign-off
+SIGNOFF_ROOM = 0.10  # a sign-off ends when that distance grows by more than this
+REVIEW_NOTES = {  # no figures: the artifact gate would ask for their cites
+    "unreviewed": "DCF not reviewed: the value is far from the price and has no valid owner sign-off",
+    "cannot_judge": "DCF not judged: no current price is stored to test the value against",
+}
+
+
+@dataclass(frozen=True)
+class Review:
+    """Whether a run may be used: ``ok``, ``unreviewed``, ``reviewed`` or ``cannot_judge``,
+    with why, and the run's value / price - 1 where a price is stored."""
+
+    state: str
+    why: str
+    gap: float | None = None
+    price: float | None = None
+    price_cite: str | None = None
+
+    @property
+    def note(self) -> str | None:
+        """What a reader states beside the value, or None when it may stand alone."""
+        return REVIEW_NOTES.get(self.state)
+
+
+def _signoff(store: KernelStore, row: sqlite3.Row, on: str) -> dict[str, Any] | None:
+    """The owner's newest sign-off of exactly this run on or before ``on``."""
+    for past in reversed(store.runs(f"dcf_signoff:{issuers.kernel_ticker(str(row['ticker']))}")):
+        detail = cast(dict[str, Any], json.loads(past["detail_json"] or "{}"))
+        if detail.get("run") == row["id"] and str(detail.get("on")) <= on:
+            return detail
+    return None
+
+
+def review_state(store: KernelStore, row: sqlite3.Row, on: str) -> Review:
+    """The run against the latest stored price, so a price move alone can set or end a flag.
+    A sign-off holds for its run only, and until the gap widens by over ``SIGNOFF_ROOM``."""
+    ticker = str(row["ticker"])
+    for name in dict.fromkeys((issuers.kernel_ticker(ticker), ticker)):
+        quote = store.series(f"price:{name}", end=on, latest_only=True)
+        if quote and quote[0]["value"]:
+            break
+    else:
+        return Review("cannot_judge", "no current price is stored")
+    price, cite = float(quote[0]["value"]), f"[s:{quote[0]['id']}]"
+    gap = float(row["value"]) / price - 1
+    side = f"{abs(gap):.1%} {'above' if gap >= 0 else 'below'} the price {price:,.2f} {cite}"
+    signed = _signoff(store, row, on)
+    if round(abs(gap), 9) <= REVIEW_GAP:
+        state, why = "ok", f"the value is {side}"
+    elif signed is None:
+        state, why = "unreviewed", f"the value is {side}, over {REVIEW_GAP:.0%}, with no sign-off"
+    elif gap * signed["gap"] < 0 or round(abs(gap) - abs(signed["gap"]), 9) > SIGNOFF_ROOM:
+        state = "unreviewed"
+        why = (
+            f"the value is {side}; the sign-off of {signed['on']} was at {signed['gap']:+.1%} "
+            "and ended when the gap widened"
+        )
+    else:
+        state, why = (
+            "reviewed",
+            f"the value is {side}; signed off {signed['on']}: {signed['reason']}",
+        )
+    return Review(state, why, gap, price, cite)
+
+
+def signoff(
+    store: KernelStore, ticker: str, reason: str, *, on: str, save_run: bool = False
+) -> dict[str, Any]:
+    """The owner's sign-off of the latest run at today's price, as a ``dcf_signoff:<T>`` row in
+    ``runs``. Without ``save_run`` it only shows what it would sign."""
+    ticker, reason = issuers.kernel_ticker(ticker), " ".join(reason.split())
+    row = latest(store, ticker, on)
+    if row is None:
+        raise DcfError(f"no DCF stored for {ticker}")
+    if not reason:
+        raise DcfError(f"{ticker}: a sign-off needs a reason")
+    review = review_state(store, row, on)
+    if review.gap is None:
+        raise DcfError(f"{ticker}: {review.why}, so there is nothing to sign off against")
+    detail: dict[str, Any] = {
+        "run": int(row["id"]),
+        "value": float(row["value"]),
+        "price": review.price,
+        "price_cite": review.price_cite,
+        "gap": review.gap,
+        "reason": reason,
+        "on": on,
+    }
+    if save_run:
+        stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        own = not store.in_transaction
+        if own:
+            store.begin()
+        store.insert_one(
+            "runs",
+            {
+                "job": f"dcf_signoff:{ticker}",
+                "started_at": stamp,
+                "ended_at": stamp,
+                "status": "ok",
+                "reason_code": None,
+                "detail_json": json.dumps(detail),
+            },
+        )
+        if own:
+            store.commit()
+        review = review_state(store, row, on)
+    return {"ticker": ticker, "status": "saved" if save_run else "preview", **detail,
+            "state": review.state, "why": review.why}  # fmt: skip
 
 
 def _apply(inputs: Inputs, changes: Mapping[str, str]) -> Inputs:
@@ -1709,7 +1838,10 @@ def new(
         "edited": sorted(changes or {}),
         **_shared_from(seeded, changes or {}),
     }
-    return save(store, ticker, "fcff", inputs, on=on, source=source, price_cite=meta["price_cite"])
+    cite = meta["price_cite"]
+    return save(
+        store, ticker, "fcff", inputs, on=on, source=source, price_cite=cite, rules=max(RULES)
+    )
 
 
 def edit(
@@ -1894,6 +2026,54 @@ def _jump(base: sqlite3.Row, result: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+HOLD_MOVE = 0.10  # a rebuild that no one asked for may move the value this far, price aside
+
+
+def _shown(value: Any) -> str:
+    if not isinstance(value, int | float):
+        return "unset" if value is None else str(value)
+    return f"{value:,.0f}" if abs(value) >= 100 else f"{value:.4g}"
+
+
+def hold(base: sqlite3.Row, new: sqlite3.Row) -> str | None:
+    """Why the loop must not save ``new``, its rebuild of ``base``: it was made under another
+    calculation rule, or its value moves by over ``HOLD_MOVE`` with the price input held at the
+    old run's. Names the old value, the new value and the cause; None when it may be saved."""
+    was, now = (cast(dict[str, Any], json.loads(r["detail_json"])) for r in (base, new))
+    engine, before, after = str(was["engine"]), was["inputs"], now["inputs"]
+    old, pinned = float(base["value"]), {"price": before["price"]} if before.get("price") else {}
+    at_old_price = float(_value(engine, {**after, **pinned}))
+
+    def move(value: float) -> float:
+        return value / old - 1 if old > 0 else math.inf
+
+    causes: list[str] = []
+    rules = _rules(was), _rules(now)
+    if rules[0] != rules[1]:
+        said = "; ".join(RULES[n] for n in range(rules[0] + 1, rules[1] + 1))
+        causes.append(f"new calculation rule ({said})")
+    jumped = now["source"].get("value_check")
+    if jumped or round(abs(move(at_old_price)), 9) > HOLD_MOVE:
+        alone: list[tuple[float, str]] = []
+        for key in sorted(k for k in after if k != "price" and after[k] != before.get(k)):
+            step = f"{key} {_shown(before.get(key))} to {_shown(after[key])}"
+            try:
+                effect = move(float(_value(engine, {**before, key: after[key]})))
+            except DcfError:
+                alone.append((math.inf, step))
+            else:
+                alone.append((abs(effect), f"{step} ({effect:+.1%} alone)"))
+        alone.sort(key=lambda a: -a[0])
+        causes += [step for _, step in alone[:3]] or ["the price input"]
+    if not causes:
+        return None
+    return (
+        f"held, not saved: old value {old:,.2f} [s:{base['id']}], new value {new['value']:,.2f}, "
+        f"{at_old_price:,.2f} at the old price input ({move(at_old_price):+.1%}); cause: "
+        f"{'; '.join(causes)}. To accept it, run kernel dcf rebuild"
+    )
+
+
 def _refuse_jump(ticker: str, source: Mapping[str, Any], allow_jump: bool) -> None:
     if "value_check" in source and not allow_jump:
         raise DcfError(
@@ -1947,7 +2127,9 @@ def _rebuild_other(
     if preview:
         return {**result, "source": source}
     _refuse_jump(ticker, source, allow_jump)
-    return save(store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite)
+    return save(
+        store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite, rules=max(RULES)
+    )
 
 
 def _plain(name: str) -> str:
@@ -2149,7 +2331,10 @@ def rebuild(
     if preview:
         return {**result, "source": source}
     _refuse_jump(ticker, source, allow_jump)
-    return save(store, ticker, "fcff", inputs, on=on, source=source, price_cite=meta["price_cite"])
+    cite = meta["price_cite"]
+    return save(
+        store, ticker, "fcff", inputs, on=on, source=source, price_cite=cite, rules=max(RULES)
+    )
 
 
 # --- sheets ----------------------------------------------------------------------------------

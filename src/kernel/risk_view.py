@@ -662,6 +662,19 @@ def _macro_regime(reg: Mapping[str, Any], macro: Mapping[str, Any], tip: _TipSeq
     )
 
 
+def _dcf_flags(flags: Mapping[str, Sequence[str]]) -> str:
+    """The names a DCF reading leaves out, and those it counts with a warning."""
+    said: list[str] = []
+    if out := flags["unreviewed"]:
+        said.append(f"Left out, DCF not reviewed: {', '.join(out)}.")
+    if warned := flags["cannot_judge"]:
+        said.append(
+            f"Warning, no current price to judge the DCF (counted at the run's own price): "
+            f"{', '.join(warned)}."
+        )
+    return _empty(" ".join(said)) if said else ""
+
+
 def _clusters(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq) -> str:
     share, groups = got["risk_share"], got["clusters"]
     look, geo, dd, mos = (
@@ -702,7 +715,12 @@ def _clusters(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq)
                 escape(str(g["cluster"])),
                 "#" + _pct(g["weight_pct"], False),
                 "#" + _pct(g["bear_nav_pct"]),
-                escape(", ".join(t for t, _ in g["members"])),
+                escape(
+                    ", ".join(
+                        f"{t} (DCF not reviewed)" if t in g["unreviewed"] else t
+                        for t, _ in g["members"]
+                    )
+                ),
             ]
             for g in groups
         ],
@@ -771,7 +789,7 @@ def _clusters(got: Mapping[str, Any], cites: Callable[[str], str], tip: _TipSeq)
     right = (
         f"<div class='box pad'>{_h('Geography and currency')}{_empty(geo_line)}"
         f"{_h('ETF look-through')}{through}{_h('Margin of safety')}{_empty(rates)}"
-        f"{_grid(['Sleeve', 'Held', 'P/E', 'EY', 'ERP vs 10y', 'Real ERP'], passive_rows)}</div>"
+        f"{_grid(['Sleeve', 'Held', 'P/E', 'EY', 'ERP vs 10y', 'Real ERP'], passive_rows)}{_dcf_flags(active['dcf_flags'])}</div>"
         f"{drawer('Diagnostics', 'Down-day correlation matrix (worst 10% SPY days)', down)}"
     )
     return (
@@ -870,7 +888,10 @@ def _holdings(
                 (row["forward_pe"], _x(row["forward_pe"])),
                 (row["peg"], _x(row["peg"])),
                 (row["ev_to_fcf"], _x(row["ev_to_fcf"])),
-                (row["base_pct"], _pct(row["base_pct"], True, 0)),
+                (
+                    row["base_pct"],
+                    "not reviewed" if row["dcf_unreviewed"] else _pct(row["base_pct"], True, 0),
+                ),
             )
         )
         rank = _ORDER.get(str(h["verdict"]), 3) if h else ""
@@ -1055,7 +1076,14 @@ def render(
                 escape(str(r["ticker"])),
                 "#" + _pct(r["weight_pct"], False),
                 escape(str(r["case"] or "no verdict")),
-                "#" + (_pct(r["upside"]["base_pct"]) if r["upside"] else "no DCF"),
+                "#"
+                + (
+                    _pct(r["upside"]["base_pct"])
+                    if r["upside"]
+                    else "not reviewed"
+                    if r["ticker"] in rot["dcf_flags"]["unreviewed"]
+                    else "no DCF"
+                ),
             ]
             for r in rot["weakest"]
         ],
@@ -1123,7 +1151,7 @@ def render(
         f"<div class='tabs end' role='tablist' aria-label='Rotation candidates'>{tabs}</div></div>"
         "<div class='box'><div id='rot-held' role='tabpanel' data-tab-panel='rot-held' "
         f"aria-labelledby='tab-rot-held'>{weak}</div><div id='rot-unheld' role='tabpanel' "
-        f"data-tab-panel='rot-unheld' aria-labelledby='tab-rot-unheld' hidden>{best}</div></div></section>"
+        f"data-tab-panel='rot-unheld' aria-labelledby='tab-rot-unheld' hidden>{best}{_dcf_flags(rot['dcf_flags'])}</div></div></section>"
     )
     funding_part = (
         "<section class='two' id='funding'>"

@@ -16,7 +16,8 @@ lay out what the evidence says for each choice.
   the aligned fiscal year, 90-day EPS revision and P/E change, FCF yield, trailing P/E and its
   five-year percentile, peer median forward P/E, the latest DCF and its upside:
   `dcf_upside` = `DCF / price - 1`, positive when the DCF is above the price, negative when
-  below it). `valuation_gaps` names what was not calculated.
+  below it). A DCF row with a `review` note is quoted only with that state in the same
+  sentence. `valuation_gaps` names what was not calculated.
 - `posture`: book concentration (top weights, HHI, effective holdings), weighted correlation
   to SPY, drawdown, beta, realized volatility and the wealthplan CMA volatility.
 - `cash_need`: the wealthplan cash-need band (`normal` or `elevated`, with label reasons).

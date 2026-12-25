@@ -41,7 +41,8 @@ Include: earnings-summary-investing/references/research-bar.md
   `dcf_bear`, `dcf_upside`, and reverse-DCF `dcf_base_*` / `dcf_implied_*` levers), each
   with its `[s:<id>]` cite, as of the brief's date. `dcf_upside` = `DCF / price - 1`:
   positive means the DCF is above the price, negative below it. Write -20% as "the DCF
-  value is 20% below the price", never as "the price is 20% above the DCF".
+  value is 20% below the price", never as "the price is 20% above the DCF". A DCF row with
+  a `review` note is quoted only with that state in the same sentence.
 - `gaps`: what is not yet on file. State each one concisely once.
 - `accounting_breaks`: when present, admitted `basis:break` or `segment:break` records.
   State any active break beside reported growth and never smooth over a definition,

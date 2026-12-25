@@ -131,7 +131,8 @@ Include: earnings-summary-investing/references/research-bar.md
   `[s:id]`; or state `valuation_gaps` once and reason from operating returns when
   unpriced). `dcf_upside` = `DCF / price - 1`: positive means the DCF is above the price,
   negative below it. Write -20% as "the DCF value is 20% below the price", never as "the
-  price is 20% above the DCF". State as `Inference:` what multi-year operating path the
+  price is 20% above the DCF". A DCF row with a `review` note is quoted only with that
+  state in the same sentence. State as `Inference:` what multi-year operating path the
   live price assumes, candidly flag the one or two lowest-confidence multi-year
   assumptions, and test both directions — where market optimism outruns evidence and where
   the price or fade model may lack imagination about long-run unit-economics compounding.

@@ -50,9 +50,18 @@ class Valuation:
     peers: list[sqlite3.Row] = field(default_factory=list[sqlite3.Row])
     shown: list[sqlite3.Row] = field(default_factory=list[sqlite3.Row])  # outside the median
     gaps: list[str] = field(default_factory=list[str])
+    review: str | None = None  # what must be said beside the DCF (``dcf.Review.note``)
 
     def cite(self, name: str) -> str:
         return f"[s:{self.rows[name]['id']}]"
+
+    def evidence(self) -> dict[str, dict[str, Any]]:
+        """Every row as writer evidence, the DCF's with its ``review`` note when it has one."""
+        noted = {"review": self.review} if self.review else {}
+        return {
+            name: cited(row) | (noted if name.startswith("dcf") else {})
+            for name, row in self.rows.items()
+        }
 
 
 def cited(row: Any) -> dict[str, Any]:
@@ -529,6 +538,8 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
     _add_peers(store, ticker, result, as_of)
     run = dcf.latest(store, ticker, result.as_of)
     price = result.rows.get("price")
+    if run is not None:
+        result.review = dcf.review_state(store, run, result.as_of).note
     if run is not None and price is not None and float(run["value"]) > 0:
         result.rows["dcf"] = run
         result.rows["dcf_upside"] = _save(
@@ -546,6 +557,8 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
         result.gaps.append("DCF: none stored")
     else:
         why = "no price" if price is None else "DCF value not positive"
+        if float(run["value"]) > 0:
+            result.rows["dcf"] = run  # shown with its review note, without an upside
         result.gaps.append(f"DCF upside: {why}")
     return result
 
@@ -688,16 +701,21 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
             )
         out.append(text + ".")
     if "dcf" in r:
-        run, upside = r["dcf"], r["dcf_upside"]["value"]
+        run, against = r["dcf"], ""
+        if "dcf_upside" in r:
+            upside = r["dcf_upside"]["value"]
+            against = (
+                f", {_pct(upside)} {'above' if upside >= 0 else 'below'} the price "
+                f"{v.cite('dcf_upside')}"
+            )
         set_on = dcf.inputs_as_of(run)
         stale = latest_filed is not None and set_on < latest_filed[:10]
         engine = json.loads(run["detail_json"] or "{}").get("engine", "dcf")
         priced = f", repriced {run['observed_on']}" if str(run["observed_on"]) != set_on else ""
         out.append(
-            f"The latest DCF ({engine}, assumptions set {set_on}{priced}"
+            f"{f'{v.review}. ' if v.review else ''}The latest DCF ({engine}, assumptions set {set_on}{priced}"
             f"{', before the latest print, so stale' if stale else ''}) values the share at "
-            f"{run['value']:.2f} {v.cite('dcf')}, {_pct(upside)} "
-            f"{'above' if upside >= 0 else 'below'} the price {v.cite('dcf_upside')}."
+            f"{run['value']:.2f} {v.cite('dcf')}{against}."
         )
     if v.gaps:
         out.append("Not calculated: " + "; ".join(g.replace("_", " ") for g in v.gaps) + ".")

@@ -42,7 +42,9 @@ through the kernel gate, and you report what it wrote.
   commitments) and a due pre-earnings brief. The book-wide daily duties are skipped
   (`"daily": "skipped: one-name refresh"`); the next scheduled pass runs them. The `dcf`
   duty rebuilds a DCF whose name printed since the run (a new run); `needs_review` lists models
-  it did not save: owner-entered ones, failures and a value outside half to twice the run's.
+  it did not save: owner-entered ones, failures, a new calculation rule and a value that moves
+  by over 10% apart from the price input. Each held one names its old value, new value and
+  cause; `python -m kernel dcf rebuild --db <db> --ticker <T>` accepts it after the owner's yes.
 - Report: per step, what was acquired or failed (`sec`, `filings`, `transcripts`,
   `insiders`, `sweep`); each readout's `period_end`, `status` and artifact (reader
   `/r/<artifact_id>`); a refusal's reason. Say "no readout was due" when `readouts` is empty.
@@ -165,6 +167,18 @@ headless browser or a script.
 - Report: the version and its values; per name, `status` (`preview`, `saved`, `current`,
   `not_shared`, `failed`), the value per share `before` and `after`, and the inputs that
   moved. A DCF value is the owner's model, not a fact.
+
+## Signing off a DCF far from the price
+
+- A DCF over 60% from the latest price is `unreviewed`: the risk page, the LatAm stress and
+  the guards leave it out, and writers must say so. With no stored price it is
+  `cannot_judge`: a warning only.
+- Preview: `python -m kernel dcf signoff --db <db> --ticker <T> --reason "<why>"`. Writes
+  nothing.
+- Save: the same command with `--save`, only after the owner gave the reason and said yes.
+  Writes one `dcf_signoff:<T>` row in `runs`. It covers that run only, and ends when the
+  gap to the price widens by more than 10 points.
+- Report: `state`, `value`, `price`, `gap` and `why`.
 
 ## Investment decisions and process scorecard
 

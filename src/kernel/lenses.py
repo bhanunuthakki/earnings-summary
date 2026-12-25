@@ -219,7 +219,7 @@ def evidence(store: KernelStore, kind: str, ticker: str, today: dt.date) -> dict
             for t, r in sorted(held.items())
             if t != ticker and t not in portfolio.CASH_LIKE
         ],
-        "valuation": {name: valuation.cited(row) for name, row in v.rows.items()},
+        "valuation": v.evidence(),
         "valuation_gaps": v.gaps,
     }
 
