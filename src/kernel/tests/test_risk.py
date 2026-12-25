@@ -443,6 +443,59 @@ def test_a_withheld_drawdown_is_rebuilt_from_the_holdings_and_says_so(store: Ker
     assert stated["posture"]["book:max_drawdown"]["publisher"] == portfolio.PUBLISHER
 
 
+def test_a_tracker_r_squared_the_holdings_do_not_support_is_flagged_and_replaced(
+    store: KernelStore,
+) -> None:
+    rng = np.random.default_rng(23)
+    rows: list[dict[str, Any]] = []
+    price = {"AAA": 100.0, "BBB": 100.0, "SPY": 100.0, "NEW": 100.0}
+    for day in _days("2026-04-01", 241):  # through ON
+        market_move = float(rng.normal(0.0008, 0.01))
+        for t, beta in (("AAA", 1.2), ("BBB", 1.0), ("SPY", 1.0), ("NEW", 0.5)):
+            own = 0.0 if t == "SPY" else float(rng.normal(0, 0.003))
+            price[t] *= math.exp(beta * market_move + own)
+            rows.append(_row(f"price:{t}", t, day, price[t]))
+    store.add_series(rows)
+    # One day of weights is no curve: today's weights are held over the year instead.
+    page = {"beta": 1.08, "r_squared": 0.25, "sharpe": -0.68, "risk_free_annual": 0.04}
+    posture = _sync(store, beta=page)["posture"]
+    rebuilt = float(posture[portfolio.REBUILT_R2]["value"])
+    assert rebuilt > 0.9
+    # 60% at 1.2 and 30% at 1.0, over a book that is 10% cash.
+    assert float(posture[portfolio.REBUILT_BETA]["value"]) == pytest.approx(1.02, abs=0.05)
+    detail = json.loads(posture[portfolio.REBUILT_R2]["detail_json"])
+    assert detail["weights"] == "current_weights" and detail["least_covered_weight"] == 1.0
+    corr = posture[portfolio.BOOK_CORR]
+    assert float(corr["value"]) == pytest.approx(math.sqrt(rebuilt))  # not sqrt(0.25)
+    assert json.loads(corr["detail_json"])["tracker_conflict"]["tracker_r_squared"] == 0.25
+    assert float(posture["book:r_squared"]["value"]) == 0.25  # shown as published, and flagged
+    for key in portfolio.TRACKER_CURVE - {"book:sortino"}:  # the page states no Sortino
+        assert "in doubt" in json.loads(posture[key]["detail_json"])["label"]
+    assert "label" not in json.loads(posture["book:risk_free"]["detail_json"])
+    html = reader.portfolio_page(store)
+    assert "portfolio R² vs SPY, tracker" in html and "R² vs SPY, rebuilt from holdings" in html
+    sharpe = risk.fit(store, "NEW", ON)["factors"][0]["detail"]
+    assert "(from holdings)" in sharpe and "-0.68" not in sharpe
+
+    # A sign the holdings contradict is a conflict at any R²; a close R² is not.
+    against = _sync(store, beta=page | {"beta": -1.0, "r_squared": rebuilt})["posture"]
+    assert float(against[portfolio.BOOK_CORR]["value"]) == pytest.approx(math.sqrt(rebuilt))
+    agreed = _sync(store, beta=page | {"r_squared": 0.81})["posture"]
+    assert float(agreed[portfolio.BOOK_CORR]["value"]) == pytest.approx(0.9)
+    assert "tracker_conflict" not in agreed[portfolio.BOOK_CORR]["detail_json"]
+    assert "-0.68" in risk.fit(store, "NEW", ON)["factors"][0]["detail"]
+
+
+def test_a_rebuilt_r_squared_needs_a_mostly_priced_book(store: KernelStore) -> None:
+    rows: list[dict[str, Any]] = []
+    for i, day in enumerate(_days("2026-04-01", 241)):
+        rows += [_row(f"price:{t}", t, day, 100.0 + i % 7) for t in ("AAA", "SPY")]
+    store.add_series(rows)
+    posture = _sync(store, beta={"beta": 1.1, "r_squared": 0.25})["posture"]  # BBB has no price
+    assert posture[portfolio.REBUILT_R2]["value"] is None
+    assert float(posture[portfolio.BOOK_CORR]["value"]) == pytest.approx(0.5)
+
+
 def test_sync_backfills_and_risk_page_renders(store: KernelStore, tmp_path: Path) -> None:
     class Source:
         def quote(self, ticker: str) -> dict[str, Any]:
@@ -540,6 +593,64 @@ def test_tax_ladder_quarantines_missing_basis_and_excludes_from_dry_powder(
     assert bd["dry_powder_pct"] == pytest.approx(5.0)  # never counts unverified MISS as $0 tax
     q = risk.queue([], [], rows, out, store)
     assert any(i["category"] == "Tax verification" and i["severity"] == "bad" for i in q)
+
+
+def _account(treatment: str, value: float, basis: float, account: int) -> dict[str, Any]:
+    return {
+        "account_id": account,
+        "quantity": 100,
+        "market_value": value,
+        "cost_basis": basis,
+        "tax_treatment": treatment,
+    }
+
+
+def test_dry_powder_counts_a_loss_held_beside_a_roth_once(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    accounts = [_account("roth", 5000, 9000, 1), _account("taxable", 5000, 9000, 2)]
+    half = {"ticker": "AAA", "market_value": 10000, "percent_of_portfolio": 10}
+    out = risk.tax_ladder(
+        {"positions": [half | {"accounts": accounts}]},
+        None,
+        today=dt.date(2026, 11, 29),
+        root=tmp_path,
+    )
+    tiers = out["tiers"]
+    assert tiers["sheltered"][0]["weight_pct"] * tiers["sheltered"][0]["sheltered_share"] == 5.0
+    assert [i["weight_pct"] for i in tiers["tax_loss"]] == [5.0]  # the taxable half only
+    _weights(store, {"AAA": 0.10, "SGOV": 0.90})
+    rows = portfolio.book(store, ON)["weights"]
+    bd = risk.band({}, {"available": False}, None, [], out, rows, store)
+    assert bd["dry_powder_pct"] == pytest.approx(10.0)  # was 15%
+
+
+def test_tax_ladder_is_one_row_per_name_across_accounts_and_share_classes(tmp_path: Path) -> None:
+    positions = {
+        "positions": [
+            {"ticker": "GOOGL", "market_value": 6000, "percent_of_portfolio": 6,
+             "accounts": [_account("taxable", 6000, 4000, 1)]},
+            {"ticker": "GOOG", "market_value": 4000, "percent_of_portfolio": 4,
+             "accounts": [_account("roth", 2000, 1000, 2), _account("taxable", 2000, 1000, 3)]},
+        ]
+    }  # fmt: skip
+    fills = [
+        {"ticker": t, "account_id": a, "type": "buy", "date": day, "quantity": 100, "price": price}
+        for t, a, day, price in (("GOOGL", 1, "2023-01-03", 40), ("GOOG", 3, "2022-01-03", 10))
+    ]
+    out = risk.tax_ladder(positions, fills, today=dt.date(2026, 11, 29), root=tmp_path)
+    tiers = out["tiers"]
+    assert [(i["ticker"], i["weight_pct"]) for i in tiers["sheltered"]] == [("GOOGL", 10.0)]
+    assert tiers["sheltered"][0]["sheltered_share"] == pytest.approx(0.2)
+    (row,) = tiers["low_friction"]
+    assert row["ticker"] == "GOOGL" and row["weight_pct"] == pytest.approx(8.0)
+    # A 20% trim of $8,000 is $1,600, all from the older GOOG lot: half of it is gain, at 28.1%.
+    assert not row["approximate"] and row["per_1k"] == pytest.approx((140.5, 140.5))
+    friction = risk._funding_tax(  # pyright: ignore[reportPrivateUsage]
+        {"GOOGL": 0.04}, {"GOOGL": 0.10}, out, "swap"
+    )
+    # 4 points sold: 2 from the Roth at $0, 2 taxable at $140.50.
+    assert friction["per_1k"] == pytest.approx((70.25, 70.25))
 
 
 def test_what_if_targeted_swap_and_sleeve_funding_deltas(

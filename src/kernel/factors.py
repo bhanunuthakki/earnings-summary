@@ -16,7 +16,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, cast
 
@@ -204,12 +204,17 @@ def edit(
     )[0]
 
 
-def book_vector(store: KernelStore) -> dict[str, Any]:
-    """Book weight x loading per factor, its top three names, and the weight covered."""
+def book_vector(store: KernelStore, rows: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    """Book weight x loading per factor, its top three names, and the weight covered, over the
+    single names only: a fund or cash has no business-factor loading, so neither counts in the
+    total. ``rows`` are the book's weight rows (the latest stored by default)."""
+    from kernel import risk  # risk builds on this module
+
+    held = portfolio.book(store)["weights"] if rows is None else rows
     weights = {
         t: float(r["value"])
-        for t, r in portfolio.book(store)["weights"].items()
-        if r["value"] and t not in portfolio.CASH_LIKE
+        for t, r in held.items()
+        if r["value"] and t not in risk.CASH and not risk.is_etf(t, r)
     }
     vector: dict[str, float] = {}
     names: dict[str, list[tuple[str, float]]] = {}
@@ -227,6 +232,7 @@ def book_vector(store: KernelStore) -> dict[str, Any]:
         "top": {f: sorted(v, key=lambda item: -item[1])[:3] for f, v in names.items()},
         "covered_weight": covered,
         "total_weight": total,
+        "covered_weight_pct": covered / total * 100 if total else None,
         "status": "unavailable"
         if not weights
         else "full"

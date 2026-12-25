@@ -14,7 +14,18 @@ from typing import Any, cast
 import numpy as np
 import pytest
 
-from kernel import acquire, artifacts, ask, geography, portfolio, risk, thesis
+from kernel import (
+    acquire,
+    artifacts,
+    ask,
+    factors,
+    geography,
+    market,
+    portfolio,
+    risk,
+    thesis,
+    valuation,
+)
 from kernel.store import KernelStore
 
 ON = "2026-11-27"
@@ -311,6 +322,202 @@ def test_fit_bands_sector_weights_and_what_if_extras(store: KernelStore) -> None
     assert "pro-rata" in out["funding"] and out["fit"]["ticker"] == "NEW"
     with pytest.raises(ValueError, match="funding"):
         risk.what_if(store, "NEW", 0.10, ON, "margin")
+
+
+def test_targets_compare_with_nav_and_the_offset_is_not_a_sector(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.ensure_issuer("MELI", list_type="portfolio")
+    _weights(store, {"MELI": 0.1319, "SGOV": 0.8881})  # 102% of NAV long
+    store.add_series(
+        [
+            _row("book:sector:Consumer Cyclical", "BOOK", ON, 0.1319, "weight"),
+            _row("book:sector:Cash", "BOOK", ON, 0.8881, "weight"),
+            _row("book:sector:Unclassified", "BOOK", ON, -0.02, "weight"),
+        ]
+    )
+    _multiples(store, "NEW", sector="Technology")
+
+    def targets(_store: KernelStore) -> dict[str, float]:
+        return {"MELI": 15.0}
+
+    monkeypatch.setattr(risk, "targets", targets)
+    held = portfolio.book(store, ON)
+    dur = risk.duration(store, held["weights"], ON)
+    for rows in (held["weights"], portfolio.normalized_rows(held["weights"])):
+        (meli,) = risk.triage(store, rows, ON, root=None, share={}, dur=dur)
+        assert meli["gap_pp"] == pytest.approx(-1.81)  # 13.19% of NAV, not 12.93% of longs
+        assert meli["nav_weight_pct"] == pytest.approx(13.19)
+        assert meli["weight_pct"] == pytest.approx(13.19 / 1.02)
+        assert "-1.8pp vs intent (NAV)" in meli["reasons"]
+
+    sectors = risk.book_sectors(held)
+    assert set(sectors) == {"Consumer Cyclical", "Cash"}
+    assert sum(sectors.values()) == pytest.approx(1.0)  # shares of gross longs, as the weights
+    out = risk.what_if(store, "NEW", 0.10, ON)
+    assert sum(out["sector_mix_after"].values()) == pytest.approx(1.0)
+    assert "Unclassified" not in out["sector_mix_after"]
+    assert out["sector_offset"]["nav_pct"] == pytest.approx(-2.0)
+    assert "short option and margin offset" in out["sector_offset"]["label"]
+    assert "short option and margin offset" in portfolio.posture_label("book:sector:Unclassified")
+
+
+def test_publisher_ratios_across_currencies_give_way_to_the_kernels(store: KernelStore) -> None:
+    published = {
+        "currency": "USD", "financialCurrency": "TWD", "forwardPE": 0.9, "trailingPE": 1.1,
+        "pegRatio": 0.5, "priceToSalesTrailing12Months": 0.38, "enterpriseValue": 100.0,
+        "freeCashflow": 50.0, "trailingAnnualDividendYield": 0.079, "revenueGrowth": 0.3,
+        "sector": "Technology",
+    }  # fmt: skip
+    detail = risk.multiples_detail(published, "TSM")
+    assert all(detail[k] is None for k in (*risk.STATEMENT_RATIOS, "peg_basis"))
+    assert detail["reporting_currency"] == "TWD"
+    assert detail["sector"] == "Technology" and detail["revenue_growth_pct"] == 30.0
+    # issuers.json alone is enough, and so is the publisher's own statement currency.
+    bare = {k: v for k, v in published.items() if "urrency" not in k}
+    assert risk.multiples_detail(bare, "TSM")["price_to_sales"] is None
+    assert risk.multiples_detail(published, "ZZZ")["price_to_sales"] is None
+    home = risk.multiples_detail(published | {"financialCurrency": "USD"}, "ZZZ")
+    assert home["price_to_sales"] == 0.38 and "reporting_currency" not in home
+
+    for t in ("TSM", "NVO", "AAA"):
+        store.ensure_issuer(t, list_type="portfolio")
+        _multiples(store, t, forward_pe=6.0, price_to_sales=0.5, peg=0.3, sector="Technology")
+    old = "2026-09-01"
+    store.add_series(
+        [
+            _row("valuation:TSM:forward_pe", "TSM", ON, 28.0, "valuation"),
+            _row("valuation:TSM:price_to_sales", "TSM", ON, 12.05, "valuation"),
+            _row("valuation:NVO:forward_pe", "NVO", old, 11.0, "valuation"),  # too old to use
+        ]
+    )
+    _weights(store, {"TSM": 0.5, "NVO": 0.3, "AAA": 0.2})
+    dur = risk.duration(store, portfolio.book(store, ON)["weights"], ON)
+    by = {r["ticker"]: r for r in dur["rows"]}
+    assert (by["TSM"]["value"], by["TSM"]["price_to_sales"]) == (28.0, 12.05)
+    assert by["TSM"]["peg"] is None and str(by["TSM"]["cite"]).count("[s:") == 3
+    assert by["NVO"]["value"] is None and "DKK" in by["NVO"]["reason"]
+    assert by["AAA"]["value"] == 6.0
+    assert dur["tiers_pct"] == pytest.approx(
+        {"gt_25x": 50.0, "15_25x": 0.0, "lt_15x": 20.0, "cash": 0.0}
+    )
+
+
+class _Source:
+    def quote(self, ticker: str) -> dict[str, Any]:
+        return {}
+
+    def history(self, ticker: str, start: str) -> list[tuple[str, float]]:
+        return []
+
+    def bars(self, ticker: str, start: str) -> list[market.Bar]:
+        return [market.Bar(ON, 300.0)]
+
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
+        return {}
+
+
+def _no_macro(code: str, start: str) -> list[tuple[str, float]]:
+    return []
+
+
+def test_sync_stores_the_converted_multiple_of_a_foreign_reporter(store: KernelStore) -> None:
+    _weights(store, {"TSM": 1.0})
+    store.add_series(
+        [
+            _row("consensus:TSM:eps:2027-12-31", "TSM", ON, 480.0, "consensus")
+            | {"currency": "TWD", "period_end": "2027-12-31"},
+            _row("fx:TWDUSD", "FX", ON, 0.03125, "fx"),
+        ]
+    )
+
+    def info(ticker: str) -> dict[str, Any]:
+        return {"forwardPE": 0.9, "currency": "USD", "financialCurrency": "TWD"}
+
+    risk.sync(store, _Source(), today=dt.date.fromisoformat(ON), fred=_no_macro, info=info)
+    dur = risk.duration(store, portfolio.book(store, ON)["weights"], ON)
+    # NT$480 is $15 a share: 300 / 15.
+    assert dur["rows"][0]["forward_pe"] == pytest.approx(20.0)
+
+
+def test_sync_keeps_a_foreign_reporter_through_an_empty_payload_and_a_failed_valuation(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _weights(store, {"NVO": 0.5, "TSM": 0.5})
+    day = dt.date.fromisoformat(ON)
+    earnings = dt.datetime(2027, 1, 14, tzinfo=dt.UTC)
+    good = {"sector": "Technology", "earningsTimestampStart": earnings.timestamp()}
+
+    def broken(_store: KernelStore, ticker: str, _as_of: dt.date) -> tuple[dict[str, Any], None]:
+        if ticker == "NVO":
+            raise ValueError(ticker)
+        return {}, None
+
+    def published(ticker: str) -> dict[str, Any]:
+        return good
+
+    def empty(ticker: str) -> dict[str, Any]:
+        return {}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(valuation, "trailing_pe", broken)
+        out = risk.sync(store, _Source(), today=day, fred=_no_macro, info=published)
+    assert out["failed"] == ["valuation:NVO:ValueError"]
+    after = day + dt.timedelta(days=1)
+    risk.sync(store, _Source(), today=after, fred=_no_macro, info=empty)
+    for t in ("NVO", "TSM"):  # the failure cost neither name its row, nor did the empty payload
+        (row,) = store.series(f"multiples:{t}", end=after.isoformat())
+        detail = json.loads(row["detail_json"])
+        assert (detail["sector"], detail["next_earnings"]) == ("Technology", "2027-01-14")
+
+
+def test_factor_shifts_show_over_the_single_names_with_their_coverage(store: KernelStore) -> None:
+    for t in ("AAA", "BBB", "NEW"):
+        store.ensure_issuer(t, list_type="portfolio")
+    ads, rates = "digital ad spend", "rates/duration"
+    factors.edit(store, "AAA", ads, 0.5)
+    factors.edit(store, "NEW", rates, 0.8)
+    _weights(store, {"AAA": 0.3, "VTI": 0.6, "SGOV": 0.1})
+    book = factors.book_vector(store)
+    assert book["status"] == "full" and book["covered_weight_pct"] == pytest.approx(100.0)
+    assert book["total_weight"] == pytest.approx(0.3)  # neither the fund nor cash
+    out = risk.what_if(store, "NEW", 0.10, ON)
+    # New cash dilutes 0.3 x 0.5 by a tenth and adds 0.10 x 0.8.
+    assert dict(out["factor_shifts"]) == pytest.approx({rates: 0.08, ads: -0.015})
+    assert out["factor_coverage"] == {
+        "covered_weight_pct": pytest.approx(100.0),
+        "status": "full",
+    }
+    swap = risk.what_if(store, "NEW", 0.10, ON, trim={"VTI": 0.10})
+    assert dict(swap["factor_shifts"]) == pytest.approx({rates: 0.08, ads: 0.0})
+
+    _weights(store, {"BBB": 0.1})  # a single name with no loadings
+    part = risk.what_if(store, "NEW", 0.10, ON)
+    assert part["factor_shifts"] and part["factor_coverage"]["status"] == "partial"
+    assert part["factor_coverage"]["covered_weight_pct"] == pytest.approx(75.0)
+    assert any("cover 75.0% of the single-name weight" in d for d in part["degraded"])
+    assert factors.book_vector(store, {})["status"] == "unavailable"
+
+
+def test_a_scenario_cannot_lose_more_than_the_share(store: KernelStore) -> None:
+    for t, bear in (("ON", -1.09), ("MELI", -5.0)):
+        store.ensure_issuer(t, list_type="portfolio")
+        scenarios = {
+            k: {"value_per_share": v} for k, v in (("bear", bear), ("base", 40.0), ("bull", 80.0))
+        }
+        weights = {"bear": 0.25, "base": 0.5, "bull": 0.25}
+        store.add_series(
+            [
+                _row(f"price:{t}", t, ON, 50.0),
+                _row(f"dcf:{t}:fcff", t, ON, 40.0, "dcf", {"scenarios": scenarios, "weights": weights}),
+            ]
+        )  # fmt: skip
+    got = risk.upside(store, "ON", ON)
+    assert got is not None and got["bear_pct"] == -100.0
+    # 0.25 x -100% + 0.5 x -20% + 0.25 x +60%
+    assert got["expected_pct"] == pytest.approx(-20.0) and got["base_pct"] == pytest.approx(-20.0)
+    stress = portfolio.latam_stress(store, {"MELI": 0.5, "SGOV": 0.5}, ON)
+    assert stress is not None and stress["book_return_pct"] == pytest.approx(-50.0)
 
 
 def test_portfolio_sync_stores_tracker_sector_weights(store: KernelStore) -> None:

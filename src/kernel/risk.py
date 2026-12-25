@@ -56,6 +56,7 @@ from kernel import (
     roster,
     style,
     thesis,
+    valuation,
 )
 from kernel.store import KernelStore
 
@@ -240,6 +241,10 @@ TAX_DEFAULT = {
 SHELTERED = frozenset({"pretax", "roth", "hsa", "tax_free", "tax_deferred"})
 TRIM_FRACTION, TRIM_THRESHOLD_PCT, WAIT_DAYS, WASH_DAYS, QTY_TOL = 0.20, 12.0, 60, 30, 0.01
 WHAT_IF_PRESETS = (1, 2, 3, 5, 8, 10, 12, 15, 20, 25)
+# The publisher's ratios of a quote to the issuer's statements, and those the kernel converts.
+STATEMENT_RATIOS = ("forward_pe", "trailing_pe", "peg", "price_to_sales", "ev_to_fcf", "yield_pct")
+KERNEL_RATIOS, KERNEL_RATIO_DAYS = ("forward_pe", "trailing_pe", "price_to_sales"), 30
+OFFSET_SECTOR = "Unclassified"  # the tracker's bucket for the short option and margin offset
 
 
 def _stamp() -> str:
@@ -386,9 +391,17 @@ def sync(
         except Exception as error:  # an unofficial API
             failed.append(f"multiples:{t}:{type(error).__name__}")
             continue
-        detail = multiples_detail(got)
+        detail = multiples_detail(got, t)
+        if detail.get("reporting_currency"):  # the kernel's converted multiples, for ``_ratios``
+            try:
+                valuation.forward(store, t, today)
+                valuation.trailing_pe(store, t, today)
+                valuation.price_to_sales(store, t, today)
+            except Exception as error:  # this name's alone: its publisher row is still stored
+                failed.append(f"valuation:{t}:{type(error).__name__}")
         last = store.series(f"multiples:{t}", end=today.isoformat(), latest_only=True)
-        if not any(v is not None for v in detail.values()) or (
+        # ``issuers.json`` states a currency even for an empty payload: that is no reading.
+        if not any(v is not None for k, v in detail.items() if k != "reporting_currency") or (
             last and last[0]["detail_json"] == json.dumps(detail, sort_keys=True)
         ):
             continue
@@ -407,9 +420,22 @@ def sync(
     }
 
 
-def multiples_detail(got: Mapping[str, Any]) -> dict[str, Any]:
+def reporting_currency(ticker: str, quote: str, published: object = None) -> str | None:
+    """The currency of the issuer's statements when it is not the quote's, else ``None``:
+    ``issuers.json`` first, then the publisher's own statement currency."""
+    known = (issuers.profile(ticker).get("currency"), published)
+    return next((str(c) for c in known if c and c != quote), None)
+
+
+def _no_ratios(currency: str) -> dict[str, Any]:
+    return dict.fromkeys((*STATEMENT_RATIOS, "peg_basis")) | {"reporting_currency": currency}
+
+
+def multiples_detail(got: Mapping[str, Any], ticker: str = "") -> dict[str, Any]:
     """The publisher fields legacy ``index_valuation`` kept per name, bounded as it bounded
-    them, plus the sector and the next earnings date (legacy ``earnings_calendar``)."""
+    them, plus the sector and the next earnings date (legacy ``earnings_calendar``). The
+    publisher divides a quote by statements in another currency without converting, so such a
+    name keeps none of its ``STATEMENT_RATIOS`` and states its ``reporting_currency``."""
 
     def bounded(key: str, lo: float, hi: float) -> float | None:
         v = _positive(got.get(key)) if lo > 0 else _num(got.get(key))
@@ -422,6 +448,9 @@ def multiples_detail(got: Mapping[str, Any]) -> dict[str, Any]:
     raw_yield = _positive(got.get("yield")) or _positive(got.get("trailingAnnualDividendYield"))
     stamp = _num(got.get("earningsTimestampStart")) or _num(got.get("earningsTimestamp"))
     sector = got.get("sector")
+    foreign = reporting_currency(
+        ticker, str(got.get("currency") or "USD"), got.get("financialCurrency")
+    )
     return {
         "forward_pe": _positive(got.get("forwardPE")),
         "trailing_pe": _positive(got.get("trailingPE")),
@@ -436,7 +465,7 @@ def multiples_detail(got: Mapping[str, Any]) -> dict[str, Any]:
         if stamp
         else None,
         "earnings_confirmed": got.get("isEarningsDateEstimate") is False if stamp else None,
-    }
+    } | (_no_ratios(foreign) if foreign else {})
 
 
 def _positive(value: object) -> float | None:
@@ -839,7 +868,8 @@ def _latest(store: KernelStore, key: str, on: str) -> dict[str, Any] | None:
 
 
 def upside(store: KernelStore, ticker: str, on: str) -> dict[str, Any] | None:
-    """Expected, base, bull and bear DCF upside to the latest close: Σ p_s (fv_s / price − 1)."""
+    """Expected, base, bull and bear DCF upside to the latest close: Σ p_s (fv_s / price − 1).
+    A share cannot lose more than its price, so each scenario stops at −100%."""
     run = dcf.latest(store, ticker, on)
     if run is None:
         return None
@@ -856,7 +886,7 @@ def upside(store: KernelStore, ticker: str, on: str) -> dict[str, Any] | None:
         (scenarios.get(k) or {}).get("value_per_share") is None for k in dcf.WEIGHTS
     ):
         return None
-    moves = {k: float(scenarios[k]["value_per_share"]) / price - 1 for k in dcf.WEIGHTS}
+    moves = {k: max(-1.0, float(scenarios[k]["value_per_share"]) / price - 1) for k in dcf.WEIGHTS}
     return {
         "cite": f"[s:{run['id']}]",
         **{f"{k}_pct": v * 100 for k, v in moves.items()},
@@ -1078,7 +1108,9 @@ def tax_ladder(
     tax_file: Path | None = None,
 ) -> dict[str, Any]:
     """Rank each holding by tax per $1,000 raised from a standard trim. Amounts stay in memory;
-    the result holds weights, fractions, days and tax per $1,000 only."""
+    the result holds weights, fractions, days and tax per $1,000 only. A name is one holding
+    across its accounts and share classes. A cash or sheltered row has the whole weight (the
+    latter with its ``sheltered_share``), a taxable row only the weight in taxable accounts."""
     profile = tax_profile(root, tax_file)
     tiers: dict[str, list[dict[str, Any]]] = {
         k: []
@@ -1090,19 +1122,27 @@ def tax_ladder(
         else ["no transaction history: position-level basis, an [LT, ST] range"]
     )
     floor = (today - dt.timedelta(days=WASH_DAYS)).isoformat()
+    holdings: dict[str, list[dict[str, Any]]] = {}
     for p in roster.records(positions, "positions"):
-        symbol, mv = str(p.get("ticker") or "").upper(), _num(p.get("market_value")) or 0.0
-        t = issuers.kernel_ticker(symbol)  # the name the book's weights use
-        weight = _num(p.get("percent_of_portfolio")) or 0.0
-        if not t or mv <= 0 or p.get("option_contract") or issuers.is_option_symbol(t):
+        t = issuers.kernel_ticker(str(p.get("ticker") or ""))  # the name the book's weights use
+        if not t or p.get("option_contract") or issuers.is_option_symbol(t):
             continue
+        if (_num(p.get("market_value")) or 0.0) > 0:
+            holdings.setdefault(t, []).append(p)
+    for t, held in holdings.items():
+        mv = sum(_num(p.get("market_value")) or 0.0 for p in held)
+        weight = sum(_num(p.get("percent_of_portfolio")) or 0.0 for p in held)
         if t in CASH:
             tiers["cash"].append({"ticker": t, "weight_pct": weight, "per_1k": (0.0, 0.0)})
             continue
-        accounts = cast(list[dict[str, Any]], p.get("accounts") or [])
+        accounts = [
+            (str(p.get("ticker") or "").upper(), a)
+            for p in held
+            for a in cast(list[dict[str, Any]], p.get("accounts") or [])
+        ]
         sheltered = sum(
             _num(a.get("market_value")) or 0.0
-            for a in accounts
+            for _, a in accounts
             if a.get("tax_treatment") in SHELTERED
         )
         if sheltered > 0:
@@ -1114,31 +1154,43 @@ def tax_ladder(
                     "per_1k": (0.0, 0.0),
                 }
             )
-        taxable = [a for a in accounts if a.get("tax_treatment") not in SHELTERED]
-        shares = sum(_num(a.get("quantity")) or 0.0 for a in taxable)
-        if shares <= 0:
+        taxable = [  # (symbol, account, shares, value)
+            (symbol, a, shares, worth)
+            for symbol, a in accounts
+            if a.get("tax_treatment") not in SHELTERED
+            and (shares := _num(a.get("quantity")) or 0.0) > 0
+            and (worth := _num(a.get("market_value")) or 0.0) > 0
+        ]
+        if not taxable:
             continue
-        price = sum(_num(a.get("market_value")) or 0.0 for a in taxable) / shares
+        value = sum(worth for *_, worth in taxable)
         fraction = (
             (weight - TRIM_THRESHOLD_PCT) / weight if weight > TRIM_THRESHOLD_PCT else TRIM_FRACTION
         )
-        trim = fraction * shares
-        mine = [f for f in transactions or [] if str(f.get("ticker") or "").upper() == symbol]
+        raised = fraction * value
+        symbols = {symbol for symbol, *_ in taxable}
+        mine = [f for f in transactions or [] if str(f.get("ticker") or "").upper() in symbols]
         wash = any(
             str(f.get("type")).lower() == "buy" and str(f.get("date"))[:10] >= floor for f in mine
         )
-        lots: list[list[Any]] = []
+        lots: list[tuple[dt.date, float, float]] = []  # acquired, value now, gain in it
         reasons: list[str] = [] if transactions is not None else ["no transaction history"]
-        for a in taxable:
+        for symbol, a, shares, worth in taxable:
             got, why = _lots(
-                [f for f in mine if f.get("account_id") == a.get("account_id")],
-                _num(a.get("quantity")) or 0.0,
+                [
+                    f
+                    for f in mine
+                    if f.get("account_id") == a.get("account_id")
+                    and str(f.get("ticker") or "").upper() == symbol
+                ],
+                shares,
             )
-            lots += got
+            price = worth / shares
+            lots += [(acquired, price * qty, (price - cost) * qty) for acquired, qty, cost in got]
             reasons += why
         item: dict[str, Any] = {
             "ticker": t,
-            "weight_pct": weight,
+            "weight_pct": weight * min(value / mv, 1.0),
             "trim_fraction": fraction,
             "approximate": bool(reasons),
             "unverified": False,
@@ -1146,13 +1198,13 @@ def tax_ladder(
             "reasons": sorted(set(reasons)),
         }
         if not reasons:
-            remaining, st, lt, st_pos, days = trim, 0.0, 0.0, 0.0, None
-            for acquired, qty, cost in sorted(lots, key=lambda lot: lot[0]):
+            remaining, st, lt, st_pos, days = raised, 0.0, 0.0, 0.0, None
+            for acquired, lot_value, lot_gain in sorted(lots, key=lambda lot: lot[0]):
                 if remaining <= 1e-9:
                     break
-                take = min(qty, remaining)
+                take = min(lot_value, remaining)
                 remaining -= take
-                gain = (price - cost) * take
+                gain = lot_gain * take / lot_value
                 if today >= long_term_date(acquired):
                     lt += gain
                 else:
@@ -1164,8 +1216,7 @@ def tax_ladder(
             high = tax
             savings = st_pos * (profile["st"] - profile["lt"]) if st_pos > 0 else None
         else:
-            active_taxable = [a for a in taxable if (_num(a.get("quantity")) or 0.0) > 0]
-            bases = [_num(a.get("cost_basis")) for a in active_taxable]
+            bases = [_num(a.get("cost_basis")) for _, a, *_ in taxable]
             if any(b is None or b <= 0 for b in bases):
                 item |= {
                     "unverified": True,
@@ -1180,10 +1231,9 @@ def tax_ladder(
                 tiers["unverified"].append(item)
                 continue
             basis = sum(b for b in bases if b is not None)
-            realized = (shares * price - basis) * fraction
+            realized = (value - basis) * fraction
             low, high = max(realized, 0.0) * profile["lt"], max(realized, 0.0) * profile["st"]
             savings, days = None, None
-        raised = trim * price
         item |= {
             "per_1k": (low / raised * 1000, high / raised * 1000),
             "wash_sale_risk": wash and realized < 0,
@@ -1761,6 +1811,15 @@ def what_if(
         out["tilt_after"] = None
 
     sectors, out["sector_mix_after"] = book_sectors(held), None
+    offset = _sector_rows(held).get(OFFSET_SECTOR)
+    out["sector_offset"] = (
+        {
+            "label": portfolio.posture_label(f"book:sector:{OFFSET_SECTOR}"),
+            "nav_pct": float(offset["value"]) * 100,
+        }
+        if offset is not None
+        else None
+    )
     if sectors:
         if is_swap:
             mix = dict(sectors)
@@ -1783,12 +1842,20 @@ def what_if(
             label = _detail(store, ticker, on).get("sector") or "(unclassified)"
             out["sector_mix_after"] = mix | {label: mix.get(label, 0.0) + weight}
 
-    vector = factors.book_vector(store)
+    vector = factors.book_vector(store, rows)
     mine = {f: float(r["value"]) for f, r in factors.current(store, ticker).items()}
-    if vector["vector"] and mine and vector["status"] == "full":
+    out["factor_coverage"] = {k: vector[k] for k in ("covered_weight_pct", "status")}
+    if vector["vector"] and mine:
+        if vector["status"] != "full":
+            out["degraded"].append(
+                f"business-factor loadings cover {vector['covered_weight_pct']:.1f}% of the "
+                "single-name weight"
+            )
         if is_swap:
             after = dict(vector["vector"])
             for t, dw in trims.items():
+                if t in CASH or is_etf(t, rows[t]):  # neither is in the vector
+                    continue
                 for f, r in factors.current(store, t).items():
                     after[f] = max(0.0, after.get(f, 0.0) - dw * float(r["value"]))
             for f, v in mine.items():
@@ -1813,15 +1880,26 @@ def what_if(
     return out
 
 
-def book_sectors(held: Mapping[str, Any]) -> dict[str, float]:
-    """The tracker's sector weights (fractions) stored with the book (``book:sector:<name>``),
-    from its latest snapshot only: a sector absent from it is no longer held."""
+def _sector_rows(held: Mapping[str, Any]) -> dict[str, Any]:
+    """The tracker's sector rows stored with the book (``book:sector:<name>``), from its latest
+    snapshot only: a sector absent from it is no longer held."""
     rows = {k: r for k, r in held["posture"].items() if k.startswith("book:sector:")}
     day = max((str(r["observed_on"]) for r in rows.values()), default="")
     return {
-        k.split(":", 2)[2]: float(r["value"])
+        k.split(":", 2)[2]: r
         for k, r in rows.items()
         if r["value"] is not None and str(r["observed_on"]) == day
+    }
+
+
+def book_sectors(held: Mapping[str, Any]) -> dict[str, float]:
+    """The book's sector weights as fractions of gross longs, the basis of every other weight
+    here. ``OFFSET_SECTOR`` is no sector: it offsets longs above 100% of NAV on its own line."""
+    gross = sum(max(0.0, float(r["value"])) for r in held["weights"].values()) or 1.0
+    return {
+        name: float(r["value"]) / gross
+        for name, r in _sector_rows(held).items()
+        if name != OFFSET_SECTOR
     }
 
 
@@ -1834,6 +1912,26 @@ def _detail(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
     return {}
 
 
+def _ratios(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
+    """A single name's ``_detail`` with a ``cite`` for every row read. When the statements are
+    in another currency than the quote, the publisher's ratios are dropped (also from a row
+    stored before the check) and the kernel's recent converted multiples take their place."""
+    d = _detail(store, ticker, on)
+    ids = [d["id"]] if d else []
+    price = _latest(store, f"price:{ticker}", on)
+    quote = str((price or {}).get("currency") or "USD")
+    foreign = reporting_currency(ticker, quote, d.get("reporting_currency"))
+    if foreign:
+        d |= _no_ratios(foreign)
+        floor = (dt.date.fromisoformat(on) - dt.timedelta(days=KERNEL_RATIO_DAYS)).isoformat()
+        for name in KERNEL_RATIOS:
+            row = _latest(store, f"valuation:{ticker}:{name}", on)
+            if row and row["value"] is not None and str(row["observed_on"]) >= floor:
+                d[name] = float(row["value"])
+                ids.append(row["id"])
+    return d | {"cite": " ".join(f"[s:{i}]" for i in ids) or None}
+
+
 # --- candidate fit (legacy candidate_fit) ----------------------------------------------------
 
 
@@ -1844,7 +1942,9 @@ def _band(value: float, bands: Sequence[tuple[float, float]], floor: float, le: 
 def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
     """How the name would sit in the book: marginal Sharpe, diversification, factor fit and
     sector fit, each a band multiplier around 1.0; a factor without inputs is a neutral 1.0
-    and marks the read partial. A held name is scored against the book without itself.
+    and marks the read partial. A held name is scored against the book without itself. The
+    book's Sharpe is the tracker's, or its holdings' own when ``portfolio.sync`` flagged the
+    tracker's return series.
     Legacy's target factors read a positioning intent that was never set (its form is retired)
     and its ETF-overlap factor had no caller, so both were always neutral and are not scored."""
     ticker = issuers.kernel_ticker(ticker)
@@ -1852,6 +1952,10 @@ def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
     weights = {t: float(r["value"]) for t, r in held["weights"].items() if t != ticker}
     sharpe, rf, tilt = (
         _posture(held, k) for k in ("book:sharpe", "book:risk_free", "book:growth_tilt")
+    )
+    corr_row = held["posture"].get(portfolio.BOOK_CORR)
+    doubted = corr_row is not None and "tracker_conflict" in json.loads(
+        corr_row["detail_json"] or "{}"
     )
     sectors = book_sectors(held)
     returns = {t: log_returns(closes(store, t, on)) for t in weights}
@@ -1876,13 +1980,14 @@ def fit(store: KernelStore, ticker: str, on: str) -> dict[str, Any]:
             recent = float(np.corrcoef(cr, br)[0, 1]) if cr.std() > 0 and br.std() > 0 else None
         before, after = _stats(b, rf)[1], _stats((1 - FIT_WEIGHT) * b + FIT_WEIGHT * c, rf)[1]
         delta = (after - before) * 1e4 if before is not None and after is not None else None
+        sharpe = before if doubted else sharpe
     cand_tilt = growth_tilt(store, ticker, on)
     sector = _detail(store, ticker, on).get("sector")
     rows: list[tuple[str, float, str | None]] = []
     if cand_sharpe is not None and sharpe is not None and corr is not None:
-        margin = cand_sharpe - sharpe * corr
+        margin, basis = cand_sharpe - sharpe * corr, " (from holdings)" if doubted else ""
         rows.append(("Marginal Sharpe", _band(margin, SHARPE_BANDS, SHARPE_FLOOR, False),
-                     f"SR {cand_sharpe:+.2f} vs book {sharpe:+.2f} x corr {corr:+.2f} -> {margin:+.2f}"))  # fmt: skip
+                     f"SR {cand_sharpe:+.2f} vs book {sharpe:+.2f}{basis} x corr {corr:+.2f} -> {margin:+.2f}"))  # fmt: skip
     else:
         rows.append(("Marginal Sharpe", 1.0, None))
     if corr is not None:
@@ -2216,19 +2321,22 @@ def duration(
     shock = 0.0
     for t, r in sorted(weights.items(), key=lambda kv: (-float(kv[1]["value"]), kv[0])):
         w = float(r["value"]) * 100
-        d, kind = _detail(store, t, on), sleeve[t]
+        kind = sleeve[t]
+        d = (_ratios if kind == "active" else _detail)(store, t, on)
         owner = thesis.get(t, root) if kind == "active" and root is not None else None
         override = owner.document.get("valuation_multiple_override") if owner else None
         name, value, why = _primary(
             kind, d, override if isinstance(override, str) and override.strip() else None
         )
+        if value is None and d.get("reporting_currency"):
+            why = f"reports in {d['reporting_currency']}; no converted kernel multiple stored"
         u = upside(store, t, on) if kind == "active" else None
         rows.append({"ticker": t, "sleeve": kind, "weight_pct": w, "metric": name, "value": value,
                      "reason": why, "forward_pe": d.get("forward_pe"), "trailing_pe": d.get("trailing_pe"),
                      "peg": d.get("peg"), "peg_basis": d.get("peg_basis"), "ev_to_fcf": d.get("ev_to_fcf"),
                      "price_to_sales": d.get("price_to_sales"), "revenue_growth_pct": d.get("revenue_growth_pct"),
                      "base_pct": u["base_pct"] if u else None, "bear_pct": u["bear_pct"] if u else None,
-                     "cite": f"[s:{d['id']}]" if d else None})  # fmt: skip
+                     "cite": d.get("cite") or (f"[s:{d['id']}]" if "id" in d else None)})  # fmt: skip
         if kind == "cash":
             tiers["cash"] += w
             continue
@@ -2523,7 +2631,8 @@ def triage(
     dur: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
     """Thesis, sizing, valuation-percentile and catalyst flags per active holding, sorted
-    breach first, then warn, then most flags."""
+    breach first, then warn, then most flags. An owner target is a share of NAV, so its gap is
+    taken from the NAV weight and not from the share of gross longs."""
     from kernel import artifacts, ask
 
     weights = portfolio.normalized_rows(weights)
@@ -2554,7 +2663,8 @@ def triage(
         rules = {k: v for k, v in lines.items() if k != thesis.CASE}
         look = w + via.get(t, 0.0)
         target = wanted.get(t)
-        gap = w - target if target is not None else None
+        nav = float(json.loads(weights[t]["detail_json"])["raw_nav_weight"]) * 100
+        gap = nav - target if target is not None else None
         pct_row, trl_row = (
             _latest(store, f"valuation:{t}:{k}", on)
             for k in ("trailing_pe_percentile", "trailing_pe")
@@ -2570,11 +2680,11 @@ def triage(
         cat = catalyst(store, t, on)
         reasons = [f"Thesis {verdict}"] if verdict in ("BREACH", "WARN") else []
         reasons += [f"Concentrated ({look:.1f}% LT)"] if w >= TRIM_PCT or look >= TRIM_PCT else []
-        reasons += [f"{gap:+.1f}pp vs intent"] if gap is not None and abs(gap) > 1.5 else []
+        reasons += [f"{gap:+.1f}pp vs intent (NAV)"] if gap is not None and abs(gap) > 1.5 else []
         reasons += [f"{pctl:.0f}th pctl mult"] if pctl is not None and pctl >= 85 else []
         reasons += [f"DCF {u['base_pct']:+.0f}%"] if u and u["base_pct"] < 0 else []
         reasons += [f"Catalyst {cat[0]}d"] if cat and cat[0] <= 30 else []
-        out.append({"ticker": t, "weight_pct": w, "lookthrough_pct": look, "risk_share_pct": risk_by.get(t),
+        out.append({"ticker": t, "weight_pct": w, "nav_weight_pct": nav, "lookthrough_pct": look, "risk_share_pct": risk_by.get(t),
                     "multiple": "Trl P/E" if trl_row and pct_row else m.get("metric"),
                     "multiple_value": float(trl_row["value"]) if trl_row and pct_row else m.get("value"),
                     "percentile": pctl, "base_pct": u["base_pct"] if u else None,

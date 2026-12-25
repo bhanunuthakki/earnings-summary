@@ -44,12 +44,20 @@ CURVE_DAYS = 365  # the window of a drawdown rebuilt from holdings, as ``audit``
 DRAWDOWN_KEYS = frozenset({"book:max_drawdown", "book:current_drawdown"})
 STOCK_CORR = "book:weighted_avg_stock_corr_spy"  # an average over names, not the book's own
 BOOK_CORR = "book:portfolio_corr_spy"
+REBUILT_R2, REBUILT_BETA = "book:r_squared_rebuilt", "book:beta_rebuilt"
+TRACKER_CURVE = frozenset({"book:r_squared", "book:beta", "book:sharpe", "book:sortino"})
+R2_CONFLICT = 0.20  # a wider gap between the tracker's and the rebuilt R² is a conflict
+MIN_COVERED = 0.80  # the median day's priced weight a rebuilt regression needs
 POSTURE_LABELS = {
     STOCK_CORR: "weighted avg stock corr vs SPY",
     BOOK_CORR: "portfolio corr (r) vs SPY",
-    "book:r_squared": "portfolio R² vs SPY",
+    "book:r_squared": "portfolio R² vs SPY, tracker",
+    "book:beta": "beta, tracker",
+    REBUILT_R2: "portfolio R² vs SPY, rebuilt from holdings",
+    REBUILT_BETA: "beta vs SPY, rebuilt from holdings",
     "book:gross_long_weight": "gross long weight, share of NAV",
     "book:short_option_margin_offset": "short option and margin offset, share of NAV",
+    "book:sector:Unclassified": "outside the sector mix (short option and margin offset), share of NAV",
 }
 DRAWDOWNS = (("-20%", -0.20), ("-30%", -0.30), ("-40%", -0.40), ("-50%", -0.50))
 LATAM = {"MELI": -38.0, "NU": -52.0}  # legacy fallbacks when no bear DCF is stored
@@ -115,7 +123,9 @@ def sync(
     one API path (the tracker over loopback by default). An option symbol or a negative weight
     is never a holding (``book:short_option_margin_offset`` sums them), and an issuer's share
     classes are one weight under the kernel's ticker. A drawdown the tracker withholds is
-    rebuilt from the stored holdings and says so."""
+    rebuilt from the stored holdings and says so. The book's R² and beta to SPY are always
+    rebuilt beside the tracker's; on a conflict the tracker's rows are flagged and the rebuilt
+    correlation is kept."""
     url = base or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL
 
     def tracker(path: str) -> dict[str, Any]:
@@ -267,7 +277,14 @@ def sync(
             )
     if risk_read:
         r2, beta = values.get("book:r_squared"), values.get("book:beta")
-        rows.append(_book_correlation(day, r2, beta, curve))
+        fit = _spy_fit(store, day, weights, curve)
+        conflict = _r2_conflict(r2, beta, fit)
+        for row in rows if conflict else []:
+            if row["series_key"] in TRACKER_CURVE and row["value"] is not None:
+                detail = json.loads(row["detail_json"]) | conflict
+                row["detail_json"] = json.dumps(detail, sort_keys=True)
+        rows += _rebuilt_fit_rows(day, fit)
+        rows.append(_book_correlation(day, r2, beta, fit, conflict))
     store.add_series(rows)
     return {
         "status": "ok" if weights else "failed",
@@ -294,32 +311,101 @@ def _rebuilt_drawdown(
     return _row(key, day, min(falls) if "max" in key else falls[-1], "ratio", CALC, detail)
 
 
+def _spy_fit(
+    store: KernelStore,
+    day: str,
+    weights: Mapping[str, float],
+    curve: Callable[[], audit.Curve | None],
+) -> dict[str, Any] | None:
+    """The book against SPY from its own holdings: correlation, beta and R² of daily log
+    returns. The dated weight snapshots when they span ``MIN_OVERLAP`` days, else today's
+    weights held over the year; ``None`` without that much price history."""
+    from kernel import audit  # audit builds on this module
+
+    def held_today() -> audit.Curve | None:
+        since = (dt.date.fromisoformat(day) - dt.timedelta(days=CURVE_DAYS)).isoformat()
+        got = audit.holdings_curve(store, [(since, dict(weights))], day, CURVE_DAYS)
+        return None if isinstance(got, dict) else got
+
+    for basis, build in (("dated_weight_snapshots", curve), ("current_weights", held_today)):
+        got = build()
+        if (
+            got is None
+            or len(got.log_returns) < MIN_OVERLAP
+            or statistics.median(got.covered) < MIN_COVERED
+        ):
+            continue
+        try:
+            r = statistics.correlation(got.log_returns, got.spy_log_returns)
+            slope = statistics.linear_regression(got.spy_log_returns, got.log_returns).slope
+        except statistics.StatisticsError:  # a flat series has none
+            continue
+        return {
+            "correlation": r,
+            "beta": slope,
+            "r_squared": r * r,
+            "detail": {
+                "basis": "holdings_reconstructed",
+                "weights": basis,
+                "window_start": got.dates[0],
+                "window_end": got.dates[-1],
+                "trading_days": len(got.log_returns),
+                "least_covered_weight": round(min(got.covered), 4),
+            },
+        }
+    return None
+
+
+def _r2_conflict(
+    r_squared: float | None, beta: float | None, fit: Mapping[str, Any] | None
+) -> dict[str, Any]:
+    """The flag for a tracker R² the holdings do not support, else empty. Each R² carries the
+    sign of its beta, so a book said to move against SPY conflicts with one that follows it."""
+    if r_squared is None or fit is None:
+        return {}
+    r, rebuilt = float(fit["correlation"]), float(fit["r_squared"])
+    gap = math.copysign(r_squared, r if beta is None else beta) - math.copysign(rebuilt, r)
+    if abs(gap) <= R2_CONFLICT and 0.0 <= r_squared <= 1.0:
+        return {}
+    return {
+        "label": f"the tracker's return series is in doubt: its R² to SPY is {r_squared:.2f}, "
+        f"the holdings rebuild gives {rebuilt:.2f}",
+        "tracker_conflict": {
+            "tracker_r_squared": r_squared,
+            "tracker_beta": beta,
+            "rebuilt_r_squared": rebuilt,
+            "rebuilt_beta": fit["beta"],
+        },
+    }
+
+
+def _rebuilt_fit_rows(day: str, fit: Mapping[str, Any] | None) -> list[dict[str, Any]]:
+    """The rebuilt R² and beta, stored on every sync so an old one never outlives its day."""
+    missing = {"status": "unavailable", "reason_codes": ["insufficient_price_history"]}
+    detail = fit["detail"] if fit else missing
+    return [
+        _row(key, day, fit[field] if fit else None, "coefficient", CALC, detail)
+        for key, field in ((REBUILT_R2, "r_squared"), (REBUILT_BETA, "beta"))
+    ]
+
+
 def _book_correlation(
     day: str,
     r_squared: float | None,
     beta: float | None,
-    curve: Callable[[], audit.Curve | None],
+    fit: Mapping[str, Any] | None,
+    conflict: Mapping[str, Any],
 ) -> dict[str, Any]:
     """The whole book's correlation to SPY: the root of the tracker's R² with the sign of its
-    beta, so the two never disagree. The rebuilt curve gives a sign the tracker lacks, and the
-    correlation itself only when there is no R²."""
-
-    def rebuilt() -> float | None:
-        got = curve()
-        if got is None or len(got.log_returns) < MIN_OVERLAP:
-            return None
-        try:
-            return statistics.correlation(got.log_returns, got.spy_log_returns)
-        except statistics.StatisticsError:  # a flat series has none
-            return None
-
-    if r_squared is None:
-        r, detail = rebuilt(), {"basis": "holdings_reconstructed"}
-    else:
-        slope = beta if beta is not None else rebuilt()
-        fits = slope is not None and 0.0 <= r_squared <= 1.0
-        r = math.copysign(math.sqrt(r_squared), slope) if fits and slope is not None else None
-        detail = {"basis": "sign(beta) * sqrt(r_squared)"}
+    beta, so the two never disagree. The holdings rebuild gives a sign the tracker lacks, and
+    the correlation itself when there is no R² or the tracker's conflicts with it."""
+    r: float | None = None
+    detail: dict[str, Any] = {"basis": "sign(beta) * sqrt(r_squared)"}
+    if fit is not None and (r_squared is None or conflict):
+        r, detail = float(fit["correlation"]), {**fit["detail"], **conflict}
+    elif r_squared is not None and 0.0 <= r_squared <= 1.0:
+        slope = beta if beta is not None else fit["correlation"] if fit else None
+        r = math.copysign(math.sqrt(r_squared), slope) if slope is not None else None
     if r is None:
         codes = ["no_beta_sign" if r_squared is not None else "no_r_squared_or_price_history"]
         detail = {"status": "unavailable", "reason_codes": codes}
@@ -535,7 +621,7 @@ def latam_stress(
                 else None
             )
             if run is not None and bear is not None and price and price[0]["value"]:
-                ret = (float(bear) / float(price[0]["value"]) - 1) * 100
+                ret = max(-1.0, float(bear) / float(price[0]["value"]) - 1) * 100
                 label = f"stored bear-case DCF [s:{run['id']}]"
             else:
                 ret, label = LATAM[t], f"fallback {LATAM[t]:+.0f}% (no bear DCF stored)"
