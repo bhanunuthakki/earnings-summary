@@ -67,6 +67,8 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "post_earnings_readout"
+COVERAGE_MIN_QUARTERS = 6
+COVERAGE_TARGET_QUARTERS = 8
 PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
 SOURCE_KINDS = {
     "ir_transcript",

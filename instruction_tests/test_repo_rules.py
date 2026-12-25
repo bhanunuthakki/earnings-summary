@@ -377,6 +377,37 @@ def test_etf_module_is_static_snapshot_only() -> None:
     assert re.search(r"^COMPLETE\s*=\s*0\.98\b", etf_text, re.MULTILINE), (
         "src/kernel/etf.py must keep COMPLETE = 0.98 partial-snapshot threshold"
     )
+    assert "missing_weights" in etf_text and "raw_value is None" in etf_text, (
+        "src/kernel/etf.py must never coerce missing holding weights (None) to 0.0"
+    )
+
+
+def test_loop_exposes_coverage_target_constants() -> None:
+    loop_text = (KERNEL / "loop.py").read_text(encoding="utf-8")
+    assert re.search(r"^COVERAGE_MIN_QUARTERS\s*=\s*6\b", loop_text, re.MULTILINE), (
+        "src/kernel/loop.py must export COVERAGE_MIN_QUARTERS = 6"
+    )
+    assert re.search(r"^COVERAGE_TARGET_QUARTERS\s*=\s*8\b", loop_text, re.MULTILINE), (
+        "src/kernel/loop.py must export COVERAGE_TARGET_QUARTERS = 8"
+    )
+
+
+def test_yfinance_writes_series_only_never_facts() -> None:
+    market_text = (KERNEL / "market.py").read_text(encoding="utf-8")
+    tree = ast.parse(market_text)
+    fact_writes: list[int] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if node.func.attr in {"add_facts", "insert_fact"}:
+                fact_writes.append(node.lineno)
+            if node.func.attr == "insert_one" and node.args:
+                first = node.args[0]
+                if isinstance(first, ast.Constant) and first.value == "facts":
+                    fact_writes.append(node.lineno)
+    assert fact_writes == [], (
+        "yfinance observations in src/kernel/market.py belong in series only, never facts: "
+        f"{fact_writes}"
+    )
 
 
 def _check_expression(expr: object, where: str, errors: list[str]) -> None:

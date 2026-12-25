@@ -40,9 +40,14 @@ def overlap(store: KernelStore, etf: str) -> dict[str, Any]:
     shared: list[dict[str, Any]] = []
     countries: dict[str, float] = {}
     total = 0.0
+    missing_weights = 0
     for row in rows:
         detail = json.loads(row["detail_json"] or "{}")
-        weight = float(row["value"] or 0)
+        raw_value = row["value"]
+        if raw_value is None:
+            missing_weights += 1
+            continue
+        weight = float(raw_value)
         total += weight
         country = str(detail.get("country") or "unknown")
         countries[country] = countries.get(country, 0.0) + weight
@@ -59,8 +64,9 @@ def overlap(store: KernelStore, etf: str) -> dict[str, Any]:
     return {
         "etf": etf.upper(),
         "as_of": day,
-        "status": "complete" if total >= COMPLETE else "partial",
+        "status": "complete" if total >= COMPLETE and missing_weights == 0 else "partial",
         "observed_weight": total,
+        "missing_weights": missing_weights,
         "matched_weight": sum(s["etf_weight"] for s in shared),
         "shared": sorted(shared, key=lambda s: -s["etf_weight"])[:8],
         "countries": dict(sorted(countries.items(), key=lambda item: -item[1])[:8]),
