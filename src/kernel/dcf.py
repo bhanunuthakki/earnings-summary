@@ -73,7 +73,11 @@ BEAR_SEED = {k: -v for k, v in BULL_SEED.items()}
 WEIGHTS = {"bull": 0.25, "base": 0.5, "bear": 0.25}
 # The calculation rules a run was made under, kept on it as ``rules`` (none stored: 1). Add an
 # entry when a change here would move a rebuilt value, so ``hold`` can name it.
-RULES = {1: "the rules before they were numbered"}
+RULES = {
+    1: "the rules before they were numbered",
+    2: "debt counts commercial paper, and the current part of long-term debt beside a short-term "
+    "tag that leaves it out",
+}
 Inputs = dict[str, Any]
 
 
@@ -1173,8 +1177,11 @@ _SEED_FACTS = {
 _CASH, _SHORT_INVESTMENTS = "fin:cash_and_equivalents", "fin:short_term_investments"
 _CASH_TOTAL = "fin:cash_and_short_term_investments"
 _DEBT_TOTAL, _LONG_DEBT = "fin:total_debt", "fin:long_term_debt"
-_SHORT_DEBT = "fin:short_term_debt"  # includes the current part of long-term debt
+_SHORT_DEBT = "fin:short_term_debt"  # with the current part of long-term debt, by its tag
 _CURRENT_LONG_DEBT = "fin:long_term_debt_current_excluding_leases"
+_COMMERCIAL_PAPER = "fin:commercial_paper"  # at face value; a short-term debt tag has it net
+_SHORT_ALONE = "us-gaap:ShortTermBorrowings"  # initial terms under a year: no long-term part
+_NO_PAPER = "ifrs-full:CurrentPortionOfLongtermBorrowings"  # the short-term tag without paper
 _FIN_LEASE = "fin:finance_lease_liability"
 _FIN_LEASE_CUR = "fin:finance_lease_liability_current"
 _FIN_LEASE_NC = "fin:finance_lease_liability_non_current"
@@ -1184,9 +1191,11 @@ _LEASE_BUNDLED_TAGS = frozenset(
         "us-gaap:DebtAndCapitalLeaseObligations",
     }
 )
+_OPERATING_LEASE = "fin:operating_lease_liability"
+_OPERATING_LEASE_PARTS = (f"{_OPERATING_LEASE}_current", f"{_OPERATING_LEASE}_non_current")
 _BALANCE = (
     *(_CASH, _SHORT_INVESTMENTS, _CASH_TOTAL),
-    *(_DEBT_TOTAL, _LONG_DEBT, _SHORT_DEBT, _CURRENT_LONG_DEBT),
+    *(_DEBT_TOTAL, _LONG_DEBT, _SHORT_DEBT, _CURRENT_LONG_DEBT, _COMMERCIAL_PAPER),
     *(_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC),
 )
 _MAIN_DEBT = (_DEBT_TOTAL, _LONG_DEBT)
@@ -1352,6 +1361,7 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
                 "shared": {"version": current["version"]},
                 "edited": sorted(moved),
                 "inputs_as_of": inputs_as_of(base),
+                **_kept_basis(detail.get("source") or {}),
                 **_checks(store, ticker, engine, new_inputs, on),
                 **_missing_facts(detail.get("source") or {}),
             }
@@ -1369,12 +1379,19 @@ def _listing(ticker: str, adr: float) -> dict[str, Any]:
     return {"adr_ratio": adr, "from": "issuers.json"} | ({"shares": shares} if shares else {})
 
 
+def _tags(store: KernelStore, held: Iterable[ResolvedFact]) -> dict[str, str]:
+    """The filing tag behind each fact, by metric key."""
+    rows = store.resolution_rows([f.fact_id for f in held])
+    return {str(r["metric_key"]): str(r["raw_label"] or "") for r in rows}
+
+
 def _bridge(
     store: KernelStore, sheet: Mapping[str, ResolvedFact]
 ) -> dict[str, list[tuple[int, ResolvedFact]]]:
     """The signed facts of one balance-sheet date that add up to each bridge input, no amount
     counted twice. Cash: cash plus short-term investments, or the reported combined line when
-    one of them is missing. Debt: the reported total, else long-term plus current debt."""
+    one of them is missing. Debt: the reported total, else long-term plus current debt, plus
+    commercial paper when no short-term line that includes it is there."""
 
     def held(key: str, sign: int = 1) -> list[tuple[int, ResolvedFact]]:
         return [(sign, sheet[key])] if key in sheet else []
@@ -1382,25 +1399,62 @@ def _bridge(
     cash = held(_CASH) and held(_CASH) + held(_SHORT_INVESTMENTS)  # investments alone: no cash
     if len(cash) < 2:
         cash = held(_CASH_TOTAL) or cash
-    long, short = held(_LONG_DEBT), held(_SHORT_DEBT)
-    debt = long + (short or held(_CURRENT_LONG_DEBT))
-    if long and (
-        store.resolution_rows([long[0][1].fact_id])[0]["raw_label"] == "us-gaap:LongTermDebt"
-    ):  # the one long-term tag that already includes the current part
-        debt = long + (short and short + held(_CURRENT_LONG_DEBT, -1))
+    long, short, current = held(_LONG_DEBT), held(_SHORT_DEBT), held(_CURRENT_LONG_DEBT)
+    tags = _tags(store, [f for _, f in long + short])
+    if tags.get(_SHORT_DEBT) == _SHORT_ALONE:  # it does not hold the current part
+        overlap, apart = [], current
+    else:
+        overlap, apart = held(_CURRENT_LONG_DEBT, -1), []
+    if tags.get(_LONG_DEBT) == "us-gaap:LongTermDebt":  # this one holds the current part
+        debt = long + (short and short + overlap)
+    else:
+        debt = long + (short + apart if short else current)
+    if not short or tags[_SHORT_DEBT] == _NO_PAPER:
+        debt = debt + held(_COMMERCIAL_PAPER)
     total_debt = held(_DEBT_TOTAL) or debt
     # M-58: include finance-lease liabilities when the selected debt tag does not already bundle them.
     leases = held(_FIN_LEASE) or (held(_FIN_LEASE_CUR) + held(_FIN_LEASE_NC))
     if leases and total_debt:
-        labels = {
-            str(r["raw_label"] or "")
-            for r in store.resolution_rows([f.fact_id for _, f in total_debt])
-        }
-        if not (labels & _LEASE_BUNDLED_TAGS):
+        labels = _tags(store, [f for _, f in total_debt]).values()
+        if _LEASE_BUNDLED_TAGS.isdisjoint(labels):
             total_debt = total_debt + leases
     elif leases and not total_debt:
         total_debt = leases
     return {"cash_m": cash, "total_debt_m": total_debt}
+
+
+def _at(sheet: Iterable[ResolvedFact], end: str) -> dict[str, ResolvedFact]:
+    """The balance sheet of one date. A year end can be on file as Q4 and as FY: the quarter's
+    row is kept."""
+    rows = sorted(
+        (f for f in sheet if f.period_end == end),
+        key=lambda f: (f.period_type or "").startswith("Q"),
+    )
+    return {f.metric_key: f for f in rows}
+
+
+def _millions(used: Iterable[tuple[int, ResolvedFact]]) -> float:
+    return sum(sign * float(f.value or 0) for sign, f in used) / 1e6
+
+
+def _lease_basis(
+    store: KernelStore, debt: Iterable[tuple[int, ResolvedFact]], revenue: ResolvedFact
+) -> dict[str, str]:
+    """``lease_basis``: where a run on the reported margin and ``debt`` counts operating leases.
+    US GAAP keeps their cost in operating income (``in_opex``); IFRS 16 moves it to depreciation
+    and interest, so the liability is debt (``in_debt``). Not stated for an IFRS filer with no
+    lease liability on file."""
+    used = {f.metric_key: f for _, f in debt}
+    tags = _tags(store, [*used.values(), revenue])
+    if not any(t.startswith("ifrs-full:") for t in tags.values()):
+        return {"lease_basis": "in_opex"}
+    held = not {_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC}.isdisjoint(used)
+    return {"lease_basis": "in_debt"} if held else {}
+
+
+def _kept_basis(source: Mapping[str, Any]) -> dict[str, str]:
+    """The ``lease_basis`` of a run's source, carried to a run made from it."""
+    return {"lease_basis": source["lease_basis"]} if source.get("lease_basis") else {}
 
 
 def _check_age(ticker: str, what: str, end: str, on: str) -> None:
@@ -1582,16 +1636,106 @@ def _shared_drift(
     return current.get("rate_check") if same else None
 
 
+_PAPER = re.compile(r"commercial paper", re.I)
+_PAPER_AMOUNT = re.compile(r"[^.;$]{0,80}\$\s*(\d[\d,]*(?:\.\d+)?)")
+_OWED = re.compile(r"short-term debt|borrowings|notes payable|outstanding|debt discount", re.I)
+# An investment in commercial paper, a cash-flow line, a program's size, or none outstanding.
+_NOT_OWED = re.compile(
+    r"available-for-sale|marketable|cash equivalents|investments?\b|debt securities|proceeds|"
+    r"repayments?|maturities of|exclud|up to|program\b|authori[sz]ed|maximum|\bno\b",
+    re.I,
+)
+
+
+def debt_check(store: KernelStore, ticker: str, inputs: Mapping[str, Any], on: str) -> str | None:
+    """A debt note of the newest balance sheet that shows commercial paper owed, when that sheet's
+    facts have none and the run's debt is no more than they add up to. A flag: the text match can
+    be wrong, so it changes nothing."""
+    ticker = issuers.kernel_ticker(ticker)
+    sheet = _totals(store, ticker, _BALANCE, on)
+    issuer, end = store.issuer_id(ticker), max((f.period_end for f in sheet), default=None)
+    if issuer is None or end is None:
+        return None
+    debt = _bridge(store, _at(sheet, end))["total_debt_m"]
+    tags = _tags(store, [f for _, f in debt])
+    if {_DEBT_TOTAL, _COMMERCIAL_PAPER} & set(tags) or tags.get(
+        _SHORT_DEBT, _NO_PAPER
+    ) != _NO_PAPER:
+        return None
+    if float(inputs["total_debt_m"]) > _millions(debt) * 1.005:
+        return None  # the owner's own debt is higher: it can hold the paper
+    for row in store.search_issuer_passages('"commercial paper"', issuer, end, end, limit=50):
+        text = str(row["text"])
+        for hit in _PAPER.finditer(text):
+            amount = _PAPER_AMOUNT.match(text, hit.end())
+            if amount is None or not float(amount[1].replace(",", "")):
+                continue
+            near = text[max(0, hit.start() - 120) : amount.end() + 60]
+            if _OWED.search(near) and not _NOT_OWED.search(near):
+                return (
+                    f"the {end} notes show commercial paper owed [p:{row['id']}] and no reported "
+                    "debt line on file includes it, so total_debt_m can be too low: check the note "
+                    "and set total_debt_m"
+                )
+    return None
+
+
+def lease_check(
+    store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
+) -> str | None:
+    """A run that counts operating leases twice: their cost is in operating cost (US GAAP, or a
+    model that charges rent) and its debt is the reported debt plus the lease liability."""
+    ticker = issuers.kernel_ticker(ticker)
+    lease_keys = (_OPERATING_LEASE, *_OPERATING_LEASE_PARTS)
+    plain = _totals(store, ticker, (*_BALANCE, *lease_keys), on)
+    end = max((f.period_end for f in plain if f.metric_key in _BALANCE), default=None)
+    sheet = {} if end is None else _at(plain, end)
+    debt = _bridge(store, sheet)["total_debt_m"]
+    if engine == "onon_economic_fcff":
+        f = _nums(inputs)
+        if not any(f.get(f"{s}_rent") for s in ("bear", "base", "bull")):
+            return None
+        leases, cite, held = float(f["lease_liabilities"]), "", float(f["financial_debt"])
+        finance = {_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC}  # IFRS: every lease
+        debt = [d for d in debt if d[1].metric_key not in finance]
+    else:
+        rows = [sheet[k] for k in lease_keys[:1] if k in sheet] or [
+            sheet[k] for k in lease_keys[1:] if k in sheet
+        ]
+        leases, held = _millions((1, f) for f in rows), float(inputs["total_debt_m"])
+        cite = "".join(f" {f.cite}" for f in rows)
+    if leases <= 0 or abs(held - _millions(debt) - leases) > 0.01 * leases:
+        return None
+    return (
+        f"debt of {held:,.0f}m is the reported debt plus operating leases of {leases:,.0f}m{cite}, "
+        "and the model already charges their cost, so the leases count twice: leave them out of "
+        "the debt"
+    )
+
+
+def _refuse_leases(ticker: str, source: Mapping[str, Any], changed: Iterable[str]) -> None:
+    if "lease_check" in source and not {"total_debt_m", "financial_debt"}.isdisjoint(changed):
+        raise DcfError(f"{ticker}: {source['lease_check']}")
+
+
 def _checks(
     store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
 ) -> dict[str, Any]:
-    """The warnings a run's source keeps: its stock compensation basis (FCFF) and a drifted
-    shared risk-free rate."""
+    """The warnings a run's source keeps: its stock compensation basis and its debt (FCFF), its
+    leases (a model that charges their cost) and a drifted shared risk-free rate."""
     drift = _shared_drift(store, engine, inputs, on)
-    return {
-        **({"sbc_check": sbc_check(store, ticker, inputs, on=on)} if engine == "fcff" else {}),
-        **({"rate_check": drift} if drift else {}),
-    }
+    out: dict[str, Any] = {}
+    if engine == "fcff":
+        out["sbc_check"] = sbc_check(store, ticker, inputs, on=on)
+        if paper := debt_check(store, ticker, inputs, on):
+            out["debt_check"] = paper
+    if engine == "onon_economic_fcff":
+        out["lease_basis"] = "in_opex"  # it charges rent
+    if engine in {"fcff", "onon_economic_fcff"} and (
+        twice := lease_check(store, ticker, engine, inputs, on)
+    ):
+        out["lease_check"] = twice
+    return out | ({"rate_check": drift} if drift else {})
 
 
 def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str, Any]]:
@@ -1705,11 +1849,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     cites["diluted_shares_m"] = shares.cite
     sheet = [f for f in plain if f.metric_key in _BALANCE]
     latest_end = max([annual[-1], *(f.period_end for f in sheet)])  # one balance-sheet date
-    at_end = sorted(  # a year end can be on file as Q4 and as FY: the quarter's row is kept
-        (f for f in sheet if f.period_end == latest_end),
-        key=lambda f: (f.period_type or "").startswith("Q"),
-    )
-    bridge = _bridge(store, {f.metric_key: f for f in at_end})
+    bridge = _bridge(store, _at(sheet, latest_end))
     missing = {key for key, used in bridge.items() if not used}
     main = [f for f in sheet if f.metric_key in _MAIN_DEBT and f.period_end >= annual[-1]]
     last = max((f.period_end for f in main), default=latest_end)
@@ -1718,7 +1858,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     balance: dict[str, float] = {}
     for key, used in bridge.items():
         if used:
-            balance[key] = sum(sign * float(f.value or 0) for sign, f in used) / 1e6
+            balance[key] = _millions(used)
         if key not in missing:
             cites[key] = " ".join(f.cite for _, f in used)
     capex = outflow("capex", "capex_y1_m", 0.04) * rev * (1 + growth) / 1e6
@@ -1769,6 +1909,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         "facts_period_end": annual[-1],
         "balance_as_of": latest_end,
         "from_facts": cites,
+        **_lease_basis(store, bridge["total_debt_m"], revenue),
         "assumed": sorted(
             k for k in inputs if k not in {*cites, "adr_ratio", *(SHARED_KEYS if common else ())}
         ),
@@ -1830,6 +1971,7 @@ def new(
     base = {**meta["source"], **_checks(store, ticker, "fcff", inputs, on)}
     base.pop("missing_facts", None)
     base |= _missing_facts(meta["source"], changes or {})  # an owner value fills its gap
+    _refuse_leases(ticker, base, changes or {})
     if preview:
         return {**run("fcff", inputs), "source": base}
     seeded = {"engine": "fcff", "inputs": inputs, "source": base}
@@ -1866,9 +2008,11 @@ def edit(
         )
     inputs = _apply(dict(detail["inputs"]), changes)
     checks = {
+        **_kept_basis(detail.get("source") or {}),
         **_checks(store, ticker, detail["engine"], inputs, on),
         **_missing_facts(detail.get("source") or {}, changes),
     }
+    _refuse_leases(ticker, checks, changes)
     if preview:
         return {**run(detail["engine"], inputs), "source": checks}
     return save(
@@ -1911,6 +2055,7 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
             "from_run": f"[s:{base['id']}]",
             "inputs_from": detail.get("source"),
             "inputs_as_of": inputs_as_of(base),
+            **_kept_basis(detail.get("source") or {}),
             **_checks(store, ticker, detail["engine"], inputs, on),
             **_missing_facts(detail.get("source") or {}),
             **_shared_from(detail),
@@ -2121,9 +2266,11 @@ def _rebuild_other(
         "facts_period_end": end,
         "edited": sorted(changes),
         "inputs_as_of": inputs_as_of(base),
+        **_checks(store, ticker, engine, inputs, on),
         **_jump(base, result),
         **_shared_from(detail, changes),
     }
+    _refuse_leases(ticker, source, changes)
     if preview:
         return {**result, "source": source}
     _refuse_jump(ticker, source, allow_jump)
@@ -2294,6 +2441,9 @@ def rebuild(
     notes += [f"{key} {why}" for key, why in gaps.items()]
     if drift := _shared_drift(store, "fcff", inputs, on):
         notes.append(drift)
+    held_basis = cast(
+        dict[str, Any], meta["source"] if "total_debt_m" in keys else detail.get("source") or {}
+    )
     result = run("fcff", inputs)
     year = int(str(meta["source"]["facts_period_end"])[:4])
     check = []
@@ -2320,7 +2470,8 @@ def rebuild(
         "kept": sorted(k for k in old if k not in refreshed),
         "not_refreshed": notes,
         "consensus_check": check,
-        "sbc_check": sbc_check(store, ticker, inputs, on=on),
+        **_kept_basis(held_basis),
+        **_checks(store, ticker, "fcff", inputs, on),
         **({"missing_facts": gaps} if gaps else {}),
         "facts_period_end": meta["source"]["facts_period_end"],
         "edited": sorted(changes or {}),
@@ -2328,6 +2479,7 @@ def rebuild(
         **_jump(base, result),
         **_shared_from(detail, changes or {}),
     }
+    _refuse_leases(ticker, source, changes or {})
     if preview:
         return {**result, "source": source}
     _refuse_jump(ticker, source, allow_jump)
@@ -2464,6 +2616,13 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
     base = latest(store, ticker)
     detail: dict[str, Any] = json.loads(base["detail_json"]) if base is not None else {}
     old: Inputs = detail.get("inputs") or {}
+    changed = [k for k in inputs if inputs[k] != old.get(k)]
+    checks = {
+        **(_kept_basis(detail.get("source") or {}) if detail.get("engine") == engine else {}),
+        **_checks(store, ticker, engine, inputs, on),
+        **_missing_facts(detail.get("source") or {}, changed),
+    }
+    _refuse_leases(ticker, checks, changed)
     return save(
         store,
         ticker,
@@ -2475,10 +2634,7 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
             "path": path.name,
             "sha256": digest,
             "inputs_as_of": on,
-            **_checks(store, ticker, engine, inputs, on),
-            **_missing_facts(
-                detail.get("source") or {}, [k for k in inputs if inputs[k] != old.get(k)]
-            ),
+            **checks,
         },
     )
 

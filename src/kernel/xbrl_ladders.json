@@ -566,6 +566,17 @@
   ]
  },
  {
+  "line_item": "commercial_paper",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "CommercialPaper"
+   ]
+  ]
+ },
+ {
   "line_item": "long_term_debt",
   "kind": "monetary",
   "sign": 1,
@@ -712,39 +723,6 @@
    [
     "ifrs-full",
     "NoncurrentLeaseLiabilities"
-   ]
-  ]
- },
- {
-  "line_item": "finance_lease_liability",
-  "kind": "monetary",
-  "sign": 1,
-  "rungs": [
-   [
-    "us-gaap",
-    "FinanceLeaseLiability"
-   ]
-  ]
- },
- {
-  "line_item": "finance_lease_liability_current",
-  "kind": "monetary",
-  "sign": 1,
-  "rungs": [
-   [
-    "us-gaap",
-    "FinanceLeaseLiabilityCurrent"
-   ]
-  ]
- },
- {
-  "line_item": "finance_lease_liability_non_current",
-  "kind": "monetary",
-  "sign": 1,
-  "rungs": [
-   [
-    "us-gaap",
-    "FinanceLeaseLiabilityNoncurrent"
    ]
   ]
  },

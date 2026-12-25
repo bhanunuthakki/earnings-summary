@@ -508,7 +508,12 @@ def test_a_rebuild_dates_the_balance_side_it_keeps(store: KernelStore) -> None:
 
 
 @pytest.mark.parametrize(
-    "part", ["fin:short_term_debt", "fin:long_term_debt_current_excluding_leases"]
+    "part",
+    [
+        "fin:short_term_debt",
+        "fin:long_term_debt_current_excluding_leases",
+        "fin:commercial_paper",
+    ],
 )
 def test_the_short_term_part_alone_is_not_the_debt(store: KernelStore, part: str) -> None:
     seedable(store, "ACME", 1, 2_400e6)  # long-term debt 3,000m at 2025-12-31

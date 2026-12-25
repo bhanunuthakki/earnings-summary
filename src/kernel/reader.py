@@ -1833,6 +1833,7 @@ def _source_lines(source: dict[str, Any]) -> str:
         f"Kept: {', '.join(kept) or 'nothing'}.",
         *(f"Not refreshed: {n}." for n in cast(list[str], source.get("not_refreshed") or [])),
         *(f"Check: {n}." for n in cast(list[str], source.get("sbc_check") or [])),
+        *(f"Check: {source[k]}." for k in ("debt_check", "lease_check") if source.get(k)),
     ]
     return "<div class='prose'>" + "".join(f"<p>{_cites(x)}</p>" for x in lines) + "</div>"
 

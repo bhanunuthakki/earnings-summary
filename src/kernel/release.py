@@ -664,6 +664,7 @@ _NON_FLOW_METRICS = frozenset(
         "fin:total_stockholders_equity",
         "fin:total_equity",
         "fin:short_term_debt",
+        "fin:commercial_paper",
         "fin:long_term_debt",
         "fin:finance_lease_liability",
         "fin:eps_basic",
