@@ -45,7 +45,7 @@ _QUARTR_HOST_SUFFIX = "quartr.com"
 _QUARTER_CELL_RX = re.compile(r"\bQ([1-4])\s+(20\d{2})\b", re.IGNORECASE)
 _PUBLISHED_RX = re.compile(r"-(20\d{2}-\d{2}-\d{2})(?:-\d{2}-\d{2}-\d{2})?\.pdf$", re.IGNORECASE)
 _PUBLISHED_WITHIN = dt.timedelta(days=95)  # later, the file is the next quarter's
-_FOREIGN_RX = re.compile(r"\.[A-Z]{2,}$")  # 1548.HK, not a US share class such as BRK.B
+_FOREIGN_RX = re.compile(r"\.[A-Z]{2,}$")  # 9999.HK, not a US share class such as BRK.B
 _SLIDES_LABEL_RX = re.compile(r"(?:presentation|slides?|deck|investor\s+update)", re.IGNORECASE)
 _DECK_TITLES = (  # the slides, else the supplement an issuer files in their place
     re.compile(r"^(?!.*(?:transcript|remarks|script|webcast)).*(?:presentation|slides)", re.I),
