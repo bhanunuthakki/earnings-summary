@@ -280,13 +280,15 @@ def test_an_actual_beside_a_marked_estimate_still_needs_its_source(store: Kernel
         ("**Estimate**: FY28 NPL of 9.0%[e:estimate] against 7.3% today [f:1].", ["9.0%"]),
         ("Estimate: 50 million [e:estimate] customers by FY2028; growth of 21% [p:1].",
          ["50 million"]),
-        ("Scenario: NPL of 9.0%-10.5% [e:scenario] against 7.3% [f:1].", ["9.0%", "10.5%"]),
-        ("Scenario: losses of $3-4 billion [e:scenario] against $2.1 billion [f:2].",
+        ("Scenario: NPL would be 9.0%-10.5% [e:scenario] against 7.3% [f:1].", ["9.0%", "10.5%"]),
+        ("Scenario: losses would be $3-4 billion [e:scenario] against $2.1 billion [f:2].",
          ["$3", "4 billion"]),
-        ("## Forward scenarios\nIn a stress, NPL reaches 9.0% [e:scenario] from 7.3% [f:1].",
+        ("## Forward scenarios\nIn a stress, NPL would reach 9.0% [e:scenario] from 7.3% [f:1].",
          ["9.0%"]),
-        ("## Forecast\n### Credit\nNPL of 9.0% [e:estimate] against 7.3% [f:1].", ["9.0%"]),
-        ("## Forecast & valuation drivers\nNPL of 9.0% [e:estimate] against 7.3% [f:1].", ["9.0%"]),
+        ("## Forecast\n### Credit\nWe expect NPL of 9.0% [e:estimate] against 7.3% [f:1].",
+         ["9.0%"]),
+        ("## Forecast & valuation drivers\nFY2028 NPL of 9.0% [e:estimate] against 7.3% [f:1].",
+         ["9.0%"]),
         # Under a forward heading the baseline may be in the sentence before, on the same line.
         ("## Valuation drivers\nNPL was 7.3% [f:1]. It could reach 9.0% [e:estimate].", ["9.0%"]),
         ("## Forward scenarios\n| Case | Now | FY2028 |\n| --- | --- | --- |\n"
@@ -321,9 +323,10 @@ def test_a_marked_and_anchored_estimate_is_admitted_and_recorded(
         ("Scenario: NPL of 9.0% of loans [e:scenario] against 7.3% [f:1].",
          [("[e:scenario]", STRAY), ("9.0%", MISCITED)]),
         ("Scenario: NPL was 7.3% [f:1] [e:scenario].", [("[e:scenario]", STRAY)]),
-        ("Scenario: NPL of 9.0% or 10.5% [e:scenario] against 7.3% [f:1].", [("9.0%", MISCITED)]),
+        ("Scenario: NPL would be 9.0% or 10.5% [e:scenario] against 7.3% [f:1].",
+         [("9.0%", MISCITED)]),
         # "8.3% to 9.0%" may start from an actual, so its first figure is not taken as marked.
-        ("Scenario: NPL goes from 8.3% to 9.0% [e:scenario], not 7.3% [f:1].",
+        ("Scenario: NPL could go from 8.3% to 9.0% [e:scenario], not 7.3% [f:1].",
          [("8.3%", MISCITED)]),
     ],
 )  # fmt: skip
@@ -406,13 +409,14 @@ def test_an_estimate_is_of_no_period_already_reported(
         ("the company reported revenue of $99B [e:estimate]", False),
         ("as rates could rise, margins fell to 40% [e:estimate]", False),
         ("$99B [e:estimate] was the revenue", False),
-        ("revenue of $99B [e:estimate]", True),
+        ("revenue of $99B [e:estimate]", False),  # nothing looks ahead
         ("if rates fell, growth reached 40% [e:estimate]", True),
         ("if losses hit $2.1 billion [f:2] and growth fell to 40% [e:estimate], cash would too", True),
         ("were growth to reach 40% [e:estimate], losses would shrink", True),
         ("growth reached 40% [e:estimate] by FY2028", True),
         ("by FY2028, as rates fell, growth reached 40% [e:estimate]", True),
-        ("twice the reported growth is 40% [e:estimate]", True),
+        ("twice the reported growth would be 40% [e:estimate]", True),
+        ("twice the reported growth is 40% [e:estimate]", False),
         # An earlier period as a yardstick dates nothing.
         ("a repeat of the 2020 recession would take growth to 40% [e:estimate]", True),
         ("growth would hit 40% [e:estimate] in a repeat of the deep recession of 2020", True),
@@ -447,7 +451,7 @@ def test_the_four_claims_of_round_4(store: KernelStore) -> None:
 @pytest.mark.parametrize(
     ("claim", "refused"),
     [
-        # Only words before the figure suppose it: a later "could" is of another verb.
+        # A "could" after "and" is of another verb, and supposes nothing of the figure.
         ("revenue was $99B [e:estimate] and could keep growing", ["$99B"]),
         ("Q2 growth was 40% [e:estimate] and should slow", ["40%"]),
         ("H1 margin was 40% [e:estimate] and should stabilize", ["40%"]),
@@ -471,19 +475,109 @@ def test_the_four_claims_of_round_4(store: KernelStore) -> None:
         *((f"the margin {verb} 40% [e:estimate]", ["40%"]) for verb in (
             "expanded to", "accelerated to", "hit", "jumped to", "improved to", "averaged",
             "generated", "delivered", "came to", "stood at")),
-        # The same words as a noun, an infinitive or an adjective tell no result.
-        ("a hit to capital of 40% [e:estimate]", []),
+        # The same words as a noun, an infinitive or an adjective, with what looks ahead.
+        ("a hit to capital of 40% [e:estimate] would follow", []),
         ("a $99B [e:estimate] hit would halve capital", []),
         ("we expect growth to hit 40% [e:estimate]", []),
-        ("an accelerated buyback of $99B [e:estimate]", []),
+        ("an accelerated buyback of $99B [e:estimate] would follow", []),
+        ("an accelerated buyback of $99B [e:estimate]", ["$99B"]),
     ],
 )  # fmt: skip
-def test_only_words_before_an_estimate_suppose_it(
+def test_only_words_that_govern_an_estimate_suppose_it(
     store: KernelStore, claim: str, refused: list[str]
 ) -> None:
     """Round 5."""
     body = f"Estimate: {claim}; the NPL ratio was 7.3% [f:1]."
     assert _refused(store, body) == [(figure, ENDED) for figure in refused]
+
+
+def test_a_scenario_may_suppose_its_figure_after_it(store: KernelStore) -> None:
+    """Round 6, finding 1."""
+    for body in (
+        "Scenario: a stress in which NPL rose to 9.0% [e:scenario] would push losses past the "
+        "allowance of $2.1 billion [f:2].",
+        "Estimate: Q1 growth of 40% [e:estimate] would lift margins; NPL was 7.3% [f:1].",
+        "Scenario: NPL of 9.0% [e:scenario] against 7.3% today [f:1] would wipe out the profit.",
+        "Scenario: under a severe stress with NPL at 9.0% [e:scenario], losses would exceed the "
+        "allowance of $2.1 billion [f:2].",
+    ):
+        assert _refused(store, body) == [], body
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        *(f"revenue {verb} $99B [e:estimate]" for verb in (
+            "surged to", "contracted to", "narrowed to", "widened to", "slowed to", "doubled to",
+            "amounted to", "has grown to", "is", "beat the forecast of", "beat forecasts at")),
+        "LTM growth of $99B [e:estimate]",
+        "LTM revenue would be $99B [e:estimate]",
+        "last twelve months revenue was $99B [e:estimate]",
+        "revenue would be $99B [e:estimate] over the last twelve months",
+        "revenue would be $99B [e:estimate] in the past four quarters",
+        "most recent quarter revenue hit $99B [e:estimate]",
+        "the most recent fiscal year would show $99B [e:estimate]",
+        # What looks ahead in the sentence is of another statement.
+        "revenue was $99B [e:estimate] and FY2028 should be better",
+        "revenue was $99B [e:estimate] while margins could slip",
+        "revenue was $99B [e:estimate], which could slow",
+        "revenue was $99B [e:estimate] ahead of FY2028",
+        "margins could slip and revenue was $99B [e:estimate]",
+        "growth could slow after revenue hit $99B [e:estimate]",
+        "FY2028 looks strong and revenue was $99B [e:estimate]",
+        "FY2028 looks strong, revenue was $99B [e:estimate]",
+        "if rates rise margins may slip, but revenue was $99B [e:estimate]",
+        "a stress in which revenue was $99B [e:estimate]",  # and no "would"
+        "Q4 revenue was $99B [e:estimate]",  # of last year, for all it says
+    ],
+)  # fmt: skip
+def test_an_estimate_that_nothing_looks_ahead_for_is_refused(
+    store: KernelStore, claim: str
+) -> None:
+    """Round 6, finding 2: no list of verbs decides it."""
+    body = f"Estimate: {claim}; the NPL ratio was 7.3% [f:1]."
+    assert _refused(store, body) == [("$99B", ENDED)]
+
+
+def test_the_six_claims_of_round_6(store: KernelStore) -> None:
+    for claim, figure in (
+        ("revenue surged to $99B", "$99B"),
+        ("margins contracted to 40%", "40%"),
+        ("revenue amounted to $99B", "$99B"),
+        ("LTM growth of 40%", "40%"),
+        ("last twelve months revenue was $99B", "$99B"),
+        ("most recent quarter margin hit 40%", "40%"),
+    ):
+        body = f"Estimate: {claim} [e:estimate]; the NPL ratio was 7.3% [f:1]."
+        assert _refused(store, body) == [(figure, ENDED)], body
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        "revenue grows to $99B [e:estimate] by 2028",
+        "by FY2028, as rates fall, revenue grows to $99B [e:estimate]",
+        "revenue of $99B [e:estimate] next year",
+        "over the next twelve months, revenue of $99B [e:estimate]",
+        "NTM revenue of $99B [e:estimate]",
+        "Year 10 revenue of $99B [e:estimate]",
+        "terminal value of $99B [e:estimate]",
+        "the model projects revenue of $99B [e:estimate]",
+        "our forecast is $99B [e:estimate]",
+        "we assume that revenue reaches $99B [e:estimate]",
+        "losses would double if rates rose and revenue fell to $99B [e:estimate]",
+        "a recession would raise defaults and push losses to $99B [e:estimate]",
+        "losses would climb, taking them to $99B [e:estimate]",
+        "revenue may go as high as $99B [e:estimate]",
+        "revenue would be between $98B [e:estimate] and $99B [e:estimate]",
+        "from 7.3% [f:1], NPL could rise and losses would be $99B [e:estimate]",
+        "revenue would rise from $2.1 billion [f:2] to $99B [e:estimate]",
+        "in a downside case, revenue would be $99B [e:estimate]",
+        "Q4 revenue would be $99B [e:estimate]",
+    ],
+)
+def test_an_estimate_that_looks_ahead_is_admitted(store: KernelStore, claim: str) -> None:
+    assert _refused(store, f"Estimate: {claim}; the NPL ratio was 7.3% [f:1].") == []
 
 
 def test_a_quarter_with_no_year_is_read_in_the_fiscal_calendar(store: KernelStore) -> None:
@@ -521,8 +615,9 @@ def test_a_table_title_dates_the_estimates_under_it(store: KernelStore) -> None:
             f"| {label} | 7.3% [f:1] | 9.0% [e:scenario] |"
         )
 
-    for ahead in ("FY2028", "Q4", "Repeat of 2020"):
+    for ahead in ("FY2028", "Q4", "Repeat of 2020", "Stress", "Bear", "Year 10", "Next year"):
         assert _refused(store, table(ahead)) == [], ahead
+    assert _refused(store, table("Level")) == [("9.0%", ENDED)]  # nothing looks ahead
     assert _refused(store, table("Q3")) == [("9.0%", ENDED)]
     for dated in (table("Q3 2026"), table("Stress", "Q3 2026 NPL ratio")):
         assert _refused(store, dated) == [("9.0%", ENDED)], dated
