@@ -358,6 +358,73 @@ def test_an_estimate_row_s_own_end_date_decides_its_year(store: KernelStore) -> 
     assert [r["period_end"] for r in rows] == ["2026-11-01", "2027-11-01"]  # the exact dates stay
 
 
+class _AfterThePrint(_Publisher):
+    """The dates stay on the year that closed on 2026-11-01, with a reported revenue of 106.5bn."""
+
+    def __init__(self, revenue: dict[str, float | str], next_revenue: float) -> None:
+        eps = {"0y": {"avg": 11.0, "endDate": "2026-10-31"}, "+1y": {"avg": 17.0}}
+        super().__init__("2026-10-31", "2026-08-02", eps)
+        self.revenue = [
+            {"period": "0y", "currency": "USD", "endDate": "2026-10-31"} | revenue,
+            {"period": "+1y", "currency": "USD", "avg": next_revenue, "endDate": "2027-10-31"},
+        ]
+
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
+        return super().estimates(ticker) | {"revenue": self.revenue}
+
+
+def _reported_revenue(store: KernelStore) -> None:
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "Revenue"}])
+    issuer_id = store.ensure_issuer("ACME")
+    for end, value in (("2025-11-02", 63.9e9), ("2026-11-01", 106.5e9)):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": issuer_id,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": "FY",
+                "dims_json": "{}",
+                "value": value,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "status": "admitted",
+                "captured_at": "2026-12-11",
+            },
+        )
+    store.commit()
+
+
+_MOVED = {"2027-10-31": 179.1e9, "2028-10-31": 280.3e9}
+_NOT_MOVED = {"2026-10-31": 106.2e9, "2027-10-31": 179.1e9}
+
+
+@pytest.mark.parametrize(
+    ("revenue", "next_revenue", "want"),
+    [
+        ({"avg": 179.1e9, "yearAgoRevenue": 106.5e9}, 280.3e9, _MOVED),
+        ({"avg": 179.1e9}, 280.3e9, _MOVED),
+        ({"avg": 106.2e9, "yearAgoRevenue": 63.9e9}, 179.1e9, _NOT_MOVED),
+        ({"avg": 106.6e9}, 179.1e9, {}),  # the old estimate, or a flat next year
+        ({"avg": 106.5e9, "yearAgoRevenue": 105.5e9}, 179.1e9, {}),  # two flat years
+        ({"avg": 179.1e9, "yearAgoRevenue": 106.5e9, "currency": "EUR"}, 280.3e9, {}),
+    ],
+)
+def test_no_reported_year_takes_the_estimate_of_the_next(
+    store: KernelStore, revenue: dict[str, float | str], next_revenue: float, want: dict[str, float]
+) -> None:
+    _reported_revenue(store)
+    source = _AfterThePrint(revenue, next_revenue)
+    done = market.sync(store, "ACME", source, today=dt.date(2026, 12, 25))
+    got = market.current_consensus(store, "ACME", "revenue", "2026-12-25")
+    assert {end: row["value"] for end, row in got.items()} == want
+    assert list(_eps(store, "2026-12-25")) == list(want)  # both measures are one table
+    refused = [r for r in done.reasons if r.endswith(market.CLOSED_YEAR)]
+    assert len(refused) == (0 if want else 4)
+    assert all(store.series(r.split(":", 1)[1].rpartition(":")[0]) for r in refused)
+
+
 def test_the_yahoo_reader_keeps_each_row_s_end_date(monkeypatch: pytest.MonkeyPatch) -> None:
     class Frame:
         def to_dict(self, orient: str) -> dict[str, dict[str, float]]:

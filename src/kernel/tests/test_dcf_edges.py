@@ -7,7 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -1170,6 +1170,60 @@ def test_non_usd_quote_dcf_seed_quarterly_share_fallback_and_fx_consensus(
     saved = dcf.new(store, "9999.HK", on="2026-12-01")
     assert not isinstance(saved, dict) and saved["currency"] == "HKD"
     store.close()
+
+
+HONG_KONG = "9999.HK"  # reports in USD, trades in HKD
+
+
+def _in_hkd(store: KernelStore) -> sqlite3.Row:
+    seedable(store, HONG_KONG, 2, 2_400e6)
+    price = series_row(f"price:{HONG_KONG}", 90.0, "2026-11-01", "price") | {"currency": "HKD"}
+    rate = series_row("fx:HKDUSD", 0.125, "2026-11-01", "fx") | {"ticker": "FX"}
+    store.add_series([price, rate])
+    made = dcf.save(
+        store, HONG_KONG, "fcff", FCFF, on="2026-11-01", source={"quote_currency": "HKD"}
+    )  # fmt: skip
+    dcf.set_shared(
+        store,
+        {"risk_free_rate": 0.045, "equity_risk_premium": 0.05, "tax_rate": 0.21},
+        on="2026-11-02",
+    )
+    return made
+
+
+def _reprice_all(store: KernelStore, on: str) -> None:
+    assert [r["status"] for r in dcf.reprice_all(store, on=on, save_runs=True)] == ["saved"]
+
+
+def _edit(store: KernelStore, on: str) -> None:
+    dcf.edit(store, HONG_KONG, {"beta": "1.4"}, on=on)
+
+
+def _refresh(store: KernelStore, on: str) -> None:
+    dcf.refresh(store, HONG_KONG, on=on)
+
+
+def _rebuild(store: KernelStore, on: str) -> None:
+    dcf.rebuild(store, HONG_KONG, on=on, allow_jump=True)
+
+
+@pytest.mark.parametrize("act", [_edit, _refresh, _rebuild, _reprice_all])
+def test_every_later_run_keeps_the_quote_currency(
+    store: KernelStore, act: Callable[[KernelStore, str], None]
+) -> None:
+    first = _in_hkd(store)
+    act(store, "2026-11-03")
+    last = dcf.latest(store, HONG_KONG)
+    assert last is not None and last["id"] != first["id"]
+    assert last["currency"] == "HKD"
+    assert dcf.detail_of(last)["source"]["quote_currency"] == "HKD"
+
+
+def test_a_run_that_lost_its_currency_gets_it_from_the_price_it_cites(store: KernelStore) -> None:
+    _in_hkd(store)
+    lost = dcf.save(store, HONG_KONG, "fcff", {**FCFF, "beta": 1.5}, on="2026-11-02", source={})
+    assert lost["currency"] == "USD"
+    assert dcf.refresh(store, HONG_KONG, on="2026-11-03")["currency"] == "HKD"
 
 
 def test_financial_lender_rebuild_refreshes_actuals_and_new_guards_fcff(

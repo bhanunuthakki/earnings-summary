@@ -988,9 +988,11 @@ def save(
     if rules is None:
         base = latest(store, ticker)
         rules = max(RULES) if base is None else _rules(json.loads(base["detail_json"] or "{}"))
-    result = run(engine, inputs)
+    result, source = run(engine, inputs), dict(source)
+    if (currency := _quote_currency(store, source, price_cite)) != "USD":
+        source["quote_currency"] = currency
     body = json.dumps(
-        {**result, "source": dict(source), "price_cite": price_cite, "rules": rules},
+        {**result, "source": source, "price_cite": price_cite, "rules": rules},
         sort_keys=True,
         default=float,
     )
@@ -1011,7 +1013,7 @@ def save(
                 "period_end": None,
                 "value": result["outputs"]["value_per_share"],
                 "unit": "per_share",
-                "currency": str(source.get("quote_currency") or "USD"),
+                "currency": currency,
                 "publisher": PUBLISHER,
                 "detail_json": body,
                 "captured_at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
@@ -1020,6 +1022,31 @@ def save(
         ]
     )[0]
     return store.series_by_id([row_id])[0]
+
+
+def _made_from(store: KernelStore, source: Mapping[str, Any]) -> sqlite3.Row | None:
+    """The run a source says it was made from."""
+    named = re.search(r"\[s:(\d+)\]", str(source.get("from_run")))
+    found = store.series_by_id([int(named[1])]) if named else []
+    return found[0] if found else None
+
+
+def _quote_currency(store: KernelStore, source: Mapping[str, Any], price_cite: str | None) -> str:
+    """The currency of a run's value: the one its source states, else that of the run it was
+    made from. Where that says USD, the stored price it cites decides, so a run that lost its
+    currency gets it back."""
+    if stated := source.get("quote_currency"):
+        return str(stated)
+    old = _made_from(store, source)
+    if old is not None and (old["currency"] or "USD") != "USD":
+        return str(old["currency"])
+    cited = re.fullmatch(r"\[s:(\d+)\]", price_cite or "")
+    price = store.series_by_id([int(cited[1])]) if cited else []
+    return str((price[0]["currency"] if price else None) or "USD")
+
+
+def detail_of(row: sqlite3.Row) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
 
 
 def _rules(detail: Mapping[str, Any]) -> int:
@@ -1504,7 +1531,6 @@ def set_basis(
         "reason": reason,
         "edited": ["margin_basis"],
         "inputs_as_of": inputs_as_of(base),
-        **({"quote_currency": base["currency"]} if base["currency"] != "USD" else {}),
         **_kept_basis(held),
         **checks,
         **_missing_facts(held),
@@ -2580,11 +2606,10 @@ def _capex_revenue(store: KernelStore, run: sqlite3.Row) -> float:
         detail = json.loads(run["detail_json"] or "{}")
         source = cast(dict[str, Any], detail.get("source") or {})
         moved = {*(source.get("edited") or ()), *(source.get("refreshed") or ())}
-        parent = re.search(r"\[s:(\d+)\]", str(source.get("from_run")))
-        older = store.series_by_id([int(parent[1])]) if parent else []
-        if "capex_y1_m" in moved or not older:
+        older = _made_from(store, source)
+        if "capex_y1_m" in moved or older is None:
             return _base_revenue(detail["inputs"])
-        run = older[0]
+        run = older
 
 
 def rebuild(
@@ -2879,6 +2904,7 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
             "kind": "sheet_import",
             "path": path.name,
             "sha256": digest,
+            **({} if base is None else {"from_run": f"[s:{base['id']}]"}),
             "inputs_as_of": on,
             **checks,
         },

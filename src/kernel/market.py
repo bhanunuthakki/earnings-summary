@@ -40,6 +40,9 @@ MIXED_BASIS_SURPRISE_PCT, MIXED_BASIS_EPS = 30.0, 0.02
 # A fourth quarter taken from the year carries the cent rounding of four figures and the
 # publisher's (0.025 at worst), and share counts that moved in the year, which grow with the EPS.
 DERIVED_EPS, DERIVED_EPS_SHARE = 0.03, 0.005
+# A published year-ago or estimated revenue this close to a reported year's is that year's.
+SAME_REVENUE_SHARE = 0.02
+CLOSED_YEAR = "year_already_reported"
 # How far a mean estimate may sit outside the publisher's own range, and from its own current
 # trend value, before the row contradicts itself. Sound rows agree with their trend within 2%.
 ESTIMATE_RANGE_SHARE, ESTIMATE_TREND_SHARE, ESTIMATE_ROUNDING = 0.01, 0.05, 0.01
@@ -219,6 +222,68 @@ def _estimate_end(record: Mapping[str, Any], end: str | None) -> str | None:
     return stated.isoformat()
 
 
+class ReportedYear(NamedTuple):
+    """The latest fiscal year with an admitted annual revenue."""
+
+    end: dt.date
+    revenue: float
+    currency: str
+
+
+def reported_year(store: KernelStore, ticker: str) -> ReportedYear | None:
+    held = [
+        f
+        for f in facts.get(store, ticker, ["fin:revenue"], period_type="FY").facts
+        if f.dims == "{}" and f.value
+    ]
+    if not held:
+        return None
+    last = max(held, key=lambda f: f.period_end)
+    end = dt.date.fromisoformat(last.period_end)
+    return ReportedYear(end, float(last.value or 0.0), last.currency or last.unit or "")
+
+
+def past_reported_year(
+    estimates: Mapping[str, Sequence[Mapping[str, Any]]],
+    ends: Mapping[str, str],
+    reported: ReportedYear | None,
+) -> tuple[dict[str, list[dict[str, Any]]], dict[str, str]]:
+    """The estimates and year ends, with no estimate of a coming year under a year the issuer has
+    reported. After a print the publisher can keep the closed year's end, its own ``endDate``
+    too, on figures that have moved a year on. The revenue row says which year it is for. Its
+    year-ago revenue is the reported figure: both years move one on. Its estimate is the reported
+    figure: the table has not moved. Where neither is clear (another currency, no revenue row)
+    both years are marked ``CLOSED_YEAR``, and ``consensus_rows`` stores them with no value."""
+    tables = {key: [dict(r) for r in rows] for key, rows in estimates.items()}
+    years = [r for m in ("eps", "revenue") for r in tables.get(m, []) if r["period"] == "0y"]
+    named = [e for r in years if (e := _estimate_end(r, ends.get("0y"))) is not None]
+    first = dt.date.fromisoformat(min(named)) if named else None
+    if reported is None or first is None or (first - reported.end).days > SAME_END_DAYS:
+        return tables, dict(ends)
+
+    def off(value: float | None) -> float:
+        """How far a published revenue is from the reported one, as a share of it."""
+        return math.inf if value is None else abs(value / reported.revenue - 1)
+
+    none: dict[str, Any] = {}
+    revenue = next((r for r in tables.get("revenue", []) if r["period"] == "0y"), none)
+    average, ago = _number(revenue.get("avg")), _number(revenue.get("yearAgoRevenue"))
+    comparable = average is not None and revenue.get("currency") in (None, reported.currency)
+    if comparable and ago is not None and off(average) <= SAME_REVENUE_SHARE < off(ago):
+        return tables, dict(ends)
+    if ago is None:
+        moved = comparable and off(average) > SAME_REVENUE_SHARE
+    else:
+        moved = comparable and off(ago) <= SAME_REVENUE_SHARE and off(ago) < off(average)
+    while moved and (first - reported.end).days <= SAME_END_DAYS:
+        first = _year_after(first)
+    for record in (r for m in ("eps", "revenue") for r in tables.get(m, [])):
+        if record["period"] in ("0y", "+1y"):
+            record |= {"endDate": None} if moved else {"rejected": CLOSED_YEAR}
+    years_on = {"0y": first.isoformat(), "+1y": _year_after(first).isoformat()}
+    return tables, dict(ends) | (years_on if moved else {})
+
+
 def _row(
     key: str,
     ticker: str,
@@ -304,7 +369,7 @@ def consensus_rows(
                 detail["trend"] = {
                     str(days): _number(trend[label].get(name)) for name, days in _TREND.items()
                 }
-            fault = estimate_fault(avg, detail)
+            fault = record.get("rejected") or estimate_fault(avg, detail)
             if fault:
                 detail |= {"rejected": fault, "published": avg}
             rows.append(
@@ -518,6 +583,7 @@ def sync(
     )
     if "0y" not in ends:
         result.reasons.append("no_fiscal_year_end")
+    estimates, ends = past_reported_year(estimates, ends, reported_year(store, ticker))
     street = consensus_rows(
         ticker,
         estimates,
