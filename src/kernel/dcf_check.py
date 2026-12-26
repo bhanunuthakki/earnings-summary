@@ -575,6 +575,13 @@ def _paper(s: _Subject) -> Found:
         yield (), words[:1].upper() + words[1:]
 
 
+def _funding(s: _Subject) -> Found:
+    if s.is_driver and (
+        words := dcf.funding_check(s.store, s.ticker, s.inputs, str(s.row["observed_on"])[:10])
+    ):
+        yield (), words[:1].upper() + words[1:]
+
+
 def _leases(s: _Subject) -> Found:
     if {"total_debt_m", "financial_debt"} & set(s.inputs) and (
         words := dcf.lease_check(
@@ -641,7 +648,8 @@ def _floored(s: _Subject) -> Found:
         if years:
             cell = _case_cell(s, case, "basic_shares", min(years))
             words = f"The {case} case would buy back over half of the shares; its buybacks stop"
-            yield [cell], f"{words} and the rest of the cash stays in the company"
+            words += " and the rest of the cash stays in the company"
+            yield [cell], f"{words}. The case's yearly return leaves out that unspent cash"
 
 
 # --- readiness -------------------------------------------------------------------------------
@@ -866,6 +874,7 @@ CHECKS: tuple[tuple[str, str, Callable[[_Subject], Found]], ...] = (
     ("A7", "block", _parity),
     ("A8", "flag", _twice),
     ("A9", "flag", _floored),
+    ("A10", "flag", _funding),
     ("R1", "flag", _fresh),
     ("R2", "flag", _reviewed("Implied growth test", "implies growth above the Treasury yield")),
     ("R3", "flag", _reviewed("Fade range test", "ends at a multiple outside the fade range")),

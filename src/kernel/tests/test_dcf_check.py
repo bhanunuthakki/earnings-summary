@@ -505,6 +505,7 @@ def test_buybacks_at_the_floor_of_the_shares_flag(sample: Sample, tmp_path: Path
     found = [f for f in _verdict(sample, sample[2], tmp_path).findings if f.id == "A9"]
     assert found and {f.severity for f in found} == {"flag"}
     assert any("The bull case would buy back over half" in f.words for f in found)
+    assert all("yearly return leaves out that unspent cash" in f.words for f in found)
 
 
 # --- a workbook that is not the run, and a run that is not today's engine ----------------------

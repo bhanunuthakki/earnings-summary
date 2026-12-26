@@ -178,6 +178,7 @@ REPORTED = (
     ("ytd:operating_cash_flow_m", "Operating cash flow, reported part", "n"),
     ("ytd:capex_m", "Capital expenditure, reported part", "n"),
     ("ytd:sbc_m", "Stock compensation, reported part", "n"),
+    (dcf_drivers.CREDIT_CASH, "Cash from the credit book's own funding, reported part", "n"),
     ("ytd:interest_income_m", "Interest income, reported part", "n"),
     ("ytd:interest_expense_m", "Interest expense, reported part", "n"),
     ("rest_interest_expense_m", "Interest expense, rest of the year", "n"),

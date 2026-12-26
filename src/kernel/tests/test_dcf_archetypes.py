@@ -7,6 +7,7 @@ tests that recalculate a workbook run with ``-m recalc`` (``test_dcf_recalc`` sa
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import sqlite3
 from collections.abc import Mapping
@@ -48,12 +49,25 @@ def _flat(lever: str, value: float) -> dict[str, float]:
 
 _SLEEVE = ("payment_", "credit_", "sleeve_", "overlay_revenue")
 _CORE_ONLY = _without(SETS["MELI"], *_SLEEVE) | {"overlay": 0, "open:revenue_m": 16_000}
+# Others fund less of the credit book each year, from 80% to 44%.
+_RAMP = {f"credit_funded_share:{y}": round(0.84 - 0.04 * y, 2) for y in range(1, 11)}
+_MID_YEAR: dict[str, Any] = SETS["MELI"] | {  # three quarters of year 1 are reported
+    "valuation_date": SETS["MELI"]["fiscal_year_end"] - 40,
+    "balance_date": SETS["MELI"]["fiscal_year_end"] - 92,
+    "ytd:quarters": 3,
+    "ytd:operating_cash_flow_m": 3_600.0,
+    "ytd:capex_m": 1_300.0,
+    "ytd:sbc_m": 270.0,
+    "ytd:credit_cash_m": -810.0,
+}
 RUNS: dict[str, dict[str, Any]] = {name: SETS[name] for name in COVERED} | {
     "AMZN mature": SETS["AMZN"] | {"company_class": "mature", "ronic": 0.2, "long_run_g": 0.025},
     "GOOGL costs": SETS["GOOGL"]
     | {"one_off_pct:1": 0.02, "amortization_m": 900.0, "deferred_tax_share": 0.15},
     "META costs": SETS["META"] | {"depreciation_in_costs_pct": 0.04, "other_operating_pct": 0.01},
     "MELI core": _CORE_ONLY,
+    "MELI ramp": SETS["MELI"] | _RAMP,
+    "MELI mid-year": _MID_YEAR,
     "TSM year": SETS["TSM"] | {"base:capex:y4": 0.5, "depreciation_rate:3": 0.3},
 }
 
@@ -86,6 +100,7 @@ def by_definition(i: Mapping[str, Any], case: str, kind: str) -> dict[str, Any]:
     amount = {s: float(i[f"open:{s}_{start}_m"]) for s in slots}
     sleeve = kind == "take_rate" and bool(i["overlay"])
     paid, book = i.get("open:payment_volume_m", 0.0), i.get("open:credit_book_m", 0.0)
+    own_book = book * (1 - at("credit_funded_share", 1))
 
     ppe, owed = i["open:ppe_m"], i["open:receivables_m"]
     stock, bills = i.get("open:inventory_m", 0.0), i.get("open:payables_m", 0.0)
@@ -115,8 +130,8 @@ def by_definition(i: Mapping[str, Any], case: str, kind: str) -> dict[str, Any]:
             gross += earned * lever("sleeve_gross_margin", y)
             gross -= mean * funded * at("credit_funding_cost", y)
             losses = mean * lever("credit_losses", y)
-            lent = (new_book - book) * (1 - funded)
-            book = new_book
+            lent = new_book * (1 - funded) - own_book
+            book, own_book = new_book, new_book * (1 - funded)
         ratios = sum(
             lever(key, y)
             for key in ("operations", "sales_marketing", "research_development", "general_admin")
@@ -153,7 +168,7 @@ def by_definition(i: Mapping[str, Any], case: str, kind: str) -> dict[str, Any]:
     wacc = (cap * equity_cost + debt * debt_cost) / (cap + debt)
 
     reported = i.get("ytd:operating_cash_flow_m", 0.0) - i.get("ytd:capex_m", 0.0)
-    reported -= i.get("ytd:sbc_m", 0.0)
+    reported += i.get("ytd:credit_cash_m", 0.0) - i.get("ytd:sbc_m", 0.0)
     interest = i.get("ytd:interest_income_m", 0.0) - i.get("ytd:interest_expense_m", 0.0)
     flows[0] -= reported - interest * (1 - at("tax_rate", 1))
     now, end = i["valuation_date"], i["fiscal_year_end"]
@@ -274,6 +289,36 @@ def test_a_credit_book_adds_value_only_when_it_earns_more_than_it_costs() -> Non
         assert (dcf_drivers.value(engine, more) > dcf_drivers.value(engine, held)) is better
 
 
+def test_less_outside_funding_takes_cash_for_the_whole_credit_book() -> None:
+    """The owners' cash in the book is what others do not fund, so all the years' flows add up to
+    the change in it, on whatever path the funded share moves."""
+    engine, i = _engine("MELI"), SETS["MELI"] | _RAMP
+    growth = [i[f"base:credit_book:y{a}"] for a in ANCHORS]
+    first, second, fifth, tenth = growth
+    third = [second + (fifth - second) * n / 3 for n in (1, 2)]
+    sixth = [fifth + (tenth - fifth) * n / 5 for n in range(1, 5)]
+    books = [i["open:credit_book_m"]]
+    for g in (first, second, *third, fifth, *sixth, tenth):
+        books.append(books[-1] * (1 + g))
+    flows = [r["credit_cash"] for r in dcf_drivers.ENGINES[engine](i)["rows"]]
+    assert sum(flows) == pytest.approx(books[0] * 0.20 - books[-1] * 0.56)
+    assert flows[-1] == pytest.approx(books[-2] * 0.52 - books[-1] * 0.56)
+    assert flows[-1] == pytest.approx(-7_946, abs=0.5)  # the growth of the book alone: -4,635
+    assert dcf_drivers.value(engine, i) == pytest.approx(6_499.86, abs=0.005)
+
+
+def test_a_mid_year_run_does_not_pay_for_the_same_loans_twice() -> None:
+    engine = _engine("MELI")
+    whole = dcf_drivers.ENGINES[engine](_MID_YEAR)["rows"][0]["credit_cash"]
+    assert whole == pytest.approx(-1_080)  # 12,000m of loans grow by 45%, a fifth of it unfunded
+    unpaid = dcf_drivers.value(engine, _MID_YEAR | {"ytd:credit_cash_m": 0.0})
+    gain = dcf_drivers.value(engine, _MID_YEAR) - unpaid
+    left = (_MID_YEAR["balance_date"] + _MID_YEAR["fiscal_year_end"]) / 2
+    years = max((left - _MID_YEAR["valuation_date"]) / 365, 0.0)
+    wacc = dcf_drivers.driver_wacc(_MID_YEAR)
+    assert gain == pytest.approx(810 / (1 + wacc) ** years / _MID_YEAR["diluted_shares_m"])
+
+
 def test_a_country_risk_premium_is_added_in_full_to_the_cost_of_equity() -> None:
     for name in ("MELI", "TSM"):
         engine, i = _engine(name), SETS[name]
@@ -303,6 +348,9 @@ def test_a_country_risk_premium_is_added_in_full_to_the_cost_of_equity() -> None
         ("MELI", {"open:credit_book_m": None}, "missing: open:credit_book_m"),
         ("MELI", {"overlay": 0}, "count it in the core"),
         ("MELI", {"base:credit_losses:y1": 2.5}, "outside 0 to 2"),
+        ("MELI", {"ytd:sbc_m": 270.0}, "missing: ytd:credit_cash_m"),
+        ("UBER", {"ytd:credit_cash_m": -5.0}, "no credit book"),
+        ("AMZN", {"ytd:credit_cash_m": -5.0}, "no credit book"),
         ("ONON", {"open:inventory_m": None}, "missing: open:inventory_m"),
         ("ONON", {"base:inventory_days:y1": -1.0}, "outside 0 to 2000"),
         ("ONON", {"company_class": "financial"}, "financial engine"),
@@ -361,6 +409,8 @@ def test_the_file_has_the_house_form_and_no_block(ticker: str, made: Made) -> No
     read, report = Reading(built.content), dcf_check.check(store, row, file, on=on)
     assert not report.blocks, report.blocks
     assert not [f.words for f in report.findings if f.id == "S8"]  # no text is cut off
+    lends = "credit_funded_share" in SETS[ticker]
+    assert lends is any(f.id == "A10" and "twice" in f.words for f in report.flags)
     assert tuple(read.book.sheetnames) == TABS
     for ws in read.book.worksheets:
         assert ws.freeze_panes is None and not ws.merged_cells.ranges
@@ -417,6 +467,29 @@ def test_the_workbook_recalculates_as_the_kernel_values(ticker: str, made: Made)
             value = want[case] if case == "expected" else want[case]["value_per_share"]
             got = float(sheet.cell(solution, "Valuation", cell))
             assert got == pytest.approx(value, rel=1e-9), case
+
+
+@pytest.mark.recalc
+@pytest.mark.parametrize("name", ["MELI ramp", "MELI mid-year"])
+def test_a_credit_book_recalculates_as_the_kernel_values(tmp_path: Path, name: str) -> None:
+    """The same with a funded share that moves, and with a part of the year reported."""
+    engine, i = _engine(name), RUNS[name]
+    on = dt.date.fromordinal(i["valuation_date"]).isoformat()
+    store = kit.store_for(tmp_path, "MELI")
+    kit.evidence(store, "MELI", on=on, price=i["price"])
+    row = kit.saved(store, "MELI", engine, i, on=on)
+    built = dcf_workbook.build(row, store, on)
+    store.close()
+    (file := tmp_path / "model.xlsx").write_bytes(built.content)
+    assert not kit.differences(file)
+    sheet = kit.Recalculated(file)
+    share = {"credit_funded_share:4": 0.5} if name == "MELI ramp" else {"ytd:credit_cash_m": -400.0}
+    for changes, inputs in ((None, i), (share, i | share)):
+        typed = {kit.cells_of(built, k): v for k, v in changes.items()} if changes else None
+        solution, want = sheet.solve(typed), dcf.run(engine, inputs)["scenarios"]
+        for case, cell in built.cell_map["results"]["cells"].items():
+            got = float(sheet.cell(solution, "Valuation", cell))
+            assert got == pytest.approx(want[case]["value_per_share"], rel=1e-9), case
 
 
 @pytest.mark.parametrize(

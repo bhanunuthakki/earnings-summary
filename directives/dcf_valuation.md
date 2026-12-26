@@ -178,6 +178,15 @@ profit to value, so section B holds for each. Engine code never names a company.
   reported ratios include some, state that part in `depreciation_in_costs_pct`, or it counts twice.
 - A payments and credit business is on when `overlay.enabled` is true. A larger credit book raises
   value only while its yield is more than its losses, its funding and its running costs.
+- The debt that funds a credit book must not be in `total_debt_m`. The model charges its interest
+  through `credit_funded_share` and `credit_funding_cost`, so the same debt would count twice. The
+  gate flags a run whose debt is not the reported debt with that funding taken out.
+- The owners' cash in a credit book is the part that others do not fund. A year takes the change in
+  that part, so a lower `credit_funded_share` takes cash for the whole book. When part of the year
+  is reported, state the cash the book has taken so far in `ytd:credit_cash_m`, below zero when it
+  took cash. The engine refuses a run without it.
+- Inventory days are days of the cost of goods sold before stock compensation and depreciation. The
+  reported ratio uses the full cost. Work it out again on this basis; do not copy it.
 - When a company does not disclose a split (wafers by node, for example), mark the lever
   `"disclosed": false`. Its values are judgment, and the workbook says so.
 - Put what the model leaves out in `not_modeled`.

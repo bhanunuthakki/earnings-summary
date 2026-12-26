@@ -309,6 +309,7 @@ _SOURCE_CHECKS = {
     "basis_check": "Margin basis",
     "amortization_check": "Amortization",
     "debt_check": "Commercial paper",
+    "funding_check": "Credit book funding",
     "lease_check": "Leases",
     "rate_check": "Risk-free rate",
 }

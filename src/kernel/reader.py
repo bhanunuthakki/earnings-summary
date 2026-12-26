@@ -1987,7 +1987,10 @@ def _source_lines(source: dict[str, Any]) -> str:
         *(f"Check: {n}." for n in cast(list[str], source.get("sbc_check") or [])),
         *(
             f"Check: {source[k]}."
-            for k in ("basis_check", "amortization_check", "debt_check", "lease_check")
+            for k in (
+                *("basis_check", "amortization_check", "debt_check", "lease_check"),
+                "funding_check",
+            )
             if source.get(k)
         ),
     ]

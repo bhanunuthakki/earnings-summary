@@ -244,7 +244,8 @@ def _wafer_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
 def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     """Gross volume times take rate, and the payments and credit business of a company that has
     one: its credit losses are a cost line of their own, the interest on its funding lowers
-    gross profit, and the part of the book that is not funded by others takes the owners' cash."""
+    gross profit, and the part of the book that is not funded by others is the owners' cash: a year
+    takes the change in that part. The opening book is at the funded share of year 1."""
     rows = _segment_rows(f, lever, "volume")
     sleeve = "payment_volume" in lever
 
@@ -253,6 +254,7 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
 
     paid = held(f["open:payment_volume_m"]) if sleeve else 0.0
     book = held(f["open:credit_book_m"]) if sleeve else 0.0
+    funded = yearly(f, "credit_funded_share", 1)
     for k, r in enumerate(rows):
         y, own = k + 1, _segments_of(r)
         line("gross_volume", y, r["volume"])
@@ -265,11 +267,12 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
             before, book = book, line("credit_book", y, book * (1 + lever["credit_book"][k]))
             average = line("average_credit_book", y, (before + book) / 2)
             earned = line("credit_revenue", y, average * lever["credit_yield"][k])
-            funded = yearly(f, "credit_funded_share", y)
+            was, funded = funded, yearly(f, "credit_funded_share", y)
             interest = average * funded * yearly(f, "credit_funding_cost", y)
             interest = line("credit_funding_cost", y, interest)
             r["credit_losses"] = line("credit_losses", y, average * lever["credit_losses"][k])
-            r["credit_cash"] = line("credit_cash", y, (before - book) * (1 - funded))
+            own_cash = before * (1 - was) - book * (1 - funded)
+            r["credit_cash"] = line("credit_cash", y, own_cash)
             revenue = core + fees + earned
             gross = gross + (fees + earned) * lever["sleeve_gross_margin"][k] - interest
         r["revenue"] = line("revenue", y, revenue)

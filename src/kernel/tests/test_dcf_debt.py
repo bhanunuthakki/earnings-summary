@@ -14,7 +14,7 @@ import pytest
 
 from kernel import dcf, extract, reader
 from kernel.store import KernelStore
-from kernel.tests.dcf_synthetic import ONON
+from kernel.tests.dcf_synthetic import ONON, driver_inputs
 from kernel.tests.test_k7 import seedable, series_row
 
 LONG, SHORT = "fin:long_term_debt", "fin:short_term_debt"
@@ -22,6 +22,7 @@ CURRENT_LONG = "fin:long_term_debt_current_excluding_leases"
 PAPER, TOTAL = "fin:commercial_paper", "fin:total_debt"
 LEASES, OPERATING = "fin:finance_lease_liability", "fin:operating_lease_liability"
 CASH = "fin:cash_and_equivalents"
+GOLDEN = Path(dcf.__file__).parent / "evals" / "golden" / "dcf"
 Q3, ON = "2026-09-30", "2026-11-20"
 ALL_IN, NONCURRENT = "us-gaap:LongTermDebt", "us-gaap:LongTermDebtNoncurrent"
 ALONE = "us-gaap:ShortTermBorrowings"
@@ -229,6 +230,39 @@ def test_a_stored_run_with_leases_twice_is_flagged_not_refused(store: KernelStor
     dcf.save(store, "ACME", "fcff", inputs | {"total_debt_m": 6_329.0}, on=ON, source={"kind": "x"})
     seen = _source(dcf.edit(store, "ACME", {"beta": "1.2"}, on=ON, preview=True))
     assert "count twice" in seen["lease_check"] and "lease_basis" not in seen  # it never said
+
+
+# --- funding_check ---------------------------------------------------------------------------
+
+LOANS = {"overlay": 1, "open:credit_book_m": 2_000.0, "credit_funded_share": 0.8}
+
+
+def test_debt_that_can_hold_the_funding_of_a_credit_book_is_named(store: KernelStore) -> None:
+    """The model charges interest on what others fund, 1,600m here, so the debt must not hold it."""
+
+    def ask(**more: float) -> str | None:
+        return dcf.funding_check(store, "ACME", LOANS | more, ON)
+
+    said = dcf.funding_check(store, "ACME", LOANS | {"total_debt_m": 3_000.0}, "2016-01-01")
+    assert said and "no reported debt is on file" in said
+    _sheet(store, {CASH: (4_000, None), LONG: (5_438, ALL_IN)})
+    said = ask(total_debt_m=5_438.0)
+    assert said and "about 1,600m of the credit book" in said and "it counts twice" in said
+    assert "the reported debt is 5,438m [f:" in said
+    assert ask(total_debt_m=5_438.0 - 1_600.0) is None  # the funding is taken out
+    assert ask(total_debt_m=5_438.0, credit_funded_share=0.0) is None
+    assert ask(total_debt_m=5_438.0, overlay=0) is None and ask(total_debt_m=0.0) is None
+    assert ask(total_debt_m=5_438.0 - 1_600.0, **{"credit_funded_share:1": 0.9})  # its own year's
+
+
+@pytest.mark.parametrize(("name", "noted"), [("MELI", True), ("UBER", False)])
+def test_a_driver_run_keeps_the_note_on_its_credit_funding(
+    store: KernelStore, name: str, noted: bool
+) -> None:
+    body = json.loads((GOLDEN / f"{name}.json").read_text("utf-8"))
+    dcf.save(store, "ACME", body["engine"], driver_inputs(body), on=ON, source={"kind": "x"})
+    seen = _source(dcf.edit(store, "ACME", {"beta": "1.2"}, on=ON, preview=True))
+    assert ("funding_check" in seen) is noted
 
 
 @pytest.mark.parametrize(

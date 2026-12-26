@@ -2274,6 +2274,36 @@ def lease_check(
     )
 
 
+def funding_check(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], on: str
+) -> str | None:
+    """The debt of a run whose credit book is funded by others, unless that debt is the reported
+    debt with all of the funding taken out. A flag: the reported lines do not say what funds the
+    book, and the model already charges interest on that funding."""
+    f = _nums(inputs)
+    share = f.get("credit_funded_share:1", f.get("credit_funded_share", 0.0))
+    funding = f.get("open:credit_book_m", 0.0) * share if f.get("overlay") else 0.0
+    held = f.get("total_debt_m", 0.0)
+    if funding <= 0 or held <= 0:
+        return None
+    ticker = issuers.kernel_ticker(ticker)
+    sheet = _totals(store, ticker, _BALANCE, on)
+    end = max((x.period_end for x in sheet), default=None)
+    debt = [] if end is None else _bridge(store, _at(sheet, end))["total_debt_m"]
+    reported = _millions(debt)
+    if debt and held + funding <= reported * 1.005:
+        return None
+    cites = "".join(f" {x.cite}" for _, x in debt)
+    beside = (
+        f"the reported debt is {reported:,.0f}m{cites}" if debt else "no reported debt is on file"
+    )
+    return (
+        f"others fund about {funding:,.0f}m of the credit book, the run's debt is {held:,.0f}m and "
+        f"{beside}: the model already charges interest on that funding, so total_debt_m must hold "
+        "none of it, or it counts twice"
+    )
+
+
 def _refuse_leases(ticker: str, source: Mapping[str, Any], changed: Iterable[str]) -> None:
     if "lease_check" in source and not {"total_debt_m", "financial_debt"}.isdisjoint(changed):
         raise DcfError(f"{ticker}: {source['lease_check']}")
@@ -2283,8 +2313,8 @@ def _checks(
     store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
 ) -> dict[str, Any]:
     """The warnings a run's source keeps: its margin basis, stock compensation, amortization and
-    debt (FCFF), its leases (a model that charges their cost) and a drifted shared risk-free
-    rate."""
+    debt (FCFF), its leases (a model that charges their cost), the funding of its credit book (a
+    driver model) and a drifted shared risk-free rate."""
     drift = _shared_drift(store, engine, inputs, on)
     out: dict[str, Any] = {}
     if engine == "fcff":
@@ -2304,6 +2334,8 @@ def _checks(
         twice := lease_check(store, ticker, engine, inputs, on)
     ):
         out["lease_check"] = twice
+    if engine in dcf_drivers.ENGINES and (funding := funding_check(store, ticker, inputs, on)):
+        out["funding_check"] = funding
     return out | ({"rate_check": drift} if drift else {})
 
 

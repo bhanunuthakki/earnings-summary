@@ -308,12 +308,15 @@ _BUILDS = {
     "wafer": "Revenue is wafers shipped times the price of a wafer, for each group of nodes. "
     "Shipments need capacity, and the move to newer nodes shows in the price.",
     "units_dtc": "Each channel has its own growth and gross margin, so the mix of channels moves "
-    "the company's margin. Inventory is in days of the cost of goods sold.",
+    "the company's margin. Inventory is in days of the cost of goods sold before stock compensation "
+    "and depreciation, the cost this model has. The reported days use the full cost, which is "
+    "higher, so work the days out again on this cost: copied days give too little inventory.",
 }
 _SLEEVE = """ The payments and credit business adds payments volume times its take rate and the \
 average credit book times its yield. Its credit losses are a cost line of their own: do not put \
 them in the gross margin of that business. The debt that funds the credit book is part of that \
-business and not of the company's total debt."""
+business and not of the company's total debt. The owners' cash in the book is the part that others \
+do not fund: a lower funded share takes cash for the whole book, not only for its growth."""
 
 
 def _build(spec: dcf_drivers.Spec) -> str:

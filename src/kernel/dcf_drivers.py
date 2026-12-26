@@ -59,6 +59,7 @@ CASES = ("bear", "base", "bull")
 RETURN_YEARS = (6, 10)
 OPENING_GAP = 0.01  # how far the opening parts of revenue may be from the whole
 SHARE_FLOOR = 0.5  # buybacks stop when this part of today's shares is left
+CREDIT_CASH = "ytd:credit_cash_m"  # the cash of a credit book in the reported part of year 1
 GRID_WACC = (-0.01, -0.005, 0.0, 0.005, 0.01)
 GRID_TURNS = (-4, -2, 0, 2, 4)
 # The forecast lines of year 1 that a company's guidance can be tested against.
@@ -416,6 +417,14 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     for key in ("open:overlay_acv_m", *(f"open:{k}" for k in kind.overlay_opening)):
         if not f["overlay"] and f.get(key):
             raise ValueError(f"{key} is set but the overlay is off: count it in the core")
+    if f["overlay"] and "credit_book_m" in kind.overlay_opening:
+        if CREDIT_CASH not in f and any(f[k] for k in f if k.startswith("ytd:")):
+            raise ValueError(
+                f"driver inputs missing: {CREDIT_CASH} (the owners' cash that the credit book has "
+                "taken in the reported part of the year, below zero when it took cash)"
+            )
+    elif f.get(CREDIT_CASH):
+        raise ValueError(f"{CREDIT_CASH} is set but the run has no credit book")
     slots = [slot in parts for slot in SLOTS]
     if slots != sorted(slots, reverse=True):
         raise ValueError(f"the segments are {', '.join(SLOTS)}, in that order")
@@ -576,9 +585,11 @@ def _interest_expense(f: Numbers, year: int, floating: Any) -> Any:
 
 
 def _reported(f: Numbers) -> tuple[Any, Any]:
-    """The owner free cash flow already reported in year 1, before and after interest."""
+    """The owner free cash flow already reported in year 1, before and after interest. The cash a
+    credit book took is not in operating cash flow, so it is an input of its own, with the sign of
+    the ``credit_cash`` line."""
     levered = f.get("ytd:operating_cash_flow_m", 0.0) - f.get("ytd:capex_m", 0.0)
-    levered = levered - f.get("ytd:sbc_m", 0.0)
+    levered = levered - f.get("ytd:sbc_m", 0.0) + f.get(CREDIT_CASH, 0.0)
     interest = f.get("ytd:interest_income_m", 0.0) - f.get("ytd:interest_expense_m", 0.0)
     levered = line("reported_levered_fcf", None, levered)
     unlevered = levered - interest * (1 - yearly(f, "tax_rate", 1))
