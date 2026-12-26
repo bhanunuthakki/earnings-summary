@@ -197,7 +197,7 @@ def changed(
     held = {(t, a1(r, c)): v for (t, r, c), v in read.figures.items()}
     for (tab, cell), value in (typed or {}).items():
         read.book[tab][cell] = value
-        if is_formula(value):
+        if read.book[tab][cell].data_type == "f":
             held[tab, cell] = 0.0
     held |= dict(figures or {})
     if work is not None:
@@ -223,7 +223,7 @@ def differences(path: Path) -> list[str]:
     for ws in typed.worksheets:
         for row in ws.iter_rows():
             for c in row:
-                if not (isinstance(c.value, str) and c.value.startswith("=")):
+                if c.data_type != "f":
                     continue
                 want: Any = held[ws.title][c.coordinate].value
                 got = sheet.cell(solution, ws.title, c.coordinate)

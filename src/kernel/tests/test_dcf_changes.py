@@ -15,7 +15,7 @@ import pytest
 
 from kernel import dcf, dcf_assume, dcf_changes, dcf_check, dcf_sheets, dcf_workbook, reader
 from kernel.dcf_book import a1
-from kernel.dcf_reading import Reading
+from kernel.dcf_reading import Reading, is_formula
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
@@ -377,7 +377,7 @@ def test_the_sheet_recalculated_by_another_program_imports(sent: Sent, tmp_path:
     figures = {
         (t, a1(r, c)): sheet.cell(solution, t, a1(r, c))
         for (t, r, c), v in read.typed.items()
-        if isinstance(v, str) and v.startswith("=") and (t, a1(r, c)) not in typed
+        if is_formula(v) and (t, a1(r, c)) not in typed
     }
     figures = {k: v.item() if hasattr(v, "item") else v for k, v in figures.items()}
     got = _pull(sent, kit.changed(drive.data, typed, figures=figures), reason="A slower fade")

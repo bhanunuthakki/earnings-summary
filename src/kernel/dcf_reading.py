@@ -21,7 +21,7 @@ from openpyxl import load_workbook
 from openpyxl.utils import column_index_from_string
 
 from kernel import dcf
-from kernel.dcf_book import FIRST_ROW, MISSING, SECTION, SUBSECTION, a1
+from kernel.dcf_book import FIRST_ROW, MISSING, SECTION, SUBSECTION, Formula, a1
 from kernel.store import KernelStore
 
 Cell = tuple[str, int, int]  # tab, row, column
@@ -79,8 +79,9 @@ def fill(cell: Any) -> str | None:
     return colour(cell.fill.fgColor) if cell.fill.fill_type == "solid" else None
 
 
-def is_formula(value: Any) -> bool:
-    return isinstance(value, str) and value.startswith("=")
+def is_formula(value: Any) -> TypeGuard[Formula]:
+    """Whether a cell of ``Reading.typed`` is a formula: its file says so, not its first letter."""
+    return isinstance(value, Formula)
 
 
 def is_number(value: Any) -> TypeGuard[float]:
@@ -100,7 +101,7 @@ class Reading:
     @staticmethod
     def _values(book: Any) -> dict[Cell, Any]:
         return {
-            (ws.title, c.row, c.column): c.value
+            (ws.title, c.row, c.column): Formula(c.value) if c.data_type == "f" else c.value
             for ws in book.worksheets
             for row in ws.iter_rows()
             for c in row

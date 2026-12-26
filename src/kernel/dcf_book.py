@@ -48,6 +48,12 @@ FORMATS = {
 }
 
 
+class Formula(str):
+    """The text of a formula cell. Any other text is words, also when it starts with ``=``."""
+
+    __slots__ = ()
+
+
 @dataclass(frozen=True)
 class Look:
     """How a cell differs from its row: ``owner`` marks an input the owner may change."""
@@ -236,9 +242,9 @@ def color_of(text: Any) -> str:
     """The font colour a cell's content calls for."""
     if text is None or text == MISSING:
         return GREY
-    if isinstance(text, str):
-        return (GREEN if "!" in text else BLACK) if text.startswith("=") else BLACK
-    return BLUE
+    if isinstance(text, Formula):
+        return GREEN if "!" in text else BLACK
+    return BLACK if isinstance(text, str) else BLUE
 
 
 def _painted(book: Book) -> Any:
@@ -279,7 +285,7 @@ def _frame(ws: Any, book: Book, tab: Tab) -> None:
             text, _ = _write(ws, book, (tab_name, row, col))
             style = {"italic": True, "size": 9} if row == 2 else {"bold": True}
             _paint(ws.cell(row, col), GREY if row == 2 else color_of(text), None, **style)
-    ws.cell(1, 1, tab.title)
+    _enter(ws.cell(1, 1), tab.title)
     _paint(ws.cell(1, 1), BLACK, None, size=14, bold=True)
     for col, head in enumerate(tab.heads, 1):
         cell = ws.cell(HEAD_ROW, col, head or None)
@@ -294,21 +300,26 @@ def _frame(ws: Any, book: Book, tab: Tab) -> None:
         )
 
 
+def _enter(cell: Any, content: Any) -> None:
+    """Give a cell its content. openpyxl takes all text that starts with ``=`` for a formula."""
+    cell.value = content
+    if isinstance(content, str):
+        cell.data_type = "f" if isinstance(content, Formula) else "s"
+
+
 def _write(ws: Any, book: Book, key: Key) -> tuple[Any, Look]:
     """Put a planned cell in the sheet; the content as typed and its look."""
     tab, row, col = key
     got = book.value(key)
-    text = f"={local(got.f, tab)}" if isinstance(got, X) else shown(got)
-    cell = ws.cell(row, col)
-    cell.value = text
-    if isinstance(text, str) and not text.startswith("="):
-        cell.data_type = "s"
+    text = Formula(f"={local(got.f, tab)}") if isinstance(got, X) else shown(got)
+    _enter(ws.cell(row, col), text)
     return text, book.looks.get(key, Look())
 
 
 def _row(ws: Any, book: Book, tab: Tab, row: Row) -> None:
     last, number = len(tab.heads), row.number
-    label = ws.cell(number, 1, row.label or None)
+    label = ws.cell(number, 1)
+    _enter(label, row.label or None)
     if row.kind in ("section", "sub"):
         fill, color = (SECTION, WHITE) if row.kind == "section" else (SUBSECTION, BLACK)
         for col in range(1, last + 1):
@@ -332,7 +343,7 @@ def _row(ws: Any, book: Book, tab: Tab, row: Row) -> None:
             color = GREEN if color_of(text) == GREEN else BLACK
             _paint(cell, color, SUBSECTION, bold=True, align="center")
             continue
-        words = isinstance(text, str) and not text.startswith("=") and text != MISSING
+        words = isinstance(text, str) and not isinstance(text, Formula) and text != MISSING
         color = look.color or (BLUE if look.owner else color_of(text))
         _paint(
             cell,
@@ -348,8 +359,14 @@ def _row(ws: Any, book: Book, tab: Tab, row: Row) -> None:
         if row.note is not None:
             book.cells.setdefault((tab.name, number, last), row.note)
             text, _ = _write(ws, book, (tab.name, number, last))
-            live = isinstance(text, str) and text.startswith("=")
-            _paint(note, color_of(text) if live else GREY, None, italic=True, size=9, indent=1)
+            _paint(
+                note,
+                color_of(text) if isinstance(text, Formula) else GREY,
+                None,
+                italic=True,
+                size=9,
+                indent=1,
+            )
         else:
             _paint(note, GREY, None, italic=True, size=9, indent=1)
 

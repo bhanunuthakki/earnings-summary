@@ -104,6 +104,34 @@ def test_each_input_has_one_cell_with_its_value(made: dict[str, Made], name: str
         assert read.figures["Valuation", at.row, at.column] == pytest.approx(want)
 
 
+def test_words_that_start_with_an_equals_sign_stay_words(tmp_path: Path) -> None:
+    """The owner's reason is text in the file and when it is read back, not a formula."""
+    why = "= my view"
+    store = kit.store_for(tmp_path, "NOW")
+    kit.saved(store, "NOW", ENGINE, DOLLARS)
+    row = dcf.edit(store, "NOW", {"base:exit_multiple": "24"}, on=DAY, reason=why)
+    assert isinstance(row, sqlite3.Row)
+    built = dcf_workbook.build(row, store, DAY)
+    read = Reading(built.content)
+    shown = [k for k, v in read.typed.items() if isinstance(v, str) and why in v]
+    assert shown and not [k for k in shown if is_formula(read.typed[k])]
+    assert why in {read.typed[k] for k in shown}  # as the whole text of a cell too
+    for tab, r, c in shown:
+        cell = cast(Any, read.book[tab]).cell(r, c)
+        assert cell.data_type == "s" and read.figures[tab, r, c] == cell.value
+    assert is_formula(read.typed["Valuation", *_at(read)])
+    (file := tmp_path / "now.xlsx").write_bytes(built.content)
+    assert not dcf_check.check(store, row, file).blocks
+
+
+def _at(read: Reading) -> tuple[int, int]:
+    """The row and column of the base value per share."""
+    (line,) = read.find(
+        "Valuation", "4. Value per share", "From cash flow to value", dcf_workbook.RESULT_LABEL
+    )
+    return line.number, CASE_COL["base"] + 2
+
+
 def test_a_run_without_evidence_says_so(made: dict[str, Made]) -> None:
     _, row, _, _ = made["evidence"]
     read = Reading(dcf_workbook.build(row, None, DAY).content)
