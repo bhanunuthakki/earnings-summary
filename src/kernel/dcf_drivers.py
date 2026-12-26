@@ -2,14 +2,15 @@
 
 An archetype (``dcf_archetypes``) forecasts the lines that make a business what it is: contract
 value and customer loss, segments on one capital base, gross volume and take rate, wafers and
-price, or channels and inventory. The shared code does the rest the same way for each: a GAAP income statement that charges stock compensation once, tax, reinvestment, owner
-free cash flow, WACC, the terminal policy (``dcf_terminal``), the equity bridge, buybacks and
-three parallel cases. Money is in millions, rates are decimals and forecast year 1 is the fiscal
-year in progress, of which only the part not yet reported is valued.
+price, or channels and inventory. The shared code does the rest the same way for each: a GAAP
+income statement that charges stock compensation once, tax, reinvestment, owner free cash flow,
+WACC, the terminal policy (``dcf_terminal``), the equity bridge, buybacks and three parallel
+cases. Money is in millions, rates are decimals and forecast year 1 is the fiscal year in
+progress, of which only the part not yet reported is valued.
 
-``dcf_specs/<TICKER>.json`` names an issuer's archetype, segments, levers and checks, never a figure or a
-view: the repository is public, so values, debates and class reasons stay in the stored run.
-A new company is a new spec; code here never names one.
+``dcf_specs/<TICKER>.json`` names an issuer's archetype, segments, levers and checks, never a
+figure or a view: the repository is public, so values, debates and class reasons stay in the
+stored run. A new company is a new spec; code here never names one.
 
 Input keys (one flat set, as every engine): ``<case>:<lever>:<anchor>`` for the levers (a
 straight line joins the anchor years), ``<path>:<year>`` or one ``<path>`` for the lines every

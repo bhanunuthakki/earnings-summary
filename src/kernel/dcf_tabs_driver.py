@@ -380,9 +380,8 @@ def _statements(d: Draft) -> None:
             growth("Gross volume, growth", "gross_volume", None)
         shown("payment_volume", opening=("open:payment_volume_m",))
         shown("credit_book", opening=("open:credit_book_m",))
-        for key in ("payment_volume", "payment_take_rate", "credit_book", "credit_yield"):
-            if key in called:
-                lever(key)
+        for key in (v.key for v, _, _ in _levers(d) if v.part == OVERLAY):
+            lever(key)
         if "inventory_days" in called:
             lever("inventory_days")
         d.section("Model", "2. Revenue build")
@@ -513,7 +512,7 @@ def _shared_inputs(d: Draft) -> None:
         held = {y: d.inputs.get(f"{key}:{y}") for y in YEAR_RANGE}
         whole = d.inputs.get(key)
         if whole is None and default is None and not any(v is not None for v in held.values()):
-            left_out.append(label[:1].lower() + label[1:])
+            left_out.append((label[:1].lower() + label[1:]).split(",")[0])
             continue
         stated = None if whole is not None or default is None else "The model's default"
         number = d.line("Model", label, note=d.reasons.get(key) or stated)
@@ -531,8 +530,9 @@ def _shared_inputs(d: Draft) -> None:
                 d.input("Model", number, col, key, fmt=fmt, owner=True, **how)
             else:
                 d.input("Model", number, col, yearly, fmt=fmt, owner=True, year=y)
-    if left_out:
-        d.line("Model", "Not used by this run", note="; ".join(left_out))
+    for at in range(0, len(left_out), 5):  # a note is one line, so a long list takes a few rows
+        words = "Also not used" if at else "Not used by this run"
+        d.line("Model", words, note="; ".join(left_out[at : at + 5]))
 
 
 def _pinned(d: Draft, number: int, col: int) -> X:
@@ -1050,9 +1050,14 @@ def _opening_test(d: Draft) -> None:
     keys = [f"open:{slot}_revenue_m" for slot in SLOTS]
     keys += ["open:other_revenue_m", "open:overlay_revenue_m"]
 
+    label = "Largest gap the opening revenue test allows"
+    room, note = dcf_drivers.OPENING_GAP, "A run with a wider gap is refused"
+    look: dict[str, Any] = {"name": "opening_gap", "fill": FORECAST}
+    d.line("Valuation", label, {2: room}, fmt="p", note=note, **look)
+
     def whole() -> Any:
         gap = _opened(d, tuple(keys)) / d.refs["open:revenue_m"] - 1
-        return iff(abs(gap) < dcf_drivers.OPENING_GAP, "OK", "REVIEW")
+        return iff(abs(gap) < d.ref("opening_gap"), "OK", "REVIEW")
 
     note = "The last reported year's segments and other revenue equal its revenue"
     words = "Opening revenue adds up"

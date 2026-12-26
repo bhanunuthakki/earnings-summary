@@ -210,12 +210,19 @@ def _segments_of(r: Mapping[str, Any]) -> Any:
     return sum(r[slot] for slot in SLOTS if slot in r)
 
 
+def _other(f: Numbers, year: int, own: Any) -> Any:
+    """The revenue of no segment, as a share of theirs; a run without an opening one has none."""
+    if "open:other_revenue_m" not in f:
+        return 0.0
+    return line("other_revenue", year, own * yearly(f, "other_revenue_pct", year))
+
+
 def _capacity_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     """Segments that share one cost base: their revenue adds up and one gross margin holds."""
     rows = _segment_rows(f, lever, "revenue")
     for k, r in enumerate(rows):
         y, own = k + 1, _segments_of(r)
-        other = line("other_revenue", y, own * yearly(f, "other_revenue_pct", y))
+        other = _other(f, y, own)
         r["revenue"] = line("revenue", y, own + other)
         r["gross_profit"] = line("gross_profit", y, r["revenue"] * lever["gross_margin"][k])
     return rows
@@ -228,7 +235,7 @@ def _wafer_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
         y, own = k + 1, _segments_of(r)
         shipped = line("wafers", y, r["units"])
         line("blended_price", y, own / shipped)
-        other = line("other_revenue", y, own * yearly(f, "other_revenue_pct", y))
+        other = _other(f, y, own)
         r["revenue"] = line("revenue", y, own + other)
         r["gross_profit"] = line("gross_profit", y, r["revenue"] * lever["gross_margin"][k])
     return rows
@@ -249,7 +256,7 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     for k, r in enumerate(rows):
         y, own = k + 1, _segments_of(r)
         line("gross_volume", y, r["volume"])
-        other = line("other_revenue", y, own * yearly(f, "other_revenue_pct", y))
+        other = _other(f, y, own)
         core = own + other
         revenue, gross = core, core * lever["gross_margin"][k]
         if sleeve:
