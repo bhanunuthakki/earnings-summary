@@ -53,7 +53,7 @@
       "runner": "antigravity_automation",
       "sidecar_id": "counterread-monthly-eval",
       "cron": "CRON_TZ=America/Los_Angeles 0 20 1 * *",
-      "entrypoint": "python -m kernel eval capture --db {db} --cases {cases}/{month}; python -m kernel eval run --db {db} --cases {cases}/{month} --candidate gemini-4-neon; python -m kernel eval status --db {db}; python -m kernel eval style --db {db} --grade",
+      "entrypoint": "python -m kernel eval capture --db {db} --cases {cases}/{month} --per-purpose 4; python -m kernel eval run --db {db} --cases {cases}/{month} --candidate gemini-4-neon; python -m kernel eval status --db {db}; python -m kernel eval style --db {db} --grade",
       "start_time": "20:00:00",
       "interval": null,
       "execution_time_limit": "PT3H30M",
