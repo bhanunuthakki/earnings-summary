@@ -657,11 +657,27 @@
   "RNECY",
   "ROHCY"
  ],
- "ONON": [
-  "CROX",
-  "DECK",
-  "SHOO"
- ],
+ "ONON": {
+  "basis": "global sportswear and footwear brands with growth",
+  "median": [
+   "DECK",
+   "NKE",
+   "LULU",
+   "BIRK",
+   "AS"
+  ],
+  "shown": [
+   {
+    "ticker": "CROX",
+    "reason": "little growth and low multiple; tested beside median"
+   },
+   {
+    "ticker": "SHOO",
+    "reason": "fashion footwear, little growth; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "ORCL": {
   "basis": "database, enterprise software and cloud infrastructure",
   "median": [
