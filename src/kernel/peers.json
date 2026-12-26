@@ -850,13 +850,27 @@
   "GEN",
   "NET"
  ],
- "TSM": [
-  "GFS",
-  "SSNLF",
-  "TSEM",
-  "UMC",
-  "AMD"
- ],
+ "TSM": {
+  "basis": "foundries and leading-edge chip manufacturing",
+  "median": [
+   "ASML",
+   "GFS",
+   "SSNLF",
+   "TSEM",
+   "UMC"
+  ],
+  "shown": [
+   {
+    "ticker": "AMD",
+    "reason": "a customer without its own plants; tested beside median"
+   },
+   {
+    "ticker": "INTC",
+    "reason": "losses in its foundry distort multiple; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "TWST": [
   "ILMN",
   "TXG",
