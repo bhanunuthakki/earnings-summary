@@ -26,6 +26,7 @@ from kernel import (
     dcf_readiness,
     dcf_tabs_driver,
     dcf_tabs_other,
+    valuation,
 )
 from kernel.dcf_book import (
     BLACK,
@@ -47,8 +48,9 @@ from kernel.dcf_book import (
     a1,
     formula,
 )
-from kernel.dcf_cells import X, iff, now, recording
+from kernel.dcf_cells import X, both, iff, now, recording, same
 from kernel.dcf_draft import (
+    CASE_COL,
     CASES,
     HISTORY_NOTES,
     VALUATION_NOTES,
@@ -203,7 +205,7 @@ def _tabs(
             "Historicals",
             f"{name}: reported history",
             ("Millions, reporting currency", *model, *quarters, "Year to date", "Last 12m", notes),
-            (63.0, *[12.5] * (HISTORY_NOTES - 2), 160.0),
+            (63.0, *[12.5] * (HISTORY_NOTES - 2), 210.0),
         ),
     )
 
@@ -246,7 +248,7 @@ def _selector(d: Draft) -> None:
 
 
 def _shown_test(d: Draft) -> None:
-    """Every input of the run is a cell, or the workbook says how many are not."""
+    """Every input of the run is a cell, or the workbook names each one that is not."""
     held = {k for k, v in d.inputs.items() if v is not None}
     unseen = sorted(held - {str(e["key"]) for e in d.entries})
     number = d.line(
@@ -256,13 +258,98 @@ def _shown_test(d: Draft) -> None:
         name="unseen",
     )
     d.book.set(_V, number, 2, len(unseen))
+    for key in unseen:
+        words = f"{key}: {dcf_changes.words(d.ticker, d.engine, key, d.inputs)}"
+        cells = {2: dcf_changes.figure(d.engine, key, d.inputs[key])}
+        d.line(_V, f"Not in a cell, {words}", cells, fmt="text", name=f"unseen:{key}")
 
 
-def _spoken(d: Draft, label: str, words: str) -> None:
+def _spoken(d: Draft, label: str, words: Any, name: str | None = None) -> None:
     """A row whose content is a sentence across the figures' columns."""
-    d.line(_V, label)
-    number = d.book.tabs[_V].rows[-1].number
+    number = d.line(_V, label, name=name)
     d.book.set(_V, number, 2, words, Look("text", align="left"))
+
+
+_NONE = "None."
+Sign = tuple[str, str, int, str]  # words, the row and column of a status, the state that is open
+
+
+def _signs(d: Draft, years: Mapping[int, str]) -> dict[str, list[Sign]]:
+    """Every status of the workbook that can be an open point, by the row that lists it."""
+    tests: list[Sign] = []
+    for name, words in (
+        ("implied_growth_check", "Implied growth"),
+        ("fade_check", "Fade range"),
+        ("new_capital_check", "New capital"),
+        ("test:sbc", "Stock compensation"),
+        ("test:bridge", "Cash flow bridge"),
+        ("test:parity", "Buyback parity"),
+    ):
+        tests += [(f"{words}, {c}", name, col, "REVIEW") for c, col in CASE_COL.items()]
+    for name, words in (
+        ("test:opening", "Opening revenue"),
+        ("test:order", "Order of the cases"),
+        ("test:centre", "Sensitivity table"),
+        ("test:class", "Company class"),
+    ):
+        tests.append((words, name, 2, "REVIEW"))
+    gaps = [
+        (f"{words}, {head}", f"gap_state:{measure}", year + 1, "REVIEW")
+        for measure, words in (("revenue", "Revenue"), ("eps", "EPS"))
+        for year, head in years.items()
+    ]
+    guided = [(words, f"guided:{key}", 6, "REVIEW") for key, (words, _) in GUIDED.items()]
+    labels = {row.number: row.label for row in d.book.tabs[_V].rows}
+    rows = {name: labels[number] for name, (tab, number, _) in d.at.items() if tab == _V}
+    fresh = [
+        (f"{label}: {state}", name, 5, state)
+        for name, label in rows.items()
+        if name.startswith("fresh:")
+        for state in ("STALE", "MISSING")
+    ]
+    limits = [
+        (label.replace('"', "'"), name, 6, "CROSSED")
+        for name, label in rows.items()
+        if name.startswith("limit:")
+    ]
+    found = {"tests": tests, "gaps": gaps, "guided": guided, "fresh": fresh, "limits": limits}
+    return {
+        kind: [s for s in signs if s[1] in d.at and (*d.at[s[1]][:2], s[2]) in d.book.cells]
+        for kind, signs in found.items()
+    }
+
+
+_LISTED = {
+    "tests": "Tests that say REVIEW",
+    "gaps": "Consensus gaps over the limit",
+    "guided": "Outside company guidance",
+    "fresh": "Evidence too old or missing",
+    "limits": "Thesis limits crossed",
+}
+
+
+def _open_list(d: Draft, years: Mapping[int, str], kind: str) -> Any:
+    """The open points of one kind in one sentence each, read from their status cells."""
+    signs = _signs(d, years)[kind]
+    if not signs:
+        return _NONE
+    cells = [d.ref(name, col) for _, name, col, _ in signs]
+    states = [state for *_, state in signs]
+    parts = [
+        iff(same(cell, state), f"{words}. ", "")
+        for cell, (words, *_, state) in zip(cells, signs, strict=True)
+    ]
+
+    def clear(*held: Any) -> bool:
+        return all(v != state for v, state in zip(held, states, strict=True))
+
+    tests = ",".join(f'{{{n}}}<>"{state}"' for n, state in enumerate(states))
+    return iff(formula(f"AND({tests})", clear, *cells), _NONE, joined(parts))
+
+
+def _open_summary(d: Draft) -> Any:
+    clear = both(*(same(d.ref(f"open:{kind}"), _NONE) for kind in _LISTED))
+    return iff(clear, "None is known.", "The rows below list what is open.")
 
 
 def _open_points(
@@ -273,7 +360,9 @@ def _open_points(
     for subject, words in found:
         _spoken(d, subject, words)
     if not found:
-        _spoken(d, "Open points", "None is known.")
+        _spoken(d, "Open points", partial(_open_summary, d))
+    for kind, label in _LISTED.items():
+        _spoken(d, label, partial(_open_list, d, years, kind), f"open:{kind}")
     for name, label in (
         ("implied_growth_check", "Implied growth test: bear, base, bull"),
         ("fade_check", "Fade range test: bear, base, bull"),
@@ -332,6 +421,8 @@ def _open_points(
         state = "CROSSED" if x.crossed else "OK" if x.tested else None
         d.book.set(_V, number, 6, state, Look("text"))
         words = "The limit is quarterly and the model yearly, so a crossing is a question"
+        if x.since > 1:
+            words = f"Tested from {years[x.since]}, the first year with a year before it. {words}"
         words = words if x.tested else "No line of the model has this measure"
         d.book.tabs[_V].rows[-1].note = words
     if not limits:
@@ -470,6 +561,8 @@ def _guidance(d: Draft, held: Mapping[str, dcf_readiness.Guided]) -> None:
 
 
 def _guided_line(d: Draft, key: str) -> Any:
+    if key == "subscription_revenue" and ("base", key, 1) not in d.slots:
+        return None  # the engine gives total revenue here, which is another line
     return cast(dict[str, Any], d.out.get("guidance") or {}).get(key)
 
 
@@ -494,6 +587,8 @@ def _peers(d: Draft) -> None:
         note = f"Fewer than {dcf_readiness.MIN_PEERS} usable multiples, so no median"
     median = {2: (lambda: middle(_down(d, first, last))) if enough else None}
     d.line(_V, "Median", median, fmt="x1", note=note, name="peer_median", total=True)
+    if basis := valuation.peer_set(d.ticker)["basis"]:
+        _spoken(d, "What the median holds", _sentence(basis))
     own = dcf_readiness.own_multiple(d.store, d.ticker, d.on)
     d.line(_V, "This company now", {2: own.now}, note=own.cite, name="own_multiple", **look)
     d.line(_V, "This company, median of its stored history", {2: own.usual}, note=own.span, **look)
@@ -505,8 +600,17 @@ def _peers(d: Draft) -> None:
         label = f"Shown beside: {p.ticker}"
         d.line(_V, label, {2: p.multiple}, note=words, name=f"beside:{p.ticker}", **look)
     shown = [p.ticker for p in beside if p.multiple is not None]
-    if not (enough and shown):
-        return
+    if enough and shown:
+        _widened(d, first, last, shown, own.now)
+    _own_trailing(d)
+
+
+def _sentence(words: str) -> str:
+    return f"{words[:1].upper()}{words[1:].rstrip('.')}."
+
+
+def _widened(d: Draft, first: str, last: str, shown: Sequence[str], own: float | None) -> None:
+    """The median with the names beside it, and whether they turn the comparison."""
 
     def widened() -> X:
         others = [d.ref(f"beside:{t}") for t in shown]
@@ -518,11 +622,33 @@ def _peers(d: Draft) -> None:
         return formula(f"MEDIAN({{0}},{spots})", median, _down(d, first, last), *others)
 
     d.line(_V, "Median with the names shown beside", {2: widened}, fmt="x1", name="peer_wide")
-    if own.now is not None:
+    if own is not None:
         names3 = ("own_multiple", "peer_median", "peer_wide")
         test = 'IF(({0}>{1})=({0}>{2}),"No","Yes")'
         cell = {2: lambda: formula(test, _turns, *(d.ref(n) for n in names3))}
         d.line(_V, "Would they change the conclusion?", cell, fmt="text")
+
+
+def _own_trailing(d: Draft) -> None:
+    """The company's trailing multiple: the longer history, kept apart from the forward one."""
+    d.sub(_V, "Own history, price over trailing GAAP earnings", {2: "Multiple"})
+    held = dcf_readiness.own_trailing(d.store, d.ticker, d.on)
+    if held is None:
+        d.line(_V, "Trailing multiple now", {2: None}, note="No trailing multiple is stored")
+        return
+    look: dict[str, Any] = {"fmt": "x1", "fill": FORECAST}
+    note = f"Another basis than the forward multiples above. {held.cite}"
+    d.line(_V, "Trailing multiple now", {2: held.now}, note=note, name="own_trailing", **look)
+    note = f"{held.span} {held.history}".strip()
+    for words, value in (
+        ("Lowest", held.low),
+        ("Median", held.usual),
+        ("Highest", held.high),
+    ):
+        why = note if value is not None else "It is stored with the next market update"
+        d.line(_V, f"{words} of its month-ends", {2: value}, note=why, **look)
+    words = "Share of month-ends at or below today's multiple"
+    d.line(_V, words, {2: held.share}, note=note, fmt="p0", fill=FORECAST)
 
 
 def _turns(own: float, median: float, wide: float) -> str:
@@ -627,8 +753,15 @@ def _how_to_use(d: Draft) -> None:
 
 
 def _first_judgment(d: Draft, first: dcf_readiness.Judgment) -> X:
+    """The largest judgment moves the value one way: a held path stalls, a level is one case's."""
     worth = text(abs(d.ref(f"rests:{first.key}")), "$#,##0.00")
-    return joined([f"{first.label}. It is worth ", worth, " a share, up or down"])
+    lower = first.effect < 0
+    side, way = ("Downside", "lowers") if lower else ("Upside", "raises")
+    how = f"{first.how[:1].lower()}{first.how[1:]}"
+    wider = "" if first.one_way else ", the wider of its two moves,"
+    return joined(
+        [f"{first.label}. {side} test: {how}{wider} {way} the value by ", worth, " a share"]
+    )
 
 
 COLORS: tuple[tuple[str, str, str, str | None], ...] = (

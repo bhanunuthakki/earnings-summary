@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import calendar
 import datetime as dt
+import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from functools import partial
+from itertools import pairwise
 from typing import Any
 
-from kernel import dcf_readiness, thesis
+from kernel import dcf_readiness, market, thesis
 from kernel.dcf_book import FORECAST, Look
 from kernel.dcf_cells import X
 from kernel.dcf_draft import Draft, added
@@ -25,6 +27,12 @@ YEARS, LAST_YEAR = 5, 6  # five fiscal years, the last in column F
 QUARTERS, THIS_YEAR = 7, 11  # the first quarter of the last year and of the year in progress
 YEAR_TO_DATE, LAST_TWELVE = 14, 15
 FIGURES = range(2, LAST_TWELVE + 1)
+# The reported years add back two costs only, so they are not the company's own non-GAAP figure.
+EX_COSTS, EX_COSTS_MARGIN = (f"Operating {x} (ex-SBC & amort.)" for x in ("income", "margin"))
+EX_COSTS_NOTE = (
+    "GAAP plus SBC and acquired amortization; excludes other one-off items, "
+    "so a one-off cost lowers a reported year"
+)
 
 
 @dataclass(frozen=True)
@@ -40,6 +48,7 @@ class Item:
     scale: float = 1e6
 
 
+SHARE_COUNT = "weighted_avg_shares_diluted"
 INCOME = (
     Item("revenue", "Revenue"),
     Item("cost_of_revenue", "Cost of revenue"),
@@ -52,7 +61,7 @@ INCOME = (
     Item("income_before_tax", "Income before tax"),
     Item("income_tax_expense", "Income tax"),
     Item("net_income", "Net income"),
-    Item("weighted_avg_shares_diluted", "Diluted shares, average (millions)", "average", "d1"),
+    Item(SHARE_COUNT, "Diluted shares, average (millions)", "average", "d1"),
     Item("eps_diluted", "GAAP earnings per share, diluted", "average", "d2", scale=1.0),
 )
 COSTS = (
@@ -85,7 +94,7 @@ NAMES = {
     "amortization_of_intangible_assets": "amortization",
     "capital_expenditure": "capex",
     "common_stock_repurchased": "buybacks",
-    "weighted_avg_shares_diluted": "diluted_shares",
+    SHARE_COUNT: "diluted_shares",
     "net_receivables": "receivables",
 }
 
@@ -121,21 +130,24 @@ def history(d: Draft, first: dt.date) -> None:
     items = (*INCOME, *COSTS, *FLOWS, *BALANCES)
     keys = [f"fin:{x.name}" for x in items]
     found = _facts(d, keys)
+    counts = _held(found.get(f"fin:{SHARE_COUNT}", []), periods, balance=False)
+    filed = _older_shares(d, {c: float(f.value) for c, f in counts.items()}, periods)
 
     def put(items: Sequence[Item]) -> None:
         for item in items:
-            _reported(d, item, found.get(f"fin:{item.name}", []), periods)
+            words = filed if item.name in (SHARE_COUNT, "eps_diluted") else ""
+            _reported(d, item, found.get(f"fin:{item.name}", []), periods, words)
 
     d.section(_H, "1. Income statement")
     put(INCOME)
     _ratio(d, "Revenue, growth over the year before", "revenue", None)
     _ratio(d, "Gross margin", "gross_profit", "revenue")
     _ratio(d, "GAAP operating margin", "operating_income", "revenue")
-    d.section(_H, "2. From GAAP to non-GAAP operating income")
+    d.section(_H, "2. Operating income before stock compensation and amortization")
     put(COSTS)
-    note = "GAAP operating income with stock compensation and amortization added back"
     parts = ("operating_income", "sbc", "amortization")
-    _sum(d, "Operating income before both", "adjusted_operating_income", parts, (1, 1, 1), note)
+    _sum(d, EX_COSTS, "adjusted_operating_income", parts, (1, 1, 1), EX_COSTS_NOTE)
+    _ratio(d, EX_COSTS_MARGIN, "adjusted_operating_income", "revenue")
     d.section(_H, "3. Cash flow")
     put(FLOWS)
     parts = ("net_cash_from_operating", "capex", "sbc")
@@ -186,10 +198,56 @@ def _absent(d: Draft) -> str:
     return "No figure is stored" if d.store is not None else "This copy was made without the store"
 
 
-def _reported(d: Draft, item: Item, facts: Sequence[Any], periods: Mapping[int, Span]) -> None:
+SHARE_JUMP = 1.8  # a larger change of the count between two periods is another share basis
+
+
+def _older_shares(d: Draft, counts: Mapping[int, float], periods: Mapping[int, Span]) -> str:
+    """Which columns state shares on an earlier basis than the newest one, and why. A filing
+    restates only the years it shows, so an older year keeps the count from before a split."""
+
+    def jump(old: int, new: int) -> float | None:
+        ratio = counts[new] / counts[old] if counts[old] > 0 else 1.0
+        return None if 1 / SHARE_JUMP <= ratio <= SHARE_JUMP else ratio
+
+    quarters = [c for c in range(QUARTERS, THIS_YEAR) if c in counts]
+    line = [c for c in (*range(2, LAST_YEAR + 1), *range(THIS_YEAR, YEAR_TO_DATE)) if c in counts]
+    found: list[tuple[list[int], float]] = []
+    for n, (old, new) in enumerate(pairwise(line), 1):
+        if (ratio := jump(old, new)) is not None:
+            found.append((line[:n] + (quarters if new >= THIS_YEAR else []), ratio))
+    if LAST_YEAR in counts:
+        apart = [(c, jump(c, LAST_YEAR)) for c in quarters]
+        if odd := [(c, ratio) for c, ratio in apart if ratio is not None]:
+            found.append(([c for c, _ in odd], odd[0][1]))
+    heads = d.book.tabs[_H].heads
+    return " ".join(
+        f"{_listed([heads[c - 1] for c in cols])} as filed, "
+        f"{_split_of(d, ratio, max(periods[c].end for c in cols))}."
+        for cols, ratio in found
+    )
+
+
+def _listed(heads: Sequence[str]) -> str:
+    return f"{heads[0]} is" if len(heads) == 1 else f"{', '.join(heads[:-1])} and {heads[-1]} are"
+
+
+def _split_of(d: Draft, ratio: float, after: dt.date) -> str:
+    """The stored split that explains a change of the count, or what else can."""
+    held = market.splits(d.store, kernel_ticker(d.ticker)) if d.store is not None else []
+    for day, split in reversed(held):
+        if day > after.isoformat() and 0.75 <= ratio / split <= 1.33:
+            words = f"{split:g}-for-1" if split > 1 else f"1-for-{1 / split:g}"
+            return f"before the {words} split of {day}"
+    return "on another share basis: a split or a large share issue came after"
+
+
+def _reported(
+    d: Draft, item: Item, facts: Sequence[Any], periods: Mapping[int, Span], words: str = ""
+) -> None:
     held = _held(facts, periods, balance=item.kind == "balance")
     name = f"hist:{NAMES.get(item.name, item.name)}"
-    number = d.line(_H, item.label, name=name, note=_cites(held) or _absent(d))
+    note = f"{words} {_cites(held)}".strip() if held else _absent(d)
+    number = d.line(_H, item.label, name=name, note=note)
     look = Look(item.fmt)
     cells: dict[int, Any] = dict.fromkeys(FIGURES)
     cells |= {c: item.sign * float(f.value) / item.scale for c, f in held.items()}
@@ -261,7 +319,25 @@ def _year_before(d: Draft, name: str, col: int) -> X | None:
     return d.ref(name, col - THIS_YEAR + QUARTERS) if THIS_YEAR <= col < YEAR_TO_DATE else None
 
 
-_MEASURES = {"percent": ("ratio", "p"), "ratio": ("ratio", "p"), "pct": ("ratio", "p")}
+_MILLIONS = {"usd_m": 1.0, "millions": 1.0, "thousands": 1e-3, "usd_b": 1e3, "billions": 1e3}
+
+
+UNIT_PRICE = 1e4  # money under this is a price or a figure per customer, not a total
+
+
+def in_units(value: float, unit: str | None) -> tuple[float, str, str]:
+    """A stored measure in the units of the tab, its format and, for a figure that is not in
+    millions, what the note says. A share is told apart before a three-letter currency."""
+    name = "percent" if unit == "pct" else str(unit or "").lower()
+    if (share := thesis.convert(value, name, "ratio")) is not None:
+        return share, "p", ""
+    if name in _MILLIONS:
+        return value * _MILLIONS[name], "n", ""
+    if re.fullmatch(r"[a-z]{3}", name):
+        if 0 < abs(value) < UNIT_PRICE:
+            return value, "d2", "In single units of the currency, not in millions"
+        return value / 1e6, "n", ""
+    return value, "n", "A count, not in millions" if name == "count" else "As stored, not scaled"
 
 
 def _measures(d: Draft, periods: Mapping[int, Span]) -> None:
@@ -271,11 +347,12 @@ def _measures(d: Draft, periods: Mapping[int, Span]) -> None:
     found = _facts(d, [metric for _, metric in checks])
     for label, metric in checks:
         held = _held(found.get(metric, []), periods, balance=False)
-        cells: dict[int, Any] = dict.fromkeys(FIGURES)
-        fmt = "p"
-        for col, fact in held.items():
-            unit, fmt = _MEASURES.get(str(fact.unit), (None, "n"))
-            cells[col] = thesis.convert(fact.value, fact.unit, unit) if unit else fact.value
-        d.line(_H, label, cells, fmt=fmt, note=_cites(held) or _absent(d), fill=FORECAST)
+        read = {col: in_units(float(fact.value), fact.unit) for col, fact in held.items()}
+        said = ". ".join(dict.fromkeys(words for _, _, words in read.values() if words))
+        note = f"{said}. {_cites(held)}" if said else _cites(held) or _absent(d)
+        number = d.line(_H, label, note=note)
+        for col in FIGURES:
+            value, fmt, _ = read.get(col, (None, "p", ""))
+            d.book.set(_H, number, col, value, Look(fmt, fill=FORECAST))
     if not checks:
         d.line(_H, "Measures", {2: None}, note="No cross-check measure is named for this company")

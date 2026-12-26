@@ -198,6 +198,7 @@ class Judgment:
     label: str
     effect: float
     how: str
+    one_way: bool = False  # one move only, not the wider of a bear and a bull move
 
 
 def _base_as(i: Mapping[str, Any], case: str) -> dict[str, Any]:
@@ -224,7 +225,7 @@ def _driver_judgments(engine: str, i: Mapping[str, Any]) -> list[Judgment]:
                 if k.startswith(f"base:{v.key}:y")
             }
             effect = dcf_drivers.value(engine, {**i, **held}) - start
-            out.append(Judgment(name, label, effect, "Base path held at its year 1 level"))
+            out.append(Judgment(name, label, effect, "Base path held at its year 1 level", True))
             continue
         moves = [
             dcf_drivers.value(
@@ -330,6 +331,10 @@ _LINES: dict[frozenset[str], str] = {
         frozenset(words.split()): line
         for line, forms in {
             "revenue_growth": ("revenue growth", "sales growth", "net sales growth"),
+            "subscription_revenue_growth": (
+                "subscription revenue growth",
+                "subscription revenues growth",
+            ),
             "gross_margin": ("gross margin", "gross profit margin"),
             "operating_margin": ("operating margin", "operating income margin"),
             "non_gaap_operating_margin": ("non operating margin", "adjusted operating margin"),
@@ -342,6 +347,7 @@ _LINES: dict[frozenset[str], str] = {
 }
 LINE_NAMES = {
     "revenue_growth": "revenue growth",
+    "subscription_revenue_growth": "subscription revenue growth",
     "gross_margin": "gross margin before stock compensation",
     "operating_margin": "GAAP operating margin",
     "non_gaap_operating_margin": "non-GAAP operating margin",
@@ -361,12 +367,13 @@ def line_of(kpi: str) -> str | None:
 
 
 def forecast(engine: str, i: Mapping[str, Any], case: str) -> list[dict[str, float]]:
-    """The forecast ratios of one case a thesis limit can be read against, first year first."""
+    """The forecast ratios of one case a thesis limit can be read against, first year first. No
+    input states last year's subscription revenue, so its growth starts in the second year."""
     if engine == "fcff":
         return _fcff_forecast(i, case)
     if engine not in dcf_drivers.ENGINES:
         return []
-    before = float(i["open:revenue_m"])
+    before, subscribed = float(i["open:revenue_m"]), None
     out: list[dict[str, float]] = []
     for r in dcf_drivers.ENGINES[engine](_base_as(i, case))["rows"]:
         revenue = float(r["revenue"])
@@ -381,7 +388,10 @@ def forecast(engine: str, i: Mapping[str, Any], case: str) -> list[dict[str, flo
                 "sbc_share": r["sbc"] / revenue,
             }
         )
-        before = revenue
+        now = r.get("subscription_revenue")
+        if now is not None and subscribed:
+            out[-1]["subscription_revenue_growth"] = now / subscribed - 1
+        before, subscribed = revenue, now
     return out
 
 
@@ -416,6 +426,7 @@ class Limit:
     text: str
     crossed: dict[str, tuple[int, float]]  # case: forecast year, value there
     tested: bool
+    since: int = 1  # the first forecast year the model has the measure for
 
 
 def thesis_limits(ticker: str, engine: str, i: Mapping[str, Any]) -> list[Limit]:
@@ -431,17 +442,22 @@ def thesis_limits(ticker: str, engine: str, i: Mapping[str, Any]) -> list[Limit]
         text = f"{rule.kpi_name} {SIGNS.get(rule.comparator, rule.comparator)} {rule.threshold:g}"
         text += "%" if rule.unit == "percent" else f" {rule.unit}"
         crossed: dict[str, tuple[int, float]] = {}
-        if line is None or past is None or any(not p or line not in p[0] for p in paths.values()):
+        held = {
+            case: {year: r[line] for year, r in enumerate(years, 1) if line in r}
+            for case, years in paths.items()
+        }
+        if past is None or not all(held.values()):
             if rule.kpi_name:
                 out.append(Limit(rule.rule_id, rule.kpi_name, text, crossed, tested=False))
             continue
-        for case, years in paths.items():
-            for year, r in enumerate(years, 1):
-                shown = thesis.convert(r[line], "ratio", rule.unit)
+        for case, years in held.items():
+            for year, value in years.items():
+                shown = thesis.convert(value, "ratio", rule.unit)
                 if shown is not None and past(shown, rule.threshold):
-                    crossed[case] = year, r[line]
+                    crossed[case] = year, value
                     break
-        out.append(Limit(rule.rule_id, LINE_NAMES[line], text, crossed, tested=True))
+        since = min(held["base"])
+        out.append(Limit(rule.rule_id, LINE_NAMES[str(line)], text, crossed, True, since))
     return out
 
 
@@ -504,6 +520,51 @@ _GUIDED = {
 }
 
 
+_SUBSCRIPTION = re.compile(r"\bsubscriptions? revenues?\b")
+_SALES = re.compile(r"\b(?:subscriptions? )?(?:revenues?|sales)\b")
+_SEGMENT = re.compile(r"seg(?:ment)?:revenues?\[[^=\]]+=subscriptions?(?: and circulation)?\]")
+_NON_GAAP = re.compile(r"\bnon-?\s?gaap\b|\badjusted\b")
+
+
+def _basis(quote: str) -> str | None:
+    """Whether a quote states a GAAP figure or an adjusted one; None when it says neither or both."""
+    adjusted = bool(_NON_GAAP.search(quote))
+    gaap = "gaap" in _NON_GAAP.sub(" ", quote)
+    return None if adjusted == gaap else "gaap" if gaap else "non_gaap"
+
+
+def _guided_line(claim: commitments.Claim) -> tuple[str, bool] | None:
+    """The model line a guidance claim is about, and whether its key alone says so. A key can be
+    wider than the words: a figure for subscription revenue is stored under revenue, and an
+    adjusted one under the GAAP measure, so the quote decides between two lines of one family."""
+    key, quote = claim.metric_key.lower(), " ".join(claim.quote.lower().split())
+    if _SEGMENT.fullmatch(key):
+        return "subscription_revenue", True
+    name = key.rpartition(":")[2]
+    if name in ("eps", "eps_diluted"):
+        return ("non_gaap_eps", False) if _basis(quote) == "non_gaap" else None
+    line = next((k for k, names in _GUIDED.items() if name in names), None)
+    if line == "gaap_operating_margin" and _basis(quote) == "non_gaap":
+        return "non_gaap_operating_margin", False
+    if line == "revenue" and _is_subscription(quote, claim.low):
+        return "subscription_revenue", False
+    return None if line is None else (line, True)
+
+
+def _is_subscription(quote: str, value: float) -> bool:
+    """Whether the figure in a revenue quote is subscription revenue: the only revenue it names,
+    or the one named last before the figure."""
+    named = [(m.start(), bool(_SUBSCRIPTION.fullmatch(m[0]))) for m in _SALES.finditer(quote)]
+    if len({kind for _, kind in named}) < 2:
+        return bool(named) and named[0][1]
+    for m in re.finditer(r"\d[\d,]*(?:\.\d+)?", quote):
+        figure = float(m[0].replace(",", ""))
+        if any(abs(figure * scale - value) <= 5e-4 * abs(value) for scale in (1, 1e3, 1e6, 1e9)):
+            before = [kind for at, kind in named if at < m.start()]
+            return before[-1] if before else named[0][1]
+    return False
+
+
 @dataclass(frozen=True)
 class Guided:
     """A year's company guidance for one model line, in the model's units."""
@@ -519,18 +580,26 @@ class Guided:
 
 
 def guidance(store: KernelStore | None, ticker: str, end: dt.date) -> dict[str, Guided]:
-    """The newest full-year guidance stored for the fiscal year that ends on ``end``."""
+    """The newest full-year guidance stored for the fiscal year that ends on ``end``. Several
+    lines can share one stored metric, so every statement is read, not the last one of each.
+    An operating margin with no basis named is the adjusted one where the same quarter also
+    states a lower GAAP margin for the year; otherwise it is read as reported."""
     if store is None or store.issuer_id(ticker) is None:
         return {}
-    out: dict[str, tuple[str, Guided]] = {}
-    for claim in commitments.claims(store, ticker):
-        target = dt.date.fromisoformat(claim.target[:10])
-        if claim.span != "year" or abs((target - end).days) > SAME_END_DAYS:
-            continue
-        name = claim.metric_key.rpartition(":")[2]
-        line = next((k for k, names in _GUIDED.items() if name in names), None)
-        if line is None:
-            continue
+    out: dict[str, tuple[tuple[Any, ...], Guided]] = {}
+    found = [
+        (claim, *line)
+        for claim in commitments.claims(store, ticker, every=True)
+        if claim.span == "year"
+        and abs((dt.date.fromisoformat(claim.target[:10]) - end).days) <= SAME_END_DAYS
+        and (line := _guided_line(claim)) is not None
+    ]
+    margins = [c for c, line, _ in found if line == "gaap_operating_margin"]
+    stated = [(c.made, c.low) for c in margins if _basis(c.quote.lower()) == "gaap"]
+    for claim, line, exact in found:
+        bare = claim in margins and _basis(claim.quote.lower()) is None
+        if bare and any(made == claim.made and claim.low > low for made, low in stated):
+            line, exact = "non_gaap_operating_margin", False
         if line.endswith("_margin"):
             scale = thesis.convert(1.0, claim.unit, "ratio")
         elif re.fullmatch(r"[A-Z]{3}", claim.unit or "") and claim.unit != currency(ticker):
@@ -541,8 +610,9 @@ def guidance(store: KernelStore | None, ticker: str, end: dt.date) -> dict[str, 
             continue
         low = claim.low * scale
         high = low if claim.high is None else claim.high * scale
-        if line not in out or out[line][0] < claim.made:
-            out[line] = claim.made, Guided(line, low, high, f"[f:{claim.fact_id}]")
+        rank = (claim.legacy is None, claim.made, exact, claim.fact_id)
+        if line not in out or out[line][0] < rank:
+            out[line] = rank, Guided(line, low, high, f"[f:{claim.fact_id}]")
     return {k: v for k, (_, v) in out.items()}
 
 
@@ -606,6 +676,42 @@ def own_multiple(store: KernelStore | None, ticker: str, on: str) -> Own:
         return Own(now, None, cite, f"Only {len(days)} dates are stored; {MIN_HISTORY} are needed")
     usual = statistics.median(float(r["value"]) for r in days.values())
     return Own(now, usual, cite, f"{len(days)} dates from {min(days)} to {max(days)}")
+
+
+@dataclass(frozen=True)
+class Trailing:
+    """The company's trailing GAAP P/E now and among its month-ends of the last years. It has a
+    longer history than the forward multiple and another basis, so the two are never mixed."""
+
+    now: float
+    cite: str
+    span: str
+    usual: float | None = None
+    low: float | None = None
+    high: float | None = None
+    share: float | None = None  # of the month-ends at or below today's
+    history: str = ""  # the cite of the history
+
+
+def own_trailing(store: KernelStore | None, ticker: str, on: str) -> Trailing | None:
+    """None where no trailing multiple is stored; the history of another day is not used."""
+    row = _newest(store, f"valuation:{ticker}:trailing_pe", on) if store is not None else None
+    if store is None or row is None:
+        return None
+    now, cite = float(row["value"]), f"[s:{row['id']}]"
+    past = _newest(store, f"valuation:{ticker}:trailing_pe_percentile", on)
+    if past is None or past["observed_on"] != row["observed_on"]:
+        return Trailing(now, cite, "No history is stored with this multiple")
+    held = cast(dict[str, Any], json.loads(past["detail_json"] or "{}"))
+    usual, low, high = (_figure(held.get(k)) for k in ("median", "low", "high"))
+    months = held.get("months")
+    span = f"{months} month-ends" if isinstance(months, int) else "Month-ends"
+    span += f" of the last {valuation.PERCENTILE_YEARS} years"
+    return Trailing(now, cite, span, usual, low, high, float(past["value"]), f"[s:{past['id']}]")
+
+
+def _figure(value: Any) -> float | None:
+    return float(value) if isinstance(value, (int, float)) else None
 
 
 def cases(row: sqlite3.Row) -> dict[str, float | None]:

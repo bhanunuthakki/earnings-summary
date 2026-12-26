@@ -562,7 +562,7 @@
   "EDPFY"
  ],
  "NOW": {
-  "basis": "large-cap enterprise workflow and application software",
+  "basis": "large-cap enterprise workflow and application software sold as cloud subscriptions; workflow automation names are outside it for smaller scale, legacy licensing or a robotic process automation model",
   "median": [
    "CRM",
    "SAP",
@@ -580,6 +580,14 @@
    {
     "ticker": "ORCL",
     "reason": "AI capex distorts multiple; tested beside median"
+   },
+   {
+    "ticker": "PEGA",
+    "reason": "workflow automation at smaller scale, with legacy licensing; tested beside median"
+   },
+   {
+    "ticker": "PATH",
+    "reason": "robotic process automation model at smaller scale; tested beside median"
    }
   ],
   "excluded_sectors": [
@@ -931,14 +939,39 @@
   "WISE.L",
   "WU"
  ],
- "VEEV": [
-  "ORCL",
-  "PTC",
-  "CERT",
-  "CRM",
-  "DASTY",
-  "OTEX"
- ],
+ "VEEV": {
+  "basis": "vertical and regulated-industry software: rivals and suppliers in life sciences (CRM, ORCL, DASTY, CERT) and regulated product design (PTC)",
+  "median": [
+   "ORCL",
+   "PTC",
+   "CERT",
+   "CRM",
+   "DASTY"
+  ],
+  "shown": [
+   {
+    "ticker": "OTEX",
+    "reason": "legacy content management grown by debt-funded deals; tested beside median"
+   },
+   {
+    "ticker": "ROP",
+    "reason": "a holding of many niche software units, not one platform; tested beside median"
+   },
+   {
+    "ticker": "SAP",
+    "reason": "horizontal enterprise resource planning, still moving to cloud; tested beside median"
+   },
+   {
+    "ticker": "NOW",
+    "reason": "horizontal workflow platform, no life sciences focus; tested beside median"
+   },
+   {
+    "ticker": "WDAY",
+    "reason": "horizontal finance and staff software; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "VFC": [
   "NKE",
   "AS",

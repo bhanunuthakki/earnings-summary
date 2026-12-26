@@ -154,6 +154,7 @@ def _fcff(i: Mapping[str, Any]) -> Kind:
     grow = [Given(f"seg:{s}:near", f"{s}: revenue growth, first year", "p") for s in names]
     fade = [Given(f"seg:{s}:term", f"{s}: revenue growth, last year", "p") for s in names]
     note = "Before stock compensation (ex_sbc), or after it (gaap)"
+    added_back = "Before stock compensation; reported years are GAAP plus SBC and amortization only"
     spread = "Spread of the random trials"
     trials = (
         ("cagr", "revenue growth", "p2"),
@@ -250,7 +251,7 @@ def _fcff(i: Mapping[str, Any]) -> Kind:
             ),
             3: (
                 Figure("op_margin", "Operating margin", "p"),
-                Figure("ebit", "Operating income", "n", note if not gaap else None),
+                Figure("ebit", "Operating income", "n", None if gaap else added_back),
                 Figure(
                     "sbc", "Stock compensation after tax", "n", "Charged once; never added back"
                 ),
