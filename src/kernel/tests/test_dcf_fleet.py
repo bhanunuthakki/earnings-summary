@@ -7,7 +7,7 @@ import json
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -187,6 +187,40 @@ def test_the_index_finds_an_edited_a_trashed_and_a_missing_sheet(store: KernelSt
     assert "HTTP 500" in rows["BETA"]["sync_why"] and rows["ACME"]["sync"] == "trashed"
 
 
+def test_a_sheet_that_drive_stamps_late_is_not_edited(store: KernelStore) -> None:
+    """Drive can answer an upload with a time before the last one that it gives the new Sheet."""
+
+    class Late(DriveFiles):
+        def create(self, **how: Any) -> Any:
+            made = super().create(**how)
+            answer = dict(cast(Any, made.result))
+            self.held[answer["id"]]["modifiedTime"] = "2026-11-01T00:01:01.700Z"
+            made.result = answer
+            return made
+
+    drive = Late()
+    sheet = _push(store, "ACME", drive)["sheet_id"]
+    held = json.loads(store.runs("dcf_sheet:ACME")[-1]["detail_json"])
+    assert held["modified_time"] == "2026-11-01T00:01:01.700Z"  # read back, not the answer
+    at = "2026-11-01T00:01:{}Z"
+    for later, state in (("11.700", "in_sync"), ("11.701", "owner_edited")):
+        drive.held[sheet]["modifiedTime"] = at.format(later)
+        assert _states(store, drive)["ACME"] == state
+        assert (dcf_sheets.edited_since(store, "ACME", drive) is None) is (state == "in_sync")
+
+
+def test_a_failed_look_after_the_upload_still_records_the_sheet(store: KernelStore) -> None:
+    class Fails(DriveFiles):
+        def create(self, **how: Any) -> Any:
+            made = super().create(**how)
+            self.down.add(str(cast(Any, made.result)["id"]))
+            return made
+
+    sheet = _push(store, "ACME", Fails())["sheet_id"]
+    held = json.loads(store.runs("dcf_sheet:ACME")[-1]["detail_json"])
+    assert (held["sheet_id"], held["modified_time"]) == (sheet, "2026-11-01T00:01:00.000Z")
+
+
 # --- a Sheet that is gone --------------------------------------------------------------------
 
 
@@ -231,6 +265,33 @@ def test_a_new_sheet_goes_into_the_folder(
     second = _push(store, "BETA", drive)["sheet_id"]  # found by its name, not made twice
     assert drive.held[second]["parents"] == [folder["id"]]
     assert len(drive.held) == 3
+
+
+def test_the_folder_comes_from_the_file_beside_the_database(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dashboard runs as another account, which has no environment of the owner."""
+    path = store.path.with_name(dcf_sheets.FOLDER_FILE)
+    assert dcf_sheets.wanted_folder(store) is None
+    path.write_text(json.dumps({"folder": f" {FOLDER} "}), "utf-8-sig")  # as PowerShell writes it
+    assert dcf_sheets.wanted_folder(store) == FOLDER
+    drive = DriveFiles()
+    first = _push(store, "ACME", drive)["sheet_id"]
+    (folder,) = [f["id"] for f in drive.held.values() if f["mimeType"] == dcf_sheets.FOLDER]
+    _all(store, drive, dry_run=False)
+    assert [f["parents"] for f in drive.held.values() if f["id"] != folder] == [[folder]] * 2
+
+    monkeypatch.setenv(dcf_sheets.FOLDER_ENV, "Of the owner")
+    assert dcf_sheets.wanted_folder(store) == "Of the owner"
+    assert dcf_sheets.wanted_folder(store, "Asked for") == "Asked for"
+    monkeypatch.delenv(dcf_sheets.FOLDER_ENV)
+    drive.held[first]["trashed"] = True
+    made = len(drive.held)
+    for bad, why in (("{", "unreadable"), ("[]", "names no"), ('{"folder": ""}', "names no")):
+        path.write_text(bad, "utf-8")
+        with pytest.raises(dcf.DcfError, match=why):
+            _push(store, "ACME", drive, overwrite=True)
+    assert len(drive.held) == made  # a Sheet never lands in the wrong place unsaid
 
 
 def test_a_folder_id_must_be_a_folder_this_app_can_see() -> None:

@@ -55,6 +55,14 @@ CALIBRATION = "dcf_workbook_calibration"  # seeded files; no reader page shows t
 RUBRIC = Path(__file__).resolve().parent / "evals" / "rubrics" / "dcf_workbook.md"
 PASS_MARK = 4.0
 PACKET_CHARS = 600_000  # a longer packet is a hold: it is never cut
+ROW_FIGURES = 6  # a cited row with more figures is not repeated: its cells are in the packet
+QUOTE_CHARS = 400  # of a guidance quote: an old one can be a whole turn of a call
+FACT_ROWS = (
+    "A stored fact [f:...] is a reported and admitted figure of this company, in the currency of "
+    "its unit, from the SEC company facts file, and its value is as the source states it, unless "
+    "its row says otherwise. A us-gaap label is on the GAAP basis."
+)
+SEC_FACTS = "sec_companyfacts_snapshot"
 GATE_COVERS = (
     "The gate also tests tabs, fills and row heights, approved functions, loops, constants typed in "
     "formulas, agreement with the stored run, stock compensation and lease cost charged once, "
@@ -62,6 +70,9 @@ GATE_COVERS = (
     "their cited rows, peers that feed value and the steps of the change. Some of these tests apply "
     "only to a model built from business drivers. A test that is not listed above has no finding."
 )
+# What a market row's own record says of how it was measured.
+MEASURED = ("trend", "method", "as_of", "months", "low", "median", "high", "low_on", "high_on")
+MEASURED += ("first_month", "last_month", "used", "missing")
 SEVERITIES = ("P0", "P1", "P2")
 QUESTIONS = ("largest_judgment", "missing_peer", "notes_match")
 QUOTE_ROOM = 0.02  # a rounded quote of a figure may be this far from it
@@ -154,6 +165,27 @@ def _text(value: Any) -> str:
     return " ".join(str(value).split())
 
 
+def _around(quote: str, figures: Iterable[float | None], metric: str) -> str:
+    """The part of a long guidance quote that states one of ``figures``, where the most words of
+    the metric's name are. Without the figure in it, the part nearest to those words."""
+    text = " ".join(quote.split())
+    if len(text) <= QUOTE_CHARS:
+        return text
+    # A quote states a figure in units, thousands, millions or billions, or a ratio as a percentage.
+    wanted = [abs(v) / scale for v in figures if v for scale in (1.0, 1e3, 1e6, 1e9, 1e-2)]
+    words = [w for w in metric.rpartition(":")[2].lower().split("_") if len(w) > 2]
+    best, at = (False, 0), 0
+    for m in re.finditer(r"\d[\d,]*(?:\.\d+)?|[A-Za-z]{3,}", text):
+        start = max(0, min(m.start() - QUOTE_CHARS // 2, len(text) - QUOTE_CHARS))
+        near = text[start : start + QUOTE_CHARS].lower()
+        stated = float(m[0].replace(",", "")) if m[0][0].isdigit() else None
+        found = stated is not None and any(abs(stated - v) <= 1e-9 * v for v in wanted)
+        if (score := (found, sum(w in near for w in words))) > best:
+            best, at = score, start
+    cut = text[at : at + QUOTE_CHARS]
+    return f"{'... ' if at else ''}{cut}{' ...' if at + QUOTE_CHARS < len(text) else ''}"
+
+
 def _forms(p: _Paper, read: Reading) -> None:
     p.head("Form of the workbook")
     with zipfile.ZipFile(io.BytesIO(read.body)) as z:
@@ -184,21 +216,24 @@ def _cells(p: _Paper, read: Reading) -> None:
     for ws in read.book.worksheets:
         tabs += ["", f"### Tab {ws.title}"]
         for row in ws.iter_rows():
+            before = ""
             for c in cast(tuple[Any, ...], row):
                 key: Cell = (ws.title, c.row, c.column)
                 if (typed := read.typed.get(key)) is None:
                     continue
                 look = fill(c) or "none", colour(c.font.color) or "default", c.number_format
                 code = styles.setdefault(look, f"S{len(styles) + 1}")
-                line = f"{c.coordinate} {{{code}}} {_text(typed)}"
+                line = f"{c.coordinate} {'' if code == before else f'{{{code}}} '}{_text(typed)}"
+                before = code
                 if is_formula(typed):
                     got = read.figures.get(key)
                     line += f" -> {'no saved figure' if got is None else _text(got)}"
                 tabs.append(line)
     p.head("Cells of the workbook")
     p.say(
-        "One line for each cell that has content: address, {style}, what is typed in it. A "
-        "formula is followed by -> and its saved figure."
+        "One line for each cell that has content: address, {style}, what is typed in it. A cell "
+        "without a {style} has the style of the cell before it in its row. A formula is followed "
+        "by -> and its saved figure."
     )
     p.say("Styles (fill, font colour, number format):")
     p.lines += [f"{code}: {', '.join(look)}" for look, code in styles.items()]
@@ -240,25 +275,37 @@ class _Rows:
             self.documents |= {int(d["id"]): d for d in self.store.documents_by_id([int(number)])}
         held = self.documents.get(int(number))
         return {} if held is None else {
-            f"document_{k}": held[k] for k in ("kind", "period_end", "filed_at")
+            f"document_{k}": held[k] and str(held[k])[:10] if k == "filed_at" else held[k]
+            for k in ("kind", "period_end", "filed_at")
         }  # fmt: skip
 
     def fact(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
-        plain = ("period_start", "period_end", "period_type", "value", "text_value", "unit")
-        plain += ("currency", "scale", "basis", "raw_label", "raw_value_text", "excerpt")
-        plain += ("speaker", "kind", "status")
-        return _some(
-            {
-                "ticker": self.store.ticker(int(row["issuer_id"])),
-                "metric": row["metric_key"],
-                "label": row["metric_label"],
-                "dims": row["dims_json"],
-            }
-            | {k: row[k] for k in plain}
-            | self._document(row["document_id"])
-        )
+        dates = " to ".join(str(row[k]) for k in ("period_start", "period_end") if row[k])
+        plain = ("value", "text_value", "unit", "currency", "scale", "basis", "raw_label")
+        plain += ("raw_value_text", "excerpt", "speaker", "kind", "status")
+        held = {
+            "ticker": self.store.ticker(int(row["issuer_id"])),
+            "metric": row["metric_key"],
+            "label": row["metric_label"],
+            "dims": row["dims_json"],
+            "period": ", ".join(x for x in (dates, row["period_type"]) if x),
+        } | {k: row[k] for k in plain}
+        usual = {  # what ``FACT_ROWS`` says once for all of them
+            "ticker": self.ticker,
+            "label": str(row["metric_key"]).rpartition(":")[2],
+            "currency": row["unit"],
+            "scale": "none",
+            "basis": "GAAP" if str(row["raw_label"]).startswith("us-gaap:") else None,
+            "kind": "reported",
+            "status": "admitted",
+        }
+        held = {k: v for k, v in held.items() if usual.get(k) != v}
+        if is_number(row["value"]) and _as_number(row["raw_value_text"]) == row["value"]:
+            held["raw_value_text"] = None
+        document = self._document(row["document_id"]) or {"document_kind": "none stored"}
+        return _some(held | (document if document["document_kind"] != SEC_FACTS else {}))
 
     def observed(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
@@ -268,19 +315,26 @@ class _Rows:
             return {"stored_run": "an earlier or this DCF value per share", **held}
         detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
         out = {k: v for k, v in valuation.cited(row).items() if k != "cite"}
-        out |= {k: detail[k] for k in ("trend", "method", "as_of") if detail.get(k)}
+        out |= {k: detail[k] for k in MEASURED if detail.get(k) not in (None, "", [], {})}
         newest = self.store.series(
             str(row["series_key"]), start=row["observed_on"], end=row["observed_on"]
         )
         if newest and int(newest[-1]["id"]) != int(row["id"]):
             out["replaced_by"] = f"[s:{newest[-1]['id']}], value {newest[-1]['value']}"
-        return _some({"ticker": row["ticker"], "series": row["series_key"], **out})
+        return _some({"series": row["series_key"], **out})
 
     def passage(self, row: sqlite3.Row | None) -> dict[str, Any] | None:
         if row is None:
             return None
         held = {k: row[k] for k in ("kind", "speaker", "text")}
         return _some(held | self._document(row["document_id"]))
+
+
+def _as_number(text: Any) -> float | None:
+    try:
+        return float(text)
+    except (TypeError, ValueError):
+        return None
 
 
 def _rule(rule: thesis.Rule) -> dict[str, Any]:
@@ -299,6 +353,7 @@ def _claims(read: Reading) -> Iterator[tuple[Cell, list[tuple[str, str]]]]:
 def _sources(p: _Paper, read: Reading, rows: _Rows) -> list[str]:
     """Each cited claim with the stored rows behind it; gives back the cites without a row."""
     p.head("Cited claims, each with the stored row of its cites")
+    p.say(FACT_ROWS)
     missing: list[str] = []
     for (tab, number, col), cites in _claims(read):
         p.say(
@@ -306,7 +361,10 @@ def _sources(p: _Paper, read: Reading, rows: _Rows) -> list[str]:
         )
         beside = sorted(k for k in read.figures if k[:2] == (tab, number) and k[2] not in (1, col))
         figures = [f"{get_column_letter(k[2])} {_text(read.figures[k])}" for k in beside]
-        p.say(f"  the row shows {'; '.join(figures) or 'no figure'}")
+        if len(figures) > ROW_FIGURES:
+            p.say(f"  the row shows {len(figures)} figures, from {figures[0]} to {figures[-1]}")
+        else:
+            p.say(f"  the row shows {'; '.join(figures) or 'no figure'}")
         for kind, name in cites:
             cite = f"[{kind}:{name}]"
             if cite in p.refs:
@@ -341,13 +399,21 @@ def _unused(
     labels = [
         _text(v) for (tab, _, col), v in read.typed.items() if tab == "Valuation" and col == 1
     ]
+    others: list[sqlite3.Row] = []
     for name in store.series_tickers("valuation"):
         found = store.series(f"valuation:{name}:forward_pe", end=on, latest_only=True)
-        if name != ticker:
-            # The label is the ticker alone, or ends with it for a peer shown beside the median.
-            shown_here = any(re.search(rf"(^|\W){re.escape(name)}$", x) for x in labels)
-            place = "has a row in Valuation" if shown_here else "has no row in Valuation"
-            series(found, peer=f"{name} {place}")
+        if name == ticker:
+            continue
+        # The label is the ticker alone, or ends with it for a peer shown beside the median.
+        if any(re.search(rf"(^|\W){re.escape(name)}$", x) for x in labels):
+            series(found, peer=f"{name} has a row in Valuation")
+        else:
+            others += found
+    p.say("Companies with no row in Valuation: forward P/E, its day and the fiscal year of its EPS")
+    for x in others:
+        p.refs.add(cite := f"[s:{x['id']}]")
+        multiple = "n/a" if x["value"] is None else f"{x['value']:.4g}x"
+        p.say(f"{cite} {x['ticker']} {multiple}, {x['observed_on']}, {x['period_end'] or 'n/a'}")
 
     p.head("The company's own multiples and measures that the workbook does not cite")
     start = len(p.lines)
@@ -377,10 +443,15 @@ def _unused(
     p.head("Latest guidance for periods that end after the run")
     day = str(row["observed_on"])[:10]
     claims = [c for c in commitments.claims(store, ticker) if c.target[:10] >= day]
+    p.say(
+        f"The latest statement for each metric and period. ... marks a quote cut to {QUOTE_CHARS} "
+        "characters around its figure"
+    )
     for c in claims:
         held = {"metric": c.metric_key, "made": c.made, "for_period_end": c.target, "span": c.span}
         held |= {"comparator": c.comparator, "low": c.low, "high": c.high, "unit": c.unit}
-        p.row(f"[f:{c.fact_id}]", _some({**held, "quote": c.quote, "speaker": c.speaker}))
+        quote = _around(c.quote, (c.low, c.high), c.metric_key)
+        p.row(f"[f:{c.fact_id}]", _some({**held, "quote": quote, "speaker": c.speaker}))
     if not claims:
         p.fact("No guidance is stored for a period that ends after the run")
 
@@ -396,8 +467,8 @@ def _unused(
         if (cite := f"[f:{x['id']}]") not in p.refs:
             p.row(cite, rows.fact(x) or {})
     none_since(start)
-    others = [k for k in keys if not k.startswith(("fin:", "claim:"))]
-    p.say(f"Other stored metrics, not listed here: {len(others)}")
+    unlisted = [k for k in keys if not k.startswith(("fin:", "claim:"))]
+    p.say(f"Other stored metrics, not listed here: {len(unlisted)}")
 
     p.head("Newest market rows that the workbook does not cite")
     start = len(p.lines)

@@ -65,6 +65,18 @@
    {
     "ticker": "MELI",
     "reason": "emerging markets and a credit book; tested beside median"
+   },
+   {
+    "ticker": "ORCL",
+    "reason": "AI infrastructure capex distorts multiple, no retail; tested beside median"
+   },
+   {
+    "ticker": "BABA",
+    "reason": "Chinese listing risk sets multiple; tested beside median"
+   },
+   {
+    "ticker": "CPNG",
+    "reason": "retail in one country, and small earnings distort multiple; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -117,7 +129,7 @@
   "LULU"
  ],
  "BKNG": {
-  "basis": "online travel marketplaces",
+  "basis": "online travel marketplaces; hotel and airline groups are outside it, since they run the service that a marketplace sells",
   "median": [
    "ABNB",
    "EXPE",
@@ -133,6 +145,10 @@
    {
     "ticker": "EDR.MC",
     "reason": "small subscription model for flights; tested beside median"
+   },
+   {
+    "ticker": "UBER",
+    "reason": "rides and delivery first, travel is a small part; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -348,6 +364,18 @@
    {
     "ticker": "BIDU",
     "reason": "Chinese listing risk sets multiple; tested beside median"
+   },
+   {
+    "ticker": "ORCL",
+    "reason": "AI infrastructure capex distorts multiple, no advertising; tested beside median"
+   },
+   {
+    "ticker": "RDDT",
+    "reason": "advertising only, far smaller; tested beside median"
+   },
+   {
+    "ticker": "SNAP",
+    "reason": "GAAP losses distort multiple; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -488,6 +516,18 @@
    {
     "ticker": "XYZ",
     "reason": "payments without commerce; tested beside median"
+   },
+   {
+    "ticker": "PDD",
+    "reason": "discount marketplace without a credit book; tested beside median"
+   },
+   {
+    "ticker": "EBAY",
+    "reason": "mature markets, low growth and no credit book; tested beside median"
+   },
+   {
+    "ticker": "DLO",
+    "reason": "processes payments for others, without commerce; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -509,6 +549,14 @@
    {
     "ticker": "APP",
     "reason": "advertising software, no audience of its own; tested beside median"
+   },
+   {
+    "ticker": "TTD",
+    "reason": "advertising software, no audience of its own; tested beside median"
+   },
+   {
+    "ticker": "BIDU",
+    "reason": "Chinese listing risk sets multiple; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -588,6 +636,10 @@
    {
     "ticker": "PATH",
     "reason": "robotic process automation model at smaller scale; tested beside median"
+   },
+   {
+    "ticker": "FRSH",
+    "reason": "helpdesk software for small and mid-size firms, at a far smaller scale; tested beside median"
    }
   ],
   "excluded_sectors": [
@@ -618,14 +670,36 @@
   "VCYT",
   "CDNA"
  ],
- "NU": [
-  "MELI",
-  "SE",
-  "SOFI",
-  "GRAB",
-  "INTR",
-  "KSPI"
- ],
+ "NU": {
+  "basis": "digital banks and emerging-market platforms with payments and credit",
+  "median": [
+   "MELI",
+   "SE",
+   "SOFI",
+   "GRAB",
+   "INTR",
+   "KSPI"
+  ],
+  "shown": [
+   {
+    "ticker": "ITUB",
+    "reason": "incumbent bank with branches and low growth; tested beside median"
+   },
+   {
+    "ticker": "XYZ",
+    "reason": "payments and lending in mature markets, no full bank; tested beside median"
+   },
+   {
+    "ticker": "AFRM",
+    "reason": "lends at the point of sale, no current accounts; tested beside median"
+   },
+   {
+    "ticker": "DLO",
+    "reason": "processes payments for others, without a credit book; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "NVDA": [
   "ANET",
   "MRVL",
@@ -634,14 +708,35 @@
   "AVGO",
   "TSM"
  ],
- "NVO": [
-  "AZN",
-  "NVS",
-  "SNY",
-  "VKTX",
-  "ABBV",
-  "AMGN"
- ],
+ "NVO": {
+  "basis": "large drug makers with patent-protected products across several diseases",
+  "median": [
+   "AZN",
+   "NVS",
+   "SNY",
+   "ABBV",
+   "AMGN"
+  ],
+  "shown": [
+   {
+    "ticker": "LLY",
+    "reason": "the direct rival in obesity and diabetes, but its far faster growth sets a higher multiple; tested beside median"
+   },
+   {
+    "ticker": "VKTX",
+    "reason": "obesity drug still in trials, no earnings yet; tested beside median"
+   },
+   {
+    "ticker": "JNJ",
+    "reason": "medical devices are a large part of sales; tested beside median"
+   },
+   {
+    "ticker": "RHHBY",
+    "reason": "diagnostics are a large part of sales; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "NVS": [
   "LLY",
   "AZN",
@@ -732,7 +827,7 @@
   "MDTKF"
  ],
  "RBRK": {
-  "basis": "data security, backup and security platform software",
+  "basis": "data security, backup and security platform software; data platforms and network delivery are outside it",
   "median": [
    "CRWD",
    "PANW",
@@ -745,6 +840,14 @@
    {
     "ticker": "RPD",
     "reason": "little growth and high debt; tested beside median"
+   },
+   {
+    "ticker": "NET",
+    "reason": "network delivery first, security is one part; tested beside median"
+   },
+   {
+    "ticker": "SNOW",
+    "reason": "stores and queries data, does not protect it; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -891,6 +994,10 @@
    {
     "ticker": "INTC",
     "reason": "losses in its foundry distort multiple; tested beside median"
+   },
+   {
+    "ticker": "AVGO",
+    "reason": "designs chips and is a customer, without its own leading-edge plants; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -927,6 +1034,10 @@
    {
     "ticker": "GOTO.JK",
     "reason": "small earnings distort multiple; tested beside median"
+   },
+   {
+    "ticker": "BKNG",
+    "reason": "travel only, no rides or delivery; tested beside median"
    }
   ],
   "excluded_sectors": []
@@ -940,15 +1051,18 @@
   "WU"
  ],
  "VEEV": {
-  "basis": "vertical and regulated-industry software: rivals and suppliers in life sciences (CRM, ORCL, DASTY, CERT) and regulated product design (PTC)",
+  "basis": "vertical and regulated-industry software: rivals and suppliers in life sciences (CRM, DASTY, CERT) and regulated product design (PTC); trial service companies and software for other industries are outside it",
   "median": [
-   "ORCL",
    "PTC",
    "CERT",
    "CRM",
    "DASTY"
   ],
   "shown": [
+   {
+    "ticker": "ORCL",
+    "reason": "a rival in trial software, but AI infrastructure capex distorts multiple; tested beside median"
+   },
    {
     "ticker": "OTEX",
     "reason": "legacy content management grown by debt-funded deals; tested beside median"
@@ -968,6 +1082,18 @@
    {
     "ticker": "WDAY",
     "reason": "horizontal finance and staff software; tested beside median"
+   },
+   {
+    "ticker": "PCOR",
+    "reason": "construction software, no life sciences focus; tested beside median"
+   },
+   {
+    "ticker": "ICLR",
+    "reason": "runs drug trials with its own staff; a service, not software; tested beside median"
+   },
+   {
+    "ticker": "MEDP",
+    "reason": "runs trials for small biotech firms; a service, not software; tested beside median"
    }
   ],
   "excluded_sectors": []

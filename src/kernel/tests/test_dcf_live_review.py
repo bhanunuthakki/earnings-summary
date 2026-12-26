@@ -627,11 +627,25 @@ def test_the_curated_sets_say_why_a_name_is_outside_the_median() -> None:
     assert now["basis"] and veev["basis"]
     assert "workflow automation" in now["basis"] and "robotic process automation" in now["basis"]
     assert {"PEGA", "PATH"} <= {p["ticker"] for p in now["shown"]}
-    assert (
-        veev["median"] == ["ORCL", "PTC", "CERT", "CRM", "DASTY"]
-        and "life sciences" in veev["basis"]
-    )
-    assert {p["ticker"] for p in veev["shown"]} == {"OTEX", "ROP", "SAP", "NOW", "WDAY"}
+    assert veev["median"] == ["PTC", "CERT", "CRM", "DASTY"] and "life sciences" in veev["basis"]
+    beside = {p["ticker"]: p["reason"] for p in veev["shown"]}
+    assert {"PCOR", "ICLR", "MEDP", "OTEX", "ROP", "SAP", "NOW", "WDAY"} < set(beside)
+    assert "FRSH" in {p["ticker"] for p in now["shown"]}
+    # One rule for one name: its AI capex keeps it out of every application software median.
+    for reasons in (beside, {p["ticker"]: p["reason"] for p in now["shown"]}):
+        assert "AI" in reasons["ORCL"] and "capex distorts multiple" in reasons["ORCL"]
+
+
+FLEET = ["NOW", "VEEV", "AMZN", "BKNG", "GOOGL", "MELI", "META", "NU", "NVO", "RBRK", "TSM", "UBER"]
+
+
+@pytest.mark.parametrize("name", FLEET)
+def test_a_covered_company_names_its_basis_and_who_is_beside_the_median(name: str) -> None:
+    group = valuation.peer_set(name)
+    beside = {p["ticker"]: p["reason"] for p in group["shown"]}
+    assert group["basis"] and len(group["median"]) >= 3 and len(beside) >= 2
+    assert not set(beside) & {*group["median"], name} and len(beside) == len(group["shown"])
+    assert all(reason.endswith("; tested beside median") for reason in beside.values())
 
 
 def test_the_workbook_states_what_the_median_holds(tmp_path: Path) -> None:
@@ -639,3 +653,137 @@ def test_the_workbook_states_what_the_median_holds(tmp_path: Path) -> None:
     row = _row(read, "Valuation", "Peers, price over forward earnings", "What the median holds")
     said = read.figure(row, 2)
     assert said.startswith("Large-cap enterprise workflow") and said.endswith("model.")
+
+
+def test_the_lowest_and_highest_multiple_name_their_month_ends(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    days = {"low_on": "2022-09-30", "high_on": "2024-02-29"}
+    days |= {"first_month": "2021-11-30", "last_month": "2026-11-20"}
+    store.add_series(
+        [
+            _multiple("trailing_pe", 42.47, kit.ON),
+            _multiple("trailing_pe_percentile", 0.131, kit.ON, **FULL, **days),
+        ]
+    )
+    store.commit()
+    read = _read(store)
+    span = "61 month-ends of the last 5 years, 2021-11-30 to 2026-11-20 [s:"
+    for label, start in (
+        ("Lowest", f"At the close of 2022-09-30. {span}"),
+        ("Median", span),
+        ("Highest", f"At the close of 2024-02-29. {span}"),
+    ):
+        heading = "Own history, price over trailing GAAP earnings"
+        assert read.note(_row(read, "Valuation", heading, f"{label} of its month-ends")).startswith(
+            start
+        )
+
+
+def test_the_stored_median_stands_beside_only_a_median_of_the_same_names(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    members, _ = dcf_readiness.peers(store, "NOW", kit.ON)
+    usable = [p for p in members if p.multiple is not None]
+    names, cites = [p.ticker for p in usable], [p.cite for p in usable]
+    early = dcf_readiness.stored_median(store, "NOW", "2020-01-01", usable)
+    assert early == (None, "No median is stored")
+
+    def told(value: float, **detail: Any) -> tuple[float | None, str]:
+        row = _multiple("peer_forward_pe_median", value, kit.ON, **detail)
+        store.add_series([row | {"captured_at": f"{kit.ON}T23:00:0{len(detail)}+00:00"}])
+        store.commit()
+        return dcf_readiness.stored_median(store, "NOW", kit.ON, usable)
+
+    value, words = told(13.65, used=[*names, "OLD"], inputs=[*cites, "[s:1]"])
+    assert value is None and "another set of names" in words and "OLD" in words
+    value, words = told(16.26, used=names, inputs=["[s:1]"], missing=[])
+    assert value == 16.26 and words.startswith("The same names, at their prices of")
+    value, words = told(17.22, used=names[::-1], inputs=cites, missing=[], basis="Same kind")
+    assert value == 17.22 and words.startswith("The same names and multiples. [s:")
+    read = _read(store)
+    heading = "Peers, price over forward earnings"
+    row = _row(read, "Valuation", heading, "Median of the last market update")
+    assert read.figure(row, 2) == 17.22 and read.note(row) == words
+    assert dcf_readiness.members_of(read.note(_row(read, "Valuation", heading, "Median")))
+
+
+# --- the thesis on the front page ----------------------------------------------------------------
+
+
+def _front(read: Reading, label: str) -> Any:
+    (row,) = [x for x in read.lines if x.tab == "How to Use" and x.label == label]
+    return read.figure(row, 2)
+
+
+def test_the_front_page_counts_only_the_limits_a_line_can_test(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limit = dcf_readiness.Limit
+    held = [limit("r0", "Margin", "Margin below 15%", {"bear": (3, 0.12)}, tested=True)]
+    held += [limit(f"r{n}", "Growth", f"Growth below {n}%", {}, tested=True) for n in (1, 2)]
+    blind = [limit(f"q{n}", "Churn", f"Churn above {n}%", {}, tested=False) for n in range(4)]
+    for limits, words in (
+        (held + blind, "1 of 3 tested limits crossed by the bear or base case (4 more not tested"),
+        (held, "1 of 3 tested limits crossed by the bear or base case; see section 9"),
+        (blind, "None of the 4 limits is tested: no line of the model measures them"),
+        ([], "No thesis with limits is stored"),
+    ):
+        monkeypatch.setattr(dcf_readiness, "thesis_limits", _gives(limits))
+        (tmp_path / str(len(limits))).mkdir()
+        assert _front(_read(_store(tmp_path / str(len(limits)))), "Thesis limits").startswith(words)
+
+
+def _judged(store: KernelStore, line: str, status: str, soft: int = 0) -> None:
+    end = "2026-09-30"
+    quarters = [[end, "Q3", 18.217, 7], ["2026-06-30", "Q2", 11.8636, 8]]
+    row = {"issuer_id": store.issuer_id("NOW"), "checked_at": DAY, "line_key": line}
+    row |= {"status": status, "period_end": end, "period_type": "Q3", "soft": soft}
+    row["citations_json"] = json.dumps({"fact_ids": [7, 8], "quarters": quarters})
+    store.insert_one("thesis_checks", row)
+    store.commit()
+
+
+def test_a_rule_the_reported_quarters_broke_is_on_the_front_page_and_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rules = {
+        name: thesis.Rule(name, "FCF margin", "lt", 28.0, "percent", 2, "")
+        for name in ("r1", "watch", "holds")
+    }
+    monkeypatch.setattr(thesis, "get", _gives(thesis.Thesis("NOW", "0" * 64, {}, rules)))
+    monkeypatch.setattr(dcf_readiness, "do_not_trust", _gives([]))
+    store = _store(tmp_path)
+    assert dcf_readiness.broken_rules(store, "NOW", DAY) == []
+    _judged(store, "holds", "met")
+    assert _front(_read(store), "Thesis as reported").startswith("No rule is broken")
+    for line, status, soft in (("r1", "broken", 0), ("case", "broken", 0), ("watch", "broken", 1)):
+        _judged(store, line, status, soft=soft)
+    (found,) = dcf_readiness.broken_rules(store, "NOW", DAY)
+    assert found.rule_id == "r1" and found.words == "FCF margin below 28%"
+    assert dcf_readiness.broken_rules(store, "NOW", "2026-09-01") == []
+    read = _read(store)
+    words = "BROKEN in Q3 to 2026-09-30: FCF margin below 28%: 18.22%. Read section 9"
+    assert _front(read, "Thesis as reported").startswith(words)
+    assert _said(read, "Thesis rule broken, as reported") == (
+        "FCF margin below 28%: 18.22% in Q3 to 2026-09-30 [f:7], 11.86% in Q2 to 2026-06-30 [f:8]."
+    )
+    assert not [x for x in read.under("Valuation", OPEN) if x.label == "Open points"]
+
+
+# --- a share count that the source gives as earnings per share -----------------------------------
+
+
+def test_a_share_count_tagged_as_earnings_per_share_is_left_out_with_its_figure(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path, "core")
+    _add_facts(store, "VEEV", "fin:net_income", "USD", [("2024-12-31", "FY", -171.5e6)])
+    held = [("2023-12-31", "FY", 2.5), ("2024-12-31", "FY", 1_315_578.0)]
+    _add_facts(store, "VEEV", "fin:eps_diluted", "USD/shares", held)
+    income: dict[tuple[str, str | None], float] = {("2024-12-31", "FY"): -171.5e6}
+    facts = dcf_readiness.reported(store, "VEEV", ["fin:eps_diluted"], DAY)
+    kept, words = dcf_history._per_share(facts, income)  # pyright: ignore[reportPrivateUsage]
+    assert [f.value for f in kept] == [2.5]  # without an income to test it, a figure stays
+    assert "1,315,578 for 2024-12-31 [f:" in words
+    whole = [f for f in facts if f.value == 2.5]
+    income = {("2023-12-31", "FY"): 5e6}
+    assert dcf_history._per_share(whole, income) == (whole, "")  # pyright: ignore[reportPrivateUsage]
