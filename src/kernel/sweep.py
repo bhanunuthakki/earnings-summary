@@ -86,6 +86,7 @@ from typing import Any, NamedTuple, cast
 import requests
 
 from kernel import acquire, extract, market, thesis
+from kernel.filings import SWEEP_SECTIONS, form_layout
 from kernel.store import KernelStore
 
 ANNUAL_FORMS = {"10-K", "20-F", "40-F", "10-K/A", "20-F/A"}
@@ -115,14 +116,6 @@ VIEW_CAP = 5  # alerts shown per name and quarter before the "more" fold
 EXPIRE_DAYS = 180  # an open alert older than about two quarters is history
 RESERVED_ITEMS = {"Part II Item 6"}  # Selected Financial Data, which the SEC removed in 2021
 PROXY_ITEMS = {f"Part III Item {n}" for n in range(10, 15)}  # a 10-K may leave to its proxy
-SECTIONS = {  # (form layout, part, item) -> section; an annual report with no Item 1A is a 20-F
-    ("10-K", "I", "1A"): "risk factors",
-    ("10-K", "II", "7"): "MD&A",
-    ("20-F", "I", "3"): "risk factors",
-    ("20-F", "I", "5"): "MD&A",
-    ("10-Q", "II", "1A"): "risk factors",
-    ("10-Q", "I", "2"): "MD&A",
-}
 HIDDEN = {"disclosure:analyst_roster_change", "disclosure:metric_relabeled"}  # cut kinds
 ITEM_KINDS = {"disclosure:item_added", "disclosure:item_removed"}  # rechecked by ``hygiene``
 REWRITTEN = {  # kinds whose stored rows before the [q:] rewrite are superseded by the new text
@@ -999,14 +992,6 @@ def _prior(
     return store.documents(issuer_id=issuer_id, kinds=[kind])
 
 
-def _layout(places: set[tuple[str, str]], kind: str) -> str:
-    """The form whose item numbers a filing uses; an annual report with no Item 1A or 7 is
-    laid out as a 20-F."""
-    if kind == "sec_quarterly_report":
-        return "10-Q"
-    return "10-K" if places & {("I", "1A"), ("II", "7")} else "20-F"
-
-
 def _annual(store: KernelStore, ticker: str, issuer_id: int) -> int | str:
     held = _prior(store, ticker, issuer_id)
     if len(held) < 2:
@@ -1015,8 +1000,8 @@ def _annual(store: KernelStore, ticker: str, issuer_id: int) -> int | str:
     if min(len(current), len(prior)) < PARSED_SHARE * max(len(current), len(prior)):
         return "sections_unparsed"  # one filing's items were not found: no change is claimed
     places = {(k.split(" ")[1], k.split(" ")[3]) for k in current}
-    form = _layout(places, "sec_annual_report")
-    owned = {f"Part {p} Item {i}" for (f, p, i) in SECTIONS if f == form}
+    form = form_layout(places, "sec_annual_report")
+    owned = {f"Part {p} Item {i}" for (f, p, i) in SWEEP_SECTIONS if f == form}
     listed = " ".join(
         str(r["text"])
         for r in store.passages(document_id=int(held[0]["id"]))
@@ -1331,10 +1316,10 @@ def _sections(store: KernelStore, doc: Any) -> tuple[dict[str, list[Any]], int]:
         for _, loc in rows
         if loc.get("item") and loc.get("item") != "cover"
     }
-    form = _layout(places, str(doc["kind"]))
+    form = form_layout(places, str(doc["kind"]))
     out: dict[str, list[Any]] = defaultdict(list)
     for row, loc in rows:
-        section = SECTIONS.get((form, str(loc.get("part") or "-"), str(loc.get("item"))))
+        section = SWEEP_SECTIONS.get((form, str(loc.get("part") or "-"), str(loc.get("item"))))
         if section:
             out[section].append(row)
     return out, len(places)

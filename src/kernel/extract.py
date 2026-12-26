@@ -1523,7 +1523,11 @@ def document(store: KernelStore, document_id: int) -> Extracted:
         content[:5] == b"%PDF-" or b"<html" in content[:2000].lower()
     ):
         result = _release(store, doc, content)
-    elif content[:5] == b"%PDF-" or b"<html" in content[:2000].lower():
+    elif (
+        doc["kind"] == acquire.ANNUAL_EXHIBIT_KIND
+        or content[:5] == b"%PDF-"
+        or b"<html" in content[:2000].lower()
+    ):
         passages = page_rows(content, document_id=document_id)
         store.insert_rows("passages", passages)
         result = Extracted(

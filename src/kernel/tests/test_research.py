@@ -486,7 +486,7 @@ def test_an_issuer_with_no_figures_states_gaps(store: KernelStore) -> None:
 
 
 def test_the_skill_carries_the_reading_spine_and_the_evidence_blocks() -> None:
-    assert research.PROMPT_VERSION == "kernel-research@5"
+    assert research.PROMPT_VERSION == "kernel-research@6"
     text = loop.skill("research")
     spine = [
         "## The case in brief", "## How it makes money", "### Revenue segments and billing",

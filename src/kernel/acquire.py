@@ -4,8 +4,8 @@ The caller names the source: a URL (an IR press release, slide deck or transcrip
 issuer's SEC companyfacts snapshot, or its SEC earnings filings (``sec_filings``: 8-K item
 2.02 exhibits and quarter 6-Ks, discovered from the submissions index, with SEC's
 acceptance time as the arrival time), or its latest periodic reports (``sec_reports``: the
-primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction). An
-issuer outside SEC names its own results pages in ``issuers.json`` (``ir_releases``).
+primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction, and a
+40-F's Annual Information Form and MD&A exhibits). An issuer outside SEC names its own results pages in ``issuers.json`` (``ir_releases``).
 Other URL discovery is the skill's job.
 The same bytes fetched twice give one document. A failed fetch is recorded on
 ``coverage`` with a reason, never as an empty document.
@@ -32,7 +32,7 @@ from urllib.parse import urljoin, urlparse
 
 import requests
 
-from kernel import issuers, tables
+from kernel import filings, issuers, tables
 from kernel.store import KernelStore
 
 DEFAULT_USER_AGENT = "counterread-kernel/0.1 (+https://github.com/bhanunuthakki/earnings-summary)"
@@ -48,6 +48,8 @@ REPORT_KINDS = {
     "40-F": "sec_annual_report",
     "10-Q": "sec_quarterly_report",
 }
+ANNUAL_EXHIBIT_KIND = filings.EXHIBIT  # a 40-F's Annual Information Form or annual MD&A
+ANNUAL_EXHIBITS, EXHIBIT_LOOKS = 2, 6  # exhibits kept per 40-F, and fetched to find them
 # Wording that announces a quarter's results; a filing with none of it (an investor day,
 # a monthly revenue report) is kept as ``sec_filing_other``.
 RESULTS = re.compile(
@@ -377,6 +379,15 @@ _HREF = re.compile(r'href="([^"]+)"', re.I)
 _TAG = re.compile(r"<[^>]+>")
 
 
+def _opening(content: bytes) -> str:
+    """The first words of an HTML or text document; none of a PDF."""
+    if content[:5] == b"%PDF-":
+        return ""
+    page = content.decode("utf-8", "replace")
+    page = re.sub(r"(?is)<(script|style|ix:header)\b.*?</\1>", " ", page)
+    return " ".join(html.unescape(_TAG.sub(" ", page)).split())[: filings.OPENING]
+
+
 def announces_results(content: bytes) -> bool:
     """True when an HTML or text filing document announces quarterly results."""
     text = html.unescape(_TAG.sub(" ", content.decode("utf-8", "replace")))
@@ -420,10 +431,9 @@ def filing_kind(
     return EARNINGS_KIND
 
 
-def exhibit_urls(index_html: str) -> list[str]:
-    """The filing's EX-99 exhibits (the release), else its main 6-K or 8-K document."""
-    exhibits: list[str] = []
-    main: list[str] = []
+def _index_documents(index_html: str) -> list[tuple[str, str, str]]:
+    """(description, URL, document type) of each readable document in a filing index."""
+    found: list[tuple[str, str, str]] = []
     for row in _ROW.findall(index_html):
         cells = [_TAG.sub("", cell).strip() for cell in _CELL.findall(row)]
         href = _HREF.search(row)
@@ -432,12 +442,34 @@ def exhibit_urls(index_html: str) -> list[str]:
         path = href.group(1).removeprefix("/ix?doc=")
         if not path.lower().endswith((".htm", ".html", ".pdf", ".txt")):
             continue
-        kind = cells[3].upper()
-        if kind.startswith("EX-99"):
-            exhibits.append(f"https://www.sec.gov{path}")
-        elif kind in {"6-K", "8-K"}:
-            main.append(f"https://www.sec.gov{path}")
-    return exhibits or main
+        found.append((html.unescape(cells[1]), f"https://www.sec.gov{path}", cells[3].upper()))
+    return found
+
+
+def exhibit_urls(index_html: str) -> list[str]:
+    """The filing's EX-99 exhibits (the release), else its main 6-K or 8-K document."""
+    documents = _index_documents(index_html)
+    exhibits = [url for _, url, kind in documents if kind.startswith("EX-99")]
+    return exhibits or [url for _, url, kind in documents if kind in {"6-K", "8-K"}]
+
+
+def annual_exhibits(index_html: str) -> list[tuple[str, str]]:
+    """(description and file name, URL) of the EX-99 exhibits that may hold a 40-F's annual
+    text: those named as the AIF or MD&A first, then financial ones, HTML before PDF. Consents,
+    certificates and mine notices are left out."""
+    named = [
+        (f"{description} {url.rsplit('/', 1)[1]}", url)
+        for description, url, kind in _index_documents(index_html)
+        if kind.startswith("EX-99")
+    ]
+    return sorted(
+        (item for item in named if not filings.not_a_report(item[0])),
+        key=lambda item: (
+            filings.exhibit_role(item[0], "") is None,
+            "financial" not in item[0].lower(),
+            not item[1].lower().endswith((".htm", ".html")),
+        ),
+    )
 
 
 _INDEXES: ContextVar[dict[str, object] | None] = ContextVar("sec_indexes", default=None)
@@ -504,7 +536,8 @@ def sec_reports(
     store: KernelStore, *, ticker: str, today: dt.date, cik: str | None = None
 ) -> list[Acquired]:
     """``acquire.sec_reports``: the latest annual report and the latest 10-Q filed after it
-    (primary documents only), so research reads the issuer's own business, risk and MD&A text."""
+    (primary documents, and a 40-F's annual exhibits), so research reads the issuer's own
+    business, risk and MD&A text."""
     loaded = _submissions(store, ticker, today.isoformat(), "sec_annual_report", cik)
     if isinstance(loaded, Acquired):
         return [loaded]
@@ -549,7 +582,57 @@ def sec_reports(
                 accession=accession,
             )
         )
+        if recent["form"][i].startswith("40-F"):
+            out += _annual_exhibits(store, ticker, folder, accession, period_end, accepted)
     return out
+
+
+def _annual_exhibits(
+    store: KernelStore, ticker: str, folder: str, accession: str, period_end: str, accepted: str
+) -> list[Acquired]:
+    """The Annual Information Form and annual MD&A filed with a 40-F, whose primary document is
+    a cover. An exhibit its index entry does not name is known by the title it opens with. A
+    failure here is recorded on the exhibits' own coverage, never on the 40-F."""
+    kind, issuer_id = ANNUAL_EXHIBIT_KIND, store.ensure_issuer(ticker)
+    held = [
+        Acquired(int(d["id"]), True, "reused")
+        for d in store.documents(issuer_id=issuer_id, kinds=[kind])
+        if d["accession"] == accession
+    ]
+    if len(held) >= ANNUAL_EXHIBITS:
+        return held
+    try:
+        index = _get(f"{folder}{accession}-index.htm").decode("utf-8", "replace")
+    except requests.RequestException as error:
+        return [_failed(store, ticker, period_end, kind, f"fetch_failed:{type(error).__name__}")]
+    kept: dict[str, Acquired] = {}
+    failures: list[Acquired] = []
+    for name, url in annual_exhibits(index)[:EXHIBIT_LOOKS]:
+        if len(kept) == ANNUAL_EXHIBITS or filings.exhibit_role(name, "") in kept:
+            continue
+        try:
+            content = _get(url)
+        except requests.RequestException as error:
+            reason = f"fetch_failed:{type(error).__name__}"
+            failures.append(_failed(store, ticker, period_end, kind, reason))
+            continue
+        role = filings.exhibit_role(name, _opening(content))
+        if role is None or role in kept:
+            continue
+        kept[role] = store_bytes(
+            store,
+            ticker=ticker,
+            source="sec_edgar",
+            kind=kind,
+            url=url,
+            content=content,
+            period_end=period_end,
+            filed_at=accepted,
+            accession=accession,
+        )
+    if not kept and not failures:
+        failures.append(_failed(store, ticker, period_end, kind, "no_annual_exhibits"))
+    return [*kept.values(), *failures]
 
 
 INSTANCE_KIND = "sec_xbrl_instance"

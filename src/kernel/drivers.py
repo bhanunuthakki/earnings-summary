@@ -195,9 +195,7 @@ def section(store: KernelStore, ticker: str, ends: Sequence[str], body: str = ""
     cols = [*ends, *(["Guided"] if show_guided else []), "Thesis line"]
     head = "| Driver | " + " | ".join(cols) + " |"
     rule = "|" + " --- |" * (len(cols) + 1)
-    note = (
-        "Built by code from reported and calculated figures. n/a means no stored value, not zero."
-    )
+    note = "Reported and derived figures; n/a means unavailable, not zero."
     from kernel import segments
 
     breaks = segments.breaks_overlapping(store, ticker, start=ends[0], end=ends[-1]) if ends else []
