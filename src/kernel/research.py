@@ -35,7 +35,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-# 7: the owner's DCF assumptions, forward scenarios; 6: sections by filing regime, the case
+# 7: the owner's DCF assumptions, marked estimates; 6: sections by filing regime, the case
 # verdict; 5: segment economics, margin bridge, breaks
 PROMPT_VERSION = "kernel-research@7"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
@@ -622,15 +622,8 @@ def write(
         return Memo(ticker, "reused", int(same["id"]), period_end)
     asked = prompt(bundle)
     priced = valuation.section(store, ticker, period_end, today)
-    ends = drivers.quarter_ends(store, ticker, period_end)
-
-    def assembled(text: str) -> str:
-        """``loop.assembled`` with today's DCF, as in the evidence: a memo is written today even
-        when a later quarter than its newest report is on file."""
-        table = drivers.section(store, ticker, ends, text, as_of=today)
-        return valuation.with_line(drivers.with_table(text, table), priced)
-
-    body = assembled(writer(asked, ticker))
+    # Today's DCF, as in the evidence, even when a later quarter than the newest report is on file.
+    body = loop.assembled(store, ticker, period_end, writer(asked, ticker), priced, as_of=today)
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -649,7 +642,7 @@ def write(
             return Memo(ticker, status, result.artifact_id, period_end)
         if attempt == 0:
             revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
-            body = assembled(revised)
+            body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]
     )

@@ -1,6 +1,6 @@
 """gate-v15: actuals, guidance and estimates are admitted apart. A DCF run supports its own
-assumptions, a labelled and anchored estimate is admitted and recorded, and nothing outside
-those lanes is any looser than before. Synthetic issuers; no network, no LLM."""
+assumptions, a figure marked ``[e:estimate]`` or ``[e:scenario]`` is admitted and recorded, and
+every figure without that token needs its source. Synthetic issuers; no network, no LLM."""
 
 from __future__ import annotations
 
@@ -20,12 +20,15 @@ from kernel.tests import dcf_synthetic as synthetic
 ENDS = ["2026-03-31", "2026-06-30", "2026-09-30"]
 DAY = dt.date(2026, 11, 20)
 MISCITED, UNCITED = "figure_not_in_cited_source", "uncited_figure"
+OUTSIDE, UNANCHORED = "estimate_outside_forward_section", "estimate_without_baseline"
+ENDED, STRAY = "estimate_of_ended_period", "estimate_marks_no_figure"
 
 
 @pytest.fixture
 def store(tmp_path: Path) -> Iterator[KernelStore]:
-    """ACME: revenue and its year-earlier base, a 90-day NPL ratio ([f:1]), a candidate fact
-    ([f:2]), a call passage ([p:1]), revenue growth guidance and a price."""
+    """ACME: revenue and its year-earlier base, a 90-day NPL ratio ([f:1]), a loss allowance
+    ([f:2]), a candidate fact ([f:3]), a call passage ([p:1]), revenue growth guidance and a
+    price."""
     kernel = KernelStore.create(tmp_path / "k.db")
     kernel.begin()
     kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME"}])
@@ -39,13 +42,15 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
           "text": "We see revenue growth of 21% next quarter."}],
     )  # fmt: skip
     keys = ("fin:revenue", "fin:gross_profit", "fin:operating_income", "kpi:ACME:npl_90",
-            "claim:calc:revenue_yoy")  # fmt: skip
+            "fin:loan_loss_allowance", "claim:calc:revenue_yoy")  # fmt: skip
     kernel.ensure_metrics([{"key": k, "family": "financial", "label": k} for k in keys])
     base: dict[str, Any] = {"issuer_id": 1, "document_id": 1, "dims_json": "{}"}
     base |= {"kind": "reported", "status": "admitted", "period_type": "Q3"}
     npl = base | {"metric_key": "kpi:ACME:npl_90", "period_end": ENDS[-1], "unit": "percent"}
     kernel.insert_one("facts", npl | {"id": 1, "value": 7.3})
-    kernel.insert_one("facts", npl | {"id": 2, "value": 9.9, "status": "candidate"})
+    allowance = {"metric_key": "fin:loan_loss_allowance", "period_end": ENDS[-1], "unit": "USD"}
+    kernel.insert_one("facts", base | allowance | {"id": 2, "value": 2.1e9, "currency": "USD"})
+    kernel.insert_one("facts", npl | {"id": 3, "value": 9.9, "status": "candidate"})
     quarters = {
         ("2025-06-30", "Q2"): 40e6, ("2025-09-30", "Q3"): 42e6,
         ("2026-06-30", "Q2"): 48e6, ("2026-09-30", "Q3"): 50.4e6,
@@ -68,16 +73,17 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
         | {"extractor": "kernel.commitments", "captured_at": "2026-11-01T00:00:00+00:00"},
     )
     kernel.commit()
-    kernel.add_series(
-        [
-            {"series_key": "price:ACME", "ticker": "ACME", "kind": "price", "value": 61.25,
-             "observed_on": "2026-11-19", "period_end": None, "unit": "USD", "currency": "USD",
-             "publisher": "test", "detail_json": None, "supersedes_id": None,
-             "captured_at": "2026-11-19T00:00:00+00:00"}
-        ]
-    )  # fmt: skip
+    kernel.add_series([_series("price:ACME", "price", 61.25, "USD")])
     yield kernel
     kernel.close()
+
+
+def _series(key: str, kind: str, value: float, unit: str) -> dict[str, Any]:
+    return {
+        "series_key": key, "ticker": "ACME", "kind": kind, "value": value, "unit": unit,
+        "observed_on": "2026-11-19", "period_end": None, "publisher": "test", "currency": "USD",
+        "detail_json": None, "supersedes_id": None, "captured_at": "2026-11-19T00:00:00+00:00",
+    }  # fmt: skip
 
 
 def _run(store: KernelStore, engine: str, inputs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
@@ -96,27 +102,27 @@ def _refused(
     return [(f.figure, f.reason) for f in failures]
 
 
-def _estimates(
-    store: KernelStore, body: str, reported: artifacts.Reported | None = REPORTED
-) -> list[dict[str, object]]:
-    _, found = artifacts.check(store, body, require_case=False, reported=reported)
-    return [c for c in found if c.get("lane") == "forward_estimate"]
+def _estimates(store: KernelStore, body: str) -> list[dict[str, object]]:
+    _, found = artifacts.check(store, body, require_case=False, reported=REPORTED)
+    return [c for c in found if c.get("lane") == "analyst_estimate"]
 
 
 # --- lanes 1 and 2: as strict as before ---------------------------------------------------------
 
 
-def test_outside_the_forward_lane_every_figure_still_needs_its_source(store: KernelStore) -> None:
+def test_every_figure_without_a_token_needs_its_source(store: KernelStore) -> None:
     assert artifacts.GATE_VERSION == "gate-v15"
     assert _refused(store, "The 90-day NPL ratio was 7.3% [f:1].") == []
     for body, failure in (
         ("The NPL ratio was 7.3%.", ("7.3%", UNCITED)),
         ("The NPL ratio was 8.3% [f:1].", ("8.3%", MISCITED)),
-        ("The NPL ratio could reach 9.0% [f:1].", ("9.0%", MISCITED)),  # supposed, not labelled
         ("Inference: the NPL ratio could reach 9.0% [f:1].", ("9.0%", MISCITED)),
-        ("In this scenario: the NPL ratio reaches 9.0% [f:1].", ("9.0%", MISCITED)),
         ("Management guided to 25% growth [p:1].", ("25%", MISCITED)),
-        ("## What changed\nThe stress scenario takes NPL to 9.0% [f:1].", ("9.0%", MISCITED)),
+        # Neither a label, a forward heading nor a "would" stands in for the token.
+        ("Scenario: the NPL ratio would reach 9.0% [f:1].", ("9.0%", MISCITED)),
+        ("Estimate: FY28 NPL ratio of 9.0% against 7.3% [f:1].", ("9.0%", MISCITED)),
+        ("## Forward scenarios\nIn a stress, NPL would reach 9.0% [f:1].", ("9.0%", MISCITED)),
+        ("## Forward scenarios\nIn a stress, NPL would reach 9.0%.", ("9.0%", UNCITED)),
     ):
         assert _refused(store, body) == [failure], body
         assert _estimates(store, body) == [], body
@@ -143,8 +149,10 @@ def test_a_dcf_cite_supports_what_that_run_stores(store: KernelStore) -> None:
             f"The {name} case is worth ${cases[name]['value_per_share']:.2f} a share {cite}."
             for name in ("bear", "base", "bull")
         ),
+        f"| Core revenue growth | 12% {cite} |",
     ):
-        assert _refused(store, true) == [], true
+        for reported in (REPORTED, None):  # every caller
+            assert _refused(store, true, reported) == [], true
         assert _estimates(store, true) == [], true  # supported, so not an estimate of ours
     bull = cases["bull"]["value_per_share"]
     for false, figure in (
@@ -157,6 +165,24 @@ def test_a_dcf_cite_supports_what_that_run_stores(store: KernelStore) -> None:
         (f"The model assumes a 110% margin {cite}.", "110%"),  # a beta is no percent
     ):
         assert _refused(store, false) == [(figure, MISCITED)], false
+
+
+@pytest.mark.parametrize("consensus", [0.15, 15.0])
+def test_each_figure_finds_its_own_source_among_the_cites(
+    store: KernelStore, consensus: float
+) -> None:
+    """Round 3, finding 2: "consensus of" beside the model's figure does not taint it."""
+    model, _ = _run(store, "fcff", synthetic.FCFF)
+    unit = "ratio" if consensus < 1 else "percent"
+    row = _series("consensus:ACME:growth_fy:2027-12-31", "consensus", consensus, unit)
+    street = f"[s:{store.add_series([row])[0]}]"
+    said = "The owner's model assumes 12% core growth against consensus of 15%"
+    assert _refused(store, f"{said} {model} {street}.") == []
+    assert _refused(store, f"{said} {model}.") == [("15%", MISCITED)]
+    assert _refused(store, f"{said} {street}.") == [("12%", MISCITED)]
+    mixed = f"{said}, with NPL at 7.3% and guidance of 21% {model} {street} [f:1] [p:1]."
+    assert _refused(store, mixed) == []
+    assert _refused(store, mixed.replace("7.3%", "8.3%")) == [("8.3%", MISCITED)]
 
 
 def test_a_dcf_cite_supports_a_lenders_unit_economics(store: KernelStore) -> None:
@@ -176,94 +202,6 @@ def test_a_dcf_cite_supports_a_lenders_unit_economics(store: KernelStore) -> Non
          f"{held['outputs']['rows'][4]['customers_m']:.1f} million"),
     ):  # fmt: skip
         assert _refused(store, false) == [(figure, MISCITED)], false
-
-
-def test_an_assumption_told_as_a_result_is_refused(store: KernelStore) -> None:
-    cite, _ = _run(store, "fcff", synthetic.FCFF)
-    for conflated in (
-        f"Core revenue grew 12% {cite}.",
-        f"Core growth was 12% last quarter {cite}.",
-        f"Management guided to 12% growth {cite}.",
-        # Naming the model somewhere in the sentence excuses nothing.
-        f"Core revenue grew 12%, as the owner's model assumed {cite}.",
-        f"Core revenue grew 12% as the owner's model assumed {cite}.",
-        f"As the base case assumed, core revenue grew 12% {cite}.",
-        f"Core growth accelerated to 12%, in line with the owner's model {cite}.",
-        f"Management guided to 12% growth, matching the base case {cite}.",
-        f"Management's 12% growth guidance matches the base case {cite}.",
-        f"The model was right that core revenue grew 12% {cite}.",
-        # Nor is an assumption stated without saying whose it is.
-        f"Core revenue growth of 12% {cite}.",
-        f"The business model delivers 12% growth {cite}.",
-        # A result set beside the model is a result, with or without a verb that says so.
-        f"Q3 2026 core revenue growth of 12% supports the owner's model {cite}.",
-        f"Core growth is 12%, and the owner's model agrees {cite}.",
-        f"The owner's model agrees, and core growth is 12% {cite}.",
-        f"The owner's model agrees: core growth is 12% {cite}.",
-        f"The owner's model matches core growth of 12% {cite}.",
-        f"In line with the owner's model, core growth of 12% {cite}.",
-        f"The owner's model meets actual core growth of 12% {cite}.",
-        f"The owner's model is on track with core growth of 12% {cite}.",
-        f"The base case holds: core growth came in at 12% {cite}.",
-        f"Management assumes 12% growth {cite}.",
-        f"The owner's model takes 12% core growth last quarter {cite}.",
-        # A run holds yearly assumptions, so none is of a quarter or of a year already reported.
-        f"The owner's model puts Q3 2026 core growth at 12% {cite}.",
-        f"The owner's model puts core growth at 12% this quarter {cite}.",
-        f"The owner's model puts core growth at 12% in FY2025 {cite}.",
-    ):
-        for reported in (REPORTED, None):  # every caller is held to this
-            assert _refused(store, conflated, reported) == [("12%", MISCITED)], conflated
-        assert _estimates(store, conflated) == [], conflated
-    for set_by_owner in (
-        f"The owner's model was set at 12% core growth {cite}.",
-        f"Core revenue grew, and the owner's model assumed 12% from here {cite}.",
-        f"The owner's model assumes core revenue growth of 12% {cite}.",
-        f"The owner's model, set on 2026-09-30, takes core growth from 12% to 4.0% {cite}.",
-        f"The owner's model set on 2026-09-30 assumes 12% core growth {cite}.",
-        f"In the owner's base case, core growth is 12% and fades to 4.0% {cite}.",
-        f"The model's near-term core growth is 12% {cite}.",
-        f"The least supported assumption is the 28.0% margin in Year-10 {cite}.",
-        f"- **Owner's model:** 12% growth, 28.0% margins and a 14.0x multiple {cite}.",
-        f"The owner's model assumes core growth of 12% against an NPL ratio of 7.3% in Q3 2026 "
-        f"[f:1] {cite}.",
-    ):
-        for reported in (REPORTED, None):
-            assert _refused(store, set_by_owner, reported) == [], set_by_owner
-
-
-def test_a_table_gives_a_figure_to_the_model_only_by_its_titles(store: KernelStore) -> None:
-    cite, _ = _run(store, "fcff", synthetic.FCFF)
-
-    def table(head: str, label: str, column: str = "Value") -> str:
-        return f"| {head} | {column} |\n| --- | --- |\n| {label} | 12% {cite} |"
-
-    for conflated in (
-        f"| Reported core revenue growth | 12% {cite} |",
-        f"| Core revenue growth | 12% {cite} |",
-        table("Metric", "Core revenue growth"),
-        table("Metric", "Core revenue growth", "Historical Actuals"),
-        table("Metric", "Core revenue growth", "Q3 2026"),
-        table("Metric", "Core revenue growth", "2026-09-30"),
-        # The model's name in one title does not excuse the other.
-        table("Metric", "Reported core revenue growth", "Owner model"),
-        table("Metric", "Core revenue grew", "Owner model"),
-        table("Metric", "Management guidance", "Owner model"),
-        table("Metric", "Owner model: core growth", "Company Guidance"),
-        table("Metric", "Owner model: core growth", "Actual, FY2025"),
-        table("Owner model", "Core revenue growth"),  # the heading of another column
-        # A heading rules its own table only.
-        table("Metric", "None", "Owner model").replace(f"12% {cite}", "n/a")
-        + f"\n\n| Core revenue growth | 12% {cite} |",
-    ):
-        for reported in (REPORTED, None):
-            assert _refused(store, conflated, reported) == [("12%", MISCITED)], conflated
-    for owned in (
-        table("Metric", "Core revenue growth", "Owner model"),
-        table("Metric", "Owner model: core growth"),
-        f"| Core growth, owner's model | 12% {cite} |",
-    ):
-        assert _refused(store, owned) == [], owned
 
 
 def test_a_length_or_a_shape_is_no_multiple(store: KernelStore) -> None:
@@ -302,138 +240,157 @@ def test_only_a_dcf_run_supports_its_detail(store: KernelStore) -> None:
 
 # --- lane 3: the analyst's own estimates --------------------------------------------------------
 
-ANCHORED = (
-    "Scenario: the 90-day NPL ratio was 7.3% [f:1]; if it rose to 9.0%, losses would pass the "
-    "allowance."
+STRESS = (
+    "Scenario: the 90-day NPL ratio was 7.3% [f:1]; if it rose to 9.0% [e:scenario], losses would "
+    "exceed the allowance of $2.1 billion."
 )
+SOURCED = STRESS.replace("$2.1 billion", "$2.1 billion [f:2]")
+
+
+def test_an_actual_beside_a_marked_estimate_still_needs_its_source(store: KernelStore) -> None:
+    """Round 3, finding 1: the allowance is a reported figure, whatever the clause supposes."""
+    assert _refused(store, STRESS) == [("$2.1 billion", MISCITED)]
+    assert _refused(store, SOURCED) == []
+    (estimate,) = _estimates(store, SOURCED)
+    assert estimate["figure"] == "9.0%" and estimate["kind"] == "scenario"
+    wrong = SOURCED.replace("$2.1 billion", "$3.1 billion")
+    assert _refused(store, wrong) == [("$3.1 billion", MISCITED)]
+    for actual in (
+        "losses would exceed the prior peak of 8.5%",
+        "losses would double the historical average of 4.5%",
+        "capital would fall below the regulatory minimum of 10.5%",
+        "its 40% margin could compress",
+        "growth of 40% would fade",
+        "growth accelerated to 40%",
+    ):
+        (figure,) = re.findall(r"[\d.]+%", actual)
+        for body in (
+            f"Scenario: from 7.3% [f:1], NPL could reach 9.0% [e:scenario] and {actual}.",
+            f"## Forward scenarios\nFrom 7.3% [f:1], NPL could reach 9.0% [e:scenario]; {actual}.",
+        ):
+            assert _refused(store, body) == [(figure, MISCITED)], body
 
 
 @pytest.mark.parametrize(
-    "body",
+    ("body", "figures"),
     [
-        ANCHORED,
-        "- **Scenario:** if the NPL ratio rose to 9.0% from 7.3% [f:1], losses would follow.",
-        "Scenario: if the 90-day NPL ratio rose from the reported 7.3% [f:1] to 9.0%, it would bite.",
-        "Estimate: FY28 NPL ratio of 9.0% against 7.3% today [f:1].",
-        "**Estimate**: the NPL ratio was 7.3% [f:1] but could reach 9.0% by FY2028.",
-        "Estimate: growth of 21% next quarter [p:1] could have slowed to 9.0% by June 2027.",
-        # A year in progress supposes nothing by itself; "would" does, for a quarter still to come.
-        "Estimate: the NPL ratio would reach 9.0% in Q4 2026 from 7.3% in Q3 2026 [f:1].",
-        # A figure of a period still to come may be the subject.
-        "Estimate: an NPL ratio of 9.0% in FY2028 would hurt, against 7.3% now [f:1].",
-        "Estimate: Q4 2026 NPL of 9.0% would hurt, against 7.3% now [f:1].",
-        "## Forward scenarios\nIn a stress, the NPL ratio would reach 9.0% from 7.3% [f:1].",
-        "## Forecast & valuation drivers\n### Credit\nThe bear case takes NPL to 9.0% from 7.3% "
-        "[f:1].",
-        "## Valuation drivers\nA sensitivity: if NPL hit 9.0% against 7.3% [f:1], earnings would halve.",
-    ],
-)
-def test_a_labelled_and_anchored_estimate_is_admitted_and_recorded(
-    store: KernelStore, body: str
-) -> None:
-    assert _refused(store, body) == []
-    (estimate,) = _estimates(store, body)  # the supported 7.3% is not one
-    assert estimate["figure"] == "9.0%" and estimate["cite"] in {"[f:1]", "[p:1]"}
-    # With no quarter named the lane is shut: that caller keeps no record of what it admits.
-    assert _refused(store, body, None) == [("9.0%", MISCITED)]
-
-
-@pytest.mark.parametrize(
-    ("body", "failure"),
-    [
-        ("Estimate: the NPL ratio could reach 9.0%.", ("9.0%", UNCITED)),
-        ("Estimate: revenue was $99 billion [f:1].", ("$99 billion", MISCITED)),
-        ("Estimate: NPL could rise, and revenue was $99 billion [f:1].", ("$99 billion", MISCITED)),
-        ("Scenario: at $99 billion, revenue was a record [f:1].", ("$99 billion", MISCITED)),
-        ("Estimate: FY2024 revenue of $99 billion [f:1].", ("$99 billion", MISCITED)),
-        ("Scenario: the NPL ratio was 8.3% [f:1]; it would then ease.", ("8.3%", MISCITED)),
-        ("Estimate: revenue has grown 40% [f:1].", ("40%", MISCITED)),
-        ("Scenario: management guided to 30% growth [f:1].", ("30%", MISCITED)),
-        ("Estimate: consensus expects 30% growth [f:1].", ("30%", MISCITED)),
-        ("## Forward scenarios\nRevenue grew 40% [f:1].", ("40%", MISCITED)),
-        ("## Forward scenarios\nThe margin is 40% [f:1].", ("40%", MISCITED)),  # not labelled
-        ("## Forward scenarios\nIn a stress, NPL would reach 9.0%.", ("9.0%", UNCITED)),
-        # The lane is the sentence's, and the section's ends at the next heading.
-        ("Scenario: losses would follow [f:1]. NPL would reach 9.0% [f:1].", ("9.0%", MISCITED)),
-        ("## Forward scenarios\nNone.\n## What to watch\nA stress of 9.0% [f:1].",
-         ("9.0%", MISCITED)),
-        ("## Forecast accuracy\nA stress of 9.0% [f:1].", ("9.0%", MISCITED)),
+        (SOURCED, ["9.0%"]),
+        ("- **Scenario:** if NPL rose to **9.0%** [e:scenario] from 7.3% [f:1], losses follow.",
+         ["9.0%"]),
+        ("**Estimate**: FY28 NPL of 9.0%[e:estimate] against 7.3% today [f:1].", ["9.0%"]),
+        ("Estimate: 50 million [e:estimate] customers by FY2028; growth of 21% [p:1].",
+         ["50 million"]),
+        ("Scenario: NPL of 9.0%-10.5% [e:scenario] against 7.3% [f:1].", ["9.0%", "10.5%"]),
+        ("Scenario: losses of $3-4 billion [e:scenario] against $2.1 billion [f:2].",
+         ["$3", "4 billion"]),
+        ("## Forward scenarios\nIn a stress, NPL reaches 9.0% [e:scenario] from 7.3% [f:1].",
+         ["9.0%"]),
+        ("## Forecast\n### Credit\nNPL of 9.0% [e:estimate] against 7.3% [f:1].", ["9.0%"]),
+        ("## Forecast & valuation drivers\nNPL of 9.0% [e:estimate] against 7.3% [f:1].", ["9.0%"]),
+        # Under a forward heading the baseline may be in the sentence before, on the same line.
+        ("## Valuation drivers\nNPL was 7.3% [f:1]. It could reach 9.0% [e:estimate].", ["9.0%"]),
+        ("## Forward scenarios\n| Case | Now | FY2028 |\n| --- | --- | --- |\n"
+         "| Stress | 7.3% [f:1] | 9.0% [e:scenario] |", ["9.0%"]),
     ],
 )  # fmt: skip
-def test_the_forward_lane_refuses_unanchored_and_historical_figures(
-    store: KernelStore, body: str, failure: tuple[str, str]
+def test_a_marked_and_anchored_estimate_is_admitted_and_recorded(
+    store: KernelStore, body: str, figures: list[str]
 ) -> None:
-    assert _refused(store, body) == [failure]
-    assert _estimates(store, body) == []
+    assert _refused(store, body) == []
+    found = _estimates(store, body)
+    assert [e["figure"] for e in found] == figures
+    assert all(e["cite"] and f"[e:{e['kind']}]" in str(e["sentence"]) for e in found)
+    # A caller that keeps no record of what it admits takes none.
+    assert _refused(store, body, None) == [(f, "estimate_not_recorded") for f in figures]
 
 
 @pytest.mark.parametrize(
-    "claim",
+    ("body", "failures"),
     [
-        # Told as a result, whatever the verb: nothing in the figure's own clause supposes it.
-        "revenue growth accelerated to 40%",
-        "revenue growth mushroomed to 40%",
-        "revenue growth came to 40%",
-        "revenue growth is 40%",
-        "revenue growth of 40%",
-        "NPL could rise, revenue growth accelerated to 40%",
-        "NPL could rise after revenue growth spiked to 40%",
-        "NPL could rise as revenue growth accelerated to 40%",
-        "NPL could rise as revenue growth is 40%",
-        "FY2028 revenue growth is 40%",
-        "revenue growth accelerated to 40% if one leaves out currency",
-        "growth that spiked to 40% could fade",
-        # Of a period that had ended by the quarter reported (September 2026).
-        "Q3 2026 revenue growth of 40%",
-        "Q3 2026 revenue growth would be 40%",
-        "revenue growth would be 40% in the third quarter of 2026",
-        "revenue growth would be 40% in the first half of 2026",
-        "revenue growth would be 40% for September 2026",
-        "revenue growth would be 40% at 2026-09-30",
-        "revenue growth would be 40% in FY2025",
-        "FY2026 revenue growth of 40%",  # a year in progress: part of it is reported
-        # Put as the baseline, or as someone else's figure.
-        "growth would fade from 40%",
-        "growth would fade from the reported 40%",
-        "if the current 40% growth held",
-        "growth would fade against 40% last year",
-        "growth would fall short of management's 40%",
-        "growth would match the 40% consensus",
-        # An invented figure of today is the subject of the estimate, or stands beside it.
-        "revenue growth of 40% would fade",
-        "the record 40% margin could compress",
-        "the 40% margin could compress in FY2028",
-        "revenue growth of 40% would fade if rates rose",
-        "40% is what a stress would do",
-        "if the record 40% margin compressed",
-        "a downturn would erode its 40% margin",
-        "the shares would rerate given revenue growth of 40%",
-        "the shares would rerate with revenue growth of 40%",
+        ("Scenario: the NPL ratio could reach 9.0% [e:scenario].", [("9.0%", UNANCHORED)]),
+        ("## Forward scenarios\nNPL could reach 9.0% [e:scenario].\nIt was 7.3% [f:1].",
+         [("9.0%", UNANCHORED)]),
+        ("The NPL ratio was 7.3% [f:1] and could reach 9.0% [e:scenario].", [("9.0%", OUTSIDE)]),
+        ("Scenario: it was 7.3% [f:1]. NPL could reach 9.0% [e:scenario].", [("9.0%", OUTSIDE)]),
+        ("## Forward scenarios\nNone.\n## What to watch\nNPL of 9.0% [e:scenario], not 7.3% [f:1].",
+         [("9.0%", OUTSIDE)]),
+        ("## Forecast accuracy\nNPL of 9.0% [e:estimate], not 7.3% [f:1].", [("9.0%", OUTSIDE)]),
+        ("Scenario: NPL of 9.0% [e:bogus] against 7.3% [f:1].",
+         [("[e:bogus]", "unknown_citation"), ("9.0%", MISCITED)]),
+        # The token marks the figure straight before it and no other.
+        ("Scenario: NPL of 9.0% of loans [e:scenario] against 7.3% [f:1].",
+         [("[e:scenario]", STRAY), ("9.0%", MISCITED)]),
+        ("Scenario: NPL was 7.3% [f:1] [e:scenario].", [("[e:scenario]", STRAY)]),
+        ("Scenario: NPL of 9.0% or 10.5% [e:scenario] against 7.3% [f:1].", [("9.0%", MISCITED)]),
+        # "8.3% to 9.0%" may start from an actual, so its first figure is not taken as marked.
+        ("Scenario: NPL goes from 8.3% to 9.0% [e:scenario], not 7.3% [f:1].",
+         [("8.3%", MISCITED)]),
+    ],
+)  # fmt: skip
+def test_an_estimate_out_of_place_is_refused(
+    store: KernelStore, body: str, failures: list[tuple[str, str]]
+) -> None:
+    assert _refused(store, body) == failures
+
+
+def test_only_a_usable_source_anchors_an_estimate(store: KernelStore) -> None:
+    for cite, reason in (("[f:3]", "citation_candidate"), ("[f:999]", "unknown_citation"),
+                         ("[s:999]", "unknown_citation"), ("[t:nope]", "unknown_citation")):  # fmt: skip
+        body = f"Estimate: the NPL ratio could reach 9.0% [e:estimate] {cite}."
+        assert _refused(store, body) == [(cite, reason), ("9.0%", UNANCHORED)]
+
+
+@pytest.mark.parametrize(
+    ("claim", "admitted"),
+    [
+        ("Q3 2026 growth was 40% [e:estimate]", False),
+        ("in Q3 2026, growth was 40% [e:estimate]", False),
+        ("In the third quarter of 2026, as rates rose, growth was 40% [e:estimate]", False),
+        ("Q3 2026: growth of 40% [e:estimate]", False),
+        ("if last year's slump recurs, growth could be 40% [e:estimate]", True),
+        ("growth was 40% [e:estimate] in the third quarter of 2026", False),
+        ("growth was 40% [e:estimate] for September 2026", False),
+        ("growth was 40% [e:estimate] at 2026-09-30", False),
+        ("growth was 40% [e:estimate] in FY2025", False),
+        ("growth last quarter was 40% [e:estimate]", False),
+        ("the Q3 2026 90-day ratio was 40% [e:estimate]", False),
+        ("the Q3 2026 ratio was 40%-45% [e:estimate]", False),
+        ("growth would be 40% [e:estimate] in Q4 2026", True),
+        ("growth would be 40% [e:estimate] in FY2026", True),  # a year in progress
+        ("after a weak Q3 2026, growth could reach 40% [e:estimate] in FY2028", True),
+        ("growth would be 40% [e:estimate], up from Q3 2026", True),
+        ("growth would be 40% [e:estimate] above last year", True),
+        ("growth reaches 40% [e:estimate] in the last year of the forecast", True),
     ],
 )
-def test_the_forward_lane_refuses_what_is_not_supposed(store: KernelStore, claim: str) -> None:
-    """Each sentence states a true baseline, so only the wording of the claim refuses it."""
-    body = f"Estimate: {claim}; the NPL ratio was 7.3% [f:1]."
-    assert _refused(store, body) == [("40%", MISCITED)]
-    assert _estimates(store, body) == []
+def test_an_estimate_is_of_no_period_already_reported(
+    store: KernelStore, claim: str, admitted: bool
+) -> None:
+    body = f"Estimate: {claim}; the NPL ratio was 7.3% in Q3 2026 [f:1]."
+    refused = {reason for _, reason in _refused(store, body)}
+    assert refused == (set() if admitted else {ENDED})
 
 
-def test_a_count_held_today_is_no_estimate(store: KernelStore) -> None:
-    body = "Estimate: its 40 million customers would churn; the NPL ratio was 7.3% [f:1]."
-    assert _refused(store, body) == [("40 million", MISCITED)]
+def test_the_period_of_a_baseline_is_not_the_estimates(store: KernelStore) -> None:
+    for body in (
+        "Scenario: NPL was 7.3% in Q3 2026 [f:1] and could hit 9.0% [e:scenario].",
+        "Scenario: NPL was 7.3% in Q3 2026 and could hit 9.0% [e:scenario] [f:1].",
+        "Scenario: NPL would reach 9.0% [e:scenario] in Q4 2026 from 7.3% in Q3 2026 [f:1].",
+        "Scenario: from 7.3% (Q3 2026) to 9.0% [e:scenario] by FY2028 [f:1].",
+    ):
+        assert _refused(store, body) == [], body
 
 
-def test_an_estimate_states_its_baseline_as_the_source_does(store: KernelStore) -> None:
-    for body, figures in (
-        ("Scenario: if the NPL ratio rose to 9.0% from 8.3% [f:1], losses would follow.",
-         ["9.0%", "8.3%"]),
-        ("Estimate: the NPL ratio would reach 9.0% [f:1].", ["9.0%"]),
-        # The 90 of the metric's name is no baseline, though the gate reads it as supported.
-        ("Estimate: the 90-day NPL ratio would reach 9.0% [f:1].", ["9.0%"]),
-        # One true figure does not excuse a false baseline beside it.
-        ("Scenario: from 8.3% the NPL ratio would reach 9.0%, against 7.3% [f:1].", ["8.3%"]),
-    ):  # fmt: skip
-        assert _refused(store, body) == [(figure, MISCITED) for figure in figures], body
+def test_a_table_title_dates_the_estimates_under_it(store: KernelStore) -> None:
+    def table(column: str, label: str = "NPL ratio") -> str:
+        return (
+            f"## Forward scenarios\n| Metric | Now | {column} |\n| --- | --- | --- |\n"
+            f"| {label} | 7.3% [f:1] | 9.0% [e:scenario] |"
+        )
+
+    assert _refused(store, table("FY2028")) == []
+    for dated in (table("Q3 2026"), table("Stress", "Q3 2026 NPL ratio")):
+        assert _refused(store, dated) == [("9.0%", ENDED)], dated
 
 
 def test_a_reported_period_is_read_in_the_fiscal_calendar(store: KernelStore) -> None:
@@ -447,12 +404,12 @@ def test_a_reported_period_is_read_in_the_fiscal_calendar(store: KernelStore) ->
         (january, "Q3 FY2027", False), (january, "Q4 FY2027", True), (january, "FY2026", False),
         (january, "October 2026", False), (january, "November 2026", True),
     ):  # fmt: skip
-        body = f"Estimate: {period} growth would be 40%; the NPL ratio was 7.3% [f:1]."
-        assert _refused(store, body, reported) == ([] if admitted else [("40%", MISCITED)]), body
+        body = f"Estimate: {period} growth would be 40% [e:estimate]; NPL was 7.3% [f:1]."
+        assert _refused(store, body, reported) == ([] if admitted else [("40%", ENDED)]), body
 
 
 def test_save_reads_estimates_against_the_quarter_it_judges(store: KernelStore) -> None:
-    body = "Estimate: Q4 2026 NPL would be 9.0% against 7.3% [f:1]."
+    body = "Estimate: Q4 2026 NPL would be 9.0% [e:estimate] against 7.3% [f:1]."
 
     def saved(key: str, period_end: str, judged: str | None = None) -> bool:
         return artifacts.save(
@@ -469,34 +426,26 @@ def test_save_reads_estimates_against_the_quarter_it_judges(store: KernelStore) 
     assert not saved("d", ENDS[-1])
 
 
-def test_only_a_usable_source_anchors_an_estimate(store: KernelStore) -> None:
-    for cite, reason in (("[f:2]", "citation_candidate"), ("[f:999]", "unknown_citation"),
-                         ("[s:999]", "unknown_citation"), ("[t:nope]", "unknown_citation")):  # fmt: skip
-        body = f"Estimate: the NPL ratio could reach 9.0% {cite}."
-        assert _refused(store, body) == [(cite, reason), ("9.0%", MISCITED)]
-        assert _estimates(store, body) == []
-
-
 def test_a_saved_artifact_keeps_its_estimates_on_record(store: KernelStore) -> None:
     result = artifacts.save(
         store,
         kind="research_memo",
         ticker="ACME",
         period_end=ENDS[-1],
-        body_md=f"## Forward scenarios\n{ANCHORED}",
+        body_md=f"## Forward scenarios\n{SOURCED}",
         input_sha256="abc",
     )
     assert result.saved and result.artifact_id is not None, result.failures
     row = store.artifact_by_id(result.artifact_id)
     assert row is not None and row["verification"] == "gate-v15"
-    fact, estimate = json.loads(row["citations_json"])
-    assert fact["cite"] == "[f:1]" and "lane" not in fact
+    npl, allowance, estimate = json.loads(row["citations_json"])
+    assert (npl["cite"], allowance["cite"]) == ("[f:1]", "[f:2]") and "lane" not in npl
     assert estimate == {
-        "cite": "[f:1]",
-        "lane": "forward_estimate",
-        "label": "Scenario",
+        "cite": "[f:1] [f:2]",
+        "lane": "analyst_estimate",
+        "kind": "scenario",
         "figure": "9.0%",
-        "sentence": ANCHORED,
+        "sentence": SOURCED,
     }
 
 

@@ -75,6 +75,11 @@ from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
 
 PORT = 7431
 _CITE = re.compile(r"\[(f|p|t|s|d):([A-Za-z0-9_.@-]+)\]")
+_ESTIMATE = re.compile(r"\[e:(estimate|scenario)\]")  # after a figure of the analyst's own
+_ESTIMATE_TAGS = {
+    "estimate": ("Est.", "Analyst forward estimate"),
+    "scenario": ("Scen.", "Analyst scenario"),
+}
 _SHA = re.compile(r"[0-9a-f]{64}")
 _LOCAL_CSS = """
 .k-doc { margin: 0 auto; }
@@ -84,6 +89,7 @@ _LOCAL_CSS = """
 .mono { font-family: var(--mono); }
 td.num { white-space: nowrap; }
 a.k-fn + a.k-fn { margin-left: 3px; }
+.k-est { color: var(--muted); font-size: var(--fs-caption); white-space: nowrap; }
 section { margin-top: var(--sp-5); }
 form.inline { display: inline-flex; gap: 4px; margin: 0; }
 form.add { display: grid; gap: var(--sp-2); grid-template-columns: 8rem minmax(0, 1fr) auto; }
@@ -258,7 +264,8 @@ def _anchor(target: object, inner: str, attrs: str = "") -> str:
 
 
 def _cites(text: str) -> str:
-    """Escape ``text`` and turn each cite token into a link to its source."""
+    """Escape ``text``, turn each cite token into a link to its source, and show each estimate
+    token as a quiet tag."""
 
     def link(match: re.Match[str]) -> str:
         kind, ref = match.group(1), match.group(2)
@@ -272,7 +279,17 @@ def _cites(text: str) -> str:
         out.append(link(match))
         last = match.end()
     out.append(_bold(text[last:]))
-    return "".join(out)
+    return _ESTIMATE.sub(_estimate_tag, "".join(out))
+
+
+def _estimate_tag(match: re.Match[str]) -> str:
+    words, title = _ESTIMATE_TAGS[match[1]]
+    return f"<span class='k-est' title='{title}'>{words}</span>"
+
+
+def _plain_estimates(text: str) -> str:
+    """Estimate tokens as bare words, for a place that takes no markup."""
+    return _ESTIMATE.sub(lambda match: _ESTIMATE_TAGS[match[1]][0], text)
 
 
 def _bold(text: str) -> str:
@@ -305,7 +322,7 @@ def markdown(body: str, outline: list[reader_v4.Heading] | None = None) -> str:
                     + "</tr>"
                     for row in grid[1:]
                 ]
-                html.append(_table(grid[0], rows))
+                html.append(_table([_plain_estimates(head) for head in grid[0]], rows))
                 grid = []
             continue
         if stripped.startswith("- ") and not in_list:
@@ -323,7 +340,7 @@ def markdown(body: str, outline: list[reader_v4.Heading] | None = None) -> str:
                 level = min(depth + 1, 4)
                 html.append(f"<h{level}>{_cites(words)}</h{level}>")
                 continue
-            found = reader_v4.heading(depth, words, outline)
+            found = reader_v4.heading(depth, _plain_estimates(words), outline)
             inside = depth == 3 and any(h.level == 2 for h in outline)
             while len(nested) > inside:
                 html.append("</section>")

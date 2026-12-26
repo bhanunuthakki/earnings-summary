@@ -267,15 +267,14 @@ def _table(
     heads: Sequence[str],
     rows: Sequence[Sequence[Sequence[str]]],
 ) -> list[str]:
-    """A table of the rows the save gate admits under these headings, or nothing. Each row is
-    given as its versions; the first that passes is shown."""
+    """A table of the rows the save gate admits, or nothing. Each row is given as its versions;
+    the first that passes is shown."""
     top = ["| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads)]
     kept: list[str] = []
     for versions in rows:
         for cells in versions:
             row = "| " + " | ".join(cells) + " |"
-            text = "\n".join([*top, row])  # the heading says whose a figure is
-            if not artifacts.check(store, text, owner, require_case=False)[0]:
+            if not artifacts.check(store, row, owner, require_case=False)[0]:
                 kept.append(row)
                 break
     return ["", *top, *kept] if kept else []

@@ -1,5 +1,5 @@
-"""Who may admit a forward estimate: only a caller that keeps the citation list, where each one is
-recorded. The wording rules are in ``test_gate_v15``. Synthetic issuer; no network, no LLM."""
+"""Who may admit a marked estimate: only a caller that keeps the citation list, where each one is
+recorded. The other rules are in ``test_gate_v15``. Synthetic issuer; no network, no LLM."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from kernel import artifacts, dcf_assume, lenses
 from kernel.store import KernelStore
 
 END = "2026-09-30"
-ESTIMATE = "Scenario: if the NPL ratio rose to 9.0% from 7.3% [f:1], losses would follow."
+ESTIMATE = "Scenario: if NPL rose to 9.0% [e:scenario] from 7.3% [f:1], losses would follow."
 
 
 @pytest.fixture
@@ -40,7 +40,7 @@ def test_save_admits_an_estimate_and_keeps_it_on_record(store: KernelStore) -> N
     assert result.saved and result.artifact_id is not None, result.failures
     row = store.artifact_by_id(result.artifact_id)
     assert row is not None and row["verification"] == artifacts.GATE_VERSION
-    kept = [c for c in json.loads(row["citations_json"]) if c.get("lane") == "forward_estimate"]
+    kept = [c for c in json.loads(row["citations_json"]) if c.get("lane") == "analyst_estimate"]
     assert [(c["figure"], c["cite"], c["sentence"]) for c in kept] == [("9.0%", "[f:1]", ESTIMATE)]
 
 
@@ -48,7 +48,7 @@ def test_a_caller_that_keeps_no_citations_admits_no_estimate(
     store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     failures, citations = artifacts.check(store, ESTIMATE, require_case=False)
-    assert [(f.figure, f.reason) for f in failures] == [("9.0%", "figure_not_in_cited_source")]
+    assert [(f.figure, f.reason) for f in failures] == [("9.0%", "estimate_not_recorded")]
     assert all("lane" not in c for c in citations)
 
     refused = dcf_assume._gate(store, ESTIMATE)  # pyright: ignore[reportPrivateUsage]

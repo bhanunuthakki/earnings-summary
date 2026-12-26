@@ -82,8 +82,12 @@ from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 KIND = "post_earnings_readout"
 COVERAGE_MIN_QUARTERS = 6
 COVERAGE_TARGET_QUARTERS = 8
-DECK_PROMPT_VERSION = "kernel-loop-readout@12"  # 12: 10 plus deck notes, named as slides
-PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
+# 13: 11 plus deck notes; 12: 10 plus deck notes, named as slides
+DECK_PROMPT_VERSION = "kernel-loop-readout@13"
+# 11: three lanes, estimates marked [e:] (a row of 2026-12-23 to 2026-12-25 under 11 is 10 plus deck
+# notes); 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in
+# evidence, Guided column
+PROMPT_VERSION = "kernel-loop-readout@11"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -408,16 +412,19 @@ def skill(name: str = "readout") -> str:
     )
 
 
-def assembled(store: KernelStore, ticker: str, period_end: str, text: str, priced: str) -> str:
-    """The writer's text with the code-written sections: the drivers table, then valuation."""
-    issuer_id = store.issuer_id(ticker)
-    assert issuer_id is not None
-    wanted = [
-        quarter_before(period_end, issuers.period_months(ticker) * back) if back else period_end
-        for back in range(drivers.QUARTERS)
-    ]
-    ends = [facts.fact_end(store, issuer_id, end) for end in reversed(wanted)]
-    table = drivers.section(store, ticker, ends, text)
+def assembled(
+    store: KernelStore,
+    ticker: str,
+    period_end: str,
+    text: str,
+    priced: str,
+    *,
+    as_of: dt.date | None = None,
+) -> str:
+    """The writer's text with the code-written sections: the drivers table, then valuation. The
+    table shows the DCF of ``as_of``, by default the day a readout of the quarter is priced."""
+    ends = drivers.quarter_ends(store, ticker, period_end)
+    table = drivers.section(store, ticker, ends, text, as_of=as_of)
     return valuation.with_line(drivers.with_table(text, table), priced)
 
 
@@ -437,7 +444,8 @@ def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
         "the cite tokens in that JSON. Every number must sit in a sentence with a cite whose "
-        "value matches it at the precision you show. Each rule carries the verdict code already "
+        "value matches it at the precision you show, except an estimate of your own that you mark "
+        "[e:estimate] or [e:scenario] as the skill says. Each rule carries the verdict code already "
         "judged: report it, do not re-judge it. A rule with excluding_one_time_items has a second "
         "verdict on figures excluding disclosed one-time items: state both. State the case verdict "
         "with its [t:case] cite, and in that sentence say the soft rules were not judged when "

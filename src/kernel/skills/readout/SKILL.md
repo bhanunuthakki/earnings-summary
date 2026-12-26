@@ -18,8 +18,8 @@ Include: earnings-summary-investing/references/research-bar.md
 
 - Figures come only from `facts.get` or `calc.*` (`python -m kernel get` / `kernel calc`),
   or from a passage that states them. Never do
-  arithmetic in prose, except in an `Estimate:` or `Scenario:` sentence (see the citation
-  rules). If a growth rate or margin you need is not a fact, say it is not
+  arithmetic in prose, except for an estimate of your own marked `[e:estimate]` or
+  `[e:scenario]` (see the citation rules). If a growth rate or margin you need is not a fact, say it is not
   available. Do not compute it.
 - Management wording comes only from passages (`python -m kernel passages`): call turns,
   or press-release and letter pages.
@@ -181,24 +181,23 @@ Include: earnings-summary-investing/references/research-bar.md
      assumes") or your own estimate. The code-appended `## Drivers` section sets the owner's DCF
      assumptions beside the actuals and guidance; do not write or repeat it.
      Name the owner's model before each of its figures: "the owner's model assumes 12% core
-     growth". In a table, the row's label or the column's heading names it. The gate refuses a
-     figure of the model that is told as a result or guidance ("core revenue grew 12%, as the
-     model assumed"), set beside the model ("core growth is 12%, and the model agrees"), or
-     given to a quarter or a period already reported.
+     growth". Never tell one as a result or guidance ("core revenue grew 12%, as the model
+     assumed"): the gate checks the value only, so this is yours to get right.
 - Your own estimate is the one exception to the rule that every number matches its cite,
-  wherever that rule is stated. Open the sentence with `Estimate:` or `Scenario:`, and in that
-  same sentence state the baseline it starts from, with its exact value and cite. Put "would",
-  "could" or "if" before each estimated figure, in its own clause:
-  `Scenario: the 90-day NPL ratio was 7.3% [f:1201]; if it rose to 9.0%, new losses would pass
-  the allowance.`
-  The gate refuses the estimate when the sentence has no baseline value that matches its cite,
-  when the clause tells a result, guidance or consensus, when the figure is itself put as a
-  baseline ("from 8.3%", "its 8.3%", "the current 8.3%"), when it is the subject of the estimate
-  ("growth of 40% would fade" claims that growth is 40% today), or when it is for a period
-  already reported. Use
-  one or two at most, under **What is in the price** or **Risk buffers**, and only where they
-  test the case. A readout saved by hand with `kernel save` takes none: that command checks
-  with the estimate lane shut.
+  wherever that rule is stated. Open the sentence with `Estimate:` or `Scenario:`, state the
+  baseline it starts from with its cite, and put `[e:estimate]` or `[e:scenario]` straight after
+  each figure you estimate:
+  `Scenario: the 90-day NPL ratio was 7.3% [f:1201]; if it rose to 9.0% [e:scenario], new losses
+  would pass the allowance of $2.1 billion [f:1202].`
+  - The token goes after the figure and its unit, before any other word or cite:
+    `50 million [e:estimate] customers`. One token after a range with a dash
+    (`9.0%-10.5% [e:scenario]`) marks both ends; otherwise mark each figure.
+  - Every figure without the token needs its own source, in this sentence too: the allowance
+    above is a reported actual, so it has its cite.
+  - Never mark an actual, guidance, consensus or a figure of the owner's model. The gate refuses
+    a marked figure in a sentence with no cited baseline, or for a period already reported.
+  - Use one or two at most, under **What is in the price** or **Risk buffers**, and only where
+    they test the case. A readout saved by hand with `kernel save` takes none.
 - Years and quarter names (`2026`, `Q3`, `FY2026`) need no cite. Spell out small counts
   that are not data ("two quarters").
 
