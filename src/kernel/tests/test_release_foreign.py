@@ -1,4 +1,4 @@
-"""Foreign-issuer release derivation fixes and LVMUY/NTDOY/1548.HK config tests (offline)."""
+"""Foreign-issuer release derivation fixes and LVMUY/NTDOY config tests (offline)."""
 
 from __future__ import annotations
 
@@ -522,20 +522,21 @@ def test_lvmuy_release_lines_cover_all_22_table_metrics_and_q4_prose() -> None:
     assert {r["currency"] for r in seg_rows} == {"EUR"}
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 @pytest.mark.parametrize(
     ("ticker", "label", "fye_month", "months", "period_end", "expected_period_type"),
     [
         ("NTDOY", "Profit attributable to owners of parent", 3, 6, "2026-09-30", "6M"),
         ("NTDOY", "Profit attributable to owners of the parent", 3, 12, "2026-03-31", "FY"),
-        ("1548.HK", "Profit for the period", 12, 6, "2026-06-30", "6M"),
-        ("1548.HK", "Profit for the year", 12, 12, "2025-12-31", "FY"),
-        ("1548.HK", "Loss for the period", 12, 6, "2025-06-30", "6M"),
-        ("1548.HK", "Loss for the year", 12, 12, "2024-12-31", "FY"),
-        ("1548.HK", "Profit/(loss) for the period", 12, 6, "2026-06-30", "6M"),
-        ("1548.HK", "Profit / (loss) for the year", 12, 12, "2025-12-31", "FY"),
-        ("1548.HK", "(Loss)/profit for the year", 12, 12, "2025-12-31", "FY"),
-        ("1548.HK", "Loss/profit for the period", 12, 6, "2026-06-30", "6M"),
-        ("1548.HK", "Profit (loss) for the period", 12, 6, "2026-06-30", "6M"),
+        ("9999.HK", "Profit for the period", 12, 6, "2026-06-30", "6M"),
+        ("9999.HK", "Profit for the year", 12, 12, "2025-12-31", "FY"),
+        ("9999.HK", "Loss for the period", 12, 6, "2025-06-30", "6M"),
+        ("9999.HK", "Loss for the year", 12, 12, "2024-12-31", "FY"),
+        ("9999.HK", "Profit/(loss) for the period", 12, 6, "2026-06-30", "6M"),
+        ("9999.HK", "Profit / (loss) for the year", 12, 12, "2025-12-31", "FY"),
+        ("9999.HK", "(Loss)/profit for the year", 12, 12, "2025-12-31", "FY"),
+        ("9999.HK", "Loss/profit for the period", 12, 6, "2026-06-30", "6M"),
+        ("9999.HK", "Profit (loss) for the period", 12, 6, "2026-06-30", "6M"),
     ],
 )
 def test_generic_net_income_matches_jgaap_and_hkex_labels(
@@ -600,7 +601,7 @@ def test_generic_net_income_rejects_subtotals_and_non_net_income_labels(label: s
     rows = release.facts_from_tables(
         [table],
         [1],
-        ticker="1548.HK",
+        ticker="9999.HK",
         issuer_id=41,
         document_id=1,
         captured_at="2026-08-17T00:00:00+00:00",
@@ -642,7 +643,7 @@ def test_generic_ocf_matches_ifrs_and_hkex_labels(label: str) -> None:
     rows = release.facts_from_tables(
         [table],
         [1],
-        ticker="1548.HK",
+        ticker="9999.HK",
         issuer_id=41,
         document_id=1,
         captured_at="2026-08-17T00:00:00+00:00",
@@ -655,12 +656,7 @@ def test_generic_ocf_matches_ifrs_and_hkex_labels(label: str) -> None:
     assert rows[0]["currency"] == "USD"
 
 
-def test_issuers_config_for_1548hk_lvmuy_and_ntdoy() -> None:
-    hk = issuers.profile("1548.HK")
-    assert hk["currency"] == "USD"
-    assert hk["fiscal_year_end"] == "1231"
-    assert issuers.results_pages("1548.HK") == []
-
+def test_issuers_config_for_lvmuy_and_ntdoy() -> None:
     lvmuy = issuers.profile("LVMUY")
     assert lvmuy["currency"] == "EUR"
     assert lvmuy["fiscal_year_end"] == "1231"

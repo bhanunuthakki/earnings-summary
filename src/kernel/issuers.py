@@ -79,6 +79,55 @@ def results_pages(ticker: str) -> list[dict[str, str]]:
     return cast(list[dict[str, str]], found) if isinstance(found, list) else []
 
 
+_FOREIGN_REGIMES = frozenset(
+    {
+        "foreign",
+        "foreign_private_issuer",
+        "fpi",
+        "20-f",
+        "40-f",
+        "non_us",
+        "non-us",
+        "sedi",
+        "canadian",
+        "hkex",
+        "otc",
+        "ir_only",
+    }
+)
+_DOMESTIC_REGIMES = frozenset({"us", "domestic", "domestic_us", "sec_domestic", "10-k", "10k"})
+
+
+def is_foreign(ticker: str, filing_regime: str | None = None) -> bool:
+    """True when an issuer files outside US domestic Form 10-K / Form 4/5 scope.
+
+    Checks an explicit ``filing_regime`` first (avoiding substring traps such as
+    ``"us" in "non_us"``), then falls back to ``issuers.json`` foreign markers
+    (non-USD currency, ``adr_ratio``, ``results_exhibit`` for 6-K, ``results_pages``,
+    or non-US exchange suffixes like ``.HK``).
+    """
+    regime = (filing_regime or "").strip().lower()
+    if regime:
+        if regime in _DOMESTIC_REGIMES:
+            return False
+        if regime in _FOREIGN_REGIMES or any(
+            tok in regime for tok in ("foreign", "non_us", "non-us", "20-f", "40-f", "sedi", "fpi")
+        ):
+            return True
+    sym = kernel_ticker(ticker)
+    if "." in sym:
+        return True
+    held = profile(sym)
+    if not held:
+        return False
+    return bool(
+        str(held.get("currency", "USD")).upper() != "USD"
+        or held.get("adr_ratio")
+        or held.get("results_exhibit")
+        or held.get("results_pages")
+    )
+
+
 def cadence(ticker: str, metric: str | None = None) -> str:
     """How often the issuer reports: ``quarterly``, or ``semiannual`` for an interim and a
     final report a year (HKEX, or LVMH profit lines while revenue is quarterly)."""

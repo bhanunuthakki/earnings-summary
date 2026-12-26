@@ -1,4 +1,4 @@
-"""Safe XML parsing over the standard library (no ``defusedxml`` dependency).
+"""Safe XML parsing over the standard library (no third-party dependency).
 
 Guards the XML prolog with Expat to forbid entity declarations and external references
 before delegating full parsing to C-accelerated ``xml.etree.ElementTree.fromstring``.

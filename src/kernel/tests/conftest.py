@@ -1,6 +1,7 @@
 """Kernel test options: the slow workbook recalculation tests run only when selected.
 
 ``serve_http`` is the one loopback test server the reader and roster tests share.
+``semiannual_issuer`` configures a synthetic foreign issuer for one test.
 """
 
 from __future__ import annotations
@@ -13,6 +14,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from kernel import issuers
+
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Leave out ``recalc`` tests unless ``-m`` names them (CI does) or ``KERNEL_RECALC=1``."""
@@ -22,6 +25,23 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if slow:
         config.hook.pytest_deselected(items=slow)
         items[:] = [item for item in items if not item.get_closest_marker("recalc")]
+
+
+@pytest.fixture
+def semiannual_issuer(monkeypatch: pytest.MonkeyPatch) -> str:
+    """The ticker of a synthetic HKEX issuer: USD reports twice a year, none of them at SEC."""
+    ticker = "9999.HK"
+    held = {
+        **issuers._all(),  # pyright: ignore[reportPrivateUsage]
+        ticker: {
+            "currency": "USD",
+            "fiscal_year_end": "1231",
+            "cadence": "semiannual",
+            "sec_filer": False,
+        },
+    }
+    monkeypatch.setattr(issuers, "_all", lambda: held)  # the cached original is left untouched
+    return ticker
 
 
 @contextmanager

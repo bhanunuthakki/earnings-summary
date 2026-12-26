@@ -72,7 +72,7 @@ def test_aliases_and_option_symbols() -> None:
     assert issuers.ticker_aliases("ACME") == ("ACME",)
     assert issuers.is_option_symbol(OPTION) and issuers.is_option_symbol(OPTION.lower())
     assert issuers.is_option_symbol("ACME  270115P00200000")  # OCC pads the root to six
-    assert not any(map(issuers.is_option_symbol, ("ACME", "BRK.B", "1548.HK", "CUR:USD", "")))
+    assert not any(map(issuers.is_option_symbol, ("ACME", "BRK.B", "9999.HK", "CUR:USD", "")))
 
 
 def test_a_carried_share_class_dcf_is_never_orphaned(store: KernelStore) -> None:
@@ -157,11 +157,12 @@ def test_book_weights_merge_share_classes_and_drop_option_symbols(store: KernelS
         assert audit.weight_snapshots(store, DAY) == [(DAY, pytest.approx(weights))]
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 def test_only_a_stated_semi_annual_reporter_reports_in_halves() -> None:
-    assert (issuers.cadence("1548.HK"), issuers.period_months("1548.HK")) == ("semiannual", 6)
+    assert (issuers.cadence("9999.HK"), issuers.period_months("9999.HK")) == ("semiannual", 6)
     assert (issuers.cadence("ACME"), issuers.period_months("ACME")) == ("quarterly", 3)
     kinds = ("Q2", "6M", "H2", "9M", "FY", None)
-    assert [k for k in kinds if issuers.single_period("1548.HK", k)] == ["Q2", "6M", "H2"]
+    assert [k for k in kinds if issuers.single_period("9999.HK", k)] == ["Q2", "6M", "H2"]
     assert [k for k in kinds if issuers.single_period("ACME", k)] == ["Q2"]
 
 
@@ -364,6 +365,7 @@ def test_the_tracker_names_held_issuers(
     assert _name(store, "ACME") == "Acme Widgets" and store.issuer_id("SOLD") is None
 
 
+@pytest.mark.usefixtures("semiannual_issuer")
 def test_occ_dotted_adjusted_multi_alias_cadence_non_sec_and_etf_guard(store: KernelStore) -> None:
     """M-62..M-66: dotted/adjusted OCC options, multi-alias & ADR ratios, per-metric cadence,
     manual non-SEC skip, verified US exchanges, and ETF bare foreign collision guard."""
@@ -382,7 +384,7 @@ def test_occ_dotted_adjusted_multi_alias_cadence_non_sec_and_etf_guard(store: Ke
     # M-64: verified US exchanges; no direct issuer feed, and sync never guesses a Google URL
     assert issuers.exchange("AVGO") == "NASDAQ"
     assert issuers.exchange("ORCL") == "NYSE"
-    assert ir_docs.sync(store, "1548.HK", since="2026-01-01") == []
+    assert ir_docs.sync(store, "9999.HK", since="2026-01-01") == []
 
     # M-62: LVMUY per-metric cadence (revenue quarterly, operating/net income semiannual)
     assert issuers.cadence("LVMUY", "fin:revenue") == "quarterly"
@@ -391,9 +393,9 @@ def test_occ_dotted_adjusted_multi_alias_cadence_non_sec_and_etf_guard(store: Ke
     assert issuers.single_period("LVMUY", "6M", "fin:revenue") is False
 
     # M-63: non-SEC manual issuer skips EDGAR cleanly
-    res = acquire.sec_filings(store, ticker="1548.HK", since="2026-01-01")
+    res = acquire.sec_filings(store, ticker="9999.HK", since="2026-01-01")
     assert len(res) == 1 and res[0].status == "skipped" and res[0].reason == "manual_non_sec_issuer"
-    cf = acquire.sec_sync(store, ticker="1548.HK", period_end="2026-06-30")
+    cf = acquire.sec_sync(store, ticker="9999.HK", period_end="2026-06-30")
     assert cf.status == "skipped" and cf.reason == "non_sec_issuer"
 
     # M-65: ETF overlap skips bare non-US symbol colliding with US holding (e.g. UK PRU vs US ORCL)

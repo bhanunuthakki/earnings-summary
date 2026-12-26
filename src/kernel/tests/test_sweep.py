@@ -861,10 +861,12 @@ def test_views_rank_cap_hide_cut_kinds_and_feed_the_readout(store: KernelStore) 
     first = groups[0][2]
     assert first[0]["id"] == top and first[-1]["id"] == old  # unmarked: dated by when found
     assert sweep.period(first[-1]) == "2026-09-30"
-    html = reader.today(store, "2026-09-30", Path("."))
-    assert (
-        "quarter ending 2026-09-30" in html and "<summary class='k-label'>3 more</summary>" in html
-    )
+    html = reader.triage_page(store)
+    assert "2026-09-30</td>" in html and "2026-06-30</td>" in html
+    alerts = html[html.index("<section id='alerts'>") :].split("</section>", 1)[0]
+    assert alerts.count("<details") == 1  # the definitions; an alert waits, so none is folded
+    assert all(f"E{n} spoke." in alerts for n in range(6)) and alerts.count("/dismiss'") >= 9
+    assert "Disclosure changes" not in reader.today(store, "2026-09-30", Path("."))
     assert "roster" not in html and "relabeled" not in html and "9B" not in html
     assert "[q:" not in html and "title='A material XBRL line" in html
     assert "What these measure" in html

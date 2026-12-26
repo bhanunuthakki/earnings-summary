@@ -327,8 +327,9 @@ def test_a_restated_material_line_or_a_stated_redefinition_is_one_alert(
     assert f"100 USD before, 98 USD now [f:{fact}]" in bodies[1] and bodies[1].endswith(
         "[q:2025-09-30]"
     )
-    page = reader.today(store, "2026-06-30", tmp_path)
-    assert "definition changed" in page and "Restatements" not in page
+    page = reader.triage_page(store)
+    assert "definition changed" in page.lower() and "Restatements" not in page
+    assert "Disclosure changes" not in reader.today(store, "2026-06-30", tmp_path)
 
 
 def _weights(store: KernelStore, weights: dict[str, float]) -> None:
@@ -414,8 +415,64 @@ def test_etf_overlap_marks_a_partial_snapshot(store: KernelStore) -> None:
     )
     got = etf.overlap(store, "VWO")
     assert (got["status"], got["matched_weight"], got["as_of"]) == ("partial", 0.05, "2026-05-31")
+    assert got["missing_weights"] == 0
     assert [s["ticker"] for s in got["shared"]] == ["ACME"]
     assert etf.overlap(store, "AVUV")["status"] == "no_holdings"
+
+
+def test_etf_overlap_marks_missing_weight_rows_as_partial(store: KernelStore) -> None:
+    _weights(store, {"ACME": 0.1, "VTI": 0.2})
+    store.add_series(
+        [
+            {
+                "series_key": "holding:VTI:ACME",
+                "ticker": "VTI",
+                "kind": "weight",
+                "observed_on": "2026-05-31",
+                "period_end": "2026-05-31",
+                "value": 0.99,
+                "unit": "fraction",
+                "currency": None,
+                "publisher": "issuer:vanguard",
+                "detail_json": json.dumps({"constituent_ticker": "ACME", "country": "US"}),
+                "captured_at": "2026-06-01T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "holding:VTI:UNKNOWN",
+                "ticker": "VTI",
+                "kind": "weight",
+                "observed_on": "2026-05-31",
+                "period_end": "2026-05-31",
+                "value": None,
+                "unit": "fraction",
+                "currency": None,
+                "publisher": "issuer:vanguard",
+                "detail_json": json.dumps({"constituent_ticker": "UNKNOWN", "country": "US"}),
+                "captured_at": "2026-06-01T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+        ]
+    )
+    got = etf.overlap(store, "VTI")
+    assert got["status"] == "partial"
+    assert got["missing_weights"] == 1
+
+
+def test_issuers_is_foreign_handles_regimes_and_usd_fpi_profiles() -> None:
+    from kernel import issuers
+
+    assert issuers.is_foreign("SHOP", "foreign_private_issuer") is True
+    assert issuers.is_foreign("SHOP", "non_us") is True
+    assert issuers.is_foreign("SHOP", "40-F") is True
+    assert issuers.is_foreign("ACME", "domestic_us") is False
+    assert issuers.is_foreign("ACME", "10-K") is False
+    # USD-reporting foreign private issuers (Brookfield, Nu, Wix) and HKEX ticker
+    assert issuers.is_foreign("BN") is True
+    assert issuers.is_foreign("NU") is True
+    assert issuers.is_foreign("WIX") is True
+    assert issuers.is_foreign("1548.HK") is True
+    assert issuers.is_foreign("AMZN") is False
 
 
 def _turn(pid: int, speaker: str, text: str, role: str | None = None) -> dict[str, Any]:

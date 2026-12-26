@@ -289,6 +289,37 @@ def test_gate_parses_figures_and_skips_years_and_quarters() -> None:
         assert list(artifacts.figures(f"Q3-26 {name} spend rose.")) == []
 
 
+def test_gate_reads_a_numeric_asian_ticker_as_a_name(store: KernelStore) -> None:
+    for ticker in ("7974.T", "2330.TW", "2269.HK", "005930.KS", "600519.SS", "9999.HK"):
+        peers = (
+            f"Valuation: ACME at $38.20 trades on 23.8x [s:1]; peer {ticker} trades on 18.5x [s:2]."
+        )
+        assert [(f.text, f.value) for f in artifacts.figures(peers)] == [
+            ("$38.20", 38.2),
+            ("23.8x", 23.8),
+            ("18.5x", 18.5),
+        ]
+        assert list(artifacts.figures(f"Peers: BRK.B, {ticker}, ({ticker}).")) == []
+    kept = "The price was $1548.50 on sales of 2330.5 million and 4,269.5 thousand units."
+    assert [f.text for f in artifacts.figures(kept)] == ["$1548.50", "2330.5 million", "4,269.5 thousand"]  # fmt: skip
+    for number in ("$2330.T", "2330.t", "12.2330.TW", "1,2330.TW", "2330.TX", "123.T"):
+        assert len(list(artifacts.figures(f"It was {number} [f:1]."))) >= 1  # not a ticker
+    base = {"observed_on": "2026-12-01", "publisher": "test", "captured_at": "2026-12-01T00:00:00Z",
+            "currency": "USD", "detail_json": None, "supersedes_id": None}  # fmt: skip
+    own, peer = store.add_series(
+        [
+            base | {"series_key": "price:ACME", "ticker": "ACME", "kind": "price",
+                    "value": 38.2, "unit": "per_share"},
+            base | {"series_key": "multiples:9999.HK", "ticker": "9999.HK", "kind": "valuation",
+                    "value": 18.5, "unit": "ratio"},
+        ]
+    )  # fmt: skip
+    line = f"ACME closed at $38.20 [s:{own}]. Peer 9999.HK trades on 18.5x [s:{peer}]."
+    assert artifacts.check(store, line)[0] == []
+    failures, _ = artifacts.check(store, line.replace("18.5x", "19.5x"))
+    assert [(f.figure, f.reason) for f in failures] == [("19.5x", "figure_not_in_cited_source")]
+
+
 def test_gate_refuses_unsupported_figures_and_reuses_unchanged_inputs(store: KernelStore) -> None:
     store.insert_rows(
         "facts",

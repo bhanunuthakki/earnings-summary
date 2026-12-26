@@ -1,0 +1,40 @@
+{
+  "required_source_directories": [
+    "execution",
+    "instruction_tests",
+    "micro_thesis",
+    "src"
+  ],
+  "optional_source_directories": [
+    "directives",
+    "docs"
+  ],
+  "required_state_directories": [],
+  "optional_runtime_directories": [
+    ".cache",
+    ".tmp",
+    "_inbox",
+    "data",
+    "ir_documents",
+    "output",
+    "transcripts"
+  ],
+  "tooling_directories": [
+    ".claude",
+    ".codex",
+    ".githooks",
+    ".github",
+    ".harden"
+  ],
+  "registered_exception_directories": [
+    "outputs"
+  ],
+  "forbidden_top_level_directories": [
+    "cache",
+    "tmp_tests",
+    "transcripts_in"
+  ],
+  "forbidden_paths": [
+    "data/portfolio.db"
+  ]
+}

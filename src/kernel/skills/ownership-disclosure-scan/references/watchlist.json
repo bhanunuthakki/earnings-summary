@@ -1,0 +1,165 @@
+{
+  "_doc": "Curated multi-cycle Tier-1 growth, tech, and macro 13F filers (high-turnover quants excluded). All CIKs live-verified against SEC EDGAR Q3 2026 (2026-09-30) 13F-HR submissions on 2026-12-25.",
+  "investors": [
+    {
+      "key": "tepper",
+      "person": "David Tepper",
+      "firm": "Appaloosa LP",
+      "cik": "0001656456",
+      "style": "macro/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "altimeter",
+      "person": "Brad Gerstner",
+      "firm": "Altimeter Capital Management, LP",
+      "cik": "0001541617",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "druckenmiller",
+      "person": "Stanley Druckenmiller",
+      "firm": "Duquesne Family Office LLC",
+      "cik": "0001536411",
+      "style": "macro/growth",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "coatue",
+      "person": "Philippe Laffont",
+      "firm": "Coatue Management LLC",
+      "cik": "0001135730",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "lone_pine",
+      "person": "Stephen Mandel / Lone Pine",
+      "firm": "Lone Pine Capital LLC",
+      "cik": "0001061165",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "viking",
+      "person": "Andreas Halvorsen",
+      "firm": "Viking Global Investors LP",
+      "cik": "0001103804",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "tiger_global",
+      "person": "Chase Coleman",
+      "firm": "Tiger Global Management LLC",
+      "cik": "0001167483",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "maverick",
+      "person": "Lee Ainslie",
+      "firm": "Maverick Capital Ltd",
+      "cik": "0000934639",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "whale_rock",
+      "person": "Alex Sacerdote",
+      "firm": "Whale Rock Capital Management LLC",
+      "cik": "0001387322",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "d1",
+      "person": "Dan Sundheim",
+      "firm": "D1 Capital Partners L.P.",
+      "cik": "0001747057",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "dragoneer",
+      "person": "Marc Stad",
+      "firm": "Dragoneer Investment Group, LLC",
+      "cik": "0001602189",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "durable",
+      "person": "Henry Ellenbogen",
+      "firm": "Durable Capital Partners LP",
+      "cik": "0001798849",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "atreides",
+      "person": "Gavin Baker",
+      "firm": "Atreides Management, LP",
+      "cik": "0001777813",
+      "style": "growth/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "tci",
+      "person": "Chris Hohn",
+      "firm": "TCI Fund Management Ltd",
+      "cik": "0001647251",
+      "style": "quality/growth",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "akre",
+      "person": "Chuck Akre / John Neff",
+      "firm": "Akre Capital Management LLC",
+      "cik": "0001112520",
+      "style": "quality/growth",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "discovery",
+      "person": "Rob Citrone",
+      "firm": "Discovery Capital Management, LLC",
+      "cik": "0001389507",
+      "style": "macro/tech",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "third_point",
+      "person": "Dan Loeb",
+      "firm": "Third Point LLC",
+      "cik": "0001040273",
+      "style": "macro/event",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "pershing_square",
+      "person": "Bill Ackman",
+      "firm": "Pershing Square Inc.",
+      "cik": "0002026053",
+      "style": "concentrated/macro",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "berkshire",
+      "person": "Warren Buffett / Greg Abel",
+      "firm": "Berkshire Hathaway Inc",
+      "cik": "0001067983",
+      "style": "quality/macro",
+      "verified_period": "2026-09-30"
+    },
+    {
+      "key": "soros",
+      "person": "Dawn Fitzpatrick / Soros",
+      "firm": "Soros Fund Management LLC",
+      "cik": "0001029160",
+      "style": "macro/tech",
+      "verified_period": "2026-09-30"
+    }
+  ]
+}

@@ -15,12 +15,43 @@ Confidential-treatment, notice, combination-report, or unclear-amendment coverag
 makes the package partial unless the effective holdings can be reconstructed.
 
 Reconcile information-table row count and total value to the filing Summary Page.
-Diff current and prior effective packages using CUSIP, class, put/call,
-share/principal type, and relevant discretion/other-manager fields. Use share or
-principal quantity—not market value—to classify `new`, `add`, `trim`, `exit`, or
-`unchanged`. Mark corporate actions and unresolved security-identity changes
-`ambiguous`. Keep options distinct. Do not infer shorts, net exposure, or an
-executed trade from long holdings snapshots.
+Check each filing's value units independently: some filers still report XML `value` in
+thousands post-2023 (median implied share price `< $2` flags `×1,000` scaling). Require
+exact `tableEntryTotal` match; warn (do not abort) on minor `tableValueTotal` rounding
+drift. Aggregate split rows and diff current vs. prior effective packages using
+`(cusip, putCall, sshPrnamtType)` (plus discretion/other-manager when needed). Use share
+or principal quantity—not market value—to classify `new`, `add`, `trim`, `exit`, or
+`unchanged`. Flag probable stock splits and unresolved security-identity changes as
+`ambiguous`. Keep options distinct and label option values as underlying notional. Resolve
+offshore letter-prefixed CUSIPs via `ID_CINS` alongside `ID_CUSIP`. Do not infer shorts,
+net exposure, or an executed trade from long holdings snapshots.
+
+### Consensus and divergence across managers
+
+Managers hold the same name for different reasons. `style` in `watchlist.json` records the
+mandate (for example `macro/tech`, `growth/tech`, `quality/growth`, `macro/event`); read every
+move against it. Compare equity moves only, and keep two separate lists:
+
+- **Consensus:** two or more managers moved, and all moved the same way (`new`/`add`, or
+  `trim`/`exit`). Agreement between different styles is broader evidence than agreement
+  within one style, where funds often share the same factor exposure.
+- **Divergence (battleground):** at least one manager bought and at least one sold. Show both
+  sides with person, firm, style, and move. Never net them into one score or herd signal.
+
+Opposite moves can be consistent with each other. Consider, and label as inference:
+
+- **Mandate and horizon:** a macro fund can cut a tactical position or hedge while a long-term
+  compounder adds to the same business.
+- **Trim vs. exit:** a trim after a rise can be risk management or a position limit; only a
+  full `exit` is consistent with a dropped thesis, and it does not prove one.
+- **Options vs. equity:** a put can hedge a long position, and a call can replace shares. Do not
+  count either as equity conviction.
+- **Timing:** both sides are quarter-end snapshots filed up to 45 days later. Either manager may
+  have reversed since, and the trades may have been weeks apart at different prices.
+
+A manager who appears on both sides of one ticker (a CUSIP change, two share lines) has no clear
+direction and is left out of both lists. The lists cover the largest moves per bucket (`--top`),
+so a name absent from them is unexamined, not agreed on; check it with `--ticker`.
 
 Report each package's report period, filed date, accession, form, official URL,
 amendment disposition, reconciliation result, and ticker-mapping coverage by row
@@ -50,7 +81,14 @@ Search and reconcile originals, corrections, and amendments. A correction may
 supersede the effective view, but retain both versions; unclear replacement
 semantics remain unresolved. Report House and Senate acquisition completeness
 separately, including query scope, result/page counts, fetched documents, parsed
-documents, and failures. Portal agreement, CAPTCHA, availability, or parse failure
+documents, and failures. For House Clerk electronic PTR PDFs (`200xxxxx`), strip
+`\x00` NUL bytes emitted by small-caps fonts; flag image-only scans (`< 50` chars,
+typical of 7-digit `822xxxx` DocIDs) as `scanned_not_read` (`partial`) with their
+direct PDF URL. Scan both current and prior year ZIPs across year boundaries.
+Senate eFD enforces a statutory prohibition-agreement POST form and Akamai Bot
+Manager cookies that block backend HTTP pulls; use visible browser inspection for
+Senate queries (never bypassing CAPTCHAs or anti-bot checks), or report
+`Senate not checked`. Portal agreement, CAPTCHA, availability, or parse failure
 means `partial` or `unknown`, never zero activity.
 
 Periodic reports can arrive after the transaction. A filing-window scan must show
