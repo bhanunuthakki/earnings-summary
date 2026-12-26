@@ -439,8 +439,7 @@ def thesis_limits(ticker: str, engine: str, i: Mapping[str, Any]) -> list[Limit]
     out: list[Limit] = []
     for rule in found.rules.values():
         line, past = line_of(rule.kpi_name), _past(rule.comparator)
-        text = f"{rule.kpi_name} {SIGNS.get(rule.comparator, rule.comparator)} {rule.threshold:g}"
-        text += "%" if rule.unit == "percent" else f" {rule.unit}"
+        text = _limit_text(rule)
         crossed: dict[str, tuple[int, float]] = {}
         held = {
             case: {year: r[line] for year, r in enumerate(years, 1) if line in r}
@@ -459,6 +458,48 @@ def thesis_limits(ticker: str, engine: str, i: Mapping[str, Any]) -> list[Limit]
         since = min(held["base"])
         out.append(Limit(rule.rule_id, LINE_NAMES[str(line)], text, crossed, True, since))
     return out
+
+
+@dataclass(frozen=True)
+class Broken:
+    """A break rule that the reported quarters crossed."""
+
+    rule_id: str
+    words: str  # the measure and its limit
+    quarters: tuple[tuple[str, str, str], ...]  # each quarter, newest first: name, figure, cite
+
+
+def broken_rules(store: KernelStore | None, ticker: str, on: str) -> list[Broken]:
+    """The thesis rules the last judged quarter broke. ``thesis_limits`` tests the forecast; this
+    is what the company reported. A watch signal and the rollup line are not rules."""
+    issuer = store.issuer_id(ticker) if store is not None else None
+    found = thesis.get(ticker)
+    if store is None or issuer is None or found is None:
+        return []
+    period = next((p for p in store.thesis_periods(issuer) if p <= on), None)
+    out: list[Broken] = []
+    for row in store.thesis_checks(issuer, period) if period else ():
+        rule = found.rules.get(str(row["line_key"]))
+        if row["status"] != "broken" or row["soft"] or rule is None:
+            continue
+        held = cast(dict[str, Any], json.loads(row["citations_json"] or "{}"))
+        quarters = tuple(
+            (f"{kind} to {end}", _in_unit(float(value), rule.unit), f"[f:{fact}]")
+            for end, kind, value, fact in cast(list[list[Any]], held.get("quarters") or [])
+            if value is not None and fact is not None
+        )
+        out.append(Broken(rule.rule_id, _limit_text(rule), quarters))
+    return out
+
+
+def _limit_text(rule: thesis.Rule) -> str:
+    name = rule.kpi_name or rule.rule_id.replace("_", " ")
+    sign = SIGNS.get(rule.comparator, rule.comparator)
+    return f"{name} {sign} {_in_unit(rule.threshold, rule.unit)}"
+
+
+def _in_unit(value: float, unit: str) -> str:
+    return f"{value:.4g}%" if unit == "percent" else f"{value:.6g} {unit}"
 
 
 SIGNS = {"lt": "below", "gt": "above", "le": "at or below", "ge": "at or above"}
@@ -721,6 +762,26 @@ def peers(store: KernelStore | None, ticker: str, on: str) -> tuple[list[Peer], 
     ]
 
 
+def stored_median(
+    store: KernelStore | None, ticker: str, on: str, members: Sequence[Peer]
+) -> tuple[float | None, str]:
+    """The peer median of the last market update and what it holds. It stands beside the median of
+    the workbook only when both have the same names; the set can change between two updates."""
+    key = f"valuation:{ticker}:peer_forward_pe_median"
+    row = _newest(store, key, on) if store is not None else None
+    if row is None:
+        return None, "No median is stored"
+    held = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+    day, cite = str(row["observed_on"])[:10], f"[s:{row['id']}]"
+    used = held.get("used")
+    if not isinstance(used, list) or set(cast(list[str], used)) != {p.ticker for p in members}:
+        names = ", ".join(cast(list[str], used or ["it names none"]))
+        return None, f"Not compared: that of {day} holds another set of names ({names}). {cite}"
+    same = set(held.get("inputs") or ()) == {p.cite for p in members}
+    what = "The same names and multiples" if same else f"The same names, at their prices of {day}"
+    return float(row["value"]), f"{what}. {cite}"
+
+
 @dataclass(frozen=True)
 class Own:
     """The company's forward P/E now and the median of its stored history."""
@@ -757,6 +818,8 @@ class Trailing:
     high: float | None = None
     share: float | None = None  # of the month-ends at or below today's
     history: str = ""  # the cite of the history
+    low_on: str = ""  # the month-end of the lowest and of the highest; an old row names neither
+    high_on: str = ""
 
 
 def own_trailing(store: KernelStore | None, ticker: str, on: str) -> Trailing | None:
@@ -773,7 +836,11 @@ def own_trailing(store: KernelStore | None, ticker: str, on: str) -> Trailing | 
     months = held.get("months")
     span = f"{months} month-ends" if isinstance(months, int) else "Month-ends"
     span += f" of the last {valuation.PERCENTILE_YEARS} years"
-    return Trailing(now, cite, span, usual, low, high, float(past["value"]), f"[s:{past['id']}]")
+    if held.get("first_month") and held.get("last_month"):
+        span += f", {held['first_month']} to {held['last_month']}"
+    days = (str(held.get(k) or "") for k in ("low_on", "high_on"))
+    share, history = float(past["value"]), f"[s:{past['id']}]"
+    return Trailing(now, cite, span, usual, low, high, share, history, *days)
 
 
 def _figure(value: Any) -> float | None:

@@ -728,6 +728,8 @@ def _split_history(
     rows, gap = valuation.trailing_pe(store, "ACME", dt.date(2026, 11, 20))
     assert gap is None and rows["trailing_pe"]["value"] == pytest.approx(20.0)
     past = json.loads(rows["trailing_pe_percentile"]["detail_json"])
+    assert past["first_month"] <= min(past["low_on"], past["high_on"])
+    assert past["last_month"] >= max(past["low_on"], past["high_on"])
     assert (past["low"], past["high"]) == (pytest.approx(20.0), pytest.approx(20.0))
     return json.loads(rows["trailing_pe"]["detail_json"])
 

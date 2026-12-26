@@ -48,6 +48,7 @@ class Item:
     scale: float = 1e6
 
 
+EPS = "eps_diluted"
 SHARE_COUNT = "weighted_avg_shares_diluted"
 INCOME = (
     Item("revenue", "Revenue"),
@@ -62,7 +63,7 @@ INCOME = (
     Item("income_tax_expense", "Income tax"),
     Item("net_income", "Net income"),
     Item(SHARE_COUNT, "Diluted shares, average (millions)", "average", "d1"),
-    Item("eps_diluted", "GAAP earnings per share, diluted", "average", "d2", scale=1.0),
+    Item(EPS, "GAAP earnings per share, diluted", "average", "d2", scale=1.0),
 )
 COSTS = (
     Item("stock_based_compensation", "Stock compensation"),
@@ -133,9 +134,15 @@ def history(d: Draft, first: dt.date) -> None:
     counts = _held(found.get(f"fin:{SHARE_COUNT}", []), periods, balance=False)
     filed = _older_shares(d, {c: float(f.value) for c, f in counts.items()}, periods)
 
+    income = {
+        (f.period_end, f.period_type): float(f.value) for f in found.get("fin:net_income", [])
+    }
+    found[f"fin:{EPS}"], wrong = _per_share(found.get(f"fin:{EPS}", []), income)
+
     def put(items: Sequence[Item]) -> None:
         for item in items:
-            words = filed if item.name in (SHARE_COUNT, "eps_diluted") else ""
+            words = filed if item.name in (SHARE_COUNT, EPS) else ""
+            words = f"{words} {wrong}".strip() if item.name == EPS else words
             _reported(d, item, found.get(f"fin:{item.name}", []), periods, words)
 
     d.section(_H, "1. Income statement")
@@ -196,6 +203,26 @@ def _cites(held: Mapping[int, Any]) -> str:
 
 def _absent(d: Draft) -> str:
     return "No figure is stored" if d.store is not None else "This copy was made without the store"
+
+
+FEWEST_SHARES = 1e5  # no listed company has fewer; an EPS that implies it is not one
+
+
+def _per_share(
+    facts: Sequence[Any], income: Mapping[tuple[str, str | None], float]
+) -> tuple[list[Any], str]:
+    """The stored figures that can be earnings per share, and a note on the others. A filer can
+    tag its share count as the per-share figure, and the source then repeats it."""
+    kept: list[Any] = []
+    wrong: list[Any] = []
+    for f in facts:
+        earned = income.get((f.period_end, f.period_type))
+        bad = earned is not None and abs(float(f.value)) * FEWEST_SHARES > abs(earned) > 0
+        (wrong if bad else kept).append(f)
+    if not wrong:
+        return kept, ""
+    shown = ", ".join(f"{float(f.value):,.0f} for {f.period_end} {f.cite}" for f in wrong)
+    return kept, f"Left out, as the source gives a share count for it: {shown}."
 
 
 SHARE_JUMP = 1.8  # a larger change of the count between two periods is another share basis

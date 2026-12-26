@@ -99,8 +99,10 @@ python -m kernel dcf set-tier --db <db> --ticker <T> --tier <tier_a|tier_b|none|
   --reason "<why>" [--save]
 ```
 
-- **Folder.** `--folder` (also on `push`), or `DCF_GSHEETS_FOLDER` when it is not given, takes a
-  folder name, ID or address. A name with no folder yet makes one. Only a **new** Sheet goes into
+- **Folder.** `--folder` (also on `push`) takes a folder name, ID or address. Without it, the
+  kernel reads `DCF_GSHEETS_FOLDER`, and then `dcf_sheets.json` beside the database:
+  `{"folder": "<name, ID or address>"}`. The dashboard runs as another Windows account and does not
+  see the owner's environment, so the host uses the file. It holds no secret. A name with no folder yet makes one. Only a **new** Sheet goes into
   the folder; an existing Sheet stays where it is, and the owner can move it in Drive.
 - **States** of a Sheet: `in_sync`, `sheet_behind`, `owner_edited`, `unlinked` (a model and no
   Sheet), `trashed` (in the trash, deleted, or not visible to this tool), `no_model`, and `unknown`

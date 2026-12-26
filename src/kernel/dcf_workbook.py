@@ -352,11 +352,44 @@ def _open_summary(d: Draft) -> Any:
     return iff(clear, "None is known.", "The rows below list what is open.")
 
 
+def _broken_words(x: dcf_readiness.Broken) -> str:
+    shown = ", ".join(f"{figure} in {quarter} {cite}" for quarter, figure, cite in x.quarters)
+    return f"{x.words}: {shown or 'no quarter is stored with the verdict'}."
+
+
+def _thesis_reported(d: Draft) -> str:
+    """What the reported quarters say of the thesis; the forecast has its own line."""
+    found = dcf_readiness.broken_rules(d.store, d.ticker, d.on)
+    if not found:
+        return "No rule is broken in the last quarter that was judged"
+    first = found[0]
+    words = f"{first.words}: {first.quarters[0][1]}" if first.quarters else first.words
+    more = f", and {len(found) - 1} more" if found[1:] else ""
+    when = f" in {first.quarters[0][0]}" if first.quarters else ""
+    return f"BROKEN{when}: {words}{more}. Read section 9 of Valuation before you use the value"
+
+
+def _thesis_forecast(limits: Sequence[dcf_readiness.Limit]) -> str:
+    """How many limits a case crosses, of those that a line of the model can test."""
+    tested = [x for x in limits if x.tested]
+    if not tested:
+        return f"None of the {len(limits)} limits is tested: no line of the model measures them"
+    crossed, others = sum(bool(x.crossed) for x in tested), len(limits) - len(tested)
+    said = f"{crossed} of {len(tested)} tested limits crossed by the bear or base case"
+    if others:
+        said += f" ({others} more not tested: no line of the model measures them)"
+    return f"{said}; see section 9 of Valuation"
+
+
 def _open_points(
     d: Draft, years: Mapping[int, str], held: Sequence[dcf_readiness.Estimate]
 ) -> None:
     d.sub(_V, "Do not trust yet")
-    found = dcf_readiness.do_not_trust(d.store, d.row, d.on)
+    found = [
+        ("Thesis rule broken, as reported", _broken_words(x))
+        for x in dcf_readiness.broken_rules(d.store, d.ticker, d.on)
+    ]
+    found += dcf_readiness.do_not_trust(d.store, d.row, d.on)
     for subject, words in found:
         _spoken(d, subject, words)
     if not found:
@@ -587,6 +620,8 @@ def _peers(d: Draft) -> None:
         note = f"Fewer than {dcf_readiness.MIN_PEERS} usable multiples, so no median"
     median = {2: (lambda: middle(_down(d, first, last))) if enough else None}
     d.line(_V, "Median", median, fmt="x1", note=note, name="peer_median", total=True)
+    stored, words = dcf_readiness.stored_median(d.store, d.ticker, d.on, usable)
+    d.line(_V, "Median of the last market update", {2: stored}, note=words, **look)
     if basis := valuation.peer_set(d.ticker)["basis"]:
         _spoken(d, "What the median holds", _sentence(basis))
     own = dcf_readiness.own_multiple(d.store, d.ticker, d.on)
@@ -640,12 +675,13 @@ def _own_trailing(d: Draft) -> None:
     note = f"Another basis than the forward multiples above. {held.cite}"
     d.line(_V, "Trailing multiple now", {2: held.now}, note=note, name="own_trailing", **look)
     note = f"{held.span} {held.history}".strip()
-    for words, value in (
-        ("Lowest", held.low),
-        ("Median", held.usual),
-        ("Highest", held.high),
+    for words, value, day in (
+        ("Lowest", held.low, held.low_on),
+        ("Median", held.usual, ""),
+        ("Highest", held.high, held.high_on),
     ):
-        why = note if value is not None else "It is stored with the next market update"
+        why = f"At the close of {day}. {note}" if day else note
+        why = why if value is not None else "It is stored with the next market update"
         d.line(_V, f"{words} of its month-ends", {2: value}, note=why, **look)
     words = "Share of month-ends at or below today's multiple"
     d.line(_V, words, {2: held.share}, note=note, fmt="p0", fill=FORECAST)
@@ -740,9 +776,10 @@ def _how_to_use(d: Draft) -> None:
     if ranked := dcf_readiness.judgments(d.engine, d.inputs):
         say("Rests most on", partial(_first_judgment, d, ranked[0]))
     limits = dcf_readiness.thesis_limits(d.ticker, d.engine, d.inputs)
-    crossed = sum(bool(x.crossed) for x in limits)
-    status = f"{crossed} of {len(limits)} thesis limits are crossed; see section 9 of Valuation"
-    say("Thesis limits", status if limits else "No thesis with limits is stored")
+    if limits:
+        say("Thesis as reported", _thesis_reported(d))
+    status = _thesis_forecast(limits) if limits else "No thesis with limits is stored"
+    say("Thesis limits", status)
     for topic, words in tabs.said(d).items():
         say(topic, words)
     say("Ticker", d.ticker)
