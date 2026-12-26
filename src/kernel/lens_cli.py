@@ -176,14 +176,14 @@ def _rows(rows: list[Any]) -> list[dict[str, Any]]:
 
 
 def _judged(
-    store: KernelStore, job: str, result: dict[str, Any], judge: modeleval.Judge
+    store: KernelStore, job: str, result: dict[str, Any], judge: dict[str, str]
 ) -> dict[str, Any]:
     """``result`` with its judge, also in the run it has just written: the marks of two model
     families are not one series."""
     row = store.last_run(job)
     if result["status"] == "no_attack" or row is None:
         return result  # nothing was judged, so no run was written
-    result = result | judge.detail()
+    result = result | judge
     kept = json.dumps(result, sort_keys=True)
     store.finish_run(row["id"], status=row["status"], ended_at=row["ended_at"], detail_json=kept)
     store.commit()
@@ -233,9 +233,17 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         if args.grade:
             complete = recorded(store, "style_drift_grade")
             chosen = modeleval.judge_model_for([llm.MODEL], pinned=args.judge)
+            answered: list[str] = []
+
+            def judge(prompt: str) -> str:
+                reply = complete(prompt, chosen.model, "BOOK")
+                answered.append(reply.model)
+                return reply.text
+
             try:
-                done = style.grade(store, lambda p: complete(p, chosen.model, "BOOK").text)
-                out["grade"] = _judged(store, "style_drift_grade", done, chosen)
+                done = style.grade(store, judge)  # one call, or none with no attack on file
+                about = chosen.detail(*answered)
+                out["grade"] = _judged(store, "style_drift_grade", done, about)
             except llm.LLMError as error:
                 if not llm.deferrable(error):
                     raise
@@ -281,7 +289,7 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             store,
             args.purpose[0],
             ticker,
-            lambda p, model: complete(p, model, ticker).text,
+            lambda p, model: complete(p, model, ticker),
             pinned=args.judge,
         )
         return graded, graded["status"] in {"graded", modeleval.QUEUED}

@@ -3307,6 +3307,7 @@ _STEPS = {
     extract.TEXT_ONLY_JOB: "Release with no table",
 }
 _FINE = "Completed"
+_FELL_BACK = "Completed (fallback model)"
 _STATUSES = {
     "ok": _FINE,
     "saved": _FINE,
@@ -3318,7 +3319,7 @@ _STATUSES = {
     "refused": "Sent back for rewrite",
     "gate_refused": "Sent back for rewrite",
     "quota": "Queued (quota)",
-    "queued": "Queued (judge unavailable)",
+    "queued": "Queued (Antigravity unavailable)",
     "running": "Running",
     "skipped": "Skipped",
 }
@@ -3340,8 +3341,8 @@ def plain_status(row: Mapping[str, Any] | sqlite3.Row, job: str = "") -> str:
     whose AI calls met the subscription limit is queued, whatever status it ended in. The cause
     is in ``reason_code`` (an AI call's own row) or in the detail."""
     status, text = str(row["status"]), str(row["detail_json"] or "{}")
-    if _STATUSES.get(status) == _FINE:
-        return _FINE
+    if _STATUSES.get(status) == _FINE:  # a call's fallback_from, or a grade's judge_fallback_from
+        return _FELL_BACK if 'fallback_from": "' in text else _FINE
     loaded: object = json.loads(text)
     detail = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
     reason = str(detail.get("reason") or "")
@@ -3354,8 +3355,9 @@ def plain_status(row: Mapping[str, Any] | sqlite3.Row, job: str = "") -> str:
 
 
 def _status_html(said_: str) -> str:
-    if said_ in {_FINE, "Running", "Skipped", _STATUSES["quota"], _STATUSES["queued"]}:
-        return escape(said_)  # nothing for the owner to do
+    quiet = {_FINE, _FELL_BACK, "Running", "Skipped", _STATUSES["quota"], _STATUSES["queued"]}
+    if said_ in quiet:  # nothing for the owner to do
+        return escape(said_)
     tone = "" if said_ == _STATUSES["refused"] else " k-pill-warn"
     return f"<span class='k-pill{tone}'>{escape(said_)}</span>"
 
@@ -3496,8 +3498,9 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
     )
     meanings = (
         "<p><b>Queued (quota):</b> the AI subscription limit was reached; the next pass tries again. "
-        "You do not need to do anything. <b>Queued (judge unavailable):</b> a test waits because "
-        "Antigravity is signed out or not installed. <b>Sent back for rewrite:</b> a draft did not pass the fact check. <b>Partial pass:</b> "
+        "You do not need to do anything. <b>Queued (Antigravity unavailable):</b> a test waits "
+        "because Antigravity is signed out or not installed. <b>Completed (fallback model):</b> the "
+        "Claude plan does not include the model asked for, so Sonnet answered. <b>Sent back for rewrite:</b> a draft did not pass the fact check. <b>Partial pass:</b> "
         "some items finished and some wait for the next pass. <b>Did not finish:</b> the step "
         "stopped, and the next pass tries it again. <b>No answer:</b> an AI call failed for a cause "
         "other than the subscription limit. <b>Below the bar:</b> a test ran and some cases did not "

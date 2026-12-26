@@ -117,12 +117,13 @@ def grade(
     store: KernelStore,
     purpose: str,
     ticker: str,
-    judge: Callable[[str, str], str],
+    judge: Callable[[str, str], llm.Completion],
     *,
     pinned: str | None = None,
 ) -> dict[str, Any]:
     """Grade the newest saved artifact of ``purpose`` for ``ticker``: one ``judge`` call, given
-    the prompt and the model that judges (``pinned``, else one of another family)."""
+    the prompt and the model that judges (``pinned``, else one of another family). The stored
+    grade names the model that answered."""
     spec = cast(dict[str, str], bar()["purposes"][purpose])
     issuer_id = store.issuer_id(ticker)
     saved = store.artifacts_for(issuer_id, spec["kind"]) if issuer_id is not None else []
@@ -139,15 +140,14 @@ def grade(
     chosen = modeleval.judge_model_for([writer], pinned=pinned)
     about = {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
     about |= {"period_end": period, "rubric": spec["rubric"], "bar_version": bar()["version"]}
-    about |= chosen.detail()
     asked = prompt(purpose, ticker, task[0] if task else "", str(row["body_md"]))
     try:
-        reply = judge(asked, chosen.model)
+        done = judge(asked, chosen.model)
     except llm.LLMError as error:
         if not llm.deferrable(error):
             raise
-        return modeleval.queue(store, JOB, error, about)
-    result = score(purpose, ticker, reply) | about
+        return modeleval.queue(store, JOB, error, about | chosen.detail())
+    result = score(purpose, ticker, done.text) | about | chosen.detail(done.model)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     store.insert_one(
         "runs",

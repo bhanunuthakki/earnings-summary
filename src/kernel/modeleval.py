@@ -85,6 +85,7 @@ class Tally:
     judge_errors: int = 0
     agreed: int = 0
     judged: int = 0
+    judged_by: str | None = None  # the model that answered as the judge
     orders: dict[str, list[int]] = field(
         default_factory=lambda: {"ab": [0, 0, 0], "ba": [0, 0, 0]}
     )  # [candidate wins, incumbent wins, ties]
@@ -102,13 +103,15 @@ class Judge(NamedTuple):
     family: str
     independence: str  # CROSS, NO_THIRD or PINNED_SAME
 
-    def detail(self) -> dict[str, str]:
-        """What a stored result says about its judge."""
-        return {
-            "judge": self.model,
+    def detail(self, answered: str | None = None) -> dict[str, str]:
+        """What a stored result says about its judge. ``answered`` is the model that judged: when
+        it is the plan's fallback, ``judge_fallback_from`` is the one asked for."""
+        said = {
+            "judge": answered or self.model,
             "judge_family": self.family,
             "judge_independence": self.independence,
         }
+        return said if said["judge"] == self.model else said | {"judge_fallback_from": self.model}
 
 
 def family(model: str) -> str:
@@ -159,10 +162,9 @@ def queue(
     store: KernelStore, job: str, error: llm.LLMError, detail: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Record an eval that stopped at a pause (``llm.deferrable``) as a ``queued`` run."""
-    reason = "quota" if error.reason.startswith("quota") else error.reason
     result = {
         "status": QUEUED,
-        "reason": reason,
+        "reason": error.reason,
         "next": "queued_for_next_pass",
         "waiting_on": {"model": error.model, "transport": error.transport},
     } | dict(detail)
@@ -177,7 +179,7 @@ def queue(
             "started_at": stamp,
             "ended_at": stamp,
             "status": QUEUED,
-            "reason_code": reason,
+            "reason_code": error.reason,
             "detail_json": json.dumps(result, sort_keys=True, default=str),
         },
     )
@@ -353,17 +355,22 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
 
 
 def _judge(
-    case: Mapping[str, Any], first: str, second: str, model: str, complete: Complete
+    case: Mapping[str, Any], first: str, second: str, model: str, complete: Complete, tally: Tally
 ) -> str | None:
     """``A``, ``B`` or ``tie`` from one brand-blind judgment; ``None`` when the judge fails. A
-    pause (``llm.deferrable``) is raised."""
+    pause (``llm.deferrable``) is raised. A verdict has one judge, the model that answered first
+    (the fallback, when the plan does not include ``model``): another one's answer is a failure."""
     asked = (
         f"<skill>\n{loop.skill('eval-judge')}\n</skill>\n\n<task>\n{str(case['prompt'])[:TASK_CHARS]}"
         f"\n</task>\n\n<response_a>\n{first}\n</response_a>\n\n<response_b>\n{second}\n"
         "</response_b>\n\nReturn only the JSON object."
     )
     try:
-        text = _body(complete(asked, model, str(case["ticker"])).text)
+        done = complete(asked, model, str(case["ticker"]))
+        tally.judged_by = tally.judged_by or done.model
+        if done.model != tally.judged_by:
+            return None
+        text = _body(done.text)
         loaded: object = json.loads(text[text.find("{") : text.rfind("}") + 1])
     except llm.LLMError as error:
         if llm.deferrable(error):
@@ -420,8 +427,8 @@ def contest(
             tally.agreed += 1
             tally.cases.append(row | {"result": f"gate:{winner}"})
             continue
-        ab = _judge(case, inc.body, cand.body, judge, complete)  # A = incumbent
-        ba = _judge(case, cand.body, inc.body, judge, complete)  # A = candidate
+        ab = _judge(case, inc.body, cand.body, judge, complete, tally)  # A = incumbent
+        ba = _judge(case, cand.body, inc.body, judge, complete, tally)  # A = candidate
         tally.judgments += 2
         tally.judge_errors += (ab is None) + (ba is None)
         if ab is None or ba is None:
@@ -514,7 +521,7 @@ def run(
                 "purpose": purpose,
                 "incumbent": incumbent,
                 "candidate": candidate,
-                **chosen.detail(),
+                **chosen.detail(tally.judged_by),
                 "policy": POLICY,
                 "gate": artifacts.GATE_VERSION,
                 "case_set_sha256": _sha(

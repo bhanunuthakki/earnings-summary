@@ -432,8 +432,16 @@ def _check_schedule(
 
 SIGN_IN = {
     "subscription_cli": ("Claude", "Run claude login in Windows PowerShell."),
-    "antigravity_cli": ("Antigravity", "Open Antigravity on the Windows desktop and sign in."),
+    "antigravity_cli": (
+        "Antigravity",
+        "Open Antigravity on the Windows desktop and sign in. If you have done so since, do "
+        "nothing: the next good Antigravity call closes this.",
+    ),
     "gemini_api": ("The metered Gemini API", "Ask an agent to check the Gemini key on the host."),
+}
+INSTALL = {
+    "subscription_cli": "In Windows PowerShell, run: irm https://claude.ai/install.ps1 | iex",
+    "antigravity_cli": "Install Antigravity with its agy command on Windows, then sign in.",
 }
 
 
@@ -442,9 +450,7 @@ def _check_auth(claude: dict[str, Any], agy: dict[str, Any]) -> list[Finding]:
     if state == "signed_in":
         out = [Finding("ok", "Claude is signed in.")]
     elif state == "no_cli":
-        out = [
-            Finding("action", "The Claude CLI was not found.", "Install Claude Code on Windows.")
-        ]
+        out = [Finding("action", "The Claude CLI was not found.", INSTALL["subscription_cli"])]
     else:
         said = "is signed out" if state == "signed_out" else "did not say whether it is signed in"
         out = [Finding("action", f"Claude {said}.", SIGN_IN["subscription_cli"][1])]
@@ -469,9 +475,8 @@ def _check_runs(got: dict[str, Any]) -> list[Finding]:
         if reason == "auth":
             out.append(Finding("action", f"{who} refused the sign-in {times}.", sign_in))
         elif reason == "no_cli":
-            out.append(
-                Finding("action", f"{who}'s CLI was not found {times}.", f"Install it: {who}.")
-            )
+            fix = INSTALL.get(transport, _ask_agent(job))
+            out.append(Finding("action", f"{who}'s CLI was not found {times}.", fix))
         elif row["status"] in {"refused", "gate_refused"}:
             text = (
                 f"The fact check refused {job.replace('_', ' ')} for {names or 'a report'} {times}."
@@ -487,7 +492,7 @@ def _check_runs(got: dict[str, Any]) -> list[Finding]:
             text = f"{job.replace('_', ' ')} failed{about} ({why}) {times}."
             out.append(Finding("action", text, _ask_agent(job)))
     for row in got["queued"]:
-        said = "quota" if row["reason"] == "quota" else "judge unavailable"
+        said = "quota" if row["reason"] == "quota" else "Antigravity unavailable"
         out.append(
             Finding("quiet", f"Queued ({said}): {row['job'].replace('_', ' ')} x{row['count']}.")
         )

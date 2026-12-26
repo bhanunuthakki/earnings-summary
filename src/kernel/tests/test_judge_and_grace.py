@@ -297,9 +297,9 @@ def test_a_grade_goes_to_another_family_than_the_writers(
     _artifact(store, writer)
     asked: list[str] = []
 
-    def answer(_prompt: str, model: str) -> str:
+    def answer(_prompt: str, model: str) -> llm.Completion:
         asked.append(model)
-        return "{}"
+        return llm.Completion("{}", model)
 
     out = ownerbar.grade(store, "readout", "ACME", answer)
     assert asked == [judge] and out["judge"] == judge
@@ -344,6 +344,58 @@ def test_a_fallback_draft_is_not_scored_as_the_model_asked_for(store: KernelStor
     assert out.error == "model_unavailable" and out.body == ""
 
 
+def _sonnet_judges(prompt: str, model: str, ticker: str) -> llm.Completion:
+    """The plan does not include the judge asked for."""
+    if "<response_a>" in prompt:
+        return llm.Completion('{"winner": "tie"}', SONNET, fallback_from=model)
+    return llm.Completion("The pay rewards the thesis.", model)
+
+
+def test_a_comparison_names_the_judge_that_answered(store: KernelStore) -> None:
+    modeleval.run(
+        store,
+        _cases("exec_pay"),
+        candidate="gemini-4-neon-high",
+        incumbent="claude-haiku-4-5",
+        complete=_sonnet_judges,
+    )
+    detail = json.loads(store.runs(modeleval.JOB)[-1]["detail_json"])
+    assert (detail["judge"], detail["judge_fallback_from"]) == (SONNET, OPUS)
+    assert (detail["judge_family"], detail["judged"], detail["judge_errors"]) == ("claude", 1, 0)
+
+
+def test_a_verdict_has_one_judge(store: KernelStore) -> None:
+    judged: list[str] = []
+
+    def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
+        if "<response_a>" in prompt and not judged:
+            judged.append(model)
+            return llm.Completion('{"winner": "tie"}', model)
+        return _sonnet_judges(prompt, model, ticker)
+
+    modeleval.run(store, _cases("exec_pay"), candidate="gemini-4-neon-high", complete=complete)
+    detail = json.loads(store.runs(modeleval.JOB)[-1]["detail_json"])
+    assert (detail["judge"], detail["judged"], detail["judge_errors"]) == (OPUS, 0, 1)
+    assert "judge_fallback_from" not in detail
+
+
+def test_a_grade_names_the_judge_that_answered(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def evidence(*_: object) -> None:
+        return None
+
+    def answer(_prompt: str, model: str) -> llm.Completion:
+        return llm.Completion("{}", SONNET, fallback_from=model)
+
+    monkeypatch.setattr(modeleval, "case_prompt", evidence)
+    _artifact(store, "gemini-4-neon")
+    ownerbar.grade(store, "readout", "ACME", answer)
+    detail = json.loads(store.runs(ownerbar.JOB)[-1]["detail_json"])
+    assert (detail["judge"], detail["judge_fallback_from"]) == (SONNET, OPUS)
+    assert detail["judge_independence"] == modeleval.CROSS
+
+
 def _attack(store: KernelStore) -> None:
     found = lenses.items(
         "## style_drift: Momentum beyond the sleeve\nSeverity: med\nAttack: The book leans on "
@@ -354,10 +406,11 @@ def _attack(store: KernelStore) -> None:
 
 
 @pytest.mark.parametrize(
-    ("pinned", "judge"),
+    ("pinned", "judge", "fell_back"),
     [
-        ([], [llm.AGY_MODEL, "gemini", modeleval.CROSS]),
-        (["--judge", OPUS], [OPUS, "claude", modeleval.PINNED_SAME]),
+        ([], [llm.AGY_MODEL, "gemini", modeleval.CROSS], None),
+        (["--judge", OPUS], [OPUS, "claude", modeleval.PINNED_SAME], None),
+        (["--judge", OPUS], [SONNET, "claude", modeleval.PINNED_SAME], OPUS),
     ],
 )
 def test_a_style_grade_records_its_judge(
@@ -366,13 +419,15 @@ def test_a_style_grade_records_its_judge(
     capsys: pytest.CaptureFixture[str],
     pinned: list[str],
     judge: list[str],
+    fell_back: str | None,
 ) -> None:
     db = tmp_path / "k.db"
     KernelStore.create(db).close()
     marks = ("source_fidelity", "reasoning_quality", "countercase", "calibration")
 
     def answered(prompt: str, *, model: str) -> llm.Completion:
-        return llm.Completion(json.dumps({"scores": dict.fromkeys(marks, 1.0)}), model)
+        text = json.dumps({"scores": dict.fromkeys(marks, 1.0)})
+        return llm.Completion(text, SONNET if fell_back else model, fallback_from=fell_back)
 
     def open_window(_args: argparse.Namespace) -> bool:
         return False
@@ -394,7 +449,7 @@ def test_a_style_grade_records_its_judge(
     kernel.close()
     assert row["status"] == "graded" and json.loads(row["detail_json"]) == said
     assert [said[k] for k in ("judge", "judge_family", "judge_independence")] == judge
-    assert said["score"] == 1.0
+    assert said["score"] == 1.0 and said.get("judge_fallback_from") == fell_back
 
 
 @pytest.mark.parametrize(("reason", "code"), [("quota", "quota"), ("auth", "auth")])
@@ -441,7 +496,7 @@ def test_a_paused_eval_exits_0_and_trust_shows_it_quietly(
         kernel.close()
     log = page.split("<h2>Recent Step", 1)[1]
     rows = dict(re.findall(r"<td class='name'>([^<]+)</td><td>(.*?)</td>", log))
-    shown = "Queued (quota)" if reason == "quota" else "Queued (judge unavailable)"
+    shown = "Queued (quota)" if reason == "quota" else "Queued (Antigravity unavailable)"
     assert rows["Report grade"] == rows["Style review grade"] == shown
     # the call itself: quiet at a limit, a warning when the owner has to sign in
     assert ("k-pill-warn" in rows["AI call"]) is (reason == "auth")
@@ -501,6 +556,53 @@ def test_a_gemini_candidate_is_metered_only_with_a_spend_cap(
     assert cli.main([*run, "--spend-cap", "5"]) == 0
     assert set(used) == {"claude", "metered"}
     capsys.readouterr()
+
+
+def test_one_metered_429_is_one_candidate_error_and_the_run_goes_on(
+    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Reply:
+        def __init__(self, status: int) -> None:
+            self.status_code = status
+
+        def json(self) -> object:
+            return {"candidates": [{"content": {"parts": [{"text": "The pay is fair."}]}}]}
+
+    statuses, metered = [429, 200, 200], llm.gemini
+
+    def gemini(prompt: str, *, model: str, key: str) -> llm.Completion:
+        def post(_url: str, **_: Any) -> Reply:
+            return Reply(statuses.pop(0))
+
+        return metered(prompt, model=model, key=key, post=post)
+
+    def claude(prompt: str, *, model: str) -> llm.Completion:
+        text = '{"winner": "tie"}' if "<response_a>" in prompt else "The pay is fair."
+        return llm.Completion(text, model)
+
+    monkeypatch.setattr(llm, "gemini", gemini)
+    monkeypatch.setattr(llm, "complete", claude)
+    out = modeleval.run(
+        store,
+        _cases("bear_case", "bear_case", "exec_pay"),
+        candidate="gemini-4-neon",
+        complete=lens_cli.recorded(store, "model_eval", spend_cap_usd=25.0),
+    )
+    assert statuses == [] and [o["purpose"] for o in out] == ["bear_case", "exec_pay"]
+    rows = store.runs(modeleval.JOB)
+    assert [r["status"] for r in rows] == ["ok", "ok"]
+    tallies = [json.loads(r["detail_json"]) for r in rows]
+    assert [(t["candidate_errors"], t["judged"]) for t in tallies] == [(1, 1), (0, 1)]
+    # the call itself is a failed one, and never the subscription's limit
+    assert [r["reason_code"] for r in store.runs("llm_call") if r["reason_code"]] == ["http_429"]
+    log = reader.trust_page(store, tmp_path).split("<h2>Recent Step", 1)[1].split("</table>", 1)[0]
+    assert "No answer" in log and "Queued (quota)" not in log
+
+
+@pytest.mark.parametrize("transport", [llm.GEMINI_TRANSPORT, llm.API_KEY_TRANSPORT])
+def test_a_metered_call_never_pauses_an_eval(transport: str) -> None:
+    for reason in ("quota", "quota_no_api_key", "auth", "no_cli", "http_429"):
+        assert not llm.deferrable(llm.LLMError(reason, transport=transport))
 
 
 # --- the schedule registry -------------------------------------------------------------------

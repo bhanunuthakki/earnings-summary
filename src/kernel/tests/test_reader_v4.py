@@ -2180,16 +2180,19 @@ def test_every_command_the_chat_tools_name_exists() -> None:
         ("quota", {}, "Queued (quota)"),
         ("failed", {"reason": "quota_no_api_key"}, "Queued (quota)"),
         ("queued", {"reason": "quota"}, "Queued (quota)"),
-        ("queued", {"reason": "auth"}, "Queued (judge unavailable)"),
+        ("queued", {"reason": "auth"}, "Queued (Antigravity unavailable)"),
         ("gate_refused", {}, "Sent back for rewrite"),
         ("refused", {}, "Sent back for rewrite"),
         ("partial", {}, "Partial pass"),
         ("ok", {"note": "LLMError: quota"}, "Completed"),
+        ("ok", {"fallback_from": None}, "Completed"),
+        ("ok", {"fallback_from": "claude-opus-5-6"}, "Completed (fallback model)"),
+        ("graded", {"judge_fallback_from": "claude-opus-5-6"}, "Completed (fallback model)"),
         ("failed", {"reason": "timeout"}, "Did not finish"),
         ("parse_failed", {}, "Did not finish"),
     ],
 )
-def test_run_statuses_are_plain(status: str, detail: dict[str, str], plain: str) -> None:
+def test_run_statuses_are_plain(status: str, detail: dict[str, str | None], plain: str) -> None:
     row = {"status": status, "detail_json": json.dumps(detail)}
     assert reader_v4.plain_status(row) == plain
 

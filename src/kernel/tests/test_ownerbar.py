@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import modeleval, ownerbar
+from kernel import llm, modeleval, ownerbar
 from kernel.store import KernelStore
 
 # The facet weights the owner set in rubric comments on 2026-11-26 (commit 25015b767); the
@@ -117,7 +117,7 @@ def test_grade_reads_the_newest_artifact_and_stores_a_run(
 ) -> None:
     store = KernelStore.create(tmp_path / "bar.db")
     try:
-        empty = ownerbar.grade(store, "readout", "RBRK", lambda _p, _m: "")
+        empty = ownerbar.grade(store, "readout", "RBRK", lambda _p, m: llm.Completion("", m))
         assert empty["status"] == "no_artifact"
         issuer_id = store.ensure_issuer("RBRK")
         for period_end, body in (
@@ -149,9 +149,9 @@ def test_grade_reads_the_newest_artifact_and_stores_a_run(
         monkeypatch.setattr(modeleval, "case_prompt", evidence)
         seen: list[str] = []
 
-        def judge(asked: str, _model: str) -> str:
+        def judge(asked: str, model: str) -> llm.Completion:
             seen.append(asked)
-            return _reply([1.0, 1.0, 1.0, 1.0, 1.0])
+            return llm.Completion(_reply([1.0, 1.0, 1.0, 1.0, 1.0]), model)
 
         out = ownerbar.grade(store, "readout", "RBRK", judge)
         assert out["status"] == "graded" and out["passed"] is True and out["score"] == 1.0

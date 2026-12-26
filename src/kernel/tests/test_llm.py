@@ -273,7 +273,7 @@ def test_gemini_failures_carry_a_reason_code_and_the_cost_of_an_empty_answer() -
         llm.gemini(PRIVATE_PROMPT, model="gemini-4-neon", key=FAKE_KEY,
                    post=_post(seen, _answer("", thought="all budget spent thinking")))  # fmt: skip
     assert empty.value.reason == "empty_answer" and (empty.value.cost_usd or 0) > 0
-    for status, reason in ((403, "auth"), (429, "quota"), (500, "http_500")):
+    for status, reason in ((403, "auth"), (429, "http_429"), (500, "http_500")):
         echoed = _Response(status, {"error": {"message": f"bad key {FAKE_KEY}"}})
         with pytest.raises(llm.LLMError) as failed:
             llm.gemini(

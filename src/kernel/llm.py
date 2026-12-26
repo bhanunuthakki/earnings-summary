@@ -114,12 +114,13 @@ class Completion:
     fallback_from: str | None = None  # the model asked for, when the plan does not include it
 
 
+_PAUSES = {TRANSPORT: {"quota"}, AGY_TRANSPORT: {"quota", "auth", "no_cli"}}
+
+
 def deferrable(error: LLMError) -> bool:
     """Whether an eval waits for its next pass instead of failing: a subscription limit, or an
-    Antigravity that is signed out or not installed."""
-    return error.reason.startswith("quota") or (
-        error.transport == AGY_TRANSPORT and error.reason in {"auth", "no_cli"}
-    )
+    Antigravity that is signed out or not installed. A metered call never pauses an eval."""
+    return error.reason in _PAUSES.get(error.transport, ())
 
 
 def _env(api_key: str | None = None) -> dict[str, str]:
@@ -451,11 +452,10 @@ _GEMINI_400_STATUSES = {
 
 
 def _gemini_http_reason(status: int, response: Any) -> str:
-    """Classify a non-200 Gemini REST reply into a fixed reason code; never echo response text."""
+    """Classify a non-200 Gemini REST reply into a fixed reason code; never echo response text. A
+    429 is ``http_429``, often a limit per minute: ``quota`` is a subscription's limit only."""
     if status in (401, 403):
         return "auth"
-    if status == 429:
-        return "quota"
     if status != 400:
         return f"http_{status}"
     try:

@@ -386,6 +386,19 @@ def test_check_gives_each_problem_one_fix(
         assert [f for p, f in fixes.items() if problem in p and fix in f], problem
 
 
+def test_a_missing_cli_has_a_concrete_fix(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for transport in ("subscription_cli", "antigravity_cli"):
+        machine.ran("llm_call", "failed", "no_cli", ticker="NU", transport=transport)
+    machine.ran("owner_bar_grade", "queued", "no_cli", ticker="NU")
+    code, said = machine.check(capsys)
+    assert code == 1 and "Action needed (2)" in said["action"]
+    assert "Fix: In Windows PowerShell, run: irm https://claude.ai/install.ps1" in said["action"]
+    assert "Fix: Install Antigravity with its agy command on Windows" in said["action"]
+    assert "Queued (Antigravity unavailable): owner bar grade x1" in said["quiet"]
+
+
 def test_a_failure_followed_by_a_good_run_needs_no_action(
     machine: Machine, capsys: pytest.CaptureFixture[str]
 ) -> None:
