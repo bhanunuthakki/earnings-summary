@@ -27,6 +27,7 @@ from email.policy import HTTP
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 from urllib.parse import parse_qs, quote, urlsplit
@@ -37,6 +38,7 @@ from kernel import (
     dcf,
     dcf_assume,
     dcf_changes,
+    dcf_judge,
     dcf_readiness,
     dcf_sheets,
     decisions,
@@ -1733,6 +1735,7 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         + (f"<p class='k-label'>Expected value weights: {escape(weighted)}</p>" if weighted else "")
         + implied
         + tests
+        + _dcf_grade(store, ticker)
         + shown
         + editor
         + _dcf_tools(store, ticker, row, str(detail.get("engine")))
@@ -1799,6 +1802,38 @@ def _dcf_tests(store: KernelStore, row: sqlite3.Row, detail: dict[str, Any]) -> 
     return "".join(parts)
 
 
+def _dcf_grade(store: KernelStore, ticker: str) -> str:
+    """The latest grade of the workbook by the independent judge, and what it found."""
+    held = dcf_judge.standing(store, ticker)
+    if held is None:
+        return _section("Workbook grade", _empty("No independent grade is stored."))
+    grade, state = held.detail, str(held.detail["result"]).replace("_", " ")
+    lead = f"**{state.capitalize()}**" if held.valid else f"**Out of date** (it was {state})"
+    head = f"{lead}: {held.words}. Reason: {grade['reason']}. Judge: {grade['judge_model']}."
+    parts = [f"<div class='prose'>{markdown(head)}</div>"]
+    if scores := cast(dict[str, float], grade["scores"]):
+        rows = [
+            f"<tr><td>{escape(k.replace('_', ' ').capitalize())}</td><td>{v:g}</td></tr>"
+            for k, v in scores.items()
+        ]
+        parts.append(_table(["Dimension", "Score of 5"], rows))
+    accepted = {int(a["finding"]): a for a in cast(list[dict[str, Any]], grade["accepted"])}
+    still_open = {n for n, _ in dcf_judge.open_findings(grade)}
+    listed: list[str] = []
+    for n, x in enumerate(cast(list[dict[str, Any]], grade["findings"]), 1):
+        if n not in still_open and n not in accepted:
+            continue
+        status = "Open"
+        if n in accepted:
+            status = f"Accepted on {accepted[n]['on']}: {accepted[n]['reason']}"
+        cells = (n, x["severity"], x["cell"], x["defect"], x["effect"], status)
+        listed.append("<tr>" + "".join(f"<td>{_cites(str(c))}</td>" for c in cells) + "</tr>")
+    if listed:
+        heads = ["No.", "Severity", "Cell", "Defect", "Effect", "Status"]
+        parts.append(_table(heads, listed))
+    return _section("Workbook grade", "".join(parts))
+
+
 def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -> str:
     """Legacy's workbook actions: download, upload an edited copy, push to and pull from the
     Google Sheet, rebuild after a print and the assumption pass (both shown for review)."""
@@ -1847,7 +1882,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
             "aria-label='Google account to share the new Sheet with'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>Create the Google Sheet</button></form>"
         )
-    refresh = (  # every engine but legacy_value rebuilds; the assumption pass is FCFF's
+    refresh = (  # every engine but legacy_value rebuilds
         f"<form class='inline' method='post' action='{base}/rebuild'>"
         "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='preview'>"
         "Rebuild from the latest print</button></form>"
@@ -1855,7 +1890,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         f"<form class='inline' method='post' action='{base}/assume'>"
         "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (about a minute)"
         "</button></form>"
-        if engine == "fcff"
+        if dcf_assume.covers(engine)
         else ""
     )
     return (
@@ -2092,6 +2127,44 @@ def _rounded(value: str) -> str:
         return value
 
 
+def _record_of(key: str, why: Mapping[str, object]) -> str:
+    """The record that covers an input: its own, or in a driver model the lever's, which covers
+    every case and year of it."""
+    lever = key.split(":")[1] if ":" in key else key
+    return lever if key not in why and lever in why else key
+
+
+def _proposed_rows(
+    changes: Mapping[str, str], why: Mapping[str, object], inputs: Mapping[str, object]
+) -> list[str]:
+    """Each proposed edit next to the model's, with its record once below the inputs it covers."""
+    rows: list[str] = []
+    order = sorted(changes, key=lambda k: (_record_of(k, why), k))
+    for record, keys in groupby(order, key=lambda k: _record_of(k, why)):
+        rows += [
+            f"<tr><td class='mono'>{escape(k)}</td>"
+            f"<td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
+            f"<td class='num'>{escape(_rounded(changes[k]))}</td></tr>"
+            for k in keys
+        ]
+        rows.append(f"<tr class='why'><td colspan='3'>{_why(why.get(record))}</td></tr>")
+    return rows
+
+
+def _conflict_rows(conflicts: Mapping[str, Mapping[str, object]]) -> list[str]:
+    return [
+        f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(c.get('owner')))}</td>"
+        f"<td class='num'>{escape(_rounded(str(c.get('proposed'))))}</td><td>"
+        + (
+            f"<small class='k-label'>Withheld: {escape(_failures(c['withheld']))}</small>"
+            if "withheld" in c
+            else _cites(str(c.get("conflict") or "No reason given."))
+        )
+        + "</td></tr>"
+        for k, c in sorted(conflicts.items())
+    ]
+
+
 def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> str:
     """The assumption pass for review: each proposed edit next to the model's with its record,
     the gated prose, what was withheld or refused, and Save. Save sends the reviewed proposal
@@ -2106,11 +2179,9 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
     issues = cast(list[object], proposal.get("record_issues") or [])
     refused = cast(dict[str, object], proposal.get("refused") or {})
     valued = cast(dict[str, object], proposal.get("preview") or {})
-    rows = [
-        f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
-        f"<td class='num'>{escape(_rounded(v))}</td></tr><tr class='why'><td colspan='3'>{_why(why.get(k))}</td></tr>"
-        for k, v in sorted(changes.items())
-    ]
+    rows = _proposed_rows(changes, why, inputs)
+    conflicts = cast(dict[str, dict[str, object]], proposal.get("conflicts") or {})
+    unproposed = cast(list[str], proposal.get("unproposed") or [])
     values = [
         f"<tr><td>{escape(k)}</td><td class='num'>"
         f"{_number(v, 'per_share') if isinstance(v, (int, float)) else escape(str(v))}</td></tr>"
@@ -2157,6 +2228,21 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
             f"<p class='k-label'>Refused (out of range, never clipped): "
             f"{escape(', '.join(f'{k} {v}' for k, v in sorted(refused.items())))}</p>"
             if refused
+            else ""
+        )
+        + (
+            f"<p class='k-label'>No evidence, so the current value stays: "
+            f"{escape(', '.join(sorted(unproposed)))}</p>"
+            if unproposed
+            else ""
+        )
+        + (
+            _section(
+                "Disagrees with a number you set",
+                _table(["Input", "Yours", "Proposed", "Reason"], _conflict_rows(conflicts))
+                + "<p class='k-label'>Your number stays in the model.</p>",
+            )
+            if conflicts
             else ""
         )
         + told
@@ -2461,7 +2547,7 @@ def move_listed(store: KernelStore, form: Mapping[str, str]) -> None:
 # --- server ----------------------------------------------------------------------------------
 
 
-_FORM_LIMIT = 64_000
+_FORM_LIMIT = 256_000  # a reviewed driver-model proposal comes back whole
 _UPLOAD_LIMIT = 25_000_000  # an edited workbook
 _XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 

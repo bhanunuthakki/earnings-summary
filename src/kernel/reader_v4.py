@@ -28,6 +28,7 @@ from kernel import (
     calc,
     commitments,
     dcf,
+    dcf_judge,
     dcf_sheets,
     decisions,
     extract,
@@ -421,11 +422,33 @@ def _end_value_mark(run: sqlite3.Row) -> DcfMark | None:
     return DcfMark("End value to review", text, "warn")
 
 
+UNPROVEN = "Grade: cleared, author not recorded"
+
+
+def _grade_mark(store: KernelStore, ticker: str) -> DcfMark:
+    """The latest grade of the workbook by the independent judge."""
+    held = dcf_judge.standing(store, ticker)
+    if held is None:
+        return DcfMark("Not graded", "No independent grade of the workbook is stored.")
+    result, reason = str(held.detail["result"]), str(held.detail["reason"]).replace("_", " ")
+    why = f"Workbook {held.words}. {reason[:1].upper()}{reason[1:]}."
+    if not held.valid:
+        return DcfMark("Grade out of date", f"{why} It was {result.replace('_', ' ')}.")
+    if result == "cleared":
+        unproven = held.detail.get("author_known") is False
+        return DcfMark(UNPROVEN, why, "warn") if unproven else DcfMark("Grade: cleared", why)
+    if result == "hold":
+        return DcfMark("Grade: on hold", why, "warn")
+    open_ = Counter(str(f["severity"]) for _, f in dcf_judge.open_findings(held.detail))
+    count = ", ".join(f"{open_[k]} {k}" for k in ("P0", "P1") if open_[k])
+    return DcfMark(f"Grade: not cleared{f' ({count} open)' if count else ''}", why, "bad")
+
+
 def dcf_marks(
     store: KernelStore, ticker: str, run: sqlite3.Row, review: dcf.Review | None
 ) -> list[DcfMark]:
-    """The review state and the end-value test of the latest DCF, in that order."""
-    found = (review_mark(review), _end_value_mark(run))
+    """The review state, the end-value test and the grade of the latest DCF, in that order."""
+    found = (review_mark(review), _end_value_mark(run), _grade_mark(store, ticker))
     return [m for m in found if m is not None]
 
 
@@ -2932,11 +2955,15 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
     unlinked: list[str] = []
     absent: list[str] = []
     unpriced: list[str] = []
+    failed: list[tuple[str, DcfMark]] = []
+    unproven: list[tuple[str, DcfMark]] = []
     today = dt.date.today().isoformat()
     for c in covered:
-        run = dcf.latest(store, c.ticker)
-        if run and dcf.review_state(store, run, today).state == "cannot_judge":
-            unpriced.append(c.ticker)
+        if run := dcf.latest(store, c.ticker):
+            if dcf.review_state(store, run, today).state == "cannot_judge":
+                unpriced.append(c.ticker)
+            if (graded := _grade_mark(store, c.ticker)).tone:
+                (unproven if graded.label == UNPROVEN else failed).append((c.ticker, graded))
         state = dcf_sheets.sheet_status(store, c.ticker)
         if state["status"] in {"pending_push", "behind"}:
             unlinked.append(c.ticker)
@@ -2965,6 +2992,33 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                 "The value still counts, with a warning beside it.",
                 "Nothing now. An agent can store the price.",
                 [f"no series price:{t}" for t in unpriced],
+            )
+        )
+    if failed:
+        out.append(
+            Issue(
+                MODEL,
+                f"{_many(len(failed), 'DCF workbook', 'DCF workbooks')} did not pass the "
+                "independent check",
+                _names(t for t, _ in failed),
+                "A second AI model read the workbook and found faults, or could not finish.",
+                "The DCF value still shows. The faults can change how much you trust it.",
+                "Open the company page and read the grade under DCF.",
+                [f"{t}: {mark.why}" for t, mark in failed],
+            )
+        )
+    if unproven:
+        out.append(
+            Issue(
+                MODEL,
+                f"{_many(len(unproven), 'DCF workbook', 'DCF workbooks')} passed a check that may "
+                "not be independent",
+                _names(t for t, _ in unproven),
+                "The author of the assumptions is not recorded, so the AI model that checked them "
+                "can be the one that wrote them.",
+                "The DCF value and its grade still show, with a warning beside the grade.",
+                "Nothing now. A new assumption pass records its author.",
+                [f"{t}: {mark.why}" for t, mark in unproven],
             )
         )
     if absent:
@@ -3343,8 +3397,8 @@ CHAT_TOOLS = (
             ),
             (
                 "DCF check and sign-off",
-                "tests a workbook with code, and records your reason when a value far from the "
-                "price stands.",
+                "has a second AI model grade a workbook, and records your reason when a value far "
+                "from the price stands.",
             ),
             ("Limits", "most of these use AI calls, and they do not run in the protected hours."),
         ),
@@ -3359,6 +3413,7 @@ CHAT_TOOLS = (
             "python -m kernel dcf shared",
             "python -m kernel dcf reprice-all",
             "python -m kernel dcf check|signoff",
+            "python -m kernel eval dcf",
         ),
     ),
     ChatTool(
@@ -3447,6 +3502,7 @@ _STEPS = {
     "style_drift_grade": "Style review grade",
     "decision_clarity_eval": "Decision note test",
     extract.TEXT_ONLY_JOB: "Release with no table",
+    dcf_judge.JOB: "DCF workbook grade",
 }
 _COMPANY_STEPS = {  # jobs with one name for each company, ``<job>:<ticker>``
     "dcf_sheet": "Google Sheet sync",
@@ -3470,6 +3526,7 @@ _STATUSES = {
 _FAILED = {  # what ``failed`` means for a job where it is not a step that stopped
     "llm_call": "No answer",
     "decision_clarity_eval": "Below the bar",
+    dcf_judge.JOB: "On hold",
 }
 
 
@@ -3626,7 +3683,7 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
         "some items finished and some wait for the next pass. <b>Did not finish:</b> the step "
         "stopped, and the next pass tries it again. <b>No answer:</b> an AI call failed. The cause "
         "is stored but not shown here, and it can be the subscription limit. <b>Below the bar:</b> "
-        "a test ran and some cases did not pass.</p>"
+        "a test ran and some cases did not pass. <b>On hold:</b> a workbook could not be graded.</p>"
     )
     return (
         head
