@@ -216,6 +216,30 @@ def test_years_from_before_a_split_are_named_on_both_share_rows(
         assert note.startswith(f"FY2023A is as filed, {words}. [f:"), note
 
 
+YEARS_BEFORE = [(f"{year}-12-31", "FY", 40e6) for year in range(2021, 2026)]
+EARLIER = [("2025-03-31", "Q1"), ("2025-06-30", "Q2"), ("2025-09-30", "Q3")]
+
+
+@pytest.mark.parametrize(
+    ("quarter", "named"),
+    [
+        (1_000e6, "FY2021A to FY2025A are as filed, "),
+        (40e6, "FY2021A to FY2025A and Q1 FY2025A to Q3 FY2025A are as filed, "),
+    ],
+    ids=["restated", "as-filed"],
+)
+def test_last_years_quarters_are_named_only_when_they_are_on_the_old_basis(
+    tmp_path: Path, quarter: float, named: str
+) -> None:
+    store = _store(tmp_path)
+    counts = [*YEARS_BEFORE, *((end, kind, quarter) for end, kind in EARLIER)]
+    counts.append(("2026-03-31", "Q1", 990e6))
+    _add_facts(store, "NOW", "fin:weighted_avg_shares_diluted", "shares", counts)
+    note = _read(store).note(_history_row(_read(store), SHARE_ROWS[0]))
+    assert note.startswith(named), note
+    assert note.count("as filed") == 1
+
+
 def test_a_steady_share_count_has_no_split_note(tmp_path: Path) -> None:
     store = _store(tmp_path)
     steady = [(end, kind, 1_040e6 * 1.7**n) for n, (end, kind, _) in enumerate(COUNTS)]
@@ -398,6 +422,73 @@ def test_an_adjusted_figure_under_a_gaap_key_goes_to_the_adjusted_line(tmp_path:
     held = _guided(store)
     assert held["non_gaap_operating_margin"].low == pytest.approx(0.315)
     assert held["gaap_operating_margin"].low == pytest.approx(0.10)
+
+
+def test_the_revenue_of_a_segment_is_never_total_revenue(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    quote = "We expect AI revenue to be $58 billion for the year"
+    _claim(store, "segment:revenue", 58e9, quote, made="2026-11-05")
+    _claim(store, "seg:revenue", 15.7e9, "to $15.7 billion, or 21% growth", made="2026-11-05")
+    held = _guided(store)
+    assert held["revenue"].high == pytest.approx(1_100.0)
+    assert "subscription_revenue" not in held
+
+
+@pytest.mark.parametrize(
+    ("quote", "value", "basis"),
+    [
+        ("operating margin of 31.5%, and gaap diluted shares of 1.04 billion", 31.5, None),
+        ("gaap eps of $1.20 and operating margin of 31.5%", 31.5, None),
+        ("gaap operating margin 10 %", 10.0, "gaap"),
+        ("on a non-gaap basis, operating margin for 2026 of 31.5%", 31.5, "non_gaap"),
+        ("non-gaap operating margin, before 30%, is now 31.5%", 31.5, "non_gaap"),
+        ("gaap eps of $1.20 and non-gaap eps of $3.90", 3.9, "non_gaap"),
+        ("adjusted operating margin above last year", 31.5, "non_gaap"),
+    ],
+)
+def test_the_basis_is_read_from_the_words_about_the_figure(
+    quote: str, value: float, basis: str | None
+) -> None:
+    read = dcf_readiness._basis(quote, value)  # pyright: ignore[reportPrivateUsage]
+    assert read == basis
+
+
+def _reported_year(store: KernelStore, income: float, paid: float) -> None:
+    for key, value in (("revenue", 1e9), ("operating_income", income)):
+        _add_facts(store, "NOW", f"fin:{key}", "USD", [("2025-12-31", "FY", value)])
+    held = [("2025-12-31", "FY", paid)]
+    _add_facts(store, "NOW", "fin:stock_based_compensation", "USD", held)
+
+
+@pytest.mark.parametrize(
+    ("income", "paid", "line"),
+    [
+        (0.14e9, 0.15e9, "non_gaap_operating_margin"),
+        (0.30e9, 0.15e9, "gaap_operating_margin"),
+        (0.29e9, 0.01e9, "gaap_operating_margin"),
+    ],
+    ids=["nearer-to-adjusted", "nearer-to-gaap", "little-stock-compensation"],
+)
+def test_a_margin_without_a_basis_is_placed_by_the_reported_year(
+    tmp_path: Path, income: float, paid: float, line: str
+) -> None:
+    store = _store(tmp_path)
+    _reported_year(store, income, paid)
+    quote = "Operating margin of 31.5%, and GAAP diluted shares of 1.04 billion"
+    _claim(store, "calc:operating_margin", 31.5, quote, unit="percent")
+    held = _guided(store)
+    assert held[line].low == pytest.approx(0.315)
+    assert len({"gaap_operating_margin", "non_gaap_operating_margin"} & set(held)) == 1
+
+
+def test_a_margin_without_a_basis_follows_the_other_quarters(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _claim(store, "operating_margin", 49.0, "Performance margin 49%", unit="percent")
+    quote = "We now expect non-GAAP performance margin of 52%"
+    _claim(store, "operating_margin", 52.0, quote, unit="percent", made="2026-11-05")
+    held = _guided(store)
+    assert held["non_gaap_operating_margin"].low == pytest.approx(0.52)
+    assert "gaap_operating_margin" not in held
 
 
 def test_the_workbook_tests_subscription_guidance_on_its_own_line(tmp_path: Path) -> None:
