@@ -313,7 +313,7 @@ def _open_points(
         d.line(_V, "Ranking", {2: None}, note="The run has no lever to rank")
 
     d.sub(_V, "Not modeled")
-    spec = dcf_drivers.load_spec(d.ticker)
+    spec = d.spec
     for item in spec.not_modeled if spec else ():
         _spoken(d, item, "Outside this model; no case includes it.")
     if spec is None or not spec.not_modeled:
@@ -437,6 +437,8 @@ GUIDED = {
     "subscription_revenue": ("Subscription revenue", "n"),
     "gaap_operating_margin": ("GAAP operating margin", "p"),
     "non_gaap_operating_margin": ("Non-GAAP operating margin", "p"),
+    "adjusted_ebitda_margin": ("EBITDA margin before stock compensation", "p"),
+    "capital_expenditure": ("Capital expenditure", "n"),
     "free_cash_flow_margin": ("Free cash flow margin before stock compensation", "p"),
     "non_gaap_eps": ("Non-GAAP earnings per share", "d2"),
 }
@@ -445,7 +447,7 @@ GUIDED = {
 def _guidance(d: Draft, held: Mapping[str, dcf_readiness.Guided]) -> None:
     heads = {2: "Base case", 3: "Low", 4: "High", 5: "Room", 6: "Status"}
     d.sub(_V, "Company guidance for the first forecast year", heads)
-    spec = dcf_drivers.load_spec(d.ticker)
+    spec = d.spec
     names = [k for k in GUIDED if k in held or (spec and k in spec.guidance_tests)]
     for key in names:
         label, fmt = GUIDED[key]

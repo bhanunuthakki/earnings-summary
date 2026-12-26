@@ -240,7 +240,7 @@ def test_peers_json_keys_are_canonical_complete_and_collision_free() -> None:
         dict[str, Any],
         json.loads((Path(__file__).resolve().parents[1] / "peers.json").read_text("utf-8")),
     )
-    entries = {k: v for k, v in raw.items() if k != "_source"}
+    entries = {k: v for k, v in raw.items() if not k.startswith("_")}
     for key, entry in entries.items():
         comps = cast(list[str], entry["median"] if isinstance(entry, dict) else entry)
         if isinstance(entry, dict):

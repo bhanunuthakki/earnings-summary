@@ -1,0 +1,68 @@
+{
+  "ticker": "GOOGL",
+  "engine": "driver:capacity_capex",
+  "note": "Every figure is made up for the test: it is no view on the company.",
+  "dates": {
+    "valuation_date": "2026-11-20",
+    "balance_date": "2026-09-30",
+    "fiscal_year_end": "2026-12-31"
+  },
+  "inputs": {
+    "price": 240.0,
+    "overlay": 0,
+    "diluted_shares_m": 12200,
+    "basic_shares_m": 12100,
+    "cash_m": 100000,
+    "strategic_investments_m": 60000,
+    "total_debt_m": 35000,
+    "cost_of_debt": 0.045,
+    "open:seg_a_revenue_m": 220000,
+    "open:seg_b_revenue_m": 40000,
+    "open:seg_c_revenue_m": 58000,
+    "open:seg_d_revenue_m": 80000,
+    "open:other_revenue_m": 2000,
+    "open:revenue_m": 400000,
+    "open:ppe_m": 230000,
+    "open:receivables_m": 60000,
+    "open:payables_m": 10000,
+    "ytd:quarters": 3,
+    "ytd:operating_cash_flow_m": 120000,
+    "ytd:capex_m": 70000,
+    "ytd:sbc_m": 18500,
+    "ytd:interest_income_m": 3000,
+    "ytd:interest_expense_m": 600,
+    "fixed_interest_m": 1100,
+    "risk_free_rate": 0.04,
+    "equity_risk_premium": 0.045,
+    "long_run_tax_rate": 0.21,
+    "beta": 1.05,
+    "tax_rate": 0.17,
+    "depreciation_rate": 0.13,
+    "other_revenue_pct": 0.005,
+    "receivables_pct": 0.15,
+    "payables_pct": 0.025,
+    "cash_yield": 0.035,
+    "buyback_share": 0.6
+  },
+  "cases": {
+    "bear": {"weight": 0.3, "exit_multiple": 10.0, "exit_fcf_multiple": 18.0, "buyback_price_growth": 0.05},
+    "base": {"weight": 0.4, "exit_multiple": 13.0, "exit_fcf_multiple": 23.0, "buyback_price_growth": 0.08},
+    "bull": {"weight": 0.3, "exit_multiple": 15.0, "exit_fcf_multiple": 27.0, "buyback_price_growth": 0.1}
+  },
+  "levers": {
+    "seg_a_volume": [[0.1, 0.07, 0.04, 0.03], [0.12, 0.11, 0.08, 0.05], [0.13, 0.12, 0.1, 0.07]],
+    "seg_b_volume": [[0.11, 0.09, 0.06, 0.04], [0.13, 0.12, 0.09, 0.06], [0.15, 0.14, 0.11, 0.07]],
+    "seg_c_volume": [[0.3, 0.24, 0.14, 0.07], [0.33, 0.3, 0.19, 0.1], [0.35, 0.34, 0.24, 0.12]],
+    "seg_d_volume": [[0.04, 0.04, 0.04, 0.04], [0.07, 0.07, 0.06, 0.05], [0.09, 0.09, 0.08, 0.06]],
+    "gross_margin": [[0.66, 0.65, 0.63, 0.61], [0.66, 0.66, 0.66, 0.66], [0.66, 0.67, 0.68, 0.69]],
+    "sales_marketing": [[0.065, 0.065, 0.065, 0.065], [0.065, 0.062, 0.057, 0.052], [0.065, 0.06, 0.053, 0.047]],
+    "research_development": [[0.115, 0.115, 0.115, 0.115], [0.112, 0.11, 0.105, 0.1], [0.11, 0.106, 0.098, 0.09]],
+    "general_admin": [[0.034, 0.034, 0.034, 0.034], [0.033, 0.031, 0.028, 0.025], [0.032, 0.03, 0.025, 0.022]],
+    "sbc": [[0.062, 0.062, 0.062, 0.062], [0.061, 0.058, 0.05, 0.04], [0.06, 0.055, 0.044, 0.033]],
+    "capex": [[0.23, 0.25, 0.18, 0.13], [0.23, 0.24, 0.17, 0.13], [0.23, 0.24, 0.18, 0.14]]
+  },
+  "expected": {
+    "value_per_share": {"bear": 151.84065891, "base": 320.03874832, "bull": 481.03899007},
+    "implied_g": {"bear": 0.036539230095, "base": 0.041945424458, "bull": 0.046936467575}
+  }
+}

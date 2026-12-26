@@ -18,7 +18,7 @@ from typing import Any, cast
 
 from kernel import commitments, dcf, dcf_drivers, market, thesis, valuation
 from kernel.dcf_drivers import CASES
-from kernel.issuers import kernel_ticker
+from kernel.issuers import currency, kernel_ticker
 from kernel.store import KernelStore
 
 # The age in days at which a kind of evidence is stale.
@@ -40,6 +40,11 @@ OPEX_AND_SBC = "operating_expenses_and_stock_compensation"
 GROUPS = {
     "core_growth": "Core growth: customer loss, contraction and expansion",
     "overlay": "Overlay product: penetration, price and use",
+    "segment_growth": "Growth of the segments: volume and price",
+    "take_rate": "Take rate",
+    "sleeve": "Payments and credit: volume, price, book and yield",
+    "credit_losses": "Credit losses",
+    "inventory": "Inventory days",
     "gross_margin": "Gross margin",
     "deferred_revenue": "Deferred revenue",
     "operating_expenses": "Operating cost leverage",
@@ -203,8 +208,7 @@ def _base_as(i: Mapping[str, Any], case: str) -> dict[str, Any]:
 
 
 def _driver_judgments(engine: str, i: Mapping[str, Any]) -> list[Judgment]:
-    kind = dcf_drivers.ARCHETYPES[engine.removeprefix(dcf_drivers.PREFIX)]
-    levers = [v for v in kind.levers if i.get("overlay") or not v.overlay]
+    levers = dcf_drivers.levers_in_use(engine, i)
     start = dcf_drivers.value(engine, i)
     groups = {v.group: [w for w in levers if w.group == v.group] for v in levers}
     groups[OPEX_AND_SBC] = groups["operating_expenses"] + groups["stock_compensation"]
@@ -305,6 +309,7 @@ _SOURCE_CHECKS = {
     "basis_check": "Margin basis",
     "amortization_check": "Amortization",
     "debt_check": "Commercial paper",
+    "funding_check": "Credit book funding",
     "lease_check": "Leases",
     "rate_check": "Risk-free rate",
 }
@@ -492,6 +497,8 @@ _GUIDED = {
     "subscription_revenue": ("subscription_revenue", "subscription_revenues"),
     "gaap_operating_margin": ("operating_margin", "gaap_operating_margin"),
     "non_gaap_operating_margin": ("non_gaap_operating_margin", "adjusted_operating_margin"),
+    "adjusted_ebitda_margin": ("adjusted_ebitda_margin",),
+    "capital_expenditure": ("capital_expenditure", "capital_expenditures", "capex"),
     "free_cash_flow_margin": ("free_cash_flow_margin", "fcf_margin"),
     "non_gaap_eps": ("non_gaap_eps", "eps_non_gaap", "adjusted_eps"),
 }
@@ -526,6 +533,8 @@ def guidance(store: KernelStore | None, ticker: str, end: dt.date) -> dict[str, 
             continue
         if line.endswith("_margin"):
             scale = thesis.convert(1.0, claim.unit, "ratio")
+        elif re.fullmatch(r"[A-Z]{3}", claim.unit or "") and claim.unit != currency(ticker):
+            continue  # a figure in another currency is not the model's line
         else:
             scale = 1.0 if line.endswith("eps") else 1e-6
         if scale is None:

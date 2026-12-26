@@ -25,7 +25,9 @@ Engines (legacy name):
   (``dcf_onon``), with its own bear/base/bull cases, Gordon grid and stresses.
 - ``driver:<archetype>`` (``dcf_drivers``): a forecast from business drivers with its own
   bear/base/bull cases, the terminal policy of the company's class and its checks
-  (``dcf_terminal``). ``driver:acv`` is a company that sells yearly contracts.
+  (``dcf_terminal``). ``dcf_archetypes`` holds one for each kind of company: yearly contracts
+  (``acv``), segments on one capital base (``capacity_capex``), marketplaces (``take_rate``),
+  foundries (``wafer``) and brands that sell through channels (``units_dtc``).
 - ``legacy_value``: a legacy run's stored values carried over when its inputs cannot be
   rebuilt to the cent (the K8 import recorded why); edits start a new FCFF run.
 """
@@ -626,6 +628,28 @@ def _onon_growth_base(i: Inputs) -> Any:
     return total**0.2 - 1
 
 
+def _driver_levers(engine: str) -> tuple[Lever, ...]:
+    contracts = engine == "driver:acv"
+    return (
+        Lever(
+            "core_expansion_shift" if contracts else "growth_shift",
+            f"Implied shift in the base {'core expansion path' if contracts else 'growth paths'}",
+            "pct",
+            lambda i: 0.0,
+            dcf_drivers.growth_lever,
+            (-0.10, 0.10),
+        ),
+        Lever(
+            "exit_multiple",
+            "Implied exit multiple",
+            "turns",
+            lambda i: num(i["base:exit_multiple"]),
+            _set("base:exit_multiple"),
+            (0.5, 75.0),
+        ),
+    )
+
+
 LEVER_SETS: dict[str, tuple[Lever, ...]] = {
     "fcff": (
         Lever(
@@ -699,24 +723,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             (-0.10, 0.05),
         ),
     ),
-    "driver:acv": (
-        Lever(
-            "core_expansion_shift",
-            "Implied shift in the base core expansion path",
-            "pct",
-            lambda i: 0.0,
-            dcf_drivers.growth_lever,
-            (-0.10, 0.10),
-        ),
-        Lever(
-            "exit_multiple",
-            "Implied exit multiple",
-            "turns",
-            lambda i: num(i["base:exit_multiple"]),
-            _set("base:exit_multiple"),
-            (0.5, 75.0),
-        ),
-    ),
+    **{name: _driver_levers(name) for name in dcf_drivers.ENGINES},
 }
 TERMINAL_G = Lever(
     "terminal_growth_g",
@@ -1545,7 +1552,8 @@ SHARED_TAX = {
     "platform_fcfe": "tax",
     "meli_sotp": "tax",
     "fintech_sotp": None,
-    "driver:acv": None,  # its tax path is the company's; only the two CAPM rates are shared
+    # the tax path is the company's; only the two CAPM rates are shared
+    **dict.fromkeys(dcf_drivers.ENGINES),
 }
 
 
@@ -2266,6 +2274,36 @@ def lease_check(
     )
 
 
+def funding_check(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], on: str
+) -> str | None:
+    """The debt of a run whose credit book is funded by others, unless that debt is the reported
+    debt with all of the funding taken out. A flag: the reported lines do not say what funds the
+    book, and the model already charges interest on that funding."""
+    f = _nums(inputs)
+    share = f.get("credit_funded_share:1", f.get("credit_funded_share", 0.0))
+    funding = f.get("open:credit_book_m", 0.0) * share if f.get("overlay") else 0.0
+    held = f.get("total_debt_m", 0.0)
+    if funding <= 0 or held <= 0:
+        return None
+    ticker = issuers.kernel_ticker(ticker)
+    sheet = _totals(store, ticker, _BALANCE, on)
+    end = max((x.period_end for x in sheet), default=None)
+    debt = [] if end is None else _bridge(store, _at(sheet, end))["total_debt_m"]
+    reported = _millions(debt)
+    if debt and held + funding <= reported * 1.005:
+        return None
+    cites = "".join(f" {x.cite}" for _, x in debt)
+    beside = (
+        f"the reported debt is {reported:,.0f}m{cites}" if debt else "no reported debt is on file"
+    )
+    return (
+        f"others fund about {funding:,.0f}m of the credit book, the run's debt is {held:,.0f}m and "
+        f"{beside}: the model already charges interest on that funding, so total_debt_m must hold "
+        "none of it, or it counts twice"
+    )
+
+
 def _refuse_leases(ticker: str, source: Mapping[str, Any], changed: Iterable[str]) -> None:
     if "lease_check" in source and not {"total_debt_m", "financial_debt"}.isdisjoint(changed):
         raise DcfError(f"{ticker}: {source['lease_check']}")
@@ -2275,8 +2313,8 @@ def _checks(
     store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
 ) -> dict[str, Any]:
     """The warnings a run's source keeps: its margin basis, stock compensation, amortization and
-    debt (FCFF), its leases (a model that charges their cost) and a drifted shared risk-free
-    rate."""
+    debt (FCFF), its leases (a model that charges their cost), the funding of its credit book (a
+    driver model) and a drifted shared risk-free rate."""
     drift = _shared_drift(store, engine, inputs, on)
     out: dict[str, Any] = {}
     if engine == "fcff":
@@ -2296,6 +2334,8 @@ def _checks(
         twice := lease_check(store, ticker, engine, inputs, on)
     ):
         out["lease_check"] = twice
+    if engine in dcf_drivers.ENGINES and (funding := funding_check(store, ticker, inputs, on)):
+        out["funding_check"] = funding
     return out | ({"rate_check": drift} if drift else {})
 
 
@@ -2656,8 +2696,11 @@ NOT_REFRESHED = {
     "book and net cash come from an owner-reviewed period (set them with kernel dcf edit)",
     "onon_economic_fcff": "the reported drivers and the CHF rate come from an owner-reviewed "
     "period (legacy input recipe); a new period needs a new review: set them with kernel dcf edit",
-    "driver:acv": "the opening contract value, balances and year-to-date figures come from a "
-    "reviewed quarter; a new quarter needs a new review: set them with kernel dcf edit",
+    **dict.fromkeys(
+        dcf_drivers.ENGINES,
+        "the opening figures of the business lines, balances and year-to-date figures come from a "
+        "reviewed quarter; a new quarter needs a new review: set them with kernel dcf edit",
+    ),
     "bank_excess_return": "the credit book and earning assets have no reported line in the "
     "kernel facts (legacy read them from FMP), so they are kept from the last run; set them by "
     "hand: kernel dcf edit --set book=<millions> --set earning_assets=<millions>",

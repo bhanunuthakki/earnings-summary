@@ -1,0 +1,45 @@
+{
+  "ticker": "GOOGL",
+  "schema": 1,
+  "archetype": "capacity_capex",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "segments": [
+    {"key": "seg_a", "label": "Google Search and other", "units": null, "price": null},
+    {"key": "seg_b", "label": "YouTube ads", "units": null, "price": null},
+    {"key": "seg_c", "label": "Google Cloud", "units": null, "price": null},
+    {"key": "seg_d", "label": "Subscriptions, devices, network and other", "units": null, "price": null}
+  ],
+  "levers": [
+    {"key": "seg_a_volume", "label": "Google Search and other: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_volume", "label": "YouTube ads: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_c_volume", "label": "Google Cloud: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_d_volume", "label": "Subscriptions, devices, network and other: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "gross_margin", "label": "Gross margin, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "sales_marketing", "label": "Sales and marketing, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "research_development", "label": "Research and development, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "general_admin", "label": "General and administrative, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "Search revenue", "metric": "kpi:GOOGL:search_revenue", "feeds_value": false},
+    {"label": "Cloud revenue", "metric": "kpi:GOOGL:cloud_revenue", "feeds_value": false},
+    {"label": "Cloud operating income", "metric": "kpi:GOOGL:cloud_operating_income", "feeds_value": false}
+  ],
+  "guidance_tests": [
+    {"line": "capital_expenditure"}
+  ],
+  "not_modeled": [
+    "Traffic acquisition costs apart from other costs of revenue",
+    "Other Bets as a business of its own",
+    "Fines and legal awards",
+    "Gains on equity investments",
+    "Exchange rates",
+    "New acquisitions"
+  ]
+}

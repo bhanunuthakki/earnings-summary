@@ -1,0 +1,40 @@
+{
+  "ticker": "RBRK",
+  "schema": 1,
+  "archetype": "acv",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "levers": [
+    {"key": "lost_customers", "label": "Lost customers, share of opening contract value", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "contraction", "label": "Smaller renewals, share of opening contract value", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "expansion", "label": "Expansion and new customers, share of opening contract value", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "core_gross_margin", "label": "Subscription gross margin, before stock compensation", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "deferred_revenue", "label": "Deferred revenue, share of year-end contract value", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "sales_marketing", "label": "Sales and marketing, share of revenue, before stock compensation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "research_development", "label": "Research and development, share of revenue, before stock compensation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "general_admin", "label": "General and administrative, share of revenue, before stock compensation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "Subscription recurring revenue, year end", "metric": "kpi:RBRK:subscription_arr", "feeds_value": false},
+    {"label": "Net revenue retention", "metric": "kpi:RBRK:subscription_nrr", "feeds_value": false},
+    {"label": "Large customers, growth", "metric": "kpi:RBRK:customers_100k_growth", "feeds_value": false}
+  ],
+  "guidance_tests": [
+    {"line": "revenue"},
+    {"line": "free_cash_flow_margin"},
+    {"line": "non_gaap_eps"}
+  ],
+  "not_modeled": [
+    "Perpetual licences that end and move to subscriptions",
+    "New acquisitions",
+    "Conversion of the convertible notes",
+    "Exchange rates",
+    "The price of products for AI agents"
+  ]
+}

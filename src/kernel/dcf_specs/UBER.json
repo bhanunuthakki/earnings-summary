@@ -1,0 +1,48 @@
+{
+  "ticker": "UBER",
+  "schema": 1,
+  "archetype": "take_rate",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "segments": [
+    {"key": "seg_a", "label": "Mobility", "units": "Trips (millions)", "price": "Gross bookings per trip"},
+    {"key": "seg_b", "label": "Delivery", "units": null, "price": null},
+    {"key": "seg_c", "label": "Freight", "units": null, "price": null}
+  ],
+  "levers": [
+    {"key": "seg_a_volume", "label": "Mobility: trips (millions), growth", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "seg_a_price", "label": "Mobility: gross bookings per trip, growth", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "seg_a_take_rate", "label": "Mobility: take rate, revenue over gross bookings", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_volume", "label": "Delivery: gross bookings, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_take_rate", "label": "Delivery: take rate, revenue over gross bookings", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_c_volume", "label": "Freight: gross bookings, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_c_take_rate", "label": "Freight: take rate, revenue over gross bookings", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "gross_margin", "label": "Gross margin after insurance, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "operations", "label": "Operations and support, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "sales_marketing", "label": "Sales and marketing, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "research_development", "label": "Research and development, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "general_admin", "label": "General and administrative, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "Trips, all segments", "metric": "kpi:UBER:trips", "feeds_value": false},
+    {"label": "Gross bookings, all segments", "metric": "kpi:UBER:gross_bookings", "feeds_value": false},
+    {"label": "Gross bookings, growth at constant currency", "metric": "kpi:UBER:gross_bookings_growth_cc", "feeds_value": false},
+    {"label": "Adjusted EBITDA, before stock compensation", "metric": "kpi:UBER:adjusted_ebitda", "feeds_value": false}
+  ],
+  "guidance_tests": [],
+  "not_modeled": [
+    "Monthly users and trips for each user",
+    "Mobility trips by human drivers and by autonomous cars",
+    "A change in the value of its equity stakes",
+    "Insurance reserves and the cash held for them",
+    "Advertising as a business of its own",
+    "Exchange rates",
+    "Minority interests and preferred stock in the bridge to equity"
+  ]
+}

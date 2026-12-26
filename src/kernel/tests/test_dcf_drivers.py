@@ -1,4 +1,5 @@
-"""Driver DCF engines: the spec loader, the terminal policy and the ``acv`` archetype.
+"""Driver DCF engines: the spec loader, the terminal policy and the ``acv`` archetype
+(``test_dcf_archetypes`` has the others).
 
 ``by_definition`` values a case again from the definitions alone, with no code of the engine.
 """
@@ -16,7 +17,7 @@ from typing import Any, cast
 
 import pytest
 
-from kernel import dcf, dcf_drivers, dcf_terminal, reader, valuation
+from kernel import dcf, dcf_archetypes, dcf_drivers, dcf_terminal, reader, valuation
 from kernel.dcf_drivers import CASES, SpecError, load_spec, parse_spec
 from kernel.store import KernelStore
 from kernel.tests import dcf_synthetic as synthetic
@@ -31,6 +32,7 @@ SETS: dict[str, dict[str, Any]] = {
     "synthetic core": synthetic.ACV_CORE,
 }
 ENGINE = "driver:acv"
+ACV = [n for n in SETS if n not in GOLDEN or GOLDEN[n]["engine"] == ENGINE]
 
 
 @pytest.fixture
@@ -57,9 +59,11 @@ def _spec() -> dict[str, Any]:
 def test_each_spec_loads_and_its_fixture_runs_on_its_engine(path: Path) -> None:
     spec = load_spec(path.stem.lower())
     assert spec is not None and spec.ticker == path.stem
-    dcf_drivers.spec_check(spec, ENGINE, SETS[path.stem])
+    engine = GOLDEN[path.stem]["engine"]
+    assert engine == f"driver:{spec.archetype}"
+    dcf_drivers.spec_check(spec, engine, SETS[path.stem])
     want = GOLDEN[path.stem]["expected"]
-    got = dcf.run(ENGINE, SETS[path.stem])
+    got = dcf.run(engine, SETS[path.stem])
     assert {c: got["scenarios"][c]["value_per_share"] for c in CASES} == pytest.approx(
         want["value_per_share"], abs=1e-6
     )
@@ -155,7 +159,7 @@ def test_one_archetype_serves_companies_with_and_without_an_overlay(store: Kerne
         f"{case}:overlay_{key}:y{year}": value
         for case in CASES
         for key, value in terms.items()
-        for year in dcf_drivers.ANCHORS
+        for year in dcf_archetypes.ANCHORS
     }
     with pytest.raises(dcf.DcfError, match="overlay switch differs"):
         dcf.save(store, "VEEV", ENGINE, sold, on="2026-03-20", source={})
@@ -174,12 +178,18 @@ def test_a_driver_run_is_shown_and_edited_like_any_other(store: KernelStore) -> 
     assert done["value"] == pytest.approx(want)
 
 
+NEUTRAL = [
+    *("dcf_archetypes.py", "dcf_drivers.py", "dcf_terminal.py", "dcf_tabs_driver.py"),
+    *("dcf_workbook.py", "dcf_import.py", "dcf_check.py"),
+]
+
+
 def test_the_engine_names_no_company_and_public_files_hold_no_view() -> None:
-    for name in ("dcf_drivers.py", "dcf_terminal.py"):
+    for name in NEUTRAL:
         code = (KERNEL / name).read_text("utf-8")
         for spec in SPECS:
             assert not re.search(rf"\b{spec.stem}\b", code), (name, spec.stem)
-        assert not re.search(r"\bticker\s*(==|in)\b", code), name
+        assert not re.search(r"\bticker\s*(==|in)\s*[\"'(\[{]", code), name
 
     def keys(node: Any) -> Iterator[str]:
         if isinstance(node, dict):
@@ -428,7 +438,7 @@ def by_definition(i: Mapping[str, Any], case: str) -> dict[str, float]:
 
 
 @pytest.mark.parametrize("case", CASES)
-@pytest.mark.parametrize("name", SETS)
+@pytest.mark.parametrize("name", ACV)
 def test_the_engine_values_a_case_as_its_definitions_do(name: str, case: str) -> None:
     got, want = dcf.run(ENGINE, SETS[name], full=False), by_definition(SETS[name], case)
     value = got["scenarios"][case]["value_per_share"]

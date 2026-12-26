@@ -30,7 +30,7 @@
     },
     "dcf_valuation.md": {
       "class": "canonical",
-      "summary": "DCF method, presentation, readiness and promotion policy.",
+      "summary": "DCF method, driver model kinds, presentation, readiness and promotion policy.",
       "authority_domains": [
         "dcf_valuation"
       ]

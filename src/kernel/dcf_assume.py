@@ -37,6 +37,7 @@ from kernel import (
     artifacts,
     commitments,
     dcf,
+    dcf_archetypes,
     dcf_drivers,
     dcf_readiness,
     facts,
@@ -298,6 +299,37 @@ terminal_method is "Exit multiple" or "Perpetuity"; exit_basis is one of {", ".j
     return _asked(title + "Aswath Damodaran.", basis, text, shape)
 
 
+# What the levers of each archetype mean, where their names do not say it.
+_BUILDS = {
+    "capacity_capex": "The segments share one gross margin and one capital base. Capex and the "
+    "growth of the segments must fit each other: say what capacity the growth needs.",
+    "take_rate": "Revenue is the gross volume of a segment times its take rate. Volume growth and "
+    "the take rate are separate judgments: incentives and mix move the take rate.",
+    "wafer": "Revenue is wafers shipped times the price of a wafer, for each group of nodes. "
+    "Shipments need capacity, and the move to newer nodes shows in the price.",
+    "units_dtc": "Each channel has its own growth and gross margin, so the mix of channels moves "
+    "the company's margin. Inventory is in days of the cost of goods sold before stock compensation "
+    "and depreciation, the cost this model has. The reported days use the full cost, which is "
+    "higher, so work the days out again on this cost: copied days give too little inventory.",
+}
+_SLEEVE = """ The payments and credit business adds payments volume times its take rate and the \
+average credit book times its yield. Its credit losses are a cost line of their own: do not put \
+them in the gross margin of that business. The debt that funds the credit book is part of that \
+business and not of the company's total debt. The owners' cash in the book is the part that others \
+do not fund: a lower funded share takes cash for the whole book, not only for its growth."""
+
+
+def _build(spec: dcf_drivers.Spec) -> str:
+    """What this kind of company's levers mean, with the names of its segments."""
+    if spec.archetype not in _BUILDS:
+        return ""
+    named = "; ".join(
+        f'"{s.key}" is {s.label}' + (f" ({s.units} times {s.price})" if s.units else "")
+        for s in spec.segments
+    )
+    return f"\n{_BUILDS[spec.archetype]}{_SLEEVE if spec.overlay else ''} Segments: {named}."
+
+
 def driver_prompt(ticker: str, text: str, engine: str, spec: dcf_drivers.Spec) -> str:
     """The task of a driver model: each lever of the spec, for each case, on the GAAP basis."""
     keys = [v.key for v in spec.levers]
@@ -308,12 +340,15 @@ def driver_prompt(ticker: str, text: str, engine: str, spec: dcf_drivers.Spec) -
         cases = ", ".join(f'"{case}": {one}' for case in dcf_drivers.CASES)
         rows.append(f'"{key}": {{{cases}}}')
     levers = ",\n".join(rows)
-    years = ", ".join(str(y) for y in dcf_drivers.ANCHORS)
-    basis = """Margin basis of this task: gaap. The model builds a GAAP income statement and \
+    years = ", ".join(str(y) for y in dcf_archetypes.ANCHORS)
+    own = "stock compensation"
+    if dcf_archetypes.ARCHETYPES[spec.archetype].depreciates:
+        own += " and before depreciation, which the model charges itself from the capex you propose"
+    basis = f"""Margin basis of this task: gaap. The model builds a GAAP income statement and \
 charges stock compensation once, through the lever "sbc". The gross margin and operating cost \
-levers are before stock compensation: do not put it in them as well. Never add it back to \
+levers are before {own}: do not put it in them as well. Never add it back to \
 operating income, to cash flow or to the terminal EBITDA. The exit multiple applies to EBITDA after \
-stock compensation."""
+stock compensation.{_build(spec)}"""
     record = _RECORD % (keys[0], "FY2025 figure [f:ID] over revenue [f:ID].")
     shape = f"""Give each lever for bear, base and bull. A list holds the values of forecast years \
 {years}; the model draws a straight line between them. Rates are decimals. Use null for a value \

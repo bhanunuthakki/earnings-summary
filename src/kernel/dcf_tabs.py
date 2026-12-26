@@ -15,7 +15,7 @@ from kernel.dcf_book import COMPARISON, FORECAST, Look, formula
 from kernel.dcf_cells import X, both, iff
 from kernel.dcf_draft import ACTIVE, CASE_COL, WEIGHTED, Draft, joined, text, weighed
 
-UNIT_FORMATS = {"pct": "p", "index": "d2", "turns": "x1", "usd_m": "n", "usd_b": "d2"}
+UNIT_FORMATS = {"pct": "p", "index": "d2", "turns": "x1", "usd_m": "n", "usd_b": "d2", "days": "n"}
 CASE_HEADS = {2: "Bear", 3: "Base", 4: "Bull", WEIGHTED: "Weighted", ACTIVE: "In use"}
 UNWEIGHTED = {k: v for k, v in CASE_HEADS.items() if k != WEIGHTED}
 _V = "Valuation"

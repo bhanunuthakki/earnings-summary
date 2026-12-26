@@ -1,5 +1,21 @@
 {
  "_source": "legacy comparable_set_members, snapshot 0084, harvested 2026-11-29: llm_ratified, then llm_ratified context-only, then industry_seed; at most six; owner-editable; an entry with a basis is the owner's own set (2026-12-25)",
+ "_sectors": {
+  "cybersecurity": [
+   "CHKP",
+   "CRWD",
+   "CYBR",
+   "FTNT",
+   "OKTA",
+   "PANW",
+   "QLYS",
+   "RPD",
+   "S",
+   "TENB",
+   "VRNS",
+   "ZS"
+  ]
+ },
  "ABNB": [
   "ETSY",
   "UBER",
@@ -32,14 +48,27 @@
   "AVGO",
   "INTC"
  ],
- "AMZN": [
-  "EBAY",
-  "GOOGL",
-  "MELI",
-  "MSFT",
-  "SE",
-  "WMT"
- ],
+ "AMZN": {
+  "basis": "cloud platforms, digital advertising and retail at scale",
+  "median": [
+   "MSFT",
+   "GOOGL",
+   "META",
+   "WMT",
+   "COST"
+  ],
+  "shown": [
+   {
+    "ticker": "EBAY",
+    "reason": "low growth, no cloud business; tested beside median"
+   },
+   {
+    "ticker": "MELI",
+    "reason": "emerging markets and a credit book; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "ASML": [
   "AMAT",
   "ASMI",
@@ -87,14 +116,27 @@
   "SHOO",
   "LULU"
  ],
- "BKNG": [
-  "ABNB",
-  "EDR.MC",
-  "FLT.AX",
-  "MMYT",
-  "TCOM",
-  "TRIP"
- ],
+ "BKNG": {
+  "basis": "online travel marketplaces",
+  "median": [
+   "ABNB",
+   "EXPE",
+   "TCOM",
+   "MMYT",
+   "FLT.AX"
+  ],
+  "shown": [
+   {
+    "ticker": "TRIP",
+    "reason": "shrinking search traffic business; tested beside median"
+   },
+   {
+    "ticker": "EDR.MC",
+    "reason": "small subscription model for flights; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "BN": [
   "CG",
   "HLNE",
@@ -286,14 +328,30 @@
   "TENB",
   "CRWD"
  ],
- "GOOGL": [
-  "AMZN",
-  "MSFT",
-  "TTD",
-  "BIDU",
-  "PINS",
-  "SNAP"
- ],
+ "GOOGL": {
+  "basis": "large digital advertising and cloud platforms",
+  "median": [
+   "META",
+   "MSFT",
+   "AMZN",
+   "AAPL"
+  ],
+  "shown": [
+   {
+    "ticker": "PINS",
+    "reason": "advertising only, far smaller; tested beside median"
+   },
+   {
+    "ticker": "TTD",
+    "reason": "advertising software, no audience of its own; tested beside median"
+   },
+   {
+    "ticker": "BIDU",
+    "reason": "Chinese listing risk sets multiple; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "GOOS": [
   "LULU",
   "RL",
@@ -413,22 +471,48 @@
   "DT",
   "ESTC"
  ],
- "MELI": [
-  "AMZN",
-  "NU",
-  "XYZ",
-  "BABA",
-  "CPNG",
-  "JD"
- ],
- "META": [
-  "GOOGL",
-  "APP",
-  "RDDT",
-  "TTD",
-  "PINS",
-  "SNAP"
- ],
+ "MELI": {
+  "basis": "commerce with payments and credit, mostly emerging markets",
+  "median": [
+   "AMZN",
+   "SE",
+   "CPNG",
+   "NU",
+   "BABA"
+  ],
+  "shown": [
+   {
+    "ticker": "JD",
+    "reason": "own-inventory retail with thin margins; tested beside median"
+   },
+   {
+    "ticker": "XYZ",
+    "reason": "payments without commerce; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
+ "META": {
+  "basis": "digital advertising platforms with their own audience",
+  "median": [
+   "GOOGL",
+   "MSFT",
+   "AMZN",
+   "PINS",
+   "RDDT"
+  ],
+  "shown": [
+   {
+    "ticker": "SNAP",
+    "reason": "GAAP losses distort multiple; tested beside median"
+   },
+   {
+    "ticker": "APP",
+    "reason": "advertising software, no audience of its own; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "MPWR": [
   "IFNNY",
   "SLAB",
@@ -573,19 +657,48 @@
   "RNECY",
   "ROHCY"
  ],
- "ONON": [
-  "CROX",
-  "DECK",
-  "SHOO"
- ],
- "ORCL": [
-  "AMZN",
-  "GOOGL",
-  "CRWV",
-  "SAP",
-  "SNOW",
-  "TDC"
- ],
+ "ONON": {
+  "basis": "global sportswear and footwear brands with growth",
+  "median": [
+   "DECK",
+   "NKE",
+   "LULU",
+   "BIRK",
+   "AS"
+  ],
+  "shown": [
+   {
+    "ticker": "CROX",
+    "reason": "little growth and low multiple; tested beside median"
+   },
+   {
+    "ticker": "SHOO",
+    "reason": "fashion footwear, little growth; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
+ "ORCL": {
+  "basis": "database, enterprise software and cloud infrastructure",
+  "median": [
+   "MSFT",
+   "SAP",
+   "AMZN",
+   "GOOGL",
+   "IBM"
+  ],
+  "shown": [
+   {
+    "ticker": "CRWV",
+    "reason": "GAAP losses and high debt; tested beside median"
+   },
+   {
+    "ticker": "SNOW",
+    "reason": "far faster growth, no hardware; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "PANW": [
   "QLYS",
   "VRNS",
@@ -610,13 +723,24 @@
   "ARM",
   "MDTKF"
  ],
- "RBRK": [
-  "CRWD",
-  "CVLT",
-  "PANW",
-  "NTNX",
-  "RPD"
- ],
+ "RBRK": {
+  "basis": "data security, backup and security platform software",
+  "median": [
+   "CRWD",
+   "PANW",
+   "ZS",
+   "FTNT",
+   "CVLT",
+   "NTNX"
+  ],
+  "shown": [
+   {
+    "ticker": "RPD",
+    "reason": "little growth and high debt; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "RDDT": [
   "META",
   "PINS",
@@ -742,13 +866,27 @@
   "GEN",
   "NET"
  ],
- "TSM": [
-  "GFS",
-  "SSNLF",
-  "TSEM",
-  "UMC",
-  "AMD"
- ],
+ "TSM": {
+  "basis": "foundries and leading-edge chip manufacturing",
+  "median": [
+   "ASML",
+   "GFS",
+   "SSNLF",
+   "TSEM",
+   "UMC"
+  ],
+  "shown": [
+   {
+    "ticker": "AMD",
+    "reason": "a customer without its own plants; tested beside median"
+   },
+   {
+    "ticker": "INTC",
+    "reason": "losses in its foundry distort multiple; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "TWST": [
   "ILMN",
   "TXG",
@@ -764,14 +902,27 @@
   "STM",
   "ADI"
  ],
- "UBER": [
-  "DASH",
-  "DHER.DE",
-  "DIDIY",
-  "GOTO.JK",
-  "GRAB",
-  "LYFT"
- ],
+ "UBER": {
+  "basis": "mobility, delivery and travel marketplaces",
+  "median": [
+   "DASH",
+   "GRAB",
+   "LYFT",
+   "DHER.DE",
+   "ABNB"
+  ],
+  "shown": [
+   {
+    "ticker": "DIDIY",
+    "reason": "traded over the counter after delisting; tested beside median"
+   },
+   {
+    "ticker": "GOTO.JK",
+    "reason": "small earnings distort multiple; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "V": [
   "CPAY",
   "DLO",

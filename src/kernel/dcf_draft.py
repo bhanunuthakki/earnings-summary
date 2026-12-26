@@ -62,6 +62,12 @@ class Draft:
         self.entries: list[dict[str, Any]] = []
         self.out: dict[str, Any] = {}  # the engine's answer in expressions
 
+    @property
+    def spec(self) -> dcf_drivers.Spec | None:
+        """The company's spec when this run is built on it; a run of an older model has none."""
+        held = dcf_drivers.load_spec(self.ticker)
+        return held if held and self.engine == dcf_drivers.PREFIX + held.archetype else None
+
     # --- rows -----------------------------------------------------------------------------
 
     def section(self, tab: str, title: str) -> None:

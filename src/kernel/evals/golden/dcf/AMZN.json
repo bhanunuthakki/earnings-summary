@@ -1,0 +1,72 @@
+{
+  "ticker": "AMZN",
+  "engine": "driver:capacity_capex",
+  "note": "Every figure is made up for the test: it is no view on the company.",
+  "dates": {
+    "valuation_date": "2026-11-20",
+    "balance_date": "2026-09-30",
+    "fiscal_year_end": "2026-12-31"
+  },
+  "inputs": {
+    "price": 210.0,
+    "overlay": 0,
+    "diluted_shares_m": 10800,
+    "basic_shares_m": 10700,
+    "cash_m": 100000,
+    "strategic_investments_m": 50000,
+    "total_debt_m": 60000,
+    "cost_of_debt": 0.045,
+    "open:seg_a_revenue_m": 125000,
+    "open:seg_b_revenue_m": 500000,
+    "open:seg_c_revenue_m": 69000,
+    "open:seg_d_revenue_m": 6000,
+    "open:revenue_m": 700000,
+    "open:ppe_m": 330000,
+    "open:receivables_m": 60000,
+    "open:inventory_m": 40000,
+    "open:payables_m": 105000,
+    "open:deferred_revenue_m": 20000,
+    "ytd:quarters": 3,
+    "ytd:operating_cash_flow_m": 95000,
+    "ytd:capex_m": 90000,
+    "ytd:sbc_m": 17000,
+    "ytd:interest_income_m": 3500,
+    "ytd:interest_expense_m": 2000,
+    "fixed_interest_m": 2700,
+    "risk_free_rate": 0.04,
+    "equity_risk_premium": 0.045,
+    "long_run_tax_rate": 0.21,
+    "beta": 1.15,
+    "tax_rate": 0.18,
+    "deferred_tax_share": 0.1,
+    "depreciation_rate": 0.17,
+    "receivables_pct": 0.085,
+    "inventory_pct": 0.057,
+    "payables_pct": 0.15,
+    "deferred_revenue_pct": 0.028,
+    "cash_yield": 0.035,
+    "buyback_share": 0.0
+  },
+  "cases": {
+    "bear": {"weight": 0.3, "exit_multiple": 9.0, "exit_fcf_multiple": 18.0, "buyback_price_growth": 0.05},
+    "base": {"weight": 0.4, "exit_multiple": 12.0, "exit_fcf_multiple": 24.0, "buyback_price_growth": 0.08},
+    "bull": {"weight": 0.3, "exit_multiple": 14.0, "exit_fcf_multiple": 28.0, "buyback_price_growth": 0.11}
+  },
+  "levers": {
+    "seg_a_volume": [[0.16, 0.15, 0.11, 0.07], [0.19, 0.19, 0.15, 0.09], [0.21, 0.23, 0.18, 0.11]],
+    "seg_b_volume": [[0.08, 0.07, 0.05, 0.04], [0.09, 0.09, 0.07, 0.05], [0.1, 0.1, 0.08, 0.06]],
+    "seg_c_volume": [[0.18, 0.14, 0.1, 0.06], [0.2, 0.18, 0.13, 0.08], [0.22, 0.2, 0.16, 0.1]],
+    "seg_d_volume": [[0.02, 0.02, 0.02, 0.02], [0.04, 0.04, 0.04, 0.04], [0.06, 0.06, 0.06, 0.06]],
+    "gross_margin": [[0.55, 0.55, 0.55, 0.56], [0.56, 0.57, 0.59, 0.61], [0.56, 0.58, 0.61, 0.64]],
+    "operations": [[0.15, 0.15, 0.145, 0.14], [0.15, 0.145, 0.135, 0.125], [0.15, 0.14, 0.13, 0.115]],
+    "sales_marketing": [[0.06, 0.06, 0.06, 0.06], [0.06, 0.058, 0.055, 0.05], [0.06, 0.056, 0.052, 0.048]],
+    "research_development": [[0.1, 0.1, 0.1, 0.095], [0.1, 0.098, 0.092, 0.085], [0.1, 0.096, 0.088, 0.08]],
+    "general_admin": [[0.016, 0.016, 0.016, 0.016], [0.016, 0.015, 0.014, 0.013], [0.016, 0.015, 0.013, 0.012]],
+    "sbc": [[0.032, 0.032, 0.032, 0.032], [0.031, 0.03, 0.027, 0.022], [0.03, 0.028, 0.023, 0.018]],
+    "capex": [[0.18, 0.19, 0.16, 0.13], [0.17, 0.17, 0.14, 0.12], [0.17, 0.17, 0.14, 0.12]]
+  },
+  "expected": {
+    "value_per_share": {"bear": 142.81492255, "base": 357.03547503, "bull": 549.31105508},
+    "implied_g": {"bear": 0.050002036376, "base": 0.04702973374, "bull": 0.050789805525}
+  }
+}

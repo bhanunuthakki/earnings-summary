@@ -130,6 +130,12 @@ class PeerSet(TypedDict):
     excluded_sectors: list[str]
 
 
+def sector_names(sector: str) -> frozenset[str]:
+    """The names of a sector whose economics differ from the companies a set excludes it for."""
+    held = cast(dict[str, list[str]], _peer_file().get("_sectors") or {})
+    return frozenset(held.get(sector, ()))
+
+
 def peer_set(ticker: str) -> PeerSet:
     """The curated comparison set of ``ticker``. An entry is a plain list (the median names) or
     an object with a basis, the names left beside the median and the reason for each."""

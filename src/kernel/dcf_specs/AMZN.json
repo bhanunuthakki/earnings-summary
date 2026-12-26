@@ -1,0 +1,46 @@
+{
+  "ticker": "AMZN",
+  "schema": 1,
+  "archetype": "capacity_capex",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "segments": [
+    {"key": "seg_a", "label": "AWS", "units": null, "price": null},
+    {"key": "seg_b", "label": "Retail and third-party services", "units": null, "price": null},
+    {"key": "seg_c", "label": "Advertising", "units": null, "price": null},
+    {"key": "seg_d", "label": "Other", "units": null, "price": null}
+  ],
+  "levers": [
+    {"key": "seg_a_volume", "label": "AWS: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_volume", "label": "Retail and third-party services: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_c_volume", "label": "Advertising: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_d_volume", "label": "Other: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "gross_margin", "label": "Gross margin, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "operations", "label": "Fulfillment, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "sales_marketing", "label": "Sales and marketing, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "research_development", "label": "Technology and infrastructure, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "general_admin", "label": "General and administrative, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "AWS net sales", "metric": "kpi:AMZN:aws_net_sales", "feeds_value": false},
+    {"label": "AWS operating income", "metric": "kpi:AMZN:aws_operating_income", "feeds_value": false},
+    {"label": "Advertising revenue", "metric": "kpi:AMZN:advertising_revenue", "feeds_value": false},
+    {"label": "North America operating income", "metric": "kpi:AMZN:na_operating_income", "feeds_value": false}
+  ],
+  "guidance_tests": [
+    {"line": "capital_expenditure"}
+  ],
+  "not_modeled": [
+    "Operating margin of each segment",
+    "Finance leases as debt",
+    "Gains on equity stakes in AI developers",
+    "Exchange rates",
+    "New acquisitions"
+  ]
+}
