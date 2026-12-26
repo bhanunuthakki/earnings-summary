@@ -182,17 +182,25 @@ def _sha(text: str) -> str:
 
 
 def gate(store: KernelStore, case: Mapping[str, Any], body: str) -> list[artifacts.GateFailure]:
-    """The production gate for this case's issuer, thesis and verdict quarter."""
+    """The production gate for this case's issuer, thesis and verdict quarter: as
+    ``artifacts.save`` runs it, or as Ask does, which takes no marked estimate."""
     ticker = str(case["ticker"])
     owner = thesis.get(ticker)
     issuer_id = store.issuer_id(ticker)
-    verdicts, unported = (
-        artifacts.stored_verdicts(store, issuer_id, str(case["verdict_period"]), owner)
-        if issuer_id is not None
-        else ({}, set[str]())
-    )
+    judged = str(case.get("verdict_period") or case["period_end"])
+    verdicts, unported, reported = dict[str, str](), set[str](), None
+    if issuer_id is not None:
+        verdicts, unported = artifacts.stored_verdicts(store, issuer_id, judged, owner)
+        if case.get("purpose") != "ask":
+            reported = artifacts.Reported(judged, store.fiscal_year_end_month(issuer_id))
     failures, _ = artifacts.check(
-        store, body, owner, verdicts, unported, require_case=bool(case.get("require_case"))
+        store,
+        body,
+        owner,
+        verdicts,
+        unported,
+        require_case=bool(case.get("require_case")),
+        reported=reported,
     )
     return failures
 

@@ -61,7 +61,7 @@ def test_every_check_holds_the_owner_words_and_every_purpose_resolves() -> None:
 
 def test_the_deep_brief_checks_apply_to_research_only() -> None:
     added = {"how_it_makes_money_and_moat_test", "reading_behind_the_numbers_margin_bridge"}
-    assert ownerbar.bar()["version"] == 2 and len(ownerbar.bar()["checks"]) == 11
+    assert ownerbar.bar()["version"] == 3 and len(ownerbar.bar()["checks"]) == 12
     for ticker in ("NU", "VEEV"):
         assert added <= {c["id"] for c in ownerbar.checks("research", ticker)}
         for purpose in ("readout", "prebrief"):
@@ -75,6 +75,17 @@ def test_the_deep_brief_checks_apply_to_research_only() -> None:
         "whats_in_the_price_candor_and_imagination",
         "portfolio_fit_and_independent_voice",
     ]
+
+
+def test_the_three_lane_check_covers_research_and_readouts() -> None:
+    name = "three_lane_epistemic_separation"
+    for purpose, asked in (("research", True), ("readout", True), ("prebrief", False)):
+        assert (name in {c["id"] for c in ownerbar.checks(purpose, "NU")}) is asked
+    (check,) = [c for c in ownerbar.checks("readout", "NU") if c["id"] == name]
+    assert check["said_on"] == "2026-12-25" and check["source"] in ownerbar.bar()["sources"]
+    assert "delineating between historicals, company guidance/consensus" in check["owner_said"]
+    missed = ownerbar.score("readout", "RBRK", _reply([1.0] * 5, **{name: False}))
+    assert missed["missed_checks"] == [name]
 
 
 def test_score_is_weighted_capped_by_the_gate_and_lists_missed_checks() -> None:

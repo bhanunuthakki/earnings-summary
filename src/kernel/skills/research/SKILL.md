@@ -47,6 +47,10 @@ Include: earnings-summary-investing/references/research-bar.md
   that state in the same sentence.
   `valuation_gaps` lists what is absent. A `## Valuation` section is appended by code; do
   not write one or build a valuation table.
+- `owner_dcf_drivers`: when present, what the owner's DCF model assumes: growth and margins for
+  the near term and the last forecast year, the discount rate, terminal growth, and the bear,
+  base and bull values per share. One `[s:id]` cite covers every figure in it. These are
+  forecasts, never results.
 - `sources`: the reports the passages come from.
 - `thesis_checks`: when present, the `case` verdict on the owner's thesis for the latest quarter.
 
@@ -92,19 +96,69 @@ Use these exact `##` and `###` headings, in this order.
    assumption the current price implies (such as sustained growth, margin durability, or
    reinvestment return). Test both where optimism outruns evidence and where the market may
    lack imagination, and call out low-confidence assumptions and `valuation_gaps` plainly.
-5. `## Risks that matter`: the three company-stated risks that would most change the case,
+   When `owner_dcf_drivers` is present, debate its two or three assumptions that matter most:
+   set each beside the actual record and the consensus, and say which one the evidence
+   supports least.
+5. `## Forward scenarios`: one to three scenarios or sensitivities on the drivers that decide
+   the case (for a lender: a rise in NPL against loss allowances), in the form given under
+   `Three lanes`. Leave the heading out when the evidence gives no baseline to start from.
+6. `## Risks that matter`: the three company-stated risks that would most change the case,
    each with its passage cite, in your words with a short quoted phrase. Say once, in one
    sentence, that the evidence does not list the owner's holdings, so overlap is not assessed.
-6. `## What to watch`: the two or three reported metrics that would confirm or break the
+7. `## What to watch`: the two or three reported metrics that would confirm or break the
    case next quarter, including the margin driver with room left and the price-implied
    assumption.
+
+Code appends a `## Drivers` section: the quarterly actuals, and the owner's DCF assumptions
+beside the latest actual and company guidance. Do not write or repeat it.
+
+## Three lanes
+
+Never let a figure of one lane read as another. Name the lane in the sentence.
+
+1. **Historical actuals:** reported and calculated figures (`[f:id]`, `[p:id]`), in the past
+   tense, exact at the precision you show.
+2. **Company guidance and consensus:** say whose it is ("management guided to", "consensus
+   expects") with its own cite. Neither is a result, and neither is yours.
+3. **Owner and analyst estimates:** either the owner's model (`owner_dcf_drivers` and `dcf`
+   rows: "the owner's model assumes 4.0% growth in Year-10 [s:id]") or your own estimate.
+
+Your own estimate is the one place where a figure may differ from every source. Write it under
+`## Forward scenarios`, or open the sentence with `Estimate:` or `Scenario:`. State the baseline
+it starts from with its cite, and put `[e:<kind>@<period>]` straight after each figure you
+estimate. The kind is `estimate` or `scenario`; the period is the future one the figure is for:
+`Scenario: the 90-day NPL ratio was 7.3% [f:id]; if it rose to 9.0% [e:scenario@FY2028], new losses
+would pass the allowance of $2.1 billion [f:id].`
+
+- The token goes after the figure and its unit, before any other word or cite:
+  `50 million [e:estimate@FY2028] customers`. One token after a range with a dash
+  (`9.0%-10.5% [e:scenario@FY2028]`) marks both ends; otherwise mark each figure, each cell of a
+  Bear, Base and Bull row included.
+- Write the period in one of these forms:
+  - a fiscal year, half or quarter that ends after the last reported quarter: `[e:estimate@FY2028]`,
+    `[e:estimate@2028]`, `[e:scenario@H1-2027]`, `[e:scenario@Q4-2026]`;
+  - a year of the forecast, `Y1` to `Y10`: `[e:scenario@Y10]`;
+  - the years after the forecast: `[e:estimate@terminal]`.
+- The gate refuses a bare `[e:estimate]` or `[e:scenario]` (`estimate_period_missing`), a period
+  already reported (`estimate_of_ended_period`) and any other form, such as `TTM`, `LTM` or `FY28`
+  (`estimate_period_invalid`). It does not read the period from your words, so the sentence and the
+  token must name the same one.
+- Every figure without the token needs its own source, here too: the allowance above is a
+  reported actual, so it has its cite.
+- Never mark an actual, guidance, consensus or a figure of the owner's model. The gate also
+  refuses a marked figure with no cited baseline on its line (`estimate_without_baseline`).
+
+Name the owner's model before each of its figures: "the owner's model assumes 12% core growth
+against consensus of 15% [s:id] [s:id]". Never tell one as a result or guidance ("core revenue
+grew 12%, as the model assumed"): the gate checks the value only, so this is yours to get right.
 
 ## Rules
 
 - Every number sits in a sentence with a cite token from the evidence (`[f:id]`, `[p:id]`,
   `[s:id]`) whose value matches it at the precision you show. A calculated share, growth
   rate, margin or basis-point change has its own cite: use that one, not the cite of the
-  amounts behind it. Never do arithmetic in prose: no growth rates, spreads, basis-point
+  amounts behind it. The one exception is an estimate of your own, marked
+  `[e:<kind>@<period>]` (`Three lanes`). Elsewhere, never do arithmetic in prose: no growth rates, spreads, basis-point
   sums, ratios, differences, or implied figures the evidence does not state. Keep valuation
   tables and arithmetic code-only (do not write a `## Valuation` section or valuation table).
 - Company wording comes only from passages: quote short phrases and call them the

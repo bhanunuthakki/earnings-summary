@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import decisions, lenses, reader
+from kernel import decisions, lenses, reader, reader_v4
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
 
@@ -127,6 +127,30 @@ def test_markdown_links_cites_and_escapes() -> None:
     assert "<strong>$1.2 billion</strong>" in html
     assert "href='/s/f1'" in html and "href='/s/p1'" in html and "href='#t-case'" in html
     assert "&lt;tag&gt;" in html and "<tag>" not in html
+
+
+def test_markdown_shows_an_estimate_token_as_a_quiet_tag_and_never_as_a_link() -> None:
+    body = (
+        "## Forward scenarios\n### NPL at 9.0% [e:scenario@FY2028]\n"
+        "Scenario: from 7.3% [f:1], NPL hits **9.0%** [e:scenario@FY2028].\n"
+        "- Growth of 18.5% [e:estimate@Q4-2026]\n\n"
+        "| Case | 9.0% [e:scenario@Y10] |\n| --- | --- |\n| Loss | $3 billion [e:estimate@Q4-2026] |\n"
+    )
+    scenario = "<span class='k-est' title='Analyst scenario · FY2028'>Scen. · FY2028</span>"
+    estimate = (
+        "<span class='k-est' title='Analyst forward estimate · Q4-2026'>Est. · Q4-2026</span>"
+    )
+    outline: list[reader_v4.Heading] = []
+    for html in (reader.markdown(body), reader.markdown(body, outline)):
+        assert f"<strong>9.0%</strong> {scenario}." in html
+        assert f"18.5% {estimate}</li>" in html and f"$3 billion {estimate}</td>" in html
+        assert "9.0% Scen. · Y10" in html  # a table head takes no markup
+        assert "[e:" not in html and "/s/e" not in html and "href='/s/f1'" in html
+    assert [h.text for h in outline] == ["Forward scenarios", "NPL at 9.0% Scen. · FY2028"]
+    bare = "<span class='k-est' title='Analyst forward estimate'>Est.</span>"
+    assert reader.markdown("Growth of 18.5% [e:estimate].") == f"<p>Growth of 18.5% {bare}.</p>"
+    odd = reader.markdown("Growth of 18.5% [e:estimate@'><b>x].")
+    assert "Est. · &#x27;&gt;&lt;b&gt;x</span>" in odd and "<b>" not in odd and "[e:" not in odd
 
 
 def test_a_link_is_made_only_to_a_reader_path_a_page_anchor_or_a_web_address() -> None:

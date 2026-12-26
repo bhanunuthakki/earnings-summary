@@ -27,9 +27,35 @@ Rules (spec P2, with one tightening):
   ported, that sentence says they were not judged (``case_unported_not_stated``).
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
+- An ``[s:]`` cite of a DCF run also supports the assumptions the run used and its fair values,
+  each in its own kind: a rate as a percent, a multiple as ``14.0x``, money as money. Each figure
+  is held against every cite of its sentence, so the model's 12% may stand beside a consensus of
+  15%. The gate checks the value, never the wording: the skills teach the writer to say whose a
+  figure is, and the owner's bar judges it.
+- The analyst's own estimate, which matches no source, has ``[e:<kind>@<period>]`` straight after
+  the figure: ``9.0% [e:scenario@FY2028]``. The kind is ``estimate`` or ``scenario``, and the
+  writer declares the period: the gate never reads it, or a tense, from the prose. One token after
+  a range written with a dash (``9.0%-10.5%``) marks both ends. A figure without the token needs
+  its source like any other, in a ``Scenario:`` sentence too. A marked figure is admitted only when:
 
-Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``, ``Q3-26``), SEC form names
-(``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
+  - its token declares a period (``estimate_period_missing``) in a form the gate knows
+    (``estimate_period_invalid``): ``FY2028``, ``2028``, ``Q4-2026`` or ``H1-2027``, read in the
+    issuer's fiscal calendar, or a forecast horizon, ``Y1`` to ``Y10`` or ``terminal``;
+  - a dated period ends after the last reported quarter, never judged against today
+    (``estimate_of_ended_period``);
+  - it sits under a forward heading (``## Forward scenarios``, ``## Forecast``, ``## Valuation
+    drivers``) or in a sentence that opens with ``Estimate:`` or ``Scenario:``
+    (``estimate_outside_forward_lane``);
+  - its sentence or line cites a source on file, the baseline (``estimate_without_baseline``);
+  - the caller keeps the citation list, which records each one (``lane: analyst_estimate``).
+    ``save`` does; ``check`` alone refuses them (``estimate_not_recorded``) unless its caller
+    names the last reported quarter (``reported``).
+
+  A token with no figure straight before it is refused (``estimate_marks_no_figure``): it would
+  show the reader an estimate where there is none.
+
+Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
+``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
 numeric Asian exchange tickers (``7974.T``, ``2330.TW``) and numbers inside cite tokens are not
 figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
@@ -54,8 +80,10 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v14"  # v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v15"  # v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
+_ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
+ESTIMATE_KINDS = ("estimate", "scenario")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 # A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
 # "DSO was 45 days" and a "30-day" NPL bucket still need support.
@@ -80,11 +108,12 @@ _UNIT = (
     r"%|percent|percentage points?|pp|bps|basis points|x|"
     r"thousand|million|billion|trillion|mn|bn|tn|[kmb](?![a-z])"
 )
-# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period) and "phase 3", "phase 2/3";
-# not "Q3-50 Million", a figure, but still "Q3-26 PP&E", "M&A", "B2B" or "Xbox", which hold no unit.
+# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period), "phase 3", "phase 2/3" and
+# "Year-10" (a model's forecast year); not "Q3-50 Million", a figure, but still "Q3-26 PP&E", "M&A", "B2B" or "Xbox", which hold no unit.
 _PERIOD_OR_PHASE = re.compile(
     r"\b(?:(?:Q[1-4]|[1-4]Q|H[12]|[12]H|FY|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
-    r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?)\b"
+    r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?"
+    r"|Year[- ](?:10|[1-9]))\b"
     rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))"
 )
 # Numeric Asian exchange tickers ("7974.T", "2330.TW", "2269.HK", "005930.KS") are names, not figures.
@@ -169,10 +198,13 @@ def _is_year(match: re.Match[str]) -> bool:
     )
 
 
-def figures(sentence: str) -> Iterator[Figure]:
-    """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
-    text = _PERIOD_OR_PHASE.sub(" ", _NUMERIC_TICKER.sub(" ", _CITE.sub(" ", sentence)))
-    text = _GLUED_CURRENCY.sub(r"\1 ", _WINDOW.sub(" ", _ISO_DATE.sub(" ", text)))
+def _placed(sentence: str) -> list[tuple[Figure, int, int]]:
+    """Each number that needs support, and where it starts and ends in the sentence. What is no
+    figure is blanked at its full length, so the places hold."""
+    text = sentence
+    for name in (_ESTIMATE, _CITE, _NUMERIC_TICKER, _PERIOD_OR_PHASE, _ISO_DATE, _WINDOW):
+        text = name.sub(lambda found: " " * len(found[0]), text)
+    text = _GLUED_CURRENCY.sub(lambda code: code[0][:-1] + " ", text)
     matches = [
         m
         for m in _NUMBER.finditer(text)
@@ -180,13 +212,20 @@ def figures(sentence: str) -> Iterator[Figure]:
         and not _FORM.match(text, m.end())  # "10-K", "20-F" are names
         and not _STANDARD.search(text, 0, m.start())
     ]
+    out: list[tuple[Figure, int, int]] = []
     for index, match in enumerate(matches):
         unit = match.group("unit")
         if unit is None and index + 1 < len(matches):
             following = matches[index + 1]
             if _RANGE_JOIN.match(text[match.end() : following.start()]) and following.group("unit"):
                 unit = following.group("unit")
-        yield _figure(match, unit)
+        out.append((_figure(match, unit), match.start(), match.end()))
+    return out
+
+
+def figures(sentence: str) -> Iterator[Figure]:
+    """Numbers that need support, with a range like ``$135-145 billion`` sharing its unit."""
+    return (figure for figure, _, _ in _placed(sentence))
 
 
 def sentences(body: str) -> list[str]:
@@ -230,6 +269,94 @@ def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -
         # a series key's digits are its dates, never a value
         candidates += [float(n) for n in _LABEL_NUMBER.findall(str(row[name]))]
     return any(_matches(figure, candidate) for candidate in candidates)
+
+
+# What each number of a DCF run is, read from its key: how a figure may state it.
+_DCF_SKIPPED = re.compile(  # switches, dates, lengths and shapes: "10x" is no forecast of 10 years
+    r"^(?:derive_|mc_sd:)|(?:_ordinal|start_year|years|curvature)$"
+)
+_DCF_UNREAD = {"meli_sotp": ("g_term",), "bank_excess_return": ("exit_pe",)}  # moves no value
+_DCF_UNITS = (  # the first match wins; any other number is an amount of money
+    ("amount", re.compile(r"^seg:.*:base$")),
+    ("per_share", re.compile(r"^(?:price|arpac0|bear|bull)$|(?:^|_)value_per_share")),
+    ("count", re.compile(r"^(?:shares|shares_m|diluted_shares_m|cust0)$")),
+    ("multiple", re.compile(r"(?:mult|multiple|_pe|capex_da)$")),
+    ("plain", re.compile(r"(?:beta(?:_\w+)?|_per_usd|fx_to_usd|adr_ratio)$")),  # never "1.1x"
+    (
+        "rate",
+        re.compile(
+            r"(?:^|[_:])(?:near|term|g|growth|margin|rate|pct|ratio|premium|tax|wacc|ke|roe"
+            r"|haircut|own|activity|weight|terminal_share|cost_of_debt)(?:$|[_:])"
+            r"|^(?:bear|base|bull)_(?:sbc|rent|nonlease_da|capex|incremental_nwc)$"
+        ),
+    ),
+)
+
+
+def dcf_unit(key: str) -> str | None:
+    """``rate``, ``multiple``, ``plain``, ``per_share``, ``count`` or ``amount`` for a run's key."""
+    if _DCF_SKIPPED.search(key):
+        return None
+    return next((unit for unit, pattern in _DCF_UNITS if pattern.search(key)), "amount")
+
+
+def dcf_held(detail: Mapping[str, Any]) -> dict[str, Any]:
+    """The inputs and outputs a DCF run used, by key. A rate the run worked out stands in place of
+    the typed one. An exit multiple is left out when the value rests on a perpetuity, and so is an
+    input the engine never reads."""
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    outputs = cast(dict[str, Any], detail.get("outputs") or {})
+    held = inputs | outputs
+    capm = [inputs.get(key) for key in ("risk_free_rate", "beta", "equity_risk_premium")]
+    if inputs.get("derive_ke_capm") and "ke" not in outputs and None not in capm:
+        free, beta, premium = (float(part or 0.0) for part in capm)
+        held["ke"] = free + beta * premium  # ``fintech_sotp`` stores no rate of its own
+    if inputs.get("terminal_method") == "Perpetuity":
+        held.pop("exit_multiple", None)
+    for unread in _DCF_UNREAD.get(str(detail.get("engine")), ()):
+        held.pop(unread, None)
+    return held
+
+
+def _dcf_numbers(row: sqlite3.Row) -> list[tuple[str, float]]:
+    """(unit, size) of each assumption, summary output and scenario value a DCF run used.
+    Its yearly rows, sensitivity grid and simulation are left out: so many numbers would
+    support almost any figure."""
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+    big = 1e9 if detail.get("engine") == "holdco_sotp" else 1e6
+    named: list[tuple[str, Any]] = [*dcf_held(detail).items()]
+    for case in cast(dict[str, Any], detail.get("scenarios") or {}).values():
+        worth = (
+            cast(dict[str, Any], case).get("value_per_share") if isinstance(case, dict) else case
+        )
+        named.append(("value_per_share", worth))
+    out: list[tuple[str, float]] = []
+    for key, value in named:
+        unit = dcf_unit(key)
+        if unit and isinstance(value, (int, float)) and not isinstance(value, bool):
+            out.append((unit, abs(value) * (big if unit in {"amount", "count"} else 1.0)))
+        if key.startswith("seg:"):  # a digit in a segment's name is part of the name
+            out += [("name", float(n)) for n in _LABEL_NUMBER.findall(key.split(":")[1])]
+    return out
+
+
+def _dcf_supports(figure: Figure, numbers: Sequence[tuple[str, float]]) -> bool:
+    """Whether a DCF run stores the figure, stated as what it is: 14.0x is no price of $14.00."""
+    text, factor = figure.text.lower(), 1.0
+    money = text[0] in "$€£"
+    if figure.percent_like:
+        units, factor = {"rate"}, 1e4 if text.endswith(("bps", "basis points")) else 1e2
+    elif text.endswith("x"):
+        units = {"multiple"}
+    elif figure.scale > 1.0:
+        units = {"amount"} if money else {"amount", "count"}
+    elif money:
+        units = {"per_share"}
+    else:
+        units = {"per_share", "multiple", "plain", "name"}
+        if figure.tolerance <= 0.005:  # a rate as a decimal: "0.12", never a bare "0"
+            units.add("rate")
+    return any(unit in units and _matches(figure, size * factor) for unit, size in numbers)
 
 
 def _headed_figures(text: str) -> Iterator[tuple[float, str]]:
@@ -331,6 +458,83 @@ def _stated_verdicts(sentence: str, *, case: bool = False) -> set[str]:
     return stated
 
 
+_HEADING_LINE = re.compile(r"^\s*(#{1,6})\s+(.+?)[\s#]*$")
+_FORWARD_HEADING = re.compile(
+    r"(?:forecasts?|forward[- ](?:scenarios|estimates))"
+    r"(?:\s+(?:&|and)\s+(?:valuation drivers|sensitivit(?:y|ies)))?|valuation drivers",
+    re.IGNORECASE,
+)
+_ESTIMATE_LABEL = re.compile(r"^(?:[-*+>]\s+)?[*_]{0,2}(?:Estimate|Scenario)[*_]{0,2}:")
+_MARK = re.compile(rf"[\s*_]*\[e:({'|'.join(ESTIMATE_KINDS)})(?:@([^\]]*))?\]")
+# A range is written with a dash: "8.3% to 9.0%" may start from an actual.
+_DASH = re.compile(r"[-\N{NON-BREAKING HYPHEN}\N{EN DASH}]")
+# The period a token declares: a forecast horizon, or a fiscal year, half or quarter.
+_HORIZON = re.compile(r"Y(?:[1-9]|10)|terminal", re.IGNORECASE)
+_DATED = re.compile(
+    r"(?:FY|Q(?P<quarter>[1-4])-|H(?P<half>[12])-)?(?P<year>[0-9]{4})", re.IGNORECASE
+)
+
+
+@dataclass(frozen=True)
+class Reported:
+    """The last quarter an artifact reports, and the month the issuer's fiscal year ends."""
+
+    period_end: str
+    year_end_month: int = 12
+
+
+def _laned(body: str) -> Iterator[tuple[str, str, bool]]:
+    """Each sentence of the body, its line, and whether it sits under a forward heading."""
+    depth = 0  # of the open forward heading
+    for line in body.split("\n"):
+        if found := _HEADING_LINE.match(line):
+            level = len(found[1])
+            if _FORWARD_HEADING.fullmatch(found[2]):
+                depth = level
+            elif level <= depth:
+                depth = 0
+        for sentence in sentences(line):
+            yield sentence, line, depth > 0
+
+
+def _marked(sentence: str) -> tuple[list[tuple[Figure, tuple[str, str] | None]], list[str]]:
+    """Each figure of a sentence with the kind and period of the ``[e:]`` token straight after it,
+    and the tokens that mark no figure."""
+    placed = _placed(sentence)
+    marks: dict[int, tuple[str, str]] = {}
+    used: set[int] = set()
+    for n, (_, start, end) in enumerate(placed):
+        found = _MARK.match(sentence, end)
+        if found is None:
+            continue
+        marks[n] = found[1], found[2] or ""
+        if n > 0 and _DASH.fullmatch(sentence, placed[n - 1][2], start):
+            marks[n - 1] = marks[n]
+        used.add(found.end())
+    stray = [
+        token[0]
+        for token in _ESTIMATE.finditer(sentence)
+        if token[1].partition("@")[0] in ESTIMATE_KINDS and token.end() not in used
+    ]
+    return [(figure, marks.get(n)) for n, (figure, _, _) in enumerate(placed)], stray
+
+
+def _period_fault(period: str, reported: Reported) -> str | None:
+    """Why the period a token declares is not one still to come, or ``None`` when it is. A fiscal
+    year is named for the calendar year it ends in."""
+    if not period:
+        return "estimate_period_missing"
+    if _HORIZON.fullmatch(period):
+        return None
+    found = _DATED.fullmatch(period)
+    if found is None:
+        return "estimate_period_invalid"
+    quarter = int(found["quarter"] or 2 * int(found["half"] or 2))
+    end = int(found["year"]) * 12 + reported.year_end_month - 3 * (4 - quarter)
+    last = facts.effective_month_end(reported.period_end)
+    return "estimate_of_ended_period" if end <= last.year * 12 + last.month else None
+
+
 def _ids(body: str, kind: str) -> list[int]:
     return sorted({int(i) for k, i in _CITE.findall(body) if k == kind and i.isdigit()})
 
@@ -350,8 +554,13 @@ def check(
     unported: Collection[str] = (),
     *,
     require_case: bool = True,
+    reported: Reported | None = None,
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
-    """Verify every figure in ``body``. Returns failures and the frozen citation list.
+    """Verify every figure in ``body``. Returns failures and the frozen citation list, each
+    admitted estimate after the sources.
+
+    ``reported`` lets marked estimates in. Only a caller that stores the citation list may pass
+    it: that list is the record of what was taken on the analyst's word.
 
     ``verdicts`` maps a rule id to the status ``thesis.check`` stored for this quarter.
     ``unported`` names the case lines whose holding has soft rules the kernel cannot judge
@@ -370,7 +579,9 @@ def check(
         for i, row in passage_rows.items()
         if row["kind"] in {"table", "deck_note"} and row["cells_json"]
     }
+    dcf_runs = {i: _dcf_numbers(row) for i, row in series_rows.items() if row["kind"] == "dcf"}
     failures: list[GateFailure] = []
+    estimates: list[dict[str, object]] = []
     for fact_id in fact_ids:
         row = fact_rows.get(fact_id)
         if row is None:
@@ -394,8 +605,56 @@ def check(
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p", "s"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
+    for ref in dict.fromkeys(_ESTIMATE.findall(body)):
+        if ref.partition("@")[0] not in ESTIMATE_KINDS:
+            failures.append(GateFailure(f"[e:{ref}]", "", "unknown_citation"))
+
+    def baseline(kind: str, i: str) -> bool:
+        """Whether a cite can anchor an estimate: a source on file with a value or text."""
+        if kind == "t":
+            return i.removesuffix(EX_ITEMS_BASIS) in rules
+        if not i.isdigit():
+            return False
+        if kind == "f":
+            return int(i) in fact_rows and fact_rows[int(i)]["status"] == "admitted"
+        if kind == "s":
+            return int(i) in series_rows and series_rows[int(i)]["value"] is not None
+        return int(i) in passage_rows
+
+    def unsupported(figure: Figure, sentence: str, cites: Sequence[tuple[str, str]]) -> str | None:
+        """Why no cite of the sentence supports the figure, or ``None`` when one does."""
+        reason = "figure_not_in_cited_source" if cites else "uncited_figure"
+        for kind, i in cites:
+            if kind == "t":
+                rule = rules.get(i.removesuffix(EX_ITEMS_BASIS))
+                if rule is not None and _rule_supports(figure, rule):
+                    return None
+            elif not i.isdigit():
+                continue
+            elif kind == "f" and int(i) in fact_rows:
+                row = fact_rows[int(i)]
+                if row["status"] == "admitted" and _fact_supports(figure, row):
+                    return None
+            elif kind == "s" and int(i) in series_rows:
+                if _fact_supports(figure, series_rows[int(i)], "series_key"):
+                    return None
+                if _dcf_supports(figure, dcf_runs.get(int(i), ())):
+                    return None
+            elif kind == "p" and int(i) in tables:
+                found = _table_support(figure, tables[int(i)], sentence)
+                if found is None:
+                    return None
+                reason = found if found == "table_cell_ambiguous" else reason
+            elif (
+                kind == "p"
+                and int(i) in passage_rows
+                and stated_in(figure, str(passage_rows[int(i)]["text"]))
+            ):
+                return None
+        return reason
+
     stated_rules: set[str] = set()
-    for sentence in sentences(body):
+    for sentence, line, forward in _laned(body):
         cites = _CITE.findall(sentence)
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
@@ -416,38 +675,34 @@ def check(
         quoted = [
             cell for k, i in cites if k == "p" and i.isdigit() for cell in tables.get(int(i), ())
         ]
-        for figure in figures(_without_row_labels(sentence, quoted)):
-            if not cites:
-                failures.append(GateFailure(figure.text, sentence, "uncited_figure"))
-                continue
-            reasons: set[str] = set()
-            for kind, i in cites:
-                if kind == "f" and i.isdigit() and int(i) in fact_rows:
-                    row = fact_rows[int(i)]
-                    if row["status"] == "admitted" and _fact_supports(figure, row):
-                        break
-                elif kind == "s" and i.isdigit() and int(i) in series_rows:
-                    if _fact_supports(figure, series_rows[int(i)], "series_key"):
-                        break
-                elif kind == "p" and i.isdigit() and int(i) in passage_rows:
-                    if int(i) in tables:
-                        reason = _table_support(figure, tables[int(i)], sentence)
-                        if reason is None:
-                            break
-                        reasons.add(reason)
-                    elif stated_in(figure, str(passage_rows[int(i)]["text"])):
-                        break
-                elif (
-                    kind == "t"
-                    and (rule := rules.get(i.removesuffix(EX_ITEMS_BASIS))) is not None
-                    and _rule_supports(figure, rule)
-                ):
-                    break
+        read, stray = _marked(_without_row_labels(sentence, quoted))
+        failures += [GateFailure(token, sentence, "estimate_marks_no_figure") for token in stray]
+        anchors = [f"[{k}:{i}]" for k, i in _CITE.findall(line) if baseline(k, i)]
+        for figure, mark in read:
+            if mark is None:
+                reason = unsupported(figure, sentence, cites)
+            elif reported is None:
+                reason = "estimate_not_recorded"
+            elif fault := _period_fault(mark[1], reported):
+                reason = fault
+            elif not forward and _ESTIMATE_LABEL.match(sentence) is None:
+                reason = "estimate_outside_forward_lane"
+            elif not anchors:
+                reason = "estimate_without_baseline"
             else:
-                reason = "table_cell_ambiguous" if "table_cell_ambiguous" in reasons else None
-                failures.append(
-                    GateFailure(figure.text, sentence, reason or "figure_not_in_cited_source")
+                reason = None
+                estimates.append(
+                    {
+                        "cite": " ".join(dict.fromkeys(anchors)),
+                        "lane": "analyst_estimate",
+                        "kind": mark[0],
+                        "period": mark[1],
+                        "figure": figure.text,
+                        "sentence": sentence,
+                    }
                 )
+            if reason:
+                failures.append(GateFailure(figure.text, sentence, reason))
     for rule_id in rule_ids:
         if verdicts and rule_id in verdicts and rule_id not in stated_rules:
             failures.append(
@@ -494,7 +749,13 @@ def check(
         }
         for i, row in sorted(series_rows.items())
     ]
-    return failures, fact_citations + passage_citations + rule_citations + series_citations
+    return failures, [
+        *fact_citations,
+        *passage_citations,
+        *rule_citations,
+        *series_citations,
+        *estimates,
+    ]
 
 
 def stored_verdicts(
@@ -540,7 +801,8 @@ def save(
 ) -> SaveResult:
     """Gate and store an artifact. Nothing is written when any figure fails. Rule cites are
     checked against the verdicts of ``verdict_period`` (default: the artifact's own quarter;
-    a pre-earnings brief cites the last judged quarter)."""
+    a pre-earnings brief cites the last judged quarter), and an estimate may not be of a period
+    that had ended by it."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])
@@ -552,7 +814,8 @@ def save(
             True, int(existing["id"]), reused=True, citations=json.loads(existing["citations_json"])
         )
     verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
-    failures, citations = check(store, body_md, thesis, verdicts, unported)
+    reported = Reported(verdict_period or period_end, store.fiscal_year_end_month(issuer_id))
+    failures, citations = check(store, body_md, thesis, verdicts, unported, reported=reported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
     previous = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period_end)

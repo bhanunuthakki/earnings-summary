@@ -82,8 +82,12 @@ from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 KIND = "post_earnings_readout"
 COVERAGE_MIN_QUARTERS = 6
 COVERAGE_TARGET_QUARTERS = 8
-DECK_PROMPT_VERSION = "kernel-loop-readout@12"  # 12: 10 plus deck notes, named as slides
-PROMPT_VERSION = "kernel-loop-readout@10"  # 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in evidence, Guided column
+# 13: 11 plus deck notes; 12: 10 plus deck notes, named as slides
+DECK_PROMPT_VERSION = "kernel-loop-readout@13"
+# 11: three lanes, estimates marked [e:] (a row of 2026-12-23 to 2026-12-25 under 11 is 10 plus deck
+# notes); 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in
+# evidence, Guided column
+PROMPT_VERSION = "kernel-loop-readout@11"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -408,16 +412,19 @@ def skill(name: str = "readout") -> str:
     )
 
 
-def assembled(store: KernelStore, ticker: str, period_end: str, text: str, priced: str) -> str:
-    """The writer's text with the code-written sections: the drivers table, then valuation."""
-    issuer_id = store.issuer_id(ticker)
-    assert issuer_id is not None
-    wanted = [
-        quarter_before(period_end, issuers.period_months(ticker) * back) if back else period_end
-        for back in range(drivers.QUARTERS)
-    ]
-    ends = [facts.fact_end(store, issuer_id, end) for end in reversed(wanted)]
-    table = drivers.section(store, ticker, ends, text)
+def assembled(
+    store: KernelStore,
+    ticker: str,
+    period_end: str,
+    text: str,
+    priced: str,
+    *,
+    as_of: dt.date | None = None,
+) -> str:
+    """The writer's text with the code-written sections: the drivers table, then valuation. The
+    table shows the DCF of ``as_of``, by default the day a readout of the quarter is priced."""
+    ends = drivers.quarter_ends(store, ticker, period_end)
+    table = drivers.section(store, ticker, ends, text, as_of=as_of)
     return valuation.with_line(drivers.with_table(text, table), priced)
 
 
@@ -437,12 +444,14 @@ def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
         "the cite tokens in that JSON. Every number must sit in a sentence with a cite whose "
-        "value matches it at the precision you show. Each rule carries the verdict code already "
-        "judged: report it, do not re-judge it. A rule with excluding_one_time_items has a second "
-        "verdict on figures excluding disclosed one-time items: state both. State the case verdict "
-        "with its [t:case] cite, and in that sentence say the soft rules were not judged when "
-        "its reason lists soft rules not ported (write it without a count). Put each figure and its "
-        "cite in one sentence, before the full stop: a cite in the next sentence does not count. "
+        "value matches it at the precision you show, except an estimate of your own that you mark "
+        "[e:estimate@<period>] or [e:scenario@<period>] as the skill says. Each rule carries the "
+        "verdict code already judged: report it, do not re-judge it. A rule with "
+        "excluding_one_time_items has a second verdict on figures excluding disclosed one-time "
+        "items: state both. State the case verdict with its [t:case] cite, and in that sentence say "
+        "the soft rules were not judged when its reason lists soft rules not ported (write "
+        "it without a count). Put each figure and its cite in one sentence, before the full stop: "
+        "a cite in the next sentence does not count. "
         f"{DECK_RULE + ' ' if notes else ''}Return only the Markdown body.\n\n"
         f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(shown, indent=1)}\n</evidence>"
     )
@@ -540,6 +549,27 @@ def revision(
             "before its full stop. A cite in the next sentence does not count: put the cite "
             "after the figure in that sentence, or split the sentence so each figure has its own."
         )
+    if any(f.reason == "estimate_not_recorded" for f in failures):
+        listed += "\nThis text takes no estimates of your own: leave each [e:] figure out."
+    elif any(f.reason.startswith("estimate_") for f in failures):
+        listed += (
+            "\nA figure marked [e:estimate@<period>] or [e:scenario@<period>] is your own view of a "
+            "period not yet reported. Put the token straight after the figure and its unit."
+        )
+        hints = {
+            "estimate_period_missing": "declare the period in the token, as in "
+            "[e:estimate@FY2028]; a bare [e:estimate] or [e:scenario] is refused.",
+            "estimate_period_invalid": "write the period as FY2028, 2028, Q4-2026, H1-2027, Y1 to "
+            "Y10 or terminal; TTM, LTM and FY28 are refused.",
+            "estimate_of_ended_period": "the declared period has already been reported. Give the "
+            "reported figure with its own cite and no token, or estimate a later period.",
+            "estimate_without_baseline": "cite the reported figure the estimate starts from "
+            "([f:], [p:], [s:] or [t:]) on the same line.",
+            "estimate_outside_forward_lane": "move the figure under ## Forward scenarios, "
+            "## Forecast or ## Valuation drivers, or open its sentence with Estimate: or Scenario:.",
+        }
+        refused = {f.reason for f in failures}
+        listed += "".join(f"\n{name}: {hint}" for name, hint in hints.items() if name in refused)
     if found := candidates(failures, passages):
         listed += (
             "\nEvidence passages that state these figures (cite one only when it means the same "

@@ -1,11 +1,12 @@
 {
   "about": "The owner's bar for research prose. Each check is a yes/no question taken from the owner's own judging; `owner_said` holds the owner's words and `said_on` the date. The weighted rubrics in rubrics/ carry the owner's facet weights of 2026-11-26 (the deep dive's: 2026-12-24). One owner-approved example per purpose is in references/. Run by `kernel eval grade` (src/kernel/ownerbar.py). A check is added only from a judgment the owner made; do not add model-written checks.",
-  "version": 2,
+  "version": 3,
   "sources": {
     "rubric_session": "Antigravity task 45be386e-778b-41cf-b0aa-1e246f68069e, 2026-11-25 to 2026-11-26 (rubric review, three examples, weight comments)",
     "rubric_commits": "5c6ef1560 (modular rubrics), 25015b767 (owner facet weights); deleted from evals/ by c9e979e36 (K9 D), kept at tag legacy-final",
     "report_bar_note": "owner review of the NU pre-earnings brief, 2026-10-20 (session note, not a verbatim record)",
-    "brief_v4_feedback": "Antigravity task f89b3740-ce2d-4499-af64-345576fa2636, first message, 2026-12-24 (owner feedback, verbatim)"
+    "brief_v4_feedback": "Antigravity task f89b3740-ce2d-4499-af64-345576fa2636, first message, 2026-12-24 (owner feedback, verbatim)",
+    "three_lane_feedback": "Antigravity task f89b3740-ce2d-4499-af64-345576fa2636, owner message of 2026-12-25 on DCF drivers, item 1a (verbatim)"
   },
   "purposes": {
     "readout": {
@@ -97,6 +98,14 @@
       "owner_said": "Go beneath headline YoY growth and margin totals to form an explicit thesis on what actually drove historical margin expansion [...] Check commodity/cost pass-through distortions, cash OpEx vs. SBC trends, and whether bolt-on M&A or capitalized costs act like recurring CapEx on true post-SBC free cash flow. Identify which margin driver is already tapped out versus still has runway, and connect that directly to the valuation model.",
       "said_on": "2026-12-24",
       "source": "brief_v4_feedback"
+    },
+    {
+      "id": "three_lane_epistemic_separation",
+      "purposes": ["research", "readout"],
+      "question": "Are historical actuals, company guidance or consensus, and the owner's DCF or the analyst's forward estimates each labelled as what they are and never conflated (no estimate told as a result, no guidance told as the analyst's own), and, when the owner has a DCF, does the drivers section bridge the actuals into explicit forecast assumptions (last forecast year such as Year-10, WACC or cost of equity, terminal growth)?",
+      "owner_said": "The system needs to be really tight on delineating between historicals, company guidance/consensus forecasts, and estimates made by user (i.e. gates and eval that assess and admit independently)",
+      "said_on": "2026-12-25",
+      "source": "three_lane_feedback"
     }
   ]
 }

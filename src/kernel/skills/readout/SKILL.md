@@ -18,7 +18,8 @@ Include: earnings-summary-investing/references/research-bar.md
 
 - Figures come only from `facts.get` or `calc.*` (`python -m kernel get` / `kernel calc`),
   or from a passage that states them. Never do
-  arithmetic in prose. If a growth rate or margin you need is not a fact, say it is not
+  arithmetic in prose, except for an estimate of your own marked
+  `[e:<kind>@<period>]` (see the citation rules). If a growth rate or margin you need is not a fact, say it is not
   available. Do not compute it.
 - Management wording comes only from passages (`python -m kernel passages`): call turns,
   or press-release and letter pages.
@@ -173,6 +174,40 @@ Include: earnings-summary-investing/references/research-bar.md
   fact is between 25.5% and 26.5%. Keep exact reported currency/unit (`CHF`, `EUR`,
   `DKK`, `USD`) and never write a unitless money figure.
 - An `Inference:` paragraph still cites every number it uses.
+- Never let a figure of one lane read as another, and name the lane in the sentence:
+  1. **Historical actuals** (`[f:]`, `[p:]`): the past tense, exact at the precision shown.
+  2. **Company guidance and consensus:** say whose it is ("management guided to", "consensus
+     expects"). Neither is a result, and neither is yours.
+  3. **Owner and analyst estimates:** the owner's model (`dcf` rows, "the owner's model
+     assumes") or your own estimate. The code-appended `## Drivers` section sets the owner's DCF
+     assumptions beside the actuals and guidance; do not write or repeat it.
+     Name the owner's model before each of its figures: "the owner's model assumes 12% core
+     growth". Never tell one as a result or guidance ("core revenue grew 12%, as the model
+     assumed"): the gate checks the value only, so this is yours to get right.
+- Your own estimate is the one exception to the rule that every number matches its cite,
+  wherever that rule is stated. Open the sentence with `Estimate:` or `Scenario:`, state the
+  baseline it starts from with its cite, and put `[e:<kind>@<period>]` straight after each figure
+  you estimate. The kind is `estimate` or `scenario`; the period is the future one the figure is
+  for:
+  `Scenario: the 90-day NPL ratio was 7.3% [f:1201]; if it rose to 9.0% [e:scenario@FY2028], new
+  losses would pass the allowance of $2.1 billion [f:1202].`
+  - The token goes after the figure and its unit, before any other word or cite:
+    `50 million [e:estimate@FY2028] customers`. One token after a range with a dash
+    (`9.0%-10.5% [e:scenario@FY2028]`) marks both ends; otherwise mark each figure.
+  - Write the period as a fiscal year, half or quarter that ends after the last reported quarter
+    (`[e:estimate@FY2028]`, `[e:estimate@2028]`, `[e:scenario@H1-2027]`, `[e:scenario@Q4-2026]`), a
+    year of the forecast from `Y1` to `Y10` (`[e:scenario@Y10]`), or the years after the forecast
+    (`[e:estimate@terminal]`).
+  - The gate refuses a bare `[e:estimate]` or `[e:scenario]` (`estimate_period_missing`), a period
+    already reported (`estimate_of_ended_period`) and any other form, such as `TTM`, `LTM` or
+    `FY28` (`estimate_period_invalid`). It does not read the period from your words, so the
+    sentence and the token must name the same one.
+  - Every figure without the token needs its own source, in this sentence too: the allowance
+    above is a reported actual, so it has its cite.
+  - Never mark an actual, guidance, consensus or a figure of the owner's model. The gate also
+    refuses a marked figure with no cited baseline on its line (`estimate_without_baseline`).
+  - Use one or two at most, under **What is in the price** or **Risk buffers**, and only where
+    they test the case. A readout saved by hand with `kernel save` takes none.
 - Years and quarter names (`2026`, `Q3`, `FY2026`) need no cite. Spell out small counts
   that are not data ("two quarters").
 
