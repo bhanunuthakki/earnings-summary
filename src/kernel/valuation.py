@@ -482,11 +482,11 @@ def trailing_pe(
         return converted[0], cites, factor
 
     start = dt.date(as_of.year - PERCENTILE_YEARS, as_of.month, 1).isoformat()
-    history: list[float] = []
+    history: list[tuple[float, str]] = []
     for row in _month_ends(store.series(f"price:{ticker}", start=start, end=day)):
         eps = eps_at(str(row["observed_on"]))
         if eps and eps[0] > 0:
-            history.append(float(row["value"]) / eps[0])
+            history.append((float(row["value"]) / eps[0], str(row["observed_on"])))
     now = eps_at(day)
     if now is None or now[0] <= 0:
         return {}, "no_positive_ttm_earnings"
@@ -515,7 +515,7 @@ def trailing_pe(
         ),
     }
     if len(history) >= 24:
-        share = sum(1 for h in history if h <= pe) / len(history)
+        share = sum(1 for h, _ in history if h <= pe) / len(history)
         out["trailing_pe_percentile"] = _save(
             store,
             ticker,
@@ -526,9 +526,13 @@ def trailing_pe(
             [_cite(out["trailing_pe"])],
             f"share of {len(history)} month-ends since {start[:4]} with a trailing P/E at or below today's",
             months=len(history),
-            low=min(history),
-            high=max(history),
-            median=statistics.median(history),
+            low=min(history)[0],
+            low_on=min(history)[1],
+            high=max(history)[0],
+            high_on=max(history)[1],
+            median=statistics.median(h for h, _ in history),
+            first_month=history[0][1],
+            last_month=history[-1][1],
             method=PERCENTILE_METHOD,
             split_basis=[[d, f] for d, f in market.splits(store, ticker) if start <= d <= day],
         )

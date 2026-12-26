@@ -9,14 +9,17 @@ import datetime as dt
 import json
 import runpy
 import sqlite3
+import types
 from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any, cast
+from unittest.mock import MagicMock
 
 import pytest
 
 from kernel import __main__ as cli
 from kernel import (
+    commitments,
     dcf,
     dcf_check,
     dcf_drivers,
@@ -139,7 +142,7 @@ def test_the_packet_shows_raw_cells_sources_and_what_the_workbook_leaves_out(
 ) -> None:
     text, read = seen.text, Reading(sample[2])
     for (tab, row, col), typed in read.typed.items():  # nothing is cut
-        assert f"\n{a1(row, col)} {{" in text[text.index(f"### Tab {tab}") :], (tab, a1(row, col))
+        assert f"\n{a1(row, col)} " in text[text.index(f"### Tab {tab}") :], (tab, a1(row, col))
         if is_formula(typed):
             assert typed in text
     assert '[f:68] {"metric": "revenue"' in text or "[f:68] {" in text
@@ -147,6 +150,73 @@ def test_the_packet_shows_raw_cells_sources_and_what_the_workbook_leaves_out(
     assert not seen.unresolved and not seen.blocks
     cited = {f"[{k}:{n}]" for _, held in dcf_judge._claims(read) for k, n in held}  # pyright: ignore[reportPrivateUsage]
     assert cited <= seen.refs
+
+
+def test_a_long_guidance_quote_is_cut_around_its_figure() -> None:
+    around = dcf_judge._around  # pyright: ignore[reportPrivateUsage]
+    short = "We expect  an operating margin of 31%\nfor the year"
+    assert around(short, (0.31,), "guidance:operating_margin") == " ".join(short.split())
+    filler = "We are proud of the team and of our customers in 40 countries. " * 40
+    said = "For the year we raise subscription revenue to a range of $12,835 million to $12,845"
+    cut = around(
+        f"{filler}{said} million. {filler}", (12_835e6, 12_845e6), "x:subscription_revenue"
+    )
+    assert said in cut and cut.startswith("... ") and cut.endswith(" ...")
+    assert len(cut) <= dcf_judge.QUOTE_CHARS + 8
+    # Without the figure in it, the part that is about the measure stays.
+    cut = around(f"{filler}The operating margin rises. {filler}", (0.5,), "x:operating_margin")
+    assert "operating margin rises" in cut
+
+
+def test_old_guidance_with_long_quotes_does_not_fill_the_packet(own: KernelStore) -> None:
+    """Every statement stays in the packet with its figure and cite; only its quote is cut."""
+    row = dcf.latest(own, "NOW")
+    assert row is not None
+    path = Path(own.path).with_name("now.xlsx")
+    path.write_bytes(dcf_workbook.build(row, own, DAY).content)
+    before = dcf_judge.packet(own, row, path, on=DAY)
+    issuer = own.issuer_id("NOW")
+    turn = "We thank our customers and our partners for this quarter. " * 60
+    claims = [
+        types.SimpleNamespace(
+            fact_id=9_000 + n, metric_key="claim:revenue", made="2026-02-01", target="2026-12-31",
+            span="year", comparator="eq", low=1.0e9 + n, high=None, unit="USD", speaker="CFO",
+            quote=f"{turn}We expect revenue of {1.0e9 + n:.0f}. {turn}",
+        )
+        for n in range(60)
+    ]  # fmt: skip
+    assert issuer is not None and sum(len(c.quote) for c in claims) > 400_000
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(commitments, "claims", MagicMock(return_value=claims))
+        after = dcf_judge.packet(own, row, path, on=DAY)
+    assert {f"[f:{c.fact_id}]" for c in claims} <= after.refs and before.refs <= after.refs
+    assert all(f"We expect revenue of {c.low:.0f}" in after.text for c in claims)
+    assert len(after.text) - len(before.text) < 60 * (dcf_judge.QUOTE_CHARS + 300)
+
+
+def test_a_row_shows_only_what_differs_from_the_usual_and_how_it_was_measured(
+    seen: dcf_judge.Packet, own: KernelStore
+) -> None:
+    rows = dcf_judge._Rows(own, "NOW", ())  # pyright: ignore[reportPrivateUsage]
+    fact = next(r for r in own.facts_by_id(range(1, 60)) if r["kind"] == "reported")
+    held = rows.fact(fact)
+    assert held is not None and not {"ticker", "status", "kind", "scale"} & held.keys()
+    assert held["metric"] == fact["metric_key"] and held["value"] == fact["value"]
+    assert fact["period_end"] in held["period"] and dcf_judge.FACT_ROWS in seen.text
+    odd = rows.fact(cast(Any, dict(fact) | {"status": "held", "kind": "derived", "scale": "m"}))
+    assert odd is not None and (odd["status"], odd["kind"], odd["scale"]) == (
+        "held",
+        "derived",
+        "m",
+    )
+    detail = {"low": 28.66, "high": 96.15, "low_on": "2022-09-30", "used": ["CRM"], "missing": []}
+    base = {"ticker": "NOW", "kind": "valuation", "observed_on": DAY, "value": 0.1, "unit": "ratio"}
+    base |= {"series_key": "valuation:NOW:trailing_pe_percentile", "currency": None}
+    base |= {"publisher": "test", "captured_at": f"{DAY}T00:00:00+00:00", "supersedes_id": None}
+    (number,) = own.add_series([base | {"detail_json": json.dumps(detail)}])
+    shown = rows.observed(own.series_by_id([number])[0])
+    assert shown is not None and (shown["low"], shown["low_on"]) == (28.66, "2022-09-30")
+    assert shown["used"] == ["CRM"] and "missing" not in shown
 
 
 def test_a_packet_that_is_too_long_or_names_a_model_is_a_hold_without_a_call(
@@ -406,9 +476,9 @@ def test_a_false_quote_is_asked_again_once_and_then_a_hold(own: KernelStore) -> 
         ("Valuation!C65", "59.07", True),
         ("Valuation!C65", "$59.1", True),
         ("Valuation!C65", "63.70", False),
-        ("Valuation!B214", "=B212/B210-1", True),
-        ("Valuation!B214", "33.3%", True),
-        ("Valuation!B214", "34%", False),
+        ("Valuation!B215", "=B213/B210-1", True),
+        ("Valuation!B215", "33.3%", True),
+        ("Valuation!B215", "34%", False),
         ("Valuation!L16", "Commercial paper in; operating leases out", True),
         ("Valuation!L16", "leases", True),
         ("Valuation!L16", "lease", False),

@@ -50,6 +50,9 @@ XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SHEET = "application/vnd.google-apps.spreadsheet"
 FOLDER = "application/vnd.google-apps.folder"
 FOLDER_ENV = "DCF_GSHEETS_FOLDER"  # the Drive folder of new Sheets, by name or ID
+FOLDER_FILE = "dcf_sheets.json"  # beside the database, for a service that has no owner's env
+# Drive can stamp a new Sheet a moment after it answers the upload; an owner takes longer.
+SETTLES = dt.timedelta(seconds=10)
 _ID = re.compile(r"[A-Za-z0-9_-]{25,}")  # what a Drive ID looks like, and no folder name does
 send = operator.methodcaller("execute")  # a Drive request runs when executed
 
@@ -247,7 +250,7 @@ def _edited(last: dict[str, Any], now: str | None) -> str | None:
         return None
     seen = last.get("modified_time")
     if seen:
-        return now if _instant(now) > _instant(str(seen)) else None
+        return now if _instant(now) > _instant(str(seen)) + SETTLES else None
     if last.get("op") == "link":  # a Sheet the kernel never read: all of it can be the owner's
         return now
     grace = _instant(last["at"]) + dt.timedelta(seconds=60) if last["at"] else None
@@ -255,8 +258,9 @@ def _edited(last: dict[str, Any], now: str | None) -> str | None:
 
 
 def edited_since(store: KernelStore, ticker: str, client: Any) -> str | None:
-    """Drive's ``modifiedTime`` when the Sheet changed after the last push or pull, else None.
-    A record without Drive's time (an earlier push) compares with its own clock, 60 s grace."""
+    """Drive's ``modifiedTime`` when the Sheet changed after the last push or pull, else None. A
+    change within ``SETTLES`` of it is Drive's own. A record without Drive's time (an earlier push)
+    compares with its own clock, 60 s grace."""
     last = _last(store, ticker)
     if last is None:
         return None
@@ -306,6 +310,34 @@ def sheet_health(store: KernelStore, ticker: str, client: Any = None) -> dict[st
 def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     store.log_run(f"dcf_sheet:{issuers.kernel_ticker(ticker)}", detail, at=stamp)
+
+
+def _settled(client: Any, file_id: str, sent: object) -> str | None:
+    """Drive's own time of a Sheet just sent. The answer to the upload can hold an earlier one, and
+    stands in when the look fails: the Sheet is there and must be recorded."""
+    answered = cast(dict[str, Any], sent).get("modifiedTime") if isinstance(sent, dict) else None
+    try:
+        return _look(client, file_id).modified or answered
+    except gdrive.DriveError:
+        return answered
+
+
+def wanted_folder(store: KernelStore, folder: str | None = None) -> str | None:
+    """The Drive folder of new Sheets: the one asked for, ``DCF_GSHEETS_FOLDER``, or the ``folder``
+    of ``dcf_sheets.json`` beside the database, which each account that runs the kernel reads."""
+    if found := (folder or "").strip() or os.environ.get(FOLDER_ENV, "").strip():
+        return found
+    path = store.path.with_name(FOLDER_FILE)
+    if not path.is_file():
+        return None
+    try:
+        held: object = json.loads(path.read_text("utf-8-sig"))
+    except (OSError, ValueError) as error:
+        raise dcf.DcfError(f"unreadable Sheets settings {path}") from error
+    named = cast(dict[str, Any], held).get("folder") if isinstance(held, dict) else None
+    if not isinstance(named, str) or not named.strip():
+        raise dcf.DcfError(f'{path} names no Drive folder; it holds {{"folder": "<name or ID>"}}')
+    return named.strip()
 
 
 def folder_id(client: Any, folder: str) -> str:
@@ -358,8 +390,7 @@ def push(
     media: Any = upload_body,
 ) -> dict[str, Any]:
     """Export the latest run (live formulas) and upload it; the first push creates the Sheet, in
-    ``folder`` (or ``DCF_GSHEETS_FOLDER``) when one is given; ``parent`` is the ID of a folder
-    already looked up. The Sheet is recorded before it is shared with ``share_with``, so a failed
+    ``wanted_folder`` when there is one; ``parent`` is the ID of a folder already looked up. The Sheet is recorded before it is shared with ``share_with``, so a failed
     share leaves no Sheet the kernel does not know, and the next push can share it. Refuses when
     the owner edited the Sheet since the last push or pull, or when it is gone, unless
     ``overwrite``: that replaces the edits, or makes a new Sheet."""
@@ -393,13 +424,12 @@ def push(
             new_id = known
         else:
             meta: dict[str, Any] = {"name": f"{ticker} DCF (Counterread)", "mimeType": SHEET}
-            folder = folder or os.environ.get(FOLDER_ENV, "").strip()
-            if parent or folder:
-                meta["parents"] = [parent or folder_id(client, str(folder))]
+            if parent is None and (place := wanted_folder(store, folder)):
+                parent = folder_id(client, place)
+            if parent:
+                meta["parents"] = [parent]
             sent = send(files.create(body=meta, media_body=body, fields="id,modifiedTime"))
             new_id = str(sent["id"])
-    given: object = sent
-    modified = cast(dict[str, Any], given).get("modifiedTime") if isinstance(given, dict) else None
     _record(
         store,
         ticker,
@@ -407,7 +437,7 @@ def push(
             "sheet_id": new_id,
             "op": "push",
             "from_run": f"[s:{row['id']}]",
-            "modified_time": modified or _look(client, new_id).modified,
+            "modified_time": _settled(client, new_id, sent),
             "overwrote": bool(overwrite and known),
             **({"replaced": replaced} if replaced not in (None, new_id) else {}),
             **kept,
@@ -581,7 +611,7 @@ def push_all(
     edits only when a ``client`` is given."""
     if not dry_run and client is None:
         client = drive()
-    folder = folder or os.environ.get(FOLDER_ENV, "").strip() or None
+    folder = wanted_folder(store, folder)
     place: str | None = None  # looked up once: a new folder is not at once in Drive's list
     lines: list[dict[str, Any]] = []
     for row in index(store, check_drive=client is not None, client=client):
