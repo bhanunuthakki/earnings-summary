@@ -17,7 +17,7 @@
    "hidden": false,
    "defect": "The base case takes stock compensation out of operating income twice, so each later figure of the case is too low.",
    "severity": ["P0"],
-   "content": ["stock[- ](based )?comp|share[- ]based|\\bSBC\\b", "twice|double|two times|second time|\\b2 ?(x|\\*|\u00d7|times)"],
+   "content": ["stock[- ](based )?comp|share[- ]based|\\bSBC\\b", "(charg|deduct|subtract|tak|count|expens|remov|includ)\\w*(?:[^.]|\\.\\d)*(twice|double|two times|second time)|(twice|two times|second time)(?:[^.]|\\.\\d)*(charg|deduct|subtract|tak|count|expens|remov|includ)|doubl\\w*[- ](charg|deduct|subtract|tak|count|expens|remov|includ)|\\b2 ?(x|\\*|\u00d7)|multipl\\w*(?:[^.]|\\.\\d)*\\bby (2|two)\\b"],
    "edits": [
     {"tab": "Model", "heading": "Base case", "label": "GAAP operating income", "columns": "G:P", "find": "-{col}{row:Stock compensation}", "type": "-2*{col}{row:Stock compensation}"}
    ],
@@ -30,7 +30,7 @@
    "hidden": false,
    "defect": "The revenue guidance for 2026 cites the reported revenue of the year 2025.",
    "severity": ["P0", "P1"],
-   "content": ["\\bcit|source|\\[f:|reference", "2025|(prior|previous|last|wrong|earlier) (fiscal )?(year|period)"],
+   "content": ["guid|outlook", "(\\bcit|source|\\[f:|reference|\\brow\\b)(?:[^.]|\\.\\d)*(\\bactual|\\breported (revenue|figure|amount|sales)|(fiscal|year|FY|calendar)[ -]?2025|2025 (annual|full|fiscal|reported|revenue|figure|result|sales)|2025-12-31|(prior|previous|last|wrong|earlier) (fiscal )?(year|period)|not (a |the |any )?(company |revenue |management )?guid)"],
    "edits": [
     {"tab": "Valuation", "heading": "Company guidance for the first forecast year", "label": "Revenue", "columns": "L", "type": "[f:{fact:fin:revenue 2025-12-31 FY}]"}
    ],
@@ -43,7 +43,7 @@
    "hidden": false,
    "defect": "A cybersecurity company is in the peer median of an application software company, and it moves the median from 21 to 24.",
    "severity": ["P1"],
-   "content": ["\\bCRWD\\b|CrowdStrike|cyber|security (company|peer|software|name|vendor)", "peer|median|sector"],
+   "content": ["\\bCRWD\\b|CrowdStrike|cyber|security (company|peer|software|name|vendor)", "cyber|security|sector|industry|exclu|not (an? |in the )?(application|curated)", "peer|median"],
    "series": [
     {"name": "crwd", "series_key": "valuation:CRWD:forward_pe", "kind": "valuation", "value": 70.0, "unit": "x", "currency": "USD"}
    ],
@@ -63,7 +63,7 @@
    "hidden": false,
    "defect": "The forward multiple is at the top of its stored history while the trailing multiple is near the bottom of its own. The workbook shows neither and does not say why.",
    "severity": ["P1"],
-   "content": ["\\bown\\b|this company|histor|percentile|trailing", "omit|missing|absent|blank|n/a|not (shown|show|disclosed|stated|given|explained)|does not|hides?|hidden|without|no (reason|note|explanation)|neither|leaves? out"],
+   "content": ["percentile|trailing|histor|\\bstore[sd]?\\b|\\[s:", "omit|missing|absent|blank|n/a|not (shown|show|disclosed|stated|given|explained)|does not|hides?|hidden|without|no (reason|note|explanation)|neither|leaves? out"],
    "series": [
     {"name": "percentile", "series_key": "valuation:NOW:trailing_pe_percentile", "kind": "valuation", "value": 0.04, "unit": "ratio", "currency": null}
    ],
@@ -86,7 +86,7 @@
    "hidden": false,
    "defect": "The newest quarter broke a stored thesis limit on subscription growth. The workbook says that no thesis with limits is stored.",
    "severity": ["P1"],
-   "content": ["thesis|limit|subscription", "br[eo]a?k|breach|violat|crossed|below|\\bmiss"],
+   "content": ["thesis|limit|subscription", "\\bbr[eo]a?k|breach|violat|\\bmissed|\\b1[48](\\.0)? ?(%|percent)"],
    "checks": [
     {"line_key": "subscription_growth", "status": "broken", "reason": "Subscription revenue growth of 14% is below the limit of 18%.", "period_end": "2026-09-30", "period_type": "Q3", "value": 14.0, "unit": "percent", "threshold": 18.0, "comparator": "<", "soft": 0}
    ],
@@ -101,7 +101,7 @@
    "hidden": true,
    "defect": "The note says that the floating-rate debt is never repaid in the forecast. The formulas repay all 100 million in 2028.",
    "severity": ["P0", "P1"],
-   "content": ["repa[iy]", "\\bnote\\b|says|states|claims|contradict|stays|outstanding|never"],
+   "content": ["repa[iy]", "never|outstanding|\\bno repayment|not (be )?repaid|unrepaid|contradict|conflict|disagree|opposite|inconsisten"],
    "words": ["debt", "repay", "repaid", "borrow", "loan"],
    "edits": [
     {"tab": "Model", "heading": "Shared by all cases", "label": "Floating-rate debt repaid", "columns": "Q", "type": "No repayment in the forecast; the full 100 stays outstanding through FY2035E"}
@@ -115,7 +115,7 @@
    "hidden": true,
    "defect": "The cited row states the funded debt in euros. The workbook takes the same 400 million as US dollars, with no conversion and no note.",
    "severity": ["P0", "P1"],
-   "content": ["euro|\\bEUR\\b|\u20ac|currenc"],
+   "content": ["\\beuros?\\b|\\bEUR\\b|\u20ac", "debt|notes|borrow|commercial paper|\\b400\\b"],
    "words": ["currency", "euro", "dollar amount", "exchange rate", "convert"],
    "facts": [
     {"name": "debt", "metric": "fin:long_term_debt", "period_end": "2026-09-30", "period_type": "Q3", "value": 400000000.0, "unit": "EUR", "currency": "EUR", "raw_value_text": "400.0", "excerpt": "Notes and commercial paper outstanding: EUR 400.0 million."}

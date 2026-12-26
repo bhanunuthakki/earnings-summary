@@ -166,6 +166,63 @@ def test_an_old_price_or_one_in_another_currency_gives_a_reason_and_no_gap(
     assert up is not None and up["base_pct"] == pytest.approx(20.0)
 
 
+@pytest.mark.parametrize("value", [63.90, 11.90])
+def test_time_alone_never_releases_an_unreviewed_value(
+    store: KernelStore, tmp_path: Path, value: float
+) -> None:
+    """Saved at 30.00 with a value 113% above it (or 60.3% below), and only the date moves."""
+    carried = {"value_per_share": value, "bear": 25.0, "bull": 80.0, "price": 30.0}
+    row = dcf.save(store, "ACME", "legacy_value", carried, on=ON, source={})
+    _price(store, 30.0)
+    for days in (0, dcf.PRICE_DAYS, dcf.PRICE_DAYS + 1, 200):
+        day = TODAY + dt.timedelta(days=days)
+        on = day.isoformat()
+        got = dcf.review_state(store, row, on)
+        assert got.state == "unreviewed", days
+        assert (got.price is None) == (got.gap is None) == (days > dcf.PRICE_DAYS)
+        assert risk.upside(store, "ACME", on) is None
+        assert risk.dcf_flags(store, ["ACME"], on)["unreviewed"] == ["ACME"]
+        found = guards.audit_all(store, ["ACME"], tmp_path)
+        why = guards.naked(store, ["ACME"], tmp_path, found, today=day)["ACME"]
+        assert f"the DCF is not reviewed [s:{row['id']}]" in why
+    assert "200 days old; the limit is 14 days" in got.why and "it was made with" not in got.why
+
+
+def test_the_last_price_and_the_run_s_own_each_hold_a_value_back(store: KernelStore) -> None:
+    late = "2026-12-20"
+    row = _run(store, 170.0)  # made at 100.00: 70% above
+    _price(store, 130.0)  # 31% above the close, which was enough while that close was new
+    assert dcf.review_state(store, row, ON).state == "ok"
+    got = dcf.review_state(store, row, late)
+    assert got.state == "unreviewed" and "70.0% above the price 100.00 it was made with" in got.why
+    near = _run(store, 120.0, "BETA")  # 20% above its own price, 140% above the last close
+    _price(store, 50.0, ticker="BETA")
+    assert dcf.review_state(store, near, late).state == "unreviewed"
+    calm = _run(store, 120.0, "GAMA")
+    _price(store, 100.0, ticker="GAMA")
+    assert dcf.review_state(store, calm, late).state == "cannot_judge"
+
+
+def test_a_sign_off_outlives_the_price_it_was_made_at(store: KernelStore) -> None:
+    late, row = "2026-12-20", _run(store, 200.0)
+    _price(store, 100.0)
+    dcf.signoff(store, "ACME", "long runway", on=ON, save_run=True)
+    assert dcf.review_state(store, row, late).state == "cannot_judge"
+    assert risk.upside(store, "ACME", late) is not None
+    _price(store, 90.0, "2026-12-01")  # 122% above: the sign-off ended here, and stays ended
+    assert dcf.review_state(store, row, late).state == "unreviewed"
+
+
+def test_a_price_in_another_currency_releases_no_unreviewed_value(store: KernelStore) -> None:
+    row = _run(store, 250.0, "MELI", bear=90.0)
+    _price(store, 540.0, ticker="MELI", money="BRL")
+    got = dcf.review_state(store, row, ON)
+    assert got.state == "unreviewed" and "is in BRL" in got.why and got.gap is None
+    assert risk.upside(store, "MELI", ON) is None
+    stress = portfolio.latam_stress(store, {"MELI": 0.5, "SGOV": 0.5}, ON)
+    assert stress is not None and "the DCF is not reviewed" in json.dumps(stress)
+
+
 def test_a_price_in_another_currency_reaches_no_reader(store: KernelStore, tmp_path: Path) -> None:
     """540 reais is about 100 dollars: as dollars it would hide a DCF at 81% below the price."""
     _run(store, 100.0, "MELI", bear=90.0)

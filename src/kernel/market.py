@@ -19,7 +19,7 @@ import datetime as dt
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -292,8 +292,9 @@ def retired_years(
     day: str,
     captured: str,
 ) -> list[dict[str, Any]]:
-    """A row with no value for each current estimate of a year the issuer has reported that this
-    sync did not write again. Before ``past_reported_year`` moved the table on, such a row held
+    """A row with no value for each stored estimate of a year the issuer has reported that this
+    sync did not write again: every key of the year, because an older one would take the place of
+    the one retired. Before ``past_reported_year`` moved the table on, such a row held
     the next year's figure, and ``current_consensus`` would give it for ``CONSENSUS_WINDOW_DAYS``
     more. The old row stays as evidence of what was known on its own day."""
     if reported is None:
@@ -315,7 +316,7 @@ def retired_years(
             publisher=str(held["publisher"]),
         )
         for measure in ("eps", "revenue")
-        for end, held in current_consensus(store, ticker, measure, day).items()
+        for end, held in _estimates(store, ticker, measure, day)
         if end <= last and held["series_key"] not in fresh
     ]
 
@@ -519,13 +520,12 @@ def mixed_basis(
     return gaap is not None and abs(stated - gaap.value) <= gaap.tolerance + 1e-9
 
 
-def current_consensus(
+def _estimates(
     store: KernelStore, ticker: str, measure: str, on: str
-) -> dict[str, sqlite3.Row]:
-    """The latest ``measure`` estimate per fiscal year end, as known on ``on``. A key the newest
-    syncs stopped writing is not current, and of two keys for one year end (a corrected or
-    drifted 52/53-week date) the newest observation wins. A row stored before
-    ``estimate_fault`` was asked at the sync is checked here."""
+) -> Iterator[tuple[str, sqlite3.Row]]:
+    """The year end and the latest row of each usable ``measure`` key, newest observation first.
+    A key the newest syncs stopped writing is left out. A row stored before ``estimate_fault``
+    was asked at the sync is checked here."""
     ticker = issuers.kernel_ticker(ticker)
     latest = {
         key: found[0]
@@ -534,10 +534,9 @@ def current_consensus(
         and (found := store.series(key, end=on, latest_only=True))
     }
     if not latest:
-        return {}
+        return
     newest = dt.date.fromisoformat(max(str(row["observed_on"]) for row in latest.values()))
     floor = (newest - dt.timedelta(days=CONSENSUS_WINDOW_DAYS)).isoformat()
-    out: dict[str, sqlite3.Row] = {}
     for key, row in sorted(
         latest.items(),
         key=lambda item: (item[1]["observed_on"], item[1]["captured_at"], item[1]["id"]),
@@ -548,10 +547,19 @@ def current_consensus(
             continue
         if estimate_fault(float(row["value"]), json.loads(row["detail_json"] or "{}")):
             continue
+        if str(row["observed_on"]) >= floor:
+            yield end, row
+
+
+def current_consensus(
+    store: KernelStore, ticker: str, measure: str, on: str
+) -> dict[str, sqlite3.Row]:
+    """The latest ``measure`` estimate per fiscal year end, as known on ``on``. Of two keys for
+    one year end (a corrected or drifted 52/53-week date) the newest observation wins."""
+    out: dict[str, sqlite3.Row] = {}
+    for end, row in _estimates(store, ticker, measure, on):
         day = dt.date.fromisoformat(end)
-        if str(row["observed_on"]) >= floor and all(
-            abs((day - dt.date.fromisoformat(held)).days) > SAME_END_DAYS for held in out
-        ):
+        if all(abs((day - dt.date.fromisoformat(held)).days) > SAME_END_DAYS for held in out):
             out[end] = row
     return dict(sorted(out.items()))
 

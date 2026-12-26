@@ -375,19 +375,36 @@ def test_a_stored_reason_closes_the_gap_flags(sample: Sample, tmp_path: Path) ->
 
 
 def _market(
-    path: Path, *, price: float, rate: float, source: dict[str, Any] | None = None
+    path: Path,
+    *,
+    price: float,
+    rate: float,
+    source: dict[str, Any] | None = None,
+    later: Mapping[str, float] | None = None,
+    refreshed: str | None = None,
+    shared: float | None = None,
+    on: str = DAY,
 ) -> dict[str, dcf_check.Finding]:
-    """The findings on a run at 124.53 and 4.30%, where the store holds ``price`` and ``rate``."""
+    """The findings on a run at 124.53 and 4.30%, where the store holds ``price`` and ``rate`` on
+    its day and the yields ``later``. ``refreshed`` prices it again on that day; ``shared`` is the
+    rate of the shared set."""
     store = kit.store_for(path, "NOW")
-    kit.evidence(store, "NOW", price=price)
+    kit.evidence(store, "NOW", price=price, treasury=rate)
     (row,) = store.series("macro:us_10y", latest_only=True)
     held = {k: row[k] for k in row.keys() if k not in ("id", "supersedes_id")}  # noqa: SIM118
-    store.add_series([held | {"value": rate, "observed_on": DAY, "supersedes_id": None}])
+    more = [{"value": v, "observed_on": day} for day, v in (later or {}).items()]
+    store.add_series([held | {"supersedes_id": None} | x for x in more])
+    if shared is not None:
+        rates = {"risk_free_rate": shared, "equity_risk_premium": 0.05, "tax_rate": 0.21}
+        dcf.set_shared(store, rates, on=kit.ON)
     store.commit()
     inputs = {**DOLLARS, "price": 124.53, "risk_free_rate": 0.0430}
     run = kit.saved(store, "NOW", ENGINE, inputs, source=source)
-    (file := path / "now.xlsx").write_bytes(dcf_workbook.build(run, store, DAY).content)
-    found = dcf_check.check(store, run, file, on=DAY).findings
+    if refreshed:
+        run = dcf.refresh(store, "NOW", on=refreshed)
+        store.commit()
+    (file := path / "now.xlsx").write_bytes(dcf_workbook.build(run, store, on).content)
+    found = dcf_check.check(store, run, file, on=on).findings
     store.close()
     return {f"{f.id} {'price' if 'price' in f.words else 'yield'}": f for f in found}
 
@@ -429,6 +446,59 @@ def test_a_treasury_yield_the_owner_set_is_a_flag_and_a_price_is_not(tmp_path: P
     found = _market(tmp_path, price=75.91, rate=4.84, source=source)
     assert found["R14 yield"].severity == "flag" and "The owner set it" in found["R14 yield"].words
     assert "R13 yield" not in found and found["R13 price"].severity == "block"
+
+
+LATER = "2026-11-24"
+
+
+@pytest.mark.parametrize("refreshed", [None, LATER])
+def test_a_yield_that_moves_after_the_save_is_no_wrong_cite(
+    tmp_path: Path, refreshed: str | None
+) -> None:
+    """Right when it was saved: 11 basis points four days later is the market's move. A new price
+    keeps the rate, so the run still answers for the yield its assumptions were set on."""
+    moved = {LATER: 4.41}
+    found = _market(tmp_path, price=124.53, rate=4.30, later=moved, refreshed=refreshed, on=LATER)
+    assert not {k for k in found if k.endswith("yield") and k[:3] in ("R13", "R14")}
+
+
+def test_an_old_yield_goes_stale_and_a_wrong_one_still_blocks(tmp_path: Path) -> None:
+    late = "2026-12-08"
+    (old := tmp_path / "old").mkdir()
+    found = _market(old, price=124.53, rate=4.30, later={late: 4.84}, on=late)
+    assert "R13 yield" not in found
+    assert any("Treasury yield is stale" in f.words for f in found.values())
+    # A price refresh 18 days on cannot carry the old rate past the limit of a fresh yield.
+    (again := tmp_path / "again").mkdir()
+    found = _market(again, price=124.53, rate=4.30, later={late: 4.84}, refreshed=late, on=late)
+    assert "54 basis points" in found["R13 yield"].words
+    (wrong := tmp_path / "wrong").mkdir()
+    found = _market(wrong, price=124.53, rate=4.84, later={LATER: 4.30}, on=LATER)
+    assert "54 basis points" in found["R13 yield"].words
+
+
+@pytest.mark.parametrize("rate", [4.18, 4.42, 4.54])
+def test_the_rate_of_the_shared_set_is_the_owners_choice(tmp_path: Path, rate: float) -> None:
+    """The set follows the yield only past 25 basis points, so up to there no run is wrong."""
+    source = {"shared": {"version": 1}}
+    found = _market(tmp_path, price=124.53, rate=rate, source=source, shared=0.0430)
+    assert "R13 yield" not in found and found["R14 yield"].severity == "flag"
+    assert "The owner set it for all companies" in found["R14 yield"].words
+
+
+@pytest.mark.parametrize(
+    ("source", "shared"),
+    [
+        ({"shared": {"version": 1}}, 0.0420),  # the run is not at the rate of its set
+        ({"shared": {"version": 2}}, 0.0430),  # nor of a set that is not stored
+        ({}, 0.0430),  # and a run that records no set did not take it from there
+    ],
+)
+def test_another_rate_than_the_shared_one_still_blocks(
+    tmp_path: Path, source: dict[str, Any], shared: float
+) -> None:
+    found = _market(tmp_path, price=124.53, rate=4.42, source=source, shared=shared)
+    assert found["R13 yield"].severity == "block" and "R14 yield" not in found
 
 
 def test_buybacks_at_the_floor_of_the_shares_flag(sample: Sample, tmp_path: Path) -> None:

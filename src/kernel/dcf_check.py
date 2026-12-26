@@ -657,7 +657,7 @@ def _fresh(s: _Subject) -> Found:
 
 def _against_cites(s: _Subject) -> Iterator[tuple[str, list[Cell], str]]:
     """Each market input of the run that is not the figure of the row the workbook cites for it."""
-    rows = dcf_readiness.cited(s.store, s.row, s.detail, s.on)
+    rows = dcf_readiness.cited(s.store, s.row, s.detail)
     for key, row in rows.items():
         held = s.inputs.get(key)
         if row is None or not is_number(held):
@@ -680,19 +680,33 @@ def _against_cites(s: _Subject) -> Iterator[tuple[str, list[Cell], str]]:
             yield key, cells, words
 
 
+def _chosen(s: _Subject) -> dict[str, str]:
+    """The market inputs the owner chose, and for what: one company, or every one through the
+    shared set the run records. A price is never a choice."""
+    held = cast(dict[str, Any], s.source.get("shared") or {})
+    sets = {v["version"]: v["values"] for v in dcf.shared_history(s.store)} if held else {}
+    out = {
+        key: "all companies"
+        for key, value in sets.get(held.get("version"), {}).items()
+        if s.inputs.get(key) == value
+    }
+    out |= dict.fromkeys(dcf.owned(s.source), "this company")
+    return {k: v for k, v in out.items() if k != "price"}
+
+
 def _miscited(s: _Subject) -> Found:
-    own = dcf.owned(s.source)
+    own = _chosen(s)
     for key, cells, words in _against_cites(s):
-        if key == "price" or key not in own:
+        if key not in own:
             yield cells, words
 
 
 def _own_rate(s: _Subject) -> Found:
-    """The owner can choose another rate for one company; the conflict stays visible."""
-    own = dcf.owned(s.source)
+    """The owner can choose another rate; the conflict stays visible."""
+    own = _chosen(s)
     for key, cells, words in _against_cites(s):
-        if key != "price" and key in own:
-            yield cells, f"{words}. The owner set it for this company"
+        if key in own:
+            yield cells, f"{words}. The owner set it for {own[key]}"
 
 
 def _reviewed(label: str, words: str) -> Callable[[_Subject], Found]:

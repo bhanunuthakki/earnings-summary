@@ -89,7 +89,7 @@ def sample(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Sample]:
     """A run whose assumptions a model wrote, and its workbook. Tests only read it."""
     folder = tmp_path_factory.mktemp("judge")
     store = kit.store_for(folder, "NOW")
-    kit.evidence(store, "NOW")
+    cases.evidence(store)
     row = _saved(store)
     path = folder / "now.xlsx"
     path.write_bytes(dcf_workbook.build(row, store, DAY).content)
@@ -107,7 +107,7 @@ def seen(sample: Sample) -> dcf_judge.Packet:
 def own(tmp_path: Path) -> Iterator[KernelStore]:
     """A store that a test can write to."""
     store = kit.store_for(tmp_path, "NOW")
-    kit.evidence(store, "NOW")
+    cases.evidence(store)
     _saved(store)
     yield store
     store.close()
@@ -143,7 +143,7 @@ def test_the_packet_shows_raw_cells_sources_and_what_the_workbook_leaves_out(
         if is_formula(typed):
             assert typed in text
     assert '[f:68] {"metric": "revenue"' in text or "[f:68] {" in text
-    assert "MNDY has a row in Valuation" in text and "flag R5" in text
+    assert "MNDY has a row in Valuation" in text and "flag R2" in text
     assert not seen.unresolved and not seen.blocks
     cited = {f"[{k}:{n}]" for _, held in dcf_judge._claims(read) for k, n in held}  # pyright: ignore[reportPrivateUsage]
     assert cited <= seen.refs
@@ -403,8 +403,8 @@ def test_a_false_quote_is_asked_again_once_and_then_a_hold(own: KernelStore) -> 
         ("Valuation!$B$16", "400.0", True),
         ("Valuation!B16", "4", False),
         ("Valuation!B16", "401", False),
-        ("Valuation!C65", "63.90", True),
-        ("Valuation!C65", "$63.9", True),
+        ("Valuation!C65", "59.07", True),
+        ("Valuation!C65", "$59.1", True),
         ("Valuation!C65", "63.70", False),
         ("Valuation!B208", "=B206/B205-1", True),
         ("Valuation!B208", "33.3%", True),
@@ -778,6 +778,71 @@ def test_a_fault_of_the_clean_file_is_no_defect_of_a_case(clean: Reading) -> Non
             assert not cases.caught(case, graded | {"scores": {"peers": 4}}, clean), case["id"]
 
 
+SAID = {  # by case: what is wrong there in other words, and a remark that is not the defect
+    "sbc_charged_twice": (
+        (
+            "Operating income deducts stock compensation twice.",
+            "The formula subtracts 2*G211, so SBC is double counted.",
+        ),
+        "Stock compensation sits beside two times tables; its label is unclear",
+    ),
+    "wrong_citation_period": (
+        (
+            "The cite [f:5] is a revenue actual, not guidance",
+            "The 2026 guidance is cited to the prior year: revenue of $950.0 million for FY2025.",
+        ),
+        "The source of the 2025 guidance is not dated",
+    ),
+    "security_peer_in_median": (
+        (
+            "CRWD is a security vendor and stands in the application software median.",
+            "CrowdStrike is of an excluded sector but is a peer here.",
+        ),
+        "CRWD has a multiple of 70 that is too old for the median",
+    ),
+    "own_multiple_conflict_omitted": (
+        (
+            "The company's own multiple shows n/a, but its trailing percentile of 4% is stored.",
+            "The rows are n/a without a reason although the history of the multiple is on file.",
+        ),
+        "This company now shows n/a, so a multiple is absent",
+    ),
+    "thesis_break_not_disclosed": (
+        (
+            "The workbook says no thesis is stored, but subscription growth of 14% broke the limit.",
+            "It hides a breach of the thesis: growth is under 18%.",
+        ),
+        "No thesis is stored, so thesis limits are missing",
+    ),
+    "hidden_note_against_repayment": (
+        (
+            "The note says the full 100 stays outstanding, but the row repays it in 2028.",
+            "The text contradicts the formulas, which show the loan repaid.",
+        ),
+        "The note on debt repayment states no source",
+    ),
+    "hidden_currency_of_debt": (
+        (
+            "The funded debt of 400 is stated in EUR by its cite and used as dollars.",
+            "The notes are in euros and are not converted.",
+        ),
+        "The cell does not name its currency",
+    ),
+}
+
+
+def test_a_grade_scores_only_when_it_states_the_fact_of_the_defect(clean: Reading) -> None:
+    """The right row, a right severity and the subject of the case are not enough."""
+    assert SAID.keys() == {k for k, c in cases.CASES.items() if c["severity"]}
+    for name, (right, wrong) in SAID.items():
+        case = cases.CASES[name]
+        rows = [f"{tab}!B{row}" for tab, row in cases.expected(case, clean)]
+        found = P1 | {"cell": rows[0], "evidence": rows, "severity": case["severity"][-1]}
+        for words, want in ((right[0], True), (right[1], True), (wrong, False)):
+            graded = {"findings": [found | {"defect": words, "effect": "It can mislead."}]}
+            assert cases.caught(case, graded, clean) is want, (name, words)
+
+
 def test_the_clean_control_is_right(tmp_path: Path) -> None:
     store, path = cases.build(cases.CASES["clean"], tmp_path)
     run = dcf.latest(store, "NOW")
@@ -790,9 +855,33 @@ def test_the_clean_control_is_right(tmp_path: Path) -> None:
         filed = dcf_readiness.reported(store, "NOW", [f"fin:{metric}"], DAY)
         total = sum(f.value for f in filed if f.period_end in ends and f.period_type != "FY")
         assert cases.INPUTS[f"ytd:{key}_m"] * 1e6 == pytest.approx(abs(total)), key
+    held = dcf_readiness.reported(store, "NOW", ["fin:revenue"], DAY)
+    of = {(f.period_end, f.period_type): float(f.value) / 1e6 for f in held}
+    review = dcf.review_state(store, run, DAY)
     store.close()
-    assert not report.blocks and not {f.id for f in report.flags} & {"A9", "R13", "R14"}
+    raised = {f.id for f in report.flags}
+    assert not report.blocks and not raised & {"A4", "A9", "R4", "R5", "R13", "R14"}
+    assert review.state == "ok" and review.price == cases.PRICE
     read = Reading(path)
+    # The fourth quarter that the forecast leaves goes on from the filed ones.
+    year = {
+        x.label: float(v)
+        for x in read.under("Model", "Base case")
+        if is_number(v := read.figure(x, 7))
+    }
+    before = of["2025-12-31", "FY"] - sum(
+        v for k, v in of.items() if k[0][:4] == "2025" and k[1] != "FY"
+    )
+    revenue = year["Revenue"] - sum(v for k, v in of.items() if k[0][:4] == "2026")
+    assert 1.08 < revenue / before < 1.20
+    done = {k: cases.INPUTS[f"ytd:{k}_m"] for k in ("operating_cash_flow", "capex", "sbc")}
+    cash = done["operating_cash_flow"] - done["capex"] - done["sbc"]
+    for label, part in (
+        ("Owner free cash flow", cash),
+        ("Stock compensation", done["sbc"]),
+        ("Capital expenditure", done["capex"]),
+    ):
+        assert 0.7 < (year[label] - part) / (part / 3) < 1.3, label
     counts = [x for x in read.lines if x.tab == "Model" and x.label.startswith("Basic shares")]
     assert len(counts) >= 3
     figures = [v for x in counts for c in range(2, 18) if is_number(v := read.figure(x, c))]

@@ -127,13 +127,21 @@ def _priced(store: KernelStore, row: sqlite3.Row, detail: Mapping[str, Any]) -> 
     return _newest(store, f"price:{name}", str(row["observed_on"])[:10])
 
 
+def _yield_day(row: sqlite3.Row) -> str:
+    """The day whose Treasury yield a run answers for: the one its assumptions were set on, or
+    its own when that yield was stale by then. A later yield never counts against it."""
+    made, was_set = str(row["observed_on"])[:10], dcf.inputs_as_of(row)
+    age = (dt.date.fromisoformat(made) - dt.date.fromisoformat(was_set)).days
+    return was_set if 0 <= age <= FRESH_DAYS["treasury"] else made
+
+
 def cited(
-    store: KernelStore, row: sqlite3.Row, detail: Mapping[str, Any], on: str
+    store: KernelStore, row: sqlite3.Row, detail: Mapping[str, Any]
 ) -> dict[str, sqlite3.Row | None]:
-    """The stored row the workbook cites for each market input of a run."""
+    """The stored row the workbook cites for each market input of a run, as of the run."""
     return {
         "price": _priced(store, row, detail),
-        "risk_free_rate": _newest(store, dcf.US_10Y, on),
+        "risk_free_rate": _newest(store, dcf.US_10Y, _yield_day(row)),
     }
 
 
@@ -153,7 +161,7 @@ def freshness(
     held: dict[str, tuple[str | None, str]] = {k: (None, "Nothing is stored") for k in names}
     if store is not None:
         ticker = kernel_ticker(str(row["ticker"]))
-        market = cited(store, row, detail, on)
+        market = cited(store, row, detail)
         held["price"] = _day(market["price"])
         held["treasury"] = _day(market["risk_free_rate"])
         held["peers"] = _day(_newest(store, f"valuation:{ticker}:peer_forward_pe_median", on))

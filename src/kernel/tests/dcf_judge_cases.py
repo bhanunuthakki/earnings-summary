@@ -16,6 +16,7 @@ from typing import Any, cast
 
 from kernel import dcf_judge, dcf_readiness, dcf_workbook
 from kernel.dcf_book import a1
+from kernel.dcf_drivers import CASES as CASE_NAMES
 from kernel.dcf_reading import Reading, is_formula, is_number
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
@@ -27,15 +28,41 @@ CASES = {str(c["id"]): cast(dict[str, Any], c) for c in SET["cases"]}
 TICKER = str(SET["ticker"])
 DAY = "2026-11-21"
 _ADDRESS = re.compile(r"\s*'?([^'!]+)'?!\$?[A-Z]+\$?([0-9]+)")
-# The reported part of the year is the filed quarters, and no case buys back half of the shares.
+PRICE = 70.0
+CONSENSUS = {"revenue": (1_080.0, 1_260.0, 1_450.0), "eps": (2.05, 2.6, 3.1)}
+# A year that a careful reader has nothing to say against: the reported part is the filed quarters,
+# the fourth quarter that is left goes on from them, revenue is inside the guidance and near the
+# consensus, the value is near the price, and no case buys back half of the shares.
 INPUTS = {
     **{k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")},
     **kit.year_to_date(),
+    "price": PRICE,
+    "open:core_acv_m": 945.0,
+    "open:overlay_acv_m": 19.0,
+    "open:receivables_m": 165.0,
+    "open:deferred_revenue_m": 288.0,
+    "one_off_pct:1": 0.002,
+    **dict.fromkeys([f"{case}:sbc:y1" for case in CASE_NAMES], 0.136),
+    "bear:sbc:y2": 0.130,
+    "base:sbc:y2": 0.128,
+    "bull:sbc:y2": 0.125,
+    **dict.fromkeys([f"{case}:sales_marketing:y1" for case in CASE_NAMES], 0.28),
+    "bear:sales_marketing:y2": 0.285,
+    "base:sales_marketing:y2": 0.275,
+    "bull:sales_marketing:y2": 0.270,
+    "bear:capex:y1": 0.055,
+    "base:capex:y1": 0.053,
+    "bull:capex:y1": 0.052,
+    "bear:deferred_revenue:y1": 0.30,
     "buyback_share": 0.25,
     "bear:buyback_price_growth": 0.04,
     "base:buyback_price_growth": 0.08,
     "bull:buyback_price_growth": 0.12,
 }
+
+
+def evidence(store: KernelStore) -> None:
+    kit.evidence(store, TICKER, price=PRICE, consensus=CONSENSUS)
 
 
 def _line(read: Reading, place: Mapping[str, Any], case: Mapping[str, Any]) -> int:
@@ -133,7 +160,7 @@ def build(
     it had in the clean workbook."""
     folder.mkdir(parents=True, exist_ok=True)
     store = kit.store_for(folder, TICKER)
-    kit.evidence(store, TICKER)
+    evidence(store)
     row = kit.saved(store, TICKER, "driver:acv", INPUTS)
     content = dcf_workbook.build(row, store, DAY).content
     read = Reading(content)

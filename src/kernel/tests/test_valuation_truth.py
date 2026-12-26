@@ -451,6 +451,28 @@ def test_an_estimate_stored_under_a_reported_year_stops_at_once(store: KernelSto
     assert not [r for r in again.reasons if r.startswith("estimate_retired")]
 
 
+def test_every_key_of_a_reported_year_is_retired_at_once(store: KernelStore) -> None:
+    """A 52-week year can be stored under two dates. To retire only the newer key would give the
+    older one back as current."""
+    source = _AfterThePrint({"avg": 179.12e9}, 280.28e9)
+    market.sync(store, "ACME", source, today=dt.date(2026, 12, 23))
+    keys = [f"consensus:ACME:revenue:2026-10-{day}" for day in ("31", "28")]
+    (row,) = store.series(keys[0])
+    older = {k: row[k] for k in row.keys() if k != "id"}  # noqa: SIM118
+    older |= {"series_key": keys[1], "observed_on": "2026-12-20", "period_end": "2026-10-28"}
+    store.add_series([older | {"captured_at": "2026-12-20T21:00:00+00:00"}])
+    store.commit()
+    assert all(store.series(key, latest_only=True)[0]["value"] for key in keys)
+    _reported_revenue(store)
+    done = market.sync(store, "ACME", source, today=dt.date(2026, 12, 25))
+    for key in keys:
+        assert f"estimate_retired:{key}:{market.CLOSED_YEAR}" in done.reasons
+        assert store.series(key, latest_only=True)[0]["value"] is None
+    for day in ("2026-12-25", "2027-01-10"):
+        got = market.current_consensus(store, "ACME", "revenue", day)
+        assert list(got) == ["2027-10-31", "2028-10-31"]
+
+
 def test_the_yahoo_reader_keeps_each_row_s_end_date(monkeypatch: pytest.MonkeyPatch) -> None:
     class Frame:
         def to_dict(self, orient: str) -> dict[str, dict[str, float]]:

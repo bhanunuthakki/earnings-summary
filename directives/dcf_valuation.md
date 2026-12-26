@@ -94,7 +94,9 @@ push it or use it. A **flag** means that the file is correct and the owner must 
 
 - Data older than its limit, or missing, is a flag.
 - A price or a Treasury yield that differs from the row it cites by more than the limit is a block.
-  A Treasury yield that the owner set for that one company is a flag: it is a choice, not a fault.
+  The cited yield is the one of the day the assumptions were set, so a later move of the market is
+  not a fault: the age of the yield shows it. A rate that the owner set, for that one company or in
+  the shared set the run uses, is a flag: it is a choice, not a fault.
 - A case value that differs from the stored run is a block. The gate says if an earlier version of
   the engine made the run. `kernel dcf audit` and `kernel dcf reprice-all` name each such run as
   `engine_drift`; `kernel dcf refresh` values it again.
@@ -102,8 +104,10 @@ push it or use it. A **flag** means that the file is correct and the owner must 
   business drivers. For another model type they are a flag: its case steps can offset.
 - A value further from the latest price than the review limit is `unreviewed`. Without a price it
   is `cannot_judge`. So is one whose latest price is in another currency, or is older than the
-  limit: no gap to that price is shown. Each reader of the value states this. Return and risk
-  totals leave out an `unreviewed` value.
+  limit: no gap to that price is shown. Time alone does not release a value: with such a price it
+  stays `unreviewed` if it is past the review limit from the last price in its own currency, or from
+  the price it was made with, and no sign-off holds. Each reader of the value states this. Return
+  and risk totals leave out an `unreviewed` value.
 - An owner sign-off is valid for one run. It ends when the distance from the price grows by more
   than the sign-off room.
 - An owner override survives each refresh, rebuild and edit until the owner removes it. If new

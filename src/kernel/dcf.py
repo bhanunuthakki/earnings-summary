@@ -1255,10 +1255,45 @@ def _signoff(store: KernelStore, row: sqlite3.Row, on: str) -> dict[str, Any] | 
     return None
 
 
+def _needs_review(gap: float, signed: Mapping[str, Any] | None) -> bool:
+    """Whether a value this far from a price is over the limit with no sign-off that still holds."""
+    if round(abs(gap), 9) <= REVIEW_GAP:
+        return False
+    if signed is None or gap * signed["gap"] < 0:
+        return True
+    return round(abs(gap) - abs(signed["gap"]), 9) > SIGNOFF_ROOM
+
+
+def _unpriced(store: KernelStore, row: sqlite3.Row, on: str, currency: str, why: str) -> Review:
+    """The review of a run whose latest price cannot judge it. An old price cannot clear a value,
+    but it can hold one back, so that time alone never releases a value nobody reviewed: the run
+    stays ``unreviewed`` when the last price in its currency, or its own price where it has no
+    sign-off, calls for a review."""
+    signed, ticker = _signoff(store, row, on), str(row["ticker"])
+    tests: list[tuple[float, str]] = []
+    for name in dict.fromkeys((issuers.kernel_ticker(ticker), ticker)):
+        for quote in reversed(store.series(f"price:{name}", end=on)):
+            if quote["value"] and str(quote["currency"] or currency) == currency:
+                words = f"the price {float(quote['value']):,.2f} [s:{quote['id']}]"
+                tests.append((float(quote["value"]), words))
+                break
+    own = cast(dict[str, Any], detail_of(row).get("inputs") or {}).get("price")
+    if signed is None and isinstance(own, int | float) and own > 0:
+        tests.append((float(own), f"the price {own:,.2f} it was made with"))
+    for price, words in tests:
+        gap = float(row["value"]) / price - 1
+        if _needs_review(gap, signed):
+            side = f"{abs(gap):.1%} {'above' if gap >= 0 else 'below'} {words}"
+            why = f"{why}, and the value is {side}, over {REVIEW_GAP:.0%}, with no valid sign-off"
+            return Review("unreviewed", why)
+    return Review("cannot_judge", why)
+
+
 def review_state(store: KernelStore, row: sqlite3.Row, on: str) -> Review:
     """The run against the latest stored price, so a price move alone can set or end a flag.
     A sign-off holds for its run only, and until the gap widens by over ``SIGNOFF_ROOM``. A price
-    in another currency, or over ``PRICE_DAYS`` old, gives no gap: the run is ``cannot_judge``."""
+    in another currency, or over ``PRICE_DAYS`` old, gives no gap: the run is ``cannot_judge``,
+    unless a price it had calls for a review (``_unpriced``)."""
     ticker = str(row["ticker"])
     for name in dict.fromkeys((issuers.kernel_ticker(ticker), ticker)):
         quote = store.series(f"price:{name}", end=on, latest_only=True)
@@ -1273,12 +1308,12 @@ def review_state(store: KernelStore, row: sqlite3.Row, on: str) -> Review:
         mine = _quote_currency(store, detail.get("source") or {}, detail.get("price_cite"))
     if (theirs := str(quote[0]["currency"] or mine)) != mine:
         why = f"the value is in {mine} and the latest price {cite} is in {theirs}"
-        return Review("cannot_judge", f"{why}, so the two cannot be compared")
+        return _unpriced(store, row, on, mine, f"{why}, so the two cannot be compared")
     day = str(quote[0]["observed_on"])[:10]
     age = (dt.date.fromisoformat(on[:10]) - dt.date.fromisoformat(day)).days
     if age > PRICE_DAYS:
         why = f"the latest price {cite} is of {day}, {age} days old"
-        return Review("cannot_judge", f"{why}; the limit is {PRICE_DAYS} days")
+        return _unpriced(store, row, on, mine, f"{why}; the limit is {PRICE_DAYS} days")
     gap = float(row["value"]) / price - 1
     side = f"{abs(gap):.1%} {'above' if gap >= 0 else 'below'} the price {price:,.2f} {cite}"
     signed = _signoff(store, row, on)
@@ -1286,7 +1321,7 @@ def review_state(store: KernelStore, row: sqlite3.Row, on: str) -> Review:
         state, why = "ok", f"the value is {side}"
     elif signed is None:
         state, why = "unreviewed", f"the value is {side}, over {REVIEW_GAP:.0%}, with no sign-off"
-    elif gap * signed["gap"] < 0 or round(abs(gap) - abs(signed["gap"]), 9) > SIGNOFF_ROOM:
+    elif _needs_review(gap, signed):
         state = "unreviewed"
         why = (
             f"the value is {side}; the sign-off of {signed['on']} was at {signed['gap']:+.1%} "
