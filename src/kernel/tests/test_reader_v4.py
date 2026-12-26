@@ -1506,6 +1506,25 @@ def test_part_of_a_word_is_found_in_a_carried_document(store: KernelStore, tmp_p
     assert "In<mark>terchang</mark>e fees" in page and "Earnings call · Jun 30, 2026" in page
 
 
+def test_a_passage_of_an_annual_exhibit_names_its_document(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [{"id": 81, "issuer_id": 2, "kind": "sec_annual_exhibit", "period_end": "2025-12-31"}],
+    )
+    store.insert_rows(
+        "passages",
+        [{"id": 81, "document_id": 81, "kind": "section", "locator_json": "{}",
+          "text": "The streaming agreement covers all gold."}],
+    )  # fmt: skip
+    store.index_passages(81)
+    store.commit()
+    page = reader_v4.explorer(store, tmp_path / "holdings", "streaming agreement")
+    assert "Annual report exhibit · Dec 31, 2025" in page and "Sec annual exhibit" not in page
+
+
 def _part_words(store: KernelStore, text: str) -> None:
     """``text`` twice in the newest call of each of five companies: more than a page of hits."""
     store.begin()
@@ -2177,10 +2196,11 @@ def test_trust_separates_automations_from_the_step_log(base: str) -> None:
         ("Holdings sync", "Completed", 1),
         ("Main loop pass", "Completed", 1),
         ("Main loop pass", "Partial pass", 1),
-        ("Main loop pass", "Quota pause", 1),
+        ("Main loop pass", "Queued (quota)", 1),
         ("Readout fact check", "Sent back for rewrite", 1),
-        ("Slide deck notes", "Quota pause", 1),
+        ("Slide deck notes", "Queued (quota)", 1),
     }  # a run 30 days old is outside the window
+    assert not any("k-pill" in status for _, status, _ in rows if "Queued" in status)
     assert "k-pill-bad" not in log and "failed" not in log.split("<details", 1)[0]
 
 
@@ -2243,31 +2263,39 @@ def test_every_command_the_chat_tools_name_exists() -> None:
 @pytest.mark.parametrize(
     ("status", "detail", "plain"),
     [
-        ("quota", {}, "Quota pause"),
-        ("failed", {"reason": "quota_no_api_key"}, "Quota pause"),
+        ("quota", {}, "Queued (quota)"),
+        ("failed", {"reason": "quota_no_api_key"}, "Queued (quota)"),
+        ("queued", {"reason": "quota"}, "Queued (quota)"),
+        ("queued", {"reason": "auth"}, "Queued (Antigravity unavailable)"),
         ("gate_refused", {}, "Sent back for rewrite"),
         ("refused", {}, "Sent back for rewrite"),
         ("partial", {}, "Partial pass"),
         ("ok", {"note": "LLMError: quota"}, "Completed"),
+        ("ok", {"fallback_from": None}, "Completed"),
+        ("ok", {"fallback_from": "claude-opus-5-6"}, "Completed (fallback model)"),
+        ("graded", {"judge_fallback_from": "claude-opus-5-6"}, "Completed (fallback model)"),
         ("failed", {"reason": "timeout"}, "Did not finish"),
         ("parse_failed", {}, "Did not finish"),
     ],
 )
-def test_run_statuses_are_plain(status: str, detail: dict[str, str], plain: str) -> None:
+def test_run_statuses_are_plain(status: str, detail: dict[str, str | None], plain: str) -> None:
     row = {"status": status, "detail_json": json.dumps(detail)}
     assert reader_v4.plain_status(row) == plain
 
 
 def test_a_failed_ai_call_is_not_called_a_stopped_step(store: KernelStore, tmp_path: Path) -> None:
-    """The rows ``llm.record`` writes. Their cause is in ``runs.reason_code``, which
-    ``KernelStore.runs`` leaves out, so the page says it does not show the cause."""
+    """The rows ``llm.record`` writes: their cause is in ``runs.reason_code``."""
     for reason in ("quota", "quota_no_api_key", "timeout"):
         llm.record(store, llm.LLMError(reason), ticker="ACME", purpose="readout", prompt="x")
     llm.record(store, llm.Completion("x", "m"), ticker="ACME", purpose="readout", prompt="x")
     log = _content(reader.trust_page(store, tmp_path)).split("<h2>Recent Step", 1)[1]
     rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
-    assert {(_words(status), int(n)) for status, n in rows} == {("Completed", 1), ("No answer", 4)}
-    assert "The cause is stored but not shown here" in log
+    assert {(_words(status), int(n)) for status, n in rows} == {
+        ("Completed", 1),
+        ("No answer", 2),  # the timeout, and the seeded row with no cause
+        ("Queued (quota)", 2),
+    }
+    assert {_words(s) for s, _ in rows if "k-pill" in s} == {"No answer"}
 
 
 def test_the_step_log_reads_only_its_seven_days(

@@ -11,8 +11,26 @@
       "end": "23:35"
     }
   },
+  "environment": {
+    "PYTHONPATH": "{clone}/src",
+    "KERNEL_THESIS_ROOT": "{root}",
+    "EDGAR_USER_AGENT": "{sec_contact}"
+  },
+  "placeholders": {
+    "clone": "the kernel checkout, which is also the working directory",
+    "db": "the live database: <kernel home>/counterread.db",
+    "root": "the thesis files: <kernel home>/holdings",
+    "backups": "the local backups: <kernel home>/backups/daily",
+    "scratch": "a folder for the restore test: <kernel home>/drill-scratch",
+    "cases": "the frozen eval cases: <kernel home>/eval_cases",
+    "month": "the current month, YYYY-MM",
+    "sec_contact": "EDGAR_USER_AGENT from the secrets .env"
+  },
   "tasks": {
     "counterread_loop": {
+      "runner": "windows_task_scheduler",
+      "cron": "CRON_TZ=America/Los_Angeles 20 1-21/4 * * *",
+      "entrypoint": "python -m kernel loop --db {db} --since 2026-09-30 --root {root}",
       "start_time": "01:20:00",
       "interval": "PT4H",
       "execution_time_limit": "PT60M",
@@ -21,6 +39,9 @@
       "multiple_instances": "IgnoreNew"
     },
     "counterread_backup": {
+      "runner": "windows_task_scheduler",
+      "cron": "CRON_TZ=America/Los_Angeles 40 2 * * *",
+      "entrypoint": "python -m kernel backup --db {db} --to {backups} --keep 3 --root {root}; python -m kernel offsite --from {backups} --keep 30; python -m kernel drill --from {backups} --scratch {scratch}; python -m kernel doctor --db {db} --since 2026-09-30 --root {root} --backups {backups}",
       "start_time": "02:40:00",
       "interval": null,
       "execution_time_limit": "PT1H",
@@ -29,6 +50,10 @@
       "multiple_instances": "IgnoreNew"
     },
     "counterread_eval": {
+      "runner": "antigravity_automation",
+      "sidecar_id": "counterread-monthly-eval",
+      "cron": "CRON_TZ=America/Los_Angeles 0 20 1 * *",
+      "entrypoint": "python -m kernel eval capture --db {db} --cases {cases}/{month} --per-purpose 4; python -m kernel eval run --db {db} --cases {cases}/{month} --candidate gemini-4-neon; python -m kernel eval status --db {db}; python -m kernel eval style --db {db} --grade",
       "start_time": "20:00:00",
       "interval": null,
       "execution_time_limit": "PT3H30M",

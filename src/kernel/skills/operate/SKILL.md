@@ -145,9 +145,10 @@ headless browser or a script.
 - Run: `python -m kernel eval capture --db <db> --cases <folder outside the repository>`,
   then `python -m kernel eval run --db <db> --cases <same folder> --candidate <model>`.
 - Preconditions: refused 03:55 to 05:05 PT. About 85 to 130 membership calls: run it in the
-  day-1 evening slot or with the owner's yes for another slot. A candidate outside the
-  membership pool (the `--candidate` help names which) is metered (capped by `--spend-cap`: CLI default 15 USD, the monthly task passes 25): ask the
-  owner first and pass the cap they approve.
+  day-1 evening slot or with the owner's yes for another slot. A `gemini-*`
+  candidate uses the Antigravity subscription. `--spend-cap <USD>` moves it to the metered API
+  up to that cap, with no default (the Windows monthly task passes 25): ask the owner first and
+  pass the cap they approve.
 - Writes: frozen cases in the folder, `llm_call` rows and one `model_eval` verdict row per
   purpose.
 - Report: per purpose, the verdict (`SWITCH_DOWN`, `KEEP_INCUMBENT` or `HOLD`), its

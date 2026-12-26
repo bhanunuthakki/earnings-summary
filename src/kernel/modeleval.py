@@ -10,7 +10,10 @@ kernel's LLM purposes: readout, prebrief, research, ask and the lenses.
   no model; a transport failure is an error, not a loss. Pairs that both pass go brand-blind to
   the judge twice, in both orders. Each (purpose, candidate) gets exactly one recommendation,
   ``SWITCH_DOWN``, ``KEEP_INCUMBENT`` or ``HOLD``, stored as a ``runs`` row (job
-  ``model_eval``) with its counts, error rates, agreement, latency and cost.
+  ``model_eval``) with its counts, error rates, agreement, latency and cost. The judge comes
+  from a family that wrote neither side (``judge_model_for``); when there is none, the verdict
+  says so in ``judge_independence``. A run that meets a subscription limit stops there and
+  records what is left as ``queued``: a pause is not a verdict.
 - ``status`` lists the verdicts and whether a candidate is ready: three SWITCH_DOWN verdicts in
   a row (no-evidence HOLDs are neutral) whose pooled parity has a 95% Wilson lower bound of at
   least 0.70 (legacy ``apply_model_switches``). The kernel never switches its own model; the
@@ -22,11 +25,12 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import os
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
 from kernel import artifacts, ask, lenses, llm, loop, prebrief, research, thesis
 from kernel.store import KernelStore
@@ -44,7 +48,15 @@ SWITCH, KEEP, HOLD = "SWITCH_DOWN", "KEEP_INCUMBENT", "HOLD"
 NEUTRAL = {"no_cases", "candidate_errored", "judge_degraded", "insufficient_data"}
 MIN_N, PARITY, AGREEMENT, ERROR_RATE = 4, 0.8, 0.6, 0.5
 STREAK, WILSON_LB = 3, 0.70
-JUDGE_MODEL = "claude-opus-5-6"
+QUEUED = "queued"
+JUDGES = {"gemini": llm.AGY_MODEL, "claude": "claude-opus-5-6"}  # families the kernel can call
+ORDER = ("gemini", "claude", "codex")  # the fleet's order, when no policy file gives one
+DISABLED = ("codex",)
+CROSS, NO_THIRD, PINNED_SAME = (
+    "cross_family",
+    "same_family_no_third_backend",
+    "same_family_pinned",
+)
 TASK_CHARS = 30_000  # the judge sees the head of the task prompt
 Complete = Callable[[str, str, str], llm.Completion]  # (prompt, model, ticker); raises LLMError
 
@@ -73,6 +85,7 @@ class Tally:
     judge_errors: int = 0
     agreed: int = 0
     judged: int = 0
+    judged_by: str | None = None  # the model that answered as the judge
     orders: dict[str, list[int]] = field(
         default_factory=lambda: {"ab": [0, 0, 0], "ba": [0, 0, 0]}
     )  # [candidate wins, incumbent wins, ties]
@@ -80,6 +93,99 @@ class Tally:
     spend: dict[str, list[float]] = field(
         default_factory=lambda: {"incumbent": [0, 0, 0, 0, 0], "candidate": [0, 0, 0, 0, 0]}
     )  # [calls, elapsed ms, cost usd, input tokens, output tokens (thinking included)]
+
+
+# --------------------------------------------------------------------------- the judge
+
+
+class Judge(NamedTuple):
+    model: str
+    family: str
+    independence: str  # CROSS, NO_THIRD or PINNED_SAME
+
+    def detail(self, answered: str | None = None) -> dict[str, str]:
+        """What a stored result says about its judge. ``answered`` is the model that judged: when
+        it is the plan's fallback, ``judge_fallback_from`` is the one asked for."""
+        said = {
+            "judge": answered or self.model,
+            "judge_family": self.family,
+            "judge_independence": self.independence,
+        }
+        return said if said["judge"] == self.model else said | {"judge_fallback_from": self.model}
+
+
+def family(model: str) -> str:
+    """``claude``, ``gemini`` or ``codex`` (OpenAI's); another model's family is its first word."""
+    name = model.rpartition("/")[2].lower()
+    return "codex" if re.match(r"gpt|codex|o\d", name) else name.partition("-")[0]
+
+
+def _routing(path: Path | None) -> tuple[list[str], set[str]]:
+    """The fleet policy's provider order and the backends it disables. An absent or unreadable
+    policy, or one without these lists, gives the built-in ones."""
+    home = os.environ.get("AGENT_INSTRUCTIONS_HOME", "").strip()
+    if path is None and home:
+        path = Path(home).expanduser() / "config" / "llm_routing_policy.json"
+    try:
+        loaded: object = json.loads(path.read_text("utf-8")) if path else {}
+    except (OSError, ValueError):
+        loaded = {}
+    policy = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+    first, disabled = policy.get("preferred_provider_order"), policy.get("disabled_backends")
+    order = [str(f) for f in cast(list[object], first)] if isinstance(first, list) else []
+    off = cast(list[object], disabled) if isinstance(disabled, list) else DISABLED
+    return list(dict.fromkeys([*order, *ORDER])), {str(f) for f in off}
+
+
+def judge_model_for(
+    contestants: Sequence[str], *, pinned: str | None = None, policy_path: Path | None = None
+) -> Judge:
+    """The judge of what ``contestants`` wrote: ``pinned`` when given, else the first enabled
+    family in the fleet's order that wrote none of it. The kernel has no Codex transport, so a
+    contest of Claude against Gemini has no independent judge. The first contestant's family
+    then judges, and the result says so: in a model comparison that is the incumbent's, whose
+    bias can only delay a switch."""
+    wrote = [family(m) for m in contestants]
+    if pinned:
+        model = llm.agy_model(pinned) if llm.is_gemini(pinned) else pinned
+        return Judge(model, family(model), PINNED_SAME if family(model) in wrote else CROSS)
+    order, off = _routing(policy_path)
+    usable = [f for f in order if f in JUDGES and f not in off] or ["claude"]
+    for name in usable:
+        if name not in wrote:
+            return Judge(JUDGES[name], name, CROSS)
+    name = next((f for f in wrote if f in usable), usable[0])
+    return Judge(JUDGES[name], name, NO_THIRD)
+
+
+def queue(
+    store: KernelStore, job: str, error: llm.LLMError, detail: Mapping[str, Any]
+) -> dict[str, Any]:
+    """Record an eval that stopped at a pause (``llm.deferrable``) as a ``queued`` run."""
+    result = {
+        "status": QUEUED,
+        "reason": error.reason,
+        "next": "queued_for_next_pass",
+        "waiting_on": {"model": error.model, "transport": error.transport},
+    } | dict(detail)
+    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    run_id = store.insert_one(
+        "runs",
+        {
+            "job": job,
+            "started_at": stamp,
+            "ended_at": stamp,
+            "status": QUEUED,
+            "reason_code": error.reason,
+            "detail_json": json.dumps(result, sort_keys=True, default=str),
+        },
+    )
+    if own:
+        store.commit()
+    return result | {"run_id": run_id}
 
 
 # --------------------------------------------------------------------------- capture
@@ -214,7 +320,9 @@ def _body(text: str) -> str:
 
 def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Complete) -> Written:
     """One contestant on one case: a draft and, while the gate refuses it, the revisions
-    production gives: up to ``loop.REVISIONS`` for a readout, one for any other purpose."""
+    production gives: up to ``loop.REVISIONS`` for a readout, one for any other purpose. A pause
+    (``llm.deferrable``) is raised. A draft from the plan's fallback model is an error: it says
+    nothing about the contestant."""
     revisions = loop.REVISIONS if case.get("purpose") == "readout" else 1
     out = Written()
     asked = str(case["prompt"])
@@ -222,6 +330,8 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
         try:
             done = complete(asked, model, str(case["ticker"]))
         except llm.LLMError as error:
+            if llm.deferrable(error):
+                raise
             out.error = error.reason
             out.cost_usd += error.cost_usd or 0.0  # a metered empty answer still cost this
             out.input_tokens += error.input_tokens or 0
@@ -232,6 +342,9 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
         out.cost_usd += done.cost_usd or 0.0
         out.input_tokens += done.input_tokens or 0
         out.output_tokens += done.output_tokens or 0
+        if done.fallback_from:
+            out.error = "model_unavailable"
+            return out
         out.body = _body(done.text)
         failures = gate(store, case, out.body)
         out.refused = bool(failures)
@@ -242,18 +355,28 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
 
 
 def _judge(
-    case: Mapping[str, Any], first: str, second: str, model: str, complete: Complete
+    case: Mapping[str, Any], first: str, second: str, model: str, complete: Complete, tally: Tally
 ) -> str | None:
-    """``A``, ``B`` or ``tie`` from one brand-blind judgment; ``None`` when the judge fails."""
+    """``A``, ``B`` or ``tie`` from one brand-blind judgment; ``None`` when the judge fails. A
+    pause (``llm.deferrable``) is raised. A verdict has one judge, the model that answered first
+    (the fallback, when the plan does not include ``model``): another one's answer is a failure."""
     asked = (
         f"<skill>\n{loop.skill('eval-judge')}\n</skill>\n\n<task>\n{str(case['prompt'])[:TASK_CHARS]}"
         f"\n</task>\n\n<response_a>\n{first}\n</response_a>\n\n<response_b>\n{second}\n"
         "</response_b>\n\nReturn only the JSON object."
     )
     try:
-        text = _body(complete(asked, model, str(case["ticker"])).text)
+        done = complete(asked, model, str(case["ticker"]))
+        tally.judged_by = tally.judged_by or done.model
+        if done.model != tally.judged_by:
+            return None
+        text = _body(done.text)
         loaded: object = json.loads(text[text.find("{") : text.rfind("}") + 1])
-    except (llm.LLMError, ValueError):
+    except llm.LLMError as error:
+        if llm.deferrable(error):
+            raise
+        return None
+    except ValueError:
         return None
     winner = cast(dict[str, Any], loaded).get("winner") if isinstance(loaded, dict) else None
     return winner if winner in {"A", "B", "tie"} else None
@@ -304,8 +427,8 @@ def contest(
             tally.agreed += 1
             tally.cases.append(row | {"result": f"gate:{winner}"})
             continue
-        ab = _judge(case, inc.body, cand.body, judge, complete)  # A = incumbent
-        ba = _judge(case, cand.body, inc.body, judge, complete)  # A = candidate
+        ab = _judge(case, inc.body, cand.body, judge, complete, tally)  # A = incumbent
+        ba = _judge(case, cand.body, inc.body, judge, complete, tally)  # A = candidate
         tally.judgments += 2
         tally.judge_errors += (ab is None) + (ba is None)
         if ab is None or ba is None:
@@ -360,27 +483,45 @@ def run(
     candidate: str,
     complete: Complete,
     incumbent: str = llm.MODEL,
-    judge: str = JUDGE_MODEL,
+    judge: str | None = None,
     min_n: int = MIN_N,
     parity: float = PARITY,
     note: Mapping[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     """Evaluate each purpose in the case set and record one verdict row per purpose. ``note``
-    (the candidate's price and spend cap) is kept in each verdict's detail."""
+    (the candidate's price and spend cap) is kept in each verdict's detail. ``judge`` pins the
+    judge; ``judge_model_for`` picks it otherwise. A pause queues its purpose and every later
+    one, which would meet the same limit."""
+    chosen = judge_model_for([incumbent, candidate], pinned=judge)
+    paused: llm.LLMError | None = None
     out: list[dict[str, Any]] = []
     for purpose in sorted({str(c["purpose"]) for c in cases}):
         group = [c for c in cases if c["purpose"] == purpose]
         started = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-        tally = contest(
-            store, group, incumbent=incumbent, candidate=candidate, judge=judge, complete=complete
-        )
+        tally = Tally()
+        if paused is None:
+            try:
+                tally = contest(
+                    store,
+                    group,
+                    incumbent=incumbent,
+                    candidate=candidate,
+                    judge=chosen.model,
+                    complete=complete,
+                )
+            except llm.LLMError as error:  # only a pause is raised this far
+                paused = error
+        if paused is not None:
+            sides = {"purpose": purpose, "incumbent": incumbent, "candidate": candidate}
+            out.append(queue(store, JOB, paused, sides | chosen.detail() | {"policy": POLICY}))
+            continue
         rec, label, reason = decide(tally, min_n=min_n, parity=parity)
         detail = (
             {
                 "purpose": purpose,
                 "incumbent": incumbent,
                 "candidate": candidate,
-                "judge": judge,
+                **chosen.detail(tally.judged_by),
                 "policy": POLICY,
                 "gate": artifacts.GATE_VERSION,
                 "case_set_sha256": _sha(
@@ -432,6 +573,8 @@ def status(store: KernelStore) -> list[dict[str, Any]]:
     """Per (purpose, candidate): the verdict history (newest first) and promotion readiness."""
     groups: dict[tuple[str, str], list[dict[str, Any]]] = {}
     for row in reversed(store.runs(JOB)):
+        if row["status"] == QUEUED:
+            continue  # a pause measured nothing
         detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
         if detail.get("incumbent") != llm.MODEL or detail.get("policy") != POLICY:
             continue  # evidence for another incumbent or policy is not comparable

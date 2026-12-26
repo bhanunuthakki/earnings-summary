@@ -1,10 +1,12 @@
-"""The kernel's LLM transports: the membership ``claude -p`` CLI, and (for the monthly
-model eval's candidate only) Gemini's REST ``generateContent``. No legacy imports.
+"""The kernel's LLM transports: the membership ``claude -p`` CLI, Gemini through the Antigravity
+subscription (``agy -p``), and (for a model eval run given a spend cap only) Gemini's REST
+``generateContent``. No legacy imports.
 
-The subscription is the only automatic path for kernel work. ``CLAUDE_API_KEY`` (metered billing) is read
+A subscription is the only automatic path for kernel work. ``CLAUDE_API_KEY`` (metered billing) is read
 only when the caller passes ``allow_api_key=True`` for one run and the subscription reports
-quota exhaustion. ``ANTHROPIC_API_KEY`` and ``ANTHROPIC_AUTH_TOKEN`` are never inherited, so
-an ambient key cannot switch a call to metered billing.
+quota exhaustion. No provider key is inherited by a child process, so an ambient key cannot
+switch a call to metered billing. When the Claude plan does not include the model asked for,
+the call is made once more on ``FALLBACK_MODEL``, on the same subscription.
 
 ``gemini`` is metered (the owner directed it for the monthly eval candidate, with a per-run
 spend cap). ``GEMINI_API_KEY`` comes from the app env file or the process and is sent only in
@@ -19,12 +21,13 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import tempfile
 import time
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass, field
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -33,6 +36,7 @@ import requests
 from kernel.store import KernelStore
 
 MODEL = "claude-opus-5-6"  # owner decision 2026-12-25
+FALLBACK_MODEL = "claude-sonnet-5-6"  # for a Claude plan without the model asked for
 TRANSPORT = "subscription_cli"
 API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
 API_KEY_VAR = "CLAUDE_API_KEY"  # pragma: allowlist secret
@@ -41,9 +45,18 @@ DROP_ENV: tuple[str, ...] = (
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
+    "OPENAI_API_KEY",
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     API_KEY_VAR,
+)
+AGY_TRANSPORT = "antigravity_cli"
+AGY_MODEL = "gemini-4-neon-high"  # agy 1.6.4 names a model with its effort
+_AGY_EFFORTS = ("-low", "-medium", "-high", "-xhigh")
+_NO_PROMPT = "NO_PROMPT_RECEIVED"
+_AGY_ASK = (  # the prompt itself goes on stdin: Windows cuts a command line at 32,767 characters
+    "Do the task given on standard input. Use no tools. Output only the answer it asks for. If "
+    f"standard input is empty, output exactly {_NO_PROMPT}."
 )
 GEMINI_TRANSPORT = "gemini_api"
 GEMINI_KEY_VAR = "GEMINI_API_KEY"  # pragma: allowlist secret
@@ -51,8 +64,17 @@ GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:ge
 GEMINI_USD_PER_MILLION = (3.0, 15.0)  # input, output (thinking tokens are output)
 GEMINI_MAX_OUTPUT = 65_536  # thinking counts here: about 33k on a large prompt at "high"
 _QUOTA = ("usage limit", "limit will reset", "weekly limit", "5-hour limit", "out of extra usage")
+_QUOTA += ("session limit", "resets ")
+# A plan without the model. The CLI's exact words are not verified, so the pattern is loose.
+_MODEL_UNAVAILABLE = re.compile(
+    r"not (available|included|supported)\b[^.\n]{0,40}\bplan\b|requires (a )?(claude )?(pro|max)\b"
+    r"|upgrade your plan|(does|do|may) not have access to|model (is )?not available"
+)
 _AUTH = ("authentication", "oauth token", "token has expired", "invalid api key", "/login")
 _AUTH += ("not logged in", "credit balance")
+_AGY_SIZE = re.compile(r"(context|token|length|size|input)\w*( window)? limit|too (long|large)")
+_AGY_QUOTA = re.compile(r"quota|limit|resource.?exhausted")
+_AGY_AUTH = re.compile(r"sign in|signed out|not logged in|unauthenticated")
 
 
 class LLMError(Exception):
@@ -68,10 +90,11 @@ class LLMError(Exception):
         input_tokens: int | None = None,
         output_tokens: int | None = None,
         cost_usd: float | None = None,
+        fallback_from: str | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason, self.model, self.elapsed_ms = reason, model, elapsed_ms
-        self.transport = transport
+        self.transport, self.fallback_from = transport, fallback_from
         self.input_tokens, self.output_tokens, self.cost_usd = (
             input_tokens,
             output_tokens,
@@ -88,6 +111,16 @@ class Completion:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cost_usd: float | None = None
+    fallback_from: str | None = None  # the model asked for, when the plan does not include it
+
+
+_PAUSES = {TRANSPORT: {"quota"}, AGY_TRANSPORT: {"quota", "auth", "no_cli"}}
+
+
+def deferrable(error: LLMError) -> bool:
+    """Whether an eval waits for its next pass instead of failing: a subscription limit, or an
+    Antigravity that is signed out or not installed. A metered call never pauses an eval."""
+    return error.reason in _PAUSES.get(error.transport, ())
 
 
 def _env(api_key: str | None = None) -> dict[str, str]:
@@ -169,6 +202,8 @@ def _reason(text: str, default: str) -> str:
     low = text.lower()
     if any(p in low for p in _QUOTA):
         return "quota"
+    if _MODEL_UNAVAILABLE.search(low):  # first: it may also say to run /login
+        return "model_unavailable"
     return "auth" if any(p in low for p in _AUTH) else default
 
 
@@ -187,14 +222,27 @@ def complete(
     """Run one prompt through ``claude -p`` on the subscription. ``documents`` are PDFs the
     model reads as pages (text and image) before the prompt.
 
+    A plan that does not include ``model`` gets one more try on ``FALLBACK_MODEL``, still on the
+    subscription; the result names the model that answered and, in ``fallback_from``, ``model``.
+
     With ``allow_api_key`` (the owner's per-run permission), a ``quota`` failure retries once
     on ``CLAUDE_API_KEY``. A missing key fails as ``quota_no_api_key``.
     """
     try:
         return _run(prompt, model=model, timeout_s=timeout_s, key=None, documents=documents)
     except LLMError as error:
-        if error.reason != "quota" or not allow_api_key:
-            raise
+        failed = error
+    if failed.reason == "model_unavailable" and model != FALLBACK_MODEL:
+        try:
+            done = _run(
+                prompt, model=FALLBACK_MODEL, timeout_s=timeout_s, key=None, documents=documents
+            )
+            return replace(done, fallback_from=model)
+        except LLMError as error:
+            error.fallback_from = model
+            failed = error
+    if failed.reason != "quota" or not allow_api_key:
+        raise failed
     key = api_key()
     if key is None:
         raise LLMError("quota_no_api_key", model=model, transport=API_KEY_TRANSPORT)
@@ -235,6 +283,36 @@ def _envelope(stdout: str, streamed: bool) -> object:
     return None
 
 
+def _spawn(
+    argv: Sequence[str],
+    sent: str,
+    env: Mapping[str, str],
+    timeout_s: int,
+    fail: Callable[[str], LLMError],
+) -> subprocess.CompletedProcess[str]:
+    """Run one CLI call in an empty folder, with ``sent`` on stdin."""
+    with tempfile.TemporaryDirectory(
+        prefix="kernel_llm_", ignore_cleanup_errors=True
+    ) as cwd:  # no project MCP servers
+        try:
+            return subprocess.run(
+                argv,
+                input=sent,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout_s,
+                cwd=cwd,
+                env=env,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            raise fail("timeout") from None
+        except OSError:
+            raise fail("spawn") from None
+
+
 def _run(
     prompt: str,
     *,
@@ -260,26 +338,8 @@ def _run(
         elapsed = int((time.monotonic() - start) * 1000)
         return LLMError(reason, model=model, elapsed_ms=elapsed, transport=transport)
 
-    with tempfile.TemporaryDirectory(
-        prefix="kernel_llm_", ignore_cleanup_errors=True
-    ) as cwd:  # no project MCP servers
-        try:
-            run = subprocess.run(
-                argv,
-                input=_message(prompt, documents) if documents else prompt,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=timeout_s,
-                cwd=cwd,
-                env=_env(key),
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            raise fail("timeout") from None
-        except OSError:
-            raise fail("spawn") from None
+    sent = _message(prompt, documents) if documents else prompt
+    run = _spawn(argv, sent, _env(key), timeout_s, fail)
     elapsed_ms = int((time.monotonic() - start) * 1000)
     try:
         payload = _envelope(run.stdout, bool(documents))
@@ -313,6 +373,62 @@ def is_gemini(model: str) -> bool:
     return model.startswith("gemini-")
 
 
+def agy_model(model: str) -> str:
+    """Antigravity's name for a Gemini model: ``gemini-4-neon`` is ``gemini-4-neon-high``, the
+    effort the REST call uses too. A name that ends in an effort is Antigravity's already."""
+    return model if model.endswith(_AGY_EFFORTS) else f"{model}-high"
+
+
+def _agy_reason(text: str, default: str) -> str:
+    low = text.lower()
+    if _AGY_AUTH.search(low):
+        return "auth"
+    if _AGY_SIZE.search(low):  # waiting would not help
+        return "prompt_too_long"
+    return "quota" if _AGY_QUOTA.search(low) else default
+
+
+def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) -> Completion:
+    """Run one prompt through ``agy -p`` on the Antigravity subscription. The child gets no
+    provider key, so the call cannot be metered. A CLI that ignores stdin fails as
+    ``prompt_not_read``: its answer would be about nothing."""
+    binary = shutil.which("agy")
+    if binary is None:
+        raise LLMError("no_cli", model=model, transport=AGY_TRANSPORT)
+    argv = [binary, "-p", _AGY_ASK, "--model", model, "--output-format", "json"]
+    argv += ["--disable-slash-commands", "--no-server"]
+    start = time.monotonic()
+
+    def fail(reason: str) -> LLMError:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return LLMError(reason, model=model, elapsed_ms=elapsed, transport=AGY_TRANSPORT)
+
+    run = _spawn(argv, prompt, _env(), timeout_s, fail)
+    try:
+        payload: object = json.loads(run.stdout)
+    except ValueError:
+        payload = None
+    body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
+    if run.returncode != 0 or body.get("status") != "SUCCESS":
+        default = f"exit_{run.returncode}" if run.returncode else "bad_output"
+        raise fail(_agy_reason(run.stdout + run.stderr, default))
+    text = body.get("response")
+    if not isinstance(text, str) or not text.strip():
+        raise fail("bad_output")
+    if text.strip() == _NO_PROMPT:
+        raise fail("prompt_not_read")
+    usage = body.get("usage")
+    tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
+    return Completion(
+        text.strip(),
+        model,
+        transport=AGY_TRANSPORT,
+        elapsed_ms=int((time.monotonic() - start) * 1000),
+        input_tokens=_num(tokens.get("input_tokens")),
+        output_tokens=_num(tokens.get("output_tokens")),
+    )
+
+
 def gemini_cost(input_tokens: int, output_tokens: int) -> float:
     per_in, per_out = GEMINI_USD_PER_MILLION
     return round((input_tokens * per_in + output_tokens * per_out) / 1_000_000, 6)
@@ -336,11 +452,10 @@ _GEMINI_400_STATUSES = {
 
 
 def _gemini_http_reason(status: int, response: Any) -> str:
-    """Classify a non-200 Gemini REST reply into a fixed reason code; never echo response text."""
+    """Classify a non-200 Gemini REST reply into a fixed reason code; never echo response text. A
+    429 is ``http_429``, often a limit per minute: ``quota`` is a subscription's limit only."""
     if status in (401, 403):
         return "auth"
-    if status == 429:
-        return "quota"
     if status != 400:
         return f"http_{status}"
     try:
@@ -442,6 +557,7 @@ def record(
         "ticker": ticker,
         "purpose": purpose,
         "model": outcome.model,
+        "fallback_from": outcome.fallback_from,
         "transport": outcome.transport,
         "elapsed_ms": outcome.elapsed_ms,
         "input_tokens": outcome.input_tokens,
