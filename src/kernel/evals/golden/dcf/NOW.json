@@ -1,0 +1,127 @@
+{
+  "ticker": "NOW",
+  "engine": "driver:acv",
+  "note": "Reported figures are public. Every other figure is made up for the test: it is no view on the company.",
+  "source": "Form 10-K, fiscal year 2025",
+  "dates": {
+    "valuation_date": "2026-01-30",
+    "balance_date": "2025-12-31",
+    "fiscal_year_end": "2026-12-31"
+  },
+  "reported": {
+    "open:revenue_m": 13278,
+    "open:deferred_revenue_m": 8314,
+    "open:receivables_m": 2627,
+    "cash_m": 6284,
+    "total_debt_m": 1491,
+    "diluted_shares_m": 1046.691
+  },
+  "inputs": {
+    "price": 100.0,
+    "company_class": "growth",
+    "overlay": 1,
+    "open:core_acv_m": 14000,
+    "open:overlay_acv_m": 400,
+    "open:ppe_m": 2000,
+    "risk_free_rate": 0.04,
+    "beta": 1.0,
+    "equity_risk_premium": 0.05,
+    "cost_of_debt": 0.04,
+    "long_run_tax_rate": 0.22,
+    "tax_rate": 0.25,
+    "deferred_tax_share": 0.1,
+    "acquired_acv_pct:1": 0.01,
+    "services_pct": 0.03,
+    "services_gross_margin": 0.1,
+    "depreciation_rate": 0.3,
+    "amortization_m:1": 200,
+    "amortization_m:2": 100,
+    "receivables_pct": 0.2,
+    "commission_pct": 0.05,
+    "one_off_pct:1": 0.01,
+    "cash_yield": 0.03,
+    "fixed_interest_m": 40,
+    "buyback_share": 0.5
+  },
+  "cases": {
+    "bear": {"weight": 0.3, "exit_multiple": 8.0, "exit_fcf_multiple": 12.0, "buyback_price_growth": 0.04},
+    "base": {"weight": 0.4, "exit_multiple": 12.0, "exit_fcf_multiple": 18.0, "buyback_price_growth": 0.08},
+    "bull": {"weight": 0.3, "exit_multiple": 15.0, "exit_fcf_multiple": 22.0, "buyback_price_growth": 0.12}
+  },
+  "levers": {
+    "lost_customers": [
+      [0.03, 0.03, 0.04, 0.04],
+      [0.02, 0.02, 0.02, 0.02],
+      [0.02, 0.02, 0.01, 0.01]
+    ],
+    "contraction": [
+      [0.02, 0.04, 0.05, 0.05],
+      [0.01, 0.02, 0.02, 0.02],
+      [0.01, 0.01, 0.01, 0.01]
+    ],
+    "expansion": [
+      [0.18, 0.15, 0.12, 0.1],
+      [0.2, 0.18, 0.14, 0.1],
+      [0.2, 0.2, 0.16, 0.12]
+    ],
+    "overlay_penetration": [
+      [0.05, 0.1, 0.2, 0.3],
+      [0.05, 0.15, 0.35, 0.5],
+      [0.05, 0.2, 0.5, 0.7]
+    ],
+    "overlay_uplift": [
+      [0.2, 0.2, 0.15, 0.1],
+      [0.25, 0.25, 0.25, 0.25],
+      [0.25, 0.3, 0.3, 0.3]
+    ],
+    "overlay_usage": [
+      [1, 1, 1, 1],
+      [1, 1.1, 1.3, 1.5],
+      [1, 1.2, 1.5, 2]
+    ],
+    "core_gross_margin": [
+      [0.8, 0.79, 0.77, 0.75],
+      [0.8, 0.8, 0.8, 0.8],
+      [0.8, 0.81, 0.82, 0.83]
+    ],
+    "overlay_gross_margin": [
+      [0.5, 0.5, 0.5, 0.5],
+      [0.5, 0.55, 0.6, 0.65],
+      [0.5, 0.6, 0.65, 0.7]
+    ],
+    "deferred_revenue": [
+      [0.52, 0.51, 0.5, 0.48],
+      [0.55, 0.55, 0.55, 0.55],
+      [0.55, 0.55, 0.56, 0.57]
+    ],
+    "sales_marketing": [
+      [0.3, 0.3, 0.29, 0.28],
+      [0.3, 0.29, 0.27, 0.25],
+      [0.3, 0.28, 0.25, 0.22]
+    ],
+    "research_development": [
+      [0.16, 0.16, 0.16, 0.15],
+      [0.16, 0.15, 0.14, 0.13],
+      [0.16, 0.15, 0.13, 0.12]
+    ],
+    "general_admin": [
+      [0.06, 0.06, 0.06, 0.06],
+      [0.06, 0.06, 0.05, 0.05],
+      [0.06, 0.05, 0.05, 0.04]
+    ],
+    "sbc": [
+      [0.15, 0.14, 0.13, 0.12],
+      [0.15, 0.13, 0.11, 0.09],
+      [0.15, 0.12, 0.09, 0.07]
+    ],
+    "capex": [
+      [0.07, 0.07, 0.07, 0.07],
+      [0.06, 0.06, 0.06, 0.06],
+      [0.06, 0.05, 0.05, 0.05]
+    ]
+  },
+  "expected": {
+    "value_per_share": {"bear": 26.19350075, "base": 94.27739865, "bull": 209.73368722},
+    "implied_g": {"bear": 0.028728947469, "base": 0.037550722071, "bull": 0.045557711987}
+  }
+}

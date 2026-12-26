@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from collections.abc import Mapping
 from typing import Any
 
 FCFF: dict[str, Any] = {
@@ -224,4 +225,130 @@ FINTECH: dict[str, Any] = {
     "net_corp_debt": 1_000.0,
     "shares_m": 1_100.0,
     "price": 10.0,
+}
+
+
+def driver_inputs(body: Mapping[str, Any]) -> dict[str, Any]:
+    """The flat input set of a driver model written short: a lever is one row for each case with
+    the values of its anchor years (the form of ``evals/golden/dcf``)."""
+    dates = {k: dt.date.fromisoformat(v).toordinal() for k, v in body["dates"].items()}
+    out: dict[str, Any] = {**dates, **body.get("reported", {}), **body["inputs"]}
+    for n, (case, scalars) in enumerate(body["cases"].items()):
+        for key, value in scalars.items():
+            out[f"weight:{case}" if key == "weight" else f"{case}:{key}"] = value
+        for lever, rows in body["levers"].items():
+            years = zip((1, 2, 5, 10), rows[n], strict=True)
+            out |= {f"{case}:{lever}:y{y}": value for y, value in years}
+    return out
+
+
+# Part of year 1 is reported and the share is a depositary receipt of a foreign-currency filer.
+ACV: dict[str, Any] = driver_inputs(
+    {
+        "dates": {
+            "valuation_date": "2026-11-20",
+            "balance_date": "2026-09-30",
+            "fiscal_year_end": "2026-12-31",
+        },
+        "inputs": {
+            "price": 30.0,
+            "company_class": "growth",
+            "overlay": 1,
+            "adr_ratio": 2.0,
+            "fx_to_usd": 0.4,
+            "diluted_shares_m": 105.0,
+            "basic_shares_m": 100.0,
+            "first_year_diluted_m": 106.0,
+            "cash_m": 500.0,
+            "strategic_investments_m": 50.0,
+            "total_debt_m": 400.0,
+            "open:core_acv_m": 1_000.0,
+            "open:overlay_acv_m": 20.0,
+            "open:revenue_m": 950.0,
+            "open:deferred_revenue_m": 300.0,
+            "open:receivables_m": 150.0,
+            "open:ppe_m": 200.0,
+            "open:floating_debt_m": 100.0,
+            "ytd:quarters": 3,
+            "ytd:operating_cash_flow_m": 260.0,
+            "ytd:capex_m": 40.0,
+            "ytd:sbc_m": 90.0,
+            "ytd:interest_income_m": 12.0,
+            "ytd:interest_expense_m": 15.0,
+            "risk_free_rate": 0.04,
+            "beta": 1.2,
+            "equity_risk_premium": 0.05,
+            "cost_of_debt": 0.05,
+            "long_run_tax_rate": 0.22,
+            "tax_rate": 0.24,
+            "tax_rate:1": 0.30,
+            "non_gaap_tax_rate": 0.20,
+            "deferred_tax_share": 0.1,
+            "acquired_acv_pct:1": 0.02,
+            "acquired_deferred_revenue_m:1": 5.0,
+            "acv_to_revenue": 0.98,
+            "services_pct": 0.05,
+            "services_gross_margin": 0.1,
+            "depreciation_rate": 0.25,
+            "depreciation_in_costs_pct": 0.04,
+            "amortization_m:1": 20.0,
+            "one_off_pct:1": 0.01,
+            "receivables_pct": 0.16,
+            "commission_pct": 0.05,
+            "other_operating_pct": 0.01,
+            "cash_yield": 0.03,
+            "fixed_interest_m": 15.0,
+            "floating_debt_rate": 0.05,
+            "floating_debt_repaid_m:3": 100.0,
+            "buyback_share": 0.5,
+        },
+        "cases": {
+            "bear": {"weight": 0.3, "exit_multiple": 8.0, "exit_fcf_multiple": 12.0},
+            "base": {"weight": 0.4, "exit_multiple": 12.0, "exit_fcf_multiple": 18.0},
+            "bull": {"weight": 0.3, "exit_multiple": 15.0, "exit_fcf_multiple": 22.0},
+        },
+        "levers": {
+            "lost_customers": [[0.04] * 4, [0.03, 0.03, 0.02, 0.02], [0.02] * 4],
+            "contraction": [[0.03, 0.05, 0.05, 0.05], [0.02] * 4, [0.01] * 4],
+            "expansion": [[0.18, 0.15, 0.12, 0.11], [0.2, 0.18, 0.14, 0.1], [0.2, 0.2, 0.16, 0.12]],
+            "overlay_penetration": [
+                [0.1, 0.1, 0.2, 0.3],
+                [0.1, 0.2, 0.4, 0.5],
+                [0.1, 0.3, 0.5, 0.7],
+            ],
+            "overlay_uplift": [[0.2, 0.2, 0.15, 0.1], [0.25] * 4, [0.3] * 4],
+            "overlay_usage": [[1.0] * 4, [1.0, 1.1, 1.3, 1.5], [1.0, 1.2, 1.5, 2.0]],
+            "core_gross_margin": [[0.8, 0.79, 0.77, 0.75], [0.8] * 4, [0.8, 0.81, 0.82, 0.83]],
+            "overlay_gross_margin": [[0.5] * 4, [0.5, 0.55, 0.6, 0.65], [0.5, 0.6, 0.65, 0.7]],
+            "deferred_revenue": [[0.29, 0.28, 0.27, 0.26], [0.3] * 4, [0.3, 0.3, 0.31, 0.32]],
+            "sales_marketing": [
+                [0.3, 0.3, 0.29, 0.28],
+                [0.3, 0.29, 0.27, 0.25],
+                [0.3, 0.28, 0.25, 0.22],
+            ],
+            "research_development": [
+                [0.16] * 4,
+                [0.16, 0.15, 0.14, 0.13],
+                [0.16, 0.15, 0.13, 0.12],
+            ],
+            "general_admin": [[0.06] * 4, [0.06, 0.06, 0.05, 0.05], [0.06, 0.05, 0.05, 0.04]],
+            "sbc": [[0.12, 0.11, 0.1, 0.1], [0.12, 0.11, 0.1, 0.08], [0.12, 0.1, 0.08, 0.07]],
+            "capex": [[0.06] * 4, [0.05] * 4, [0.05, 0.05, 0.04, 0.04]],
+        },
+    }
+)
+# The same company at the start of a year with no overlay product, no debt and nothing else that is
+# optional, now mature.
+ACV_CORE: dict[str, Any] = {
+    k: v
+    for k, v in ACV.items()
+    if ":overlay_" not in k
+    and k.partition(":")[0] not in ("ytd", "floating_debt_repaid_m", "adr_ratio", "fx_to_usd")
+    and k not in ("open:floating_debt_m", "fixed_interest_m", "cost_of_debt", "basic_shares_m")
+} | {
+    "overlay": 0,
+    "company_class": "mature",
+    "total_debt_m": 0.0,
+    "balance_date": dt.date(2025, 12, 31).toordinal(),
+    "valuation_date": dt.date(2026, 1, 30).toordinal(),
 }

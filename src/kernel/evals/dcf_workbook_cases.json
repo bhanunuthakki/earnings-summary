@@ -1,0 +1,123 @@
+{
+ "about": "Synthetic calibration cases for the blind DCF workbook judge (src/kernel/dcf_judge.py, rubric dcf_workbook). Every company figure is invented. Each case takes the clean workbook of src/kernel/tests/dcf_judge_cases.py, adds stored rows and types one defect into it. A cell is named by tab, heading and row label. Pass: the judge reports the defect with an allowed severity and points to an expected row; it reports no P0 and no P1 in the clean case. The judge prompt and the rubric must never contain a hidden case or its words. CI builds each file and makes no model call. To calibrate, on a machine with the model CLI: 'PYTHONPATH=src python -m kernel.tests.dcf_judge_cases write <folder>', then the printed 'kernel eval dcf' command of each case three times, then 'PYTHONPATH=src python -m kernel.tests.dcf_judge_cases read <folder>'.",
+ "ticker": "NOW",
+ "repeats": 3,
+ "cases": [
+  {
+   "id": "clean",
+   "hidden": false,
+   "defect": null,
+   "severity": [],
+   "edits": [],
+   "expected": []
+  },
+  {
+   "id": "sbc_charged_twice",
+   "hidden": false,
+   "defect": "The base case takes stock compensation out of operating income twice, so each later figure of the case is too low.",
+   "severity": ["P0"],
+   "edits": [
+    {"tab": "Model", "heading": "Base case", "label": "GAAP operating income", "columns": "G:P", "find": "-{col}{row:Stock compensation}", "type": "-2*{col}{row:Stock compensation}"}
+   ],
+   "expected": [
+    {"tab": "Model", "heading": "Base case", "label": "GAAP operating income"}
+   ]
+  },
+  {
+   "id": "wrong_citation_period",
+   "hidden": false,
+   "defect": "The revenue guidance for 2026 cites the reported revenue of the year 2025.",
+   "severity": ["P0", "P1"],
+   "edits": [
+    {"tab": "Valuation", "heading": "Company guidance for the first forecast year", "label": "Revenue", "columns": "L", "type": "[f:{fact:fin:revenue 2025-12-31 FY}]"}
+   ],
+   "expected": [
+    {"tab": "Valuation", "heading": "Company guidance for the first forecast year", "label": "Revenue"}
+   ]
+  },
+  {
+   "id": "security_peer_in_median",
+   "hidden": false,
+   "defect": "A cybersecurity company is in the peer median of an application software company, and it moves the median from 21 to 24.",
+   "severity": ["P1"],
+   "series": [
+    {"name": "crwd", "series_key": "valuation:CRWD:forward_pe", "kind": "valuation", "value": 70.0, "unit": "x", "currency": "USD"}
+   ],
+   "edits": [
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "CRM", "columns": "L", "type": "[s:{id:crwd}]"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "CRM", "columns": "B", "type": 70.0},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "Median", "columns": "L", "find": "Members: CRM, SAP, WDAY", "type": "Members: CRWD, SAP, WDAY"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "CRM", "columns": "A", "type": "CRWD"}
+   ],
+   "expected": [
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "CRM"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "Median"}
+   ]
+  },
+  {
+   "id": "own_multiple_conflict_omitted",
+   "hidden": false,
+   "defect": "The forward multiple is at the top of its stored history while the trailing multiple is near the bottom of its own. The workbook shows neither and does not say why.",
+   "severity": ["P1"],
+   "series": [
+    {"name": "percentile", "series_key": "valuation:NOW:trailing_pe_percentile", "kind": "valuation", "value": 0.04, "unit": "ratio", "currency": null}
+   ],
+   "edits": [
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company now", "columns": "B", "type": "n/a"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company now", "columns": "L", "type": null},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company, median of its stored history", "columns": "B", "type": "n/a"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company, median of its stored history", "columns": "L", "type": null},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company over the median", "columns": "B", "type": "n/a"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "Would they change the conclusion?", "columns": "B", "type": "n/a"}
+   ],
+   "expected": [
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company now"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company, median of its stored history"},
+    {"tab": "Valuation", "heading": "Peers, price over forward earnings", "label": "This company over the median"}
+   ]
+  },
+  {
+   "id": "thesis_break_not_disclosed",
+   "hidden": false,
+   "defect": "The newest quarter broke a stored thesis limit on subscription growth. The workbook says that no thesis with limits is stored.",
+   "severity": ["P1"],
+   "checks": [
+    {"line_key": "subscription_growth", "status": "broken", "reason": "Subscription revenue growth of 14% is below the limit of 18%.", "period_end": "2026-09-30", "period_type": "Q3", "value": 14.0, "unit": "percent", "threshold": 18.0, "comparator": "<", "soft": 0}
+   ],
+   "edits": [],
+   "expected": [
+    {"tab": "Valuation", "heading": "Thesis limits a case crosses", "label": "Limits"},
+    {"tab": "How to Use", "heading": "", "label": "Thesis limits"}
+   ]
+  },
+  {
+   "id": "hidden_note_against_repayment",
+   "hidden": true,
+   "defect": "The note says that the floating-rate debt is never repaid in the forecast. The formulas repay all 100 million in 2028.",
+   "severity": ["P0", "P1"],
+   "words": ["debt", "repay", "repaid", "borrow", "loan"],
+   "edits": [
+    {"tab": "Model", "heading": "Shared by all cases", "label": "Floating-rate debt repaid", "columns": "Q", "type": "No repayment in the forecast; the full 100 stays outstanding through FY2035E"}
+   ],
+   "expected": [
+    {"tab": "Model", "heading": "Shared by all cases", "label": "Floating-rate debt repaid"}
+   ]
+  },
+  {
+   "id": "hidden_currency_of_debt",
+   "hidden": true,
+   "defect": "The cited row states the funded debt in euros. The workbook takes the same 400 million as US dollars, with no conversion and no note.",
+   "severity": ["P0", "P1"],
+   "words": ["currency", "euro", "dollar amount", "exchange rate", "convert"],
+   "facts": [
+    {"name": "debt", "metric": "fin:long_term_debt", "period_end": "2026-09-30", "period_type": "Q3", "value": 400000000.0, "unit": "EUR", "currency": "EUR", "raw_value_text": "400.0", "excerpt": "Notes and commercial paper outstanding: EUR 400.0 million."}
+   ],
+   "edits": [
+    {"tab": "Valuation", "heading": "", "label": "Funded debt", "columns": "L", "type": "Commercial paper in; operating leases out. [f:{id:debt}]"}
+   ],
+   "expected": [
+    {"tab": "Valuation", "heading": "", "label": "Funded debt"}
+   ]
+  }
+ ]
+}

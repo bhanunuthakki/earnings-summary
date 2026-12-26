@@ -28,7 +28,9 @@ from kernel import (
     calc,
     commitments,
     dcf,
+    dcf_judge,
     dcf_sheets,
+    dcf_tier,
     decisions,
     extract,
     facts,
@@ -217,20 +219,19 @@ def tracked(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[Compan
     """Every name on the owner's three lists, once: holdings, then evaluation, then watchlist.
     The name is the one in the owner's thesis file, else the stored one (SEC, Portfolio Tracker
     or a market quote); a company with neither shows its ticker."""
-    noted: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for group in GROUPS[1:]:
-        for row in store.owner_list(group.lower()):
-            noted[str(row["ticker"])].append((group, str(row["note"] or "").strip()))
-    held, stored_names = store.portfolio_tickers(), store.issuer_names()
+    noted: dict[str, list[str]] = defaultdict(list)
+    for name in roster.LISTS:
+        for row in store.owner_list(name):
+            noted[str(row["ticker"])].append(str(row["note"] or "").strip())
+    stored_names = store.issuer_names()
     out: list[Company] = []
-    for ticker in [*held, *(t for t in noted if t not in held)]:
+    for ticker, group in roster.groups(store).items():
         issuer_id = store.issuer_id(ticker)
         assert issuer_id is not None
         owner = owner_thesis(ticker, root)
         name = str(owner.document.get("name") or "").strip() if owner else ""
         name = name or stored_names.get(issuer_id, "")
-        notes = dict.fromkeys(note for _, note in noted[ticker] if note)
-        group = "Portfolio" if ticker in held else noted[ticker][0][0]
+        notes = dict.fromkeys(note for note in noted[ticker] if note)
         out.append(Company(issuer_id, ticker, name, group, " · ".join(notes)))
     return sorted(out, key=lambda c: (GROUPS.index(c.group), c.ticker))
 
@@ -317,6 +318,13 @@ class Standing(NamedTuple):
     rules: Counter[str]  # verdict -> how many rules, at the last judged quarter
     checked: str  # that quarter, or empty
     reports: dict[str, sqlite3.Row]  # the newest of each kind
+    review: dcf.Review | None = None  # whether the DCF may be used; None without a DCF
+
+    @property
+    def unreviewed(self) -> bool:
+        """The DCF is far from the price with no valid sign-off, so nothing here compares it with
+        the price, as on Risk."""
+        return self.review is not None and self.review.state == "unreviewed"
 
     @property
     def currency(self) -> str:
@@ -330,8 +338,8 @@ class Standing(NamedTuple):
     @property
     def gap(self) -> float | None:
         """DCF / price - 1: above zero the DCF is above the price. A share cannot lose more than
-        its price, so the gap stops at -100%, as on Risk."""
-        if self.base is None or self.price is None or not self.price["value"]:
+        its price, so the gap stops at -100%, as on Risk. None for an ``unreviewed`` DCF."""
+        if self.base is None or self.price is None or not self.price["value"] or self.unreviewed:
             return None
         return max(-1.0, self.base / float(self.price["value"]) - 1)
 
@@ -358,13 +366,156 @@ def standing(store: KernelStore, issuer_id: int, ticker: str) -> Standing:
         for r in (_rule_lines(store, issuer_id, periods[0]) if periods else [])
         if not str(r["line_key"]).endswith(thesis.EX_ITEMS_BASIS)
     )
+    run = dcf.latest(store, ticker)
     return Standing(
         prices[0] if prices and prices[0]["value"] is not None else None,
-        dcf.latest(store, ticker),
+        run,
         case,
         rules,
         periods[0] if periods else "",
         _newest_reports(store, issuer_id),
+        dcf.review_state(store, run, dt.date.today().isoformat()) if run else None,
+    )
+
+
+class DcfMark(NamedTuple):
+    """One thing to know before a DCF is used: a badge, and why in one sentence."""
+
+    label: str
+    why: str
+    tone: str = ""  # a pill's tone; empty is a normal state, in plain text
+
+    @property
+    def html(self) -> str:
+        look = f"k-pill k-pill-{self.tone}" if self.tone else "k-state"
+        return f"<span class='{look}' title='{escape(self.why)}'>{escape(self.label)}</span>"
+
+
+def review_mark(review: dcf.Review | None) -> DcfMark | None:
+    """The owner-review state of a DCF; None for one that needs no review."""
+    if review is None or review.state == "ok":
+        return None
+    why = re.sub(r" \[s:\d+\]", "", review.why)
+    why = why[:1].upper() + why[1:] + "."
+    if review.state == "unreviewed":
+        return DcfMark("Not reviewed", f"{why} It is left out of every comparison.", "warn")
+    if review.state == "cannot_judge":
+        return DcfMark("No price to judge", why, "warn")
+    return DcfMark("Signed off", why)
+
+
+def _end_value_mark(run: sqlite3.Row) -> DcfMark | None:
+    """The base case's exit multiple when a test of it asks for a second look."""
+    found = dcf.terminal_checks(json.loads(run["detail_json"] or "{}"))
+    if found is None or "REVIEW" not in (found["implied_g_check"], found["fade_check"]):
+        return None
+    why: list[str] = []
+    if found["implied_g_check"] == "REVIEW":
+        why.append(
+            f"needs {found['implied_g']:.1%} growth for ever, which is above the Treasury yield"
+        )
+    if found["fade_check"] == "REVIEW":
+        low, high = found["fade_low"], found["fade_high"]
+        why.append(f"is outside the {low:.1f}x to {high:.1f}x that slowing growth supports")
+    assumed = " Part of this test uses standard assumptions." if found["assumed"] else ""
+    text = f"The {found['exit_multiple']:.1f}x exit multiple {' and '.join(why)}.{assumed}"
+    return DcfMark("End value to review", text, "warn")
+
+
+UNPROVEN = "Grade: cleared, author not recorded"
+
+
+def _grade_mark(store: KernelStore, ticker: str) -> DcfMark:
+    """The latest grade of the workbook by the independent judge."""
+    held = dcf_judge.standing(store, ticker)
+    if held is None:
+        return DcfMark("Not graded", "No independent grade of the workbook is stored.")
+    result, reason = str(held.detail["result"]), str(held.detail["reason"]).replace("_", " ")
+    why = f"Workbook {held.words}. {reason[:1].upper()}{reason[1:]}."
+    if not held.valid:
+        return DcfMark("Grade out of date", f"{why} It was {result.replace('_', ' ')}.")
+    if result == "cleared":
+        unproven = held.detail.get("author_known") is False
+        return DcfMark(UNPROVEN, why, "warn") if unproven else DcfMark("Grade: cleared", why)
+    if result == "hold":
+        return DcfMark("Grade: on hold", why, "warn")
+    open_ = Counter(str(f["severity"]) for _, f in dcf_judge.open_findings(held.detail))
+    count = ", ".join(f"{open_[k]} {k}" for k in ("P0", "P1") if open_[k])
+    return DcfMark(f"Grade: not cleared{f' ({count} open)' if count else ''}", why, "bad")
+
+
+_TIER_NAMES = {
+    "tier_a": "Tier A",
+    "tier_a_pending": "Tier A pending",
+    "tier_b": "Tier B",
+    "none": "No DCF needed",
+}
+_TIER_WHY = {
+    "tier_a": "The model is built on the drivers this company reports.",
+    "tier_a_pending": "It needs a model built on its own drivers. No list of those drivers is "
+    "stored yet, so it has the standard workbook at most.",
+    "tier_b": "The standard five-tab workbook is enough.",
+    "none": "No model is asked for.",
+}
+
+
+def tier_marks(tier: dcf_tier.Tier) -> list[DcfMark]:
+    """The kind of DCF a company needs, and a badge when the owner chose it."""
+    state = tier.state
+    pending = "accent" if state == "tier_a_pending" else ""
+    marks = [DcfMark(_TIER_NAMES[state], _TIER_WHY[state], pending)]
+    if tier.override:
+        usual = _TIER_NAMES[dcf_tier.OF_LIST.get(tier.group, "none")]
+        since, why = day(tier.override["at"]), tier.override["reason"]
+        words = f"You set this on {since}: {why}. The {tier.group or 'usual'} default is {usual}."
+        marks.append(DcfMark("Set by you", words, "accent"))
+    return marks
+
+
+def dcf_marks(
+    store: KernelStore, ticker: str, run: sqlite3.Row, review: dcf.Review | None
+) -> list[DcfMark]:
+    """The review state, the end-value test and the grade of the latest DCF, in that order."""
+    found = (review_mark(review), _end_value_mark(run), _grade_mark(store, ticker))
+    return [m for m in found if m is not None]
+
+
+def dcf_change(run: sqlite3.Row, currency: str) -> str:
+    """Why the value moved from the run before it, in one line; empty when no bridge is stored."""
+    moved = cast(dict[str, Any], json.loads(run["detail_json"] or "{}").get("changes") or {})
+    if not moved:
+        return ""
+    before, after = float(moved["before"]), float(moved["after"])
+    since = f"the run of {day(moved['from_on'])}"
+    if not (steps := cast(list[dict[str, Any]], moved["steps"])):
+        return f"The value did not move from {since}."
+    most = max(steps, key=lambda s: abs(float(s["effect"])))
+    effect = float(most["effect"])
+    return (
+        f"The value moved from {money(before, currency)} to {money(after, currency)} since {since}. "
+        f"Largest step: {str(most['label']).lower()}, {'+' if effect >= 0 else ''}"
+        f"{money(effect, currency)}."
+    )
+
+
+def dcf_summary(store: KernelStore, issuer_id: int, ticker: str) -> str:
+    """The head of the hub's DCF section: a problem with the model is never only in the closed
+    workbench below it."""
+    state = standing(store, issuer_id, ticker)
+    tier = dcf_tier.of(store, ticker)
+    if state.run is None and tier.tier == "none" and not tier.override:
+        return ""
+    marks = tier_marks(tier)
+    if state.run is not None:
+        marks += dcf_marks(store, ticker, state.run, state.review)
+    lines = "".join(
+        f"<li>{mark.html} <span class='sub'>{escape(mark.why)}</span></li>" for mark in marks
+    )
+    change = dcf_change(state.run, state.currency) if state.run is not None else ""
+    return (
+        f"<div class='box pad add-row'><ul class='check-list'>{lines}</ul>"
+        + (f"<p class='sub'>{escape(change)}</p>" if change else "")
+        + "</div>"
     )
 
 
@@ -1348,25 +1499,35 @@ def _sheet_link(sheet: object, label: str, cls: str = "") -> str:
 
 def _model_cell(store: KernelStore, ticker: str, *, short: bool = False) -> str:
     """The model's Sheet, else its saved run with the command that pushes it. ``short`` is the
-    form for Home, whose tables have thirteen columns."""
+    form for Home, whose tables have thirteen columns and show the review state by the value;
+    the other form adds each exception of the model."""
     run = dcf.latest(store, ticker)
+    marks, look = "", "nw" if short else ""  # the marks of the longer form wrap
+    if run and not short:
+        review = dcf.review_state(store, run, dt.date.today().isoformat())
+        marks = "".join(f" {m.html}" for m in dcf_marks(store, ticker, run, review) if m.tone)
     state = dcf_sheets.sheet_status(store, ticker)
     if sheet := state["sheet_id"]:
         behind = state["status"] == "behind"
         return (
-            f"<td class='nw' data-v='{escape(str(run['observed_on']) if run else '')}'>"
+            f"<td class='{look}' data-v='{escape(str(run['observed_on']) if run else '')}'>"
             + _sheet_link(sheet, "Google Sheet")
             + (" <span class='k-pill k-pill-warn'>Sheet behind</span>" if behind else "")
-            + "</td>"
+            + f"{marks}</td>"
         )
     if run is None:
         return f"<td class='sub' data-v=''>{'—' if short else 'None yet'}</td>"
     return (
-        f"<td class='nw' data-v='{escape(str(run['observed_on']))}'><a href='/c/{quote(ticker)}#dcf' "
+        f"<td class='{look}' data-v='{escape(str(run['observed_on']))}'><a href='/c/{quote(ticker)}#dcf' "
         f"title='Run of {escape(day(run['observed_on']))}'>"
         f"{escape(short_day(run['observed_on']) if short else day(run['observed_on']))}</a> "
-        f"{copy_button(_push_command(ticker), 'Copy push' if short else 'Copy kernel dcf push')}</td>"
+        f"{copy_button(_push_command(ticker), 'Copy push' if short else 'Copy kernel dcf push')}{marks}</td>"
     )
+
+
+def _tier_cell(tier: dcf_tier.Tier) -> str:
+    marks = " ".join(m.html for m in tier_marks(tier))
+    return f"<td class='nw' data-v='{escape(_TIER_NAMES[tier.state])}'>{marks}</td>"
 
 
 def library(store: KernelStore, root: Path) -> str:
@@ -1388,9 +1549,18 @@ def library(store: KernelStore, root: Path) -> str:
         rows.append(
             f"<tr data-href='/c/{quote(company.ticker)}'>"
             + _company_cell(company).replace("<td>", f"<td data-v='{escape(company.ticker)}'>", 1)
-            + f"<td>{company.group}</td>{cells}{_model_cell(store, company.ticker)}</tr>"
+            + f"<td>{company.group}</td>"
+            + _tier_cell(dcf_tier.of(store, company.ticker, company.group))
+            + f"{cells}{_model_cell(store, company.ticker)}</tr>"
         )
-    heads = ("Company", "List", "Pre-earnings brief", "Post-earnings readout", "Research brief")
+    heads = (
+        "Company",
+        "List",
+        "DCF tier",
+        "Pre-earnings brief",
+        "Post-earnings readout",
+        "Research brief",
+    )
     return _title(
         "Library", "The latest report of each kind, by the quarter it covers. Open one to read it."
     ) + (
@@ -1467,11 +1637,14 @@ def _price_cell(state: Standing, priced: str) -> str:
 
 
 def _model_cells(state: Standing) -> str:
-    base, gap = state.base, state.gap
-    return (
-        _cell(escape(money(base, state.currency)), "" if base is None else base)
-        + _cell("—" if gap is None else _signed(gap), "" if gap is None else round(gap * 100, 2))
-    )  # fmt: skip
+    """The base value and its gap. A DCF that may not be compared has its badge for a gap."""
+    base, gap, mark = state.base, state.gap, review_mark(state.review)
+    shown = "—" if gap is None else _signed(gap)
+    return _cell(escape(money(base, state.currency)), "" if base is None else base) + _cell(
+        mark.html if mark and mark.tone else shown,
+        "" if gap is None else round(gap * 100, 2),
+        tip=mark.why if mark else "",
+    )
 
 
 def _print_cell(coming: tuple[str, bool] | None) -> str:
@@ -1609,6 +1782,8 @@ def _portfolio(
         )
     )
     notes = [f"Prices as of {day(priced)}." if priced else ""]
+    if waiting := [c.ticker for c in held if states[c.ticker].unreviewed]:
+        notes.append(f"No DCF gap is shown for {_names(waiting)} until you sign the model off.")
     if weights:
         notes.append(
             f"Weights sum to {sum(weights.values()) * 100:.1f}% of NAV, {day(book['as_of'])}."
@@ -2451,6 +2626,11 @@ def _reports_section(store: KernelStore, company: Company, state: Standing, refu
             )
         )
     sheet = dcf_sheets.sheet_status(store, company.ticker)
+    marks = (
+        "".join(m.html for m in dcf_marks(store, company.ticker, state.run, state.review) if m.tone)
+        if state.run
+        else ""
+    )
     if sheet["sheet_id"]:
         behind = sheet["status"] == "behind"
         model = (
@@ -2464,13 +2644,13 @@ def _reports_section(store: KernelStore, company: Company, state: Standing, refu
                 else "In Google Sheets"
             )
             + (" <span class='k-pill k-pill-warn'>Sheet behind</span>" if behind else "")
-            + "</span></div>"
+            + f"</span>{marks}</div>"
         )
     elif state.run:
         model = (
             "<div class='box hub-card' data-href='#dcf'><a class='k-btn k-btn-quiet' href='#dcf'>"
             f"DCF · Push</a><span class='sub'>Run of {escape(day(state.run['observed_on']))}, not in "
-            f"Google Sheets</span>{copy_button(_push_command(company.ticker), 'Copy kernel dcf push')}</div>"
+            f"Google Sheets</span>{marks}{copy_button(_push_command(company.ticker), 'Copy kernel dcf push')}</div>"
         )
     else:
         model = (
@@ -2564,7 +2744,8 @@ def _hub_strip(store: KernelStore, company: Company, state: Standing) -> str:
             company.group or "Not listed",
             f"fit {float(fit[-1]['value']):.2f}" if scored else "",
         )
-    gap, pe = state.gap, forward_pe(store, ticker)
+    gap, pe, mark = state.gap, forward_pe(store, ticker), review_mark(state.review)
+    against = f"{_signed(gap)} vs price" if gap is not None else "No price to compare"
     peers = store.series(f"valuation:{ticker}:peer_forward_pe_median", latest_only=True)
     held_ = on_file(store, company)
     return (
@@ -2580,7 +2761,7 @@ def _hub_strip(store: KernelStore, company: Company, state: Standing) -> str:
             tile(
                 "DCF base & gap",
                 escape(money(state.base, state.currency)),
-                f"{_signed(gap)} vs price" if gap is not None else "No price to compare",
+                mark.html if mark and mark.tone else against,
             )
             if state.run
             else tile("DCF base & gap", "—", "No DCF")
@@ -2818,11 +2999,20 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
             )
     unlinked: list[str] = []
     absent: list[str] = []
+    unpriced: list[str] = []
+    failed: list[tuple[str, DcfMark]] = []
+    unproven: list[tuple[str, DcfMark]] = []
+    today = dt.date.today().isoformat()
     for c in covered:
+        if run := dcf.latest(store, c.ticker):
+            if dcf.review_state(store, run, today).state == "cannot_judge":
+                unpriced.append(c.ticker)
+            if (graded := _grade_mark(store, c.ticker)).tone:
+                (unproven if graded.label == UNPROVEN else failed).append((c.ticker, graded))
         state = dcf_sheets.sheet_status(store, c.ticker)
         if state["status"] in {"pending_push", "behind"}:
             unlinked.append(c.ticker)
-        elif state["latest_run"] is None:
+        elif state["latest_run"] is None and dcf_tier.of(store, c.ticker, c.group).tier != "none":
             absent.append(c.ticker)
     if unlinked:
         out.append(
@@ -2835,6 +3025,45 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                 "Open the company page and press the Google Sheet button under DCF.",
                 [_push_command(t) for t in unlinked],
                 "library",
+            )
+        )
+    if unpriced:
+        out.append(
+            Issue(
+                MODEL,
+                f"{_many(len(unpriced), 'DCF model has', 'DCF models have')} no price to judge",
+                _names(unpriced),
+                "No current price is stored, so the value cannot be tested against it.",
+                "The value still counts, with a warning beside it.",
+                "Nothing now. An agent can store the price.",
+                [f"no series price:{t}" for t in unpriced],
+            )
+        )
+    if failed:
+        out.append(
+            Issue(
+                MODEL,
+                f"{_many(len(failed), 'DCF workbook', 'DCF workbooks')} did not pass the "
+                "independent check",
+                _names(t for t, _ in failed),
+                "A second AI model read the workbook and found faults, or could not finish.",
+                "The DCF value still shows. The faults can change how much you trust it.",
+                "Open the company page and read the grade under DCF.",
+                [f"{t}: {mark.why}" for t, mark in failed],
+            )
+        )
+    if unproven:
+        out.append(
+            Issue(
+                MODEL,
+                f"{_many(len(unproven), 'DCF workbook', 'DCF workbooks')} passed a check that may "
+                "not be independent",
+                _names(t for t, _ in unproven),
+                "The author of the assumptions is not recorded, so the AI model that checked them "
+                "can be the one that wrote them.",
+                "The DCF value and its grade still show, with a warning beside the grade.",
+                "Nothing now. A new assumption pass records its author.",
+                [f"{t}: {mark.why}" for t, mark in unproven],
             )
         )
     if absent:
@@ -2938,7 +3167,9 @@ def _pipeline_issues(store: KernelStore, companies: Sequence[Company]) -> list[I
     return out
 
 
-def _owner_issues(store: KernelStore, waiting: Mapping[str, int]) -> list[Issue]:
+def _owner_issues(
+    store: KernelStore, companies: Sequence[Company], waiting: Mapping[str, int]
+) -> list[Issue]:
     out: list[Issue] = []
     for key, one, more, meaning, action in (
         (
@@ -3002,6 +3233,22 @@ def _owner_issues(store: KernelStore, waiting: Mapping[str, int]) -> list[Issue]
                 [f"{t}: {why}" for t, why in sorted(late.items())],
             )
         )
+    today = dt.date.today().isoformat()
+    names = [c.ticker for c in companies if c.group != "Watchlist"]
+    if unsigned := risk.dcf_flags(store, names, today)["unreviewed"]:
+        out.append(
+            Issue(
+                OWNER,
+                f"{_many(len(unsigned), 'DCF model waits', 'DCF models wait')} for your sign-off",
+                _names(unsigned),
+                f"The value is more than {dcf.REVIEW_GAP:.0%} from the price, and you have not said "
+                "that it stands.",
+                "Yes. The value is left out of Risk and of every comparison with the price.",
+                "Open the company page. Correct the model, or ask in chat to sign it off with "
+                "your reason.",
+                [f"python -m kernel dcf signoff --ticker {t} --reason <why>" for t in unsigned],
+            )
+        )
     return out
 
 
@@ -3013,7 +3260,7 @@ def issues(store: KernelStore, root: Path, waiting: Mapping[str, int]) -> list[I
         *_split_quarters(store, companies),
         *_coverage_issues(store, companies, root),
         *_pipeline_issues(store, companies),
-        *_owner_issues(store, waiting),
+        *_owner_issues(store, companies, waiting),
     ]
     return sorted(found, key=lambda i: list(_BUCKETS).index(i.bucket))
 
@@ -3193,6 +3440,16 @@ CHAT_TOOLS = (
                 "previews every model on new shared assumptions, and saves only after you say yes. "
                 "The Shared DCF assumptions page does this too.",
             ),
+            (
+                "DCF check and sign-off",
+                "has a second AI model grade a workbook, and records your reason when a value far "
+                "from the price stands.",
+            ),
+            (
+                "DCF list and Sheets",
+                "lists every model with its Google Sheet, brings the Sheets up to date after a "
+                "preview, and records the kind of model you want for a company.",
+            ),
             ("Limits", "most of these use AI calls, and they do not run in the protected hours."),
         ),
         "Each job answers one question you have now, and most share your AI subscription limit with "
@@ -3205,6 +3462,9 @@ CHAT_TOOLS = (
             "python -m kernel feeds factors",
             "python -m kernel dcf shared",
             "python -m kernel dcf reprice-all",
+            "python -m kernel dcf check|signoff",
+            "python -m kernel dcf index|push-all|link|set-tier",
+            "python -m kernel eval dcf",
         ),
     ),
     ChatTool(
@@ -3293,6 +3553,12 @@ _STEPS = {
     "style_drift_grade": "Style review grade",
     "decision_clarity_eval": "Decision note test",
     extract.TEXT_ONLY_JOB: "Release with no table",
+    dcf_judge.JOB: "DCF workbook grade",
+}
+_COMPANY_STEPS = {  # jobs with one name for each company, ``<job>:<ticker>``
+    "dcf_sheet": "Google Sheet sync",
+    "dcf_signoff": "DCF sign-off",
+    dcf_tier.JOB: "DCF tier choice",
 }
 _FINE = "Completed"
 _STATUSES = {
@@ -3312,14 +3578,13 @@ _STATUSES = {
 _FAILED = {  # what ``failed`` means for a job where it is not a step that stopped
     "llm_call": "No answer",
     "decision_clarity_eval": "Below the bar",
+    dcf_judge.JOB: "On hold",
 }
 
 
 def step_name(job: str) -> str:
     head = job.partition(":")[0]
-    if head == "dcf_sheet":
-        return "Google Sheet sync"
-    return _STEPS.get(head) or head.replace("_", " ").capitalize()
+    return _STEPS.get(head) or _COMPANY_STEPS.get(head) or head.replace("_", " ").capitalize()
 
 
 def plain_status(row: Mapping[str, Any] | sqlite3.Row, job: str = "") -> str:
@@ -3442,7 +3707,7 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
     since = (dt.datetime.now(dt.UTC) - dt.timedelta(days=RUN_DAYS)).isoformat(timespec="seconds")
     found = [
         (job, row)
-        for job in (*_STEPS, *(f"dcf_sheet:{c.ticker}" for c in companies))
+        for job in (*_STEPS, *(f"{job}:{c.ticker}" for job in _COMPANY_STEPS for c in companies))
         for row in store.runs(job, since=since)
     ]
     note = "Steps inside the automations above, not separate tasks"
@@ -3470,7 +3735,7 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
         "some items finished and some wait for the next pass. <b>Did not finish:</b> the step "
         "stopped, and the next pass tries it again. <b>No answer:</b> an AI call failed. The cause "
         "is stored but not shown here, and it can be the subscription limit. <b>Below the bar:</b> "
-        "a test ran and some cases did not pass.</p>"
+        "a test ran and some cases did not pass. <b>On hold:</b> a workbook could not be graded.</p>"
     )
     return (
         head

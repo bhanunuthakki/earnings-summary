@@ -606,7 +606,8 @@ def book_cma(
 def latam_stress(
     store: KernelStore, weights: Mapping[str, float], on: str
 ) -> dict[str, Any] | None:
-    """MELI and NU at their stored bear-case DCF value at once; other equities -15%; cash flat."""
+    """MELI and NU at their stored bear-case DCF value at once (the fallback when that DCF is not
+    reviewed); other equities -15%; cash flat."""
     legs: list[dict[str, Any]] = []
     notes: list[str] = []
     total = 0.0
@@ -615,6 +616,9 @@ def latam_stress(
             ret, label = 0.0, "cash-like (flat)"
         elif t in LATAM:
             run, price = dcf.latest(store, t), store.series(f"price:{t}", end=on, latest_only=True)
+            why = "no bear DCF stored"
+            if run is not None and dcf.review_state(store, run, on).state == "unreviewed":
+                run, why = None, "the DCF is not reviewed"
             bear = (
                 json.loads(run["detail_json"])["scenarios"]["bear"]["value_per_share"]
                 if run
@@ -624,8 +628,8 @@ def latam_stress(
                 ret = max(-1.0, float(bear) / float(price[0]["value"]) - 1) * 100
                 label = f"stored bear-case DCF [s:{run['id']}]"
             else:
-                ret, label = LATAM[t], f"fallback {LATAM[t]:+.0f}% (no bear DCF stored)"
-                notes.append(f"fallback used for {t}")
+                ret, label = LATAM[t], f"fallback {LATAM[t]:+.0f}% ({why})"
+                notes.append(f"fallback used for {t}: {why}")
         else:
             ret, label = OTHER_EQUITY_STRESS, "other equities (generic macro drag)"
         total += w * ret
@@ -714,7 +718,7 @@ def evidence(store: KernelStore, *, on: dt.date) -> tuple[dict[str, Any], dict[s
                     }
                     unported |= {f"{t}.{thesis.CASE}"} if thesis.CASE in gaps else set()
             v = valuation.compute(store, t, on)
-            entry["valuation"] = {name: cite(row) for name, row in v.rows.items()}
+            entry["valuation"] = v.evidence()
             entry["valuation_gaps"] = v.gaps
         names.append(entry)
     posture = {k.split(":", 1)[1]: cite(r) for k, r in held["posture"].items()}
