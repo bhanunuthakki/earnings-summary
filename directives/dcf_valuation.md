@@ -116,7 +116,27 @@ Code decides the result from the findings and the scores. A failed or incomplete
 hold, never a pass. `cleared` does not replace the owner's sign-off of an `unreviewed` value.
 Company evidence and judged packets stay on the canonical host.
 
-## G. Limits
+## G. Which company needs which model
+
+The list of a company sets its tier (`src/kernel/dcf_tier.py`).
+
+| List | Default tier | What the company needs |
+|---|---|---|
+| Portfolio | `tier_a` | A driver model: a specification in `dcf_specs/<T>.json`, with levers that the readouts test |
+| Evaluation | `tier_b` | The standard five-tab workbook. No driver specification |
+| Watchlist | `none` | No DCF until the company moves to Evaluation |
+
+- A `tier_a` company without a specification is `tier_a_pending`. It keeps its standard
+  workbook until the specification is written, and the reader and the index show the pending state.
+- A company on more than one list takes the first of Portfolio, Evaluation and Watchlist.
+- The owner can set another tier for one company, with a reason:
+  `kernel dcf set-tier --db <db> --ticker <T> --tier <tier_a|tier_b|none|default> --reason "<why>"`.
+  It is a preview until `--save`. Do not save one that the owner did not ask for.
+- An override stays when the company moves to another list. It ends when the owner sets another
+  tier or `default`. Each choice is a `dcf_tier_override:<T>` row in `runs`; the newest one counts.
+- A tier never removes a stored model, and `none` does not hide one.
+
+## H. Limits
 
 The code owns these limits. `src/kernel/tests/test_dcf_check.py` tests that this table agrees.
 

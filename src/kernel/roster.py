@@ -178,6 +178,16 @@ def owner_list(store: KernelStore, name: str) -> list[dict[str, Any]]:
     ]
 
 
+def groups(store: KernelStore) -> dict[str, str]:
+    """Each followed company and its one list: a held name is Portfolio, then Evaluation comes
+    before Watchlist."""
+    out = dict.fromkeys(store.portfolio_tickers(), "Portfolio")
+    for name in LISTS:
+        for row in store.owner_list(name):
+            out.setdefault(str(row["ticker"]), name.capitalize())
+    return out
+
+
 def change(
     store: KernelStore, name: str, ticker: str, *, add: bool, note: str | None = None
 ) -> bool:

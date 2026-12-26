@@ -557,7 +557,15 @@ def test_a_changed_layout_or_note_ends_a_grade(
 
 def test_each_dcf_module_is_a_writer_of_the_workbook_or_named_here_as_none() -> None:
     """A change to a writer ends a grade, so a new module must be put on one of the two lists."""
-    others = {"dcf_assume", "dcf_check", "dcf_import", "dcf_judge", "dcf_reading", "dcf_sheets"}
+    others = {
+        "dcf_assume",
+        "dcf_check",
+        "dcf_import",
+        "dcf_judge",
+        "dcf_reading",
+        "dcf_sheets",
+        "dcf_tier",
+    }
     found = {p.stem for p in (ROOT / "src/kernel").glob("dcf*.py")}
     assert found - others == set(dcf_judge._WRITERS)  # pyright: ignore[reportPrivateUsage]
 

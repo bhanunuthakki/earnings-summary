@@ -1919,6 +1919,23 @@ def sheet_edited_page(ticker: str, reason: str) -> str:
     )
 
 
+def sheet_gone_page(ticker: str, reason: str) -> str:
+    """The push stopped because the Sheet is in the trash or gone: restore it, or make another."""
+    return _page(
+        f"{ticker} Sheet missing",
+        _mast(f"{ticker} DCF", "Push stopped")
+        + f"<p>{escape(reason)}</p><div class='dcf-tools'>"
+        + _armed(
+            f"/dcf/{quote(ticker)}/push",
+            "Make a new Sheet",
+            "The newest run goes to a new Sheet, and this page links to that one from now on. "
+            "Edits left in the old Sheet are not read.",
+            "<input type='hidden' name='overwrite' value='1'>",
+        )
+        + f"</div><p><a href='/c/{quote(ticker)}'>Back to {escape(ticker)}</a></p>",
+    )
+
+
 def _ratio(value: object) -> str:
     return f"{value * 100:+.1f}%" if isinstance(value, (int, float)) else "—"
 
@@ -2944,6 +2961,8 @@ def make_handler(
                     )
                 except dcf_sheets.SheetEditedError as edited:
                     return sheet_edited_page(ticker, str(edited))
+                except dcf_sheets.SheetGoneError as gone:
+                    return sheet_gone_page(ticker, str(gone))
             elif verb == "pull":
                 if kit.pull is None:
                     raise ValueError("Google Sheets is not wired in this reader")

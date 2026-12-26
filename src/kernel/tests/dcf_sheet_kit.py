@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Mapping
 from pathlib import Path
@@ -10,7 +11,7 @@ from typing import Any
 
 from openpyxl import load_workbook
 
-from kernel import dcf, dcf_workbook
+from kernel import dcf, dcf_workbook, gdrive
 from kernel.dcf_book import a1, with_figures
 from kernel.dcf_reading import Reading, is_formula
 from kernel.store import KernelStore
@@ -335,3 +336,66 @@ class Drive:
 
     def export(self, **kw: Any) -> _Request:
         return _Request(self.data)
+
+
+class DriveFiles:
+    """A fake Drive with many files and folders: it can lose one, refuse, or put one in the trash."""
+
+    def __init__(self) -> None:
+        self.held: dict[str, dict[str, Any]] = {}
+        self.calls: list[str] = []  # what changed something in Drive
+        self.down: set[str] = set()  # files Drive answers with a server error
+        self.minute = 0
+
+    def files(self) -> DriveFiles:
+        return self
+
+    def permissions(self) -> DriveFiles:
+        return self
+
+    def add(self, file_id: str, mime: str, name: str = "", **more: Any) -> str:
+        self.held[file_id] = {"id": file_id, "mimeType": mime, "name": name, "trashed": False}
+        self.touch(file_id)
+        self.held[file_id] |= more
+        return file_id
+
+    def touch(self, file_id: str) -> None:
+        """A change of the file, by the kernel or by the owner."""
+        self.minute += 1
+        clock = f"{self.minute // 60:02d}:{self.minute % 60:02d}"
+        self.held[file_id]["modifiedTime"] = f"2026-11-01T{clock}:00.000Z"
+
+    def get(self, *, fileId: str, fields: str = "") -> _Request:  # noqa: N803
+        if fileId in self.down:
+            raise gdrive.DriveError("Drive GET HTTP 500", status=500)
+        if fileId not in self.held:
+            raise gdrive.DriveError("Drive GET HTTP 404", status=404)
+        return _Request({k: self.held[fileId].get(k) for k in fields.split(",")})
+
+    def list(self, *, q: str, fields: str) -> _Request:
+        named = re.search(r"name = '((?:\\.|[^'\\])*)'", q)
+        assert named and "trashed = false" in q
+        name = re.sub(r"\\(.)", r"\1", named[1])
+        kind = re.search(r"mimeType = '([^']+)'", q)
+        assert kind
+        return _Request(
+            {
+                "files": [
+                    {"id": f["id"]}
+                    for f in self.held.values()
+                    if (f["name"], f["mimeType"], f["trashed"]) == (name, kind[1], False)
+                ]
+            }
+        )
+
+    def create(self, *, body: dict[str, Any], fields: str, media_body: Any = None) -> _Request:
+        what = "file" if media_body is not None else "folder"
+        file_id = f"{what}-{len(self.held) + 1}"
+        self.calls.append(f"create {body['name']}")
+        self.add(file_id, body["mimeType"], body["name"], parents=body.get("parents"))
+        return _Request(self.held[file_id])
+
+    def update(self, *, fileId: str, media_body: Any, fields: str) -> _Request:  # noqa: N803
+        self.calls.append(f"update {self.held[fileId]['name']}")
+        self.touch(fileId)
+        return _Request(self.held[fileId])

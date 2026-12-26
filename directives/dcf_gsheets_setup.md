@@ -63,8 +63,8 @@ The Sheet is owned by the service account, so it must be shared with the owner.
 ### Scope
 
 Only `https://www.googleapis.com/auth/drive.file` is requested: per-file access to files
-this tool creates. It cannot see Sheets made by hand; always push first so the kernel owns
-the file it later pulls.
+this tool creates. It cannot see Sheets or folders made by hand; always push first so the kernel
+owns the file it later pulls. `link` and `--folder` work only with files this tool made.
 
 ## 3. Use it
 
@@ -79,6 +79,39 @@ python -m kernel dcf push --db <db> --ticker <T>
 python -m kernel dcf pull --db <db> --ticker <T> --reason "<why>"
 ```
 
+### All companies
+
+```bash
+# One row for each Portfolio and Evaluation company: tier, run, Sheet, state, review and grade.
+# --check-drive also reads each Sheet, to find owner edits and Sheets in the trash.
+python -m kernel dcf index --db <db> [--include-watchlist] [--check-drive] [--json]
+
+# Bring all Sheets up to date. The first form only shows what it would do.
+python -m kernel dcf push-all --db <db> --folder "Counterread DCFs" [--check-drive]
+python -m kernel dcf push-all --db <db> --folder "Counterread DCFs" --apply
+
+# Make an existing Sheet the company's Sheet. A preview until --save, which looks in Drive first.
+python -m kernel dcf link --db <db> --ticker <T> --sheet-id <ID or address> [--save]
+
+# Set the kind of model a company needs (dcf_valuation.md, section G). A preview until --save.
+python -m kernel dcf set-tier --db <db> --ticker <T> --tier <tier_a|tier_b|none|default> \
+  --reason "<why>" [--save]
+```
+
+- **Folder.** `--folder` (also on `push`), or `DCF_GSHEETS_FOLDER` when it is not given, takes a
+  folder name, ID or address. A name with no folder yet makes one. Only a **new** Sheet goes into
+  the folder; an existing Sheet stays where it is, and the owner can move it in Drive.
+- **States** of a Sheet: `in_sync`, `sheet_behind`, `owner_edited`, `unlinked` (a model and no
+  Sheet), `trashed` (in the trash, deleted, or not visible to this tool), `no_model`, and `unknown`
+  (Drive could not be read). Without `--check-drive` the state comes from the stored records only,
+  so it cannot show `trashed` or a new edit.
+- **`push-all` skips** a company whose tier is `none`, one with no model, a Sheet that is
+  `in_sync`, `owner_edited` or `trashed`, and a workbook that `kernel dcf check` blocks.
+  `--portfolio-only` leaves out Evaluation. One failure does not stop the others; the exit code is
+  then 1.
+- **A linked Sheet** that the kernel never pushed counts as `owner_edited`: a push does not replace
+  it without `--overwrite`.
+
 Each push and pull is a `runs` row (job `dcf_sheet:<T>`) with the Sheet id and Drive's
 `modifiedTime`. A push also stores the workbook's cell map and layout version, and it sends no
 workbook that has a blocking finding in `kernel dcf check`. The kernel uses its own Sheet per company, never a Sheet id from the
@@ -86,6 +119,8 @@ thesis file.
 
 ## Caveats
 
+- **A push refuses when the Sheet is `trashed`.** Restore it in Drive or link another one.
+  `--overwrite` makes a new Sheet instead.
 - **A push refuses when the Sheet changed after the last push or pull** (the owner edited
   it). Pull those edits first, or pass `--overwrite`; Google's version history keeps every
   state.
