@@ -13,7 +13,7 @@ import datetime as dt
 from collections.abc import Mapping
 from typing import Any
 
-from kernel.dcf_cells import call, iff, line, num, same, section, sym
+from kernel.dcf_cells import iff, line, num, same, section, sym
 
 SCENARIOS = ("bear", "base", "bull")
 SCALARS = ("sbc", "rent", "nonlease_da", "capex", "incremental_nwc", "tax")
@@ -29,7 +29,7 @@ KEYS = frozenset(
 GRID_RATES, GRID_G = (0.095, 0.105, 0.12), (0.02, 0.03, 0.04)
 
 
-EXCEL_EPOCH = dt.date(1899, 12, 30).toordinal()  # a sheet date serial is ordinal - this
+DAYS_IN_YEAR = 365.25
 
 
 def _check(i: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
@@ -38,9 +38,9 @@ def _check(i: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
     if missing:
         raise ValueError(f"onon inputs missing: {', '.join(sorted(missing))}")
     f = {k: num(i[k]) for k in KEYS}
-    if sym(*f.values()):  # a sheet: the same stub as a date formula, checks left to the kernel
-        year_end = call("DATE", f["forecast_start_year"] - 1, 12, 31)
-        return f, (year_end - (f["valuation_date_ordinal"] - EXCEL_EPOCH)) / 365.25
+    if sym(*f.values()):  # a sheet: the same stub from its date cells, checks left to the kernel
+        stub = (i["anchor_year_end"] - f["valuation_date_ordinal"]) / i["days_in_year"]
+        return f, line("stub_years", None, stub)
     if min(f[k] for k in ("shares", "price", "chf_per_usd", "revenue_anchor_chf_m", "wacc")) <= 0:
         raise ValueError("onon_positive_baseline_required")
     if min(f[k] for k in ("cash", "financial_debt", "lease_liabilities")) < 0:
@@ -56,7 +56,7 @@ def _check(i: Mapping[str, Any]) -> tuple[dict[str, Any], Any]:
             raise ValueError("onon_terminal_invalid")
         if any(not 0 <= f[f"{s}_{k}"] < 1 for k in SCALARS):
             raise ValueError("onon_invalid_ratio")
-    return f, (year_end - at).days / 365.25
+    return f, (year_end - at).days / DAYS_IN_YEAR
 
 
 def case(
@@ -75,7 +75,7 @@ def case(
     g = s["terminal_g"] if g is None else g
     if not sym(r, g, fx) and (not r > g >= 0 or fx <= 0):
         raise ValueError("onon_terminal_or_translation_invalid")
-    cost = s["sbc"] + s["rent"] + s["nonlease_da"]
+    cost = line("cost_ratio", None, s["sbc"] + s["rent"] + s["nonlease_da"])
     revenue, rows = f["revenue_anchor_chf_m"], list[dict[str, Any]]()
     for y in range(1, 6):
         previous, revenue = revenue, line("revenue_chf_m", y, revenue * (1 + s[f"growth_{y}"]))
@@ -91,9 +91,12 @@ def case(
             "economic_fcff_chf_m": line("economic_fcff_chf_m", y, fcff),
         }
     steady = (s["ebitda_margin_5"] - cost) * (1 - s["tax"]) + s["nonlease_da"] - s["capex"]
+    steady = line("steady_margin", None, steady)
     sustainable = revenue * (1 + g) * steady - revenue * g * s["incremental_nwc"]
-    stub_factor = (1 + r) ** stub
-    pv = sum(row["economic_fcff_chf_m"] / fx / (1 + r) ** (k + 1) for k, row in enumerate(rows))
+    sustainable = line("steady_fcff_chf_m", None, sustainable)
+    stub_factor = line("stub_factor", None, (1 + r) ** stub)
+    flows = [row["economic_fcff_chf_m"] / fx for row in rows]
+    pv = sum(line("pv_year_usd_m", k, v / (1 + r) ** k) for k, v in enumerate(flows, 1))
     pv = line("pv_fcff_usd_m", None, pv / stub_factor)
     exit_pv = rows[-1]["economic_fcff_chf_m"] / fx * s["terminal_fcf_multiple"]
     exit_pv /= (1 + r) ** 5 * stub_factor
@@ -101,13 +104,17 @@ def case(
         "pv_terminal_usd_m", None, sustainable / fx / (r - g) / (1 + r) ** 5 / stub_factor
     )
     bridge = (f["cash"] - cash_haircut) / fx - f["financial_debt"] / fx
-    operating = pv + gordon_pv
+    bridge = line("net_cash_usd_m", None, bridge)
+    operating = line("operating_value_m", None, pv + gordon_pv)
+    equity = line("equity_value_m", None, operating + bridge)
+    share = iff(same(operating, 0), 0.0, lambda: gordon_pv / operating)
+    by_multiple = (pv + exit_pv + bridge) / f["shares"]
     return {
-        "value_per_share": line("value_per_share", None, (pv + gordon_pv + bridge) / f["shares"]),
-        "exit_multiple_value_per_share": (pv + exit_pv + bridge) / f["shares"],
+        "value_per_share": line("value_per_share", None, equity / f["shares"]),
+        "exit_multiple_value_per_share": line("by_exit_multiple", None, by_multiple),
         "operating_value_m": operating,
-        "equity_value_m": pv + gordon_pv + bridge,
-        "terminal_share": iff(same(operating, 0), 0.0, lambda: gordon_pv / operating),
+        "equity_value_m": equity,
+        "terminal_share": line("terminal_share", None, share),
         "rows": rows,
     }
 

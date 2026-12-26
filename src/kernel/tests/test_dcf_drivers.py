@@ -1,6 +1,6 @@
 """Driver DCF engines: the spec loader, the terminal policy and the ``acv`` archetype.
 
-``_by_definition`` values a case again from the definitions alone, with no code of the engine.
+``by_definition`` values a case again from the definitions alone, with no code of the engine.
 """
 
 from __future__ import annotations
@@ -326,7 +326,7 @@ def test_a_run_with_no_exit_multiple_has_no_check() -> None:
 # --- the engine --------------------------------------------------------------------------------
 
 
-def _by_definition(i: Mapping[str, Any], case: str) -> dict[str, float]:
+def by_definition(i: Mapping[str, Any], case: str) -> dict[str, float]:
     """A case from the definitions: contracts, revenue, GAAP profit, owner cash, present value."""
 
     def at(key: str, year: int, default: float = 0.0) -> float:
@@ -429,7 +429,7 @@ def _by_definition(i: Mapping[str, Any], case: str) -> dict[str, float]:
 @pytest.mark.parametrize("case", CASES)
 @pytest.mark.parametrize("name", SETS)
 def test_the_engine_values_a_case_as_its_definitions_do(name: str, case: str) -> None:
-    got, want = dcf.run(ENGINE, SETS[name], full=False), _by_definition(SETS[name], case)
+    got, want = dcf.run(ENGINE, SETS[name], full=False), by_definition(SETS[name], case)
     value = got["scenarios"][case]["value_per_share"]
     assert value == pytest.approx(want["value"], rel=1e-10)
     assert got["outputs"]["wacc"] == pytest.approx(want["wacc"], rel=1e-12)

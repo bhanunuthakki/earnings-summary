@@ -16,6 +16,7 @@ import pytest
 from kernel import __main__ as cli
 from kernel import dcf, dcf_assume, facts, llm, loop
 from kernel.store import KernelStore
+from kernel.tests.dcf_sheet_kit import edited_file
 from kernel.tests.dcf_synthetic import BANK, FCFF, FINTECH, HOLDCO, MELI, ONON, PLATFORM
 from kernel.tests.test_k7 import seedable, series_row
 
@@ -579,7 +580,7 @@ def test_every_way_to_set_a_run_checks_its_stock_compensation_basis(
         assert "kept at 0.0% but the year reports 5.0%" in said
     saved = dcf.edit(store, "ACME", {"near_sbc_pct": "0.05"}, on="2026-11-22")
     assert not isinstance(saved, dict)
-    path = dcf.export_sheet(saved, tmp_path / "acme.xlsx")
+    path = edited_file(saved, store, tmp_path / "acme.xlsx", {"exit_multiple": 11.0})
     (said,) = _sbc_check(dcf.import_sheet(store, "ACME", path, on="2026-11-23"))
     assert "charged twice" in said
     assert _sbc_check(dcf.rebuild(store, "ACME", on="2026-11-24", preview=True)) == [said]
@@ -734,7 +735,7 @@ def test_every_later_run_keeps_the_missing_facts_until_a_value_is_set(
         assert _gaps(dcf.edit(store, "ACME", growth, on="2027-02-21", preview=preview)) == first
     refreshed = dcf.refresh(store, "ACME", on="2027-02-22")
     assert _gaps(refreshed) == first
-    path = dcf.export_sheet(refreshed, tmp_path / "acme.xlsx")
+    path = edited_file(refreshed, store, tmp_path / "acme.xlsx", {"exit_multiple": 11.0})
     assert _gaps(dcf.import_sheet(store, "ACME", path, on="2027-02-23")) == first
     rates = {"risk_free_rate": 0.04, "equity_risk_premium": 0.05, "tax_rate": 0.25}
     dcf.set_shared(store, rates, on="2027-02-24")

@@ -656,6 +656,73 @@ def test_home_ranks_the_book_and_reads_the_gap_against_the_price(
     assert named and re.findall(r"href='([^']+)'", named[1]) == ["#portfolio", "#pipeline"]
 
 
+def _dcf_against(store: KernelStore, ratio: float) -> None:
+    """Price ACME today so that its DCF is ``ratio`` times the price."""
+    run = dcf.latest(store, "ACME")
+    assert run is not None
+    today = dt.date.today().isoformat()
+    store.add_series([_series("price:ACME", float(run["value"]) / ratio, today)])
+    store.commit()
+
+
+def test_a_dcf_the_owner_has_not_reviewed_is_compared_with_nothing(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    """The latch Risk uses: the value shows, and its gap, tag and upside do not."""
+    root, today = tmp_path / "holdings", dt.date.today().isoformat()
+
+    def pages() -> tuple[str, str]:
+        home = _content(reader.today(store, "2026-09-30", root))
+        return _row(home[home.index("id='portfolio'") :], "ACME"), _content(
+            reader.company(store, "ACME", root)
+        )
+
+    row, _ = pages()
+    assert ">No price to judge</span>" in row
+    _dcf_against(store, 0.3)  # 70% below the price
+    row, hub = pages()
+    assert risk.dcf_flags(store, ["ACME"], today)["unreviewed"] == ["ACME"]
+    assert risk.upside(store, "ACME", today) is None
+    assert ">Not reviewed</span>" in row and "stretched" not in row and "-70.0%" not in row
+    strip = hub[hub.index("<dl class='strip six'") : hub.index("</dl>")]
+    assert "Not reviewed" in strip and "vs price" not in strip
+    head = hub[hub.index("<section id='dcf'") :].split("<details", 1)[0]
+    assert "Not reviewed" in head and "with no sign-off" in head and "[s:" not in head
+    home = _content(reader.today(store, "2026-09-30", root))
+    assert "No DCF gap is shown for ACME until you sign the model off." in home
+    assert "Not reviewed" in _row(reader_v4.library(store, root), "ACME")
+    waiting = {"trades": 0, "challenges": 0, "alerts": 0}
+    found = {i.title: i for i in reader_v4.issues(store, root, waiting)}
+    assert found["1 DCF model waits for your sign-off"].bucket == reader_v4.OWNER
+
+    dcf.signoff(store, "ACME", "A long runway", on=today, save_run=True)
+    row, hub = pages()
+    assert ">-70.0%</td>" in row and "data-tags='stretched brief'" in row
+    assert "-70.0% vs price" in hub and "Signed off" in hub and "A long runway" in hub
+    titles = [i.title for i in reader_v4.issues(store, root, waiting)]
+    assert not any("sign-off" in t for t in titles)
+    assert reader_v4.step_name("dcf_signoff:ACME") == "DCF sign-off"
+
+
+def test_the_hub_says_when_an_exit_multiple_needs_a_second_look(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    def head() -> str:
+        return _words(reader_v4.dcf_summary(store, 1, "ACME"))
+
+    for multiple in (4.0, 40.0):
+        dcf.edit(store, "ACME", {"exit_multiple": str(multiple)}, on="2026-11-02")
+    run = dcf.latest(store, "ACME")
+    assert run is not None
+    checks = dcf.terminal_checks(json.loads(run["detail_json"]))
+    assert checks and checks["fade_check"] == "REVIEW" == checks["implied_g_check"]
+    said = head()
+    assert "End value to review The 40.0x exit multiple needs" in said
+    assert "above the Treasury yield and is outside" in said and "standard assumptions" in said
+    assert "Largest step: end value and case weights, +$" in said
+    assert "End value to review" in _content(reader.company(store, "ACME", tmp_path / "holdings"))
+
+
 def test_the_pipeline_has_two_tabs_with_working_forms(base: str) -> None:
     page = _content(_get(base + "/"))
     assert "data-tab='evals' aria-controls='evals' aria-selected='true'>Evaluation (1)" in page

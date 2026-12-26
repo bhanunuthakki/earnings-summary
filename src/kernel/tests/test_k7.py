@@ -112,7 +112,7 @@ def test_dcf_sheet_round_trip_and_edit(store: KernelStore, tmp_path: Path) -> No
     store.commit()
     sheet = dcf.export_sheet(saved, tmp_path / "acme.xlsx")
     back = dcf.import_sheet(store, "ACME", sheet, on="2026-11-02")
-    assert back["value"] == pytest.approx(saved["value"], rel=1e-12)  # Excel keeps 15 digits
+    assert back["id"] == saved["id"]  # no edit, no new run
     preview = dcf.edit(store, "ACME", {"exit_multiple": "20"}, on="2026-11-03", preview=True)
     assert isinstance(preview, dict) and preview["outputs"]["value_per_share"] != back["value"]
 

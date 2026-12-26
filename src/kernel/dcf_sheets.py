@@ -11,7 +11,8 @@ legacy ``gsheet_id``, which holds the owner's legacy workbook) and later updates
 Each push and pull is a ``runs`` row (job ``dcf_sheet:<T>``) with the Sheet id and Drive's
 ``modifiedTime``. A push refuses when the Sheet changed after the last push or pull (the owner
 edited it), unless the caller says to overwrite; Google's version history keeps every state.
-``pull`` exports that Sheet as xlsx and imports its Inputs as a run.
+A push stores the workbook's cell map and layout version and sends no workbook that fails
+``dcf_check``. ``pull`` exports that Sheet as xlsx and saves the owner's edits as a run.
 """
 
 from __future__ import annotations
@@ -21,12 +22,13 @@ import json
 import operator
 import os
 import re
+import sqlite3
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf, gdrive, issuers
+from kernel import dcf, dcf_check, dcf_import, dcf_workbook, gdrive, issuers
 from kernel.store import KernelStore
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
@@ -125,17 +127,20 @@ class SheetEditedError(dcf.DcfError):
     """The owner edited the Sheet after the last push or pull: pull first, or overwrite."""
 
 
-def _last(store: KernelStore, ticker: str) -> dict[str, Any] | None:
+def _last(store: KernelStore, ticker: str, op: str | None = None) -> dict[str, Any] | None:
+    """The newest record of the Sheet, or of its pushes or pulls alone."""
     canon = issuers.kernel_ticker(ticker)
     all_runs = [
         run for alias in issuers.ticker_aliases(canon) for run in store.runs(f"dcf_sheet:{alias}")
     ]
-    if not all_runs:
-        return None
-    newest = max(all_runs, key=lambda r: (str(r["started_at"] or ""), int(r["id"])))
-    loaded: object = json.loads(newest["detail_json"] or "{}")
-    detail = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
-    return detail | {"at": str(newest["started_at"] or "")}
+    for run in sorted(
+        all_runs, key=lambda r: (str(r["started_at"] or ""), int(r["id"])), reverse=True
+    ):
+        loaded: object = json.loads(run["detail_json"] or "{}")
+        detail = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
+        if op is None or detail.get("op") == op:
+            return detail | {"at": str(run["started_at"] or "")}
+    return None
 
 
 def sheet_id(store: KernelStore, ticker: str) -> str | None:
@@ -163,6 +168,7 @@ def sheet_status(store: KernelStore, ticker: str) -> dict[str, Any]:
     synced_id = _run_id(last.get("from_run")) or _run_id(last.get("to_run"))
     latest_id = int(latest_dcf["id"]) if latest_dcf is not None else None
     behind = latest_id is not None and (synced_id is None or latest_id > synced_id)
+    behind = behind or bool(last.get("shows_older_run"))
     return {
         "status": "behind" if behind else "synced",
         "sheet_id": str(last["sheet_id"]),
@@ -218,6 +224,16 @@ def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
         store.commit()
 
 
+def _workbook(store: KernelStore, row: sqlite3.Row, path: Path) -> dict[str, Any]:
+    """Write the workbook of a run and what the record keeps of it. A workbook with a blocking
+    finding is not sent."""
+    cell_map = dcf_workbook.write(row, path, store)
+    if blocks := dcf_check.check(store, row, path).blocks:
+        more = f" (and {len(blocks) - 1} more)" if blocks[1:] else ""
+        raise dcf.DcfError(f"{row['ticker']}: nothing was pushed; {blocks[0]}{more}")
+    return {"layout_version": cell_map["layout_version"], "cell_map": cell_map}
+
+
 def push(
     store: KernelStore,
     ticker: str,
@@ -241,7 +257,8 @@ def push(
             "pull first, or push with overwrite to replace those edits"
         )
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        path = dcf.export_sheet(row, Path(tmp) / f"{ticker}.xlsx")
+        path = Path(tmp) / f"{ticker}.xlsx"
+        kept = _workbook(store, row, path)
         body = media(path)
         files = client.files()
         if known:
@@ -269,15 +286,19 @@ def push(
             "from_run": f"[s:{row['id']}]",
             "modified_time": modified or _modified(client, new_id),
             "overwrote": bool(overwrite and known),
+            **kept,
         },
     )
     url = f"https://docs.google.com/spreadsheets/d/{new_id}/edit"
     return {"sheet_id": new_id, "url": url, "created": not known, "run": f"[s:{row['id']}]"}
 
 
-def pull(store: KernelStore, ticker: str, client: Any, *, on: str) -> Any:
-    """Download the Sheet as xlsx and save its Inputs as a new run (``dcf.import_sheet``);
-    the pull is recorded with the Sheet's ``modifiedTime``, so the next push sees it."""
+def pull(
+    store: KernelStore, ticker: str, client: Any, *, on: str, reason: str | None = None
+) -> Any:
+    """Download the Sheet as xlsx and save the owner's edits as a new run
+    (``dcf.import_sheet``); without edits the latest run is the answer. The pull is recorded with
+    the Sheet's ``modifiedTime``, so the next push sees it."""
     ticker = issuers.kernel_ticker(ticker)
     known = sheet_id(store, ticker)
     if known is None:
@@ -287,10 +308,18 @@ def pull(store: KernelStore, ticker: str, client: Any, *, on: str) -> Any:
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / f"{ticker}.xlsx"
         path.write_bytes(data)
-        row = dcf.import_sheet(store, ticker, path, on=on)
-    _record(
-        store,
-        ticker,
-        {"sheet_id": known, "op": "pull", "to_run": f"[s:{row['id']}]", "modified_time": modified},
-    )
+        sent = _last(store, ticker, "push") or {}
+        row = dcf.import_sheet(
+            store,
+            ticker,
+            path,
+            on=on,
+            reason=reason,
+            cell_map=cast("dict[str, Any] | None", sent.get("cell_map")),
+            pushed=sent.get("from_run"),
+        )
+        # The Sheet can still show an older run than the one its edits were added to.
+        old = "cell_map" in sent and not dcf_import.shows(path, row)
+    detail = {"sheet_id": known, "op": "pull", "to_run": f"[s:{row['id']}]"}
+    _record(store, ticker, detail | {"modified_time": modified, "shows_older_run": old})
     return row
