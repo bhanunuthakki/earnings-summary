@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +36,18 @@ _FLOWS = {  # of the year 2025, in millions
     "capital_expenditure": -50.0,
 }
 _BALANCES = {"cash_and_equivalents": 350.0, "short_term_investments": 150.0}
+CONSENSUS = {"revenue": (1_050.0, 1_250.0, 1_450.0), "eps": (2.0, 2.4, 2.9)}  # 2026 to 2028
+
+
+def year_to_date() -> dict[str, float]:
+    """The inputs of a run for the reported part of 2026: the sums of the filed quarters."""
+    part = sum(share for end, _, share in _QUARTERS if end.startswith("2026"))
+    names = {
+        "operating_cash_flow": "net_cash_from_operating",
+        "capex": "capital_expenditure",
+        "sbc": "stock_based_compensation",
+    }
+    return {f"ytd:{k}_m": round(abs(_FLOWS[name]) * part, 6) for k, name in names.items()}
 
 
 def store_for(path: Path, *tickers: str) -> KernelStore:
@@ -64,7 +76,15 @@ def saved(
     return row
 
 
-def evidence(store: KernelStore, ticker: str, on: str = ON) -> None:
+def evidence(
+    store: KernelStore,
+    ticker: str,
+    on: str = ON,
+    *,
+    price: float = 30.0,
+    treasury: float = 4.0,
+    consensus: Mapping[str, Sequence[float]] = CONSENSUS,
+) -> None:
     """Three reported years with their quarters, a consensus, peer multiples, a Treasury yield, a
     price and one full-year guide; every figure is invented."""
     issuer = store.issuer_id(ticker)
@@ -140,11 +160,12 @@ def evidence(store: KernelStore, ticker: str, on: str = ON) -> None:
         }
 
     rows = [
-        dated("macro:us_10y", 4.0, on, "price", "pct") | {"ticker": "MACRO"},
-        dated(f"price:{ticker}", 30.0, on, "price", "USD"),
+        dated("macro:us_10y", treasury, on, "price", "pct") | {"ticker": "MACRO"},
+        dated(f"price:{ticker}", price, on, "price", "USD"),
         dated(f"valuation:{ticker}:peer_forward_pe_median", 24.0, on, "valuation", "x"),
     ]
-    for n, (revenue, eps) in enumerate(((1_050e6, 2.0), (1_250e6, 2.4), (1_450e6, 2.9))):
+    for n, (millions, eps) in enumerate(zip(consensus["revenue"], consensus["eps"], strict=True)):
+        revenue = millions * 1e6
         trend = {"trend": {"90": revenue * 0.98}}
         end = f"{2026 + n}-12-31"
         rows.append(

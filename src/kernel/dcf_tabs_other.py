@@ -134,6 +134,7 @@ _TREASURY = _fact("risk_free_rate", "Treasury yield", "p2", optional=True)
 _BETA = Given("beta", "Beta", "d2", optional=True)
 _PREMIUM = Given("equity_risk_premium", "Equity risk premium", "p2", optional=True)
 _COUNTRY = Given("country_risk_premium", "Country risk premium", "p2")
+_COUNTRY_STATED = dataclasses.replace(_COUNTRY, optional=True)
 _KE = Figure("ke", "Cost of equity", "p2")
 _LENGTH = _fact("years", "Forecast years", "n", "A change needs a new run: it changes the rows")
 _SWITCH = "1 builds the rate from the rows above; 0 uses the stated rate"
@@ -303,6 +304,7 @@ _MELI = Kind(
     rates=(
         _TREASURY,
         _PREMIUM,
+        _COUNTRY_STATED,
         Given("beta_op", "Beta, commerce and payments", "d2", optional=True),
         Given("beta_credit", "Beta, credit book", "d2", optional=True),
         Given("derive_capm", "Build the rates from beta", "n", _SWITCH, optional=True),
@@ -388,6 +390,7 @@ _PLATFORM = Kind(
         _TREASURY,
         _BETA,
         _PREMIUM,
+        _COUNTRY_STATED,
         Given("derive_ke_capm", "Build the rate from beta", "n", _SWITCH, optional=True),
         Given("ke", "Stated cost of equity", "p2"),
         _KE,

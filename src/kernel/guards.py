@@ -441,16 +441,16 @@ def _bear(store: KernelStore, ticker: str, today: dt.date) -> str | None:
     run = dcf.latest(store, ticker)
     if run is None:
         return "no bear case: no DCF run on file"
-    if dcf.review_state(store, run, today.isoformat()).state == "unreviewed":
+    review = dcf.review_state(store, run, today.isoformat())
+    if review.state == "unreviewed":
         return f"the DCF is not reviewed [s:{run['id']}]"
     detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
     scenarios = cast(dict[str, dict[str, object]], detail.get("scenarios") or {})
     bear = scenarios.get("bear", {}).get("value_per_share")
     if not isinstance(bear, int | float):
         return f"no bear case in DCF run [s:{run['id']}]"
-    quote = store.series(f"price:{ticker}", latest_only=True)
     inputs = cast(dict[str, object], detail.get("inputs") or {})
-    price: object = quote[0]["value"] if quote else inputs.get("price")
+    price: object = review.price or inputs.get("price")
     if not isinstance(price, int | float) or price <= 0:
         return f"no price to test the bear case of DCF run [s:{run['id']}]"
     if bear >= price:

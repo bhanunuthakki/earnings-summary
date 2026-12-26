@@ -32,7 +32,9 @@ repository.
 2. The non-GAAP bridge exists only to compare with guidance and consensus. Compare consensus
    earnings per share with non-GAAP earnings per share.
 3. Funded debt includes commercial paper. Operating leases stay out when lease cost is in operating
-   cost. Never count both.
+   cost. Never count both. Commercial paper is on file at face value. A short-term debt line can
+   hold the same paper net of its discount. Add the paper only when no short-term line is on file,
+   or when that line is the current part of long-term debt alone.
 4. Label each ratio as last twelve months or one quarter. Do not compare a seasonal quarter with an
    annual limit without a note.
 5. Growth company: the exit multiple sets 100% of terminal value. Gordon growth is a reverse test
@@ -48,7 +50,8 @@ repository.
 10. Form the driver view first. Then compare it with consensus. A gap above the limit needs a
     business reason. Never move a lever only to close a gap.
 11. Buybacks are not circular. They use a price path that starts at the market price, not at the
-    model's own value. A parity test proves that a buyback creates no value by itself.
+    model's own value. A parity test proves that a buyback creates no value by itself. Buybacks
+    stop at half of today's share count. The cash they leave stays in the company.
 
 ## C. Presentation standard
 
@@ -90,11 +93,21 @@ The gate (`kernel dcf check`) gives two results. A **block** means that the file
 push it or use it. A **flag** means that the file is correct and the owner must know something.
 
 - Data older than its limit, or missing, is a flag.
+- A price or a Treasury yield that differs from the row it cites by more than the limit is a block.
+  The cited yield is the one of the day the assumptions were set, so a later move of the market is
+  not a fault: the age of the yield shows it. A rate that the owner set, for that one company or in
+  the shared set the run uses, is a flag: it is a choice, not a fault.
+- A case value that differs from the stored run is a block. The gate says if an earlier version of
+  the engine made the run. `kernel dcf audit` and `kernel dcf reprice-all` name each such run as
+  `engine_drift`; `kernel dcf refresh` values it again.
 - A bear, base and bull value that do not rise in that order are a block for a model built from
   business drivers. For another model type they are a flag: its case steps can offset.
 - A value further from the latest price than the review limit is `unreviewed`. Without a price it
-  is `cannot_judge`. Each reader of the value states this. Return and risk totals leave out an
-  `unreviewed` value.
+  is `cannot_judge`. So is one whose latest price is in another currency, or is older than the
+  limit: no gap to that price is shown. Time alone does not release a value: with such a price it
+  stays `unreviewed` if it is past the review limit from the last price in its own currency, or from
+  the price it was made with, and no sign-off holds. Each reader of the value states this. Return
+  and risk totals leave out an `unreviewed` value.
 - An owner sign-off is valid for one run. It ends when the distance from the price grows by more
   than the sign-off room.
 - An owner override survives each refresh, rebuild and edit until the owner removes it. If new
@@ -113,7 +126,8 @@ reason stay visible. Nobody can accept a P0. A grade is valid for one workbook f
 when only the price changes. It ends when a lever, a note or the structure changes.
 
 Code decides the result from the findings and the scores. A failed or incomplete judgment is a
-hold, never a pass. `cleared` does not replace the owner's sign-off of an `unreviewed` value.
+hold, never a pass. A hold does not hide the last completed grade: readers show it beside the hold,
+as an earlier grade. `cleared` does not replace the owner's sign-off of an `unreviewed` value.
 Company evidence and judged packets stay on the canonical host.
 
 ## G. Which company needs which model
@@ -157,4 +171,9 @@ The code owns these limits. `src/kernel/tests/test_dcf_check.py` tests that this
 | `dcf_terminal.FADE_YEARS` | 10 | years of the fade, when a run states none |
 | `dcf.REVIEW_GAP` | 0.60 | distance from the price that needs a sign-off |
 | `dcf.SIGNOFF_ROOM` | 0.10 | growth of that distance that ends a sign-off |
+| `dcf.PRICE_DAYS` | 14 | days: a price that a value can still be compared with |
+| `dcf.DRIFT_ROOM` | 0.000001 | gap between a stored value and today's engine that counts as noise |
+| `dcf_check.PRICE_ROOM` | 0.01 | gap between a price and its cited row that blocks |
+| `dcf_check.RATE_ROOM_BPS` | 10 | basis points: gap between a Treasury yield and its cited row that blocks |
+| `dcf_drivers.SHARE_FLOOR` | 0.50 | share of today's count at which buybacks stop |
 | `dcf_check.ROW_HEIGHTS` | 19.5, 20 | points: lowest and highest row height |

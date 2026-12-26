@@ -339,8 +339,11 @@ class Standing(NamedTuple):
     @property
     def gap(self) -> float | None:
         """DCF / price - 1: above zero the DCF is above the price. A share cannot lose more than
-        its price, so the gap stops at -100%, as on Risk. None for an ``unreviewed`` DCF."""
+        its price, so the gap stops at -100%, as on Risk. None for an ``unreviewed`` DCF, and
+        for one with no usable price."""
         if self.base is None or self.price is None or not self.price["value"] or self.unreviewed:
+            return None
+        if self.review is not None and self.review.price is None:
             return None
         return max(-1.0, self.base / float(self.price["value"]) - 1)
 
@@ -431,8 +434,21 @@ def _grade_mark(store: KernelStore, ticker: str) -> DcfMark:
     held = dcf_judge.standing(store, ticker)
     if held is None:
         return DcfMark("Not graded", "No independent grade of the workbook is stored.")
-    result, reason = str(held.detail["result"]), str(held.detail["reason"]).replace("_", " ")
-    why = f"Workbook {held.words}. {reason[:1].upper()}{reason[1:]}."
+    mark = _mark_of(held)
+    if held.earlier is None:
+        return mark
+    # The latest check decides the badge; the grade before it stands beside it, never in its place.
+    before, was = _mark_of(held.earlier), held.earlier.result.replace("_", " ")
+    label = mark.label if held.detail["as_stored"] else "Grade: for an edited file"
+    said = f"earlier grade: {was}" if held.earlier.valid else "earlier grade out of date"
+    why = f"{mark.why} That does not clear this DCF. The grade before it: {before.why}"
+    return DcfMark(f"{label} ({said})", why, "bad" if before.tone == "bad" else mark.tone)
+
+
+def _mark_of(held: dcf_judge.Standing) -> DcfMark:
+    result, reason = held.result, str(held.detail["reason"]).replace("_", " ")
+    words = re.sub(r" \[s:\d+\]", "", held.words)
+    why = f"Workbook {words}. {reason[:1].upper()}{reason[1:]}."
     if not held.valid:
         return DcfMark("Grade out of date", f"{why} It was {result.replace('_', ' ')}.")
     if result == "cleared":
@@ -3000,14 +3016,15 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
             )
     unlinked: list[str] = []
     absent: list[str] = []
-    unpriced: list[str] = []
+    unpriced: dict[str, str] = {}
     failed: list[tuple[str, DcfMark]] = []
     unproven: list[tuple[str, DcfMark]] = []
     today = dt.date.today().isoformat()
     for c in covered:
         if run := dcf.latest(store, c.ticker):
-            if dcf.review_state(store, run, today).state == "cannot_judge":
-                unpriced.append(c.ticker)
+            review = dcf.review_state(store, run, today)
+            if review.state == "cannot_judge":
+                unpriced[c.ticker] = review.why
             if (graded := _grade_mark(store, c.ticker)).tone:
                 (unproven if graded.label == UNPROVEN else failed).append((c.ticker, graded))
         state = dcf_sheets.sheet_status(store, c.ticker)
@@ -3032,12 +3049,12 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
         out.append(
             Issue(
                 MODEL,
-                f"{_many(len(unpriced), 'DCF model has', 'DCF models have')} no price to judge",
+                f"{_many(len(unpriced), 'DCF model has', 'DCF models have')} no usable price to judge",
                 _names(unpriced),
-                "No current price is stored, so the value cannot be tested against it.",
+                "No current price in the currency of the value is stored to test it against.",
                 "The value still counts, with a warning beside it.",
                 "Nothing now. An agent can store the price.",
-                [f"no series price:{t}" for t in unpriced],
+                [f"{t}: {why}" for t, why in unpriced.items()],
             )
         )
     if failed:

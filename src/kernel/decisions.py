@@ -1304,7 +1304,7 @@ def run(args: Any) -> int:
     )
     if needs_llm and loop.protected(now):
         hint = " (pass --as-is to save ungraded)" if args.verb != "grade" else ""
-        print(f"kernel: refused: protected LLM window{hint}", file=sys.stderr)
+        print(f"kernel: refused: {loop.PROTECTED}{hint}", file=sys.stderr)
         return 4
 
     store = KernelStore.open(args.db)

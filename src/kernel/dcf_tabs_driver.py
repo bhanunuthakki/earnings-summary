@@ -277,7 +277,7 @@ def _statements(d: Draft) -> None:
     shown("floating_debt")
     shown("buybacks", hist="buybacks")
     shown("buyback_price", note="An input path from today's price, not the model's own value")
-    shown("basic_shares")
+    shown("basic_shares", note="Buybacks stop at half of today's count")
     shown("diluted_shares", hist="diluted_shares")
     shown("deferred_revenue", hist="deferred_revenue_total")
     shown("receivables", hist="receivables")

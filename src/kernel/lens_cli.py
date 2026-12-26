@@ -165,7 +165,7 @@ def _blocked(args: argparse.Namespace) -> bool:
 
 def run(args: argparse.Namespace) -> int:
     if _blocked(args):
-        print("kernel: refused: protected LLM window", file=sys.stderr)
+        print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
         return 4
     store = KernelStore.open(args.db)
     today = dt.date.today()

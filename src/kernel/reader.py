@@ -1726,9 +1726,10 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         )
     editor = _editor(ticker, inputs)
     review = dcf.review_state(store, row, dt.date.today().isoformat())
+    signable = review.state == "unreviewed" and review.gap is not None
     head = (
         f"**Review state: {review.state.replace('_', ' ')}**. {review.why[0].upper()}{review.why[1:]}. "
-        + ("Sign it off with kernel dcf signoff. " if review.state == "unreviewed" else "")
+        + ("Sign it off with kernel dcf signoff. " if signable else "")
         + f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
         f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
     )
@@ -1829,7 +1830,15 @@ def _dcf_grade(store: KernelStore, ticker: str) -> str:
     held = dcf_judge.standing(store, ticker)
     if held is None:
         return _section("Workbook grade", _empty("No independent grade is stored."))
-    grade, state = held.detail, str(held.detail["result"]).replace("_", " ")
+    body = _grade_body(held)
+    if held.earlier is not None:
+        note = "The latest check above gives no grade of this DCF. The last completed grade was:"
+        body += f"<div class='prose'>{markdown(note)}</div>{_grade_body(held.earlier)}"
+    return _section("Workbook grade", body)
+
+
+def _grade_body(held: dcf_judge.Standing) -> str:
+    grade, state = held.detail, held.result.replace("_", " ")
     lead = f"**{state.capitalize()}**" if held.valid else f"**Out of date** (it was {state})"
     head = f"{lead}: {held.words}. Reason: {grade['reason']}. Judge: {grade['judge_model']}."
     parts = [f"<div class='prose'>{markdown(head)}</div>"]
@@ -1853,7 +1862,7 @@ def _dcf_grade(store: KernelStore, ticker: str) -> str:
     if listed:
         heads = ["No.", "Severity", "Cell", "Defect", "Effect", "Status"]
         parts.append(_table(heads, listed))
-    return _section("Workbook grade", "".join(parts))
+    return "".join(parts)
 
 
 def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -> str:
@@ -1992,6 +2001,15 @@ _SHARED_LABELS = {
 }
 
 
+def _drifted(drift: Mapping[str, Any]) -> str:
+    """What a reader must know of a run that today's engine values otherwise."""
+    cases = ", ".join(
+        f"{case} {was:.2f} stored, " + ("no value today" if now is None else f"{now:.2f} today")
+        for case, (was, now) in drift["moved"].items()
+    )
+    return f" Older engine: {cases}."
+
+
 def shared_page(store: KernelStore, preview: Sequence[dict[str, Any]] | None = None) -> str:
     """The shared DCF assumptions every model starts from: the current set with a form for a
     new version, its history, and a re-price of every model (a preview first, then Save)."""
@@ -2044,7 +2062,8 @@ def shared_page(store: KernelStore, preview: Sequence[dict[str, Any]] | None = N
             f"<td class='num'>{_number(p.get('before'), 'per_share')}</td>"
             f"<td class='num'>{_number(p.get('after'), 'per_share')}</td>"
             f"<td>{escape(', '.join(cast(dict[str, Any], p.get('moved') or {})))}"
-            f"{escape(' ' + str(p['why'])) if p.get('why') else ''}</td></tr>"
+            f"{escape(' ' + str(p['why'])) if p.get('why') else ''}"
+            f"{escape(_drifted(p['engine_drift'])) if p.get('engine_drift') else ''}</td></tr>"
             for p in preview
         ]
         reprice = _table(["Ticker", "Model", "Status", "Before", "After", "Moved"], rows) + (

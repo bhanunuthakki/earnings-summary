@@ -234,7 +234,7 @@ def test_an_edit_without_a_reason_stops(sent: Sent) -> None:
 def test_the_sheet_of_an_earlier_push_stops(sent: Sent) -> None:
     store, _, drive = sent
     old = drive.data
-    dcf.edit(store, "NOW", {"price": "44"}, on=LATER, reason="Test price")
+    dcf.edit(store, "NOW", {"cash_m": "123"}, on=LATER, reason="Cash held for a purchase")
     store.commit()
     dcf_sheets.push(store, "NOW", drive, media=str)
     with pytest.raises(dcf.DcfError, match="the last push was run"):

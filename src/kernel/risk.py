@@ -982,18 +982,15 @@ def dcf_flags(store: KernelStore, tickers: Iterable[str], on: str) -> dict[str, 
 
 def upside(store: KernelStore, ticker: str, on: str) -> dict[str, Any] | None:
     """Expected, base, bull and bear DCF upside to the latest close: Σ p_s (fv_s / price − 1).
+    Without a usable close (``dcf.review_state``) it is to the price the run was made with.
     A share cannot lose more than its price, so each scenario stops at −100%. None for a DCF
     the owner has not reviewed (``dcf_flags`` names it)."""
     run = dcf.latest(store, ticker, on)
-    if run is None or dcf.review_state(store, run, on).state == "unreviewed":
+    review = dcf.review_state(store, run, on) if run is not None else None
+    if run is None or review is None or review.state == "unreviewed":
         return None
     detail = json.loads(run["detail_json"])
-    price_row = _latest(store, f"price:{ticker}", on)
-    price = (
-        float(price_row["value"])
-        if price_row and price_row["value"]
-        else _positive(detail.get("inputs", {}).get("price"))
-    )
+    price = review.price or _positive(detail.get("inputs", {}).get("price"))
     scenarios = cast(dict[str, Any], detail.get("scenarios") or {})
     weights = cast(dict[str, float], detail.get("weights") or dcf.WEIGHTS)
     if not price or any(

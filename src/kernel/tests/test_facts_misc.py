@@ -420,7 +420,22 @@ def test_dcf_assume_refuses_in_the_protected_window(
 
     monkeypatch.setattr(cli.dcf_assume, "propose", never)
     assert cli.main(["dcf", "assume", "--db", str(db), "--ticker", "ACME"]) == 4
-    assert "protected LLM window" in capsys.readouterr().err
+    said = capsys.readouterr().err
+    assert "protected LLM window" in said
+    assert "03:55-05:05 PT every day" in said and "19:55-23:35 PT on day 1 of the month" in said
+
+
+@pytest.mark.parametrize(
+    ("day", "clock", "closed"),
+    [
+        (2, "03:54", False), (2, "03:55", True), (2, "05:04", True), (2, "05:05", False),
+        (1, "19:54", False), (1, "19:55", True), (1, "23:34", True), (1, "23:35", False),
+        (2, "20:00", False),
+    ],
+)  # fmt: skip
+def test_the_refusal_names_the_hours_the_code_uses(day: int, clock: str, closed: bool) -> None:
+    now = dt.datetime.fromisoformat(f"2026-12-{day:02d}T{clock}")
+    assert loop.protected(now) is closed
 
 
 # --- 6. local issuer files -----------------------------------------------------------------

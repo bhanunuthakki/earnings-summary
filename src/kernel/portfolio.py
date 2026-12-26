@@ -615,17 +615,19 @@ def latam_stress(
         if t in CASH_LIKE:
             ret, label = 0.0, "cash-like (flat)"
         elif t in LATAM:
-            run, price = dcf.latest(store, t), store.series(f"price:{t}", end=on, latest_only=True)
-            why = "no bear DCF stored"
-            if run is not None and dcf.review_state(store, run, on).state == "unreviewed":
+            run, why = dcf.latest(store, t), "no bear DCF stored"
+            review = dcf.review_state(store, run, on) if run is not None else None
+            if review is not None and review.state == "unreviewed":
                 run, why = None, "the DCF is not reviewed"
+            elif review is not None and review.price is None:
+                run, why = None, review.why
             bear = (
                 json.loads(run["detail_json"])["scenarios"]["bear"]["value_per_share"]
                 if run
                 else None
             )
-            if run is not None and bear is not None and price and price[0]["value"]:
-                ret = max(-1.0, float(bear) / float(price[0]["value"]) - 1) * 100
+            if run is not None and bear is not None and review is not None and review.price:
+                ret = max(-1.0, float(bear) / review.price - 1) * 100
                 label = f"stored bear-case DCF [s:{run['id']}]"
             else:
                 ret, label = LATAM[t], f"fallback {LATAM[t]:+.0f}% ({why})"

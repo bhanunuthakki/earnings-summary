@@ -16,7 +16,15 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.workbook.defined_name import DefinedName
 
 from kernel import __main__ as cli
-from kernel import dcf, dcf_check, dcf_readiness, dcf_terminal, dcf_workbook
+from kernel import (
+    dcf,
+    dcf_check,
+    dcf_drivers,
+    dcf_readiness,
+    dcf_terminal,
+    dcf_workbook,
+    valuation,
+)
 from kernel.dcf_book import INPUT, TABS, a1
 from kernel.dcf_reading import Reading
 from kernel.store import KernelStore
@@ -63,7 +71,7 @@ JUDGED = ("Valuation", "Rests on judgment, largest first")
 def test_a_right_workbook_has_no_block(sample: Sample, tmp_path: Path) -> None:
     report = _verdict(sample, sample[2], tmp_path)
     assert report.ok and not report.blocks
-    assert {f.id for f in report.flags} == {"A4", "R2", "R3", "R4", "R5"}
+    assert {f.id for f in report.flags} == {"A4", "A9", "R2", "R3", "R4", "R5"}
     # The helper that edits a workbook adds no fault of its own.
     assert _verdict(sample, kit.changed(sample[2]), tmp_path).findings == report.findings
 
@@ -233,7 +241,7 @@ def test_a_fault_of_content_blocks(
 
 
 def test_every_block_has_a_fault_here() -> None:
-    of_the_run = {"A3", "R6", "R10", "R11"}
+    of_the_run = {"A3", "R6", "R10", "R11", "R13"}
     tried = {t for t, *_ in FORMS} | {t for t, *_ in FAULTS} | of_the_run
     assert tried == {name for name, severity, _ in dcf_check.CHECKS if severity == "block"}
 
@@ -363,6 +371,223 @@ def test_a_stored_reason_closes_the_gap_flags(sample: Sample, tmp_path: Path) ->
     assert why in str(Reading(content).figures.values())
 
 
+# --- the market inputs against the rows they cite ----------------------------------------------
+
+
+def _market(
+    path: Path,
+    *,
+    price: float,
+    rate: float,
+    source: dict[str, Any] | None = None,
+    later: Mapping[str, float] | None = None,
+    refreshed: str | None = None,
+    shared: float | None = None,
+    on: str = DAY,
+) -> dict[str, dcf_check.Finding]:
+    """The findings on a run at 124.53 and 4.30%, where the store holds ``price`` and ``rate`` on
+    its day and the yields ``later``. ``refreshed`` prices it again on that day; ``shared`` is the
+    rate of the shared set."""
+    store = kit.store_for(path, "NOW")
+    kit.evidence(store, "NOW", price=price, treasury=rate)
+    (row,) = store.series("macro:us_10y", latest_only=True)
+    held = {k: row[k] for k in row.keys() if k not in ("id", "supersedes_id")}  # noqa: SIM118
+    more = [{"value": v, "observed_on": day} for day, v in (later or {}).items()]
+    store.add_series([held | {"supersedes_id": None} | x for x in more])
+    if shared is not None:
+        rates = {"risk_free_rate": shared, "equity_risk_premium": 0.05, "tax_rate": 0.21}
+        dcf.set_shared(store, rates, on=kit.ON)
+    store.commit()
+    inputs = {**DOLLARS, "price": 124.53, "risk_free_rate": 0.0430}
+    run = kit.saved(store, "NOW", ENGINE, inputs, source=source)
+    if refreshed:
+        run = dcf.refresh(store, "NOW", on=refreshed)
+        store.commit()
+    (file := path / "now.xlsx").write_bytes(dcf_workbook.build(run, store, on).content)
+    found = dcf_check.check(store, run, file, on=on).findings
+    store.close()
+    return {f"{f.id} {'price' if 'price' in f.words else 'yield'}": f for f in found}
+
+
+def test_a_price_and_a_treasury_yield_that_their_cited_rows_deny_block(tmp_path: Path) -> None:
+    """The run of NOW that passed with no block: 124.53 against 75.91 and 4.30% against 4.84%."""
+    found = _market(tmp_path, price=75.91, rate=4.84)
+    price, rate = found["R13 price"], found["R13 yield"]
+    assert price.severity == rate.severity == "block"
+    assert "a price of 124.53" in price.words and "says 75.91" in price.words
+    assert "yield of 4.30%" in rate.words and "says 4.84%: 54 basis points" in rate.words
+    assert price.cells and rate.cells
+
+
+@pytest.mark.parametrize(
+    ("price", "rate", "blocks"),
+    [
+        (124.53, 4.30, set[str]()),
+        (123.31, 4.40, set[str]()),  # 1% and 10 basis points: inside the limits
+        (123.20, 4.30, {"R13 price"}),
+        (124.53, 4.41, {"R13 yield"}),
+        (124.53, 4.19, {"R13 yield"}),
+    ],
+)
+def test_the_limits_of_a_cited_market_figure(
+    tmp_path: Path, price: float, rate: float, blocks: set[str]
+) -> None:
+    found = _market(tmp_path, price=price, rate=rate)
+    assert {k for k in found if k.startswith("R13")} == blocks
+
+
+def test_a_treasury_yield_the_owner_set_is_a_flag_and_a_price_is_not(tmp_path: Path) -> None:
+    source = {
+        "overrides": [
+            {"key": "risk_free_rate", "from": 0.045, "to": 0.043, "reason": "x", "at": kit.ON},
+            {"key": "price", "from": 75.91, "to": 124.53, "reason": "x", "at": kit.ON},
+        ]
+    }
+    found = _market(tmp_path, price=75.91, rate=4.84, source=source)
+    assert found["R14 yield"].severity == "flag" and "The owner set it" in found["R14 yield"].words
+    assert "R13 yield" not in found and found["R13 price"].severity == "block"
+
+
+LATER = "2026-11-24"
+
+
+@pytest.mark.parametrize("refreshed", [None, LATER])
+def test_a_yield_that_moves_after_the_save_is_no_wrong_cite(
+    tmp_path: Path, refreshed: str | None
+) -> None:
+    """Right when it was saved: 11 basis points four days later is the market's move. A new price
+    keeps the rate, so the run still answers for the yield its assumptions were set on."""
+    moved = {LATER: 4.41}
+    found = _market(tmp_path, price=124.53, rate=4.30, later=moved, refreshed=refreshed, on=LATER)
+    assert not {k for k in found if k.endswith("yield") and k[:3] in ("R13", "R14")}
+
+
+def test_an_old_yield_goes_stale_and_a_wrong_one_still_blocks(tmp_path: Path) -> None:
+    late = "2026-12-08"
+    (old := tmp_path / "old").mkdir()
+    found = _market(old, price=124.53, rate=4.30, later={late: 4.84}, on=late)
+    assert "R13 yield" not in found
+    assert any("Treasury yield is stale" in f.words for f in found.values())
+    # A price refresh 18 days on cannot carry the old rate past the limit of a fresh yield.
+    (again := tmp_path / "again").mkdir()
+    found = _market(again, price=124.53, rate=4.30, later={late: 4.84}, refreshed=late, on=late)
+    assert "54 basis points" in found["R13 yield"].words
+    (wrong := tmp_path / "wrong").mkdir()
+    found = _market(wrong, price=124.53, rate=4.84, later={LATER: 4.30}, on=LATER)
+    assert "54 basis points" in found["R13 yield"].words
+
+
+@pytest.mark.parametrize("rate", [4.18, 4.42, 4.54])
+def test_the_rate_of_the_shared_set_is_the_owners_choice(tmp_path: Path, rate: float) -> None:
+    """The set follows the yield only past 25 basis points, so up to there no run is wrong."""
+    source = {"shared": {"version": 1}}
+    found = _market(tmp_path, price=124.53, rate=rate, source=source, shared=0.0430)
+    assert "R13 yield" not in found and found["R14 yield"].severity == "flag"
+    assert "The owner set it for all companies" in found["R14 yield"].words
+
+
+@pytest.mark.parametrize(
+    ("source", "shared"),
+    [
+        ({"shared": {"version": 1}}, 0.0420),  # the run is not at the rate of its set
+        ({"shared": {"version": 2}}, 0.0430),  # nor of a set that is not stored
+        ({}, 0.0430),  # and a run that records no set did not take it from there
+    ],
+)
+def test_another_rate_than_the_shared_one_still_blocks(
+    tmp_path: Path, source: dict[str, Any], shared: float
+) -> None:
+    found = _market(tmp_path, price=124.53, rate=4.42, source=source, shared=shared)
+    assert found["R13 yield"].severity == "block" and "R14 yield" not in found
+
+
+def test_buybacks_at_the_floor_of_the_shares_flag(sample: Sample, tmp_path: Path) -> None:
+    found = [f for f in _verdict(sample, sample[2], tmp_path).findings if f.id == "A9"]
+    assert found and {f.severity for f in found} == {"flag"}
+    assert any("The bull case would buy back over half" in f.words for f in found)
+
+
+# --- a workbook that is not the run, and a run that is not today's engine ----------------------
+
+
+def test_the_gate_says_when_an_earlier_engine_made_the_run(sample: Sample, tmp_path: Path) -> None:
+    """Both faults block. The owner's next step differs: value the run again, or fix the file."""
+    row = sample[1]
+    held = json.loads(row["detail_json"])["scenarios"]
+    old = {
+        k: {**held[k], "value_per_share": held[k]["value_per_share"] * 1.011} for k in dcf.WEIGHTS
+    }
+    aged = {**dict(_with(row, scenarios=old)), "value": row["value"] * 1.011}
+    report = _verdict(sample, sample[2], tmp_path, cast(sqlite3.Row, aged))
+    said = [f.words for f in report.blocks if f.id == "F5"]
+    assert len(said) == 3 and all("kernel dcf refresh values it again" in w for w in said)
+
+    cell = _spot(sample[3], VALUE[0], VALUE[1], dcf_workbook.RESULT_LABEL)
+    for figure, shown in ((1.0, "is 1.00"), ("#REF!", "is not a number")):
+        report = _verdict(sample, kit.changed(sample[2], figures={cell: figure}), tmp_path)
+        (words,) = [f.words for f in report.blocks if f.id == "F5"]
+        assert shown in words and "the workbook does not follow the run" in words
+
+
+@pytest.mark.parametrize(
+    ("engine", "inputs"),
+    [
+        ("meli_sotp", {**synthetic.MELI, "derive_capm": 1}),
+        ("platform_fcfe", {**synthetic.PLATFORM, "derive_ke_capm": 1}),
+    ],
+)
+def test_a_country_risk_premium_reaches_the_workbook(
+    tmp_path: Path, engine: str, inputs: dict[str, Any]
+) -> None:
+    """MELI: the run added the premium to its rates and the workbook had no cell for it, so the
+    workbook gave a bear value of 993.60 where the run holds 723.91."""
+    values = [dcf.value_of(engine, {**inputs, "country_risk_premium": p}) for p in (0.0, 0.02)]
+    assert None not in values and values[0] != values[1]
+    store = kit.store_for(tmp_path, "ACME")
+    kit.evidence(store, "ACME", price=inputs["price"])
+    row = kit.saved(store, "ACME", engine, {**inputs, "country_risk_premium": 0.02})
+    built = dcf_workbook.build(row, store, DAY)
+    (file := tmp_path / "acme.xlsx").write_bytes(built.content)
+    found = dcf_check.check(store, row, file, on=DAY).findings
+    store.close()
+    assert not [f.words for f in found if f.id in ("F5", "A1")]
+    tab, cell = kit.cells_of(built, "country_risk_premium")
+    assert Reading(built.content).book[tab][cell].value == 0.02
+
+
+# --- the names of the peers --------------------------------------------------------------------
+
+FOREIGN = ("EDR.MC", "BRK-B", "1548.HK", "GOTO.JK", "TRIP")
+
+
+def test_the_note_on_the_median_gives_each_name_back() -> None:
+    assert dcf_readiness.members_of(dcf_readiness.members_note(FOREIGN)) == set(FOREIGN)
+    assert dcf_readiness.members_of(dcf_readiness.members_note([])) == set()
+    assert dcf_readiness.members_of("Fewer than 3 usable multiples, so no median") == set()
+
+
+@pytest.mark.parametrize("ticker", ["BKNG", "TMO", "UBER"])
+def test_foreign_peers_are_named_and_pass_the_gate(tmp_path: Path, ticker: str) -> None:
+    """These three had a right note, and the gate lost each name after one with a full stop."""
+    store = kit.store_for(tmp_path, ticker)
+    kit.evidence(store, ticker, price=synthetic.FCFF["price"])
+    names = valuation.peer_set(ticker)["median"]
+    assert any("." in name for name in names)
+    (row,) = store.series("valuation:CRM:forward_pe", latest_only=True)
+    held = {k: row[k] for k in row.keys() if k != "id"}  # noqa: SIM118
+    store.add_series(
+        [held | {"series_key": f"valuation:{n}:forward_pe", "ticker": n} for n in names]
+    )
+    run = kit.saved(store, ticker, "fcff", synthetic.FCFF)
+    (file := tmp_path / "file.xlsx").write_bytes(dcf_workbook.build(run, store, DAY).content)
+    report = dcf_check.check(store, run, file, on=DAY)
+    store.close()
+    read = Reading(file)
+    (median,) = [x for x in read.under(*PEERS) if x.label == "Median"]
+    assert dcf_readiness.members_of(read.note(median)) == set(names)
+    assert not report.blocks, report.blocks
+
+
 # --- a model without business drivers ----------------------------------------------------------
 
 
@@ -370,7 +595,7 @@ def _other(
     path: Path, inputs: dict[str, Any], source: dict[str, Any] | None = None
 ) -> dict[str, dcf_check.Finding]:
     store = kit.store_for(path, "ACME")
-    kit.evidence(store, "ACME")
+    kit.evidence(store, "ACME", price=inputs["price"])
     row = kit.saved(store, "ACME", "fcff", inputs, source=source)
     (file := path / "acme.xlsx").write_bytes(dcf_workbook.build(row, store, DAY).content)
     return {f.id: f for f in dcf_check.check(store, row, file).findings}
@@ -433,6 +658,7 @@ def test_the_directive_states_the_limits_the_code_uses() -> None:
     modules: dict[str, Any] = {
         "dcf": dcf,
         "dcf_check": dcf_check,
+        "dcf_drivers": dcf_drivers,
         "dcf_readiness": dcf_readiness,
         "dcf_terminal": dcf_terminal,
     }

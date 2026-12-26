@@ -44,7 +44,8 @@ through the kernel gate, and you report what it wrote.
   duty rebuilds a DCF whose name printed since the run (a new run); `needs_review` lists models
   it did not save: owner-entered ones, failures, a new calculation rule and a value that moves
   by over 10% apart from the price input. Each held one names its old value, new value and
-  cause; `python -m kernel dcf rebuild --db <db> --ticker <T>` accepts it after the owner's yes.
+  cause, and the command that accepts it after the owner's yes: `python -m kernel dcf rebuild
+  --db <db> --ticker <T>`, with `--allow-jump` when the value is outside half to twice the old one.
 - Report: per step, what was acquired or failed (`sec`, `filings`, `transcripts`,
   `insiders`, `sweep`); each readout's `period_end`, `status` and artifact (reader
   `/r/<artifact_id>`); a refusal's reason. Say "no readout was due" when `readouts` is empty.
@@ -167,13 +168,15 @@ headless browser or a script.
 - Preconditions: no LLM. The reader page is `/dcf/assumptions`.
 - Report: the version and its values; per name, `status` (`preview`, `saved`, `current`,
   `not_shared`, `failed`), the value per share `before` and `after`, and the inputs that
-  moved. A DCF value is the owner's model, not a fact.
+  moved. Name every line with `engine_drift`: today's engine no longer gives the stored value
+  for the same inputs, and `kernel dcf refresh` values the run again. A DCF value is the
+  owner's model, not a fact.
 
 ## Signing off a DCF far from the price
 
 - A DCF over 60% from the latest price is `unreviewed`: the risk page, the LatAm stress and
-  the guards leave it out, and writers must say so. With no stored price it is
-  `cannot_judge`: a warning only.
+  the guards leave it out, and writers must say so. With no stored price, one in another
+  currency or one over 14 days old, it is `cannot_judge`, with the reason: a warning only.
 - Preview: `python -m kernel dcf signoff --db <db> --ticker <T> --reason "<why>"`. Writes
   nothing.
 - Save: the same command with `--save`, only after the owner gave the reason and said yes.
@@ -195,7 +198,8 @@ headless browser or a script.
 - Preconditions: no LLM. `cannot_judge` needs the missing reported figures first; it is not a
   pass.
 - Report: a table with `basis`, input and reported margin, input and reported SBC rate,
-  `value`, `corrected_value`, `change` and `why`; for a correction, `before` and `after`.
+  `value`, `corrected_value`, `change` and `why`, and `engine_drift` where a line has it; for a
+  correction, `before` and `after`.
 
 ## Investment decisions and process scorecard
 

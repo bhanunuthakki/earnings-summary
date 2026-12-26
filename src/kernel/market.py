@@ -19,7 +19,7 @@ import datetime as dt
 import json
 import math
 import sqlite3
-from collections.abc import Callable, Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
@@ -284,6 +284,43 @@ def past_reported_year(
     return tables, dict(ends) | (years_on if moved else {})
 
 
+def retired_years(
+    store: KernelStore,
+    ticker: str,
+    reported: ReportedYear | None,
+    written: Sequence[Mapping[str, Any]],
+    day: str,
+    captured: str,
+) -> list[dict[str, Any]]:
+    """A row with no value for each stored estimate of a year the issuer has reported that this
+    sync did not write again: every key of the year, because an older one would take the place of
+    the one retired. Before ``past_reported_year`` moved the table on, such a row held
+    the next year's figure, and ``current_consensus`` would give it for ``CONSENSUS_WINDOW_DAYS``
+    more. The old row stays as evidence of what was known on its own day."""
+    if reported is None:
+        return []
+    last = (reported.end + dt.timedelta(days=SAME_END_DAYS)).isoformat()
+    fresh = {str(r["series_key"]) for r in written}
+    return [
+        _row(
+            str(held["series_key"]),
+            ticker,
+            "consensus",
+            day,
+            None,
+            str(held["unit"]),
+            currency=held["currency"],
+            period_end=end,
+            detail={"rejected": CLOSED_YEAR, "published": held["value"], "retires": held["id"]},
+            captured_at=captured,
+            publisher=str(held["publisher"]),
+        )
+        for measure in ("eps", "revenue")
+        for end, held in _estimates(store, ticker, measure, day)
+        if end <= last and held["series_key"] not in fresh
+    ]
+
+
 def _row(
     key: str,
     ticker: str,
@@ -483,13 +520,12 @@ def mixed_basis(
     return gaap is not None and abs(stated - gaap.value) <= gaap.tolerance + 1e-9
 
 
-def current_consensus(
+def _estimates(
     store: KernelStore, ticker: str, measure: str, on: str
-) -> dict[str, sqlite3.Row]:
-    """The latest ``measure`` estimate per fiscal year end, as known on ``on``. A key the newest
-    syncs stopped writing is not current, and of two keys for one year end (a corrected or
-    drifted 52/53-week date) the newest observation wins. A row stored before
-    ``estimate_fault`` was asked at the sync is checked here."""
+) -> Iterator[tuple[str, sqlite3.Row]]:
+    """The year end and the latest row of each usable ``measure`` key, newest observation first.
+    A key the newest syncs stopped writing is left out. A row stored before ``estimate_fault``
+    was asked at the sync is checked here."""
     ticker = issuers.kernel_ticker(ticker)
     latest = {
         key: found[0]
@@ -498,10 +534,9 @@ def current_consensus(
         and (found := store.series(key, end=on, latest_only=True))
     }
     if not latest:
-        return {}
+        return
     newest = dt.date.fromisoformat(max(str(row["observed_on"]) for row in latest.values()))
     floor = (newest - dt.timedelta(days=CONSENSUS_WINDOW_DAYS)).isoformat()
-    out: dict[str, sqlite3.Row] = {}
     for key, row in sorted(
         latest.items(),
         key=lambda item: (item[1]["observed_on"], item[1]["captured_at"], item[1]["id"]),
@@ -512,10 +547,19 @@ def current_consensus(
             continue
         if estimate_fault(float(row["value"]), json.loads(row["detail_json"] or "{}")):
             continue
+        if str(row["observed_on"]) >= floor:
+            yield end, row
+
+
+def current_consensus(
+    store: KernelStore, ticker: str, measure: str, on: str
+) -> dict[str, sqlite3.Row]:
+    """The latest ``measure`` estimate per fiscal year end, as known on ``on``. Of two keys for
+    one year end (a corrected or drifted 52/53-week date) the newest observation wins."""
+    out: dict[str, sqlite3.Row] = {}
+    for end, row in _estimates(store, ticker, measure, on):
         day = dt.date.fromisoformat(end)
-        if str(row["observed_on"]) >= floor and all(
-            abs((day - dt.date.fromisoformat(held)).days) > SAME_END_DAYS for held in out
-        ):
+        if all(abs((day - dt.date.fromisoformat(held)).days) > SAME_END_DAYS for held in out):
             out[end] = row
     return dict(sorted(out.items()))
 
@@ -583,7 +627,8 @@ def sync(
     )
     if "0y" not in ends:
         result.reasons.append("no_fiscal_year_end")
-    estimates, ends = past_reported_year(estimates, ends, reported_year(store, ticker))
+    reported = reported_year(store, ticker)
+    estimates, ends = past_reported_year(estimates, ends, reported)
     street = consensus_rows(
         ticker,
         estimates,
@@ -598,7 +643,9 @@ def sync(
         for r in street
         if r["value"] is None
     ]
-    rows += street
+    retired = retired_years(store, ticker, reported, street, day0, captured)
+    result.reasons += [f"estimate_retired:{r['series_key']}:{CLOSED_YEAR}" for r in retired]
+    rows += street + retired
     currencies = {str(r["currency"]) for r in rows if r["currency"]}
     financial = str(quote.get("financial_currency") or "")
     currencies |= {financial} if financial else set()
