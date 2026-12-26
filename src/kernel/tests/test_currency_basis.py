@@ -339,6 +339,21 @@ def test_growth_guidance_takes_only_the_currency_its_figure_is_in(
     assert ("guidance vs" in line, tag in line) == (bool(tag), True)
 
 
+@pytest.mark.parametrize(
+    ("text", "currency"),
+    [
+        ("In US dollars, revenue from the top 10 customers grew 6% to 8%.", "USD"),
+        ("In US dollars, revenue of $52.3 billion, up 6% to 8%.", "USD"),
+        ("In US dollars, revenue of $52.3 billion, against growth of 6% to 8%.", None),
+        ("Growth of 6% to 8% in the quarter, measured in euros.", "EUR"),
+        ("Growth of 6% to 8% in the quarter, or 4% in euros.", None),
+    ],
+)
+def test_a_label_that_stands_apart_covers_one_figure(text: str, currency: str | None) -> None:
+    """The next one when it leads to it, past a count, and a change told in the same breath."""
+    assert artifacts.rate_currency(text, 6.0, 8.0) == currency
+
+
 # --- the gate -----------------------------------------------------------------------------------
 
 
@@ -403,6 +418,37 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "Revenue was {amount} billion NT dollars {level} (USD).",
         "In US dollars, revenue grew 50.9% (TWD) {own}.",
         "| Revenue (USD) | TWD{amount} billion {level} |",
+        # The label stands apart: any words may come between it and the figure.
+        "In US dollars, third quarter revenue was ${amount} billion {level}.",
+        "In US dollars, third quarter revenue was TWD{amount} billion {level}.",
+        "In US dollars, third quarter revenue grew 50.9% {own}.",
+        "Revenue, in US dollars, was ${amount} billion {level}.",
+        "Revenue, in US dollars, was TWD{amount} billion {level}.",
+        "Revenue was ${amount} billion in the quarter (USD) {level}.",
+        "Revenue was TWD{amount} billion in the quarter (USD) {level}.",
+        "Revenue grew 50.9% in the quarter (USD) {own}.",
+        "Revenue grew 50.9% in the third quarter, in US dollars {own}.",
+        "Revenue grew 50.9% {own} on strong demand, measured in US dollars.",
+        "Revenue grew 50.9% in Asia and Europe in US dollars {own}.",
+        "Revenue grew 50.9% in Asia and India in US dollars {own}.",
+        "Revenue was ${amount} billion {level}, a record in US dollar terms for ACME.",
+        "Revenue (USD) for the third quarter was TWD{amount} billion {level}.",
+        "Third quarter revenue in US dollars for ACME was TWD{amount} billion {level}.",
+        "Growth, expressed in US dollar terms, was a strong 50.9% {own}.",
+        "On a US dollar basis, the company's third quarter revenue grew 50.9% {own}.",
+        "In US dollars, as expected, wafer revenue grew 50.9% {own}.",
+        "In US dollars, we saw Q3 2026 revenue climb 50.9% {own}.",
+        "In US dollars, revenue, profit, and cash flow all grew 50.9% {own}.",
+        "- **In USD**, wafer revenue at the foundry grew 50.9% {own}.",
+        "In US dollars, demand held, and third quarter revenue grew 50.9% {own}.",
+        "In US dollars, the quarter was strong: revenue at the foundry grew 50.9% {own}.",
+        "Translated into US dollars, third quarter revenue grew 50.9% {own}.",
+        "Third quarter revenue, converted to US dollars, was TWD{amount} billion {level}.",
+        "When measured in US dollars, third quarter revenue grew 50.9% {own}.",
+        "Revenue grew 50.9% in the quarter {own}, in US dollars, beating the 41.2% guide [p:1].",
+        "US dollar third quarter revenue rose 50.9% {own}.",
+        "USD revenue for the third quarter rose 50.9% {own}.",
+        "| Revenue | ${amount} billion in the quarter (USD) {level} |",
     ],
 )
 def test_a_figure_in_a_currency_its_fact_is_not_in_is_refused(
@@ -512,6 +558,29 @@ def _healed(store: KernelStore, body: str) -> tuple[str, list[dict[str, object]]
             "Revenue was USD ${amount} billion {level}, against $52.3 billion [p:1].",
             "Revenue was TWD {amount} billion {level}, against $52.3 billion [p:1].",
         ),
+        (  # the label stands apart from the figure
+            "In US dollars, third quarter revenue was ${amount} billion {level}.",
+            "In TWD, third quarter revenue was TWD{amount} billion {level}.",
+        ),
+        (
+            "Revenue was ${amount} billion in the quarter (USD) {level}.",
+            "Revenue was TWD{amount} billion in the quarter (TWD) {level}.",
+        ),
+        (
+            "In US dollars, third quarter revenue grew 50.9% {own} and cash flow 21.5% [p:2].",
+            "In US dollars, third quarter revenue grew 50.9% (TWD, not USD) {own} and cash flow "
+            "21.5% [p:2].",
+        ),
+        (
+            "In US dollars, third quarter revenue was US$52.3 billion [p:1], up 50.9% {own}.",
+            "In US dollars, third quarter revenue was US$52.3 billion [p:1], up 50.9% "
+            "(TWD, not USD) {own}.",
+        ),
+        (  # words that are no figure's still speak in USD
+            "In US dollars growth slowed, but third quarter revenue was ${amount} billion {level}.",
+            "In US dollars growth slowed, but third quarter revenue was TWD{amount} billion "
+            "(TWD, not USD) {level}.",
+        ),
     ],
 )
 def test_a_correction_never_changes_the_currency_of_another_figure(
@@ -616,6 +685,25 @@ def test_a_restamp_corrects_an_older_text_and_records_it(
         "| Growth, USD against TWD | 41.2% {usd} | 50.9% {own} |",
         "| Revenue growth (USD) | 41.2% {usd} | 41.2% [p:1] |",
         "| Price (USD) | $290.50 {price} |",
+        # Words that speak in USD, but in another clause, of another figure or of what is billed.
+        "ACME bills in US dollars and its revenue grew 50.9% {own}.",
+        "Contracts are priced in US dollars, so third quarter revenue rose 50.9% {own}.",
+        "Third quarter revenue rose 50.9% {own} as ACME bills most customers in US dollars.",
+        "ACME, whose shares trade in US dollars, grew revenue 50.9% {own}.",
+        "In US dollars, ACME bills most customers, but revenue grew 50.9% {own}.",
+        "In US dollars growth was lower; third quarter revenue rose 50.9% {own}.",
+        "Revenue rose 50.9% {own}, helped by growth in USD contracts.",
+        "Revenue rose 50.9% {own}, helped by growth in US dollar denominated contracts.",
+        "Despite weakness in yen, third quarter revenue rose 50.9% {own}.",
+        "In euro markets, third quarter revenue grew 50.9% {own}.",
+        "Revenue rose 50.9% in NT dollars, not in US dollars {own}.",
+        "Revenue grew faster in NT dollars than in US dollars, up 50.9% {own}.",
+        "Revenue was TWD{amount} billion {level} and growth in US dollars was strong.",
+        "Revenue rose 50.9% {own} in the quarter (in US dollars, management reported 41.2% [p:1]).",
+        "Revenue rose 50.9% {own} in the quarter; in US dollars, growth was 41.2% [p:1].",
+        "Revenue rose 50.9% in the quarter {own}, while in US dollars it rose 41.2% [p:1].",
+        "In US dollars, third quarter revenue grew 41.2% [p:1] and in NT dollars 50.9% {own}.",
+        "In US dollars, third quarter revenue grew 41.2% {usd}, against 50.9% as reported {own}.",
     ],
 )
 def test_a_contrast_or_a_price_beside_foreign_growth_passes(
