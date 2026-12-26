@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import shlex
 import subprocess
 from collections.abc import Iterator
 from pathlib import Path
@@ -90,6 +91,10 @@ def test_a_session_limit_is_a_quota(monkeypatch: pytest.MonkeyPatch) -> None:
         "claude-opus-5-6 is not available on your plan",
         "Opus requires Pro or Max. Upgrade your plan to use it.",
         "Your account does not have access to claude-opus-5-6",
+        # wordings from memory, not from a downgraded account: the second would read as "auth"
+        "It may not exist or you may not have access to it. Run /model to pick another model.",
+        "Claude Opus is not available with the Claude Pro plan. If you have updated your "
+        "subscription plan recently, run /logout and /login for the plan to take effect.",
     ],
 )
 def test_a_plan_without_opus_falls_back_once_to_sonnet_on_the_subscription(
@@ -104,6 +109,23 @@ def test_a_plan_without_opus_falls_back_once_to_sonnet_on_the_subscription(
     llm.record(store, done, ticker="ACME", purpose="readout", prompt=PROMPT)
     detail = json.loads(store.runs("llm_call")[-1]["detail_json"])
     assert (detail["model"], detail["fallback_from"]) == (SONNET, OPUS)
+
+
+@pytest.mark.parametrize(
+    ("said", "reason"),
+    [
+        ("Invalid API key · Please run /login", "auth"),
+        ("Your plan's usage limit is reached and the model is not available", "quota"),
+        ("The file is not available. Make a plan first.", "exit_1"),
+    ],
+)
+def test_other_failures_do_not_fall_back(
+    monkeypatch: pytest.MonkeyPatch, said: str, reason: str
+) -> None:
+    calls = _cli(monkeypatch, _said(said))
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(PROMPT)
+    assert caught.value.reason == reason and len(calls) == 1
 
 
 def test_the_fallback_is_tried_once_and_its_limit_is_a_quota(
@@ -331,6 +353,50 @@ def _attack(store: KernelStore) -> None:
     store.commit()
 
 
+@pytest.mark.parametrize(
+    ("pinned", "judge"),
+    [
+        ([], [llm.AGY_MODEL, "gemini", modeleval.CROSS]),
+        (["--judge", OPUS], [OPUS, "claude", modeleval.PINNED_SAME]),
+    ],
+)
+def test_a_style_grade_records_its_judge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    pinned: list[str],
+    judge: list[str],
+) -> None:
+    db = tmp_path / "k.db"
+    KernelStore.create(db).close()
+    marks = ("source_fidelity", "reasoning_quality", "countercase", "calibration")
+
+    def answered(prompt: str, *, model: str) -> llm.Completion:
+        return llm.Completion(json.dumps({"scores": dict.fromkeys(marks, 1.0)}), model)
+
+    def open_window(_args: argparse.Namespace) -> bool:
+        return False
+
+    monkeypatch.setattr(llm, "complete", answered)
+    monkeypatch.setattr(llm, "agy_complete", answered)
+    monkeypatch.setattr(lens_cli, "_blocked", open_window)
+    command = ["eval", "style", "--db", str(db), "--grade", *pinned]
+    assert cli.main(command) == 0  # no attack on file: nothing is judged and nothing is written
+    assert "judge" not in json.loads(capsys.readouterr().out)["grade"]
+    kernel = KernelStore.open(db)
+    assert kernel.runs("style_drift_grade") == []
+    _attack(kernel)
+    kernel.close()
+    assert cli.main(command) == 0
+    said = json.loads(capsys.readouterr().out)["grade"]
+    kernel = KernelStore.open(db)
+    (row,) = kernel.runs("style_drift_grade")
+    kernel.close()
+    assert row["status"] == "graded" and json.loads(row["detail_json"]) == said
+    assert [said[k] for k in ("judge", "judge_family", "judge_independence")] == judge
+    assert said["score"] == 1.0
+
+
 @pytest.mark.parametrize(("reason", "code"), [("quota", "quota"), ("auth", "auth")])
 def test_a_paused_eval_exits_0_and_trust_shows_it_quietly(
     tmp_path: Path,
@@ -440,13 +506,64 @@ def test_a_gemini_candidate_is_metered_only_with_a_spend_cap(
 # --- the schedule registry -------------------------------------------------------------------
 
 
-def _registry() -> dict[str, dict[str, Any]]:
+SCHEDULE = reader_v4.REGISTRY.parent
+
+
+def _registry(part: str = "tasks") -> dict[str, Any]:
     loaded = json.loads(reader_v4.REGISTRY.read_text(encoding="utf-8"))
-    return cast(dict[str, dict[str, Any]], loaded["tasks"])
+    return cast(dict[str, Any], loaded[part])
 
 
-def test_each_registered_task_names_its_runner_schedule_and_command() -> None:
-    schedule = reader_v4.REGISTRY.parent
+def _parsed(monkeypatch: pytest.MonkeyPatch, command: str) -> dict[str, Any]:
+    """The arguments the real CLI reads from ``command``. Nothing runs."""
+
+    class ParsedError(Exception):
+        pass
+
+    parse = argparse.ArgumentParser.parse_args
+
+    def stop(parser: argparse.ArgumentParser, argv: list[str]) -> None:
+        raise ParsedError(vars(parse(parser, argv)))
+
+    with monkeypatch.context() as patch:
+        patch.setattr(argparse.ArgumentParser, "parse_args", stop)
+        with pytest.raises(ParsedError) as read:  # a usage error is a SystemExit and fails here
+            cli.main(shlex.split(command))
+    return cast(dict[str, Any], read.value.args[0])
+
+
+def test_each_portable_command_asks_for_what_its_windows_wrapper_does(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    given = {"db": "/k/counterread.db", "root": "/k/holdings", "backups": "/k/backups/daily"}
+    given |= {"scratch": "/k/drill-scratch", "cases": "/k/eval_cases", "month": "2026-12"}
+    given |= {"clone": "/clone", "sec_contact": "a@example.com"}
+    assert set(given) == set(_registry("placeholders"))
+    batch = {k.upper(): v for k, v in given.items()} | {"KHOME": "/k", "CANDIDATE": "gemini-4-neon"}
+    for name, spec in _registry().items():
+        wrapper = (SCHEDULE / f"run_{name.replace('counterread', 'kernel')}.bat").read_text("utf-8")
+        ran = re.findall(r'^"%PY%" -m kernel (.+?) >> ', wrapper, re.M)
+        steps = spec["entrypoint"].split("; ")
+        assert len(steps) == len(ran), name
+        for step, line in zip(steps, ran, strict=True):
+            assert step.startswith("python -m kernel ")
+            ours = _parsed(monkeypatch, step.removeprefix("python -m kernel ").format(**given))
+            filled = re.sub(r"%(\w+)%", lambda m: batch[m[1]], line).replace("\\", "/")
+            windows = _parsed(monkeypatch, filled)
+            if "eval run" in step:  # the wrapper pays for the candidate, the subscription does not
+                assert (ours.pop("spend_cap"), windows.pop("spend_cap")) == (None, 25.0)
+            assert ours == windows, (name, step)
+    assert 'set "CANDIDATE=gemini-4-neon"' in (SCHEDULE / "run_kernel_eval.bat").read_text("utf-8")
+
+
+def test_the_registry_names_the_environment_the_wrappers_set() -> None:
+    wrappers = "".join(p.read_text("utf-8") for p in SCHEDULE.glob("*.bat"))
+    for name, value in _registry("environment").items():
+        assert f'set "{name}=' in wrappers
+        assert set(re.findall(r"\{(\w+)\}", value)) <= set(_registry("placeholders"))
+
+
+def test_each_registered_task_names_its_runner_and_schedule() -> None:
     for name, spec in _registry().items():
         assert spec["runner"] in reader_v4.RUNNERS
         assert ("sidecar_id" in spec) is (spec["runner"] == "antigravity_automation")
@@ -454,13 +571,6 @@ def test_each_registered_task_names_its_runner_schedule_and_command() -> None:
         assert zone == "CRON_TZ=America/Los_Angeles" and len(fields) == 5
         hour, minute, _ = map(int, spec["start_time"].split(":"))
         assert (int(fields[0]), int(fields[1].partition("-")[0])) == (minute, hour), name
-        # the portable command runs the steps of the Windows wrapper, in its order
-        wrapper = (schedule / f"run_{name.replace('counterread', 'kernel')}.bat").read_text("utf-8")
-        steps = [s.removeprefix("python -m kernel ") for s in spec["entrypoint"].split("; ")]
-        ran = re.findall(r'^"%PY%" -m kernel (.+)', wrapper, re.M)
-        assert len(steps) == len(ran), name
-        for step, line in zip(steps, ran, strict=True):
-            assert set(step.split()) <= set(line.split()), (name, step)
     assert _registry()["counterread_eval"]["sidecar_id"] == "counterread-monthly-eval"
 
 

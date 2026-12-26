@@ -35,6 +35,10 @@ REGISTRY = Path(__file__).with_name("schedule") / "registry.json"
 SERVICES = ["es-dashboard", "portfolio_tracker_api"]
 FINE = ("ok", "saved", "reused", "extracted", "graded", "text_only")  # as the Trust page reads them
 NEUTRAL = ("running", "skipped", "partial")  # not over, not due, or done in part
+REPORTS = {  # a job that writes a run only when the fact check refuses its report: what it saves
+    "readout": "post_earnings_readout",
+    "pre_earnings_brief": "pre_earnings_brief",
+}
 CHECK_DAYS = 7
 RUNNING, NEVER_RAN = 267009, 267011  # Task Scheduler's last-result codes
 GRACE = dt.timedelta(hours=2)
@@ -512,6 +516,7 @@ def run_check(
         "days": CHECK_DAYS,
         "fine": FINE,
         "neutral": NEUTRAL,
+        "reports": REPORTS,
     }
     reply = call(config, request, transport)
     parts = {"status": "The services", "tasks": "The Windows tasks", "runs": "The database's runs"}

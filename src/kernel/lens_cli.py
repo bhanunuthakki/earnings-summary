@@ -175,6 +175,21 @@ def _rows(rows: list[Any]) -> list[dict[str, Any]]:
     return [dict(r) | {"detail": json.loads(r["detail_json"] or "{}")} for r in rows]
 
 
+def _judged(
+    store: KernelStore, job: str, result: dict[str, Any], judge: modeleval.Judge
+) -> dict[str, Any]:
+    """``result`` with its judge, also in the run it has just written: the marks of two model
+    families are not one series."""
+    row = store.last_run(job)
+    if result["status"] == "no_attack" or row is None:
+        return result  # nothing was judged, so no run was written
+    result = result | judge.detail()
+    kept = json.dumps(result, sort_keys=True)
+    store.finish_run(row["id"], status=row["status"], ended_at=row["ended_at"], detail_json=kept)
+    store.commit()
+    return result
+
+
 def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> tuple[Any, bool]:
     if args.command == "lens":
         writer = _writer(store, args.kind)
@@ -219,7 +234,8 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             complete = recorded(store, "style_drift_grade")
             chosen = modeleval.judge_model_for([llm.MODEL], pinned=args.judge)
             try:
-                out["grade"] = style.grade(store, lambda p: complete(p, chosen.model, "BOOK").text)
+                done = style.grade(store, lambda p: complete(p, chosen.model, "BOOK").text)
+                out["grade"] = _judged(store, "style_drift_grade", done, chosen)
             except llm.LLMError as error:
                 if not llm.deferrable(error):
                     raise

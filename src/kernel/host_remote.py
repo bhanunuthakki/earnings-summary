@@ -310,7 +310,13 @@ RUNS = """
 SELECT job, status, started_at, COALESCE(reason_code, json_extract(d, '$.reason'), '') AS reason,
   json_extract(d, '$.ticker') AS ticker, json_extract(d, '$.purpose') AS purpose,
   COALESCE(json_extract(d, '$.transport'), '') AS transport,
-  detail_json LIKE '%LLMError: quota%' AS paused
+  detail_json LIKE '%LLMError: quota%' AS paused,
+  status = 'refused' AND EXISTS (
+    SELECT 1 FROM artifacts a JOIN issuers i ON i.id = a.issuer_id
+    JOIN json_each(?) report ON report.key = job AND report.value = a.kind
+    WHERE i.ticker = json_extract(d, '$.ticker') AND a.created_at > started_at
+    AND substr(a.period_end, 1, 10) = substr(json_extract(d, '$.period_end'), 1, 10)
+  ) AS replaced
 FROM (SELECT *, CASE WHEN json_valid(detail_json) THEN detail_json ELSE '{}' END AS d FROM runs)
 WHERE started_at >= ? ORDER BY id
 """
@@ -319,19 +325,23 @@ WHERE started_at >= ? ORDER BY id
 def _recent_runs(req: dict[str, Any]) -> dict[str, Any]:
     """The failures since ``req['days']`` days ago, in groups. A failure followed by a good run
     of the same work is only counted, and a sign-in failure is over at the next good call on that
-    transport. A run that met the subscription limit, or an eval that waits, is ``queued``."""
+    transport. A saved report writes no run, so a refused one is over when a newer version of the
+    same quarter is on file, as ``KernelStore.refusals`` has it; ``req['reports']`` maps such a job
+    to its artifact kind. A run that met the subscription limit, or an eval that waits, is
+    ``queued``."""
     since = dt.datetime.now(dt.UTC) - dt.timedelta(days=int(req["days"]))
     fine, neutral = set(req["fine"]), set(req["neutral"])
     conn = _connect(req["db_path"])
     try:
-        rows = conn.execute(RUNS, (since.isoformat(timespec="seconds"),)).fetchall()
+        given = (json.dumps(req["reports"]), since.isoformat(timespec="seconds"))
+        rows = conn.execute(RUNS, given).fetchall()
     finally:
         conn.close()
     failing: dict[Any, list[dict[str, Any]]] = {}
     queued: dict[tuple[str, str], list[Any]] = {}
     newest: dict[str, str] = {}
     recovered = 0
-    for job, status_, started, reason, ticker, purpose, transport, paused in rows:
+    for job, status_, started, reason, ticker, purpose, transport, paused, replaced in rows:
         reason = str(reason)[:80]
         waits = status_ == "queued" or status_ == "quota" or reason.startswith("quota") or paused
         work = (job, ticker, purpose)
@@ -343,6 +353,8 @@ def _recent_runs(req: dict[str, Any]) -> dict[str, Any]:
             why = "quota" if paused or reason.startswith("quota") or not reason else reason
             held = queued.setdefault((job, why), [0, ""])
             held[0], held[1] = held[0] + 1, started
+        elif replaced:
+            recovered += 1
         elif status_ not in neutral:
             signed_out = reason in {"auth", "no_cli"} and transport
             row = {"job": job, "status": status_, "reason": reason, "transport": transport}

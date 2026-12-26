@@ -3100,7 +3100,11 @@ AUTOMATIONS = (
             ("Freeze cases", "saves up to three real cases for each kind of report."),
             ("Write twice", "has the current model and the candidate write each case."),
             ("Judge blind", "compares each pair twice without naming the model."),
-            ("Spend cap", "stops the candidate's paid calls at $25 a run."),
+            (
+                "Cost",
+                "uses your subscriptions. The Windows task, while it is switched on, pays for the "
+                "candidate's calls instead, up to $25 a run.",
+            ),
         ),
         "Windows task counterread_eval (run_kernel_eval.bat, 3.5 hour limit) does the same work: "
         "only one of the two should be switched on",

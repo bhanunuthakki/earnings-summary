@@ -65,8 +65,11 @@ GEMINI_USD_PER_MILLION = (3.0, 15.0)  # input, output (thinking tokens are outpu
 GEMINI_MAX_OUTPUT = 65_536  # thinking counts here: about 33k on a large prompt at "high"
 _QUOTA = ("usage limit", "limit will reset", "weekly limit", "5-hour limit", "out of extra usage")
 _QUOTA += ("session limit", "resets ")
-_MODEL_UNAVAILABLE = ("not available on your plan", "requires pro", "requires max")
-_MODEL_UNAVAILABLE += ("upgrade your plan", "does not have access to", "model not available")
+# A plan without the model. The CLI's exact words are not verified, so the pattern is loose.
+_MODEL_UNAVAILABLE = re.compile(
+    r"not (available|included|supported)\b[^.\n]{0,40}\bplan\b|requires (a )?(claude )?(pro|max)\b"
+    r"|upgrade your plan|(does|do|may) not have access to|model (is )?not available"
+)
 _AUTH = ("authentication", "oauth token", "token has expired", "invalid api key", "/login")
 _AUTH += ("not logged in", "credit balance")
 _AGY_SIZE = re.compile(r"(context|token|length|size|input)\w*( window)? limit|too (long|large)")
@@ -198,7 +201,7 @@ def _reason(text: str, default: str) -> str:
     low = text.lower()
     if any(p in low for p in _QUOTA):
         return "quota"
-    if any(p in low for p in _MODEL_UNAVAILABLE):
+    if _MODEL_UNAVAILABLE.search(low):  # first: it may also say to run /login
         return "model_unavailable"
     return "auth" if any(p in low for p in _AUTH) else default
 

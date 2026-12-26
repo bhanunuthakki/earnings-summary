@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from kernel import host, host_remote, reader_v4
+from kernel import host, host_remote, loop, prebrief, reader_v4
 from kernel.store import KernelStore
 
 
@@ -289,6 +289,26 @@ class Machine:
         kernel.commit()
         kernel.close()
 
+    def saved(self, ticker: str, kind: str, period_end: str, *, hours: int) -> None:
+        """A saved report. It writes no run, as the loop and the prebrief do not."""
+        kernel = KernelStore.open(self.db)
+        at = dt.datetime.now(dt.UTC) + dt.timedelta(hours=hours)
+        kernel.insert_one(
+            "artifacts",
+            {
+                "issuer_id": kernel.ensure_issuer(ticker),
+                "kind": kind,
+                "period_end": period_end,
+                "body_md": "BODY",
+                "citations_json": "[]",
+                "input_sha256": f"input {hours}",
+                "verification": "g",
+                "created_at": at.isoformat(timespec="seconds"),
+            },
+        )
+        kernel.commit()
+        kernel.close()
+
     def check(self, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, str]]:
         """The exit code, and the text under each of the three headings."""
 
@@ -379,6 +399,36 @@ def test_a_failure_followed_by_a_good_run_needs_no_action(
     assert "2 earlier failures were followed by a good run" in said["quiet"]
 
 
+@pytest.mark.parametrize("job", list(host.REPORTS))
+def test_a_refused_report_is_over_when_a_newer_one_is_saved(
+    machine: Machine, capsys: pytest.CaptureFixture[str], job: str
+) -> None:
+    def still_open() -> bool:
+        """What the check says, which must be what the Trust page's rule says."""
+        code, said = machine.check(capsys)
+        found = f"The fact check refused {job.replace('_', ' ')} for NU" in said["action"]
+        kernel = KernelStore.open(machine.db)
+        assert found is bool(kernel.refusals(job, host.REPORTS[job]))
+        kernel.close()
+        assert code == int(found)
+        return found
+
+    kernel = KernelStore.open(machine.db)
+    kernel.ensure_issuer("NU")
+    kernel.commit()
+    kernel.close()
+    machine.ran(job, "refused", "gate_refused", ticker="NU", period_end="2026-09-30")
+    assert still_open()
+    kind = host.REPORTS[job]
+    machine.saved("NU", kind, "2026-09-30", hours=-1)  # the version before the refused draft
+    machine.saved("NU", kind, "2026-06-30", hours=1)  # another quarter
+    machine.saved("NU", "research_memo", "2026-09-30", hours=1)  # another report
+    machine.saved("MELI", kind, "2026-09-30", hours=1)  # another company
+    assert still_open()
+    machine.saved("NU", kind, "2026-09-30", hours=1)
+    assert not still_open()
+
+
 def test_check_follows_the_registry_when_a_task_moves_to_antigravity(
     machine: Machine, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -421,3 +471,4 @@ def test_check_reads_run_statuses_as_the_trust_page_does() -> None:
     words = reader_v4._STATUSES  # pyright: ignore[reportPrivateUsage]
     assert set(host.FINE) == {status for status, said in words.items() if said == "Completed"}
     assert set(host.NEUTRAL) <= set(words)
+    assert host.REPORTS == {"readout": loop.KIND, prebrief.KIND: prebrief.KIND}
