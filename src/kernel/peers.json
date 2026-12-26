@@ -626,13 +626,24 @@
   "ARM",
   "MDTKF"
  ],
- "RBRK": [
-  "CRWD",
-  "CVLT",
-  "PANW",
-  "NTNX",
-  "RPD"
- ],
+ "RBRK": {
+  "basis": "data security, backup and security platform software",
+  "median": [
+   "CRWD",
+   "PANW",
+   "ZS",
+   "FTNT",
+   "CVLT",
+   "NTNX"
+  ],
+  "shown": [
+   {
+    "ticker": "RPD",
+    "reason": "little growth and high debt; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "RDDT": [
   "META",
   "PINS",

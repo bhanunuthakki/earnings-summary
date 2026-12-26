@@ -534,6 +534,7 @@ def test_the_gate_says_when_an_earlier_engine_made_the_run(sample: Sample, tmp_p
     [
         ("meli_sotp", {**synthetic.MELI, "derive_capm": 1}),
         ("platform_fcfe", {**synthetic.PLATFORM, "derive_ke_capm": 1}),
+        ("driver:acv", synthetic.ACV),
     ],
 )
 def test_a_country_risk_premium_reaches_the_workbook(
