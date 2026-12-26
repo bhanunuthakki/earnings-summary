@@ -1,0 +1,550 @@
+"""What the review of two live workbooks found: units, splits, open points, guidance and limits."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import dcf_check, dcf_history, dcf_readiness, dcf_workbook, thesis, valuation
+from kernel.dcf_draft import CASE_COL
+from kernel.dcf_reading import Line, Reading
+from kernel.store import KernelStore
+from kernel.tests import dcf_sheet_kit as kit
+from kernel.tests import dcf_synthetic as synthetic
+
+ENGINE, DAY = "driver:acv", "2026-11-21"
+DOLLARS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
+RUNS = {"evidence": ("NOW", DOLLARS), "core": ("VEEV", synthetic.ACV_CORE)}
+OPEN, WHOLE = "Do not trust yet", "Tests of the whole model"
+YEAR_END = dt.date(2026, 12, 31)
+
+
+def _gives(answer: Any) -> Callable[..., Any]:
+    def stand_in(*_: Any) -> Any:
+        return answer
+
+    return stand_in
+
+
+def _store(path: Path, name: str = "evidence") -> KernelStore:
+    store = kit.store_for(path, RUNS[name][0])
+    if name == "evidence":
+        kit.evidence(store, "NOW")
+    return store
+
+
+def _read(store: KernelStore, name: str = "evidence") -> Reading:
+    ticker, inputs = RUNS[name]
+    row = kit.saved(store, ticker, ENGINE, inputs)
+    return Reading(dcf_workbook.build(row, store, DAY).content)
+
+
+def _row(read: Reading, tab: str, heading: str, label: str) -> Line:
+    (found,) = [x for x in read.under(tab, heading) if x.label == label]
+    return found
+
+
+def _said(read: Reading, label: str) -> Any:
+    return read.figure(_row(read, "Valuation", OPEN, label), 2)
+
+
+def _history_row(read: Reading, label: str) -> Line:
+    (found,) = [x for x in read.lines if x.tab == "Historicals" and x.label == label]
+    return found
+
+
+def _add_facts(
+    store: KernelStore, ticker: str, key: str, unit: str, held: Sequence[tuple[str, str, float]]
+) -> None:
+    issuer = store.issuer_id(ticker)
+    if not store.documents_by_id([901]):
+        store.insert_rows(
+            "documents",
+            [{"id": 901, "issuer_id": issuer, "kind": "sec_annual_report", "source": "sec_edgar"}],
+        )
+    family = "financial" if key.startswith("fin:") else "kpi"
+    store.ensure_metrics([{"key": key, "family": family, "label": key.rpartition(":")[2]}])
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": issuer,
+                "document_id": 901,
+                "status": "admitted",
+                "metric_key": key,
+                "period_end": end,
+                "period_type": kind,
+                "dims_json": "{}",
+                "value": value,
+                "unit": unit,
+                "raw_value_text": str(value),
+                "kind": "reported",
+                "extractor": "kernel.extract.test",
+            }
+            for end, kind, value in held
+        ],
+    )
+    store.commit()
+
+
+def _claim(
+    store: KernelStore,
+    metric: str,
+    low: float,
+    quote: str,
+    *,
+    unit: str = "USD",
+    high: float | None = None,
+    made: str = "2026-10-28",
+) -> None:
+    store.ensure_metrics([{"key": f"claim:{metric}", "family": "kpi", "label": "guidance"}])
+    bounds = {"comparator": "range", "low": low, "high": high, "formula": None, "span": "year"}
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": store.issuer_id("NOW"),
+                "document_id": 900,
+                "status": "admitted",
+                "metric_key": f"claim:{metric}",
+                "period_end": YEAR_END.isoformat(),
+                "dims_json": json.dumps({"made": made, "span": "year"}),
+                "value": low,
+                "text_value": json.dumps(bounds, sort_keys=True),
+                "unit": unit,
+                "excerpt": quote,
+                "speaker": "CFO",
+                "kind": "management_claim",
+            }
+        ],
+    )
+    store.commit()
+
+
+# --- the reported history ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("value", "unit", "shown", "fmt", "words"),
+    [
+        (1_179_771_000.0, "usd", 1179.771, "n", ""),
+        (1_179_771_000.0, "USD", 1179.771, "n", ""),
+        (2_500_000_000.0, "EUR", 2500.0, "n", ""),
+        (1_179.771, "usd_m", 1179.771, "n", ""),
+        (1_179.771, "millions", 1179.771, "n", ""),
+        (1_179_771.0, "thousands", 1179.771, "n", ""),
+        (1.5, "usd_b", 1500.0, "n", ""),
+        (12.5, "percent", 0.125, "p", ""),
+        (12.5, "pct", 0.125, "p", ""),
+        (0.125, "ratio", 0.125, "p", ""),
+        (150.0, "bps", 0.015, "p", ""),
+        (115.0, "count", 115.0, "n", "A count, not in millions"),
+        (43.21, "USD", 43.21, "d2", "In single units of the currency, not in millions"),
+        (7.0, "turns", 7.0, "n", "As stored, not scaled"),
+        (7.0, None, 7.0, "n", "As stored, not scaled"),
+    ],
+)
+def test_a_stored_measure_is_put_in_the_units_of_the_tab(
+    value: float, unit: str | None, shown: float, fmt: str, words: str
+) -> None:
+    got = dcf_history.in_units(value, unit)
+    assert got == (pytest.approx(shown), fmt, words)
+
+
+def test_a_measure_in_whole_dollars_is_shown_in_millions(tmp_path: Path) -> None:
+    store = _store(tmp_path, "core")
+    for name, unit, value in (
+        ("rd_quality_subscription_revenue", "usd", 1_179_771_000.0),
+        ("vault_crm_live_customer_count_top_20_commitments", "count", 115.0),
+    ):
+        _add_facts(store, "VEEV", f"kpi:VEEV:{name}", unit, [("2025-12-31", "FY", value)])
+    read = _read(store, "core")
+    row = _history_row(read, "R&D and quality subscription revenue")
+    assert read.figure(row, dcf_history.LAST_YEAR) == pytest.approx(1179.771)
+    assert "not" not in read.note(row)
+    row = _history_row(read, "Customers live on Vault CRM")
+    assert read.figure(row, dcf_history.LAST_YEAR) == 115.0
+    assert read.note(row).startswith("A count, not in millions. [f:")
+
+
+COUNTS = [("2023-12-31", "FY", 205e6), ("2024-12-31", "FY", 1_040e6), ("2025-12-31", "FY", 1_047e6)]
+EPS = [("2023-12-31", "FY", 8.42), ("2024-12-31", "FY", 1.37), ("2025-12-31", "FY", 1.67)]
+SHARE_ROWS = ("Diluted shares, average (millions)", "GAAP earnings per share, diluted")
+
+
+@pytest.mark.parametrize(
+    ("split", "words"),
+    [
+        (("2025-12-18", 5.0), "before the 5-for-1 split of 2025-12-18"),
+        (("2025-12-18", 2.0), "on another share basis: a split or a large share issue came after"),
+        (("2022-06-01", 5.0), "on another share basis: a split or a large share issue came after"),
+        (None, "on another share basis: a split or a large share issue came after"),
+    ],
+    ids=["split", "other-size", "earlier", "none"],
+)
+def test_years_from_before_a_split_are_named_on_both_share_rows(
+    tmp_path: Path, split: tuple[str, float] | None, words: str
+) -> None:
+    store = _store(tmp_path)
+    _add_facts(store, "NOW", "fin:weighted_avg_shares_diluted", "shares", COUNTS)
+    _add_facts(store, "NOW", "fin:eps_diluted", "USD/shares", EPS)
+    if split is not None:
+        row = {
+            "series_key": "price:NOW",
+            "ticker": "NOW",
+            "kind": "price",
+            "observed_on": split[0],
+            "value": 30.0,
+            "unit": "USD",
+            "currency": "USD",
+            "publisher": "test",
+            "detail_json": json.dumps({"split": split[1]}),
+            "captured_at": f"{split[0]}T00:00:00+00:00",
+            "supersedes_id": None,
+        }
+        store.add_series([row])
+        store.commit()
+    read = _read(store)
+    for label in SHARE_ROWS:
+        note = read.note(_history_row(read, label))
+        assert note.startswith(f"FY2023A is as filed, {words}. [f:"), note
+
+
+def test_a_steady_share_count_has_no_split_note(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    steady = [(end, kind, 1_040e6 * 1.7**n) for n, (end, kind, _) in enumerate(COUNTS)]
+    _add_facts(store, "NOW", "fin:weighted_avg_shares_diluted", "shares", steady)
+    read = _read(store)
+    assert "as filed" not in read.note(_history_row(read, SHARE_ROWS[0]))
+
+
+def test_reported_rows_do_not_call_two_add_backs_non_gaap(tmp_path: Path) -> None:
+    read = _read(_store(tmp_path))
+    for tab in ("Historicals", "Model"):
+        labels = [x.label for x in read.lines if x.tab == tab]
+        assert "Operating income (ex-SBC & amort.)" in labels
+        assert "Operating margin (ex-SBC & amort.)" in labels
+        (row,) = [x for x in read.lines if x.tab == tab and x.label == dcf_history.EX_COSTS]
+        assert "excludes other one-off items" in read.note(row)
+    assert not [x for x in read.lines if x.tab == "Historicals" and "non-gaap" in x.label.lower()]
+    row = _history_row(read, dcf_history.EX_COSTS_MARGIN)
+    assert read.figure(row, dcf_history.LAST_YEAR) == pytest.approx((90 + 130 + 20) / 950)
+
+
+# --- open points ---------------------------------------------------------------------------------
+
+
+def test_the_open_points_list_each_status_that_is_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    crossed = {"bear": (3, 0.12)}
+    limits = [
+        dcf_readiness.Limit("r1", "Margin", "Operating margin below 15%", crossed, tested=True),
+        dcf_readiness.Limit("r2", "Growth", "Revenue growth below 2%", {}, tested=True),
+    ]
+    monkeypatch.setattr(dcf_readiness, "thesis_limits", _gives(limits))
+    monkeypatch.setattr(dcf_readiness, "do_not_trust", _gives([]))
+    read = _read(_store(tmp_path))
+    assert _said(read, "Open points") == "The rows below list what is open."
+    assert _said(read, "Consensus gaps over the limit").startswith("Revenue, FY2026E. ")
+    assert _said(read, "Outside company guidance") == "Revenue. "
+    assert _said(read, "Evidence too old or missing") == "None."
+    assert _said(read, "Thesis limits crossed") == "Operating margin below 15%. "
+    tests = _said(read, "Tests that say REVIEW")
+    for label, words in (
+        ("Implied growth test: bear, base, bull", "Implied growth"),
+        ("Fade range test: bear, base, bull", "Fade range"),
+    ):
+        row = _row(read, "Valuation", OPEN, label)
+        for case, col in zip(CASE_COL, (2, 3, 4), strict=True):
+            state = read.figure(row, col)
+            assert (f"{words}, {case}. " in tests) is (state == "REVIEW")
+
+
+def test_missing_evidence_is_an_open_point(tmp_path: Path) -> None:
+    said = _said(_read(_store(tmp_path, "core"), "core"), "Evidence too old or missing")
+    assert "Consensus, later years: MISSING. " in said and "Peer multiples: MISSING. " in said
+
+
+def test_nothing_open_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(dcf_readiness, "do_not_trust", _gives([]))
+    kinds = ("tests", "gaps", "guided", "fresh", "limits")
+    monkeypatch.setattr(dcf_workbook, "_signs", _gives({k: [] for k in kinds}))
+    assert _said(_read(_store(tmp_path)), "Open points") == "None is known."
+
+
+def test_the_longest_open_list_fits_its_row() -> None:
+    room = sum(12.5 * 7 + 5 for _ in range(9)) + 985
+    words = "".join(f"{x}, FY{y}E. " for x in ("Revenue", "EPS") for y in range(2026, 2034))
+    assert dcf_check.text_width(words, 10.0, bold=False) < room
+
+
+def test_an_input_without_a_cell_is_named_with_its_value(tmp_path: Path) -> None:
+    read = _read(_store(tmp_path, "core"), "core")
+    count = _row(read, "Valuation", WHOLE, "Inputs of the run that no cell shows")
+    assert read.figure(count, 2) == 1
+    row = _row(read, "Valuation", WHOLE, "Not in a cell, overlay: Overlay product")
+    assert read.figure(row, 2) == "0"
+
+
+# --- the largest judgment ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("effect", "how", "one_way", "words"),
+    [
+        (
+            -28.5,
+            "Base path held at its year 1 level",
+            True,
+            "Downside test: base path held at its year 1 level lowers the value by $",
+        ),
+        (
+            27.5,
+            "Base path held at its year 1 level",
+            True,
+            "Upside test: base path held at its year 1 level raises the value by $",
+        ),
+        (
+            -14.3,
+            "Base set to its bear or bull level",
+            False,
+            "Downside test: base set to its bear or bull level, the wider of its two moves, "
+            "lowers the value by $",
+        ),
+    ],
+    ids=["down", "up", "wider"],
+)
+def test_the_largest_judgment_says_which_way_it_moves_the_value(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    effect: float,
+    how: str,
+    one_way: bool,
+    words: str,
+) -> None:
+    only = [dcf_readiness.Judgment("operating_expenses", "Cost leverage", effect, how, one_way)]
+    monkeypatch.setattr(dcf_readiness, "judgments", _gives(only))
+    read = _read(_store(tmp_path))
+    (row,) = [x for x in read.lines if x.tab == "How to Use" and x.label == "Rests most on"]
+    said = read.figure(row, 2)
+    assert said == f"Cost leverage. {words}{abs(effect):.2f} a share"
+
+
+def test_a_held_path_is_one_way_and_a_level_is_not() -> None:
+    held = {x.key: x.one_way for x in dcf_readiness.judgments(ENGINE, synthetic.ACV_CORE)}
+    assert held["operating_expenses"] and not held["exit_multiple"]
+
+
+# --- company guidance ----------------------------------------------------------------------------
+
+
+def _guided(store: KernelStore) -> dict[str, dcf_readiness.Guided]:
+    return dcf_readiness.guidance(store, "NOW", YEAR_END)
+
+
+def test_subscription_guidance_is_never_read_as_total_revenue(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    quote = "We are raising subscription revenues to between $15,760 million and $15,785 million."
+    _claim(store, "fin:revenue", 15.76e9, quote, high=15.785e9, made="2026-11-05")
+    held = _guided(store)
+    assert held["subscription_revenue"].high == pytest.approx(15_785.0)
+    assert held["revenue"].high == pytest.approx(1_100.0)  # the guide for total revenue stays
+
+
+@pytest.mark.parametrize(
+    ("quote", "line"),
+    [
+        ("Subscription revenue of $1,000 million", "subscription_revenue"),
+        ("Total revenues of $1,000 million", "revenue"),
+        ("Total revenues of $1,000 million, subscription revenues of $900 million", "revenue"),
+        (
+            "Total revenues of $1,200 million and subscription revenues of $1,000 million",
+            "subscription_revenue",
+        ),
+        ("We expect $1,000 million for the year", "revenue"),
+    ],
+)
+def test_the_quote_decides_between_total_and_subscription_revenue(
+    tmp_path: Path, quote: str, line: str
+) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    store.insert_rows(
+        "documents",
+        [
+            {
+                "id": 900,
+                "issuer_id": store.issuer_id("NOW"),
+                "kind": "sec_annual_report",
+                "source": "sec_edgar",
+            }
+        ],
+    )
+    _claim(store, "revenue", 1.0e9, quote)
+    assert set(_guided(store)) == {line}
+
+
+def test_an_adjusted_figure_under_a_gaap_key_goes_to_the_adjusted_line(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _claim(store, "eps_diluted", 3.9, "Non-GAAP diluted EPS of $3.90", unit="USD/shares")
+    _claim(store, "operating_margin", 10.0, "GAAP operating margin of 10%", unit="percent")
+    _claim(store, "calc:operating_margin", 31.5, "Operating margin of 31.5%", unit="percent")
+    held = _guided(store)
+    assert held["non_gaap_operating_margin"].low == pytest.approx(0.315)
+    assert held["gaap_operating_margin"].low == pytest.approx(0.10)
+
+
+def test_the_workbook_tests_subscription_guidance_on_its_own_line(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    _claim(store, "revenue", 1.05e9, "Subscription revenues of $1,050 million", made="2026-11-05")
+    read = _read(store)
+    guide = "Company guidance for the first forecast year"
+    total = _row(read, "Valuation", guide, "Revenue")
+    assert [read.figure(total, c) for c in (3, 4)] == [1_000, 1_100]
+    ours = _row(read, "Valuation", guide, "Subscription revenue")
+    assert read.figure(ours, 3) == pytest.approx(1_050)
+    assert read.figure(ours, 2) < read.figure(total, 2)
+
+
+# --- thesis limits -------------------------------------------------------------------------------
+
+
+def _rule(kpi: str, comparator: str, threshold: float) -> thesis.Rule:
+    return thesis.Rule("r1", kpi, comparator, threshold, "percent", 1, f"{kpi} rule")
+
+
+def _with_rule(monkeypatch: pytest.MonkeyPatch, rule: thesis.Rule) -> None:
+    held = thesis.Thesis("VEEV", "0" * 64, {}, {rule.rule_id: rule})
+    monkeypatch.setattr(thesis, "get", _gives(held))
+
+
+def test_subscription_growth_limits_read_the_subscription_line(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = dcf_readiness.forecast(ENGINE, synthetic.ACV_CORE, "base")
+    assert "subscription_revenue_growth" not in paths[0]
+    growth = [r["subscription_revenue_growth"] for r in paths[1:]]
+    assert len(growth) == len(paths) - 1
+    _with_rule(monkeypatch, _rule("Subscription revenue growth", "lt", 99.0))
+    (limit,) = dcf_readiness.thesis_limits("VEEV", ENGINE, synthetic.ACV_CORE)
+    assert limit.tested and limit.since == 2
+    assert limit.crossed["base"] == (2, pytest.approx(growth[0]))
+    _with_rule(monkeypatch, _rule("Subscription revenue growth", "lt", -50.0))
+    (limit,) = dcf_readiness.thesis_limits("VEEV", ENGINE, synthetic.ACV_CORE)
+    assert limit.tested and not limit.crossed
+
+
+def test_the_workbook_says_from_which_year_the_limit_is_tested(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _with_rule(monkeypatch, _rule("Subscription revenue growth", "lt", 99.0))
+    read = _read(_store(tmp_path, "core"), "core")
+    (row,) = [
+        x
+        for x in read.under("Valuation", "Thesis limits a case crosses")
+        if x.label.startswith("Subscription revenue growth")
+    ]
+    assert read.figure(row, 6) == "CROSSED"
+    assert re.match(
+        r"Tested from FY20\d\dE, the first year with a year before it\.", read.note(row)
+    )
+    assert _said(read, "Thesis limits crossed").startswith("Subscription revenue growth")
+
+
+def test_a_measure_no_model_line_has_stays_untested(monkeypatch: pytest.MonkeyPatch) -> None:
+    _with_rule(monkeypatch, _rule("Net promoter score", "lt", 10.0))
+    (limit,) = dcf_readiness.thesis_limits("VEEV", ENGINE, synthetic.ACV_CORE)
+    assert not limit.tested and limit.since == 1
+
+
+# --- multiples -----------------------------------------------------------------------------------
+
+
+def _multiple(name: str, value: float, day: str, **detail: Any) -> dict[str, Any]:
+    return {
+        "series_key": f"valuation:NOW:{name}",
+        "ticker": "NOW",
+        "kind": "valuation",
+        "observed_on": day,
+        "value": value,
+        "unit": "x",
+        "currency": "USD",
+        "publisher": "test",
+        "detail_json": json.dumps(detail) if detail else None,
+        "captured_at": f"{day}T00:00:00+00:00",
+        "supersedes_id": None,
+    }
+
+
+FULL = {"months": 61, "low": 28.66, "high": 96.15, "median": 55.5}
+
+
+@pytest.mark.parametrize(
+    ("detail", "usual"), [(FULL, 55.5), ({"months": 61, "low": 28.66, "high": 96.15}, None)]
+)
+def test_the_own_trailing_multiple_has_its_full_history(
+    tmp_path: Path, detail: dict[str, Any], usual: float | None
+) -> None:
+    store = _store(tmp_path)
+    assert dcf_readiness.own_trailing(store, "NOW", kit.ON) is None
+    store.add_series(
+        [
+            _multiple("trailing_pe", 42.47, kit.ON),
+            _multiple("trailing_pe_percentile", 0.131, kit.ON, **detail),
+        ]
+    )
+    store.commit()
+    held = dcf_readiness.own_trailing(store, "NOW", kit.ON)
+    assert held is not None and (held.now, held.low, held.high) == (42.47, 28.66, 96.15)
+    assert held.usual == usual and held.span == "61 month-ends of the last 5 years"
+    read = _read(store)
+    trailing = "Own history, price over trailing GAAP earnings"
+    for label, want in (
+        ("Trailing multiple now", 42.47),
+        ("Lowest of its month-ends", 28.66),
+        ("Median of its month-ends", usual),
+        ("Highest of its month-ends", 96.15),
+        ("Share of month-ends at or below today's multiple", 0.131),
+    ):
+        assert read.figure(_row(read, "Valuation", trailing, label), 2) == want
+    # The forward multiple keeps its own window: the two are never one series.
+    own = dcf_readiness.own_multiple(store, "NOW", kit.ON)
+    assert own.span.startswith("9 dates")
+
+
+def test_a_history_of_another_day_is_not_joined_to_the_multiple(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.add_series(
+        [
+            _multiple("trailing_pe_percentile", 0.131, "2026-11-19", **FULL),
+            _multiple("trailing_pe", 42.47, kit.ON),
+        ]
+    )
+    store.commit()
+    held = dcf_readiness.own_trailing(store, "NOW", kit.ON)
+    assert held is not None and held.usual is None and held.share is None
+
+
+def test_the_curated_sets_say_why_a_name_is_outside_the_median() -> None:
+    now, veev = valuation.peer_set("NOW"), valuation.peer_set("VEEV")
+    assert now["basis"] and veev["basis"]
+    assert "workflow automation" in now["basis"] and "robotic process automation" in now["basis"]
+    assert {"PEGA", "PATH"} <= {p["ticker"] for p in now["shown"]}
+    assert (
+        veev["median"] == ["ORCL", "PTC", "CERT", "CRM", "DASTY"]
+        and "life sciences" in veev["basis"]
+    )
+    assert {p["ticker"] for p in veev["shown"]} == {"OTEX", "ROP", "SAP", "NOW", "WDAY"}
+
+
+def test_the_workbook_states_what_the_median_holds(tmp_path: Path) -> None:
+    read = _read(_store(tmp_path))
+    row = _row(read, "Valuation", "Peers, price over forward earnings", "What the median holds")
+    said = read.figure(row, 2)
+    assert said.startswith("Large-cap enterprise workflow") and said.endswith("model.")

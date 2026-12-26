@@ -27,6 +27,7 @@ from kernel.dcf_draft import (
     year_col,
 )
 from kernel.dcf_drivers import YEARS
+from kernel.dcf_history import EX_COSTS, EX_COSTS_MARGIN, EX_COSTS_NOTE
 from kernel.dcf_tabs import (
     CASE_HEADS,
     UNIT_FORMATS,
@@ -413,8 +414,9 @@ def _statements(d: Draft) -> None:
         note = "Charged beside the cost ratios, so heavy investment lowers profit"
         d.line("Model", "Depreciation charged as a cost", cells, note=note)
         ratio("Depreciation, share of revenue", "depreciation", "revenue")
-    shown("non_gaap_operating_income", hist="adjusted_operating_income")
-    ratio("Non-GAAP operating margin", "non_gaap_operating_income", "revenue", hist=True)
+    reported = "adjusted_operating_income"
+    shown("non_gaap_operating_income", words=EX_COSTS, hist=reported, note=EX_COSTS_NOTE)
+    ratio(EX_COSTS_MARGIN, "non_gaap_operating_income", "revenue", hist=True)
     shown("sbc_cost", hist="sbc", note="Charged once as a cost and never added back")
     ratio("Stock compensation, share of revenue", "sbc_cost", "revenue", hist=True)
     shown("one_offs")

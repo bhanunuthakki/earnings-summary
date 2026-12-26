@@ -245,6 +245,12 @@ def _driver_evidence(
     if own.now is not None:
         usual = "" if own.usual is None else f"; median of its history {own.usual:.1f}x"
         lines.append(f"own forward P/E: {own.now:.1f}x {own.cite}{usual} ({own.span})")
+    if (past := dcf_readiness.own_trailing(store, ticker, on)) is not None:
+        words = f"own trailing GAAP P/E, another basis than forward: {past.now:.1f}x {past.cite}"
+        for name, value in (("low", past.low), ("median", past.usual), ("high", past.high)):
+            words += "" if value is None else f"; {name} {value:.1f}x"
+        words += "" if past.share is None else f"; at or above {past.share:.0%} of them"
+        lines.append(f"{words} ({past.span}) {past.history}".rstrip())
     return lines
 
 

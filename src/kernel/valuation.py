@@ -21,6 +21,7 @@ import json
 import math
 import re
 import sqlite3
+import statistics
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib import resources
@@ -527,6 +528,7 @@ def trailing_pe(
             months=len(history),
             low=min(history),
             high=max(history),
+            median=statistics.median(history),
             method=PERCENTILE_METHOD,
             split_basis=[[d, f] for d, f in market.splits(store, ticker) if start <= d <= day],
         )

@@ -121,6 +121,12 @@ def _unlink(book: Any) -> None:
     next(c for c in cells if str(c.value).startswith("=Model!")).font = Font(color="FF000000")
 
 
+def _shaded_peer(ws: Any) -> None:
+    peers = "Peers, price over forward earnings"
+    top = next(row for row in range(1, ws.max_row) if ws.cell(row, 1).value == peers)
+    ws.cell(top + 1, 2).fill = _shade(INPUT)
+
+
 def _low(ws: Any) -> None:
     ws.row_dimensions[9].height = 15
 
@@ -140,7 +146,7 @@ FORMS: list[tuple[str, str, Callable[[Any], None]]] = [
     ("S5", "font colour FF0000", _styles("Valuation", "B32", font=Font(color="FFFF0000"))),
     ("S6", "blue font", _styles("Valuation", "B12", font=Font(color="FF000000"))),
     ("S6", "green font", _unlink),
-    ("S7", "cross-check is cream", _styles("Valuation", "B198", fill=_shade(INPUT))),
+    ("S7", "cross-check is cream", _each("Valuation", _shaded_peer)),
     ("S7", "holds a formula", _styles("Valuation", "B32", fill=_shade(INPUT))),
 ]
 
