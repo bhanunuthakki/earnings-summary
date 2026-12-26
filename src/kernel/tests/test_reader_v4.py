@@ -2029,7 +2029,7 @@ def test_library_links_the_latest_of_each_report(base: str) -> None:
     assert "Copy kernel dcf push" in row and "dcf push --ticker ACME" in row
     beta = page.split("data-href='/c/BETA'", 1)[1].split("</tr>", 1)[0]
     assert beta.count("None yet") == 4 and "WCH" not in page
-    assert page.count("aria-sort='none'") == 6 and "data-sort" in page
+    assert page.count("aria-sort='none'") == 7 and "data-sort" in page
 
 
 def test_library_links_the_sheet_when_one_is_stored(db: Path, base: str) -> None:

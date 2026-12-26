@@ -13,6 +13,10 @@ Each push and pull is a ``runs`` row (job ``dcf_sheet:<T>``) with the Sheet id a
 edited it), unless the caller says to overwrite; Google's version history keeps every state.
 A push stores the workbook's cell map and layout version and sends no workbook that fails
 ``dcf_check``. ``pull`` exports that Sheet as xlsx and saves the owner's edits as a run.
+
+``link`` makes a Sheet that already exists the company's Sheet, ``index`` lists every followed
+company with its tier, run, Sheet, review and grade, and ``push_all`` brings the Sheets up to
+date. A Sheet in the trash or gone from Drive is ``trashed``: nothing is sent to it.
 """
 
 from __future__ import annotations
@@ -24,16 +28,29 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, NamedTuple, cast
 
-from kernel import dcf, dcf_check, dcf_import, dcf_workbook, gdrive, issuers
+from kernel import (
+    dcf,
+    dcf_check,
+    dcf_import,
+    dcf_judge,
+    dcf_tier,
+    dcf_workbook,
+    gdrive,
+    issuers,
+    roster,
+)
 from kernel.store import KernelStore
 
 SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 SHEET = "application/vnd.google-apps.spreadsheet"
+FOLDER = "application/vnd.google-apps.folder"
+FOLDER_ENV = "DCF_GSHEETS_FOLDER"  # the Drive folder of new Sheets, by name or ID
+_ID = re.compile(r"[A-Za-z0-9_-]{25,}")  # what a Drive ID looks like, and no folder name does
 send = operator.methodcaller("execute")  # a Drive request runs when executed
 
 
@@ -127,8 +144,18 @@ class SheetEditedError(dcf.DcfError):
     """The owner edited the Sheet after the last push or pull: pull first, or overwrite."""
 
 
-def _last(store: KernelStore, ticker: str, op: str | None = None) -> dict[str, Any] | None:
-    """The newest record of the Sheet, or of its pushes or pulls alone."""
+class SheetGoneError(dcf.DcfError):
+    """The Sheet is in the trash or gone from Drive: restore it, or overwrite to make a new one."""
+
+
+class WorkbookBlockedError(dcf.DcfError):
+    """``dcf_check`` has a blocking finding, so the workbook is not sent."""
+
+
+def _last(
+    store: KernelStore, ticker: str, op: str | None = None, sheet: str | None = None
+) -> dict[str, Any] | None:
+    """The newest record of the company's Sheet; of one kind (``op``) or one Sheet alone."""
     canon = issuers.kernel_ticker(ticker)
     all_runs = [
         run for alias in issuers.ticker_aliases(canon) for run in store.runs(f"dcf_sheet:{alias}")
@@ -138,9 +165,13 @@ def _last(store: KernelStore, ticker: str, op: str | None = None) -> dict[str, A
     ):
         loaded: object = json.loads(run["detail_json"] or "{}")
         detail = cast(dict[str, Any], loaded) if isinstance(loaded, dict) else {}
-        if op is None or detail.get("op") == op:
+        if op in (None, detail.get("op")) and sheet in (None, detail.get("sheet_id")):
             return detail | {"at": str(run["started_at"] or "")}
     return None
+
+
+def sheet_url(file_id: str) -> str:
+    return f"https://docs.google.com/spreadsheets/d/{file_id}/edit"
 
 
 def sheet_id(store: KernelStore, ticker: str) -> str | None:
@@ -181,10 +212,46 @@ def _instant(text: str) -> dt.datetime:
     return dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
 
 
-def _modified(client: Any, file_id: str) -> str | None:
-    found: object = send(client.files().get(fileId=file_id, fields="modifiedTime"))
-    stamp = cast(dict[str, Any], found).get("modifiedTime") if isinstance(found, dict) else None
-    return str(stamp) if stamp else None
+class _File(NamedTuple):
+    """A Drive file as it is now."""
+
+    modified: str | None
+    gone: str = ""  # why nothing can be read from it or sent to it
+    mime: str = ""
+    name: str = ""
+
+
+def _look(client: Any, file_id: str) -> _File:
+    """A file in the trash still answers and takes an update, so a push there would be lost."""
+    fields = "name,mimeType,modifiedTime,trashed"
+    try:
+        found = cast(dict[str, Any], send(client.files().get(fileId=file_id, fields=fields)))
+    except gdrive.DriveError as error:
+        if error.status != 404:
+            raise
+        return _File(None, "is not in Drive, or this app cannot see it")
+    stamp, gone = found.get("modifiedTime"), "is in the Drive trash" if found.get("trashed") else ""
+    mime, name = str(found.get("mimeType") or ""), str(found.get("name") or "")
+    return _File(str(stamp) if stamp else None, gone, mime, name)
+
+
+def _present(client: Any, ticker: str, file_id: str, way_out: str) -> _File:
+    file = _look(client, file_id)
+    if file.gone:
+        raise SheetGoneError(f"{ticker}: the Sheet {file.gone}; {way_out}")
+    return file
+
+
+def _edited(last: dict[str, Any], now: str | None) -> str | None:
+    if now is None:
+        return None
+    seen = last.get("modified_time")
+    if seen:
+        return now if _instant(now) > _instant(str(seen)) else None
+    if last.get("op") == "link":  # a Sheet the kernel never read: all of it can be the owner's
+        return now
+    grace = _instant(last["at"]) + dt.timedelta(seconds=60) if last["at"] else None
+    return now if grace is None or _instant(now) > grace else None
 
 
 def edited_since(store: KernelStore, ticker: str, client: Any) -> str | None:
@@ -193,35 +260,80 @@ def edited_since(store: KernelStore, ticker: str, client: Any) -> str | None:
     last = _last(store, ticker)
     if last is None:
         return None
-    now = _modified(client, str(last["sheet_id"]))
-    if now is None:
-        return None
-    seen = last.get("modified_time")
-    if seen:
-        return now if _instant(now) > _instant(str(seen)) else None
-    grace = _instant(last["at"]) + dt.timedelta(seconds=60) if last["at"] else None
-    return now if grace is None or _instant(now) > grace else None
+    canon = issuers.kernel_ticker(ticker)
+    return _edited(last, _present(client, canon, str(last["sheet_id"]), "restore it").modified)
+
+
+def sheet_health(store: KernelStore, ticker: str, client: Any = None) -> dict[str, Any]:
+    """The state of a company's Sheet, and why: ``in_sync``, ``sheet_behind``, ``owner_edited``,
+    ``unlinked`` (a model and no Sheet), ``trashed`` or ``no_model``. Only a look in Drive
+    (``client``) finds an edit or a missing Sheet; ``drive_checked`` says if there was one."""
+    canon = issuers.kernel_ticker(ticker)
+    local, last = sheet_status(store, canon), _last(store, canon)
+
+    def said(state: str, why: str) -> dict[str, Any]:
+        known = str(last["sheet_id"]) if last else None
+        return {
+            "state": state,
+            "why": why,
+            "sheet_id": known,
+            "url": sheet_url(known) if known else None,
+            "drive_checked": bool(last and client is not None),
+        }
+
+    if last is None:
+        if local["latest_run"] is None:
+            return said("no_model", "no DCF is stored")
+        return said("unlinked", "the model has no Sheet yet")
+    known = str(last["sheet_id"])
+    file = _look(client, known) if client is not None else None
+    if file and file.gone:
+        return said("trashed", f"the Sheet {file.gone}")
+    if local["latest_run"] is None:
+        return said("no_model", "a Sheet is linked and no DCF is stored")
+    if edited := _edited(last, file.modified) if file else None:
+        return said("owner_edited", f"the Sheet changed at {edited}, after the last push or pull")
+    if last.get("op") == "link" and not last.get("modified_time"):
+        return said("owner_edited", "the linked Sheet holds contents the kernel never read")
+    if local["status"] == "behind":
+        return said("sheet_behind", f"the Sheet does not show run {local['latest_run']}")
+    sent = _last(store, canon, "push", known)
+    if sent and sent.get("layout_version") != dcf_workbook.LAYOUT_VERSION:
+        return said("sheet_behind", "the Sheet has an older workbook layout")
+    return said("in_sync", f"the Sheet shows run {local['latest_run']}")
 
 
 def _record(store: KernelStore, ticker: str, detail: dict[str, Any]) -> None:
-    canon = issuers.kernel_ticker(ticker)
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    own = not store.in_transaction
-    if own:
-        store.begin()
-    store.insert_one(
-        "runs",
-        {
-            "job": f"dcf_sheet:{canon}",
-            "started_at": stamp,
-            "ended_at": stamp,
-            "status": "ok",
-            "reason_code": None,
-            "detail_json": json.dumps(detail),
-        },
+    store.log_run(f"dcf_sheet:{issuers.kernel_ticker(ticker)}", detail, at=stamp)
+
+
+def folder_id(client: Any, folder: str) -> str:
+    """The Drive folder of new Sheets, from its ID, its address or its name. A name with no folder
+    yet makes one; only a folder this app made can be found."""
+    folder = folder.strip()
+    given = re.search(r"/folders/([A-Za-z0-9_-]+)", folder)
+    if given or _ID.fullmatch(folder):
+        known = given[1] if given else folder
+        found = _look(client, known)
+        if found.gone or found.mime != FOLDER:
+            why = found.gone or "is a file and not a folder"
+            raise dcf.DcfError(f"the Drive folder {known} {why}; give a folder name to make one")
+        return known
+    if not folder:
+        raise dcf.DcfError("the Drive folder has no name")
+    name = folder.replace("\\", "\\\\").replace("'", "\\'")
+    listed = client.files().list(
+        q=f"mimeType = '{FOLDER}' and name = '{name}' and trashed = false",
+        fields="files(id)",
     )
-    if own:
-        store.commit()
+    same = cast(list[dict[str, Any]], send(listed).get("files") or [])
+    if len(same) > 1:
+        raise dcf.DcfError(f"more than one Drive folder is named {folder!r}; give its ID")
+    if same:
+        return str(same[0]["id"])
+    body = {"name": folder, "mimeType": FOLDER}
+    return str(send(client.files().create(body=body, fields="id"))["id"])
 
 
 def _workbook(store: KernelStore, row: sqlite3.Row, path: Path) -> dict[str, Any]:
@@ -230,7 +342,7 @@ def _workbook(store: KernelStore, row: sqlite3.Row, path: Path) -> dict[str, Any
     cell_map = dcf_workbook.write(row, path, store)
     if blocks := dcf_check.check(store, row, path).blocks:
         more = f" (and {len(blocks) - 1} more)" if blocks[1:] else ""
-        raise dcf.DcfError(f"{row['ticker']}: nothing was pushed; {blocks[0]}{more}")
+        raise WorkbookBlockedError(f"{row['ticker']}: nothing was pushed; {blocks[0]}{more}")
     return {"layout_version": cell_map["layout_version"], "cell_map": cell_map}
 
 
@@ -241,21 +353,36 @@ def push(
     *,
     share_with: str | None = None,
     overwrite: bool = False,
+    folder: str | None = None,
+    parent: str | None = None,
     media: Any = upload_body,
 ) -> dict[str, Any]:
-    """Export the latest run (live formulas) and upload it; the first push creates the Sheet.
-    Refuses when the owner edited the Sheet since the last push or pull, unless ``overwrite``."""
+    """Export the latest run (live formulas) and upload it; the first push creates the Sheet, in
+    ``folder`` (or ``DCF_GSHEETS_FOLDER``) when one is given; ``parent`` is the ID of a folder
+    already looked up. The Sheet is recorded before it is shared with ``share_with``, so a failed
+    share leaves no Sheet the kernel does not know, and the next push can share it. Refuses when
+    the owner edited the Sheet since the last push or pull, or when it is gone, unless
+    ``overwrite``: that replaces the edits, or makes a new Sheet."""
     ticker = issuers.kernel_ticker(ticker)
     row = dcf.latest(store, ticker)
     if row is None:
         raise dcf.DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
-    known = sheet_id(store, ticker)
-    edited = edited_since(store, ticker, client) if known and not overwrite else None
-    if edited:
-        raise SheetEditedError(
-            f"{ticker}: the Sheet was edited at {edited}, after the last push or pull; "
-            "pull first, or push with overwrite to replace those edits"
-        )
+    last = _last(store, ticker)
+    known = replaced = str(last["sheet_id"]) if last else None
+    if last and known:
+        file = _look(client, known)
+        if file.gone and not overwrite:
+            raise SheetGoneError(
+                f"{ticker}: the Sheet {file.gone}; restore it or link another one, or push with "
+                "overwrite to make a new Sheet"
+            )
+        if file.gone:
+            known = None
+        elif not overwrite and (edited := _edited(last, file.modified)):
+            raise SheetEditedError(
+                f"{ticker}: the Sheet was edited at {edited}, after the last push or pull; "
+                "pull first, or push with overwrite to replace those edits"
+            )
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / f"{ticker}.xlsx"
         kept = _workbook(store, row, path)
@@ -265,16 +392,12 @@ def push(
             sent = send(files.update(fileId=known, media_body=body, fields="id,modifiedTime"))
             new_id = known
         else:
-            meta = {"name": f"{ticker} DCF (Counterread)", "mimeType": SHEET}
+            meta: dict[str, Any] = {"name": f"{ticker} DCF (Counterread)", "mimeType": SHEET}
+            folder = folder or os.environ.get(FOLDER_ENV, "").strip()
+            if parent or folder:
+                meta["parents"] = [parent or folder_id(client, str(folder))]
             sent = send(files.create(body=meta, media_body=body, fields="id,modifiedTime"))
             new_id = str(sent["id"])
-            if share_with:
-                grant = {"type": "user", "role": "writer", "emailAddress": share_with}
-                send(
-                    client.permissions().create(
-                        fileId=new_id, body=grant, sendNotificationEmail=False, fields="id"
-                    )
-                )
     given: object = sent
     modified = cast(dict[str, Any], given).get("modifiedTime") if isinstance(given, dict) else None
     _record(
@@ -284,13 +407,30 @@ def push(
             "sheet_id": new_id,
             "op": "push",
             "from_run": f"[s:{row['id']}]",
-            "modified_time": modified or _modified(client, new_id),
+            "modified_time": modified or _look(client, new_id).modified,
             "overwrote": bool(overwrite and known),
+            **({"replaced": replaced} if replaced not in (None, new_id) else {}),
             **kept,
         },
     )
-    url = f"https://docs.google.com/spreadsheets/d/{new_id}/edit"
-    return {"sheet_id": new_id, "url": url, "created": not known, "run": f"[s:{row['id']}]"}
+    if share_with:
+        grant = {"type": "user", "role": "writer", "emailAddress": share_with}
+        ask = client.permissions().create(
+            fileId=new_id, body=grant, sendNotificationEmail=False, fields="id"
+        )
+        try:
+            send(ask)
+        except gdrive.DriveError as error:
+            raise dcf.DcfError(
+                f"{ticker}: the Sheet {sheet_url(new_id)} is saved and recorded but not shared "
+                f"({error}); push {ticker} again with the account to share it"
+            ) from error
+    return {
+        "sheet_id": new_id,
+        "url": sheet_url(new_id),
+        "created": not known,
+        "run": f"[s:{row['id']}]",
+    }
 
 
 def pull(
@@ -303,12 +443,12 @@ def pull(
     known = sheet_id(store, ticker)
     if known is None:
         raise dcf.DcfError(f"{ticker}: no kernel Sheet yet; push one first")
-    modified = _modified(client, known)
+    modified = _present(client, ticker, known, "restore it, or link another one").modified
     data = send(client.files().export(fileId=known, mimeType=XLSX))
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
         path = Path(tmp) / f"{ticker}.xlsx"
         path.write_bytes(data)
-        sent = _last(store, ticker, "push") or {}
+        sent = _last(store, ticker, "push", known) or {}
         row = dcf.import_sheet(
             store,
             ticker,
@@ -323,3 +463,177 @@ def pull(
     detail = {"sheet_id": known, "op": "pull", "to_run": f"[s:{row['id']}]"}
     _record(store, ticker, detail | {"modified_time": modified, "shows_older_run": old})
     return row
+
+
+def link(
+    store: KernelStore, ticker: str, sheet_id: str, *, save: bool = False, client: Any = None
+) -> dict[str, Any]:
+    """Make an existing Sheet (its ID or address) the company's Sheet. ``save`` looks in Drive
+    first and records it; without it nothing is recorded, and Drive is read only with ``client``.
+    A Sheet the kernel never pushed counts as edited, so a push does not replace it unasked."""
+    ticker = issuers.kernel_ticker(ticker)
+    if store.issuer_id(ticker) is None:
+        raise dcf.DcfError(f"{ticker} is not a company in this database")
+    given = re.search(r"/d/([A-Za-z0-9_-]+)", sheet_id)
+    wanted = given[1] if given else sheet_id.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_-]+", wanted):
+        raise dcf.DcfError(f"{ticker}: {wanted!r} is not a Sheet ID or address")
+    for other in sorted({*roster.groups(store), *store.series_tickers("dcf")} - {ticker}):
+        if (_last(store, other) or {}).get("sheet_id") == wanted:
+            raise dcf.DcfError(f"{ticker}: that Sheet is the Sheet of {other}")
+    client = drive() if save and client is None else client
+    file = None
+    if client is not None:
+        file = _present(client, ticker, wanted, "this app sees only the Sheets it made")
+        if file.mime != SHEET:
+            raise dcf.DcfError(f"{ticker}: {wanted} is not a Google Sheet")
+    held, before = _last(store, ticker) or {}, _last(store, ticker, sheet=wanted) or {}
+    detail: dict[str, Any] = {
+        "sheet_id": wanted,
+        "op": "link",
+        "from_run": before.get("from_run") or before.get("to_run"),
+        "modified_time": before.get("modified_time"),
+        "shows_older_run": bool(before.get("shows_older_run")),
+        "replaced": held.get("sheet_id") if held.get("sheet_id") != wanted else None,
+    }
+    if save:
+        _record(store, ticker, detail)
+    return {
+        "ticker": ticker,
+        "status": "saved" if save else "preview",
+        "url": sheet_url(wanted),
+        "name": file.name if file else None,
+        "drive_checked": file is not None,
+        **detail,
+    }
+
+
+def index(
+    store: KernelStore,
+    *,
+    include_watchlist: bool = False,
+    check_drive: bool = False,
+    client: Any = None,
+) -> list[dict[str, Any]]:
+    """One row for each Portfolio and Evaluation company: its tier, latest run, Sheet, review and
+    grade. A Watchlist name has a row when the owner gave it a tier, or with
+    ``include_watchlist``. ``check_drive`` reads each Sheet in Drive; a Sheet that cannot be read
+    is ``unknown``, never in sync."""
+    client = (client or drive()) if check_drive else None
+    today = dt.date.today().isoformat()
+    order = [*dcf_tier.OF_LIST]
+    found = sorted(roster.groups(store).items(), key=lambda x: (order.index(x[1]), x[0]))
+    rows: list[dict[str, Any]] = []
+    for ticker, group in found:
+        tier = dcf_tier.of(store, ticker, group)
+        if group == "Watchlist" and tier.tier == "none" and not include_watchlist:
+            continue
+        try:
+            sheet = sheet_health(store, ticker, client)
+        except gdrive.DriveError as error:
+            sheet = sheet_health(store, ticker)
+            sheet |= {"state": "unknown", "why": f"Drive could not be read ({error})"}
+        run, grade = dcf.latest(store, ticker), dcf_judge.standing(store, ticker)
+        detail = dcf.detail_of(run) if run is not None else {}
+        rows.append(
+            {
+                "ticker": ticker,
+                "list": group,
+                "tier": tier.state,
+                "override": tier.override,
+                "run": int(run["id"]) if run is not None else None,
+                "run_date": str(run["observed_on"]) if run is not None else None,
+                "engine": detail.get("engine"),
+                "class": (detail.get("inputs") or {}).get("company_class"),
+                "sheet_id": sheet["sheet_id"],
+                "url": sheet["url"],
+                "sync": sheet["state"],
+                "sync_why": sheet["why"],
+                "drive_checked": sheet["drive_checked"],
+                "review": dcf.review_state(store, run, today).state if run is not None else None,
+                "grade": str(grade.detail["result"]) if grade and grade.valid else "ungraded",
+                "grade_why": grade.words if grade else "never graded",
+            }
+        )
+    return rows
+
+
+def push_all(
+    store: KernelStore,
+    *,
+    folder: str | None = None,
+    include_evaluation: bool = True,
+    dry_run: bool = True,
+    overwrite: bool = False,
+    client: Any = None,
+    share_with: str | None = None,
+    media: Any = upload_body,
+) -> list[dict[str, Any]]:
+    """Bring the Sheet of each company with a tier up to date; one line for each, with what was
+    done and why. It skips a company with no model, a Sheet that is current, edited by the owner
+    or gone (``overwrite`` replaces the last two), and a workbook that ``dcf_check`` blocks. One
+    failure does not stop the others. ``dry_run`` sends and records nothing; it sees the owner's
+    edits only when a ``client`` is given."""
+    if not dry_run and client is None:
+        client = drive()
+    folder = folder or os.environ.get(FOLDER_ENV, "").strip() or None
+    place: str | None = None  # looked up once: a new folder is not at once in Drive's list
+    lines: list[dict[str, Any]] = []
+    for row in index(store, check_drive=client is not None, client=client):
+        ticker, sync = str(row["ticker"]), str(row["sync"])
+        if row["list"] == "Evaluation" and not include_evaluation:
+            continue
+        line = {"ticker": ticker, "list": row["list"], "tier": row["tier"], "url": row["url"]}
+        lines.append(line)
+        why = str(row["sync_why"])
+        if row["tier"] == "none":
+            line |= {"action": "skipped", "reason": "no_tier", "why": "this name needs no DCF"}
+            continue
+        stops = ("no_model", "in_sync", *(() if overwrite else ("owner_edited", "trashed")))
+        if sync in stops or row["run"] is None:
+            line |= {"action": "skipped", "reason": sync, "why": why}
+            continue
+        if sync == "unknown":
+            line |= {"action": "failed", "reason": "drive_error", "why": why}
+            continue
+        new = sync in {"unlinked", "trashed"}
+        try:
+            if dry_run:
+                run = dcf.latest(store, ticker)
+                assert run is not None
+                with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+                    _workbook(store, run, Path(tmp) / f"{ticker}.xlsx")
+                line |= {"action": "would_create" if new else "would_update"}
+            else:
+                if new and folder and place is None:
+                    place = folder_id(client, folder)
+                sent = push(
+                    store,
+                    ticker,
+                    client,
+                    share_with=share_with,
+                    overwrite=overwrite,
+                    parent=place,
+                    media=media,
+                )
+                line |= {"action": "created" if sent["created"] else "updated", "url": sent["url"]}
+            line |= {"reason": sync, "why": why}
+        except WorkbookBlockedError as error:
+            line |= {"action": "skipped", "reason": "blocked", "why": str(error)}
+        except SheetEditedError as error:  # edited after the look above
+            line |= {"action": "skipped", "reason": "owner_edited", "why": str(error)}
+        except (dcf.DcfError, gdrive.DriveError) as error:
+            line |= {"action": "failed", "reason": type(error).__name__, "why": str(error)}
+    return lines
+
+
+def table(rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> str:
+    """Rows as aligned text; an absent value is a dash."""
+    cells = [
+        [*columns],
+        *([str(r.get(c) if r.get(c) is not None else "-") for c in columns] for r in rows),
+    ]
+    wide = [max(len(line[n]) for line in cells) for n in range(len(columns))]
+    return "\n".join(
+        "  ".join(c.ljust(w) for c, w in zip(line, wide, strict=True)).rstrip() for line in cells
+    )

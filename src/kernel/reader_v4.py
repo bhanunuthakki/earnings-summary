@@ -30,6 +30,7 @@ from kernel import (
     dcf,
     dcf_judge,
     dcf_sheets,
+    dcf_tier,
     decisions,
     extract,
     facts,
@@ -218,20 +219,19 @@ def tracked(store: KernelStore, root: Path = thesis.DEFAULT_ROOT) -> list[Compan
     """Every name on the owner's three lists, once: holdings, then evaluation, then watchlist.
     The name is the one in the owner's thesis file, else the stored one (SEC, Portfolio Tracker
     or a market quote); a company with neither shows its ticker."""
-    noted: dict[str, list[tuple[str, str]]] = defaultdict(list)
-    for group in GROUPS[1:]:
-        for row in store.owner_list(group.lower()):
-            noted[str(row["ticker"])].append((group, str(row["note"] or "").strip()))
-    held, stored_names = store.portfolio_tickers(), store.issuer_names()
+    noted: dict[str, list[str]] = defaultdict(list)
+    for name in roster.LISTS:
+        for row in store.owner_list(name):
+            noted[str(row["ticker"])].append(str(row["note"] or "").strip())
+    stored_names = store.issuer_names()
     out: list[Company] = []
-    for ticker in [*held, *(t for t in noted if t not in held)]:
+    for ticker, group in roster.groups(store).items():
         issuer_id = store.issuer_id(ticker)
         assert issuer_id is not None
         owner = owner_thesis(ticker, root)
         name = str(owner.document.get("name") or "").strip() if owner else ""
         name = name or stored_names.get(issuer_id, "")
-        notes = dict.fromkeys(note for _, note in noted[ticker] if note)
-        group = "Portfolio" if ticker in held else noted[ticker][0][0]
+        notes = dict.fromkeys(note for note in noted[ticker] if note)
         out.append(Company(issuer_id, ticker, name, group, " · ".join(notes)))
     return sorted(out, key=lambda c: (GROUPS.index(c.group), c.ticker))
 
@@ -444,6 +444,34 @@ def _grade_mark(store: KernelStore, ticker: str) -> DcfMark:
     return DcfMark(f"Grade: not cleared{f' ({count} open)' if count else ''}", why, "bad")
 
 
+_TIER_NAMES = {
+    "tier_a": "Tier A",
+    "tier_a_pending": "Tier A pending",
+    "tier_b": "Tier B",
+    "none": "No DCF needed",
+}
+_TIER_WHY = {
+    "tier_a": "The model is built on the drivers this company reports.",
+    "tier_a_pending": "It needs a model built on its own drivers. No list of those drivers is "
+    "stored yet, so it has the standard workbook at most.",
+    "tier_b": "The standard five-tab workbook is enough.",
+    "none": "No model is asked for.",
+}
+
+
+def tier_marks(tier: dcf_tier.Tier) -> list[DcfMark]:
+    """The kind of DCF a company needs, and a badge when the owner chose it."""
+    state = tier.state
+    pending = "accent" if state == "tier_a_pending" else ""
+    marks = [DcfMark(_TIER_NAMES[state], _TIER_WHY[state], pending)]
+    if tier.override:
+        usual = _TIER_NAMES[dcf_tier.OF_LIST.get(tier.group, "none")]
+        since, why = day(tier.override["at"]), tier.override["reason"]
+        words = f"You set this on {since}: {why}. The {tier.group or 'usual'} default is {usual}."
+        marks.append(DcfMark("Set by you", words, "accent"))
+    return marks
+
+
 def dcf_marks(
     store: KernelStore, ticker: str, run: sqlite3.Row, review: dcf.Review | None
 ) -> list[DcfMark]:
@@ -474,13 +502,16 @@ def dcf_summary(store: KernelStore, issuer_id: int, ticker: str) -> str:
     """The head of the hub's DCF section: a problem with the model is never only in the closed
     workbench below it."""
     state = standing(store, issuer_id, ticker)
-    if state.run is None:
+    tier = dcf_tier.of(store, ticker)
+    if state.run is None and tier.tier == "none" and not tier.override:
         return ""
+    marks = tier_marks(tier)
+    if state.run is not None:
+        marks += dcf_marks(store, ticker, state.run, state.review)
     lines = "".join(
-        f"<li>{mark.html} <span class='sub'>{escape(mark.why)}</span></li>"
-        for mark in dcf_marks(store, ticker, state.run, state.review)
+        f"<li>{mark.html} <span class='sub'>{escape(mark.why)}</span></li>" for mark in marks
     )
-    change = dcf_change(state.run, state.currency)
+    change = dcf_change(state.run, state.currency) if state.run is not None else ""
     return (
         f"<div class='box pad add-row'><ul class='check-list'>{lines}</ul>"
         + (f"<p class='sub'>{escape(change)}</p>" if change else "")
@@ -1471,7 +1502,7 @@ def _model_cell(store: KernelStore, ticker: str, *, short: bool = False) -> str:
     form for Home, whose tables have thirteen columns and show the review state by the value;
     the other form adds each exception of the model."""
     run = dcf.latest(store, ticker)
-    marks = ""
+    marks, look = "", "nw" if short else ""  # the marks of the longer form wrap
     if run and not short:
         review = dcf.review_state(store, run, dt.date.today().isoformat())
         marks = "".join(f" {m.html}" for m in dcf_marks(store, ticker, run, review) if m.tone)
@@ -1479,7 +1510,7 @@ def _model_cell(store: KernelStore, ticker: str, *, short: bool = False) -> str:
     if sheet := state["sheet_id"]:
         behind = state["status"] == "behind"
         return (
-            f"<td class='nw' data-v='{escape(str(run['observed_on']) if run else '')}'>"
+            f"<td class='{look}' data-v='{escape(str(run['observed_on']) if run else '')}'>"
             + _sheet_link(sheet, "Google Sheet")
             + (" <span class='k-pill k-pill-warn'>Sheet behind</span>" if behind else "")
             + f"{marks}</td>"
@@ -1487,11 +1518,16 @@ def _model_cell(store: KernelStore, ticker: str, *, short: bool = False) -> str:
     if run is None:
         return f"<td class='sub' data-v=''>{'—' if short else 'None yet'}</td>"
     return (
-        f"<td class='nw' data-v='{escape(str(run['observed_on']))}'><a href='/c/{quote(ticker)}#dcf' "
+        f"<td class='{look}' data-v='{escape(str(run['observed_on']))}'><a href='/c/{quote(ticker)}#dcf' "
         f"title='Run of {escape(day(run['observed_on']))}'>"
         f"{escape(short_day(run['observed_on']) if short else day(run['observed_on']))}</a> "
         f"{copy_button(_push_command(ticker), 'Copy push' if short else 'Copy kernel dcf push')}{marks}</td>"
     )
+
+
+def _tier_cell(tier: dcf_tier.Tier) -> str:
+    marks = " ".join(m.html for m in tier_marks(tier))
+    return f"<td class='nw' data-v='{escape(_TIER_NAMES[tier.state])}'>{marks}</td>"
 
 
 def library(store: KernelStore, root: Path) -> str:
@@ -1513,9 +1549,18 @@ def library(store: KernelStore, root: Path) -> str:
         rows.append(
             f"<tr data-href='/c/{quote(company.ticker)}'>"
             + _company_cell(company).replace("<td>", f"<td data-v='{escape(company.ticker)}'>", 1)
-            + f"<td>{company.group}</td>{cells}{_model_cell(store, company.ticker)}</tr>"
+            + f"<td>{company.group}</td>"
+            + _tier_cell(dcf_tier.of(store, company.ticker, company.group))
+            + f"{cells}{_model_cell(store, company.ticker)}</tr>"
         )
-    heads = ("Company", "List", "Pre-earnings brief", "Post-earnings readout", "Research brief")
+    heads = (
+        "Company",
+        "List",
+        "DCF tier",
+        "Pre-earnings brief",
+        "Post-earnings readout",
+        "Research brief",
+    )
     return _title(
         "Library", "The latest report of each kind, by the quarter it covers. Open one to read it."
     ) + (
@@ -2967,7 +3012,7 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
         state = dcf_sheets.sheet_status(store, c.ticker)
         if state["status"] in {"pending_push", "behind"}:
             unlinked.append(c.ticker)
-        elif state["latest_run"] is None:
+        elif state["latest_run"] is None and dcf_tier.of(store, c.ticker, c.group).tier != "none":
             absent.append(c.ticker)
     if unlinked:
         out.append(
@@ -3400,6 +3445,11 @@ CHAT_TOOLS = (
                 "has a second AI model grade a workbook, and records your reason when a value far "
                 "from the price stands.",
             ),
+            (
+                "DCF list and Sheets",
+                "lists every model with its Google Sheet, brings the Sheets up to date after a "
+                "preview, and records the kind of model you want for a company.",
+            ),
             ("Limits", "most of these use AI calls, and they do not run in the protected hours."),
         ),
         "Each job answers one question you have now, and most share your AI subscription limit with "
@@ -3413,6 +3463,7 @@ CHAT_TOOLS = (
             "python -m kernel dcf shared",
             "python -m kernel dcf reprice-all",
             "python -m kernel dcf check|signoff",
+            "python -m kernel dcf index|push-all|link|set-tier",
             "python -m kernel eval dcf",
         ),
     ),
@@ -3507,6 +3558,7 @@ _STEPS = {
 _COMPANY_STEPS = {  # jobs with one name for each company, ``<job>:<ticker>``
     "dcf_sheet": "Google Sheet sync",
     "dcf_signoff": "DCF sign-off",
+    dcf_tier.JOB: "DCF tier choice",
 }
 _FINE = "Completed"
 _STATUSES = {
