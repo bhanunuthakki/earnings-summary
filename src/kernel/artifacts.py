@@ -41,8 +41,9 @@ Rules (spec P2, with one tightening):
     drivers``) or in a sentence that opens with ``Estimate:`` or ``Scenario:``
     (``estimate_outside_forward_section``);
   - its sentence or line cites a source on file, the baseline (``estimate_without_baseline``);
-  - it is not dated to a period that had ended at the last reported quarter
-    (``estimate_of_ended_period``), read in the issuer's fiscal calendar, never against today;
+  - it is not of a period that had ended at the last reported quarter
+    (``estimate_of_ended_period``), read in the issuer's fiscal calendar, never against today. An
+    undated figure told as a result ("revenue was") that nothing supposes counts as one;
   - the caller keeps the citation list, which records each one (``lane: analyst_estimate``).
     ``save`` does; ``check`` alone refuses them (``estimate_not_recorded``) unless its caller
     names the last reported quarter (``reported``).
@@ -468,15 +469,21 @@ _DASH = re.compile(r"[-\N{NON-BREAKING HYPHEN}\N{EN DASH}]")
 _NAME_NUMBER = re.compile(r"-[A-Za-z]")  # after the 90 of "90-day NPL"
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _NTH = {"first": 1, "second": 2, "third": 3, "fourth": 4}
+_RUNS = {"six months": 2, "two quarters": 2, "nine months": 3, "three quarters": 3}
 _PERIOD = (  # "Q3 2026", "third quarter of fiscal 2026", "September 2026", "FY28", "last quarter"
+    r"(?:(?:\b\w+\s)?\b(?i:months|quarter|half|year)\s(?i:ended|to)\s)?"
     r"(?:\b(?P<iso>20\d{2}-\d{2})-\d{2}\b"
-    r"|\b(?P<past>(?i:(?:last|prior|previous) (?:quarter|year)|year[- ]ago|year earlier))\b(?! of)"
-    r"|(?P<part>\b(?:Q(?P<q>[1-4])|(?P<nq>[1-4])Q|H(?P<h>[12])|(?P<nh>[12])H"
-    r"|(?P<nth>(?i:first|second|third|fourth))[- ](?P<span>quarter|half)"
+    r"|\b(?P<past>(?i:(?:last|prior|previous) (?:quarter|year)|year[- ]ago|year earlier"
+    r"|year[- ]to[- ]date|YTD|(?:\w+\s)?months ended(?!.{0,20}(?:20|FY)\d\d)))\b(?! of)"
+    # A quarter may stand alone, "Q3 growth"; a month needs its year.
+    r"|(?P<part>\b(?:(?P<quarterly>(?:Q(?P<q>[1-4])|(?P<nq>[1-4])Q|H(?P<h>[12])|(?P<nh>[12])H"
+    r"|(?P<nth>(?i:first|second|third|fourth))[- ](?P<span>(?i:quarter|half))"
+    rf"|(?i:first)\s(?P<run>(?i:{'|'.join(_RUNS)})))(?=\W|FY|\d\d|$))"
     rf"|(?P<month>{'|'.join(_MONTHS)})(?:uary|ruary|ch|il|e|y|ust|tember|t|ober|ember)?"
     r"(?:\s\d{1,2},)?)(?:\s+of)?(?:\s+the)?\W{0,2})?"
     r"(?:\b(?P<fy>FY|[Ff]iscal(?:\s[Yy]ear)?)\W{0,2})?"
-    rf"(?<![\d$€£,.])(?P<year>20\d{{2}}|\d{{2}})(?!\w|[.,]\d|\s?(?i:{_UNIT})))"
+    r"(?:(?<![\d$€£,.])(?P<year>20\d{2}|\d{2})"
+    rf"(?!\w|[.,]\d|-(?:style|like|type|era)\b|\s?(?i:{_UNIT}))|(?(quarterly)|(?!))))"
 )
 _NAMED_PERIOD = re.compile(_PERIOD)
 _ITS_PERIOD = re.compile(  # straight after another figure, which it dates: "7.3% in Q3 2026"
@@ -489,8 +496,25 @@ _COMPARED = re.compile(  # after an estimate: "9.0%, up from Q3 2026"
     r"\b(?:from|since|versus|vs\.?|against|than|over|above|below|compared (?:to|with))\s+"
     rf"(?:(?:the|its|a)\s+)?{_PERIOD}"
 )
+_ANALOGY = re.compile(  # an earlier period as a yardstick: "a repeat of the 2020 recession would"
+    r"\b(?i:(?:repeat|replay|rerun|recurrence|echo)\sof(?:\s[\w-]+){0,4}?|(?:return|similar)\sto"
+    rf"|like|another|as\s\w+\sas)\s+(?:the\s+)?{_PERIOD}"
+)
+_NEXT = re.compile(r"\bnext\b(?!,)", re.IGNORECASE)
+_SUPPOSED = re.compile(  # "may" in lower case: "May" is a month
+    r"\b(?:would|could|might|may|should|will|(?i:if|unless|until|assuming|suppos\w+|next(?!,)))\b"
+)
+_SUPPOSES = re.compile(  # a clause that opens a supposition: "if rates rose", "were NPL to reach"
+    r"\W*(?:(?:and|but|even)\s)?(?:if|unless|assuming|suppos\w+|were(?=\s[^,]*\sto\b))\b",
+    re.IGNORECASE,
+)
+_TOLD = re.compile(  # the verbs that report a result, but not "the reported ratio"
+    r"\b(?:was|were|had|(?<!the )(?<!as )reported|posted|totall?ed|reached|took|grew|fell|rose"
+    r"|climbed|dropped|increased|decreased|declined|came in)\b",
+    re.IGNORECASE,
+)
 _CLAIM_CUT = re.compile(r"\[\w:[^\]]*\]|;|\|")
-_CLAUSE_CUT = re.compile(r"[,:]\s(?!20\d\d\b)|\s[-\N{EN DASH}\N{EM DASH}]\s")
+_CLAUSE_CUT = re.compile(r"[,:][*_]{0,2}\s(?!20\d\d\b)|\s[-\N{EN DASH}\N{EM DASH}]\s")
 
 
 @dataclass(frozen=True)
@@ -512,6 +536,7 @@ class _Mark:
     before: str
     after: str
     cell: int  # which cell of a table row
+    lead: str  # its statement up to it, past other figures and cites, for the "if" that opens it
 
 
 def _laned(body: str) -> Iterator[tuple[str, str, bool, list[Titles]]]:
@@ -564,8 +589,9 @@ def _marked(sentence: str) -> tuple[list[tuple[Figure, _Mark | None]], list[str]
         if since and (other := _ITS_PERIOD.match(before)):
             before = before[other.end() :]
         after = _CLAIM_CUT.split(_CITE.sub(" ", sentence[found.end() : until]))[0]
-        after = _CLAUSE_CUT.split(_COMPARED.sub(" ", after))[0]
-        mark = _Mark(found[1], before, after, sentence.count("|", 0, start))
+        after = _COMPARED.sub(" ", _CLAUSE_CUT.split(after)[0])
+        lead = re.split(r"[;|]", sentence[:start])[-1]
+        mark = _Mark(found[1], before, after, sentence.count("|", 0, start), lead)
         marks |= {n: mark} | ({n - 1: mark} if ranged else {})
         used.add(found.end())
     stray = [
@@ -576,12 +602,17 @@ def _marked(sentence: str) -> tuple[list[tuple[Figure, _Mark | None]], list[str]
     return [(figure, marks.get(n)) for n, (figure, _, _) in enumerate(placed)], stray
 
 
-def _ended(text: str, reported: Reported) -> bool | None:
+def _ended(text: str, reported: Reported, context: str = "") -> bool | None:
     """Whether a text names a period that had ended by the last reported quarter, or ``None``
-    when it names none. A fiscal year is named for the calendar year it ends in."""
+    when it names none. A fiscal year is named for the calendar year it ends in. A quarter with
+    no year is of the year the text names. Failing that it is the last one of that name, unless
+    the text or its ``context`` looks ahead: "Q1 growth would", "Q3 next year"."""
+    text = _ANALOGY.sub(" ", text)
     last = facts.effective_month_end(reported.period_end)
     known, close = last.year * 12 + last.month, reported.year_end_month
     named: list[bool] = []
+    years: list[int] = []
+    alone: list[int] = []  # quarters with no year
     for found in _NAMED_PERIOD.finditer(text):
         if found["past"]:
             named.append(True)
@@ -589,35 +620,58 @@ def _ended(text: str, reported: Reported) -> bool | None:
         if found["iso"]:
             named.append(int(found["iso"][:4]) * 12 + int(found["iso"][5:]) <= known)
             continue
-        digits, spaced = found["year"], text[: found.start("year")].endswith(" ")
+        quarter = int(found["q"] or found["nq"] or 2 * int(found["h"] or found["nh"] or 0))
+        if found["nth"]:
+            quarter = _NTH[found["nth"].lower()] * (2 if found["span"].lower() == "half" else 1)
+        elif found["run"]:
+            quarter = _RUNS[found["run"].lower()]
+        digits = found["year"] or ""
+        spaced = bool(digits) and text[: found.start("year")].endswith(" ")
         if len(digits) == 2 and not found["fy"] and (spaced or not found["part"]):
-            continue  # a plain number, as the 26 of "Q3 26 stores" and not of "Q3-26"
+            digits = ""  # a plain number, as the 26 of "Q3 26 stores" and not of "Q3-26"
+        if not digits:
+            alone += [quarter] if quarter else []
+            continue
         year = int(digits) if len(digits) == 4 else 2000 + int(digits)
-        nth = _NTH[found["nth"].lower()] if found["nth"] else 0
-        quarter = int(found["q"] or found["nq"] or (nth if found["span"] == "quarter" else 0))
-        half = int(found["h"] or found["nh"] or (nth if found["span"] == "half" else 0))
-        end = year * 12 + close
+        end = year * 12 + close - 3 * (4 - (quarter or 4))
         if found["month"]:
             end = year * 12 + _MONTHS.index(found["month"]) + 1
-        elif quarter:
-            end -= 3 * (4 - quarter)
-        elif half:
-            end -= 6 * (2 - half)
+        elif not quarter:
+            years.append(year)
         named.append(end <= known)
+    current = (last.month - close - 1) % 12 // 3 + 1
+    for quarter in alone:
+        if years:
+            named.append(years[0] * 12 + close - 3 * (4 - quarter) <= known)
+        else:
+            ahead = _NEXT if quarter == current else _SUPPOSED
+            named.append(quarter <= current and not ahead.search(f"{context} {text}"))
     return any(named) if named else None
 
 
 def _of_ended_period(mark: _Mark, titles: Sequence[Titles], reported: Reported) -> bool:
-    """Whether a marked figure is dated to a period already reported: by its table titles, by its
-    own clause or, when that names no period, by a clause before it that opens with one."""
-    if mark.cell < len(titles) and any(_ended(title, reported) for title in titles[mark.cell]):
+    """Whether a marked figure is of a period already reported: dated to one by its table titles,
+    by its own clause or, when that names no period, by a clause before it that opens with one;
+    or, with no period to go by, told as a result ("revenue was") that nothing supposes."""
+    titled = [_ended(t, reported) for t in (titles[mark.cell] if mark.cell < len(titles) else ())]
+    if True in titled:
         return True
     clauses = _CLAUSE_CUT.split(mark.before)
-    own = _ended(f"{clauses[-1]} | {mark.after}", reported)
+    told = f"{clauses[-1]} | {mark.after}"
+    own = _ended(told, reported)
     if own is not None:
         return own
-    opened = (_OPENS_DATED.match(clause) for clause in clauses)
-    return any(found is not None and _ended(found[0], reported) for found in opened)
+    opened = [
+        _ended(found[0], reported, f"{clause} {told}")
+        for clause in clauses[:-1]
+        if (found := _OPENS_DATED.match(clause))
+    ]
+    if True in opened or False in (*opened, *titled):
+        return True in opened
+    if _TOLD.search(clauses[-1]) is None and _TOLD.match(mark.after.strip()) is None:
+        return False
+    supposed = any(_SUPPOSES.match(clause) for clause in _CLAUSE_CUT.split(mark.lead))
+    return not supposed and _SUPPOSED.search(told) is None
 
 
 def _ids(body: str, kind: str) -> list[int]:

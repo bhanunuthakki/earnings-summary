@@ -548,6 +548,17 @@ def revision(
             "before its full stop. A cite in the next sentence does not count: put the cite "
             "after the figure in that sentence, or split the sentence so each figure has its own."
         )
+    if any(f.reason == "estimate_not_recorded" for f in failures):
+        listed += "\nThis text takes no estimates of your own: leave each [e:] figure out."
+    elif any(f.reason.startswith("estimate_") for f in failures):
+        listed += (
+            "\nAn [e:estimate] or [e:scenario] figure is your own view of a period not yet reported. "
+            "Put the token straight after the figure and its unit, under a forward heading or in a "
+            "sentence that opens with Estimate: or Scenario:, and cite the baseline it starts from "
+            "on the same line. For estimate_of_ended_period, give the reported figure with its cite "
+            "instead, or name the future period and write would or could, not was. A past event "
+            "may be the yardstick: 'a repeat of the 2020 recession would take it to'."
+        )
     if found := candidates(failures, passages):
         listed += (
             "\nEvidence passages that state these figures (cite one only when it means the same "

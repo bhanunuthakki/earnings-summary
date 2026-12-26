@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, dcf, drivers
+from kernel import artifacts, ask, dcf, drivers, loop, modeleval, reader, valuation
 from kernel.store import KernelStore
 from kernel.tests import dcf_synthetic as synthetic
 
@@ -371,8 +371,99 @@ def test_an_estimate_is_of_no_period_already_reported(
     assert refused == (set() if admitted else {ENDED})
 
 
+@pytest.mark.parametrize(
+    ("claim", "admitted"),
+    [
+        # A quarter with no year is read against the reported one (Q3 2026).
+        ("Q3 growth was 40% [e:estimate]", False),
+        ("Q3 growth of 40% [e:estimate]", False),
+        ("Q3 growth would be 40% [e:estimate]", False),
+        ("third-quarter growth would be 40% [e:estimate]", False),
+        ("in Q3, growth of 40% [e:estimate]", False),
+        ("growth of 40% [e:estimate] in the second quarter", False),
+        ("H1 growth of 40% [e:estimate]", False),
+        ("Q3 growth in 2026 would be 40% [e:estimate]", False),
+        ("Q4 growth would be 40% [e:estimate]", True),
+        ("Q1 growth would be 40% [e:estimate]", True),  # the next one
+        ("in Q1, growth would be 40% [e:estimate]", True),
+        ("Q3 growth next year would be 40% [e:estimate]", True),
+        ("Q3 growth could reach 40% [e:estimate] in 2027", True),
+        ("growth would be 40% [e:estimate], up from Q3", True),
+        ("growth would be 40% [e:estimate] above Q3", True),
+        # Nine months, or the year to date, end with a quarter.
+        ("growth in the first nine months of 2026 would be 40% [e:estimate]", False),
+        ("for the first nine months of fiscal 2026, growth of 40% [e:estimate]", False),
+        ("growth of 40% [e:estimate] in the first nine months", False),
+        ("growth of 40% [e:estimate] in the nine months ended 2026-09-30", False),
+        ("in the nine months ended September 2026, growth of 40% [e:estimate]", False),
+        ("growth for the nine months ended in September of 40% [e:estimate]", False),
+        ("growth of 40% [e:estimate] in the first three quarters of 2026", False),
+        ("year-to-date growth of 40% [e:estimate]", False),
+        ("growth in the first nine months of 2027 would be 40% [e:estimate]", True),
+        ("growth over the next nine months would be 40% [e:estimate]", True),
+        # No period at all, but told as a result.
+        ("revenue was $99B [e:estimate]", False),
+        ("the company reported revenue of $99B [e:estimate]", False),
+        ("as rates could rise, margins fell to 40% [e:estimate]", False),
+        ("$99B [e:estimate] was the revenue", False),
+        ("revenue of $99B [e:estimate]", True),
+        ("if rates fell, growth reached 40% [e:estimate]", True),
+        ("if losses hit $2.1 billion [f:2] and growth fell to 40% [e:estimate], cash would too", True),
+        ("were growth to reach 40% [e:estimate], losses would shrink", True),
+        ("growth reached 40% [e:estimate] by FY2028", True),
+        ("by FY2028, as rates fell, growth reached 40% [e:estimate]", True),
+        ("twice the reported growth is 40% [e:estimate]", True),
+        # An earlier period as a yardstick dates nothing.
+        ("a repeat of the 2020 recession would take growth to 40% [e:estimate]", True),
+        ("growth would hit 40% [e:estimate] in a repeat of the deep recession of 2020", True),
+        ("a 2020-style recession would take growth to 40% [e:estimate]", True),
+        ("a shock like 2020 would take growth to 40% [e:estimate]", True),
+        ("a repeat of the 2020 recession took growth to 40% [e:estimate]", False),
+        ("growth in the 2020 recession would be 40% [e:estimate]", False),
+    ],
+)  # fmt: skip
+def test_an_estimate_is_no_result_in_other_words(
+    store: KernelStore, claim: str, admitted: bool
+) -> None:
+    """Round 4, finding 3."""
+    for label in ("Estimate:", "- **Estimate:**"):
+        refused = {reason for _, reason in _refused(store, f"{label} {claim}; NPL is 7.3% [f:1].")}
+        assert refused == (set() if admitted else {ENDED}), label
+
+
+def test_the_four_claims_of_round_4(store: KernelStore) -> None:
+    baseline = "the NPL ratio was 7.3% [f:1]"
+    for body, failures in (
+        (f"Estimate: Q3 growth was 40% [e:estimate]; {baseline}.", [("40%", ENDED)]),
+        (f"Estimate: growth in the first nine months of 2026 was 40% [e:estimate]; {baseline}.",
+         [("40%", ENDED)]),
+        (f"Estimate: revenue was $99B [e:estimate]; {baseline}.", [("$99B", ENDED)]),
+        ("Scenario: a repeat of the 2020 recession would take NPL to 9.0% [e:scenario] from 7.3% "
+         "[f:1].", []),
+    ):  # fmt: skip
+        assert _refused(store, body) == failures, body
+
+
+def test_a_quarter_with_no_year_is_read_in_the_fiscal_calendar(store: KernelStore) -> None:
+    january = artifacts.Reported("2026-11-01", 1)  # its third quarter closed in October
+    december = artifacts.Reported("2026-12-31")
+    for reported, claim, admitted in (
+        (january, "Q3 growth would be", False), (january, "Q4 growth would be", True),
+        (january, "growth in the first nine months of fiscal 2027 would be", False),
+        (artifacts.Reported("2026-06-30"), "first nine months growth would be", True),
+        (december, "Q4 growth would be", False), (december, "Q1 growth would be", True),
+        (december, "Q1 growth of", False),  # the writer names the year
+    ):  # fmt: skip
+        body = f"Estimate: {claim} 40% [e:estimate]; NPL is 7.3% [f:1]."
+        assert _refused(store, body, reported) == ([] if admitted else [("40%", ENDED)]), body
+
+
 def test_the_period_of_a_baseline_is_not_the_estimates(store: KernelStore) -> None:
     for body in (
+        "Scenario: NPL was 7.3% in Q3 [f:1] and could hit 9.0% [e:scenario].",
+        "Scenario: NPL was 7.3% in Q3 and could hit 9.0% [e:scenario] [f:1].",
+        "Scenario: NPL was 7.3% in the nine months ended September 2026 and could hit 9.0% "
+        "[e:scenario] [f:1].",
         "Scenario: NPL was 7.3% in Q3 2026 [f:1] and could hit 9.0% [e:scenario].",
         "Scenario: NPL was 7.3% in Q3 2026 and could hit 9.0% [e:scenario] [f:1].",
         "Scenario: NPL would reach 9.0% [e:scenario] in Q4 2026 from 7.3% in Q3 2026 [f:1].",
@@ -388,7 +479,9 @@ def test_a_table_title_dates_the_estimates_under_it(store: KernelStore) -> None:
             f"| {label} | 7.3% [f:1] | 9.0% [e:scenario] |"
         )
 
-    assert _refused(store, table("FY2028")) == []
+    for ahead in ("FY2028", "Q4", "Repeat of 2020"):
+        assert _refused(store, table(ahead)) == [], ahead
+    assert _refused(store, table("Q3")) == [("9.0%", ENDED)]
     for dated in (table("Q3 2026"), table("Stress", "Q3 2026 NPL ratio")):
         assert _refused(store, dated) == [("9.0%", ENDED)], dated
 
@@ -447,6 +540,66 @@ def test_a_saved_artifact_keeps_its_estimates_on_record(store: KernelStore) -> N
         "figure": "9.0%",
         "sentence": SOURCED,
     }
+
+
+def test_the_model_evaluation_admits_what_save_admits(store: KernelStore) -> None:
+    """Round 4, finding 1: a writer that follows the skill must not lose the contest for it."""
+    result = "Scenario: NPL was 9.0% [e:scenario] in Q3 2026, not 7.3% [f:1]."
+    for judged, fiscal_end in ((ENDS[-1], "1231"), ("2026-12-31", "1231"), (ENDS[-1], "0630")):
+        store.begin()
+        store.set_fiscal_year_end(1, fiscal_end)
+        store.commit()
+        case = {"ticker": "ACME", "period_end": "2026-12-31", "verdict_period": judged}
+        for body in (SOURCED, f"## Forward scenarios\n{SOURCED}", STRESS, result,
+                     "Estimate: Q4 2026 NPL would be 9.0% [e:estimate] against 7.3% [f:1]."):  # fmt: skip
+            saved = artifacts.save(
+                store, kind="research_memo", ticker="ACME", period_end="2026-12-31", body_md=body,
+                input_sha256=f"{judged}{fiscal_end}{body}", verdict_period=judged,
+            )  # fmt: skip
+            assert modeleval.gate(store, case, body) == saved.failures, body
+            assert saved.saved or body != SOURCED
+    undated = {"ticker": "ACME", "period_end": ENDS[-1]}  # as ``save`` with no verdict quarter
+    assert modeleval.gate(store, undated, SOURCED) == []
+    for refusing in ({"ticker": "NOPE"}, {"purpose": "ask"}):  # Ask itself takes no estimate
+        failures = modeleval.gate(store, undated | refusing, SOURCED)
+        assert [f.reason for f in failures] == ["estimate_not_recorded"], refusing
+    answer = ask.ask(store, "ACME", "What if NPL rose?", lambda _: SOURCED, period_end=ENDS[-1])
+    assert [f["reason"] for f in answer.failures] == ["estimate_not_recorded"]
+
+
+def test_a_valuation_drivers_section_survives_assembly(store: KernelStore) -> None:
+    """Round 4, finding 2: only the code-written ``## Valuation`` section is replaced."""
+    drafted = f"## Valuation drivers\n\n{SOURCED}"
+    priced = f"{valuation.HEADING}\nNot calculated: no price."
+    for text in (
+        f"## Read\nText.\n\n{drafted}\n\n## Watch\nChurn.",
+        f"## Read\nText.\n\n{drafted}\n\n{valuation.HEADING}\nAn old line.\n\n## Watch\nChurn.",
+        f"## Read\nText.\n\n{valuation.HEADING}  \nAn old line.\n\n{drafted}\n\n## Watch\nChurn.",
+    ):
+        body = loop.assembled(store, "ACME", ENDS[-1], text, priced, as_of=DAY)
+        assert drafted in body and "## Watch\nChurn." in body
+        assert body.count(priced) == 1 and "An old line" not in body
+        assert loop.assembled(store, "ACME", ENDS[-1], body, priced, as_of=DAY).count(drafted) == 1
+        assert _refused(store, body) == []
+        assert [e["figure"] for e in _estimates(store, body)] == ["9.0%"]
+        saved = artifacts.save(store, kind="research_memo", ticker="ACME", period_end=ENDS[-1],
+                               body_md=body, input_sha256=body)  # fmt: skip
+        assert saved.saved
+        shown = reader._stored_valuation(store, 1)  # pyright: ignore[reportPrivateUsage]
+        assert "no price" in shown and "9.0%" not in shown
+
+
+def test_a_refused_estimate_comes_back_with_the_way_to_fix_it(store: KernelStore) -> None:
+    def retry(body: str, reported: artifacts.Reported | None = REPORTED) -> str:
+        failures, _ = artifacts.check(store, body, require_case=False, reported=reported)
+        assert failures
+        return loop.revision(body, failures, "ORIGINAL")
+
+    asked = retry("Estimate: revenue was $99B [e:estimate]; NPL was 7.3% [f:1].")
+    assert "write would or could, not was" in asked and "cite the baseline" in asked
+    assert "write would or could" not in retry("The NPL ratio was 8.3% [f:1].")
+    unrecorded = retry(SOURCED, None)
+    assert "leave each [e:] figure out" in unrecorded and "cite the baseline" not in unrecorded
 
 
 # --- the code-written drivers section -----------------------------------------------------------

@@ -1628,9 +1628,9 @@ def _stored_valuation(store: KernelStore, issuer_id: int) -> str:
     old quarter does not replace it); a GET never computes or writes."""
     for listed in store.artifact_list(issuer_id):
         row = store.artifact_by_id(int(listed["id"]))
-        _, found, rest = str(row["body_md"] if row else "").partition(valuation.HEADING)
-        if found:
-            text = rest.split("\n## ", 1)[0].strip()
+        body = str(row["body_md"] if row else "")
+        if found := valuation.HEADING_RE.search(body):
+            text = body[found.end() :].split("\n## ", 1)[0].strip()
             where = f"From the {str(listed['kind']).replace('_', ' ')} saved {str(listed['created_at'])[:10]}."
             return (
                 f"<div class='prose'>{markdown(text)}</div><p class='k-label'>{escape(where)}</p>"

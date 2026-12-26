@@ -19,6 +19,7 @@ import datetime as dt
 import functools
 import json
 import math
+import re
 import sqlite3
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -32,6 +33,8 @@ from kernel.store import KernelStore
 
 PUBLISHER = "kernel.valuation"
 HEADING = "## Valuation"
+# The whole line: "## Valuation drivers" is the writer's own section.
+HEADING_RE = re.compile(rf"^{re.escape(HEADING)}[ \t]*$", re.MULTILINE)
 PUBLISHERS = {"yahoo_finance": "Yahoo Finance", "kernel.dcf": "kernel DCF"}
 LAG_DAYS = 45  # a quarter's figures count from 45 days after it ends
 PERCENTILE_YEARS = 5
@@ -660,7 +663,9 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
 
 def with_line(body: str, section: str) -> str:
     """``body`` with its valuation section replaced by ``section`` (appended when absent)."""
-    head, found, rest = body.partition(HEADING)
+    found = HEADING_RE.search(body)
+    head = body[: found.start()] if found else body
+    rest = body[found.end() :] if found else ""
     tail = rest[rest.find("\n## ") :] if found and "\n## " in rest else ""
     return head.rstrip() + "\n\n" + section.strip() + "\n" + tail
 
