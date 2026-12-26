@@ -48,14 +48,27 @@
   "AVGO",
   "INTC"
  ],
- "AMZN": [
-  "EBAY",
-  "GOOGL",
-  "MELI",
-  "MSFT",
-  "SE",
-  "WMT"
- ],
+ "AMZN": {
+  "basis": "cloud platforms, digital advertising and retail at scale",
+  "median": [
+   "MSFT",
+   "GOOGL",
+   "META",
+   "WMT",
+   "COST"
+  ],
+  "shown": [
+   {
+    "ticker": "EBAY",
+    "reason": "low growth, no cloud business; tested beside median"
+   },
+   {
+    "ticker": "MELI",
+    "reason": "emerging markets and a credit book; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "ASML": [
   "AMAT",
   "ASMI",
@@ -302,14 +315,30 @@
   "TENB",
   "CRWD"
  ],
- "GOOGL": [
-  "AMZN",
-  "MSFT",
-  "TTD",
-  "BIDU",
-  "PINS",
-  "SNAP"
- ],
+ "GOOGL": {
+  "basis": "large digital advertising and cloud platforms",
+  "median": [
+   "META",
+   "MSFT",
+   "AMZN",
+   "AAPL"
+  ],
+  "shown": [
+   {
+    "ticker": "PINS",
+    "reason": "advertising only, far smaller; tested beside median"
+   },
+   {
+    "ticker": "TTD",
+    "reason": "advertising software, no audience of its own; tested beside median"
+   },
+   {
+    "ticker": "BIDU",
+    "reason": "Chinese listing risk sets multiple; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "GOOS": [
   "LULU",
   "RL",
@@ -437,14 +466,27 @@
   "CPNG",
   "JD"
  ],
- "META": [
-  "GOOGL",
-  "APP",
-  "RDDT",
-  "TTD",
-  "PINS",
-  "SNAP"
- ],
+ "META": {
+  "basis": "digital advertising platforms with their own audience",
+  "median": [
+   "GOOGL",
+   "MSFT",
+   "AMZN",
+   "PINS",
+   "RDDT"
+  ],
+  "shown": [
+   {
+    "ticker": "SNAP",
+    "reason": "GAAP losses distort multiple; tested beside median"
+   },
+   {
+    "ticker": "APP",
+    "reason": "advertising software, no audience of its own; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "MPWR": [
   "IFNNY",
   "SLAB",
@@ -594,14 +636,27 @@
   "DECK",
   "SHOO"
  ],
- "ORCL": [
-  "AMZN",
-  "GOOGL",
-  "CRWV",
-  "SAP",
-  "SNOW",
-  "TDC"
- ],
+ "ORCL": {
+  "basis": "database, enterprise software and cloud infrastructure",
+  "median": [
+   "MSFT",
+   "SAP",
+   "AMZN",
+   "GOOGL",
+   "IBM"
+  ],
+  "shown": [
+   {
+    "ticker": "CRWV",
+    "reason": "GAAP losses and high debt; tested beside median"
+   },
+   {
+    "ticker": "SNOW",
+    "reason": "far faster growth, no hardware; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "PANW": [
   "QLYS",
   "VRNS",

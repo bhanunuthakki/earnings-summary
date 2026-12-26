@@ -1,0 +1,42 @@
+{
+  "ticker": "META",
+  "schema": 1,
+  "archetype": "capacity_capex",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "segments": [
+    {"key": "seg_a", "label": "Family of Apps", "units": "Daily active people (millions)", "price": "Revenue per person"},
+    {"key": "seg_b", "label": "Reality Labs", "units": null, "price": null}
+  ],
+  "levers": [
+    {"key": "seg_a_volume", "label": "Family of Apps: daily active people (millions), growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_a_price", "label": "Family of Apps: revenue per person, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_volume", "label": "Reality Labs: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "gross_margin", "label": "Gross margin, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "sales_marketing", "label": "Sales and marketing, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "research_development", "label": "Research and development, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "general_admin", "label": "General and administrative, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": false},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "Daily active people, growth", "metric": "kpi:META:dap_growth", "feeds_value": false},
+    {"label": "Family of Apps revenue", "metric": "kpi:META:foa_revenue", "feeds_value": false},
+    {"label": "Reality Labs operating income", "metric": "kpi:META:rl_operating_income", "feeds_value": false}
+  ],
+  "guidance_tests": [
+    {"line": "capital_expenditure"}
+  ],
+  "not_modeled": [
+    "Ad impressions apart from the price of an ad",
+    "Operating loss of Reality Labs",
+    "Revenue from AI products as a business of its own",
+    "Fines and legal awards",
+    "Off balance sheet data center leases",
+    "Exchange rates"
+  ]
+}

@@ -1,0 +1,45 @@
+{
+  "ticker": "ORCL",
+  "schema": 1,
+  "archetype": "capacity_capex",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "segments": [
+    {"key": "seg_a", "label": "Cloud infrastructure", "units": null, "price": null},
+    {"key": "seg_b", "label": "Cloud applications", "units": null, "price": null},
+    {"key": "seg_c", "label": "License, support, hardware and services", "units": null, "price": null}
+  ],
+  "levers": [
+    {"key": "seg_a_volume", "label": "Cloud infrastructure: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_volume", "label": "Cloud applications: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_c_volume", "label": "License, support, hardware and services: revenue, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "gross_margin", "label": "Gross margin, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "sales_marketing", "label": "Sales and marketing, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "research_development", "label": "Research and development, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "general_admin", "label": "General and administrative, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "Revenue, as reported", "metric": "fin:revenue", "feeds_value": false},
+    {"label": "Operating cash flow, as reported", "metric": "fin:net_cash_from_operating", "feeds_value": false},
+    {"label": "Capital expenditure, as reported", "metric": "fin:capital_expenditure", "feeds_value": false}
+  ],
+  "guidance_tests": [
+    {"line": "revenue"},
+    {"line": "capital_expenditure"},
+    {"line": "non_gaap_eps"}
+  ],
+  "not_modeled": [
+    "Contracted cloud backlog and the customers behind it",
+    "Leases of data centers that have not started",
+    "Capacity that customers or partners pay for",
+    "New shares sold to fund investment",
+    "Preferred stock",
+    "Exchange rates"
+  ]
+}

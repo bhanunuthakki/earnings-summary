@@ -1,0 +1,60 @@
+{
+  "ticker": "ORCL",
+  "engine": "driver:capacity_capex",
+  "note": "Every figure is made up for the test: it is no view on the company.",
+  "dates": {
+    "valuation_date": "2026-07-15",
+    "balance_date": "2026-05-31",
+    "fiscal_year_end": "2027-05-31"
+  },
+  "inputs": {
+    "price": 150.0,
+    "overlay": 0,
+    "diluted_shares_m": 2900,
+    "basic_shares_m": 2850,
+    "cash_m": 25000,
+    "total_debt_m": 120000,
+    "cost_of_debt": 0.052,
+    "open:seg_a_revenue_m": 18000,
+    "open:seg_b_revenue_m": 16000,
+    "open:seg_c_revenue_m": 33000,
+    "open:revenue_m": 67000,
+    "open:ppe_m": 80000,
+    "open:receivables_m": 10000,
+    "open:deferred_revenue_m": 11000,
+    "fixed_interest_m": 6200,
+    "risk_free_rate": 0.04,
+    "equity_risk_premium": 0.045,
+    "long_run_tax_rate": 0.21,
+    "beta": 1.2,
+    "tax_rate": 0.18,
+    "depreciation_rate": 0.12,
+    "amortization_m:1": 1800,
+    "amortization_m:2": 1200,
+    "amortization_m:3": 600,
+    "receivables_pct": 0.15,
+    "deferred_revenue_pct": 0.15,
+    "cash_yield": 0.035,
+    "buyback_share": 0.1
+  },
+  "cases": {
+    "bear": {"weight": 0.3, "exit_multiple": 9.0, "exit_fcf_multiple": 14.0, "buyback_price_growth": 0.03},
+    "base": {"weight": 0.4, "exit_multiple": 11.5, "exit_fcf_multiple": 19.0, "buyback_price_growth": 0.07},
+    "bull": {"weight": 0.3, "exit_multiple": 13.0, "exit_fcf_multiple": 23.0, "buyback_price_growth": 0.1}
+  },
+  "levers": {
+    "seg_a_volume": [[0.6, 0.45, 0.2, 0.08], [0.75, 0.65, 0.3, 0.1], [0.85, 0.75, 0.35, 0.12]],
+    "seg_b_volume": [[0.09, 0.08, 0.06, 0.04], [0.11, 0.11, 0.09, 0.06], [0.13, 0.13, 0.11, 0.08]],
+    "seg_c_volume": [[-0.02, -0.03, -0.03, -0.03], [0.0, 0.0, -0.01, -0.01], [0.01, 0.01, 0.01, 0.01]],
+    "gross_margin": [[0.73, 0.69, 0.62, 0.6], [0.73, 0.7, 0.66, 0.65], [0.73, 0.71, 0.68, 0.68]],
+    "sales_marketing": [[0.115, 0.1, 0.075, 0.07], [0.11, 0.09, 0.06, 0.05], [0.11, 0.085, 0.05, 0.042]],
+    "research_development": [[0.13, 0.115, 0.09, 0.08], [0.125, 0.105, 0.07, 0.06], [0.12, 0.1, 0.06, 0.05]],
+    "general_admin": [[0.022, 0.022, 0.022, 0.022], [0.022, 0.019, 0.014, 0.012], [0.022, 0.018, 0.012, 0.01]],
+    "sbc": [[0.075, 0.07, 0.055, 0.045], [0.07, 0.06, 0.045, 0.035], [0.07, 0.058, 0.04, 0.03]],
+    "capex": [[0.7, 0.55, 0.28, 0.2], [0.7, 0.55, 0.28, 0.18], [0.7, 0.55, 0.29, 0.18]]
+  },
+  "expected": {
+    "value_per_share": {"bear": 85.06123081, "base": 378.08142244, "bull": 702.88176428},
+    "implied_g": {"bear": 0.032944670347, "base": 0.032771272258, "bull": 0.036217543014}
+  }
+}
