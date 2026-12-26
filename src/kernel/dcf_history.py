@@ -203,39 +203,61 @@ SHARE_JUMP = 1.8  # a larger change of the count between two periods is another 
 
 def _older_shares(d: Draft, counts: Mapping[int, float], periods: Mapping[int, Span]) -> str:
     """Which columns state shares on an earlier basis than the newest one, and why. A filing
-    restates only the years it shows, so an older year keeps the count from before a split."""
+    restates only the periods it shows, so an older one keeps the count from before a split. Last
+    year's quarters can be restated before their year is, so each is held against the newest."""
 
     def jump(old: int, new: int) -> float | None:
         ratio = counts[new] / counts[old] if counts[old] > 0 else 1.0
         return None if 1 / SHARE_JUMP <= ratio <= SHARE_JUMP else ratio
 
-    quarters = [c for c in range(QUARTERS, THIS_YEAR) if c in counts]
     line = [c for c in (*range(2, LAST_YEAR + 1), *range(THIS_YEAR, YEAR_TO_DATE)) if c in counts]
     found: list[tuple[list[int], float]] = []
     for n, (old, new) in enumerate(pairwise(line), 1):
         if (ratio := jump(old, new)) is not None:
-            found.append((line[:n] + (quarters if new >= THIS_YEAR else []), ratio))
-    if LAST_YEAR in counts:
-        apart = [(c, jump(c, LAST_YEAR)) for c in quarters]
-        if odd := [(c, ratio) for c, ratio in apart if ratio is not None]:
-            found.append(([c for c, _ in odd], odd[0][1]))
+            found.append((line[:n], ratio))
+    for col in range(QUARTERS, THIS_YEAR) if line else ():
+        if col not in counts or (ratio := jump(col, line[-1])) is None:
+            continue
+        same = next((cols for cols, held in found if _near(ratio, held)), None)
+        if same is None:
+            found.append(([col], ratio))
+        else:
+            same.append(col)
     heads = d.book.tabs[_H].heads
     return " ".join(
-        f"{_listed([heads[c - 1] for c in cols])} as filed, "
+        f"{_listed(sorted(cols), heads)} as filed, "
         f"{_split_of(d, ratio, max(periods[c].end for c in cols))}."
         for cols, ratio in found
     )
 
 
-def _listed(heads: Sequence[str]) -> str:
-    return f"{heads[0]} is" if len(heads) == 1 else f"{', '.join(heads[:-1])} and {heads[-1]} are"
+def _near(ratio: float, split: float) -> bool:
+    """Whether a change of the count is that split, with room for buybacks and new shares."""
+    return 0.75 <= ratio / split <= 1.33
+
+
+def _listed(cols: Sequence[int], heads: Sequence[str]) -> str:
+    """The columns in words, with three or more in a row as a range."""
+    runs: list[list[int]] = []
+    for col in cols:
+        if runs and col == runs[-1][-1] + 1 and col not in (QUARTERS, THIS_YEAR):
+            runs[-1].append(col)
+        else:
+            runs.append([col])
+    words: list[str] = []
+    for run in runs:
+        names = [heads[c - 1] for c in run]
+        words += [f"{names[0]} to {names[-1]}"] if len(run) > 2 else names
+    if len(cols) == 1:
+        return f"{words[0]} is"
+    return f"{', '.join(words[:-1])} and {words[-1]} are" if words[1:] else f"{words[0]} are"
 
 
 def _split_of(d: Draft, ratio: float, after: dt.date) -> str:
     """The stored split that explains a change of the count, or what else can."""
     held = market.splits(d.store, kernel_ticker(d.ticker)) if d.store is not None else []
     for day, split in reversed(held):
-        if day > after.isoformat() and 0.75 <= ratio / split <= 1.33:
+        if day > after.isoformat() and _near(ratio, split):
             words = f"{split:g}-for-1" if split > 1 else f"1-for-{1 / split:g}"
             return f"before the {words} split of {day}"
     return "on another share basis: a split or a large share issue came after"

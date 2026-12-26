@@ -12,7 +12,7 @@ import json
 import re
 import sqlite3
 import statistics
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, cast
 
@@ -523,32 +523,60 @@ _GUIDED = {
 _SUBSCRIPTION = re.compile(r"\bsubscriptions? revenues?\b")
 _SALES = re.compile(r"\b(?:subscriptions? )?(?:revenues?|sales)\b")
 _SEGMENT = re.compile(r"seg(?:ment)?:revenues?\[[^=\]]+=subscriptions?(?: and circulation)?\]")
+_PART = re.compile(r"seg(?:ment)?:")
 _NON_GAAP = re.compile(r"\bnon-?\s?gaap\b|\badjusted\b")
+_MEASURE = re.compile(r"\b(?:margin|eps|earnings|income|profit)\b")
+_FIGURE = re.compile(r"\d[\d,]*(?:\.\d+)?")
+_YEAR = re.compile(r"20\d\d")
 
 
-def _basis(quote: str) -> str | None:
-    """Whether a quote states a GAAP figure or an adjusted one; None when it says neither or both."""
+def _figures(quote: str) -> list[tuple[re.Match[str], float]]:
+    """The figures of a quote; a bare year is not one."""
+    found = [m for m in _FIGURE.finditer(quote) if not _YEAR.fullmatch(m[0])]
+    return [(m, float(m[0].replace(",", ""))) for m in found]
+
+
+def _is_figure(shown: float, value: float) -> bool:
+    room = 5e-4 * abs(value)
+    return any(abs(shown * scale - abs(value)) <= room for scale in (1, 1e3, 1e6, 1e9))
+
+
+def _basis(quote: str, value: float) -> str | None:
+    """Whether a quote states ``value`` as a GAAP figure or an adjusted one; None when it says
+    neither or both. Only the words about that figure count, from the last measure named before
+    it: "operating margin of 30%, and GAAP shares of 1.04 billion" names no basis for the 30%."""
+    figures = _figures(quote)
+    at = next((m.start() for m, shown in figures if _is_figure(shown, value)), None)
+    if at is not None:
+        named = max((m.start() for m in _MEASURE.finditer(quote, 0, at)), default=0)
+        start = max((m.end() for m, _ in figures if m.end() <= named), default=0)
+        quote = quote[start:at]
     adjusted = bool(_NON_GAAP.search(quote))
     gaap = "gaap" in _NON_GAAP.sub(" ", quote)
     return None if adjusted == gaap else "gaap" if gaap else "non_gaap"
 
 
+def _claimed_basis(claim: commitments.Claim) -> str | None:
+    return _basis(" ".join(claim.quote.lower().split()), claim.low)
+
+
 def _guided_line(claim: commitments.Claim) -> tuple[str, bool] | None:
     """The model line a guidance claim is about, and whether its key alone says so. A key can be
     wider than the words: a figure for subscription revenue is stored under revenue, and an
-    adjusted one under the GAAP measure, so the quote decides between two lines of one family."""
+    adjusted one under the GAAP measure, so the quote decides between two lines of one family.
+    The revenue of a segment is never total revenue, and most models have no line for it."""
     key, quote = claim.metric_key.lower(), " ".join(claim.quote.lower().split())
     if _SEGMENT.fullmatch(key):
         return "subscription_revenue", True
     name = key.rpartition(":")[2]
     if name in ("eps", "eps_diluted"):
-        return ("non_gaap_eps", False) if _basis(quote) == "non_gaap" else None
+        return ("non_gaap_eps", False) if _claimed_basis(claim) == "non_gaap" else None
     line = next((k for k, names in _GUIDED.items() if name in names), None)
-    if line == "gaap_operating_margin" and _basis(quote) == "non_gaap":
+    if line == "gaap_operating_margin" and _claimed_basis(claim) == "non_gaap":
         return "non_gaap_operating_margin", False
     if line == "revenue" and _is_subscription(quote, claim.low):
         return "subscription_revenue", False
-    return None if line is None else (line, True)
+    return None if line is None or _PART.match(key) else (line, True)
 
 
 def _is_subscription(quote: str, value: float) -> bool:
@@ -557,9 +585,8 @@ def _is_subscription(quote: str, value: float) -> bool:
     named = [(m.start(), bool(_SUBSCRIPTION.fullmatch(m[0]))) for m in _SALES.finditer(quote)]
     if len({kind for _, kind in named}) < 2:
         return bool(named) and named[0][1]
-    for m in re.finditer(r"\d[\d,]*(?:\.\d+)?", quote):
-        figure = float(m[0].replace(",", ""))
-        if any(abs(figure * scale - value) <= 5e-4 * abs(value) for scale in (1, 1e3, 1e6, 1e9)):
+    for m, shown in _figures(quote):
+        if _is_figure(shown, value):
             before = [kind for at, kind in named if at < m.start()]
             return before[-1] if before else named[0][1]
     return False
@@ -579,11 +606,51 @@ class Guided:
         return self.low - room <= value <= self.high + room
 
 
+_MARGINS = ("gaap_operating_margin", "non_gaap_operating_margin")
+WIDE_ADD_BACK = 0.05  # stock compensation over this part of revenue sets the two margins apart
+
+
+def _adjusted(
+    claim: commitments.Claim, said: Sequence[tuple[commitments.Claim, str]], middle: float | None
+) -> bool:
+    """Whether an operating margin that names no basis is the adjusted one. The company's other
+    statements for the year decide first: a lower GAAP margin in the same quarter, or only
+    adjusted margins. With neither, it is adjusted when it is nearer to last year's margin before
+    stock compensation than to the GAAP one (``middle`` is halfway between them)."""
+    if _claimed_basis(claim) is not None:
+        return False
+    gaap = [c for c, _ in said if _claimed_basis(c) == "gaap"]
+    if gaap:
+        return any(c.made == claim.made and c.low < claim.low for c in gaap)
+    if any(line == "non_gaap_operating_margin" for _, line in said):
+        return True
+    low = thesis.convert(claim.low, claim.unit, "ratio")
+    return middle is not None and low is not None and low > middle
+
+
+def _middle_margin(store: KernelStore, ticker: str, end: dt.date) -> float | None:
+    """Halfway between the last full year's GAAP operating margin and the one before stock
+    compensation; None when a figure is not stored or the two are too close to tell apart."""
+    keys = [f"fin:{k}" for k in ("revenue", "operating_income", "stock_based_compensation")]
+    years: dict[str, dict[str, float]] = {}
+    for f in reported(store, ticker, keys, end.isoformat()):
+        if f.period_type == "FY" and dt.date.fromisoformat(f.period_end) < end - dt.timedelta(
+            days=SAME_END_DAYS
+        ):
+            years.setdefault(f.period_end, {})[f.metric_key] = float(f.value)
+    if not years:
+        return None
+    last = years[max(years)]
+    sale, income, paid = (last.get(k) for k in keys)
+    if not sale or income is None or paid is None or paid < WIDE_ADD_BACK * sale:
+        return None
+    return (income + paid / 2) / sale
+
+
 def guidance(store: KernelStore | None, ticker: str, end: dt.date) -> dict[str, Guided]:
     """The newest full-year guidance stored for the fiscal year that ends on ``end``. Several
     lines can share one stored metric, so every statement is read, not the last one of each.
-    An operating margin with no basis named is the adjusted one where the same quarter also
-    states a lower GAAP margin for the year; otherwise it is read as reported."""
+    ``_adjusted`` decides which operating margin a statement means when it names no basis."""
     if store is None or store.issuer_id(ticker) is None:
         return {}
     out: dict[str, tuple[tuple[Any, ...], Guided]] = {}
@@ -594,11 +661,10 @@ def guidance(store: KernelStore | None, ticker: str, end: dt.date) -> dict[str, 
         and abs((dt.date.fromisoformat(claim.target[:10]) - end).days) <= SAME_END_DAYS
         and (line := _guided_line(claim)) is not None
     ]
-    margins = [c for c, line, _ in found if line == "gaap_operating_margin"]
-    stated = [(c.made, c.low) for c in margins if _basis(c.quote.lower()) == "gaap"]
+    margins = [(c, line) for c, line, _ in found if line in _MARGINS]
+    middle = _middle_margin(store, ticker, end)
     for claim, line, exact in found:
-        bare = claim in margins and _basis(claim.quote.lower()) is None
-        if bare and any(made == claim.made and claim.low > low for made, low in stated):
+        if line == "gaap_operating_margin" and _adjusted(claim, margins, middle):
             line, exact = "non_gaap_operating_margin", False
         if line.endswith("_margin"):
             scale = thesis.convert(1.0, claim.unit, "ratio")
