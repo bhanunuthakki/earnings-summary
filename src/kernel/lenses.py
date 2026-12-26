@@ -95,6 +95,7 @@ class Lensed:
     items: list[int] = field(default_factory=list[int])
     failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     reason: str | None = None
+    relabelled: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
 
 def lens_for(ticker: str, day: dt.date) -> str:
@@ -411,7 +412,7 @@ def write(
         failures = [asdict(f) for f in result.failures][:20]
         return Lensed(kind, ticker, "refused", None, period, bundle.get("lens"), failures=failures)
     done = Lensed(kind, ticker, "reused" if result.reused else "saved", result.artifact_id, period)
-    done.lens = bundle.get("lens")
+    done.lens, done.relabelled = bundle.get("lens"), result.relabelled
     if result.reused or result.artifact_id is None:
         return done
     if kind == "red_team":
@@ -435,8 +436,9 @@ def write_book(
     asked = prompt("red_team", bundle | {"lens": "book"})
     body = writer(asked, "BOOK").strip()
     failures: list[artifacts.GateFailure] = []
+    citations: list[dict[str, object]] = []
     for attempt in range(2):
-        body, failures, _ = artifacts.settled(
+        body, failures, citations = artifacts.settled(
             store, body, None, verdicts, unported, require_case=False, relabel=attempt == 1
         )
         if not failures or attempt:
@@ -447,6 +449,7 @@ def write_book(
         return Lensed("red_team", "BOOK", "refused", period_end=bundle["as_of"], failures=shown)
     found = items(body)
     done = Lensed("red_team", "BOOK", "saved", period_end=bundle["as_of"], lens="book")
+    done.relabelled = artifacts.corrections(citations)
     style_read = {"style": bundle["style_loadings"]}
     done.items = record_items(store, None, found, None, month, {"style_drift": style_read})
     return done

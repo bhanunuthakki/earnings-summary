@@ -838,7 +838,9 @@ def stamp(
     verdict_period: str | None = None,
 ) -> artifacts.SaveResult:
     """Re-issue the latest ``kind`` artifact with today's valuation section, through the gate.
-    The new row supersedes the old one; an unchanged body is reused."""
+    The new row supersedes the old one; an unchanged body is reused. No writer is asked, so a body
+    from before the currency check has its wrong labels corrected in code: the result and the new
+    row list each one, and the superseded row keeps the old words."""
     issuer_id = store.issuer_id(ticker)
     rows = (
         [r for r in store.artifacts_for(issuer_id, kind) if str(r["period_end"])[:10] == period_end]
@@ -863,5 +865,5 @@ def stamp(
         prompt_version=last["prompt_version"],
         thesis=thesis.get(ticker),
         verdict_period=verdict_period,
-        relabel=True,  # a body from before the currency check keeps its figures, labels corrected
+        relabel=True,
     )

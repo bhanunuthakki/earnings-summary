@@ -1261,6 +1261,7 @@ def _valuation_command(args: argparse.Namespace) -> int:
                             "saved": got.saved,
                             "artifact_id": got.artifact_id,
                             "failures": [asdict(f) for f in got.failures][:5],
+                            "relabelled": got.relabelled,
                         }
                     )
             print(json.dumps(stamped, indent=2))

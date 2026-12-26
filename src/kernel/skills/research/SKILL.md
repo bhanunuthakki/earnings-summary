@@ -199,10 +199,9 @@ grew 12%, as the model assumed"): the gate checks the value only, so this is you
   present absent evidence as zero or as a negative finding. State a gap once, as an investor
   would: "management does not disclose ...", "no separate breakdown is reported". Say so only
   when the filing sections given cover the topic; otherwise "this brief does not cover ...".
-  Never write
-  how this text was made: "not in the evidence", "unreviewed model", "kernel calculations", "no
-  stored value", "the packet", or a field name. Never say that peers are unnamed when
-  `peer_median` lists them.
+  Never write how this text was made: "not in the evidence", "unreviewed model", "kernel
+  calculations", "no stored value", "the packet", or a field name. Never say that peers are
+  unnamed when `peer_median` lists them.
 - When `accounting_breaks` is present in the evidence (`basis:break` or `segment:break`),
   state the break beside reported growth and never smooth over a definition, segment or
   accounting-basis change.

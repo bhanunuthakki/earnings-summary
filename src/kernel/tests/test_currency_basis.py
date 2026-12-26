@@ -89,7 +89,9 @@ def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[KernelSto
         "passages",
         [{"id": 1, "document_id": 1, "kind": "turn", "locator_json": "{}", "speaker": "CFO",
           "text": "Third quarter revenue rose 41.2% in US dollars. We expect fourth quarter "
-          "revenue of US$52.3 billion to US$54.3 billion."}],
+          "revenue of US$52.3 billion to US$54.3 billion."},
+         {"id": 2, "document_id": 1, "kind": "turn", "locator_json": "{}", "speaker": "CFO",
+          "text": "Operating cash flow rose 21.5% on the same basis."}],
     )  # fmt: skip
     kernel.commit()
     _facts(kernel, "fin:revenue", _compounding(12e9, 1.412), "USD")
@@ -225,6 +227,22 @@ def test_the_table_names_the_true_currency_and_adds_the_one_the_rule_asks_for(
     assert drivers.section(store, "ACME", ENDS) == drivers.section(store, "ACME", ENDS)
 
 
+def test_a_row_whose_quarters_change_currency_names_each_one(store: KernelStore) -> None:
+    """No third quarter is on file in TWD: its growth is in USD, the other quarters' in TWD."""
+    store.begin()
+    store.conn.execute(
+        "UPDATE facts SET status = 'rejected' WHERE metric_key = 'fin:revenue' "
+        "AND currency = 'TWD' AND period_end IN (?, ?)",
+        (ENDS[0], ENDS[-1]),
+    )
+    store.commit()
+    table = drivers.section(store, "ACME", ENDS)
+    line = _line(table, "Revenue growth, year over year")
+    assert line.count("50.9% (TWD) [f:") == 3 and line.count("41.2% (USD) [f:") == 1
+    assert "(TWD)" not in _line(table, "Revenue")  # an amount shows its own currency
+    assert _refused(store, table) == []
+
+
 def test_a_kpi_stated_in_the_other_currency_fills_its_row(store: KernelStore) -> None:
     key = "kpi:ACME:operating_cash_flow_growth_usd"
     label = "Operating cash flow growth, USD"
@@ -274,6 +292,13 @@ def cites(store: KernelStore) -> Callable[[str], str]:
     level = calc.series(store, "ACME", "fin:revenue")[(ENDS[-1], "Q3")]
     found = {"own": f"[f:{_derived(store)}]", "usd": f"[f:{_derived(store, 'USD')}]"}
     found |= {"level": level.cite, "amount": f"{(level.value or 0.0) / 1e9:.1f}"}
+    for name, formula in (
+        ("cash", "operating_cash_flow_yoy@1"),
+        ("margin", "ratio@1:fin:net_cash_from_operating/fin:revenue"),
+    ):
+        got = calc.derive(store, "ACME", formula, ENDS[-1], "Q3")
+        assert not isinstance(got, calc.Failure), got
+        found[name] = f"[f:{got[0]}]" if name == "cash" else f"{got[1].value:.1f}% [f:{got[0]}]"
     price = {"series_key": "price:ACME", "ticker": "ACME", "kind": "price", "value": 290.5}
     price |= {"observed_on": "2026-11-19", "unit": "USD", "currency": "USD", "publisher": "test"}
     (sid,) = store.add_series([price | {"captured_at": "2026-11-19T00:00:00+00:00"}])
@@ -287,6 +312,8 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "Revenue grew 50.9% (USD) {own}.",
         "Revenue grew 50.9% year over year, in USD {own}.",
         "Revenue grew 50.9% {own} in US dollars.",
+        "Revenue grew 50.9% (in US dollars {own}).",
+        "Revenue grew 50.9% {own} in US dollar terms, and demand was strong.",
         "USD revenue rose 50.9% {own}.",
         "US-dollar revenue growth of 50.9% {own} beat the guide.",
         "Revenue growth (USD) was 50.9% {own}.",
@@ -305,9 +332,114 @@ def test_a_figure_in_a_currency_its_fact_is_not_in_is_refused(
     ((reason, detail),) = _refused(store, body)
     assert reason == MISMATCH and re.fullmatch(r"\[f:\d+\] is TWD, not (USD|EUR)", detail)
     # The label is all that is wrong: corrected, the same sentence passes.
-    fixed = artifacts.relabelled(body, artifacts.check(store, body, require_case=False)[0])
+    fixed, _ = _healed(store, body)
     assert "TWD" in fixed and "USD" not in fixed and "$" not in fixed
-    assert _refused(store, fixed) == [], fixed
+
+
+def _healed(store: KernelStore, body: str) -> tuple[str, list[dict[str, object]]]:
+    """The text as a writer's last attempt saves it, and the record of what was corrected."""
+    fixed, failures, citations = artifacts.settled(store, body, require_case=False, relabel=True)
+    assert failures == [] and _refused(store, fixed) == [], fixed
+    return fixed, artifacts.corrections(citations)
+
+
+@pytest.mark.parametrize(
+    ("text", "saved"),
+    [
+        (  # the passage's figure keeps the label it stands under
+            "In US dollars, revenue grew 50.9% {own} and operating cash flow 21.5% [p:2].",
+            "In US dollars, revenue grew 50.9% (TWD) {own} and operating cash flow 21.5% [p:2].",
+        ),
+        (
+            "USD revenue rose 50.9% {own} and operating cash flow 21.5% [p:2].",
+            "USD revenue rose 50.9% (TWD) {own} and operating cash flow 21.5% [p:2].",
+        ),
+        (
+            "Operating cash flow grew 21.5% [p:2] and revenue 50.9% {own} in US dollars.",
+            "Operating cash flow grew 21.5% [p:2] and revenue 50.9% (TWD) {own} in US dollars.",
+        ),
+        (
+            "Revenue grew 50.9% {own} in US dollars and operating cash flow 21.5% [p:2].",
+            "Revenue grew 50.9% (TWD) {own} in US dollars and operating cash flow 21.5% [p:2].",
+        ),
+        (
+            "| Revenue growth (USD) | 50.9% {own} | 41.2% [p:1] |",
+            "| Revenue growth (USD) | 50.9% (TWD) {own} | 41.2% [p:1] |",
+        ),
+        (
+            "| Revenue growth (USD) | 41.2% {usd} | 50.9% {own} |",
+            "| Revenue growth (USD) | 41.2% {usd} | 50.9% (TWD) {own} |",
+        ),
+        (  # every figure under the label is in TWD, or a margin: one label for all
+            "| Growth (USD) | 50.9% {own} | 30.0% {cash} | {margin} |",
+            "| Growth (TWD) | 50.9% {own} | 30.0% {cash} | {margin} |",
+        ),
+        (
+            "In US dollars, revenue grew 50.9% {own} and operating cash flow 30.0% {cash}.",
+            "In TWD, revenue grew 50.9% {own} and operating cash flow 30.0% {cash}.",
+        ),
+        (  # the other figure has its own label, or stands outside this one
+            "Revenue grew 50.9% (USD) {own}, or 41.2% in US dollars [p:1].",
+            "Revenue grew 50.9% (TWD) {own}, or 41.2% in US dollars [p:1].",
+        ),
+        (
+            "Revenue grew 50.9% in US dollars {own}, against operating cash flow of 21.5% [p:2].",
+            "Revenue grew 50.9% in TWD {own}, against operating cash flow of 21.5% [p:2].",
+        ),
+        (
+            "| Revenue growth | 50.9% (USD) {own} | 41.2% (USD) {usd} |",
+            "| Revenue growth | 50.9% (TWD) {own} | 41.2% (USD) {usd} |",
+        ),
+    ],
+)
+def test_a_correction_never_changes_the_currency_of_another_figure(
+    store: KernelStore, cites: Callable[[str], str], text: str, saved: str
+) -> None:
+    body = cites(text)
+    assert [reason for reason, _ in _refused(store, body)][:1] == [MISMATCH]
+    fixed, record = _healed(store, body)
+    assert fixed == cites(saved)
+    assert [(r["before"], r["after"]) for r in record] == [(body, fixed)]
+
+
+def test_a_correction_stays_in_its_own_sentence(
+    store: KernelStore, cites: Callable[[str], str]
+) -> None:
+    """A line whose words open a longer sentence: each is corrected as its own figures allow."""
+    short = cites("Revenue grew 50.9% {own} in US dollars")
+    longer = f"{short} and operating cash flow 21.5% [p:2]."
+    fixed, record = _healed(store, f"  {short}\n- Demand held.  {longer}")
+    kept = longer.replace("50.9%", "50.9% (TWD)")
+    assert fixed == f"  {short.replace('US dollars', 'TWD')}\n- Demand held.  {kept}"
+    assert len(record) == 2
+
+
+def test_a_restamp_corrects_an_older_text_and_records_it(
+    store: KernelStore, cites: Callable[[str], str]
+) -> None:
+    """No writer is asked: a right sentence stays as it is, a wrong label is corrected without
+    touching the passage's figure, and the result and the new row say what changed."""
+    right = cites("Revenue grew 50.9% {own} (in US dollars, 41.2% [p:1]).")
+    wrong = cites("In US dollars, revenue grew 50.9% {own} and operating cash flow 21.5% [p:2].")
+    store.begin()
+    store.insert_rows(
+        "artifacts",
+        [{"id": 1, "issuer_id": 1, "kind": loop.KIND, "period_end": ENDS[-1],
+          "body_md": f"## Read\n{right}\n{wrong}", "citations_json": "[]", "input_sha256": "old",
+          "policy_version": "v", "verification": "gate-v15", "created_at": "2026-11-01"}],
+    )  # fmt: skip
+    store.commit()
+    got = valuation.stamp(store, loop.KIND, "ACME", ENDS[-1], DAY)
+    assert got.saved and got.artifact_id != 1, got.failures
+    corrected = wrong.replace("50.9%", "50.9% (TWD)")
+    ((before, after),) = [(r["before"], r["after"]) for r in got.relabelled]
+    assert (before, after) == (wrong, corrected)
+    row = store.artifact_by_id(got.artifact_id or 0)
+    assert row is not None and f"{right}\n{corrected}\n" in row["body_md"]
+    assert got.relabelled[0] in json.loads(row["citations_json"])
+    # Stamped again, the corrected text has nothing left to correct.
+    again = valuation.stamp(store, loop.KIND, "ACME", ENDS[-1], DAY)
+    assert again.saved and again.relabelled in ([], got.relabelled)
 
 
 @pytest.mark.parametrize(
@@ -318,6 +450,17 @@ def test_a_figure_in_a_currency_its_fact_is_not_in_is_refused(
         "Revenue rose 50.9% {own}, or 41.2% in US dollars {usd}.",
         "Revenue rose 50.9% {own}; in US dollars growth was 41.2% [p:1].",
         "Revenue rose 50.9% (USD 41.2%) {own} {usd}.",
+        "Revenue grew 50.9% {own} (in US dollars, 41.2% [p:1]).",
+        "Revenue grew 50.9% {own} (in US dollar terms, 41.2% [p:1]).",
+        "Revenue grew 50.9% {own} (in US dollars, management reported 41.2% [p:1]).",
+        "Revenue grew 50.9% {own}, in US dollars, 41.2% [p:1].",
+        "Revenue grew 50.9% {own}, in US dollars about 41.2% [p:1].",
+        "Revenue grew 50.9% {own}, in US dollars, growth was 41.2% [p:1].",
+        "Revenue grew 50.9% year over year (on a US dollar basis, up 41.2% [p:1]) {own}.",
+        "Revenue growth in NT dollars and US dollars was 50.9% {own} and 41.2% [p:1].",
+        "Revenue grew 41.2% [p:1] and 50.9% {own} in US dollars and NT dollars.",
+        "Revenue grew 41.2% in USD - 50.9% as reported {own} [p:1].",
+        "| Revenue growth | 50.9% {own} (in US dollars, 41.2% [p:1]) |",
         "Revenue rose 50.9% {own}, USD strength aside.",
         "A weaker US dollar did not stop revenue, which rose 50.9% {own}.",
         "ACME bills in US dollars, and its revenue grew 50.9% {own}.",
@@ -376,7 +519,7 @@ def _annual_report(store: KernelStore) -> None:
     )  # fmt: skip
     store.insert_rows(
         "passages",
-        [{"id": 2, "document_id": 2, "kind": "filing_section",
+        [{"id": 3, "document_id": 2, "kind": "filing_section",
           "locator_json": json.dumps({"part": "I", "item": "1"}), "text": "ACME makes wafers."}],
     )  # fmt: skip
     store.commit()
@@ -416,6 +559,10 @@ def test_a_memo_that_keeps_the_wrong_label_is_corrected_not_refused(store: Kerne
     memo, body, calls = _memo(store, lambda _: wrong)
     assert (memo.status, calls) == ("saved", 3)  # the draft and two revisions
     assert "Revenue grew 50.9% in TWD [f:" in body and "50.9% in US dollars" not in body
+    row = store.artifact_by_id(memo.artifact_id or 0)
+    assert row is not None
+    (record,) = artifacts.corrections(json.loads(row["citations_json"]))
+    assert "in US dollars" in str(record["before"]) and "in TWD" in str(record["after"])
 
 
 def test_another_fault_still_gets_one_revision_and_a_refusal(store: KernelStore) -> None:
@@ -506,6 +653,8 @@ def test_a_red_team_attack_is_filed_with_its_label_corrected(
     assert "The same measure in USD: 41.2% [f:" in prompts[1]
     filed = " ".join(str(dict(row)) for row in store.journal(ids=got.items))
     assert "50.9% in TWD" in filed and "US dollars" not in filed
+    ((before, after),) = [(str(r["before"]), str(r["after"])) for r in got.relabelled]
+    assert "in US dollars" in before and "in TWD" in after
 
 
 # --- the research evidence ----------------------------------------------------------------------

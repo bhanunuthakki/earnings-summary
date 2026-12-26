@@ -59,8 +59,10 @@ Rules (spec P2, with one tightening):
   right: growth in the reporting currency and in US dollars are two figures. The rule reads only
   words attached to the figure (``50.9% in US dollars``, ``USD revenue grew 50.9%``, ``$38
   billion``, a table row's own label), and passes a figure that another cite of its sentence
-  states. ``save(relabel=True)``, a writer's last attempt, puts the cited fact's own currency in
-  such a label instead of refusing the text.
+  states. ``save(relabel=True)``, a writer's last attempt, corrects such a label instead of
+  refusing the text: it names the cited fact's own currency. A label that another figure may share
+  stays, and the one wrong figure has its currency put beside it (``50.9% (TWD)``). The citation
+  list records each corrected sentence (``lane: currency_label``).
 
 Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
 ``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
@@ -178,6 +180,15 @@ class SaveResult:
     reused: bool = False
     failures: list[GateFailure] = field(default_factory=list[GateFailure])
     citations: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
+
+    @property
+    def relabelled(self) -> list[dict[str, object]]:
+        return corrections(self.citations)
+
+
+def corrections(citations: Sequence[dict[str, object]]) -> list[dict[str, object]]:
+    """Each sentence of a citation list whose currency label the code corrected: before, after."""
+    return [c for c in citations if c.get("lane") == CURRENCY_LABEL]
 
 
 def _figure(match: re.Match[str], unit_override: str | None = None) -> Figure:
@@ -558,6 +569,7 @@ def _period_fault(period: str, reported: Reported) -> str | None:
 # --- The currency a figure is said to be in ---------------------------------------------------
 
 CURRENCY_MISMATCH = "currency_basis_mismatch"
+CURRENCY_LABEL = "currency_label"  # the lane of a corrected sentence in the citation list
 _CURRENCIES = {  # ISO code -> how prose names it; a code is read as it is written, in capitals
     "USD": r"USD|US\$|(?i:u\.?s\.?[- ]dollars?)",
     "TWD": r"TWD|NTD|NT\$|(?i:(?:nt|new taiwan|taiwan)[- ]dollars?)",
@@ -579,6 +591,11 @@ _NAMED = (
     + ")(?![A-Za-z])"
 )
 _CURRENCY_NAME = re.compile(_NAMED)
+_UNNAMED = re.sub(r"\?P<\w+>", "?:", _NAMED)
+_OR = r"\s*(?i:and|or|/|versus|vs\.?|against)\s*(?i:in\s+)?"
+# "in NT dollars and US dollars, 50.9% and 41.2%": the words do not say which figure is in which.
+_PAIRED_BEFORE = re.compile(rf"{_UNNAMED}{_OR}$")
+_PAIRED_AFTER = re.compile(rf"{_OR}{_UNNAMED}(?!\s?\d)")
 _MEASURED = (  # "revenue growth", "net sales": what a currency before a figure can qualify
     r"(?:(?i:denominated|based|reported|quarterly|annual|year[- ]over[- ]year|yoy|y/y|net|total"
     r"|gross|operating|free|revenues?|sales|cash|flow|growth|income|profit|earnings)[\s-]+)*"
@@ -590,7 +607,8 @@ _MOVED = (  # "rose by about": the words between that and its figure
 )
 _CURRENCY_BEFORE = (  # each runs up to the figure
     re.compile(rf"{_NAMED}\s?$"),  # "TWD 989.9 billion", "US$38 billion"
-    re.compile(rf"{_NAMED}\)?[\s:=-]+{_MEASURED}{_MOVED}$"),  # "USD revenue rose 50.9%"
+    # "USD revenue rose 50.9%", "(USD) - 50.9%", but not "41.2% in USD - 50.9%"
+    re.compile(rf"{_NAMED}(?:\)[\s:=-]+|[\s:=]+|-){_MEASURED}{_MOVED}$"),
     re.compile(  # "In US dollars, TSMC's revenue rose 50.9%"
         rf"(?:^|[.;:(|\u2013\u2014]\s*)(?i:(?:measured\s+)?in|on\s+an?)\s+{_NAMED}"
         rf"(?:[\s-]+(?i:terms|basis))?,\s+(?:(?:[A-Z][\w&.]*(?:['\u2019]s)?|its|the)\s+){{0,2}}"
@@ -600,17 +618,27 @@ _CURRENCY_BEFORE = (  # each runs up to the figure
 _CURRENCY_AFTER = (  # each starts where the figure ends
     re.compile(rf"\s?\(\s*{_NAMED}(?:[\s-]+(?i:terms|basis|growth))?\s*\)"),  # "50.9% (USD)"
     re.compile(rf"\s?{_NAMED}(?=\s*(?:$|[\[.,;|)]|(?i:growth|terms|basis|revenue|sales)\b))"),
-    re.compile(  # "50.9% year over year [f:1] in US dollars", but not "... in US dollars it was"
+    # "50.9% year over year [f:1] in US dollars", but not where the words introduce another figure:
+    # "50.9% [f:1] (in US dollars, 41.2% [p:1])", "50.9% [f:1], in US dollars growth was 41.2%".
+    re.compile(
         r"[\s,]*(?:(?i:growth|year[- ]over[- ]year|yoy|y/y|higher|lower|on the year"
         r"|from a year (?:earlier|ago))[\s,]*)*(?:\[[a-z]:[^\]]*\]\s*)*"
-        r"\(?(?i:(?:(?:when\s+)?(?:measured|expressed|stated|reported)\s+)?in|on\s+an?)\s+"
-        rf"{_NAMED}(?:[\s-]+(?i:terms|basis))?"
-        r"(?!\s*[:=]?\s*[$\u20ac\u00a3]?\d)"
-        r"(?!\s+(?:\w+\s+){0,3}(?i:was|were|is|rose|grew|fell|came)\b)"
+        r"(?:\((?!(?:\[[^\]]*\]|[^)\[\d])*\d))?"  # a parenthesis with no figure of its own
+        r"(?i:(?:(?:when\s+)?(?:measured|expressed|stated|reported)\s+)?in|on\s+an?)\s+"
+        rf"{_NAMED}(?:[\s-]+(?i:terms|basis))?+"
+        rf"(?![\s,:=]*(?:(?i:an?|the|its|it|that)\s+)?{_MEASURED}{_MOVED}[$\u20ac\u00a3]?\d)"
+        r"(?![\s,]+(?:(?!(?i:and|or|but|while|which)\b)\w+\s+){0,3}"
+        r"(?i:was|were|is|rose|grew|fell|came)\b)"
     ),
+)
+# "in US dollars and operating cash flow 21.5%": a figure after a label that may share it.
+_SHARES_LABEL = re.compile(
+    rf"(?:[\s-]+(?i:terms|basis))?\s*(?:,?\s*(?i:and|or)\b|,\s*{_MEASURED}{_MOVED}$)"
 )
 _TOLD = re.compile(r"\[f:(\d+)\] is ([A-Z]{3}), not ([A-Z]{3})")
 Span = tuple[int, int]
+Fix = tuple[int, int, str]  # the span of a sentence to replace, and what with
+Fixes = dict[str, list[tuple[Fix, str]]]  # sentence -> its corrections, each with the fact's cite
 
 
 def currency_told(failure: GateFailure) -> tuple[int, str, str] | None:
@@ -648,11 +676,13 @@ def _said_currency(sentence: str, start: int, end: int, money: bool) -> dict[str
     for pattern in _CURRENCY_BEFORE[0 if money else 1 :]:
         if found := pattern.search(cell):
             code, (a, b) = named(found)
-            out.setdefault(code, (first + a, first + b))
+            if pattern is _CURRENCY_BEFORE[0] or not _PAIRED_BEFORE.search(cell[:a]):
+                out.setdefault(code, (first + a, first + b))
     for pattern in _CURRENCY_AFTER:
         if found := pattern.match(sentence[:last], end):
             code, span = named(found)
-            out.setdefault(code, span)
+            if not _PAIRED_AFTER.match(sentence, span[1]):
+                out.setdefault(code, span)
     if row and not out and not _CURRENCY_NAME.search(sentence[first:last]):
         label_end = sentence.find("|", 1)
         labels = dict(named(m) for m in _CURRENCY_NAME.finditer(sentence, 0, max(label_end, 0)))
@@ -660,25 +690,50 @@ def _said_currency(sentence: str, start: int, end: int, money: bool) -> dict[str
     return out
 
 
-def relabelled(body: str, failures: Sequence[GateFailure]) -> str:
-    """``body`` with each currency label the gate refused written as the cited fact's own
-    currency. The figure and its cite stay: the fact says which currency it is in."""
+def _may_share(sentence: str, label: Span, mine: Span, other: Figure, place: Span) -> bool:
+    """Whether the currency named at ``label``, which the figure at ``mine`` takes, may be read
+    as that of the ``other`` figure too. In doubt it may."""
+    if said := _said_currency(sentence, *place, money=not other.percent_like):
+        return label in said.values()
+    (a, b), (start, end) = label, mine
+    if sentence.startswith("|") and "|" in sentence[min(b, place[1]) : max(a, place[0])]:
+        return a < sentence.find("|", 1)  # a row label covers every cell
+    between = sentence[b:start] if a < start else sentence[end:a]
+    if not between.strip(" ("):  # "US$38 billion", "38 billion USD", "50.9% (USD)"
+        return False
+    if a < start:  # "In US dollars, revenue grew 50.9% and operating cash flow 21.5%"
+        return place[0] > b
+    if place[1] <= a:  # "Operating cash flow grew 21.5% and revenue 50.9% in US dollars"
+        return ";" not in sentence[place[1] : start]
+    return _SHARES_LABEL.match(_CITE.sub("", sentence[b : place[0]])) is not None
+
+
+def relabelled(body: str, fixes: Fixes) -> tuple[str, list[dict[str, object]]]:
+    """``body`` with the corrections ``check`` found for its currency labels, and a record of
+    each corrected sentence. Figures and cites stay: the fact says which currency it is in."""
     fixed: dict[str, str] = {}
-    for failure in failures:
-        told = currency_told(failure)
-        if told is None:
-            continue
-        _, own, wrong = told
-        text = fixed.get(failure.sentence, failure.sentence)
-        for figure, start, end in _placed(text):
-            said = _said_currency(text, start, end, money=not figure.percent_like)
-            if figure.text == failure.figure and wrong in said:
-                a, b = said[wrong]
-                fixed[failure.sentence] = text[:a] + own + text[b:]
-                break
-    for sentence, text in fixed.items():
-        body = body.replace(sentence, text)
-    return body
+    for sentence, found in fixes.items():
+        text = sentence
+        for a, b, words in sorted({fix for fix, _ in found}, reverse=True):
+            text = text[:a] + words + text[b:]
+        fixed[sentence] = text
+    lines: list[str] = []
+    for line in body.split("\n"):
+        out, at = "", 0
+        for sentence in sentences(line):
+            start = line.index(sentence, at)
+            out += line[at:start] + fixed.get(sentence, sentence)
+            at = start + len(sentence)
+        lines.append(out + line[at:])
+    return "\n".join(lines), [
+        {
+            "cite": " ".join(dict.fromkeys(cite for _, cite in fixes[before])),
+            "lane": CURRENCY_LABEL,
+            "before": before,
+            "after": after,
+        }
+        for before, after in fixed.items()
+    ]
 
 
 def _ids(body: str, kind: str) -> list[int]:
@@ -701,6 +756,7 @@ def check(
     *,
     require_case: bool = True,
     reported: Reported | None = None,
+    fixes: Fixes | None = None,
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
     """Verify every figure in ``body``. Returns failures and the frozen citation list, each
     admitted estimate after the sources.
@@ -712,6 +768,7 @@ def check(
     ``unported`` names the case lines whose holding has soft rules the kernel cannot judge
     yet; the sentence stating such a case must say they were not judged. A readout must
     state the case verdict (``require_case``); an Ask answer states it only when it cites it.
+    ``fixes`` is filled with the correction of each currency label refused (``relabelled``).
     """
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
@@ -811,11 +868,36 @@ def check(
         else [],
     )
 
+    def known_in(
+        currency: str, figure: Figure, sentence: str, cites: Sequence[tuple[str, str]]
+    ) -> bool:
+        """Whether a label may name ``currency`` over the figure: only facts state it, each in
+        that currency or, like a margin, in none. A passage's or a price's currency is not known."""
+        held = [
+            int(i)
+            for k, i in cites
+            if k == "f" and i.isdigit() and int(i) in fact_rows
+            if _fact_supports(figure, fact_rows[int(i)])
+        ]
+        rest = [c for c in cites if c not in {("f", str(i)) for i in held}]
+        return (
+            bool(held)
+            and all(
+                bases.get(i) == currency
+                or not calc.currency_sensitive(
+                    str(fact_rows[i]["metric_key"]), fact_rows[i]["unit"]
+                )
+                for i in held
+            )
+            and unsupported(figure, sentence, rest) not in {None, "table_cell_ambiguous"}
+        )
+
     def mislabelled(sentence: str, cites: Sequence[tuple[str, str]]) -> Iterator[GateFailure]:
         """Each figure said to be in a currency its fact is not in. A figure that any other cite
         of the sentence states is left alone: that cite may be the one in that currency."""
         based = [int(i) for k, i in cites if k == "f" and i.isdigit() and int(i) in bases]
-        for figure, start, end in _placed(sentence) if based else ():
+        placed = _placed(sentence) if based else []
+        for figure, start, end in placed:
             held = [i for i in based if _fact_supports(figure, fact_rows[i])]
             if not held or _MARK.match(sentence, end):
                 continue
@@ -826,7 +908,17 @@ def check(
             rest = [c for c in cites if c not in {("f", str(i)) for i in held}]
             if unsupported(figure, sentence, rest) in {None, "table_cell_ambiguous"}:
                 continue
-            told = f"[f:{held[0]}] is {bases[held[0]]}, not {min(said)}"
+            own, wrong = bases[held[0]], min(said)
+            told = f"[f:{held[0]}] is {own}, not {wrong}"
+            if fixes is not None:
+                shared = any(
+                    _may_share(sentence, said[wrong], (start, end), other, (a, b))
+                    and not known_in(own, other, sentence, cites)
+                    for other, a, b in placed
+                    if a != start
+                )
+                fix = (end, end, f" ({own})") if shared else (*said[wrong], own)
+                fixes.setdefault(sentence, []).append((fix, f"[f:{held[0]}]"))
             yield GateFailure(figure.text, sentence, CURRENCY_MISMATCH, told)
 
     stated_rules: set[str] = set()
@@ -948,17 +1040,28 @@ def settled(
 ) -> tuple[str, list[GateFailure], list[dict[str, object]]]:
     """``check``, with the text it is about. ``relabel`` corrects a wrong currency label
     (``relabelled``) and checks the text again: for a writer's last attempt, so a label alone
-    never loses a finished text."""
+    never loses a finished text. The citation list then ends with what was corrected."""
 
-    def checked(text: str) -> tuple[list[GateFailure], list[dict[str, object]]]:
+    def checked(
+        text: str, fixes: Fixes | None = None
+    ) -> tuple[list[GateFailure], list[dict[str, object]]]:
         return check(
-            store, text, thesis, verdicts, unported, require_case=require_case, reported=reported
+            store,
+            text,
+            thesis,
+            verdicts,
+            unported,
+            require_case=require_case,
+            reported=reported,
+            fixes=fixes,
         )
 
-    failures, citations = checked(body)
-    if relabel and (corrected := relabelled(body, failures)) != body:
-        body = corrected
+    fixes: Fixes = {}
+    failures, citations = checked(body, fixes)
+    if relabel and fixes:
+        body, corrected = relabelled(body, fixes)
         failures, citations = checked(body)
+        citations += corrected
     return body, failures, citations
 
 
@@ -1008,7 +1111,7 @@ def save(
     checked against the verdicts of ``verdict_period`` (default: the artifact's own quarter;
     a pre-earnings brief cites the last judged quarter), and an estimate may not be of a period
     that had ended by it. ``relabel`` is that of ``settled``: the stored body may then differ from
-    ``body_md`` in a currency label."""
+    ``body_md`` in a currency label, and the result says where (``relabelled``)."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])

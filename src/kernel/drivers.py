@@ -9,8 +9,8 @@ shown is what management had given by the table's last quarter, never a later ca
 
 A row names the currency its figures are in (``calc.basis_currencies``) when that is not USD. A
 thesis rule called ``Revenue YoY Growth (USD)`` is judged on reporting-currency growth, so its
-row says TWD, and a USD row stands beside it when two quarters of USD figures are on file. A
-rule that rests on a core row's own facts adds its bar there instead of a second row. A rule
+row says TWD, and a USD row stands beside it when two quarters of USD figures are on file. When
+the quarters of a row are in more than one currency, each growth rate names its own. A rule that rests on a core row's own facts adds its bar there instead of a second row. A rule
 the text cites keeps its bar also when its name is taken: on the row of that name when the
 figures are the same, else on a row of its own.
 
@@ -77,14 +77,16 @@ Period = tuple[str, str | None]  # period end, period type
 
 @dataclass
 class Row:
-    """One driver: its cells by quarter end, forward guidance, the thesis bar, and the
-    ``CORE_ROWS`` source it holds (none for a thesis KPI)."""
+    """One driver: its cells by quarter end, forward guidance, the thesis bar, the ``CORE_ROWS``
+    source it holds (none for a thesis KPI), and the currency behind each rate, by quarter end,
+    when the row has more than one."""
 
     label: str
     cells: dict[str, Cell]
     guided: str = ""
     bar: str = ""
     source: str = ""
+    mixed: dict[str, str] = field(default_factory=dict[str, str])
 
 
 _GROWTH, _GROSS, _OPERATING = ("revenue_yoy@1",), ("gross_margin@1",), ("operating_margin@1",)
@@ -436,8 +438,9 @@ def _as_shown(cell: Cell) -> str:
     return shown(cell[0], cell[2])
 
 
-def _written(cell: Cell | None) -> str:
-    return f"{_as_shown(cell)} {cell[1]}" if cell else "n/a"
+def _written(cell: Cell | None, basis: str | None = None) -> str:
+    named = f" ({basis})" if basis else ""
+    return f"{_as_shown(cell)}{named} {cell[1]}" if cell else "n/a"
 
 
 def dcf_drivers_section(
@@ -654,20 +657,24 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
     bases = calc.basis_currencies(store, sorted(set(ids)))
     stored = {int(row["id"]): row for row in store.facts_by_id(sorted(set(ids)))}
 
-    def currency_of(cells: Mapping[str, Cell]) -> str | None:
-        """The one currency the figures of a row are in or grow in; None for a margin."""
+    def currencies(cells: Mapping[str, Cell]) -> tuple[str | None, dict[str, str]]:
+        """The one currency the figures of a row are in or grow in; None for a margin. With more
+        than one, the currency of each rate by quarter end: an amount shows its own."""
         known = {
-            bases.get(i)
-            for i in _fact_ids(cells)
-            if calc.currency_sensitive(str(stored[i]["metric_key"]), stored[i]["unit"])
-        } - {None}
-        return known.pop() if len(known) == 1 else None
+            end: bases[i]
+            for end, i in zip(cells, _fact_ids(cells), strict=True)
+            if i in bases
+            and calc.currency_sensitive(str(stored[i]["metric_key"]), stored[i]["unit"])
+        }
+        if len(set(known.values())) < 2:
+            return next(iter(known.values()), None), {}
+        return None, {end: c for end, c in known.items() if cells[end][2] in calc.PROPORTIONS}
 
     beside: dict[str, dict[str, Row]] = {}  # core source -> its rows in another currency
     thesis_rows: list[Row] = []
     plain = {row.source: row.label for row in core}
     for row in core:
-        currency = currency_of(row.cells)
+        currency, row.mixed = currencies(row.cells)
         key = calc.metric_key(row.source) if "@" in row.source else row.source
         row.guided = _guided(forward, {key}, row.label, currency)
         if currency not in {None, "USD"}:
@@ -696,7 +703,7 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
 
     for kpi in kpis:
         held = [stored[i] for i in _fact_ids(kpi.cells)]
-        name, currency = kpi.label, currency_of(kpi.cells)
+        name, (currency, mixed) = kpi.label, currencies(kpi.cells)
         keys, guided_as = {str(row["metric_key"]) for row in held}, kpi.rule.kpi_name
         guided, bar = _guided(forward, keys, guided_as, currency), "; ".join(kpi.bars)
         shared = [end for end in ends if end in kpi.cells]
@@ -713,7 +720,7 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
             read = " and ".join(_named(part.strip()) for part in kpi.rule.kpi_name.split(","))
             name = f"{read[:1].upper()}{read[1:]}, {AS_READ}"
         label, said = reconcile_currency_label(name, currency)
-        row = Row(label, kpi.cells, guided, bar)
+        row = Row(label, kpi.cells, guided, bar, mixed=mixed)
         if twin is not None:  # one figure, one row
             join(twin, row)
         elif name:
@@ -769,7 +776,7 @@ def section(
     for row in rows:
         if sum(end in row.cells for end in ends) < 2:
             continue
-        marks = [_written(row.cells.get(end)) for end in ends]
+        marks = [_written(row.cells.get(end), row.mixed.get(end)) for end in ends]
         guided = row.guided if row.guided and admitted(row.label, row.guided) else ""
         for bar in dict.fromkeys((row.bar, "")):  # a refused bar never costs a row its figures
             if admitted(row.label, *marks, bar):
