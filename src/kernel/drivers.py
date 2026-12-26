@@ -10,9 +10,10 @@ shown is what management had given by the table's last quarter, never a later ca
 A row names the currency its figures are in (``calc.basis_currencies``) when that is not USD. A
 thesis rule called ``Revenue YoY Growth (USD)`` is judged on reporting-currency growth, so its
 row says TWD, and a USD row stands beside it when two quarters of USD figures are on file. When
-the quarters of a row are in more than one currency, each growth rate names its own. A rule that rests on a core row's own facts adds its bar there instead of a second row. A rule
-the text cites keeps its bar also when its name is taken: on the row of that name when the
-figures are the same, else on a row of its own.
+the quarters of a row are in more than one currency, each growth rate names its own. A rule that
+rests on a core row's own facts adds its bar there instead of a second row. A rule the text cites
+keeps its bar also when its name is taken: on the row of that name when the figures are the same,
+else on a row of its own.
 
 Under it, ``dcf_drivers_section`` sets up to three fiscal years, the latest quarter and the
 guidance beside what the owner's DCF run assumes: near term, last forecast year, discount rate,
@@ -236,12 +237,11 @@ def shown(value: float, unit: str | None) -> str:
 
 
 def _claim_currency(claim: Claim) -> str | None:
-    """The currency guidance is given in: its unit, or the one its words name ("growth of 30% in
-    US dollar terms")."""
+    """The currency guidance is given in: its unit, or the one its words put the rate in ("growth
+    of 30% in US dollar terms"), never one they name as a tailwind."""
     if claim.unit and len(claim.unit) == 3 and claim.unit.isupper():
         return claim.unit
-    named = artifacts.currencies_named(claim.quote)
-    return named.pop() if len(named) == 1 else None
+    return artifacts.rate_currency(claim.quote, claim.low, claim.high)
 
 
 def _guided(

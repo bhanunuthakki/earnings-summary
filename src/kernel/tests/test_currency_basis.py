@@ -283,6 +283,62 @@ def test_guidance_in_another_currency_says_so(store: KernelStore) -> None:
     assert _refused(store, table) == []
 
 
+SPREAD = "revenue growth of 6% to 8%"
+
+
+@pytest.mark.parametrize(
+    ("reports_in", "quote", "tag"),
+    [
+        # A currency that is only an effect on the figure is not the figure's own.
+        ("USD", f"We expect {SPREAD}, including about two points of tailwind from the euro.", ""),
+        ("USD", f"We expect {SPREAD} on a euro tailwind.", ""),
+        ("USD", f"We expect {SPREAD} in euro markets.", ""),
+        ("USD", f"With the euro stronger, we expect {SPREAD}.", ""),
+        ("USD", f"We expect {SPREAD}. The euro adds two points.", ""),
+        ("USD", f"In euro markets, we expect {SPREAD}.", ""),
+        ("USD", f"Assuming a stable euro: {SPREAD}.", ""),
+        ("USD", "We expect a lift from a stronger euro of 6% to 8%.", ""),
+        ("USD", f"We expect {SPREAD} in Japanese yen weakness.", ""),
+        ("USD", "We expect revenue growth of 6% to 8%, or 4% to 6% in euros.", ""),
+        ("TWD", f"We expect {SPREAD}, despite a weaker US dollar.", ""),
+        ("TWD", f"We expect {SPREAD} as the US dollar weakens.", ""),
+        ("TWD", f"We expect {SPREAD} in NT dollars.", ""),
+        # Words attached to it are.
+        ("USD", f"We expect {SPREAD} in euros.", "(EUR guidance vs USD actuals)"),
+        ("TWD", f"We expect {SPREAD} in US dollar terms.", "(USD guidance vs TWD actuals)"),
+        ("TWD", f"We expect {SPREAD} on a US dollar basis.", "(USD guidance vs TWD actuals)"),
+        ("TWD", f"We expect US dollar {SPREAD}.", "(USD guidance vs TWD actuals)"),
+        (
+            "TWD",
+            f"In US dollar terms, we expect fourth quarter {SPREAD}, despite a weaker euro.",
+            "(USD guidance vs TWD actuals)",
+        ),
+    ],
+)
+def test_growth_guidance_takes_only_the_currency_its_figure_is_in(
+    store: KernelStore, reports_in: str, quote: str, tag: str
+) -> None:
+    if reports_in == "USD":
+        store.begin()
+        store.conn.execute("UPDATE facts SET status = 'rejected' WHERE currency = 'TWD'")
+        store.commit()
+    bounds = '{"comparator": "range", "low": 6.0, "high": 8.0, "span": "quarter"}'
+    _facts(
+        store, "claim:calc:revenue_yoy", {"2026-12-31": 6.0}, "percent", text_value=bounds,
+        kind="management_claim", passage_id=1, period_type=None, extractor="kernel.commitments",
+        dims_json='{"made": "2026-09-30", "span": "quarter"}', excerpt=quote,
+        captured_at="2026-11-01T00:00:00+00:00",
+    )  # fmt: skip
+    # The gate reads the figures from the cited passage, so it states them.
+    store.begin()
+    store.conn.execute("UPDATE passages SET text = ? WHERE id = 1", (quote,))
+    store.commit()
+    label = "Revenue growth, year over year" + (" (TWD)" if reports_in == "TWD" else "")
+    line = _line(drivers.section(store, "ACME", ENDS), label)
+    assert "6.0%-8.0% [p:1]" in line
+    assert ("guidance vs" in line, tag in line) == (bool(tag), True)
+
+
 # --- the gate -----------------------------------------------------------------------------------
 
 
@@ -314,6 +370,8 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "Revenue grew 50.9% {own} in US dollars.",
         "Revenue grew 50.9% (in US dollars {own}).",
         "Revenue grew 50.9% {own} in US dollar terms, and demand was strong.",
+        "Revenue in US dollars: 50.9% {own}.",
+        "Revenue grew 50.9% {own} in euro and beat the guide.",
         "USD revenue rose 50.9% {own}.",
         "US-dollar revenue growth of 50.9% {own} beat the guide.",
         "Revenue growth (USD) was 50.9% {own}.",
@@ -348,27 +406,29 @@ def _healed(store: KernelStore, body: str) -> tuple[str, list[dict[str, object]]
     [
         (  # the passage's figure keeps the label it stands under
             "In US dollars, revenue grew 50.9% {own} and operating cash flow 21.5% [p:2].",
-            "In US dollars, revenue grew 50.9% (TWD) {own} and operating cash flow 21.5% [p:2].",
+            "In US dollars, revenue grew 50.9% (TWD, not USD) {own} and operating cash flow 21.5% [p:2].",
         ),
         (
             "USD revenue rose 50.9% {own} and operating cash flow 21.5% [p:2].",
-            "USD revenue rose 50.9% (TWD) {own} and operating cash flow 21.5% [p:2].",
+            "USD revenue rose 50.9% (TWD, not USD) {own} and operating cash flow 21.5% [p:2].",
         ),
         (
             "Operating cash flow grew 21.5% [p:2] and revenue 50.9% {own} in US dollars.",
-            "Operating cash flow grew 21.5% [p:2] and revenue 50.9% (TWD) {own} in US dollars.",
+            "Operating cash flow grew 21.5% [p:2] and revenue 50.9% (TWD, not USD) {own} "
+            "in US dollars.",
         ),
         (
             "Revenue grew 50.9% {own} in US dollars and operating cash flow 21.5% [p:2].",
-            "Revenue grew 50.9% (TWD) {own} in US dollars and operating cash flow 21.5% [p:2].",
+            "Revenue grew 50.9% (TWD, not USD) {own} in US dollars and operating cash flow "
+            "21.5% [p:2].",
         ),
         (
             "| Revenue growth (USD) | 50.9% {own} | 41.2% [p:1] |",
-            "| Revenue growth (USD) | 50.9% (TWD) {own} | 41.2% [p:1] |",
+            "| Revenue growth (USD) | 50.9% (TWD, not USD) {own} | 41.2% [p:1] |",
         ),
         (
             "| Revenue growth (USD) | 41.2% {usd} | 50.9% {own} |",
-            "| Revenue growth (USD) | 41.2% {usd} | 50.9% (TWD) {own} |",
+            "| Revenue growth (USD) | 41.2% {usd} | 50.9% (TWD, not USD) {own} |",
         ),
         (  # every figure under the label is in TWD, or a margin: one label for all
             "| Growth (USD) | 50.9% {own} | 30.0% {cash} | {margin} |",
@@ -409,7 +469,7 @@ def test_a_correction_stays_in_its_own_sentence(
     short = cites("Revenue grew 50.9% {own} in US dollars")
     longer = f"{short} and operating cash flow 21.5% [p:2]."
     fixed, record = _healed(store, f"  {short}\n- Demand held.  {longer}")
-    kept = longer.replace("50.9%", "50.9% (TWD)")
+    kept = longer.replace("50.9%", "50.9% (TWD, not USD)")
     assert fixed == f"  {short.replace('US dollars', 'TWD')}\n- Demand held.  {kept}"
     assert len(record) == 2
 
@@ -431,7 +491,7 @@ def test_a_restamp_corrects_an_older_text_and_records_it(
     store.commit()
     got = valuation.stamp(store, loop.KIND, "ACME", ENDS[-1], DAY)
     assert got.saved and got.artifact_id != 1, got.failures
-    corrected = wrong.replace("50.9%", "50.9% (TWD)")
+    corrected = wrong.replace("50.9%", "50.9% (TWD, not USD)")
     ((before, after),) = [(r["before"], r["after"]) for r in got.relabelled]
     assert (before, after) == (wrong, corrected)
     row = store.artifact_by_id(got.artifact_id or 0)
@@ -462,6 +522,11 @@ def test_a_restamp_corrects_an_older_text_and_records_it(
         "Revenue grew 41.2% in USD - 50.9% as reported {own} [p:1].",
         "| Revenue growth | 50.9% {own} (in US dollars, 41.2% [p:1]) |",
         "Revenue rose 50.9% {own}, USD strength aside.",
+        "Revenue rose 50.9% {own} on a US dollar tailwind.",
+        "Revenue rose 50.9% {own} on a USD tailwind.",
+        "Revenue rose 50.9% in euro markets {own}.",
+        "Revenue rose 50.9% {own} in US dollar-denominated contracts.",
+        "| Revenue growth (USD) | 50.9% (TWD, not USD) {own} | 41.2% [p:1] |",
         "A weaker US dollar did not stop revenue, which rose 50.9% {own}.",
         "ACME bills in US dollars, and its revenue grew 50.9% {own}.",
         "USD growth trailed the reported 50.9% {own}.",

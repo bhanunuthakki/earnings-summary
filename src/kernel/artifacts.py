@@ -61,8 +61,8 @@ Rules (spec P2, with one tightening):
   billion``, a table row's own label), and passes a figure that another cite of its sentence
   states. ``save(relabel=True)``, a writer's last attempt, corrects such a label instead of
   refusing the text: it names the cited fact's own currency. A label that another figure may share
-  stays, and the one wrong figure has its currency put beside it (``50.9% (TWD)``). The citation
-  list records each corrected sentence (``lane: currency_label``).
+  stays, and the one wrong figure is marked as the exception (``50.9% (TWD, not USD)``). The
+  citation list records each corrected sentence (``lane: currency_label``).
 
 Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
 ``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
@@ -607,16 +607,28 @@ _MOVED = (  # "rose by about": the words between that and its figure
 )
 _CURRENCY_BEFORE = (  # each runs up to the figure
     re.compile(rf"{_NAMED}\s?$"),  # "TWD 989.9 billion", "US$38 billion"
-    # "USD revenue rose 50.9%", "(USD) - 50.9%", but not "41.2% in USD - 50.9%"
-    re.compile(rf"{_NAMED}(?:\)[\s:=-]+|[\s:=]+|-){_MEASURED}{_MOVED}$"),
+    # "USD revenue rose 50.9%", "(USD) - 50.9%", but not "41.2% in USD - 50.9%", nor a currency
+    # that is itself the subject: "a weaker euro of 2%", "with a stable euro: growth of 6%"
+    re.compile(
+        rf"{_NAMED}(?:\)[\s:=-]+|(?<![a-rt-z])[\s:=]+|[\s-](?=[A-Za-z])(?!{_MOVED}$))"
+        rf"{_MEASURED}{_MOVED}$"
+    ),
     re.compile(  # "In US dollars, TSMC's revenue rose 50.9%"
         rf"(?:^|[.;:(|\u2013\u2014]\s*)(?i:(?:measured\s+)?in|on\s+an?)\s+{_NAMED}"
         rf"(?:[\s-]+(?i:terms|basis))?,\s+(?:(?:[A-Z][\w&.]*(?:['\u2019]s)?|its|the)\s+){{0,2}}"
         rf"{_MEASURED}{_MOVED}$"
     ),
 )
+# "in euro markets", "in US dollar-denominated sales": the currency describes the next word, not
+# the figure. "in yen", "in yen and", "in US dollars" stand alone.
+_DESCRIBES = (
+    r"(?:(?<=[a-rt-z])[\s-]+|-)(?!(?i:terms|basis|and|or|but|while|which|as|at|by|for|from|in|on"
+    r"|over|to|with|when|this|last|versus|against|compared)\b)[a-z]"
+)
 _CURRENCY_AFTER = (  # each starts where the figure ends
-    re.compile(rf"\s?\(\s*{_NAMED}(?:[\s-]+(?i:terms|basis|growth))?\s*\)"),  # "50.9% (USD)"
+    re.compile(  # "50.9% (USD)", and "50.9% (TWD, not USD)" as a correction writes it
+        rf"\s?\(\s*{_NAMED}(?:[\s-]+(?i:terms|basis|growth))?(?:,\s+not\s+{_UNNAMED})?\s*\)"
+    ),
     re.compile(rf"\s?{_NAMED}(?=\s*(?:$|[\[.,;|)]|(?i:growth|terms|basis|revenue|sales)\b))"),
     # "50.9% year over year [f:1] in US dollars", but not where the words introduce another figure:
     # "50.9% [f:1] (in US dollars, 41.2% [p:1])", "50.9% [f:1], in US dollars growth was 41.2%".
@@ -624,12 +636,18 @@ _CURRENCY_AFTER = (  # each starts where the figure ends
         r"[\s,]*(?:(?i:growth|year[- ]over[- ]year|yoy|y/y|higher|lower|on the year"
         r"|from a year (?:earlier|ago))[\s,]*)*(?:\[[a-z]:[^\]]*\]\s*)*"
         r"(?:\((?!(?:\[[^\]]*\]|[^)\[\d])*\d))?"  # a parenthesis with no figure of its own
-        r"(?i:(?:(?:when\s+)?(?:measured|expressed|stated|reported)\s+)?in|on\s+an?)\s+"
-        rf"{_NAMED}(?:[\s-]+(?i:terms|basis))?+"
+        r"(?i:(?:(?:when\s+)?(?:measured|expressed|stated|reported)\s+)?in"
+        r"|on\s+an?(?=\s[^,;()\[\]\d]{2,30}?[\s-](?:terms|basis)\b))\s+"
+        rf"{_NAMED}(?!{_DESCRIBES})(?:[\s-]+(?i:terms|basis))?+"
         rf"(?![\s,:=]*(?:(?i:an?|the|its|it|that)\s+)?{_MEASURED}{_MOVED}[$\u20ac\u00a3]?\d)"
         r"(?![\s,]+(?:(?!(?i:and|or|but|while|which)\b)\w+\s+){0,3}"
         r"(?i:was|were|is|rose|grew|fell|came)\b)"
     ),
+)
+# "In US dollar terms, we expect third quarter revenue to grow 28% to 31%": runs up to the figure.
+_CURRENCY_OPENS = re.compile(
+    rf"(?:^|[,;:]\s+)(?i:in|on\s+an?)\s+{_NAMED}(?:[\s-]+(?i:terms|basis))?,\s+"
+    r"(?i:we|management)\s+(?:(?!(?i:and|but|while|with)\b)[^\s,;:]+\s+)+$"
 )
 # "in US dollars and operating cash flow 21.5%": a figure after a label that may share it.
 _SHARES_LABEL = re.compile(
@@ -688,6 +706,29 @@ def _said_currency(sentence: str, start: int, end: int, money: bool) -> dict[str
         labels = dict(named(m) for m in _CURRENCY_NAME.finditer(sentence, 0, max(label_end, 0)))
         out = labels if len(labels) == 1 else {}
     return out
+
+
+def rate_currency(text: str, low: float, high: float | None = None) -> str | None:
+    """The currency a source text puts the percentage ``low``, or the range ``low`` to ``high``,
+    in. Only words attached to the figure count: one that is just mentioned ("two points of
+    tailwind from the euro") is not its currency. None when the text gives no one answer."""
+    wanted = [abs(value) for value in (low, high) if value is not None]
+    said: set[str | None] = set()
+    for sentence in sentences(text):
+        placed = _placed(sentence)
+        for n in range(len(placed) - len(wanted) + 1):
+            run = placed[n : n + len(wanted)]
+            if not all(
+                figure.percent_like and _matches(figure, value)
+                for (figure, _, _), value in zip(run, wanted, strict=True)
+            ):
+                continue
+            start, end = run[0][1], run[-1][2]
+            named = {*_said_currency(sentence, start, end, money=False)}
+            if not named and n == 0 and (opened := _CURRENCY_OPENS.search(sentence[:start])):
+                named = {str(opened.lastgroup)}
+            said |= named or {None}
+    return said.pop() if len(said) == 1 else None
 
 
 def _may_share(sentence: str, label: Span, mine: Span, other: Figure, place: Span) -> bool:
@@ -917,7 +958,7 @@ def check(
                     for other, a, b in placed
                     if a != start
                 )
-                fix = (end, end, f" ({own})") if shared else (*said[wrong], own)
+                fix = (end, end, f" ({own}, not {wrong})") if shared else (*said[wrong], own)
                 fixes.setdefault(sentence, []).append((fix, f"[f:{held[0]}]"))
             yield GateFailure(figure.text, sentence, CURRENCY_MISMATCH, told)
 

@@ -253,6 +253,38 @@ def test_eval_writer_gets_the_revisions_production_gives(
     assert all(bad in prompt for prompt in prompts[1:])  # each revision sees the refused body
 
 
+@pytest.mark.parametrize(
+    ("purpose", "extra", "calls", "refused"),
+    [
+        ("research", "", 3, False),  # a wrong currency label gets a memo its second revision
+        ("exec_pay", "", 2, False),
+        ("research", " Margins rose 12%.", 3, True),  # the label is all that is forgiven
+    ],
+)
+def test_eval_heals_a_currency_label_as_production_does(
+    store: KernelStore, purpose: str, extra: str, calls: int, refused: bool
+) -> None:
+    store.ensure_issuer("ACME")
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "Revenue"}])
+    fact_id = store.insert_one(
+        "facts",
+        {"issuer_id": store.issuer_id("ACME"), "metric_key": "fin:revenue", "dims_json": "{}",
+         "period_end": "2026-03-31", "period_type": "Q1", "value": 9.0e9, "unit": "TWD",
+         "currency": "TWD", "kind": "reported", "status": "admitted", "extractor": "test"},
+    )  # fmt: skip
+    store.commit()
+    prompts: list[str] = []
+
+    def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
+        prompts.append(prompt)
+        return llm.Completion(text=f"Revenue was US$9.0 billion [f:{fact_id}].{extra}", model=model)
+
+    out = modeleval.write(store, _case(1) | {"purpose": purpose}, "small", complete)
+    assert (out.calls, out.refused) == (calls, refused)
+    assert out.body == f"Revenue was TWD9.0 billion [f:{fact_id}].{extra}"
+    assert "No USD figure for it is on file" in prompts[1]  # the store's part of a revision
+
+
 def test_a_metered_candidate_records_tokens_cost_and_the_cap(store: KernelStore) -> None:
     store.ensure_issuer("ACME")
     store.commit()

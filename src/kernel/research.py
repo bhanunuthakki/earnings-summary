@@ -629,6 +629,17 @@ def prompt(bundle: dict[str, Any]) -> str:
     )
 
 
+REVISIONS = 2
+
+
+def last_attempt(attempt: int, failures: Sequence[artifacts.GateFailure]) -> bool:
+    """Whether a refused memo gets no more revisions: one, and a second when a figure still has
+    the wrong currency beside it. After that the label is corrected in code, so a finished memo
+    is not lost to a label."""
+    mislabelled = any(f.reason == artifacts.CURRENCY_MISMATCH for f in failures)
+    return attempt == REVISIONS or (attempt == 1 and not mislabelled)
+
+
 def write(
     store: KernelStore, ticker: str, writer: Writer, *, today: dt.date, model: str | None
 ) -> Memo:
@@ -647,9 +658,7 @@ def write(
     # Today's DCF, as in the evidence, even when a later quarter than the newest report is on file.
     body = loop.assembled(store, ticker, period_end, writer(asked, ticker), priced, as_of=today)
     result = artifacts.SaveResult(saved=False)
-    # One revision; a second when a figure still has the wrong currency beside it. After that the
-    # label is corrected in code, so a finished memo is not lost to a label.
-    for attempt in range(3):
+    for attempt in range(REVISIONS + 1):
         result = artifacts.save(
             store,
             kind=KIND,
@@ -660,13 +669,12 @@ def write(
             model=model,
             prompt_version=PROMPT_VERSION,
             thesis=thesis.get(ticker),
-            relabel=attempt == 2,
+            relabel=attempt == REVISIONS,
         )
         if result.saved:
             status = "reused" if result.reused else "saved"
             return Memo(ticker, status, result.artifact_id, period_end)
-        mislabelled = any(f.reason == artifacts.CURRENCY_MISMATCH for f in result.failures)
-        if attempt == 2 or (attempt == 1 and not mislabelled):
+        if last_attempt(attempt, result.failures):
             break
         revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
         body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
