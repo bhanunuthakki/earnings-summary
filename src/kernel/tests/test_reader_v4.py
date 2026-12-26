@@ -2110,10 +2110,11 @@ def test_trust_separates_automations_from_the_step_log(base: str) -> None:
         ("Holdings sync", "Completed", 1),
         ("Main loop pass", "Completed", 1),
         ("Main loop pass", "Partial pass", 1),
-        ("Main loop pass", "Quota pause", 1),
+        ("Main loop pass", "Queued (quota)", 1),
         ("Readout fact check", "Sent back for rewrite", 1),
-        ("Slide deck notes", "Quota pause", 1),
+        ("Slide deck notes", "Queued (quota)", 1),
     }  # a run 30 days old is outside the window
+    assert not any("k-pill" in status for _, status, _ in rows if "Queued" in status)
     assert "k-pill-bad" not in log and "failed" not in log.split("<details", 1)[0]
 
 
@@ -2176,8 +2177,10 @@ def test_every_command_the_chat_tools_name_exists() -> None:
 @pytest.mark.parametrize(
     ("status", "detail", "plain"),
     [
-        ("quota", {}, "Quota pause"),
-        ("failed", {"reason": "quota_no_api_key"}, "Quota pause"),
+        ("quota", {}, "Queued (quota)"),
+        ("failed", {"reason": "quota_no_api_key"}, "Queued (quota)"),
+        ("queued", {"reason": "quota"}, "Queued (quota)"),
+        ("queued", {"reason": "auth"}, "Queued (judge unavailable)"),
         ("gate_refused", {}, "Sent back for rewrite"),
         ("refused", {}, "Sent back for rewrite"),
         ("partial", {}, "Partial pass"),
@@ -2192,15 +2195,18 @@ def test_run_statuses_are_plain(status: str, detail: dict[str, str], plain: str)
 
 
 def test_a_failed_ai_call_is_not_called_a_stopped_step(store: KernelStore, tmp_path: Path) -> None:
-    """The rows ``llm.record`` writes. Their cause is in ``runs.reason_code``, which
-    ``KernelStore.runs`` leaves out, so the page says it does not show the cause."""
+    """The rows ``llm.record`` writes: their cause is in ``runs.reason_code``."""
     for reason in ("quota", "quota_no_api_key", "timeout"):
         llm.record(store, llm.LLMError(reason), ticker="ACME", purpose="readout", prompt="x")
     llm.record(store, llm.Completion("x", "m"), ticker="ACME", purpose="readout", prompt="x")
     log = _content(reader.trust_page(store, tmp_path)).split("<h2>Recent Step", 1)[1]
     rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
-    assert {(_words(status), int(n)) for status, n in rows} == {("Completed", 1), ("No answer", 4)}
-    assert "The cause is stored but not shown here" in log
+    assert {(_words(status), int(n)) for status, n in rows} == {
+        ("Completed", 1),
+        ("No answer", 2),  # the timeout, and the seeded row with no cause
+        ("Queued (quota)", 2),
+    }
+    assert {_words(s) for s, _ in rows if "k-pill" in s} == {"No answer"}
 
 
 def test_the_step_log_reads_only_its_seven_days(

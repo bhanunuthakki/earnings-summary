@@ -870,7 +870,7 @@ class KernelStore:
         """The runs of ``job``, oldest first; with ``since``, those started at or after it."""
         bound, args = ("", (job,)) if since is None else ("AND started_at >= ? ", (job, since))
         return self.conn.execute(
-            "SELECT id, started_at, status, detail_json FROM runs "  # nosec B608
+            "SELECT id, started_at, status, reason_code, detail_json FROM runs "  # nosec B608
             f"WHERE job = ? {bound}ORDER BY id",
             args,
         ).fetchall()

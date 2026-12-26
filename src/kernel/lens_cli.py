@@ -56,15 +56,21 @@ def register(commands: Any) -> None:
         default=ASK_SET,
         help="capture: the Ask question set for ask cases (default: kernel/evals/ask_set.json)",
     )
-    trial.add_argument("--candidate", help="run: the model to test (gemini-* is metered)")
+    trial.add_argument(
+        "--candidate",
+        help="run: the model to test (gemini-* uses the Antigravity subscription, or the metered "
+        "API with --spend-cap)",
+    )
     trial.add_argument(
         "--spend-cap",
         type=float,
-        default=SPEND_CAP_USD,
-        help="run: stop a metered candidate's calls once they cost this many USD (default 15)",
+        help="run: permission to call a gemini-* candidate on the metered API, up to this many USD",
     )
     trial.add_argument("--incumbent", default=llm.MODEL)
-    trial.add_argument("--judge", default=modeleval.JUDGE_MODEL)
+    trial.add_argument(
+        "--judge",
+        help="the judge model (default: a model family that wrote none of what is judged)",
+    )
     trial.add_argument("--min-n", type=int, default=modeleval.MIN_N)
     trial.add_argument("--parity", type=float, default=modeleval.PARITY)
     trial.add_argument(
@@ -75,7 +81,6 @@ def register(commands: Any) -> None:
 
 
 ASK_SET = Path(__file__).with_name("evals") / "ask_set.json"
-SPEND_CAP_USD = 15.0  # the owner's per-run cap on a metered eval candidate
 
 
 def _writer(store: KernelStore, purpose: str, model: str = llm.MODEL) -> Callable[[str, str], str]:
@@ -94,15 +99,15 @@ def _writer(store: KernelStore, purpose: str, model: str = llm.MODEL) -> Callabl
 def recorded(
     store: KernelStore, purpose: str, *, spend_cap_usd: float | None = None
 ) -> modeleval.Complete:
-    """Membership calls, recorded. Only the eval run passes ``spend_cap_usd``: a ``gemini-*``
-    candidate then goes through ``llm.gemini`` (metered), and its calls stop once their cost
-    in this run reaches the cap (``spend_cap``, counted as candidate errors)."""
+    """Subscription calls, recorded: Claude through ``claude -p``, Gemini through ``agy -p``. Only
+    an eval run the owner gave a cap passes ``spend_cap_usd``: its ``gemini-*`` candidate then
+    goes through ``llm.gemini`` (metered), and its calls stop once their cost in this run
+    reaches the cap (``spend_cap``, counted as candidate errors). A model under Antigravity's
+    own name, as the judge has, is never metered."""
     spent = [0.0]
 
-    def metered(prompt: str, model: str) -> llm.Completion:
-        if spend_cap_usd is None:
-            raise llm.LLMError("gemini_not_enabled", model=model, transport=llm.GEMINI_TRANSPORT)
-        if spent[0] >= spend_cap_usd:
+    def metered(prompt: str, model: str, cap: float) -> llm.Completion:
+        if spent[0] >= cap:
             raise llm.LLMError("spend_cap", model=model, transport=llm.GEMINI_TRANSPORT)
         key = llm.gemini_key()
         if key is None:
@@ -115,13 +120,16 @@ def recorded(
         spent[0] += done.cost_usd or 0.0
         return done
 
+    def call(prompt: str, model: str) -> llm.Completion:
+        if not llm.is_gemini(model):
+            return llm.complete(prompt, model=model)
+        if spend_cap_usd is None or model == llm.agy_model(model):
+            return llm.agy_complete(prompt, model=llm.agy_model(model))
+        return metered(prompt, model, spend_cap_usd)
+
     def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
         try:
-            done = (
-                metered(prompt, model)
-                if llm.is_gemini(model)
-                else llm.complete(prompt, model=model)
-            )
+            done = call(prompt, model)
         except llm.LLMError as error:
             llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
             raise
@@ -154,6 +162,9 @@ def run(args: argparse.Namespace) -> int:
     except (ValueError, KeyError) as error:
         print(f"kernel: {error}", file=sys.stderr)
         return 2
+    except llm.LLMError as error:
+        print(f"kernel: the AI call failed: {error}", file=sys.stderr)
+        return 1
     finally:
         store.close()
     print(json.dumps(out, indent=2, default=str))
@@ -206,13 +217,26 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         ok = out["cases"]["passed"] == out["cases"]["cases"]
         if args.grade:
             complete = recorded(store, "style_drift_grade")
-            out["grade"] = style.grade(store, lambda p: complete(p, args.judge, "BOOK").text)
-            ok = ok and out["grade"]["status"] in {"graded", "no_attack"}
+            chosen = modeleval.judge_model_for([llm.MODEL], pinned=args.judge)
+            try:
+                out["grade"] = style.grade(store, lambda p: complete(p, chosen.model, "BOOK").text)
+            except llm.LLMError as error:
+                if not llm.deferrable(error):
+                    raise
+                out["grade"] = modeleval.queue(store, "style_drift_grade", error, chosen.detail())
+            ok = ok and out["grade"]["status"] in {"graded", "no_attack", modeleval.QUEUED}
         return out, ok
     if args.verb == "decisions":
         if args.grade:
             complete = recorded(store, "decision_clarity_eval")
-            eval_out = decisions.run_eval_cases(lambda p, t: complete(p, args.judge, t).text)
+            grader = args.judge or llm.MODEL  # calibrates the grader that decisions use
+            try:
+                eval_out = decisions.run_eval_cases(lambda p, t: complete(p, grader, t).text)
+            except llm.LLMError as error:
+                if not llm.deferrable(error):
+                    raise
+                queued = modeleval.queue(store, "decision_clarity_eval", error, {"judge": grader})
+                return {"cases": queued}, True
             stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
             store.insert_one(
                 "runs",
@@ -238,9 +262,13 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         complete = recorded(store, ownerbar.JOB)
         ticker = str(args.ticker).upper()
         graded = ownerbar.grade(
-            store, args.purpose[0], ticker, lambda p: complete(p, args.judge, ticker).text
+            store,
+            args.purpose[0],
+            ticker,
+            lambda p, model: complete(p, model, ticker).text,
+            pinned=args.judge,
         )
-        return graded, graded["status"] == "graded"
+        return graded, graded["status"] in {"graded", modeleval.QUEUED}
     if args.cases is None:
         raise ValueError("pass --cases")
     purposes = args.purpose or sorted(modeleval.KINDS)
@@ -255,20 +283,23 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
     if not args.candidate:
         raise ValueError("pass --candidate")
     cases = modeleval.load(args.cases, args.purpose or ())
+    candidate, note = str(args.candidate), dict[str, Any]()
+    if llm.is_gemini(candidate) and args.spend_cap is None:
+        candidate = llm.agy_model(candidate)
+    elif llm.is_gemini(candidate) and candidate != llm.agy_model(candidate):
+        note = {
+            "candidate_spend_cap_usd": args.spend_cap,
+            "candidate_usd_per_million": list(llm.GEMINI_USD_PER_MILLION),
+        }
     verdicts = modeleval.run(
         store,
         cases,
-        candidate=args.candidate,
+        candidate=candidate,
         complete=recorded(store, "model_eval", spend_cap_usd=args.spend_cap),
         incumbent=args.incumbent,
         judge=args.judge,
         min_n=args.min_n,
         parity=args.parity,
-        note={"candidate_spend_cap_usd": args.spend_cap}
-        | (
-            {"candidate_usd_per_million": list(llm.GEMINI_USD_PER_MILLION)}
-            if llm.is_gemini(args.candidate)
-            else {}
-        ),
+        note=note,
     )
     return verdicts, bool(verdicts)

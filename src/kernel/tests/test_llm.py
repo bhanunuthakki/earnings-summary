@@ -375,8 +375,17 @@ def test_the_eval_candidate_stops_at_the_spend_cap_and_its_cost_is_recorded(
     rows = [json.loads(r["detail_json"]) for r in store.runs("llm_call")]
     assert [r["cost_usd"] for r in rows] == [0.6, 0.6, None]
     assert all(FAKE_KEY not in json.dumps(r) for r in rows)
-    with pytest.raises(llm.LLMError, match="gemini_not_enabled"):
-        lens_cli.recorded(store, "lens")("p", "gemini-4-neon", "ACME")  # only the eval run spends
+    asked: list[str] = []
+
+    def agy(prompt: str, *, model: str) -> llm.Completion:
+        asked.append(model)
+        return llm.Completion("answer", model, transport=llm.AGY_TRANSPORT)
+
+    monkeypatch.setattr(llm, "agy_complete", agy)
+    # with no cap, or under Antigravity's own name (the judge), a call is never metered
+    lens_cli.recorded(store, "lens")("p", "gemini-4-neon", "ACME")
+    complete("p", llm.AGY_MODEL, "ACME")
+    assert asked == [llm.AGY_MODEL, llm.AGY_MODEL] and seen == ["p1", "p2"]
     store.close()
 
 

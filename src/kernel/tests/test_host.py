@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import json
+import re
 import sqlite3
 import subprocess
 import sys
@@ -11,7 +13,8 @@ from typing import Any
 
 import pytest
 
-from kernel import host, host_remote
+from kernel import host, host_remote, reader_v4
+from kernel.store import KernelStore
 
 
 def _local(_config: dict[str, Any], script: str) -> str:
@@ -191,3 +194,230 @@ def test_missing_configuration_and_ssh_failure_are_direct(
     )
     code, _, err = _run(["status"], capsys, no_reply)
     assert code == 1 and err.strip() == "host: host sent no JSON reply"
+
+
+# --- check -----------------------------------------------------------------------------------
+
+EVAL_CRON = "CRON_TZ=America/Los_Angeles 0 20 1 * *"
+SIDECAR = "counterread-monthly-eval"
+
+
+class Machine:
+    """A synthetic Windows host in a good state. A test changes one part, then asks."""
+
+    def __init__(self, tmp: Path, config: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> None:
+        self.home, self.now, self.db = tmp / "home", dt.datetime.now(), tmp / "kernel.db"
+        self.latch = tmp / "latch"
+        KernelStore.create(self.db).close()
+        config |= {
+            "db_path": str(self.db),
+            "services": ["es-dashboard", "portfolio_tracker_api"],
+            "health": {
+                "reader": "http://127.0.0.1:7421/healthz",
+                "tracker": "http://127.0.0.1:8000/health",
+            },
+            "latch_path": str(self.latch),
+        }
+        (tmp / "host.json").write_text(json.dumps(config), encoding="utf-8")
+        self.services = {"es-dashboard": "Running", "portfolio_tracker_api": "Running"}
+        self.http = {"7421": "200", "8000": "200"}
+        self.login: object = {"loggedIn": True, "email": "private@example.com"}
+        self.tasks: dict[str, dict[str, Any]] = {
+            f"counterread_{name}": {
+                "name": f"counterread_{name}",
+                "state": "Ready",
+                "result": 0,
+                "missed": 0,
+                "last": self.ago(hours=1),
+                "next": self.ago(hours=-3),
+            }
+            for name in ("loop", "backup", "eval")
+        }
+        self.tasks["counterread_eval"]["state"] = "Disabled"
+        self.sidecar(SIDECAR, EVAL_CRON, ran=True)
+
+        def powershell(script: str, timeout: int = 60) -> Any:
+            if script.startswith("Get-Service"):
+                return [{"Name": k, "Status": v} for k, v in self.services.items()]
+            return list(self.tasks.values())
+
+        def http(url: str) -> str:
+            return next(state for port, state in self.http.items() if port in url)
+
+        def which(name: str, path: str | None = None) -> str:
+            return f"/bin/{name}"
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            assert argv == ["/bin/claude", "auth", "status", "--json"]  # and never a model call
+            assert "ANTHROPIC_API_KEY" not in kwargs["env"]
+            return subprocess.CompletedProcess(argv, 0, json.dumps(self.login), "")
+
+        monkeypatch.setenv("HOME", str(self.home))
+        monkeypatch.setenv("USERPROFILE", str(self.home))
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "ambient")
+        monkeypatch.setattr(host_remote, "_powershell", powershell)
+        monkeypatch.setattr(host_remote, "_http_status", http)
+        monkeypatch.setattr(host_remote.shutil, "which", which)
+        monkeypatch.setattr(host_remote.subprocess, "run", run)
+
+    def ago(self, **span: float) -> str:
+        return (self.now - dt.timedelta(**span)).strftime("%Y-%m-%d %H:%M")
+
+    def sidecar(self, ident: str, cron: str, *, ran: bool) -> None:
+        folder = self.home / ".gemini" / "config" / "sidecars" / ident
+        folder.mkdir(parents=True, exist_ok=True)
+        spec = {"display_name": f"Name of {ident}", "args": [cron, "agentapi", "SECRET PROMPT"]}
+        (folder / "sidecar.json").write_text(json.dumps(spec), encoding="utf-8")
+        if ran:
+            events = self.home / ".gemini" / "antigravity" / "sidecar_data" / ident / "events"
+            events.mkdir(parents=True, exist_ok=True)
+            (events / "1.json").write_text("{}", encoding="utf-8")
+
+    def ran(self, job: str, status: str, reason: str | None = None, **detail: Any) -> None:
+        kernel = KernelStore.open(self.db)
+        stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        kernel.insert_one(
+            "runs",
+            {
+                "job": job,
+                "started_at": stamp,
+                "status": status,
+                "reason_code": reason,
+                "detail_json": json.dumps(detail),
+            },
+        )
+        kernel.commit()
+        kernel.close()
+
+    def check(self, capsys: pytest.CaptureFixture[str]) -> tuple[int, dict[str, str]]:
+        """The exit code, and the text under each of the three headings."""
+
+        def in_process(_config: dict[str, Any], script: str) -> str:
+            asked = script.rsplit("main(json.loads(", 1)[1].rsplit("))", 1)[0]
+            host_remote.main(json.loads(json.loads(asked)))
+            reply = capsys.readouterr().out
+            assert "SECRET PROMPT" not in reply and "private@example.com" not in reply
+            return reply
+
+        code, out, err = _run(["check"], capsys, in_process)
+        assert not err
+        _, action, quiet, fine = re.split(r"\n\n(?=Action|Quiet|OK)", out)
+        return code, {"action": action, "quiet": quiet, "ok": fine}
+
+
+@pytest.fixture
+def machine(tmp_path: Path, config: dict[str, Any], monkeypatch: pytest.MonkeyPatch) -> Machine:
+    return Machine(tmp_path, config, monkeypatch)
+
+
+def test_check_exits_0_when_healthy_or_only_paused(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, said = machine.check(capsys)
+    assert code == 0 and said["action"] == "Action needed (0)"
+    for line in (
+        "es-dashboard is running",
+        "Claude is signed in",
+        "latch is clear",
+        "Task counterread_loop ran",
+        "counterread_eval ran in Antigravity",
+    ):
+        assert line in said["ok"]
+    assert "sign-in cannot be checked from here" in said["quiet"]
+    machine.ran("llm_call", "failed", "quota", ticker="NU", transport="subscription_cli")
+    machine.ran("owner_bar_grade", "queued", "quota", ticker="NU")
+    machine.ran("earnings_loop", "partial", readouts=[{"reason": "LLMError: quota"}])
+    machine.tasks["counterread_loop"]["result"] = 1  # what a paused pass exits with
+    code, said = machine.check(capsys)
+    assert code == 0 and said["action"] == "Action needed (0)"
+    assert "Queued (quota): llm call x1" in said["quiet"]
+    assert "Task counterread_loop: Queued (quota)" in said["quiet"]
+
+
+def test_check_gives_each_problem_one_fix(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    machine.services["es-dashboard"] = "Stopped"
+    machine.http["8000"] = "down (URLError)"
+    machine.latch.write_text("release 12", encoding="utf-8")
+    machine.login = {"loggedIn": False}
+    machine.tasks["counterread_loop"]["result"] = 1
+    machine.tasks["counterread_backup"]["last"] = machine.ago(days=3)
+    call = {"ticker": "NU", "purpose": "readout"}
+    machine.ran("llm_call", "failed", "auth", transport="antigravity_cli", **call)
+    machine.ran("llm_call", "failed", "timeout", transport="subscription_cli", **call)
+    machine.ran("readout", "refused", "gate_refused", ticker="MELI")
+    code, said = machine.check(capsys)
+    lines = said["action"].splitlines()
+    assert code == 1 and lines[0] == "Action needed (9)"
+    fixes = dict(zip(lines[1::2], lines[2::2], strict=True))
+    assert all(p.startswith("- ") and f.startswith("  Fix: ") for p, f in fixes.items())
+    for problem, fix in (
+        ("es-dashboard is not running (Stopped)", "Restart es-dashboard"),
+        ("tracker does not answer", "Restart portfolio_tracker_api"),
+        ("latch is set: release 12", "last release"),
+        ("Claude is signed out", "Run claude login in Windows PowerShell"),
+        ("counterread_loop ended with code 1", "logs:loop.log"),
+        ("counterread_backup is overdue", "Task Scheduler"),
+        ("Antigravity refused the sign-in", "Open Antigravity on the Windows desktop and sign in"),
+        ("llm call failed for NU (timeout)", "kernel.host sql"),
+        ("fact check refused readout for MELI", "Trust page"),
+    ):
+        assert [f for p, f in fixes.items() if problem in p and fix in f], problem
+
+
+def test_a_failure_followed_by_a_good_run_needs_no_action(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    call = {"purpose": "readout", "transport": "subscription_cli"}
+    for ticker, reason in (("NU", "auth"), ("NU", "timeout"), ("MELI", "timeout")):
+        machine.ran("llm_call", "failed", reason, ticker=ticker, **call)
+    machine.ran("llm_call", "ok", ticker="NU", **call)
+    code, said = machine.check(capsys)
+    assert code == 1 and "Action needed (1)" in said["action"]  # NU's good run is not MELI's
+    assert "llm call failed for MELI" in said["action"]
+    assert "2 earlier failures were followed by a good run" in said["quiet"]
+
+
+def test_check_follows_the_registry_when_a_task_moves_to_antigravity(
+    machine: Machine, capsys: pytest.CaptureFixture[str]
+) -> None:
+    task = machine.tasks["counterread_eval"]
+    task["state"] = "Ready"
+    code, said = machine.check(capsys)
+    assert code == 1 and "counterread_eval runs twice" in said["action"]
+    events = machine.home / ".gemini" / "antigravity" / "sidecar_data" / SIDECAR / "events"
+    (events / "1.json").unlink()  # installed and not switched on: Windows still has it
+    code, said = machine.check(capsys)
+    assert code == 0 and "Windows still runs it" in said["quiet"]
+    task["state"] = "Disabled"
+    code, said = machine.check(capsys)
+    assert code == 0 and "Check that it is enabled in Antigravity" in said["quiet"]
+    machine.sidecar(SIDECAR, "CRON_TZ=America/Los_Angeles 0 9 * * *", ran=True)
+    code, said = machine.check(capsys)
+    assert code == 1 and f"set the automation's schedule to {EVAL_CRON}" in said["action"]
+    (machine.home / ".gemini" / "config" / "sidecars" / SIDECAR / "sidecar.json").unlink()
+    code, said = machine.check(capsys)
+    assert code == 1 and "so nothing runs it" in said["action"]
+
+
+def test_a_part_that_cannot_be_read_is_not_called_healthy(
+    machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    machine.db.unlink()
+
+    def broken(script: str, timeout: int = 60) -> Any:
+        raise host_remote.HostError("powershell failed: denied")
+
+    monkeypatch.setattr(host_remote, "_powershell", broken)
+    code, said = machine.check(capsys)
+    assert code == 1
+    for part in ("The services", "The Windows tasks", "The database's runs"):
+        assert f"{part} could not be read" in said["action"]
+    assert "No failure" not in said["ok"] and "is not registered" not in said["action"]
+
+
+def test_check_reads_run_statuses_as_the_trust_page_does() -> None:
+    words = reader_v4._STATUSES  # pyright: ignore[reportPrivateUsage]
+    assert set(host.FINE) == {status for status, said in words.items() if said == "Completed"}
+    assert set(host.NEUTRAL) <= set(words)

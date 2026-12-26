@@ -2,9 +2,11 @@
 
 The bar is the owner's own judging: the weighted rubric of the purpose
 (``evals/rubrics/``), the yes/no checks in ``evals/owner_bar.json`` (each holds the owner's
-words) and one owner-approved example (``evals/references/``). One judge call. The score is
-the rubric's weighted facet score, capped by its gate; the checks are reported as misses so
-the writer skill can be fixed. The result is a ``runs`` row (job ``owner_bar_grade``).
+words) and one owner-approved example (``evals/references/``). One judge call, by a family
+other than the writer's (``modeleval.judge_model_for``). The score is the rubric's weighted
+facet score, capped by its gate; the checks are reported as misses so the writer skill can be
+fixed. The result is a ``runs`` row (job ``owner_bar_grade``), ``queued`` when the judge's
+subscription is at its limit.
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import modeleval
+from kernel import llm, modeleval
 from kernel.store import KernelStore
 
 JOB = "owner_bar_grade"
@@ -112,9 +114,15 @@ def score(purpose: str, ticker: str, reply: str) -> dict[str, Any]:
 
 
 def grade(
-    store: KernelStore, purpose: str, ticker: str, judge: Callable[[str], str]
+    store: KernelStore,
+    purpose: str,
+    ticker: str,
+    judge: Callable[[str, str], str],
+    *,
+    pinned: str | None = None,
 ) -> dict[str, Any]:
-    """Grade the newest saved artifact of ``purpose`` for ``ticker`` (one judge call)."""
+    """Grade the newest saved artifact of ``purpose`` for ``ticker``: one ``judge`` call, given
+    the prompt and the model that judges (``pinned``, else one of another family)."""
     spec = cast(dict[str, str], bar()["purposes"][purpose])
     issuer_id = store.issuer_id(ticker)
     saved = store.artifacts_for(issuer_id, spec["kind"]) if issuer_id is not None else []
@@ -125,13 +133,21 @@ def grade(
     assert row is not None
     period, made = str(row["period_end"])[:10], dt.date.fromisoformat(str(row["created_at"])[:10])
     task = modeleval.case_prompt(store, purpose, ticker, period, made)
-    result = score(
-        purpose,
-        ticker,
-        judge(prompt(purpose, ticker, task[0] if task else "", str(row["body_md"]))),
-    )
-    result |= {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
-    result |= {"period_end": period, "rubric": spec["rubric"], "bar_version": bar()["version"]}
+    writer = str(row["model"] or "")
+    if modeleval.family(writer) not in modeleval.ORDER:
+        writer = llm.MODEL  # the loop stores its purpose here, not a model
+    chosen = modeleval.judge_model_for([writer], pinned=pinned)
+    about = {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
+    about |= {"period_end": period, "rubric": spec["rubric"], "bar_version": bar()["version"]}
+    about |= chosen.detail()
+    asked = prompt(purpose, ticker, task[0] if task else "", str(row["body_md"]))
+    try:
+        reply = judge(asked, chosen.model)
+    except llm.LLMError as error:
+        if not llm.deferrable(error):
+            raise
+        return modeleval.queue(store, JOB, error, about)
+    result = score(purpose, ticker, reply) | about
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     store.insert_one(
         "runs",

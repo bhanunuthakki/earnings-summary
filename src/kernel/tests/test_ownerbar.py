@@ -117,7 +117,8 @@ def test_grade_reads_the_newest_artifact_and_stores_a_run(
 ) -> None:
     store = KernelStore.create(tmp_path / "bar.db")
     try:
-        assert ownerbar.grade(store, "readout", "RBRK", lambda _: "")["status"] == "no_artifact"
+        empty = ownerbar.grade(store, "readout", "RBRK", lambda _p, _m: "")
+        assert empty["status"] == "no_artifact"
         issuer_id = store.ensure_issuer("RBRK")
         for period_end, body in (
             ("2026-10-31", "OLD BODY"),
@@ -148,7 +149,7 @@ def test_grade_reads_the_newest_artifact_and_stores_a_run(
         monkeypatch.setattr(modeleval, "case_prompt", evidence)
         seen: list[str] = []
 
-        def judge(asked: str) -> str:
+        def judge(asked: str, _model: str) -> str:
             seen.append(asked)
             return _reply([1.0, 1.0, 1.0, 1.0, 1.0])
 

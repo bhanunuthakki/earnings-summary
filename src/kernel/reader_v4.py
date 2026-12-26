@@ -3072,7 +3072,7 @@ AUTOMATIONS = (
                 "refreshes Risk, thesis rule checks, ratios and models that a new print changed.",
             ),
         ),
-        "Task counterread_loop · run_kernel_loop.bat · python -m kernel loop · 60 minute limit",
+        "Task counterread_loop · run_kernel_loop.bat · 60 minute limit",
         "earnings_loop",
     ),
     Automation(
@@ -3102,7 +3102,8 @@ AUTOMATIONS = (
             ("Judge blind", "compares each pair twice without naming the model."),
             ("Spend cap", "stops the candidate's paid calls at $25 a run."),
         ),
-        "Task counterread_eval · run_kernel_eval.bat · python -m kernel eval run · 3.5 hour limit",
+        "Windows task counterread_eval (run_kernel_eval.bat, 3.5 hour limit) does the same work: "
+        "only one of the two should be switched on",
         modeleval.JOB,
     ),
     Automation(
@@ -3270,6 +3271,13 @@ CHAT_TOOLS = (
         ("python -m kernel risk audit", "src/kernel/audit.py"),
     ),
 )
+REGISTRY = Path(__file__).with_name("schedule") / "registry.json"
+RUNNERS = {
+    "windows_task_scheduler": "Windows Task Scheduler",
+    "antigravity_automation": "Antigravity automation",
+    "launchd": "launchd on the Mac",
+    "cron": "cron",
+}
 _WHY_RUNS = (
     "An automation is one timer on the host. Each time the main loop fires it writes many rows to "
     "the runs log: one for the pass, one for each AI call, one for each check. So the log has many "
@@ -3305,7 +3313,8 @@ _STATUSES = {
     "partial": "Partial pass",
     "refused": "Sent back for rewrite",
     "gate_refused": "Sent back for rewrite",
-    "quota": "Quota pause",
+    "quota": "Queued (quota)",
+    "queued": "Queued (judge unavailable)",
     "running": "Running",
     "skipped": "Skipped",
 }
@@ -3324,16 +3333,16 @@ def step_name(job: str) -> str:
 
 def plain_status(row: Mapping[str, Any] | sqlite3.Row, job: str = "") -> str:
     """A run's status in plain words; a status this page does not know did not finish. A pass
-    whose AI calls met the subscription limit is a quota pause, whatever status it ended in. An
-    AI call's own row keeps its cause in ``reason_code``, which ``KernelStore.runs`` does not
-    return, so a failed call is only said to have given no answer."""
+    whose AI calls met the subscription limit is queued, whatever status it ended in. The cause
+    is in ``reason_code`` (an AI call's own row) or in the detail."""
     status, text = str(row["status"]), str(row["detail_json"] or "{}")
     if _STATUSES.get(status) == _FINE:
         return _FINE
     loaded: object = json.loads(text)
     detail = cast(dict[str, object], loaded) if isinstance(loaded, dict) else {}
     reason = str(detail.get("reason") or "")
-    if reason.startswith("quota") or "LLMError: quota" in text:
+    code = str(row["reason_code"] or "") if "reason_code" in row.keys() else ""  # noqa: SIM118
+    if code.startswith("quota") or reason.startswith("quota") or "LLMError: quota" in text:
         return _STATUSES["quota"]
     if status == "failed" and job in _FAILED:
         return _FAILED[job]
@@ -3341,8 +3350,8 @@ def plain_status(row: Mapping[str, Any] | sqlite3.Row, job: str = "") -> str:
 
 
 def _status_html(said_: str) -> str:
-    if said_ in {_FINE, "Running", "Skipped"}:
-        return escape(said_)
+    if said_ in {_FINE, "Running", "Skipped", _STATUSES["quota"], _STATUSES["queued"]}:
+        return escape(said_)  # nothing for the owner to do
     tone = "" if said_ == _STATUSES["refused"] else " k-pill-warn"
     return f"<span class='k-pill{tone}'>{escape(said_)}</span>"
 
@@ -3369,14 +3378,33 @@ def side_panel(ident: str, kicker: str, title: str, body: str) -> str:
     )
 
 
+@functools.cache
+def _registry() -> dict[str, dict[str, Any]]:
+    """The scheduled tasks as ``schedule/registry.json`` states them, by name."""
+    loaded = cast(dict[str, Any], json.loads(REGISTRY.read_text(encoding="utf-8")))
+    return cast(dict[str, dict[str, Any]], loaded["tasks"])
+
+
+def _runner(task: Automation) -> tuple[str, str]:
+    """What starts the task, in words, and its line of technical details."""
+    spec = _registry().get(task.task)
+    if spec is None:
+        return "A Windows service", task.technical
+    name = RUNNERS[str(spec["runner"])]
+    sidecar = f" ({spec['sidecar_id']})" if spec.get("sidecar_id") else ""
+    return name, f"{name}{sidecar} · {spec['cron']} · {spec['entrypoint']} · {task.technical}"
+
+
 def _automations(store: KernelStore) -> str:
     rows: list[str] = []
     panels: list[str] = []
     for task in AUTOMATIONS:
         ident = f"panel-{task.task}"
+        runner, technical = _runner(task)
         rows.append(
             f"<tr data-panel='{ident}'><td><button type='button' class='row'>{escape(task.title)}"
-            f"</button><div class='sub'>{escape(task.task)}</div></td><td>{escape(task.often)}</td>"
+            f"</button><div class='sub'>{escape(task.task)}</div></td><td>{escape(task.often)}"
+            f"<div class='sub'>{escape(runner)}</div></td>"
             f"<td>{_last_result(store, task)}</td><td class='sub'>{escape(task.summary)}</td></tr>"
         )
         steps = "".join(f"<li><b>{escape(a)}:</b> {escape(b)}</li>" for a, b in task.steps)
@@ -3388,9 +3416,7 @@ def _automations(store: KernelStore) -> str:
                 f"<p>{escape(task.summary)}</p><h3>What is included</h3>"
                 f"<ul class='check-list'>{steps}</ul>"
                 f"<h3>Why runs are not scheduled tasks</h3><p>{escape(_WHY_RUNS)}</p>"
-                + drawer(
-                    "Technical details", "Task and command", f"<p>{escape(task.technical)}</p>"
-                ),
+                + drawer("Technical details", "Task and command", f"<p>{escape(technical)}</p>"),
             )
         )
     return (
@@ -3465,12 +3491,13 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
         for (job, status), count in sorted(stored.items())
     )
     meanings = (
-        "<p><b>Quota pause:</b> the AI subscription limit was reached; the next pass tries again. "
-        "<b>Sent back for rewrite:</b> a draft did not pass the fact check. <b>Partial pass:</b> "
+        "<p><b>Queued (quota):</b> the AI subscription limit was reached; the next pass tries again. "
+        "You do not need to do anything. <b>Queued (judge unavailable):</b> a test waits because "
+        "Antigravity is signed out or not installed. <b>Sent back for rewrite:</b> a draft did not pass the fact check. <b>Partial pass:</b> "
         "some items finished and some wait for the next pass. <b>Did not finish:</b> the step "
-        "stopped, and the next pass tries it again. <b>No answer:</b> an AI call failed. The cause "
-        "is stored but not shown here, and it can be the subscription limit. <b>Below the bar:</b> "
-        "a test ran and some cases did not pass.</p>"
+        "stopped, and the next pass tries it again. <b>No answer:</b> an AI call failed for a cause "
+        "other than the subscription limit. <b>Below the bar:</b> a test ran and some cases did not "
+        "pass.</p>"
     )
     return (
         head
