@@ -1,11 +1,11 @@
 """``kernel research``: one gated research memo on a company from its own SEC reports.
 
-The evidence is the issuer's latest annual report and any later 10-Q, as item-section passages
-(business, risk factors, MD&A), its admitted annual and quarterly facts, the segment economics
-and margin bridge calculated from them, and its dated valuation rows. Each calculated figure
-is a stored ``calc:`` fact with its own cite: the gate refuses a percentage that cites only
-the amounts behind it. One membership call writes the memo; ``artifacts.save`` gates it (one
-revision); the valuation section is code-written, as in readouts.
+The evidence is the issuer's latest annual report and any later quarterly filing, as passages by
+section (``filings`` routes each form's business, risk factors and MD&A), its admitted annual
+and quarterly facts, the segment economics and margin bridge calculated from them, and its dated
+valuation rows. Each calculated figure is a stored ``calc:`` fact with its own cite: the gate
+refuses a percentage that cites only the amounts behind it. One membership call writes the memo;
+``artifacts.save`` gates it (one revision); the valuation section is code-written, as in readouts.
 """
 
 from __future__ import annotations
@@ -23,6 +23,7 @@ from kernel import (
     dcf,
     extract,
     facts,
+    filings,
     issuers,
     loop,
     market,
@@ -33,17 +34,8 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-PROMPT_VERSION = (
-    "kernel-research@5"  # 5: segment economics, margin bridge, breaks; 4: 5Y/8Q financials, Q&A
-)
-# (report kind, part, item) -> evidence key and the passages it keeps (first N of the item).
-SECTIONS = {
-    ("sec_annual_report", "I", "1"): ("business", 10),
-    ("sec_annual_report", "I", "1A"): ("risk_factors", 12),
-    ("sec_annual_report", "II", "7"): ("annual_mdna", 10),
-    ("sec_quarterly_report", "I", "2"): ("quarter_mdna", 10),
-    ("sec_quarterly_report", "II", "1A"): ("quarter_risk_factors", 4),
-}
+# 6: sections by filing regime, the case verdict; 5: segment economics, margin bridge, breaks
+PROMPT_VERSION = "kernel-research@6"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
@@ -495,13 +487,21 @@ def margin_bridge(store: KernelStore, ticker: str) -> dict[str, Any]:
     return out | {"gaps": gaps}
 
 
+def _case(store: KernelStore, ticker: str, issuer_id: int, period_end: str) -> list[dict[str, Any]]:
+    """The case verdicts the gate holds the memo to (``artifacts.save`` reads the same rows)."""
+    verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period_end, thesis.get(ticker))
+    return [
+        {"cite": f"[t:{key}]", "period_end": period_end, "case": status}
+        | ({"note": "the soft rules were not judged"} if key in unported else {})
+        for key, status in sorted(verdicts.items())
+        if key.removesuffix(thesis.EX_ITEMS_BASIS) == thesis.CASE
+    ]
+
+
 def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
-    reports = store.documents(issuer_id=issuer_id, kinds=sorted(extract.REPORT_KINDS))
-    latest = {
-        kind: next((d for d in reports if d["kind"] == kind), None) for kind in extract.REPORT_KINDS
-    }
+    routed = filings.route_research(store, issuer_id)
     out: dict[str, Any] = {"ticker": ticker, "as_of": today.isoformat()}
     # The calculated blocks come first: a judge that sees only the head of the prompt sees them,
     # and ``financials`` leaves out the calculated rows they own.
@@ -509,19 +509,12 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         out["accounting_breaks"] = breaks
     economics, bridge = segment_economics(store, ticker), margin_bridge(store, ticker)
     given, lender = json.dumps([economics, bridge]), "lender" in bridge
-    out |= {"segment_economics": economics, "margin_bridge": bridge, "sources": [], "sections": {}}
-    for kind, doc in sorted(latest.items()):
-        if doc is None:
-            continue
-        out["sources"].append({k: doc[k] for k in ("id", "kind", "period_end", "filed_at", "url")})
-        for row in store.passages(document_id=int(doc["id"])):
-            locator = json.loads(row["locator_json"] or "{}")
-            key = SECTIONS.get((kind, locator.get("part"), locator.get("item")))
-            if key is None:
-                continue
-            kept = out["sections"].setdefault(key[0], [])
-            if len(kept) < key[1]:
-                kept.append({"cite": f"[p:{row['id']}]", "text": row["text"]})
+    out |= {"segment_economics": economics, "margin_bridge": bridge}
+    out |= {"sources": routed.sources, "sections": routed.sections}
+    if routed.gaps:
+        out["source_gaps"] = routed.gaps
+    if routed.period_end and (case := _case(store, ticker, issuer_id, routed.period_end)):
+        out["thesis_checks"] = case
     found = [
         f
         for f in facts.get(store, ticker, store.issuer_metric_keys(issuer_id)).facts
@@ -598,7 +591,7 @@ def write(
     if not bundle["sections"]:
         return Memo(ticker, "no_source")
     period_end = str(max(s["period_end"] for s in bundle["sources"]))[:10]
-    key = artifacts.input_hash([json.dumps(bundle, sort_keys=True, default=str)])
+    key = artifacts.input_hash([PROMPT_VERSION, json.dumps(bundle, sort_keys=True, default=str)])
     issuer_id = int(store.issuer_id(ticker) or 0)
     same = store.artifact(kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key)
     if same is not None:  # unchanged evidence (it is dated today): no new call

@@ -17,8 +17,9 @@ Include: earnings-summary-investing/references/research-bar.md
 ## Evidence
 
 - `sections`: passages from the latest annual report (`business`, `risk_factors`,
-  `annual_mdna`) and any later 10-Q (`quarter_mdna`, `quarter_risk_factors`), each with a
-  `[p:id]` cite. They are the company's own words.
+  `annual_mdna`) and any later quarterly filing or release (`quarter_mdna`,
+  `quarter_risk_factors`), each with a `[p:id]` cite. They are the company's own words.
+  `source_gaps`, when present, lists the filing text not located.
 - `financials`: admitted reported and calculated facts for the last five fiscal years and
   eight quarters, each with a `[f:id]` cite. The figures calculated for the next two blocks
   are only in those blocks.
@@ -47,6 +48,7 @@ Include: earnings-summary-investing/references/research-bar.md
   `valuation_gaps` lists what is absent. A `## Valuation` section is appended by code; do
   not write one or build a valuation table.
 - `sources`: the reports the passages come from.
+- `thesis_checks`: when present, the `case` verdict on the owner's thesis for the latest quarter.
 
 For a bank or lender, `margin_bridge.lender` replaces the gross-margin and free-cash-flow lines:
 argue from risk-adjusted NIM, cost of risk, NPL, ROE and capital adequacy (`car`) where given.
@@ -113,5 +115,8 @@ Use these exact `##` and `###` headings, in this order.
 - When `accounting_breaks` is present in the evidence (`basis:break` or `segment:break`),
   state the break beside reported growth and never smooth over a definition, segment or
   accounting-basis change.
+- When `thesis_checks` has a `case` verdict (`intact`, `pressured` or `broken`), state that
+  exact word once with its `[t:case]` cite (and `[t:case@ex_items]` when present); if its `note`
+  names soft rules, the same sentence says "the remaining qualitative rules were not judged".
 - This is research support, not personalized financial advice; do not tell the owner to
   trade.

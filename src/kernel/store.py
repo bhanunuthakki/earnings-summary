@@ -832,6 +832,13 @@ class KernelStore:
                 (filing_regime, issuer_id),
             )
 
+    def filing_regime(self, issuer_id: int) -> str | None:
+        """The forms SEC's index lists for the issuer (``10-K/10-Q`` ...), or None."""
+        row = self.conn.execute(
+            "SELECT filing_regime FROM issuers WHERE id = ?", (issuer_id,)
+        ).fetchone()
+        return str(row["filing_regime"]) if row and row["filing_regime"] else None
+
     def supersede_fact(self, fact_id: int, reason_code: str) -> None:
         """Mark an existing fact superseded (allowed by ``facts_values_immutable``)."""
         self.conn.execute(

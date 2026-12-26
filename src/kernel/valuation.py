@@ -40,6 +40,14 @@ MIN_PEERS = 3  # a median of one or two names says more about them than about th
 # DCF engines with a loan book. Loans made and deposits taken run through a lender's operating
 # cash flow, so its "free cash flow" is balance-sheet growth, not cash the owner could take.
 CREDIT_ENGINES = frozenset({"meli_sotp", "platform_fcfe", "bank_excess_return", "fintech_sotp"})
+ENGINE_NAMES = {
+    "fcff": "FCFF",
+    "platform_fcfe": "platform FCFE",
+    "onon_economic_fcff": "economic FCFF",
+    "excess_return": "excess-return",
+    "bank_excess_return": "excess-return",
+    "reit_affo": "AFFO",
+}
 
 
 @dataclass
@@ -666,6 +674,13 @@ def _add_dcf_details(
         )  # fmt: skip
 
 
+def engine_name(engine: str) -> str:
+    """A DCF engine's name in prose."""
+    if engine.endswith("_sotp"):
+        return "sum-of-the-parts"
+    return ENGINE_NAMES.get(engine, engine.replace("_", " "))
+
+
 def _pct(value: float) -> str:
     return f"{abs(value) * 100:.1f}%"
 
@@ -700,8 +715,8 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
     out = [
         HEADING,
         f"Valuation as of {v.as_of}: prices and consensus are third-party ({names}); "
-        "the multiples are kernel calculations, and consensus EPS is as published, usually "
-        "adjusted rather than GAAP.",
+        "multiples are derived from reported figures and consensus, and consensus EPS is as "
+        "published, usually adjusted rather than GAAP.",
     ]
     if "forward_pe" in r:
         eps, end, price = r["eps"], str(r["forward_pe"]["period_end"]), r["price"]
@@ -759,7 +774,7 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
             )
         set_on = dcf.inputs_as_of(run)
         stale = latest_filed is not None and set_on < latest_filed[:10]
-        engine = json.loads(run["detail_json"] or "{}").get("engine", "dcf")
+        engine = engine_name(json.loads(run["detail_json"] or "{}").get("engine", "dcf"))
         priced = f", repriced {run['observed_on']}" if str(run["observed_on"]) != set_on else ""
         out.append(
             f"{f'{v.review}. ' if v.review else ''}The latest DCF ({engine}, assumptions set {set_on}{priced}"
