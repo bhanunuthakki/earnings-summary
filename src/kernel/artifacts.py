@@ -645,9 +645,12 @@ def check(
                 if found is None:
                     return None
                 reason = found if found == "table_cell_ambiguous" else reason
-            elif kind == "p" and int(i) in passage_rows:
-                if stated_in(figure, str(passage_rows[int(i)]["text"])):
-                    return None
+            elif (
+                kind == "p"
+                and int(i) in passage_rows
+                and stated_in(figure, str(passage_rows[int(i)]["text"]))
+            ):
+                return None
         return reason
 
     stated_rules: set[str] = set()
