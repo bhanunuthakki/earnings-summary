@@ -24,6 +24,27 @@ dollars. Do not state a figure that you calculated.
 6. Cases differ because the business differs. Each case is a story that could happen, not a fixed
    step around the base.
 
+## The kind of company
+
+The levers show which kind of model this is. Use the points that fit it.
+
+- **Yearly contracts**: separate lost customers from fewer seats and from expansion. An overlay
+  product grows by who has it, what it adds to the price and how much it is used.
+- **Segments on one capital base**: give each segment its own growth story. Capital expenditure
+  leads revenue, and its depreciation reaches the cost lines in later years. If growth in a
+  segment needs capacity, the capital expenditure must pay for it.
+- **Marketplaces**: volume and take rate are two debates. Ask who pays when the take rate rises,
+  and if incentives, insurance or advertising move it. Losses on credit go with the yield of the
+  book: a higher yield usually means weaker borrowers.
+- **Foundry**: separate wafers from price, and new nodes from old ones. A new node or a plant
+  abroad lowers gross margin before it helps it. Investment follows customer demand, not a trend.
+- **Brand and channels**: growth through own shops and through wholesale have different margins and
+  costs. Own channels raise gross margin and also distribution and marketing cost. Slower sales
+  show first in inventory days.
+
+A label that says "before SBC and depreciation" means it: the model charges both apart. Do not put
+them in the ratio again.
+
 ## Accounting
 
 - Use the margin basis that the task states. Charge stock compensation once.
