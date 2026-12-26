@@ -1,0 +1,356 @@
+"""gate-v15: actuals, guidance and estimates are admitted apart. A DCF run supports its own
+assumptions, a labelled and anchored estimate is admitted and recorded, and nothing outside
+those lanes is any looser than before. Synthetic issuers; no network, no LLM."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import artifacts, dcf, drivers
+from kernel.store import KernelStore
+from kernel.tests import dcf_synthetic as synthetic
+
+ENDS = ["2026-03-31", "2026-06-30", "2026-09-30"]
+DAY = dt.date(2026, 11, 20)
+MISCITED, UNCITED = "figure_not_in_cited_source", "uncited_figure"
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[KernelStore]:
+    """ACME: revenue and its year-earlier base, a 90-day NPL ratio ([f:1]), a candidate fact
+    ([f:2]), a call passage ([p:1]), revenue growth guidance and a price."""
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.begin()
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME"}])
+    kernel.insert_rows(
+        "documents",
+        [{"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar"}],
+    )
+    kernel.insert_rows(
+        "passages",
+        [{"id": 1, "document_id": 1, "kind": "turn", "locator_json": "{}", "speaker": "CFO",
+          "text": "We see revenue growth of 21% next quarter."}],
+    )  # fmt: skip
+    keys = ("fin:revenue", "fin:gross_profit", "fin:operating_income", "kpi:ACME:npl_90",
+            "claim:calc:revenue_yoy")  # fmt: skip
+    kernel.ensure_metrics([{"key": k, "family": "financial", "label": k} for k in keys])
+    base: dict[str, Any] = {"issuer_id": 1, "document_id": 1, "dims_json": "{}"}
+    base |= {"kind": "reported", "status": "admitted", "period_type": "Q3"}
+    npl = base | {"metric_key": "kpi:ACME:npl_90", "period_end": ENDS[-1], "unit": "percent"}
+    kernel.insert_one("facts", npl | {"id": 1, "value": 7.3})
+    kernel.insert_one("facts", npl | {"id": 2, "value": 9.9, "status": "candidate"})
+    quarters = {
+        ("2025-06-30", "Q2"): 40e6, ("2025-09-30", "Q3"): 42e6,
+        ("2026-06-30", "Q2"): 48e6, ("2026-09-30", "Q3"): 50.4e6,
+    }  # fmt: skip
+    for (end, kind), revenue in quarters.items():
+        for metric, share in (("revenue", 1.0), ("gross_profit", 0.44), ("operating_income", 0.18)):
+            kernel.insert_one(
+                "facts",
+                base
+                | {"metric_key": f"fin:{metric}", "period_end": end, "period_type": kind}
+                | {"value": revenue * share, "unit": "USD", "currency": "USD"},
+            )
+    kernel.insert_one(
+        "facts",
+        base
+        | {"metric_key": "claim:calc:revenue_yoy", "period_end": "2026-12-31", "period_type": None}
+        | {"dims_json": '{"made": "2026-09-30", "span": "quarter"}', "value": 21.0}
+        | {"text_value": '{"comparator": "eq", "high": null, "low": 21.0, "span": "quarter"}'}
+        | {"unit": "percent", "kind": "management_claim", "passage_id": 1}
+        | {"extractor": "kernel.commitments", "captured_at": "2026-11-01T00:00:00+00:00"},
+    )
+    kernel.commit()
+    kernel.add_series(
+        [
+            {"series_key": "price:ACME", "ticker": "ACME", "kind": "price", "value": 61.25,
+             "observed_on": "2026-11-19", "period_end": None, "unit": "USD", "currency": "USD",
+             "publisher": "test", "detail_json": None, "supersedes_id": None,
+             "captured_at": "2026-11-19T00:00:00+00:00"}
+        ]
+    )  # fmt: skip
+    yield kernel
+    kernel.close()
+
+
+def _run(store: KernelStore, engine: str, inputs: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    """A saved DCF run: its cite and what it stores."""
+    row = dcf.save(store, "ACME", engine, inputs, on="2026-11-19", source={"kind": "test"})
+    return f"[s:{row['id']}]", json.loads(row["detail_json"])
+
+
+def _refused(store: KernelStore, body: str) -> list[tuple[str, str]]:
+    return [(f.figure, f.reason) for f in artifacts.check(store, body, require_case=False)[0]]
+
+
+def _estimates(store: KernelStore, body: str) -> list[dict[str, object]]:
+    found = artifacts.check(store, body, require_case=False)[1]
+    return [c for c in found if c.get("lane") == "forward_estimate"]
+
+
+# --- lanes 1 and 2: as strict as before ---------------------------------------------------------
+
+
+def test_outside_the_forward_lane_every_figure_still_needs_its_source(store: KernelStore) -> None:
+    assert artifacts.GATE_VERSION == "gate-v15"
+    assert _refused(store, "The 90-day NPL ratio was 7.3% [f:1].") == []
+    for body, failure in (
+        ("The NPL ratio was 7.3%.", ("7.3%", UNCITED)),
+        ("The NPL ratio was 8.3% [f:1].", ("8.3%", MISCITED)),
+        ("The NPL ratio could reach 9.0% [f:1].", ("9.0%", MISCITED)),  # supposed, not labelled
+        ("Inference: the NPL ratio could reach 9.0% [f:1].", ("9.0%", MISCITED)),
+        ("In this scenario: the NPL ratio reaches 9.0% [f:1].", ("9.0%", MISCITED)),
+        ("Management guided to 25% growth [p:1].", ("25%", MISCITED)),
+        ("## What changed\nThe stress scenario takes NPL to 9.0% [f:1].", ("9.0%", MISCITED)),
+    ):
+        assert _refused(store, body) == [failure], body
+        assert _estimates(store, body) == [], body
+
+
+def test_a_forecast_year_is_a_name_and_a_figure_beside_it_is_not() -> None:
+    assert [f.text for f in artifacts.figures("Growth fades to 4.0% by Year-10.")] == ["4.0%"]
+    for kept in ("last year 5 customers left", "Year 5% growth", "Year 5.2 million", "Year-11"):
+        assert len(list(artifacts.figures(kept))) == 1, kept
+
+
+# --- lane 3: the owner's model ------------------------------------------------------------------
+
+
+def test_a_dcf_cite_supports_what_that_run_stores(store: KernelStore) -> None:
+    cite, held = _run(store, "fcff", synthetic.FCFF)
+    wacc, cases = held["outputs"]["wacc"], held["scenarios"]
+    for true in (
+        f"The owner's model takes core growth from 12% to 4.0% in Year-10 {cite}.",
+        f"It assumes margins of 20.0% now and 28.0% later, or 0.28 as a decimal {cite}.",
+        f"The discount rate is {wacc:.1%}, or {wacc * 1e4:.0f} bps, and terminal growth 3% {cite}.",
+        f"It ends on 14.0x EBITDA with $2.0 billion of cash and 500 million shares {cite}.",
+        *(
+            f"The {name} case is worth ${cases[name]['value_per_share']:.2f} a share {cite}."
+            for name in ("bear", "base", "bull")
+        ),
+    ):
+        assert _refused(store, true) == [], true
+        assert _estimates(store, true) == [], true  # supported, so not an estimate of ours
+    bull = cases["bull"]["value_per_share"]
+    for false, figure in (
+        (f"The owner's model assumes 13% core growth {cite}.", "13%"),
+        (f"The discount rate is {wacc + 0.01:.1%} {cite}.", f"{wacc + 0.01:.1%}"),
+        (f"The bull case is worth ${bull + 5:.2f} {cite}.", f"${bull + 5:.2f}"),
+        (f"The model ends on 28x EBITDA {cite}.", "28x"),  # a margin is no multiple
+        (f"The model ends at $14.00 a share {cite}.", "$14.00"),  # nor a multiple a price
+        (f"The model assumes $12 million of growth {cite}.", "$12 million"),
+        (f"The model assumes a 110% margin {cite}.", "110%"),  # a beta is no percent
+    ):
+        assert _refused(store, false) == [(figure, MISCITED)], false
+
+
+def test_a_dcf_cite_supports_a_lenders_unit_economics(store: KernelStore) -> None:
+    cite, held = _run(store, "platform_fcfe", synthetic.PLATFORM)
+    for true in (
+        f"The model starts at $10.00 of monthly revenue per active customer {cite}.",
+        f"It starts from 100 million customers growing 20% and slowing to 5% {cite}.",
+        f"The cost of equity is 14.0% and terminal growth 4.0% {cite}.",
+        f"The bear case is ${held['scenarios']['bear']['value_per_share']:.2f} a share {cite}.",
+    ):
+        assert _refused(store, true) == [], true
+    for false, figure in (
+        (f"The model starts at $12.50 of monthly revenue {cite}.", "$12.50"),
+        (f"The cost of equity is 11.0% {cite}.", "11.0%"),
+        # The yearly path is not a summary: its many numbers would support almost anything.
+        (f"Customers reach {held['outputs']['rows'][4]['customers_m']:.1f} million {cite}.",
+         f"{held['outputs']['rows'][4]['customers_m']:.1f} million"),
+    ):  # fmt: skip
+        assert _refused(store, false) == [(figure, MISCITED)], false
+
+
+def test_an_assumption_told_as_a_result_is_refused(store: KernelStore) -> None:
+    cite, _ = _run(store, "fcff", synthetic.FCFF)
+    for conflated in (
+        f"Core revenue grew 12% {cite}.",
+        f"Core growth was 12% last quarter {cite}.",
+        f"Management guided to 12% growth {cite}.",
+    ):
+        assert _refused(store, conflated) == [("12%", MISCITED)], conflated
+    assert _refused(store, f"The owner's model was set at 12% core growth {cite}.") == []
+
+
+def test_only_a_dcf_run_supports_its_detail(store: KernelStore) -> None:
+    price = store.series("price:ACME")[0]
+    assert _refused(store, f"The share price is $61.25 [s:{price['id']}].") == []
+    assert _refused(store, f"Growth is 12% [s:{price['id']}].") == [("12%", MISCITED)]
+
+
+# --- lane 3: the analyst's own estimates --------------------------------------------------------
+
+ANCHORED = (
+    "Scenario: the 90-day NPL ratio was 7.3% [f:1]; if it rose to 9.0%, losses would pass the "
+    "allowance."
+)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        ANCHORED,
+        "- **Scenario:** if the NPL ratio rose to 9.0% from 7.3% [f:1], losses would follow.",
+        "Estimate: FY28 operating margin of 26% [f:1].",
+        "**Estimate**: the operating margin could reach 26% by FY2028 [p:1].",
+        "## Forward scenarios\nIn a stress, the NPL ratio would reach 9.0% [f:1].",
+        "## Forecast & valuation drivers\n### Credit\nThe bear case takes NPL to 9.0% [f:1].",
+        "## Valuation drivers\nA sensitivity: NPL at 9.0% would halve earnings [f:1].",
+    ],
+)
+def test_a_labelled_and_anchored_estimate_is_admitted_and_recorded(
+    store: KernelStore, body: str
+) -> None:
+    assert _refused(store, body) == []
+    (estimate,) = _estimates(store, body)  # the supported 7.3% is not one
+    assert estimate["figure"] in {"9.0%", "26%"} and str(estimate["figure"]) in body
+    assert estimate["cite"] in {"[f:1]", "[p:1]"}
+
+
+@pytest.mark.parametrize(
+    ("body", "failure"),
+    [
+        ("Estimate: the NPL ratio could reach 9.0%.", ("9.0%", UNCITED)),
+        ("Estimate: revenue was $99 billion [f:1].", ("$99 billion", MISCITED)),
+        ("Estimate: NPL could rise, and revenue was $99 billion [f:1].", ("$99 billion", MISCITED)),
+        ("Scenario: at $99 billion, revenue was a record [f:1].", ("$99 billion", MISCITED)),
+        ("Estimate: FY2024 revenue of $99 billion [f:1].", ("$99 billion", MISCITED)),
+        ("Scenario: the NPL ratio was 8.3% [f:1]; it would then ease.", ("8.3%", MISCITED)),
+        ("Estimate: revenue has grown 40% [f:1].", ("40%", MISCITED)),
+        ("Scenario: management guided to 30% growth [f:1].", ("30%", MISCITED)),
+        ("Estimate: consensus expects 30% growth [f:1].", ("30%", MISCITED)),
+        ("## Forward scenarios\nRevenue grew 40% [f:1].", ("40%", MISCITED)),
+        ("## Forward scenarios\nThe margin is 40% [f:1].", ("40%", MISCITED)),  # not labelled
+        ("## Forward scenarios\nIn a stress, NPL would reach 9.0%.", ("9.0%", UNCITED)),
+        # The lane is the sentence's, and the section's ends at the next heading.
+        ("Scenario: losses would follow [f:1]. NPL would reach 9.0% [f:1].", ("9.0%", MISCITED)),
+        ("## Forward scenarios\nNone.\n## What to watch\nA stress of 9.0% [f:1].",
+         ("9.0%", MISCITED)),
+        ("## Forecast accuracy\nA stress of 9.0% [f:1].", ("9.0%", MISCITED)),
+    ],
+)  # fmt: skip
+def test_the_forward_lane_refuses_unanchored_and_historical_figures(
+    store: KernelStore, body: str, failure: tuple[str, str]
+) -> None:
+    assert _refused(store, body) == [failure]
+    assert _estimates(store, body) == []
+
+
+def test_only_a_usable_source_anchors_an_estimate(store: KernelStore) -> None:
+    for cite, reason in (("[f:2]", "citation_candidate"), ("[f:999]", "unknown_citation"),
+                         ("[s:999]", "unknown_citation"), ("[t:nope]", "unknown_citation")):  # fmt: skip
+        body = f"Estimate: the NPL ratio could reach 9.0% {cite}."
+        assert _refused(store, body) == [(cite, reason), ("9.0%", MISCITED)]
+        assert _estimates(store, body) == []
+
+
+def test_a_saved_artifact_keeps_its_estimates_on_record(store: KernelStore) -> None:
+    result = artifacts.save(
+        store,
+        kind="research_memo",
+        ticker="ACME",
+        period_end=ENDS[-1],
+        body_md=f"## Forward scenarios\n{ANCHORED}",
+        input_sha256="abc",
+    )
+    assert result.saved and result.artifact_id is not None, result.failures
+    row = store.artifact_by_id(result.artifact_id)
+    assert row is not None and row["verification"] == "gate-v15"
+    fact, estimate = json.loads(row["citations_json"])
+    assert fact["cite"] == "[f:1]" and "lane" not in fact
+    assert estimate == {
+        "cite": "[f:1]",
+        "lane": "forward_estimate",
+        "label": "Scenario",
+        "figure": "9.0%",
+        "sentence": ANCHORED,
+    }
+
+
+# --- the code-written drivers section -----------------------------------------------------------
+
+
+def _row(table: str, label: str) -> list[str]:
+    (line,) = [row for row in table.splitlines() if row.startswith(f"| {label}")]
+    return [cell.strip() for cell in line.strip("|").split("|")]
+
+
+def test_the_drivers_section_bridges_actuals_and_guidance_to_the_owner_model(
+    store: KernelStore,
+) -> None:
+    total = {k.replace("Core", "Total company"): v for k, v in synthetic.FCFF.items()}
+    cite, held = _run(store, "fcff", {k: v for k, v in total.items() if ":New:" not in k})
+    table = drivers.section(store, "ACME", ENDS, as_of=DAY)
+    assert _refused(store, table) == [] and _estimates(store, table) == []
+    model = table[table.index(drivers.MODEL_HEADING) :]
+    for lane in (drivers.ACTUALS, drivers.GUIDANCE, drivers.OWNER):
+        assert lane in model
+    assert f"| {drivers.OWNER}: Year-10 |" in model
+    growth = _row(model, "Revenue growth")
+    assert re.fullmatch(r"20\.0% \[f:\d+\] \(2026-09-30\)", growth[1])
+    assert re.fullmatch(r"2026-12-31: 21\.0% \[f:\d+\]", growth[2])
+    assert growth[3:] == [f"12.0% {cite}", f"4.0% {cite}"]
+    margin = _row(model, "Operating margin (model: before stock compensation; actual: as reported)")
+    assert margin[1].startswith("18.0% [f:") and margin[2] == "n/a"
+    assert margin[3:] == [f"20.0% {cite}", f"28.0% {cite}"]
+    rate = f"{held['outputs']['wacc'] * 100:.1f}% {cite}"
+    assert _row(model, "Discount rate (WACC)")[1:] == ["n/a", "n/a", rate, rate]
+    assert _row(model, "Terminal growth after the forecast")[-1] == f"3.0% {cite}"
+    worth = [f"${held['scenarios'][k]['value_per_share']:.2f} {cite}" for k in ("bear", "bull")]
+    values = _row(model, f"{drivers.OWNER} |")
+    assert [values[1], values[3]] == worth and values[4].startswith("$61.25 [s:")
+    assert "Market price (2026-11-19)" in model
+
+
+def test_the_drivers_section_reads_a_lenders_model(store: KernelStore) -> None:
+    cite, _ = _run(store, "platform_fcfe", synthetic.PLATFORM)
+    model = drivers.section(store, "ACME", ENDS, as_of=DAY)
+    assert _refused(store, model) == []
+    assert _row(model, "Customer growth")[3:] == [f"20.0% {cite}", f"5.0% {cite}"]
+    assert _row(model, "Monthly revenue per active customer")[3:] == [f"$10.00 {cite}", "n/a"]
+    gross = _row(model[model.index(drivers.MODEL_HEADING) :], "Gross margin")
+    assert gross[1].startswith("44.0% [f:") and gross[3:] == [f"45.0% {cite}", f"50.0% {cite}"]
+    assert (
+        _row(model, "Discount rate (cost of equity, used in place of WACC)")[3] == f"14.0% {cite}"
+    )
+    assert _row(model, "Terminal growth after the forecast")[-1] == f"4.0% {cite}"
+
+
+@pytest.mark.parametrize(
+    ("engine", "inputs"),
+    [
+        ("fcff", synthetic.FCFF),
+        ("fcff", synthetic.FCFF | {"terminal_method": "Perpetuity"}),
+        ("fcff", synthetic.FCFF | {"seg:Cloud_365:base": 9.0, "seg:Cloud_365:near": 0.1,
+                                   "seg:Cloud_365:term": -0.02}),
+        ("meli_sotp", synthetic.MELI),
+        ("platform_fcfe", synthetic.PLATFORM),
+        ("bank_excess_return", synthetic.BANK),
+        ("holdco_sotp", synthetic.HOLDCO),
+        ("fintech_sotp", synthetic.FINTECH),
+        ("onon_economic_fcff", synthetic.ONON),
+        ("legacy_value", {"value_per_share": 50.0, "bear": 40.0, "bull": 65.0}),
+    ],
+)  # fmt: skip
+def test_every_engine_shows_all_its_rows_in_plain_english(
+    store: KernelStore, engine: str, inputs: dict[str, Any]
+) -> None:
+    _run(store, engine, inputs)
+    table = drivers.section(store, "ACME", ENDS, as_of=DAY)
+    assert _refused(store, table) == []
+    text = artifacts._CITE.sub("", table[table.index(drivers.MODEL_HEADING) :])  # pyright: ignore[reportPrivateUsage]
+    for internal in ("_", "seg:", "fcff", "fcfe", "sotp", "kernel", "engine", "stored"):
+        assert internal not in text.lower(), internal
+    model = drivers.owner_model(store, "ACME")
+    assert model is not None and set(model.values) == {"bear", "base", "bull"}
+    for label, *_ in model.paths:  # the gate dropped none of them
+        assert f"| {label} |" in table, label

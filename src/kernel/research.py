@@ -21,6 +21,7 @@ from kernel import (
     artifacts,
     calc,
     dcf,
+    drivers,
     extract,
     facts,
     filings,
@@ -34,8 +35,9 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-# 6: sections by filing regime, the case verdict; 5: segment economics, margin bridge, breaks
-PROMPT_VERSION = "kernel-research@6"
+# 7: the owner's DCF assumptions, forward scenarios; 6: sections by filing regime, the case
+# verdict; 5: segment economics, margin bridge, breaks
+PROMPT_VERSION = "kernel-research@7"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
@@ -498,6 +500,26 @@ def _case(store: KernelStore, ticker: str, issuer_id: int, period_end: str) -> l
     ]
 
 
+def _owner_dcf(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any] | None:
+    """What the owner's DCF assumes, as the code-written drivers section will show it."""
+    model = drivers.owner_model(store, ticker, today.isoformat())
+    if model is None:
+        return None
+    return {
+        "cite": model.cite,
+        "lane": drivers.OWNER,
+        "set_on": model.set_on,
+        "last_year": model.last_year,
+        "assumptions": [
+            {"driver": label}
+            | ({"near_term": near} if near else {})
+            | ({"in_last_year": term} if term else {})
+            for label, near, term, _ in model.paths
+        ],
+        "fair_value_per_share": model.values,
+    }
+
+
 def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
@@ -510,6 +532,8 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     economics, bridge = segment_economics(store, ticker), margin_bridge(store, ticker)
     given, lender = json.dumps([economics, bridge]), "lender" in bridge
     out |= {"segment_economics": economics, "margin_bridge": bridge}
+    if owner_dcf := _owner_dcf(store, ticker, today):
+        out["owner_dcf_drivers"] = owner_dcf
     out |= {"sources": routed.sources, "sections": routed.sections}
     if routed.gaps:
         out["source_gaps"] = routed.gaps
@@ -598,7 +622,15 @@ def write(
         return Memo(ticker, "reused", int(same["id"]), period_end)
     asked = prompt(bundle)
     priced = valuation.section(store, ticker, period_end, today)
-    body = loop.assembled(store, ticker, period_end, writer(asked, ticker), priced)
+    ends = drivers.quarter_ends(store, ticker, period_end)
+
+    def assembled(text: str) -> str:
+        """``loop.assembled`` with today's DCF, as in the evidence: a memo is written today even
+        when a later quarter than its newest report is on file."""
+        table = drivers.section(store, ticker, ends, text, as_of=today)
+        return valuation.with_line(drivers.with_table(text, table), priced)
+
+    body = assembled(writer(asked, ticker))
     result = artifacts.SaveResult(saved=False)
     for attempt in range(2):
         result = artifacts.save(
@@ -617,7 +649,7 @@ def write(
             return Memo(ticker, status, result.artifact_id, period_end)
         if attempt == 0:
             revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
-            body = loop.assembled(store, ticker, period_end, revised, priced)
+            body = assembled(revised)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]
     )

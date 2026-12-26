@@ -18,7 +18,8 @@ Include: earnings-summary-investing/references/research-bar.md
 
 - Figures come only from `facts.get` or `calc.*` (`python -m kernel get` / `kernel calc`),
   or from a passage that states them. Never do
-  arithmetic in prose. If a growth rate or margin you need is not a fact, say it is not
+  arithmetic in prose, except in an `Estimate:` or `Scenario:` sentence (see the citation
+  rules). If a growth rate or margin you need is not a fact, say it is not
   available. Do not compute it.
 - Management wording comes only from passages (`python -m kernel passages`): call turns,
   or press-release and letter pages.
@@ -172,6 +173,21 @@ Include: earnings-summary-investing/references/research-bar.md
   fact is between 25.5% and 26.5%. Keep exact reported currency/unit (`CHF`, `EUR`,
   `DKK`, `USD`) and never write a unitless money figure.
 - An `Inference:` paragraph still cites every number it uses.
+- Never let a figure of one lane read as another, and name the lane in the sentence:
+  1. **Historical actuals** (`[f:]`, `[p:]`): the past tense, exact at the precision shown.
+  2. **Company guidance and consensus:** say whose it is ("management guided to", "consensus
+     expects"). Neither is a result, and neither is yours.
+  3. **Owner and analyst estimates:** the owner's model (`dcf` rows, "the owner's model
+     assumes") or your own estimate. The code-appended `## Drivers` section sets the owner's DCF
+     assumptions beside the actuals and guidance; do not write or repeat it.
+- Your own estimate is the one exception to the match rule. Open the sentence with `Estimate:`
+  or `Scenario:`, and in that same sentence cite the baseline it starts from. Put the baseline
+  and the estimate in separate clauses, and use "would", "could" or "if" for the estimate:
+  `Scenario: the 90-day NPL ratio was 7.3% [f:1201]; if it rose to 9.0%, new losses would pass
+  the allowance.`
+  Without a cite, or when the clause tells a past result, guidance or consensus, the figure
+  must match its source like any other. Use one or two at most, under **What is in the price**
+  or **Risk buffers**, and only where they test the case.
 - Years and quarter names (`2026`, `Q3`, `FY2026`) need no cite. Spell out small counts
   that are not data ("two quarters").
 

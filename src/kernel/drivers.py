@@ -1,4 +1,4 @@
-"""The code-written ``## Drivers`` table of a readout or a pre-earnings brief.
+"""The code-written ``## Drivers`` section of a readout, a pre-earnings brief or a research memo.
 
 The owner's bar asks for a compact trend-to-bar table so the reader can audit the trend
 instead of trusting prose. The writer never builds it (no arithmetic in prose): code lays out
@@ -6,22 +6,31 @@ the last five quarters of the core financial lines and of every thesis KPI, each
 its cite, and the thesis threshold as the bar. A missing quarter shows ``n/a``, never zero. A
 row the save gate would refuse is dropped, so the table cannot cause a refusal. The guidance
 shown is what management had given by the table's last quarter, never a later call's.
+
+Under it, ``dcf_drivers_section`` sets the latest actual and the guidance beside what the
+owner's DCF run assumes: near term, last forecast year, discount rate, terminal growth, and
+the bear, base and bull values against the market price. The three lanes keep their names
+(``ACTUALS``, ``GUIDANCE``, ``OWNER``) so no estimate reads as a result.
 """
 
 from __future__ import annotations
 
 import datetime as dt
+import json
 import re
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any, cast
 
-from kernel import artifacts, calc, facts, issuers, thesis
+from kernel import artifacts, calc, dcf, facts, issuers, thesis
 from kernel.store import KernelStore
 
 if TYPE_CHECKING:
     from kernel.commitments import Claim
 
 HEADING = "## Drivers"
+MODEL_HEADING = "### Owner DCF model drivers"
+ACTUALS, GUIDANCE, OWNER = "Historical Actuals", "Company Guidance", "Owner Model Assumptions"
 _HEADING_RE = re.compile(rf"^{re.escape(HEADING)}[ \t]*$", re.MULTILINE)
 QUARTERS = 5
 CORE_ROWS = (
@@ -40,6 +49,76 @@ _GUIDE = {"gt": "above ", "ge": "at least ", "lt": "below ", "le": "at most ", "
 _CC_QUOTE = re.compile(r"\b(?:constant[- ]currency|fx[- ]neutral|cer|organic)\b", re.IGNORECASE)
 _REPORTED_GROWTH_KEYS = frozenset({"calc:revenue_yoy", "calc:operating_income_yoy"})
 Cell = tuple[float, str, str | None]  # value, cite, unit or currency
+Row = tuple[str, dict[str, Cell], str, str]  # label, cells by quarter end, guidance, bar
+_GROWTH, _GROSS, _OPERATING = "Revenue growth, year over year", "Gross margin", "Operating margin"
+# Each DCF engine's paired assumptions: (label, near-term input, last-year input, the driver row
+# that holds the same measure's actuals). A starting level or a multiple has one input only.
+_PATHS: dict[str, tuple[tuple[str, str, str, str], ...]] = {
+    "fcff": (
+        (
+            "Operating margin (model: before stock compensation; actual: as reported)",
+            "near_op_margin",
+            "terminal_op_margin",
+            _OPERATING,
+        ),
+        ("Stock compensation, share of revenue", "near_sbc_pct", "terminal_sbc_pct", ""),
+    ),
+    "meli_sotp": (
+        ("Commerce revenue growth", "comm_g_near", "comm_g_term", ""),
+        ("Payments revenue growth", "fpay_g_near", "fpay_g_term", ""),
+        ("Commerce operating margin", "comm_margin_near", "comm_margin_term", ""),
+        ("Payments operating margin", "fpay_margin_near", "fpay_margin_term", ""),
+        ("Credit book growth", "cbg_near", "cbg_term", ""),
+        ("Credit margin after losses", "nimal_near", "nimal_term", ""),
+    ),
+    "platform_fcfe": (
+        ("Customer growth", "custg_near", "custg_term", ""),
+        ("Monthly revenue per active customer, starting level", "arpac0", "", ""),
+        ("Growth in revenue per active customer", "arpacg_near", "arpacg_term", ""),
+        ("Gross margin", "gpm_near", "gpm_term", _GROSS),
+        ("Operating costs, share of revenue", "opex_near", "opex_term", ""),
+        ("Credit book growth", "cbg_near", "cbg_term", ""),
+        ("Return on equity after the forecast", "", "terminal_roe", ""),
+    ),
+    "bank_excess_return": (
+        ("Loan book growth", "g_near", "g_term", ""),
+        ("Net interest margin", "nim_near", "nim_term", ""),
+        ("Credit losses, share of loans", "cor_near", "cor_term", ""),
+        ("Costs, share of income", "eff_near", "eff_term", ""),
+    ),
+    "onon_economic_fcff": (
+        ("Revenue growth", "base_growth_1", "base_growth_5", _GROWTH),
+        ("EBITDA margin", "base_ebitda_margin_1", "base_ebitda_margin_5", ""),
+    ),
+    "fintech_sotp": (
+        ("Lending, multiple of contribution profit", "lending_mult", "", ""),
+        ("Financial services, multiple of contribution profit", "fs_mult", "", ""),
+        ("Technology platform, multiple of contribution profit", "tech_mult", "", ""),
+    ),
+    "holdco_sotp": (
+        ("Asset management, multiple of fee earnings", "fre_mult", "", ""),
+        ("Insurance, multiple of earnings", "bws_mult", "", ""),
+        ("Discount on accrued carried interest", "carry_haircut", "", ""),
+        ("Discount on private real estate", "ic_re_haircut", "", ""),
+    ),
+}
+_TERMINAL_G = ("terminal_growth_g", "g_term", "g_terminal", "credit_g_term", "base_terminal_g")
+_FORECAST_YEARS = {"fcff": dcf.YEARS, "onon_economic_fcff": 5}  # the rest hold a ``years`` input
+
+
+@dataclass
+class OwnerModel:
+    """What one DCF run assumes, each figure as text the gate reads, with no cite."""
+
+    run_id: int
+    set_on: str
+    last_year: str  # "Year-10"
+    paths: list[tuple[str, str, str, str]] = field(default_factory=list[tuple[str, str, str, str]])
+    values: dict[str, str] = field(default_factory=dict[str, str])  # bear, base, bull
+
+    @property
+    def cite(self) -> str:
+        return f"[s:{self.run_id}]"
 
 
 def shown(value: float, unit: str | None) -> str:
@@ -102,15 +181,138 @@ def _given(claim: Claim, last: str) -> bool:
     return claim.target > known and "" < claim.made[:10] <= known
 
 
-def _rows(
-    store: KernelStore, ticker: str, ends: Sequence[str], body: str
-) -> list[tuple[str, dict[str, Cell], str, str]]:
+def quarter_ends(store: KernelStore, ticker: str, period_end: str) -> list[str]:
+    """The table's quarters, oldest first, as the issuer's own quarter ends."""
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    step = issuers.period_months(ticker)
+    wanted = [facts.months_back(period_end, step * n) if n else period_end for n in range(QUARTERS)]
+    return [facts.fact_end(store, issuer_id, end) for end in reversed(wanted)]
+
+
+def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> OwnerModel | None:
+    """The newest DCF run on or before ``on`` as plain-English assumptions, or None."""
+    run = dcf.latest(store, ticker, on)
+    if run is None:
+        return None
+    detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
+    engine, currency = str(detail.get("engine") or ""), str(run["currency"] or "USD")
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    held = inputs | cast(dict[str, Any], detail.get("outputs") or {})
+
+    def text(key: str) -> str:
+        value, unit = held.get(key), artifacts.dcf_unit(key)
+        if not isinstance(value, (int, float)) or isinstance(value, bool):
+            return ""
+        if unit == "multiple":
+            return f"{value:.1f}x"
+        return shown(float(value), "ratio" if unit == "rate" else currency)
+
+    years = _FORECAST_YEARS.get(engine, inputs.get("years"))
+    last = f"Year-{years:.0f}" if isinstance(years, (int, float)) and 1 < years <= 10 else ""
+    model = OwnerModel(int(run["id"]), dcf.inputs_as_of(run), last or "last forecast year")
+
+    def add(label: str, near: str, term: str, actual: str = "") -> None:
+        if near or term:
+            model.paths.append((label, near, term, actual))
+
+    names = dcf.segments(inputs)
+    if names and names != ["Total company"]:  # the whole company's actual beside its parts
+        model.paths.append(("Revenue growth, total company", "by segment", "by segment", _GROWTH))
+    for name in names:
+        whole = name == "Total company"
+        plain = " ".join(re.sub(r"[_|]", " ", name).split())
+        add(
+            "Revenue growth" if whole else f"Revenue growth, {plain}",
+            text(f"seg:{name}:near"),
+            text(f"seg:{name}:term"),
+            _GROWTH if whole else "",
+        )
+    for label, near, term, actual in _PATHS.get(engine, ()):
+        add(label, text(near), text(term), actual)
+    if rate := text("wacc"):
+        add("Discount rate (WACC)", rate, rate)
+        add("Discount rate, credit book (cost of equity)", text("credit_ke"), text("credit_ke"))
+    else:
+        rate = text("ke")
+        add("Discount rate (cost of equity, used in place of WACC)", rate, rate)
+    by_multiple = engine == "fcff" and inputs.get("terminal_method") == "Exit multiple"
+    if by_multiple:
+        basis = str(inputs.get("terminal_basis") or "").strip()
+        add(f"Multiple at the end of the forecast{f' ({basis})' if basis else ''}", "",
+            text("exit_multiple"))  # fmt: skip
+    note = " (for reference: the value rests on the multiple)" if by_multiple else ""
+    growth = next((found for key in _TERMINAL_G if (found := text(key))), "")
+    add(f"Terminal growth after the forecast{note}", "", growth)
+    cases = cast(dict[str, dict[str, Any] | None], detail.get("scenarios") or {})
+    for case in ("bear", "base", "bull"):  # the base case is the run's own value
+        value = run["value"] if case == "base" else (cases.get(case) or {}).get("value_per_share")
+        if value is not None:
+            model.values[case] = shown(float(value), currency)
+    return model
+
+
+def _kept(store: KernelStore, owner: thesis.Thesis | None, cells: Sequence[str]) -> str:
+    """The cells as a table row, or ``""`` when the save gate would refuse it."""
+    row = "| " + " | ".join(cells) + " |"
+    return "" if artifacts.check(store, row, owner, require_case=False)[0] else row
+
+
+def dcf_drivers_section(
+    store: KernelStore, ticker: str, ends: Sequence[str], rows: Sequence[Row], on: str | None = None
+) -> str:
+    """The owner's DCF assumptions beside the latest actual and the guidance in ``rows``, and the
+    bear, base and bull values beside the market price, all as of ``on``; ``""`` with no run."""
+    model = owner_model(store, ticker, on)
+    if model is None:
+        return ""
+    owner, actuals = thesis.get(ticker), {label: (cells, guide) for label, cells, guide, _ in rows}
+
+    def assumed(text: str) -> str:
+        return f"{text} {model.cite}" if re.search(r"\d", text) else text or "n/a"
+
+    lines: list[str] = []
+    for label, near, term, actual in model.paths:
+        cells, guide = actuals.get(actual, ({}, ""))
+        end = max((e for e in cells if e in ends), default="")
+        last = f"{shown(cells[end][0], cells[end][2])} {cells[end][1]} ({end})" if end else "n/a"
+        model_cells = (assumed(near), assumed(term))
+        lines.append(
+            _kept(store, owner, (label, last, guide or "n/a", *model_cells))
+            or _kept(store, owner, (label, last, "n/a", *model_cells))
+        )
+    out = [
+        MODEL_HEADING,
+        f"{OWNER} are forecasts in the owner's DCF, set on {model.set_on}: not results and not "
+        f"company guidance. {ACTUALS} show the latest quarter on file. n/a means not available or "
+        "not applicable, never zero.",
+    ]
+    if kept := [line for line in lines if line]:
+        heads = ("Assumption", ACTUALS, GUIDANCE, f"{OWNER}: near term")
+        heads += (f"{OWNER}: {model.last_year}",)
+        out += ["", "| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads), *kept]
+    quoted = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
+    price = quoted[0] if quoted and quoted[0]["value"] is not None else None
+    market = "n/a"
+    if price is not None:
+        market = (
+            f"{shown(float(price['value']), str(price['currency'] or 'USD'))} [s:{price['id']}]"
+        )
+    day = f" ({price['observed_on']})" if price is not None else ""
+    worth = [assumed(model.values.get(case, "")) for case in ("bear", "base", "bull")]
+    if model.values and (line := _kept(store, owner, (OWNER, *worth, market))):
+        heads = ("Fair value per share", "Bear", "Base", "Bull", f"Market price{day}")
+        out += ["", "| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads), line]
+    return "\n".join(out) if len(out) > 2 else ""
+
+
+def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> list[Row]:
     """Each driver as (label, cells by quarter end, forward guidance, bar)."""
     from kernel import commitments  # commitments builds on loop, which imports drivers
 
     said = commitments.claims(store, ticker, every=True)  # a later restatement hides none
     forward = [c for c in said if ends and _given(c, ends[-1])]
-    out: list[tuple[str, dict[str, Cell], str, str]] = []
+    out: list[Row] = []
     found = facts.get(
         store, ticker, [k for _, k in CORE_ROWS if "@" not in k], periods=list(ends)
     ).facts
@@ -165,12 +367,33 @@ def _rows(
     return out
 
 
-def section(store: KernelStore, ticker: str, ends: Sequence[str], body: str = "") -> str:
-    """The table for the quarters ``ends`` (oldest first), or ``""`` when no driver holds
-    two quarters. A threshold is shown only for a rule ``body`` already cites."""
+def _priced_on(store: KernelStore, ticker: str, ends: Sequence[str]) -> dt.date | None:
+    """The day a readout of the last quarter is priced (``loop.priced_on``), so a past quarter's
+    table never shows a later model or price. None: the print date is not on file."""
+    from kernel import loop  # loop imports drivers
+
+    issuer_id, today = store.issuer_id(ticker), dt.date.today()
+    return loop.priced_on(store, issuer_id, ends[-1], today) if issuer_id and ends else today
+
+
+def section(
+    store: KernelStore,
+    ticker: str,
+    ends: Sequence[str],
+    body: str = "",
+    *,
+    as_of: dt.date | None = None,
+) -> str:
+    """The driver table for the quarters ``ends`` (oldest first) and the owner's DCF drivers, or
+    ``""`` when no driver holds two quarters and no DCF is stored. A threshold is shown only for
+    a rule ``body`` already cites. The DCF and price are those of ``as_of``, by default the day
+    a readout of the last quarter is priced."""
     owner = thesis.get(ticker)
+    rows = _rows(store, ticker, ends, body)
+    day = as_of or _priced_on(store, ticker, ends)
+    model = dcf_drivers_section(store, ticker, ends, rows, day.isoformat()) if day else ""
     kept: list[tuple[str, list[str], str, str]] = []
-    for label, cells, guided, bar in _rows(store, ticker, ends, body):
+    for label, cells, guided, bar in rows:
         if sum(end in cells for end in ends) < 2:
             continue
         marks = [
@@ -186,16 +409,18 @@ def section(store: KernelStore, ticker: str, ends: Sequence[str], body: str = ""
         if not artifacts.check(store, row, owner, require_case=False)[0]:
             kept.append((label, marks, guided, bar))
     if not kept:
-        return ""
+        return f"{HEADING}\n{model}" if model else ""
     show_guided = any(g for _, _, g, _ in kept)
     lines = [
         f"| {label} | " + " | ".join([*marks, *([guided] if show_guided else []), bar]) + " |"
         for label, marks, guided, bar in kept
     ]
-    cols = [*ends, *(["Guided"] if show_guided else []), "Thesis line"]
+    cols = [*ends, *([GUIDANCE] if show_guided else []), "Thesis line"]
     head = "| Driver | " + " | ".join(cols) + " |"
     rule = "|" + " --- |" * (len(cols) + 1)
-    note = "Reported and derived figures; n/a means unavailable, not zero."
+    note = f"{ACTUALS} by quarter. Reported and derived figures; n/a means unavailable, not zero."
+    if show_guided:
+        note += f" {GUIDANCE} is what management said, not a result."
     from kernel import segments
 
     breaks = segments.breaks_overlapping(store, ticker, start=ends[0], end=ends[-1]) if ends else []
@@ -210,7 +435,8 @@ def section(store: KernelStore, ticker: str, ends: Sequence[str], body: str = ""
             "",
             "Active breaks in window (do not smooth across boundary): " + "; ".join(parts) + ".",
         ]
-    return "\n".join([HEADING, note, "", head, rule, *lines, *break_lines])
+    model_lines = ["", model] if model else []
+    return "\n".join([HEADING, note, "", head, rule, *lines, *break_lines, *model_lines])
 
 
 def with_table(body: str, table: str) -> str:

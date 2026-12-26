@@ -27,9 +27,19 @@ Rules (spec P2, with one tightening):
   ported, that sentence says they were not judged (``case_unported_not_stated``).
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
+- An ``[s:]`` cite of a DCF run also supports the assumptions and fair values stored with it, each
+  in its own kind: a rate as a percent, a multiple as ``14.0x``, money as money. It never supports
+  a sentence that tells the assumption as a past result.
+- The forward lane holds the analyst's own estimates, which match no source. A figure that no cite
+  supports is admitted only in a sentence that opens with ``Estimate:`` or ``Scenario:``, or that
+  names itself an estimate, scenario, stress or sensitivity under a forward heading
+  (``## Forward scenarios``, ``## Forecast & valuation drivers``). The sentence must cite a valid
+  baseline, and the figure's clause must not tell a past result, guidance or consensus. The gate
+  reads the wording for that: it cannot know that a figure put as an estimate is a false actual.
+  Each figure admitted is listed in the saved citations (``lane: forward_estimate``).
 
-Years, ISO dates (``2026-11-28``), quarter names (``Q3``, ``FY2026``, ``Q3-26``), SEC form names
-(``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
+Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
+``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
 numeric Asian exchange tickers (``7974.T``, ``2330.TW``) and numbers inside cite tokens are not
 figures.
 A refused save returns every failure, so the writer can fix them all in one revision.
@@ -54,7 +64,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v14"  # v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v15"  # v15: a DCF run's own assumptions, the forward-estimate lane, forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
 # A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
@@ -80,11 +90,12 @@ _UNIT = (
     r"%|percent|percentage points?|pp|bps|basis points|x|"
     r"thousand|million|billion|trillion|mn|bn|tn|[kmb](?![a-z])"
 )
-# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period) and "phase 3", "phase 2/3";
-# not "Q3-50 Million", a figure, but still "Q3-26 PP&E", "M&A", "B2B" or "Xbox", which hold no unit.
+# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period), "phase 3", "phase 2/3" and
+# "Year-10" (a model's forecast year); not "Q3-50 Million", a figure, but still "Q3-26 PP&E", "M&A", "B2B" or "Xbox", which hold no unit.
 _PERIOD_OR_PHASE = re.compile(
     r"\b(?:(?:Q[1-4]|[1-4]Q|H[12]|[12]H|FY|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
-    r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?)\b"
+    r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?"
+    r"|Year[- ](?:10|[1-9]))\b"
     rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))"
 )
 # Numeric Asian exchange tickers ("7974.T", "2330.TW", "2269.HK", "005930.KS") are names, not figures.
@@ -232,6 +243,81 @@ def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -
     return any(_matches(figure, candidate) for candidate in candidates)
 
 
+# What each number of a DCF run is, read from its key: how a figure may state it.
+_DCF_SKIPPED = re.compile(r"^(?:derive_|mc_sd:)|(?:_ordinal|start_year)$")  # switches, dates
+_DCF_UNITS = (  # the first match wins; any other number is an amount of money
+    ("amount", re.compile(r"^seg:.*:base$")),
+    ("per_share", re.compile(r"^(?:price|arpac0|bear|bull)$|(?:^|_)value_per_share")),
+    ("count", re.compile(r"^(?:shares|shares_m|diluted_shares_m|cust0)$")),
+    (
+        "multiple",
+        re.compile(
+            r"(?:mult|multiple|_pe|beta(?:_\w+)?|years|curvature|_per_usd|fx_to_usd|adr_ratio"
+            r"|capex_da)$"
+        ),
+    ),
+    (
+        "rate",
+        re.compile(
+            r"(?:^|[_:])(?:near|term|g|growth|margin|rate|pct|ratio|premium|tax|wacc|ke|roe"
+            r"|haircut|own|activity|weight|terminal_share|cost_of_debt)(?:$|[_:])"
+            r"|^(?:bear|base|bull)_(?:sbc|rent|nonlease_da|capex|incremental_nwc)$"
+        ),
+    ),
+)
+
+
+def dcf_unit(key: str) -> str | None:
+    """``rate``, ``multiple``, ``per_share``, ``count`` or ``amount`` for a DCF run's key."""
+    if _DCF_SKIPPED.search(key):
+        return None
+    return next((unit for unit, pattern in _DCF_UNITS if pattern.search(key)), "amount")
+
+
+def _dcf_numbers(row: sqlite3.Row) -> list[tuple[str, float]]:
+    """(unit, size) of each assumption, summary output and scenario value stored with a DCF run.
+    Its yearly rows, sensitivity grid and simulation are left out: so many numbers would
+    support almost any figure."""
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+    big = 1e9 if detail.get("engine") == "holdco_sotp" else 1e6
+    named: list[tuple[str, Any]] = [
+        *cast(dict[str, Any], detail.get("inputs") or {}).items(),
+        *cast(dict[str, Any], detail.get("outputs") or {}).items(),
+    ]
+    for case in cast(dict[str, Any], detail.get("scenarios") or {}).values():
+        worth = (
+            cast(dict[str, Any], case).get("value_per_share") if isinstance(case, dict) else case
+        )
+        named.append(("value_per_share", worth))
+    out: list[tuple[str, float]] = []
+    for key, value in named:
+        unit = dcf_unit(key)
+        if unit and isinstance(value, (int, float)) and not isinstance(value, bool):
+            out.append((unit, abs(value) * (big if unit in {"amount", "count"} else 1.0)))
+        if key.startswith("seg:"):  # a digit in a segment's name is part of the name
+            out += [("name", float(n)) for n in _LABEL_NUMBER.findall(key.split(":")[1])]
+    return out
+
+
+def _dcf_supports(figure: Figure, numbers: Sequence[tuple[str, float]]) -> bool:
+    """Whether a DCF run stores the figure, stated as what it is: 14.0x is no price of $14.00."""
+    text, factor = figure.text.lower(), 1.0
+    money = text[0] in "$€£"
+    if figure.percent_like:
+        units, factor = {"rate"}, 1e4 if text.endswith(("bps", "basis points")) else 1e2
+    elif text.endswith("x"):
+        units = {"multiple"}
+    elif figure.scale > 1.0:
+        units = {"amount"} if money else {"amount", "count"}
+    elif money:
+        units = {"per_share"}
+    else:
+        units = {"per_share", "multiple", "name"}
+        if figure.tolerance <= 0.005:  # a rate as a decimal: "0.12", never a bare "0"
+            units.add("rate")
+    return any(unit in units and _matches(figure, size * factor) for unit, size in numbers)
+
+
 def _headed_figures(text: str) -> Iterator[tuple[float, str]]:
     """Each bare number under a scale heading, scaled, with the line around it. Under "except
     per share" a number with decimals may be a per-share amount, so it is left out."""
@@ -331,6 +417,92 @@ def _stated_verdicts(sentence: str, *, case: bool = False) -> set[str]:
     return stated
 
 
+_HEADING_LINE = re.compile(r"^\s*(#{1,6})\s+(.+?)[\s#]*$")
+_FORWARD_HEADING = re.compile(
+    r"(?:forecasts?|forward[- ](?:scenarios|estimates))"
+    r"(?:\s+(?:&|and)\s+(?:valuation drivers|sensitivit(?:y|ies)))?|valuation drivers",
+    re.IGNORECASE,
+)
+_ESTIMATE_TAG = re.compile(r"^(?:[-*+>]\s+)?[*_]{0,2}(Estimate|Scenario)[*_]{0,2}:")
+_ESTIMATE_WORD = re.compile(
+    r"\b(?:estimate[sd]?|scenarios?|stress(?:es|ed)?|sensitivit(?:y|ies)|forecasts?|projections?"
+    r"|(?:bear|base|bull) case)\b",
+    re.IGNORECASE,
+)
+_CLAUSE = re.compile(r"[,;]\s|[()]|\s(?:and|but|while|whereas|[^\w\s])\s")  # a spaced dash too
+_SUPPOSED = re.compile(  # "may" in lower case only: May is a month
+    r"\b(?:[Ww]ould|[Cc]ould|[Ss]hould|[Ww]ill|may|[Mm]ight|[Ii]f|[Uu]nless|[Ww]ere to"
+    r"|[Aa]ssum(?:e|es|ing)|[Ss]uppos(?:e|es|ing))\b"
+)
+_PAST = re.compile(
+    r"\b(?:was|were|had|did|reported|posted|recorded|booked|delivered|generated|earned|achieved"
+    r"|grew|rose|fell|declined|dropped|climbed|jumped|increased|decreased|expanded|contracted"
+    r"|improved|narrowed|widened|doubled|reached|hit|gained|lost|totall?ed|came in|stood|stands"
+    r"|ended|closed|beat|missed|(?:has|have)\s+(?:\w+ly\s+)?(?:been|\w+(?:ed|en|wn))"
+    r"|currently|today|to date|last (?:quarter|year)|year ago|actuals?)\b",
+    re.IGNORECASE,
+)
+# A figure told as guidance or consensus belongs to those sources, never to the analyst.
+_SOURCED = re.compile(
+    r"\bguid(?:ed|es)\b|\bguidance (?:of|is|for|calls)\b|\bconsensus (?:of|is|at|for)\b"
+    r"|\b(?:management|the company|consensus|analysts|the street)\s+(?:\w+ly\s+)?"
+    r"(?:expect|forecast|target|project|estimate|say|said|state)",
+    re.IGNORECASE,
+)
+_NAMED_YEAR = re.compile(r"(?<![\d$€£,.])(20\d{2})\b(?![,.]\d|%)|\b(?:FY|Q[1-4][- ])'?(\d{2})\b")
+_OWNER_MODEL = re.compile(
+    r"\b(?:owner|model\w*|DCF|assum\w+|fair value|scenario|(?:bear|base|bull) case)\b",
+    re.IGNORECASE,
+)
+
+
+def _laned(body: str) -> Iterator[tuple[str, bool]]:
+    """Each sentence of the body, and whether it sits under a forward heading."""
+    depth = 0  # of the open forward heading
+    for line in body.split("\n"):
+        if found := _HEADING_LINE.match(line):
+            level = len(found[1])
+            if _FORWARD_HEADING.fullmatch(found[2]):
+                depth = level
+            elif level <= depth:
+                depth = 0
+        for sentence in sentences(line):
+            yield sentence, depth > 0
+
+
+def _tells_past(clause: str) -> bool | None:
+    """Whether a clause tells a past result, or guidance or consensus (True), supposes one
+    (False), or gives no sign (None). The first verb decides: "if NPL rose to" supposes."""
+    text = _CITE.sub(" ", clause)
+    if _SOURCED.search(text):
+        return True
+    past, supposed = _PAST.search(text), _SUPPOSED.search(text)
+    if past or supposed:
+        return supposed is None or (past is not None and past.start() < supposed.start())
+    years = [int(full or f"20{short}") for full, short in _NAMED_YEAR.findall(text)]
+    return True if years and max(years) < dt.date.today().year else None
+
+
+def _told_figures(sentence: str) -> list[tuple[Figure, bool]]:
+    """Each figure of a sentence, and whether its clause tells a past or sourced result. A clause
+    with no sign takes the one before it, and an opening one takes the first sign there is. The
+    cells of a table row are read apart."""
+    out: list[tuple[Figure, bool]] = []
+    past = False
+    for cell in sentence.split("|"):
+        clauses = _CLAUSE.split(cell)
+        signs = [_tells_past(clause) for clause in clauses]
+        past = past or any(signs)
+        told = next((sign for sign in signs if sign is not None), False)
+        for clause, sign in zip(clauses, signs, strict=True):
+            told = told if sign is None else sign
+            out += [(figure, told) for figure in figures(clause)]
+    whole = list(figures(sentence))
+    if whole == [figure for figure, _ in out]:
+        return out
+    return [(figure, past) for figure in whole]  # a cut between clauses changed a figure
+
+
 def _ids(body: str, kind: str) -> list[int]:
     return sorted({int(i) for k, i in _CITE.findall(body) if k == kind and i.isdigit()})
 
@@ -351,7 +523,8 @@ def check(
     *,
     require_case: bool = True,
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
-    """Verify every figure in ``body``. Returns failures and the frozen citation list.
+    """Verify every figure in ``body``. Returns failures and the frozen citation list, each
+    admitted forward estimate after the sources.
 
     ``verdicts`` maps a rule id to the status ``thesis.check`` stored for this quarter.
     ``unported`` names the case lines whose holding has soft rules the kernel cannot judge
@@ -370,7 +543,9 @@ def check(
         for i, row in passage_rows.items()
         if row["kind"] in {"table", "deck_note"} and row["cells_json"]
     }
+    dcf_runs = {i: _dcf_numbers(row) for i, row in series_rows.items() if row["kind"] == "dcf"}
     failures: list[GateFailure] = []
+    estimates: list[dict[str, object]] = []
     for fact_id in fact_ids:
         row = fact_rows.get(fact_id)
         if row is None:
@@ -394,8 +569,21 @@ def check(
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p", "s"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
+
+    def baseline(kind: str, i: str) -> bool:
+        """Whether a cite can anchor an estimate: a source on file with a value or text."""
+        if kind == "t":
+            return i.removesuffix(EX_ITEMS_BASIS) in rules
+        if not i.isdigit():
+            return False
+        if kind == "f":
+            return int(i) in fact_rows and fact_rows[int(i)]["status"] == "admitted"
+        if kind == "s":
+            return int(i) in series_rows and series_rows[int(i)]["value"] is not None
+        return int(i) in passage_rows
+
     stated_rules: set[str] = set()
-    for sentence in sentences(body):
+    for sentence, forward in _laned(body):
         cites = _CITE.findall(sentence)
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
@@ -416,7 +604,10 @@ def check(
         quoted = [
             cell for k, i in cites if k == "p" and i.isdigit() for cell in tables.get(int(i), ())
         ]
-        for figure in figures(_without_row_labels(sentence, quoted)):
+        tag = _ESTIMATE_TAG.match(sentence)
+        labelled = tag is not None or (forward and _ESTIMATE_WORD.search(sentence) is not None)
+        anchors = [f"[{k}:{i}]" for k, i in cites if labelled and baseline(k, i)]
+        for figure, told in _told_figures(_without_row_labels(sentence, quoted)):
             if not cites:
                 failures.append(GateFailure(figure.text, sentence, "uncited_figure"))
                 continue
@@ -428,6 +619,12 @@ def check(
                         break
                 elif kind == "s" and i.isdigit() and int(i) in series_rows:
                     if _fact_supports(figure, series_rows[int(i)], "series_key"):
+                        break
+                    if (
+                        int(i) in dcf_runs
+                        and (not told or _OWNER_MODEL.search(sentence))
+                        and _dcf_supports(figure, dcf_runs[int(i)])
+                    ):
                         break
                 elif kind == "p" and i.isdigit() and int(i) in passage_rows:
                     if int(i) in tables:
@@ -444,6 +641,17 @@ def check(
                 ):
                     break
             else:
+                if anchors and not told:
+                    estimates.append(
+                        {
+                            "cite": " ".join(dict.fromkeys(anchors)),
+                            "lane": "forward_estimate",
+                            "label": tag[1] if tag else "Forward section",
+                            "figure": figure.text,
+                            "sentence": sentence,
+                        }
+                    )
+                    continue
                 reason = "table_cell_ambiguous" if "table_cell_ambiguous" in reasons else None
                 failures.append(
                     GateFailure(figure.text, sentence, reason or "figure_not_in_cited_source")
@@ -494,7 +702,13 @@ def check(
         }
         for i, row in sorted(series_rows.items())
     ]
-    return failures, fact_citations + passage_citations + rule_citations + series_citations
+    return failures, [
+        *fact_citations,
+        *passage_citations,
+        *rule_citations,
+        *series_citations,
+        *estimates,
+    ]
 
 
 def stored_verdicts(

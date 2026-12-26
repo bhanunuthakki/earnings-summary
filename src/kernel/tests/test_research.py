@@ -12,8 +12,9 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, facts, loop, research, segments, valuation
+from kernel import artifacts, calc, dcf, facts, loop, research, segments, valuation
 from kernel.store import KernelStore
+from kernel.tests import dcf_synthetic as synthetic
 
 DAY = dt.date(2026, 12, 24)
 FY24, FY25, FY26 = (f"{year}-01-31" for year in (2024, 2025, 2026))
@@ -474,6 +475,31 @@ def test_evidence_keeps_its_keys_and_is_the_same_on_a_second_read(store: KernelS
     assert research.evidence(store, "SOFT", DAY) == first  # an unchanged issuer is reused
 
 
+def test_the_owner_dcf_reaches_the_writer_as_cited_assumptions(store: KernelStore) -> None:
+    _software(store)
+    assert "owner_dcf_drivers" not in research.evidence(store, "SOFT", DAY)  # absent, not empty
+    run = dcf.save(
+        store, "SOFT", "fcff", synthetic.FCFF, on="2026-11-20", source={"kind": "test"}
+    )  # fmt: skip
+    owned = research.evidence(store, "SOFT", DAY)["owner_dcf_drivers"]
+    assert owned["cite"] == f"[s:{run['id']}]" and owned["set_on"] == "2026-11-20"
+    assert owned["last_year"] == "Year-10"
+    held = {row.pop("driver"): row for row in owned["assumptions"]}
+    assert held["Revenue growth, Core"] == {
+        "near_term": "12.0%",
+        "in_last_year": "4.0%",
+    }
+    assert "Discount rate (WACC)" in held and set(owned["fair_value_per_share"]) == {
+        "bear", "base", "bull",
+    }  # fmt: skip
+    # Each figure the writer is handed passes the gate on the one cite.
+    for figure in re.findall(
+        r"\$?[\d.]+(?:%|x)?", json.dumps([held, owned["fair_value_per_share"]])
+    ):
+        assert _passes(store, f"The owner's model assumes {figure} {owned['cite']}."), figure
+    assert research.evidence(store, "SOFT", dt.date(2026, 11, 19)).get("owner_dcf_drivers") is None
+
+
 def test_an_issuer_with_no_figures_states_gaps(store: KernelStore) -> None:
     store.ensure_issuer("BARE")
     store.commit()
@@ -486,19 +512,19 @@ def test_an_issuer_with_no_figures_states_gaps(store: KernelStore) -> None:
 
 
 def test_the_skill_carries_the_reading_spine_and_the_evidence_blocks() -> None:
-    assert research.PROMPT_VERSION == "kernel-research@6"
+    assert research.PROMPT_VERSION == "kernel-research@7"
     text = loop.skill("research")
     spine = [
         "## The case in brief", "## How it makes money", "### Revenue segments and billing",
         "### Moat and switching-cost test", "## What the numbers say",
         "### Margin expansion bridge", "### Cash OpEx, SBC, and true free cash flow",
-        "### Tapped out vs runway", "## What is in the price", "## Risks that matter",
-        "## What to watch",
+        "### Tapped out vs runway", "## What is in the price", "## Forward scenarios",
+        "## Risks that matter", "## What to watch",
     ]  # fmt: skip
     shape = text[text.index("## Shape") :]
     places = [shape.index(f"`{heading}`") for heading in spine]
     assert places == sorted(places)
-    for name in ("segment_economics", "margin_bridge", "accounting_breaks"):
+    for name in ("segment_economics", "margin_bridge", "accounting_breaks", "owner_dcf_drivers"):
         assert f"- `{name}`" in text
     for label in ("`Inference:`", "`Unverified hypothesis:`", "`Undisclosed:`"):
         assert label in text

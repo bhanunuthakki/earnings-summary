@@ -4,14 +4,16 @@ the reader page. Synthetic issuer; no network, no LLM."""
 
 from __future__ import annotations
 
+import datetime as dt
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from kernel import artifacts, drivers, loop, reader, thesis
+from kernel import artifacts, dcf, drivers, loop, reader, thesis
 from kernel.store import KernelStore
+from kernel.tests import dcf_synthetic as synthetic
 
 ENDS = ["2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
 _QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
@@ -224,7 +226,7 @@ def test_guided_column_shows_forward_management_claims_and_passes_gate(
     )
     store.commit()
     table = drivers.section(store, "ACME", ENDS)
-    assert "| Driver | " + " | ".join(ENDS) + " | Guided | Thesis line |" in table
+    assert "| Driver | " + " | ".join(ENDS) + " | Company Guidance | Thesis line |" in table
     assert "2026-12-31: $52.0mn-$54.0mn [p:10]" in table
     assert "2027-03-31" not in table
     assert "2026-12-31: 21.0% [f:" in table
@@ -232,7 +234,7 @@ def test_guided_column_shows_forward_management_claims_and_passes_gate(
     assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
     # A past quarter's table shows nothing a later call said.
     past = drivers.section(store, "ACME", ENDS[:-1])
-    assert past and "Guided" not in past
+    assert past and drivers.GUIDANCE not in past
 
 
 def test_a_52_week_quarter_excludes_guidance_targeting_its_own_calendar_end(
@@ -276,7 +278,37 @@ def test_a_52_week_quarter_excludes_guidance_targeting_its_own_calendar_end(
     )
     store.commit()
     table = drivers.section(store, "ACME", [*ENDS[:-2], "2026-06-27"])
-    assert table and "Guided" not in table and "2026-06-30:" not in table
+    assert table and drivers.GUIDANCE not in table and "2026-06-30:" not in table
+
+
+def test_the_owner_model_follows_the_table_and_is_replaced_with_it(store: KernelStore) -> None:
+    assert drivers.MODEL_HEADING not in drivers.section(store, "ACME", ENDS)  # no DCF stored
+    dcf.save(store, "ACME", "fcff", synthetic.FCFF, on="2026-11-20", source={"kind": "test"})
+    table = drivers.section(store, "ACME", ENDS)
+    assert table.index("| Driver |") < table.index(drivers.MODEL_HEADING)
+    built = drivers.with_table(f"Body.\n\n{table}\n\n## Valuation\nPriced.", table)
+    assert built.count(drivers.MODEL_HEADING) == built.count(drivers.HEADING + "\n") == 1
+    assert built.index(drivers.MODEL_HEADING) < built.index("## Valuation")
+    # An issuer with no quarters on file still shows what the owner's model assumes.
+    alone = drivers.section(store, "ACME", ["2024-03-31", "2024-06-30"])
+    assert alone.startswith(f"{drivers.HEADING}\n{drivers.MODEL_HEADING}\n")
+    # A model set after the day the text is priced is not shown.
+    early = dt.date(2026, 11, 19)
+    assert drivers.MODEL_HEADING not in drivers.section(store, "ACME", ENDS, as_of=early)
+
+
+def test_a_past_quarters_table_never_shows_a_later_model(store: KernelStore) -> None:
+    dcf.save(store, "ACME", "fcff", synthetic.FCFF, on="2026-11-20", source={"kind": "test"})
+    store.begin()
+    call: dict[str, Any] = {"issuer_id": 1, "kind": "ir_transcript"}
+    store.insert_one("documents", call | {"id": 2, "period_end": ENDS[-1]})
+    release: dict[str, Any] = {"issuer_id": 1, "kind": "sec_earnings_filing"}
+    store.insert_one(
+        "documents", release | {"id": 3, "period_end": ENDS[-2], "filed_at": "2026-07-30"}
+    )
+    store.commit()
+    assert drivers.MODEL_HEADING in drivers.section(store, "ACME", ENDS)
+    assert drivers.MODEL_HEADING not in drivers.section(store, "ACME", ENDS[:-1])
 
 
 @pytest.mark.parametrize("name", ["readout", "prebrief", "research"])
