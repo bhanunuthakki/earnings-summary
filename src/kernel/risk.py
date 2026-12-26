@@ -36,7 +36,7 @@ import itertools
 import json
 import math
 import urllib.request
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any, cast
@@ -968,11 +968,24 @@ def _latest(store: KernelStore, key: str, on: str) -> dict[str, Any] | None:
     return dict(got[0]) if got else None
 
 
+def dcf_flags(store: KernelStore, tickers: Iterable[str], on: str) -> dict[str, list[str]]:
+    """The names whose DCF is ``unreviewed`` (left out of every DCF reading here) or
+    ``cannot_judge`` (a warning: still counted, at the price its run was made with)."""
+    out: dict[str, list[str]] = {"unreviewed": [], "cannot_judge": []}
+    for t in sorted(tickers):
+        run = dcf.latest(store, t, on)
+        state = dcf.review_state(store, run, on).state if run is not None else ""
+        if state in out:
+            out[state].append(t)
+    return out
+
+
 def upside(store: KernelStore, ticker: str, on: str) -> dict[str, Any] | None:
     """Expected, base, bull and bear DCF upside to the latest close: Σ p_s (fv_s / price − 1).
-    A share cannot lose more than its price, so each scenario stops at −100%."""
+    A share cannot lose more than its price, so each scenario stops at −100%. None for a DCF
+    the owner has not reviewed (``dcf_flags`` names it)."""
     run = dcf.latest(store, ticker, on)
-    if run is None:
+    if run is None or dcf.review_state(store, run, on).state == "unreviewed":
         return None
     detail = json.loads(run["detail_json"])
     price_row = _latest(store, f"price:{ticker}", on)
@@ -1071,6 +1084,7 @@ def margin_of_safety(store: KernelStore, weights: Mapping[str, Any], on: str) ->
             if expected is not None and spy_ey is not None
             else None,
             "names": {t: u for t, u in got.items() if u},
+            "dcf_flags": dcf_flags(store, active, on),
         },
     }
 
@@ -1430,9 +1444,11 @@ def rotation(store: KernelStore, weights: Mapping[str, Any], on: str, root: Path
         key=lambda r: (r["case"] != "broken", r["upside"]["base_pct"] if r["upside"] else math.inf)
     )
     bench: list[dict[str, Any]] = []
+    looked = {r["ticker"] for r in held}
     for name in roster.LISTS:
         for r in roster.owner_list(store, name):
             t = str(r["ticker"]).upper()
+            looked |= {t} - set(weights)
             got = (
                 upside(store, t, on)
                 if t not in weights and t not in {b["ticker"] for b in bench}
@@ -1441,7 +1457,11 @@ def rotation(store: KernelStore, weights: Mapping[str, Any], on: str, root: Path
             if got:
                 bench.append({"ticker": t, "list": name, "upside": got})
     bench.sort(key=lambda r: -r["upside"]["expected_pct"])
-    return {"weakest": held[:5], "best_unheld": bench[:5]}
+    return {
+        "weakest": held[:5],
+        "best_unheld": bench[:5],
+        "dcf_flags": dcf_flags(store, looked, on),
+    }
 
 
 def _posture(held: Mapping[str, Any], key: str) -> float | None:
@@ -2420,6 +2440,7 @@ def duration(
     active_pe: list[tuple[float, float]] = []
     pegs: list[float] = []
     shock = 0.0
+    waiting = dcf_flags(store, (t for t in weights if sleeve[t] == "active"), on)["unreviewed"]
     for t, r in sorted(weights.items(), key=lambda kv: (-float(kv[1]["value"]), kv[0])):
         w = float(r["value"]) * 100
         kind = sleeve[t]
@@ -2437,7 +2458,7 @@ def duration(
                      "peg": d.get("peg"), "peg_basis": d.get("peg_basis"), "ev_to_fcf": d.get("ev_to_fcf"),
                      "price_to_sales": d.get("price_to_sales"), "revenue_growth_pct": d.get("revenue_growth_pct"),
                      "base_pct": u["base_pct"] if u else None, "bear_pct": u["bear_pct"] if u else None,
-                     "cite": d.get("cite") or (f"[s:{d['id']}]" if "id" in d else None)})  # fmt: skip
+                     "dcf_unreviewed": t in waiting, "cite": d.get("cite") or (f"[s:{d['id']}]" if "id" in d else None)})  # fmt: skip
         if kind == "cash":
             tiers["cash"] += w
             continue
@@ -2525,6 +2546,7 @@ def clusters(
     pos = portfolio.normalized_weights({t: float(r["value"]) for t, r in weights.items()})
     overrides, sleeve = _cluster_overrides(root), sleeves(store, weights)
     groups: dict[str, dict[str, Any]] = {}
+    waiting = dcf_flags(store, pos, on)["unreviewed"]
     for t, w in sorted(((t, w * 100) for t, w in pos.items()), key=lambda kv: (-kv[1], kv[0])):
         loads = factors.current(store, t)
         top = max(loads.items(), key=lambda kv: float(kv[1]["value"]), default=None)
@@ -2550,12 +2572,14 @@ def clusters(
                 "members": [],
                 "dcf": 0,
                 "proxy": 0,
+                "unreviewed": [],
             },
         )
         g["weight_pct"] += w
         g["bear_nav_pct"] += w / 100 * bear
         g["members"].append((t, round(w, 1)))
         g["dcf" if u else "proxy"] += 0 if cash else 1
+        g["unreviewed"] += [t] if t in waiting and not cash else []
     out = sorted(groups.values(), key=lambda g: (-g["weight_pct"], g["cluster"]))
     for g in out:
         g["basis"] = ("Cash (0% bear)" if "Liquidity" in g["cluster"] else "DCF Bear" if g["dcf"] and not g["proxy"]
@@ -2577,9 +2601,10 @@ def stresses(
     scenarios, each with its cash and offset cushion; a hit of 8% or more with under 1%
     cushion is a blind spot. ``mix`` is in percent on the same basis as ``weights``."""
     forward: list[dict[str, Any]] = []
+    waiting = ", ".join(r["ticker"] for r in dur["rows"] if r.get("dcf_unreviewed"))
     if groups:
         forward.append({"id": "all_bear_floor", "name": "All-holdings bear floor", "nav_pct": sum(g["bear_nav_pct"] for g in groups),
-                        "basis": "DCF bear on active names + 2Y max DD proxy on ETFs; cash 0%"})  # fmt: skip
+                        "basis": "DCF bear on active names + 2Y max DD proxy on ETFs; cash 0%" + (f"; proxy for {waiting} (DCF not reviewed)" if waiting else "")})  # fmt: skip
     c22 = next((c for c in crises if c["id"] == "bear_2022" and c["available"]), None)
     if c22:
         forward.append({"id": "replay_2022", "name": "2022 rate bear replay", "nav_pct": c22["book_pct"],
@@ -2590,7 +2615,7 @@ def stresses(
     )[:3]
     if top3:
         forward.append({"id": "top3_active_bear", "name": "Top-3 active hit bear", "nav_pct": sum(r["weight_pct"] / 100 * r["bear_pct"] for r in top3),
-                        "basis": f"{'+'.join(r['ticker'] for r in top3)} ({sum(r['weight_pct'] for r in top3):.1f}% wt) hit DCF bear; rest flat"})  # fmt: skip
+                        "basis": f"{'+'.join(r['ticker'] for r in top3)} ({sum(r['weight_pct'] for r in top3):.1f}% wt) hit DCF bear; rest flat" + (f"; {waiting} left out (DCF not reviewed)" if waiting else "")})  # fmt: skip
     top = next((g for g in groups if "T-Bills" not in g["cluster"] and g["weight_pct"] > 0), None)
     if top:
         forward.append({"id": "top_cluster_30", "name": f"{top['cluster']} -30%", "nav_pct": -0.30 * top["weight_pct"],
@@ -2793,7 +2818,8 @@ def triage(
             else None
         )
         m = mult.get(t, {})
-        run = dcf.latest(store, t, on)
+        waiting = bool(m.get("dcf_unreviewed"))
+        run = None if waiting else dcf.latest(store, t, on)
         u = upside(store, t, on)
         cat = catalyst(store, t, on)
         reasons = [f"Thesis {verdict}"] if verdict in ("BREACH", "WARN") else []
@@ -2801,6 +2827,7 @@ def triage(
         reasons += [f"{gap:+.1f}pp vs intent (NAV)"] if gap is not None and abs(gap) > 1.5 else []
         reasons += [f"{pctl:.0f}th pctl mult"] if pctl is not None and pctl >= 85 else []
         reasons += [f"DCF {u['base_pct']:+.0f}%"] if u and u["base_pct"] < 0 else []
+        reasons += ["DCF not reviewed"] if waiting else []
         reasons += [f"Catalyst {cat[0]}d"] if cat and cat[0] <= 30 else []
         out.append({"ticker": t, "weight_pct": w, "nav_weight_pct": nav, "lookthrough_pct": look, "risk_share_pct": risk_by.get(t),
                     "multiple": "Trl P/E" if trl_row and pct_row else m.get("metric"),

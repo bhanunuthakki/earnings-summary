@@ -393,7 +393,8 @@ def naked(
     (a) a downside guard. Legacy passed any non-empty rule list; here a guard counts only
         when the audit classes it ``ok``.
     (b) a realistic bear (legacy ``bear_lint``): the latest DCF run's bear value is below the
-        price. Less than ``SHALLOW_BEAR_PCT`` below still passes, as in legacy.
+        price. Less than ``SHALLOW_BEAR_PCT`` below still passes, as in legacy. A DCF the
+        owner has not reviewed (``dcf.review_state``) has no realistic bear.
     (c) a thesis updated or judged within ``THESIS_DAYS``: the newer of the thesis file's
         ``last_updated`` and the latest stored thesis verdict (legacy read its evaluator's
         stamp)."""
@@ -403,7 +404,7 @@ def naked(
     for ticker in [t.upper() for t in tickers if t.upper() in held]:
         checks = (
             _downside(ticker, root, audits),
-            _bear(store, ticker),
+            _bear(store, ticker, today),
             _age(store, ticker, root, today),
         )
         if failed := [why for why in checks if why]:
@@ -436,10 +437,12 @@ def _downside(ticker: str, root: Path, audits: Sequence[Audit]) -> str | None:
     return None
 
 
-def _bear(store: KernelStore, ticker: str) -> str | None:
+def _bear(store: KernelStore, ticker: str, today: dt.date) -> str | None:
     run = dcf.latest(store, ticker)
     if run is None:
         return "no bear case: no DCF run on file"
+    if dcf.review_state(store, run, today.isoformat()).state == "unreviewed":
+        return f"the DCF is not reviewed [s:{run['id']}]"
     detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
     scenarios = cast(dict[str, dict[str, object]], detail.get("scenarios") or {})
     bear = scenarios.get("bear", {}).get("value_per_share")

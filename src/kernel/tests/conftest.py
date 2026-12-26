@@ -16,6 +16,8 @@ import pytest
 
 from kernel import issuers
 
+os.environ.pop("DCF_GSHEETS_FOLDER", None)  # the owner's Drive folder never reaches a test
+
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
     """Leave out ``recalc`` tests unless ``-m`` names them (CI does) or ``KERNEL_RECALC=1``."""

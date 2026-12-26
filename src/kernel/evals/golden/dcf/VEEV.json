@@ -1,0 +1,99 @@
+{
+  "ticker": "VEEV",
+  "engine": "driver:acv",
+  "note": "Reported figures are public. Every other figure is made up for the test: it is no view on the company.",
+  "source": "Form 10-K, fiscal year ended January 2026",
+  "dates": {
+    "valuation_date": "2026-03-20",
+    "balance_date": "2026-01-31",
+    "fiscal_year_end": "2027-01-31"
+  },
+  "reported": {
+    "open:revenue_m": 3195.311,
+    "open:deferred_revenue_m": 1488.819,
+    "open:receivables_m": 1259.737,
+    "open:ppe_m": 70.261,
+    "cash_m": 6560.814,
+    "total_debt_m": 0,
+    "diluted_shares_m": 166.995
+  },
+  "inputs": {
+    "price": 200.0,
+    "overlay": 0,
+    "open:core_acv_m": 2800,
+    "risk_free_rate": 0.04,
+    "beta": 1.0,
+    "equity_risk_premium": 0.05,
+    "long_run_tax_rate": 0.22,
+    "tax_rate": 0.25,
+    "services_pct": 0.2,
+    "services_pct:10": 0.1,
+    "services_gross_margin": 0.25,
+    "depreciation_rate": 0.1,
+    "amortization_m:1": 10,
+    "receivables_pct": 0.4,
+    "cash_yield": 0.03,
+    "buyback_share": 0.5
+  },
+  "cases": {
+    "bear": {"weight": 0.3, "exit_multiple": 10.0, "exit_fcf_multiple": 14.0, "buyback_price_growth": 0.04},
+    "base": {"weight": 0.4, "exit_multiple": 14.0, "exit_fcf_multiple": 20.0, "buyback_price_growth": 0.08},
+    "bull": {"weight": 0.3, "exit_multiple": 18.0, "exit_fcf_multiple": 26.0, "buyback_price_growth": 0.12}
+  },
+  "levers": {
+    "lost_customers": [
+      [0.03, 0.03, 0.04, 0.04],
+      [0.02, 0.02, 0.02, 0.02],
+      [0.01, 0.01, 0.01, 0.01]
+    ],
+    "contraction": [
+      [0.02, 0.03, 0.03, 0.03],
+      [0.01, 0.01, 0.02, 0.02],
+      [0.01, 0.01, 0.01, 0.01]
+    ],
+    "expansion": [
+      [0.14, 0.12, 0.1, 0.08],
+      [0.16, 0.15, 0.12, 0.1],
+      [0.18, 0.18, 0.15, 0.12]
+    ],
+    "core_gross_margin": [
+      [0.85, 0.84, 0.82, 0.8],
+      [0.85, 0.85, 0.85, 0.85],
+      [0.85, 0.86, 0.87, 0.88]
+    ],
+    "deferred_revenue": [
+      [0.5, 0.5, 0.48, 0.45],
+      [0.5, 0.5, 0.5, 0.5],
+      [0.5, 0.5, 0.52, 0.54]
+    ],
+    "sales_marketing": [
+      [0.12, 0.12, 0.12, 0.12],
+      [0.12, 0.12, 0.11, 0.1],
+      [0.12, 0.11, 0.1, 0.09]
+    ],
+    "research_development": [
+      [0.2, 0.2, 0.2, 0.2],
+      [0.2, 0.19, 0.18, 0.17],
+      [0.2, 0.18, 0.16, 0.15]
+    ],
+    "general_admin": [
+      [0.05, 0.05, 0.05, 0.05],
+      [0.05, 0.05, 0.04, 0.04],
+      [0.05, 0.04, 0.04, 0.03]
+    ],
+    "sbc": [
+      [0.15, 0.15, 0.14, 0.13],
+      [0.15, 0.14, 0.12, 0.1],
+      [0.15, 0.13, 0.1, 0.08]
+    ],
+    "capex": [
+      [0.02, 0.02, 0.02, 0.02],
+      [0.01, 0.01, 0.01, 0.01],
+      [0.01, 0.01, 0.01, 0.01]
+    ]
+  },
+  "expected": {
+    "value_per_share": {"bear": 93.06418457, "base": 181.95956387, "bull": 329.85846826},
+    "implied_g": {"bear": 0.015363242421, "base": 0.03800067835, "bull": 0.050903145071}
+  }
+}

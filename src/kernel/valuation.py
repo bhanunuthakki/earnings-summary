@@ -25,7 +25,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, field
 from importlib import resources
 from statistics import median
-from typing import Any, cast
+from typing import Any, TypedDict, cast
 
 from kernel import artifacts, calc, dcf, issuers, market, thesis
 from kernel.facts import ResolvedFact
@@ -38,6 +38,8 @@ HEADING_RE = re.compile(rf"^{re.escape(HEADING)}[ \t]*$", re.MULTILINE)
 PUBLISHERS = {"yahoo_finance": "Yahoo Finance", "kernel.dcf": "kernel DCF"}
 LAG_DAYS = 45  # a quarter's figures count from 45 days after it ends
 PERCENTILE_YEARS = 5
+PERCENTILE_METHOD = "month_end_split_adjusted@2"  # the share counts on the closes' split basis
+MIN_PEERS = 3  # a median of one or two names says more about them than about the group
 # DCF engines with a loan book. Loans made and deposits taken run through a lender's operating
 # cash flow, so its "free cash flow" is balance-sheet growth, not cash the owner could take.
 CREDIT_ENGINES = frozenset({"meli_sotp", "platform_fcfe", "bank_excess_return", "fintech_sotp"})
@@ -57,10 +59,20 @@ class Valuation:
     as_of: str
     rows: dict[str, sqlite3.Row] = field(default_factory=dict[str, sqlite3.Row])
     peers: list[sqlite3.Row] = field(default_factory=list[sqlite3.Row])
+    shown: list[sqlite3.Row] = field(default_factory=list[sqlite3.Row])  # outside the median
     gaps: list[str] = field(default_factory=list[str])
+    review: str | None = None  # what must be said beside the DCF (``dcf.Review.note``)
 
     def cite(self, name: str) -> str:
         return f"[s:{self.rows[name]['id']}]"
+
+    def evidence(self) -> dict[str, dict[str, Any]]:
+        """Every row as writer evidence, the DCF's with its ``review`` note when it has one."""
+        noted = {"review": self.review} if self.review else {}
+        return {
+            name: cited(row) | (noted if name.startswith("dcf") else {})
+            for name, row in self.rows.items()
+        }
 
 
 def cited(row: Any) -> dict[str, Any]:
@@ -89,7 +101,10 @@ def sync_market(
 ) -> list[market.Synced]:
     """Quotes, consensus and closes for ``names`` and (recent closes only) their peers."""
     names = list(dict.fromkeys(issuers.kernel_ticker(t) for t in names))
-    others = sorted({p for t in names for p in peers(t)} - set(names)) if with_peers else []
+    sets = [peer_set(t) for t in names] if with_peers else []
+    others = sorted(
+        {p for s in sets for p in (*s["median"], *(x["ticker"] for x in s["shown"]))} - set(names)
+    )
     source = market.Yahoo()
     done = [market.sync(store, t, source, today=today) for t in names]
     return done + [market.sync(store, t, source, today=today, peer=True) for t in others]
@@ -103,13 +118,40 @@ def _peer_file() -> dict[str, object]:
     )
 
 
-def peers(ticker: str) -> list[str]:
+class ShownPeer(TypedDict):
+    ticker: str
+    reason: str
+
+
+class PeerSet(TypedDict):
+    basis: str | None  # why these names compare; None for a list nobody has reviewed
+    median: list[str]
+    shown: list[ShownPeer]  # printed beside the median, never in it
+    excluded_sectors: list[str]
+
+
+def peer_set(ticker: str) -> PeerSet:
+    """The curated comparison set of ``ticker``. An entry is a plain list (the median names) or
+    an object with a basis, the names left beside the median and the reason for each."""
     found = _peer_file().get(issuers.kernel_ticker(ticker))
-    return (
-        [issuers.kernel_ticker(str(p)) for p in cast(list[object], found)]
-        if isinstance(found, list)
-        else []
+    entry = cast(
+        dict[str, Any], found if isinstance(found, dict) else {"median": found if found else []}
     )
+    names = dict.fromkeys(issuers.kernel_ticker(str(p)) for p in entry["median"])
+    return {
+        "basis": entry.get("basis"),
+        "median": list(names),
+        "shown": [
+            {"ticker": issuers.kernel_ticker(str(p["ticker"])), "reason": str(p["reason"])}
+            for p in entry.get("shown", ())
+        ],
+        "excluded_sectors": [str(x) for x in entry.get("excluded_sectors", ())],
+    }
+
+
+def peers(ticker: str) -> list[str]:
+    """The names in the peer median."""
+    return peer_set(ticker)["median"]
 
 
 def _latest(store: KernelStore, key: str, day: str) -> sqlite3.Row | None:
@@ -122,19 +164,20 @@ def _save(
     ticker: str,
     name: str,
     day: str,
-    value: float,
+    value: float | None,
     unit: str,
     inputs: Sequence[str],
     formula: str,
     period_end: str | None = None,
     **detail: Any,
 ) -> sqlite3.Row:
-    """Store one valuation figure; an identical figure for the same day is reused."""
+    """Store one valuation figure; an identical figure for the same day is reused, and a changed
+    one supersedes it, so one figure is current for a day."""
     key = f"valuation:{ticker}:{name}"
     body = json.dumps({"formula": formula, "inputs": list(inputs), **detail}, sort_keys=True)
-    for row in reversed(store.series(key, start=day, end=day)):
-        if row["value"] == value and row["detail_json"] == body:
-            return row
+    held = store.series(key, start=day, end=day)
+    if held and held[-1]["value"] == value and held[-1]["detail_json"] == body:
+        return held[-1]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="microseconds")
     row_id = store.add_series(
         [
@@ -150,7 +193,7 @@ def _save(
                 "publisher": PUBLISHER,
                 "detail_json": body,
                 "captured_at": stamp,
-                "supersedes_id": None,
+                "supersedes_id": int(held[-1]["id"]) if held else None,
             }
         ]
     )[0]
@@ -478,6 +521,8 @@ def trailing_pe(
             months=len(history),
             low=min(history),
             high=max(history),
+            method=PERCENTILE_METHOD,
+            split_basis=[[d, f] for d, f in market.splits(store, ticker) if start <= d <= day],
         )
     return out, None if len(history) >= 24 else "short_multiple_history"
 
@@ -501,25 +546,11 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
     result.rows.update(rows)
     if gap:
         result.gaps.append(f"trailing P/E percentile: {gap}")
-    for peer in peers(ticker):
-        found, _ = forward(store, peer, as_of)
-        if "forward_pe" in found:
-            result.peers.append(found["forward_pe"])
-    if result.peers:
-        result.rows["peer_median"] = _save(
-            store,
-            ticker,
-            "peer_forward_pe_median",
-            result.as_of,
-            median(float(p["value"]) for p in result.peers),
-            "x",
-            [_cite(p) for p in result.peers],
-            "median forward P/E of the peers on their aligned years",
-        )
-    else:
-        result.gaps.append("peer forward P/E: no peer consensus stored")
+    _add_peers(store, ticker, result, as_of)
     run = dcf.latest(store, ticker, result.as_of)
     price = result.rows.get("price")
+    if run is not None:
+        result.review = dcf.review_state(store, run, result.as_of).note
     if run is not None and price is not None and float(run["value"]) > 0:
         result.rows["dcf"] = run
         result.rows["dcf_upside"] = _save(
@@ -537,8 +568,73 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
         result.gaps.append("DCF: none stored")
     else:
         why = "no price" if price is None else "DCF value not positive"
+        if float(run["value"]) > 0:
+            result.rows["dcf"] = run  # shown with its review note, without an upside
         result.gaps.append(f"DCF upside: {why}")
     return result
+
+
+def _add_peers(store: KernelStore, ticker: str, result: Valuation, as_of: dt.date) -> None:
+    """The median forward P/E of the curated peers, naming who is in it and who had no figure.
+    With fewer than ``MIN_PEERS`` the row holds no value."""
+    group = peer_set(ticker)
+    if not group["median"]:
+        result.gaps.append("peer forward P/E: no peers chosen")
+        return
+    found = {p: forward(store, p, as_of)[0].get("forward_pe") for p in group["median"]}
+    result.peers = [row for row in found.values() if row is not None]
+    beside = {p["ticker"]: p["reason"] for p in group["shown"]}
+    for name in beside:
+        if row := forward(store, name, as_of)[0].get("forward_pe"):
+            result.shown.append(row)
+    enough = len(result.peers) >= MIN_PEERS
+    extra: dict[str, Any] = {} if enough else {"reason": "too_few_peers"}
+    if group["basis"]:
+        extra["basis"] = group["basis"]
+    if beside:
+        extra["shown"] = beside
+    result.rows["peer_median"] = _save(
+        store,
+        ticker,
+        "peer_forward_pe_median",
+        result.as_of,
+        median(float(p["value"]) for p in result.peers) if enough else None,
+        "x",
+        [_cite(p) for p in result.peers],
+        "median forward P/E of the peers on their aligned years",
+        used=[p for p, row in found.items() if row is not None],
+        missing=[p for p, row in found.items() if row is None],
+        **extra,
+    )
+    if not enough:
+        result.gaps.append("peer forward P/E: fewer than three peers have a stored multiple")
+
+
+_TERMINAL_ROWS = (
+    ("implied_g", "ratio", "terminal growth for ever that the DCF exit multiple implies"),
+    ("fade_low", "x", "lowest DCF exit multiple that a fade to long-run growth supports"),
+    ("fade_high", "x", "highest DCF exit multiple that a fade to long-run growth supports"),
+)
+
+
+def _add_terminal_checks(
+    store: KernelStore, ticker: str, result: Valuation, run: sqlite3.Row, detail: dict[str, Any]
+) -> None:
+    """What the run's exit multiple assumes (``dcf.terminal_checks``), as cited rows beside its
+    value. They read the stored run and change nothing in it."""
+    found = dcf.terminal_checks(detail)
+    if found is None:
+        return
+    for name, unit, formula in _TERMINAL_ROWS:
+        if found[name] is None:
+            continue
+        result.rows[f"dcf_{name}"] = _save(
+            store, ticker, f"dcf_{name}", result.as_of, float(found[name]), unit,
+            [_cite(run)], formula, assumed=found["assumed"],
+            check=found["implied_g_check" if name == "implied_g" else "fade_check"],
+        )  # fmt: skip
+    if found["implied_g"] is None or found["fade_low"] is None:
+        result.gaps.append("DCF terminal check: the run's terminal profit or rates give none")
 
 
 _LEVER_UNITS = {"pct": "ratio", "turns": "x"}
@@ -549,6 +645,7 @@ def _add_dcf_details(
 ) -> None:
     """Expose stored DCF bull/bear values and price-implied reverse-DCF levers as cited rows."""
     detail: dict[str, Any] = json.loads(run["detail_json"] or "{}")
+    _add_terminal_checks(store, ticker, result, run, detail)
     scenarios: dict[str, Any] = detail.get("scenarios") or {}
     for which in ("bull", "bear"):
         entry: dict[str, Any] = scenarios.get(which) or {}
@@ -591,6 +688,27 @@ def _pct(value: float) -> str:
     return f"{abs(value) * 100:.1f}%"
 
 
+def _terminal_lines(v: Valuation) -> list[str]:
+    """The checks of the DCF's exit multiple in words; the value itself stands."""
+    r, out = v.rows, list[str]()
+    if "dcf_implied_g" in r:
+        over = json.loads(r["dcf_implied_g"]["detail_json"])["check"] == "REVIEW"
+        out.append(
+            f"Its exit multiple needs growth for ever of {r['dcf_implied_g']['value'] * 100:.1f}% "
+            f"{v.cite('dcf_implied_g')}, {'above' if over else 'not above'} its risk-free rate"
+            f"{', so review it' if over else ''}."
+        )
+    if "dcf_fade_low" in r and "dcf_fade_high" in r:
+        out_of = json.loads(r["dcf_fade_low"]["detail_json"])["check"] == "REVIEW"
+        out.append(
+            f"A fade to long-run growth supports {r['dcf_fade_low']['value']:.1f}x "
+            f"{v.cite('dcf_fade_low')} to {r['dcf_fade_high']['value']:.1f}x "
+            f"{v.cite('dcf_fade_high')}, and the exit multiple is "
+            f"{'outside' if out_of else 'inside'} that range."
+        )
+    return out
+
+
 def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | None = None) -> str:
     """The dated valuation section. Every figure cites the row it states."""
     v = compute(store, ticker, as_of)
@@ -625,12 +743,17 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
                 f"{abs(change):.1f}x {v.cite('forward_pe_90d_change')}"
             )
         out.append(text + ".")
-    if v.peers:
-        listed = ", ".join(f"{p['ticker']} {p['value']:.1f}x {_cite(p)}" for p in v.peers)
+    if "peer_median" in r and r["peer_median"]["value"] is not None:
+        listed, beside = (
+            ", ".join(f"{p['ticker']} {p['value']:.1f}x {_cite(p)}" for p in rows)
+            for rows in (v.peers, v.shown)
+        )
         out.append(
             f"Peers on their aligned years: median {r['peer_median']['value']:.1f}x "
             f"{v.cite('peer_median')} ({listed})."
         )
+        if beside:
+            out.append(f"Shown beside that median, not in it: {beside}.")
     if "fcf_yield" in r:
         out.append(
             f"The free-cash-flow yield on trailing four quarters is "
@@ -645,17 +768,23 @@ def line(store: KernelStore, ticker: str, as_of: dt.date, latest_filed: str | No
             )
         out.append(text + ".")
     if "dcf" in r:
-        run, upside = r["dcf"], r["dcf_upside"]["value"]
+        run, against = r["dcf"], ""
+        if "dcf_upside" in r:
+            upside = r["dcf_upside"]["value"]
+            against = (
+                f", {_pct(upside)} {'above' if upside >= 0 else 'below'} the price "
+                f"{v.cite('dcf_upside')}"
+            )
         set_on = dcf.inputs_as_of(run)
         stale = latest_filed is not None and set_on < latest_filed[:10]
         engine = engine_name(json.loads(run["detail_json"] or "{}").get("engine", "dcf"))
         priced = f", repriced {run['observed_on']}" if str(run["observed_on"]) != set_on else ""
         out.append(
-            f"The latest DCF ({engine}, assumptions set {set_on}{priced}"
+            f"{f'{v.review}. ' if v.review else ''}The latest DCF ({engine}, assumptions set {set_on}{priced}"
             f"{', before the latest print, so stale' if stale else ''}) values the share at "
-            f"{run['value']:.2f} {v.cite('dcf')}, {_pct(upside)} "
-            f"{'above' if upside >= 0 else 'below'} the price {v.cite('dcf_upside')}."
+            f"{run['value']:.2f} {v.cite('dcf')}{against}."
         )
+        out += _terminal_lines(v)
     if v.gaps:
         out.append("Not calculated: " + "; ".join(g.replace("_", " ") for g in v.gaps) + ".")
     return "\n".join(out[:1]) + "\n" + " ".join(out[1:])

@@ -328,7 +328,7 @@ def evidence(
         return bundle | {"valuation_gaps": [f"valuation: {UNPRICED}"]}
     priced = valuation.compute(store, ticker, as_of or dt.date.today())
     if priced.rows:
-        bundle["valuation"] = {name: valuation.cited(row) for name, row in priced.rows.items()}
+        bundle["valuation"] = priced.evidence()
     if priced.gaps:
         bundle["valuation_gaps"] = priced.gaps
     return bundle
@@ -1142,8 +1142,9 @@ def core_ratios(store: KernelStore, tickers: Sequence[str], today: dt.date) -> d
 def dcf_after_print(store: KernelStore, tickers: Sequence[str], today: dt.date) -> dict[str, Any]:
     """Rebuild each name's DCF when its newest reported quarter was filed after the run's basis
     (its capture, for a rebuilt run; else the date its assumptions were set). An owner-entered
-    model, one with nothing to rebuild from, a failure and a rebuilt value outside half to
-    twice the run's are not saved: ``needs_review`` names each until the owner sets it."""
+    model, one with nothing to rebuild from, a failure, a new calculation rule and a value that
+    moves by over 10% apart from the price input (``dcf.hold``) are not saved: ``needs_review``
+    names each until the owner sets it."""
     from kernel import dcf  # build on loop
 
     rebuilt: dict[str, str] = {}
@@ -1171,12 +1172,14 @@ def dcf_after_print(store: KernelStore, tickers: Sequence[str], today: dt.date) 
         else:
             store.begin()
             try:
-                new = dcf.rebuild(store, ticker, on=today.isoformat())
-                ratio = new["value"] / row["value"]
-                if not 0.5 <= ratio <= 2.0:
-                    raise dcf.DcfError(f"rebuilt value is {ratio:.2f}x the run's; check its inputs")
-                store.commit()
-                rebuilt[ticker] = f"[s:{new['id']}]"
+                new = dcf.rebuild(store, ticker, on=today.isoformat(), allow_jump=True)
+                assert not isinstance(new, dict)  # not a preview
+                if held := dcf.hold(row, new):
+                    store.rollback()
+                    review[ticker] = held
+                else:
+                    store.commit()
+                    rebuilt[ticker] = f"[s:{new['id']}]"
             except Exception as error:  # one name's failure must not stop the others
                 store.rollback()
                 review[ticker] = f"{type(error).__name__}: {str(error)[:200]}"

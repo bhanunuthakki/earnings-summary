@@ -12,14 +12,14 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import decisions, lenses, llm, loop, modeleval, ownerbar, style, tenets
+from kernel import dcf_judge, decisions, lenses, llm, loop, modeleval, ownerbar, style, tenets
 from kernel.store import KernelStore
 
 COMMANDS = ("lens", "respond", "tenets", "eval")
 _LLM = {
     "lens": None,
     "tenets": {"distill"},
-    "eval": {"run", "style", "grade", "decisions"},
+    "eval": {"run", "style", "grade", "decisions", "dcf"},
 }
 
 
@@ -44,12 +44,22 @@ def register(commands: Any) -> None:
     held.add_argument("--body", help="add: the tenet in your words")
     held.add_argument("--scope", help="add: tenet:<slug> or macro:<slug> to revise a belief")
     trial = commands.add_parser("eval", help="the model-eval procedure over frozen cases")
-    trial.add_argument("verb", choices=["capture", "run", "status", "style", "grade", "decisions"])
+    trial.add_argument(
+        "verb", choices=["capture", "run", "status", "style", "grade", "decisions", "dcf"]
+    )
     trial.add_argument("--db", type=Path, required=True)
     trial.add_argument("--cases", type=Path, help="the case folder (outside the repository)")
     trial.add_argument("--purpose", action="append", choices=sorted(modeleval.KINDS))
     trial.add_argument("--per-purpose", type=int, default=3)
-    trial.add_argument("--ticker", help="grade: the issuer whose newest artifact is graded")
+    trial.add_argument("--ticker", help="grade, dcf: the issuer whose newest artifact is graded")
+    trial.add_argument("--path", type=Path, help="dcf: a workbook file, not the latest run's own")
+    trial.add_argument(
+        "--no-gate", action="store_true", help="dcf: calibrate on a seeded file, gate results out"
+    )
+    trial.add_argument(
+        "--accept-p1", type=int, metavar="N", help="dcf: accept finding N of the grade in force"
+    )
+    trial.add_argument("--reason", default="", help="dcf --accept-p1: the owner's reason")
     trial.add_argument(
         "--ask-set",
         type=Path,
@@ -146,9 +156,11 @@ def _blocked(args: argparse.Namespace) -> bool:
         return False
     if args.command == "eval" and args.verb in {"style", "decisions"} and not args.grade:
         return False
+    if args.command == "eval" and args.verb == "dcf" and args.accept_p1 is not None:
+        return False
     now = dt.datetime.now()
     morning = 3 * 60 + 55 <= now.hour * 60 + now.minute < 5 * 60 + 5
-    return morning if args.command == "eval" else loop.protected(now)
+    return morning if args.command == "eval" and args.verb != "dcf" else loop.protected(now)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -276,6 +288,24 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             pinned=args.judge,
         )
         return graded, graded["status"] in {"graded", modeleval.QUEUED}
+    if args.verb == "dcf":
+        if not args.ticker:
+            raise ValueError("pass --ticker")
+        ticker, on = str(args.ticker).upper(), today.isoformat()
+        if args.accept_p1 is not None:
+            return dcf_judge.accept_p1(store, ticker, args.accept_p1, args.reason, on=on), True
+        complete = recorded(store, dcf_judge.JOB)
+        grader = modeleval.judge_model_for([llm.MODEL], pinned=args.judge).model
+        graded = dcf_judge.grade(
+            store,
+            ticker,
+            grader,
+            lambda p: complete(p, grader, ticker).text,
+            on=on,
+            path=args.path,
+            gate=not args.no_gate,
+        )
+        return graded, graded["result"] == "cleared"
     if args.cases is None:
         raise ValueError("pass --cases")
     purposes = args.purpose or sorted(modeleval.KINDS)

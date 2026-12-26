@@ -368,6 +368,11 @@ class KernelStore:
         row = self.conn.execute("SELECT ticker FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
         return str(row["ticker"])
 
+    def issuer_name(self, issuer_id: int) -> str | None:
+        """The issuer's name; None when none is held."""
+        row = self.conn.execute("SELECT name FROM issuers WHERE id = ?", (issuer_id,)).fetchone()
+        return str(row["name"]) if row and row["name"] else None
+
     def metric_keys(self, issuer_id: int, name: str) -> list[str]:
         """Keys whose key equals ``name``, or whose label matches it for this issuer."""
         rows = self.conn.execute(
@@ -881,6 +886,26 @@ class KernelStore:
             (job,),
         ).fetchone()
         return dict(row) if row else None
+
+    def log_run(self, job: str, detail: Mapping[str, Any], *, at: str) -> None:
+        """Record one finished step or owner decision in ``runs``, in the caller's transaction or
+        in its own."""
+        own = not self.in_transaction
+        if own:
+            self.begin()
+        self.insert_one(
+            "runs",
+            {
+                "job": job,
+                "started_at": at,
+                "ended_at": at,
+                "status": "ok",
+                "reason_code": None,
+                "detail_json": json.dumps(detail),
+            },
+        )
+        if own:
+            self.commit()
 
     def last_detail(self, job: str) -> sqlite3.Row | None:
         """The newest run of ``job`` with its detail."""

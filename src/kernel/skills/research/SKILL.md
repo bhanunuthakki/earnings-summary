@@ -43,7 +43,8 @@ Include: earnings-summary-investing/references/research-bar.md
   latest DCF value and its upside (`dcf`, `dcf_upside` = `DCF / price - 1`) when stored,
   each with an `[s:id]` cite. A positive `dcf_upside` means the DCF is above the price, a
   negative one below it: write -22% as "the DCF value is 22% below the price", never as
-  "the price is 22% above the DCF".
+  "the price is 22% above the DCF". A DCF row with a `review` note is quoted only with
+  that state in the same sentence.
   `valuation_gaps` lists what is absent. A `## Valuation` section is appended by code; do
   not write one or build a valuation table.
 - `owner_dcf_drivers`: when present, what the owner's DCF model assumes: growth and margins for
