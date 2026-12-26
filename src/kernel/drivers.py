@@ -198,7 +198,7 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
     detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
     engine, currency = str(detail.get("engine") or ""), str(run["currency"] or "USD")
     inputs = cast(dict[str, Any], detail.get("inputs") or {})
-    held = inputs | cast(dict[str, Any], detail.get("outputs") or {})
+    held = artifacts.dcf_held(detail)  # as the gate reads the run
 
     def text(key: str) -> str:
         value, unit = held.get(key), artifacts.dcf_unit(key)

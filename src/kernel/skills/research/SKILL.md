@@ -123,13 +123,17 @@ Never let a figure of one lane read as another. Name the lane in the sentence.
    rows: "the owner's model assumes 4.0% growth in Year-10 [s:id]") or your own estimate.
 
 Your own estimate is the one place where a figure may differ from every source. Open the
-sentence with `Estimate:` or `Scenario:`, and in that same sentence cite the baseline it
-starts from. Put the baseline and the estimate in separate clauses, and use "would", "could"
-or "if" for the estimate:
+sentence with `Estimate:` or `Scenario:`, and in that same sentence state the baseline it
+starts from, with its exact value and cite. Put "would", "could" or "if" in the same clause as
+each estimated figure:
 `Scenario: the 90-day NPL ratio was 7.3% [f:id]; if it rose to 9.0%, new losses would pass the
 allowance.`
-Without a cite, or when the clause tells a past result, guidance or consensus, the figure must
-match its source like any other. Name the forecast year, never a past one.
+The gate refuses the estimate when the sentence has no baseline value that matches its cite,
+when the clause tells a result, guidance or consensus, when the figure is itself put as a
+baseline ("from 8.3%", "the current 8.3%"), or when it is for a period already reported.
+
+A figure of the owner's model needs a sentence that names the model. Never put it in a clause
+that tells a result or guidance: "core revenue grew 12%, as the model assumed" is refused.
 
 ## Rules
 
