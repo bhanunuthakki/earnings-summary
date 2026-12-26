@@ -297,7 +297,7 @@ def _command(argv: list[str] | None) -> int:
     model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
     model.add_argument("--ticker", default="", help="the issuer (the per-issuer verbs)")
     model.add_argument(
-        "--share-with", help="push/push-all: the owner's Google account for a new Sheet"
+        "--share-with", help="push/push-all: the Google account to share a pushed Sheet with"
     )
     model.add_argument(
         "--overwrite",

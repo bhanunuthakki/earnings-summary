@@ -359,8 +359,10 @@ def push(
 ) -> dict[str, Any]:
     """Export the latest run (live formulas) and upload it; the first push creates the Sheet, in
     ``folder`` (or ``DCF_GSHEETS_FOLDER``) when one is given; ``parent`` is the ID of a folder
-    already looked up. Refuses when the owner edited the Sheet since the last push or pull, or
-    when it is gone, unless ``overwrite``: that replaces the edits, or makes a new Sheet."""
+    already looked up. The Sheet is recorded before it is shared with ``share_with``, so a failed
+    share leaves no Sheet the kernel does not know, and the next push can share it. Refuses when
+    the owner edited the Sheet since the last push or pull, or when it is gone, unless
+    ``overwrite``: that replaces the edits, or makes a new Sheet."""
     ticker = issuers.kernel_ticker(ticker)
     row = dcf.latest(store, ticker)
     if row is None:
@@ -396,13 +398,6 @@ def push(
                 meta["parents"] = [parent or folder_id(client, str(folder))]
             sent = send(files.create(body=meta, media_body=body, fields="id,modifiedTime"))
             new_id = str(sent["id"])
-            if share_with:
-                grant = {"type": "user", "role": "writer", "emailAddress": share_with}
-                send(
-                    client.permissions().create(
-                        fileId=new_id, body=grant, sendNotificationEmail=False, fields="id"
-                    )
-                )
     given: object = sent
     modified = cast(dict[str, Any], given).get("modifiedTime") if isinstance(given, dict) else None
     _record(
@@ -418,6 +413,18 @@ def push(
             **kept,
         },
     )
+    if share_with:
+        grant = {"type": "user", "role": "writer", "emailAddress": share_with}
+        ask = client.permissions().create(
+            fileId=new_id, body=grant, sendNotificationEmail=False, fields="id"
+        )
+        try:
+            send(ask)
+        except gdrive.DriveError as error:
+            raise dcf.DcfError(
+                f"{ticker}: the Sheet {sheet_url(new_id)} is saved and recorded but not shared "
+                f"({error}); push {ticker} again with the account to share it"
+            ) from error
     return {
         "sheet_id": new_id,
         "url": sheet_url(new_id),

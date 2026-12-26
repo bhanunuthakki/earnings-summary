@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -434,3 +435,40 @@ def test_every_driver_specification_reads() -> None:
     folder = Path(dcf_drivers.__file__).with_name("dcf_specs")
     names = [p.stem for p in folder.glob("*.json")]
     assert names and all(dcf_drivers.load_spec(n) for n in names)
+
+
+class _NoShare(DriveFiles):
+    """A Drive that refuses to share a file until ``open`` is set."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.open = False
+        self.shared: list[str] = []
+
+    def permissions(self) -> Any:
+        return SimpleNamespace(create=self._share)
+
+    def _share(self, *, fileId: str, body: dict[str, Any], **_: Any) -> Any:  # noqa: N803
+        def execute() -> dict[str, Any]:
+            if not self.open:
+                raise gdrive.DriveError("Drive POST HTTP 403", status=403)
+            self.shared.append(f"{fileId} {body['emailAddress']}")
+            return {"id": "p1"}
+
+        return SimpleNamespace(execute=execute)
+
+
+def test_a_sheet_that_cannot_be_shared_is_recorded_and_shared_later(store: KernelStore) -> None:
+    drive, owner = _NoShare(), "owner@example.com"
+    with pytest.raises(dcf.DcfError, match="recorded but not shared"):
+        _push(store, "ACME", drive, share_with=owner)
+    assert not store.in_transaction
+    (record,) = store.runs("dcf_sheet:ACME")
+    assert json.loads(record["detail_json"])["sheet_id"] == "file-1"
+    assert _states(store, drive)["ACME"] == "in_sync"
+
+    drive.open = True
+    again = _push(store, "ACME", drive, share_with=owner)
+    assert (again["sheet_id"], again["created"]) == ("file-1", False)  # no second Sheet
+    assert drive.shared == [f"file-1 {owner}"]
+    assert [c for c in drive.calls if c.startswith("create")] == ["create ACME DCF (Counterread)"]

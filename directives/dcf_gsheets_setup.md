@@ -54,7 +54,8 @@ The Sheet is owned by the service account, so it must be shared with the owner.
 
 1. Create a **service account**, **enable the Drive API**, and save its **JSON key**
    (`{"type": "service_account", ...}`) as the credential file. No `auth` step is needed.
-2. On the first push, pass the account to share with:
+2. On the first push, pass the account to share with. If the share fails, the Sheet is still
+   recorded; run the same command again to share it:
 
    ```bash
    python -m kernel dcf push --db <db> --ticker <T> --share-with <owner account>
