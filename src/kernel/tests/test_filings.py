@@ -117,7 +117,7 @@ def test_a_10q_older_than_the_annual_report_is_left_out(store: KernelStore) -> N
     file(store, filings.ANNUAL, YEAR, [item("I", "1", "We sell widgets.")])
     routed = filings.route_research(store, 1)
     assert "quarter_mdna" not in routed.sections and routed.period_end == YEAR
-    assert "10-K annual mdna: no text found in the filing" in routed.gaps
+    assert "10-K annual mdna: section not located in the stored text" in routed.gaps
 
 
 TWENTY_F = [
@@ -168,6 +168,63 @@ def test_an_old_20f_is_read_as_one_after_a_move_to_10q(store: KernelStore) -> No
     routed = filings.route_research(store, 1)
     assert routed.annual_form == "20-F" and texts(routed, "business") == ["We are a digital bank."]
     assert texts(routed, "quarter_mdna") == ["The quarter grew."]
+
+
+@pytest.mark.parametrize("dash", ["—", " \N{EN DASH} "])
+def test_20f_business_starts_at_its_overview_and_not_its_history(
+    store: KernelStore, dash: str
+) -> None:
+    history = f"A. History. See “B. Business Overview{dash}Our Bank”. {prose('The merger')}"
+    overview = f"B. Business Overview {prose('Digital banking')}"
+    items = [item("I", "4", text) for text in (history, overview, prose("Lending"))]
+    file(store, filings.ANNUAL, YEAR, [*items, item("I", "5", "Revenue grew.")])
+    assert texts(filings.route_research(store, 1), "business") == [overview, prose("Lending")]
+
+
+@pytest.mark.parametrize("stored", ["10-K/10-Q", None])
+@pytest.mark.parametrize(
+    ("cover", "url"),
+    [
+        ("FORM 40-F Annual report. " * 8, "https://x/d1.htm"),
+        ("Indicate by check mark. " * 8, "https://x/acme40f.htm"),
+    ],
+)
+def test_a_40f_after_old_10ks_is_read_as_one(
+    store: KernelStore, stored: str | None, cover: str, url: str
+) -> None:
+    if stored:
+        store.set_issuer_accounting(1, filing_regime=stored)
+    file(store, filings.ANNUAL, "2024-12-31", [item("I", "1A", "An old risk.")])
+    file(store, filings.QUARTERLY, "2025-09-30", [item("I", "2", "An old quarter.")])
+    file(store, filings.ANNUAL, YEAR, [({"item": "cover"}, cover)], url)
+    file(store, filings.EARNINGS, QUARTER, plain(prose("The third quarter")))
+    routed = filings.route_research(store, 1)
+    assert (routed.regime, routed.annual_form, routed.period_end) == ("40-F/6-K", "40-F", QUARTER)
+    assert texts(routed, "quarter_mdna") == [prose("The third quarter")]
+    assert "An old" not in json.dumps(routed.sections)
+
+
+@pytest.mark.parametrize(
+    ("forms", "regime"),
+    [
+        (["6-K", "40-F", "10-Q", "10-K"], "40-F/6-K"),
+        (["10-Q", "6-K", "20-F"], "10-K/10-Q"),
+        (["6-K", "10-Q", "10-K"], "20-F/6-K"),
+        (["8-K", "10-K"], "10-K/10-Q"),
+        (["8-K"], None),
+    ],
+)
+def test_the_newest_form_sets_the_stored_regime(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, forms: list[str], regime: str | None
+) -> None:
+    recent = {"form": forms, "primaryDocument": [""] * len(forms)}
+
+    def listed(_cik: str) -> object:
+        return {"filings": {"recent": recent}}
+
+    monkeypatch.setattr(acquire, "submissions_index", listed)
+    acquire.sec_reports(store, ticker="ACME", today=DAY, cik="1")
+    assert store.filing_regime(1) == regime
 
 
 COVER = [({"item": "cover"}, "Commission File Number. Indicate by check mark. " * 8)]
@@ -332,7 +389,71 @@ def test_statements_already_held_are_a_gap_and_not_the_mdna(store: KernelStore) 
     file(store, filings.EXHIBIT, YEAR, plain("Consolidated Financial Statements", policy))
     routed = filings.route_research(store, 1)
     assert "annual_mdna" not in routed.sections
-    assert routed.gaps == ["40-F annual mdna: no text found in the filing"]
+    assert routed.gaps == ["40-F annual mdna: section not located in the stored text"]
+
+
+NOTICE = "This has forward-looking statements. The forward-looking statements may be wrong. "
+
+
+def test_an_mdna_title_among_boilerplate_does_not_lose_the_mdna(store: KernelStore) -> None:
+    store.set_issuer_accounting(1, filing_regime="40-F/6-K")
+    file(store, filings.ANNUAL, YEAR, COVER)
+    title = f"MANAGEMENT'S DISCUSSION AND ANALYSIS {NOTICE}"
+    body = [prose(f"Stream revenue {n}") for n in range(4)]
+    end = f"Management's Discussion and Analysis is approved. {prose('The board')}"
+    file(store, filings.EXHIBIT, YEAR, plain(title, *body, end))
+    assert texts(filings.route_research(store, 1), "annual_mdna") == [*body, end]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "Corporate Structure 3 Risk Factors 30 Dividends 41",
+        "Corporate Structure .... 3 Risk Factors Relating to the Company .... 30 Dividends .... 41",
+        "Corporate Structure Risk Factors Dividends Capital Structure Market for Securities "
+        "Directors and Officers Legal Proceedings Transfer Agents Material Contracts Experts "
+        "Additional Information Audit Committee Charter Glossary of Terms Mineral Projects",
+    ],
+)
+@pytest.mark.parametrize("heading", ["RISK FACTORS", "R ISK F ACTORS", "Risk Factors"])
+def test_aif_risks_are_found_when_their_heading_sits_in_boilerplate(
+    store: KernelStore, contents: str, heading: str
+) -> None:
+    store.set_issuer_accounting(1, filing_regime="40-F/6-K")
+    file(store, filings.ANNUAL, YEAR, COVER)
+    opening = f"ANNUAL INFORMATION FORM {contents}"
+    refers = f"{NOTICE}They are listed under the heading Risk Factors in this form. {NOTICE}"
+    risks = [prose("The gold price"), prose("Title to land")]
+    body = [prose("The structure"), f"{heading} {NOTICE}", *risks]
+    file(store, filings.EXHIBIT, YEAR, plain(opening, refers, *body))
+    routed = filings.route_research(store, 1)
+    assert texts(routed, "risk_factors") == risks
+    assert routed.gaps == ["40-F annual mdna: section not located in the stored text"]
+
+
+@pytest.mark.parametrize("first", [filings.EARNINGS, filings.EXHIBIT])
+def test_an_exhibit_also_filed_on_a_6k_is_kept_as_both(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, first: str
+) -> None:
+    listed = [("ANNUAL INFORMATION FORM", "d1.htm", "EX-99.1"), ("MD&amp;A", "d2.htm", "EX-99.2")]
+    pages = {"x40f.htm": PRIMARY, INDEX: index(listed), "d1.htm": AIF_BODY, "d2.htm": MDNA_BODY}
+    asked = serve(monkeypatch, pages)
+
+    def on_6k() -> str:
+        return acquire.store_bytes(
+            store, ticker="ACME", source="sec_edgar", kind=filings.EARNINGS, url="https://x/6k.htm",
+            content=MDNA_BODY.encode(), period_end=YEAR, accession="0001-26-000",
+        ).status  # fmt: skip
+
+    if first == filings.EARNINGS:
+        assert on_6k() == "acquired"
+    assert [a.status for a in reports(store)] == ["acquired"] * 3
+    assert on_6k() == ("reused" if first == filings.EARNINGS else "acquired")
+    kinds = [str(d["kind"]) for d in store.documents(issuer_id=1)]
+    assert sorted(kinds) == sorted([filings.ANNUAL, *[filings.EXHIBIT] * 2, filings.EARNINGS])
+    assert "Stream revenue" in texts(filings.route_research(store, 1), "annual_mdna")[0]
+    asked.clear()  # nothing is looked up again
+    assert [a.status for a in reports(store)] == ["reused"] * 3 and asked == ["x40f.htm"]
 
 
 def test_an_exhibit_only_the_index_names_is_still_routed(

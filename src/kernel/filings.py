@@ -59,7 +59,6 @@ EXHIBIT_SLOTS = {
 OPENING = 3000  # characters of an exhibit read for its title
 
 _TEN_K: set[Place] = {("I", "1A"), ("II", "7")}
-_TWENTY_F: set[Place] = {("I", "4"), ("I", "5")}
 _AIF, _MDNA = "annual information", r"management.{0,8}s discussion|md\s?&(?:amp;)?\s?a"
 _SKIP = r"consent|certif|auditor|qualified person|\b(?:302|906)\b"
 _STATEMENTS = r"financial\s*(?:statements|reporting)"
@@ -77,14 +76,21 @@ _BOILERPLATE = re.compile(
 )
 _CONTENTS = re.compile(r"\.{4,}|(?:\. ){4,}")  # dot leaders
 _SENTENCE_END = re.compile(r"[a-z)%][.!?](?:\s|$)")
+_FORM = re.compile(r"(?i)(?:(10).?k|(20|40).?f)(?![a-z0-9])")
+_RISKS_20F = re.compile(r"(?i)risk factor|3\.d")  # Item 3, part D
+_PAGE = re.compile(r"(?:^|\s|\.\.)\d{1,3}(?=\s+[^a-z\s])")  # a contents entry's page number
+# The words before a title that a sentence refers to ("under the heading Risk Factors").
+_REFERENCE = re.compile(
+    r"(?i)\b(?:see|under|headings?|sections?|captions?|(?:en)?titled|the|our|in|to|of)\s+$"
+)
 
 
 def _heading(*titles: str) -> re.Pattern[str]:
     """A section title in title case or capitals, not one quoted in a cross-reference or
     listed with its page in the contents."""
     forms = "|".join(re.escape(form) for t in titles for form in (t, t.upper()))
-    forms = forms.replace("'", ".")  # either apostrophe
-    return re.compile(rf"(?<![\"“])(?:{forms})(?![\"”]|[\s.]*\d)")
+    ends = r"(?![\"”]|\s?[\N{EN DASH}—]|[\s.]*\d)"
+    return re.compile(rf"(?<![\"“])(?:{forms}){ends}")
 
 
 _HEADINGS = {
@@ -93,9 +99,9 @@ _HEADINGS = {
         "Description of the Business",
         "Business of the Company",
         "Business Overview",
+        "Business overview",
     ),
     "risk_factors": _heading("Risk Factors", "Risks and Uncertainties"),
-    "annual_mdna": _heading("Management's Discussion"),
 }
 
 
@@ -166,22 +172,41 @@ def not_a_report(name: str) -> bool:
     return exhibit_role(name, "") is None and _NOT_REPORT.search(name) is not None
 
 
+def _annual_form(
+    docs: Sequence[sqlite3.Row], annual: sqlite3.Row, rows: Sequence[sqlite3.Row]
+) -> str | None:
+    """The form an annual report shows it is: by its items, its exhibits, its cover or its file
+    name. An issuer that changed forms still has the old one on file."""
+    places = _places(rows)
+    if places & _TEN_K or ("I", "5") in places:
+        return form_layout(places, ANNUAL)
+    if any(d["kind"] == EXHIBIT and _end(d) == _end(annual) for d in docs):
+        return "40-F"
+    cover = " ".join(str(r["text"]) for r in rows[:3] if _place(r)[1] in ("", "cover"))
+    named = _FORM.search(cover) or _FORM.search(_file(annual))
+    return ("10-K" if named[1] else f"{named[2]}-F") if named else None
+
+
 def regime_for(store: KernelStore, issuer_id: int, docs: Sequence[sqlite3.Row]) -> Regime:
-    """The forms the issuer files: SEC's index as ``acquire`` stored it, else read from the
-    documents (newest first)."""
-    stored = store.filing_regime(issuer_id)
-    if stored in ("10-K/10-Q", "20-F/6-K", "40-F/6-K"):
-        return cast(Regime, stored)
+    """The forms the issuer files. A 20-F or 40-F that no 10-Q follows decides; then SEC's index
+    as ``acquire`` stored it, else what the documents (newest first) show."""
     kinds = {str(d["kind"]) for d in docs}
     annual = next((d for d in docs if d["kind"] == ANNUAL), None)
     rows = store.passages(document_id=int(annual["id"])) if annual is not None else []
-    places, file = _places(rows), _file(annual) if annual is not None else ""
-    if QUARTERLY in kinds or places & _TEN_K:
+    form = _annual_form(docs, annual, rows) if annual is not None else None
+    since = _end(annual) if annual is not None else ""
+    followed = any(d["kind"] == QUARTERLY and _end(d) > since for d in docs)
+    if form in ("20-F", "40-F") and not followed:
+        return cast(Regime, f"{form}/6-K")
+    stored = store.filing_regime(issuer_id)
+    if stored in ("10-K/10-Q", "20-F/6-K", "40-F/6-K"):
+        return cast(Regime, stored)
+    if QUARTERLY in kinds or form == "10-K":
         return "10-K/10-Q"
-    if places & _TWENTY_F or re.search(r"20-?f(?![a-z0-9])", file):
+    places = _places(rows)
+    if ("I", "4") in places:
         return "20-F/6-K"
-    wrapper = bool(rows) and not places and EARNINGS in kinds
-    if EXHIBIT in kinds or wrapper or re.search(r"40-?f(?![a-z0-9])", file):
+    if EXHIBIT in kinds or (rows and not places and EARNINGS in kinds):  # a cover alone
         return "40-F/6-K"
     return "ir_only" if annual is None and kinds & {RELEASE, DECK} else "10-K/10-Q"
 
@@ -207,21 +232,19 @@ def _narrative(rows: Sequence[sqlite3.Row]) -> list[sqlite3.Row]:
     return plain or prose or text
 
 
-def _from(rows: list[sqlite3.Row], heading: re.Pattern[str]) -> list[sqlite3.Row]:
-    """``rows`` from the first one that holds the section's heading; none without it."""
-    for i, row in enumerate(rows):
-        if heading.search(str(row["text"])):
-            return rows[i:]
+def _section(rows: list[sqlite3.Row], slot: str) -> list[sqlite3.Row]:
+    """``rows`` from the slot's own heading on; none without it. Read before boilerplate is left
+    out, as the two can share a passage. A title followed by a page number or by more titles is
+    a contents entry, and one inside a sentence is a cross-reference."""
+    texts = [_SMALL_CAPS.sub(r"\1", str(row["text"])) for row in rows]
+    for i, text in enumerate(texts):
+        for title in _HEADINGS[slot].finditer(text):
+            after = " ".join([text[title.end() :], *texts[i + 1 : i + 2]]).split()[:40]
+            listed = _PAGE.search(" ".join(after[:12])) is not None
+            prose = sum(word[0].islower() for word in after) >= 0.4 * len(after)
+            if prose and not listed and not _REFERENCE.search(text[: title.start()]):
+                return rows[i:]
     return []
-
-
-def _risks_20f(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
-    """Item 3 from its part D (Risk Factors) on, or all of it when no passage names that part."""
-    for i, row in enumerate(rows):
-        said = f"{_locator(row).get('title') or ''} {row['text']}".lower()
-        if "risk factor" in said or "3.d" in said:
-            return rows[i:]
-    return rows
 
 
 def _route_items(
@@ -232,8 +255,12 @@ def _route_items(
         if slot := FORM_SECTIONS.get((form, *_place(row))):
             held.setdefault(slot, []).append(row)
     for slot, found in held.items():
-        risks = form == "20-F" and slot == "risk_factors"
-        out.keep(slot, _risks_20f(found) if risks else found, limits)
+        if (form, slot) == ("20-F", "risk_factors"):  # part D on, or all when none names it
+            named = (i for i, row in enumerate(found) if _RISKS_20F.search(str(row["text"])))
+            found = found[next(named, 0) :]
+        elif (form, slot) == ("20-F", "business"):  # part B on, past the corporate history
+            found = _section(found, slot) or found
+        out.keep(slot, found, limits)
 
 
 def _route_40f(
@@ -250,14 +277,16 @@ def _route_40f(
         name = str(doc["source_path"] or "") or _file(doc)  # as the filing index lists it
         role = exhibit_role(name, " ".join(str(r["text"]) for r in rows[:3]))
         if role is not None and rows:
-            by_role[role] = (doc, _narrative(rows))
+            by_role[role] = (doc, rows)
     for role, slots in EXHIBIT_SLOTS.items():
         if role not in by_role:
             continue
         doc, rows = by_role[role]
         out.add(doc)
         for slot in (s for s in slots if s not in out.sections):
-            out.keep(slot, _from(rows, _HEADINGS[slot]) or (rows if slot == role else []), limits)
+            whole = rows if slot == role else []  # an MD&A exhibit is all MD&A
+            found = whole if slot == "annual_mdna" else _section(rows, slot) or whole
+            out.keep(slot, _narrative(found), limits)
     if not by_role:
         out.keep("business", _narrative(cover), limits)
         why = "not recognized" if exhibits else "not yet acquired"
@@ -305,10 +334,7 @@ def route_research(
     since = _end(annual) if annual is not None else ""
     if annual is not None:
         rows = store.passages(document_id=int(annual["id"]))
-        places = _places(rows)
-        # An issuer that changed forms still has the old one on file: its own items decide.
-        marked = places & _TEN_K or ("I", "5") in places
-        form = form_layout(places, ANNUAL) if marked else out.regime.split("/")[0]
+        form = _annual_form(docs, annual, rows) or out.regime.split("/")[0]
         out.annual_form = form
         out.add(annual)
         if form == "40-F":
@@ -318,7 +344,9 @@ def route_research(
             _route_items(out, rows, form, limits)
         if not out.gaps:
             missing = [s.replace("_", " ") for s in ANNUAL_SLOTS if s not in out.sections]
-            out.gaps += [f"{form} {name}: no text found in the filing" for name in missing]
+            out.gaps += [
+                f"{form} {name}: section not located in the stored text" for name in missing
+            ]
     if quarterly is not None and (annual is None or _end(quarterly) > since):
         out.add(quarterly)
         _route_items(out, store.passages(document_id=int(quarterly["id"])), "10-Q", limits)

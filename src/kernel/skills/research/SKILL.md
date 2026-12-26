@@ -19,7 +19,7 @@ Include: earnings-summary-investing/references/research-bar.md
 - `sections`: passages from the latest annual report (`business`, `risk_factors`,
   `annual_mdna`) and any later quarterly filing or release (`quarter_mdna`,
   `quarter_risk_factors`), each with a `[p:id]` cite. They are the company's own words.
-  `source_gaps`, when present, lists the filing text that is absent.
+  `source_gaps`, when present, lists the filing text not located.
 - `financials`: admitted reported and calculated facts for the last five fiscal years and
   eight quarters, each with a `[f:id]` cite. The figures calculated for the next two blocks
   are only in those blocks.

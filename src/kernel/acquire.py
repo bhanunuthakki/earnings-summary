@@ -7,8 +7,8 @@ acceptance time as the arrival time), or its latest periodic reports (``sec_repo
 primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction, and a
 40-F's Annual Information Form and MD&A exhibits). An issuer outside SEC names its own
 results pages in ``issuers.json`` (``ir_releases``). Other URL discovery is the skill's job.
-The same bytes fetched twice give one document. A failed fetch is recorded on
-``coverage`` with a reason, never as an empty document.
+The same bytes fetched twice give one document (two when a 40-F and a 6-K both file them). A
+failed fetch is recorded on ``coverage`` with a reason, never as an empty document.
 """
 
 from __future__ import annotations
@@ -48,6 +48,7 @@ REPORT_KINDS = {
     "40-F": "sec_annual_report",
     "10-Q": "sec_quarterly_report",
 }
+REGIME_FORMS = {*REPORT_KINDS, "6-K"}  # the forms that tell a domestic from a foreign filer
 ANNUAL_EXHIBIT_KIND = filings.EXHIBIT  # a 40-F's Annual Information Form or annual MD&A
 ANNUAL_EXHIBITS, EXHIBIT_LOOKS = 2, 6  # exhibits kept per 40-F, and fetched to find them
 # Wording that announces a quarter's results; a filing with none of it (an investor day,
@@ -119,10 +120,16 @@ def store_bytes(
     accession: str | None = None,
     source_path: str | None = None,
 ) -> Acquired:
-    """Keep ``content`` by hash and record one document row (idempotent on the hash)."""
+    """Keep ``content`` by hash and record one document row (idempotent on the hash). A 40-F's
+    annual exhibit keeps its own row beside a 6-K's copy of the same bytes: one is read as the
+    year's text and the other as the quarter's, so neither stands in for the other."""
     issuer_id = store.ensure_issuer(ticker)
     digest = hashlib.sha256(content).hexdigest()
     existing = store.document_by_sha(issuer_id, digest)
+    exhibit = kind == ANNUAL_EXHIBIT_KIND
+    if existing is not None and (existing["kind"] == ANNUAL_EXHIBIT_KIND) != exhibit:
+        same = [d for d in store.documents(issuer_id=issuer_id) if d["sha256"] == digest]
+        existing = next((d for d in same if (d["kind"] == ANNUAL_EXHIBIT_KIND) == exhibit), None)
     if existing is not None:
         return Acquired(int(existing["id"]), True, "reused")
     _write_blob(store, digest, content)
@@ -518,17 +525,11 @@ def _submissions(
     if submissions.get("name"):
         issuer_id = store.ensure_issuer(ticker)
         store.set_issuer_name(issuer_id, str(submissions["name"]), overwrite=True)
-    forms = set(cast(list[str], submissions.get("filings", {}).get("recent", {}).get("form") or []))
-    regime = (
-        "10-K/10-Q"
-        if forms & {"10-K", "10-Q"}
-        else "40-F/6-K"
-        if "40-F" in forms
-        else "20-F/6-K"
-        if forms & {"20-F", "6-K"}
-        else None
-    )
-    if regime is not None:
+    listed = cast(list[str], submissions.get("filings", {}).get("recent", {}).get("form") or [])
+    forms = [form for form in listed if form in REGIME_FORMS]
+    if forms:  # the newest decides: an issuer that changed forms still has the old ones listed
+        annual = next((form for form in forms if form in ("20-F", "40-F")), "20-F")
+        regime = "10-K/10-Q" if forms[0] in ("10-K", "10-Q") else f"{annual}/6-K"
         store.set_issuer_accounting(store.ensure_issuer(ticker), filing_regime=regime)
     return cik, submissions
 
