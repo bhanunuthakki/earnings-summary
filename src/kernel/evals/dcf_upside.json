@@ -1,5 +1,5 @@
 {
-  "about": "Gate cases for the one valuation sign: dcf_upside = DCF / price - 1, positive when the DCF is above the price. Before 2026-12-24 the valuation section stored dcf_gap = price / DCF - 1, the other sign and another size. For each synthetic price and DCF value: the upside to store, the words the code-written section must use, and the figure of the old formula, which the gate must refuse beside a dcf_upside cite. Deterministic, no model call; run by src/kernel/tests/test_valuation_truth.py.",
+  "about": "Gate cases for the one valuation sign: dcf_upside = DCF / price - 1, positive when the DCF is above the price. Before 2026-12-24 the valuation section stored dcf_gap = price / DCF - 1, the other sign and another size. For each synthetic price and DCF value: the upside to store, the words the code-written section must use, and the figure of the old formula, which the gate must refuse beside a dcf_upside cite. A case with \"review\" is over 60% from the price with no owner sign-off: its section must open the DCF sentence with that state. Deterministic, no model call; run by src/kernel/tests/test_valuation_truth.py.",
   "skills": ["research", "readout", "prebrief", "portfolio"],
   "cases": [
     {
@@ -28,6 +28,16 @@
       "says": "values the share at 100.00",
       "side": "50.0% below the price",
       "old_figure": "100.0%"
+    },
+    {
+      "id": "far_from_price_and_not_signed_off",
+      "price": 100.0,
+      "dcf": 250.0,
+      "upside": 1.5,
+      "says": "values the share at 250.00",
+      "side": "150.0% above the price",
+      "old_figure": "60.0%",
+      "review": "DCF not reviewed: the value is far from the price and has no valid owner sign-off. The latest DCF ("
     }
   ]
 }

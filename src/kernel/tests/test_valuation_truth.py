@@ -358,6 +358,73 @@ def test_an_estimate_row_s_own_end_date_decides_its_year(store: KernelStore) -> 
     assert [r["period_end"] for r in rows] == ["2026-11-01", "2027-11-01"]  # the exact dates stay
 
 
+class _AfterThePrint(_Publisher):
+    """The dates stay on the year that closed on 2026-11-01, with a reported revenue of 106.5bn."""
+
+    def __init__(self, revenue: dict[str, float | str], next_revenue: float) -> None:
+        eps = {"0y": {"avg": 11.0, "endDate": "2026-10-31"}, "+1y": {"avg": 17.0}}
+        super().__init__("2026-10-31", "2026-08-02", eps)
+        self.revenue = [
+            {"period": "0y", "currency": "USD", "endDate": "2026-10-31"} | revenue,
+            {"period": "+1y", "currency": "USD", "avg": next_revenue, "endDate": "2027-10-31"},
+        ]
+
+    def estimates(self, ticker: str) -> dict[str, list[dict[str, Any]]]:
+        return super().estimates(ticker) | {"revenue": self.revenue}
+
+
+def _reported_revenue(store: KernelStore) -> None:
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "Revenue"}])
+    issuer_id = store.ensure_issuer("ACME")
+    for end, value in (("2025-11-02", 63.9e9), ("2026-11-01", 106.5e9)):
+        store.insert_one(
+            "facts",
+            {
+                "issuer_id": issuer_id,
+                "metric_key": "fin:revenue",
+                "period_end": end,
+                "period_type": "FY",
+                "dims_json": "{}",
+                "value": value,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "status": "admitted",
+                "captured_at": "2026-12-11",
+            },
+        )
+    store.commit()
+
+
+_MOVED = {"2027-10-31": 179.1e9, "2028-10-31": 280.3e9}
+_NOT_MOVED = {"2026-10-31": 106.2e9, "2027-10-31": 179.1e9}
+
+
+@pytest.mark.parametrize(
+    ("revenue", "next_revenue", "want"),
+    [
+        ({"avg": 179.1e9, "yearAgoRevenue": 106.5e9}, 280.3e9, _MOVED),
+        ({"avg": 179.1e9}, 280.3e9, _MOVED),
+        ({"avg": 106.2e9, "yearAgoRevenue": 63.9e9}, 179.1e9, _NOT_MOVED),
+        ({"avg": 106.6e9}, 179.1e9, {}),  # the old estimate, or a flat next year
+        ({"avg": 106.5e9, "yearAgoRevenue": 105.5e9}, 179.1e9, {}),  # two flat years
+        ({"avg": 179.1e9, "yearAgoRevenue": 106.5e9, "currency": "EUR"}, 280.3e9, {}),
+    ],
+)
+def test_no_reported_year_takes_the_estimate_of_the_next(
+    store: KernelStore, revenue: dict[str, float | str], next_revenue: float, want: dict[str, float]
+) -> None:
+    _reported_revenue(store)
+    source = _AfterThePrint(revenue, next_revenue)
+    done = market.sync(store, "ACME", source, today=dt.date(2026, 12, 25))
+    got = market.current_consensus(store, "ACME", "revenue", "2026-12-25")
+    assert {end: row["value"] for end, row in got.items()} == want
+    assert list(_eps(store, "2026-12-25")) == list(want)  # both measures are one table
+    refused = [r for r in done.reasons if r.endswith(market.CLOSED_YEAR)]
+    assert len(refused) == (0 if want else 4)
+    assert all(store.series(r.split(":", 1)[1].rpartition(":")[0]) for r in refused)
+
+
 def test_the_yahoo_reader_keeps_each_row_s_end_date(monkeypatch: pytest.MonkeyPatch) -> None:
     class Frame:
         def to_dict(self, orient: str) -> dict[str, dict[str, float]]:
@@ -642,6 +709,102 @@ def test_a_quarter_reported_after_the_split_that_followed_it_is_not_moved(
     assert "split_factor" not in detail
 
 
+# --- one current figure for a day ------------------------------------------------------------
+
+
+def test_a_same_day_correction_supersedes_the_figure_it_replaces(store: KernelStore) -> None:
+    day, key = dt.date(2026, 11, 20), "valuation:ACME:trailing_pe_percentile"
+    old = _split_history(store, "2026-11-02", {}, None)
+    (before,) = store.series(key)
+    assert json.loads(before["detail_json"])["split_basis"] == [["2026-11-02", 10.0]]
+    valuation.trailing_pe(store, "ACME", day)
+    assert [r["id"] for r in store.series(key)] == [before["id"]]  # nothing changed: reused
+    store.add_series(  # the publisher corrects the split to 5-for-1
+        [_split("2026-11-02", 5.0) | {"captured_at": "2026-11-20T00:00:00+00:00"}]
+    )
+    rows, _ = valuation.trailing_pe(store, "ACME", day)
+    after = rows["trailing_pe_percentile"]
+    assert after["supersedes_id"] == before["id"] and after["detail_json"] != before["detail_json"]
+    assert old["split_factor"] == 10.0
+    marks = store.conn.execute(
+        "SELECT COUNT(*) FROM series s WHERE series_key = ? AND NOT EXISTS "
+        "(SELECT 1 FROM series n WHERE n.supersedes_id = s.id)",
+        (key,),
+    ).fetchone()
+    assert marks[0] == 1 and store.series(key)[0]["id"] == after["id"]
+    assert store.series_by_id([before["id"]])[0]["value"] == before["value"]  # kept as evidence
+
+
+# --- the peer median -------------------------------------------------------------------------
+
+
+def _peer_group(store: KernelStore, monkeypatch: pytest.MonkeyPatch, priced: dict[str, float]):
+    """ACME's curated set (AA, BB, CC and DD in the median, EE beside it); ``priced`` gives the
+    forward P/E of the names that have one."""
+    entry = {
+        "basis": "widget makers",
+        "median": ["AA", "BB", "CC", "DD"],
+        "shown": [{"ticker": "EE", "reason": "half the size"}],
+        "excluded_sectors": ["gadgets"],
+    }
+    monkeypatch.setattr(valuation, "_peer_file", lambda: {"ACME": entry, "FLAT": ["AA", "BB"]})
+    day = "2026-11-20"
+    for name, multiple in priced.items():
+        store.add_series(
+            [
+                series_row(f"price:{name}", multiple, day, "price"),
+                series_row(f"consensus:{name}:eps:2027-12-31", 1.0, day)
+                | {"period_end": "2027-12-31"},
+            ]
+        )
+    return valuation.compute(store, "ACME", dt.date.fromisoformat(day))
+
+
+def test_the_peer_median_names_who_is_in_it_and_who_is_beside_it(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    v = _peer_group(store, monkeypatch, {"AA": 10.0, "BB": 20.0, "DD": 40.0, "EE": 90.0})
+    row = v.rows["peer_median"]
+    detail = json.loads(row["detail_json"])
+    assert row["value"] == 20.0 and [p["ticker"] for p in v.shown] == ["EE"]
+    assert (detail["used"], detail["missing"]) == (["AA", "BB", "DD"], ["CC"])
+    assert detail["basis"] == "widget makers" and detail["shown"] == {"EE": "half the size"}
+    section = valuation.line(store, "ACME", dt.date(2026, 11, 20))
+    assert "median 20.0x" in section and "Shown beside that median, not in it: EE 90.0x" in section
+    assert artifacts.check(store, section, require_case=False)[0] == []
+
+
+def test_two_peers_make_no_median(store: KernelStore, monkeypatch: pytest.MonkeyPatch) -> None:
+    v = _peer_group(store, monkeypatch, {"AA": 10.0, "BB": 20.0, "EE": 90.0})
+    evidence = valuation.cited(v.rows["peer_median"])
+    assert evidence["value"] is None and evidence["unavailable"]["reason"] == "too_few_peers"
+    assert evidence["unavailable"]["used"] == ["AA", "BB"]
+    assert evidence["unavailable"]["missing"] == ["CC", "DD"]
+    section = valuation.line(store, "ACME", dt.date(2026, 11, 20))
+    assert "fewer than three peers have a stored multiple" in section and "median" not in section
+    assert artifacts.check(store, section, require_case=False)[0] == []
+
+
+def test_the_market_sync_reads_the_median_and_the_shown_peers(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _peer_group(store, monkeypatch, {})
+    asked: list[tuple[str, bool]] = []
+
+    def sync(_: KernelStore, ticker: str, *__: Any, peer: bool = False, **___: Any) -> Any:
+        asked.append((ticker, peer))
+        return market.Synced(ticker, "ok")
+
+    monkeypatch.setattr(market, "Yahoo", lambda: None)
+    monkeypatch.setattr(market, "sync", sync)
+    valuation.sync_market(store, ["ACME", "AA"], dt.date(2026, 11, 20))
+    assert asked == [("ACME", False), ("AA", False), *((p, True) for p in ("BB", "CC", "DD", "EE"))]
+    assert valuation.peers("FLAT") == ["AA", "BB"]  # a plain list still works
+    assert valuation.peer_set("FLAT") == {
+        "basis": None, "median": ["AA", "BB"], "shown": [], "excluded_sectors": [],
+    }  # fmt: skip
+
+
 # --- free cash flow of a lender --------------------------------------------------------------
 
 
@@ -694,6 +857,8 @@ def test_the_dcf_upside_has_one_sign_everywhere(store: KernelStore, case: dict[s
     assert v.rows["dcf_upside"]["series_key"] == "valuation:ACME:dcf_upside"
     section = valuation.line(store, "ACME", dt.date.fromisoformat(day))
     assert case["says"] in section and case["side"] in section
+    assert case.get("review", "The latest DCF (") in section
+    assert ("DCF not" in section) == ("review" in case)
     assert artifacts.check(store, section, require_case=False)[0] == []
     old = f"The price is {case['old_figure']} from the DCF value {v.cite('dcf_upside')}."
     assert [f.reason for f in artifacts.check(store, old, require_case=False)[0]] == [

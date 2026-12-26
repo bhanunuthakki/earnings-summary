@@ -11,7 +11,9 @@ edits, each with its record beside it (``why``). Each prose piece passes the cit
 until the owner saves the reviewed proposal (``save``): a new run whose source keeps the prose
 and the records. As legacy's guard did, a proposal with a missing record for a value-deciding
 driver, or an empty consensus comparison, cannot be saved. Nor can one whose near-term margin
-is not clear of the GAAP operating margin: the engine subtracts stock compensation itself. The
+is not clear of the GAAP operating margin: the engine subtracts stock compensation itself. For
+a run whose ``margin_basis`` is ``gaap`` the call still works before stock compensation; the
+run's own rates are added to the margins it reads and taken from the margins it proposes. The
 rest of ``dcf.sbc_check`` (a rate the pass cannot set) is shown and does not block.
 """
 
@@ -134,6 +136,17 @@ def _stated(store: KernelStore, ticker: str, closed: Mapping[str, str]) -> list[
     ]
 
 
+_MARGINS = {"near_op_margin": "near_sbc_pct", "terminal_op_margin": "terminal_sbc_pct"}
+
+
+def _moved(inputs: Mapping[str, Any], sign: int) -> dict[str, float]:
+    """The run's margins with its stock compensation rates added (+1) or taken away (-1)."""
+    return {
+        m: round(float(inputs[m]) + sign * float(inputs.get(s, 0.0)), 10)
+        for m, s in _MARGINS.items()
+    }
+
+
 def context(store: KernelStore, ticker: str, inputs: dict[str, Any], *, on: str) -> str:
     """Reported history and management's statements with fact cites, stored consensus revenue,
     the current inputs."""
@@ -143,7 +156,10 @@ def context(store: KernelStore, ticker: str, inputs: dict[str, Any], *, on: str)
         lines.append(
             f"consensus revenue {end}: {row['value']:,.0f} {row['currency'] or ''} [s:{row['id']}]"
         )
-    shown = {k: v for k, v in inputs.items() if not k.startswith(("bull:", "bear:", "weight:"))}
+    if inputs.get("margin_basis") == "gaap":
+        inputs = {**inputs, **_moved(inputs, 1)}  # the pass works before stock compensation
+    left_out = ("bull:", "bear:", "weight:", "margin_basis")
+    shown = {k: v for k, v in inputs.items() if not k.startswith(left_out)}
     return "\n".join([*lines, "Current model inputs:", json.dumps(shown, sort_keys=True)])
 
 
@@ -314,6 +330,23 @@ def _sbc_issues(
     ]
 
 
+def _gaap_issues(store: KernelStore, ticker: str, inputs: Mapping[str, Any], on: str) -> list[str]:
+    """The issue when a ``gaap`` run's own stock compensation rate is not the reported one, so a
+    margin proposed before stock compensation cannot be put on the run's basis."""
+    if inputs.get("margin_basis") != "gaap":
+        return []
+    _, sbc = dcf.sbc_basis(store, ticker, on)
+    rate = float(inputs.get("near_sbc_pct", 0.0))
+    if sbc is not None and abs(rate - min(1.0, abs(sbc.value))) <= dcf.SBC_MATERIAL:
+        return []
+    reported = "no reported rate is on file" if sbc is None else f"reported {abs(sbc.value):.1%}"
+    return [
+        f"near_sbc_pct {rate:.1%} is not the reported stock compensation rate ({reported}), so a "
+        "margin before stock compensation cannot be put on this run's gaap basis: set "
+        "near_sbc_pct and terminal_sbc_pct with kernel dcf edit first"
+    ]
+
+
 def propose(
     store: KernelStore,
     ticker: str,
@@ -355,8 +388,10 @@ def propose(
         number = _num(value, bound)
         if number is None:
             refused[key] = value
-        else:
-            changes[key] = repr(number)
+            continue
+        if key in _MARGINS and inputs.get("margin_basis") == "gaap":
+            number = _moved({**inputs, key: number}, -1)[key]
+        changes[key] = repr(number)
     year1 = float(detail["outputs"]["rows"][0]["revenue"])
     capex = _num(got.get("capex_pct_revenue"), BOUNDS["capex_pct_revenue"])
     if capex is None:
@@ -383,6 +418,7 @@ def propose(
     method = str(changes.get("terminal_method", inputs.get("terminal_method")))
     why, issues = _records(store, got, names, method)
     issues += _sbc_issues(store, ticker, got, float(inputs.get("near_sbc_pct", 0.0)), on)
+    issues += _gaap_issues(store, ticker, inputs, on)
     shown, withheld, prose_issues = _prose(store, got)
     return {
         "from_run": f"[s:{base['id']}]",

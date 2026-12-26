@@ -549,7 +549,7 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     v = valuation.compute(store, ticker, today)
     if lender and v.rows.pop("fcf_yield", None) is not None:  # its own test misses the sector
         v.gaps.append("FCF yield: not_meaningful_for_a_lender")
-    out["valuation"] = {name: valuation.cited(row) for name, row in v.rows.items()}
+    out["valuation"] = v.evidence()
     out["valuation_gaps"] = v.gaps
     calls = sorted(
         store.documents(issuer_id=issuer_id, kinds=["ir_transcript", "earnings_call_transcript"]),

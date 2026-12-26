@@ -237,7 +237,18 @@ def _command(argv: list[str] | None) -> int:
             "auth",
             "shared",
             "reprice-all",
+            "signoff",
+            "audit",
+            "set-basis",
         ],
+    )
+    model.add_argument(
+        "--reason", default="", help="signoff: why the value stands; set-basis: why it is right"
+    )
+    model.add_argument(
+        "--basis",
+        choices=dcf.MARGIN_BASES,
+        help="set-basis: gaap (the margin is after stock compensation) or ex_sbc (before it)",
     )
     model.add_argument("--note", help="shared: why the shared assumptions changed")
     model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
@@ -253,7 +264,8 @@ def _command(argv: list[str] | None) -> int:
     model.add_argument(
         "--save",
         action="store_true",
-        help="assume: save the proposal in --path; reprice-all: save the new runs",
+        help="assume: save the proposal in --path; reprice-all: save the new runs; "
+        "signoff: record it; set-basis: save the new run",
     )
     model.add_argument(
         "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
@@ -1177,9 +1189,25 @@ def _valuation_command(args: argparse.Namespace) -> int:
             store.commit()
             print(json.dumps(lines, indent=2, default=str))
             return 0 if all(line["status"] != "failed" for line in lines) else 1
+        if args.verb == "audit":
+            print(json.dumps(dcf.audit(store, on=day), indent=2))
+            return 0
         if not ticker:
             print("kernel: dcf needs --ticker", file=sys.stderr)
             return 2
+        if args.verb == "set-basis":
+            if args.basis is None:
+                print("kernel: set-basis needs --basis gaap or ex_sbc", file=sys.stderr)
+                return 2
+            moved = dcf.set_basis(
+                store, ticker, args.basis, args.reason, on=day, save_run=args.save
+            )
+            print(json.dumps(moved, indent=2))
+            return 0
+        if args.verb == "signoff":
+            signed = dcf.signoff(store, ticker, args.reason, on=day, save_run=args.save)
+            print(json.dumps(signed, indent=2))
+            return 0
         if args.verb in {"push", "pull"}:
             client = dcf_sheets.drive()
             if args.verb == "push":

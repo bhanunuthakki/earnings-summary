@@ -198,7 +198,8 @@ class Tape:
     def line(self, label: str, col: int | None, v: Any) -> Any:
         if self.sheet is None:  # an unlabelled section: solver steps, the grid
             return v
-        rows, ws = self.rows.setdefault(self.sheet, {}), self._sheet(self.sheet)
+        ws = self._sheet(self.sheet)  # first: a new sheet starts its own row map
+        rows = self.rows.setdefault(self.sheet, {})
         if label not in rows:
             rows[label] = ws.max_row + 1
             ws.cell(rows[label], 1).value = label

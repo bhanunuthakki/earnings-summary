@@ -126,6 +126,7 @@ def test_a_removal_and_valuation_read_the_alias(store: KernelStore) -> None:
     found = valuation.compute(store, "GOOG", dt.date.fromisoformat(DAY))
     assert found.ticker == "GOOGL" and found.rows["price"]["value"] == 200.0
     assert valuation.peers("GOOG") == valuation.peers("GOOGL")
+    assert valuation.peer_set("GOOG") == valuation.peer_set("GOOGL")
 
 
 def _tracker(*positions: dict[str, Any]) -> Any:

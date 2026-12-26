@@ -240,8 +240,20 @@ def test_peers_json_keys_are_canonical_complete_and_collision_free() -> None:
         dict[str, Any],
         json.loads((Path(__file__).resolve().parents[1] / "peers.json").read_text("utf-8")),
     )
-    entries = {k: cast(list[str], v) for k, v in raw.items() if k != "_source"}
-    for key, comps in entries.items():
+    entries = {k: v for k, v in raw.items() if k != "_source"}
+    for key, entry in entries.items():
+        comps = cast(list[str], entry["median"] if isinstance(entry, dict) else entry)
+        if isinstance(entry, dict):
+            curated = cast(dict[str, Any], entry)
+            assert (
+                set(curated) == {"basis", "median", "shown", "excluded_sectors"}
+                and curated["basis"]
+            )
+            beside = [p["ticker"] for p in curated["shown"]]
+            assert all(p["reason"] for p in curated["shown"])
+            assert not {key, *comps} & set(beside), f"{key} shows a name that is in its median"
+            assert [issuers.kernel_ticker(p) for p in (*comps, *beside)] == [*comps, *beside]
+        assert len(set(comps)) == len(comps), f"{key} repeats a peer"
         assert issuers.kernel_ticker(key) == key, f"non-canonical peer key {key}"
         assert len(comps) >= 3, f"{key} has too few peers: {comps}"
         assert key not in comps, f"{key} lists itself as a peer"
