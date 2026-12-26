@@ -71,6 +71,13 @@ LEVERS = ("growth_near", "growth_term", "margin_near", "margin_term", "exit_mult
 BULL_SEED = dict(zip(LEVERS, (0.03, 0.01, 0.01, 0.02, 2.0, 0.005), strict=True))
 BEAR_SEED = {k: -v for k, v in BULL_SEED.items()}
 WEIGHTS = {"bull": 0.25, "base": 0.5, "bear": 0.25}
+# The calculation rules a run was made under, kept on it as ``rules`` (none stored: 1). Add an
+# entry when a change here would move a rebuilt value, so ``hold`` can name it.
+RULES = {
+    1: "the rules before they were numbered",
+    2: "debt counts commercial paper, and the current part of long-term debt beside a short-term "
+    "tag that leaves it out",
+}
 Inputs = dict[str, Any]
 
 
@@ -134,13 +141,26 @@ def fcff_wacc(i: Mapping[str, Any]) -> Any:
 
 
 BASES = ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
+MARGIN_BASES = ("gaap", "ex_sbc")  # after or before stock compensation
+
+
+def _sbc_rates(i: Mapping[str, Any]) -> tuple[Any, Any]:
+    """The near and terminal stock compensation the model subtracts from the margin: none from a
+    ``gaap`` margin, which is already after it. A run that states no basis is read as
+    ``ex_sbc``, as it was before the input existed."""
+    f, basis = _nums(i), i.get("margin_basis")
+    rates = f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
+    if basis is not None and not sym(basis) and basis not in MARGIN_BASES:
+        raise DcfError(f"unknown margin_basis {basis!r}; one of {', '.join(MARGIN_BASES)}")
+    after = same(basis, "gaap")
+    return iff(after, 0.0, rates[0]), iff(after, 0.0, rates[1])
 
 
 def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     f, names, n = _nums(i), segments(i), YEARS
     tax, curve, steps = f["tax_rate"], f.get("growth_fade_curvature", 2.0), f["consensus_years"] - 1
     seg = {s: f[f"seg:{s}:base"] for s in names}
-    near_sbc, term_sbc = f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
+    near_sbc, term_sbc = _sbc_rates(i)
     rows: list[dict[str, Any]] = []
     for j in range(n):
         for s in names:
@@ -242,6 +262,13 @@ def charges_sbc_twice(margin: float, gaap_margin: float, sbc_pct: float) -> bool
     after stock compensation, although the engine subtracts a material ``sbc_pct``. The room is
     smaller for a small rate, so GAAP plus a 1.2% rate is not itself taken for GAAP."""
     return sbc_pct > SBC_MATERIAL and margin <= gaap_margin + min(SBC_ROOM, 0.75 * sbc_pct)
+
+
+def charges_no_sbc(margin: float, gaap_margin: float, sbc_pct: float) -> bool:
+    """The reverse, for a margin stated as ``gaap``: it is at, near or above the GAAP margin plus
+    a material reported ``sbc_pct``, so stock compensation may not be charged at all."""
+    room = min(SBC_ROOM, 0.25 * sbc_pct)
+    return sbc_pct > SBC_MATERIAL and margin >= gaap_margin + sbc_pct - room
 
 
 def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
@@ -952,19 +979,29 @@ def save(
     on: str,
     source: Mapping[str, Any],
     price_cite: str | None = None,
+    rules: int | None = None,
 ) -> sqlite3.Row:
     """Store one dated run. ``source`` says where the inputs came from (an owner edit, a sheet,
-    a legacy run); identical inputs on the same date return the stored run."""
+    a legacy run); identical inputs on the same date return the stored run. ``rules`` names the
+    ``RULES`` its reported facts were read under; an edit or a reprice keeps those of its base."""
     ticker = issuers.kernel_ticker(ticker)
-    result = run(engine, inputs)
+    if rules is None:
+        base = latest(store, ticker)
+        rules = max(RULES) if base is None else _rules(json.loads(base["detail_json"] or "{}"))
+    result, source = run(engine, inputs), dict(source)
+    if (currency := _quote_currency(store, source, price_cite)) != "USD":
+        source["quote_currency"] = currency
     body = json.dumps(
-        {**result, "source": dict(source), "price_cite": price_cite}, sort_keys=True, default=float
+        {**result, "source": source, "price_cite": price_cite, "rules": rules},
+        sort_keys=True,
+        default=float,
     )
     key = f"dcf:{ticker}:{engine}"
     fresh = json.loads(body)
     for row in store.series(key, start=on, end=on):
         stored = json.loads(row["detail_json"] or "{}")
-        if (stored.get("inputs"), stored.get("source")) == (fresh["inputs"], fresh["source"]):
+        same = (stored.get("inputs"), stored.get("source")) == (fresh["inputs"], fresh["source"])
+        if same and _rules(stored) == rules:
             return row
     row_id = store.add_series(
         [
@@ -976,7 +1013,7 @@ def save(
                 "period_end": None,
                 "value": result["outputs"]["value_per_share"],
                 "unit": "per_share",
-                "currency": str(source.get("quote_currency") or "USD"),
+                "currency": currency,
                 "publisher": PUBLISHER,
                 "detail_json": body,
                 "captured_at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
@@ -985,6 +1022,35 @@ def save(
         ]
     )[0]
     return store.series_by_id([row_id])[0]
+
+
+def _made_from(store: KernelStore, source: Mapping[str, Any]) -> sqlite3.Row | None:
+    """The run a source says it was made from."""
+    named = re.search(r"\[s:(\d+)\]", str(source.get("from_run")))
+    found = store.series_by_id([int(named[1])]) if named else []
+    return found[0] if found else None
+
+
+def _quote_currency(store: KernelStore, source: Mapping[str, Any], price_cite: str | None) -> str:
+    """The currency of a run's value: the one its source states, else that of the run it was
+    made from. Where that says USD, the stored price it cites decides, so a run that lost its
+    currency gets it back."""
+    if stated := source.get("quote_currency"):
+        return str(stated)
+    old = _made_from(store, source)
+    if old is not None and (old["currency"] or "USD") != "USD":
+        return str(old["currency"])
+    cited = re.fullmatch(r"\[s:(\d+)\]", price_cite or "")
+    price = store.series_by_id([int(cited[1])]) if cited else []
+    return str((price[0]["currency"] if price else None) or "USD")
+
+
+def detail_of(row: sqlite3.Row) -> dict[str, Any]:
+    return cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+
+
+def _rules(detail: Mapping[str, Any]) -> int:
+    return int(detail.get("rules") or 1)
 
 
 def latest(store: KernelStore, ticker: str, end: str | None = None) -> sqlite3.Row | None:
@@ -1004,6 +1070,120 @@ def inputs_as_of(row: sqlite3.Row) -> str:
     """The date the run's assumptions were set (a reprice keeps its source's date)."""
     source = cast(dict[str, Any], json.loads(row["detail_json"] or "{}").get("source") or {})
     return str(source.get("inputs_as_of") or row["observed_on"])[:10]
+
+
+# --- owner review ----------------------------------------------------------------------------
+
+REVIEW_GAP = 0.60  # a value further than this from the price needs the owner's sign-off
+SIGNOFF_ROOM = 0.10  # a sign-off ends when that distance grows by more than this
+REVIEW_NOTES = {  # no figures: the artifact gate would ask for their cites
+    "unreviewed": "DCF not reviewed: the value is far from the price and has no valid owner sign-off",
+    "cannot_judge": "DCF not judged: no current price is stored to test the value against",
+}
+
+
+@dataclass(frozen=True)
+class Review:
+    """Whether a run may be used: ``ok``, ``unreviewed``, ``reviewed`` or ``cannot_judge``,
+    with why, and the run's value / price - 1 where a price is stored."""
+
+    state: str
+    why: str
+    gap: float | None = None
+    price: float | None = None
+    price_cite: str | None = None
+
+    @property
+    def note(self) -> str | None:
+        """What a reader states beside the value, or None when it may stand alone."""
+        return REVIEW_NOTES.get(self.state)
+
+
+def _signoff(store: KernelStore, row: sqlite3.Row, on: str) -> dict[str, Any] | None:
+    """The owner's newest sign-off of exactly this run on or before ``on``."""
+    for past in reversed(store.runs(f"dcf_signoff:{issuers.kernel_ticker(str(row['ticker']))}")):
+        detail = cast(dict[str, Any], json.loads(past["detail_json"] or "{}"))
+        if detail.get("run") == row["id"] and str(detail.get("on")) <= on:
+            return detail
+    return None
+
+
+def review_state(store: KernelStore, row: sqlite3.Row, on: str) -> Review:
+    """The run against the latest stored price, so a price move alone can set or end a flag.
+    A sign-off holds for its run only, and until the gap widens by over ``SIGNOFF_ROOM``."""
+    ticker = str(row["ticker"])
+    for name in dict.fromkeys((issuers.kernel_ticker(ticker), ticker)):
+        quote = store.series(f"price:{name}", end=on, latest_only=True)
+        if quote and quote[0]["value"]:
+            break
+    else:
+        return Review("cannot_judge", "no current price is stored")
+    price, cite = float(quote[0]["value"]), f"[s:{quote[0]['id']}]"
+    gap = float(row["value"]) / price - 1
+    side = f"{abs(gap):.1%} {'above' if gap >= 0 else 'below'} the price {price:,.2f} {cite}"
+    signed = _signoff(store, row, on)
+    if round(abs(gap), 9) <= REVIEW_GAP:
+        state, why = "ok", f"the value is {side}"
+    elif signed is None:
+        state, why = "unreviewed", f"the value is {side}, over {REVIEW_GAP:.0%}, with no sign-off"
+    elif gap * signed["gap"] < 0 or round(abs(gap) - abs(signed["gap"]), 9) > SIGNOFF_ROOM:
+        state = "unreviewed"
+        why = (
+            f"the value is {side}; the sign-off of {signed['on']} was at {signed['gap']:+.1%} "
+            "and ended when the gap widened"
+        )
+    else:
+        state, why = (
+            "reviewed",
+            f"the value is {side}; signed off {signed['on']}: {signed['reason']}",
+        )
+    return Review(state, why, gap, price, cite)
+
+
+def signoff(
+    store: KernelStore, ticker: str, reason: str, *, on: str, save_run: bool = False
+) -> dict[str, Any]:
+    """The owner's sign-off of the latest run at today's price, as a ``dcf_signoff:<T>`` row in
+    ``runs``. Without ``save_run`` it only shows what it would sign."""
+    ticker, reason = issuers.kernel_ticker(ticker), " ".join(reason.split())
+    row = latest(store, ticker, on)
+    if row is None:
+        raise DcfError(f"no DCF stored for {ticker}")
+    if not reason:
+        raise DcfError(f"{ticker}: a sign-off needs a reason")
+    review = review_state(store, row, on)
+    if review.gap is None:
+        raise DcfError(f"{ticker}: {review.why}, so there is nothing to sign off against")
+    detail: dict[str, Any] = {
+        "run": int(row["id"]),
+        "value": float(row["value"]),
+        "price": review.price,
+        "price_cite": review.price_cite,
+        "gap": review.gap,
+        "reason": reason,
+        "on": on,
+    }
+    if save_run:
+        stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+        own = not store.in_transaction
+        if own:
+            store.begin()
+        store.insert_one(
+            "runs",
+            {
+                "job": f"dcf_signoff:{ticker}",
+                "started_at": stamp,
+                "ended_at": stamp,
+                "status": "ok",
+                "reason_code": None,
+                "detail_json": json.dumps(detail),
+            },
+        )
+        if own:
+            store.commit()
+        review = review_state(store, row, on)
+    return {"ticker": ticker, "status": "saved" if save_run else "preview", **detail,
+            "state": review.state, "why": review.why}  # fmt: skip
 
 
 def _apply(inputs: Inputs, changes: Mapping[str, str]) -> Inputs:
@@ -1039,13 +1219,17 @@ _SEED_FACTS = {
     "tax": "fin:income_tax_expense",
     "pretax": "fin:income_before_tax",
     "sbc": "fin:stock_based_compensation",
+    "amortization": "fin:amortization_of_intangible_assets",
     "shares": "fin:weighted_avg_shares_diluted",
 }
 _CASH, _SHORT_INVESTMENTS = "fin:cash_and_equivalents", "fin:short_term_investments"
 _CASH_TOTAL = "fin:cash_and_short_term_investments"
 _DEBT_TOTAL, _LONG_DEBT = "fin:total_debt", "fin:long_term_debt"
-_SHORT_DEBT = "fin:short_term_debt"  # includes the current part of long-term debt
+_SHORT_DEBT = "fin:short_term_debt"  # with the current part of long-term debt, by its tag
 _CURRENT_LONG_DEBT = "fin:long_term_debt_current_excluding_leases"
+_COMMERCIAL_PAPER = "fin:commercial_paper"  # at face value; a short-term debt tag has it net
+_SHORT_ALONE = "us-gaap:ShortTermBorrowings"  # initial terms under a year: no long-term part
+_NO_PAPER = "ifrs-full:CurrentPortionOfLongtermBorrowings"  # the short-term tag without paper
 _FIN_LEASE = "fin:finance_lease_liability"
 _FIN_LEASE_CUR = "fin:finance_lease_liability_current"
 _FIN_LEASE_NC = "fin:finance_lease_liability_non_current"
@@ -1055,9 +1239,11 @@ _LEASE_BUNDLED_TAGS = frozenset(
         "us-gaap:DebtAndCapitalLeaseObligations",
     }
 )
+_OPERATING_LEASE = "fin:operating_lease_liability"
+_OPERATING_LEASE_PARTS = (f"{_OPERATING_LEASE}_current", f"{_OPERATING_LEASE}_non_current")
 _BALANCE = (
     *(_CASH, _SHORT_INVESTMENTS, _CASH_TOTAL),
-    *(_DEBT_TOTAL, _LONG_DEBT, _SHORT_DEBT, _CURRENT_LONG_DEBT),
+    *(_DEBT_TOTAL, _LONG_DEBT, _SHORT_DEBT, _CURRENT_LONG_DEBT, _COMMERCIAL_PAPER),
     *(_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC),
 )
 _MAIN_DEBT = (_DEBT_TOTAL, _LONG_DEBT)
@@ -1223,6 +1409,7 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
                 "shared": {"version": current["version"]},
                 "edited": sorted(moved),
                 "inputs_as_of": inputs_as_of(base),
+                **_kept_basis(detail.get("source") or {}),
                 **_checks(store, ticker, engine, new_inputs, on),
                 **_missing_facts(detail.get("source") or {}),
             }
@@ -1235,9 +1422,135 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
     return out
 
 
+# --- margin basis (an owner-reviewed migration: a run is never moved on its own) --------------
+
+
+def audit(store: KernelStore, *, on: str) -> list[dict[str, Any]]:
+    """Every name's latest run and the basis its margin looks to be on, against the reported
+    figures; writes nothing. ``basis`` is ``gaap`` or ``ex_sbc``; ``looks_double`` when the
+    model subtracts stock compensation from a margin already after it, with the value the same
+    inputs give on the ``gaap`` basis; or ``cannot_judge``, never a clean pass, when a reported
+    figure is missing. The names to look at first come first."""
+    out: list[tuple[int, dict[str, Any]]] = []
+    for ticker in store.series_tickers("dcf"):
+        row = latest(store, ticker, on)
+        if row is None:
+            continue
+        detail = json.loads(row["detail_json"])
+        engine, inputs = str(detail["engine"]), cast(Inputs, detail["inputs"])
+        line: dict[str, Any] = {"ticker": ticker, "engine": engine, "run": f"[s:{row['id']}]"}
+        if engine != "fcff":
+            why = ["this model has no operating margin with a stock compensation rate"]
+            out.append((5, line | {"basis": "not_applicable", "why": why}))
+            continue
+        f, stated = _nums(inputs), cast(str | None, inputs.get("margin_basis"))
+        margin, rate = float(f["near_op_margin"]), float(f.get("near_sbc_pct", 0.0))
+        gaap, sbc = sbc_basis(store, ticker, on)
+        reported = None if sbc is None else min(1.0, abs(sbc.value))
+        charged = 0.0 if stated == "gaap" else rate
+        why, first = sbc_check(store, ticker, inputs, on=on), 4
+        if amortized := amortization_check(store, ticker, inputs, on=on):
+            why.append(amortized)
+        corrected: float | None = None
+        if gaap is None:
+            basis, first = "cannot_judge", 3
+            why.insert(0, "no reported operating income is on file: load it first")
+        elif charges_sbc_twice(margin, gaap.value, charged):
+            basis, first = "looks_double", 0
+            corrected = cast(float | None, _value("fcff", {**inputs, "margin_basis": "gaap"}))
+        elif stated is not None:
+            basis = stated
+        elif rate <= SBC_MATERIAL and reported is None:
+            basis = "cannot_judge"  # the stored rate can mean none or missing
+        elif rate <= SBC_MATERIAL and charges_sbc_twice(margin, gaap.value, reported or 0.0):
+            basis = "gaap"  # after stock compensation, and next to none is subtracted again
+        else:
+            basis = "ex_sbc"
+        if first == 4 and not rate:
+            first = 2
+        elif first == 4 and reported is not None and abs(rate - reported) > SBC_MATERIAL:
+            first = 1
+        value = float(row["value"])
+        line |= {
+            "basis": basis,
+            "stated": stated,
+            "input_margin": margin,
+            "reported_gaap_margin": None if gaap is None else gaap.value,
+            "margin_cite": None if gaap is None else gaap.cite,
+            "input_sbc_pct": rate,
+            "reported_sbc_pct": reported,
+            "sbc_cite": None if sbc is None else sbc.cite,
+            "value": value,
+            "corrected_value": corrected,
+            "change": corrected / value - 1 if corrected is not None and value > 0 else None,
+            "why": why,
+        }
+        out.append((first, line))
+    return [line for _, line in sorted(out, key=lambda x: (x[0], str(x[1]["ticker"])))]
+
+
+def set_basis(
+    store: KernelStore, ticker: str, basis: str, reason: str, *, on: str, save_run: bool = False
+) -> dict[str, Any]:
+    """State the basis of the latest FCFF run's margin (``MARGIN_BASES``), every other input kept:
+    the value per share before and after. ``save_run`` stores it as a new ``basis_correction``
+    run that names the old one, which stays; without it nothing is written."""
+    ticker, reason = issuers.kernel_ticker(ticker), " ".join(reason.split())
+    base = latest(store, ticker, on)
+    if base is None:
+        raise DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
+    detail = json.loads(base["detail_json"])
+    engine, old = str(detail["engine"]), cast(Inputs, detail["inputs"])
+    if engine != "fcff":
+        raise DcfError(f"{ticker}: only an fcff run has a margin basis; this one is {engine}")
+    if basis not in MARGIN_BASES:
+        raise DcfError(f"unknown margin basis {basis!r}; one of {', '.join(MARGIN_BASES)}")
+    if not reason:
+        raise DcfError(f"{ticker}: a basis correction needs a reason")
+    if old.get("margin_basis") == basis:
+        raise DcfError(f"{ticker}: the margin is already stated as {basis}")
+    inputs = {**old, "margin_basis": basis}
+    after = float(run(engine, inputs, full=False)["outputs"]["value_per_share"])
+    before, held = float(base["value"]), cast(dict[str, Any], detail.get("source") or {})
+    checks = _checks(store, ticker, engine, inputs, on)
+    line: dict[str, Any] = {
+        "ticker": ticker,
+        "from_run": f"[s:{base['id']}]",
+        "margin_basis": [old.get("margin_basis"), basis],
+        "reason": reason,
+        "before": before,
+        "after": after,
+        "change": after / before - 1 if before > 0 else None,
+        **checks,
+    }
+    if not save_run:
+        return line | {"status": "preview"}
+    source = {
+        "kind": "basis_correction",
+        "from_run": line["from_run"],
+        "reason": reason,
+        "edited": ["margin_basis"],
+        "inputs_as_of": inputs_as_of(base),
+        **_kept_basis(held),
+        **checks,
+        **_missing_facts(held),
+        **_shared_from(detail),
+    }
+    row = save(
+        store, ticker, engine, inputs, on=on, source=source, price_cite=detail.get("price_cite")
+    )
+    return line | {"status": "saved", "run": f"[s:{row['id']}]"}
+
+
 def _listing(ticker: str, adr: float) -> dict[str, Any]:
     shares = issuers.profile(ticker).get("listing")
     return {"adr_ratio": adr, "from": "issuers.json"} | ({"shares": shares} if shares else {})
+
+
+def _tags(store: KernelStore, held: Iterable[ResolvedFact]) -> dict[str, str]:
+    """The filing tag behind each fact, by metric key."""
+    rows = store.resolution_rows([f.fact_id for f in held])
+    return {str(r["metric_key"]): str(r["raw_label"] or "") for r in rows}
 
 
 def _bridge(
@@ -1245,7 +1558,8 @@ def _bridge(
 ) -> dict[str, list[tuple[int, ResolvedFact]]]:
     """The signed facts of one balance-sheet date that add up to each bridge input, no amount
     counted twice. Cash: cash plus short-term investments, or the reported combined line when
-    one of them is missing. Debt: the reported total, else long-term plus current debt."""
+    one of them is missing. Debt: the reported total, else long-term plus current debt, plus
+    commercial paper when no short-term line that includes it is there."""
 
     def held(key: str, sign: int = 1) -> list[tuple[int, ResolvedFact]]:
         return [(sign, sheet[key])] if key in sheet else []
@@ -1253,25 +1567,62 @@ def _bridge(
     cash = held(_CASH) and held(_CASH) + held(_SHORT_INVESTMENTS)  # investments alone: no cash
     if len(cash) < 2:
         cash = held(_CASH_TOTAL) or cash
-    long, short = held(_LONG_DEBT), held(_SHORT_DEBT)
-    debt = long + (short or held(_CURRENT_LONG_DEBT))
-    if long and (
-        store.resolution_rows([long[0][1].fact_id])[0]["raw_label"] == "us-gaap:LongTermDebt"
-    ):  # the one long-term tag that already includes the current part
-        debt = long + (short and short + held(_CURRENT_LONG_DEBT, -1))
+    long, short, current = held(_LONG_DEBT), held(_SHORT_DEBT), held(_CURRENT_LONG_DEBT)
+    tags = _tags(store, [f for _, f in long + short])
+    if tags.get(_SHORT_DEBT) == _SHORT_ALONE:  # it does not hold the current part
+        overlap, apart = [], current
+    else:
+        overlap, apart = held(_CURRENT_LONG_DEBT, -1), []
+    if tags.get(_LONG_DEBT) == "us-gaap:LongTermDebt":  # this one holds the current part
+        debt = long + (short and short + overlap)
+    else:
+        debt = long + (short + apart if short else current)
+    if not short or tags[_SHORT_DEBT] == _NO_PAPER:
+        debt = debt + held(_COMMERCIAL_PAPER)
     total_debt = held(_DEBT_TOTAL) or debt
     # M-58: include finance-lease liabilities when the selected debt tag does not already bundle them.
     leases = held(_FIN_LEASE) or (held(_FIN_LEASE_CUR) + held(_FIN_LEASE_NC))
     if leases and total_debt:
-        labels = {
-            str(r["raw_label"] or "")
-            for r in store.resolution_rows([f.fact_id for _, f in total_debt])
-        }
-        if not (labels & _LEASE_BUNDLED_TAGS):
+        labels = _tags(store, [f for _, f in total_debt]).values()
+        if _LEASE_BUNDLED_TAGS.isdisjoint(labels):
             total_debt = total_debt + leases
     elif leases and not total_debt:
         total_debt = leases
     return {"cash_m": cash, "total_debt_m": total_debt}
+
+
+def _at(sheet: Iterable[ResolvedFact], end: str) -> dict[str, ResolvedFact]:
+    """The balance sheet of one date. A year end can be on file as Q4 and as FY: the quarter's
+    row is kept."""
+    rows = sorted(
+        (f for f in sheet if f.period_end == end),
+        key=lambda f: (f.period_type or "").startswith("Q"),
+    )
+    return {f.metric_key: f for f in rows}
+
+
+def _millions(used: Iterable[tuple[int, ResolvedFact]]) -> float:
+    return sum(sign * float(f.value or 0) for sign, f in used) / 1e6
+
+
+def _lease_basis(
+    store: KernelStore, debt: Iterable[tuple[int, ResolvedFact]], revenue: ResolvedFact
+) -> dict[str, str]:
+    """``lease_basis``: where a run on the reported margin and ``debt`` counts operating leases.
+    US GAAP keeps their cost in operating income (``in_opex``); IFRS 16 moves it to depreciation
+    and interest, so the liability is debt (``in_debt``). Not stated for an IFRS filer with no
+    lease liability on file."""
+    used = {f.metric_key: f for _, f in debt}
+    tags = _tags(store, [*used.values(), revenue])
+    if not any(t.startswith("ifrs-full:") for t in tags.values()):
+        return {"lease_basis": "in_opex"}
+    held = not {_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC}.isdisjoint(used)
+    return {"lease_basis": "in_debt"} if held else {}
+
+
+def _kept_basis(source: Mapping[str, Any]) -> dict[str, str]:
+    """The ``lease_basis`` of a run's source, carried to a run made from it."""
+    return {"lease_basis": source["lease_basis"]} if source.get("lease_basis") else {}
 
 
 def _check_age(ticker: str, what: str, end: str, on: str) -> None:
@@ -1400,6 +1751,33 @@ def _over_revenue(plain: list[ResolvedFact], name: str) -> Share | None:
     return None
 
 
+def _recent_over_revenue(plain: list[ResolvedFact], *names: str) -> dict[str, Share]:
+    """``_SEED_FACTS`` flows over revenue for the newest four quarters after the latest fiscal
+    year that have every one of ``names``; empty when none do."""
+    sales = [f for f in plain if f.metric_key == _SEED_FACTS["revenue"]]
+    year = max(
+        (f for f in sales if f.period_type == "FY"), key=lambda f: f.period_end, default=None
+    )
+    if year is None:
+        return {}
+    ends = {f.period_end for f in sales if f.period_end > year.period_end}
+    for last in sorted(ends, reverse=True):
+        over = _four_quarters(plain, _SEED_FACTS["revenue"], last, year.unit)
+        total = sum(float(f.value or 0) for f in over)
+        parts = {n: _four_quarters(plain, _SEED_FACTS[n], last, year.unit) for n in names}
+        if total > 0 and all(parts.values()):
+            span = f"the year to {last} (four quarters)"
+            return {
+                n: Share(
+                    sum(float(f.value or 0) for f in used) / total,
+                    " ".join(f.cite for f in used),
+                    span,
+                )
+                for n, used in parts.items()
+            }
+    return {}
+
+
 def sbc_basis(store: KernelStore, ticker: str, on: str) -> tuple[Share | None, Share | None]:
     """The reported GAAP operating margin and stock compensation rate an input set is held to."""
     keys = [_SEED_FACTS[k] for k in ("revenue", "operating_income", "sbc")]
@@ -1407,12 +1785,34 @@ def sbc_basis(store: KernelStore, ticker: str, on: str) -> tuple[Share | None, S
     return _over_revenue(plain, "operating_income"), _over_revenue(plain, "sbc")
 
 
+def _gaap_margin_check(margin: Any, gaap: Share | None, sbc: Share | None) -> list[str]:
+    if margin is None:
+        return []
+    if gaap is None or sbc is None:
+        lacks = "operating margin" if gaap is None else "stock compensation"
+        return [
+            f"near_op_margin {margin:.1%} is not checked as a gaap margin: no reported {lacks} is "
+            "on file"
+        ]
+    reported = min(1.0, abs(sbc.value))
+    if not charges_no_sbc(margin, gaap.value, reported):
+        return []
+    return [
+        f"near_op_margin {margin:.1%} is stated as gaap but is at or above the reported margin "
+        f"before stock compensation {gaap.value + reported:.1%} {gaap.cite} {sbc.cite}, so stock "
+        "compensation may not be charged at all: check the margin or its basis"
+    ]
+
+
 def sbc_check(store: KernelStore, ticker: str, inputs: Mapping[str, Any], *, on: str) -> list[str]:
     """Where an FCFF run's stock compensation rate and margin do not fit the reported ones.
-    They move together (the margin excludes the rate), so this names them and changes neither."""
+    They move together (the margin excludes the rate), so this names them and changes neither.
+    A ``gaap`` margin has no rate taken from it: only the margin is held to the reported one."""
     f = _nums(inputs)
     rate, margin = float(f.get("near_sbc_pct", 0.0)), f.get("near_op_margin")
     gaap, sbc = sbc_basis(store, ticker, on)
+    if inputs.get("margin_basis") == "gaap":
+        return _gaap_margin_check(margin, gaap, sbc)
     out: list[str] = []
     reported = 0.0 if sbc is None else min(1.0, abs(sbc.value))  # as the seed caps it
     if sbc is None:
@@ -1442,6 +1842,50 @@ def sbc_check(store: KernelStore, ticker: str, inputs: Mapping[str, Any], *, on:
     return out
 
 
+def amortization_check(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], *, on: str
+) -> str | None:
+    """A margin that also leaves out the amortization of acquired intangibles (a company's
+    non-GAAP margin does) while ``da_ratio`` adds all of D&A back, so that cost counts twice. The
+    margin is held to the latest fiscal year and to the newest four quarters, because one
+    acquisition moves the cost at once. A flag: a forecast margin can be higher on purpose."""
+    names = ("operating_income", "sbc", "da", "amortization")
+    keys = [_SEED_FACTS[n] for n in ("revenue", *names)]
+    plain = _totals(store, issuers.kernel_ticker(ticker), keys, on)
+    f, after = _nums(inputs), inputs.get("margin_basis") == "gaap"
+    if not {"near_op_margin", "da_ratio"} <= f.keys():
+        return None
+    margin, added = float(f["near_op_margin"]), float(f["da_ratio"])
+    year = {n: got for n in names if (got := _over_revenue(plain, n)) is not None}
+    needs = ("operating_income", "da") if after else ("operating_income", "sbc", "da")
+    held = [y for y in (_recent_over_revenue(plain, *needs, "amortization"), year) if y]
+    unread: Share | None = None
+    for got in held:
+        if not set(needs) <= got.keys() or abs(got["da"].value) <= SBC_MATERIAL:
+            continue  # sbc_check names a missing margin; a small D&A hides no material part
+        basis = got["operating_income"].value + (0.0 if after else abs(got["sbc"].value))
+        above = margin - basis
+        if "amortization" not in got:
+            unread = got["operating_income"] if above > SBC_ROOM else None
+            continue
+        part = abs(got["amortization"].value)
+        full = added > min(abs(y["da"].value) for y in held if "da" in y) - part / 2
+        if part > SBC_MATERIAL and full and part / 2 <= above <= 2 * part:
+            return (
+                f"near_op_margin {margin:.1%} is {above:.1%} of revenue above the reported margin "
+                f"on its basis for {got['amortization'].span}, and amortization of intangibles was "
+                f"{part:.1%} {got['amortization'].cite}: the margin looks to leave that cost out "
+                f"while da_ratio {added:.1%} adds it back, so it counts twice"
+            )
+    if unread is None:
+        return None
+    return (
+        f"near_op_margin {margin:.1%} is well above the reported margin on its basis {unread.cite} "
+        "and is not checked for amortization of acquired intangibles added back twice: no reported "
+        "amortization of intangibles is on file"
+    )
+
+
 def _shared_drift(
     store: KernelStore, engine: str, inputs: Mapping[str, Any], on: str
 ) -> str | None:
@@ -1453,16 +1897,114 @@ def _shared_drift(
     return current.get("rate_check") if same else None
 
 
+_PAPER = re.compile(r"commercial paper", re.I)
+_PAPER_AMOUNT = re.compile(r"[^.;$]{0,80}\$\s*(\d[\d,]*(?:\.\d+)?)")
+_OWED = re.compile(r"short-term debt|borrowings|notes payable|outstanding|debt discount", re.I)
+# An investment in commercial paper, a cash-flow line, a program's size, or none outstanding.
+_NOT_OWED = re.compile(
+    r"available-for-sale|marketable|cash equivalents|investments?\b|debt securities|proceeds|"
+    r"repayments?|maturities of|exclud|up to|program\b|authori[sz]ed|maximum|\bno\b",
+    re.I,
+)
+
+
+def debt_check(store: KernelStore, ticker: str, inputs: Mapping[str, Any], on: str) -> str | None:
+    """A debt note of the newest balance sheet that shows commercial paper owed, when that sheet's
+    facts have none and the run's debt is no more than they add up to. A flag: the text match can
+    be wrong, so it changes nothing."""
+    ticker = issuers.kernel_ticker(ticker)
+    sheet = _totals(store, ticker, _BALANCE, on)
+    issuer, end = store.issuer_id(ticker), max((f.period_end for f in sheet), default=None)
+    if issuer is None or end is None:
+        return None
+    debt = _bridge(store, _at(sheet, end))["total_debt_m"]
+    tags = _tags(store, [f for _, f in debt])
+    if {_DEBT_TOTAL, _COMMERCIAL_PAPER} & set(tags) or tags.get(
+        _SHORT_DEBT, _NO_PAPER
+    ) != _NO_PAPER:
+        return None
+    if float(inputs["total_debt_m"]) > _millions(debt) * 1.005:
+        return None  # the owner's own debt is higher: it can hold the paper
+    for row in store.search_issuer_passages('"commercial paper"', issuer, end, end, limit=50):
+        text = str(row["text"])
+        for hit in _PAPER.finditer(text):
+            amount = _PAPER_AMOUNT.match(text, hit.end())
+            if amount is None or not float(amount[1].replace(",", "")):
+                continue
+            near = text[max(0, hit.start() - 120) : amount.end() + 60]
+            if _OWED.search(near) and not _NOT_OWED.search(near):
+                return (
+                    f"the {end} notes show commercial paper owed [p:{row['id']}] and no reported "
+                    "debt line on file includes it, so total_debt_m can be too low: check the note "
+                    "and set total_debt_m"
+                )
+    return None
+
+
+def lease_check(
+    store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
+) -> str | None:
+    """A run that counts operating leases twice: their cost is in operating cost (US GAAP, or a
+    model that charges rent) and its debt is the reported debt plus the lease liability."""
+    ticker = issuers.kernel_ticker(ticker)
+    lease_keys = (_OPERATING_LEASE, *_OPERATING_LEASE_PARTS)
+    plain = _totals(store, ticker, (*_BALANCE, *lease_keys), on)
+    end = max((f.period_end for f in plain if f.metric_key in _BALANCE), default=None)
+    sheet = {} if end is None else _at(plain, end)
+    debt = _bridge(store, sheet)["total_debt_m"]
+    if engine == "onon_economic_fcff":
+        f = _nums(inputs)
+        if not any(f.get(f"{s}_rent") for s in ("bear", "base", "bull")):
+            return None
+        leases, cite, held = float(f["lease_liabilities"]), "", float(f["financial_debt"])
+        finance = {_FIN_LEASE, _FIN_LEASE_CUR, _FIN_LEASE_NC}  # IFRS: every lease
+        debt = [d for d in debt if d[1].metric_key not in finance]
+    else:
+        rows = [sheet[k] for k in lease_keys[:1] if k in sheet] or [
+            sheet[k] for k in lease_keys[1:] if k in sheet
+        ]
+        leases, held = _millions((1, f) for f in rows), float(inputs["total_debt_m"])
+        cite = "".join(f" {f.cite}" for f in rows)
+    if leases <= 0 or abs(held - _millions(debt) - leases) > 0.01 * leases:
+        return None
+    return (
+        f"debt of {held:,.0f}m is the reported debt plus operating leases of {leases:,.0f}m{cite}, "
+        "and the model already charges their cost, so the leases count twice: leave them out of "
+        "the debt"
+    )
+
+
+def _refuse_leases(ticker: str, source: Mapping[str, Any], changed: Iterable[str]) -> None:
+    if "lease_check" in source and not {"total_debt_m", "financial_debt"}.isdisjoint(changed):
+        raise DcfError(f"{ticker}: {source['lease_check']}")
+
+
 def _checks(
     store: KernelStore, ticker: str, engine: str, inputs: Mapping[str, Any], on: str
 ) -> dict[str, Any]:
-    """The warnings a run's source keeps: its stock compensation basis (FCFF) and a drifted
-    shared risk-free rate."""
+    """The warnings a run's source keeps: its margin basis, stock compensation, amortization and
+    debt (FCFF), its leases (a model that charges their cost) and a drifted shared risk-free
+    rate."""
     drift = _shared_drift(store, engine, inputs, on)
-    return {
-        **({"sbc_check": sbc_check(store, ticker, inputs, on=on)} if engine == "fcff" else {}),
-        **({"rate_check": drift} if drift else {}),
-    }
+    out: dict[str, Any] = {}
+    if engine == "fcff":
+        out["sbc_check"] = sbc_check(store, ticker, inputs, on=on)
+        if inputs.get("margin_basis") is None:
+            out["basis_check"] = (
+                "margin basis not stated: near_op_margin is read as before stock compensation "
+                "(ex_sbc); state it with kernel dcf set-basis"
+            )
+        if amortized := amortization_check(store, ticker, inputs, on=on):
+            out["amortization_check"] = amortized
+        if paper := debt_check(store, ticker, inputs, on):
+            out["debt_check"] = paper
+    if engine == "onon_economic_fcff":
+        out["lease_basis"] = "in_opex"  # it charges rent
+    if engine in {"fcff", "onon_economic_fcff"} and (
+        twice := lease_check(store, ticker, engine, inputs, on)
+    ):
+        out["lease_check"] = twice
+    return out | ({"rate_check": drift} if drift else {})
 
 
 def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str, Any]]:
@@ -1576,11 +2118,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     cites["diluted_shares_m"] = shares.cite
     sheet = [f for f in plain if f.metric_key in _BALANCE]
     latest_end = max([annual[-1], *(f.period_end for f in sheet)])  # one balance-sheet date
-    at_end = sorted(  # a year end can be on file as Q4 and as FY: the quarter's row is kept
-        (f for f in sheet if f.period_end == latest_end),
-        key=lambda f: (f.period_type or "").startswith("Q"),
-    )
-    bridge = _bridge(store, {f.metric_key: f for f in at_end})
+    bridge = _bridge(store, _at(sheet, latest_end))
     missing = {key for key, used in bridge.items() if not used}
     main = [f for f in sheet if f.metric_key in _MAIN_DEBT and f.period_end >= annual[-1]]
     last = max((f.period_end for f in main), default=latest_end)
@@ -1589,7 +2127,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
     balance: dict[str, float] = {}
     for key, used in bridge.items():
         if used:
-            balance[key] = sum(sign * float(f.value or 0) for sign, f in used) / 1e6
+            balance[key] = _millions(used)
         if key not in missing:
             cites[key] = " ".join(f.cite for _, f in used)
     capex = outflow("capex", "capex_y1_m", 0.04) * rev * (1 + growth) / 1e6
@@ -1597,6 +2135,7 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         **SEED_ASSUMED,
         "seg:Total company:base": rev / 1e6,
         "seg:Total company:near": growth,
+        "margin_basis": "ex_sbc",
         "near_op_margin": margin,
         "terminal_op_margin": margin,
         "tax_rate": tax_rate,
@@ -1640,8 +2179,11 @@ def seed(store: KernelStore, ticker: str, *, on: str) -> tuple[Inputs, dict[str,
         "facts_period_end": annual[-1],
         "balance_as_of": latest_end,
         "from_facts": cites,
+        **_lease_basis(store, bridge["total_debt_m"], revenue),
         "assumed": sorted(
-            k for k in inputs if k not in {*cites, "adr_ratio", *(SHARED_KEYS if common else ())}
+            k
+            for k in inputs
+            if k not in {*cites, "adr_ratio", "margin_basis", *(SHARED_KEYS if common else ())}
         ),
         **held,
         "inputs_as_of": on,
@@ -1701,6 +2243,7 @@ def new(
     base = {**meta["source"], **_checks(store, ticker, "fcff", inputs, on)}
     base.pop("missing_facts", None)
     base |= _missing_facts(meta["source"], changes or {})  # an owner value fills its gap
+    _refuse_leases(ticker, base, changes or {})
     if preview:
         return {**run("fcff", inputs), "source": base}
     seeded = {"engine": "fcff", "inputs": inputs, "source": base}
@@ -1709,7 +2252,10 @@ def new(
         "edited": sorted(changes or {}),
         **_shared_from(seeded, changes or {}),
     }
-    return save(store, ticker, "fcff", inputs, on=on, source=source, price_cite=meta["price_cite"])
+    cite = meta["price_cite"]
+    return save(
+        store, ticker, "fcff", inputs, on=on, source=source, price_cite=cite, rules=max(RULES)
+    )
 
 
 def edit(
@@ -1734,9 +2280,11 @@ def edit(
         )
     inputs = _apply(dict(detail["inputs"]), changes)
     checks = {
+        **_kept_basis(detail.get("source") or {}),
         **_checks(store, ticker, detail["engine"], inputs, on),
         **_missing_facts(detail.get("source") or {}, changes),
     }
+    _refuse_leases(ticker, checks, changes)
     if preview:
         return {**run(detail["engine"], inputs), "source": checks}
     return save(
@@ -1779,6 +2327,7 @@ def refresh(store: KernelStore, ticker: str, *, on: str) -> sqlite3.Row:
             "from_run": f"[s:{base['id']}]",
             "inputs_from": detail.get("source"),
             "inputs_as_of": inputs_as_of(base),
+            **_kept_basis(detail.get("source") or {}),
             **_checks(store, ticker, detail["engine"], inputs, on),
             **_missing_facts(detail.get("source") or {}),
             **_shared_from(detail),
@@ -1894,6 +2443,54 @@ def _jump(base: sqlite3.Row, result: Mapping[str, Any]) -> dict[str, str]:
     }
 
 
+HOLD_MOVE = 0.10  # a rebuild that no one asked for may move the value this far, price aside
+
+
+def _shown(value: Any) -> str:
+    if not isinstance(value, int | float):
+        return "unset" if value is None else str(value)
+    return f"{value:,.0f}" if abs(value) >= 100 else f"{value:.4g}"
+
+
+def hold(base: sqlite3.Row, new: sqlite3.Row) -> str | None:
+    """Why the loop must not save ``new``, its rebuild of ``base``: it was made under another
+    calculation rule, or its value moves by over ``HOLD_MOVE`` with the price input held at the
+    old run's. Names the old value, the new value and the cause; None when it may be saved."""
+    was, now = (cast(dict[str, Any], json.loads(r["detail_json"])) for r in (base, new))
+    engine, before, after = str(was["engine"]), was["inputs"], now["inputs"]
+    old, pinned = float(base["value"]), {"price": before["price"]} if before.get("price") else {}
+    at_old_price = float(_value(engine, {**after, **pinned}))
+
+    def move(value: float) -> float:
+        return value / old - 1 if old > 0 else math.inf
+
+    causes: list[str] = []
+    rules = _rules(was), _rules(now)
+    if rules[0] != rules[1]:
+        said = "; ".join(RULES[n] for n in range(rules[0] + 1, rules[1] + 1))
+        causes.append(f"new calculation rule ({said})")
+    jumped = now["source"].get("value_check")
+    if jumped or round(abs(move(at_old_price)), 9) > HOLD_MOVE:
+        alone: list[tuple[float, str]] = []
+        for key in sorted(k for k in after if k != "price" and after[k] != before.get(k)):
+            step = f"{key} {_shown(before.get(key))} to {_shown(after[key])}"
+            try:
+                effect = move(float(_value(engine, {**before, key: after[key]})))
+            except DcfError:
+                alone.append((math.inf, step))
+            else:
+                alone.append((abs(effect), f"{step} ({effect:+.1%} alone)"))
+        alone.sort(key=lambda a: -a[0])
+        causes += [step for _, step in alone[:3]] or ["the price input"]
+    if not causes:
+        return None
+    return (
+        f"held, not saved: old value {old:,.2f} [s:{base['id']}], new value {new['value']:,.2f}, "
+        f"{at_old_price:,.2f} at the old price input ({move(at_old_price):+.1%}); cause: "
+        f"{'; '.join(causes)}. To accept it, run kernel dcf rebuild"
+    )
+
+
 def _refuse_jump(ticker: str, source: Mapping[str, Any], allow_jump: bool) -> None:
     if "value_check" in source and not allow_jump:
         raise DcfError(
@@ -1941,13 +2538,17 @@ def _rebuild_other(
         "facts_period_end": end,
         "edited": sorted(changes),
         "inputs_as_of": inputs_as_of(base),
+        **_checks(store, ticker, engine, inputs, on),
         **_jump(base, result),
         **_shared_from(detail, changes),
     }
+    _refuse_leases(ticker, source, changes)
     if preview:
         return {**result, "source": source}
     _refuse_jump(ticker, source, allow_jump)
-    return save(store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite)
+    return save(
+        store, ticker, engine, inputs, on=on, source=source, price_cite=price_cite, rules=max(RULES)
+    )
 
 
 def _plain(name: str) -> str:
@@ -2005,11 +2606,10 @@ def _capex_revenue(store: KernelStore, run: sqlite3.Row) -> float:
         detail = json.loads(run["detail_json"] or "{}")
         source = cast(dict[str, Any], detail.get("source") or {})
         moved = {*(source.get("edited") or ()), *(source.get("refreshed") or ())}
-        parent = re.search(r"\[s:(\d+)\]", str(source.get("from_run")))
-        older = store.series_by_id([int(parent[1])]) if parent else []
-        if "capex_y1_m" in moved or not older:
+        older = _made_from(store, source)
+        if "capex_y1_m" in moved or older is None:
             return _base_revenue(detail["inputs"])
-        run = older[0]
+        run = older
 
 
 def rebuild(
@@ -2112,6 +2712,9 @@ def rebuild(
     notes += [f"{key} {why}" for key, why in gaps.items()]
     if drift := _shared_drift(store, "fcff", inputs, on):
         notes.append(drift)
+    held_basis = cast(
+        dict[str, Any], meta["source"] if "total_debt_m" in keys else detail.get("source") or {}
+    )
     result = run("fcff", inputs)
     year = int(str(meta["source"]["facts_period_end"])[:4])
     check = []
@@ -2138,7 +2741,8 @@ def rebuild(
         "kept": sorted(k for k in old if k not in refreshed),
         "not_refreshed": notes,
         "consensus_check": check,
-        "sbc_check": sbc_check(store, ticker, inputs, on=on),
+        **_kept_basis(held_basis),
+        **_checks(store, ticker, "fcff", inputs, on),
         **({"missing_facts": gaps} if gaps else {}),
         "facts_period_end": meta["source"]["facts_period_end"],
         "edited": sorted(changes or {}),
@@ -2146,10 +2750,14 @@ def rebuild(
         **_jump(base, result),
         **_shared_from(detail, changes or {}),
     }
+    _refuse_leases(ticker, source, changes or {})
     if preview:
         return {**result, "source": source}
     _refuse_jump(ticker, source, allow_jump)
-    return save(store, ticker, "fcff", inputs, on=on, source=source, price_cite=meta["price_cite"])
+    cite = meta["price_cite"]
+    return save(
+        store, ticker, "fcff", inputs, on=on, source=source, price_cite=cite, rules=max(RULES)
+    )
 
 
 # --- sheets ----------------------------------------------------------------------------------
@@ -2279,6 +2887,13 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
     base = latest(store, ticker)
     detail: dict[str, Any] = json.loads(base["detail_json"]) if base is not None else {}
     old: Inputs = detail.get("inputs") or {}
+    changed = [k for k in inputs if inputs[k] != old.get(k)]
+    checks = {
+        **(_kept_basis(detail.get("source") or {}) if detail.get("engine") == engine else {}),
+        **_checks(store, ticker, engine, inputs, on),
+        **_missing_facts(detail.get("source") or {}, changed),
+    }
+    _refuse_leases(ticker, checks, changed)
     return save(
         store,
         ticker,
@@ -2289,11 +2904,9 @@ def import_sheet(store: KernelStore, ticker: str, path: Path, *, on: str) -> sql
             "kind": "sheet_import",
             "path": path.name,
             "sha256": digest,
+            **({} if base is None else {"from_run": f"[s:{base['id']}]"}),
             "inputs_as_of": on,
-            **_checks(store, ticker, engine, inputs, on),
-            **_missing_facts(
-                detail.get("source") or {}, [k for k in inputs if inputs[k] != old.get(k)]
-            ),
+            **checks,
         },
     )
 

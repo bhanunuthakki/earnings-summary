@@ -41,7 +41,7 @@ from kernel import acquire, calc, extract, facts, market, segments, valuation
 from kernel.facts import ResolvedFact
 from kernel.store import KernelStore
 
-QUARTERS, MIN_QUARTERS, MIN_PEERS = 8, 4, 3
+QUARTERS, MIN_QUARTERS = 8, 4
 PURE_PLAY = 50.0  # percent of revenue a peer's line needs for its multiples to join a median
 HISTORY_DAYS = 3 * 366 + 120  # 8 quarters, their year-ago quarters and a filing lag
 TRENDS = ("line_growth@1", "group_growth@1", "growth_gap@1", "set_share@1", "set_share_change@1")
@@ -326,7 +326,7 @@ def valuations(
     for measure, unit in MEASURES.items():
         found = [p.figures[measure] for p in peers if p.in_median and p.figures[measure].value]
         n, m = len(found), len(direct)
-        if n < MIN_PEERS:
+        if n < valuation.MIN_PEERS:
             medians[measure] = Fig(None, why=f"too few peers ({n} of {m})")
             continue
         row = valuation.save(

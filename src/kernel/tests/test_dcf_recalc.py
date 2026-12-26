@@ -53,6 +53,11 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [
         {**synthetic.FCFF, "adr_ratio": 2.0, "fx_to_usd": 0.15, "price": 9.0},
         {"adr_ratio": 1.0, "fx_to_usd": 0.16, "price": 4.5, "exit_multiple": 10.0},
     ),
+    (  # a margin already after stock compensation: the basis is a live cell
+        "fcff",
+        {**synthetic.FCFF, "margin_basis": "gaap"},
+        {"margin_basis": "ex_sbc", "near_sbc_pct": 0.04},
+    ),
     ("onon_economic_fcff", synthetic.ONON, {"wacc": 0.11, "base_growth_1": 0.2}),
     ("meli_sotp", synthetic.MELI, {"derive_capm": 1, "op_exit_ebitda_mult": 12.0}),
     ("platform_fcfe", synthetic.PLATFORM, {"derive_ke_capm": 1, "gpm_term": 0.55}),
@@ -221,6 +226,20 @@ def test_the_workbook_recalculates_as_the_kernel_values(
     book.save(path)
     back = dcf.import_sheet(store, "ACME", path, on="2026-11-02")
     assert float(back["value"]) == pytest.approx(moved["value_per_share"], rel=1e-9)
+
+
+@pytest.mark.parametrize(("engine", "inputs"), [case[:2] for case in CASES])
+def test_every_label_has_one_row_on_its_sheet(
+    store: KernelStore, tmp_path: Path, engine: str, inputs: dict[str, Any]
+) -> None:
+    """A model line keeps all its years on one row, the first line of a new sheet included."""
+    book = load_workbook(_export(store, engine, inputs, tmp_path / "acme.xlsx"))
+    labelled = [ws for ws in book.worksheets if ws["A1"].value in ("key", "output", "line")]
+    assert {"Inputs", "Outputs", "Model"} <= {ws.title for ws in labelled}
+    for ws in labelled:
+        labels = [str(ws.cell(r, 1).value) for r in range(2, ws.max_row + 1)]
+        repeated = {label for label in labels if labels.count(label) > 1}
+        assert not repeated, (ws.title, repeated)
 
 
 @pytest.mark.parametrize(

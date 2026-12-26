@@ -1695,8 +1695,11 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
             ),
         )
     editor = _editor(ticker, inputs)
+    review = dcf.review_state(store, row, dt.date.today().isoformat())
     head = (
-        f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
+        f"**Review state: {review.state.replace('_', ' ')}**. {review.why[0].upper()}{review.why[1:]}. "
+        + ("Sign it off with kernel dcf signoff. " if review.state == "unreviewed" else "")
+        + f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
         f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
     )
     if why := loop.dcf_review(store).get(ticker):
@@ -1830,6 +1833,11 @@ def _source_lines(source: dict[str, Any]) -> str:
         f"Kept: {', '.join(kept) or 'nothing'}.",
         *(f"Not refreshed: {n}." for n in cast(list[str], source.get("not_refreshed") or [])),
         *(f"Check: {n}." for n in cast(list[str], source.get("sbc_check") or [])),
+        *(
+            f"Check: {source[k]}."
+            for k in ("basis_check", "amortization_check", "debt_check", "lease_check")
+            if source.get(k)
+        ),
     ]
     return "<div class='prose'>" + "".join(f"<p>{_cites(x)}</p>" for x in lines) + "</div>"
 

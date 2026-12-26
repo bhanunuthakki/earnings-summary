@@ -56,7 +56,7 @@ test-serial:  ## Run the full suite in one process
 	$(PY) -m pytest -q
 
 test-recalc:  ## Run the DCF workbook recalculation tests
-	$(PY) -m pytest -q -m recalc $(PYTEST_RECALC_XDIST_ARGS) src/kernel/tests/test_dcf_recalc.py
+	$(PY) -m pytest -q -m recalc $(PYTEST_RECALC_XDIST_ARGS) src/kernel/tests/test_dcf_*.py
 
 instruction-check:  ## Validate layered instructions without app fixtures or DB setup
 	$(PY) execution/validate_directive_manifest.py
