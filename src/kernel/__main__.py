@@ -13,7 +13,10 @@ import argparse
 import datetime as dt
 import json
 import os
+import sqlite3
 import sys
+import tempfile
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
@@ -30,13 +33,17 @@ from kernel import (
     commitments,
     dcf,
     dcf_assume,
+    dcf_check,
+    dcf_reading,
     dcf_sheets,
+    dcf_tier,
     decisions,
     deck_notes,
     etf,
     extract,
     factors,
     facts,
+    gdrive,
     guards,
     insiders,
     ir_docs,
@@ -220,7 +227,7 @@ def _command(argv: list[str] | None) -> int:
         action="store_true",
         help="re-issue the latest readout and brief with the line (gated)",
     )
-    model = commands.add_parser("dcf", help="dated DCF runs: show, new, edit, refresh, sheets")
+    model = commands.add_parser("dcf", help="dated DCF runs: show, new, edit, check, sheets")
     model.add_argument(
         "verb",
         choices=[
@@ -230,6 +237,7 @@ def _command(argv: list[str] | None) -> int:
             "refresh",
             "rebuild",
             "export",
+            "check",
             "import",
             "push",
             "pull",
@@ -240,11 +248,46 @@ def _command(argv: list[str] | None) -> int:
             "signoff",
             "audit",
             "set-basis",
+            "set-tier",
+            "index",
+            "push-all",
+            "link",
         ],
     )
     model.add_argument(
-        "--reason", default="", help="signoff: why the value stands; set-basis: why it is right"
+        "--reason",
+        default="",
+        help="signoff: why the value stands; set-basis: why it is right; set-tier: why this "
+        "company differs; edit/import/pull: why the owner changed the numbers",
     )
+    model.add_argument(
+        "--tier",
+        choices=(*dcf_tier.TIERS, dcf_tier.DEFAULT),
+        help="set-tier: the kind of DCF this company needs; default follows its list again",
+    )
+    model.add_argument(
+        "--folder",
+        help="push/push-all: the Drive folder of new Sheets, by name or ID "
+        f"(default {dcf_sheets.FOLDER_ENV})",
+    )
+    model.add_argument(
+        "--apply",
+        action="store_true",
+        help="push-all: push; without it, only show what it would do",
+    )
+    model.add_argument("--sheet-id", default="", help="link: the Sheet's ID or address")
+    model.add_argument(
+        "--check-drive",
+        action="store_true",
+        help="index/push-all/link: also read each Sheet in Drive (a preview stays a preview)",
+    )
+    model.add_argument(
+        "--include-watchlist", action="store_true", help="index: Watchlist names too"
+    )
+    model.add_argument(
+        "--portfolio-only", action="store_true", help="push-all: leave out the Evaluation list"
+    )
+    model.add_argument("--json", action="store_true", help="index/push-all: JSON, not a table")
     model.add_argument(
         "--basis",
         choices=dcf.MARGIN_BASES,
@@ -253,22 +296,37 @@ def _command(argv: list[str] | None) -> int:
     model.add_argument("--note", help="shared: why the shared assumptions changed")
     model.add_argument("--db", type=Path, help="kernel database (all verbs but auth)")
     model.add_argument("--ticker", default="", help="the issuer (the per-issuer verbs)")
-    model.add_argument("--share-with", help="push: the owner's Google account for a new Sheet")
     model.add_argument(
-        "--overwrite", action="store_true", help="push: replace edits made in the Sheet"
+        "--share-with", help="push/push-all: the Google account to share a pushed Sheet with"
+    )
+    model.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="push/push-all: replace edits made in the Sheet, and make a new Sheet for one that is "
+        "in the trash or gone",
     )
     model.add_argument(
         "--set", dest="changes", action="append", default=[], help="new/edit: KEY=VALUE"
+    )
+    model.add_argument(
+        "--release",
+        action="append",
+        default=[],
+        metavar="KEY",
+        help="edit: give a number the owner set back to the evidence",
     )
     model.add_argument("--preview", action="store_true", help="new/edit: value it without saving")
     model.add_argument(
         "--save",
         action="store_true",
         help="assume: save the proposal in --path; reprice-all: save the new runs; "
-        "signoff: record it; set-basis: save the new run",
+        "signoff/set-tier/link: record it; set-basis: save the new run",
     )
     model.add_argument(
-        "--path", type=Path, help="export/import: the workbook; assume: the proposal file"
+        "--path",
+        type=Path,
+        help="export/import: the workbook; check: a saved workbook of the latest run (default a "
+        "new export); assume: the proposal file",
     )
     model.add_argument("--as-of", default=None, help="the run date, YYYY-MM-DD (default today)")
     book = commands.add_parser("portfolio", help="book weights and posture (never market values)")
@@ -772,13 +830,14 @@ def _command(argv: list[str] | None) -> int:
             return got.conversation_id
 
         def sheets(
-            store: KernelStore, ticker: str, share: str | None, pull: bool, overwrite: bool
+            store: KernelStore, ticker: str, text: str | None, pull: bool, overwrite: bool
         ) -> Any:
             try:
                 client = dcf_sheets.drive()
                 if pull:
-                    return dcf_sheets.pull(store, ticker, client, on=dt.date.today().isoformat())
-                return dcf_sheets.push(store, ticker, client, share_with=share, overwrite=overwrite)
+                    day = dt.date.today().isoformat()
+                    return dcf_sheets.pull(store, ticker, client, on=day, reason=text)
+                return dcf_sheets.push(store, ticker, client, share_with=text, overwrite=overwrite)
             except dcf.DcfError:
                 raise
             except Exception as error:  # a Google API failure: the page gets its kind only
@@ -792,7 +851,7 @@ def _command(argv: list[str] | None) -> int:
         tools = reader.Tools(
             ask=asker,
             push=lambda s, t, share, over: cast(dict[str, Any], sheets(s, t, share, False, over)),
-            pull=lambda s, t: sheets(s, t, None, True, False),
+            pull=lambda s, t, why: sheets(s, t, why, True, False),
             assume=assume,
         )
         reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
@@ -1091,6 +1150,61 @@ def _day(text: str | None) -> dt.date:
     return dt.date.fromisoformat(text) if text else dt.date.today()
 
 
+def _dcf_check(store: KernelStore, row: sqlite3.Row, path: Path | None) -> int:
+    """The findings on a saved workbook, or on a new export of the latest run; 1 on a block."""
+    ticker = str(row["ticker"])
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
+        if path is None:
+            path = dcf.export_sheet(row, Path(tmp) / f"{ticker}.xlsx", store)
+        read = dcf_reading.Reading(path)
+        report = dcf_check.check(store, dcf_reading.run_of(store, ticker, read), path)
+    for finding in report.findings:
+        print(finding)
+    print(f"{ticker}: {len(report.blocks)} blocks, {len(report.flags)} flags")
+    return 0 if report.ok else 1
+
+
+def _dcf_fleet(store: KernelStore, args: argparse.Namespace) -> int:
+    """``dcf index`` and ``dcf push-all``: one line for each company."""
+    client = dcf_sheets.drive() if args.apply or args.check_drive else None
+    if args.verb == "index":
+        rows = dcf_sheets.index(
+            store,
+            include_watchlist=args.include_watchlist,
+            check_drive=client is not None,
+            client=client,
+        )
+        for row in rows:
+            row["owner_set"] = "yes" if row["override"] else None
+        columns = ("ticker", "list", "tier", "owner_set", "run", "run_date", "engine", "class")
+        columns = (*columns, "sync", "review", "grade", "url")
+    else:
+        rows = dcf_sheets.push_all(
+            store,
+            folder=args.folder,
+            include_evaluation=not args.portfolio_only,
+            dry_run=not args.apply,
+            overwrite=args.overwrite,
+            client=client,
+            share_with=args.share_with,
+        )
+        columns = ("ticker", "list", "tier", "action", "reason", "why")
+    if args.json:
+        print(json.dumps(rows, indent=2))
+    else:
+        print(dcf_sheets.table(rows, columns))
+        if args.verb == "push-all":
+            counts = Counter(str(r["action"]) for r in rows)
+            print(
+                ", ".join(f"{n} {a.replace('_', ' ')}" for a, n in counts.items()) or "no company"
+            )
+            if not args.apply:
+                print("Preview: nothing was sent. Add --apply to push.")
+        if client is None:
+            print("Drive was not read: owner edits and missing Sheets do not show (--check-drive).")
+    return 1 if any(r.get("action") == "failed" for r in rows) else 0
+
+
 def _valuation_command(args: argparse.Namespace) -> int:
     """``market``, ``value``, ``dcf`` and ``portfolio``. Prints weights and ratios only."""
     store = KernelStore.open(args.db)
@@ -1192,6 +1306,8 @@ def _valuation_command(args: argparse.Namespace) -> int:
         if args.verb == "audit":
             print(json.dumps(dcf.audit(store, on=day), indent=2))
             return 0
+        if args.verb in {"index", "push-all"}:
+            return _dcf_fleet(store, args)
         if not ticker:
             print("kernel: dcf needs --ticker", file=sys.stderr)
             return 2
@@ -1204,6 +1320,21 @@ def _valuation_command(args: argparse.Namespace) -> int:
             )
             print(json.dumps(moved, indent=2))
             return 0
+        if args.verb == "set-tier":
+            if args.tier is None:
+                print("kernel: set-tier needs --tier", file=sys.stderr)
+                return 2
+            chosen = dcf_tier.set_tier(store, ticker, args.tier, args.reason, save_run=args.save)
+            print(json.dumps(chosen, indent=2))
+            return 0
+        if args.verb == "link":
+            if not args.sheet_id:
+                print("kernel: link needs --sheet-id", file=sys.stderr)
+                return 2
+            client = dcf_sheets.drive() if args.save or args.check_drive else None
+            linked = dcf_sheets.link(store, ticker, args.sheet_id, save=args.save, client=client)
+            print(json.dumps(linked, indent=2))
+            return 0
         if args.verb == "signoff":
             signed = dcf.signoff(store, ticker, args.reason, on=day, save_run=args.save)
             print(json.dumps(signed, indent=2))
@@ -1212,11 +1343,16 @@ def _valuation_command(args: argparse.Namespace) -> int:
             client = dcf_sheets.drive()
             if args.verb == "push":
                 pushed = dcf_sheets.push(
-                    store, ticker, client, share_with=args.share_with, overwrite=args.overwrite
+                    store,
+                    ticker,
+                    client,
+                    share_with=args.share_with,
+                    overwrite=args.overwrite,
+                    folder=args.folder,
                 )
                 print(json.dumps(pushed))
                 return 0
-            row = dcf_sheets.pull(store, ticker, client, on=day)
+            row = dcf_sheets.pull(store, ticker, client, on=day, reason=args.reason or None)
             print(json.dumps(dcf.as_dict(row), indent=2, default=str))
             return 0
         if args.verb == "assume" and args.save:
@@ -1241,8 +1377,19 @@ def _valuation_command(args: argparse.Namespace) -> int:
             return 0
         if args.verb in {"new", "edit", "rebuild"}:
             changes = dict(c.split("=", 1) for c in args.changes)
-            start = {"new": dcf.new, "edit": dcf.edit, "rebuild": dcf.rebuild}[args.verb]
-            got = start(store, ticker, changes, on=day, preview=args.preview)
+            if args.verb == "edit":
+                got = dcf.edit(
+                    store,
+                    ticker,
+                    changes,
+                    on=day,
+                    preview=args.preview,
+                    reason=args.reason or None,
+                    release=args.release,
+                )
+            else:
+                start = {"new": dcf.new, "rebuild": dcf.rebuild}[args.verb]
+                got = start(store, ticker, changes, on=day, preview=args.preview)
             if isinstance(got, dict):
                 print(
                     json.dumps(
@@ -1257,7 +1404,7 @@ def _valuation_command(args: argparse.Namespace) -> int:
         elif args.verb == "refresh":
             row = dcf.refresh(store, ticker, on=day)
         elif args.verb == "import":
-            row = dcf.import_sheet(store, ticker, args.path, on=day)
+            row = dcf.import_sheet(store, ticker, args.path, on=day, reason=args.reason or None)
         else:
             found = dcf.latest(store, ticker)
             if found is None:
@@ -1265,11 +1412,13 @@ def _valuation_command(args: argparse.Namespace) -> int:
                 return 1
             row = found
             if args.verb == "export":
-                print(dcf.export_sheet(row, args.path))
+                print(dcf.export_sheet(row, args.path, store))
                 return 0
+            if args.verb == "check":
+                return _dcf_check(store, row, args.path)
         print(json.dumps(dcf.as_dict(row), indent=2, default=str))
         return 0
-    except dcf.DcfError as error:
+    except (dcf.DcfError, gdrive.DriveError) as error:
         print(f"kernel: {error}", file=sys.stderr)
         return 1
     finally:

@@ -1,32 +1,50 @@
-"""``dcf_assume``: the LLM assumption pass for an FCFF run (legacy ``refresh_dcf_assumptions``).
+"""``dcf_assume``: the LLM assumption pass (legacy ``refresh_dcf_assumptions``).
 
-One membership call through ``kernel.llm`` proposes the owner-set drivers (segment growth,
-margins, tax, capex, terminal method, basis, multiple, g) from the run's reported facts and
-stored consensus, with legacy's prose: the story (``narrative``), the key judgments
-(``reasoning``), the gap to consensus (``consensus_comparison``) and one record per driver
-(anchor class, anchor, counter-argument, confidence, observable; legacy
-``DcfAssumptionRecord``). The proposal is analyst inference. Numbers in range become ``--set``
-edits, each with its record beside it (``why``). Each prose piece passes the citation gate
-(``artifacts.check``) or is withheld with its failures. Only the ``llm_call`` row is stored
-until the owner saves the reviewed proposal (``save``): a new run whose source keeps the prose
-and the records. As legacy's guard did, a proposal with a missing record for a value-deciding
-driver, or an empty consensus comparison, cannot be saved. Nor can one whose near-term margin
-is not clear of the GAAP operating margin: the engine subtracts stock compensation itself. For
-a run whose ``margin_basis`` is ``gaap`` the call still works before stock compensation; the
-run's own rates are added to the margins it reads and taken from the margins it proposes. The
-rest of ``dcf.sbc_check`` (a rate the pass cannot set) is shown and does not block.
+One membership call through ``kernel.llm`` proposes the owner-set drivers from the run's reported
+facts and stored consensus. The method is the live skill ``skills/dcf``; the evidence, the margin
+basis and the answer's shape are built here, because they follow the engine. An FCFF run sets
+segment growth, margins, tax, capex and the terminal method, basis, multiple and g. A driver run
+sets each lever of the issuer's spec (``dcf_specs``) for three cases.
+
+The answer also holds the story (``narrative``), the key judgments (``reasoning``), the gap to
+consensus (``consensus_comparison``) and one record per driver (anchor class, anchor,
+counter-argument, confidence, observable; legacy ``DcfAssumptionRecord``). The proposal is analyst
+inference. Numbers in range become ``--set`` edits, each with its record beside it (``why``). An
+explicit null keeps the current value (``unproposed``). A number the owner set is never changed: a
+different one is shown as a conflict and stored with the run. Each prose piece passes the citation
+gate (``artifacts.check``) or is withheld with its failures. Only the ``llm_call`` row is stored
+until the owner saves the reviewed proposal (``save``): a new run whose source keeps the prose and
+the records. As legacy's guard did, a proposal with a missing record for a value-deciding driver,
+or an empty consensus comparison, cannot be saved. Nor can one whose margins look like GAAP ones
+although the model charges stock compensation itself. For an FCFF run whose ``margin_basis`` is
+``gaap`` the call still works before stock compensation; the run's own rates are added to the
+margins it reads and taken from the margins it proposes. The rest of ``dcf.sbc_check`` (a rate the
+pass cannot set) is shown and does not block.
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
+import re
 import sqlite3
 from collections.abc import Callable, Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass, field
 from typing import Any, cast
 
-from kernel import artifacts, commitments, dcf, facts, llm, market
+from kernel import (
+    artifacts,
+    commitments,
+    dcf,
+    dcf_drivers,
+    dcf_readiness,
+    facts,
+    issuers,
+    llm,
+    loop,
+    market,
+)
 from kernel.store import KernelStore
 
 PURPOSE = "dcf_assumptions"
@@ -60,6 +78,7 @@ CLASSES = ("reported_fact", "management_statement", "calculation", "external_est
 CONFIDENCE = ("high", "medium", "low")
 PROSE = {"narrative": 4_000, "reasoning": 4_000, "consensus_comparison": 1_500}  # legacy caps
 RECORD_TEXT = {"anchor": 800, "counter_argument": 600, "observable": 400}
+CONFLICT_TEXT = 600
 _FIELD = {  # a record's field (the response key) -> the run input it explains
     "near_term_op_margin": "near_op_margin",
     "terminal_op_margin": "terminal_op_margin",
@@ -147,64 +166,167 @@ def _moved(inputs: Mapping[str, Any], sign: int) -> dict[str, float]:
     }
 
 
-def context(store: KernelStore, ticker: str, inputs: dict[str, Any], *, on: str) -> str:
-    """Reported history and management's statements with fact cites, stored consensus revenue,
-    the current inputs."""
+def _owner_lines(held: Mapping[str, Any], reasons: Mapping[str, Any]) -> list[str]:
+    return [
+        f"owner override (keep it): {key} = {value}"
+        + (f"; the owner's reason: {reasons[key]}" if reasons.get(key) else "")
+        for key, value in held.items()
+    ]
+
+
+def context(
+    store: KernelStore,
+    ticker: str,
+    inputs: dict[str, Any],
+    *,
+    on: str,
+    spec: dcf_drivers.Spec | None = None,
+    source: Mapping[str, Any] | None = None,
+) -> str:
+    """Reported history and management's statements with fact cites, stored consensus revenue, a
+    driver model's own evidence, the owner's overrides, the current inputs."""
     lines, closed = _reported(store, ticker, on)
     lines += _stated(store, ticker, closed)
     for end, row in market.current_consensus(store, ticker, "revenue", on).items():
         lines.append(
             f"consensus revenue {end}: {row['value']:,.0f} {row['currency'] or ''} [s:{row['id']}]"
         )
-    if inputs.get("margin_basis") == "gaap":
+    if spec is not None:
+        lines += _driver_evidence(store, ticker, inputs, spec, on)
+    if spec is None and inputs.get("margin_basis") == "gaap":
         inputs = {**inputs, **_moved(inputs, 1)}  # the pass works before stock compensation
-    left_out = ("bull:", "bear:", "weight:", "margin_basis")
+    stored = cast(list[dict[str, Any]], (source or {}).get("overrides") or [])
+    held = {k: inputs.get(k, v) for k, v in dcf.owned(source or {}).items()}
+    lines += _owner_lines(held, {str(x["key"]): x.get("reason") for x in stored})
+    left_out = (
+        ("weight:", "margin_basis") if spec else ("bull:", "bear:", "weight:", "margin_basis")
+    )
     shown = {k: v for k, v in inputs.items() if not k.startswith(left_out)}
     return "\n".join([*lines, "Current model inputs:", json.dumps(shown, sort_keys=True)])
 
 
+def _driver_evidence(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], spec: dcf_drivers.Spec, on: str
+) -> list[str]:
+    """What a driver model's levers are read against: the newest cross-check measures, company
+    guidance, the multiples of the peers and the company's own, and what the spec names."""
+    lines = [
+        f"lever {v.key}: {v.label} ({v.unit}; {'' if v.disclosed else 'not '}disclosed by the company)"
+        for v in spec.levers
+    ]
+    lines += [f"not modeled: {text}" for text in spec.not_modeled]
+    for label, metric in spec.cross_checks:
+        found = [
+            f
+            for f in facts.get(store, ticker, [metric]).facts
+            if f.dims == "{}" and f.value is not None and f.period_end <= on
+        ]
+        newest = sorted(found, key=lambda f: f.period_end)[-4:]
+        lines += [
+            f"cross-check, {label}, {f.period_type or 'period'} {f.period_end}: {f.value:g} "
+            f"{f.unit or ''} {f.cite}"
+            for f in newest
+        ] or [f"cross-check, {label}: no figure on file"]
+    end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
+    for g in dcf_readiness.guidance(store, ticker, end).values():
+        unit = "" if g.line.endswith(("_margin", "_eps")) else " million"
+        lines.append(
+            f"company guidance for the year to {end}, {g.line}: {g.low:g} to {g.high:g}{unit} {g.cite}"
+        )
+    median, beside = dcf_readiness.peers(store, ticker, on)
+    for p in (*median, *beside):
+        shown = "no multiple on file" if p.multiple is None else f"{p.multiple:.1f}x {p.cite}"
+        lines.append(
+            f"peer forward P/E, {p.ticker}: {shown}"
+            + (f" (outside the median: {p.reason})" if p.reason else "")
+        )
+    own = dcf_readiness.own_multiple(store, ticker, on)
+    if own.now is not None:
+        usual = "" if own.usual is None else f"; median of its history {own.usual:.1f}x"
+        lines.append(f"own forward P/E: {own.now:.1f}x {own.cite}{usual} ({own.span})")
+    return lines
+
+
+_RECORD = (
+    '{"field": "%s", "anchor_class": "calculation", "anchor": "%s", '
+    '"counter_argument": "The strongest reason it is wrong, and its direction.", '
+    '"confidence": "medium", "observable": "Quarterly release, segment table."}'
+)
+_CONFLICT = (
+    '"owner_conflicts": [{"input": "the overridden input, as listed", "proposed": 0.1, '
+    '"conflict": "Why the evidence disagrees."}]'
+)
+_TEXTS = (
+    '"narrative": "The story.", "reasoning": "The key judgments.",\n'
+    '"consensus_comparison": "The gap to consensus and its reason.",\n' + _CONFLICT
+)
+
+
+def _asked(title: str, basis: str, text: str, shape: str) -> str:
+    return (
+        f"{title}\n\n<skill>\n{loop.skill('dcf')}\n</skill>\n\n<basis>\n{basis}\n</basis>\n\n"
+        f"<evidence>\n{text}\n</evidence>\n\n{shape}"
+    )
+
+
 def prompt(ticker: str, text: str, names: list[str]) -> str:
+    """The FCFF task. Its margins are always before stock compensation, whatever the run's basis."""
     segs = ", ".join(f'"{s}": {{"near_term_growth": 0.10, "terminal_growth": 0.03}}' for s in names)
     needed = ", ".join(f'"segments.{s}.near_term_growth"' for s in names)
-    record = (
-        '{"field": "near_term_op_margin", "anchor_class": "calculation", "anchor": "FY2025 '
-        'operating income [f:ID] plus stock compensation [f:ID], over revenue [f:ID].", '
-        '"counter_argument": "The strongest reason it is wrong, and its direction.", '
-        '"confidence": "medium", "observable": "Quarterly release, segment table."}'
+    record = _RECORD % (
+        "near_term_op_margin",
+        "FY2025 operating income [f:ID] plus stock compensation [f:ID], over revenue [f:ID].",
     )
-    return f"""You are a valuation analyst setting a 10-year FCFF DCF for {ticker} in the style \
-of Aswath Damodaran. Ground every driver in the reported data below. Fade growth toward a mature \
-terminal rate; let margins normalize through operating leverage; converge capex toward \
-maintenance (capex/D&A near 1.0x) by the terminal year. Margins exclude stock compensation: \
-start from the ex-SBC operating margin below, never from GAAP operating income over revenue. The \
-model subtracts stock compensation itself, from each year's cash flow and from the terminal EBIT \
-and EBITDA, so a GAAP margin would charge it twice. Form your own view first, then compare with \
-consensus in "consensus_comparison": the gap and its reason. Do not move a value only to close a gap.
-
-Give one record in "assumption_records" for each of these fields: {needed}, \
+    basis = """Margin basis of this task: ex_sbc. Margins exclude stock compensation: start from \
+the ex-SBC operating margin below, never from GAAP operating income over revenue. The model \
+subtracts stock compensation itself, from each year's cash flow and from the terminal EBIT and \
+EBITDA, so a GAAP margin would charge it twice. Converge capex toward maintenance (capex/D&A near \
+1.0x) by the terminal year."""
+    shape = f"""Give one record in "assumption_records" for each of these fields: {needed}, \
 "near_term_op_margin", "terminal_op_margin", and "exit_multiple" (exit-multiple method) or \
-"terminal_growth_g" (perpetuity). You may add records for the other fields. anchor_class is \
-"reported_fact" or "calculation" only when the value or its inputs appear in the data below; \
-"management_statement" needs the speaker and date; "external_estimate" needs the publisher and \
-date; anything else is "judgment" and cannot have high confidence. "counter_argument" is the \
-strongest reason the value is wrong and its direction. "observable" is the disclosure that will \
-test it, or "none".
+"terminal_growth_g" (perpetuity). You may add records for the other fields. The model has one \
+value for each field: propose the base case.
 
-Prose rules (narrative, reasoning, consensus_comparison and each record's text): a code gate \
-checks every figure. Cite each reported figure with the [f:ID] or [s:ID] shown beside it. Do not \
-restate a value you propose (the owner sees it beside your text): write "the proposed margin", \
-not a number. A text with an uncited figure is withheld.
-
-{text}
-
-Return ONLY a JSON object with exactly these keys:
+Return ONLY a JSON object with exactly these keys ("owner_conflicts" is [] without a conflict):
 {{"segments": {{{segs}}}, "near_term_op_margin": 0.20, "terminal_op_margin": 0.25,
 "tax_rate": 0.21, "capex_pct_revenue": 0.05, "terminal_capex_da": 1.05,
 "terminal_method": "Exit multiple", "exit_basis": "EV/EBITDA", "exit_multiple": 15.0,
-"terminal_growth_g": 0.03, "narrative": "The story.", "reasoning": "The key judgments.",
-"consensus_comparison": "The gap to consensus and its reason.",
+"terminal_growth_g": 0.03, {_TEXTS},
 "assumption_records": [{record}]}}
 terminal_method is "Exit multiple" or "Perpetuity"; exit_basis is one of {", ".join(BASES)}."""
+    title = f"You are a valuation analyst setting a 10-year FCFF DCF for {ticker} in the style of "
+    return _asked(title + "Aswath Damodaran.", basis, text, shape)
+
+
+def driver_prompt(ticker: str, text: str, engine: str, spec: dcf_drivers.Spec) -> str:
+    """The task of a driver model: each lever of the spec, for each case, on the GAAP basis."""
+    keys = [v.key for v in spec.levers]
+    rows: list[str] = []
+    for key in keys:
+        lever = dcf_drivers.lever_of(engine, f"base:{key}")
+        one = "[0.1, 0.1, 0.1, 0.1]" if lever and lever.anchors else "12.0"
+        cases = ", ".join(f'"{case}": {one}' for case in dcf_drivers.CASES)
+        rows.append(f'"{key}": {{{cases}}}')
+    levers = ",\n".join(rows)
+    years = ", ".join(str(y) for y in dcf_drivers.ANCHORS)
+    basis = """Margin basis of this task: gaap. The model builds a GAAP income statement and \
+charges stock compensation once, through the lever "sbc". The gross margin and operating cost \
+levers are before stock compensation: do not put it in them as well. Never add it back to \
+operating income, to cash flow or to the terminal EBITDA. The exit multiple applies to EBITDA after \
+stock compensation."""
+    record = _RECORD % (keys[0], "FY2025 figure [f:ID] over revenue [f:ID].")
+    shape = f"""Give each lever for bear, base and bull. A list holds the values of forecast years \
+{years}; the model draws a straight line between them. Rates are decimals. Use null for a value \
+that no evidence supports. Give one record in "assumption_records" for each of these fields: \
+{", ".join(f'"{k}"' for k in keys)}. A record covers all three cases.
+
+Return ONLY a JSON object with exactly these keys ("owner_conflicts" is [] without a conflict). \
+The values here show the shape only:
+{{"levers": {{{levers}}},
+{_TEXTS},
+"assumption_records": [{record}]}}"""
+    title = f"You are a valuation analyst setting the levers of a 10-year driver DCF for {ticker}."
+    return _asked(title, basis, text, shape)
 
 
 def _parse(text: str) -> dict[str, Any]:
@@ -242,9 +364,16 @@ def _key(field: str, names: list[str]) -> str | None:
 
 
 def _records(
-    store: KernelStore, got: Mapping[str, Any], names: list[str], method: str
+    store: KernelStore,
+    got: Mapping[str, Any],
+    keys: Callable[[str], str | None],
+    needed: list[str],
+    *,
+    driver: bool = False,
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
-    """Each valid record keyed by the input it explains (its text gated), and the issues."""
+    """Each valid record keyed by the input or lever it explains (its text gated), and the issues.
+    ``keys`` gives that key for a record's field; each field of ``needed`` must have a record.
+    A ``driver`` model's reported or calculated anchor must also cite its figure."""
     raw = got.get("assumption_records")
     why: dict[str, dict[str, Any]] = {}
     issues: list[str] = [] if isinstance(raw, list) else ["assumption_records is not a list"]
@@ -254,31 +383,34 @@ def _records(
             issues.append("a record is not an object")
             continue
         rec = cast(dict[str, Any], item)
-        field = str(rec.get("field") or "")
-        key, bad = _key(field, names), []
+        name = str(rec.get("field") or "")
+        key, bad = keys(name), []
         if key is None:
-            bad.append(f"record for unknown field {field!r}")
-        elif field in fields:
-            bad.append(f"duplicate record for {field}")
+            bad.append(f"record for unknown field {name!r}")
+        elif name in fields:
+            bad.append(f"duplicate record for {name}")
         if rec.get("anchor_class") not in CLASSES or rec.get("confidence") not in CONFIDENCE:
-            bad.append(f"{field}: anchor_class or confidence is not an allowed value")
+            bad.append(f"{name}: anchor_class or confidence is not an allowed value")
         elif rec["anchor_class"] == "judgment" and rec["confidence"] == "high":
-            bad.append(f"{field}: a judgment anchor cannot carry high confidence")
-        for name, cap in RECORD_TEXT.items():
-            text = rec.get(name)
+            bad.append(f"{name}: a judgment anchor cannot carry high confidence")
+        elif (
+            driver
+            and rec["anchor_class"] in ("reported_fact", "calculation")
+            and not re.search(r"\[[fs]:\d+\]", str(rec.get("anchor")))
+        ):
+            bad.append(f"{name}: a {rec['anchor_class']} anchor needs the cite of its figure")
+        for part, cap in RECORD_TEXT.items():
+            text = rec.get(part)
             if not isinstance(text, str) or not text.strip() or len(text) > cap:
-                bad.append(f"{field}: {name} is empty or longer than {cap} characters")
-        fields.append(field)
+                bad.append(f"{name}: {part} is empty or longer than {cap} characters")
+        fields.append(name)
         if bad or key is None:
             issues += bad
             continue
         kept = {k: rec[k] for k in ("field", "anchor_class", "confidence")}
-        texts = {name: str(rec[name]).strip() for name in RECORD_TEXT}
+        texts = {part: str(rec[part]).strip() for part in RECORD_TEXT}
         failed = _gate(store, "\n".join(texts.values()))
         why[key] = kept | ({"withheld": failed} if failed else texts)
-    terminal = "exit_multiple" if method == "Exit multiple" else "terminal_growth_g"
-    needed = [f"segments.{s}.near_term_growth" for s in names]
-    needed += ["near_term_op_margin", "terminal_op_margin", terminal]
     issues += [f"missing record for {f}" for f in needed if f not in fields]
     return why, issues
 
@@ -347,6 +479,172 @@ def _gaap_issues(store: KernelStore, ticker: str, inputs: Mapping[str, Any], on:
     ]
 
 
+@dataclass
+class _Read:
+    """The numbers of an answer, by run input: in range, out of range, and left as they are."""
+
+    changes: dict[str, str] = field(default_factory=dict[str, str])
+    refused: dict[str, object] = field(default_factory=dict[str, object])
+    unproposed: list[str] = field(default_factory=list[str])
+
+    def take(self, key: str, value: object, bound: tuple[float, float]) -> float | None:
+        """Keep a number in range. An explicit null keeps the current value; anything else is
+        refused, never clipped."""
+        number = _num(value, bound)
+        if number is not None:
+            self.changes[key] = repr(number)
+        elif value is None:
+            self.unproposed.append(key)
+        else:
+            self.refused[key] = value
+        return number
+
+
+_ABSENT = "no value given"  # a field the answer leaves out is refused; a null is a stated gap
+
+
+def _read_fcff(got: Mapping[str, Any], inputs: Mapping[str, Any], year1: float) -> _Read:
+    out = _Read()
+    segs = cast(dict[str, dict[str, object]], got.get("segments") or {})
+    for s in dcf.segments(inputs):
+        for name, part in (("near_term_growth", "near"), ("terminal_growth", "term")):
+            out.take(f"seg:{s}:{part}", (segs.get(s) or {}).get(name, _ABSENT), BOUNDS[part])
+    out.take("near_op_margin", got.get("near_term_op_margin", _ABSENT), BOUNDS["near_op_margin"])
+    for key in (
+        "terminal_op_margin",
+        "tax_rate",
+        "terminal_capex_da",
+        "exit_multiple",
+        "terminal_growth_g",
+    ):
+        out.take(key, got.get(key, _ABSENT), BOUNDS[key])
+    if inputs.get("margin_basis") == "gaap":
+        for key in _MARGINS.keys() & out.changes.keys():
+            moved = _moved({**inputs, key: float(out.changes[key])}, -1)
+            out.changes[key] = repr(moved[key])
+    capex = got.get("capex_pct_revenue", _ABSENT)
+    share = _num(capex, BOUNDS["capex_pct_revenue"])
+    if share is not None:
+        out.changes["capex_y1_m"] = repr(share * year1)
+    elif capex is None:
+        out.unproposed.append("capex_y1_m")
+    else:
+        out.refused["capex_pct_revenue"] = capex
+    for key, name, allowed in (
+        ("terminal_method", "terminal_method", METHODS),
+        ("terminal_basis", "exit_basis", BASES),
+    ):
+        if got.get(name) in allowed:
+            out.changes[key] = str(got[name])
+        elif got.get(name, _ABSENT) is None:
+            out.unproposed.append(key)
+        else:
+            out.refused[key] = got.get(name, _ABSENT)
+    return out
+
+
+def _read_drivers(got: Mapping[str, Any], engine: str, spec: dcf_drivers.Spec) -> _Read:
+    """Each lever of the spec for each case at the anchor years. A list of another length is
+    refused whole: its years are not known."""
+    out = _Read()
+    raw = got.get("levers")
+    levers = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
+    for unknown in sorted(set(levers) - {v.key for v in spec.levers}):
+        out.refused[unknown] = levers[unknown]
+    for v in spec.levers:
+        body = levers.get(v.key)
+        cases = cast(dict[str, object], body) if isinstance(body, dict) else {}
+        for case in dcf_drivers.CASES:
+            key = f"{case}:{v.key}"
+            lever = dcf_drivers.lever_of(engine, key)
+            assert lever is not None  # the loader holds a spec to its archetype's levers
+            bound, value = (lever.low, lever.high), cases.get(case, _ABSENT)
+            if not lever.anchors:
+                out.take(key, value, bound)
+                continue
+            years = cast(list[object], value) if isinstance(value, list) else []
+            if value is None:
+                years = [None] * len(lever.anchors)
+            if len(years) != len(lever.anchors):
+                out.refused[key] = value
+                continue
+            for year, at in zip(lever.anchors, years, strict=True):
+                out.take(f"{key}:y{year}", at, bound)
+    return out
+
+
+def _conflicts(
+    store: KernelStore,
+    got: Mapping[str, Any],
+    changes: Mapping[str, str],
+    inputs: Mapping[str, Any],
+    source: Mapping[str, Any],
+    spec: dcf_drivers.Spec | None,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Where the evidence disagrees with a number the owner set: that number, the pass's and its
+    reason (gated). A value the pass changed without a stated conflict is one too. The run is
+    never moved by it. Also the issues of the conflicts the answer states."""
+    held = {k: inputs.get(k, v) for k, v in dcf.owned(source).items()}
+    out: dict[str, dict[str, Any]] = {
+        k: {"owner": held[k], "proposed": v} for k, v in changes.items() if k in held
+    }
+    issues: list[str] = []
+    raw = got.get("owner_conflicts")
+    for item in cast(list[object], raw) if isinstance(raw, list) else []:
+        told = cast(dict[str, Any], item) if isinstance(item, dict) else {}
+        key, text = str(told.get("input") or ""), told.get("conflict")
+        if key not in held:
+            issues.append(f"owner conflict for {key!r}, which is not a number the owner set")
+            continue
+        if not isinstance(text, str) or not text.strip() or len(text) > CONFLICT_TEXT:
+            issues.append(f"{key}: conflict is empty or longer than {CONFLICT_TEXT} characters")
+            continue
+        value = told.get("proposed")
+        if key in _MARGINS and spec is None and inputs.get("margin_basis") == "gaap":
+            number = _num(value, BOUNDS[key])
+            value = None if number is None else _moved({**inputs, key: number}, -1)[key]
+        entry = out.setdefault(key, {"owner": held[key], "proposed": value})
+        failed = _gate(store, text.strip())
+        entry |= {"withheld": failed} if failed else {"conflict": text.strip()}
+    return out, issues
+
+
+def _driver_sbc_issues(
+    store: KernelStore, ticker: str, preview: Mapping[str, Any], on: str
+) -> list[str]:
+    """The issue when a driver model's first year before stock compensation is not clear of the
+    reported GAAP margin: its cost levers then hold the charge that the ``sbc`` lever makes."""
+    rows = cast(list[dict[str, Any]], (preview.get("outputs") or {}).get("rows") or [])
+    reported, _ = dcf.sbc_basis(store, ticker, on)
+    if not rows or reported is None or not rows[0]["revenue"]:
+        return []
+    first = rows[0]
+    margin = first["non_gaap_operating_income"] / first["revenue"]
+    if not dcf.charges_sbc_twice(margin, reported.value, first["sbc"] / first["revenue"]):
+        return []
+    return [
+        f"the operating margin before stock compensation in year 1 is {margin:.1%}, not clear of "
+        f"the GAAP operating margin {reported.value:.1%}, so stock compensation looks charged "
+        "twice: propose the margin and cost levers before stock compensation"
+    ]
+
+
+def _spec(ticker: str, engine: str, inputs: Mapping[str, Any]) -> dcf_drivers.Spec:
+    try:
+        spec = dcf_drivers.load_spec(issuers.kernel_ticker(ticker))
+        if spec is None:
+            raise dcf.DcfError(f"{ticker}: a driver run needs a spec in dcf_specs for this pass")
+        dcf_drivers.spec_check(spec, engine, inputs)
+    except dcf_drivers.SpecError as error:
+        raise dcf.DcfError(str(error)) from error
+    return spec
+
+
+def covers(engine: str) -> bool:
+    """Whether the pass can propose the inputs of a run of ``engine``."""
+    return engine == "fcff" or engine in dcf_drivers.ENGINES
+
+
 def propose(
     store: KernelStore,
     ticker: str,
@@ -355,16 +653,22 @@ def propose(
     complete: Callable[[str], llm.Completion] = llm.complete,
 ) -> dict[str, Any]:
     """One call: the proposed ``--set`` edits with their records, the gated prose, the refused
-    fields and a valued preview."""
+    fields, the conflicts with the owner's numbers and a valued preview."""
     base = dcf.latest(store, ticker)
     if base is None:
         raise dcf.DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
     detail = json.loads(base["detail_json"])
-    if detail["engine"] != "fcff":
-        raise dcf.DcfError(f"{ticker}: the assumption pass covers FCFF runs only")
+    engine = str(detail["engine"])
+    if not covers(engine):
+        raise dcf.DcfError(f"{ticker}: the assumption pass covers FCFF and driver runs only")
     inputs = cast(dict[str, Any], detail["inputs"])
-    names = dcf.segments(inputs)
-    asked = prompt(ticker, context(store, ticker, inputs, on=on), names)
+    source = cast(dict[str, Any], detail.get("source") or {})
+    spec = None if engine == "fcff" else _spec(ticker, engine, inputs)
+    text = context(store, ticker, inputs, on=on, spec=spec, source=source)
+    if spec is None:
+        asked = prompt(ticker, text, dcf.segments(inputs))
+    else:
+        asked = driver_prompt(ticker, text, engine, spec)
     try:
         outcome: llm.Completion | llm.LLMError = complete(asked)
     except llm.LLMError as error:
@@ -373,58 +677,45 @@ def propose(
     if isinstance(outcome, llm.LLMError):
         raise dcf.DcfError(f"assumption pass failed: {outcome.reason}")
     got = _parse(outcome.text)
-    wanted: dict[str, tuple[object, tuple[float, float]]] = {}
-    segs = cast(dict[str, dict[str, object]], got.get("segments") or {})
-    for s in names:
-        for field, part in (("near_term_growth", "near"), ("terminal_growth", "term")):
-            wanted[f"seg:{s}:{part}"] = ((segs.get(s) or {}).get(field), BOUNDS[part])
-    wanted["near_op_margin"] = (got.get("near_term_op_margin"), BOUNDS["near_op_margin"])
-    for key in ("terminal_op_margin", "tax_rate", "terminal_capex_da", "exit_multiple"):
-        wanted[key] = (got.get(key), BOUNDS[key])
-    wanted["terminal_growth_g"] = (got.get("terminal_growth_g"), BOUNDS["terminal_growth_g"])
-    changes: dict[str, str] = {}
-    refused: dict[str, object] = {}
-    for key, (value, bound) in wanted.items():
-        number = _num(value, bound)
-        if number is None:
-            refused[key] = value
-            continue
-        if key in _MARGINS and inputs.get("margin_basis") == "gaap":
-            number = _moved({**inputs, key: number}, -1)[key]
-        changes[key] = repr(number)
-    year1 = float(detail["outputs"]["rows"][0]["revenue"])
-    capex = _num(got.get("capex_pct_revenue"), BOUNDS["capex_pct_revenue"])
-    if capex is None:
-        refused["capex_pct_revenue"] = got.get("capex_pct_revenue")
+    if spec is None:
+        read = _read_fcff(got, inputs, float(detail["outputs"]["rows"][0]["revenue"]))
     else:
-        changes["capex_y1_m"] = repr(capex * year1)
-    for key, field, allowed in (
-        ("terminal_method", "terminal_method", METHODS),
-        ("terminal_basis", "exit_basis", BASES),
-    ):
-        if got.get(field) in allowed:
-            changes[key] = str(got[field])
-        else:
-            refused[key] = got.get(field)
-    changes = {k: v for k, v in changes.items() if str(inputs.get(k)) != v}
+        read = _read_drivers(got, engine, spec)
+    moved = {k: v for k, v in read.changes.items() if str(inputs.get(k)) != v}
+    conflicts, issues = _conflicts(store, got, moved, inputs, source, spec)
+    changes = {k: v for k, v in moved.items() if k not in conflicts}
     checks: dict[str, Any] = {}
+    preview: dict[str, Any] = {}
     try:
-        preview = cast(dict[str, Any], dcf.edit(store, ticker, changes, on=on, preview=True))
+        preview = cast(dict[str, Any], dcf.edit(store, ticker, changes, on=on, preview=True,
+                                                note={"assumption_pass": {}}))  # fmt: skip
         valued: dict[str, Any] = {k: v["value_per_share"] for k, v in preview["scenarios"].items()
                                   if isinstance(v, dict)}  # fmt: skip
         checks = cast(dict[str, Any], preview["source"])
     except dcf.DcfError as error:
         valued = {"error": str(error)}
-    method = str(changes.get("terminal_method", inputs.get("terminal_method")))
-    why, issues = _records(store, got, names, method)
-    issues += _sbc_issues(store, ticker, got, float(inputs.get("near_sbc_pct", 0.0)), on)
-    issues += _gaap_issues(store, ticker, inputs, on)
+    if spec is None:
+        names = dcf.segments(inputs)
+        method = str(changes.get("terminal_method", inputs.get("terminal_method")))
+        terminal = "exit_multiple" if method == "Exit multiple" else "terminal_growth_g"
+        needed = [f"segments.{s}.near_term_growth" for s in names]
+        needed += ["near_term_op_margin", "terminal_op_margin", terminal]
+        why, wrong = _records(store, got, lambda name: _key(name, names), needed)
+        issues += wrong
+        issues += _sbc_issues(store, ticker, got, float(inputs.get("near_sbc_pct", 0.0)), on)
+        issues += _gaap_issues(store, ticker, inputs, on)
+    else:
+        levers = [v.key for v in spec.levers]
+        why, wrong = _records(store, got, {k: k for k in levers}.get, levers, driver=True)
+        issues += wrong + _driver_sbc_issues(store, ticker, preview, on)
     shown, withheld, prose_issues = _prose(store, got)
     return {
         "from_run": f"[s:{base['id']}]",
         "changes": changes,
         "why": why,
-        "refused": refused,
+        "refused": read.refused,
+        "unproposed": read.unproposed,
+        "conflicts": conflicts,
         "prose": shown,
         "withheld": withheld,
         "record_issues": prose_issues + issues,
@@ -445,17 +736,25 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
     if proposal.get("record_issues"):
         raise dcf.DcfError(f"{ticker}: the proposal cannot be saved: {proposal['record_issues']}")
     edits = cast(dict[str, Any], proposal.get("changes") or {})
-    changes = {str(k): str(v) for k, v in edits.items()}
-    if not changes:
+    if not edits:
         raise dcf.DcfError(f"{ticker}: the proposal changes no input")
+    held = dcf.owned(json.loads(base["detail_json"]).get("source") or {})
+    kept = {str(k): v for k, v in edits.items() if k in held}
+    changes = {str(k): str(v) for k, v in edits.items() if k not in held}
+    if not changes:
+        raise dcf.DcfError(f"{ticker}: the proposal changes only numbers the owner set")
     prose = cast(dict[str, Any], proposal.get("prose") or {})
     why = cast(dict[str, dict[str, Any]], proposal.get("why") or {})
+    conflicts = cast(dict[str, dict[str, Any]], proposal.get("conflicts") or {})
     texts = [str(v) for k, v in prose.items() if k in PROSE] + [
         str(r[n]) for r in why.values() for n in RECORD_TEXT if n in r
     ]
+    texts += [str(c["conflict"]) for c in conflicts.values() if "conflict" in c]
     if any(_gate(store, text) for text in texts):
         raise dcf.DcfError(f"{ticker}: a released text no longer passes the gate")
     note = {k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")}
+    note |= {"kept_for_owner": kept} if kept else {}
+    note |= {"owner_conflicts": conflicts} if conflicts else {}
     return cast(
         sqlite3.Row,
         dcf.edit(store, ticker, changes, on=on, note={"assumption_pass": note}),

@@ -27,6 +27,7 @@ from email.policy import HTTP
 from html import escape
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 from urllib.parse import parse_qs, quote, urlsplit
@@ -36,6 +37,9 @@ from kernel import (
     commitments,
     dcf,
     dcf_assume,
+    dcf_changes,
+    dcf_judge,
+    dcf_readiness,
     dcf_sheets,
     decisions,
     etf,
@@ -1077,6 +1081,7 @@ def _company_tools(store: KernelStore, ticker: str, issuer_id: int) -> str:
             if review_why
             else ""
         )
+        + reader_v4.dcf_summary(store, issuer_id, ticker)
         + drawer(
             "Supporting data",
             "DCF workbench, editor &amp; Google Sheets sync",
@@ -1638,6 +1643,9 @@ def _lever_rows(levers: list[dict[str, Any]]) -> list[str]:
     ]
 
 
+_REASON = "<input name='reason' placeholder='Why the numbers changed' aria-label='Reason'>"
+
+
 def _editor(ticker: str, inputs: dict[str, Any], *, open_: bool = False) -> str:
     fields = "".join(
         f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
@@ -1647,7 +1655,7 @@ def _editor(ticker: str, inputs: dict[str, Any], *, open_: bool = False) -> str:
     form = (
         f"<form method='post' action='/dcf/{quote(ticker)}'>"
         f"{_table(['Input', 'Value'], [fields])}"
-        "<button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
+        f"{_REASON} <button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
         "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form>"
     )
     return drawer("Supporting data", "Edit inputs", form, open_=open_)
@@ -1716,6 +1724,7 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         else ""
     )
     common = cast(dict[str, Any], detail.get("source") or {}).get("shared")
+    tests = _dcf_tests(store, row, detail)
     return (
         f"<div class='prose'>{markdown(head)}</div>"
         + "<p class='k-label'><a href='/dcf/assumptions'>Shared assumptions</a> (risk-free rate, "
@@ -1725,10 +1734,104 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
         + _table(["Scenario", "Per share"], values)
         + (f"<p class='k-label'>Expected value weights: {escape(weighted)}</p>" if weighted else "")
         + implied
+        + tests
+        + _dcf_grade(store, ticker)
         + shown
         + editor
         + _dcf_tools(store, ticker, row, str(detail.get("engine")))
     )
+
+
+def _dcf_tests(store: KernelStore, row: sqlite3.Row, detail: dict[str, Any]) -> str:
+    """What to know before the value is used: the open points, the tests of the end value, the
+    thesis limits a case crosses, why the value moved and the numbers the owner set."""
+    ticker, engine = str(row["ticker"]), str(detail.get("engine"))
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    out = cast(dict[str, Any], detail.get("outputs") or {})
+    source = cast(dict[str, Any], detail.get("source") or {})
+
+    def line(*cells: object) -> str:
+        return "<tr>" + "".join(f"<td>{_cites(str(c))}</td>" for c in cells) + "</tr>"
+
+    parts: list[str] = []
+    today = dt.date.today().isoformat()
+    if points := dcf_readiness.do_not_trust(store, row, today):
+        parts.append(
+            _section("Do not trust yet", _table(["Point", "Why"], [line(*x) for x in points]))
+        )
+    if isinstance(grown := out.get("implied_g"), dict):
+        held = cast(dict[str, float | None], grown)
+        checks = [cast(dict[str, str], out.get(k) or {}) for k in ("implied_g_check", "fade_check")]
+        rows = [
+            line(c, "—" if g is None else f"{g:.1%}", *(x.get(c) or "n/a" for x in checks))
+            for c, g in held.items()
+        ]
+        heads = ["Scenario", "Implied growth", "Against the Treasury yield", "Fade range"]
+        parts.append(_section("Tests of the end value", _table(heads, rows)))
+    limits = dcf_readiness.thesis_limits(ticker, engine, inputs)
+    if crossed := [x for x in limits if x.crossed]:
+        rows = [
+            line(
+                x.text,
+                *(f"Year {x.crossed[c][0]}" if c in x.crossed else "—" for c in ("bear", "base")),
+            )
+            for x in crossed
+        ]
+        heads = ["Limit (quarterly; the model is yearly)", "Bear", "Base"]
+        parts.append(_section("Thesis limits a case crosses", _table(heads, rows)))
+    if moved := cast(dict[str, Any], detail.get("changes") or {}):
+        steps = cast(list[dict[str, Any]], moved["steps"])
+        rows = [line(f"Value on {moved['from_on']}", f"{moved['before']:,.2f}", moved["from_run"])]
+        rows += [line(x["label"], f"{x['effect']:+,.2f}", x["why"]) for x in steps]
+        rows.append(line("Value of this run", f"{moved['after']:,.2f}", ""))
+        parts.append(_section("Why the value moved", _table(["Step", "Per share", "Inputs"], rows)))
+    last = {str(x["key"]): x for x in cast(list[dict[str, Any]], source.get("overrides") or [])}
+    if last:
+        rows = [
+            line(
+                dcf_changes.words(ticker, engine, key, inputs),
+                dcf_changes.figure(engine, key, x["from"]),
+                dcf_changes.figure(engine, key, x["to"]),
+                f"{x['at']}, {x['actor']}",
+                x["reason"] or "No reason is stored",
+            )
+            for key, x in sorted(last.items())
+        ]
+        heads = ["Input", "Before", "Set to", "When, by whom", "Reason"]
+        parts.append(_section("Numbers the owner set", _table(heads, rows)))
+    return "".join(parts)
+
+
+def _dcf_grade(store: KernelStore, ticker: str) -> str:
+    """The latest grade of the workbook by the independent judge, and what it found."""
+    held = dcf_judge.standing(store, ticker)
+    if held is None:
+        return _section("Workbook grade", _empty("No independent grade is stored."))
+    grade, state = held.detail, str(held.detail["result"]).replace("_", " ")
+    lead = f"**{state.capitalize()}**" if held.valid else f"**Out of date** (it was {state})"
+    head = f"{lead}: {held.words}. Reason: {grade['reason']}. Judge: {grade['judge_model']}."
+    parts = [f"<div class='prose'>{markdown(head)}</div>"]
+    if scores := cast(dict[str, float], grade["scores"]):
+        rows = [
+            f"<tr><td>{escape(k.replace('_', ' ').capitalize())}</td><td>{v:g}</td></tr>"
+            for k, v in scores.items()
+        ]
+        parts.append(_table(["Dimension", "Score of 5"], rows))
+    accepted = {int(a["finding"]): a for a in cast(list[dict[str, Any]], grade["accepted"])}
+    still_open = {n for n, _ in dcf_judge.open_findings(grade)}
+    listed: list[str] = []
+    for n, x in enumerate(cast(list[dict[str, Any]], grade["findings"]), 1):
+        if n not in still_open and n not in accepted:
+            continue
+        status = "Open"
+        if n in accepted:
+            status = f"Accepted on {accepted[n]['on']}: {accepted[n]['reason']}"
+        cells = (n, x["severity"], x["cell"], x["defect"], x["effect"], status)
+        listed.append("<tr>" + "".join(f"<td>{_cites(str(c))}</td>" for c in cells) + "</tr>")
+    if listed:
+        heads = ["No.", "Severity", "Cell", "Defect", "Effect", "Status"]
+        parts.append(_table(heads, listed))
+    return _section("Workbook grade", "".join(parts))
 
 
 def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -> str:
@@ -1747,6 +1850,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
     upload = (
         f"<form class='inline' method='post' action='{base}/import' enctype='multipart/form-data'>"
         "<input type='file' name='workbook' accept='.xlsx' required aria-label='Edited workbook'>"
+        f"{_REASON}"
         "<button class='k-btn k-btn-quiet k-btn-sm'>Upload and revalue</button></form>"
     )
     sync_state = dcf_sheets.sheet_status(store, ticker)
@@ -1763,7 +1867,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
             "rel='noopener noreferrer'>Open the Sheet</a>"
             + behind_pill
             + f"<form class='inline' method='post' action='{base}/pull'>"
-            "<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
+            f"{_REASON}<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
             + _armed(
                 f"{base}/push",
                 "Push to the Sheet",
@@ -1778,7 +1882,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
             "aria-label='Google account to share the new Sheet with'>"
             "<button class='k-btn k-btn-quiet k-btn-sm'>Create the Google Sheet</button></form>"
         )
-    refresh = (  # every engine but legacy_value rebuilds; the assumption pass is FCFF's
+    refresh = (  # every engine but legacy_value rebuilds
         f"<form class='inline' method='post' action='{base}/rebuild'>"
         "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='preview'>"
         "Rebuild from the latest print</button></form>"
@@ -1786,7 +1890,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         f"<form class='inline' method='post' action='{base}/assume'>"
         "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (about a minute)"
         "</button></form>"
-        if engine == "fcff"
+        if dcf_assume.covers(engine)
         else ""
     )
     return (
@@ -1804,11 +1908,28 @@ def sheet_edited_page(ticker: str, reason: str) -> str:
         f"{ticker} Sheet edited",
         _mast(f"{ticker} DCF", "Push stopped") + f"<p>{escape(reason)}</p><div class='dcf-tools'>"
         f"<form class='inline' method='post' action='{base}/pull'>"
-        "<button class='k-btn k-btn-primary k-btn-sm'>Pull edits from the Sheet</button></form>"
+        f"{_REASON}<button class='k-btn k-btn-primary k-btn-sm'>Pull edits from the Sheet</button></form>"
         + _armed(
             f"{base}/push",
             "Overwrite the Sheet's edits",
             "The Sheet's current contents are replaced; Google's version history still has them.",
+            "<input type='hidden' name='overwrite' value='1'>",
+        )
+        + f"</div><p><a href='/c/{quote(ticker)}'>Back to {escape(ticker)}</a></p>",
+    )
+
+
+def sheet_gone_page(ticker: str, reason: str) -> str:
+    """The push stopped because the Sheet is in the trash or gone: restore it, or make another."""
+    return _page(
+        f"{ticker} Sheet missing",
+        _mast(f"{ticker} DCF", "Push stopped")
+        + f"<p>{escape(reason)}</p><div class='dcf-tools'>"
+        + _armed(
+            f"/dcf/{quote(ticker)}/push",
+            "Make a new Sheet",
+            "The newest run goes to a new Sheet, and this page links to that one from now on. "
+            "Edits left in the old Sheet are not read.",
             "<input type='hidden' name='overwrite' value='1'>",
         )
         + f"</div><p><a href='/c/{quote(ticker)}'>Back to {escape(ticker)}</a></p>",
@@ -2023,6 +2144,44 @@ def _rounded(value: str) -> str:
         return value
 
 
+def _record_of(key: str, why: Mapping[str, object]) -> str:
+    """The record that covers an input: its own, or in a driver model the lever's, which covers
+    every case and year of it."""
+    lever = key.split(":")[1] if ":" in key else key
+    return lever if key not in why and lever in why else key
+
+
+def _proposed_rows(
+    changes: Mapping[str, str], why: Mapping[str, object], inputs: Mapping[str, object]
+) -> list[str]:
+    """Each proposed edit next to the model's, with its record once below the inputs it covers."""
+    rows: list[str] = []
+    order = sorted(changes, key=lambda k: (_record_of(k, why), k))
+    for record, keys in groupby(order, key=lambda k: _record_of(k, why)):
+        rows += [
+            f"<tr><td class='mono'>{escape(k)}</td>"
+            f"<td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
+            f"<td class='num'>{escape(_rounded(changes[k]))}</td></tr>"
+            for k in keys
+        ]
+        rows.append(f"<tr class='why'><td colspan='3'>{_why(why.get(record))}</td></tr>")
+    return rows
+
+
+def _conflict_rows(conflicts: Mapping[str, Mapping[str, object]]) -> list[str]:
+    return [
+        f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(c.get('owner')))}</td>"
+        f"<td class='num'>{escape(_rounded(str(c.get('proposed'))))}</td><td>"
+        + (
+            f"<small class='k-label'>Withheld: {escape(_failures(c['withheld']))}</small>"
+            if "withheld" in c
+            else _cites(str(c.get("conflict") or "No reason given."))
+        )
+        + "</td></tr>"
+        for k, c in sorted(conflicts.items())
+    ]
+
+
 def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> str:
     """The assumption pass for review: each proposed edit next to the model's with its record,
     the gated prose, what was withheld or refused, and Save. Save sends the reviewed proposal
@@ -2037,11 +2196,9 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
     issues = cast(list[object], proposal.get("record_issues") or [])
     refused = cast(dict[str, object], proposal.get("refused") or {})
     valued = cast(dict[str, object], proposal.get("preview") or {})
-    rows = [
-        f"<tr><td class='mono'>{escape(k)}</td><td class='num'>{escape(str(inputs.get(k, '—')))}</td>"
-        f"<td class='num'>{escape(_rounded(v))}</td></tr><tr class='why'><td colspan='3'>{_why(why.get(k))}</td></tr>"
-        for k, v in sorted(changes.items())
-    ]
+    rows = _proposed_rows(changes, why, inputs)
+    conflicts = cast(dict[str, dict[str, object]], proposal.get("conflicts") or {})
+    unproposed = cast(list[str], proposal.get("unproposed") or [])
     values = [
         f"<tr><td>{escape(k)}</td><td class='num'>"
         f"{_number(v, 'per_share') if isinstance(v, (int, float)) else escape(str(v))}</td></tr>"
@@ -2088,6 +2245,21 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
             f"<p class='k-label'>Refused (out of range, never clipped): "
             f"{escape(', '.join(f'{k} {v}' for k, v in sorted(refused.items())))}</p>"
             if refused
+            else ""
+        )
+        + (
+            f"<p class='k-label'>No evidence, so the current value stays: "
+            f"{escape(', '.join(sorted(unproposed)))}</p>"
+            if unproposed
+            else ""
+        )
+        + (
+            _section(
+                "Disagrees with a number you set",
+                _table(["Input", "Yours", "Proposed", "Reason"], _conflict_rows(conflicts))
+                + "<p class='k-label'>Your number stays in the model.</p>",
+            )
+            if conflicts
             else ""
         )
         + told
@@ -2308,7 +2480,7 @@ class Tools:
     ask: Asker | None = None
     # Sheets: (store, ticker, share_with, overwrite the owner's Sheet edits)
     push: Callable[[KernelStore, str, str | None, bool], dict[str, Any]] | None = None
-    pull: Callable[[KernelStore, str], object] | None = None
+    pull: Callable[[KernelStore, str, str | None], object] | None = None  # why they changed
     assume: Callable[[KernelStore, str], dict[str, Any]] | None = None  # one LLM call
 
 
@@ -2392,7 +2564,7 @@ def move_listed(store: KernelStore, form: Mapping[str, str]) -> None:
 # --- server ----------------------------------------------------------------------------------
 
 
-_FORM_LIMIT = 64_000
+_FORM_LIMIT = 256_000  # a reviewed driver-model proposal comes back whole
 _UPLOAD_LIMIT = 25_000_000  # an edited workbook
 _XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
@@ -2426,11 +2598,13 @@ def workbook(store: KernelStore, ticker: str) -> tuple[str, bytes]:
         raise NotFoundError(f"no DCF for {ticker}")
     name = f"{ticker}_dcf_s{row['id']}_{row['observed_on']}.xlsx"
     with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        return name, dcf.export_sheet(row, Path(tmp) / name).read_bytes()
+        return name, dcf.export_sheet(row, Path(tmp) / name, store).read_bytes()
 
 
-def import_workbook(store: KernelStore, ticker: str, filename: str, data: bytes) -> object:
-    """Save an uploaded workbook's Inputs as a new run, once its header names ``ticker``."""
+def import_workbook(
+    store: KernelStore, ticker: str, filename: str, data: bytes, reason: str | None = None
+) -> object:
+    """Save the edits of an uploaded workbook as a new run, once it names ``ticker``."""
     from openpyxl import load_workbook
 
     safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:80] or "upload.xlsx"
@@ -2439,15 +2613,17 @@ def import_workbook(store: KernelStore, ticker: str, filename: str, data: bytes)
         path.write_bytes(data)
         try:
             book = load_workbook(path, read_only=True)
-            header = str(book["Inputs"].cell(1, 3).value or "")
+            old = "Inputs" in book.sheetnames  # the import itself reads the ticker of a newer one
+            header = str(book["Inputs"].cell(1, 3).value or "") if old else ticker
             book.close()
-        except Exception as error:  # not an xlsx, or no Inputs sheet
+        except Exception as error:  # not an xlsx
             raise ValueError(f"not a kernel DCF workbook ({type(error).__name__})") from None
         if header.split(" ", 1)[0] != ticker:
             raise ValueError(
                 f"this workbook is for {header.split(' ', 1)[0] or 'no ticker'}, not {ticker}"
             )
-        row = dcf.import_sheet(store, ticker, path, on=dt.date.today().isoformat())
+        day = dt.date.today().isoformat()
+        row = dcf.import_sheet(store, ticker, path, on=day, reason=reason)
     store.commit()
     return row
 
@@ -2724,12 +2900,11 @@ def make_handler(
                     )
                     changes = {k: v for k, v in changes.items() if str(known.get(k)) != v}
                     preview = form.get("action") != "save"
-                    done = (dcf.edit if base else dcf.new)(
-                        store,
-                        path[1].upper(),
-                        changes,
-                        on=dt.date.today().isoformat(),
-                        preview=preview,
+                    who, why = path[1].upper(), form.get("reason")
+                    done = (
+                        dcf.edit(store, who, changes, on=today, preview=preview, reason=why)
+                        if base
+                        else dcf.new(store, who, changes, on=today, preview=preview)
                     )
                     if preview and isinstance(done, dict):
                         page = _page(
@@ -2769,10 +2944,11 @@ def make_handler(
             """One workbook action; a page to show (rebuild preview, the assumption pass) or
             None to go back to the company page."""
             day = dt.date.today().isoformat()
+            why = form.get("reason", "").strip() or None
             if verb == "import":
                 if "workbook" not in files or not files["workbook"][1]:
                     raise ValueError("choose the edited workbook first")
-                import_workbook(store, ticker, *files["workbook"])
+                import_workbook(store, ticker, *files["workbook"], why)
             elif verb == "push":
                 if kit.push is None:
                     raise ValueError("Google Sheets is not wired in this reader")
@@ -2785,10 +2961,12 @@ def make_handler(
                     )
                 except dcf_sheets.SheetEditedError as edited:
                     return sheet_edited_page(ticker, str(edited))
+                except dcf_sheets.SheetGoneError as gone:
+                    return sheet_gone_page(ticker, str(gone))
             elif verb == "pull":
                 if kit.pull is None:
                     raise ValueError("Google Sheets is not wired in this reader")
-                kit.pull(store, ticker)
+                kit.pull(store, ticker, why)
                 store.commit()
             elif verb == "rebuild":
                 saving = form.get("action") == "save"

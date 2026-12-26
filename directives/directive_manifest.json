@@ -20,6 +20,20 @@
       "authority_domains": [
         "host_operations"
       ]
+    },
+    "dcf_gsheets_setup.md": {
+      "class": "runbook",
+      "summary": "DCF Google Sheets round-trip procedure.",
+      "governed_by": [
+        "dcf_valuation.md"
+      ]
+    },
+    "dcf_valuation.md": {
+      "class": "canonical",
+      "summary": "DCF method, presentation, readiness and promotion policy.",
+      "authority_domains": [
+        "dcf_valuation"
+      ]
     }
   }
 }
