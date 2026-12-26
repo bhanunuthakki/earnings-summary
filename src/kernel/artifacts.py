@@ -59,8 +59,9 @@ Rules (spec P2, with one tightening):
   right: growth in the reporting currency and in US dollars are two figures. The rule reads only
   words attached to the figure (``50.9% in US dollars``, ``USD revenue grew 50.9%``, ``$38
   billion``, a table row's own label), and passes a figure that another cite of its sentence
-  states. ``save(relabel=True)``, a writer's last attempt, corrects such a label instead of
-  refusing the text: it names the cited fact's own currency. A label that another figure may share
+  states. A figure whose own labels disagree (``TWD989.9 billion (USD)``) is refused too.
+  ``save(relabel=True)``, a writer's last attempt, corrects such labels instead of refusing the
+  text: each one names the cited fact's own currency. A label that another figure may share
   stays, and the one wrong figure is marked as the exception (``50.9% (TWD, not USD)``). The
   citation list records each corrected sentence (``lane: currency_label``).
 
@@ -625,9 +626,12 @@ _DESCRIBES = (
     r"(?:(?<=[a-rt-z])[\s-]+|-)(?!(?i:terms|basis|and|or|but|while|which|as|at|by|for|from|in|on"
     r"|over|to|with|when|this|last|versus|against|compared)\b)[a-z]"
 )
+# What a correction writes after a figure's own currency when the label must stay: ", not USD".
+_DENIED = rf"(?:,\s+not\s+(?P<denied>{_UNNAMED}(?:\s+or\s+{_UNNAMED})*))?"
 _CURRENCY_AFTER = (  # each starts where the figure ends
-    re.compile(  # "50.9% (USD)", and "50.9% (TWD, not USD)" as a correction writes it
-        rf"\s?\(\s*{_NAMED}(?:[\s-]+(?i:terms|basis|growth))?(?:,\s+not\s+{_UNNAMED})?\s*\)"
+    re.compile(  # "50.9% (USD)", "50.9% [f:1] (USD)", "50.9% (TWD, not USD)"
+        r"\s*(?:\[[a-z]:[^\]]*\]\s*)*"
+        rf"(?P<tag>\(\s*{_NAMED}(?:[\s-]+(?i:terms|basis|growth))?{_DENIED}\s*\))"
     ),
     re.compile(rf"\s?{_NAMED}(?=\s*(?:$|[\[.,;|)]|(?i:growth|terms|basis|revenue|sales)\b))"),
     # "50.9% year over year [f:1] in US dollars", but not where the words introduce another figure:
@@ -639,7 +643,8 @@ _CURRENCY_AFTER = (  # each starts where the figure ends
         r"(?i:(?:(?:when\s+)?(?:measured|expressed|stated|reported)\s+)?in"
         r"|on\s+an?(?=\s[^,;()\[\]\d]{2,30}?[\s-](?:terms|basis)\b))\s+"
         rf"{_NAMED}(?!{_DESCRIBES})(?:[\s-]+(?i:terms|basis))?+"
-        rf"(?![\s,:=]*(?:(?i:an?|the|its|it|that)\s+)?{_MEASURED}{_MOVED}[$\u20ac\u00a3]?\d)"
+        rf"(?![\s,:=]*(?:(?i:an?|the|its|it|that)\s+)?{_MEASURED}{_MOVED}"
+        rf"(?:{_UNNAMED}\s?|[$\u20ac\u00a3])?\d)"
         r"(?![\s,]+(?:(?!(?i:and|or|but|while|which)\b)\w+\s+){0,3}"
         r"(?i:was|were|is|rose|grew|fell|came)\b)"
     ),
@@ -653,6 +658,12 @@ _CURRENCY_OPENS = re.compile(
 _SHARES_LABEL = re.compile(
     rf"(?:[\s-]+(?i:terms|basis))?\s*(?:,?\s*(?i:and|or)\b|,\s*{_MEASURED}{_MOVED}$)"
 )
+# Beside a label on the figure itself, these name another thing: "US dollar-denominated sales were
+# TWD989.9 billion" and, with another currency on the figure, a rate: "USD rose to TWD32.5".
+_BILLED = re.compile(r"[\s-]+denominated\b", re.IGNORECASE)
+# Neither is the end of another figure: "41.2% in US dollars to TWD989.9 billion".
+_RATE = re.compile(rf"(?:(?<![Ii]n\s){_UNNAMED}\s+(?=[a-z]){_MOVED}|{_UNNAMED}\s+to\s+)$")
+_TWICE = re.compile(r"\b([A-Z]{3}) \1(?=\d)")  # "USD $989.9 billion" corrected
 _TOLD = re.compile(r"\[f:(\d+)\] is ([A-Z]{3}), not ([A-Z]{3})")
 Span = tuple[int, int]
 Fix = tuple[int, int, str]  # the span of a sentence to replace, and what with
@@ -675,36 +686,99 @@ def in_currency(text: str, before: str, after: str) -> str:
     return _CURRENCY_NAME.sub(lambda m: after if m.lastgroup == before else m[0], text)
 
 
-def _said_currency(sentence: str, start: int, end: int, money: bool) -> dict[str, Span]:
-    """Each currency the words attached to a figure put it in, and where they name it. In a table
-    row a figure whose cell names no currency takes the one its row label names."""
+def _named_at(found: re.Match[str]) -> tuple[str, Span]:
+    """The currency a pattern found, and where it is named."""
+    code = next(code for code in _CURRENCIES if found[code])
+    return code, found.span(code)
 
-    def named(found: re.Match[str]) -> tuple[str, Span]:
-        return str(found.lastgroup), found.span(str(found.lastgroup))
 
-    first, last = 0, len(sentence)
+def _blanked(text: str, span: Span) -> str:
+    """``text`` without the label at ``span`` and its brackets, every other place kept."""
+    a, b = span
+    if text[a - 1 : a] == "(" and text[b : b + 1] == ")":
+        a, b = a - 1, b + 1
+    return text[:a] + " " * (b - a) + text[b:]
+
+
+def _labels_after(sentence: str, end: int, last: int) -> list[tuple[str, Span]]:
+    """The labels that follow the figure ending at ``end``, in the text up to ``last``."""
+    out: list[tuple[str, Span]] = []
+    text = sentence[:last]
+    while found := next(filter(None, (p.match(text, end) for p in _CURRENCY_AFTER)), None):
+        code, span = _named_at(found)
+        if not _PAIRED_AFTER.match(sentence, span[1]):
+            out.append((code, span))
+        text = _blanked(text, span)
+    return out
+
+
+def _cell(row: str, start: int, end: int) -> Span:
+    """Where the table cell around a place of ``row`` starts and ends."""
+    last = row.find("|", end)
+    return row.rfind("|", 0, start) + 1, last if last >= 0 else len(row)
+
+
+def _attached(sentence: str, start: int, end: int, money: bool) -> list[tuple[str, Span]]:
+    """The labels a figure has in its own sentence or table cell."""
     row = sentence.startswith("|")
-    if row:
-        first = sentence.rfind("|", 0, start) + 1
-        last = sentence.find("|", end) if "|" in sentence[end:] else last
-    cell = sentence[first:start]
-    out: dict[str, Span] = {}
+    first, last = _cell(sentence, start, end) if row else (0, len(sentence))
+    said: list[tuple[str, Span]] = []
     if money and (symbol := _SYMBOLS.get(sentence[start])):
-        out[symbol] = (start, start + 1)
+        said.append((symbol, (start, start + 1)))
+    said += _labels_after(sentence, end, last)
+    loose: list[tuple[str, Span]] = []  # another figure's or thing's, when this one has its own
+    text = sentence[first:start]
     for pattern in _CURRENCY_BEFORE[0 if money else 1 :]:
-        if found := pattern.search(cell):
-            code, (a, b) = named(found)
-            if pattern is _CURRENCY_BEFORE[0] or not _PAIRED_BEFORE.search(cell[:a]):
-                out.setdefault(code, (first + a, first + b))
-    for pattern in _CURRENCY_AFTER:
-        if found := pattern.match(sentence[:last], end):
-            code, span = named(found)
-            if not _PAIRED_AFTER.match(sentence, span[1]):
-                out.setdefault(code, span)
-    if row and not out and not _CURRENCY_NAME.search(sentence[first:last]):
-        label_end = sentence.find("|", 1)
-        labels = dict(named(m) for m in _CURRENCY_NAME.finditer(sentence, 0, max(label_end, 0)))
-        out = labels if len(labels) == 1 else {}
+        while found := pattern.search(text):
+            code, (a, b) = _named_at(found)
+            span = (first + a, first + b)
+            if pattern is not _CURRENCY_BEFORE[0]:
+                if _PAIRED_BEFORE.search(text[:a]):
+                    break
+                earlier = [e for _, s, e in _placed(sentence) if first <= s and e <= span[0]]
+                others = [label for e in earlier for label in _labels_after(sentence, e, last)]
+                rate = _RATE.search(text) and any(code != own for own, _ in said)
+                if rate or _BILLED.match(text, b) or (code, span) in others:
+                    loose.append((code, span))
+                    break
+            said.append((code, span))
+            text = _blanked(text, (a, b))
+    return said or loose
+
+
+def _row_labels(row: str, start: int, end: int, money: bool) -> list[tuple[str, Span]]:
+    """Where the row label names the currency of the figure at ``start``. A cell that names another
+    one is an exception to the label, unless the label covers no other figure of the row."""
+    labels = [_named_at(m) for m in _CURRENCY_NAME.finditer(row, 0, max(row.find("|", 1), 0))]
+    codes = {code for code, _ in labels}
+    if len(codes) != 1:
+        return []
+
+    def named(a: int, b: int, money: bool) -> tuple[set[str], set[str]]:
+        """The currencies of the figure at ``a``, and those its cell names besides."""
+        first, last = _cell(row, a, b)
+        return {c for c, _ in _attached(row, a, b, money)}, currencies_named(row[first:last])
+
+    own, cell = named(start, end, money)
+    if own | cell <= codes:
+        return labels
+    rest = [named(a, b, not f.percent_like) for f, a, b in _placed(row) if a > labels[-1][1][1]]
+    return [] if any(not own or codes <= own | cell for own, cell in rest) else labels
+
+
+def _said_currency(sentence: str, start: int, end: int, money: bool) -> dict[str, list[Span]]:
+    """Each currency the words attached to a figure put it in, and every place they name it. In a
+    table row the row label counts too (``_row_labels``). A currency the figure is said not to be
+    in ("(TWD, not USD)") is left out."""
+    said = _attached(sentence, start, end, money)
+    if sentence.startswith("|"):
+        said += _row_labels(sentence, start, end, money)
+    tag = _CURRENCY_AFTER[0].match(sentence, end)
+    denied = currencies_named(tag["denied"] or "") if tag else set[str]()
+    out: dict[str, list[Span]] = {}
+    for code, span in dict.fromkeys(said):
+        if code not in denied:
+            out.setdefault(code, []).append(span)
     return out
 
 
@@ -734,13 +808,17 @@ def rate_currency(text: str, low: float, high: float | None = None) -> str | Non
 def _may_share(sentence: str, label: Span, mine: Span, other: Figure, place: Span) -> bool:
     """Whether the currency named at ``label``, which the figure at ``mine`` takes, may be read
     as that of the ``other`` figure too. In doubt it may."""
-    if said := _said_currency(sentence, *place, money=not other.percent_like):
-        return label in said.values()
+    said = _said_currency(sentence, *place, money=not other.percent_like)
+    spans = [span for named in said.values() for span in named]
+    if label in spans:
+        return True
+    if any(span != (place[0], place[0] + 1) for span in spans):
+        return False  # words of its own; a bare "$" may still lean on this label
     (a, b), (start, end) = label, mine
     if sentence.startswith("|") and "|" in sentence[min(b, place[1]) : max(a, place[0])]:
         return a < sentence.find("|", 1)  # a row label covers every cell
     between = sentence[b:start] if a < start else sentence[end:a]
-    if not between.strip(" ("):  # "US$38 billion", "38 billion USD", "50.9% (USD)"
+    if not _CITE.sub("", between).strip(" ("):  # "US$38 billion", "38 billion USD", "50.9% (USD)"
         return False
     if a < start:  # "In US dollars, revenue grew 50.9% and operating cash flow 21.5%"
         return place[0] > b
@@ -757,7 +835,7 @@ def relabelled(body: str, fixes: Fixes) -> tuple[str, list[dict[str, object]]]:
         text = sentence
         for a, b, words in sorted({fix for fix, _ in found}, reverse=True):
             text = text[:a] + words + text[b:]
-        fixed[sentence] = text
+        fixed[sentence] = _TWICE.sub(r"\1 ", text)
     lines: list[str] = []
     for line in body.split("\n"):
         out, at = "", 0
@@ -934,8 +1012,9 @@ def check(
         )
 
     def mislabelled(sentence: str, cites: Sequence[tuple[str, str]]) -> Iterator[GateFailure]:
-        """Each figure said to be in a currency its fact is not in. A figure that any other cite
-        of the sentence states is left alone: that cite may be the one in that currency."""
+        """Each figure said to be in a currency its fact is not in, also beside the right one. A
+        figure with one currency that any other cite of the sentence states is left alone: that
+        cite may be the one in that currency."""
         based = [int(i) for k, i in cites if k == "f" and i.isdigit() and int(i) in bases]
         placed = _placed(sentence) if based else []
         for figure, start, end in placed:
@@ -944,22 +1023,36 @@ def check(
                 continue
             money = any(fact_rows[i]["unit"] not in calc.PROPORTIONS for i in held)
             said = _said_currency(sentence, start, end, money)
-            if not said or not said.keys().isdisjoint(bases[i] for i in held):
+            wrong = sorted(said.keys() - {bases[i] for i in held})
+            if not wrong:
                 continue
             rest = [c for c in cites if c not in {("f", str(i)) for i in held}]
-            if unsupported(figure, sentence, rest) in {None, "table_cell_ambiguous"}:
+            stated = unsupported(figure, sentence, rest) in {None, "table_cell_ambiguous"}
+            if stated and len(said) == 1:
                 continue
-            own, wrong = bases[held[0]], min(said)
-            told = f"[f:{held[0]}] is {own}, not {wrong}"
+            own = bases[held[0]]
+            told = f"[f:{held[0]}] is {own}, not {wrong[0]}"
             if fixes is not None:
-                shared = any(
-                    _may_share(sentence, said[wrong], (start, end), other, (a, b))
-                    and not known_in(own, other, sentence, cites)
+                others = [
+                    (other, (a, b))
                     for other, a, b in placed
-                    if a != start
-                )
-                fix = (end, end, f" ({own}, not {wrong})") if shared else (*said[wrong], own)
-                fixes.setdefault(sentence, []).append((fix, f"[f:{held[0]}]"))
+                    if a != start and not known_in(own, other, sentence, cites)
+                ]
+                found: list[Fix] = []
+                shared: set[str] = set()
+                for code, span in [(name, span) for name in wrong for span in said[name]]:
+                    if any(_may_share(sentence, span, (start, end), *other) for other in others):
+                        shared.add(code)
+                    else:
+                        found.append((*span, own))
+                if shared:  # that label stays, and the figure says it is the exception
+                    words = f"({own}, not {' or '.join(sorted(shared))})"
+                    if tag := _CURRENCY_AFTER[0].match(sentence, end):
+                        a, b = tag.span("tag")
+                        found = [fix for fix in found if not a <= fix[0] < b] + [(a, b, words)]
+                    else:
+                        found.append((end, end, f" {words}"))
+                fixes.setdefault(sentence, []).extend((fix, f"[f:{held[0]}]") for fix in found)
             yield GateFailure(figure.text, sentence, CURRENCY_MISMATCH, told)
 
     stated_rules: set[str] = set()

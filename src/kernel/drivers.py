@@ -94,7 +94,8 @@ _GROWTH, _GROSS, _OPERATING = ("revenue_yoy@1",), ("gross_margin@1",), ("operati
 # Each DCF engine's paired assumptions: (label, near-term input, last-year input, where the same
 # measure's actuals are: the first source on file, with {T} for the ticker). Empty when the issuer
 # reports no such measure. A starting level or a multiple has one input only. The MELI and NU keys
-# are those on file; no holding uses the bank engine, so its loss and cost keys are only expected.
+# are those on file (2026-12-26; NU has no credit book total there); no holding uses the bank
+# engine, so its loss and cost keys are only expected.
 _PATHS: dict[str, tuple[tuple[str, str, str, tuple[str, ...]], ...]] = {
     "fcff": (
         (
@@ -116,7 +117,12 @@ _PATHS: dict[str, tuple[tuple[str, str, str, tuple[str, ...]], ...]] = {
         ("Commerce operating margin", "comm_margin_near", "comm_margin_term", ()),
         ("Payments operating margin", "fpay_margin_near", "fpay_margin_term", ()),
         ("Credit book growth", "cbg_near", "cbg_term", ("yoy@1:kpi:{T}:total_credit_portfolio",)),
-        ("Credit margin after losses", "nimal_near", "nimal_term", ("kpi:{T}:nimal",)),
+        (
+            "Credit margin after losses",
+            "nimal_near",
+            "nimal_term",
+            ("kpi:{T}:nimal", "kpi:{T}:nimal_net_interest_margin_after_losses"),
+        ),
         ("Operating multiple at the end of the forecast (EBITDA)", "", "op_exit_ebitda_mult", ()),
     ),
     "platform_fcfe": (
@@ -126,12 +132,17 @@ _PATHS: dict[str, tuple[tuple[str, str, str, tuple[str, ...]], ...]] = {
             "custg_term",
             ("yoy@1:kpi:{T}:total_customers_millions",),
         ),
-        ("Monthly revenue per active customer, starting level", "arpac0", "", ("kpi:{T}:arpac",)),
+        (
+            "Monthly revenue per active customer, starting level",
+            "arpac0",
+            "",
+            ("kpi:{T}:arpac", "kpi:{T}:monthly_arpac_usd"),
+        ),
         (
             "Growth in revenue per active customer",
             "arpacg_near",
             "arpacg_term",
-            ("yoy@1:kpi:{T}:arpac",),
+            ("yoy@1:kpi:{T}:arpac", "yoy@1:kpi:{T}:monthly_arpac_usd"),
         ),
         ("Gross margin", "gpm_near", "gpm_term", (*_GROSS, "kpi:{T}:gross_margin")),
         ("Operating costs, share of revenue", "opex_near", "opex_term", ()),
@@ -140,7 +151,7 @@ _PATHS: dict[str, tuple[tuple[str, str, str, tuple[str, ...]], ...]] = {
             "Return on equity after the forecast",
             "",
             "terminal_roe",
-            ("kpi:{T}:roe", "roe_ttm_avg@1"),
+            ("kpi:{T}:roe", "kpi:{T}:roe_annualized_consolidated", "roe_ttm_avg@1"),
         ),
     ),
     "bank_excess_return": (

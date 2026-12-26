@@ -381,6 +381,28 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "Revenue was US${amount} billion {level}.",
         "Revenue was {amount} billion USD {level}.",
         "| Revenue YoY Growth (USD) | n/a | 50.9% {own} |",
+        # Labelled twice: every label is corrected, not only the first.
+        "Revenue was ${amount} billion (USD) {level}.",
+        "Revenue was ${amount} billion {level} (USD).",
+        "Revenue was ${amount} billion (USD) {level} in US dollars.",
+        "Revenue was USD ${amount} billion {level}.",
+        "In US dollars, revenue was ${amount} billion {level}.",
+        "In US dollars, revenue was US${amount} billion {level}.",
+        "In US dollars, revenue (USD) was ${amount} billion {level}.",
+        "| Revenue (USD) | ${amount} billion {level} |",
+        "| Revenue (USD) | ${amount} billion (USD) {level} |",
+        "| Revenue in US dollars (USD) | ${amount} billion {level} | n/a |",
+        "US dollar revenue was US${amount} billion {level}.",
+        "On a US dollar basis, revenue was ${amount} billion USD {level}.",
+        "USD revenue grew 50.9% (USD) {own} in US dollars.",
+        # The labels disagree: the right one does not excuse the wrong one.
+        "Revenue was TWD{amount} billion (USD) {level}.",
+        "Revenue was ${amount} billion (TWD) {level}.",
+        "In US dollars, revenue was TWD{amount} billion {level}.",
+        "Revenue was TWD{amount} billion in US dollars {level}.",
+        "Revenue was {amount} billion NT dollars {level} (USD).",
+        "In US dollars, revenue grew 50.9% (TWD) {own}.",
+        "| Revenue (USD) | TWD{amount} billion {level} |",
     ],
 )
 def test_a_figure_in_a_currency_its_fact_is_not_in_is_refused(
@@ -449,6 +471,46 @@ def _healed(store: KernelStore, body: str) -> tuple[str, list[dict[str, object]]
         (
             "| Revenue growth | 50.9% (USD) {own} | 41.2% (USD) {usd} |",
             "| Revenue growth | 50.9% (TWD) {own} | 41.2% (USD) {usd} |",
+        ),
+        (  # labelled twice, and one of the labels may be the other figure's too
+            "In US dollars, revenue was ${amount} billion {level} and cash flow grew 21.5% [p:2].",
+            "In US dollars, revenue was TWD{amount} billion (TWD, not USD) {level} and cash flow "
+            "grew 21.5% [p:2].",
+        ),
+        (
+            "In US dollars, revenue was ${amount} billion {level} against $52.3 billion [p:1].",
+            "In US dollars, revenue was TWD{amount} billion (TWD, not USD) {level} against "
+            "$52.3 billion [p:1].",
+        ),
+        (
+            "| Revenue (USD) | ${amount} billion (USD) {level} | $52.3 billion [p:1] |",
+            "| Revenue (USD) | TWD{amount} billion (TWD, not USD) {level} | $52.3 billion [p:1] |",
+        ),
+        (
+            "| Revenue (USD) | ${amount} billion {level} | $52.3 billion [p:1] |",
+            "| Revenue (USD) | TWD{amount} billion (TWD, not USD) {level} | $52.3 billion [p:1] |",
+        ),
+        (
+            "In US dollars, revenue grew 50.9% (USD) {own} and operating cash flow 21.5% [p:2].",
+            "In US dollars, revenue grew 50.9% (TWD, not USD) {own} and operating cash flow "
+            "21.5% [p:2].",
+        ),
+        (
+            "Revenue was TWD{amount} billion (USD) {level} and cash flow grew 21.5% [p:2].",
+            "Revenue was TWD{amount} billion (TWD) {level} and cash flow grew 21.5% [p:2].",
+        ),
+        (  # billed in one currency, reported in another; two wrong currencies on one figure
+            "US dollar-denominated sales were ${amount} billion {level}.",
+            "US dollar-denominated sales were TWD{amount} billion {level}.",
+        ),
+        (
+            "In euros, revenue was ${amount} billion {level} and cash flow grew 21.5% [p:2].",
+            "In euros, revenue was TWD{amount} billion (TWD, not EUR) {level} and cash flow grew "
+            "21.5% [p:2].",
+        ),
+        (
+            "Revenue was USD ${amount} billion {level}, against $52.3 billion [p:1].",
+            "Revenue was TWD {amount} billion {level}, against $52.3 billion [p:1].",
         ),
     ],
 )
@@ -534,6 +596,22 @@ def test_a_restamp_corrects_an_older_text_and_records_it(
         "At US$290.50 {price}, the price assumes growth near 50.9% {own}.",
         "Revenue was NT${amount} billion {level}, against guidance of US$52.3 billion [p:1].",
         "Revenue was TWD{amount} billion {level}.",
+        "Revenue was TWD{amount} billion (TWD) {level}.",
+        "Revenue was TWD{amount} billion {level}, in US dollars US$52.3 billion [p:1].",
+        "Revenue was TWD{amount} billion {level} (US$52.3 billion [p:1]).",
+        "Revenue grew 41.2% in US dollars to TWD{amount} billion {usd} {level}.",
+        "Growth went from 41.2% (USD) {usd} to 50.9% (TWD) {own}.",
+        "Growth went from 41.2% (USD) to 50.9% (TWD) {usd} {own}.",
+        "US dollar-denominated sales were TWD{amount} billion {level}.",
+        "One unit of USD rose to TWD{amount} billion {level}.",
+        "Measured as USD against TWD, revenue was TWD{amount} billion {level}.",
+        "Revenue was TWD{amount} billion {level}, TWD vs USD aside.",
+        "Revenue was TWD{amount} billion {level} (TWD vs USD).",
+        "Revenue was TWD{amount} billion (about $52.3 billion) {level} [p:1].",
+        "In US dollars, revenue was TWD{amount} billion (TWD, not USD) {level}.",
+        "| Revenue (USD) | TWD{amount} billion (TWD, not USD) {level} |",
+        "| Revenue growth (TWD) | 50.9% {own} (in US dollars, 41.2% {usd}) |",
+        "| Revenue growth (TWD) | 50.9% {own} | 41.2% (USD) {usd} |",
         "| Revenue growth | 50.9% (TWD) {own} | 41.2% (USD) {usd} |",
         "| Growth, USD against TWD | 41.2% {usd} | 50.9% {own} |",
         "| Revenue growth (USD) | 41.2% {usd} | 41.2% [p:1] |",

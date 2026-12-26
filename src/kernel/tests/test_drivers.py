@@ -649,6 +649,33 @@ def test_a_model_set_before_the_latest_quarter_says_so(store: KernelStore) -> No
             synthetic.MELI,
             {"Credit margin after losses": ("nimal", 21.4, "percent")},
         ),
+        (  # the second name each figure is stored under, when the first is not on file
+            "platform_fcfe",
+            synthetic.PLATFORM,
+            {
+                "Monthly revenue per active customer, starting level": (
+                    "monthly_arpac_usd",
+                    13.4,
+                    "USD",
+                ),
+                "Return on equity after the forecast": (
+                    "roe_annualized_consolidated",
+                    31.0,
+                    "percent",
+                ),
+            },
+        ),
+        (
+            "meli_sotp",
+            synthetic.MELI,
+            {
+                "Credit margin after losses": (
+                    "nimal_net_interest_margin_after_losses",
+                    21.4,
+                    "percent",
+                )
+            },
+        ),
         (
             "bank_excess_return",
             synthetic.BANK,
@@ -700,6 +727,8 @@ def test_each_engine_reads_the_operating_kpis_it_assumes(
          "total_customers_millions", "millions", (127.0, 142.6), "12.3%"),
         ("platform_fcfe", synthetic.PLATFORM, "Growth in revenue per active customer",
          "arpac", "USD", (13.8, 17.7), "28.3%"),
+        ("platform_fcfe", synthetic.PLATFORM, "Growth in revenue per active customer",
+         "monthly_arpac_usd", "actual", (13.8, 17.7), "28.3%"),
     ],
 )  # fmt: skip
 def test_growth_the_model_assumes_is_read_from_the_level_on_file(
