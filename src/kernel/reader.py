@@ -75,7 +75,8 @@ from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
 
 PORT = 7431
 _CITE = re.compile(r"\[(f|p|t|s|d):([A-Za-z0-9_.@-]+)\]")
-_ESTIMATE = re.compile(r"\[e:(estimate|scenario)\]")  # after a figure of the analyst's own
+# After a figure of the analyst's own: "[e:estimate@FY2028]". Its period holds no markup.
+_ESTIMATE = re.compile(r"\[e:(estimate|scenario)(?:@([^\]<]*))?\]")
 _ESTIMATE_TAGS = {
     "estimate": ("Est.", "Analyst forward estimate"),
     "scenario": ("Scen.", "Analyst scenario"),
@@ -283,13 +284,17 @@ def _cites(text: str) -> str:
 
 
 def _estimate_tag(match: re.Match[str]) -> str:
+    """The tag of a token in text that ``_bold`` has escaped, the period with it."""
     words, title = _ESTIMATE_TAGS[match[1]]
-    return f"<span class='k-est' title='{title}'>{words}</span>"
+    period = f" · {match[2]}" if match[2] else ""
+    return f"<span class='k-est' title='{title}{period}'>{words}{period}</span>"
 
 
 def _plain_estimates(text: str) -> str:
     """Estimate tokens as bare words, for a place that takes no markup."""
-    return _ESTIMATE.sub(lambda match: _ESTIMATE_TAGS[match[1]][0], text)
+    return _ESTIMATE.sub(
+        lambda match: _ESTIMATE_TAGS[match[1]][0] + (f" · {match[2]}" if match[2] else ""), text
+    )
 
 
 def _bold(text: str) -> str:

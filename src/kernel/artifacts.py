@@ -32,19 +32,21 @@ Rules (spec P2, with one tightening):
   is held against every cite of its sentence, so the model's 12% may stand beside a consensus of
   15%. The gate checks the value, never the wording: the skills teach the writer to say whose a
   figure is, and the owner's bar judges it.
-- The analyst's own estimate, which matches no source, has ``[e:estimate]`` or ``[e:scenario]``
-  straight after the figure: ``9.0% [e:scenario]``. One token after a range written with a dash
-  (``9.0%-10.5%``) marks both ends. A figure without the token needs its source like any other,
-  in a ``Scenario:`` sentence too. A marked figure is admitted only when:
+- The analyst's own estimate, which matches no source, has ``[e:<kind>@<period>]`` straight after
+  the figure: ``9.0% [e:scenario@FY2028]``. The kind is ``estimate`` or ``scenario``, and the
+  writer declares the period: the gate never reads it, or a tense, from the prose. One token after
+  a range written with a dash (``9.0%-10.5%``) marks both ends. A figure without the token needs
+  its source like any other, in a ``Scenario:`` sentence too. A marked figure is admitted only when:
 
+  - its token declares a period (``estimate_period_missing``) in a form the gate knows
+    (``estimate_period_invalid``): ``FY2028``, ``2028``, ``Q4-2026`` or ``H1-2027``, read in the
+    issuer's fiscal calendar, or a forecast horizon, ``Y1`` to ``Y10`` or ``terminal``;
+  - a dated period ends after the last reported quarter, never judged against today
+    (``estimate_of_ended_period``);
   - it sits under a forward heading (``## Forward scenarios``, ``## Forecast``, ``## Valuation
     drivers``) or in a sentence that opens with ``Estimate:`` or ``Scenario:``
-    (``estimate_outside_forward_section``);
+    (``estimate_outside_forward_lane``);
   - its sentence or line cites a source on file, the baseline (``estimate_without_baseline``);
-  - it is not of a period that had ended at the last reported quarter
-    (``estimate_of_ended_period``), read in the issuer's fiscal calendar, never against today, and
-    its own words look ahead: a period still to come, or an "if", "would" or "we expect" that
-    governs it. Without either it counts as a result and is refused, whatever its verb;
   - the caller keeps the citation list, which records each one (``lane: analyst_estimate``).
     ``save`` does; ``check`` alone refuses them (``estimate_not_recorded``) unless its caller
     names the last reported quarter (``reported``).
@@ -78,7 +80,7 @@ from kernel import facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v15"  # v15: a DCF run's own assumptions, estimates marked [e:], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v15"  # v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
 ESTIMATE_KINDS = ("estimate", "scenario")
@@ -463,93 +465,13 @@ _FORWARD_HEADING = re.compile(
     re.IGNORECASE,
 )
 _ESTIMATE_LABEL = re.compile(r"^(?:[-*+>]\s+)?[*_]{0,2}(?:Estimate|Scenario)[*_]{0,2}:")
-_TABLE_RULE = re.compile(r"\s*\|?(?:\s*:?-+:?\s*\|)+(?:\s*:?-+:?)?\s*")
-_MARK = re.compile(rf"[\s*_]*\[e:({'|'.join(ESTIMATE_KINDS)})\]")
+_MARK = re.compile(rf"[\s*_]*\[e:({'|'.join(ESTIMATE_KINDS)})(?:@([^\]]*))?\]")
 # A range is written with a dash: "8.3% to 9.0%" may start from an actual.
 _DASH = re.compile(r"[-\N{NON-BREAKING HYPHEN}\N{EN DASH}]")
-_NAME_NUMBER = re.compile(r"-[A-Za-z]")  # after the 90 of "90-day NPL"
-_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
-_NTH = {"first": 1, "second": 2, "third": 3, "fourth": 4}
-_RUNS = {"six months": 2, "two quarters": 2, "nine months": 3, "three quarters": 3}
-_PERIOD = (  # "Q3 2026", "third quarter of fiscal 2026", "September 2026", "FY28", "last quarter"
-    r"(?:(?:\b\w+\s)?\b(?i:months|quarter|half|year)\s(?i:ended|to)\s)?"
-    r"(?:\b(?P<iso>20\d{2}-\d{2})-\d{2}\b"
-    r"|\b(?P<past>(?i:(?:last|prior|previous|past)\s(?:(?:fiscal|reported)\s)?(?:quarter|year)"
-    r"\b(?! of)|(?:latest|most recent)\s(?:(?:fiscal|reported)\s)?(?:quarter|year)|year[- ]ago"
-    r"|year earlier|year[- ]to[- ]date|YTD|TTM|LTM"
-    r"|(?:trailing|last|past|prior|previous)[- ](?:(?:twelve|12)[- ]months?|(?:four|4) quarters)"
-    r"|(?:\w+\s)?months ended(?!.{0,20}(?:20|FY)\d\d)))\b"
-    # A quarter may stand alone, "Q3 growth"; a month needs its year.
-    r"|(?P<part>\b(?:(?P<quarterly>(?:Q(?P<q>[1-4])|(?P<nq>[1-4])Q|H(?P<h>[12])|(?P<nh>[12])H"
-    r"|(?P<nth>(?i:first|second|third|fourth))[- ](?P<span>(?i:quarter|half))"
-    rf"|(?i:first)\s(?P<run>(?i:{'|'.join(_RUNS)})))(?=\W|FY|\d\d|$))"
-    rf"|(?P<month>{'|'.join(_MONTHS)})(?:uary|ruary|ch|il|e|y|ust|tember|t|ober|ember)?"
-    r"(?:\s\d{1,2},)?)(?:\s+of)?(?:\s+the)?\W{0,2})?"
-    r"(?:\b(?P<fy>FY|[Ff]iscal(?:\s[Yy]ear)?)\W{0,2})?"
-    r"(?:(?<![\d$€£,.])(?P<year>20\d{2}|\d{2})"
-    rf"(?!\w|[.,]\d|-(?:style|like|type|era)\b|\s?(?i:{_UNIT}))|(?(quarterly)|(?!))))"
-)
-_NAMED_PERIOD = re.compile(_PERIOD)
-_ITS_PERIOD = re.compile(  # straight after another figure, which it dates: "7.3% in Q3 2026"
-    rf"\s*(?:\(|(?:in|at|for|during|by|on|as of)\s)\s*(?:the\s+)?{_PERIOD}"
-)
-_OPENS_DATED = re.compile(  # "In Q3 2026, ...", but not "If last year's losses recur, ..."
-    rf"\W*(?P<within>(?i:in|at|for|during|by|on|as of)\s+)?(?:(?i:the)\s+)?{_PERIOD}"
-)
-_COMPARED = re.compile(  # after an estimate: "9.0%, up from Q3 2026", not "over the trailing"
-    r"\b(?:from|since|versus|vs\.?|against|than|above|below|before|ahead of|into"
-    r"|over(?!\s(?:the\s)?(?:trailing|TTM|LTM|(?:last|past)\s(?:twelve|12|four|4)\b))"
-    r"|compared (?:to|with))\s+"
-    rf"(?:(?:the|its|a)\s+)?{_PERIOD}"
-)
-_ANALOGY = re.compile(  # an earlier period as a yardstick: "a repeat of the 2020 recession would"
-    r"\b(?i:(?:repeat|replay|rerun|recurrence|echo)\sof(?:\s[\w-]+){0,4}?|(?:return|similar)\sto"
-    rf"|like|another|as\s\w+\sas)\s+(?:the\s+)?{_PERIOD}"
-)
-_NEXT_YEARS = re.compile(r"\bnext\s(?:(?:fiscal\s)?year\W?s?\s)?$", re.IGNORECASE)  # before "Q3"
-_OF_NEXT_YEAR = re.compile(r"\s*(?:of\s)?(?:the\s)?next\s(?:fiscal\s)?year\b", re.IGNORECASE)
-# What looks ahead. A marked figure needs one of these, so a verb nobody listed is refused.
-_AHEAD = (  # a period still to come that has no number of its own
-    r"(?:\b(?i:next\s(?:[\w-]+\s){0,2}?(?:year|quarter|month|half|decade)s?|NTM"
-    r"|terminal\s(?:year|growth|value|margin|multiple|rate|return)"
-    r"|last\s(?:quarter|year)\sof\sthe\s(?:forecast|projection|model|plan))\b"
-    r"|\bYears?[- ]\d{1,2}\b)"
-)
-_LOOKS_AHEAD = re.compile(_AHEAD)
-_OPENS_AHEAD = re.compile(rf"\W*(?:(?i:in|at|for|during|by|over|from)\s+)?(?:(?i:the)\s+)?{_AHEAD}")
-_MODAL = re.compile(  # "may" in lower case: "May" is a month; "we forecast", not "beat the forecast"
-    r"\b(?:would|could|might|may|should|will|(?i:expects?)|(?:is|are)\s(?:expected|projected)\sto"
-    r"|(?:forecast|target)\s(?:is|puts|takes)|our\s(?:forecast|target)"
-    r"|(?<!\bthe )(?<!\ba )(?<!\bits )(?:project|target|forecast)s?"
-    r"(?!\s(?:at|by|with|of|in|on|to|and|was|were)\b))\b"
-)
-_IF = re.compile(r"\b(?:if|unless|assum(?:es?|ing)|suppos(?:es?|ing))\b", re.IGNORECASE)
-_SUPPOSES = re.compile(  # a clause that opens a supposition: "if rates rose", "were NPL to reach"
-    rf"\W*(?:(?:and|even)\s)?(?:{_IF.pattern}|were\b(?=\s[^,]*\sto\b))", re.IGNORECASE
-)
-_HYPOTHETICAL = re.compile(  # "a stress in which NPL rose to", "under a severe stress"
-    r"\b(?:stress|case|scenario)\s(?:in\swhich|where)\b"
-    r"|\b(?:under|in)\s(?:an?|the|our)\s(?:[\w-]+\s){0,4}?(?:stress|case|scenario)\b",
-    re.IGNORECASE,
-)
-_WOULD = re.compile(r"\b(?:would|could)\b")
-_SUBJECT_OF = re.compile(  # after the figure that is its subject: "growth of 40% would lift"
-    r"\s*(?:(?!(?:was|were|had|that|which)\b)\S+\s+){0,8}?(?:would|could)\b"
-)
-_CASE_TITLE = re.compile(  # a table cell has no room for "would": its titles say whose case it is
-    r"\b(?:stress|scenario|bear|bull|(?:base|downside|upside)\scase|estimate|forecast)\b",
-    re.IGNORECASE,
-)
-_CLAIM_CUT = re.compile(r"\[\w:[^\]]*\]|;|\|")
-_CLAUSE_CUT = re.compile(r"[,:][*_]{0,2}\s(?!20\d\d\b)|\s[-\N{EN DASH}\N{EM DASH}]\s")
-# Where a "would" stops governing: "margins could slip and revenue was", "slow after revenue hit",
-# but not "would raise defaults and push NPL to", "between 9.0% and 10.5%" or "as high as".
-_REACH = re.compile(
-    rf"(?:{_CLAUSE_CUT.pattern}|\b(?:and|or|but|while|whereas|after|when|because|though|although"
-    r"|since|given|as(?!\sof\b|\s\w+\sas\b))\s+)(?=[*_(]*[A-Za-z])"
-    r"(?!(?:(?:and|then)\s)*(?:to|about|around|nearly|roughly|reach(?:ing)?|tak(?:e|ing)"
-    r"|push(?:ing)?|lift(?:ing)?|rais(?:e|ing)|driv(?:e|ing)|bring(?:ing)?|send(?:ing)?"
-    r"|leav(?:e|ing)|fall|grow)\b)"
+# The period a token declares: a forecast horizon, or a fiscal year, half or quarter.
+_HORIZON = re.compile(r"Y(?:[1-9]|10)|terminal", re.IGNORECASE)
+_DATED = re.compile(
+    r"(?:FY|Q(?P<quarter>[1-4])-|H(?P<half>[12])-)?(?P<year>[0-9]{4})", re.IGNORECASE
 )
 
 
@@ -561,189 +483,56 @@ class Reported:
     year_end_month: int = 12
 
 
-Titles = tuple[str, str]  # a table cell's column heading and row label
-
-
-@dataclass(frozen=True)
-class _Mark:
-    """An ``[e:]`` token after a figure, with the words around the two that may date the figure."""
-
-    kind: str
-    before: str
-    after: str
-    cell: int  # which cell of a table row
-    lead: str  # its statement up to it, past other figures and cites, for the "if" that opens it
-    rest: str  # its statement after it, past other figures and cites, for the "would" it leads to
-
-
-def _laned(body: str) -> Iterator[tuple[str, str, bool, list[Titles]]]:
-    """Each sentence of the body, its line, whether it sits under a forward heading, and the
-    titles of each cell it holds (none outside a table)."""
+def _laned(body: str) -> Iterator[tuple[str, str, bool]]:
+    """Each sentence of the body, its line, and whether it sits under a forward heading."""
     depth = 0  # of the open forward heading
-    heads: list[str] | None = None  # of the open table
-    lines = body.split("\n")
-    for line, following in zip(lines, [*lines[1:], ""], strict=True):
+    for line in body.split("\n"):
         if found := _HEADING_LINE.match(line):
             level = len(found[1])
             if _FORWARD_HEADING.fullmatch(found[2]):
                 depth = level
             elif level <= depth:
                 depth = 0
-        cells = line.split("|") if line.lstrip().startswith("|") else []
-        above, at = heads or [], 0
         for sentence in sentences(line):
-            at = line.index(sentence, at)
-            first = line.count("|", 0, at)
-            held = range(first, first + sentence.count("|") + 1) if cells else ()
-            yield (
-                sentence,
-                line,
-                depth > 0,
-                [(above[n] if n < len(above) else "", cells[1]) for n in held],
-            )
-        if not cells:
-            heads = None
-        elif heads is None:
-            heads = cells if _TABLE_RULE.fullmatch(following) else []
+            yield sentence, line, depth > 0
 
 
-def _marked(sentence: str) -> tuple[list[tuple[Figure, _Mark | None]], list[str]]:
-    """Each figure of a sentence with the ``[e:]`` token straight after it, and the tokens that
-    mark no figure."""
+def _marked(sentence: str) -> tuple[list[tuple[Figure, tuple[str, str] | None]], list[str]]:
+    """Each figure of a sentence with the kind and period of the ``[e:]`` token straight after it,
+    and the tokens that mark no figure."""
     placed = _placed(sentence)
-    bounds = [(start, end) for _, start, end in placed if not _NAME_NUMBER.match(sentence, end)]
-    marks: dict[int, _Mark] = {}
+    marks: dict[int, tuple[str, str]] = {}
     used: set[int] = set()
     for n, (_, start, end) in enumerate(placed):
         found = _MARK.match(sentence, end)
         if found is None:
             continue
-        ranged = n > 0 and _DASH.fullmatch(sentence, placed[n - 1][2], start) is not None
-        start = placed[n - 1][1] if ranged else start
-        since = max((stop for _, stop in bounds if stop <= start), default=0)
-        until = min((begin for begin, _ in bounds if begin >= end), default=len(sentence))
-        before = _CLAIM_CUT.split(sentence[since:start])[-1]
-        if since and (other := _ITS_PERIOD.match(before)):
-            before = before[other.end() :]
-        after = _CLAIM_CUT.split(_CITE.sub(" ", sentence[found.end() : until]))[0]
-        after = _REACH.split(_COMPARED.sub(" ", _CLAUSE_CUT.split(after)[0]))[0]
-        lead = re.split(r"[;|]|\bbut\b", sentence[:start])[-1]
-        rest = re.split(r"[;|]", _ESTIMATE.sub(" ", _CITE.sub(" ", sentence[found.end() :])))[0]
-        mark = _Mark(found[1], before, after, sentence.count("|", 0, start), lead, rest)
-        marks |= {n: mark} | ({n - 1: mark} if ranged else {})
+        marks[n] = found[1], found[2] or ""
+        if n > 0 and _DASH.fullmatch(sentence, placed[n - 1][2], start):
+            marks[n - 1] = marks[n]
         used.add(found.end())
     stray = [
         token[0]
         for token in _ESTIMATE.finditer(sentence)
-        if token[1] in ESTIMATE_KINDS and token.end() not in used
+        if token[1].partition("@")[0] in ESTIMATE_KINDS and token.end() not in used
     ]
     return [(figure, marks.get(n)) for n, (figure, _, _) in enumerate(placed)], stray
 
 
-def _ended(
-    text: str, reported: Reported, lead: str = "", supposed: bool = False, title: bool = False
-) -> bool | None:
-    """Whether a text names a period that had ended by the last reported quarter, or ``None``
-    when it dates nothing. A fiscal year is named for the calendar year it ends in. A quarter with
-    no year is of the year the text names. Failing that it is the last one of that name, unless
-    the ``lead`` before the figure looks ahead ("Q3 growth next year") or, for a quarter before
-    the reported one, the figure is ``supposed``: "Q1 growth would". Only as a table title does
-    a later quarter alone date a figure ahead: "Q4 growth was" may be last year's."""
-    text = _ANALOGY.sub(" ", text)
+def _period_fault(period: str, reported: Reported) -> str | None:
+    """Why the period a token declares is not one still to come, or ``None`` when it is. A fiscal
+    year is named for the calendar year it ends in."""
+    if not period:
+        return "estimate_period_missing"
+    if _HORIZON.fullmatch(period):
+        return None
+    found = _DATED.fullmatch(period)
+    if found is None:
+        return "estimate_period_invalid"
+    quarter = int(found["quarter"] or 2 * int(found["half"] or 2))
+    end = int(found["year"]) * 12 + reported.year_end_month - 3 * (4 - quarter)
     last = facts.effective_month_end(reported.period_end)
-    known, close = last.year * 12 + last.month, reported.year_end_month
-    named: list[bool] = []
-    years: list[int] = []
-    alone: list[int] = []  # quarters with no year
-    for found in _NAMED_PERIOD.finditer(text):
-        if found["past"]:
-            named.append(True)
-            continue
-        if found["iso"]:
-            named.append(int(found["iso"][:4]) * 12 + int(found["iso"][5:]) <= known)
-            continue
-        quarter = int(found["q"] or found["nq"] or 2 * int(found["h"] or found["nh"] or 0))
-        if found["nth"]:
-            quarter = _NTH[found["nth"].lower()] * (2 if found["span"].lower() == "half" else 1)
-        elif found["run"]:
-            quarter = _RUNS[found["run"].lower()]
-        digits = found["year"] or ""
-        spaced = bool(digits) and text[: found.start("year")].endswith(" ")
-        if len(digits) == 2 and not found["fy"] and (spaced or not found["part"]):
-            digits = ""  # a plain number, as the 26 of "Q3 26 stores" and not of "Q3-26"
-        if not digits:
-            if _NEXT_YEARS.search(text[: found.start()]) or _OF_NEXT_YEAR.match(text, found.end()):
-                named.append(False)
-            else:
-                alone += [quarter] if quarter else []
-            continue
-        year = int(digits) if len(digits) == 4 else 2000 + int(digits)
-        end = year * 12 + close - 3 * (4 - (quarter or 4))
-        if found["month"]:
-            end = year * 12 + _MONTHS.index(found["month"]) + 1
-        elif not quarter:
-            years.append(year)
-        named.append(end <= known)
-    current = (last.month - close - 1) % 12 // 3 + 1
-    for quarter in alone:
-        if years:
-            named.append(years[0] * 12 + close - 3 * (4 - quarter) <= known)
-        elif quarter > current:
-            named += [False] if title else []
-        elif not _LOOKS_AHEAD.search(lead) and not (supposed and quarter < current):
-            named.append(True)
-    return any(named) if named else None
-
-
-def _supposed(mark: _Mark) -> bool:
-    """Whether the words that govern a figure suppose it: an "if" that opens a clause before it or
-    stands in its own, a "would" or "we expect" that reaches it, a "stress in which" with its
-    "would", or a "would" of which the figure is the subject. "Revenue was $99B and could grow"
-    supposes nothing: its "could" is of another verb."""
-    clauses = _CLAUSE_CUT.split(mark.lead)
-    if _IF.search(clauses[-1]) or any(_SUPPOSES.match(clause) for clause in clauses):
-        return True
-    if _MODAL.search(_REACH.split(mark.lead)[-1]):
-        return True
-    if _HYPOTHETICAL.search(mark.lead) and _WOULD.search(f"{mark.lead} | {mark.rest}"):
-        return True
-    return _SUBJECT_OF.match(_REACH.split(mark.rest)[0]) is not None
-
-
-def _of_ended_period(mark: _Mark, titles: Sequence[Titles], reported: Reported) -> bool:
-    """Whether a marked figure is of a period already reported: dated to one by its table titles,
-    by its own clause or, when that names no period, by a clause before it that opens with one.
-    A figure that nothing dates ahead and nothing supposes is taken for a result."""
-    over = titles[mark.cell] if mark.cell < len(titles) else ()
-    titled = [_ended(title, reported, title=True) for title in over]
-    if True in titled:
-        return True
-    supposed = _supposed(mark)
-    clauses = _CLAUSE_CUT.split(mark.before)
-    own = _ended(f"{clauses[-1]} | {mark.after}", reported, clauses[-1], supposed)
-    if own is None:
-        opened = [
-            _ended(found[0], reported, f"{clause} {clauses[-1]}", supposed)
-            for clause in clauses[:-1]
-            if (found := _OPENS_DATED.match(clause))
-        ]
-        own = True in opened
-    if own or supposed or False in titled:
-        return own
-    if any(_CASE_TITLE.search(t) or _ANALOGY.search(t) or _LOOKS_AHEAD.search(t) for t in over):
-        return False
-    near = f"{_REACH.split(mark.before)[-1]} | {mark.after}"
-    if _LOOKS_AHEAD.search(near) or _ended(near, reported) is False:
-        return False
-    return not any(  # "By FY2028, as rates fell, growth reached"
-        _OPENS_AHEAD.match(clause)
-        or (
-            (found := _OPENS_DATED.match(clause))
-            and (found["within"] or not clause[found.end() :].strip())
-            and _ended(found[0], reported) is False
-        )
-        for clause in _CLAUSE_CUT.split(mark.lead)[:-1]
-    )
+    return "estimate_of_ended_period" if end <= last.year * 12 + last.month else None
 
 
 def _ids(body: str, kind: str) -> list[int]:
@@ -816,9 +605,9 @@ def check(
     for kind, i in _CITE.findall(body):
         if kind in {"f", "p", "s"} and not i.isdigit():
             failures.append(GateFailure(f"[{kind}:{i}]", "", "unknown_citation"))
-    for kind in dict.fromkeys(_ESTIMATE.findall(body)):
-        if kind not in ESTIMATE_KINDS:
-            failures.append(GateFailure(f"[e:{kind}]", "", "unknown_citation"))
+    for ref in dict.fromkeys(_ESTIMATE.findall(body)):
+        if ref.partition("@")[0] not in ESTIMATE_KINDS:
+            failures.append(GateFailure(f"[e:{ref}]", "", "unknown_citation"))
 
     def baseline(kind: str, i: str) -> bool:
         """Whether a cite can anchor an estimate: a source on file with a value or text."""
@@ -862,7 +651,7 @@ def check(
         return reason
 
     stated_rules: set[str] = set()
-    for sentence, line, forward, titles in _laned(body):
+    for sentence, line, forward in _laned(body):
         cites = _CITE.findall(sentence)
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
@@ -891,19 +680,20 @@ def check(
                 reason = unsupported(figure, sentence, cites)
             elif reported is None:
                 reason = "estimate_not_recorded"
+            elif fault := _period_fault(mark[1], reported):
+                reason = fault
             elif not forward and _ESTIMATE_LABEL.match(sentence) is None:
-                reason = "estimate_outside_forward_section"
+                reason = "estimate_outside_forward_lane"
             elif not anchors:
                 reason = "estimate_without_baseline"
-            elif _of_ended_period(mark, titles, reported):
-                reason = "estimate_of_ended_period"
             else:
                 reason = None
                 estimates.append(
                     {
                         "cite": " ".join(dict.fromkeys(anchors)),
                         "lane": "analyst_estimate",
-                        "kind": mark.kind,
+                        "kind": mark[0],
+                        "period": mark[1],
                         "figure": figure.text,
                         "sentence": sentence,
                     }

@@ -552,13 +552,23 @@ def revision(
         listed += "\nThis text takes no estimates of your own: leave each [e:] figure out."
     elif any(f.reason.startswith("estimate_") for f in failures):
         listed += (
-            "\nAn [e:estimate] or [e:scenario] figure is your own view of a period not yet reported. "
-            "Put the token straight after the figure and its unit, under a forward heading or in a "
-            "sentence that opens with Estimate: or Scenario:, and cite the baseline it starts from "
-            "on the same line. For estimate_of_ended_period, give the reported figure with its cite "
-            "instead, or name the future period and write would or could, not was. A past event "
-            "may be the yardstick: 'a repeat of the 2020 recession would take it to'."
+            "\nA figure marked [e:estimate@<period>] or [e:scenario@<period>] is your own view of a "
+            "period not yet reported. Put the token straight after the figure and its unit."
         )
+        hints = {
+            "estimate_period_missing": "declare the period in the token, as in "
+            "[e:estimate@FY2028]; a bare [e:estimate] or [e:scenario] is refused.",
+            "estimate_period_invalid": "write the period as FY2028, 2028, Q4-2026, H1-2027, Y1 to "
+            "Y10 or terminal; TTM, LTM and FY28 are refused.",
+            "estimate_of_ended_period": "the declared period has already been reported. Give the "
+            "reported figure with its own cite and no token, or estimate a later period.",
+            "estimate_without_baseline": "cite the reported figure the estimate starts from "
+            "([f:], [p:], [s:] or [t:]) on the same line.",
+            "estimate_outside_forward_lane": "move the figure under ## Forward scenarios, "
+            "## Forecast or ## Valuation drivers, or open its sentence with Estimate: or Scenario:.",
+        }
+        refused = {f.reason for f in failures}
+        listed += "".join(f"\n{name}: {hint}" for name, hint in hints.items() if name in refused)
     if found := candidates(failures, passages):
         listed += (
             "\nEvidence passages that state these figures (cite one only when it means the same "
