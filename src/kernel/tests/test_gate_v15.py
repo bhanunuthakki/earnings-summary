@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, ask, dcf, drivers, loop, modeleval, reader, valuation
+from kernel import artifacts, ask, dcf, drivers, loop, modeleval, reader, research, valuation
 from kernel.store import KernelStore
 from kernel.tests import dcf_synthetic as synthetic
 
@@ -531,6 +531,13 @@ def test_a_refused_estimate_comes_back_with_the_way_to_fix_it(store: KernelStore
     assert "leave each [e:] figure out" in unrecorded
 
 
+def _undated(text: str) -> list[str]:
+    """The tokens a text shows with no period, but for its one sentence that says they are refused."""
+    refusal = f"The gate refuses a bare `[e:estimate]` or `[e:scenario]` (`{UNDATED}`)"
+    assert text.count(refusal) == 1
+    return re.findall(r"\[e:[^@\]]*\]", text.replace(refusal, ""))
+
+
 @pytest.mark.parametrize("name", ["research", "readout"])
 def test_each_skill_teaches_only_tokens_the_gate_admits(store: KernelStore, name: str) -> None:
     text = loop.skill(name)
@@ -539,7 +546,13 @@ def test_each_skill_teaches_only_tokens_the_gate_admits(store: KernelStore, name
             "[e:estimate@terminal]"} <= taught  # fmt: skip
     for token in taught:
         assert _refused(store, f"Estimate: NPL of 9.0% {token} against 7.3% [f:1].") == [], token
+    assert _undated(text) == []
     assert all(reason in text for reason in (UNDATED, INVALID, ENDED, UNANCHORED))
+
+
+@pytest.mark.parametrize("writer", [loop, research])
+def test_each_writer_prompt_teaches_no_token_without_a_period(writer: Any) -> None:
+    assert _undated(writer.prompt({})) == []
 
 
 # --- the code-written drivers section -----------------------------------------------------------
