@@ -37,7 +37,16 @@ from kernel import (
     thesis,
     valuation,
 )
-from kernel.dcf_reading import Cell, Reading, colour, fill, is_number, run_of, shown
+from kernel.dcf_reading import (
+    Cell,
+    Reading,
+    colour,
+    fill,
+    is_formula,
+    is_number,
+    run_of,
+    shown,
+)
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
@@ -61,6 +70,9 @@ _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _REF = re.compile(r"\[(?:f|p|t|s|e):[A-Za-z0-9_.@-]+\]")
 _PLACE = re.compile(r"'?([^'!]+)'?!\$?([A-Z]{1,3})\$?([0-9]+)(?::\$?([A-Z]{1,3})\$?([0-9]+))?")
 _RUN = re.compile(r"\[s:(\d+)\]")
+# A model ID that states its version; an alias ("opus") can mean any model.
+_FULL_ID = re.compile(r"claude-[a-z]+-\d+(-\d+)*|gemini-\d+(\.\d+)*(-[a-z0-9.]+)*")
+NO_AUTHOR = "the author of the assumptions is not recorded"
 # What writes the workbook: a change to one of these can change its rows, notes or formulas.
 _WRITERS = (
     *("dcf", "dcf_book", "dcf_cells", "dcf_changes", "dcf_draft", "dcf_drivers", "dcf_history"),
@@ -170,7 +182,7 @@ def _cells(p: _Paper, read: Reading) -> None:
                 look = fill(c) or "none", colour(c.font.color) or "default", c.number_format
                 code = styles.setdefault(look, f"S{len(styles) + 1}")
                 line = f"{c.coordinate} {{{code}}} {_text(typed)}"
-                if isinstance(typed, str) and typed.startswith("="):
+                if is_formula(typed):
                     got = read.figures.get(key)
                     line += f" -> {'no saved figure' if got is None else _text(got)}"
                 tabs.append(line)
@@ -553,7 +565,8 @@ def open_findings(detail: Mapping[str, Any]) -> list[tuple[int, dict[str, Any]]]
 
 
 def verdict(detail: Mapping[str, Any]) -> tuple[str, str]:
-    """``cleared`` or ``not_cleared`` with the reason, from the scores and findings alone."""
+    """``cleared`` or ``not_cleared``, from the scores and findings alone, with the reason. The
+    reason also says when no stored author proves that the judge is another model."""
     why: list[str] = []
     if blocks := detail.get("blocks"):
         why.append(f"the gate has {len(blocks)} block(s)")
@@ -561,7 +574,10 @@ def verdict(detail: Mapping[str, Any]) -> tuple[str, str]:
     why += [f"{found.count(s)} open {s}" for s in SEVERITIES if s in found]
     scores = cast(dict[str, float], detail["scores"])
     why += [f"{k} scored {v:g}, below {PASS_MARK:g}" for k, v in scores.items() if v < PASS_MARK]
-    return ("not_cleared", "; ".join(why)) if why else ("cleared", "every condition is met")
+    result = "not_cleared" if why else "cleared"
+    if detail.get("author_known") is False:
+        why = [*(why or ["no score, finding or block is against it"]), NO_AUTHOR]
+    return result, "; ".join(why) or "every condition is met"
 
 
 # --- who wrote the assumptions, and whether a grade still stands -------------------------------
@@ -603,8 +619,14 @@ def authors(store: KernelStore, row: sqlite3.Row) -> list[str]:
 
 
 def _model(name: str) -> str:
-    """A model without its context size and date, so two spellings of one model are equal."""
-    return re.sub(r"\[[^\]]*\]$|-\d{8}$", "", re.sub(r"\[[^\]]*\]$", "", name.strip().lower()))
+    """A model without its provider, context size and date, so two spellings of one model are
+    equal."""
+    bare = name.strip().lower().rpartition("/")[2]
+    return re.sub(r"-\d{8}$", "", re.sub(r"\[[^\]]*\]$", "", bare))
+
+
+def _full_id(name: str) -> bool:
+    return _FULL_ID.fullmatch(_model(name)) is not None
 
 
 def _builder(ticker: str) -> str:
@@ -641,6 +663,8 @@ def standing(store: KernelStore, ticker: str) -> Standing | None:
         return None
     number, detail = mine[-1]
     judged = f"judged on {detail['judged_on']}"
+    if detail.get("author_known") is False:
+        judged += f" ({NO_AUTHOR})"
     if not detail["as_stored"]:
         return Standing(number, detail, False, f"{judged}, for an edited file and not for this run")
     if detail["builder_sha256"] != _builder(ticker):
@@ -709,6 +733,11 @@ def grade(
     """Judge the workbook at ``path``, or the one of the latest run, and store the result. Without
     the ``gate`` its results stay out of the packet and the row is a calibration row: a seeded
     fault that code already names does not test the judge."""
+    if not _full_id(judge_model):
+        raise ValueError(
+            f"{judge_model!r} is not a full model ID, so code cannot prove that the judge is not the "
+            "author; name the version with --judge, for example claude-<family>-<version>"
+        )
     ticker = kernel_ticker(ticker)
     with tempfile.TemporaryDirectory() as folder:
         if path is None:
@@ -739,6 +768,7 @@ def grade(
         "builder_sha256": _builder(ticker),
         "judge_model": judge_model,
         "author_models": wrote,
+        "author_known": bool(wrote),
         "rubric_sha256": _sha(text),
         "skill_sha256": _sha(loop.skill("dcf-judge")),
         "judged_on": on,

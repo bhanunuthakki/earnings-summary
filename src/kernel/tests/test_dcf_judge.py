@@ -155,11 +155,69 @@ def test_a_packet_that_is_too_long_or_names_a_model_is_a_hold_without_a_call(
 # --- 2. independence ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("name", [WRITER, WRITER.upper(), f"{WRITER}[1m]", f"{WRITER}-20260101"])
+@pytest.mark.parametrize(
+    "name",
+    [WRITER, WRITER.upper(), f"{WRITER}[1m]", f"{WRITER}-20260101", f"anthropic/{WRITER}"],
+)
 def test_the_author_cannot_judge(own: KernelStore, name: str) -> None:
     with pytest.raises(ValueError, match="cannot judge the workbook"):
         dcf_judge.grade(own, "NOW", name, _never, on=DAY)
     assert not own.runs(dcf_judge.JOB)
+
+
+@pytest.mark.parametrize(
+    "name", ["opus", "Sonnet", "fable", "haiku[1m]", "claude-opus", "gemini", ""]
+)
+def test_a_judge_without_its_version_is_refused(own: KernelStore, name: str) -> None:
+    """An alias can mean the author, so code cannot prove that it does not."""
+    with pytest.raises(ValueError, match="not a full model ID"):
+        dcf_judge.grade(own, "NOW", name, _never, on=DAY)
+    assert not own.runs(dcf_judge.JOB)
+
+
+def _by(store: KernelStore, model: str | None) -> None:
+    """A run whose stored author is ``model``, or that has no stored author."""
+    source = {"assumption_pass": {"model": model}} if model else {}
+    kit.saved(store, "NOW", "driver:acv", cases.INPUTS, source=source, on="2026-11-22")
+
+
+def test_a_provider_in_a_name_hides_no_author(own: KernelStore) -> None:
+    _by(own, "claude-opus-5-6")
+    with pytest.raises(ValueError, match="cannot judge the workbook"):
+        dcf_judge.grade(own, "NOW", "anthropic/claude-opus-5-6", _never, on=DAY)
+    _by(own, "google/gemini-4-neon")
+    with pytest.raises(ValueError, match="cannot judge the workbook"):
+        dcf_judge.grade(own, "NOW", "gemini-4-neon", _never, on=DAY)
+    asked = _Judge(_reply())
+    held = dcf_judge.grade(own, "NOW", "anthropic/claude-opus-5-6", asked, on=DAY)
+    assert held["result"] == "cleared" and held["author_known"] is True
+
+
+def test_a_grade_says_when_no_author_is_stored(own: KernelStore, tmp_path: Path) -> None:
+    """Nothing proves then that the judge did not write the assumptions."""
+
+    def told() -> None:
+        page = reader.dcf_panel(own, "NOW")
+        assert dcf_judge.NO_AUTHOR in page and "every condition is met" not in page
+        assert dcf_judge.NO_AUTHOR in _standing(own).words
+
+    _by(own, None)
+    held = _grade(own, _reply())
+    assert held["result"] == "cleared" and held["author_models"] == []
+    assert held["author_known"] is False and dcf_judge.NO_AUTHOR in held["reason"]
+    told()
+    issuer = own.issuer_id("NOW") or 0
+    assert "Grade: cleared, author not recorded" in reader_v4.dcf_summary(own, issuer, "NOW")
+    waiting = {"trades": 0, "challenges": 0, "alerts": 0}
+    titles = [i.title for i in reader_v4.issues(own, tmp_path, waiting)]
+    assert "1 DCF workbook passed a check that may not be independent" in titles
+    assert "1 DCF workbook did not pass the independent check" not in titles
+
+    assert dcf_judge.NO_AUTHOR in _grade(own, _reply(P1))["reason"]
+    told()
+    done = dcf_judge.accept_p1(own, "NOW", 1, "Known to me", on=DAY)  # it stays after that
+    assert done["result"] == "cleared" and dcf_judge.NO_AUTHOR in done["reason"]
+    told()
 
 
 def test_the_author_of_an_earlier_run_cannot_judge_a_run_made_from_it(own: KernelStore) -> None:

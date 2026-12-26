@@ -422,6 +422,9 @@ def _end_value_mark(run: sqlite3.Row) -> DcfMark | None:
     return DcfMark("End value to review", text, "warn")
 
 
+UNPROVEN = "Grade: cleared, author not recorded"
+
+
 def _grade_mark(store: KernelStore, ticker: str) -> DcfMark:
     """The latest grade of the workbook by the independent judge."""
     held = dcf_judge.standing(store, ticker)
@@ -432,7 +435,8 @@ def _grade_mark(store: KernelStore, ticker: str) -> DcfMark:
     if not held.valid:
         return DcfMark("Grade out of date", f"{why} It was {result.replace('_', ' ')}.")
     if result == "cleared":
-        return DcfMark("Grade: cleared", why)
+        unproven = held.detail.get("author_known") is False
+        return DcfMark(UNPROVEN, why, "warn") if unproven else DcfMark("Grade: cleared", why)
     if result == "hold":
         return DcfMark("Grade: on hold", why, "warn")
     open_ = Counter(str(f["severity"]) for _, f in dcf_judge.open_findings(held.detail))
@@ -2952,13 +2956,14 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
     absent: list[str] = []
     unpriced: list[str] = []
     failed: list[tuple[str, DcfMark]] = []
+    unproven: list[tuple[str, DcfMark]] = []
     today = dt.date.today().isoformat()
     for c in covered:
         if run := dcf.latest(store, c.ticker):
             if dcf.review_state(store, run, today).state == "cannot_judge":
                 unpriced.append(c.ticker)
             if (graded := _grade_mark(store, c.ticker)).tone:
-                failed.append((c.ticker, graded))
+                (unproven if graded.label == UNPROVEN else failed).append((c.ticker, graded))
         state = dcf_sheets.sheet_status(store, c.ticker)
         if state["status"] in {"pending_push", "behind"}:
             unlinked.append(c.ticker)
@@ -3000,6 +3005,20 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                 "The DCF value still shows. The faults can change how much you trust it.",
                 "Open the company page and read the grade under DCF.",
                 [f"{t}: {mark.why}" for t, mark in failed],
+            )
+        )
+    if unproven:
+        out.append(
+            Issue(
+                MODEL,
+                f"{_many(len(unproven), 'DCF workbook', 'DCF workbooks')} passed a check that may "
+                "not be independent",
+                _names(t for t, _ in unproven),
+                "The author of the assumptions is not recorded, so the AI model that checked them "
+                "can be the one that wrote them.",
+                "The DCF value and its grade still show, with a warning beside the grade.",
+                "Nothing now. A new assumption pass records its author.",
+                [f"{t}: {mark.why}" for t, mark in unproven],
             )
         )
     if absent:

@@ -129,7 +129,7 @@ def build(
     typed = _typed(case, read, _add(store, case), facts)
     path = folder / "workbook.xlsx"
     was = {(t, a1(r, c)): v for (t, r, c), v in read.figures.items()}
-    figures = {k: was.get(k) for k, v in typed.items() if is_formula(v)}
+    figures = {k: was.get(k) for k, v in typed.items() if str(v).startswith("=")}
     content = kit.changed(content, typed, figures=figures) if typed else content
     path.write_bytes(worked_out(content, path) if work_out and typed else content)
     return store, path
