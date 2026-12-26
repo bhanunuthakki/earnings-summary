@@ -361,6 +361,7 @@ def test_cli_capture_gate_and_eval_decisions(
         return False
 
     monkeypatch.setattr(loop, "protected", _unprotected)
+    monkeypatch.setattr("kernel.lens_cli._blocked", _unprotected)  # its own clock, for eval
 
     # 1. Deterministic golden eval passes offline
     assert cli.main(["eval", "decisions", "--db", str(db)]) == 0

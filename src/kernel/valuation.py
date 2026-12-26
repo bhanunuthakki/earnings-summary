@@ -549,8 +549,10 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
     _add_peers(store, ticker, result, as_of)
     run = dcf.latest(store, ticker, result.as_of)
     price = result.rows.get("price")
-    if run is not None:
-        result.review = dcf.review_state(store, run, result.as_of).note
+    review = dcf.review_state(store, run, result.as_of) if run is not None else None
+    if review is not None:
+        result.review = review.note
+        price = price if review.price is not None else None  # an old one, or another currency
     if run is not None and price is not None and float(run["value"]) > 0:
         result.rows["dcf"] = run
         result.rows["dcf_upside"] = _save(
@@ -567,7 +569,9 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
     elif run is None:
         result.gaps.append("DCF: none stored")
     else:
-        why = "no price" if price is None else "DCF value not positive"
+        why = "DCF value not positive"
+        if price is None:
+            why = review.why if review is not None else "no price"
         if float(run["value"]) > 0:
             result.rows["dcf"] = run  # shown with its review note, without an upside
         result.gaps.append(f"DCF upside: {why}")

@@ -16,9 +16,23 @@ from typing import Any, cast
 import pytest
 
 from kernel import __main__ as cli
-from kernel import dcf, dcf_judge, dcf_workbook, lens_cli, llm, loop, modeleval, reader, reader_v4
+from kernel import (
+    dcf,
+    dcf_check,
+    dcf_drivers,
+    dcf_judge,
+    dcf_readiness,
+    dcf_sheets,
+    dcf_workbook,
+    lens_cli,
+    llm,
+    loop,
+    modeleval,
+    reader,
+    reader_v4,
+)
 from kernel.dcf_book import a1
-from kernel.dcf_reading import Reading, is_formula
+from kernel.dcf_reading import Reading, is_formula, is_number
 from kernel.store import KernelStore
 from kernel.tests import dcf_judge_cases as cases
 from kernel.tests import dcf_sheet_kit as kit
@@ -389,8 +403,8 @@ def test_a_false_quote_is_asked_again_once_and_then_a_hold(own: KernelStore) -> 
         ("Valuation!$B$16", "400.0", True),
         ("Valuation!B16", "4", False),
         ("Valuation!B16", "401", False),
-        ("Valuation!C65", "63.62", True),
-        ("Valuation!C65", "$63.6", True),
+        ("Valuation!C65", "63.90", True),
+        ("Valuation!C65", "$63.9", True),
         ("Valuation!C65", "63.70", False),
         ("Valuation!B208", "=B206/B205-1", True),
         ("Valuation!B208", "33.3%", True),
@@ -610,6 +624,57 @@ def test_the_hub_and_trust_show_the_grade_outside_the_workbench(
     assert "Grade out of date" in head() and "Grade: cleared" not in head()
 
 
+def test_a_hold_stands_beside_the_grade_before_it_and_clears_nothing(
+    own: KernelStore, sample: Sample, tmp_path: Path
+) -> None:
+    def shown() -> tuple[str, str, dict[str, Any]]:
+        head = reader_v4.dcf_summary(own, own.issuer_id("NOW") or 0, "NOW")
+        rows = {r["ticker"]: r for r in dcf_sheets.index(own)}
+        return head, reader.dcf_panel(own, "NOW"), rows["NOW"]
+
+    _grade(own, _reply())
+    assert _standing(own).earlier is None and shown()[2]["earlier_grade"] is None
+    _grade(own, llm.LLMError("timeout"))
+    held = _standing(own)
+    assert held.result == "hold" and held.earlier is not None
+    assert (held.earlier.result, held.earlier.valid) == ("cleared", True)
+    head, panel, row = shown()
+    assert "Grade: on hold (earlier grade: cleared)" in head and "k-pill-warn" in head
+    assert "That does not clear this DCF" in head
+    assert (
+        panel.index("Hold") < panel.index("The last completed grade was") < panel.index("Cleared")
+    )
+    assert (row["grade"], row["earlier_grade"]) == ("hold", "cleared")
+
+    # A second hold does not hide it, and a grade of an edited file is not the kernel's own.
+    _grade(own, llm.LLMError("timeout"))
+    edited = tmp_path / "edited.xlsx"
+    edited.write_bytes(kit.changed(sample[2].read_bytes(), {("Valuation", "L16"): "Another note"}))
+    _grade(own, _reply(P1 | {"cell": "Valuation!B16", "quote": "400"}), path=edited)
+    assert "Grade: for an edited file (earlier grade: cleared)" in shown()[0]
+    assert shown()[2]["grade"] == "ungraded"
+
+    # When a lever changes, the earlier grade is for another run, and it says for which.
+    _grade(own, llm.LLMError("timeout"))
+    _lever(own)
+    held = _standing(own)
+    assert held.earlier is not None and not held.earlier.valid
+    assert "no longer valid for the latest run" in held.earlier.words
+    assert "earlier grade out of date" in shown()[0] and "earlier grade: cleared" not in shown()[0]
+
+
+def test_an_earlier_failed_grade_still_warns_during_a_hold(
+    own: KernelStore, tmp_path: Path
+) -> None:
+    _grade(own, _reply(P1))
+    _grade(own, llm.LLMError("timeout"))
+    head = reader_v4.dcf_summary(own, own.issuer_id("NOW") or 0, "NOW")
+    assert "Grade: on hold (earlier grade: not cleared)" in head and "k-pill-bad" in head
+    waiting = {"trades": 0, "challenges": 0, "alerts": 0}
+    titles = [i.title for i in reader_v4.issues(own, tmp_path, waiting)]
+    assert "1 DCF workbook did not pass the independent check" in titles
+
+
 # --- 9. the calibration cases ------------------------------------------------------------------------
 
 
@@ -669,7 +734,7 @@ def test_each_case_builds_and_a_right_reply_finds_its_defect(
         tab, row = sorted(cases.expected(case, clean))[0]
         at = f"{tab}!{a1(row, 1)}"
         findings = [P1 | {"cell": at, "quote": str(read.typed[tab, row, 1]), "evidence": [at]}]
-        findings[0]["severity"] = case["severity"][0]
+        findings[0] |= {"severity": case["severity"][0], "defect": case["defect"]}
     asked = _Judge(_reply(*findings))
     held = dcf_judge.grade(store, "NOW", JUDGE, asked, on=DAY, path=path, gate=False)
     store.close()
@@ -677,11 +742,68 @@ def test_each_case_builds_and_a_right_reply_finds_its_defect(
     assert cases.caught(case, held, clean)
     away = [P1 | {"cell": "Model!A5", "evidence": ["Model!A5"]}]
     assert not cases.caught(case, held | {"findings": away}, clean)
+    if findings:  # the right row and severity with other words is another finding
+        other = [findings[0] | {"defect": "The figure has no unit.", "effect": "It is unclear."}]
+        assert not cases.caught(case, held | {"findings": other}, clean)
+        assert cases.caught(case, held, read)  # the case's own file can have another row label
     # The proof of the defect is in the packet, and its description is not.
     assert case["defect"] is None or case["defect"] not in asked.asked[0]
     for x in (*case.get("series", []), *case.get("checks", []), *case.get("facts", [])):
         shown = x.get("series_key") or x.get("line_key") or x["excerpt"]
         assert shown in asked.asked[0]
+
+
+FALSE_ALARMS = {  # what a live judge said of an earlier clean control, whose inputs were wrong
+    "year to date": (
+        "The operating cash flow, capital expenditure and stock compensation of the year to date "
+        "are not the sums of the filed quarters.",
+        "The first forecast year takes out too little, so the value per share is too high.",
+    ),
+    "negative shares": (
+        "The bull case buys back more shares than exist: basic shares fall to -5.2 million.",
+        "Free cash flow per share and the ten-year return of the bull case have no meaning.",
+    ),
+}
+
+
+def test_a_fault_of_the_clean_file_is_no_defect_of_a_case(clean: Reading) -> None:
+    """A judge that points everywhere with one true remark must not score on every case."""
+    for case in cases.CASES.values():
+        if not case["severity"]:
+            continue
+        rows = [f"{tab}!B{row}" for tab, row in cases.expected(case, clean)]
+        for defect, effect in FALSE_ALARMS.values():
+            found = {"cell": rows[0], "evidence": rows, "defect": defect, "effect": effect}
+            graded = {"findings": [P1 | found | {"severity": s} for s in ("P0", "P1")]}
+            assert not cases.caught(case, graded | {"scores": {"peers": 4}}, clean), case["id"]
+
+
+def test_the_clean_control_is_right(tmp_path: Path) -> None:
+    store, path = cases.build(cases.CASES["clean"], tmp_path)
+    run = dcf.latest(store, "NOW")
+    assert run is not None
+    report = dcf_check.check(store, run, path, on=DAY)
+    names = {"operating_cash_flow": "net_cash_from_operating", "capex": "capital_expenditure"}
+    names["sbc"] = "stock_based_compensation"
+    ends = ("2026-03-31", "2026-06-30", "2026-09-30")
+    for key, metric in names.items():
+        filed = dcf_readiness.reported(store, "NOW", [f"fin:{metric}"], DAY)
+        total = sum(f.value for f in filed if f.period_end in ends and f.period_type != "FY")
+        assert cases.INPUTS[f"ytd:{key}_m"] * 1e6 == pytest.approx(abs(total)), key
+    store.close()
+    assert not report.blocks and not {f.id for f in report.flags} & {"A9", "R13", "R14"}
+    read = Reading(path)
+    counts = [x for x in read.lines if x.tab == "Model" and x.label.startswith("Basic shares")]
+    assert len(counts) >= 3
+    figures = [v for x in counts for c in range(2, 18) if is_number(v := read.figure(x, c))]
+    assert min(figures) > dcf_drivers.SHARE_FLOOR * cases.INPUTS["basic_shares_m"]
+
+
+@pytest.mark.recalc
+def test_the_clean_control_recalculates(tmp_path: Path) -> None:
+    store, path = cases.build(cases.CASES["clean"], tmp_path)
+    store.close()
+    assert kit.differences(path) == []
 
 
 # --- a fault that the judge's packet showed ------------------------------------------------------------

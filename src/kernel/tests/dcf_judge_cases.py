@@ -27,17 +27,33 @@ CASES = {str(c["id"]): cast(dict[str, Any], c) for c in SET["cases"]}
 TICKER = str(SET["ticker"])
 DAY = "2026-11-21"
 _ADDRESS = re.compile(r"\s*'?([^'!]+)'?!\$?[A-Z]+\$?([0-9]+)")
-INPUTS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
+# The reported part of the year is the filed quarters, and no case buys back half of the shares.
+INPUTS = {
+    **{k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")},
+    **kit.year_to_date(),
+    "buyback_share": 0.25,
+    "bear:buyback_price_growth": 0.04,
+    "base:buyback_price_growth": 0.08,
+    "bull:buyback_price_growth": 0.12,
+}
 
 
-def _line(read: Reading, place: Mapping[str, Any]) -> int:
-    """The one row that a case names by tab, heading and label."""
-    (found,) = [x for x in read.under(place["tab"], place["heading"]) if x.label == place["label"]]
+def _line(read: Reading, place: Mapping[str, Any], case: Mapping[str, Any]) -> int:
+    """The one row that a case names by tab, heading and label. A case can type another label into
+    the row, so the row has the one name in the clean file and the other in the case's own."""
+    where = ("tab", "heading", "label")
+    names = {place["label"]} | {
+        x["type"]
+        for x in case["edits"]
+        if x["columns"] == "A" and all(x[k] == place[k] for k in where)
+    }
+    (found,) = [x for x in read.under(place["tab"], place["heading"]) if x.label in names]
     return found.number
 
 
 def expected(case: Mapping[str, Any], read: Reading) -> set[tuple[str, int]]:
-    return {(str(x["tab"]), _line(read, x)) for x in case["expected"]}
+    """The rows of the defect, in the clean workbook or in the case's own."""
+    return {(str(x["tab"]), _line(read, x, case)) for x in case["expected"]}
 
 
 def _add(store: KernelStore, case: Mapping[str, Any]) -> dict[str, int]:
@@ -71,7 +87,7 @@ def _typed(
     """What a case types into the clean workbook, by cell."""
     out: dict[kit.Place, Any] = {}
     for x in case["edits"]:
-        number = _line(read, x)
+        number = _line(read, x, case)
         rows = {y.label: y.number for y in read.under(x["tab"], x["heading"])}
 
         def filled(text: Any, col: str, rows: Mapping[str, int] = rows) -> Any:
@@ -136,15 +152,20 @@ def build(
 
 
 def caught(case: Mapping[str, Any], detail: Mapping[str, Any], read: Reading) -> bool:
-    """Whether a stored grade found the defect: a finding of an allowed severity that points to an
-    expected row. For the clean case, whether it found no P0 and no P1."""
+    """Whether a stored grade found the defect: one finding of an allowed severity that points to
+    an expected row and says what is wrong there. Its own words must match each group of
+    ``content``; the quote does not count, because it is only a copy of the cell. For the clean
+    case, whether the grade has no P0 and no P1."""
     findings = cast(list[dict[str, Any]], detail["findings"])
     if not case["severity"]:
         return bool(detail["scores"]) and all(f["severity"] == "P2" for f in findings)
     rows = expected(case, read)
     for f in findings:
         named = [m.groups() for x in (f["cell"], *f["evidence"]) if (m := _ADDRESS.match(x))]
-        if f["severity"] in case["severity"] and {(tab, int(row)) for tab, row in named} & rows:
+        said = f"{f['defect']} {f['effect']}"
+        told = all(re.search(group, said, re.IGNORECASE) for group in case["content"])
+        there = bool({(tab, int(row)) for tab, row in named} & rows)
+        if f["severity"] in case["severity"] and there and told:
             return True
     return False
 

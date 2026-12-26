@@ -60,6 +60,8 @@ APPROVED = frozenset(
 ROW_HEIGHTS = (19.5, 20.0)  # Google Sheets rounds 20 points down
 CLOSE = 1e-6  # how far a saved figure may be from the run's own, as a share of it
 WHOLE = 0.5  # how far sums of rounded reported millions may be apart
+PRICE_ROOM = 0.01  # how far the price of a run may be from the row it cites
+RATE_ROOM_BPS = 10  # the same for its Treasury yield, in basis points
 # The names in a sector whose economics differ from the companies a spec excludes it for.
 SECTOR_NAMES = {
     "cybersecurity": frozenset(
@@ -71,6 +73,10 @@ _NOTES = {_M: MODEL_NOTES, _V: VALUATION_NOTES, _H: HISTORY_NOTES}
 _VALUE = ("4. Value per share", "From cash flow to value")
 _REVERSE = "Reverse check of the terminal value"
 _CASES = tuple(CASE_COL)
+_MARKET = {  # a market input: the labels of its cell and of the row that cites its source
+    "price": ("Price per share (US$)", "Price in the run"),
+    "risk_free_rate": ("Treasury yield",),
+}
 
 Found = Iterator[tuple[Iterable[Cell], str]]
 
@@ -473,6 +479,9 @@ def _typed_in(s: _Subject) -> Found:
         yield found, f"A formula has a typed number, {numbers}, that must be an input cell"
 
 
+_SAME_ENGINE = "today's engine gives the run's value, so an input has no cell or another figure"
+
+
 def _agrees(s: _Subject) -> Found:
     if not s.values:
         yield (), f"The row {RESULT_LABEL!r} is not in section 4 of Valuation"
@@ -481,7 +490,11 @@ def _agrees(s: _Subject) -> Found:
             continue
         got = s.read.figures.get(cell)
         if not is_number(got) or _apart(float(got), want):
-            yield [cell], f"The {case} value is {got}, but the run's is {want:.2f}"
+            drift = dcf.engine_drift(s.row)
+            why = f"the workbook does not follow the run: {_SAME_ENGINE}"
+            why = why if drift is None else str(drift["why"])
+            shows = f"{got:.2f}" if is_number(got) else "not a number"
+            yield [cell], f"The {case} value is {shows}, but the run's is {want:.2f}; {why}"
 
 
 def _leaks(s: _Subject) -> Found:
@@ -620,6 +633,18 @@ def _parity(s: _Subject) -> Found:
                 yield [cell], "The shares bought back times their price are not the cash spent"
 
 
+def _floored(s: _Subject) -> Found:
+    """A case whose buybacks reach the least share count: its return per share is a limit."""
+    held = float(s.inputs.get("basic_shares_m") or s.inputs.get("diluted_shares_m") or 0.0)
+    floor = held * dcf_drivers.SHARE_FLOOR
+    for case, lines in s.by_case.items() if s.is_driver and held else ():
+        years = [y for y, v in lines.get("basic_shares", {}).items() if v <= floor * (1 + CLOSE)]
+        if years:
+            cell = _case_cell(s, case, "basic_shares", min(years))
+            words = f"The {case} case would buy back over half of the shares; its buybacks stop"
+            yield [cell], f"{words} and the rest of the cash stays in the company"
+
+
 # --- readiness -------------------------------------------------------------------------------
 
 
@@ -628,6 +653,46 @@ def _fresh(s: _Subject) -> Found:
         state = s.read.figure(x, 5)
         if state in ("STALE", "MISSING"):
             yield [(_V, x.number, 5)], f"{x.label} is {state.lower()}"
+
+
+def _against_cites(s: _Subject) -> Iterator[tuple[str, list[Cell], str]]:
+    """Each market input of the run that is not the figure of the row the workbook cites for it."""
+    rows = dcf_readiness.cited(s.store, s.row, s.detail, s.on)
+    for key, row in rows.items():
+        held = s.inputs.get(key)
+        if row is None or not is_number(held):
+            continue
+        if key == "price":
+            stored = float(row["value"])
+            wrong = abs(held - stored) > PRICE_ROOM * abs(stored)
+            words = f"The run values the stock against a price of {held:,.2f}, but its cited row"
+            words += f" [s:{row['id']}] says {stored:,.2f}"
+        else:
+            stored = float(row["value"]) / 100
+            gap = round(abs(held - stored) * 1e4, 2)
+            wrong = gap > RATE_ROOM_BPS
+            words = f"The run uses a Treasury yield of {held:.2%}, but its cited row"
+            words += f" [s:{row['id']}] says {stored:.2%}: {gap:.0f} basis points apart"
+        if wrong:
+            cells = [
+                (_V, x.number, 2) for x in s.read.lines if x.tab == _V and x.label in _MARKET[key]
+            ]
+            yield key, cells, words
+
+
+def _miscited(s: _Subject) -> Found:
+    own = dcf.owned(s.source)
+    for key, cells, words in _against_cites(s):
+        if key == "price" or key not in own:
+            yield cells, words
+
+
+def _own_rate(s: _Subject) -> Found:
+    """The owner can choose another rate for one company; the conflict stays visible."""
+    own = dcf.owned(s.source)
+    for key, cells, words in _against_cites(s):
+        if key != "price" and key in own:
+            yield cells, f"{words}. The owner set it for this company"
 
 
 def _reviewed(label: str, words: str) -> Callable[[_Subject], Found]:
@@ -654,7 +719,7 @@ def _gaps(s: _Subject) -> Found:
 
 def _unreviewed(s: _Subject) -> Found:
     review = dcf.review_state(s.store, s.row, s.on)
-    words = {"unreviewed": "has no owner review", "cannot_judge": "has no price to test it"}
+    words = {"unreviewed": "has no owner review", "cannot_judge": "has no usable price to test it"}
     if review.state in words:
         yield (), f"The value {words[review.state]}: {review.why}"
 
@@ -692,7 +757,7 @@ def _members(s: _Subject) -> Found:
     for x in s.rows(_V, "Peers, price over forward earnings"):
         if x.label == "Median":
             used = {t for t, c in members.items() if is_number(s.read.figures.get(c))}
-            said = set(re.findall(r"[A-Z][A-Z0-9.]*", _named(s.read.note(x))))
+            said = dcf_readiness.members_of(s.read.note(x))
             if is_number(s.read.figure(x, 2)):
                 if s.read.graph.get((_V, x.number, 2)) != set(members.values()):
                     yield [(_V, x.number, 2)], "The median does not read exactly the peer rows"
@@ -705,11 +770,6 @@ def _members(s: _Subject) -> Found:
             yield [cell], f"{ticker} is in the excluded sector {barred[ticker]}"
         elif ticker not in curated:
             yield [cell], f"{ticker} is not in the curated peer list"
-
-
-def _named(note: str) -> str:
-    found = re.match(r"Members: ([^.]*(?:\.[A-Z][^. ]*)*)", note)
-    return found[1] if found else ""
 
 
 def _few(s: _Subject) -> Found:
@@ -792,6 +852,7 @@ CHECKS: tuple[tuple[str, str, Callable[[_Subject], Found]], ...] = (
     ("A6", "block", _adds_up),
     ("A7", "block", _parity),
     ("A8", "flag", _twice),
+    ("A9", "flag", _floored),
     ("R1", "flag", _fresh),
     ("R2", "flag", _reviewed("Implied growth test", "implies growth above the Treasury yield")),
     ("R3", "flag", _reviewed("Fade range test", "ends at a multiple outside the fade range")),
@@ -804,6 +865,8 @@ CHECKS: tuple[tuple[str, str, Callable[[_Subject], Found]], ...] = (
     ("R10", "block", _steps),
     ("R11", "block", _kept),
     ("R12", "flag", _crossing),
+    ("R13", "block", _miscited),
+    ("R14", "flag", _own_rate),
 )
 
 

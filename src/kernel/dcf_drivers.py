@@ -27,7 +27,7 @@ from importlib import resources
 from itertools import pairwise
 from typing import Any, cast
 
-from kernel.dcf_cells import both, iff, known, line, num, same, section, sym, vmax
+from kernel.dcf_cells import both, iff, known, line, num, same, section, sym, vmax, vmin
 from kernel.dcf_terminal import (
     CLASSES,
     FADE_YEARS,
@@ -46,6 +46,7 @@ CASES = ("bear", "base", "bull")
 YEARS = 10
 ANCHORS = (1, 2, 5, 10)  # the forecast years a lever is set for
 RETURN_YEARS = (6, 10)
+SHARE_FLOOR = 0.5  # buybacks stop when this part of today's shares is left
 GRID_WACC = (-0.01, -0.005, 0.0, 0.005, 0.01)
 GRID_TURNS = (-4, -2, 0, 2, 4)
 DAYS = 365
@@ -629,7 +630,8 @@ def _terminal_checks(
 def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]:
     """Cash, floating debt and the share count after buybacks, then per-share figures and the
     yearly return on today's price. Interest uses opening balances and buybacks a price path
-    set by input, so nothing here is circular and none of it moves the value."""
+    set by input, so nothing here is circular and none of it moves the value. Buybacks stop at
+    ``SHARE_FLOOR``; the cash they do not spend stays in the company."""
     elapsed, floating = _elapsed(f), f.get("open:floating_debt_m", 0.0)
     cash, shares = f["cash_m"], f["basic_shares_m"]
     dilutive = f["diluted_shares_m"] - shares
@@ -648,8 +650,9 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
             average = f.get("first_year_diluted_m", average)
         else:
             repaid = _path(f, "floating_debt_repaid_m", y)
-            spent = line("buybacks", y, _path(f, "buyback_share", y) * flow)
             paid = line("buyback_price", y, price * (1 + rise) ** (y - 1.5))
+            room = (shares - f["basic_shares_m"] * SHARE_FLOOR) * paid
+            spent = line("buybacks", y, vmin(_path(f, "buyback_share", y) * flow, room))
             before, shares = shares, line("basic_shares", y, shares - spent / paid)
             cash, floating = cash + flow - spent - repaid, floating - repaid
             average = (before + shares) / 2 + dilutive

@@ -880,6 +880,16 @@ class KernelStore:
             args,
         ).fetchall()
 
+    def jobs(self, prefix: str) -> list[str]:
+        """Each job name in ``runs`` that starts with ``prefix``."""
+        return [
+            str(row[0])
+            for row in self.conn.execute(
+                "SELECT DISTINCT job FROM runs WHERE substr(job, 1, ?) = ? ORDER BY job",
+                (len(prefix), prefix),
+            )
+        ]
+
     def last_run(self, job: str) -> dict[str, Any] | None:
         row = self.conn.execute(
             "SELECT id, started_at, ended_at, status FROM runs WHERE job = ? ORDER BY id DESC LIMIT 1",

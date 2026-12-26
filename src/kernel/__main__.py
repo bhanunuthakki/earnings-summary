@@ -315,7 +315,14 @@ def _command(argv: list[str] | None) -> int:
         metavar="KEY",
         help="edit: give a number the owner set back to the evidence",
     )
-    model.add_argument("--preview", action="store_true", help="new/edit: value it without saving")
+    model.add_argument(
+        "--preview", action="store_true", help="new/edit/rebuild: value it without saving"
+    )
+    model.add_argument(
+        "--allow-jump",
+        action="store_true",
+        help="rebuild: save a value outside half to twice the old one, after the owner's yes",
+    )
     model.add_argument(
         "--save",
         action="store_true",
@@ -679,7 +686,7 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command == "call-kpis":
         if loop.protected(dt.datetime.now()):
-            print("kernel: refused: protected LLM window (03:55-05:05 PT; day 1 19:55-23:35)", file=sys.stderr)  # fmt: skip
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
         try:
@@ -709,10 +716,11 @@ def _command(argv: list[str] | None) -> int:
                 ]
                 print(json.dumps(rows, indent=2))
                 return 0
-            if not args.period or loop.protected(dt.datetime.now()):
-                print(
-                    "kernel: refused: --period is required, outside 03:55-05:05 PT", file=sys.stderr
-                )
+            if not args.period:
+                print("kernel: refused: --period is required", file=sys.stderr)
+                return 4
+            if loop.protected(dt.datetime.now()):
+                print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
                 return 4
             written = _llm_writer(store, purpose="commitments")
             done = commitments.extract(
@@ -729,7 +737,7 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command == "research":
         if loop.protected(dt.datetime.now()):
-            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
         today, ticker = dt.date.today(), args.ticker.upper()
@@ -751,7 +759,7 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command == "prebrief":
         if loop.protected(dt.datetime.now()):
-            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
         writer = _llm_writer(store, purpose=prebrief.KIND)
@@ -772,7 +780,7 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command in {"ask", "ask-eval"}:
         if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
-            print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
         written = _llm_writer(store, purpose="ask")
@@ -812,7 +820,7 @@ def _command(argv: list[str] | None) -> int:
             store: KernelStore, ticker: str, question: str, conversation: int | None
         ) -> int | None:
             if loop.protected(dt.datetime.now()):
-                raise ValueError("protected LLM window (03:55-05:05 PT)")
+                raise ValueError(loop.PROTECTED)
             written = _llm_writer(store, purpose="ask")
             try:
                 got = ask.ask(
@@ -845,7 +853,7 @@ def _command(argv: list[str] | None) -> int:
 
         def assume(store: KernelStore, ticker: str) -> dict[str, Any]:
             if loop.protected(dt.datetime.now()):
-                raise ValueError("protected LLM window (03:55-05:05 PT)")
+                raise ValueError(loop.PROTECTED)
             return dcf_assume.propose(store, ticker, on=dt.date.today().isoformat())
 
         tools = reader.Tools(
@@ -1088,7 +1096,7 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
             raise ValueError("factor needs one --ticker, --factor and --loading")
         return {"id": factors.edit(store, names[0], args.factor, args.loading, args.note)}
     if args.feed in {"factors", "tone", "deck-notes"} and loop.protected(dt.datetime.now()):
-        raise ValueError("protected LLM window (03:55-05:05 PT)")
+        raise ValueError(loop.PROTECTED)
     if args.feed == "deck-notes":
         decks = deck_notes.Reader(
             store, _llm_writer(store, purpose="deck_notes"), model="purpose:deck_notes",
@@ -1368,13 +1376,16 @@ def _valuation_command(args: argparse.Namespace) -> int:
             return 0
         if args.verb == "assume":
             if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
-                print("kernel: refused: protected LLM window (03:55-05:05 PT)", file=sys.stderr)
+                print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
                 return 4
             shown = json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2)
             if args.path is not None:
                 args.path.write_text(shown, encoding="utf-8")
             print(shown)
             return 0
+        if args.allow_jump and args.verb != "rebuild":
+            print("kernel: --allow-jump is for dcf rebuild only", file=sys.stderr)
+            return 2
         if args.verb in {"new", "edit", "rebuild"}:
             changes = dict(c.split("=", 1) for c in args.changes)
             if args.verb == "edit":
@@ -1387,9 +1398,17 @@ def _valuation_command(args: argparse.Namespace) -> int:
                     reason=args.reason or None,
                     release=args.release,
                 )
+            elif args.verb == "new":
+                got = dcf.new(store, ticker, changes, on=day, preview=args.preview)
             else:
-                start = {"new": dcf.new, "rebuild": dcf.rebuild}[args.verb]
-                got = start(store, ticker, changes, on=day, preview=args.preview)
+                got = dcf.rebuild(
+                    store,
+                    ticker,
+                    changes,
+                    on=day,
+                    preview=args.preview,
+                    allow_jump=args.allow_jump,
+                )
             if isinstance(got, dict):
                 print(
                     json.dumps(

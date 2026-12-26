@@ -32,6 +32,7 @@ Engines (legacy name):
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import datetime as dt
 import hashlib
@@ -1015,6 +1016,36 @@ def case_values(engine: str, i: Mapping[str, Any]) -> dict[str, float | None]:
     return out
 
 
+DRIFT_ROOM = 1e-6  # of a value: more than the noise of the arithmetic
+
+
+def engine_drift(row: sqlite3.Row) -> dict[str, Any] | None:
+    """Where today's engine gives another value than a stored run holds, for the run's own
+    inputs: both values of each case, with the change in the base case. None when it gives the
+    run back. An engine fix never moves a stored run, so the reader must hear of it."""
+    detail = json.loads(row["detail_json"])
+    held = cast(dict[str, Any], detail.get("scenarios") or {})
+    cases = {c: cast(dict[str, Any], held.get(c) or {}).get("value_per_share") for c in WEIGHTS}
+    stored = {k: float(v) for k, v in (cases | {"base": row["value"]}).items() if v is not None}
+    today: dict[str, float | None] = dict.fromkeys(stored)
+    with contextlib.suppress(KeyError, TypeError, ValueError, ZeroDivisionError, OverflowError):
+        got = case_values(str(detail["engine"]), cast(Inputs, detail["inputs"]))
+        today = {k: got[k] for k in stored}
+    moved = {
+        k: [v, today[k]]
+        for k, v in stored.items()
+        if (x := today[k]) is None or abs(x - v) > DRIFT_ROOM * max(1.0, abs(v))
+    }
+    if not moved:
+        return None
+    base, now = stored.get("base"), today.get("base")
+    why = "an earlier version of the engine made this run; kernel dcf refresh values it again"
+    if None in today.values():
+        why = "today's engine cannot value the inputs of this run"
+    change = now / base - 1 if base and now is not None else None
+    return {"moved": moved, "change": change, "why": why}
+
+
 # --- storage ---------------------------------------------------------------------------------
 
 
@@ -1190,16 +1221,18 @@ def inputs_as_of(row: sqlite3.Row) -> str:
 
 REVIEW_GAP = 0.60  # a value further than this from the price needs the owner's sign-off
 SIGNOFF_ROOM = 0.10  # a sign-off ends when that distance grows by more than this
+PRICE_DAYS = 14  # a price older than this many days cannot test a value
 REVIEW_NOTES = {  # no figures: the artifact gate would ask for their cites
     "unreviewed": "DCF not reviewed: the value is far from the price and has no valid owner sign-off",
-    "cannot_judge": "DCF not judged: no current price is stored to test the value against",
+    "cannot_judge": "DCF not judged: no current price in its currency is stored to test the value",
 }
 
 
 @dataclass(frozen=True)
 class Review:
     """Whether a run may be used: ``ok``, ``unreviewed``, ``reviewed`` or ``cannot_judge``,
-    with why, and the run's value / price - 1 where a price is stored."""
+    with why, and the run's value / price - 1 where a usable price is stored. ``price`` is None
+    where none is, so a reader compares the value with no price of its own."""
 
     state: str
     why: str
@@ -1224,7 +1257,8 @@ def _signoff(store: KernelStore, row: sqlite3.Row, on: str) -> dict[str, Any] | 
 
 def review_state(store: KernelStore, row: sqlite3.Row, on: str) -> Review:
     """The run against the latest stored price, so a price move alone can set or end a flag.
-    A sign-off holds for its run only, and until the gap widens by over ``SIGNOFF_ROOM``."""
+    A sign-off holds for its run only, and until the gap widens by over ``SIGNOFF_ROOM``. A price
+    in another currency, or over ``PRICE_DAYS`` old, gives no gap: the run is ``cannot_judge``."""
     ticker = str(row["ticker"])
     for name in dict.fromkeys((issuers.kernel_ticker(ticker), ticker)):
         quote = store.series(f"price:{name}", end=on, latest_only=True)
@@ -1233,6 +1267,18 @@ def review_state(store: KernelStore, row: sqlite3.Row, on: str) -> Review:
     else:
         return Review("cannot_judge", "no current price is stored")
     price, cite = float(quote[0]["value"]), f"[s:{quote[0]['id']}]"
+    mine = str(row["currency"] or "USD")
+    if mine == "USD":  # an old run can have lost the currency of the price it was made with
+        detail = detail_of(row)
+        mine = _quote_currency(store, detail.get("source") or {}, detail.get("price_cite"))
+    if (theirs := str(quote[0]["currency"] or mine)) != mine:
+        why = f"the value is in {mine} and the latest price {cite} is in {theirs}"
+        return Review("cannot_judge", f"{why}, so the two cannot be compared")
+    day = str(quote[0]["observed_on"])[:10]
+    age = (dt.date.fromisoformat(on[:10]) - dt.date.fromisoformat(day)).days
+    if age > PRICE_DAYS:
+        why = f"the latest price {cite} is of {day}, {age} days old"
+        return Review("cannot_judge", f"{why}; the limit is {PRICE_DAYS} days")
     gap = float(row["value"]) / price - 1
     side = f"{abs(gap):.1%} {'above' if gap >= 0 else 'below'} the price {price:,.2f} {cite}"
     signed = _signoff(store, row, on)
@@ -1567,8 +1613,9 @@ def _missing_facts(source: Mapping[str, Any], changed: Iterable[str] = ()) -> di
 
 def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list[dict[str, Any]]:
     """Every name's latest run with the current shared set: one line each with the value per
-    share before and after and the inputs that moved. ``save_runs`` stores each moved run as a
-    new run that records the shared-set version; without it nothing is written."""
+    share before and after and the inputs that moved. ``engine_drift`` marks a run whose value
+    today's engine no longer gives, also where no input moves. ``save_runs`` stores each moved
+    run as a new run that records the shared-set version; without it nothing is written."""
     current = shared(store)
     if current is None:
         raise DcfError("no shared assumptions set: kernel dcf shared --set KEY=VALUE")
@@ -1580,6 +1627,7 @@ def reprice_all(store: KernelStore, *, on: str, save_runs: bool = False) -> list
         detail = json.loads(base["detail_json"])
         engine, inputs = str(detail["engine"]), cast(Inputs, dict(detail["inputs"]))
         line: dict[str, Any] = {"ticker": ticker, "engine": engine, "from_run": f"[s:{base['id']}]"}
+        line |= {"engine_drift": drift} if (drift := engine_drift(base)) else {}
         source = cast(dict[str, Any], detail.get("source") or {})
         cite = f"(shared set {current['version']})"
         common = shared_inputs(engine, inputs, current["values"])
@@ -1634,7 +1682,8 @@ def audit(store: KernelStore, *, on: str) -> list[dict[str, Any]]:
     figures; writes nothing. ``basis`` is ``gaap`` or ``ex_sbc``; ``looks_double`` when the
     model subtracts stock compensation from a margin already after it, with the value the same
     inputs give on the ``gaap`` basis; or ``cannot_judge``, never a clean pass, when a reported
-    figure is missing. The names to look at first come first."""
+    figure is missing. ``engine_drift`` is on a line whose stored value today's engine no longer
+    gives. The names to look at first come first."""
     out: list[tuple[int, dict[str, Any]]] = []
     for ticker in store.series_tickers("dcf"):
         row = latest(store, ticker, on)
@@ -1643,9 +1692,11 @@ def audit(store: KernelStore, *, on: str) -> list[dict[str, Any]]:
         detail = json.loads(row["detail_json"])
         engine, inputs = str(detail["engine"]), cast(Inputs, detail["inputs"])
         line: dict[str, Any] = {"ticker": ticker, "engine": engine, "run": f"[s:{row['id']}]"}
+        drift = engine_drift(row)
+        line |= {"engine_drift": drift} if drift else {}
         if engine != "fcff":
             why = ["this model has no operating margin with a stock compensation rate"]
-            out.append((5, line | {"basis": "not_applicable", "why": why}))
+            out.append((1 if drift else 5, line | {"basis": "not_applicable", "why": why}))
             continue
         f, stated = _nums(inputs), cast(str | None, inputs.get("margin_basis"))
         margin, rate = float(f["near_op_margin"]), float(f.get("near_sbc_pct", 0.0))
@@ -1674,6 +1725,7 @@ def audit(store: KernelStore, *, on: str) -> list[dict[str, Any]]:
             first = 2
         elif first == 4 and reported is not None and abs(rate - reported) > SBC_MATERIAL:
             first = 1
+        first = min(first, 1) if drift else first
         value = float(row["value"])
         line |= {
             "basis": basis,
@@ -2675,7 +2727,8 @@ def _shown(value: Any) -> str:
 def hold(base: sqlite3.Row, new: sqlite3.Row) -> str | None:
     """Why the loop must not save ``new``, its rebuild of ``base``: it was made under another
     calculation rule, or its value moves by over ``HOLD_MOVE`` with the price input held at the
-    old run's. Names the old value, the new value and the cause; None when it may be saved."""
+    old run's. Names the old value, the new value, the cause and the command that accepts it; None
+    when it may be saved."""
     was, now = (cast(dict[str, Any], json.loads(r["detail_json"])) for r in (base, new))
     engine, before, after = str(was["engine"]), was["inputs"], now["inputs"]
     old, pinned = float(base["value"]), {"price": before["price"]} if before.get("price") else {}
@@ -2708,14 +2761,16 @@ def hold(base: sqlite3.Row, new: sqlite3.Row) -> str | None:
         f"held, not saved: old value {old:,.2f} [s:{base['id']}], new value {new['value']:,.2f}, "
         f"{at_old_price:,.2f} at the old price input ({move(at_old_price):+.1%}); cause: "
         f"{'; '.join(causes)}. To accept it, run kernel dcf rebuild"
+        + (" --allow-jump (the value is outside half to twice the old one)" if jumped else "")
     )
 
 
 def _refuse_jump(ticker: str, source: Mapping[str, Any], allow_jump: bool) -> None:
     if "value_check" in source and not allow_jump:
         raise DcfError(
-            f"{ticker}: {source['value_check']}: not saved. Check its inputs with --preview, set "
-            "the input that moved with kernel dcf edit, then rebuild"
+            f"{ticker}: {source['value_check']}: not saved. Check its inputs with --preview. If one "
+            "is wrong, set it with kernel dcf edit, then rebuild; if they are right, rebuild with "
+            "--allow-jump"
         )
 
 

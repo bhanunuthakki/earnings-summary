@@ -7,7 +7,7 @@ import json
 import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 
@@ -17,7 +17,7 @@ from kernel.dcf_reading import Reading
 from kernel.store import KernelStore
 from kernel.tests.dcf_synthetic import BANK, FCFF
 from kernel.tests.test_dcf_edges import DRIVERS, assumption_answer, assumption_record
-from kernel.tests.test_k7 import seedable
+from kernel.tests.test_k7 import seedable, series_row
 
 ON = "2026-11-20"
 QUARTERS = (("Q4", "2025-12-31"), ("Q1", "2026-03-31"), ("Q2", "2026-06-30"), ("Q3", "2026-09-30"))
@@ -251,6 +251,61 @@ def test_the_audit_names_each_basis_and_writes_nothing(store: KernelStore) -> No
     assert unknown["reported_gaap_margin"] is None and unknown["corrected_value"] is None
     assert "no reported operating income is on file" in unknown["why"][0]
     assert clear["corrected_value"] is None and clear["stated"] is None and clear["why"] == []
+
+
+def _aged(store: KernelStore, ticker: str, change: float) -> None:
+    """Make the latest run one that an earlier engine valued: its values move, not its inputs."""
+    row = dcf.latest(store, ticker)
+    assert row is not None
+    detail = json.loads(row["detail_json"])
+    for case in dcf.WEIGHTS:
+        detail["scenarios"][case]["value_per_share"] *= 1 + change
+    store.add_series(
+        [
+            {k: row[k] for k in row.keys() if k != "id"}  # noqa: SIM118
+            | {"value": row["value"] * (1 + change), "observed_on": ON, "supersedes_id": None}
+            | {"detail_json": json.dumps(detail)}
+        ]
+    )
+    store.commit()
+
+
+def test_the_audit_names_a_run_that_an_earlier_engine_valued(store: KernelStore) -> None:
+    _fleet(store)
+    assert not any("engine_drift" in x for x in dcf.audit(store, on=ON))
+    for ticker in ("BETA", "EURO"):  # EURO has no margin to audit, and is still named
+        _aged(store, ticker, 0.011)
+    lines = dcf.audit(store, on=ON)
+    drifted = {x["ticker"]: x["engine_drift"] for x in lines if "engine_drift" in x}
+    assert set(drifted) == {"BETA", "EURO"}
+    assert {x["ticker"] for x in lines[:4]} == {"ACME", "DUTY", "BETA", "EURO"}
+    for found in drifted.values():
+        assert set(found["moved"]) == {"bear", "base", "bull"}
+        assert found["change"] == pytest.approx(1 / 1.011 - 1)
+        assert "kernel dcf refresh values it again" in found["why"]
+
+
+def test_a_refresh_ends_the_drift(store: KernelStore) -> None:
+    _company(store, "ACME", 1)
+    _legacy(store, near_op_margin=0.2)
+    _aged(store, "ACME", 0.05)
+    row = dcf.latest(store, "ACME")
+    assert row is not None and dcf.engine_drift(row) is not None
+    store.add_series([series_row("price:ACME", 100.0, ON, "price")])
+    store.commit()
+    new = dcf.refresh(store, "ACME", on=ON)
+    assert dcf.engine_drift(new) is None
+
+
+def test_a_run_that_today_s_engine_cannot_value_is_drift(store: KernelStore) -> None:
+    _company(store, "ACME", 1)
+    row = dict(_legacy(store))
+    detail = json.loads(row["detail_json"])
+    del detail["inputs"]["wacc_override" if "wacc_override" in detail["inputs"] else "beta"]
+    lost = cast(sqlite3.Row, row | {"detail_json": json.dumps(detail)})
+    found = dcf.engine_drift(lost)
+    assert found is not None and found["change"] is None
+    assert found["why"] == "today's engine cannot value the inputs of this run"
 
 
 def test_a_stored_rate_of_zero_with_nothing_reported_cannot_be_judged(store: KernelStore) -> None:

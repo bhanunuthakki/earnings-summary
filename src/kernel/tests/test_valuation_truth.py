@@ -425,6 +425,32 @@ def test_no_reported_year_takes_the_estimate_of_the_next(
     assert all(store.series(r.split(":", 1)[1].rpartition(":")[0]) for r in refused)
 
 
+def test_an_estimate_stored_under_a_reported_year_stops_at_once(store: KernelStore) -> None:
+    """The figures of AVGO: 179.1bn was stored for the year to 2026-10-31. The next sync knows it
+    is for the next year, so the first row must not serve for the days of the window that remain."""
+    revenue: dict[str, float | str] = {"avg": 179.12e9}
+    source = _AfterThePrint(revenue, 280.28e9)
+    market.sync(store, "ACME", source, today=dt.date(2026, 12, 23))
+    wrong = market.current_consensus(store, "ACME", "revenue", "2026-12-23")["2026-10-31"]
+    assert wrong["value"] == 179.12e9  # the year is not reported yet
+    _reported_revenue(store)
+    done = market.sync(store, "ACME", source, today=dt.date(2026, 12, 25))
+    for measure in ("revenue", "eps"):
+        key = f"consensus:ACME:{measure}:2026-10-31"
+        got = market.current_consensus(store, "ACME", measure, "2026-12-25")
+        assert list(got) == ["2027-10-31", "2028-10-31"]
+        assert f"estimate_retired:{key}:{market.CLOSED_YEAR}" in done.reasons
+    now = market.current_consensus(store, "ACME", "revenue", "2026-12-25")
+    assert [r["value"] for r in now.values()] == [179.12e9, 280.28e9]
+    # The first row stays as what was known on its day; the newer one says what it retires.
+    row = store.series("consensus:ACME:revenue:2026-10-31", latest_only=True)[0]
+    assert row["value"] is None and json.loads(row["detail_json"])["retires"] == wrong["id"]
+    before = market.current_consensus(store, "ACME", "revenue", "2026-12-24")
+    assert before["2026-10-31"]["id"] == wrong["id"]
+    again = market.sync(store, "ACME", source, today=dt.date(2026, 12, 26))
+    assert not [r for r in again.reasons if r.startswith("estimate_retired")]
+
+
 def test_the_yahoo_reader_keeps_each_row_s_end_date(monkeypatch: pytest.MonkeyPatch) -> None:
     class Frame:
         def to_dict(self, orient: str) -> dict[str, dict[str, float]]:

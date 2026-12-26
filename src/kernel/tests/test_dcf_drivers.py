@@ -10,6 +10,7 @@ import datetime as dt
 import json
 import re
 from collections.abc import Iterator, Mapping
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, cast
 
@@ -477,6 +478,26 @@ def test_figures_beside_the_value_do_not_leak_into_it() -> None:
     start = dcf_drivers.acv(synthetic.ACV)["scenarios"]
     for key, value in beside.items():
         assert dcf_drivers.acv({**synthetic.ACV, key: value})["scenarios"] == start, key
+
+
+@pytest.mark.parametrize("share", [0.5, 1.0, 3.0])
+def test_buybacks_stop_at_half_of_the_shares_and_keep_the_cash(share: float) -> None:
+    """The bull case of these inputs once bought back more shares than exist (-5.2 million)."""
+    held = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
+    bull = {f"base:{k[5:]}": v for k, v in held.items() if k.startswith("bull:")}
+    i = {**held, **bull, "buyback_share": share}
+    out = dcf_drivers.acv(i)
+    rows, half = out["rows"], i["basic_shares_m"] * dcf_drivers.SHARE_FLOOR
+    assert min(r["shares"] for r in rows) == pytest.approx(half)
+    rise, capped = 1 + i.get("base:buyback_price_growth", 0.0), 0
+    for before, r in pairwise(rows):
+        spent = (before["shares"] - r["shares"]) * i["price"] * rise ** (r["year"] - 1.5)
+        repaid = i.get(f"floating_debt_repaid_m:{r['year']}", i.get("floating_debt_repaid_m", 0.0))
+        assert r["cash"] == pytest.approx(before["cash"] + r["owner_fcf"] - spent - repaid)
+        assert spent <= share * r["owner_fcf"] + 1e-6 and r["owner_fcf_per_share"] > 0
+        capped += spent < share * r["owner_fcf"] - 1e-6
+    assert capped  # the cap was at work
+    assert out["scenarios"] == dcf_drivers.acv({**i, "buyback_share": 0.0})["scenarios"]
 
 
 def test_stock_compensation_is_charged_once_and_guidance_bridges_to_gaap() -> None:

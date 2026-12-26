@@ -485,10 +485,9 @@ def _peers(d: Draft) -> None:
     for p in members:
         d.line(_V, p.ticker, {2: p.multiple}, note=p.cite, name=f"peer:{p.ticker}", **look)
     usable = [p for p in members if p.multiple is not None]
-    names = ", ".join(p.ticker for p in usable)
     enough = len(usable) >= dcf_readiness.MIN_PEERS
     first, last = (members[0].ticker, members[-1].ticker) if members else ("", "")
-    note = f"Members: {names}. It tests the multiple and never sets a value"
+    note = dcf_readiness.members_note(p.ticker for p in usable)
     if not enough:
         note = f"Fewer than {dcf_readiness.MIN_PEERS} usable multiples, so no median"
     median = {2: (lambda: middle(_down(d, first, last))) if enough else None}

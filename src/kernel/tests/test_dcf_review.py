@@ -39,8 +39,11 @@ def store(tmp_path: Path) -> Iterator[KernelStore]:
     kernel.close()
 
 
-def _price(store: KernelStore, value: float, day: str = ON, ticker: str = "ACME") -> None:
-    store.add_series([series_row(f"price:{ticker}", value, day, "price")])
+def _price(
+    store: KernelStore, value: float, day: str = ON, ticker: str = "ACME", money: str = "USD"
+) -> None:
+    row = series_row(f"price:{ticker}", value, day, "price")
+    store.add_series([row | {"unit": money, "currency": money}])
     store.commit()
 
 
@@ -131,6 +134,55 @@ def test_the_signoff_verb_previews_until_save(
     assert len(store.runs("dcf_signoff:ACME")) == 1
 
 
+@pytest.mark.parametrize(
+    ("day", "money", "state", "words"),
+    [
+        ("2026-11-14", "USD", "ok", "above the price"),  # 14 days old: the last day it serves
+        (
+            "2026-11-13",
+            "USD",
+            "cannot_judge",
+            "is of 2026-11-13, 15 days old; the limit is 14 days",
+        ),
+        (ON, "BRL", "cannot_judge", "the value is in USD and the latest price"),
+        (ON, "BRL", "cannot_judge", "is in BRL, so the two cannot be compared"),
+    ],
+)
+def test_an_old_price_or_one_in_another_currency_gives_a_reason_and_no_gap(
+    store: KernelStore, tmp_path: Path, day: str, money: str, state: str, words: str
+) -> None:
+    row = _run(store, 120.0)
+    _price(store, 100.0, day, money=money)
+    got = dcf.review_state(store, row, ON)
+    assert got.state == state and words in got.why
+    assert (got.gap is None) == (got.price is None) == (state == "cannot_judge")
+    v = valuation.compute(store, "ACME", TODAY)
+    assert ("dcf_upside" in v.rows) == (state == "ok") and v.rows["dcf"]["id"] == row["id"]
+    assert any(words in gap for gap in v.gaps) == (state == "cannot_judge")
+    # Risk then compares with the price the run was made with, and names the run.
+    flags = {"unreviewed": [], "cannot_judge": [] if state == "ok" else ["ACME"]}
+    assert risk.dcf_flags(store, ["ACME"], ON) == flags
+    up = risk.upside(store, "ACME", ON)
+    assert up is not None and up["base_pct"] == pytest.approx(20.0)
+
+
+def test_a_price_in_another_currency_reaches_no_reader(store: KernelStore, tmp_path: Path) -> None:
+    """540 reais is about 100 dollars: as dollars it would hide a DCF at 81% below the price."""
+    _run(store, 100.0, "MELI", bear=90.0)
+    _price(store, 540.0, ticker="MELI", money="BRL")
+    stress = portfolio.latam_stress(store, {"MELI": 0.5, "SGOV": 0.5}, ON)
+    assert stress is not None and "is in BRL" in json.dumps(stress)
+    assert stress["book_return_pct"] == pytest.approx(0.5 * portfolio.LATAM["MELI"])
+    up = risk.upside(store, "MELI", ON)
+    assert (
+        up is not None
+        and up["base_pct"] == pytest.approx(0.0)
+        and up["bear_pct"] == pytest.approx(-10)
+    )
+    with pytest.raises(dcf.DcfError, match="is in BRL"):
+        dcf.signoff(store, "MELI", "why", on=ON, save_run=True)
+
+
 # --- the readers -----------------------------------------------------------------------------
 
 
@@ -156,7 +208,7 @@ def test_the_section_and_the_evidence_state_the_review(store: KernelStore) -> No
 def test_the_dcf_panel_opens_with_the_state(store: KernelStore) -> None:
     _run(store, 250.0)
     assert "Review state: cannot judge" in reader.dcf_panel(store, "ACME")
-    _price(store, 100.0)
+    _price(store, 100.0, dt.date.today().isoformat())
     page = reader.dcf_panel(store, "ACME")
     assert "Review state: unreviewed" in page and "kernel dcf signoff" in page
     assert page.index("Review state") < page.index("legacy_value run")
@@ -192,6 +244,8 @@ def test_risk_totals_leave_out_an_unreviewed_dcf_and_name_it(
     held = {h["ticker"]: h for h in risk.triage(store, rows, ON, root=None, share={}, dur=dur)}
     assert SAID in held["ACME"]["reasons"] and held["ACME"]["priced_in"] is None
     assert SAID not in held["GAMA"]["reasons"]
+    for ticker in ("ACME", "BETA"):  # the page reads today's clock
+        _price(store, 100.0, dt.date.today().isoformat(), ticker)
     page = reader.risk_page(store, tmp_path, {})
     assert "Left out, DCF not reviewed: ACME." in page
     assert "Warning, no current price to judge the DCF" in page and "GAMA." in page
@@ -292,3 +346,32 @@ def test_the_loop_holds_any_rebuild_under_a_new_rule(
     assert not isinstance(new, dict)
     assert json.loads(new["detail_json"])["rules"] == 2 and new["id"] != first["id"]
     assert dcf.hold(new, new) is None
+
+
+def test_a_hold_names_the_command_that_accepts_it(
+    store: KernelStore, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A value outside half to twice the old one is refused by a plain rebuild, so the hold must
+    name the flag; a smaller move needs none."""
+    _printed(store, 45e9)
+    held = loop.dcf_after_print(store, ["ACME"], TODAY)["needs_review"]["ACME"]
+    verb = ["dcf", "rebuild", "--db", str(tmp_path / "k.db"), "--ticker", "ACME", "--as-of", ON]
+    told = held.partition("To accept it, run kernel ")[2]
+    assert told.startswith("dcf rebuild --allow-jump (")
+    before = dcf.latest(store, "ACME")
+    assert cli.main(verb) != 0
+    assert "rebuild with --allow-jump" in capsys.readouterr().err
+    assert dcf.latest(store, "ACME") == before
+    assert cli.main([*verb, "--allow-jump"]) == 0
+    after = dcf.latest(store, "ACME")
+    assert before is not None and after is not None and after["id"] != before["id"]
+    capsys.readouterr()
+    assert cli.main([*verb[:1], "refresh", *verb[2:], "--allow-jump"]) == 2
+    assert "is for dcf rebuild only" in capsys.readouterr().err
+
+
+def test_a_hold_of_a_smaller_move_names_the_plain_command(store: KernelStore) -> None:
+    _printed(store, 18e9)
+    held = loop.dcf_after_print(store, ["ACME"], TODAY)["needs_review"]["ACME"]
+    assert held.endswith("To accept it, run kernel dcf rebuild")
+    assert not isinstance(dcf.rebuild(store, "ACME", on=TODAY.isoformat()), dict)

@@ -127,6 +127,16 @@ def _priced(store: KernelStore, row: sqlite3.Row, detail: Mapping[str, Any]) -> 
     return _newest(store, f"price:{name}", str(row["observed_on"])[:10])
 
 
+def cited(
+    store: KernelStore, row: sqlite3.Row, detail: Mapping[str, Any], on: str
+) -> dict[str, sqlite3.Row | None]:
+    """The stored row the workbook cites for each market input of a run."""
+    return {
+        "price": _priced(store, row, detail),
+        "risk_free_rate": _newest(store, dcf.US_10Y, on),
+    }
+
+
 def freshness(
     store: KernelStore | None, row: sqlite3.Row, consensus: Iterable[Estimate], on: str
 ) -> list[Dated]:
@@ -143,8 +153,9 @@ def freshness(
     held: dict[str, tuple[str | None, str]] = {k: (None, "Nothing is stored") for k in names}
     if store is not None:
         ticker = kernel_ticker(str(row["ticker"]))
-        held["price"] = _day(_priced(store, row, detail))
-        held["treasury"] = _day(_newest(store, dcf.US_10Y, on))
+        market = cited(store, row, detail, on)
+        held["price"] = _day(market["price"])
+        held["treasury"] = _day(market["risk_free_rate"])
         held["peers"] = _day(_newest(store, f"valuation:{ticker}:peer_forward_pe_median", on))
         ends = [f.period_end for f in reported(store, ticker, ["fin:revenue"], on)]
         if ends:
@@ -265,7 +276,7 @@ def do_not_trust(store: KernelStore | None, row: sqlite3.Row, on: str) -> list[t
     if store is not None:
         review = dcf.review_state(store, row, on)
         if review.state in ("unreviewed", "cannot_judge"):
-            state = "no price" if review.state == "cannot_judge" else "no owner review"
+            state = "no usable price" if review.state == "cannot_judge" else "no owner review"
             out.append(("Owner review", f"The value has {state}: {review.why}"))
     checks = cast(dict[str, Any], detail.get("outputs") or {})
     suggested = checks.get("class_suggested")
@@ -524,6 +535,22 @@ class Peer:
     multiple: float | None
     cite: str
     reason: str | None = None  # why it is beside the median, not in it
+
+
+_MEMBERS = "Members: {}. It tests the multiple and never sets a value"
+
+
+def members_note(names: Iterable[str]) -> str:
+    """The note on the peer median. ``members_of`` reads the names back."""
+    return _MEMBERS.format(", ".join(names))
+
+
+def members_of(note: str) -> set[str]:
+    """The tickers a note on the peer median names. A foreign one can hold a full stop, a hyphen
+    or only digits (``EDR.MC``, ``BRK-B``, ``1548.HK``), so the text after the list ends it."""
+    start, end = _MEMBERS.split("{}")
+    found = note.removeprefix(start).removesuffix(end)
+    return set(found.split(", ")) if note == start + found + end and found else set()
 
 
 def peers(store: KernelStore | None, ticker: str, on: str) -> tuple[list[Peer], list[Peer]]:

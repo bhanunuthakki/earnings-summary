@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -101,6 +102,29 @@ def test_reprice_all_previews_then_saves_each_moved_model_with_its_version(
     )
     again = {line["ticker"]: line for line in dcf.reprice_all(store, on="2026-11-30")}
     assert again["ACME"]["status"] == "current"
+    assert not any("engine_drift" in line for line in again.values())
+
+
+def test_reprice_all_names_a_run_whose_value_today_s_engine_no_longer_gives(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also where no shared input moves: such a line said only "current" before."""
+    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={"kind": "test"})
+    dcf.save(store, "ONX", "onon_economic_fcff", ONON, on="2026-11-01", source={"kind": "test"})
+    dcf.set_shared(store, {k: FCFF[k] for k in SET}, on="2026-11-30")
+    store.commit()
+    real = dcf.case_values
+
+    def later(engine: str, i: Any) -> dict[str, float | None]:
+        return {k: v if v is None else v * 0.99 for k, v in real(engine, i).items()}
+
+    monkeypatch.setattr(dcf, "case_values", later)
+    lines = {x["ticker"]: x for x in dcf.reprice_all(store, on="2026-11-30")}
+    assert (lines["ACME"]["status"], lines["ONX"]["status"]) == ("current", "not_shared")
+    for line in lines.values():
+        assert line["engine_drift"]["change"] == pytest.approx(-0.01)
+    page = reader.shared_page(store, list(lines.values()))
+    assert "Older engine: " in page and " stored, " in page and " today" in page
 
 
 def _treasury(store: KernelStore, percent: float, day: str) -> None:

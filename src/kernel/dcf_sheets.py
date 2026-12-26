@@ -478,7 +478,9 @@ def link(
     wanted = given[1] if given else sheet_id.strip()
     if not re.fullmatch(r"[A-Za-z0-9_-]+", wanted):
         raise dcf.DcfError(f"{ticker}: {wanted!r} is not a Sheet ID or address")
-    for other in sorted({*roster.groups(store), *store.series_tickers("dcf")} - {ticker}):
+    # Every company with a Sheet on record, also one that left the lists or has no model.
+    linked = {issuers.kernel_ticker(job.partition(":")[2]) for job in store.jobs("dcf_sheet:")}
+    for other in sorted(linked - {ticker}):
         if (_last(store, other) or {}).get("sheet_id") == wanted:
             raise dcf.DcfError(f"{ticker}: that Sheet is the Sheet of {other}")
     client = drive() if save and client is None else client
@@ -534,6 +536,7 @@ def index(
             sheet = sheet_health(store, ticker)
             sheet |= {"state": "unknown", "why": f"Drive could not be read ({error})"}
         run, grade = dcf.latest(store, ticker), dcf_judge.standing(store, ticker)
+        earlier = grade.earlier if grade else None
         detail = dcf.detail_of(run) if run is not None else {}
         rows.append(
             {
@@ -553,6 +556,8 @@ def index(
                 "review": dcf.review_state(store, run, today).state if run is not None else None,
                 "grade": str(grade.detail["result"]) if grade and grade.valid else "ungraded",
                 "grade_why": grade.words if grade else "never graded",
+                "earlier_grade": earlier.result if earlier else None,
+                "earlier_grade_why": earlier.words if earlier else None,
             }
         )
     return rows

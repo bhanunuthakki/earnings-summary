@@ -432,7 +432,7 @@ def test_a_bank_rebuild_takes_the_count_after_a_split_under_the_same_value_check
     seen = dcf.rebuild(store, "ACME", on="2026-11-29", preview=True)
     assert isinstance(seen, dict) and seen["inputs"]["shares"] == 49_000
     assert "a stock split" in seen["source"]["not_refreshed"][-1]
-    with pytest.raises(dcf.DcfError, match=r"not saved\..* kernel dcf edit, then rebuild$"):
+    with pytest.raises(dcf.DcfError, match=r"not saved\..* kernel dcf edit, then rebuild; "):
         dcf.rebuild(store, "ACME", on="2026-11-29")
     dcf.edit(store, "ACME", {"shares": "49000"}, on="2026-11-29")  # as the refusal says
     row = dcf.rebuild(store, "ACME", on="2026-11-29")

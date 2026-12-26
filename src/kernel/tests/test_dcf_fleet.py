@@ -380,6 +380,23 @@ def test_a_link_is_refused(store: KernelStore) -> None:
     assert not store.runs("dcf_sheet:ACME")
 
 
+def test_a_link_is_refused_for_a_sheet_of_a_company_on_no_list(store: KernelStore) -> None:
+    """GONE left the lists and never had a model; the record of its Sheet still holds."""
+    drive, moved = DriveFiles(), "gone-second"
+    for sheet in ("gone-first", moved):
+        drive.add(sheet, dcf_sheets.SHEET)
+        store.ensure_issuer("GONE")
+        dcf_sheets.link(store, "GONE", sheet, save=True, client=drive)
+    assert dcf.latest(store, "GONE") is None
+    assert "GONE" not in {r["ticker"] for r in dcf_sheets.index(store)}
+    for save in (False, True):  # the preview says so too
+        with pytest.raises(dcf.DcfError, match="is the Sheet of GONE"):
+            dcf_sheets.link(store, "ACME", moved, save=save, client=drive)
+    # Only the newest pointer counts: GONE let the first Sheet go.
+    assert dcf_sheets.link(store, "ACME", "gone-first", save=True, client=drive)["replaced"] is None
+    assert store.jobs("dcf_sheet:") == ["dcf_sheet:ACME", "dcf_sheet:GONE"]
+
+
 # --- the commands ----------------------------------------------------------------------------
 
 

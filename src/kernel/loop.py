@@ -136,6 +136,10 @@ FAILED = frozenset({"failed", "refused", "parse_failed"})  # a pass's item that 
 FINISHED = frozenset({"saved", "reused", "kept", "extracted"})  # and one that did
 
 
+# The two windows of ``protected``, as every refusal names them.
+PROTECTED = "protected LLM window (03:55-05:05 PT every day; 19:55-23:35 PT on day 1 of the month)"
+
+
 def protected(now: dt.datetime) -> bool:
     """The morning pipeline hour and the first-of-month model-eval sweep, with margins."""
     minutes = now.hour * 60 + now.minute

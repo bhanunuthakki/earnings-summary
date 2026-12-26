@@ -19,7 +19,7 @@ import sqlite3
 import tempfile
 import zipfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -58,9 +58,9 @@ PACKET_CHARS = 600_000  # a longer packet is a hold: it is never cut
 GATE_COVERS = (
     "The gate also tests tabs, fills and row heights, approved functions, loops, constants typed in "
     "formulas, agreement with the stored run, stock compensation and lease cost charged once, "
-    "quarters that add up to the year, buyback parity, peers that feed value and the steps of the "
-    "change. Some of these tests apply only to a model built from business drivers. A test that is "
-    "not listed above has no finding."
+    "quarters that add up to the year, buyback parity, a price and a Treasury yield that match "
+    "their cited rows, peers that feed value and the steps of the change. Some of these tests apply "
+    "only to a model built from business drivers. A test that is not listed above has no finding."
 )
 SEVERITIES = ("P0", "P1", "P2")
 QUESTIONS = ("largest_judgment", "missing_peer", "notes_match")
@@ -644,12 +644,19 @@ def _writers_sha() -> str:
 
 @dataclass(frozen=True)
 class Standing:
-    """The latest grade of a company and whether it still speaks for the latest run."""
+    """A grade of a company and whether it still speaks for the latest run. ``earlier`` is the
+    last completed grade of the kernel's own file, where the latest one is a hold or is for an
+    edited file. It is for a reader to show beside the latest one, and never replaces it."""
 
     id: int
     detail: dict[str, Any]
     valid: bool
     words: str
+    earlier: Standing | None = None
+
+    @property
+    def result(self) -> str:
+        return str(self.detail["result"])
 
 
 def standing(store: KernelStore, ticker: str) -> Standing | None:
@@ -661,7 +668,18 @@ def standing(store: KernelStore, ticker: str) -> Standing | None:
     latest = dcf.latest(store, ticker)
     if not mine or latest is None:
         return None
-    number, detail = mine[-1]
+    newest = _stands(store, ticker, latest, *mine[-1])
+    if newest.result != "hold" and newest.detail["as_stored"]:
+        return newest
+    for number, detail in reversed(mine[:-1]):
+        if detail["result"] != "hold" and detail["as_stored"]:
+            return replace(newest, earlier=_stands(store, ticker, latest, number, detail))
+    return newest
+
+
+def _stands(
+    store: KernelStore, ticker: str, latest: sqlite3.Row, number: int, detail: dict[str, Any]
+) -> Standing:
     judged = f"judged on {detail['judged_on']}"
     if detail.get("author_known") is False:
         judged += f" ({NO_AUTHOR})"
@@ -676,7 +694,8 @@ def standing(store: KernelStore, ticker: str) -> Standing | None:
             return Standing(number, detail, True, words)
         if _source(made).get("kind") != "price_refresh":
             break
-    return Standing(number, detail, False, f"{judged}; the model changed, so it is no longer valid")
+    words = f"{judged} for run [s:{detail['run_id']}]; the model changed, so it is no longer valid"
+    return Standing(number, detail, False, f"{words} for the latest run [s:{latest['id']}]")
 
 
 # --- the verbs -------------------------------------------------------------------------------
