@@ -473,8 +473,9 @@ _RUNS = {"six months": 2, "two quarters": 2, "nine months": 3, "three quarters":
 _PERIOD = (  # "Q3 2026", "third quarter of fiscal 2026", "September 2026", "FY28", "last quarter"
     r"(?:(?:\b\w+\s)?\b(?i:months|quarter|half|year)\s(?i:ended|to)\s)?"
     r"(?:\b(?P<iso>20\d{2}-\d{2})-\d{2}\b"
-    r"|\b(?P<past>(?i:(?:last|prior|previous) (?:quarter|year)|year[- ]ago|year earlier"
-    r"|year[- ]to[- ]date|YTD|(?:\w+\s)?months ended(?!.{0,20}(?:20|FY)\d\d)))\b(?! of)"
+    r"|\b(?P<past>(?i:(?:last|prior|previous|latest) (?:quarter|year)|year[- ]ago"
+    r"|year earlier|year[- ]to[- ]date|YTD|TTM|trailing[- ](?:twelve|12)[- ]months?"
+    r"|(?:\w+\s)?months ended(?!.{0,20}(?:20|FY)\d\d)))\b(?! of)"
     # A quarter may stand alone, "Q3 growth"; a month needs its year.
     r"|(?P<part>\b(?:(?P<quarterly>(?:Q(?P<q>[1-4])|(?P<nq>[1-4])Q|H(?P<h>[12])|(?P<nh>[12])H"
     r"|(?P<nth>(?i:first|second|third|fourth))[- ](?P<span>(?i:quarter|half))"
@@ -492,8 +493,9 @@ _ITS_PERIOD = re.compile(  # straight after another figure, which it dates: "7.3
 _OPENS_DATED = re.compile(  # "In Q3 2026, ...", but not "If last year's losses recur, ..."
     rf"\W*(?:(?i:in|at|for|during|by|on|as of)\s+)?(?:(?i:the)\s+)?{_PERIOD}"
 )
-_COMPARED = re.compile(  # after an estimate: "9.0%, up from Q3 2026"
-    r"\b(?:from|since|versus|vs\.?|against|than|over|above|below|compared (?:to|with))\s+"
+_COMPARED = re.compile(  # after an estimate: "9.0%, up from Q3 2026", not "over the trailing"
+    r"\b(?:from|since|versus|vs\.?|against|than|over(?!\s(?:the\s)?trailing)|above|below"
+    r"|compared (?:to|with))\s+"
     rf"(?:(?:the|its|a)\s+)?{_PERIOD}"
 )
 _ANALOGY = re.compile(  # an earlier period as a yardstick: "a repeat of the 2020 recession would"
@@ -501,6 +503,8 @@ _ANALOGY = re.compile(  # an earlier period as a yardstick: "a repeat of the 202
     rf"|like|another|as\s\w+\sas)\s+(?:the\s+)?{_PERIOD}"
 )
 _NEXT = re.compile(r"\bnext\b(?!,)", re.IGNORECASE)
+_NEXT_YEARS = re.compile(r"\bnext\s(?:(?:fiscal\s)?year\W?s?\s)?$", re.IGNORECASE)  # before "Q3"
+_OF_NEXT_YEAR = re.compile(r"\s*(?:of\s)?(?:the\s)?next\s(?:fiscal\s)?year\b", re.IGNORECASE)
 _SUPPOSED = re.compile(  # "may" in lower case: "May" is a month
     r"\b(?:would|could|might|may|should|will|(?i:if|unless|until|assuming|suppos\w+|next(?!,)))\b"
 )
@@ -508,9 +512,11 @@ _SUPPOSES = re.compile(  # a clause that opens a supposition: "if rates rose", "
     r"\W*(?:(?:and|but|even)\s)?(?:if|unless|assuming|suppos\w+|were(?=\s[^,]*\sto\b))\b",
     re.IGNORECASE,
 )
-_TOLD = re.compile(  # the verbs that report a result, but not "the reported ratio"
+_TOLD = re.compile(  # the verbs that report a result, but not "the reported ratio" or "a hit to"
     r"\b(?:was|were|had|(?<!the )(?<!as )reported|posted|totall?ed|reached|took|grew|fell|rose"
-    r"|climbed|dropped|increased|decreased|declined|came in)\b",
+    r"|climbed|dropped|increased|decreased|declined|came (?:in|to)|stood at|jumped|averaged"
+    r"|generated|delivered|(?<!the )(?<!\ban )(?:expanded|accelerated|improved)"
+    r"|(?<!\bto )(?<!\ba )hit(?=\s(?!(?:to|of|from|on|would|could|might|may)\b)))\b",
     re.IGNORECASE,
 )
 _CLAIM_CUT = re.compile(r"\[\w:[^\]]*\]|;|\|")
@@ -602,11 +608,14 @@ def _marked(sentence: str) -> tuple[list[tuple[Figure, _Mark | None]], list[str]
     return [(figure, marks.get(n)) for n, (figure, _, _) in enumerate(placed)], stray
 
 
-def _ended(text: str, reported: Reported, context: str = "") -> bool | None:
+def _ended(text: str, reported: Reported, lead: str | None = None) -> bool | None:
     """Whether a text names a period that had ended by the last reported quarter, or ``None``
     when it names none. A fiscal year is named for the calendar year it ends in. A quarter with
     no year is of the year the text names. Failing that it is the last one of that name, unless
-    the text or its ``context`` looks ahead: "Q1 growth would", "Q3 next year"."""
+    it is "Q3 next year" or the ``lead`` looks ahead: "Q1 growth would". The lead is the words
+    before the figure (the text itself, for a title): "Q2 growth was 40% and should slow" does
+    not look ahead."""
+    lead = text if lead is None else lead
     text = _ANALOGY.sub(" ", text)
     last = facts.effective_month_end(reported.period_end)
     known, close = last.year * 12 + last.month, reported.year_end_month
@@ -630,7 +639,10 @@ def _ended(text: str, reported: Reported, context: str = "") -> bool | None:
         if len(digits) == 2 and not found["fy"] and (spaced or not found["part"]):
             digits = ""  # a plain number, as the 26 of "Q3 26 stores" and not of "Q3-26"
         if not digits:
-            alone += [quarter] if quarter else []
+            if _NEXT_YEARS.search(text[: found.start()]) or _OF_NEXT_YEAR.match(text, found.end()):
+                named.append(False)
+            else:
+                alone += [quarter] if quarter else []
             continue
         year = int(digits) if len(digits) == 4 else 2000 + int(digits)
         end = year * 12 + close - 3 * (4 - (quarter or 4))
@@ -645,24 +657,25 @@ def _ended(text: str, reported: Reported, context: str = "") -> bool | None:
             named.append(years[0] * 12 + close - 3 * (4 - quarter) <= known)
         else:
             ahead = _NEXT if quarter == current else _SUPPOSED
-            named.append(quarter <= current and not ahead.search(f"{context} {text}"))
+            named.append(quarter <= current and not ahead.search(lead))
     return any(named) if named else None
 
 
 def _of_ended_period(mark: _Mark, titles: Sequence[Titles], reported: Reported) -> bool:
     """Whether a marked figure is of a period already reported: dated to one by its table titles,
     by its own clause or, when that names no period, by a clause before it that opens with one;
-    or, with no period to go by, told as a result ("revenue was") that nothing supposes."""
+    or, with no period to go by, told as a result ("revenue was") that nothing before it
+    supposes: "revenue was $99B and could grow" is still a result."""
     titled = [_ended(t, reported) for t in (titles[mark.cell] if mark.cell < len(titles) else ())]
     if True in titled:
         return True
     clauses = _CLAUSE_CUT.split(mark.before)
     told = f"{clauses[-1]} | {mark.after}"
-    own = _ended(told, reported)
+    own = _ended(told, reported, clauses[-1])
     if own is not None:
         return own
     opened = [
-        _ended(found[0], reported, f"{clause} {told}")
+        _ended(found[0], reported, f"{clause} {clauses[-1]}")
         for clause in clauses[:-1]
         if (found := _OPENS_DATED.match(clause))
     ]
@@ -671,7 +684,7 @@ def _of_ended_period(mark: _Mark, titles: Sequence[Titles], reported: Reported) 
     if _TOLD.search(clauses[-1]) is None and _TOLD.match(mark.after.strip()) is None:
         return False
     supposed = any(_SUPPOSES.match(clause) for clause in _CLAUSE_CUT.split(mark.lead))
-    return not supposed and _SUPPOSED.search(told) is None
+    return not supposed and _SUPPOSED.search(clauses[-1]) is None
 
 
 def _ids(body: str, kind: str) -> list[int]:

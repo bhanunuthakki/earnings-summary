@@ -444,6 +444,48 @@ def test_the_four_claims_of_round_4(store: KernelStore) -> None:
         assert _refused(store, body) == failures, body
 
 
+@pytest.mark.parametrize(
+    ("claim", "refused"),
+    [
+        # Only words before the figure suppose it: a later "could" is of another verb.
+        ("revenue was $99B [e:estimate] and could keep growing", ["$99B"]),
+        ("Q2 growth was 40% [e:estimate] and should slow", ["40%"]),
+        ("H1 margin was 40% [e:estimate] and should stabilize", ["40%"]),
+        ("in Q2, growth was 40% [e:estimate] and should slow", ["40%"]),
+        ("$99B [e:estimate] was the revenue and could grow", ["$99B"]),
+        ("Q3 growth was 40% [e:estimate] and next year should be slower", ["40%"]),
+        ("TTM revenue hit $99B [e:estimate] and margins expanded to 40% [e:estimate]",
+         ["$99B", "40%"]),
+        ("if rates stayed flat, Q4 margin would reach 40% [e:estimate]", []),
+        ("Q1 growth would be 40% [e:estimate] and should slow", []),
+        # "Next year" dates the quarter it stands beside, on either side of the figure.
+        ("growth would be 40% [e:estimate] in Q3 next year", []),
+        ("growth of 40% [e:estimate] in the third quarter of next year", []),
+        ("growth of 40% [e:estimate] in next year's Q3", []),
+        # Periods that have ended by their name.
+        ("TTM growth of 40% [e:estimate]", ["40%"]),
+        ("growth of 40% [e:estimate] over the trailing twelve months", ["40%"]),
+        ("trailing-twelve-month growth of 40% [e:estimate]", ["40%"]),
+        ("growth of 40% [e:estimate] in the latest quarter", ["40%"]),
+        ("growth would be 40% [e:estimate], up from the latest quarter", []),
+        *((f"the margin {verb} 40% [e:estimate]", ["40%"]) for verb in (
+            "expanded to", "accelerated to", "hit", "jumped to", "improved to", "averaged",
+            "generated", "delivered", "came to", "stood at")),
+        # The same words as a noun, an infinitive or an adjective tell no result.
+        ("a hit to capital of 40% [e:estimate]", []),
+        ("a $99B [e:estimate] hit would halve capital", []),
+        ("we expect growth to hit 40% [e:estimate]", []),
+        ("an accelerated buyback of $99B [e:estimate]", []),
+    ],
+)  # fmt: skip
+def test_only_words_before_an_estimate_suppose_it(
+    store: KernelStore, claim: str, refused: list[str]
+) -> None:
+    """Round 5."""
+    body = f"Estimate: {claim}; the NPL ratio was 7.3% [f:1]."
+    assert _refused(store, body) == [(figure, ENDED) for figure in refused]
+
+
 def test_a_quarter_with_no_year_is_read_in_the_fiscal_calendar(store: KernelStore) -> None:
     january = artifacts.Reported("2026-11-01", 1)  # its third quarter closed in October
     december = artifacts.Reported("2026-12-31")
