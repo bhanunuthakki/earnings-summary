@@ -1079,6 +1079,7 @@ def _company_tools(store: KernelStore, ticker: str, issuer_id: int) -> str:
             if review_why
             else ""
         )
+        + reader_v4.dcf_summary(store, issuer_id, ticker)
         + drawer(
             "Supporting data",
             "DCF workbench, editor &amp; Google Sheets sync",
