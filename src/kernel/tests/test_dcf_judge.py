@@ -16,7 +16,7 @@ from typing import Any, cast
 import pytest
 
 from kernel import __main__ as cli
-from kernel import dcf, dcf_judge, dcf_workbook, lens_cli, llm, loop, modeleval, reader
+from kernel import dcf, dcf_judge, dcf_workbook, lens_cli, llm, loop, modeleval, reader, reader_v4
 from kernel.dcf_book import a1
 from kernel.dcf_reading import Reading, is_formula
 from kernel.store import KernelStore
@@ -515,6 +515,30 @@ def test_the_reader_shows_the_grade_its_date_scores_and_open_findings(own: Kerne
     assert f"Accepted on {DAY}: Known to me" in reader.dcf_panel(own, "NOW")
     _lever(own)
     assert "Out of date" in reader.dcf_panel(own, "NOW")
+
+
+def test_the_hub_and_trust_show_the_grade_outside_the_workbench(
+    own: KernelStore, tmp_path: Path
+) -> None:
+    def head() -> str:
+        return reader_v4.dcf_summary(own, own.issuer_id("NOW") or 0, "NOW")
+
+    def titles() -> list[str]:
+        waiting = {"trades": 0, "challenges": 0, "alerts": 0}
+        return [i.title for i in reader_v4.issues(own, tmp_path, waiting)]
+
+    failed = "1 DCF workbook did not pass the independent check"
+    assert "Not graded" in head() and failed not in titles()
+    _grade(own, _reply(P1, P1 | {"severity": "P0"}))
+    assert "k-pill-bad" in head() and "Grade: not cleared (1 P0, 1 P1 open)" in head()
+    assert failed in titles()
+    _grade(own, llm.LLMError("timeout"))
+    assert "Grade: on hold" in head() and "k-pill-warn" in head() and failed in titles()
+    _grade(own, _reply())
+    assert "<span class='k-state'" in head() and "Grade: cleared" in head()
+    assert failed not in titles()
+    _lever(own)
+    assert "Grade out of date" in head() and "Grade: cleared" not in head()
 
 
 # --- 9. the calibration cases ------------------------------------------------------------------------
