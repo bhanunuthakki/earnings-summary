@@ -4,8 +4,8 @@ The evidence is the issuer's latest annual report and any later quarterly filing
 section (``filings`` routes each form's business, risk factors and MD&A), its admitted annual
 and quarterly facts, the segment economics and margin bridge calculated from them, and its dated
 valuation rows. Each calculated figure is a stored ``calc:`` fact with its own cite: the gate
-refuses a percentage that cites only the amounts behind it. One membership call writes the memo; ``artifacts.save`` gates it (one
-revision); the valuation section is code-written, as in readouts.
+refuses a percentage that cites only the amounts behind it. One membership call writes the memo;
+``artifacts.save`` gates it (one revision); the valuation section is code-written, as in readouts.
 """
 
 from __future__ import annotations

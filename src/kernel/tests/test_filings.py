@@ -289,6 +289,67 @@ def test_unnamed_40f_exhibits_are_known_by_the_title_they_open_with(
     assert [r["reason_code"] for r in other] == ["no_annual_exhibits"]
 
 
+STATEMENTS_BODY = (
+    "<html><body><p>MANAGEMENT&#8217;S RESPONSIBILITY FOR FINANCIAL REPORTING</p>"
+    "<p>The figures are consistent with the MD&amp;A and the Annual Information Form.</p>"
+    + f"<p>{prose('Accounting policy')}</p>" * 6
+    + "</body></html>"
+)
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("small_caps", [False, True])
+def test_financial_statements_are_never_kept_as_the_mdna(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, named: bool, small_caps: bool
+) -> None:
+    mdna = MDNA_BODY.replace("Stream revenue", "Read with the financial statements, revenue")
+    if small_caps:
+        title = "<b>M</b><i>ANAGEMENT&#8217;S</i> <b>D</b><i>ISCUSSION</i>"
+        mdna = mdna.replace("MANAGEMENT&#8217;S DISCUSSION", title)
+    listed = [
+        ("EX-99.1", "ex99-1.htm", "EX-99.1"),
+        ("ANNUAL FINANCIAL STATEMENTS" if named else "EX-99.2", "ex99-2.htm", "EX-99.2"),
+        ("EX-99.3", "ex99-3.htm", "EX-99.3"),
+    ]
+    pages = {"x40f.htm": PRIMARY, INDEX: index(listed)}
+    pages |= {"ex99-1.htm": AIF_BODY, "ex99-2.htm": STATEMENTS_BODY, "ex99-3.htm": mdna}
+    asked = serve(monkeypatch, pages)
+    assert [a.status for a in reports(store)] == ["acquired"] * 3
+    assert ("ex99-2.htm" in asked) is not named  # named as statements, it is looked at last
+    held = store.documents(issuer_id=1, kinds=[acquire.ANNUAL_EXHIBIT_KIND])
+    assert {d["url"].rsplit("/", 1)[1] for d in held} == {"ex99-1.htm", "ex99-3.htm"}
+    routed = filings.route_research(store, 1)
+    assert "Read with the financial statements" in texts(routed, "annual_mdna")[0]
+    assert "Accounting policy" not in json.dumps(routed.sections) and routed.gaps == []
+
+
+def test_statements_already_held_are_a_gap_and_not_the_mdna(store: KernelStore) -> None:
+    store.set_issuer_accounting(1, filing_regime="40-F/6-K")
+    file(store, filings.ANNUAL, YEAR, COVER)
+    risks = f"RISK FACTORS {prose('The gold price')}"
+    file(store, filings.EXHIBIT, YEAR, plain("ANNUAL INFORMATION FORM", risks))
+    policy = f"See the MD&A. {prose('Accounting policy')}"
+    file(store, filings.EXHIBIT, YEAR, plain("Consolidated Financial Statements", policy))
+    routed = filings.route_research(store, 1)
+    assert "annual_mdna" not in routed.sections
+    assert routed.gaps == ["40-F annual mdna: no text found in the filing"]
+
+
+def test_an_exhibit_only_the_index_names_is_still_routed(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    listed = [
+        ("ANNUAL INFORMATION FORM", "d1.htm", "EX-99.1"),
+        ("MANAGEMENT'S DISCUSSION AND ANALYSIS", "d2.htm", "EX-99.2"),
+    ]
+    untitled = "<html><body>" + f"<p>{prose('Stream revenue')}</p>" * 6 + "</body></html>"
+    pages = {"x40f.htm": PRIMARY, INDEX: index(listed), "d1.htm": AIF_BODY, "d2.htm": untitled}
+    serve(monkeypatch, pages)
+    reports(store)
+    routed = filings.route_research(store, 1)
+    assert "Stream revenue" in texts(routed, "annual_mdna")[0] and routed.gaps == []
+
+
 def test_a_failed_exhibit_fetch_leaves_the_40f_and_says_so(
     store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -62,9 +62,14 @@ _TEN_K: set[Place] = {("I", "1A"), ("II", "7")}
 _TWENTY_F: set[Place] = {("I", "4"), ("I", "5")}
 _AIF, _MDNA = "annual information", r"management.{0,8}s discussion|md\s?&(?:amp;)?\s?a"
 _SKIP = r"consent|certif|auditor|qualified person|\b(?:302|906)\b"
+_STATEMENTS = r"financial\s*(?:statements|reporting)"
 _SKIPPED = re.compile(f"(?i){_SKIP}")
+STATEMENTS = re.compile(f"(?i){_STATEMENTS}")
 _NAME = re.compile(f"(?i)(?P<business>{_AIF}|aif)|(?P<annual_mdna>{_MDNA}|mda)")
-_TITLE = re.compile(f"(?i)(?P<skip>{_SKIP})|(?P<business>{_AIF})|(?P<annual_mdna>{_MDNA})")
+_TITLE = re.compile(
+    f"(?i)(?P<skip>{_SKIP}|{_STATEMENTS})|(?P<business>{_AIF})|(?P<annual_mdna>{_MDNA})"
+)
+_SMALL_CAPS = re.compile(r"(?<!\S)([A-Z]) (?=[A-Z]{2})")  # "M ANAGEMENT", split by tags
 _NOT_REPORT = re.compile(f"(?i){_SKIP}|mining|mine safety")
 _BOILERPLATE = re.compile(
     r"(?i)forward-looking|safe harbou?r|check mark|securities exchange act|commission file|"
@@ -149,10 +154,10 @@ def form_layout(places: set[Place], kind: str) -> str:
 def exhibit_role(name: str, opening: str) -> str | None:
     """The slot a 40-F exhibit answers, from its description or file name, else from the title
     it opens with: ``business`` (Annual Information Form), ``annual_mdna``, or None. A consent
-    names the AIF too, so whichever title comes first decides."""
+    names the AIF and financial statements the MD&A, so whichever title comes first decides."""
     if _SKIPPED.search(name):
         return None
-    found = _NAME.search(name) or _TITLE.search(opening[:OPENING])
+    found = _NAME.search(name) or _TITLE.search(_SMALL_CAPS.sub(r"\1", opening[:OPENING]))
     return found.lastgroup if found and found.lastgroup != "skip" else None
 
 
@@ -242,7 +247,8 @@ def _route_40f(
     by_role: dict[str, tuple[sqlite3.Row, list[sqlite3.Row]]] = {}
     for doc in exhibits:
         rows = store.passages(document_id=int(doc["id"]))
-        role = exhibit_role(_file(doc), " ".join(str(r["text"]) for r in rows[:3]))
+        name = str(doc["source_path"] or "") or _file(doc)  # as the filing index lists it
+        role = exhibit_role(name, " ".join(str(r["text"]) for r in rows[:3]))
         if role is not None and rows:
             by_role[role] = (doc, _narrative(rows))
     for role, slots in EXHIBIT_SLOTS.items():

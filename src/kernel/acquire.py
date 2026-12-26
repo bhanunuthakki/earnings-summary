@@ -5,8 +5,8 @@ issuer's SEC companyfacts snapshot, or its SEC earnings filings (``sec_filings``
 2.02 exhibits and quarter 6-Ks, discovered from the submissions index, with SEC's
 acceptance time as the arrival time), or its latest periodic reports (``sec_reports``: the
 primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction, and a
-40-F's Annual Information Form and MD&A exhibits). An issuer outside SEC names its own results pages in ``issuers.json`` (``ir_releases``).
-Other URL discovery is the skill's job.
+40-F's Annual Information Form and MD&A exhibits). An issuer outside SEC names its own
+results pages in ``issuers.json`` (``ir_releases``). Other URL discovery is the skill's job.
 The same bytes fetched twice give one document. A failed fetch is recorded on
 ``coverage`` with a reason, never as an empty document.
 """
@@ -455,8 +455,8 @@ def exhibit_urls(index_html: str) -> list[str]:
 
 def annual_exhibits(index_html: str) -> list[tuple[str, str]]:
     """(description and file name, URL) of the EX-99 exhibits that may hold a 40-F's annual
-    text: those named as the AIF or MD&A first, then financial ones, HTML before PDF. Consents,
-    certificates and mine notices are left out."""
+    text: those named as the AIF or MD&A first, then financial ones, and those named as financial
+    statements last, HTML before PDF. Consents, certificates and mine notices are left out."""
     named = [
         (f"{description} {url.rsplit('/', 1)[1]}", url)
         for description, url, kind in _index_documents(index_html)
@@ -466,6 +466,7 @@ def annual_exhibits(index_html: str) -> list[tuple[str, str]]:
         (item for item in named if not filings.not_a_report(item[0])),
         key=lambda item: (
             filings.exhibit_role(item[0], "") is None,
+            filings.STATEMENTS.search(item[0]) is not None,
             "financial" not in item[0].lower(),
             not item[1].lower().endswith((".htm", ".html")),
         ),
@@ -629,6 +630,7 @@ def _annual_exhibits(
             period_end=period_end,
             filed_at=accepted,
             accession=accession,
+            source_path=name,
         )
     if not kept and not failures:
         failures.append(_failed(store, ticker, period_end, kind, "no_annual_exhibits"))
