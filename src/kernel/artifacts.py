@@ -28,9 +28,16 @@ Rules (spec P2, with one tightening):
   When the rule was also judged excluding disclosed one-time items (``[t:<rule>@ex_items]``),
   a body that cites the rule must state that verdict too (``ex_items_verdict_missing``).
 - An ``[s:]`` cite of a DCF run also supports the assumptions the run used and its fair values,
-  each in its own kind: a rate as a percent, a multiple as ``14.0x``, money as money. The sentence
-  must name the owner's model (a table row has its headings for that), and the figure's clause must
-  not tell a past result, guidance or consensus. "The model was set at 12%" tells an assumption.
+  each in its own kind: a rate as a percent, a multiple as ``14.0x``, money as money. The words
+  must give the figure to the owner's model:
+
+  - in prose the model is named before the figure, in its clause ("the owner's model assumes
+    12%"), as its setting ("in the base case, ..."), or in the clause of the figure it continues;
+  - in a table the row's label or the column's heading names it, and neither is of a result,
+    guidance or consensus;
+  - nothing between the name and the figure, or straight after it, tells a result, and the figure
+    is of no quarter and no period that had ended. A run holds yearly assumptions only.
+
 - The forward lane holds the analyst's own estimates, which match no source. It is open in
   ``save``, which keeps each one in the saved citations (``lane: forward_estimate``); ``check``
   alone refuses them unless its caller names the last reported quarter (``reported``). A figure
@@ -40,11 +47,12 @@ Rules (spec P2, with one tightening):
     stress or sensitivity under a forward heading (``## Forward scenarios``, ``## Forecast &
     valuation drivers``);
   - the sentence states its baseline: another of its figures is the value of a valid cite;
-  - the figure's own clause supposes it ("would", "could", "if", "the bear case takes") or names a
-    year that had not begun at the last reported quarter;
-  - it is not put as a baseline ("from 8.3%", "the current 8.3%"), as guidance or consensus, or as
-    a figure of a period already reported. Quarters and years are read in the issuer's fiscal
-    calendar, against the artifact's own quarter and never against today's date.
+  - in its own clause the words before it suppose it ("would", "could", "if", "the bear case
+    takes"), or it is of a period that had not begun at the last reported quarter ("FY28 margin of
+    40%"). A figure that is itself the subject of "would" is a claim about today;
+  - it is not put as a baseline ("from 8.3%", "its 8.3%", "the current 8.3%"), as guidance or
+    consensus, or as a figure of a period already reported. Quarters and years are read in the
+    issuer's fiscal calendar, against the artifact's own quarter and never against today's date.
 
 Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
 ``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
@@ -65,7 +73,7 @@ import json
 import re
 import sqlite3
 from collections.abc import Collection, Iterator, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, cast
 
 from kernel import facts
@@ -252,18 +260,16 @@ def _fact_supports(figure: Figure, row: sqlite3.Row, name: str = "metric_key") -
 
 
 # What each number of a DCF run is, read from its key: how a figure may state it.
-_DCF_SKIPPED = re.compile(r"^(?:derive_|mc_sd:)|(?:_ordinal|start_year)$")  # switches, dates
+_DCF_SKIPPED = re.compile(  # switches, dates, lengths and shapes: "10x" is no forecast of 10 years
+    r"^(?:derive_|mc_sd:)|(?:_ordinal|start_year|years|curvature)$"
+)
+_DCF_UNREAD = {"meli_sotp": ("g_term",), "bank_excess_return": ("exit_pe",)}  # moves no value
 _DCF_UNITS = (  # the first match wins; any other number is an amount of money
     ("amount", re.compile(r"^seg:.*:base$")),
     ("per_share", re.compile(r"^(?:price|arpac0|bear|bull)$|(?:^|_)value_per_share")),
     ("count", re.compile(r"^(?:shares|shares_m|diluted_shares_m|cust0)$")),
-    (
-        "multiple",
-        re.compile(
-            r"(?:mult|multiple|_pe|beta(?:_\w+)?|years|curvature|_per_usd|fx_to_usd|adr_ratio"
-            r"|capex_da)$"
-        ),
-    ),
+    ("multiple", re.compile(r"(?:mult|multiple|_pe|capex_da)$")),
+    ("plain", re.compile(r"(?:beta(?:_\w+)?|_per_usd|fx_to_usd|adr_ratio)$")),  # never "1.1x"
     (
         "rate",
         re.compile(
@@ -276,7 +282,7 @@ _DCF_UNITS = (  # the first match wins; any other number is an amount of money
 
 
 def dcf_unit(key: str) -> str | None:
-    """``rate``, ``multiple``, ``per_share``, ``count`` or ``amount`` for a DCF run's key."""
+    """``rate``, ``multiple``, ``plain``, ``per_share``, ``count`` or ``amount`` for a run's key."""
     if _DCF_SKIPPED.search(key):
         return None
     return next((unit for unit, pattern in _DCF_UNITS if pattern.search(key)), "amount")
@@ -284,7 +290,8 @@ def dcf_unit(key: str) -> str | None:
 
 def dcf_held(detail: Mapping[str, Any]) -> dict[str, Any]:
     """The inputs and outputs a DCF run used, by key. A rate the run worked out stands in place of
-    the typed one, and an exit multiple is left out when the value rests on a perpetuity."""
+    the typed one. An exit multiple is left out when the value rests on a perpetuity, and so is an
+    input the engine never reads."""
     inputs = cast(dict[str, Any], detail.get("inputs") or {})
     outputs = cast(dict[str, Any], detail.get("outputs") or {})
     held = inputs | outputs
@@ -294,6 +301,8 @@ def dcf_held(detail: Mapping[str, Any]) -> dict[str, Any]:
         held["ke"] = free + beta * premium  # ``fintech_sotp`` stores no rate of its own
     if inputs.get("terminal_method") == "Perpetuity":
         held.pop("exit_multiple", None)
+    for unread in _DCF_UNREAD.get(str(detail.get("engine")), ()):
+        held.pop(unread, None)
     return held
 
 
@@ -332,7 +341,7 @@ def _dcf_supports(figure: Figure, numbers: Sequence[tuple[str, float]]) -> bool:
     elif money:
         units = {"per_share"}
     else:
-        units = {"per_share", "multiple", "name"}
+        units = {"per_share", "multiple", "plain", "name"}
         if figure.tolerance <= 0.005:  # a rate as a decimal: "0.12", never a bare "0"
             units.add("rate")
     return any(unit in units and _matches(figure, size * factor) for unit, size in numbers)
@@ -479,14 +488,17 @@ _AFTER_MODAL = re.compile(  # "would have reached", "could be cut to": not past
 _SOURCED = re.compile(
     r"\bguid(?:ed|es)\b|\bguidance (?:of|is|for|calls)\b|\bconsensus (?:of|is|at|for)\b"
     r"|\b(?:management|the company|consensus|analysts|the street)\s+(?:\w+ly\s+)?"
-    r"(?:expect|forecast|target|project|estimate|say|said|state)",
+    r"(?:expect|forecast|target|project|estimate|assum|say|said|state)",
     re.IGNORECASE,
 )
 _SOURCE_NAME = re.compile(r"\b(?:guidance|consensus|(?:management|the street)\Ws)\b", re.IGNORECASE)
 _BASELINE = re.compile(
-    r"\b(?:from|versus|vs\.?|against|compared (?:with|to)|reported|actual|current|latest|existing"
-    r"|today\Ws)(?!\w)",
+    r"\b(?:from|versus|vs\.?|against|compared (?:with|to)|with|given|despite|amid|reported|actual"
+    r"|current|latest|existing|record|today\Ws)(?!\w)",
     re.IGNORECASE,
+)
+_HELD_TODAY = re.compile(  # "its 40 million customers", "the full 40%": it exists already
+    r"\b(?:the|its|their|this|that|these|those|our)\s+(?:\w+\s+)?$", re.IGNORECASE
 )
 _SOURCE_AFTER = re.compile(  # "12% growth guidance", not "12% above guidance"
     r"\s*(?:(?!(?:above|below|under|over|against|versus|vs|than|and|or)\b)\w+\s+)?"
@@ -498,16 +510,45 @@ _BASELINE_AFTER = re.compile(
     re.IGNORECASE,
 )
 _ONWARD = re.compile(r"\b(?:to|by|at|model\w*)\b", re.IGNORECASE)
-_OWNER_MODEL = re.compile(
-    r"\b(?:owner|model\w*|DCF|assum\w+|fair value|scenario|(?:bear|base|bull) case|discount rate"
-    r"|WACC|cost of equity|terminal|Year-\d+)\b",
+_MODEL_NAME = (  # with what was set in it: "the owner's model was set at 12%"
+    r"\b(?:(?:owner|(?<!business )(?<!operating )(?<!pricing )(?<!revenue )model\w*|DCF"
+    r"|scenario(?!:)|(?:bear|base|bull) cases?)(?:\s+(?:is|was)\s+(?:set|run|built))?"
+    r"|assum\w+|fair values?|discount rate|WACC|cost of equity"
+    r"|terminal (?:\w+ )?(?:growth|value|margin|year|multiple|rate|return)|Year-\d+)\b"
+)
+_OWNER_MODEL = re.compile(_MODEL_NAME, re.IGNORECASE)
+_MODEL_SETTING = re.compile(  # a clause that only sets the scene: "In the owner's base case, ..."
+    rf"\W*(?:(?:in|under|on)\s+)?(?:the\s+|this\s+)?(?:{_MODEL_NAME}(?:\Ws\b)?\W*)+", re.IGNORECASE
+)
+_SET_ON = re.compile(  # before the day of the run, which is not the figure's
+    r"(?:^|\b(?:model|DCF|case|run)\W+(?:(?:is|was)\s+)?)\W*(?:set|run|built|dated)\s+"
+    r"(?:(?:on|in)\s+)?$",
     re.IGNORECASE,
 )
-_MODEL_SET = re.compile(  # "the owner's model was set at", "the base case assumed"
-    r"\b(?:owner|model|DCF|scenario|(?:bear|base|bull) case)\s+(?:\w+ly\s+)?"
-    r"(?:(?:is|was) (?:set|run|built)|assume[sd]|use[sd]|sets?)\b",
+_IS = re.compile(r"\b(?:is|are|remains?)\b", re.IGNORECASE)
+# What may stand between the model's name and "is": "the base case value is", "the model's core
+# growth is", "the model: growth is", but not "the model agrees core growth is".
+_MODEL_SUBJECT = re.compile(r"\Ws\b.*|\W*:.*|\s*\w*\s*")
+_AGREES = re.compile(
+    r"\b(?:in line|on track|beside|alongside|consistent|supports?|fits?|(?:align|match|agree|confirm"
+    r"|echo|mirror|corroborat|validat)\w*)\b",
     re.IGNORECASE,
 )
+_RESULT_NAME = re.compile(
+    r"\b(?:reported|actuals?|historical|results?|current|latest)\b", re.IGNORECASE
+)
+_RESULT_AFTER = re.compile(  # "12% core growth last quarter"
+    r"\s*(?:(?!(?:above|below|under|over|against|versus|vs|than|and|or|from)\b)\w+\s+){0,2}"
+    r"(?:reported|actual|last (?:quarter|year)|this quarter|a year (?:ago|earlier))\b",
+    re.IGNORECASE,
+)
+_QUARTERLY = re.compile(
+    r"\b(?:Q[1-4]|[1-4]Q|H[12]|[12]H|quarter(?:s|ly)?|(?:first|second) half)\b", re.IGNORECASE
+)
+_LANE_NOT_OWNERS = re.compile(  # in a row's label or a column's heading
+    r"\b(?:reported|actuals?|historical|results?|guid(?:ed|ance)|consensus)\b", re.IGNORECASE
+)
+_TABLE_RULE = re.compile(r"\s*\|?(?:\s*:?-+:?\s*\|)+(?:\s*:?-+:?)?\s*")
 _JOINED = re.compile(r"\s*(?:in|at|for|during|by|on|over|through)\b")  # "7.3% in Q3 2026"
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 _NTH = {"first": 1, "second": 2, "third": 3, "fourth": 4}
@@ -532,26 +573,44 @@ class Reported:
 
 @dataclass(frozen=True)
 class _Read:
-    """A figure, and how its clause puts it."""
+    """A figure, and whose its own words make it."""
 
     figure: Figure
-    told: bool = True  # as a past result, guidance or consensus
-    supposed: bool = False  # as the analyst's estimate
-    assumed: bool = False  # as what the owner's model sets
+    supposed: bool = False  # the analyst's estimate
+    modelled: bool = False  # an assumption or a value of the owner's model
 
 
-def _laned(body: str) -> Iterator[tuple[str, bool]]:
-    """Each sentence of the body, and whether it sits under a forward heading."""
+Titles = tuple[str, str]  # a table cell's column heading and row label
+
+
+def _laned(body: str) -> Iterator[tuple[str, bool, list[Titles]]]:
+    """Each sentence of the body, whether it sits under a forward heading, and the titles of each
+    cell it holds (none outside a table)."""
     depth = 0  # of the open forward heading
-    for line in body.split("\n"):
+    heads: list[str] | None = None  # of the open table
+    lines = body.split("\n")
+    for line, following in zip(lines, [*lines[1:], ""], strict=True):
         if found := _HEADING_LINE.match(line):
             level = len(found[1])
             if _FORWARD_HEADING.fullmatch(found[2]):
                 depth = level
             elif level <= depth:
                 depth = 0
+        cells = line.split("|") if line.lstrip().startswith("|") else []
+        above, at = heads or [], 0
         for sentence in sentences(line):
-            yield sentence, depth > 0
+            at = line.index(sentence, at)
+            first = line.count("|", 0, at)
+            held = range(first, first + sentence.count("|") + 1) if cells else ()
+            yield (
+                sentence,
+                depth > 0,
+                [(above[n] if n < len(above) else "", cells[1]) for n in held],
+            )
+        if not cells:
+            heads = None
+        elif heads is None:
+            heads = cells if _TABLE_RULE.fullmatch(following) else []
 
 
 def _signs(text: str, *skipped: str) -> Iterator[bool]:
@@ -587,11 +646,13 @@ def _placed(clause: str) -> list[tuple[Figure, int, int]]:
 
 def _periods(clause: str, reported: Reported) -> Iterator[tuple[int, int, bool, bool]]:
     """Each period a clause names: where it stands, whether it had ended by the last reported
-    quarter, and whether its whole year was still to begin. A fiscal year is named for the
-    calendar year it ends in."""
+    quarter, and whether it was still to begin. A fiscal year is named for the calendar year it
+    ends in. The day a model was set is no period."""
     last = facts.effective_month_end(reported.period_end)
     known, close = last.year * 12 + last.month, reported.year_end_month
     for found in _NAMED_PERIOD.finditer(clause):
+        if _SET_ON.search(clause[: found.start()]):
+            continue
         if found["iso"]:
             end = int(found["iso"][:4]) * 12 + int(found["iso"][5:])
             yield found.start(), found.end(), end <= known, False
@@ -603,12 +664,14 @@ def _periods(clause: str, reported: Reported) -> Iterator[tuple[int, int, bool, 
         nth = _NTH[found["nth"].lower()] if found["nth"] else 0
         quarter = int(found["q"] or found["nq"] or (nth if found["span"] == "quarter" else 0))
         half = int(found["h"] or found["nh"] or (nth if found["span"] == "half" else 0))
-        end = year * 12 + close
+        end, span = year * 12 + close, 12
         if found["month"]:
-            end = year * 12 + _MONTHS.index(found["month"]) + 1
-        elif quarter or half:
-            end -= 3 * (4 - quarter) if quarter else 6 * (2 - half)
-        yield found.start(), found.end(), end <= known, (year - 1) * 12 + close >= known
+            end, span = year * 12 + _MONTHS.index(found["month"]) + 1, 1
+        elif quarter:
+            end, span = end - 3 * (4 - quarter), 3
+        elif half:
+            end, span = end - 6 * (2 - half), 6
+        yield found.start(), found.end(), end <= known, end - span >= known
 
 
 def _put_as(name: re.Pattern[str], before: str) -> bool:
@@ -620,53 +683,98 @@ def _put_as(name: re.Pattern[str], before: str) -> bool:
     )
 
 
-def _read_clause(clause: str, told: bool, reported: Reported | None) -> Iterator[_Read]:
-    """Each figure of a clause as the words around it put it: the last verb before it, or else
-    the first one after it. ``told`` is how the clause before reads, for one with no verb."""
+def _whose(clause: str, placed: Sequence[tuple[Figure, int, int]], start: int, end: int) -> int:
+    """Which figure of a clause a period at ``start`` to ``end`` goes with, or -1 for none."""
+    earlier = [n for n, (_, _, stop) in enumerate(placed) if stop <= start]
+    later = [n for n, (_, begin, _) in enumerate(placed) if begin >= end]
+    if earlier and (not later or _JOINED.match(clause[placed[earlier[-1]][2] : start])):
+        return earlier[-1]
+    return later[0] if later else -1
+
+
+def _of_model(clause: str, start: int, scope: str) -> bool:
+    """Whether the words before a figure give it to the owner's model. ``scope`` is what the
+    clauses before leave: ``set`` when they put this one in the model, ``list`` when it may go on
+    from a figure of the model's, else empty."""
+    if _AGREES.search(clause, 0, start):
+        return False  # "in line with the model": it is set beside the model
+    name = next(reversed([*_OWNER_MODEL.finditer(clause, 0, start)]), None)
+    if name is None and not scope:
+        return False
+    between = clause[name.end() if name else 0 : start]
+    if _last_sign(between, "state") is True or _put_as(_RESULT_NAME, between):
+        return False
+    verb = _IS.search(between)  # "is" tells of the model only when the model is its subject
+    if verb is None or (name is None and scope == "set"):
+        return True
+    subject = between[: verb.start()]
+    return _MODEL_SUBJECT.fullmatch(subject) is not None if name else not subject.strip()
+
+
+def _read_clause(clause: str, scope: str, calendar: Reported | None) -> Iterator[_Read]:
+    """Each figure of a clause as its own words put it."""
     placed, sourced = _placed(clause), _SOURCED.search(clause) is not None
-    named: dict[int, list[tuple[bool, bool]]] = {}  # each period goes with one figure
-    for start, end, ended, ahead in _periods(clause, reported) if reported and placed else ():
-        earlier = [n for n, (_, _, stop) in enumerate(placed) if stop <= start]
-        later = [n for n, (_, begin, _) in enumerate(placed) if begin >= end]
-        between = clause[placed[earlier[-1]][2] : start] if earlier else ""
-        for n in earlier[-1:] if _JOINED.match(between) or not later else later[:1]:
-            named.setdefault(n, []).append((ended, ahead))
+    quarterly = {_whose(clause, placed, *found.span()) for found in _QUARTERLY.finditer(clause)}
+    ended: set[int] = set()
+    coming: set[int] = set()
+    for start, end, past, ahead in _periods(clause, calendar) if calendar and placed else ():
+        n = _whose(clause, placed, start, end)
+        if past:
+            ended.add(n)
+        elif ahead and not _VERB.search(clause[placed[n][2] : start]):
+            coming.add(n)  # "40% in FY2028", but not "40% could fade in FY2028"
     since = 0
     for n, (figure, start, stop) in enumerate(placed):
-        before, after = clause[since:start], clause[stop:]
+        before = clause[since:start]
+        after = clause[stop : placed[n + 1][1] if n + 1 < len(placed) else len(clause)]
         since = stop
+        if n - 1 in coming and _RANGE_JOIN.match(before):
+            coming.add(n)  # "FY28 margin of 31% to 33%"
         source = sourced or _put_as(_SOURCE_NAME, before) or _SOURCE_AFTER.match(after) is not None
-        baseline = _put_as(_BASELINE, before) or _BASELINE_AFTER.match(after) is not None
-        later_sign = next(_signs(after, "date", "state"), None)
-        sign = later_sign if (own := _last_sign(clause[:start], "state")) is None else own
-        # An assumption may be stated as it stands ("the discount rate is 9%"), an estimate not.
-        stated = later_sign if (own := _last_sign(clause[:start])) is None else own
-        periods = named.get(n, [])
-        model = next(reversed([*_MODEL_SET.finditer(clause[:start])]), None)
+        baseline = _put_as(_BASELINE, before) or _HELD_TODAY.search(before) is not None
+        baseline = baseline or _BASELINE_AFTER.match(after) is not None
+        sign, later = _last_sign(clause[:start]), next(_signs(clause[stop:]), None)
         yield _Read(
             figure,
-            told=source or (told if sign is None else sign),
-            supposed=reported is not None
-            and (stated is False or (stated is None and any(ahead for _, ahead in periods)))
-            and not (source or baseline or any(ended for ended, _ in periods)),
-            assumed=model is not None
-            and not source
-            and _last_sign(clause[model.end() : start], "state") is not True,
+            supposed=(sign is False or (sign is None and later is not True and n in coming))
+            and not (source or baseline or n in ended),
+            modelled=_of_model(clause, start, scope)
+            and next(_signs(after, "date", "state"), None) is not True
+            and _RESULT_AFTER.match(after) is None
+            and not (source or n in ended or n in quarterly),
         )
 
 
-def _read_figures(sentence: str, reported: Reported | None) -> list[_Read]:
-    """Each figure of a sentence as its clause puts it. For ``told``, a clause with no sign takes
-    the one before it, and an opening one takes the first sign there is; no clause lends another
-    the right to suppose. The cells of a table row are read apart."""
+def _not_owners(title: str, calendar: Reported | None) -> bool:
+    """Whether a row's label or a column's heading is of a result, guidance or consensus."""
+    return (
+        _LANE_NOT_OWNERS.search(title) is not None
+        or _QUARTERLY.search(title) is not None
+        or _last_sign(title, "state") is True
+        or any(past for _, _, past, _ in (_periods(title, calendar) if calendar else ()))
+    )
+
+
+def _read_figures(
+    sentence: str, calendar: Reported | None, titles: Sequence[Titles] = ()
+) -> list[_Read]:
+    """Each figure of a sentence as its clause puts it. The cells of a table row are read apart,
+    each under its ``titles``."""
     out: list[_Read] = []
-    for cell in sentence.split("|"):
-        clauses = [_CITE.sub(" ", clause) for clause in _CLAUSE.split(cell)]
-        signs = [True if _SOURCED.search(c) else _last_sign(c, "state") for c in clauses]
-        told = next((sign for sign in signs if sign is not None), False)
-        for clause, sign in zip(clauses, signs, strict=True):
-            out += _read_clause(clause, told, reported)
-            told = told if sign is None else sign
+    for n, cell in enumerate(sentence.split("|")):
+        names = [_CITE.sub(" ", title) for title in titles[n]] if n < len(titles) else []
+        barred = any(_not_owners(name, calendar) for name in names)
+        scope = opened = "set" if any(_OWNER_MODEL.search(name) for name in names) else ""
+        for clause in (_CITE.sub(" ", part) for part in _CLAUSE.split(cell)):
+            reads = [*_read_clause(clause, scope, calendar)]
+            out += [replace(read, modelled=read.modelled and not barred) for read in reads]
+            words = _ISO_DATE.sub("", clause).strip()
+            if reads:
+                scope = "list" if reads[-1].modelled else opened
+            elif _MODEL_SETTING.fullmatch(clause):
+                scope = "set"
+            elif re.search(r"\w", words) and not _SET_ON.search(words + " "):
+                scope = opened
     whole = list(figures(sentence))
     if whole == [read.figure for read in out]:
         return out
@@ -718,6 +826,9 @@ def check(
         if row["kind"] in {"table", "deck_note"} and row["cells_json"]
     }
     dcf_runs = {i: _dcf_numbers(row) for i, row in series_rows.items() if row["kind"] == "dcf"}
+    # With no reported quarter named, what had ended by the day of the newest run is no assumption.
+    runs_set = [str(series_rows[i]["observed_on"]) for i in dcf_runs]
+    calendar = reported or (Reported(max(runs_set)) if runs_set else None)
     failures: list[GateFailure] = []
     estimates: list[dict[str, object]] = []
     for fact_id in fact_ids:
@@ -759,9 +870,6 @@ def check(
     def refusal(read: _Read, sentence: str, cites: Sequence[tuple[str, str]]) -> str | None:
         """Why no cite of the sentence supports the figure, or ``None`` when one does."""
         figure, reason = read.figure, "figure_not_in_cited_source"
-        modelled = (read.assumed or not read.told) and (
-            sentence.startswith("|") or _OWNER_MODEL.search(sentence) is not None
-        )
         for kind, i in cites:
             if kind == "t":
                 rule = rules.get(i.removesuffix(EX_ITEMS_BASIS))
@@ -776,7 +884,7 @@ def check(
             elif kind == "s" and int(i) in series_rows:
                 if _fact_supports(figure, series_rows[int(i)], "series_key"):
                     return None
-                if modelled and _dcf_supports(figure, dcf_runs.get(int(i), ())):
+                if read.modelled and _dcf_supports(figure, dcf_runs.get(int(i), ())):
                     return None
             elif kind == "p" and int(i) in tables:
                 found = _table_support(figure, tables[int(i)], sentence)
@@ -801,7 +909,7 @@ def check(
         return any(row is not None and _fact_supports(figure, row, "") for row in rows)
 
     stated_rules: set[str] = set()
-    for sentence, forward in _laned(body):
+    for sentence, forward, titles in _laned(body):
         cites = _CITE.findall(sentence)
         for kind, i in cites:
             if kind != "t" or not verdicts or i not in verdicts:
@@ -823,11 +931,13 @@ def check(
             cell for k, i in cites if k == "p" and i.isdigit() for cell in tables.get(int(i), ())
         ]
         tag = _ESTIMATE_TAG.match(sentence)
-        labelled = tag is not None or (forward and _ESTIMATE_WORD.search(sentence) is not None)
+        labelled = reported is not None and (
+            tag is not None or (forward and _ESTIMATE_WORD.search(sentence) is not None)
+        )
         anchors = [f"[{k}:{i}]" for k, i in cites if labelled and baseline(k, i)]
         grounded = False  # whether the sentence states a baseline as its source does
         unsupported: list[tuple[_Read, str]] = []
-        for read in _read_figures(_without_row_labels(sentence, quoted), reported):
+        for read in _read_figures(_without_row_labels(sentence, quoted), calendar, titles):
             if not cites:
                 unsupported.append((read, "uncited_figure"))
             elif reason := refusal(read, sentence, cites):

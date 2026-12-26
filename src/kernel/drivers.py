@@ -56,7 +56,7 @@ _GROWTH, _GROSS, _OPERATING = "Revenue growth, year over year", "Gross margin", 
 _PATHS: dict[str, tuple[tuple[str, str, str, str], ...]] = {
     "fcff": (
         (
-            "Operating margin (model: before stock compensation; actual: as reported)",
+            "Operating margin (the model's is before stock compensation)",
             "near_op_margin",
             "terminal_op_margin",
             _OPERATING,
@@ -70,6 +70,7 @@ _PATHS: dict[str, tuple[tuple[str, str, str, str], ...]] = {
         ("Payments operating margin", "fpay_margin_near", "fpay_margin_term", ""),
         ("Credit book growth", "cbg_near", "cbg_term", ""),
         ("Credit margin after losses", "nimal_near", "nimal_term", ""),
+        ("Operating multiple at the end of the forecast (EBITDA)", "", "op_exit_ebitda_mult", ""),
     ),
     "platform_fcfe": (
         ("Customer growth", "custg_near", "custg_term", ""),
@@ -102,7 +103,15 @@ _PATHS: dict[str, tuple[tuple[str, str, str, str], ...]] = {
         ("Discount on private real estate", "ic_re_haircut", "", ""),
     ),
 }
-_TERMINAL_G = ("terminal_growth_g", "g_term", "g_terminal", "credit_g_term", "base_terminal_g")
+# The growth each engine's terminal value uses, and what it covers. One name means different things
+# in two engines (a bank's ``g_term`` is last-year loan growth). An engine not listed has none.
+_TERMINAL_G = {
+    "fcff": ("terminal_growth_g", ""),
+    "meli_sotp": ("credit_g_term", " (credit business only: the rest ends on the multiple)"),
+    "platform_fcfe": ("g_term", ""),
+    "bank_excess_return": ("g_terminal", ""),
+    "onon_economic_fcff": ("base_terminal_g", ""),
+}
 _FORECAST_YEARS = {"fcff": dcf.YEARS, "onon_economic_fcff": 5}  # the rest hold a ``years`` input
 
 
@@ -241,9 +250,9 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
         basis = str(inputs.get("terminal_basis") or "").strip()
         add(f"Multiple at the end of the forecast{f' ({basis})' if basis else ''}", "",
             text("exit_multiple"))  # fmt: skip
-    note = " (for reference: the value rests on the multiple)" if by_multiple else ""
-    growth = next((found for key in _TERMINAL_G if (found := text(key))), "")
-    add(f"Terminal growth after the forecast{note}", "", growth)
+    key, note = _TERMINAL_G.get(engine, ("", ""))
+    note = " (for reference: the value rests on the multiple)" if by_multiple else note
+    add(f"Terminal growth after the forecast{note}", "", text(key))
     cases = cast(dict[str, dict[str, Any] | None], detail.get("scenarios") or {})
     for case in ("bear", "base", "bull"):  # the base case is the run's own value
         value = run["value"] if case == "base" else (cases.get(case) or {}).get("value_per_share")
@@ -252,10 +261,24 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
     return model
 
 
-def _kept(store: KernelStore, owner: thesis.Thesis | None, cells: Sequence[str]) -> str:
-    """The cells as a table row, or ``""`` when the save gate would refuse it."""
-    row = "| " + " | ".join(cells) + " |"
-    return "" if artifacts.check(store, row, owner, require_case=False)[0] else row
+def _table(
+    store: KernelStore,
+    owner: thesis.Thesis | None,
+    heads: Sequence[str],
+    rows: Sequence[Sequence[Sequence[str]]],
+) -> list[str]:
+    """A table of the rows the save gate admits under these headings, or nothing. Each row is
+    given as its versions; the first that passes is shown."""
+    top = ["| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads)]
+    kept: list[str] = []
+    for versions in rows:
+        for cells in versions:
+            row = "| " + " | ".join(cells) + " |"
+            text = "\n".join([*top, row])  # the heading says whose a figure is
+            if not artifacts.check(store, text, owner, require_case=False)[0]:
+                kept.append(row)
+                break
+    return ["", *top, *kept] if kept else []
 
 
 def dcf_drivers_section(
@@ -271,26 +294,21 @@ def dcf_drivers_section(
     def assumed(text: str) -> str:
         return f"{text} {model.cite}" if re.search(r"\d", text) else text or "n/a"
 
-    lines: list[str] = []
+    lines: list[list[tuple[str, ...]]] = []
     for label, near, term, actual in model.paths:
         cells, guide = actuals.get(actual, ({}, ""))
         end = max((e for e in cells if e in ends), default="")
         last = f"{shown(cells[end][0], cells[end][2])} {cells[end][1]} ({end})" if end else "n/a"
         model_cells = (assumed(near), assumed(term))
-        lines.append(
-            _kept(store, owner, (label, last, guide or "n/a", *model_cells))
-            or _kept(store, owner, (label, last, "n/a", *model_cells))
-        )
+        lines.append([(label, last, said, *model_cells) for said in (guide or "n/a", "n/a")])
     out = [
         MODEL_HEADING,
         f"{OWNER} are forecasts in the owner's DCF, set on {model.set_on}: not results and not "
         f"company guidance. {ACTUALS} show the latest quarter on file. n/a means not available or "
         "not applicable, never zero.",
     ]
-    if kept := [line for line in lines if line]:
-        heads = ("Assumption", ACTUALS, GUIDANCE, f"{OWNER}: near term")
-        heads += (f"{OWNER}: {model.last_year}",)
-        out += ["", "| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads), *kept]
+    model_heads = (f"{OWNER}: near term", f"{OWNER}: {model.last_year}")
+    out += _table(store, owner, ("Assumption", ACTUALS, GUIDANCE, *model_heads), lines)
     quoted = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
     price = quoted[0] if quoted and quoted[0]["value"] is not None else None
     market = "n/a"
@@ -300,9 +318,9 @@ def dcf_drivers_section(
         )
     day = f" ({price['observed_on']})" if price is not None else ""
     worth = [assumed(model.values.get(case, "")) for case in ("bear", "base", "bull")]
-    if model.values and (line := _kept(store, owner, (OWNER, *worth, market))):
+    if model.values:
         heads = ("Fair value per share", "Bear", "Base", "Bull", f"Market price{day}")
-        out += ["", "| " + " | ".join(heads) + " |", "|" + " --- |" * len(heads), line]
+        out += _table(store, owner, heads, [[(OWNER, *worth, market)]])
     return "\n".join(out) if len(out) > 2 else ""
 
 

@@ -194,15 +194,87 @@ def test_an_assumption_told_as_a_result_is_refused(store: KernelStore) -> None:
         f"The model was right that core revenue grew 12% {cite}.",
         # Nor is an assumption stated without saying whose it is.
         f"Core revenue growth of 12% {cite}.",
+        f"The business model delivers 12% growth {cite}.",
+        # A result set beside the model is a result, with or without a verb that says so.
+        f"Q3 2026 core revenue growth of 12% supports the owner's model {cite}.",
+        f"Core growth is 12%, and the owner's model agrees {cite}.",
+        f"The owner's model agrees, and core growth is 12% {cite}.",
+        f"The owner's model agrees: core growth is 12% {cite}.",
+        f"The owner's model matches core growth of 12% {cite}.",
+        f"In line with the owner's model, core growth of 12% {cite}.",
+        f"The owner's model meets actual core growth of 12% {cite}.",
+        f"The owner's model is on track with core growth of 12% {cite}.",
+        f"The base case holds: core growth came in at 12% {cite}.",
+        f"Management assumes 12% growth {cite}.",
+        f"The owner's model takes 12% core growth last quarter {cite}.",
+        # A run holds yearly assumptions, so none is of a quarter or of a year already reported.
+        f"The owner's model puts Q3 2026 core growth at 12% {cite}.",
+        f"The owner's model puts core growth at 12% this quarter {cite}.",
+        f"The owner's model puts core growth at 12% in FY2025 {cite}.",
     ):
-        assert _refused(store, conflated) == [("12%", MISCITED)], conflated
+        for reported in (REPORTED, None):  # every caller is held to this
+            assert _refused(store, conflated, reported) == [("12%", MISCITED)], conflated
         assert _estimates(store, conflated) == [], conflated
     for set_by_owner in (
         f"The owner's model was set at 12% core growth {cite}.",
         f"Core revenue grew, and the owner's model assumed 12% from here {cite}.",
         f"The owner's model assumes core revenue growth of 12% {cite}.",
+        f"The owner's model, set on 2026-09-30, takes core growth from 12% to 4.0% {cite}.",
+        f"The owner's model set on 2026-09-30 assumes 12% core growth {cite}.",
+        f"In the owner's base case, core growth is 12% and fades to 4.0% {cite}.",
+        f"The model's near-term core growth is 12% {cite}.",
+        f"The least supported assumption is the 28.0% margin in Year-10 {cite}.",
+        f"- **Owner's model:** 12% growth, 28.0% margins and a 14.0x multiple {cite}.",
+        f"The owner's model assumes core growth of 12% against an NPL ratio of 7.3% in Q3 2026 "
+        f"[f:1] {cite}.",
     ):
-        assert _refused(store, set_by_owner) == [], set_by_owner
+        for reported in (REPORTED, None):
+            assert _refused(store, set_by_owner, reported) == [], set_by_owner
+
+
+def test_a_table_gives_a_figure_to_the_model_only_by_its_titles(store: KernelStore) -> None:
+    cite, _ = _run(store, "fcff", synthetic.FCFF)
+
+    def table(head: str, label: str, column: str = "Value") -> str:
+        return f"| {head} | {column} |\n| --- | --- |\n| {label} | 12% {cite} |"
+
+    for conflated in (
+        f"| Reported core revenue growth | 12% {cite} |",
+        f"| Core revenue growth | 12% {cite} |",
+        table("Metric", "Core revenue growth"),
+        table("Metric", "Core revenue growth", "Historical Actuals"),
+        table("Metric", "Core revenue growth", "Q3 2026"),
+        table("Metric", "Core revenue growth", "2026-09-30"),
+        # The model's name in one title does not excuse the other.
+        table("Metric", "Reported core revenue growth", "Owner model"),
+        table("Metric", "Core revenue grew", "Owner model"),
+        table("Metric", "Management guidance", "Owner model"),
+        table("Metric", "Owner model: core growth", "Company Guidance"),
+        table("Metric", "Owner model: core growth", "Actual, FY2025"),
+        table("Owner model", "Core revenue growth"),  # the heading of another column
+        # A heading rules its own table only.
+        table("Metric", "None", "Owner model").replace(f"12% {cite}", "n/a")
+        + f"\n\n| Core revenue growth | 12% {cite} |",
+    ):
+        for reported in (REPORTED, None):
+            assert _refused(store, conflated, reported) == [("12%", MISCITED)], conflated
+    for owned in (
+        table("Metric", "Core revenue growth", "Owner model"),
+        table("Metric", "Owner model: core growth"),
+        f"| Core growth, owner's model | 12% {cite} |",
+    ):
+        assert _refused(store, owned) == [], owned
+
+
+def test_a_length_or_a_shape_is_no_multiple(store: KernelStore) -> None:
+    cite, _ = _run(store, "platform_fcfe", synthetic.PLATFORM)
+    assert _refused(store, f"The model ends on 15.0x earnings {cite}.") == []
+    assert _refused(store, f"The model uses a beta of 1.5 {cite}.") == []
+    for false in ("10.0x", "1.5x"):  # its years and its beta
+        assert _refused(store, f"The model ends on {false} earnings {cite}.") == [(false, MISCITED)]
+    cite, _ = _run(store, "fcff", synthetic.FCFF)
+    for false in ("2.0x", "3.0x", "1.1x"):  # its curvature, consensus years and beta
+        assert _refused(store, f"The model ends on {false} EBITDA {cite}.") == [(false, MISCITED)]
 
 
 def test_a_typed_rate_the_run_did_not_use_supports_nothing(store: KernelStore) -> None:
@@ -247,11 +319,13 @@ ANCHORED = (
         "Estimate: growth of 21% next quarter [p:1] could have slowed to 9.0% by June 2027.",
         # A year in progress supposes nothing by itself; "would" does, for a quarter still to come.
         "Estimate: the NPL ratio would reach 9.0% in Q4 2026 from 7.3% in Q3 2026 [f:1].",
-        "Estimate: from 7.3% in Q3 2026 [f:1] to 9.0% is what a stress would do.",
+        # A figure of a period still to come may be the subject.
+        "Estimate: an NPL ratio of 9.0% in FY2028 would hurt, against 7.3% now [f:1].",
+        "Estimate: Q4 2026 NPL of 9.0% would hurt, against 7.3% now [f:1].",
         "## Forward scenarios\nIn a stress, the NPL ratio would reach 9.0% from 7.3% [f:1].",
         "## Forecast & valuation drivers\n### Credit\nThe bear case takes NPL to 9.0% from 7.3% "
         "[f:1].",
-        "## Valuation drivers\nA sensitivity: NPL at 9.0% against 7.3% [f:1] would halve earnings.",
+        "## Valuation drivers\nA sensitivity: if NPL hit 9.0% against 7.3% [f:1], earnings would halve.",
     ],
 )
 def test_a_labelled_and_anchored_estimate_is_admitted_and_recorded(
@@ -325,6 +399,16 @@ def test_the_forward_lane_refuses_unanchored_and_historical_figures(
         "growth would fade against 40% last year",
         "growth would fall short of management's 40%",
         "growth would match the 40% consensus",
+        # An invented figure of today is the subject of the estimate, or stands beside it.
+        "revenue growth of 40% would fade",
+        "the record 40% margin could compress",
+        "the 40% margin could compress in FY2028",
+        "revenue growth of 40% would fade if rates rose",
+        "40% is what a stress would do",
+        "if the record 40% margin compressed",
+        "a downturn would erode its 40% margin",
+        "the shares would rerate given revenue growth of 40%",
+        "the shares would rerate with revenue growth of 40%",
     ],
 )
 def test_the_forward_lane_refuses_what_is_not_supposed(store: KernelStore, claim: str) -> None:
@@ -332,6 +416,11 @@ def test_the_forward_lane_refuses_what_is_not_supposed(store: KernelStore, claim
     body = f"Estimate: {claim}; the NPL ratio was 7.3% [f:1]."
     assert _refused(store, body) == [("40%", MISCITED)]
     assert _estimates(store, body) == []
+
+
+def test_a_count_held_today_is_no_estimate(store: KernelStore) -> None:
+    body = "Estimate: its 40 million customers would churn; the NPL ratio was 7.3% [f:1]."
+    assert _refused(store, body) == [("40 million", MISCITED)]
 
 
 def test_an_estimate_states_its_baseline_as_the_source_does(store: KernelStore) -> None:
@@ -434,7 +523,7 @@ def test_the_drivers_section_bridges_actuals_and_guidance_to_the_owner_model(
     assert re.fullmatch(r"20\.0% \[f:\d+\] \(2026-09-30\)", growth[1])
     assert re.fullmatch(r"2026-12-31: 21\.0% \[f:\d+\]", growth[2])
     assert growth[3:] == [f"12.0% {cite}", f"4.0% {cite}"]
-    margin = _row(model, "Operating margin (model: before stock compensation; actual: as reported)")
+    margin = _row(model, "Operating margin (the model's is before stock compensation)")
     assert margin[1].startswith("18.0% [f:") and margin[2] == "n/a"
     assert margin[3:] == [f"20.0% {cite}", f"28.0% {cite}"]
     rate = f"{held['outputs']['wacc'] * 100:.1f}% {cite}"
@@ -458,6 +547,54 @@ def test_the_drivers_section_reads_a_lenders_model(store: KernelStore) -> None:
         _row(model, "Discount rate (cost of equity, used in place of WACC)")[3] == f"14.0% {cite}"
     )
     assert _row(model, "Terminal growth after the forecast")[-1] == f"4.0% {cite}"
+
+
+LAST_YEAR = {  # what each engine's model holds for its last year, and after it
+    "fcff": {"Revenue growth, New": "6.0%", "Multiple at the end of the forecast": "14.0x",
+             "Terminal growth after the forecast": "3.0%"},
+    "meli_sotp": {"Payments revenue growth": "6.0%", "Credit margin after losses": "18.0%",
+                  "Operating multiple at the end of the forecast": "15.0x",
+                  "Terminal growth after the forecast (credit business only": "4.0%",
+                  "Discount rate, credit book": "15.0%"},
+    "platform_fcfe": {"Customer growth": "5.0%", "Return on equity after the forecast": "25.0%",
+                      "Terminal growth after the forecast": "4.0%"},
+    "bank_excess_return": {"Loan book growth": "7.0%", "Net interest margin": "9.0%",
+                           "Discount rate (cost of equity": "12.5%",
+                           "Terminal growth after the forecast": "5.0%"},
+    "onon_economic_fcff": {"Revenue growth": "10.0%", "EBITDA margin": "22.0%",
+                           "Terminal growth after the forecast": "3.0%"},
+    "holdco_sotp": {}, "fintech_sotp": {},  # sums of parts: no terminal growth to show
+}  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("engine", "inputs"),
+    [
+        ("fcff", synthetic.FCFF),
+        # A stale input of the same kind, which the engine never reads.
+        ("meli_sotp", synthetic.MELI | {"g_term": 0.02}),
+        ("platform_fcfe", synthetic.PLATFORM),
+        ("bank_excess_return", synthetic.BANK),
+        ("onon_economic_fcff", synthetic.ONON),
+        ("holdco_sotp", synthetic.HOLDCO),
+        ("fintech_sotp", synthetic.FINTECH),
+    ],
+)
+def test_every_engine_shows_the_values_it_used(
+    store: KernelStore, engine: str, inputs: dict[str, Any]
+) -> None:
+    cite, _ = _run(store, engine, inputs)
+    table = drivers.section(store, "ACME", ENDS, as_of=DAY)
+    model = table[table.index(drivers.MODEL_HEADING) :]
+    for label, value in LAST_YEAR[engine].items():
+        assert _row(model, label)[-1] == f"{value} {cite}", label
+    assert ("Terminal growth" in model) == bool(LAST_YEAR[engine])
+
+
+def test_a_growth_rate_the_engine_never_reads_supports_nothing(store: KernelStore) -> None:
+    cite, _ = _run(store, "meli_sotp", synthetic.MELI | {"g_term": 0.022})
+    assert _refused(store, f"The model's terminal growth is 4.0% {cite}.") == []
+    assert _refused(store, f"The model's terminal growth is 2.2% {cite}.") == [("2.2%", MISCITED)]
 
 
 @pytest.mark.parametrize(

@@ -180,18 +180,22 @@ Include: earnings-summary-investing/references/research-bar.md
   3. **Owner and analyst estimates:** the owner's model (`dcf` rows, "the owner's model
      assumes") or your own estimate. The code-appended `## Drivers` section sets the owner's DCF
      assumptions beside the actuals and guidance; do not write or repeat it.
-     A figure of the owner's model needs a sentence that names the model. Never put it in a
-     clause that tells a result or guidance: "core revenue grew 12%, as the model assumed" is
-     refused.
+     Name the owner's model before each of its figures: "the owner's model assumes 12% core
+     growth". In a table, the row's label or the column's heading names it. The gate refuses a
+     figure of the model that is told as a result or guidance ("core revenue grew 12%, as the
+     model assumed"), set beside the model ("core growth is 12%, and the model agrees"), or
+     given to a quarter or a period already reported.
 - Your own estimate is the one exception to the rule that every number matches its cite,
   wherever that rule is stated. Open the sentence with `Estimate:` or `Scenario:`, and in that
   same sentence state the baseline it starts from, with its exact value and cite. Put "would",
-  "could" or "if" in the same clause as each estimated figure:
+  "could" or "if" before each estimated figure, in its own clause:
   `Scenario: the 90-day NPL ratio was 7.3% [f:1201]; if it rose to 9.0%, new losses would pass
   the allowance.`
   The gate refuses the estimate when the sentence has no baseline value that matches its cite,
   when the clause tells a result, guidance or consensus, when the figure is itself put as a
-  baseline ("from 8.3%", "the current 8.3%"), or when it is for a period already reported. Use
+  baseline ("from 8.3%", "its 8.3%", "the current 8.3%"), when it is the subject of the estimate
+  ("growth of 40% would fade" claims that growth is 40% today), or when it is for a period
+  already reported. Use
   one or two at most, under **What is in the price** or **Risk buffers**, and only where they
   test the case. A readout saved by hand with `kernel save` takes none: that command checks
   with the estimate lane shut.
