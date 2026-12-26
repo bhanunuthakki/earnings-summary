@@ -116,14 +116,27 @@
   "SHOO",
   "LULU"
  ],
- "BKNG": [
-  "ABNB",
-  "EDR.MC",
-  "FLT.AX",
-  "MMYT",
-  "TCOM",
-  "TRIP"
- ],
+ "BKNG": {
+  "basis": "online travel marketplaces",
+  "median": [
+   "ABNB",
+   "EXPE",
+   "TCOM",
+   "MMYT",
+   "FLT.AX"
+  ],
+  "shown": [
+   {
+    "ticker": "TRIP",
+    "reason": "shrinking search traffic business; tested beside median"
+   },
+   {
+    "ticker": "EDR.MC",
+    "reason": "small subscription model for flights; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "BN": [
   "CG",
   "HLNE",
@@ -458,14 +471,27 @@
   "DT",
   "ESTC"
  ],
- "MELI": [
-  "AMZN",
-  "NU",
-  "XYZ",
-  "BABA",
-  "CPNG",
-  "JD"
- ],
+ "MELI": {
+  "basis": "commerce with payments and credit, mostly emerging markets",
+  "median": [
+   "AMZN",
+   "SE",
+   "CPNG",
+   "NU",
+   "BABA"
+  ],
+  "shown": [
+   {
+    "ticker": "JD",
+    "reason": "own-inventory retail with thin margins; tested beside median"
+   },
+   {
+    "ticker": "XYZ",
+    "reason": "payments without commerce; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "META": {
   "basis": "digital advertising platforms with their own audience",
   "median": [
@@ -846,14 +872,27 @@
   "STM",
   "ADI"
  ],
- "UBER": [
-  "DASH",
-  "DHER.DE",
-  "DIDIY",
-  "GOTO.JK",
-  "GRAB",
-  "LYFT"
- ],
+ "UBER": {
+  "basis": "mobility, delivery and travel marketplaces",
+  "median": [
+   "DASH",
+   "GRAB",
+   "LYFT",
+   "DHER.DE",
+   "ABNB"
+  ],
+  "shown": [
+   {
+    "ticker": "DIDIY",
+    "reason": "traded over the counter after delisting; tested beside median"
+   },
+   {
+    "ticker": "GOTO.JK",
+    "reason": "small earnings distort multiple; tested beside median"
+   }
+  ],
+  "excluded_sectors": []
+ },
  "V": [
   "CPAY",
   "DLO",

@@ -1,0 +1,46 @@
+{
+  "ticker": "BKNG",
+  "schema": 1,
+  "archetype": "take_rate",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": false,
+    "label": null
+  },
+  "segments": [
+    {"key": "seg_a", "label": "Merchant bookings", "units": null, "price": null},
+    {"key": "seg_b", "label": "Agency bookings", "units": null, "price": null}
+  ],
+  "levers": [
+    {"key": "seg_a_volume", "label": "Merchant bookings: gross value, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_a_take_rate", "label": "Merchant bookings: take rate, revenue over gross value", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_volume", "label": "Agency bookings: gross value, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_b_take_rate", "label": "Agency bookings: take rate, revenue over gross value", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "gross_margin", "label": "Margin after sales and other expenses, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "sales_marketing", "label": "Marketing, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "research_development", "label": "Information technology, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "general_admin", "label": "Personnel and general, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "Gross bookings, all", "metric": "kpi:BKNG:gross_bookings", "feeds_value": false},
+    {"label": "Gross bookings, growth at constant currency", "metric": "kpi:BKNG:gross_bookings_growth_cc", "feeds_value": false},
+    {"label": "Room nights", "metric": "kpi:BKNG:room_nights", "feeds_value": false},
+    {"label": "Room nights, growth", "metric": "kpi:BKNG:room_nights_growth", "feeds_value": false},
+    {"label": "Marketing expense", "metric": "kpi:BKNG:marketing_expense", "feeds_value": false}
+  ],
+  "guidance_tests": [
+    {"line": "revenue"},
+    {"line": "adjusted_ebitda_margin"}
+  ],
+  "not_modeled": [
+    "Room nights and the price of a night for each kind of booking",
+    "Direct visits apart from paid ones",
+    "Merchant bookings that replace agency ones, as one move",
+    "Card and exchange income of merchant bookings",
+    "Fines and legal awards",
+    "Exchange rates"
+  ]
+}

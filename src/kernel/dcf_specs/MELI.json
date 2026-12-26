@@ -1,0 +1,45 @@
+{
+  "ticker": "MELI",
+  "schema": 1,
+  "archetype": "take_rate",
+  "margin_basis": "gaap",
+  "overlay": {
+    "enabled": true,
+    "label": "Mercado Pago payments and credit"
+  },
+  "segments": [
+    {"key": "seg_a", "label": "Commerce", "units": null, "price": null}
+  ],
+  "levers": [
+    {"key": "seg_a_volume", "label": "Commerce: gross volume, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "seg_a_take_rate", "label": "Commerce: take rate, revenue over gross volume", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "payment_volume", "label": "Payment volume, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "payment_take_rate", "label": "Payment take rate, fee revenue over payment volume", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "credit_book", "label": "Credit book, growth", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "credit_yield", "label": "Credit yield, credit revenue over the average book", "unit": "pct", "better": "up", "disclosed": true},
+    {"key": "credit_losses", "label": "Credit losses, share of the average book", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "sleeve_gross_margin", "label": "Payments and credit gross margin, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "gross_margin", "label": "Commerce gross margin, before SBC and depreciation", "unit": "pct", "better": "up", "disclosed": false},
+    {"key": "sales_marketing", "label": "Sales and marketing, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "research_development", "label": "Product development, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "general_admin", "label": "General and administrative, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
+  ],
+  "cross_checks": [
+    {"label": "Gross merchandise volume, growth at constant currency", "metric": "kpi:MELI:gmv_growth_fxn", "feeds_value": false},
+    {"label": "Payment volume, growth at constant currency", "metric": "kpi:MELI:tpv_growth_fxn", "feeds_value": false},
+    {"label": "Loans in arrears, first stage", "metric": "kpi:MELI:npl_15_90", "feeds_value": false},
+    {"label": "Interest margin after losses", "metric": "kpi:MELI:nimal", "feeds_value": false}
+  ],
+  "guidance_tests": [],
+  "not_modeled": [
+    "Each country as a business of its own",
+    "Growth in local currency apart from the exchange rate",
+    "Loans sold to others",
+    "Bank licences and the capital they need",
+    "Advertising as a business of its own",
+    "A change of the country risk over time"
+  ]
+}
