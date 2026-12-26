@@ -175,21 +175,6 @@ def _rows(rows: list[Any]) -> list[dict[str, Any]]:
     return [dict(r) | {"detail": json.loads(r["detail_json"] or "{}")} for r in rows]
 
 
-def _judged(
-    store: KernelStore, job: str, result: dict[str, Any], judge: dict[str, str]
-) -> dict[str, Any]:
-    """``result`` with its judge, also in the run it has just written: the marks of two model
-    families are not one series."""
-    row = store.last_run(job)
-    if result["status"] == "no_attack" or row is None:
-        return result  # nothing was judged, so no run was written
-    result = result | judge
-    kept = json.dumps(result, sort_keys=True)
-    store.finish_run(row["id"], status=row["status"], ended_at=row["ended_at"], detail_json=kept)
-    store.commit()
-    return result
-
-
 def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> tuple[Any, bool]:
     if args.command == "lens":
         writer = _writer(store, args.kind)
@@ -233,17 +218,15 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         if args.grade:
             complete = recorded(store, "style_drift_grade")
             chosen = modeleval.judge_model_for([llm.MODEL], pinned=args.judge)
-            answered: list[str] = []
+            about = chosen.detail()
 
             def judge(prompt: str) -> str:
                 reply = complete(prompt, chosen.model, "BOOK")
-                answered.append(reply.model)
+                about.update(chosen.detail(reply.model))  # the plan's fallback may have answered
                 return reply.text
 
-            try:
-                done = style.grade(store, judge)  # one call, or none with no attack on file
-                about = chosen.detail(*answered)
-                out["grade"] = _judged(store, "style_drift_grade", done, about)
+            try:  # one call, or none with no attack on file
+                out["grade"] = style.grade(store, judge, meta=about)
             except llm.LLMError as error:
                 if not llm.deferrable(error):
                     raise

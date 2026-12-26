@@ -64,6 +64,7 @@ _DOCUMENTS = {
     acquire.OTHER_FILING_KIND: "SEC filing",
     acquire.PROXY_KIND: "Proxy statement",
     "sec_annual_report": "Annual report",
+    acquire.ANNUAL_EXHIBIT_KIND: "Annual report exhibit",
     "sec_quarterly_report": "Quarterly report",
     "ir_press_release": "Press release",
     "ir_presentation": "Slide deck",

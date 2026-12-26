@@ -15,7 +15,7 @@ from typing import Any, cast
 import pytest
 
 from kernel import __main__ as cli
-from kernel import lens_cli, lenses, llm, modeleval, ownerbar, reader, reader_v4
+from kernel import lens_cli, lenses, llm, modeleval, ownerbar, reader, reader_v4, style
 from kernel.store import KernelStore
 
 LIMIT = "You've hit your session limit · resets 4:20pm"
@@ -450,6 +450,23 @@ def test_a_style_grade_records_its_judge(
     assert row["status"] == "graded" and json.loads(row["detail_json"]) == said
     assert [said[k] for k in ("judge", "judge_family", "judge_independence")] == judge
     assert said["score"] == 1.0 and said.get("judge_fallback_from") == fell_back
+
+
+def test_a_style_grade_keeps_its_meta_in_the_run_it_writes(store: KernelStore) -> None:
+    about: dict[str, Any] = {"judge": OPUS, "status": "not a grade"}
+
+    def judge(_prompt: str) -> str:
+        about["judge"] = SONNET  # who answered is known only now
+        return "no scores"
+
+    assert "judge" not in style.grade(store, judge, meta=about)  # no attack on file
+    assert store.runs("style_drift_grade") == []
+    _attack(store)
+    got = style.grade(store, judge, meta=about)
+    (row,) = store.runs("style_drift_grade")
+    assert json.loads(row["detail_json"]) == got and got["judge"] == SONNET
+    assert row["status"] == got["status"] == "judge_degraded"
+    assert "judge" not in style.grade(store, judge)
 
 
 @pytest.mark.parametrize(("reason", "code"), [("quota", "quota"), ("auth", "auth")])

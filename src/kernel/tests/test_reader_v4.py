@@ -1439,6 +1439,25 @@ def test_part_of_a_word_is_found_in_a_carried_document(store: KernelStore, tmp_p
     assert "In<mark>terchang</mark>e fees" in page and "Earnings call · Jun 30, 2026" in page
 
 
+def test_a_passage_of_an_annual_exhibit_names_its_document(
+    store: KernelStore, tmp_path: Path
+) -> None:
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [{"id": 81, "issuer_id": 2, "kind": "sec_annual_exhibit", "period_end": "2025-12-31"}],
+    )
+    store.insert_rows(
+        "passages",
+        [{"id": 81, "document_id": 81, "kind": "section", "locator_json": "{}",
+          "text": "The streaming agreement covers all gold."}],
+    )  # fmt: skip
+    store.index_passages(81)
+    store.commit()
+    page = reader_v4.explorer(store, tmp_path / "holdings", "streaming agreement")
+    assert "Annual report exhibit · Dec 31, 2025" in page and "Sec annual exhibit" not in page
+
+
 def _part_words(store: KernelStore, text: str) -> None:
     """``text`` twice in the newest call of each of five companies: more than a page of hits."""
     store.begin()

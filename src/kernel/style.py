@@ -254,9 +254,13 @@ def _close(got: Any, want: Any, tol: float) -> bool:
     return bool(got == want)
 
 
-def grade(store: KernelStore, judge: Callable[[str], str]) -> dict[str, Any]:
+def grade(
+    store: KernelStore, judge: Callable[[str], str], *, meta: Mapping[str, Any] | None = None
+) -> dict[str, Any]:
     """Grade the newest book ``style_drift`` attack against the legacy cross-book rubric
-    (one judge call). The result is a ``runs`` row (job ``style_drift_grade``)."""
+    (one judge call). The result is a ``runs`` row (job ``style_drift_grade``). It keeps ``meta``
+    (who judged: the marks of two model families are not one series), read after the call so
+    ``judge`` may fill it in; ``meta`` never replaces a key of the grade."""
     attacks = [
         r
         for r in store.journal()
@@ -286,7 +290,7 @@ def grade(store: KernelStore, judge: Callable[[str], str]) -> dict[str, Any]:
     marks = [float(v) for f in facets if isinstance(v := scores.get(f), (int, float))]
     status = "graded" if len(marks) == len(facets) else "judge_degraded"
     score = sum(marks) / len(facets) if status == "graded" else None
-    result: dict[str, Any] = {
+    result: dict[str, Any] = dict(meta or {}) | {
         "status": status,
         "journal_id": int(row["id"]),
         "rubric": RUBRIC.name,
