@@ -54,6 +54,14 @@ Rules (spec P2, with one tightening):
   A token with no figure straight before it is refused (``estimate_marks_no_figure``): it would
   show the reader an estimate where there is none.
 
+- A figure is in the currency its words give it. ``Revenue growth (USD)`` beside a cite whose
+  growth is measured in TWD is refused (``currency_basis_mismatch``), also when the number is
+  right: growth in the reporting currency and in US dollars are two figures. The rule reads only
+  words attached to the figure (``50.9% in US dollars``, ``USD revenue grew 50.9%``, ``$38
+  billion``, a table row's own label), and passes a figure that another cite of its sentence
+  states. ``save(relabel=True)``, a writer's last attempt, puts the cited fact's own currency in
+  such a label instead of refusing the text.
+
 Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
 ``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
 numeric Asian exchange tickers (``7974.T``, ``2330.TW``) and numbers inside cite tokens are not
@@ -76,11 +84,11 @@ from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, cast
 
-from kernel import facts
+from kernel import calc, dcf, facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v15"  # v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v16"  # v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
 ESTIMATE_KINDS = ("estimate", "scenario")
@@ -160,6 +168,7 @@ class GateFailure:
     figure: str
     sentence: str
     reason: str
+    detail: str = ""  # what the source says instead: "[f:12] is TWD, not USD"
 
 
 @dataclass
@@ -318,13 +327,24 @@ def dcf_held(detail: Mapping[str, Any]) -> dict[str, Any]:
     return held
 
 
+def dcf_implied_growth(detail: Mapping[str, Any]) -> float | None:
+    """The growth for ever that a run's exit multiple needs (``dcf.terminal_checks``); None for
+    a run that ends on a perpetuity or holds too little to work it out."""
+    try:
+        found = (dcf.terminal_checks(detail) or {}).get("implied_g")
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):  # a carried legacy run
+        return None
+    return float(found) if isinstance(found, (int, float)) else None
+
+
 def _dcf_numbers(row: sqlite3.Row) -> list[tuple[str, float]]:
-    """(unit, size) of each assumption, summary output and scenario value a DCF run used.
-    Its yearly rows, sensitivity grid and simulation are left out: so many numbers would
-    support almost any figure."""
+    """(unit, size) of each assumption, summary output and scenario value a DCF run used, and of
+    the growth its exit multiple implies. Its yearly rows, sensitivity grid and simulation are
+    left out: so many numbers would support almost any figure."""
     detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
     big = 1e9 if detail.get("engine") == "holdco_sotp" else 1e6
     named: list[tuple[str, Any]] = [*dcf_held(detail).items()]
+    named.append(("terminal_growth", dcf_implied_growth(detail)))
     for case in cast(dict[str, Any], detail.get("scenarios") or {}).values():
         worth = (
             cast(dict[str, Any], case).get("value_per_share") if isinstance(case, dict) else case
@@ -535,6 +555,132 @@ def _period_fault(period: str, reported: Reported) -> str | None:
     return "estimate_of_ended_period" if end <= last.year * 12 + last.month else None
 
 
+# --- The currency a figure is said to be in ---------------------------------------------------
+
+CURRENCY_MISMATCH = "currency_basis_mismatch"
+_CURRENCIES = {  # ISO code -> how prose names it; a code is read as it is written, in capitals
+    "USD": r"USD|US\$|(?i:u\.?s\.?[- ]dollars?)",
+    "TWD": r"TWD|NTD|NT\$|(?i:(?:nt|new taiwan|taiwan)[- ]dollars?)",
+    "EUR": r"EUR|\N{EURO SIGN}|(?i:euros?)",
+    "DKK": r"DKK|(?i:danish kron(?:er?|or))",
+    "CHF": r"CHF|(?i:swiss francs?)",
+    "JPY": r"JPY|(?i:(?:japanese )?yen)",
+    "BRL": r"BRL|R\$|(?i:(?:brazilian )?reais|brazilian real)",
+    "CAD": r"CAD|C\$|(?i:canadian dollars?)",
+    "GBP": r"GBP|\N{POUND SIGN}|(?i:pounds? sterling|sterling|british pounds?)",
+    "CNY": r"CNY|RMB|(?i:renminbi|(?:chinese )?yuan)",
+    **{code: code for code in ("HKD", "KRW", "SEK", "NOK", "AUD", "SGD", "INR", "MXN")},
+}
+_SYMBOLS = {"$": "USD", "\N{EURO SIGN}": "EUR", "\N{POUND SIGN}": "GBP"}
+# The group that matched names the currency, so no other group of these patterns captures.
+_NAMED = (
+    "(?<![A-Za-z])(?:"
+    + "|".join(f"(?P<{code}>{names})" for code, names in _CURRENCIES.items())
+    + ")(?![A-Za-z])"
+)
+_CURRENCY_NAME = re.compile(_NAMED)
+_MEASURED = (  # "revenue growth", "net sales": what a currency before a figure can qualify
+    r"(?:(?i:denominated|based|reported|quarterly|annual|year[- ]over[- ]year|yoy|y/y|net|total"
+    r"|gross|operating|free|revenues?|sales|cash|flow|growth|income|profit|earnings)[\s-]+)*"
+)
+_MOVED = (  # "rose by about": the words between that and its figure
+    r"(?:(?i:was|were|is|of|at|up|down|rose|grew|fell|declined|increased|decreased|climbed"
+    r"|jumped|expanded|shrank|accelerated|slowed|reached|hit|came|in|by|to|about|roughly"
+    r"|nearly|around|approximately|just|over)\s+)*"
+)
+_CURRENCY_BEFORE = (  # each runs up to the figure
+    re.compile(rf"{_NAMED}\s?$"),  # "TWD 989.9 billion", "US$38 billion"
+    re.compile(rf"{_NAMED}\)?[\s:=-]+{_MEASURED}{_MOVED}$"),  # "USD revenue rose 50.9%"
+    re.compile(  # "In US dollars, TSMC's revenue rose 50.9%"
+        rf"(?:^|[.;:(|\u2013\u2014]\s*)(?i:(?:measured\s+)?in|on\s+an?)\s+{_NAMED}"
+        rf"(?:[\s-]+(?i:terms|basis))?,\s+(?:(?:[A-Z][\w&.]*(?:['\u2019]s)?|its|the)\s+){{0,2}}"
+        rf"{_MEASURED}{_MOVED}$"
+    ),
+)
+_CURRENCY_AFTER = (  # each starts where the figure ends
+    re.compile(rf"\s?\(\s*{_NAMED}(?:[\s-]+(?i:terms|basis|growth))?\s*\)"),  # "50.9% (USD)"
+    re.compile(rf"\s?{_NAMED}(?=\s*(?:$|[\[.,;|)]|(?i:growth|terms|basis|revenue|sales)\b))"),
+    re.compile(  # "50.9% year over year [f:1] in US dollars", but not "... in US dollars it was"
+        r"[\s,]*(?:(?i:growth|year[- ]over[- ]year|yoy|y/y|higher|lower|on the year"
+        r"|from a year (?:earlier|ago))[\s,]*)*(?:\[[a-z]:[^\]]*\]\s*)*"
+        r"\(?(?i:(?:(?:when\s+)?(?:measured|expressed|stated|reported)\s+)?in|on\s+an?)\s+"
+        rf"{_NAMED}(?:[\s-]+(?i:terms|basis))?"
+        r"(?!\s*[:=]?\s*[$\u20ac\u00a3]?\d)"
+        r"(?!\s+(?:\w+\s+){0,3}(?i:was|were|is|rose|grew|fell|came)\b)"
+    ),
+)
+_TOLD = re.compile(r"\[f:(\d+)\] is ([A-Z]{3}), not ([A-Z]{3})")
+Span = tuple[int, int]
+
+
+def currency_told(failure: GateFailure) -> tuple[int, str, str] | None:
+    """(fact id, the currency it is in, the currency the text gave it) of a refused label."""
+    found = _TOLD.fullmatch(failure.detail) if failure.reason == CURRENCY_MISMATCH else None
+    return (int(found[1]), found[2], found[3]) if found else None
+
+
+def currencies_named(text: str) -> set[str]:
+    """The ISO code of each currency a text names; a bare ``$`` names none."""
+    return {str(found.lastgroup) for found in _CURRENCY_NAME.finditer(text)}
+
+
+def in_currency(text: str, before: str, after: str) -> str:
+    """``text`` with every name of the currency ``before`` written as the code ``after``."""
+    return _CURRENCY_NAME.sub(lambda m: after if m.lastgroup == before else m[0], text)
+
+
+def _said_currency(sentence: str, start: int, end: int, money: bool) -> dict[str, Span]:
+    """Each currency the words attached to a figure put it in, and where they name it. In a table
+    row a figure whose cell names no currency takes the one its row label names."""
+
+    def named(found: re.Match[str]) -> tuple[str, Span]:
+        return str(found.lastgroup), found.span(str(found.lastgroup))
+
+    first, last = 0, len(sentence)
+    row = sentence.startswith("|")
+    if row:
+        first = sentence.rfind("|", 0, start) + 1
+        last = sentence.find("|", end) if "|" in sentence[end:] else last
+    cell = sentence[first:start]
+    out: dict[str, Span] = {}
+    if money and (symbol := _SYMBOLS.get(sentence[start])):
+        out[symbol] = (start, start + 1)
+    for pattern in _CURRENCY_BEFORE[0 if money else 1 :]:
+        if found := pattern.search(cell):
+            code, (a, b) = named(found)
+            out.setdefault(code, (first + a, first + b))
+    for pattern in _CURRENCY_AFTER:
+        if found := pattern.match(sentence[:last], end):
+            code, span = named(found)
+            out.setdefault(code, span)
+    if row and not out and not _CURRENCY_NAME.search(sentence[first:last]):
+        label_end = sentence.find("|", 1)
+        labels = dict(named(m) for m in _CURRENCY_NAME.finditer(sentence, 0, max(label_end, 0)))
+        out = labels if len(labels) == 1 else {}
+    return out
+
+
+def relabelled(body: str, failures: Sequence[GateFailure]) -> str:
+    """``body`` with each currency label the gate refused written as the cited fact's own
+    currency. The figure and its cite stay: the fact says which currency it is in."""
+    fixed: dict[str, str] = {}
+    for failure in failures:
+        told = currency_told(failure)
+        if told is None:
+            continue
+        _, own, wrong = told
+        text = fixed.get(failure.sentence, failure.sentence)
+        for figure, start, end in _placed(text):
+            said = _said_currency(text, start, end, money=not figure.percent_like)
+            if figure.text == failure.figure and wrong in said:
+                a, b = said[wrong]
+                fixed[failure.sentence] = text[:a] + own + text[b:]
+                break
+    for sentence, text in fixed.items():
+        body = body.replace(sentence, text)
+    return body
+
+
 def _ids(body: str, kind: str) -> list[int]:
     return sorted({int(i) for k, i in _CITE.findall(body) if k == kind and i.isdigit()})
 
@@ -653,6 +799,36 @@ def check(
                 return None
         return reason
 
+    bases = calc.basis_currencies(
+        store,
+        [
+            i
+            for i, row in fact_rows.items()
+            if row["status"] == "admitted"
+            and calc.currency_sensitive(str(row["metric_key"]), row["unit"])
+        ]
+        if _CURRENCY_NAME.search(body) or any(symbol in body for symbol in _SYMBOLS)
+        else [],
+    )
+
+    def mislabelled(sentence: str, cites: Sequence[tuple[str, str]]) -> Iterator[GateFailure]:
+        """Each figure said to be in a currency its fact is not in. A figure that any other cite
+        of the sentence states is left alone: that cite may be the one in that currency."""
+        based = [int(i) for k, i in cites if k == "f" and i.isdigit() and int(i) in bases]
+        for figure, start, end in _placed(sentence) if based else ():
+            held = [i for i in based if _fact_supports(figure, fact_rows[i])]
+            if not held or _MARK.match(sentence, end):
+                continue
+            money = any(fact_rows[i]["unit"] not in calc.PROPORTIONS for i in held)
+            said = _said_currency(sentence, start, end, money)
+            if not said or not said.keys().isdisjoint(bases[i] for i in held):
+                continue
+            rest = [c for c in cites if c not in {("f", str(i)) for i in held}]
+            if unsupported(figure, sentence, rest) in {None, "table_cell_ambiguous"}:
+                continue
+            told = f"[f:{held[0]}] is {bases[held[0]]}, not {min(said)}"
+            yield GateFailure(figure.text, sentence, CURRENCY_MISMATCH, told)
+
     stated_rules: set[str] = set()
     for sentence, line, forward in _laned(body):
         cites = _CITE.findall(sentence)
@@ -677,6 +853,7 @@ def check(
         ]
         read, stray = _marked(_without_row_labels(sentence, quoted))
         failures += [GateFailure(token, sentence, "estimate_marks_no_figure") for token in stray]
+        failures += mislabelled(sentence, cites)
         anchors = [f"[{k}:{i}]" for k, i in _CITE.findall(line) if baseline(k, i)]
         for figure, mark in read:
             if mark is None:
@@ -798,11 +975,13 @@ def save(
     prompt_version: str | None = None,
     thesis: Thesis | None = None,
     verdict_period: str | None = None,
+    relabel: bool = False,
 ) -> SaveResult:
     """Gate and store an artifact. Nothing is written when any figure fails. Rule cites are
     checked against the verdicts of ``verdict_period`` (default: the artifact's own quarter;
     a pre-earnings brief cites the last judged quarter), and an estimate may not be of a period
-    that had ended by it."""
+    that had ended by it. ``relabel`` corrects a wrong currency label (``relabelled``) and checks
+    the text again: for a writer's last attempt, so a label alone never loses a finished text."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])
@@ -816,6 +995,9 @@ def save(
     verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
     reported = Reported(verdict_period or period_end, store.fiscal_year_end_month(issuer_id))
     failures, citations = check(store, body_md, thesis, verdicts, unported, reported=reported)
+    if relabel and (corrected := relabelled(body_md, failures)) != body_md:
+        body_md = corrected
+        failures, citations = check(store, body_md, thesis, verdicts, unported, reported=reported)
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
     previous = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period_end)

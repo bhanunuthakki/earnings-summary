@@ -35,9 +35,10 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-# 7: the owner's DCF assumptions, marked estimates; 6: sections by filing regime, the case
-# verdict; 5: segment economics, margin bridge, breaks
-PROMPT_VERSION = "kernel-research@7"
+# 8: the currency of every figure, peers by name, an old DCF flagged, how products are priced and
+# funded, owner return; 7: the owner's DCF assumptions, marked estimates; 6: sections by filing
+# regime, the case verdict; 5: segment economics, margin bridge, breaks
+PROMPT_VERSION = "kernel-research@8"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
@@ -438,6 +439,7 @@ def margin_bridge(store: KernelStore, ticker: str) -> dict[str, Any]:
             for metric in (m for m in metrics if m not in reported):
                 absent.setdefault(metric.removeprefix("fin:"), []).append(when)
             row: dict[str, Any] = {"period_end": period[0], "period_type": period[1]}
+            row["currency"] = calc.basis_currency(store, held[REVENUE][period].fact_id)
             row["reported"] = {m.removeprefix("fin:"): _cell(f) for m, f in reported.items()}
             for block, formulas in (("pct_of_revenue", ratios), ("cash", {} if lender else CASH)):
                 cells = {n: _calculated(store, ticker, f, period) for n, f in formulas.items()}
@@ -501,15 +503,29 @@ def _case(store: KernelStore, ticker: str, issuer_id: int, period_end: str) -> l
 
 
 def _owner_dcf(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any] | None:
-    """What the owner's DCF assumes, as the code-written drivers section will show it."""
+    """What the owner's DCF assumes, as the code-written drivers section will show it, and
+    whether a quarter has ended since it was set."""
     model = drivers.owner_model(store, ticker, today.isoformat())
     if model is None:
         return None
+    ends = [
+        end
+        for end, kind in calc.series(store, ticker, REVENUE)
+        if issuers.single_period(ticker, kind, REVENUE) and end <= today.isoformat()
+    ]
+    stated = {
+        "wacc": model.wacc,
+        "cost_of_equity": model.cost_of_equity,
+        "exit_multiple": model.exit_multiple,
+        "implied_perpetual_growth": model.implied_growth,
+    }
     return {
         "cite": model.cite,
         "lane": drivers.OWNER,
         "set_on": model.set_on,
+        "stale_vs_latest_quarter": model.set_on < max(ends, default=""),
         "last_year": model.last_year,
+        **{name: value for name, value in stated.items() if value},
         "assumptions": [
             {"driver": label}
             | ({"near_term": near} if near else {})
@@ -555,6 +571,14 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         ]
         for prefix, n in (("FY", YEARS), ("Q", QUARTERS))
     }
+    given_facts = [
+        f
+        for f in found
+        if f.dims == "{}"
+        and f.value is not None
+        and f.period_end in ends["FY" if (f.period_type or "").startswith("FY") else "Q"]
+    ]
+    currencies = calc.basis_currencies(store, [f.fact_id for f in given_facts])
     out["financials"] = [
         {
             "cite": f.cite,
@@ -563,12 +587,10 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
             "period_type": f.period_type,
             "value": f.value,
             "unit": f.unit,
+            "currency": currencies.get(f.fact_id),
             "basis": f.basis,
         }
-        for f in found
-        if f.dims == "{}"
-        and f.value is not None
-        and f.period_end in ends["FY" if (f.period_type or "").startswith("FY") else "Q"]
+        for f in given_facts
     ]
     v = valuation.compute(store, ticker, today)
     if lender and v.rows.pop("fcf_yield", None) is not None:  # its own test misses the sector
@@ -625,7 +647,9 @@ def write(
     # Today's DCF, as in the evidence, even when a later quarter than the newest report is on file.
     body = loop.assembled(store, ticker, period_end, writer(asked, ticker), priced, as_of=today)
     result = artifacts.SaveResult(saved=False)
-    for attempt in range(2):
+    # One revision; a second when a figure still has the wrong currency beside it. After that the
+    # label is corrected in code, so a finished memo is not lost to a label.
+    for attempt in range(3):
         result = artifacts.save(
             store,
             kind=KIND,
@@ -636,13 +660,16 @@ def write(
             model=model,
             prompt_version=PROMPT_VERSION,
             thesis=thesis.get(ticker),
+            relabel=attempt == 2,
         )
         if result.saved:
             status = "reused" if result.reused else "saved"
             return Memo(ticker, status, result.artifact_id, period_end)
-        if attempt == 0:
-            revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
-            body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
+        mislabelled = any(f.reason == artifacts.CURRENCY_MISMATCH for f in result.failures)
+        if attempt == 2 or (attempt == 1 and not mislabelled):
+            break
+        revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
+        body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]
     )

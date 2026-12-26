@@ -492,12 +492,19 @@ def test_the_owner_dcf_reaches_the_writer_as_cited_assumptions(store: KernelStor
     assert "Discount rate (WACC)" in held and set(owned["fair_value_per_share"]) == {
         "bear", "base", "bull",
     }  # fmt: skip
+    summary = [owned[k] for k in ("wacc", "exit_multiple", "implied_perpetual_growth")]
+    assert summary[1] == "14.0x" and "cost_of_equity" not in owned
+    assert owned["stale_vs_latest_quarter"] is False  # set after the October quarter ended
     # Each figure the writer is handed passes the gate on the one cite.
     for figure in re.findall(
-        r"\$?[\d.]+(?:%|x)?", json.dumps([held, owned["fair_value_per_share"]])
+        r"\$?[\d.]+(?:%|x)?", json.dumps([held, summary, owned["fair_value_per_share"]])
     ):
         assert _passes(store, f"The owner's model assumes {figure} {owned['cite']}."), figure
-    assert research.evidence(store, "SOFT", dt.date(2026, 11, 19)).get("owner_dcf_drivers") is None
+    before = dt.date(2026, 11, 19)
+    assert research.evidence(store, "SOFT", before).get("owner_dcf_drivers") is None
+    dcf.save(store, "SOFT", "fcff", synthetic.FCFF, on="2026-10-01", source={"kind": "test"})
+    old = research.evidence(store, "SOFT", before)["owner_dcf_drivers"]
+    assert old["set_on"] == "2026-10-01" and old["stale_vs_latest_quarter"] is True
 
 
 def test_an_issuer_with_no_figures_states_gaps(store: KernelStore) -> None:
@@ -512,7 +519,7 @@ def test_an_issuer_with_no_figures_states_gaps(store: KernelStore) -> None:
 
 
 def test_the_skill_carries_the_reading_spine_and_the_evidence_blocks() -> None:
-    assert research.PROMPT_VERSION == "kernel-research@7"
+    assert research.PROMPT_VERSION == "kernel-research@8"
     text = loop.skill("research")
     spine = [
         "## The case in brief", "## How it makes money", "### Revenue segments and billing",

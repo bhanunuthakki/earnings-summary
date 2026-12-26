@@ -68,12 +68,21 @@ class Valuation:
         return f"[s:{self.rows[name]['id']}]"
 
     def evidence(self) -> dict[str, dict[str, Any]]:
-        """Every row as writer evidence, the DCF's with its ``review`` note when it has one."""
+        """Every row as writer evidence, the DCF's with its ``review`` note when it has one and
+        the peer median with each peer named."""
         noted = {"review": self.review} if self.review else {}
-        return {
+        out = {
             name: cited(row) | (noted if name.startswith("dcf") else {})
             for name, row in self.rows.items()
         }
+        if "peer_median" in out:
+            for key, rows in (("peers", self.peers), ("beside_the_median", self.shown)):
+                if rows:
+                    out["peer_median"][key] = [
+                        {"ticker": row["ticker"], "forward_pe": row["value"], "cite": _cite(row)}
+                        for row in rows
+                    ]
+        return out
 
 
 def cited(row: Any) -> dict[str, Any]:
@@ -854,4 +863,5 @@ def stamp(
         prompt_version=last["prompt_version"],
         thesis=thesis.get(ticker),
         verdict_period=verdict_period,
+        relabel=True,  # a body from before the currency check keeps its figures, labels corrected
     )

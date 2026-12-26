@@ -24,7 +24,7 @@ from kernel.store import KernelStore
 JOB = "owner_bar_grade"
 EVALS = Path(__file__).resolve().parent / "evals"
 BAR = EVALS / "owner_bar.json"
-TASK_CHARS = 30_000  # the judge sees the head of the writer's evidence
+TASK_CHARS = 80_000  # the judge sees the head of the evidence; at 30,000 six briefs lost half of it
 _FACET = re.compile(r"^## Facet: (\w+) \[weight: ([0-9.]+)\]", re.MULTILINE)
 _GATE = re.compile(r"^## Gate: (\w+) \[cap: ([0-9.]+)\]", re.MULTILINE)
 _INCLUDE = re.compile(r"^Include: (\S+)$", re.MULTILINE)

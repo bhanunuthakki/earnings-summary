@@ -113,7 +113,7 @@ def _estimates(store: KernelStore, body: str) -> list[dict[str, object]]:
 
 
 def test_every_figure_without_a_token_needs_its_source(store: KernelStore) -> None:
-    assert artifacts.GATE_VERSION == "gate-v15"
+    assert artifacts.GATE_VERSION == "gate-v16"  # the rules of v15, and the currency check
     assert _refused(store, "The 90-day NPL ratio was 7.3% [f:1].") == []
     for body, failure in (
         ("The NPL ratio was 7.3%.", ("7.3%", UNCITED)),
@@ -442,7 +442,7 @@ def test_a_saved_artifact_keeps_its_estimates_on_record(store: KernelStore) -> N
     )
     assert result.saved and result.artifact_id is not None, result.failures
     row = store.artifact_by_id(result.artifact_id)
-    assert row is not None and row["verification"] == "gate-v15"
+    assert row is not None and row["verification"] == artifacts.GATE_VERSION
     npl, allowance, estimate = json.loads(row["citations_json"])
     assert (npl["cite"], allowance["cite"]) == ("[f:1]", "[f:2]") and "lane" not in npl
     assert estimate == {

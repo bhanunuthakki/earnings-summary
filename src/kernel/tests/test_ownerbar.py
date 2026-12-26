@@ -40,7 +40,7 @@ def test_rubrics_carry_the_owner_weights_and_the_grounding_gate() -> None:
         assert sum(got.values()) == pytest.approx(1.0)
         assert caps == {"grounding_and_attribution": 0.0}
         assert "Table B (table stakes" in text  # the shared definitions are included
-        assert threshold in (0.80, 0.85)
+        assert threshold == (0.90 if name == "mbi_deep_dive.md" else 0.80)
 
 
 def test_every_check_holds_the_owner_words_and_every_purpose_resolves() -> None:
@@ -67,7 +67,7 @@ def test_the_deep_brief_checks_apply_to_research_only() -> None:
         for purpose in ("readout", "prebrief"):
             assert not added & {c["id"] for c in ownerbar.checks(purpose, ticker)}
     _, threshold, weights, _ = ownerbar.rubric("mbi_deep_dive.md")
-    assert threshold == 0.85 and list(weights) == [
+    assert threshold == 0.90 and list(weights) == [
         "materiality_and_thesis_selection",
         "how_it_makes_money_and_moat_reality",
         "reading_behind_the_numbers_margin_bridge",
@@ -75,6 +75,12 @@ def test_the_deep_brief_checks_apply_to_research_only() -> None:
         "whats_in_the_price_candor_and_imagination",
         "portfolio_fit_and_independent_voice",
     ]
+
+
+def test_the_judge_sees_the_whole_evidence_of_a_long_brief() -> None:
+    assert ownerbar.TASK_CHARS == 80_000
+    asked = ownerbar.prompt("research", "NU", "x" * 79_990 + "[f:9]" + "y" * 100, "BODY")
+    assert "[f:9]" in asked and "y" * 100 not in asked
 
 
 def test_the_three_lane_check_covers_research_and_readouts() -> None:

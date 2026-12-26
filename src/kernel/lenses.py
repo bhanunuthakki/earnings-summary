@@ -402,6 +402,7 @@ def write(
             model=model,
             prompt_version=PROMPT_VERSION,
             thesis=thesis.get(ticker),
+            relabel=attempt == 1,
         )
         if result.saved or attempt:
             break

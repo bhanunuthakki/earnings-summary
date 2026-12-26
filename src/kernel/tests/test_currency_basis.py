@@ -1,0 +1,455 @@
+"""The currency a figure is in: resolved from the money behind it, stored on a derived growth rate,
+named in the drivers table, held against the words of a text, and corrected without losing the
+text. ACME reports in TWD and states its revenue in USD too, like a foreign issuer with a US
+listing. Synthetic figures; no network, no LLM."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import re
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from kernel import artifacts, calc, drivers, facts, loop, reader, research, thesis, valuation
+from kernel.store import KernelStore
+
+ENDS = ["2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
+YEAR_AGO = ["2024-09-30", "2024-12-31", "2025-03-31", "2025-06-30"]
+_QUARTER = {"03-31": "Q1", "06-30": "Q2", "09-30": "Q3", "12-31": "Q4"}
+DAY = dt.date(2026, 11, 20)
+GROWTH, MISMATCH = "revenue_yoy@1", artifacts.CURRENCY_MISMATCH
+RULES = [
+    {"rule_id": "revenue_down", "kpi_name": "Revenue YoY Growth (USD)", "comparator": "lt",
+     "threshold": 0, "unit": "percent", "consecutive_periods": 2},
+    {"rule_id": "cash_down", "kpi_name": "Operating Cash Flow YoY Growth (USD)",
+     "comparator": "lt", "threshold": -10, "unit": "percent", "consecutive_periods": 2},
+]  # fmt: skip
+
+
+def _facts(
+    store: KernelStore, metric: str, values: dict[str, float], unit: str, **more: Any
+) -> None:
+    """Reported quarters of one metric; ``more`` overrides any column."""
+    store.begin()
+    kpi = metric.startswith("kpi:")
+    store.ensure_metrics(
+        [{"key": metric, "family": "kpi" if kpi else "financial", "issuer_id": 1 if kpi else None,
+          "label": more.pop("label", metric.rpartition(":")[2])}]
+    )  # fmt: skip
+    base: dict[str, Any] = {"issuer_id": 1, "metric_key": metric, "dims_json": "{}"}
+    base |= {"unit": unit, "currency": unit if len(unit) == 3 else None, "kind": "reported"}
+    base |= {"document_id": 1, "status": "admitted", "extractor": "test"}
+    store.insert_rows(
+        "facts",
+        [
+            base | {"period_end": end, "period_type": _QUARTER[end[5:]], "value": value} | more
+            for end, value in values.items()
+        ],
+    )
+    store.commit()
+
+
+def _compounding(first: float, yearly: float) -> dict[str, float]:
+    """Nine quarters, each ``yearly`` times the same quarter a year earlier."""
+    out = {end: first + n * 1e9 for n, end in enumerate(YEAR_AGO)}
+    for n, end in enumerate(ENDS):
+        out[end] = out[[*YEAR_AGO, *ENDS][n]] * yearly
+    return out
+
+
+@pytest.fixture
+def store(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[KernelStore]:
+    """Revenue grows 50.9% in TWD and 41.2% in USD every quarter; operating cash flow is in TWD
+    alone. The owner's two rules both say USD."""
+    kernel = KernelStore.create(tmp_path / "k.db")
+    kernel.begin()
+    kernel.insert_rows("issuers", [{"id": 1, "ticker": "ACME"}])
+    kernel.insert_rows(
+        "documents",
+        [{"id": 1, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar",
+          "period_end": ENDS[-1]}],
+    )  # fmt: skip
+    kernel.insert_rows(
+        "passages",
+        [{"id": 1, "document_id": 1, "kind": "turn", "locator_json": "{}", "speaker": "CFO",
+          "text": "Third quarter revenue rose 41.2% in US dollars. We expect fourth quarter "
+          "revenue of US$52.3 billion to US$54.3 billion."}],
+    )  # fmt: skip
+    kernel.commit()
+    _facts(kernel, "fin:revenue", _compounding(12e9, 1.412), "USD")
+    _facts(kernel, "fin:revenue", _compounding(400e9, 1.509), "TWD")
+    _facts(kernel, "fin:net_cash_from_operating", _compounding(200e9, 1.3), "TWD")
+    (tmp_path / "ACME.json").write_text(json.dumps({"ticker": "ACME", "break_rules": RULES}))
+    read = thesis.get
+
+    def get(ticker: str, *_: object) -> thesis.Thesis | None:
+        return read(ticker, tmp_path)
+
+    monkeypatch.setattr(thesis, "get", get)
+    yield kernel
+    kernel.close()
+
+
+def _derived(store: KernelStore, currency: str | None = None, end: str = ENDS[-1]) -> int:
+    got = calc.derive(store, "ACME", GROWTH, end, _QUARTER[end[5:]], currency=currency)
+    assert not isinstance(got, calc.Failure), got
+    return got[0]
+
+
+def _row(store: KernelStore, fact_id: int) -> Any:
+    return store.facts_by_id([fact_id])[0]
+
+
+def _refused(store: KernelStore, body: str) -> list[tuple[str, str]]:
+    failures, _ = artifacts.check(store, body, thesis.get("ACME"), require_case=False)
+    return [(f.reason, f.detail) for f in failures]
+
+
+# --- the basis of a figure ----------------------------------------------------------------------
+
+
+def test_a_derived_growth_rate_keeps_the_currency_of_its_money(store: KernelStore) -> None:
+    fact_id = _derived(store)
+    row = _row(store, fact_id)
+    assert (row["unit"], row["currency"]) == ("percent", "TWD")
+    assert drivers.shown(row["value"], row["unit"]) == "50.9%"  # a percentage, not an amount
+    assert calc.basis_currency(store, fact_id) == "TWD"
+    level = calc.series(store, "ACME", "fin:revenue")[(ENDS[-1], "Q3")]
+    assert calc.basis_currency(store, level.fact_id) == "TWD"
+    page = reader.source(store, f"f{fact_id}")
+    assert "percent (TWD basis)" in page and "50.90% TWD" not in page
+
+
+def test_the_basis_of_a_row_stored_without_a_currency(store: KernelStore) -> None:
+    """A row from before the currency was stored: from its inputs, two derivations deep, then
+    from the issuer's revenue. A stated percentage has none to give."""
+    current = _derived(store)
+    named = json.dumps({"inputs": [{"fact_id": current}]})
+    legacy: dict[str, Any] = {"unit": "percent", "kind": "derived", "document_id": None}
+    old = {ENDS[-1]: 50.9}
+    _facts(store, "calc:revenue_yoy", old, extractor="legacy", **legacy)
+    _facts(store, "calc:decel:calc:revenue_yoy", old, inputs_json=named, **legacy)
+    _facts(store, "calc:yoy:kpi:ACME:wafers", old, **legacy)
+    _facts(store, "kpi:ACME:share", old, "percent")
+    ids = {
+        str(r["metric_key"]): int(r["id"])
+        for r in store.conn.execute("SELECT id, metric_key FROM facts WHERE currency IS NULL")
+    }
+    found = calc.basis_currencies(store, list(ids.values()))
+    assert {key: found.get(i) for key, i in ids.items()} == {
+        "calc:revenue_yoy": "TWD",
+        "calc:decel:calc:revenue_yoy": "TWD",
+        "calc:yoy:kpi:ACME:wafers": None,  # a count's growth is in no currency
+        "kpi:ACME:share": None,
+    }
+
+
+def test_inputs_in_two_currencies_give_no_basis(store: KernelStore) -> None:
+    pair = [_derived(store), _derived(store, "USD")]
+    mixed = json.dumps({"inputs": [{"fact_id": i} for i in pair]})
+    _facts(store, "calc:gap", {ENDS[-1]: 9.7}, "pp", kind="derived", inputs_json=mixed)
+    (row,) = store.admitted_facts(1, ["calc:gap"])
+    assert calc.basis_currency(store, int(row["id"])) is None
+
+
+def test_growth_in_a_second_currency_is_a_fact_of_its_own(store: KernelStore) -> None:
+    own = _derived(store)
+    got = calc.derive_in_currency(store, "ACME", GROWTH, ENDS[-1], "Q3", "USD")
+    assert not isinstance(got, calc.Failure)
+    second, outcome = got
+    assert second != own and outcome.value == pytest.approx(41.2)
+    row = _row(store, second)
+    assert (row["currency"], row["unit"], row["dims_json"]) == (
+        "USD", "percent", '{"currency": "USD"}',
+    )  # fmt: skip
+    assert row["supersedes_id"] is None
+    # Each call returns its own fact, and a plain reader sees the reporting currency only.
+    assert calc.derive_in_currency(store, "ACME", GROWTH, ENDS[-1], "Q3", "USD") == got
+    assert _derived(store) == own
+    assert calc.series(store, "ACME", "calc:revenue_yoy")[(ENDS[-1], "Q3")].fact_id == own
+    # The reporting currency by name is the plain fact; one with no figures is a failure.
+    assert _derived(store, "TWD") == own
+    absent = calc.derive_in_currency(store, "ACME", GROWTH, ENDS[-1], "Q3", "EUR")
+    assert isinstance(absent, calc.Failure) and absent.reason == "no_current_value"
+
+
+def test_a_growth_rate_is_still_no_money(store: KernelStore) -> None:
+    """The basis currency on a percentage must not make it an amount for another formula."""
+    for end in ENDS:
+        _derived(store, end=end)
+    got = calc.derive(store, "ACME", "ttm_ratio@1:calc:revenue_yoy/fin:revenue", ENDS[-1], "Q3")
+    assert isinstance(got, calc.Failure) and got.reason == "ttm_ratio_requires_monetary_inputs"
+
+
+# --- the drivers table --------------------------------------------------------------------------
+
+
+def _line(table: str, label: str) -> str:
+    (line,) = [row for row in table.splitlines() if row.startswith(f"| {label} |")]
+    return line
+
+
+def test_the_table_names_the_true_currency_and_adds_the_one_the_rule_asks_for(
+    store: KernelStore,
+) -> None:
+    table = drivers.section(
+        store, "ACME", ENDS, "Revenue still grows, so it is met [t:revenue_down]."
+    )
+    own = _line(table, "Revenue growth, year over year (TWD)")
+    second = _line(table, "Revenue growth, year over year (USD)")
+    assert own.count("50.9% [f:") == 5 and second.count("41.2% [f:") == 5
+    assert table.index(second) == table.index(own) + len(own) + 1  # side by side
+    # The rule's row cites the core row's facts, so the bar moves there and the row goes.
+    assert "Revenue YoY Growth" not in table and "[t:revenue_down] |" in own
+    assert "TWD" in _line(table, "Revenue (TWD)")
+    # No USD cash flow is on file: the label is corrected and nothing is invented.
+    assert _line(table, "Operating Cash Flow YoY Growth (TWD)").count("30.0% [f:") == 5
+    assert "Operating Cash Flow YoY Growth (USD)" not in table
+    assert _refused(store, table) == []
+    assert drivers.section(store, "ACME", ENDS) == drivers.section(store, "ACME", ENDS)
+
+
+def test_a_kpi_stated_in_the_other_currency_fills_its_row(store: KernelStore) -> None:
+    key = "kpi:ACME:operating_cash_flow_growth_usd"
+    label = "Operating cash flow growth, USD"
+    _facts(store, key, dict.fromkeys(ENDS[-2:], 21.5), "percent", label=label)
+    _facts(store, "kpi:ACME:capex_growth_usd", dict.fromkeys(ENDS, 99.5), "percent")
+    table = drivers.section(store, "ACME", ENDS)
+    assert _line(table, "Operating Cash Flow YoY Growth (USD)").count("21.5% [f:") == 2
+    assert "99.5%" not in table and _refused(store, table) == []
+
+
+def test_a_label_is_reconciled_only_when_it_names_one_other_currency() -> None:
+    fix = drivers.reconcile_currency_label
+    assert fix("Revenue YoY Growth (USD)", "TWD") == ("Revenue YoY Growth (TWD)", "USD")
+    for kept, currency in (
+        ("Revenue YoY Growth (USD)", "USD"),
+        ("Revenue YoY Growth (USD)", None),
+        ("USD against TWD growth", "TWD"),
+        ("Net retention", "TWD"),
+    ):
+        assert fix(kept, currency) == (kept, None)
+
+
+def test_guidance_in_another_currency_says_so(store: KernelStore) -> None:
+    claim: dict[str, Any] = {"kind": "management_claim", "passage_id": 1, "period_type": None}
+    claim |= {"extractor": "kernel.commitments", "captured_at": "2026-11-01T00:00:00+00:00"}
+    claim |= {"dims_json": '{"made": "2026-09-30", "span": "quarter"}'}
+    spread = '{"comparator": "range", "low": 52.3e9, "high": 54.3e9, "span": "quarter"}'
+    ahead = {"2026-12-31": 52.3e9}
+    _facts(store, "claim:fin:revenue", ahead, "USD", text_value=spread, **claim)
+    said = {"excerpt": "growth of 31% in US dollar terms"}
+    point = '{"comparator": "eq", "low": 31.0, "high": null, "span": "quarter"}'
+    growth = {"2026-12-31": 31.0}
+    _facts(store, "claim:calc:revenue_yoy", growth, "percent", text_value=point, **claim, **said)
+    table = drivers.section(store, "ACME", ENDS)
+    tag = "(USD guidance vs TWD actuals)"
+    assert f"$52.30bn-$54.30bn [p:1] {tag}" in _line(table, "Revenue (TWD)")
+    assert tag in _line(table, "Revenue growth, year over year (TWD)")
+    assert _refused(store, table) == []
+
+
+# --- the gate -----------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def cites(store: KernelStore) -> Callable[[str], str]:
+    """Fills {own} (TWD growth), {usd} (USD growth) and {level} (TWD revenue) into a sentence."""
+    level = calc.series(store, "ACME", "fin:revenue")[(ENDS[-1], "Q3")]
+    found = {"own": f"[f:{_derived(store)}]", "usd": f"[f:{_derived(store, 'USD')}]"}
+    found |= {"level": level.cite, "amount": f"{(level.value or 0.0) / 1e9:.1f}"}
+    price = {"series_key": "price:ACME", "ticker": "ACME", "kind": "price", "value": 290.5}
+    price |= {"observed_on": "2026-11-19", "unit": "USD", "currency": "USD", "publisher": "test"}
+    (sid,) = store.add_series([price | {"captured_at": "2026-11-19T00:00:00+00:00"}])
+    return lambda text: text.format(price=f"[s:{sid}]", **found)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Revenue grew 50.9% in US dollars {own}.",
+        "Revenue grew 50.9% (USD) {own}.",
+        "Revenue grew 50.9% year over year, in USD {own}.",
+        "Revenue grew 50.9% {own} in US dollars.",
+        "USD revenue rose 50.9% {own}.",
+        "US-dollar revenue growth of 50.9% {own} beat the guide.",
+        "Revenue growth (USD) was 50.9% {own}.",
+        "In US dollar terms, ACME's revenue rose 50.9% {own}.",
+        "Revenue grew 50.9% in euros {own}.",
+        "Revenue was ${amount} billion {level}.",
+        "Revenue was US${amount} billion {level}.",
+        "Revenue was {amount} billion USD {level}.",
+        "| Revenue YoY Growth (USD) | n/a | 50.9% {own} |",
+    ],
+)
+def test_a_figure_in_a_currency_its_fact_is_not_in_is_refused(
+    store: KernelStore, cites: Callable[[str], str], text: str
+) -> None:
+    body = cites(text)
+    ((reason, detail),) = _refused(store, body)
+    assert reason == MISMATCH and re.fullmatch(r"\[f:\d+\] is TWD, not (USD|EUR)", detail)
+    # The label is all that is wrong: corrected, the same sentence passes.
+    fixed = artifacts.relabelled(body, artifacts.check(store, body, require_case=False)[0])
+    assert "TWD" in fixed and "USD" not in fixed and "$" not in fixed
+    assert _refused(store, fixed) == [], fixed
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Revenue rose 50.9% in NT dollars {own} and 41.2% in US dollars [p:1].",
+        "Revenue rose 41.2% in US dollars and 50.9% in NT dollars [p:1] {own}.",
+        "Revenue rose 50.9% {own}, or 41.2% in US dollars {usd}.",
+        "Revenue rose 50.9% {own}; in US dollars growth was 41.2% [p:1].",
+        "Revenue rose 50.9% (USD 41.2%) {own} {usd}.",
+        "Revenue rose 50.9% {own}, USD strength aside.",
+        "A weaker US dollar did not stop revenue, which rose 50.9% {own}.",
+        "ACME bills in US dollars, and its revenue grew 50.9% {own}.",
+        "USD growth trailed the reported 50.9% {own}.",
+        "Revenue grew 50.9% {own} while the shares trade at $290.50 {price}.",
+        "At US$290.50 {price}, the price assumes growth near 50.9% {own}.",
+        "Revenue was NT${amount} billion {level}, against guidance of US$52.3 billion [p:1].",
+        "Revenue was TWD{amount} billion {level}.",
+        "| Revenue growth | 50.9% (TWD) {own} | 41.2% (USD) {usd} |",
+        "| Growth, USD against TWD | 41.2% {usd} | 50.9% {own} |",
+        "| Revenue growth (USD) | 41.2% {usd} | 41.2% [p:1] |",
+        "| Price (USD) | $290.50 {price} |",
+    ],
+)
+def test_a_contrast_or_a_price_beside_foreign_growth_passes(
+    store: KernelStore, cites: Callable[[str], str], text: str
+) -> None:
+    assert _refused(store, cites(text)) == []
+
+
+def test_a_margin_is_the_same_in_every_currency(store: KernelStore) -> None:
+    got = calc.derive(
+        store, "ACME", "ratio@1:fin:net_cash_from_operating/fin:revenue", ENDS[-1], "Q3"
+    )
+    assert not isinstance(got, calc.Failure)
+    assert calc.basis_currency(store, got[0]) == "TWD"
+    said = f"Cash flow was {got[1].value:.1f}% of revenue in US dollars [f:{got[0]}]."
+    assert _refused(store, said) == []
+
+
+# --- a text corrects itself ---------------------------------------------------------------------
+
+
+def test_the_revision_gives_the_currency_and_the_figures_on_file(store: KernelStore) -> None:
+    body = f"Revenue grew 50.9% in US dollars [f:{_derived(store)}]."
+    failures, _ = artifacts.check(store, body, require_case=False)
+    asked = loop.revision(body, failures, "ORIGINAL", store=store)
+    assert "Currency basis corrections & appended data" in asked
+    assert "is measured in TWD, not USD" in asked
+    assert f"The same measure in USD: 41.2% [f:{_derived(store, 'USD')}]" in asked
+    assert '"Third quarter revenue rose 41.2% in US dollars." [p:1]' in asked
+    # Without a store it still names the currency; with nothing on file it says so.
+    assert "is measured in TWD" in loop.revision(body, failures, "ORIGINAL")
+    euros = body.replace("US dollars", "euros")
+    failures, _ = artifacts.check(store, euros, require_case=False)
+    assert "No EUR figure for it is on file" in loop.revision(euros, failures, "O", store=store)
+    assert "Currency basis" not in loop.revision(body, failures[:0], "ORIGINAL", store=store)
+
+
+def _annual_report(store: KernelStore) -> None:
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [{"id": 2, "issuer_id": 1, "kind": "sec_annual_report", "source": "sec_edgar",
+          "period_end": "2025-12-31", "filed_at": "2026-02-12"}],
+    )  # fmt: skip
+    store.insert_rows(
+        "passages",
+        [{"id": 2, "document_id": 2, "kind": "filing_section",
+          "locator_json": json.dumps({"part": "I", "item": "1"}), "text": "ACME makes wafers."}],
+    )  # fmt: skip
+    store.commit()
+
+
+def _memo(store: KernelStore, writer: Callable[[str], str]) -> tuple[research.Memo, str, int]:
+    """A memo by ``writer``: the result, the saved body and how often the writer was asked."""
+    asked: list[str] = []
+
+    def write(prompt: str, _: str) -> str:
+        asked.append(prompt)
+        return writer(prompt)
+
+    memo = research.write(store, "ACME", write, today=DAY, model="test")
+    row = store.artifact_by_id(memo.artifact_id) if memo.artifact_id else None
+    return memo, str(row["body_md"]) if row is not None else "", len(asked)
+
+
+def test_a_memo_takes_the_appended_figure_and_is_saved(store: KernelStore) -> None:
+    _annual_report(store)
+    own = f"[f:{_derived(store)}]"
+
+    def writer(prompt: str) -> str:
+        appended = re.search(r"The same measure in USD: (41\.2% \[f:\d+\])", prompt)
+        if appended is None:
+            return f"## The case in brief\nRevenue grew 50.9% in US dollars {own}."
+        return f"## The case in brief\nRevenue grew 50.9% in TWD {own}, or {appended[1]} in US dollars."
+
+    memo, body, calls = _memo(store, writer)
+    assert (memo.status, calls) == ("saved", 2)
+    assert f"50.9% in TWD {own}, or 41.2% [f:" in body
+
+
+def test_a_memo_that_keeps_the_wrong_label_is_corrected_not_refused(store: KernelStore) -> None:
+    _annual_report(store)
+    wrong = f"## The case in brief\nRevenue grew 50.9% in US dollars [f:{_derived(store)}]."
+    memo, body, calls = _memo(store, lambda _: wrong)
+    assert (memo.status, calls) == ("saved", 3)  # the draft and two revisions
+    assert "Revenue grew 50.9% in TWD [f:" in body and "50.9% in US dollars" not in body
+
+
+def test_another_fault_still_gets_one_revision_and_a_refusal(store: KernelStore) -> None:
+    _annual_report(store)
+    memo, _, calls = _memo(store, lambda _: "## The case in brief\nRevenue grew 12%.")
+    assert (memo.status, calls) == ("refused", 2)
+    # A wrong label never carries an unsupported figure through with it.
+    both = f"Revenue grew 50.9% in US dollars [f:{_derived(store)}]. Margins rose 12%."
+    memo, _, calls = _memo(store, lambda _: f"## The case in brief\n{both}")
+    assert (memo.status, calls) == ("refused", 3)
+    assert [f["reason"] for f in memo.failures] == ["uncited_figure"]
+
+
+# --- the research evidence ----------------------------------------------------------------------
+
+
+def test_the_research_evidence_states_each_figures_currency(store: KernelStore) -> None:
+    _annual_report(store)
+    _derived(store)
+    _facts(store, "kpi:ACME:wafers", {ENDS[-1]: 4_000.0}, "count")
+    bundle = research.evidence(store, "ACME", DAY)
+    held = {f["metric"]: f["currency"] for f in bundle["financials"]}
+    assert held["revenue_yoy"] == held["revenue"] == "TWD" and held["wafers"] is None
+    periods = bundle["margin_bridge"]["latest_quarter"]["periods"]
+    assert [p["currency"] for p in periods] == ["TWD", "TWD"]
+
+
+def test_the_peer_median_names_its_peers_to_the_writer(store: KernelStore) -> None:
+    def row(key: str, ticker: str, value: float) -> Any:
+        base = {"series_key": key, "ticker": ticker, "kind": "valuation", "unit": "x"}
+        base |= {"observed_on": "2026-11-19", "publisher": "test", "detail_json": "{}"}
+        stamp = {"value": value, "captured_at": "2026-11-19T00:00:00+00:00"}
+        return store.series_by_id(store.add_series([base | stamp]))[0]
+
+    priced = valuation.Valuation("ACME", "2026-11-19")
+    priced.rows["peer_median"] = row("valuation:ACME:peer_forward_pe_median", "ACME", 21.0)
+    assert "peers" not in priced.evidence()["peer_median"]
+    priced.peers = [row("valuation:PEER:forward_pe", "PEER", 21.0)]
+    (peer,) = priced.evidence()["peer_median"]["peers"]
+    assert (peer["ticker"], peer["forward_pe"]) == ("PEER", 21.0)
+    assert _refused(store, f"PEER trades at 21.0x {peer['cite']}.") == []
+
+
+def test_facts_can_be_read_in_one_currency(store: KernelStore) -> None:
+    both = [
+        facts.get(store, "ACME", ["fin:revenue"], periods=ENDS[-1:], currency=currency).facts
+        for currency in (None, "USD", "TWD", "EUR")
+    ]
+    assert [[f.currency for f in found] for found in both] == [["TWD"], ["USD"], ["TWD"], []]
