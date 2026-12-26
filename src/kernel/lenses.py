@@ -406,7 +406,7 @@ def write(
         )
         if result.saved or attempt:
             break
-        body = writer(loop.revision(body, result.failures, asked), ticker).strip()
+        body = writer(loop.revision(body, result.failures, asked, store=store), ticker).strip()
     if not result.saved:
         failures = [asdict(f) for f in result.failures][:20]
         return Lensed(kind, ticker, "refused", None, period, bundle.get("lens"), failures=failures)
@@ -415,9 +415,9 @@ def write(
     if result.reused or result.artifact_id is None:
         return done
     if kind == "red_team":
-        done.items = record_items(
-            store, ticker, items(body), result.artifact_id, today.isoformat()[:7]
-        )
+        saved = store.artifact_by_id(result.artifact_id)  # a currency label may be corrected in it
+        attacks = items(str(saved["body_md"]) if saved is not None else body)
+        done.items = record_items(store, ticker, attacks, result.artifact_id, today.isoformat()[:7])
     return done
 
 
@@ -436,10 +436,12 @@ def write_book(
     body = writer(asked, "BOOK").strip()
     failures: list[artifacts.GateFailure] = []
     for attempt in range(2):
-        failures, _ = artifacts.check(store, body, None, verdicts, unported, require_case=False)
+        body, failures, _ = artifacts.settled(
+            store, body, None, verdicts, unported, require_case=False, relabel=attempt == 1
+        )
         if not failures or attempt:
             break
-        body = writer(loop.revision(body, failures, asked), "BOOK").strip()
+        body = writer(loop.revision(body, failures, asked, store=store), "BOOK").strip()
     if failures:
         shown = [asdict(f) for f in failures][:20]
         return Lensed("red_team", "BOOK", "refused", period_end=bundle["as_of"], failures=shown)

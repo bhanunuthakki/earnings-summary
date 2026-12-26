@@ -537,7 +537,7 @@ def _stated_in(store: KernelStore, fact_id: int, currency: str) -> list[str]:
     else:
         held = facts.get(store, ticker, [key], periods=[end], period_type=kind, currency=currency)
         out += [
-            f"{drivers.shown(f.value, f.currency or f.unit)} {f.cite}"
+            f"{drivers.shown(f.value, calc.measure(f.unit, f.currency))} {f.cite}"
             for f in held.facts
             if f.value is not None and f.dims == (row["dims_json"] or "{}")
         ]

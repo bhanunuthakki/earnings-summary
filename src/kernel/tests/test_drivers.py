@@ -473,6 +473,99 @@ def test_a_rule_on_a_core_rows_facts_joins_it_and_stored_names_never_show(
     assert artifacts.check(store, table, owner, require_case=False)[0] == []
 
 
+def test_a_cited_line_keeps_its_bar_when_its_rows_name_is_taken(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The bar goes on the row of that name when the figures are the same. Other figures get a
+    row of their own, and an uncited line with a core row's name still gets none."""
+    ends = ENDS[-2:]
+    same = {ends[0]: 20.0, ends[1]: 20.0}  # the core row's growth, in facts of the KPI's own
+    held: dict[str, tuple[dict[str, float], str]] = {
+        "same": (same, "percent"),
+        "other": ({ends[0]: 17.5, ends[1]: 18.5}, "percent"),
+        "cash_growth": ({ends[0]: 3.0, ends[1]: 4.0}, "percent"),
+        "cash_yoy": ({ends[0]: 3.0, ends[1]: 4.0}, "percent"),
+        "slower": ({ends[0]: 120.0, ends[1]: -90.0}, "bps"),
+        "quiet": ({ends[0]: 71.0, ends[1]: 72.0}, "percent"),
+    }
+    store.begin()
+    ids: dict[str, dict[str, int]] = {}
+    for name, (values, unit) in held.items():
+        key = f"kpi:ACME:{name}"
+        store.ensure_metrics([{"key": key, "issuer_id": 1, "family": "kpi", "label": name}])
+        ids[name] = {
+            end: store.insert_one(
+                "facts",
+                {"issuer_id": 1, "metric_key": key, "period_end": end, "value": value,
+                 "period_type": _QUARTER[end[5:]], "dims_json": "{}", "unit": unit,
+                 "currency": "TWD" if name.startswith("cash") else None,
+                 "kind": "reported", "document_id": 1, "status": "admitted"},
+            )
+            for end, value in values.items()
+        }  # fmt: skip
+    store.commit()
+    rules = {
+        "same": _soft("same", "revenue", "yoy_growth"),
+        "other": _soft("other", "gross_margin", "level"),
+        "quiet": _soft("quiet", "operating_margin", "level"),
+        "cash_growth": thesis.Rule(
+            "cash_growth", "Cash YoY Growth (USD)", "lt", 5.0, "percent", 1, ""
+        ),
+        "cash_yoy": thesis.Rule("cash_yoy", "Cash YoY Growth (TWD)", "lt", 2.0, "percent", 1, ""),
+        "slower": thesis.Rule(
+            "slower", "marketing_expense, gross_bookings", "gt", 50.0, "bps", 1, "",
+            expression={"operation": "difference"}, soft=True,
+        ),
+    }  # fmt: skip
+    # A second reading of gross margin beside the core row, which is on file too.
+    margin = {"metric_key": "fin:gross_profit", "unit": "USD", "currency": "USD"}
+    store.begin()
+    store.ensure_metrics([{"key": "fin:gross_profit", "family": "financial", "label": "gp"}])
+    for end in ends:
+        store.insert_one(
+            "facts",
+            margin | {"issuer_id": 1, "period_end": end, "period_type": _QUARTER[end[5:]],
+                      "value": REVENUE[end] * 0.6, "dims_json": "{}", "kind": "reported",
+                      "document_id": 1, "status": "admitted"},
+        )  # fmt: skip
+    store.commit()
+    owner = thesis.Thesis("ACME", "sha", {}, rules)
+
+    def check(_store: object, _ticker: str, end: str, *_: object, **__: object) -> list[Any]:
+        return [
+            thesis.Verdict(
+                name, "met", "holds", end, "Q", None, unit, "fact",
+                quarters=((end, _QUARTER[end[5:]], values[end], ids[name][end]),)
+                if end in values else (),
+            )
+            for name, (values, unit) in held.items()
+        ]  # fmt: skip
+
+    def get(*_: object) -> thesis.Thesis:
+        return owner
+
+    monkeypatch.setattr(thesis, "get", get)
+    monkeypatch.setattr(thesis, "check", check)
+    body = " ".join(f"This line is met [t:{name}]." for name in rules if name != "quiet")
+    table = drivers.section(store, "ACME", ENDS, body)
+    bars = {
+        cells[0].strip("| "): cells[-1].strip("| ")
+        for line in table.splitlines()
+        if line.startswith("| ") and (cells := line.strip().removesuffix("|").split(" | "))
+    }
+    assert bars["Revenue growth, year over year"] == "above 5.0% [t:same]"
+    assert bars["Gross margin"] == ""
+    assert bars[f"Gross margin, {drivers.AS_READ}"] == "above 5.0% [t:other]"
+    # Two rules whose corrected names are one: one row with both lines.
+    both = "below 5.0% [t:cash_growth]; below 2.0% [t:cash_yoy]"
+    assert bars["Cash YoY Growth (TWD)"] == both
+    # A calculation with no words of its own is still named, and basis points say so.
+    slower = f"Marketing expense and gross bookings, {drivers.AS_READ}"
+    assert bars[slower] == "above 50 bps [t:slower]" and "| -90 bps [f:" in table
+    assert "72.0%" not in table and table.count("| Gross margin") == 2
+    assert artifacts.check(store, table, owner, require_case=False)[0] == []
+
+
 def _fiscal_years(store: KernelStore) -> None:
     """Four fiscal years: revenue up a quarter each year, an operating margin of 18% to 21%."""
     store.begin()
@@ -596,6 +689,40 @@ def test_each_engine_reads_the_operating_kpis_it_assumes(
         assert rows[label][0].startswith(shown) and rows[label][0].endswith(f"({ENDS[-1]})")
     if engine == "meli_sotp":  # it has no total of its own; the company's actuals still show
         assert rows["Revenue growth, total company"][0].startswith("20.0% [f:")
+
+
+@pytest.mark.parametrize(
+    ("engine", "inputs", "label", "name", "unit", "values", "shown"),
+    [
+        ("meli_sotp", synthetic.MELI, "Credit book growth",
+         "total_credit_portfolio", "actual", (11.0e9, 17.9e9), "62.7%"),
+        ("platform_fcfe", synthetic.PLATFORM, "Customer growth",
+         "total_customers_millions", "millions", (127.0, 142.6), "12.3%"),
+        ("platform_fcfe", synthetic.PLATFORM, "Growth in revenue per active customer",
+         "arpac", "USD", (13.8, 17.7), "28.3%"),
+    ],
+)  # fmt: skip
+def test_growth_the_model_assumes_is_read_from_the_level_on_file(
+    store: KernelStore, engine: str, inputs: dict[str, Any], label: str, name: str, unit: str,
+    values: tuple[float, float], shown: str,
+) -> None:  # fmt: skip
+    """The names and units are those of the live database (read 2026-12-26)."""
+    dcf.save(store, "ACME", engine, inputs, on="2026-11-19", source={"kind": "test"})
+    key = f"kpi:ACME:{name}"
+    store.begin()
+    store.ensure_metrics([{"key": key, "issuer_id": 1, "family": "kpi", "label": name}])
+    base: dict[str, Any] = {"issuer_id": 1, "metric_key": key, "period_type": "Q3", "unit": unit}
+    base |= {"dims_json": "{}", "kind": "reported", "document_id": 1, "status": "admitted"}
+    base |= {"currency": None if unit == "millions" else "USD"}
+    store.insert_rows(
+        "facts",
+        [
+            base | {"period_end": end, "value": value}
+            for end, value in zip((ENDS[0], ENDS[-1]), values, strict=True)
+        ],
+    )
+    store.commit()
+    assert _model(store)[1][label][0].startswith(f"{shown} [f:")
 
 
 def test_a_driver_model_shows_its_rate_multiple_and_implied_growth(store: KernelStore) -> None:

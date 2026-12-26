@@ -798,6 +798,12 @@ def currency_sensitive(metric: str, unit: str | None) -> bool:
     return unit not in PROPORTIONS or _GROWTH.search(metric) is not None
 
 
+def measure(unit: str | None, currency: str | None) -> str | None:
+    """What a figure is counted in: a proportion's own unit, for the currency stored on it is only
+    the one behind it; else the currency; else the unit."""
+    return unit if unit in PROPORTIONS else currency or unit
+
+
 def _input_ids(stored: object) -> list[int]:
     """The fact ids an ``inputs_json`` names; none for a carried derivation without them."""
     try:

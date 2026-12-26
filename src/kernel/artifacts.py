@@ -935,6 +935,33 @@ def check(
     ]
 
 
+def settled(
+    store: KernelStore,
+    body: str,
+    thesis: Thesis | None = None,
+    verdicts: Mapping[str, str] | None = None,
+    unported: Collection[str] = (),
+    *,
+    require_case: bool = True,
+    reported: Reported | None = None,
+    relabel: bool = False,
+) -> tuple[str, list[GateFailure], list[dict[str, object]]]:
+    """``check``, with the text it is about. ``relabel`` corrects a wrong currency label
+    (``relabelled``) and checks the text again: for a writer's last attempt, so a label alone
+    never loses a finished text."""
+
+    def checked(text: str) -> tuple[list[GateFailure], list[dict[str, object]]]:
+        return check(
+            store, text, thesis, verdicts, unported, require_case=require_case, reported=reported
+        )
+
+    failures, citations = checked(body)
+    if relabel and (corrected := relabelled(body, failures)) != body:
+        body = corrected
+        failures, citations = checked(body)
+    return body, failures, citations
+
+
 def stored_verdicts(
     store: KernelStore, issuer_id: int, period_end: str, thesis: Thesis | None
 ) -> tuple[dict[str, str], set[str]]:
@@ -980,8 +1007,8 @@ def save(
     """Gate and store an artifact. Nothing is written when any figure fails. Rule cites are
     checked against the verdicts of ``verdict_period`` (default: the artifact's own quarter;
     a pre-earnings brief cites the last judged quarter), and an estimate may not be of a period
-    that had ended by it. ``relabel`` corrects a wrong currency label (``relabelled``) and checks
-    the text again: for a writer's last attempt, so a label alone never loses a finished text."""
+    that had ended by it. ``relabel`` is that of ``settled``: the stored body may then differ from
+    ``body_md`` in a currency label."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])
@@ -994,10 +1021,9 @@ def save(
         )
     verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
     reported = Reported(verdict_period or period_end, store.fiscal_year_end_month(issuer_id))
-    failures, citations = check(store, body_md, thesis, verdicts, unported, reported=reported)
-    if relabel and (corrected := relabelled(body_md, failures)) != body_md:
-        body_md = corrected
-        failures, citations = check(store, body_md, thesis, verdicts, unported, reported=reported)
+    body_md, failures, citations = settled(
+        store, body_md, thesis, verdicts, unported, reported=reported, relabel=relabel
+    )
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
     previous = store.artifact(kind=kind, issuer_id=issuer_id, period_end=period_end)

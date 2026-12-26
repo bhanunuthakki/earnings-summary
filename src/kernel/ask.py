@@ -230,14 +230,14 @@ def ask(
     citations: list[dict[str, object]] = []
     revisions = 0
     for attempt in range(2):
-        failures, citations = artifacts.check(
-            store, body, owner, verdicts, unported, require_case=False
+        body, failures, citations = artifacts.settled(
+            store, body, owner, verdicts, unported, require_case=False, relabel=attempt == 1
         )
         if not failures:
             break
         if attempt == 0:
             revisions = 1
-            body = writer(loop.revision(body, list(failures), asked)).strip()
+            body = writer(loop.revision(body, list(failures), asked, store=store)).strip()
     if failures:
         status = "refused"
     elif body.startswith(NO_EVIDENCE):

@@ -14,7 +14,19 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, drivers, facts, loop, reader, research, thesis, valuation
+from kernel import (
+    artifacts,
+    ask,
+    calc,
+    drivers,
+    facts,
+    lenses,
+    loop,
+    reader,
+    research,
+    thesis,
+    valuation,
+)
 from kernel.store import KernelStore
 
 ENDS = ["2025-09-30", "2025-12-31", "2026-03-31", "2026-06-30", "2026-09-30"]
@@ -415,6 +427,85 @@ def test_another_fault_still_gets_one_revision_and_a_refusal(store: KernelStore)
     memo, _, calls = _memo(store, lambda _: f"## The case in brief\n{both}")
     assert (memo.status, calls) == ("refused", 3)
     assert [f["reason"] for f in memo.failures] == ["uncited_figure"]
+
+
+def test_the_revision_gives_a_stated_growth_rate_as_a_percentage(store: KernelStore) -> None:
+    """A KPI stored as a percentage with its currency is a rate in that currency, not money."""
+    key, end = "kpi:ACME:cloud_growth", ENDS[-1:]
+    _facts(store, key, dict.fromkeys(end, 41.2), "percent", currency="USD")
+    _facts(store, key, dict.fromkeys(end, 50.9), "percent", currency="TWD")
+    own, usd = (
+        calc.series(store, "ACME", key, currency)[(end[0], "Q3")].cite
+        for currency in ("TWD", "USD")
+    )
+    body = f"Cloud growth was 50.9% in US dollars {own}."
+    failures, _ = artifacts.check(store, body, require_case=False)
+    asked = loop.revision(body, failures, "ORIGINAL", store=store)
+    assert f"The same measure in USD: 41.2% {usd}" in asked and "$41" not in asked
+
+
+@pytest.fixture
+def on_the_book(store: KernelStore) -> None:
+    """ACME as the whole book, for the writers that read the portfolio."""
+    row = {"series_key": "weight:ACME", "ticker": "BOOK", "kind": "weight", "value": 1.0}
+    row |= {"observed_on": "2026-11-19", "unit": "ratio", "publisher": "test"}
+    store.add_series([row | {"captured_at": "2026-11-19T00:00:00+00:00"}])
+
+
+@pytest.mark.parametrize("scope", ["ACME", ask.PORTFOLIO])
+def test_an_answer_heals_a_currency_label(
+    store: KernelStore, on_the_book: None, scope: str
+) -> None:
+    wrong = f"Revenue grew 50.9% in US dollars [f:{_derived(store)}]."
+    prompts: list[str] = []
+
+    def stubborn(prompt: str) -> str:
+        prompts.append(prompt)
+        return wrong
+
+    def asked(question: str, writer: Callable[[str], str]) -> ask.Answer:
+        return ask.ask(store, scope, question, writer, period_end=ENDS[-1], today=DAY)
+
+    kept = asked("How fast is it growing?", stubborn)
+    assert (kept.status, kept.revisions, len(prompts)) == ("answered", 1, 2)
+    assert "Revenue grew 50.9% in TWD [f:" in kept.body and kept.citations
+    assert "The same measure in USD: 41.2% [f:" in prompts[1]
+    assert kept.conversation_id is not None
+    assert store.messages(kept.conversation_id)[-1]["body"] == kept.body
+    # The label is all that is forgiven.
+    refused = asked("And its margin?", lambda _: f"{wrong} Margins rose 12%.")
+    assert refused.status == "refused"
+    assert [f["reason"] for f in refused.failures] == ["uncited_figure"]
+
+
+@pytest.mark.parametrize("book", [True, False])
+def test_a_red_team_attack_is_filed_with_its_label_corrected(
+    store: KernelStore, on_the_book: None, monkeypatch: pytest.MonkeyPatch, book: bool
+) -> None:
+    attack = (
+        "## missed upside: Growth is underrated\nSeverity: high\n"
+        f"Attack: Revenue grew 50.9% in US dollars [f:{_derived(store)}].\n"
+        "Question: What would make you add?\nProposed change: Encode an add rung."
+    )
+    prompts: list[str] = []
+
+    def writer(prompt: str, _: str) -> str:
+        prompts.append(prompt)
+        return attack
+
+    if book:
+        got = lenses.write_book(store, writer, today=DAY)
+    else:
+
+        def evidence(*_: object) -> dict[str, Any]:
+            return {"lens": "missed_upside", "quarter": {"period_end": ENDS[-1]}}
+
+        monkeypatch.setattr(lenses, "evidence", evidence)
+        got = lenses.write(store, "red_team", "ACME", writer, today=DAY, model="test")
+    assert (got.status, len(prompts)) == ("saved", 2), got.failures
+    assert "The same measure in USD: 41.2% [f:" in prompts[1]
+    filed = " ".join(str(dict(row)) for row in store.journal(ids=got.items))
+    assert "50.9% in TWD" in filed and "US dollars" not in filed
 
 
 # --- the research evidence ----------------------------------------------------------------------
