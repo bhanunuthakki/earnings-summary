@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, dcf_assume, dcf_drivers, llm, loop, reader
+from kernel import dcf, dcf_archetypes, dcf_assume, dcf_drivers, llm, loop, reader
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests.dcf_synthetic import ACV, ACV_CORE, FCFF
@@ -42,7 +42,7 @@ def _answer(ticker: str, cite: str, **levers: Any) -> dict[str, Any]:
     for v in spec.levers:
         yearly = v.key != "exit_multiple"
         own[v.key] = {
-            case: [inputs[f"{case}:{v.key}:y{y}"] for y in dcf_drivers.ANCHORS]
+            case: [inputs[f"{case}:{v.key}:y{y}"] for y in dcf_archetypes.ANCHORS]
             if yearly
             else inputs[f"{case}:{v.key}"]
             for case in dcf_drivers.CASES
@@ -173,7 +173,7 @@ def test_missing_evidence_keeps_the_current_value(tmp_path: Path) -> None:
     )
     got, _ = _propose(store, "NOW", answer)
     assert got["changes"] == {"base:expansion:y1": "0.21"} and got["refused"] == {}
-    years = {f"bear:contraction:y{y}" for y in dcf_drivers.ANCHORS}
+    years = {f"bear:contraction:y{y}" for y in dcf_archetypes.ANCHORS}
     assert set(got["unproposed"]) == years | {"base:expansion:y2"}
 
 

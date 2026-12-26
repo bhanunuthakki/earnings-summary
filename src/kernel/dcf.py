@@ -25,7 +25,9 @@ Engines (legacy name):
   (``dcf_onon``), with its own bear/base/bull cases, Gordon grid and stresses.
 - ``driver:<archetype>`` (``dcf_drivers``): a forecast from business drivers with its own
   bear/base/bull cases, the terminal policy of the company's class and its checks
-  (``dcf_terminal``). ``driver:acv`` is a company that sells yearly contracts.
+  (``dcf_terminal``). ``dcf_archetypes`` holds one for each kind of company: yearly contracts
+  (``acv``), segments on one capital base (``capacity_capex``), marketplaces (``take_rate``),
+  foundries (``wafer``) and brands that sell through channels (``units_dtc``).
 - ``legacy_value``: a legacy run's stored values carried over when its inputs cannot be
   rebuilt to the cent (the K8 import recorded why); edits start a new FCFF run.
 """
@@ -626,6 +628,28 @@ def _onon_growth_base(i: Inputs) -> Any:
     return total**0.2 - 1
 
 
+def _driver_levers(engine: str) -> tuple[Lever, ...]:
+    contracts = engine == "driver:acv"
+    return (
+        Lever(
+            "core_expansion_shift" if contracts else "growth_shift",
+            f"Implied shift in the base {'core expansion path' if contracts else 'growth paths'}",
+            "pct",
+            lambda i: 0.0,
+            dcf_drivers.growth_lever,
+            (-0.10, 0.10),
+        ),
+        Lever(
+            "exit_multiple",
+            "Implied exit multiple",
+            "turns",
+            lambda i: num(i["base:exit_multiple"]),
+            _set("base:exit_multiple"),
+            (0.5, 75.0),
+        ),
+    )
+
+
 LEVER_SETS: dict[str, tuple[Lever, ...]] = {
     "fcff": (
         Lever(
@@ -699,24 +723,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             (-0.10, 0.05),
         ),
     ),
-    "driver:acv": (
-        Lever(
-            "core_expansion_shift",
-            "Implied shift in the base core expansion path",
-            "pct",
-            lambda i: 0.0,
-            dcf_drivers.growth_lever,
-            (-0.10, 0.10),
-        ),
-        Lever(
-            "exit_multiple",
-            "Implied exit multiple",
-            "turns",
-            lambda i: num(i["base:exit_multiple"]),
-            _set("base:exit_multiple"),
-            (0.5, 75.0),
-        ),
-    ),
+    **{name: _driver_levers(name) for name in dcf_drivers.ENGINES},
 }
 TERMINAL_G = Lever(
     "terminal_growth_g",
@@ -1545,7 +1552,8 @@ SHARED_TAX = {
     "platform_fcfe": "tax",
     "meli_sotp": "tax",
     "fintech_sotp": None,
-    "driver:acv": None,  # its tax path is the company's; only the two CAPM rates are shared
+    # the tax path is the company's; only the two CAPM rates are shared
+    **dict.fromkeys(dcf_drivers.ENGINES),
 }
 
 
@@ -2656,8 +2664,11 @@ NOT_REFRESHED = {
     "book and net cash come from an owner-reviewed period (set them with kernel dcf edit)",
     "onon_economic_fcff": "the reported drivers and the CHF rate come from an owner-reviewed "
     "period (legacy input recipe); a new period needs a new review: set them with kernel dcf edit",
-    "driver:acv": "the opening contract value, balances and year-to-date figures come from a "
-    "reviewed quarter; a new quarter needs a new review: set them with kernel dcf edit",
+    **dict.fromkeys(
+        dcf_drivers.ENGINES,
+        "the opening figures of the business lines, balances and year-to-date figures come from a "
+        "reviewed quarter; a new quarter needs a new review: set them with kernel dcf edit",
+    ),
     "bank_excess_return": "the credit book and earning assets have no reported line in the "
     "kernel facts (legacy read them from FMP), so they are kept from the last run; set them by "
     "hand: kernel dcf edit --set book=<millions> --set earning_assets=<millions>",

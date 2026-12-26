@@ -24,6 +24,8 @@ _LEVER_GROUPS = {  # of a driver model
     "gross_margin": 4,
     "operating_expenses": 4,
     "stock_compensation": 4,
+    "credit_losses": 4,
+    "inventory": 5,
     "capital_expenditure": 5,
     "deferred_revenue": 5,
     "exit_multiple": 6,
@@ -51,7 +53,7 @@ STEPS: tuple[tuple[str, str], ...] = (
     (
         "Revenue drivers",
         r"seg:.*|growth\w*|consensus_years|(?:comm|fpay)_g_\w+|(?:cbg|custg|arpacg)_\w+|activity|"
-        r"ea_mult|g_near|acv_to_revenue|services_pct|acquired_acv_pct|carry_future_net_annual",
+        r"ea_mult|g_near|acv_to_revenue|(?:services|other_revenue)_pct|acquired_acv_pct|carry_future_net_annual",
     ),
     (
         "Margins and stock compensation",
@@ -62,7 +64,8 @@ STEPS: tuple[tuple[str, str], ...] = (
     (
         "Investment, tax and working capital",
         r"\w*tax\w*|\w*capex\w*|da_\w+|depreciation\w*|nonlease_da|nwc_pct|incremental_nwc|"
-        r"receivables_pct|other_operating_pct|acquired_deferred_revenue_m|cap_ratio|pay_\w+",
+        r"(?:receivables|inventory|payables|deferred_revenue|other_operating)_pct|"
+        r"credit_fund\w+|acquired_deferred_revenue_m|cap_ratio|pay_\w+",
     ),
     (
         "End value and case weights",
@@ -89,7 +92,6 @@ def step_of(engine: str, key: str) -> int:
 
 _PATHS = {key: (label, fmt) for key, label, fmt, _ in dcf_tabs_driver.PATHS}
 _NAMED = {
-    **dict(dcf_tabs_driver.OPENING),
     **{key: label for key, label, _ in dcf_tabs_driver.REPORTED},
     "risk_free_rate": "Treasury yield",
     "total_debt_m": "Funded debt",
@@ -118,7 +120,8 @@ def words(ticker: str, engine: str, key: str, inputs: Mapping[str, Any]) -> str:
     else:
         name, _, year = (rest or key if case else key).rpartition(":")
         name, year = (name, year) if year.isdecimal() else (rest if case else key, "")
-        name = _PATHS[name][0] if name in _PATHS else _NAMED.get(name) or _plain(name)
+        named = _NAMED | dcf_tabs_driver.opening_names(ticker)
+        name = _PATHS[name][0] if name in _PATHS else named.get(name) or _plain(name)
     end = inputs.get("fiscal_year_end")
     when = f"FY{dt.date.fromordinal(int(end)).year + int(year) - 1}E" if year and end else ""
     return ", ".join(x for x in (name, f"{case} case" if case else "", when) if x)

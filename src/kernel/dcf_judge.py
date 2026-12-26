@@ -75,7 +75,16 @@ _FULL_ID = re.compile(r"claude-[a-z]+-\d+(-\d+)*|gemini-\d+(\.\d+)*(-[a-z0-9.]+)
 NO_AUTHOR = "the author of the assumptions is not recorded"
 # What writes the workbook: a change to one of these can change its rows, notes or formulas.
 _WRITERS = (
-    *("dcf", "dcf_book", "dcf_cells", "dcf_changes", "dcf_draft", "dcf_drivers", "dcf_history"),
+    *(
+        "dcf",
+        "dcf_archetypes",
+        "dcf_book",
+        "dcf_cells",
+        "dcf_changes",
+        "dcf_draft",
+        "dcf_drivers",
+        "dcf_history",
+    ),
     *("dcf_onon", "dcf_readiness", "dcf_tabs", "dcf_tabs_driver", "dcf_tabs_other"),
     *("dcf_terminal", "dcf_workbook"),
 )

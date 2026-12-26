@@ -13,6 +13,7 @@ from functools import partial
 from typing import Any
 
 from kernel import dcf, dcf_drivers, dcf_tabs
+from kernel.dcf_archetypes import ARCHETYPES, OVERLAY, SLOTS, Archetype
 from kernel.dcf_book import COMPARISON, FORECAST, Look, formula
 from kernel.dcf_cells import X, iff, same, section
 from kernel.dcf_draft import (
@@ -48,20 +49,41 @@ from kernel.dcf_tabs import (
 )
 from kernel.dcf_terminal import FADE_YEARS, GROWTH_ROOM, LONG_RUN_G, RONIC
 
-TITLES = {"driver:acv": "Contract value drivers to owner free cash flow"}
-UNIT_WORDS = {"pct": "percent", "index": "index", "turns": "times"}
+TITLES = {
+    "driver:acv": "Contract value drivers to owner free cash flow",
+    "driver:capacity_capex": "Segments on one capital base to owner free cash flow",
+    "driver:take_rate": "Gross volume and take rate to owner free cash flow",
+    "driver:wafer": "Wafers and price to owner free cash flow",
+    "driver:units_dtc": "Sales channels and inventory to owner free cash flow",
+}
+UNIT_WORDS = {"pct": "percent", "index": "index", "turns": "times", "days": "days"}
 YEAR_RANGE = range(1, YEARS + 1)
 
-# The yearly lines of a case, in the order the engine works them out.
+# The yearly lines of a case after those of its segments, in the order the engine works them out.
+# ``lines_of`` keeps the ones a run has.
 LINES: dict[str, tuple[str, str]] = {
     "core_acv": ("Core contract value, year end", "n"),
     "overlay_acv": ("Overlay contract value, year end", "n"),
     "acv": ("Contract value, year end", "n"),
     "subscription_revenue": ("Subscription revenue", "n"),
     "overlay_revenue": ("Overlay revenue, inside subscription", "n"),
+    "wafers": ("Wafers shipped, all segments (millions)", "d2"),
+    "blended_price": ("Price per wafer, all segments", "n"),
+    "gross_volume": ("Gross volume, all segments", "n"),
+    "other_revenue": ("Other revenue", "n"),
+    "payment_volume": ("Payment volume", "n"),
+    "payment_revenue": ("Payment revenue", "n"),
+    "credit_book": ("Credit book, year end", "n"),
+    "average_credit_book": ("Credit book, average of the year", "n"),
+    "credit_revenue": ("Credit revenue", "n"),
+    "credit_funding_cost": ("Interest on the funding of the credit book", "n"),
+    "credit_losses": ("Credit losses", "n"),
+    "credit_cash": ("Cash from the credit book's own funding", "n"),
     "revenue": ("Revenue", "n"),
     "gross_profit": ("Gross profit before stock compensation", "n"),
+    "inventory": ("Inventory", "n"),
     "deferred_revenue": ("Deferred revenue", "n"),
+    "payables": ("Payables", "n"),
     "contracts_added": ("Contract value added", "n"),
     "depreciation": ("Depreciation", "n"),
     "operating_costs": ("Operating costs before stock compensation", "n"),
@@ -77,6 +99,9 @@ LINES: dict[str, tuple[str, str]] = {
     "working_capital": ("Cash from working capital", "n"),
     "owner_unlevered_fcf": ("Owner free cash flow before interest", "n"),
     "ebitda_after_sbc": ("EBITDA after stock compensation", "n"),
+    "nopat": ("Operating profit after the long-run tax rate", "n"),
+    "return_on_capital": ("Return on opening operating capital", "p"),
+    "operating_capital": ("Operating capital, year end", "n"),
     "net_interest": ("Net interest income", "n"),
     "owner_levered_fcf": ("Owner free cash flow", "n"),
     "buybacks": ("Share buybacks", "n"),
@@ -88,7 +113,20 @@ LINES: dict[str, tuple[str, str]] = {
     "owner_fcf_per_share": ("Owner free cash flow per share", "d2"),
     "non_gaap_eps": ("Non-GAAP earnings per share", "d2"),
 }
-_OVERLAY_LINES = ("overlay_acv", "overlay_revenue")
+_OF_KIND = {
+    "acv": ("core_acv", "acv", "subscription_revenue", "contracts_added"),
+    "take_rate": ("gross_volume",),
+    "wafer": ("wafers", "blended_price"),
+}
+_SLEEVE = ("payment_volume", "payment_revenue", "credit_book", "average_credit_book")
+_SLEEVE += ("credit_revenue", "credit_funding_cost", "credit_losses", "credit_cash")
+_OF_OVERLAY = {"acv": ("overlay_acv", "overlay_revenue"), "take_rate": _SLEEVE}
+_OF_CAPITAL = ("nopat", "return_on_capital", "operating_capital")
+_WITH_OPENING = ("other_revenue", "inventory", "deferred_revenue", "payables")  # optional ones
+_SPECIAL = {
+    *(x for held in (*_OF_KIND.values(), *_OF_OVERLAY.values()) for x in held),
+    *(*_OF_CAPITAL, *_WITH_OPENING),
+}
 
 # The lines all cases share: key, label, format, and the engine's value for a run without one.
 PATHS: tuple[tuple[str, str, str, float | None], ...] = (
@@ -96,6 +134,9 @@ PATHS: tuple[tuple[str, str, str, float | None], ...] = (
     ("acv_to_revenue", "Subscription revenue per unit of average contract value", "p", 1.0),
     ("services_pct", "Services revenue, share of subscription revenue", "p", None),
     ("services_gross_margin", "Services gross margin", "p", None),
+    ("other_revenue_pct", "Other revenue, share of segment revenue", "p", None),
+    ("credit_funded_share", "Credit book, share funded by others", "p", None),
+    ("credit_funding_cost", "Interest rate on that funding", "p2", None),
     ("depreciation_rate", "Depreciation, share of opening property and equipment", "p", None),
     ("depreciation_in_costs_pct", "Depreciation in the cost ratios, share of revenue", "p", None),
     ("one_off_pct", "One-off costs, share of revenue", "p", None),
@@ -103,6 +144,9 @@ PATHS: tuple[tuple[str, str, str, float | None], ...] = (
     ("tax_rate", "Tax rate on operating income", "p", None),
     ("deferred_tax_share", "Share of tax that is deferred", "p", None),
     ("receivables_pct", "Receivables, share of revenue", "p", None),
+    ("inventory_pct", "Inventory, share of revenue", "p", None),
+    ("deferred_revenue_pct", "Deferred revenue, share of revenue", "p", None),
+    ("payables_pct", "Payables, share of revenue", "p", None),
     ("acquired_deferred_revenue_m", "Deferred revenue that came with acquisitions", "n", None),
     ("commission_pct", "Commissions paid ahead, share of contract value added", "p", None),
     ("other_operating_pct", "Other operating cash flow, share of revenue", "p", None),
@@ -112,12 +156,19 @@ PATHS: tuple[tuple[str, str, str, float | None], ...] = (
     ("buyback_share", "Buybacks, share of owner free cash flow", "p", None),
     ("non_gaap_tax_rate", "Tax rate on non-GAAP earnings", "p", 0.21),
 )
+_OWN_PATHS = {key for kind in ARCHETYPES.values() for key in kind.paths}
 OPENING = (
     ("open:core_acv_m", "Core contract value"),
     ("open:overlay_acv_m", "Overlay contract value"),
+    ("open:other_revenue_m", "Other revenue"),
+    ("open:overlay_revenue_m", "Payments and credit revenue"),
+    ("open:payment_volume_m", "Payment volume"),
+    ("open:credit_book_m", "Credit book"),
     ("open:revenue_m", "Revenue"),
     ("open:deferred_revenue_m", "Deferred revenue"),
     ("open:receivables_m", "Receivables"),
+    ("open:inventory_m", "Inventory"),
+    ("open:payables_m", "Payables"),
     ("open:ppe_m", "Property and equipment"),
     ("open:floating_debt_m", "Floating-rate debt"),
     ("fixed_interest_m", "Yearly interest on fixed-rate notes"),
@@ -134,16 +185,66 @@ REPORTED = (
 )
 
 
+def _segments(ticker: str) -> dict[str, dcf_drivers.Segment]:
+    """The segments a company's spec names, by slot; a run without a spec shows the slot."""
+    spec = dcf_drivers.load_spec(ticker)
+    held = {v.key: v for v in spec.segments} if spec else {}
+    return {
+        slot: held.get(slot)
+        or dcf_drivers.Segment(slot, f"Segment {slot[-1].upper()}", "Units (millions)", "Price")
+        for slot in SLOTS
+    }
+
+
+def opening_names(ticker: str) -> dict[str, str]:
+    """The opening balances in words, the segments by the names their spec gives them."""
+    out = dict(OPENING)
+    for slot, v in _segments(ticker).items():
+        out[f"open:{slot}_units_m"] = f"{v.label}: {_lower(v.units or 'Units')}"
+        out[f"open:{slot}_volume_m"] = f"{v.label}: gross volume"
+        out[f"open:{slot}_revenue_m"] = f"{v.label}: revenue"
+    return out
+
+
+def _lower(words: str) -> str:
+    """The words inside a sentence; a short form such as AWS stays as it is."""
+    return words[:1].lower() + words[1:] if words[1:2].islower() else words
+
+
+def _kind(engine: str) -> tuple[str, Archetype]:
+    name = engine.removeprefix(dcf_drivers.PREFIX)
+    return name, ARCHETYPES[name]
+
+
+def lines_of(ticker: str, engine: str, inputs: Mapping[str, Any]) -> dict[str, tuple[str, str]]:
+    """The yearly lines a run has: what it shows as, and its format."""
+    levers = dcf_drivers.levers_in_use(engine, inputs)
+    used = {v.key for v in levers}
+    name, kind = _kind(engine)
+    out: dict[str, tuple[str, str]] = {}
+    for slot, v in _segments(ticker).items():
+        if f"{slot}_volume" not in used:
+            continue
+        if f"{slot}_price" in used:
+            out[f"{slot}_units"] = (f"{v.label}: {_lower(v.units or 'Units')}", "d2")
+            out[f"{slot}_unit_price"] = (f"{v.label}: {_lower(v.price or 'Price')}", "d2")
+        if f"{slot}_take_rate" in used:
+            out[f"{slot}_amount"] = (f"{v.label}: gross volume", "n")
+        out[f"{slot}_revenue"] = (f"{v.label}: revenue", "n")
+    own = {*_OF_KIND.get(name, ()), *(k for k in _WITH_OPENING if f"open:{k}_m" in inputs)}
+    own |= set(_OF_OVERLAY[name]) if any(v.part == OVERLAY for v in levers) else set()
+    own |= set(_OF_CAPITAL) if kind.capital else set()
+    return out | {k: v for k, v in LINES.items() if k in own or k not in _SPECIAL}
+
+
 def _levers(d: Draft) -> list[tuple[dcf_drivers.DriverLever, str, bool | None]]:
     """The run's levers with the name the company's spec gives them and if it is disclosed."""
-    kind = dcf_drivers.ARCHETYPES[d.engine.removeprefix(dcf_drivers.PREFIX)]
     spec = dcf_drivers.load_spec(d.ticker)
     named = {v.key: (v.label, v.disclosed) for v in spec.levers} if spec else {}
     out: list[tuple[dcf_drivers.DriverLever, str, bool | None]] = []
-    for v in kind.levers:
-        if not v.overlay or d.inputs.get("overlay"):
-            label, disclosed = named.get(v.key, (v.key.replace("_", " ").capitalize(), None))
-            out.append((v, label, disclosed))
+    for v in dcf_drivers.levers_in_use(d.engine, d.inputs):
+        label, disclosed = named.get(v.key, (v.key.replace("_", " ").capitalize(), None))
+        out.append((v, label, disclosed))
     return out
 
 
@@ -170,6 +271,8 @@ def model(d: Draft) -> None:
 def _statements(d: Draft) -> None:
     """Sections 1 to 5: the scenario in use, with the reported years where the line is reported."""
     overlay = bool(d.inputs.get("overlay"))
+    lines, kind = lines_of(d.ticker, d.engine, d.inputs), _kind(d.engine)[1]
+    called = {v.key: label for v, label, _ in _levers(d)}
 
     def past(name: str | None) -> dict[int, Any]:
         """The five reported years of a line; the same columns as in ``Historicals``."""
@@ -183,12 +286,17 @@ def _statements(d: Draft) -> None:
         words: str | None = None,
         hist: str | None = None,
         opening: tuple[str, ...] = (),
+        over: str | None = None,
         **style: Any,
     ) -> None:
-        name, fmt = LINES[label]
+        """A line of the model; one the run does not have is left out. The opening figure is the
+        sum of ``opening``, or that sum over another opening figure."""
+        if label not in lines:
+            return
+        name, fmt = lines[label]
         cells = past(hist) | {year_col(y): d.active(label, y) for y in YEAR_RANGE}
         if opening:
-            cells[6] = partial(_opened, d, opening)
+            cells[6] = partial(_opened, d, opening, over)
         d.line("Model", words or name, cells, fmt=fmt, name=label, **style)
 
     def ratio(
@@ -209,44 +317,102 @@ def _statements(d: Draft) -> None:
             cells[7] = change_of(d, name, 7)
         d.line("Model", words, cells, fmt="p", name=f"growth:{name}")
 
-    def lever(key: str, words: str) -> None:
+    def lever(key: str, words: str | None = None) -> None:
         cells = dict.fromkeys(range(2, 7)) | {
             year_col(y): lambda y=y: d.ref(f"lever:{key}", year_col(y)) for y in YEAR_RANGE
         }
-        d.line("Model", words, cells, fmt="p")
+        fmt = "p" if words or not key.endswith("_days") else "n"
+        d.line("Model", words or called[key], cells, fmt=fmt)
 
-    d.section("Model", "1. Business drivers")
-    note = "Annual value of signed contracts; the base of the forecast"
-    opened = ("open:core_acv_m", "open:overlay_acv_m")
-    shown("acv", opening=opened, total=True, note=note)
-    growth("Contract value, growth", "acv", None)
-    shown("contracts_added")
-    for key, words in (
-        ("lost_customers", "Lost customers, share of opening core contract value"),
-        ("contraction", "Contraction, share of opening core contract value"),
-        ("expansion", "Expansion and new contracts, share of opening core contract value"),
-    ):
-        lever(key, words)
-    d.section("Model", "2. Revenue build")
-    shown("core_acv", opening=opened[:1])
-    if overlay:
-        shown("overlay_acv", opening=opened[1:])
-    shown("subscription_revenue")
-    if overlay:
-        shown("overlay_revenue")
-    cells = dict.fromkeys(range(2, 7)) | {
-        c: lambda c=c: d.ref("revenue", c) - d.ref("subscription_revenue", c)
-        for c in range(year_col(1), year_col(YEARS) + 1)
-    }
-    d.line("Model", "Services and other revenue", cells)
+    def costs() -> None:
+        """Each cost line in money, for a model whose reader needs to see where the profit goes."""
+        for v in (v for v, _, _ in _levers(d) if v.group == "operating_expenses"):
+            cells = dict.fromkeys(range(2, 7)) | {
+                c: lambda c=c, v=v: d.ref(f"lever:{v.key}", c) * d.ref("revenue", c)
+                for c in range(year_col(1), year_col(YEARS) + 1)
+            }
+            d.line("Model", called[v.key].partition(",")[0], cells)
+
+    def contracts() -> None:
+        d.section("Model", "1. Business drivers")
+        note = "Annual value of signed contracts; the base of the forecast"
+        opened = ("open:core_acv_m", "open:overlay_acv_m")
+        shown("acv", opening=opened, total=True, note=note)
+        growth("Contract value, growth", "acv", None)
+        shown("contracts_added")
+        for key, words in (
+            ("lost_customers", "Lost customers, share of opening core contract value"),
+            ("contraction", "Contraction, share of opening core contract value"),
+            ("expansion", "Expansion and new contracts, share of opening core contract value"),
+        ):
+            lever(key, words)
+        d.section("Model", "2. Revenue build")
+        shown("core_acv", opening=opened[:1])
+        if overlay:
+            shown("overlay_acv", opening=opened[1:])
+        shown("subscription_revenue")
+        if overlay:
+            shown("overlay_revenue")
+        cells = dict.fromkeys(range(2, 7)) | {
+            c: lambda c=c: d.ref("revenue", c) - d.ref("subscription_revenue", c)
+            for c in range(year_col(1), year_col(YEARS) + 1)
+        }
+        d.line("Model", "Services and other revenue", cells)
+
+    def segments() -> None:
+        d.section("Model", "1. Business drivers")
+        held = [slot for slot in SLOTS if f"{slot}_volume" in called]
+        for slot in held:
+            units, amount = f"open:{slot}_units_m", f"open:{slot}_{kind.volume}_m"
+            shown(f"{slot}_units", opening=(units,))
+            lever(f"{slot}_volume")
+            if f"{slot}_price" in called:
+                shown(f"{slot}_unit_price", opening=(amount,), over=units)
+                lever(f"{slot}_price")
+            shown(f"{slot}_amount", opening=(amount,))
+            for key in (f"{slot}_take_rate", f"{slot}_gross_margin"):
+                if key in called:
+                    lever(key)
+        shown("wafers", opening=tuple(f"open:{s}_units_m" for s in held), total=True)
+        shown("blended_price")
+        shown("gross_volume", opening=tuple(f"open:{s}_volume_m" for s in held), total=True)
+        if "gross_volume" in lines:
+            growth("Gross volume, growth", "gross_volume", None)
+        shown("payment_volume", opening=("open:payment_volume_m",))
+        shown("credit_book", opening=("open:credit_book_m",))
+        for key in ("payment_volume", "payment_take_rate", "credit_book", "credit_yield"):
+            if key in called:
+                lever(key)
+        if "inventory_days" in called:
+            lever("inventory_days")
+        d.section("Model", "2. Revenue build")
+        for slot in held:
+            shown(f"{slot}_revenue", opening=(f"open:{slot}_revenue_m",))
+        shown("other_revenue", opening=("open:other_revenue_m",))
+        shown("payment_revenue")
+        shown("credit_revenue")
+
+    (segments if kind.segments[1] else contracts)()
     shown("revenue", hist="revenue", total=True)
     growth("Revenue, growth", "revenue", "open:revenue_m", hist=True)
 
     d.section("Model", "3. Income statement")
-    basis = "Costs before stock compensation; the reported GAAP lines are in Historicals"
-    shown("gross_profit", note=basis)
-    ratio("Gross margin before stock compensation", "gross_profit", "revenue")
-    shown("operating_costs")
+    apart = kind.depreciates
+    before = "stock compensation and depreciation" if apart else "stock compensation"
+    basis = f"Costs before {before}; the reported GAAP lines are in Historicals"
+    words = "Gross profit before stock compensation and depreciation" if apart else None
+    shown("gross_profit", words=words, note=basis)
+    ratio(f"Gross margin before {before}", "gross_profit", "revenue")
+    if apart:
+        costs()
+        shown("operating_costs", words=f"Operating costs before {before}")
+        shown("credit_losses", note="A cost of the year, from the average credit book")
+        cells = dict.fromkeys(range(2, 7)) | {
+            year_col(y): partial(d.ref, "depreciation", year_col(y)) for y in YEAR_RANGE
+        }
+        note = "Charged beside the cost ratios, so heavy investment lowers profit"
+        d.line("Model", "Depreciation charged as a cost", cells, note=note)
+        ratio("Depreciation, share of revenue", "depreciation", "revenue")
     shown("non_gaap_operating_income", hist="adjusted_operating_income")
     ratio("Non-GAAP operating margin", "non_gaap_operating_income", "revenue", hist=True)
     shown("sbc_cost", hist="sbc", note="Charged once as a cost and never added back")
@@ -256,13 +422,18 @@ def _statements(d: Draft) -> None:
     shown("gaap_operating_income", hist="operating_income", total=True)
     ratio("GAAP operating margin", "gaap_operating_income", "revenue", hist=True)
     shown("ebitda_after_sbc", note="The measure the exit multiple is applied to")
+    if apart:
+        ratio("EBITDA margin after stock compensation", "ebitda_after_sbc", "revenue")
     shown("non_gaap_eps", note="Compared with consensus; it does not set the value")
 
     d.section("Model", "4. Cash flow and owner free cash flow")
     shown("cash_tax")
     shown("depreciation")
     shown("working_capital")
+    shown("credit_cash", note="Inside the working capital line")
     shown("capital_expenditure", hist="capex")
+    if apart:
+        ratio("Capital expenditure, share of revenue", "capital_expenditure", "revenue", hist=True)
     shown("owner_unlevered_fcf", total=True, note="After stock compensation, tax and investment")
     ratio("Margin before interest", "owner_unlevered_fcf", "revenue")
     shown("net_interest")
@@ -281,13 +452,22 @@ def _statements(d: Draft) -> None:
     shown("diluted_shares", hist="diluted_shares")
     shown("deferred_revenue", hist="deferred_revenue_total")
     shown("receivables", hist="receivables")
-    shown("property_and_equipment")
+    if not apart:
+        shown("property_and_equipment")
+        return
+    shown("inventory", opening=("open:inventory_m",))
+    shown("payables", opening=("open:payables_m",))
+    shown("property_and_equipment", opening=("open:ppe_m",))
+    shown("operating_capital", note="Equipment and working balances, without goodwill")
+    shown("nopat")
+    shown("return_on_capital")
 
 
-def _opened(d: Draft, keys: tuple[str, ...]) -> Any:
+def _opened(d: Draft, keys: tuple[str, ...], over: str | None = None) -> Any:
     """The opening balance of a line; an overlay the run does not have adds nothing."""
     held = [d.refs[k] for k in keys if k in d.refs]
-    return sum(held[1:], held[0]) if held else None
+    whole = sum(held[1:], held[0]) if held else None
+    return whole if over is None or whole is None else whole / d.refs[over]
 
 
 def _scenario_inputs(d: Draft) -> None:
@@ -326,7 +506,10 @@ def _shared_inputs(d: Draft) -> None:
     the years after it link to it."""
     d.sub("Model", "Shared by all cases")
     left_out: list[str] = []
+    own = _kind(d.engine)[1].paths
     for key, label, fmt, default in PATHS:
+        if key in _OWN_PATHS and key not in own:
+            continue
         held = {y: d.inputs.get(f"{key}:{y}") for y in YEAR_RANGE}
         whole = d.inputs.get(key)
         if whole is None and default is None and not any(v is not None for v in held.values()):
@@ -358,10 +541,10 @@ def _pinned(d: Draft, number: int, col: int) -> X:
 
 def _opening(d: Draft) -> None:
     d.sub("Model", "Opening balances and the reported part of the first year")
-    for key, label in OPENING:
+    for key, label in opening_names(d.ticker).items():
         if d.inputs.get(key) is not None:
             number = d.line("Model", label, note=d.reasons.get(key))
-            d.input("Model", number, 6, key, fixed=True)
+            d.input("Model", number, 6, key, fmt="d2" if "_units_" in key else "n", fixed=True)
     for key, label, fmt in REPORTED:
         if d.inputs.get(key) is not None:
             number = d.line("Model", label, note=d.reasons.get(key))
@@ -370,12 +553,10 @@ def _opening(d: Draft) -> None:
 
 def _cases(d: Draft) -> None:
     d.section("Model", "7. The three cases in full")
-    overlay = bool(d.inputs.get("overlay"))
+    lines = lines_of(d.ticker, d.engine, d.inputs)
     for case in CASES:
         d.sub("Model", f"{case.title()} case")
-        for label, (words, fmt) in LINES.items():
-            if label in _OVERLAY_LINES and not overlay:
-                continue
+        for label, (words, fmt) in lines.items():
             number = d.line("Model", words, name=f"{case}:{label}")
             for y in YEAR_RANGE:
                 d.slot("Model", number, year_col(y), case, label, y, Look(fmt))
@@ -461,6 +642,9 @@ def market(d: Draft) -> None:
     given("risk_free_rate", "Treasury yield", "p2")
     given("beta", "Beta", "d2", owner=True)
     given("equity_risk_premium", "Equity risk premium", "p2", owner=True)
+    if d.inputs.get("country_risk_premium") is not None:
+        why = "Added to the cost of equity in full; beta does not scale it"
+        given("country_risk_premium", "Country risk premium", "p2", why, owner=True)
     scalar(d, "cost_of_equity", "Cost of equity", "p2")
     if d.inputs.get("cost_of_debt") is not None:
         given("cost_of_debt", "Cost of debt before tax", "p2")
@@ -556,6 +740,12 @@ def values(d: Draft) -> None:
     by_case(d, "implied_growth_check", "Implied growth test", "text", note=note)
     note = "REVIEW when the exit multiple is outside the supported range"
     by_case(d, "fade_check", "Fade range test", "text", note=note)
+    if _kind(d.engine)[1].capital:
+        by_case(d, "opening_capital", "Operating capital at the start", "n")
+        note = "Profit added from first to last year over the capital added before it"
+        by_case(d, "new_capital_return", "Return on the capital the forecast adds", "p", note=note)
+        note = "REVIEW when that is below the return on new capital assumed after the forecast"
+        by_case(d, "new_capital_check", "New capital test", "text", note=note)
 
     d.sub(v, "What each case assumes", UNWEIGHTED)
     last, first = year_col(YEARS), year_col(1)
@@ -828,6 +1018,8 @@ def tests(d: Draft) -> None:
     d.line(v, "Cash flow bridge", small(bridge), fmt="text", note=note, name="test:bridge")
     d.line(v, "Buyback parity", parity_cells, fmt="text", note=parity_note, name="test:parity")
     d.sub(v, "Tests of the whole model", {2: "Result"})
+    if _kind(d.engine)[1].segments[1]:
+        _opening_test(d)
     allowed_row(d)
     room = "Growth over the Treasury yield that marks a growth company"
     note = "Revenue growth in the last year of the base case is tested against it"
@@ -852,6 +1044,19 @@ def tests(d: Draft) -> None:
         note=note,
         name="test:class",
     )
+
+
+def _opening_test(d: Draft) -> None:
+    keys = [f"open:{slot}_revenue_m" for slot in SLOTS]
+    keys += ["open:other_revenue_m", "open:overlay_revenue_m"]
+
+    def whole() -> Any:
+        gap = _opened(d, tuple(keys)) / d.refs["open:revenue_m"] - 1
+        return iff(abs(gap) < dcf_drivers.OPENING_GAP, "OK", "REVIEW")
+
+    note = "The last reported year's segments and other revenue equal its revenue"
+    words = "Opening revenue adds up"
+    d.line("Valuation", words, {2: whole}, fmt="text", note=note, name="test:opening")
 
 
 def _taken_out(before: Sequence[float], after: Sequence[float], price: Sequence[Any]) -> float:
@@ -886,8 +1091,13 @@ SAID = {
 
 def said(d: Draft) -> dict[str, str]:
     """How the model treats the things a reader asks about first."""
-    del d
-    return SAID
+    name, kind = _kind(d.engine)
+    out = dict(SAID)
+    if kind.depreciates:
+        out["Depreciation"] = "A cost beside the cost ratios, from equipment and its yearly rate"
+    if name == "take_rate" and d.inputs.get("overlay"):
+        out["Credit"] = "Losses and funding interest are costs; that funding is not in funded debt"
+    return out
 
 
 def run(d: Draft) -> dict[str, Any]:

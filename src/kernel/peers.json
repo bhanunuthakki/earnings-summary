@@ -1,5 +1,21 @@
 {
  "_source": "legacy comparable_set_members, snapshot 0084, harvested 2026-11-29: llm_ratified, then llm_ratified context-only, then industry_seed; at most six; owner-editable; an entry with a basis is the owner's own set (2026-12-25)",
+ "_sectors": {
+  "cybersecurity": [
+   "CHKP",
+   "CRWD",
+   "CYBR",
+   "FTNT",
+   "OKTA",
+   "PANW",
+   "QLYS",
+   "RPD",
+   "S",
+   "TENB",
+   "VRNS",
+   "ZS"
+  ]
+ },
  "ABNB": [
   "ETSY",
   "UBER",

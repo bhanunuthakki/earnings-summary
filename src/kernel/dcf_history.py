@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
-from kernel import dcf_drivers, dcf_readiness, thesis
+from kernel import dcf_readiness, thesis
 from kernel.dcf_book import FORECAST, Look
 from kernel.dcf_cells import X
 from kernel.dcf_draft import Draft, added
@@ -266,7 +266,7 @@ _MEASURES = {"percent": ("ratio", "p"), "ratio": ("ratio", "p"), "pct": ("ratio"
 
 def _measures(d: Draft, periods: Mapping[int, Span]) -> None:
     """The measures the company's spec names as cross-checks. None of them feeds a value."""
-    spec = dcf_drivers.load_spec(d.ticker)
+    spec = d.spec
     checks = spec.cross_checks if spec else ()
     found = _facts(d, [metric for _, metric in checks])
     for label, metric in checks:

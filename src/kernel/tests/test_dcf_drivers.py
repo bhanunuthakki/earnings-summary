@@ -16,7 +16,7 @@ from typing import Any, cast
 
 import pytest
 
-from kernel import dcf, dcf_drivers, dcf_terminal, reader, valuation
+from kernel import dcf, dcf_archetypes, dcf_drivers, dcf_terminal, reader, valuation
 from kernel.dcf_drivers import CASES, SpecError, load_spec, parse_spec
 from kernel.store import KernelStore
 from kernel.tests import dcf_synthetic as synthetic
@@ -155,7 +155,7 @@ def test_one_archetype_serves_companies_with_and_without_an_overlay(store: Kerne
         f"{case}:overlay_{key}:y{year}": value
         for case in CASES
         for key, value in terms.items()
-        for year in dcf_drivers.ANCHORS
+        for year in dcf_archetypes.ANCHORS
     }
     with pytest.raises(dcf.DcfError, match="overlay switch differs"):
         dcf.save(store, "VEEV", ENGINE, sold, on="2026-03-20", source={})

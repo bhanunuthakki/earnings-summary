@@ -1,13 +1,13 @@
 """``dcf_drivers``: DCF engines built on business drivers, one archetype for each kind of company.
 
-An archetype forecasts the lines that make a business what it is (``acv``: contract value,
-customer loss, expansion, one overlay product); the shared code does the rest the same way for
-each: a GAAP income statement that charges stock compensation once, tax, reinvestment, owner
+An archetype (``dcf_archetypes``) forecasts the lines that make a business what it is: contract
+value and customer loss, segments on one capital base, gross volume and take rate, wafers and
+price, or channels and inventory. The shared code does the rest the same way for each: a GAAP income statement that charges stock compensation once, tax, reinvestment, owner
 free cash flow, WACC, the terminal policy (``dcf_terminal``), the equity bridge, buybacks and
 three parallel cases. Money is in millions, rates are decimals and forecast year 1 is the fiscal
 year in progress, of which only the part not yet reported is valued.
 
-``dcf_specs/<TICKER>.json`` names an issuer's archetype, levers and checks, never a figure or a
+``dcf_specs/<TICKER>.json`` names an issuer's archetype, segments, levers and checks, never a figure or a
 view: the repository is public, so values, debates and class reasons stay in the stored run.
 A new company is a new spec; code here never names one.
 
@@ -27,6 +27,18 @@ from importlib import resources
 from itertools import pairwise
 from typing import Any, cast
 
+from kernel.dcf_archetypes import (
+    ARCHETYPES,
+    DAYS,
+    OVERLAY,
+    SLOTS,
+    SUPPORT,
+    YEARS,
+    Archetype,
+    DriverLever,
+    Numbers,
+    yearly,
+)
 from kernel.dcf_cells import both, iff, known, line, num, same, section, sym, vmax, vmin
 from kernel.dcf_terminal import (
     CLASSES,
@@ -43,126 +55,19 @@ from kernel.dcf_terminal import (
 
 PREFIX = "driver:"
 CASES = ("bear", "base", "bull")
-YEARS = 10
-ANCHORS = (1, 2, 5, 10)  # the forecast years a lever is set for
 RETURN_YEARS = (6, 10)
+OPENING_GAP = 0.01  # how far the opening parts of revenue may be from the whole
 SHARE_FLOOR = 0.5  # buybacks stop when this part of today's shares is left
 GRID_WACC = (-0.01, -0.005, 0.0, 0.005, 0.01)
 GRID_TURNS = (-4, -2, 0, 2, 4)
-DAYS = 365
-
-Numbers = Mapping[str, Any]
-
-
-# --- archetypes ------------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class DriverLever:
-    """One case input. ``better`` is the direction that raises value; the range is a wide sanity
-    limit of the arithmetic, not a view on any company."""
-
-    key: str
-    unit: str  # pct, index or turns
-    better: str  # up or down
-    low: float
-    high: float
-    group: str
-    overlay: bool = False
-    anchors: tuple[int, ...] = ANCHORS
-
-
-@dataclass(frozen=True)
-class Archetype:
-    """The levers of one kind of company and the function that turns them into yearly lines."""
-
-    levers: tuple[DriverLever, ...]
-    opening: tuple[str, ...]  # the balances the business lines start from
-    lines: Callable[[Numbers, Mapping[str, list[Any]]], list[dict[str, Any]]]
-
-
-# The levers any archetype has: operating cost, stock compensation, investment and the exit.
-_SHARED = (
-    DriverLever("sales_marketing", "pct", "down", 0.0, 2.0, "operating_expenses"),
-    DriverLever("research_development", "pct", "down", 0.0, 2.0, "operating_expenses"),
-    DriverLever("general_admin", "pct", "down", 0.0, 2.0, "operating_expenses"),
-    DriverLever("sbc", "pct", "down", 0.0, 1.0, "stock_compensation"),
-    DriverLever("capex", "pct", "down", 0.0, 1.0, "capital_expenditure"),
-    DriverLever("exit_multiple", "turns", "up", 0.1, 100.0, "exit_multiple", anchors=()),
-)
-_ACV = (
-    DriverLever("lost_customers", "pct", "down", 0.0, 1.0, "core_growth"),
-    DriverLever("contraction", "pct", "down", 0.0, 1.0, "core_growth"),
-    DriverLever("expansion", "pct", "up", -1.0, 3.0, "core_growth"),
-    DriverLever("overlay_penetration", "pct", "up", 0.0, 1.0, "overlay", overlay=True),
-    DriverLever("overlay_uplift", "pct", "up", 0.0, 5.0, "overlay", overlay=True),
-    DriverLever("overlay_usage", "index", "up", 0.0, 100.0, "overlay", overlay=True),
-    DriverLever("core_gross_margin", "pct", "up", -1.0, 1.0, "gross_margin"),
-    DriverLever("overlay_gross_margin", "pct", "up", -1.0, 1.0, "gross_margin", overlay=True),
-    DriverLever("deferred_revenue", "pct", "up", 0.0, 3.0, "deferred_revenue"),
-)
-
-
-def _path(f: Numbers, key: str, year: int, default: float = 0.0) -> Any:
-    """A shared line's input for a forecast year: its own, else the one for every year."""
-    return f.get(f"{key}:{year}", f.get(key, default))
-
-
-def _acv_lines(f: Numbers, lever: Mapping[str, list[Any]]) -> list[dict[str, Any]]:
-    """Annual contract value to revenue and gross profit. The core loses customers and seats and
-    gains expansion, new and acquired contracts; an optional overlay product is sold on top of
-    it (the share of the core that has it, its price uplift and an index of its use)."""
-    core, overlay = f["open:core_acv_m"], f.get("open:overlay_acv_m", 0.0)
-    acv = core + overlay
-    sold = bool(lever.get("overlay_penetration"))
-    rows: list[dict[str, Any]] = []
-    for k in range(YEARS):
-        y, before, overlay_before = k + 1, acv, overlay
-        kept = 1 - lever["lost_customers"][k] - lever["contraction"][k] + lever["expansion"][k]
-        acquired = before * _path(f, "acquired_acv_pct", y)
-        core = line("core_acv", y, core * kept + acquired)
-        overlay = 0.0
-        if sold:
-            price = lever["overlay_uplift"][k] * lever["overlay_usage"][k]
-            on_core = core * lever["overlay_penetration"][k] * price
-            overlay = line("overlay_acv", y, iff(same(f["overlay"], 1), on_core, 0.0))
-        acv = line("acv", y, core + overlay)
-        earned = _path(f, "acv_to_revenue", y, 1.0)
-        subscription = line("subscription_revenue", y, earned * (before + acv) / 2)
-        services_pct = _path(f, "services_pct", y)
-        margin = lever["core_gross_margin"][k]
-        gross = subscription * (margin + services_pct * _path(f, "services_gross_margin", y))
-        if sold:
-            overlay_revenue = earned * (overlay_before + overlay) / 2
-            overlay_revenue = line("overlay_revenue", y, overlay_revenue)
-            gross = gross - overlay_revenue * (margin - lever["overlay_gross_margin"][k])
-        rows.append(
-            {
-                "acv": acv,
-                "subscription_revenue": subscription,
-                "revenue": line("revenue", y, subscription * (1 + services_pct)),
-                # before stock compensation, amortization and one-offs
-                "gross_profit": line("gross_profit", y, gross),
-                "deferred_revenue": line("deferred_revenue", y, lever["deferred_revenue"][k] * acv),
-                "contracts_added": line("contracts_added", y, acv - before),
-            }
-        )
-    return rows
-
-
-ARCHETYPES: dict[str, Archetype] = {
-    "acv": Archetype(
-        levers=(*_ACV, *_SHARED),
-        opening=("core_acv_m", "revenue_m", "deferred_revenue_m"),
-        lines=_acv_lines,
-    ),
-}
 # The forecast lines of year 1 that a company's guidance can be tested against.
 GUIDANCE_LINES = (
     "subscription_revenue",
     "revenue",
     "gaap_operating_margin",
     "non_gaap_operating_margin",
+    "adjusted_ebitda_margin",
+    "capital_expenditure",
     "free_cash_flow_margin",
     "non_gaap_eps",
 )
@@ -181,6 +86,16 @@ class SpecLever:
 
 
 @dataclass(frozen=True)
+class Segment:
+    """What a segment slot is called; ``units`` and ``price`` when it is built from them."""
+
+    key: str
+    label: str
+    units: str | None
+    price: str | None
+
+
+@dataclass(frozen=True)
 class Spec:
     """An issuer's model structure: names and links only."""
 
@@ -192,6 +107,7 @@ class Spec:
     cross_checks: tuple[tuple[str, str], ...]  # label and stored metric; never feeds the value
     guidance_tests: tuple[str, ...]
     not_modeled: tuple[str, ...]
+    segments: tuple[Segment, ...] = ()
 
 
 class SpecError(ValueError):
@@ -203,6 +119,7 @@ _SPEC_KEYS = frozenset(
     | {"guidance_tests", "not_modeled"}
 )
 _LEVER_KEYS = frozenset({"key", "label", "unit", "better", "disclosed"})
+_SEGMENT_KEYS = frozenset({"key", "label", "units", "price"})
 _TEXT = 80  # a heading, not an argument
 _METRIC = re.compile(r"[a-z][a-z0-9_]*(?::([A-Z][A-Z0-9.\-]*))?(?::[a-z0-9_]+)+")
 
@@ -261,16 +178,39 @@ def _spec_lever(body: Any, known: Mapping[str, DriverLever]) -> SpecLever:
     return SpecLever(name, label, got["unit"], got["better"], got["disclosed"])
 
 
+def _segments(value: Any, kind: Archetype) -> tuple[Segment, ...]:
+    """The named segments of a spec: the archetype's slots in order, none left out."""
+    out: list[Segment] = []
+    for n, item in enumerate(_items("segments", value)):
+        where = f"segments[{n}]"
+        got = _fields(where, item, _SEGMENT_KEYS)
+        if n >= len(SLOTS) or got["key"] != SLOTS[n]:
+            raise SpecError(f"{where}: the keys are {', '.join(SLOTS)}, in that order")
+        if (got["units"] is None) != (got["price"] is None):
+            raise SpecError(f"{where}: units and price are both named or both null")
+        if kind.priced and got["units"] is None:
+            raise SpecError(f"{where}: this archetype needs the units and the price of a segment")
+        named = [_text(f"{where} {k}", got[k]) if got[k] else None for k in ("units", "price")]
+        out.append(Segment(SLOTS[n], _text(f"{where} label", got["label"]), *named))
+    low, high = kind.segments
+    if not low <= len(out) <= high:
+        raise SpecError(f"segments: {low} to {high} are needed, not {len(out)}")
+    return tuple(out)
+
+
 def parse_spec(body: Any) -> Spec:
-    """A spec from its JSON body. It must hold every lever of its archetype once (the overlay's
-    only when it sells one) and no figure except the schema number."""
-    got = _fields("spec", body, _SPEC_KEYS)
+    """A spec from its JSON body. It must hold every lever of its archetype once (those of an
+    overlay, a segment, a segment's price or a support cost only when the company has one) and no
+    figure except the schema number."""
+    stated = str(cast(dict[str, Any], body).get("archetype")) if isinstance(body, dict) else ""
+    segmented = stated in ARCHETYPES and ARCHETYPES[stated].segments[1] > 0
+    got = _fields("spec", body, _SPEC_KEYS | {"segments"} if segmented else _SPEC_KEYS)
     if got["schema"] != 1:
         raise SpecError(f"unknown schema {got['schema']!r}")
     _no_figures("spec", {k: v for k, v in got.items() if k != "schema"})
     if not isinstance(got["ticker"], str) or not re.fullmatch(r"[A-Z0-9.\-]{1,12}", got["ticker"]):
         raise SpecError("spec: ticker is not a symbol")
-    if got["archetype"] not in ARCHETYPES:
+    if not isinstance(got["archetype"], str) or got["archetype"] not in ARCHETYPES:
         raise SpecError(f"unknown archetype {got['archetype']!r}; one of {', '.join(ARCHETYPES)}")
     if got["margin_basis"] != "gaap":
         raise SpecError("margin_basis must be gaap: a driver model charges stock compensation once")
@@ -280,8 +220,16 @@ def parse_spec(body: Any) -> Spec:
     if not overlay["enabled"] and overlay["label"] is not None:
         raise SpecError("overlay: a label without an enabled overlay")
     named = _text("overlay label", overlay["label"]) if overlay["enabled"] else None
-    known = {v.key: v for v in ARCHETYPES[got["archetype"]].levers if named or not v.overlay}
-    levers = tuple(_spec_lever(v, known) for v in _items("levers", got["levers"]))
+    kind = ARCHETYPES[got["archetype"]]
+    segments = _segments(got["segments"], kind) if segmented else ()
+    parts = {"", *(v.key for v in segments), *(f"{v.key}_price" for v in segments if v.units)}
+    parts |= {OVERLAY} if named else set()
+    listed = _items("levers", got["levers"])
+    support = {v.key for v in kind.levers if v.part == SUPPORT}
+    if any(isinstance(v, dict) and cast(dict[str, Any], v).get("key") in support for v in listed):
+        parts.add(SUPPORT)
+    known = {v.key: v for v in kind.levers if v.part in parts}
+    levers = tuple(_spec_lever(v, known) for v in listed)
     keys = [v.key for v in levers]
     if len(set(keys)) != len(keys) or set(keys) != set(known):
         wrong = sorted(set(known) - set(keys)) or sorted(k for k in keys if keys.count(k) > 1)
@@ -314,6 +262,7 @@ def parse_spec(body: Any) -> Spec:
         cross_checks=tuple(checks),
         guidance_tests=tuple(tests),
         not_modeled=tuple(gaps),
+        segments=segments,
     )
 
 
@@ -329,11 +278,14 @@ def load_spec(ticker: str) -> Spec | None:
 
 
 def spec_check(spec: Spec, engine: str, inputs: Mapping[str, Any]) -> None:
-    """Refuse a run whose engine or overlay is not the one its issuer's spec states."""
+    """Refuse a run whose engine, overlay or segments are not those its issuer's spec states."""
     if engine != PREFIX + spec.archetype:
         raise SpecError(f"{spec.ticker}: the spec's engine is {PREFIX + spec.archetype}")
     if bool(inputs.get("overlay")) != (spec.overlay is not None):
         raise SpecError(f"{spec.ticker}: the run's overlay switch differs from the spec")
+    stated, used = {v.key for v in spec.levers}, {v.key for v in levers_in_use(engine, inputs)}
+    if differ := sorted(stated ^ used):
+        raise SpecError(f"{spec.ticker}: the run and the spec differ on {', '.join(differ[:4])}")
 
 
 # --- inputs ----------------------------------------------------------------------------------
@@ -344,11 +296,31 @@ _DATES = ("valuation_date", "balance_date", "fiscal_year_end")  # date ordinals
 _POSITIVE = ("price", "diluted_shares_m", "open:revenue_m")
 
 
-def _lever_inputs(kind: Archetype, overlay: bool) -> Iterable[tuple[str, DriverLever]]:
+def _in_use(kind: Archetype, i: Mapping[str, Any]) -> tuple[DriverLever, ...]:
+    """The levers a run has: those of every company and those of each part it states. A part is
+    stated by any of its inputs; the overlay by its switch."""
+    fewest = SLOTS[: kind.segments[0]]
+    parts = {"", *fewest}
+    for v in kind.levers:
+        if v.part and any(k in i for case in CASES for k in _path_keys(case, v)):
+            parts.add(v.part)
+    switch = i.get("overlay")
+    if not sym(switch):  # a sheet has overlay cells only when its run has the overlay
+        parts = parts | {OVERLAY} if switch else parts - {OVERLAY}
+    if kind.priced:
+        parts |= {f"{slot}_price" for slot in SLOTS if slot in parts}
+    return tuple(v for v in kind.levers if v.part in parts)
+
+
+def levers_in_use(engine: str, i: Mapping[str, Any]) -> tuple[DriverLever, ...]:
+    """The levers of a run, in the archetype's order."""
+    return _in_use(ARCHETYPES[engine.removeprefix(PREFIX)], i)
+
+
+def _lever_inputs(levers: Iterable[DriverLever]) -> Iterable[tuple[str, DriverLever]]:
+    levers = tuple(levers)
     for case in CASES:
-        for v in kind.levers:
-            if v.overlay and not overlay:
-                continue
+        for v in levers:
             for a in v.anchors:
                 yield f"{case}:{v.key}:y{a}", v
             if not v.anchors:
@@ -386,21 +358,52 @@ def _path_keys(case: str, v: DriverLever) -> list[str]:
     return [f"{whole[0]}:y{y}" for y in range(1, YEARS + 1)] if v.anchors else whole
 
 
+def _needed(f: Numbers, kind: Archetype, parts: set[str]) -> list[str]:
+    """The balances and yearly lines a run needs beside its levers. A yearly line that carries
+    an opening figure on, and that figure, come together."""
+    out = [f"open:{k}" for k in kind.opening]
+    for slot in (s for s in SLOTS if s in parts):
+        out += [f"open:{slot}_{k}_m" for k in dict.fromkeys(("revenue", kind.volume))]
+        out += [f"open:{slot}_units_m"] if f"{slot}_price" in parts else []
+    if OVERLAY in parts:
+        out += [f"open:{k}" for k in kind.overlay_opening]
+    paths = list(kind.needed_paths)
+    for opening, path in kind.balances:
+        if f"open:{opening}" in f:
+            paths.append(path)
+        elif any(k in f for k in (path, *(f"{path}:{y}" for y in range(1, YEARS + 1)))):
+            out.append(f"open:{opening}")
+    return out + [f"{path}:{y}" for path in dict.fromkeys(paths) for y in range(1, YEARS + 1)]
+
+
+def _opening_adds_up(f: Numbers, parts: set[str]) -> None:
+    """The segments must be the whole company, or the forecast would start from another one."""
+    keys = [f"open:{slot}_revenue_m" for slot in SLOTS if slot in parts]
+    if bad := [k for k in f if k.startswith("open:seg_") and f[k] <= 0]:
+        raise ValueError(f"{bad[0]} must be positive")
+    if keys:
+        whole = sum(f[k] for k in keys) + f.get("open:other_revenue_m", 0.0)
+        whole += f["open:overlay_revenue_m"] if OVERLAY in parts else 0.0
+        if abs(whole / f["open:revenue_m"] - 1) > OPENING_GAP:
+            raise ValueError(
+                f"the opening revenue of the parts adds up to {whole:,.0f}m, "
+                f"not to open:revenue_m ({f['open:revenue_m']:,.0f}m)"
+            )
+
+
 def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     """The numeric inputs of a run; a missing or impossible one fails closed. On a sheet only
     their presence is checked: the kernel checks the values when it reads the sheet back."""
     f = {k: num(v) for k, v in i.items() if not isinstance(v, (str, dict, list, type(None)))}
     f.setdefault("overlay", 0.0)
     f.setdefault("basic_shares_m", f.get("diluted_shares_m"))
-    on = sym(f["overlay"]) or bool(f["overlay"])
-    # a sheet of a run without an overlay has no overlay cells, so its switch stays off
-    on = on and (not sym(f["overlay"]) or "base:overlay_penetration:y1" in f)
-    levers = dict(_lever_inputs(kind, on))
-    needed = [*_MARKET, *_RATES, *_DATES, *(f"open:{k}" for k in kind.opening), "tax_rate:1"]
+    used = _in_use(kind, f)
+    parts, levers = {v.part for v in used}, dict(_lever_inputs(used))
+    needed = [*_MARKET, *_RATES, *_DATES, *_needed(f, kind, parts), "tax_rate:1"]
     missing = [k for k in (*needed, *levers) if k not in f and k.partition(":")[0] not in f]
     if missing:
         raise ValueError(f"driver inputs missing: {', '.join(missing[:8])}")
-    f["overlay_built"] = on
+    f["levers"] = used
     if sym(*f.values()):
         return f
     if (stated := i.get("company_class")) is not None and stated not in CLASSES:
@@ -409,8 +412,12 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         raise ValueError("a financial company needs a financial engine, not a driver model")
     if f["overlay"] not in (0, 1):
         raise ValueError("overlay is a switch: 0 or 1")
-    if not f["overlay"] and f.get("open:overlay_acv_m"):
-        raise ValueError("open:overlay_acv_m is set but the overlay is off: count it in the core")
+    for key in ("open:overlay_acv_m", *(f"open:{k}" for k in kind.overlay_opening)):
+        if not f["overlay"] and f.get(key):
+            raise ValueError(f"{key} is set but the overlay is off: count it in the core")
+    slots = [slot in parts for slot in SLOTS]
+    if slots != sorted(slots, reverse=True):
+        raise ValueError(f"the segments are {', '.join(SLOTS)}, in that order")
     if bad := [k for k in _POSITIVE if f[k] <= 0]:
         raise ValueError(f"{bad[0]} must be positive")
     if bad := [k for k in ("cash_m", "total_debt_m") if f[k] < 0]:
@@ -425,22 +432,21 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     for key, v in stated.items():
         if not v.low <= f[key] <= v.high:
             raise ValueError(f"{key} is outside {v.low:g} to {v.high:g}")
+    _opening_adds_up(f, parts)
     return f
 
 
-def _levers(f: Numbers, kind: Archetype, case: str) -> dict[str, list[Any]]:
+def _levers(f: Numbers, case: str) -> dict[str, list[Any]]:
     """Each lever's ten yearly values: straight lines between its anchor years, and the year's
     own value where the run states one between them."""
     out: dict[str, list[Any]] = {}
-    for v in kind.levers:
-        if not v.anchors or (v.overlay and not f["overlay_built"]):
-            continue
+    for v in (v for v in f["levers"] if v.anchors):
         at = [f[f"{case}:{v.key}:y{a}"] for a in v.anchors]
         years = [at[0]]
         for (a, b), (low, high) in zip(pairwise(v.anchors), pairwise(at), strict=True):
             years += [low + (high - low) * n / (b - a) for n in range(1, b - a)] + [high]
-        path = zip(_path_keys(case, v), years, strict=True)
-        out[v.key] = [line(f"lever:{v.key}", k + 1, f.get(*x)) for k, x in enumerate(path)]
+        stated = zip(_path_keys(case, v), years, strict=True)
+        out[v.key] = [line(f"lever:{v.key}", k + 1, f.get(*x)) for k, x in enumerate(stated)]
     return out
 
 
@@ -458,6 +464,7 @@ def driver_wacc(f: Numbers) -> Any:
     cap = _local_price(f) * f["diluted_shares_m"]
     debt = line("debt_weight", None, f["total_debt_m"] / (f["total_debt_m"] + cap))
     equity_cost = f["risk_free_rate"] + f["beta"] * f["equity_risk_premium"]
+    equity_cost = equity_cost + f.get("country_risk_premium", 0.0)
     equity_cost = line("cost_of_equity", None, equity_cost)
     after_tax = f.get("cost_of_debt", 0.0) * (1 - f["long_run_tax_rate"])
     return (1 - debt) * equity_cost + debt * after_tax
@@ -475,43 +482,81 @@ def _discount_years(f: Numbers) -> list[Any]:
 def _statement(f: Numbers, kind: Archetype, case: str) -> list[dict[str, Any]]:
     """The yearly forecast of a case down to owner free cash flow before interest. Stock
     compensation is a cost of GAAP operating income and is never added back."""
-    lever = _levers(f, kind, case)
+    lever = _levers(f, case)
     rows = kind.lines(f, lever)
-    ppe, deferred = f.get("open:ppe_m", 0.0), f["open:deferred_revenue_m"]
-    receivables = f.get("open:receivables_m", 0.0)
+    costs = [v.key for v in f["levers"] if v.group == "operating_expenses"]
+    ppe, receivables = f.get("open:ppe_m", 0.0), f.get("open:receivables_m", 0.0)
+    deferred = f.get("open:deferred_revenue_m", 0.0)
+    held_stock, payables = (f.get(f"open:{k}_m", 0.0) for k in ("inventory", "payables"))
     for k, r in enumerate(rows):
         y, rev = k + 1, r["revenue"]
-        dep = line("depreciation", y, _path(f, "depreciation_rate", y) * ppe)
-        # The cost ratios hold a normal charge for depreciation; a heavier path adds its excess.
+        dep = line("depreciation", y, yearly(f, "depreciation_rate", y) * ppe)
+        # The part of depreciation the cost ratios already hold; what is above it is a cost. By
+        # default that is all of it, or none where the archetype sets depreciation apart.
         within = f"depreciation_in_costs_pct:{y}", "depreciation_in_costs_pct"
-        held = _path(f, within[1], y) * rev if any(w in f for w in within) else dep
-        opex = lever["sales_marketing"][k] + lever["research_development"][k]
-        opex = line("operating_costs", y, rev * (opex + lever["general_admin"][k]))
-        before_sbc = r["gross_profit"] - opex - dep + held
+        held = 0.0 if kind.depreciates else dep
+        held = yearly(f, within[1], y) * rev if any(w in f for w in within) else held
+        opex = line("operating_costs", y, rev * sum(lever[c][k] for c in costs))
+        before_sbc = r["gross_profit"] - opex - r.get("credit_losses", 0.0) - dep + held
         r["non_gaap_operating_income"] = line("non_gaap_operating_income", y, before_sbc)
         r["sbc"] = line("sbc_cost", y, rev * lever["sbc"][k])
-        r["one_offs"] = line("one_offs", y, rev * _path(f, "one_off_pct", y))
-        r["amortization"] = line("amortization", y, _path(f, "amortization_m", y))
+        r["one_offs"] = line("one_offs", y, rev * yearly(f, "one_off_pct", y))
+        r["amortization"] = line("amortization", y, yearly(f, "amortization_m", y))
         ebit = before_sbc - r["sbc"] - r["one_offs"] - r["amortization"]
         r["ebit"] = ebit = line("gaap_operating_income", y, ebit)
-        r["tax_rate"] = _path(f, "tax_rate", y)
-        cash_tax = r["tax_rate"] * (1 - _path(f, "deferred_tax_share", y))
+        r["tax_rate"] = yearly(f, "tax_rate", y)
+        cash_tax = r["tax_rate"] * (1 - yearly(f, "deferred_tax_share", y))
         r["cash_tax"] = line("cash_tax", y, vmax(ebit, 0.0) * cash_tax)
         r["capex"] = line("capital_expenditure", y, rev * lever["capex"][k])
         r["depreciation"] = dep
         ppe = line("property_and_equipment", y, ppe - dep + r["capex"])
-        owed = line("receivables", y, _path(f, "receivables_pct", y) * rev)
-        working = r["deferred_revenue"] - deferred - _path(f, "acquired_deferred_revenue_m", y)
-        working = working - (owed - receivables)
-        working = working - _path(f, "commission_pct", y) * r["contracts_added"]
-        deferred, receivables = r["deferred_revenue"], owed
-        working = working + _path(f, "other_operating_pct", y) * rev
+        owed = line("receivables", y, yearly(f, "receivables_pct", y) * rev)
+        for name in ("deferred_revenue", "inventory", "payables"):
+            if name not in r and f"open:{name}_m" in f:
+                r[name] = line(name, y, yearly(f, f"{name}_pct", y) * rev)
+        now_deferred, now_stock = r.get("deferred_revenue", 0.0), r.get("inventory", 0.0)
+        working = now_deferred - deferred - yearly(f, "acquired_deferred_revenue_m", y)
+        working = working + (receivables - owed) + (held_stock - now_stock)
+        working = working + (r.get("payables", 0.0) - payables) + r.get("credit_cash", 0.0)
+        working = working - yearly(f, "commission_pct", y) * r.get("contracts_added", 0.0)
+        deferred, receivables, held_stock = now_deferred, owed, now_stock
+        payables = r.get("payables", 0.0)
+        working = working + yearly(f, "other_operating_pct", y) * rev
         r["working_capital"] = line("working_capital", y, working)
         flow = ebit - r["cash_tax"] + dep + r["amortization"] + r["working_capital"] - r["capex"]
         r["owner_ufcf"] = line("owner_unlevered_fcf", y, flow)
         r["profit"] = ebit + r["amortization"]
         r["ebitda"] = line("ebitda_after_sbc", y, r["profit"] + dep)
+        if kind.capital:
+            r["capital"] = ppe + receivables + held_stock - payables - deferred
     return rows
+
+
+def _over(part: Any, whole: Any) -> Any:
+    """``part / whole``, or nothing when there is no positive whole to divide by."""
+    return iff(whole > 0, lambda: part / whole, None)
+
+
+def _capital_check(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """What the forecast's investment earns: the yearly return on operating capital, and the
+    profit added for each unit of capital added, against the return the terminal value assumes
+    (``ronic``). Capital is equipment and working balances, without goodwill. It never feeds the
+    value."""
+    kept = 1 - f["long_run_tax_rate"]
+    opening = f["open:ppe_m"] + f.get("open:receivables_m", 0.0) + f.get("open:inventory_m", 0.0)
+    opening = opening - f.get("open:payables_m", 0.0) - f.get("open:deferred_revenue_m", 0.0)
+    opening = line("opening_capital", None, opening)
+    held = [opening, *(r["capital"] for r in rows)]
+    for k, r in enumerate(rows):
+        y, before = k + 1, held[k]
+        nopat = r["nopat"] = line("nopat", y, r["profit"] * kept)
+        r["return_on_capital"] = line("return_on_capital", y, _over(nopat, before))
+        held[y] = r["capital"] = line("operating_capital", y, r["capital"])
+    added, more = held[-2] - opening, rows[-1]["nopat"] - rows[0]["nopat"]
+    got = line("new_capital_return", None, _over(more, added))
+    low = lambda: iff(got < f.get("ronic", RONIC), "REVIEW", "OK")  # noqa: E731
+    check = line("new_capital_check", None, iff(known(got), low, "UNAVAILABLE"))
+    return {"new_capital_return": got, "new_capital_check": check}
 
 
 def _elapsed(f: Numbers) -> Any:
@@ -522,7 +567,7 @@ def _elapsed(f: Numbers) -> Any:
 def _interest_expense(f: Numbers, year: int, floating: Any) -> Any:
     """Year 1 is the reported part plus the rest at the run rate; then the fixed cost of notes
     plus the floating debt still owed."""
-    whole = f.get("fixed_interest_m", 0.0) + floating * _path(f, "floating_debt_rate", year)
+    whole = f.get("fixed_interest_m", 0.0) + floating * yearly(f, "floating_debt_rate", year)
     if year > 1:
         return whole
     rest = f.get("rest_interest_expense_m")
@@ -535,7 +580,7 @@ def _reported(f: Numbers) -> tuple[Any, Any]:
     levered = levered - f.get("ytd:sbc_m", 0.0)
     interest = f.get("ytd:interest_income_m", 0.0) - f.get("ytd:interest_expense_m", 0.0)
     levered = line("reported_levered_fcf", None, levered)
-    unlevered = levered - interest * (1 - _path(f, "tax_rate", 1))
+    unlevered = levered - interest * (1 - yearly(f, "tax_rate", 1))
     return line("reported_unlevered_fcf", None, unlevered), levered
 
 
@@ -638,7 +683,7 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
     rise, price = f.get(f"{case}:buyback_price_growth", 0.0), _local_price(f)
     for k, r in enumerate(rows):
         y = k + 1
-        income = cash * _path(f, "cash_yield", y)
+        income = cash * yearly(f, "cash_yield", y)
         if y == 1:
             income = f.get("ytd:interest_income_m", 0.0) + elapsed * income
         interest = line("net_interest", y, income - _interest_expense(f, y, floating))
@@ -649,10 +694,10 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
             cash = cash + flow - _reported(f)[1]
             average = f.get("first_year_diluted_m", average)
         else:
-            repaid = _path(f, "floating_debt_repaid_m", y)
+            repaid = yearly(f, "floating_debt_repaid_m", y)
             paid = line("buyback_price", y, price * (1 + rise) ** (y - 1.5))
             room = (shares - f["basic_shares_m"] * SHARE_FLOOR) * paid
-            spent = line("buybacks", y, vmin(_path(f, "buyback_share", y) * flow, room))
+            spent = line("buybacks", y, vmin(yearly(f, "buyback_share", y) * flow, room))
             before, shares = shares, line("basic_shares", y, shares - spent / paid)
             cash, floating = cash + flow - spent - repaid, floating - repaid
             average = (before + shares) / 2 + dilutive
@@ -661,7 +706,7 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
         r["cash"] = cash = line("cash", y, cash)
         r["shares"] = shares = line("basic_shares", y, shares)
         r["owner_fcf_per_share"] = line("owner_fcf_per_share", y, flow / average)
-        after_tax = 1 - _path(f, "non_gaap_tax_rate", y, 0.21)
+        after_tax = 1 - yearly(f, "non_gaap_tax_rate", y, 0.21)
         adjusted = (r["non_gaap_operating_income"] + interest) * after_tax / average
         r["non_gaap_eps"] = line("non_gaap_eps", y, adjusted)
     first = rows[0]
@@ -671,6 +716,9 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
             "revenue": first["revenue"],
             "gaap_operating_margin": first["ebit"] / first["revenue"],
             "non_gaap_operating_margin": first["non_gaap_operating_income"] / first["revenue"],
+            "adjusted_ebitda_margin": (first["non_gaap_operating_income"] + first["depreciation"])
+            / first["revenue"],
+            "capital_expenditure": first["capex"],
             "free_cash_flow_margin": (first["owner_fcf"] + first["sbc"]) / first["revenue"],
             "non_gaap_eps": first["non_gaap_eps"],
         }
@@ -713,6 +761,7 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         rows, multiple = _statement(f, kind, name), f[f"{name}:exit_multiple"]
         got = _valued(f, rows, multiple, wacc, mature)
         got |= _terminal_checks(f, rows, got, multiple, wacc) | _owners(f, rows, name)
+        got |= _capital_check(f, rows) if kind.capital else {}
         done[name] = got | {"rows": rows}
 
     case("base")
@@ -726,6 +775,7 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     each = ("terminal_ebitda_m", "terminal_nopat_m", "implied_g", "treasury_g_multiple")
     each += ("fade_low", "fade_high", "implied_g_check", "fade_check", "cross_check_value")
     each += tuple(f"return_year_{y}" for y in RETURN_YEARS if f"return_year_{y}" in base)
+    each += ("new_capital_return", "new_capital_check") if kind.capital else ()
     out |= {k: {c: done[c].get(k) for c in CASES} for k in each}
     out["guidance"] = base["guidance"]
     last, prior = base["rows"][-1]["revenue"], base["rows"][-2]["revenue"]
@@ -743,12 +793,12 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     return out
 
 
-def acv(i: Mapping[str, Any]) -> dict[str, Any]:
-    """A company that sells yearly contracts: ``_acv_lines`` on the shared valuation."""
-    return _run(i, ARCHETYPES["acv"])
+def _engine(kind: Archetype) -> Callable[[Mapping[str, Any]], dict[str, Any]]:
+    return lambda i: _run(i, kind)
 
 
-ENGINES: dict[str, Callable[[Mapping[str, Any]], dict[str, Any]]] = {PREFIX + "acv": acv}
+ENGINES = {PREFIX + name: _engine(kind) for name, kind in ARCHETYPES.items()}
+acv = ENGINES[PREFIX + "acv"]
 
 
 # --- sensitivity -----------------------------------------------------------------------------
@@ -774,11 +824,10 @@ def ranking(engine: str, i: Mapping[str, Any]) -> list[dict[str, Any]]:
     """What each group of levers is worth in dollars per share: the base case with that group
     alone at its bear and at its bull path, widest range first. Groups interact, so the lines
     do not add up to the bear or bull value."""
-    kind = ARCHETYPES[engine.removeprefix(PREFIX)]
     start, out = value(engine, i), list[dict[str, Any]]()
-    groups = dict.fromkeys(v.group for v in kind.levers if i.get("overlay") or not v.overlay)
-    for group in groups:
-        levers = [v for v in kind.levers if v.group == group]
+    used = levers_in_use(engine, i)
+    for group in dict.fromkeys(v.group for v in used):
+        levers = [v for v in used if v.group == group]
         held = {k for v in levers for k in _path_keys("base", v)}
         rest = {k: x for k, x in i.items() if k not in held}
         moved = {
@@ -800,9 +849,12 @@ def ranking(engine: str, i: Mapping[str, Any]) -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: -r["swing"])
 
 
+_GROWTH = frozenset(key for kind in ARCHETYPES.values() for key in kind.growth)
+
+
 def growth_lever(i: Mapping[str, Any], x: Any) -> dict[str, Any]:
-    """Reverse DCF: a parallel shift of the base expansion path."""
-    keys = [k for k in i if k.startswith("base:expansion:")]
+    """Reverse DCF: a parallel shift of the base growth paths (for contracts, of expansion)."""
+    keys = [k for k in i if k.startswith("base:") and k.split(":")[1] in _GROWTH and ":y" in k]
     return {**i, **{k: num(i[k]) + x for k in keys}}
 
 

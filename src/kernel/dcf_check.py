@@ -49,7 +49,7 @@ from kernel.dcf_reading import (
     shown,
     unlinked,
 )
-from kernel.dcf_tabs_driver import LINES
+from kernel.dcf_tabs_driver import LINES, lines_of
 from kernel.dcf_workbook import BRIDGE, RESULT_LABEL, SELECTOR_CELL
 from kernel.store import KernelStore
 
@@ -62,12 +62,6 @@ CLOSE = 1e-6  # how far a saved figure may be from the run's own, as a share of 
 WHOLE = 0.5  # how far sums of rounded reported millions may be apart
 PRICE_ROOM = 0.01  # how far the price of a run may be from the row it cites
 RATE_ROOM_BPS = 10  # the same for its Treasury yield, in basis points
-# The names in a sector whose economics differ from the companies a spec excludes it for.
-SECTOR_NAMES = {
-    "cybersecurity": frozenset(
-        {"CHKP", "CRWD", "CYBR", "FTNT", "OKTA", "PANW", "QLYS", "RPD", "S", "TENB", "VRNS", "ZS"}
-    )
-}
 _V, _M, _H = "Valuation", "Model", "Historicals"
 _NOTES = {_M: MODEL_NOTES, _V: VALUATION_NOTES, _H: HISTORY_NOTES}
 _VALUE = ("4. Value per share", "From cash flow to value")
@@ -156,13 +150,18 @@ class _Subject:
 
     def case(self, case: str) -> dict[str, dict[int, float]]:
         """The yearly figures of one case by the engine's name of the line; ``n/a`` is left out."""
-        names = {words: label for label, (words, _) in LINES.items()}
+        names = {words: label for label, (words, _) in self.lines.items()}
         out: dict[str, dict[int, float]] = {}
         for x in self.rows(_M, f"{case.title()} case"):
             held = {y: self.read.figure(x, year_col(y)) for y in range(1, dcf_drivers.YEARS + 1)}
             if x.label in names:
                 out[names[x.label]] = {y: float(v) for y, v in held.items() if is_number(v)}
         return out
+
+    @cached_property
+    def lines(self) -> dict[str, tuple[str, str]]:
+        """The yearly lines a driver run has, with the words they show as."""
+        return lines_of(self.ticker, self.engine, self.inputs) if self.is_driver else {}
 
     @cached_property
     def by_case(self) -> dict[str, dict[str, dict[int, float]]]:
@@ -536,7 +535,7 @@ def _crossing(s: _Subject) -> Found:
 
 
 def _case_cell(s: _Subject, case: str, label: str, year: int) -> Cell:
-    (x,) = [x for x in s.rows(_M, f"{case.title()} case") if x.label == LINES[label][0]][:1]
+    (x,) = [x for x in s.rows(_M, f"{case.title()} case") if x.label == s.lines[label][0]][:1]
     return _M, x.number, year_col(year)
 
 
@@ -766,7 +765,7 @@ def _crossed(s: _Subject) -> Found:
 def _members(s: _Subject) -> Found:
     group = valuation.peer_set(s.ticker)
     curated, sectors = set(group["median"]), group["excluded_sectors"]
-    barred = {t: k for k in sectors for t in SECTOR_NAMES.get(k, ())}
+    barred = {t: k for k in sectors for t in valuation.sector_names(k)}
     members: dict[str, Cell] = {}
     for x in s.rows(_V, "Peers, price over forward earnings"):
         if x.label == "Median":
@@ -881,6 +880,7 @@ CHECKS: tuple[tuple[str, str, Callable[[_Subject], Found]], ...] = (
     ("R12", "flag", _crossing),
     ("R13", "block", _miscited),
     ("R14", "flag", _own_rate),
+    ("R15", "flag", _reviewed("New capital test", "adds capital that earns under the return used")),
 )
 
 
