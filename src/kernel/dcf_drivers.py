@@ -656,10 +656,17 @@ def _valued(
 
 
 def _terminal_checks(
-    f: Numbers, rows: list[dict[str, Any]], got: Mapping[str, Any], multiple: Any, wacc: Any
+    f: Numbers,
+    rows: list[dict[str, Any]],
+    got: Mapping[str, Any],
+    multiple: Any,
+    wacc: Any,
+    capital_check: Any = None,
 ) -> dict[str, Any]:
     """What the case's exit multiple assumes (``dcf_terminal``), against the Treasury yield and
-    the range a fade supports. Never an input to the value."""
+    the range a fade supports. Never an input to the value. When the case's own forecast return
+    on new capital is below the assumed terminal return (``capital_check == "REVIEW"``), neither
+    terminal test can clear as OK."""
     last, prior = rows[-1], rows[-2]
     nopat, metric = got["terminal_nopat_m"], last["ebitda"]
     g, ronic = f.get("long_run_g", LONG_RUN_G), f.get("ronic", RONIC)
@@ -674,13 +681,18 @@ def _terminal_checks(
     at_treasury = line("treasury_value", None, gordon_value(nopat, treasury, wacc, ronic))
     usable = both(known(at_treasury), nopat > 0, metric > 0)
     supported = iff(usable, lambda: at_treasury / metric, None)
+    ig_check = growth_check(implied, treasury)
+    f_check = fade_check(multiple, low, high)
+    if capital_check is not None:
+        ig_check = iff(same(capital_check, "REVIEW"), "REVIEW", ig_check)
+        f_check = iff(same(capital_check, "REVIEW"), "REVIEW", f_check)
     return {
         "implied_g": implied,
         "treasury_g_multiple": line("treasury_multiple", None, supported),
         "fade_low": low,
         "fade_high": high,
-        "implied_g_check": line("implied_growth_check", None, growth_check(implied, treasury)),
-        "fade_check": line("fade_check", None, fade_check(multiple, low, high)),
+        "implied_g_check": line("implied_growth_check", None, ig_check),
+        "fade_check": line("fade_check", None, f_check),
     }
 
 
@@ -772,8 +784,9 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     def case(name: str) -> None:
         rows, multiple = _statement(f, kind, name), f[f"{name}:exit_multiple"]
         got = _valued(f, rows, multiple, wacc, mature)
-        got |= _terminal_checks(f, rows, got, multiple, wacc) | _owners(f, rows, name)
-        got |= _capital_check(f, rows) if kind.capital else {}
+        cap = _capital_check(f, rows) if kind.capital else {}
+        checks = _terminal_checks(f, rows, got, multiple, wacc, cap.get("new_capital_check"))
+        got |= checks | _owners(f, rows, name) | cap
         done[name] = got | {"rows": rows}
 
     case("base")

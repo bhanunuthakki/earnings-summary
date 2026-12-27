@@ -8,6 +8,7 @@ consensus and the peers say. A gap is stated, never filled, and nothing here mov
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import json
 import re
 import sqlite3
@@ -216,26 +217,38 @@ def _driver_judgments(engine: str, i: Mapping[str, Any]) -> list[Judgment]:
     out: list[Judgment] = []
     for name, members in groups.items():
         label = GROUPS.get(name, name.replace("_", " ").capitalize())
-        paths = [v for v in members if v.anchors]
-        if paths:
-            held = {
-                k: i[f"base:{v.key}:y{v.anchors[0]}"]
-                for v in paths
-                for k in i
-                if k.startswith(f"base:{v.key}:y")
-            }
-            effect = dcf_drivers.value(engine, {**i, **held}) - start
-            out.append(Judgment(name, label, effect, "Base path held at its year 1 level", True))
-            continue
-        moves = [
-            dcf_drivers.value(
-                engine, {**i, **{f"base:{v.key}": i[f"{case}:{v.key}"] for v in members}}
+        has_paths = any(v.anchors for v in members)
+        held = {
+            k
+            for v in members
+            for k in (
+                (k for k in i if k.startswith(f"base:{v.key}:y"))
+                if v.anchors
+                else (f"base:{v.key}",)
             )
-            - start
-            for case in ("bear", "bull")
-        ]
-        effect = max(moves, key=abs)
-        out.append(Judgment(name, label, effect, "Base set to its bear or bull level"))
+        }
+        rest = {k: x for k, x in i.items() if k not in held}
+        moves: list[float] = []
+        for case in ("bear", "bull"):
+            swapped = {
+                f"base:{k.partition(':')[2]}": i[k]
+                for v in members
+                for k in (
+                    (k for k in i if k.startswith(f"{case}:{v.key}:y"))
+                    if v.anchors
+                    else (f"{case}:{v.key}",)
+                )
+                if k in i
+            }
+            if swapped:
+                moves.append(dcf_drivers.value(engine, rest | swapped) - start)
+        effect = max(moves, key=abs, default=0.0)
+        how = (
+            "Base set to its bear or bull path"
+            if has_paths
+            else "Base set to its bear or bull level"
+        )
+        out.append(Judgment(name, label, effect, how, False))
     return out
 
 
@@ -325,7 +338,49 @@ def _sentence(text: str) -> str:
 
 # --- thesis limits ---------------------------------------------------------------------------
 
-_FILLER = frozenset({"gaap", "usd", "total", "company", "consolidated", "reported", "of"})
+_FILLER = frozenset(
+    {
+        "gaap",
+        "usd",
+        "total",
+        "company",
+        "consolidated",
+        "reported",
+        "of",
+        "cc",
+        "fxn",
+        "fx",
+        "neutral",
+        "constant",
+        "currency",
+        "and",
+        "the",
+    }
+)
+_EXPAND = {
+    "ads": ("advertising",),
+    "dap": ("daily", "active", "people"),
+    "foa": ("family", "apps"),
+    "gcp": ("google", "cloud"),
+    "gmv": ("gross", "volume"),
+    "tpv": ("payment", "volume"),
+    "sub": ("subscription",),
+}
+_DISQUALIFY_GROWTH = frozenset(
+    {
+        "margin",
+        "loss",
+        "npl",
+        "roe",
+        "nimal",
+        "share",
+        "intensity",
+        "ratio",
+        "cost",
+        "rate",
+        "ebitda",
+    }
+)
 _LINES: dict[frozenset[str], str] = {
     **{
         frozenset(words.split()): line
@@ -335,6 +390,18 @@ _LINES: dict[frozenset[str], str] = {
                 "subscription revenue growth",
                 "subscription revenues growth",
             ),
+            "acv_growth": (
+                "acv growth",
+                "core acv growth",
+                "arr growth",
+                "subscription arr growth",
+            ),
+            "gross_volume_growth": (
+                "gross bookings growth",
+                "gross volume growth",
+                "gross value growth",
+            ),
+            "payment_volume_growth": ("payment volume growth", "payments volume growth"),
             "gross_margin": ("gross margin", "gross profit margin"),
             "operating_margin": ("operating margin", "operating income margin"),
             "non_gaap_operating_margin": ("non operating margin", "adjusted operating margin"),
@@ -348,6 +415,9 @@ _LINES: dict[frozenset[str], str] = {
 LINE_NAMES = {
     "revenue_growth": "revenue growth",
     "subscription_revenue_growth": "subscription revenue growth",
+    "acv_growth": "annual contract value growth",
+    "gross_volume_growth": "gross volume growth",
+    "payment_volume_growth": "payment volume growth",
     "gross_margin": "gross margin before stock compensation",
     "operating_margin": "GAAP operating margin",
     "non_gaap_operating_margin": "non-GAAP operating margin",
@@ -357,13 +427,62 @@ LINE_NAMES = {
 }
 
 
-def line_of(kpi: str) -> str | None:
-    """The model line a thesis rule's KPI name means, or None: a name with any other word (a
-    segment, an exclusion) is another measure and is not guessed at."""
-    words = set(re.findall(r"[a-z]+", kpi.lower().replace("y/y", "yoy")))
-    if "yoy" in words:
-        words = (words - {"yoy"}) | {"growth"}
-    return _LINES.get(frozenset(words - _FILLER))
+def _norm_words(text: str) -> set[str]:
+    raw = re.findall(r"[a-z]+", text.lower().replace("y/y", "yoy"))
+    words: set[str] = set()
+    for token in raw:
+        if token == "yoy":
+            words.add("growth")
+        elif token in _EXPAND:
+            words.update(_EXPAND[token])
+        else:
+            words.add(token)
+    return words - _FILLER
+
+
+def line_of(kpi: str, spec: dcf_drivers.Spec | None = None) -> tuple[str | None, str | None]:
+    """The model line and display label a thesis rule's KPI name means, or ``(None, None)``.
+
+    Checks aggregate model lines first, then matches segment revenue growth and segment volume
+    growth generically against the company's declarative spec (when given). Never guesses when
+    ambiguous or when a rule asks for a margin/loss/balance-sheet ratio."""
+    words = _norm_words(kpi)
+    direct = _LINES.get(frozenset(words))
+    if direct is not None:
+        return direct, LINE_NAMES[direct]
+    if spec is not None and spec.overlay:
+        ov_tokens = re.findall(r"[a-z]+", spec.overlay.lower())
+        overlay_words = _norm_words(spec.overlay) | {
+            a + b for a, b in itertools.pairwise(ov_tokens)
+        }
+        without_overlay = frozenset(words - overlay_words)
+        direct_overlay = _LINES.get(without_overlay)
+        if direct_overlay is not None:
+            return direct_overlay, LINE_NAMES[direct_overlay]
+    if spec is None or "growth" not in words or (words & _DISQUALIFY_GROWTH):
+        return None, None
+    core = words - {"growth", "revenue", "revenues", "sales", "segment", "net"}
+    if not core:
+        return None, None
+    levers = {v.key: v.label for v in spec.levers}
+    vol_hits: list[tuple[str, str]] = []
+    rev_hits: list[tuple[str, str]] = []
+    for seg in spec.segments:
+        slot, seg_label = seg.key, seg.label
+        seg_words = _norm_words(seg_label)
+        if core <= seg_words:
+            rev_hits.append((f"seg:{slot}:revenue_growth", f"{seg_label} revenue growth"))
+        lev_label = levers.get(f"{slot}_volume", "")
+        if lev_label:
+            unit_part = lev_label.split(":", 1)[1] if ":" in lev_label else lev_label
+            unit_words = _norm_words(unit_part) - {"growth", "revenue", "revenues", "millions"}
+            if unit_words and core <= unit_words:
+                vol_hits.append((f"seg:{slot}:volume_growth", f"{seg_label} volume growth"))
+    if len(vol_hits) == 1 and not (words & {"revenue", "revenues", "sales"}):
+        return vol_hits[0]
+    if len(rev_hits) == 1:
+        return rev_hits[0]
+    return None, None
 
 
 def forecast(engine: str, i: Mapping[str, Any], case: str) -> list[dict[str, float]]:
@@ -374,24 +493,58 @@ def forecast(engine: str, i: Mapping[str, Any], case: str) -> list[dict[str, flo
     if engine not in dcf_drivers.ENGINES:
         return []
     before, subscribed = float(i["open:revenue_m"]), None
+    prev_acv = (
+        float(i["open:core_acv_m"]) + float(i.get("open:overlay_acv_m", 0.0))
+        if "open:core_acv_m" in i
+        else None
+    )
+    prev_vol = sum(
+        float(i[f"open:{slot}_volume_m"])
+        for slot in dcf_drivers.SLOTS
+        if f"open:{slot}_volume_m" in i
+    )
+    prev_seg: dict[str, float | None] = {
+        slot: (float(i[f"open:{slot}_revenue_m"]) if f"open:{slot}_revenue_m" in i else None)
+        for slot in dcf_drivers.SLOTS
+    }
     out: list[dict[str, float]] = []
     for r in dcf_drivers.ENGINES[engine](_base_as(i, case))["rows"]:
         revenue = float(r["revenue"])
-        out.append(
-            {
-                "revenue_growth": revenue / before - 1,
-                "gross_margin": r["gross_profit"] / revenue,
-                "operating_margin": r["ebit"] / revenue,
-                "non_gaap_operating_margin": r["non_gaap_operating_income"] / revenue,
-                "fcf_margin": (r["owner_fcf"] + r["sbc"]) / revenue,
-                "capex_share": r["capex"] / revenue,
-                "sbc_share": r["sbc"] / revenue,
-            }
-        )
+        item: dict[str, float] = {
+            "revenue_growth": revenue / before - 1,
+            "gross_margin": r["gross_profit"] / revenue,
+            "operating_margin": r["ebit"] / revenue,
+            "non_gaap_operating_margin": r["non_gaap_operating_income"] / revenue,
+            "fcf_margin": (r["owner_fcf"] + r["sbc"]) / revenue,
+            "capex_share": r["capex"] / revenue,
+            "sbc_share": r["sbc"] / revenue,
+        }
         now = r.get("subscription_revenue")
         if now is not None and subscribed:
-            out[-1]["subscription_revenue_growth"] = now / subscribed - 1
-        before, subscribed = revenue, now
+            item["subscription_revenue_growth"] = float(now) / subscribed - 1
+        acv_now = r.get("acv")
+        if acv_now is not None and prev_acv:
+            item["acv_growth"] = float(acv_now) / prev_acv - 1
+        vol_now = r.get("volume")
+        if vol_now is not None and prev_vol:
+            item["gross_volume_growth"] = float(vol_now) / prev_vol - 1
+        if "payment_volume_growth" in r:
+            item["payment_volume_growth"] = float(r["payment_volume_growth"])
+        for slot in dcf_drivers.SLOTS:
+            if f"{slot}_volume_growth" in r:
+                item[f"seg:{slot}:volume_growth"] = float(r[f"{slot}_volume_growth"])
+            seg_now = r.get(slot)
+            if seg_now is not None:
+                prev_val = prev_seg[slot]
+                if prev_val:
+                    item[f"seg:{slot}:revenue_growth"] = float(seg_now) / prev_val - 1
+                prev_seg[slot] = float(seg_now)
+        out.append(item)
+        before, subscribed = revenue, float(now) if now is not None else None
+        if acv_now is not None:
+            prev_acv = float(acv_now)
+        if vol_now is not None:
+            prev_vol = float(vol_now)
     return out
 
 
@@ -435,17 +588,19 @@ def thesis_limits(ticker: str, engine: str, i: Mapping[str, Any]) -> list[Limit]
     found = thesis.get(ticker)
     if found is None:
         return []
+    spec = dcf_drivers.load_spec(ticker) if engine in dcf_drivers.ENGINES else None
     paths = {case: forecast(engine, i, case) for case in ("bear", "base")}
     out: list[Limit] = []
     for rule in found.rules.values():
-        line, past = line_of(rule.kpi_name), _past(rule.comparator)
+        line, label = line_of(rule.kpi_name, spec)
+        past = _past(rule.comparator)
         text = _limit_text(rule)
         crossed: dict[str, tuple[int, float]] = {}
         held = {
             case: {year: r[line] for year, r in enumerate(years, 1) if line in r}
             for case, years in paths.items()
         }
-        if past is None or not all(held.values()):
+        if past is None or line is None or not all(held.values()):
             if rule.kpi_name:
                 out.append(Limit(rule.rule_id, rule.kpi_name, text, crossed, tested=False))
             continue
@@ -456,7 +611,7 @@ def thesis_limits(ticker: str, engine: str, i: Mapping[str, Any]) -> list[Limit]
                     crossed[case] = year, value
                     break
         since = min(held["base"])
-        out.append(Limit(rule.rule_id, LINE_NAMES[str(line)], text, crossed, True, since))
+        out.append(Limit(rule.rule_id, label or LINE_NAMES[str(line)], text, crossed, True, since))
     return out
 
 

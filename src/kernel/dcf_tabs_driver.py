@@ -739,11 +739,17 @@ def values(d: Draft) -> None:
     by_case(d, "fade_high", "High end of the supported range", "x1")
     by_case(d, "treasury_value", "Terminal value at growth equal to the Treasury yield", "n")
     by_case(d, "treasury_multiple", "Multiple at growth equal to the Treasury yield", "x1")
-    note = "REVIEW when the implied growth is above the Treasury yield"
+    has_cap = _kind(d.engine)[1].capital
+    cap_suffix = (
+        ", or when forecast return on new capital is below assumed terminal RONIC"
+        if has_cap
+        else ""
+    )
+    note = f"REVIEW when the implied growth is above the Treasury yield{cap_suffix}"
     by_case(d, "implied_growth_check", "Implied growth test", "text", note=note)
-    note = "REVIEW when the exit multiple is outside the supported range"
+    note = f"REVIEW when the exit multiple is outside the supported range{cap_suffix}"
     by_case(d, "fade_check", "Fade range test", "text", note=note)
-    if _kind(d.engine)[1].capital:
+    if has_cap:
         by_case(d, "opening_capital", "Operating capital at the start", "n")
         note = "Profit added from first to last year over the capital added before it"
         by_case(d, "new_capital_return", "Return on the capital the forecast adds", "p", note=note)

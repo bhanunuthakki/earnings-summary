@@ -208,7 +208,15 @@ def _fourth_quarter(read: Reading) -> tuple[dict[kit.Place, Any], dict[kit.Place
     return {}, {("Historicals", a1(row.number, 10)): 999.0}
 
 
-LARGEST = dcf_readiness.GROUPS[dcf_readiness.OPEX_AND_SBC]
+def _first_judged(value: Any, col: int = 2) -> Edit:
+    def work(read: Reading) -> tuple[dict[kit.Place, Any], dict[kit.Place, Any]]:
+        first = read.under(*JUDGED)[0]
+        place = (JUDGED[0], a1(first.number, col))
+        return {place: value}, {place: value}
+
+    return work
+
+
 PEERS = ("Valuation", "Peers, price over forward earnings")
 BASE = ("Model", "Base case")
 FAULTS: list[tuple[str, str, Edit]] = [
@@ -232,8 +240,8 @@ FAULTS: list[tuple[str, str, Edit]] = [
     ("A7", "not the cash spent", _figure(BASE, "Share buybacks", 9_000.0, 9)),
     ("R7", "excluded sector", _typed(PEERS, "CRM", "CRWD", 1)),
     ("R7", "not in the curated", _typed(PEERS, "CRM", "XYZ", 1)),
-    ("R9", "is not in the list", _typed(JUDGED, LARGEST, "Other", 1)),
-    ("R9", "a share, not", _typed(JUDGED, LARGEST, 1.0)),
+    ("R9", "is not in the list", _first_judged("Other", 1)),
+    ("R9", "a share, not", _first_judged(1.0)),
 ]
 
 
