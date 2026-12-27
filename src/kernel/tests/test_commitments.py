@@ -1022,6 +1022,14 @@ def _said(
         ("to go from GAAP {om} to non-GAAP {om} of 31%", {31.0: ADJUSTED}),
         ("positive GAAP {om} and adjusted tax rate of 20%", {20.0: ADJUSTED}),
         ("GAAP and non-GAAP growth, with non-GAAP {om} of 31%", {31.0: ADJUSTED}),
+        # The second figure is the first one's comparison, not the other measure's.
+        ("positive GAAP net income and non-GAAP {om} of 31% versus 29% in the prior year",
+         {31.0: ADJUSTED}),
+        ("positive GAAP net income and non-GAAP {om} of 31%, or 33% excluding FX",
+         {31.0: ADJUSTED}),
+        ("positive GAAP operating income and non-GAAP operating income of $50 million versus "
+         "$40 million last year", {50e6: ADJUSTED}),
+        ("GAAP and non-GAAP margin of 14% versus 31%", {14.0: GAAP, 31.0: ADJUSTED}),
         # A basis that is no figure's.
         ("to be GAAP profitable and deliver non-GAAP {om} of 31% and 35% growth",
          {31.0: ADJUSTED}),
@@ -1076,6 +1084,7 @@ def test_each_figure_of_a_quote_keeps_its_own_basis(
         ("While we don\N{RIGHT SINGLE QUOTATION MARK}t guide to GAAP, we expect operating margin "
          "of 31%.", None),
         ("We do not provide GAAP guidance, but we expect operating margin of 31%.", None),
+        ("While we don't guide on a GAAP basis, we expect operating margin of 31%.", None),
         ("We do not expect GAAP operating margin above 31%.", GAAP),
         ("We don't guide to GAAP, and non-GAAP operating margin should be 31%.", ADJUSTED),
         ("We don't guide to GAAP or non-GAAP, but we expect operating margin of 31%.", None),

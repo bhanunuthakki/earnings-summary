@@ -1082,6 +1082,12 @@ def test_a_quote_with_both_bases_tags_only_its_non_gaap_figure(
             False,
             True,
         ),
+        (
+            "While we don't guide on a GAAP basis, we expect operating margin of 31%.",
+            31.0,
+            False,
+            True,
+        ),
     ],
 )
 @pytest.mark.parametrize("opening", ["Welcome.", NON_GAAP_CALL], ids=["plain", "disclaimer"])
