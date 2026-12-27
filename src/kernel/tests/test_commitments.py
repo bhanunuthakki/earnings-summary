@@ -1001,6 +1001,15 @@ def _said(
         ("GAAP and non-GAAP {om} of 14%-15% and 31%-32%",
          {14.0: GAAP, 15.0: GAAP, 31.0: ADJUSTED, 32.0: ADJUSTED}),
         ("GAAP {om} and non-GAAP {om} of 14% and 31%", {14.0: GAAP, 31.0: ADJUSTED}),
+        # Two names for two figures.
+        ("GAAP net loss per share and non-GAAP earnings per share of $0.50 and $0.10, respectively",
+         {0.5: GAAP, 0.1: ADJUSTED}),
+        ("GAAP operating income and non-GAAP {om} of $50 million and 31%",
+         {50e6: GAAP, 31.0: ADJUSTED}),
+        ("GAAP operating income and non-GAAP {om} of $50 million to $55 million and 31% to 32% "
+         "for the full year", {50e6: GAAP, 55e6: GAAP, 31.0: ADJUSTED, 32.0: ADJUSTED}),
+        ("GAAP revenue and adjusted EBITDA of $90 million and $20 million, respectively",
+         {90e6: GAAP, 20e6: ADJUSTED}),
         ("GAAP {om} of 14% and non-GAAP of 31%", {14.0: GAAP, 31.0: ADJUSTED}),
         ("GAAP {om} of 14%, and non-GAAP of 31%, up from 29%", {14.0: GAAP, 29.0: ADJUSTED}),
         ("a gap from GAAP {om} to non-GAAP {om} of 31%", {31.0: ADJUSTED}),
@@ -1009,6 +1018,8 @@ def _said(
         ("{om} on both a GAAP and a non-GAAP basis of 14%", {14.0: None}),
         # Two bases that are not one label: the last one is the figure's.
         ("GAAP net income and non-GAAP {om} of 31% and $4 billion of cash", {31.0: ADJUSTED}),
+        ("GAAP net income and non-GAAP {om} of 31% and 35% growth", {31.0: ADJUSTED}),
+        ("to go from GAAP {om} to non-GAAP {om} of 31%", {31.0: ADJUSTED}),
         ("positive GAAP {om} and adjusted tax rate of 20%", {20.0: ADJUSTED}),
         ("GAAP and non-GAAP growth, with non-GAAP {om} of 31%", {31.0: ADJUSTED}),
         # A basis that is no figure's.
@@ -1017,6 +1028,11 @@ def _said(
         ("to be GAAP profitable with {om} of 31%", {31.0: None}),
         ("GAAP profitability and {om} of 31%", {31.0: None}),
         ("GAAP profitability of 14%", {14.0: GAAP}),
+        ("to remain profitable on a GAAP basis with {om} of 31%", {31.0: None}),
+        ("to be profitable for the full year on a GAAP basis, with {om} of 31%", {31.0: None}),
+        ("profitability on both a GAAP and a non-GAAP basis and {om} of 31%", {31.0: None}),
+        ("profitability on a GAAP basis and non-GAAP {om} of 31%", {31.0: ADJUSTED}),
+        ("profitability on a GAAP basis of 14%", {14.0: GAAP}),
         ("net income, GAAP and non-GAAP, of $14 and $31", {14.0: GAAP, 31.0: ADJUSTED}),
         # The basis after the figure.
         ("{om} of 14% on a GAAP basis and 31% on a non-GAAP basis", {14.0: GAAP, 31.0: ADJUSTED}),
@@ -1061,11 +1077,19 @@ def test_each_figure_of_a_quote_keeps_its_own_basis(
          "of 31%.", None),
         ("We do not provide GAAP guidance, but we expect operating margin of 31%.", None),
         ("We do not expect GAAP operating margin above 31%.", GAAP),
+        ("We don't guide to GAAP, and non-GAAP operating margin should be 31%.", ADJUSTED),
+        ("We don't guide to GAAP or non-GAAP, but we expect operating margin of 31%.", None),
         ("All our guidance is non-GAAP. We expect operating margin of 31%.", ADJUSTED),
     ],
 )  # fmt: skip
 def test_a_basis_named_for_something_else_is_not_the_figures(quote: str, basis: str | None) -> None:
     assert commitments.claim_basis(_said(quote, 31.0)) == basis
+
+
+def test_a_negated_label_of_two_bases_still_gives_each_figure_its_own() -> None:
+    quote = "We do not expect GAAP and non-GAAP operating margin to fall below 14% and 31%."
+    assert commitments.claim_basis(_said(quote, 14.0)) == GAAP
+    assert commitments.claim_basis(_said(quote, 31.0)) == ADJUSTED
 
 
 @pytest.mark.parametrize(

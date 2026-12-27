@@ -110,10 +110,14 @@ _BASIS_AFTER = re.compile(
 _JOIN = r"(?: basis)?,? ?(?:/|&|(?:and|or|versus|vs|as well as)\b\.?),? ?(?:on )?(?:an? )?"
 _JOINED = re.compile(_JOIN, re.IGNORECASE)
 _LABEL = rf"(?:{_BASIS}{_JOIN})?{_BASIS}"
-# A basis that is no figure's: "GAAP profitable", "we don't guide to GAAP, but".
+# A basis that is no figure's: "GAAP profitable", "profitable on a GAAP basis", "we don't guide to
+# GAAP, but"; not the first half of a label, as in "we do not expect GAAP and non-GAAP margin".
 _NO_FIGURE = re.compile(
     rf"{_LABEL} profitab(?:le\b|ility\b(?! (?:margins?|of|at|is)\b))"
-    rf"|(?:n[{_LOOKALIKES[0]}]t|not)(?: [a-z]+){{1,3}} {_LABEL}(?=[),;.]| guidance\b| {_TURN})",
+    rf"|\bprofitab(?:le{_ON}{{0,4}}?|ility) (?:on|in)(?: both)?(?: an?)? {_LABEL} (?:basis|terms)\b"
+    r"(?! (?:of|at|is)\b)"
+    rf"|(?:n[{_LOOKALIKES[0]}]t|not)(?: [a-z]+){{1,3}} {_LABEL}"
+    rf"(?=[),;.]| guidance\b|(?!{_JOIN}{_BASIS}) {_TURN})",
     re.IGNORECASE,
 )
 # From a basis to its figure with no measure between them: "non-GAAP of about 31%".
@@ -123,6 +127,14 @@ _TO = re.compile(r"\s*(?:-|to)\s*-?")  # joins the two ends of a range
 _BETWEEN = re.compile(r"\b(?:between|from)\W*$", re.IGNORECASE)
 _PAIRED = re.compile(  # joins two figures that share one name: "14% and 31%"
     r"(?:\W|\b(?:and|or|versus|vs|about|approximately|around|roughly)\b)*", re.IGNORECASE
+)
+_RESPECTIVELY = re.compile(r",? respectively\b", re.IGNORECASE)
+# What follows the second of two figures that has no name of its own: "$50 million and 31% for the
+# year", not "31% and $4 billion of cash" or "31% and 35% growth".
+_UNNAMED = re.compile(
+    rf"[),;.]|$| {_TURN}| (?:for|at|as|by|during|this|next|excluding|including)\b"
+    r"| in (?:the|our|fiscal|fy\s?\d+|q[1-4]|h[12]|20\d\d)\b",
+    re.IGNORECASE,
 )
 Writer = Callable[[str], str]
 
@@ -389,10 +401,14 @@ def _basis(quote: str, value: float) -> str | None:
         joined = _JOINED.fullmatch(between)
         first, named = _MEASURE.search(between), _MEASURE.search(lead, last.end())
         again = first and named and first[0].lower() == named[0].lower()
-        # "GAAP and non-GAAP operating margin of 14% and 31%", or the same with the measure said
-        # twice: each figure has the basis in its place.
-        if (joined or again) and n - at < 2 and paired(at):
-            return _one_basis([(before, last)[n - at][0]])
+        if n - at < 2 and paired(at):
+            end = placed[at + 1][1]
+            # "GAAP operating income and non-GAAP operating margin of $50 million and 31%"
+            two = first and named and _UNNAMED.match(quote, end) and not paired(at + 1)
+            # "GAAP and non-GAAP operating margin of 14% and 31%", or the same with the measure
+            # said twice: each figure has the basis in its place.
+            if joined or again or two or _RESPECTIVELY.match(quote, end):
+                return _one_basis([(before, last)[n - at][0]])
         if joined:
             return _one_basis([before[0], last[0]])
         # "From GAAP operating margin to non-GAAP operating margin of 31%": the last one.

@@ -1048,6 +1048,10 @@ NET_LOSSES = "We expect GAAP net loss per share of $0.50 and non-GAAP net loss p
          "calc:operating_margin", 14.0, 31.0),
         ("We expect GAAP and non-GAAP operating margin of 14% and 31%, respectively.",
          "calc:operating_margin", 14.0, 31.0),
+        ("We do not expect GAAP and non-GAAP operating margin to fall below 14% and 31%.",
+         "calc:operating_margin", 14.0, 31.0),
+        ("We expect GAAP net loss per share and non-GAAP earnings per share of $0.50 and $0.10, "
+         "respectively.", "fin:eps_diluted", 0.5, 0.1),
         (NET_LOSSES, "fin:eps_diluted", -0.5, -0.1),
         (NET_LOSSES, "fin:eps_diluted", 0.5, 0.1),
     ],
@@ -1072,6 +1076,12 @@ def test_a_quote_with_both_bases_tags_only_its_non_gaap_figure(
         ("We expect operating margin of 18% as our core business grows.", 18.0, False, True),
         (MARGIN_AND_SHARES, 31.5, False, True),
         ("We expect to be GAAP profitable with operating margin of 31%.", 31.0, False, True),
+        (
+            "We expect to remain profitable on a GAAP basis with operating margin of 31%.",
+            31.0,
+            False,
+            True,
+        ),
     ],
 )
 @pytest.mark.parametrize("opening", ["Welcome.", NON_GAAP_CALL], ids=["plain", "disclaimer"])
