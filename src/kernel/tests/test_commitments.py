@@ -964,3 +964,94 @@ def test_claims_found_after_an_empty_read_stand(store: KernelStore) -> None:
     _ran(store, "ok", "2026-01-01T00:00:00+00:00", returned=0, admitted=0, answer="[]")
     assert _extract(store, _claim())["admitted"] == 1
     assert len(commitments.claims(store, "ACME")) == 1
+
+
+GAAP, ADJUSTED = "gaap", "non_gaap"
+
+
+def _said(
+    quote: str, low: float, high: float | None = None, basis: str | None = None
+) -> commitments.Claim:
+    return commitments.Claim(
+        1, "calc:operating_margin", "2026-09-30", "2026-12-31", "range" if high else "eq", low,
+        high, "percent", quote, None, basis=basis,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("quote", "bases"),
+    [
+        # A figure whose digits end another one, or that another one rounds to.
+        ("non-GAAP {om} of 12% and GAAP {om} of 2%", {2.0: GAAP, 12.0: ADJUSTED}),
+        ("GAAP {om} of 2% and non-GAAP {om} of 12%", {2.0: GAAP, 12.0: ADJUSTED}),
+        ("GAAP {om} of 14% and non-GAAP {om} of 4%", {14.0: GAAP, 4.0: ADJUSTED}),
+        ("GAAP {om} of 14% and non-GAAP {om} of 14.5%", {14.0: GAAP, 14.5: ADJUSTED}),
+        # Words between the basis and the measure.
+        ("GAAP full-year {om} of 14% and non-GAAP full-year {om} of 31%",
+         {14.0: GAAP, 31.0: ADJUSTED}),
+        ("GAAP fourth-quarter EPS of $1.20 and adjusted Q4 2026 EPS of $3.90",
+         {1.2: GAAP, 3.9: ADJUSTED}),
+        ("GAAP Q4 {om} of 14% and non-GAAP FY26 {om} of 31%", {14.0: GAAP, 31.0: ADJUSTED}),
+        # A loss, which a claim can hold as a negative figure.
+        ("GAAP net loss per share of $0.50 and non-GAAP net loss per share of $0.10",
+         {-0.5: GAAP, 0.5: GAAP, -0.1: ADJUSTED, 0.1: ADJUSTED}),
+        # One name for two figures.
+        ("GAAP and non-GAAP {om} of 14% and 31%, respectively", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("non-GAAP and GAAP {om} of 31% and 14%, respectively", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("GAAP and non-GAAP {om} of 14%-15% and 31%-32%",
+         {14.0: GAAP, 15.0: GAAP, 31.0: ADJUSTED, 32.0: ADJUSTED}),
+        ("GAAP {om} and non-GAAP {om} of 14% and 31%", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("GAAP {om} of 14% and non-GAAP of 31%", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("GAAP {om} of 14%, and non-GAAP of 31%, up from 29%", {14.0: GAAP, 29.0: ADJUSTED}),
+        ("a gap from GAAP {om} to non-GAAP {om} of 31%", {31.0: ADJUSTED}),
+        ("GAAP and non-GAAP {om} of 14%", {14.0: None}),
+        # The basis after the figure.
+        ("{om} of 14% on a GAAP basis and 31% on a non-GAAP basis", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("{om} of 31% (non-GAAP) and 14% (GAAP)", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("GAAP {om} of 14% versus 31% (non-GAAP)", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("{om} of 31% for the full year on a non-GAAP basis", {31.0: ADJUSTED}),
+        ("{om} of 14% on a GAAP basis, or 31% excluding stock compensation on a non-GAAP basis",
+         {14.0: GAAP, 31.0: ADJUSTED}),
+        ("{om} of 31%, on an adjusted basis", {31.0: ADJUSTED}),
+        ("{om} between 30% and 31% (non-GAAP)", {30.0: ADJUSTED, 31.0: ADJUSTED}),
+        ("14% GAAP {om} and 31% non-GAAP {om}", {14.0: GAAP, 31.0: ADJUSTED}),
+        ("non-GAAP {om} 31% GAAP {om} 14%", {14.0: GAAP, 31.0: ADJUSTED}),
+        # The basis of another measure, or of another figure, is not this one's.
+        ("GAAP gross margin of 60% and non-GAAP of 65%, and {om} of 20%", {20.0: None}),
+        ("GAAP gross margins of 60% and operating margins of 20%", {60.0: GAAP, 20.0: None}),
+        ("GAAP revenue of $10 billion and a 31% {om}", {31.0: None}),
+        ("{om} of 31%, versus GAAP {om} of 14%", {14.0: GAAP, 31.0: None}),
+        ("{om} of 31.5% and free cash flow margin of 35%, and GAAP diluted weighted average "
+         "outstanding shares of 1.04 billion", {31.5: None, 35.0: None}),
+        # Not words of a basis.
+        ("{om} of 18% as our core business grows", {18.0: None}),
+        ("core {om} of 18% on underlying demand", {18.0: None}),
+        # Other dashes a source prints.
+        ("non\N{NON-BREAKING HYPHEN}GAAP {om} of 31%", {31.0: ADJUSTED}),
+        ("GAAP and non-GAAP {om} of 14%\N{EN DASH}15% and 31%\N{EN DASH}32%",
+         {14.0: GAAP, 31.0: ADJUSTED}),
+    ],
+)  # fmt: skip
+def test_each_figure_of_a_quote_keeps_its_own_basis(
+    quote: str, bases: dict[float, str | None]
+) -> None:
+    text = f"We expect {quote.format(om='operating margin')}."
+    assert {low: commitments.claim_basis(_said(text, low)) for low in bases} == bases
+
+
+@pytest.mark.parametrize(
+    ("stored", "basis"),
+    [("gaap", GAAP), ("GAAP", GAAP), ("non_gaap", ADJUSTED), ("non-gaap", ADJUSTED),
+     ("adjusted", ADJUSTED), ("unknown", None), (None, None)],
+)  # fmt: skip
+def test_a_stored_basis_stands_over_the_quote(stored: str | None, basis: str | None) -> None:
+    assert commitments.claim_basis(_said("Operating margin of 31%", 31.0, basis=stored)) == basis
+    other = "non-GAAP" if basis == GAAP else "GAAP"
+    read = commitments.claim_basis(_said(f"{other} operating margin of 31%", 31.0, basis=stored))
+    assert read == (basis or GAAP)
+
+
+def test_the_top_of_a_range_gives_the_basis_its_bottom_does_not() -> None:
+    quote = "Operating margin of 30% at the low end and 32% (non-GAAP) at the high end."
+    assert commitments.claim_basis(_said(quote, 30.0)) is None
+    assert commitments.claim_basis(_said(quote, 30.0, 32.0)) == ADJUSTED

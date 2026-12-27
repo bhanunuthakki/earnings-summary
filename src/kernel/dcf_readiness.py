@@ -720,8 +720,6 @@ _SUBSCRIPTION = re.compile(r"\bsubscriptions? revenues?\b")
 _SALES = re.compile(r"\b(?:subscriptions? )?(?:revenues?|sales)\b")
 _SEGMENT = re.compile(r"seg(?:ment)?:revenues?\[[^=\]]+=subscriptions?(?: and circulation)?\]")
 _PART = re.compile(r"seg(?:ment)?:")
-_NON_GAAP = re.compile(r"\bnon-?\s?gaap\b|\badjusted\b")
-_MEASURE = re.compile(r"\b(?:margin|eps|earnings|income|profit)\b")
 _FIGURE = re.compile(r"\d[\d,]*(?:\.\d+)?")
 _YEAR = re.compile(r"20\d\d")
 
@@ -737,23 +735,8 @@ def _is_figure(shown: float, value: float) -> bool:
     return any(abs(shown * scale - abs(value)) <= room for scale in (1, 1e3, 1e6, 1e9))
 
 
-def _basis(quote: str, value: float) -> str | None:
-    """Whether a quote states ``value`` as a GAAP figure or an adjusted one; None when it says
-    neither or both. Only the words about that figure count, from the last measure named before
-    it: "operating margin of 30%, and GAAP shares of 1.04 billion" names no basis for the 30%."""
-    figures = _figures(quote)
-    at = next((m.start() for m, shown in figures if _is_figure(shown, value)), None)
-    if at is not None:
-        named = max((m.start() for m in _MEASURE.finditer(quote, 0, at)), default=0)
-        start = max((m.end() for m, _ in figures if m.end() <= named), default=0)
-        quote = quote[start:at]
-    adjusted = bool(_NON_GAAP.search(quote))
-    gaap = "gaap" in _NON_GAAP.sub(" ", quote)
-    return None if adjusted == gaap else "gaap" if gaap else "non_gaap"
-
-
-def _claimed_basis(claim: commitments.Claim) -> str | None:
-    return _basis(" ".join(claim.quote.lower().split()), claim.low)
+_basis = commitments._basis  # pyright: ignore[reportPrivateUsage]
+_claimed_basis = commitments.claim_basis
 
 
 def _guided_line(claim: commitments.Claim) -> tuple[str, bool] | None:

@@ -90,6 +90,28 @@ _SAME_WORDS = {
 }
 # A second name inside a KPI name: "(NRR)", but not "(% of gross bookings)", how it is computed.
 _SECOND_NAME = re.compile(r"\(([^()%/]*)\)")
+# The accounting basis of a figure. "core" and "underlying" are not here: "as our core business
+# grows" says nothing about a margin.
+_BASIS = r"(?:\bnon-?\s?gaap\b|\badjusted\b|\bpro[- ]?forma\b|\bgaap\b)"
+_BASIS_WORD = re.compile(_BASIS, re.IGNORECASE)
+_MEASURE = re.compile(r"\b(?:margins?|eps|earnings|income|profits?|loss(?:es)?)\b", re.IGNORECASE)
+_TURN = r"(?:and|or|versus|vs|from|to|against|compared|than|with|while|whereas|but)\b"
+_ON = rf"(?: (?!{_TURN})[a-z-]+)"  # a word that goes on about the same figure
+_BASIS_AFTER = re.compile(
+    rf"\s?\((?:on an? )?({_BASIS}){_ON}{{0,4}}\)"  # "31% (non-GAAP)"
+    # "31% on a non-GAAP basis", "31%, on a non-GAAP basis."
+    rf"|{_ON}{{0,5}}? (?:on an?|in) ({_BASIS}) (?:basis|terms)\b"
+    rf"|, (?:on an?|in) ({_BASIS}) (?:basis|terms)\b(?=[),;.](?!\W*\d)|$| {_TURN})"
+    # "31% non-GAAP", "14% GAAP operating margin and", not "14% non-GAAP operating margin 31%"
+    rf"|(?: in)? ({_BASIS}){_ON}{{0,4}}?(?=[),;.]|$| {_TURN})",
+    re.IGNORECASE,
+)
+_MEASURE_AFTER = re.compile(rf"{_ON}{{0,3}}? {_MEASURE.pattern}", re.IGNORECASE)
+_TO = re.compile(r"\s*(?:-|to)\s*-?")  # joins the two ends of a range
+_BETWEEN = re.compile(r"\b(?:between|from)\W*$", re.IGNORECASE)
+_PAIRED = re.compile(  # joins two figures that share one name: "14% and 31%"
+    r"(?:\W|\b(?:and|or|versus|vs|about|approximately|around|roughly)\b)*", re.IGNORECASE
+)
 Writer = Callable[[str], str]
 
 
@@ -285,6 +307,91 @@ def stating(claim: Claim) -> str:
     ]
     hits.sort(key=lambda s: -len(named & set(re.findall(r"[a-z]{3,}", s.lower()))))
     return " … ".join(hits[:3])[:SHOWN_QUOTE]
+
+
+def _one_basis(words: Collection[str]) -> str | None:
+    """The basis all of ``words`` name; None for none or for both."""
+    said = {"gaap" if word.lower() == "gaap" else "non_gaap" for word in words}
+    return said.pop() if len(said) == 1 else None
+
+
+def _placed_figures(quote: str) -> list[tuple[int, int, list[artifacts.Figure]]]:
+    """Where each figure of a quote starts and ends; a range is one place with two figures."""
+    out: list[tuple[int, int, list[artifacts.Figure]]] = []
+    for figure, start, end in artifacts._placed(quote):  # pyright: ignore[reportPrivateUsage]
+        if out:
+            first, last, held = out[-1]
+            link = quote[last:start]
+            between = link.strip().lower() == "and" and _BETWEEN.search(quote, 0, first)
+            if len(held) == 1 and (_TO.fullmatch(link) or between):
+                out[-1] = first, end, [*held, figure]
+                continue
+        out.append((start, end, [figure]))
+    return out
+
+
+def _off(figure: artifacts.Figure, value: float) -> float | None:
+    """How far a printed figure is from ``value``; None when it does not state it. A figure can
+    leave out its scale ("in millions"), and a claim can hold more decimals than its quote."""
+    apart = min(abs(figure.value * scale - abs(value)) for scale in (1, 1e3, 1e6, 1e9))
+    return apart if apart <= max(5e-4 * abs(value), figure.tolerance) + 1e-9 else None
+
+
+def _basis(quote: str, value: float) -> str | None:
+    """Whether a quote states ``value`` as a ``gaap`` figure or a ``non_gaap`` one; None when it
+    does not say. Only the words about that figure count: those right after it ("31% (non-GAAP)"),
+    else those before it, back to the last measure named: "operating margin of 30%, and GAAP shares
+    of 1.04 billion" names no basis for the 30%."""
+    quote = re.sub(f"[{_LOOKALIKES[2]}]", "-", " ".join(quote.split()))
+    placed = _placed_figures(quote)
+    offs = [[off for f in held if (off := _off(f, value)) is not None] for *_, held in placed]
+    if not any(offs):
+        return _one_basis(_BASIS_WORD.findall(quote))
+    after = [_BASIS_AFTER.match(quote, end) for _, end, _ in placed]
+    # The words before each figure, less those that belong to the figure before them.
+    starts = [0, *(m.end() if m else p[1] for m, p in zip(after, placed, strict=True))]
+    leads = [quote[start : p[0]] for start, p in zip(starts, placed, strict=False)]
+
+    def paired(n: int) -> bool:
+        """Whether figure ``n`` and the next one share the words before them."""
+        return n + 1 < len(placed) and bool(
+            _PAIRED.fullmatch(quote, placed[n][1], placed[n + 1][0])
+        )
+
+    def read(n: int) -> str | None:
+        if own := after[n]:
+            return _one_basis([word for word in own.groups() if word])
+        at = n
+        while not (said := list(_BASIS_WORD.finditer(leads[at]))):
+            named = _MEASURE.search(leads[at])
+            if at == 0 or named or (at == n and _MEASURE_AFTER.match(quote, placed[n][1])):
+                return None
+            at -= 1
+        basis = _one_basis([m[0] for m in said])
+        if basis is not None:
+            return basis
+        # "GAAP and non-GAAP operating margin of 14% and 31%": each figure has the basis in its
+        # place. "From GAAP operating margin to non-GAAP operating margin of 31%": the last one.
+        if len(said) == 2 and n - at < 2 and paired(at):
+            return _one_basis([said[n - at][0]])
+        before, last = said[-2:]
+        apart = _MEASURE.search(leads[at], before.end(), last.start())
+        return _one_basis([last[0]]) if apart and _MEASURE.search(leads[at], last.end()) else None
+
+    nearest = min(min(off) for off in offs if off)
+    found = {read(n) for n, off in enumerate(offs) if off and min(off) == nearest} - {None}
+    return found.pop() if len(found) == 1 else None
+
+
+def claim_basis(claim: Claim) -> str | None:
+    """The accounting basis of a claim's figure, ``gaap`` or ``non_gaap``: the one stored with the
+    fact, else the one its quote gives that figure; None when neither says."""
+    stored = _one_basis(_BASIS_WORD.findall((claim.basis or "").replace("_", "-")))
+    if stored is not None:
+        return stored
+    quote = stating(claim)  # not a whole carried call section
+    said = _basis(quote, claim.low)
+    return _basis(quote, claim.high) if said is None and claim.high is not None else said
 
 
 def admit(

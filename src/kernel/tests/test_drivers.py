@@ -1034,37 +1034,52 @@ def test_guidance_whose_own_words_are_non_gaap_says_so(
     assert f"FY 2026-12-31: {shown}" in table
 
 
+NET_LOSSES = "We expect GAAP net loss per share of $0.50 and non-GAAP net loss per share of $0.10."
+
+
+@pytest.mark.parametrize("opening", ["Welcome.", NON_GAAP_CALL], ids=["plain", "disclaimer"])
+@pytest.mark.parametrize("adjusted", [False, True], ids=["gaap", "non-gaap"])
 @pytest.mark.parametrize(
-    ("quote", "bases"),
+    ("quote", "metric", "gaap", "non_gaap"),
     [
-        # A figure whose digits end another one, or that another one rounds to.
-        ("non-GAAP {om} of 12% and GAAP {om} of 2%", {2.0: False, 12.0: True}),
-        ("GAAP {om} of 2% and non-GAAP {om} of 12%", {2.0: False, 12.0: True}),
-        ("GAAP {om} of 14% and non-GAAP {om} of 4%", {14.0: False, 4.0: True}),
-        ("GAAP {om} of 14% and non-GAAP {om} of 14.5%", {14.0: False, 14.5: True}),
-        # One name for two figures.
-        ("GAAP and non-GAAP {om} of 14% and 31%, respectively", {14.0: False, 31.0: True}),
-        ("non-GAAP and GAAP {om} of 31% and 14%, respectively", {14.0: False, 31.0: True}),
-        ("GAAP and non-GAAP {om} of 14%-15% and 31%-32%", {14.0: False, 31.0: True}),
-        ("GAAP {om} and non-GAAP {om} of 14% and 31%", {14.0: False, 31.0: True}),
-        ("GAAP {om} of 14% and non-GAAP of 31%", {14.0: False, 31.0: True}),
-        ("a gap from GAAP {om} to non-GAAP {om} of 31%", {31.0: True}),
-        # The basis after the figure.
-        ("{om} of 14% on a GAAP basis and 31% on a non-GAAP basis", {14.0: False, 31.0: True}),
-        ("{om} of 31% (non-GAAP) and 14% (GAAP)", {14.0: False, 31.0: True}),
-        ("14% GAAP {om} and 31% non-GAAP {om}", {14.0: False, 31.0: True}),
-        ("non-GAAP {om} 31% GAAP {om} 14%", {14.0: False, 31.0: True}),
-        # The basis of another measure, or of another figure, is not this one's.
-        ("GAAP gross margin of 60% and non-GAAP of 65%, and {om} of 20%", {20.0: None}),
-        ("{om} of 31%, versus GAAP {om} of 14%", {14.0: False, 31.0: None}),
+        ("We expect GAAP full-year operating margin of 14% and non-GAAP full-year operating "
+         "margin of 31%.", "calc:operating_margin", 14.0, 31.0),
+        ("We expect GAAP operating margin of 14% and non-GAAP of 31%.",
+         "calc:operating_margin", 14.0, 31.0),
+        ("We expect GAAP and non-GAAP operating margin of 14% and 31%, respectively.",
+         "calc:operating_margin", 14.0, 31.0),
+        (NET_LOSSES, "fin:eps_diluted", -0.5, -0.1),
+        (NET_LOSSES, "fin:eps_diluted", 0.5, 0.1),
+    ],
+)  # fmt: skip
+def test_a_quote_with_both_bases_tags_only_its_non_gaap_figure(
+    store: KernelStore, quote: str, metric: str, gaap: float, non_gaap: float, adjusted: bool,
+    opening: str,
+) -> None:  # fmt: skip
+    low = non_gaap if adjusted else gaap
+    unit = "USD" if metric == "fin:eps_diluted" else "percent"
+    table, _ = _guide(store, metric, low, quote, opening=opening, unit=unit)
+    said = drivers.shown(low, unit) + (" (non-GAAP)" if adjusted else "")
+    assert f"FY 2026-12-31: {said} [f:" in table
+
+
+@pytest.mark.parametrize(
+    ("quote", "low", "alone", "in_call"),
+    [
+        ("We expect operating margin of 31% (non-GAAP).", 31.0, True, True),
+        ("We expect operating margin of 14% (GAAP).", 14.0, False, False),
+        # No basis of its own: only the call's opening statement gives it one.
+        ("We expect operating margin of 18% as our core business grows.", 18.0, False, True),
+        (MARGIN_AND_SHARES, 31.5, False, True),
     ],
 )
-def test_each_figure_of_a_quote_keeps_its_own_basis(
-    quote: str, bases: dict[float, bool | None]
+@pytest.mark.parametrize("opening", ["Welcome.", NON_GAAP_CALL], ids=["plain", "disclaimer"])
+def test_a_calls_opening_statement_decides_only_a_figure_without_a_basis(
+    store: KernelStore, quote: str, low: float, alone: bool, in_call: bool, opening: str
 ) -> None:
-    text, words = f"We expect {quote.format(om='operating margin')}.", "operating margins?"
-    said = {low: drivers._said_non_gaap(text, words, low) for low in bases}  # pyright: ignore[reportPrivateUsage]
-    assert said == bases
+    table, _ = _guide(store, "calc:operating_margin", low, quote, opening=opening)
+    tagged = in_call if opening == NON_GAAP_CALL else alone
+    assert f"FY 2026-12-31: {low:.1f}%{' (non-GAAP)' if tagged else ''} [f:" in table
 
 
 @pytest.mark.parametrize(
@@ -1144,7 +1159,11 @@ def test_a_calls_opening_is_its_first_eight_passages_read_once(
     assert said == [tagged, tagged] and read == [7]
 
 
-def test_a_claims_stored_basis_tags_it(store: KernelStore) -> None:
+@pytest.mark.parametrize("opening", ["Welcome.", NON_GAAP_CALL], ids=["plain", "disclaimer"])
+@pytest.mark.parametrize(("basis", "tag"), [("gaap", ""), ("non_gaap", " (non-GAAP)")])
+def test_a_claims_stored_basis_stands_over_the_calls_opening(
+    store: KernelStore, basis: str, tag: str, opening: str
+) -> None:
     quote = "We expect operating margin of 18%."
-    table, _ = _guide(store, "calc:operating_margin", 18.0, quote, basis="non_gaap")
-    assert "FY 2026-12-31: 18.0% (non-GAAP) [f:" in table
+    table, _ = _guide(store, "calc:operating_margin", 18.0, quote, opening=opening, basis=basis)
+    assert f"FY 2026-12-31: 18.0%{tag} [f:" in table

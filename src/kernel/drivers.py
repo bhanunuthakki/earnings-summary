@@ -60,20 +60,13 @@ _REPORTED_GROWTH_KEYS = frozenset({"calc:revenue_yoy", "calc:operating_income_yo
 _PNL_WORDS = {  # a row of GAAP actuals -> how a call names its measure
     "fin:gross_profit": r"gross profit",
     "calc:gross_margin": r"gross margins?",
-    "fin:operating_income": r"operating (?:income|profit)|income from operations",
+    "fin:operating_income": r"operating (?:income|profit|loss)|(?:income|loss) from operations",
     "calc:operating_margin": r"operating margins?",
-    "fin:net_income": r"net (?:income|profit|earnings)(?! per\b)",
-    "fin:eps_diluted": r"eps|(?:earnings|net income) per (?:diluted )?share",
+    "fin:net_income": r"net (?:income|profit|earnings|loss)(?! per\b)",
+    "fin:eps_diluted": r"eps|(?:earnings|net income|loss) per (?:diluted )?share",
 }
 _GAAP_PNL_KEYS = frozenset(_PNL_WORDS)
 _NON = r"non\W?gaap"  # a source may print any dash
-_ADJUSTED = rf"\b(?:{_NON}|adjusted|pro[- ]?forma|core|underlying)\b"
-_ADJUSTED_WORD = re.compile(_ADJUSTED, re.IGNORECASE)
-_BASIS = rf"(?:{_ADJUSTED}|\bgaap\b)"
-_VERSUS = r"\b(?:and|or|versus|vs)\b"
-_NEAR = rf"(?:(?!{_VERSUS}|\b(?:from|against|compared)\b|[,;]).){{0,60}}?"  # inside one clause
-_MEASURE = r"margins?|income|profit|earnings|eps|shares?|sales|revenues?|ebitda|cash flow|expenses?"
-_ADJUSTED_BASIS = re.compile(r"non[-_ ]?gaap|adjusted", re.IGNORECASE)
 # "Unless otherwise noted, all financial measures we discuss today are non-GAAP, except for
 # revenues": the basis of every figure of a call that names none, and what it leaves out.
 _NON_GAAP_DEFAULT = re.compile(
@@ -305,73 +298,20 @@ def _non_gaap_default(store: KernelStore, document_id: int) -> tuple[bool, str]:
     return False, ""
 
 
-def _said_non_gaap(quote: str, words: str, low: float) -> bool | None:
-    """Whether a quote calls its figure ``low`` for the measure ``words`` non-GAAP (True) or GAAP
-    (False); None when it does not say. GAAP on another measure ("GAAP diluted shares of 1.04
-    billion") says nothing."""
-    measure = rf"(?:(?:diluted|basic|consolidated|total) )*(?:{words})\b"
-    own = re.compile(  # "GAAP operating margin", "GAAP and non-GAAP operating margin"
-        rf"(?:(?:,? {_VERSUS}\.? |/){_BASIS})? {measure}| basis,?{_NEAR}\b(?:{words})\b",
-        re.IGNORECASE,
-    )
-    # "and non-GAAP of 31%" is about the measure named last before it.
-    short = re.compile(r" basis\b|:? (?:(?:of|at|is|to|about) )*[$€£]?\d", re.IGNORECASE)
-    named_last = re.compile(rf"\b(?:{words})\b(?:(?!\b(?:{_MEASURE})\b).)*$", re.IGNORECASE)
-    said = [
-        (m.start(), _ADJUSTED_WORD.match(m[0]) is not None)
-        for m in re.finditer(_BASIS, quote, re.IGNORECASE)
-        if own.match(quote, m.end())
-        or (short.match(quote, m.end()) and named_last.search(quote[: m.start()]))
-    ]
-    # The nearest figure, at its own place: never the 2% inside "12%", nor 14% for 14.5%.
-    near = [f for f in artifacts.figures(quote) if abs(f.value - abs(low)) <= f.tolerance]
-    text = min(near, key=lambda f: abs(f.value - abs(low))).text if near else ""
-    at = re.search(rf"(?<![\d.,]){re.escape(text)}(?!\d|[.,]\d)", quote) if text else None
-    if at is None:
-        return said[0][1] if len({adjusted for _, adjusted in said}) == 1 else None
-    after = re.compile(  # "31% non-GAAP", "14% on a GAAP basis", "14% GAAP operating margin"
-        rf"{_NEAR}\bon an? ({_BASIS}) basis\b"
-        rf"| (?:\(|in |for |of )?({_BASIS})(?=[),;.]|$| (?:{_VERSUS}|for\b|in\b)"
-        rf"| {measure}(?!:? (?:(?:of|at|is) )?[$€£]?\d))",
-        re.IGNORECASE,
-    ).match(quote, at.end())
-    if after:
-        return _ADJUSTED_WORD.match(after[1] or after[2]) is not None
-    before = [(start, adjusted) for start, adjusted in said if start < at.start()]
-    if not before:
-        plain = re.search(rf"\b(?:{words})\b", quote[: at.start()], re.IGNORECASE)
-        return said[0][1] if said and not plain else None
-    # "GAAP and non-GAAP operating margin of 14% and 31%": the first of the two figures has the
-    # first basis. Any other figure has the last basis named before it.
-    if (
-        len(before) > 1
-        and not re.search(r"\d", quote[before[-2][0] : before[-1][0]])
-        and not re.search(rf"\d.*?(?:{_VERSUS}|, )", quote[before[-1][0] : at.start()])
-        and re.match(rf"(?:(?!{_VERSUS}|;).){{0,25}}{_VERSUS}\W*\d", quote[at.end() :])
-    ):
-        return before[-2][1]
-    return before[-1][1]
-
-
 def _is_non_gaap_claim(
     store: KernelStore, claim: Claim, doc_defaults: dict[int, tuple[bool, str]]
 ) -> bool:
-    """Whether guidance on a GAAP profit line is a non-GAAP figure: by the words on this figure,
-    then the stored basis, then any such word in the quote, then the call's opening statement."""
+    """Whether guidance on a GAAP profit line is a non-GAAP figure: by its own basis, and only when
+    it has none by the call's opening statement."""
     from kernel import commitments  # commitments builds on loop, which imports drivers
 
-    quote = " ".join(commitments.stating(claim).split())  # not a whole carried call section
-    words = _PNL_WORDS.get(claim.metric_key) or "|".join(_PNL_WORDS.values())
-    said = _said_non_gaap(quote, words, claim.low)
-    if said is not None:
-        return said
-    if _ADJUSTED_BASIS.search(claim.basis or "") or _ADJUSTED_WORD.search(quote):
-        return True
-    if claim.document_id is None:
-        return False
+    said = commitments.claim_basis(claim)
+    if said is not None or claim.document_id is None:
+        return said == "non_gaap"
     if claim.document_id not in doc_defaults:
         doc_defaults[claim.document_id] = _non_gaap_default(store, claim.document_id)
     default, carved = doc_defaults[claim.document_id]
+    words = _PNL_WORDS.get(claim.metric_key) or "|".join(_PNL_WORDS.values())
     return default and not re.search(rf"\b(?:{words})\b", carved, re.IGNORECASE)
 
 
