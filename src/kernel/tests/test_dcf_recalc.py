@@ -10,6 +10,7 @@ them (CI does) or ``KERNEL_RECALC=1`` is set.
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import sqlite3
@@ -51,6 +52,21 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [  # a run and the own
         {**synthetic.FCFF, "margin_basis": "gaap"},
         {"margin_basis": "ex_sbc", "near_sbc_pct": 0.04},
     ),
+    (  # mid-year stub discounting, YTD FCF subtraction, and explicit terminal check inputs
+        "fcff",
+        {
+            **synthetic.FCFF,
+            "valuation_date": dt.date(2026, 11, 21).toordinal(),
+            "balance_date": dt.date(2026, 9, 30).toordinal(),
+            "fiscal_year_end": dt.date(2026, 12, 31).toordinal(),
+            "ytd:quarters": 3.0,
+            "ytd:fcf_m": 1_800.0,
+            "ronic": 0.28,
+            "long_run_g": 0.03,
+            "fade_years": 8,
+        },
+        {"exit_multiple": 10.0, "ytd:fcf_m": 1_650.0, "ronic": 0.25},
+    ),
     ("onon_economic_fcff", synthetic.ONON, {"wacc": 0.11, "base_growth_1": 0.2}),
     ("meli_sotp", synthetic.MELI, {"derive_capm": 1, "op_exit_ebitda_mult": 12.0}),
     ("platform_fcfe", synthetic.PLATFORM, {"derive_ke_capm": 1, "gpm_term": 0.55}),
@@ -70,7 +86,16 @@ CASES: list[tuple[str, dict[str, Any], dict[str, Any]]] = [  # a run and the own
 
 
 NAMES = [
-    *("fcff", "fcff-perpetuity", "fcff-sales", "fcff-receipt", "fcff-basis", "onon", "meli"),
+    *(
+        "fcff",
+        "fcff-perpetuity",
+        "fcff-sales",
+        "fcff-receipt",
+        "fcff-basis",
+        "fcff-midyear",
+        "onon",
+        "meli",
+    ),
     *("platform", "holdco", "bank", "fintech", "fintech-given-rate"),
 ]
 DAY = "2026-11-21"

@@ -124,7 +124,7 @@ def build(row: sqlite3.Row, store: KernelStore | None = None, on: str | None = N
     d.section(_V, "9. Tests and open points")
     tabs.tests(d)
     _shown_test(d)
-    held = dcf_readiness.estimates(store, d.ticker, first, today) if _dollars(d) else []
+    held = dcf_readiness.estimates(store, d.ticker, first, today)
     _open_points(d, years, held)
     _outside(d, years, held, first)
     _changes(d)
@@ -333,6 +333,12 @@ def _open_list(d: Draft, years: Mapping[int, str], kind: str) -> Any:
     signs = _signs(d, years)[kind]
     if not signs:
         return _NONE
+    if kind in ("guided", "limits"):
+        untested = [
+            name for _, name, col, _ in signs if now(d.book.value((*d.at[name][:2], col))) is None
+        ]
+        if len(untested) == len(signs):
+            return "Not tested (no matching model line)."
     cells = [d.ref(name, col) for _, name, col, _ in signs]
     states = [state for *_, state in signs]
     parts = [
@@ -431,6 +437,13 @@ def _open_points(
     if ranked and d.engine in dcf_drivers.ENGINES:
         words = "Fade years, return on new capital and long-run growth are judgments too"
         _spoken(d, "Inside the tests", f"{words}; they test the exit multiple.")
+    elif ranked:
+        words = (
+            "Ranks only levers that move between bear, base and bull cases; shared inputs "
+            "(discount rate, tax, capital intensity, corporate costs or shared multiples) "
+            "stay fixed here — see section 8 for discount-rate sensitivity."
+        )
+        _spoken(d, "Scope of this list", words)
     if not ranked:
         d.line(_V, "Ranking", {2: None}, note="The run has no lever to rank")
 
@@ -479,17 +492,20 @@ def _outside(
     limit = "A larger gap needs a business reason; it never moves a lever by itself"
     cells = {2: dcf_readiness.CONSENSUS_GAP}
     d.line(_V, "Gap limit", cells, fmt="p0", note=limit, name="gap_limit", fill=FORECAST)
-    why = "No consensus is stored for the model's fiscal years"
-    why = why if _dollars(d) else "The share or currency units differ from the consensus"
+    why_rev = "No consensus is stored for the model's fiscal years"
+    why_eps = why_rev if _dollars(d) else "The share or currency units differ from the consensus"
     revenue: str | None = "revenue"
     if d.engine not in dcf_drivers.ENGINES:
         revenue = dcf_tabs_other.consensus_line(d)
-    for measure, words, line, fmt in (
-        ("revenue", "Revenue", revenue, "n"),
-        ("eps", "Non-GAAP earnings per share", "non_gaap_eps", "d2"),
+    for measure, words, line, fmt, why in (
+        ("revenue", "Revenue", revenue, "n", why_rev),
+        ("eps", "Non-GAAP earnings per share", "non_gaap_eps", "d2", why_eps),
     ):
+        usable: Sequence[dcf_readiness.Estimate] = (
+            held if measure == "revenue" or _dollars(d) else ()
+        )
         found = [
-            e for e in held if e.measure == measure and ("base", line, e.year) in d.slots and line
+            e for e in usable if e.measure == measure and ("base", line, e.year) in d.slots and line
         ]
         no_line = f"The model has no line for {words[:1].lower()}{words[1:]} as analysts state it"
         planned = any(k[1] == line for k in d.slots)

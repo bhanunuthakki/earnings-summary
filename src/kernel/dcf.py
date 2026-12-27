@@ -51,9 +51,12 @@ from typing import TYPE_CHECKING, Any, cast
 from kernel import dcf_drivers, dcf_onon, issuers, market
 from kernel.dcf_cells import (
     X,
+    both,
     flag,
     iff,
+    known,
     line,
+    now,
     num,
     part,
     same,
@@ -68,6 +71,7 @@ from kernel.dcf_terminal import (
     RONIC,
     fade_check,
     fade_range,
+    gordon_value,
     growth_check,
     implied_growth,
     terminal_policy,
@@ -198,6 +202,7 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     d0 = rows[0]["da"]
     capex_da0 = line("capex_da_y1", None, f["capex_y1_m"] / iff(same(d0, 0), 1.0, d0))
     previous = sum(f[f"seg:{s}:base"] for s in names)
+    first_sbc: Any = 0.0
     for j, r in enumerate(rows):
         tcd = f["terminal_capex_da"]
         r["capex"] = line("capex", j + 1, r["da"] * (capex_da0 + (tcd - capex_da0) * j / (n - 1)))
@@ -206,6 +211,8 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
             j + 1,
             (near_sbc + (term_sbc - near_sbc) * j / (n - 1)) * r["revenue"] * (1 - tax),
         )
+        if j == 0:
+            first_sbc = sbc
         r["fcf"] = line(
             "fcf",
             j + 1,
@@ -227,7 +234,7 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
             raise DcfError(f"perpetuity needs WACC {wacc:.4f} above terminal growth {g:.4f}")
         return last["fcf"], (1 + g) / (wacc - g)
 
-    def exit_multiple() -> tuple[Any, Any]:
+    def exit_multiple() -> tuple[Any, Any, Any]:
         ebit = last["ebit"] - term_sbc * last["revenue"]
         ebit = line("terminal_ebit", None, ebit)  # after stock compensation
         metrics: dict[str, Any] = dict(
@@ -235,29 +242,101 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         )
         basis = i["terminal_basis"]
         if not isinstance(basis, X):
-            return metrics[str(basis)], f["exit_multiple"]
+            return metrics[str(basis)], f["exit_multiple"], ebit
         chosen = metrics["EV/FCF"]
         for name in ("EV/EBIT", "EV/Sales", "EV/EBITDA"):
             chosen = iff(same(basis, name), metrics[name], chosen)
-        return chosen, f["exit_multiple"]
+        return chosen, f["exit_multiple"], ebit
 
+    exit_metric: Any = None
+    exit_mult: Any = None
+    term_ebit: Any = None
     if isinstance(method, X):
-        (pm, pk), (em, ek) = perpetuity(), exit_multiple()
+        (pm, pk), (em, ek, term_ebit) = perpetuity(), exit_multiple()
+        exit_metric, exit_mult = em, ek
         chose = same(method, "Perpetuity")
         metric, multiple = iff(chose, pm, em), iff(chose, pk, ek)
+    elif method == "Perpetuity":
+        metric, multiple = perpetuity()
     else:
-        metric, multiple = perpetuity() if method == "Perpetuity" else exit_multiple()
+        exit_metric, exit_mult, term_ebit = exit_multiple()
+        metric, multiple = exit_metric, exit_mult
     if not sym(multiple) and multiple <= 0:
         raise DcfError("terminal multiple must be positive")
     metric = line("terminal_metric", None, metric)
     multiple = line("terminal_multiple", None, multiple)
-    pv = sum(line("pv_fcf", k + 1, r["fcf"] / (1 + wacc) ** (k + 1)) for k, r in enumerate(rows))
+    dated = "valuation_date" in f and "fiscal_year_end" in f
+    if dated:
+        left = vmax((f["fiscal_year_end"] - f["valuation_date"]) / dcf_drivers.DAYS, 0.0)
+        times: list[Any] = [left + k for k in range(n)]
+        t_tv: Any = left + (n - 1)
+    else:
+        times = [k + 1 for k in range(n)]
+        t_tv = n
+    if "ytd:fcf_m" in f:
+        to_come = [rows[0]["fcf"] - f["ytd:fcf_m"], *(r["fcf"] for r in rows[1:])]
+        to_come = [line("fcf_to_come", k + 1, v) for k, v in enumerate(to_come)]
+    else:
+        to_come = [r["fcf"] for r in rows]
+    pv = sum(
+        line("pv_fcf", k + 1, v / (1 + wacc) ** t)
+        for k, (v, t) in enumerate(zip(to_come, times, strict=True))
+    )
     pv = line("pv_flows", None, pv)
-    pv_tv = line("pv_terminal", None, metric * multiple / (1 + wacc) ** n)
+    pv_tv = line("pv_terminal", None, metric * multiple / (1 + wacc) ** t_tv)
     equity = line("equity_value_m", None, pv + pv_tv + f["cash_m"] - f["total_debt_m"])
     per_share = line("value_per_share_reporting", None, equity / f["diluted_shares_m"])
     operating = line("operating_value_m", None, pv + pv_tv)
     share = iff(same(operating, 0), 0.0, lambda: pv_tv / operating)
+    if (
+        len(rows) >= 2
+        and "risk_free_rate" in f
+        and exit_metric is not None
+        and exit_mult is not None
+        and term_ebit is not None
+    ):
+        prior = rows[-2]
+        prior_sbc = near_sbc + (term_sbc - near_sbc) * (n - 2) / (n - 1)
+        prior_ebit = prior["ebit"] - prior_sbc * prior["revenue"]
+        nopat = line("terminal_nopat", None, term_ebit * (1 - tax))
+        ronic = f.get("ronic", RONIC)
+        long_run_g = f.get("long_run_g", LONG_RUN_G)
+        fade_yrs = f.get("fade_years", float(FADE_YEARS))
+        treasury = f["risk_free_rate"]
+        implied = line(
+            "implied_growth",
+            None,
+            implied_growth(exit_metric * exit_mult, nopat, wacc, ronic, mid_year=False),
+        )
+        rev_g = line("final_revenue_growth", None, last["revenue"] / prior["revenue"] - 1)
+        prof_g = line(
+            "final_profit_growth",
+            None,
+            iff(prior_ebit > 0, lambda: term_ebit / prior_ebit - 1, rev_g),
+        )
+        low, high = fade_range(
+            nopat, rev_g, prof_g, long_run_g, fade_yrs, wacc, ronic, exit_metric, mid_year=False
+        )
+        line("fade_low", None, low)
+        line("fade_high", None, high)
+        at_tr = line(
+            "treasury_value", None, gordon_value(nopat, treasury, wacc, ronic, mid_year=False)
+        )
+        usable = both(known(at_tr), nopat > 0, exit_metric > 0)
+        line("treasury_multiple", None, iff(usable, lambda: at_tr / exit_metric, None))
+        line("implied_growth_check", None, growth_check(implied, treasury))
+        line("fade_check", None, fade_check(exit_mult, low, high))
+    first = rows[0]
+    first_rev = first["revenue"]
+    guidance_out: dict[str, Any] = {
+        "revenue": first_rev,
+        "gaap_operating_margin": (first["ebit"] - near_sbc * first_rev) / first_rev,
+        "capital_expenditure": first["capex"],
+        "free_cash_flow_margin": (first["fcf"] + first_sbc) / first_rev,
+    }
+    if now(i.get("margin_basis")) != "gaap":
+        guidance_out["non_gaap_operating_margin"] = first["ebit"] / first_rev
+        guidance_out["adjusted_ebitda_margin"] = (first["ebit"] + first["da"]) / first_rev
     return {
         "value_per_share": line(  # per traded share: ADR ratio x FX (as bank_excess_return)
             "value_per_share",
@@ -269,6 +348,7 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         "operating_value_m": operating,
         "equity_value_m": equity,
         "terminal_share": line("terminal_share", None, share),
+        "guidance": guidance_out,
         "rows": rows,
     }
 
