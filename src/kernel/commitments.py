@@ -645,7 +645,7 @@ def _reported(store: KernelStore, ticker: str, claim: Claim) -> tuple[float, int
         ]
         if not found:
             return f"no reported {claim.span} figure for the period"
-        found_unit = found[0].currency or found[0].unit
+        found_unit = calc.measure(found[0].unit, found[0].currency)
         value, fact_id = float(found[0].value or 0.0), found[0].fact_id
         if key in _OUTFLOW_METRICS and claim.low > 0 and value < 0:
             value = -value

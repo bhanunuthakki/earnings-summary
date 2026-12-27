@@ -34,6 +34,7 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 from kernel import (
     acquire,
+    calc,
     commitments,
     dcf,
     dcf_assume,
@@ -1454,9 +1455,12 @@ def source(store: KernelStore, token: str) -> str:
         if fact["value"] is not None
         else escape(str(fact["text_value"]))
     )
+    measure = str(fact["currency"] or fact["unit"] or "")
+    if fact["currency"] and fact["unit"] in calc.PROPORTIONS:
+        measure = f"{fact['unit']} ({fact['currency']} basis)"  # a growth rate is not an amount
     body = _mast(f"{ticker} {fact['metric_key']}", f"Fact f{ident} · {fact['kind']}") + (
         "<dl class='kv'>"
-        f"<dt>Value</dt><dd class='mono'>{value} {escape(str(fact['currency'] or fact['unit'] or ''))}</dd>"
+        f"<dt>Value</dt><dd class='mono'>{value} {escape(measure)}</dd>"
         f"<dt>Period</dt><dd class='mono'>{escape(str(fact['period_type'] or ''))} "
         f"{escape(str(fact['period_start'] or '') + ' to ' if fact['period_start'] else 'ending ')}"
         f"{escape(str(fact['period_end']))}</dd>"

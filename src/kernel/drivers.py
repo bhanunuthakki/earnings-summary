@@ -7,10 +7,19 @@ its cite, and the thesis threshold as the bar. A missing quarter shows ``n/a``, 
 row the save gate would refuse is dropped, so the table cannot cause a refusal. The guidance
 shown is what management had given by the table's last quarter, never a later call's.
 
-Under it, ``dcf_drivers_section`` sets the latest actual and the guidance beside what the
-owner's DCF run assumes: near term, last forecast year, discount rate, terminal growth, and
-the bear, base and bull values against the market price. The three lanes keep their names
-(``ACTUALS``, ``GUIDANCE``, ``OWNER``) so no estimate reads as a result.
+A row names the currency its figures are in (``calc.basis_currencies``) when that is not USD. A
+thesis rule called ``Revenue YoY Growth (USD)`` is judged on reporting-currency growth, so its
+row says TWD, and a USD row stands beside it when two quarters of USD figures are on file. When
+the quarters of a row are in more than one currency, each growth rate names its own. A rule that
+rests on a core row's own facts adds its bar there instead of a second row. A rule the text cites
+keeps its bar also when its name is taken: on the row of that name when the figures are the same,
+else on a row of its own.
+
+Under it, ``dcf_drivers_section`` sets up to three fiscal years, the latest quarter and the
+guidance beside what the owner's DCF run assumes: near term, last forecast year, discount rate,
+exit multiple and the growth it implies, terminal growth, and the bear, base and bull values
+against the market price. The three lanes keep their names (``ACTUALS``, ``GUIDANCE``,
+``OWNER``) so no estimate reads as a result.
 """
 
 from __future__ import annotations
@@ -18,11 +27,11 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-from collections.abc import Sequence
-from dataclasses import dataclass, field
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, cast
 
-from kernel import artifacts, calc, dcf, facts, issuers, thesis
+from kernel import artifacts, calc, dcf, dcf_drivers, facts, issuers, thesis
 from kernel.store import KernelStore
 
 if TYPE_CHECKING:
@@ -32,7 +41,7 @@ HEADING = "## Drivers"
 MODEL_HEADING = "### Owner DCF model drivers"
 ACTUALS, GUIDANCE, OWNER = "Historical Actuals", "Company Guidance", "Owner Model Assumptions"
 _HEADING_RE = re.compile(rf"^{re.escape(HEADING)}[ \t]*$", re.MULTILINE)
-QUARTERS = 5
+QUARTERS, FISCAL_YEARS = 5, 3
 CORE_ROWS = (
     ("Revenue", "fin:revenue"),
     ("Revenue growth, year over year", "revenue_yoy@1"),
@@ -48,12 +57,46 @@ _WORD = {"lt": "below", "gt": "above"}
 _GUIDE = {"gt": "above ", "ge": "at least ", "lt": "below ", "le": "at most ", "eq": ""}
 _CC_QUOTE = re.compile(r"\b(?:constant[- ]currency|fx[- ]neutral|cer|organic)\b", re.IGNORECASE)
 _REPORTED_GROWTH_KEYS = frozenset({"calc:revenue_yoy", "calc:operating_income_yoy"})
+# A soft rule names the stored metrics it reads: "marketing_expense, gross_bookings", "revenue".
+_STORED_NAME = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
+_ACRONYMS = frozenset({"arr", "nrr", "rpo", "crpo", "npl", "gmv", "tpv", "fcf", "ebitda", "roe"})
+_SHAPES = {  # a soft rule's calculation over one such metric -> what its row shows
+    "level": "{}",
+    "yoy_growth": "{} growth, year over year",
+    "yoy_pp": "Change in {} from a year earlier",
+    "delta": "Change in {} from the quarter before",
+}
+AS_READ = "as the thesis line reads it"  # tells a rule's own figures from a row of the same name
+# Words of a KPI name that say how or in which currency it is stated, not what it measures.
+_STATED = re.compile(
+    r"yoy|y|year|over|on|growth|rate|change|gaap|reported|quarterly|net|total|in|terms|basis"
+    r"|us|u|s|nt|dollars?|usd|twd|eur|dkk|chf|jpy|brl|cad|gbp|cny"
+)
 Cell = tuple[float, str, str | None]  # value, cite, unit or currency
-Row = tuple[str, dict[str, Cell], str, str]  # label, cells by quarter end, guidance, bar
-_GROWTH, _GROSS, _OPERATING = "Revenue growth, year over year", "Gross margin", "Operating margin"
-# Each DCF engine's paired assumptions: (label, near-term input, last-year input, the driver row
-# that holds the same measure's actuals). A starting level or a multiple has one input only.
-_PATHS: dict[str, tuple[tuple[str, str, str, str], ...]] = {
+Period = tuple[str, str | None]  # period end, period type
+
+
+@dataclass
+class Row:
+    """One driver: its cells by quarter end, forward guidance, the thesis bar, the ``CORE_ROWS``
+    source it holds (none for a thesis KPI), and the currency behind each rate, by quarter end,
+    when the row has more than one."""
+
+    label: str
+    cells: dict[str, Cell]
+    guided: str = ""
+    bar: str = ""
+    source: str = ""
+    mixed: dict[str, str] = field(default_factory=dict[str, str])
+
+
+_GROWTH, _GROSS, _OPERATING = ("revenue_yoy@1",), ("gross_margin@1",), ("operating_margin@1",)
+# Each DCF engine's paired assumptions: (label, near-term input, last-year input, where the same
+# measure's actuals are: the source with the most recent figure, the first of two as recent, with
+# {T} for the ticker). Empty when the issuer reports no such measure. A starting level or a multiple
+# has one input only. The MELI and NU keys are those on file (2026-12-26; NU has no credit book
+# total there); no holding uses the bank engine, so its loss and cost keys are only expected.
+_PATHS: dict[str, tuple[tuple[str, str, str, tuple[str, ...]], ...]] = {
     "fcff": (
         (
             "Operating margin (the model's is before stock compensation)",
@@ -61,46 +104,86 @@ _PATHS: dict[str, tuple[tuple[str, str, str, str], ...]] = {
             "terminal_op_margin",
             _OPERATING,
         ),
-        ("Stock compensation, share of revenue", "near_sbc_pct", "terminal_sbc_pct", ""),
+        (
+            "Stock compensation, share of revenue",
+            "near_sbc_pct",
+            "terminal_sbc_pct",
+            ("sbc_pct_revenue@1",),
+        ),
     ),
     "meli_sotp": (
-        ("Commerce revenue growth", "comm_g_near", "comm_g_term", ""),
-        ("Payments revenue growth", "fpay_g_near", "fpay_g_term", ""),
-        ("Commerce operating margin", "comm_margin_near", "comm_margin_term", ""),
-        ("Payments operating margin", "fpay_margin_near", "fpay_margin_term", ""),
-        ("Credit book growth", "cbg_near", "cbg_term", ""),
-        ("Credit margin after losses", "nimal_near", "nimal_term", ""),
-        ("Operating multiple at the end of the forecast (EBITDA)", "", "op_exit_ebitda_mult", ""),
+        ("Commerce revenue growth", "comm_g_near", "comm_g_term", ()),
+        ("Payments revenue growth", "fpay_g_near", "fpay_g_term", ()),
+        ("Commerce operating margin", "comm_margin_near", "comm_margin_term", ()),
+        ("Payments operating margin", "fpay_margin_near", "fpay_margin_term", ()),
+        ("Credit book growth", "cbg_near", "cbg_term", ("yoy@1:kpi:{T}:total_credit_portfolio",)),
+        (
+            "Credit margin after losses",
+            "nimal_near",
+            "nimal_term",
+            ("kpi:{T}:nimal", "kpi:{T}:nimal_net_interest_margin_after_losses"),
+        ),
+        ("Operating multiple at the end of the forecast (EBITDA)", "", "op_exit_ebitda_mult", ()),
     ),
     "platform_fcfe": (
-        ("Customer growth", "custg_near", "custg_term", ""),
-        ("Monthly revenue per active customer, starting level", "arpac0", "", ""),
-        ("Growth in revenue per active customer", "arpacg_near", "arpacg_term", ""),
-        ("Gross margin", "gpm_near", "gpm_term", _GROSS),
-        ("Operating costs, share of revenue", "opex_near", "opex_term", ""),
-        ("Credit book growth", "cbg_near", "cbg_term", ""),
-        ("Return on equity after the forecast", "", "terminal_roe", ""),
+        (
+            "Customer growth",
+            "custg_near",
+            "custg_term",
+            ("yoy@1:kpi:{T}:total_customers_millions",),
+        ),
+        (
+            "Monthly revenue per active customer, starting level",
+            "arpac0",
+            "",
+            ("kpi:{T}:arpac", "kpi:{T}:monthly_arpac_usd"),
+        ),
+        (
+            "Growth in revenue per active customer",
+            "arpacg_near",
+            "arpacg_term",
+            ("yoy@1:kpi:{T}:arpac", "yoy@1:kpi:{T}:monthly_arpac_usd"),
+        ),
+        ("Gross margin", "gpm_near", "gpm_term", (*_GROSS, "kpi:{T}:gross_margin")),
+        ("Operating costs, share of revenue", "opex_near", "opex_term", ()),
+        ("Credit book growth", "cbg_near", "cbg_term", ("yoy@1:kpi:{T}:total_credit_portfolio",)),
+        (
+            "Return on equity after the forecast",
+            "",
+            "terminal_roe",
+            ("kpi:{T}:roe", "kpi:{T}:roe_annualized_consolidated", "roe_ttm_avg@1"),
+        ),
     ),
     "bank_excess_return": (
-        ("Loan book growth", "g_near", "g_term", ""),
-        ("Net interest margin", "nim_near", "nim_term", ""),
-        ("Credit losses, share of loans", "cor_near", "cor_term", ""),
-        ("Costs, share of income", "eff_near", "eff_term", ""),
+        ("Loan book growth", "g_near", "g_term", ("yoy@1:kpi:{T}:total_credit_portfolio",)),
+        (
+            "Net interest margin",
+            "nim_near",
+            "nim_term",
+            ("kpi:{T}:net_interest_margin", "kpi:{T}:nim"),
+        ),
+        ("Credit losses, share of loans", "cor_near", "cor_term", ("kpi:{T}:cost_of_risk",)),
+        ("Costs, share of income", "eff_near", "eff_term", ("kpi:{T}:efficiency_ratio",)),
     ),
     "onon_economic_fcff": (
         ("Revenue growth", "base_growth_1", "base_growth_5", _GROWTH),
-        ("EBITDA margin", "base_ebitda_margin_1", "base_ebitda_margin_5", ""),
+        (
+            "EBITDA margin",
+            "base_ebitda_margin_1",
+            "base_ebitda_margin_5",
+            ("kpi:{T}:adjusted_ebitda_margin", "kpi:{T}:ebitda_margin"),
+        ),
     ),
     "fintech_sotp": (
-        ("Lending, multiple of contribution profit", "lending_mult", "", ""),
-        ("Financial services, multiple of contribution profit", "fs_mult", "", ""),
-        ("Technology platform, multiple of contribution profit", "tech_mult", "", ""),
+        ("Lending, multiple of contribution profit", "lending_mult", "", ()),
+        ("Financial services, multiple of contribution profit", "fs_mult", "", ()),
+        ("Technology platform, multiple of contribution profit", "tech_mult", "", ()),
     ),
     "holdco_sotp": (
-        ("Asset management, multiple of fee earnings", "fre_mult", "", ""),
-        ("Insurance, multiple of earnings", "bws_mult", "", ""),
-        ("Discount on accrued carried interest", "carry_haircut", "", ""),
-        ("Discount on private real estate", "ic_re_haircut", "", ""),
+        ("Asset management, multiple of fee earnings", "fre_mult", "", ()),
+        ("Insurance, multiple of earnings", "bws_mult", "", ()),
+        ("Discount on accrued carried interest", "carry_haircut", "", ()),
+        ("Discount on private real estate", "ic_re_haircut", "", ()),
     ),
 }
 # The growth each engine's terminal value uses, and what it covers. One name means different things
@@ -112,18 +195,29 @@ _TERMINAL_G = {
     "bank_excess_return": ("g_terminal", ""),
     "onon_economic_fcff": ("base_terminal_g", ""),
 }
-_FORECAST_YEARS = {"fcff": dcf.YEARS, "onon_economic_fcff": 5}  # the rest hold a ``years`` input
+_FORECAST_YEARS = {  # the rest hold a ``years`` input
+    "fcff": dcf.YEARS,
+    "onon_economic_fcff": 5,
+    **dict.fromkeys(dcf_drivers.ENGINES, dcf_drivers.YEARS),
+}
 
 
 @dataclass
 class OwnerModel:
-    """What one DCF run assumes, each figure as text the gate reads, with no cite."""
+    """What one DCF run assumes, each figure as text the gate reads, with no cite. A path is
+    (label, near term, last year, the sources of its actuals)."""
 
     run_id: int
     set_on: str
     last_year: str  # "Year-10"
-    paths: list[tuple[str, str, str, str]] = field(default_factory=list[tuple[str, str, str, str]])
+    paths: list[tuple[str, str, str, tuple[str, ...]]] = field(
+        default_factory=list[tuple[str, str, str, tuple[str, ...]]]
+    )
     values: dict[str, str] = field(default_factory=dict[str, str])  # bear, base, bull
+    wacc: str = ""
+    cost_of_equity: str = ""  # the discount rate of a model with no WACC
+    exit_multiple: str = ""
+    implied_growth: str = ""  # the growth for ever that the exit multiple needs
 
     @property
     def cite(self) -> str:
@@ -138,6 +232,8 @@ def shown(value: float, unit: str | None) -> str:
         return f"{value * 100:.1f}%"
     if unit == "pp":
         return f"{value:.1f}pp"
+    if unit == "bps":
+        return f"{value:,.0f} bps"
     if unit is None or len(unit) != 3 or not unit.isupper():
         return f"{value:,.2f}".rstrip("0").rstrip(".")
     size = abs(value)
@@ -151,8 +247,19 @@ def shown(value: float, unit: str | None) -> str:
     return ("-" if value < 0 else "") + _SIGN.get(unit, unit) + scaled
 
 
-def _guided(forward: Sequence[Claim], keys: set[str], label: str) -> str:
-    """Most recent forward management guidance claim for a driver row, cited."""
+def _claim_currency(claim: Claim) -> str | None:
+    """The currency guidance is given in: its unit, or the one its words put the rate in ("growth
+    of 30% in US dollar terms"), never one they name as a tailwind."""
+    if claim.unit and len(claim.unit) == 3 and claim.unit.isupper():
+        return claim.unit
+    return artifacts.rate_currency(claim.quote, claim.low, claim.high)
+
+
+def _guided(
+    forward: Sequence[Claim], keys: set[str], label: str, currency: str | None = None
+) -> str:
+    """Most recent forward management guidance claim for a driver row, cited. ``currency`` is
+    that of the row's actuals: guidance in another one says so."""
     matched = [
         c
         for c in forward
@@ -168,25 +275,33 @@ def _guided(forward: Sequence[Claim], keys: set[str], label: str) -> str:
     )
     prefix = f"FY {best.target}: " if best.span == "year" else f"{best.target}: "
     cc_tag = " (CC)" if (keys & _REPORTED_GROWTH_KEYS) and _CC_QUOTE.search(best.quote) else ""
+    said = _claim_currency(best) if currency else None
+    jump = f" ({said} guidance vs {currency} actuals)" if said and said != currency else ""
     if best.comparator == "range":
         if best.high is None or best.passage_id is None:
             return ""
         return (
             f"{prefix}{shown(best.low, best.unit)}-{shown(best.high, best.unit)}"
-            f"{cc_tag} [p:{best.passage_id}]"
+            f"{cc_tag} [p:{best.passage_id}]{jump}"
         )
     if best.comparator not in _GUIDE:
         return ""
     return (
-        f"{prefix}{_GUIDE[best.comparator]}{shown(best.low, best.unit)}{cc_tag} [f:{best.fact_id}]"
+        f"{prefix}{_GUIDE[best.comparator]}{shown(best.low, best.unit)}{cc_tag} "
+        f"[f:{best.fact_id}]{jump}"
     )
 
 
+def _known_by(last: str) -> str:
+    """The last date that still names the quarter ``last``: a 52/53-week quarter can end a few
+    days before the calendar quarter end."""
+    return (dt.date.fromisoformat(last) + dt.timedelta(days=facts.FISCAL_WEEK_DAYS)).isoformat()
+
+
 def _given(claim: Claim, last: str) -> bool:
-    """Whether a claim looks past ``last`` and was made by then (a 52/53-week quarter can end a
-    few days before the calendar quarter end a claim uses for ``made`` and ``target``). An
-    undated claim is left out."""
-    known = (dt.date.fromisoformat(last) + dt.timedelta(days=facts.FISCAL_WEEK_DAYS)).isoformat()
+    """Whether a claim looks past ``last`` and was made by then (a claim uses calendar quarter
+    ends for ``made`` and ``target``). An undated claim is left out."""
+    known = _known_by(last)
     return claim.target > known and "" < claim.made[:10] <= known
 
 
@@ -221,13 +336,16 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
     last = f"Year-{years:.0f}" if isinstance(years, (int, float)) and 1 < years <= 10 else ""
     model = OwnerModel(int(run["id"]), dcf.inputs_as_of(run), last or "last forecast year")
 
-    def add(label: str, near: str, term: str, actual: str = "") -> None:
+    def add(label: str, near: str, term: str, actual: tuple[str, ...] = ()) -> None:
         if near or term:
             model.paths.append((label, near, term, actual))
 
     names = dcf.segments(inputs)
-    if names and names != ["Total company"]:  # the whole company's actual beside its parts
-        model.paths.append(("Revenue growth, total company", "by segment", "by segment", _GROWTH))
+    # the whole company's actual beside its parts
+    if engine == "meli_sotp" or (names and names != ["Total company"]):
+        add("Revenue growth, total company", "by segment", "by segment", _GROWTH)
+    if engine == "meli_sotp":
+        add("Operating margin, total company", "by segment", "by segment", _OPERATING)
     for name in names:
         whole = name == "Total company"
         plain = " ".join(re.sub(r"[_|]", " ", name).split())
@@ -235,21 +353,41 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
             "Revenue growth" if whole else f"Revenue growth, {plain}",
             text(f"seg:{name}:near"),
             text(f"seg:{name}:term"),
-            _GROWTH if whole else "",
+            _GROWTH if whole else (),
         )
     for label, near, term, actual in _PATHS.get(engine, ()):
         add(label, text(near), text(term), actual)
+    by_drivers = engine in dcf_drivers.ENGINES
+    if by_drivers:  # its yearly levers are its own; the growth they end on is a summary figure
+        add("Revenue growth", "", text("terminal_growth"), _GROWTH)
     if rate := text("wacc"):
+        model.wacc = rate
         add("Discount rate (WACC)", rate, rate)
         add("Discount rate, credit book (cost of equity)", text("credit_ke"), text("credit_ke"))
     else:
-        rate = text("ke")
+        rate = model.cost_of_equity = text("ke")
         add("Discount rate (cost of equity, used in place of WACC)", rate, rate)
     by_multiple = engine == "fcff" and inputs.get("terminal_method") == "Exit multiple"
     if by_multiple:
         basis = str(inputs.get("terminal_basis") or "").strip()
+        model.exit_multiple = text("exit_multiple")
         add(f"Multiple at the end of the forecast{f' ({basis})' if basis else ''}", "",
-            text("exit_multiple"))  # fmt: skip
+            model.exit_multiple)  # fmt: skip
+    elif by_drivers:
+        mature = inputs.get("company_class") == "mature"  # its value rests on growth for ever
+        model.exit_multiple = text("base:exit_multiple")
+        add(
+            "Multiple at the end of the forecast (EBITDA after stock compensation"
+            f"{', for reference' if mature else ''})",
+            "",
+            model.exit_multiple,
+        )
+        add("Terminal growth after the forecast", "", text("long_run_g") if mature else "")
+    elif engine == "meli_sotp":
+        model.exit_multiple = text("op_exit_ebitda_mult")
+    if (implied := artifacts.dcf_implied_growth(detail)) is not None:
+        model.implied_growth = shown(implied, "ratio")
+        add("Implied perpetual growth (what the multiple needs)", "", model.implied_growth)
     key, note = _TERMINAL_G.get(engine, ("", ""))
     note = " (for reference: the value rests on the multiple)" if by_multiple else note
     add(f"Terminal growth after the forecast{note}", "", text(key))
@@ -280,34 +418,108 @@ def _table(
     return ["", *top, *kept] if kept else []
 
 
+def _cells(
+    store: KernelStore,
+    ticker: str,
+    source: str,
+    periods: Iterable[Period],
+    currency: str | None = None,
+) -> dict[str, Cell]:
+    """The figures of a formula or metric for the periods it has, by period end; those stated in
+    ``currency`` when one is given."""
+    if "@" in source:
+        derived = {
+            end: calc.derive(store, ticker, source, end, kind, currency=currency)
+            for end, kind in periods
+        }
+        return {
+            end: (got[1].value, f"[f:{got[0]}]", got[1].unit)
+            for end, got in derived.items()
+            if not isinstance(got, calc.Failure)
+        }
+    held = calc.series(store, ticker, source, currency)
+    return {
+        end: (f.value, f.cite, calc.measure(f.unit, f.currency))
+        for end, kind in periods
+        if (f := held.get((end, kind))) is not None and f.value is not None
+    }
+
+
+def _as_shown(cell: Cell) -> str:
+    return shown(cell[0], cell[2])
+
+
+def _written(cell: Cell | None, basis: str | None = None) -> str:
+    named = f" ({basis})" if basis else ""
+    return f"{_as_shown(cell)}{named} {cell[1]}" if cell else "n/a"
+
+
 def dcf_drivers_section(
     store: KernelStore, ticker: str, ends: Sequence[str], rows: Sequence[Row], on: str | None = None
 ) -> str:
-    """The owner's DCF assumptions beside the latest actual and the guidance in ``rows``, and the
-    bear, base and bull values beside the market price, all as of ``on``; ``""`` with no run."""
+    """The owner's DCF assumptions beside the last fiscal years, the latest quarter and the
+    guidance in ``rows``, and the bear, base and bull values beside the market price, all as of
+    ``on``; ``""`` with no run. A fiscal year has a column when it holds a figure."""
     model = owner_model(store, ticker, on)
     if model is None:
         return ""
-    owner, actuals = thesis.get(ticker), {label: (cells, guide) for label, cells, guide, _ in rows}
+    owner, core = thesis.get(ticker), {row.source: row for row in rows if row.source}
+    revenue = calc.series(store, ticker, "fin:revenue")
+    quarters = [(e, k) for e, k in revenue if e in ends and issuers.single_period(ticker, k)]
+    last_known = _known_by(ends[-1]) if ends else on or dt.date.today().isoformat()
+    years = sorted(p for p in revenue if p[1] == "FY" and p[0] <= last_known)[-FISCAL_YEARS:]
 
     def assumed(text: str) -> str:
         return f"{text} {model.cite}" if re.search(r"\d", text) else text or "n/a"
 
+    def actuals(sources: Sequence[str]) -> tuple[dict[str, Cell], dict[str, Cell], str]:
+        """The quarters and fiscal years of the source with the most recent figure; of two as
+        recent, the first named. A name no longer reported never hides the one in use. Guidance
+        needs no figure on file: the first source that has some gives it."""
+        best: tuple[dict[str, Cell], dict[str, Cell]] = ({}, {})
+        newest = guide = ""
+        for source in (s.replace("{T}", issuers.kernel_ticker(ticker)) for s in sources):
+            row = core.get(source)
+            found = row.cells if row else _cells(store, ticker, source, quarters)
+            annual = _cells(store, ticker, source, years)
+            guide = guide or (row.guided if row else "")
+            if (last := max((*found, *annual), default="")) > newest:
+                best, newest = (found, annual), last
+        return *best, guide
+
+    held = [(path, *actuals(path[3])) for path in model.paths]
+    years = [year for year in years if any(year[0] in annual for _, _, annual, _ in held)]
     lines: list[list[tuple[str, ...]]] = []
-    for label, near, term, actual in model.paths:
-        cells, guide = actuals.get(actual, ({}, ""))
+    for (label, near, term, _), cells, annual, guide in held:
         end = max((e for e in cells if e in ends), default="")
-        last = f"{shown(cells[end][0], cells[end][2])} {cells[end][1]} ({end})" if end else "n/a"
+        last = f"{_written(cells[end])} ({end})" if end else "n/a"
+        past = tuple(_written(annual.get(year)) for year, _ in years)
         model_cells = (assumed(near), assumed(term))
-        lines.append([(label, last, said, *model_cells) for said in (guide or "n/a", "n/a")])
+        lines.append(
+            [
+                (label, *before, last, said, *model_cells)
+                for before in dict.fromkeys((past, ("n/a",) * len(past)))
+                for said in dict.fromkeys((guide or "n/a", "n/a"))
+            ]
+        )
+    sales = core["fin:revenue"].cells if "fin:revenue" in core else {}
+    currency = sales[max(sales)][2] if sales else None
     out = [
         MODEL_HEADING,
         f"{OWNER} are forecasts in the owner's DCF, set on {model.set_on}: not results and not "
-        f"company guidance. {ACTUALS} show the latest quarter on file. n/a means not available or "
-        "not applicable, never zero.",
+        f"company guidance. {ACTUALS} show {'fiscal years, then ' if years else ''}the latest "
+        "quarter on file"
+        f"{f', in {currency}, the reporting currency' if currency not in {None, 'USD'} else ''}. "
+        "n/a means not available or not applicable, never zero.",
     ]
+    if ends and model.set_on < ends[-1]:
+        out[1] += (
+            f" Note: the owner's DCF was last updated on {model.set_on}, before the {ends[-1]} "
+            "quarter."
+        )
     model_heads = (f"{OWNER}: near term", f"{OWNER}: {model.last_year}")
-    out += _table(store, owner, ("Assumption", ACTUALS, GUIDANCE, *model_heads), lines)
+    year_heads = (f"FY{facts.effective_month_end(end).year} actual" for end, _ in years)
+    out += _table(store, owner, ("Assumption", *year_heads, ACTUALS, GUIDANCE, *model_heads), lines)
     quoted = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
     price = quoted[0] if quoted and quoted[0]["value"] is not None else None
     market = "n/a"
@@ -323,13 +535,113 @@ def dcf_drivers_section(
     return "\n".join(out) if len(out) > 2 else ""
 
 
+def _named(stored: str) -> str:
+    """A stored metric name in plain words: ``marketing_expense`` as ``marketing expense``."""
+    return " ".join(w.upper() if w in _ACRONYMS else w for w in stored.split("_"))
+
+
+def _rule_label(rule: thesis.Rule) -> str:
+    """The name of a rule's row. The owner's own KPI name stands. A soft rule that names only the
+    stored metrics it reads gets words for what it works out of them, or ``""`` for none."""
+    parts = [part.strip() for part in rule.kpi_name.split(",")]
+    if not all(_STORED_NAME.fullmatch(part) for part in parts):
+        return rule.kpi_name
+    operation = str((rule.expression or {}).get("operation") or "level")
+    names = [_named(part) for part in parts]
+    if operation == "ttm_ratio" and len(names) == 2:
+        label = f"{names[0]} as a share of {names[1]}, last four quarters"
+    elif len(names) == 1 and operation in _SHAPES:
+        label = _SHAPES[operation].format(names[0])
+    else:
+        return ""
+    return label[:1].upper() + label[1:]
+
+
+@dataclass
+class _Judged:
+    """The quarters the thesis rules of one KPI were judged on, and the bars the text cites."""
+
+    rule: thesis.Rule
+    label: str
+    cells: dict[str, Cell] = field(default_factory=dict[str, Cell])
+    bars: list[str] = field(default_factory=list[str])
+
+
+def _judged(
+    store: KernelStore, ticker: str, ends: Sequence[str], owner: thesis.Thesis | None, body: str
+) -> list[_Judged]:
+    out: dict[str, _Judged] = {}
+    for end in ends if owner else ():
+        for verdict in thesis.check(store, ticker, end, owner, write=False):
+            rule = owner.rules.get(verdict.rule_id) if owner else None
+            if rule is None or rule.children:
+                continue
+            label = _rule_label(rule)
+            kpi = out.setdefault(label or rule.rule_id, _Judged(rule, label))
+            for quarter, _, value, fact_id in verdict.quarters:
+                kpi.cells.setdefault(quarter, (value, f"[f:{fact_id}]", verdict.unit))
+            cite = f"[t:{rule.rule_id}]"
+            word = _WORD.get(rule.comparator, rule.comparator)
+            bar = f"{word} {shown(rule.threshold, rule.unit)} {cite}"
+            if cite in body and bar not in kpi.bars:  # the writer states that rule's verdict
+                kpi.bars.append(bar)
+    return list(out.values())
+
+
+def reconcile_currency_label(label: str, currency: str | None) -> tuple[str, str | None]:
+    """``label`` naming the currency its figures are in, and the other currency it named, if any:
+    ``Revenue YoY Growth (USD)`` over TWD growth gives ``Revenue YoY Growth (TWD)`` and USD."""
+    named = artifacts.currencies_named(label)
+    if currency is None or len(named) != 1 or currency in named:
+        return label, None
+    said = named.pop()
+    return artifacts.in_currency(label, said, currency), said
+
+
+def _fact_ids(cells: Mapping[str, Cell]) -> list[int]:
+    return [int(cite.strip("[]").partition(":")[2]) for _, cite, _ in cells.values()]
+
+
+def _measures(name: str) -> tuple[frozenset[str], bool]:
+    """What a KPI name measures, without its currency or how it is stated, and whether it is a
+    growth rate."""
+    words = re.findall(r"[a-z]+", name.lower())
+    what = {"revenue" if w == "sales" else w for w in words if not _STATED.fullmatch(w)}
+    return frozenset(what), not {"growth", "yoy"}.isdisjoint(words)
+
+
+def _other_currency(
+    store: KernelStore,
+    ticker: str,
+    name: str,
+    source: str | None,
+    periods: Sequence[Period],
+    currency: str,
+) -> dict[str, Cell]:
+    """The measure ``name`` in ``currency``, for two quarters or more: calculated from the
+    figures the issuer states in it, else a KPI it states under that name and currency."""
+    found = _cells(store, ticker, source, periods, currency) if source else {}
+    if len(found) >= 2:
+        return found
+    issuer_id = store.issuer_id(ticker)
+    assert issuer_id is not None
+    for key, label in store.metric_labels(issuer_id, "kpi:"):
+        text = f"{key.rpartition(':')[2].replace('_', ' ')} {label}"
+        stated = currency in artifacts.currencies_named(text.upper())
+        if stated and _measures(text) == _measures(name):
+            found = _cells(store, ticker, key, periods)
+            if len(found) >= 2:
+                return found
+    return {}
+
+
 def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> list[Row]:
-    """Each driver as (label, cells by quarter end, forward guidance, bar)."""
+    """The core rows, each with the row in a second currency that a rule asks for, then the
+    thesis KPIs no core row holds."""
     from kernel import commitments  # commitments builds on loop, which imports drivers
 
-    said = commitments.claims(store, ticker, every=True)  # a later restatement hides none
-    forward = [c for c in said if ends and _given(c, ends[-1])]
-    out: list[Row] = []
+    claims = commitments.claims(store, ticker, every=True)  # a later restatement hides none
+    forward = [c for c in claims if ends and _given(c, ends[-1])]
     found = facts.get(
         store, ticker, [k for _, k in CORE_ROWS if "@" not in k], periods=list(ends)
     ).facts
@@ -341,47 +653,109 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
         and f.value is not None
     ]
     period_types = {f.period_end: str(f.period_type) for f in reversed(quarters)}
-    for label, key in CORE_ROWS:
-        if "@" not in key:
-            cells = {
-                f.period_end: (float(f.value or 0.0), f.cite, f.currency or f.unit)
+    periods: list[Period] = [*period_types.items()]
+    core = [
+        Row(
+            label,
+            _cells(store, ticker, key, periods)
+            if "@" in key
+            else {
+                f.period_end: (float(f.value or 0.0), f.cite, calc.measure(f.unit, f.currency))
                 for f in quarters
                 if f.metric_key == key
-            }
-            out.append((label, cells, _guided(forward, {key}, label), ""))
+            },
+            source=key,
+        )
+        for label, key in CORE_ROWS
+    ]
+    kpis = _judged(store, ticker, ends, thesis.get(ticker), body)
+    ids = [i for held in (*core, *kpis) for i in _fact_ids(held.cells)]
+    bases = calc.basis_currencies(store, sorted(set(ids)))
+    stored = {int(row["id"]): row for row in store.facts_by_id(sorted(set(ids)))}
+
+    def currencies(cells: Mapping[str, Cell]) -> tuple[str | None, dict[str, str]]:
+        """The one currency the figures of a row are in or grow in; None for a margin. With more
+        than one, the currency of each rate by quarter end: an amount shows its own."""
+        known = {
+            end: bases[i]
+            for end, i in zip(cells, _fact_ids(cells), strict=True)
+            if i in bases
+            and calc.currency_sensitive(str(stored[i]["metric_key"]), stored[i]["unit"])
+        }
+        if len(set(known.values())) < 2:
+            return next(iter(known.values()), None), {}
+        return None, {end: c for end, c in known.items() if cells[end][2] in calc.PROPORTIONS}
+
+    beside: dict[str, dict[str, Row]] = {}  # core source -> its rows in another currency
+    thesis_rows: list[Row] = []
+    plain = {row.source: row.label for row in core}
+    for row in core:
+        currency, row.mixed = currencies(row.cells)
+        key = calc.metric_key(row.source) if "@" in row.source else row.source
+        row.guided = _guided(forward, {key}, row.label, currency)
+        if currency not in {None, "USD"}:
+            row.label += f" ({currency})"
+    named = {label: row for row in core for label in (plain[row.source], row.label)}
+
+    def join(held: Row, row: Row) -> None:
+        held.bar = "; ".join(filter(None, (held.bar, row.bar)))
+        held.guided = held.guided or row.guided
+
+    def place(row: Row) -> None:
+        """A thesis row of its own, unless the row that has its name shows the same figures: that
+        one takes its bar. Other figures under a name in use are shown only for a cited bar."""
+        held = named.get(row.label)
+        if held is None:
+            named[row.label] = row
+            thesis_rows.append(row)
+        elif all(
+            end in held.cells and _as_shown(held.cells[end]) == _as_shown(cell)
+            for end, cell in row.cells.items()
+            if end in ends
+        ):
+            join(held, row)
+        elif row.bar:
+            place(replace(row, label=f"{row.label}, {AS_READ}"))
+
+    for kpi in kpis:
+        held = [stored[i] for i in _fact_ids(kpi.cells)]
+        name, (currency, mixed) = kpi.label, currencies(kpi.cells)
+        keys, guided_as = {str(row["metric_key"]) for row in held}, kpi.rule.kpi_name
+        guided, bar = _guided(forward, keys, guided_as, currency), "; ".join(kpi.bars)
+        shared = [end for end in ends if end in kpi.cells]
+        twin = next(
+            (
+                row
+                for row in core
+                if shared
+                and all(e in row.cells and row.cells[e][1] == kpi.cells[e][1] for e in shared)
+            ),
+            None,
+        )
+        if bar and not name and kpi.rule.kpi_name:  # no words for its calculation, yet cited
+            read = " and ".join(_named(part.strip()) for part in kpi.rule.kpi_name.split(","))
+            name = f"{read[:1].upper()}{read[1:]}, {AS_READ}"
+        label, said = reconcile_currency_label(name, currency)
+        row = Row(label, kpi.cells, guided, bar, mixed=mixed)
+        if twin is not None:  # one figure, one row
+            join(twin, row)
+        elif name:
+            place(row)
         else:
-            derived: dict[str, Cell] = {
-                end: (got[1].value, f"[f:{got[0]}]", got[1].unit)
-                for end, ptype in period_types.items()
-                if not isinstance(got := calc.derive(store, ticker, key, end, ptype), calc.Failure)
-            }
-            out.append((label, derived, _guided(forward, {calc.metric_key(key)}, label), ""))
-    owner = thesis.get(ticker)
-    kpis: dict[str, tuple[dict[str, Cell], list[str], set[int]]] = {}
-    for end in ends if owner else ():
-        for verdict in thesis.check(store, ticker, end, owner, write=False):
-            rule = owner.rules.get(verdict.rule_id) if owner else None
-            if rule is None or rule.children:
-                continue
-            held, bars, fids = kpis.setdefault(rule.kpi_name, ({}, [], set()))
-            for quarter, _, value, fact_id in verdict.quarters:
-                held.setdefault(quarter, (value, f"[f:{fact_id}]", verdict.unit))
-                fids.add(fact_id)
-            cite = f"[t:{rule.rule_id}]"
-            word = _WORD.get(rule.comparator, rule.comparator)
-            bar = f"{word} {shown(rule.threshold, rule.unit)} {cite}"
-            if cite in body and bar not in bars:  # the writer states that rule's verdict
-                bars.append(bar)
-    all_fids = sorted({fid for _, _, fids in kpis.values() for fid in fids})
-    key_by_id = (
-        {int(row["id"]): str(row["metric_key"]) for row in store.facts_by_id(all_fids)}
-        if all_fids
-        else {}
-    )
-    for name, (held, bars, fids) in kpis.items():
-        keys = {key_by_id[fid] for fid in fids if fid in key_by_id}
-        out.append((name, held, _guided(forward, keys, name), "; ".join(bars)))
-    return out
+            continue
+        if said is None:
+            continue
+        formulas = {str(row["formula_id"]) for row in held if row["formula_id"]}
+        source = twin.source if twin else formulas.pop() if len(formulas) == 1 else None
+        cells = _other_currency(store, ticker, name, source, periods, said)
+        if cells:
+            if twin is None:
+                place(Row(name, cells))
+            else:
+                label = f"{plain[twin.source]} ({said})"
+                beside.setdefault(twin.source, {}).setdefault(label, Row(label, cells))
+    out = [r for row in core for r in (row, *beside.get(row.source, {}).values())]
+    return [*out, *thesis_rows]
 
 
 def _priced_on(store: KernelStore, ticker: str, ends: Sequence[str]) -> dt.date | None:
@@ -410,21 +784,20 @@ def section(
     day = as_of or _priced_on(store, ticker, ends)
     model = dcf_drivers_section(store, ticker, ends, rows, day.isoformat()) if day else ""
     kept: list[tuple[str, list[str], str, str]] = []
-    for label, cells, guided, bar in rows:
-        if sum(end in cells for end in ends) < 2:
+
+    def admitted(*cells: str) -> bool:
+        line = "| " + " | ".join(cells) + " |"
+        return not artifacts.check(store, line, owner, require_case=False)[0]
+
+    for row in rows:
+        if sum(end in row.cells for end in ends) < 2:
             continue
-        marks = [
-            f"{shown(cells[e][0], cells[e][2])} {cells[e][1]}" if e in cells else "n/a"
-            for e in ends
-        ]
-        if (
-            guided
-            and artifacts.check(store, f"| {label} | {guided} |", owner, require_case=False)[0]
-        ):
-            guided = ""
-        row = f"| {label} | " + " | ".join(marks) + f" | {bar} |"
-        if not artifacts.check(store, row, owner, require_case=False)[0]:
-            kept.append((label, marks, guided, bar))
+        marks = [_written(row.cells.get(end), row.mixed.get(end)) for end in ends]
+        guided = row.guided if row.guided and admitted(row.label, row.guided) else ""
+        for bar in dict.fromkeys((row.bar, "")):  # a refused bar never costs a row its figures
+            if admitted(row.label, *marks, bar):
+                kept.append((row.label, marks, guided, bar))
+                break
     if not kept:
         return f"{HEADING}\n{model}" if model else ""
     show_guided = any(g for _, _, g, _ in kept)

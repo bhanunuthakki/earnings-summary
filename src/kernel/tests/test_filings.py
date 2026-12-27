@@ -642,8 +642,8 @@ def test_code_written_sections_carry_no_internal_words(
         QUARTER: (12.0, "[f:2]", "percent"),
     }
 
-    def rows(*_: object) -> list[Any]:
-        return [("Growth", cells, "", "")]
+    def rows(*_: object) -> list[drivers.Row]:
+        return [drivers.Row("Growth", dict(cells))]
 
     def passes(*_: object, **__: object) -> tuple[list[Any], list[Any]]:
         return [], []

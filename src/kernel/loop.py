@@ -522,6 +522,65 @@ def _table_labels(store: KernelStore, failures: Sequence[artifacts.GateFailure])
     return list(labels)[:12]
 
 
+def _stated_in(store: KernelStore, fact_id: int, currency: str) -> list[str]:
+    """The figure of ``fact_id`` for the same period in ``currency``, each with its own cite: a
+    stored or newly derived fact, and up to two sentences of the period's documents."""
+    row = store.facts_by_id([fact_id])[0]
+    ticker, key = store.ticker(int(row["issuer_id"])), str(row["metric_key"])
+    end, kind = str(row["period_end"])[:10], row["period_type"]
+    formula = next((f for f in calc.FORMULAS if calc.metric_key(f) == key), row["formula_id"])
+    out: list[str] = []
+    if key.startswith("calc:") and formula:
+        got = calc.derive_in_currency(store, ticker, str(formula), end, kind, currency)
+        if not isinstance(got, calc.Failure):
+            out.append(f"{drivers.shown(got[1].value, got[1].unit)} [f:{got[0]}]")
+    else:
+        held = facts.get(store, ticker, [key], periods=[end], period_type=kind, currency=currency)
+        out += [
+            f"{drivers.shown(f.value, calc.measure(f.unit, f.currency))} {f.cite}"
+            for f in held.facts
+            if f.value is not None and f.dims == (row["dims_json"] or "{}")
+        ]
+    words = [w for w in key.rpartition(":")[2].split("_") if w not in {"yoy", "growth"}]
+    subject = re.escape(" ".join(words))
+    wording = re.compile(rf"\b(?:{subject}{'|sales' if subject == 'revenue' else ''})\b")
+    percent = row["unit"] in calc.PROPORTIONS
+    said = (
+        f'"{sentence[:300]}" [p:{passage["id"]}]'
+        for doc in store.period_documents(int(row["issuer_id"]), end)
+        for passage in store.passages(document_id=int(doc["id"]))
+        if passage["kind"] != "table"
+        for sentence in artifacts.sentences(str(passage["text"]))
+        if currency in artifacts.currencies_named(sentence)
+        and wording.search(sentence.lower())
+        and any(figure.percent_like == percent for figure in artifacts.figures(sentence))
+    )
+    return out + list(islice(said, 2))
+
+
+def currency_corrections(
+    failures: Sequence[artifacts.GateFailure], store: KernelStore | None
+) -> str:
+    """For each figure given in a currency its fact is not in: the fact's own currency and, with
+    a store, what is on file in the currency the writer named. ``""`` with no such failure."""
+    lines: list[str] = []
+    told = (artifacts.currency_told(failure) for failure in failures)
+    for fact_id, own, said in dict.fromkeys(t for t in told if t is not None):
+        lines.append(f"- [f:{fact_id}] is measured in {own}, not {said}. Name {own} beside it.")
+        found = _stated_in(store, fact_id, said) if store is not None else []
+        lines += [f"  The same measure in {said}: {figure}" for figure in found]
+        if store is not None and not found:
+            lines.append(f"  No {said} figure for it is on file, so give it in {own} only.")
+    if not lines:
+        return ""
+    return (
+        "\n\nCurrency basis corrections & appended data\n"
+        "Growth or an amount in one currency is another figure in a second currency. Keep the "
+        "analysis: correct the label, or give both figures, each with its own currency and cite. "
+        "You may add the figures listed here:\n" + "\n".join(lines)
+    )
+
+
 def revision(
     first: str,
     failures: Sequence[artifacts.GateFailure],
@@ -593,11 +652,12 @@ def revision(
         )
         if store is not None and (labels := _table_labels(store, ambig)):
             listed += "\nRow labels in cited table(s): " + "; ".join(labels)
+    listed += currency_corrections(failures, store)
     return (
         f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
         f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
         "or re-cite every failing figure; do not invent a cite, and add no figure that the first "
-        "body did not have."
+        "body did not have, except one this message allows."
     )
 
 
@@ -677,6 +737,7 @@ def write_readout(
             model=model,
             prompt_version=DECK_PROMPT_VERSION if notes else PROMPT_VERSION,
             thesis=owner,
+            relabel=attempt == REVISIONS,
         )
         if result.saved:
             if store.alert_exists(issuer_id, REFUSED_ALERT, stopped, open_only=True):

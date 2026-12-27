@@ -1,6 +1,6 @@
 # Rubric: mbi_deep_dive (v3)
 
-Pass threshold: 0.85
+Pass threshold: 0.90
 Scope: Long-form equity research briefs, MBI-style deep dives, and full thesis underwriting memos.
 Grading convention: 1.0 = clear pass, 0.5 = partial / surface-level, 0.0 = fail.
 

@@ -53,6 +53,16 @@ class Derivation:
         clocks = [fact.captured_at for _, fact in self.inputs]
         return None if any(clock is None for clock in clocks) else max(str(c) for c in clocks)
 
+    @property
+    def currency(self) -> str | None:
+        """The result's own currency, or the one currency behind a percentage or ratio."""
+        if _ISO_CURRENCY.fullmatch(self.unit):
+            return self.unit
+        if self.unit not in PROPORTIONS:
+            return None
+        known = {_iso(fact.currency, fact.unit) for _, fact in self.inputs} - {None}
+        return known.pop() if len(known) == 1 else None
+
     def inputs_json(self) -> str:
         return json.dumps(
             {
@@ -87,6 +97,12 @@ class Formula:
     unit: str
     display: str
     compute: Compute
+
+
+def _iso(currency: object, unit: object) -> str | None:
+    """The ISO code a fact states, in its currency or as its unit."""
+    stated = (str(text or "") for text in (currency, unit))
+    return next((text for text in stated if _ISO_CURRENCY.fullmatch(text)), None)
 
 
 def _date(text: str) -> dt.date:
@@ -302,7 +318,7 @@ def _ttm_sum(
 # Each wraps an operand: a bare metric key read as stated, or another formula id.
 
 SAME = "same"  # a formula unit: the unit its inputs share
-_PROPORTIONS = frozenset({"percent", "ratio", "pp", "bps"})
+PROPORTIONS = frozenset({"percent", "ratio", "pp", "bps"})
 _UNIT_JUMP = 1000.0  # legacy: a larger step between adjacent prints is a scale error
 Key = tuple[str, str | None]
 
@@ -388,7 +404,7 @@ def _yoy_pp(inner: Compute, check_units: bool) -> Compute:
         if isinstance(got, str):
             return got
         now, before, used, earlier = got
-        if check_units and any(fact.unit not in _PROPORTIONS for _, fact in used + earlier):
+        if check_units and any(fact.unit not in PROPORTIONS for _, fact in used + earlier):
             return "yoy_pp_requires_percentage_input"
         return now - before, used + _tagged("year_ago", earlier)
 
@@ -467,6 +483,8 @@ def _ttm_ratio(mixed_basis: bool) -> Compute:
         if [f.period_end[:10] for f in numerator] != [f.period_end[:10] for f in denominator]:
             return "expression_exact_period_mismatch"
         both = numerator + denominator
+        if any(f.unit in PROPORTIONS for f in both):  # a growth rate names its basis currency
+            return "ttm_ratio_requires_monetary_inputs"
         if len({f.currency or f.unit for f in both}) != 1 or not all(
             _ISO_CURRENCY.fullmatch(f.currency or f.unit or "") for f in both
         ):
@@ -519,7 +537,7 @@ def _wrapped(formula_id: str) -> Formula | None:
         display = f"({inner.display}) less the quarter before"
         return Formula(inner.inputs, inner.unit, display, _delta(inner.compute))
     if family == "yoy_pp@1":
-        if inner.unit not in (SAME, *_PROPORTIONS):
+        if inner.unit not in (SAME, *PROPORTIONS):
             return None
         unit = "pp" if inner.unit == "percent" else inner.unit
         display = f"({inner.display}) less the same a year earlier"
@@ -750,21 +768,104 @@ def member(metric: str) -> tuple[str, str]:
 
 
 def series(
-    store: KernelStore, ticker: str, metric: str
+    store: KernelStore, ticker: str, metric: str, currency: str | None = None
 ) -> dict[tuple[str, str | None], ResolvedFact]:
     """All admitted periods of one metric. The first metric key wins a shared period.
+    ``currency`` reads only the figures stated in that currency.
 
     For ``ex_items:<metric>`` a period the release states no such figure for takes the
     reported ``<metric>``: without a disclosed item the two are the same figure.
     """
     result: dict[tuple[str, str | None], ResolvedFact] = {}
     key, dims = member(metric)
-    for fact in facts.get(store, ticker, [key]).facts:
+    for fact in facts.get(store, ticker, [key], currency=currency).facts:
         if fact.dims == dims:
             result.setdefault((fact.period_end, fact.period_type), fact)
     if metric.startswith(EX_ITEMS):
-        return {**series(store, ticker, metric.removeprefix(EX_ITEMS)), **result}
+        return {**series(store, ticker, metric.removeprefix(EX_ITEMS), currency), **result}
     return result
+
+
+# --- The currency a figure is in: a percentage's is that of the money behind it.
+
+BASIS_DEPTH = 3  # how many derivations deep the money behind a figure is looked for
+# A growth rate depends on the currency it is measured in; a margin of two amounts does not.
+_GROWTH = re.compile(r"(?:^|[:_])(?:yoy(?!_pp)|growth|decel|rule_of_40)")
+
+
+def currency_sensitive(metric: str, unit: str | None) -> bool:
+    """Whether naming another currency would misstate the figure: money, or a growth rate."""
+    return unit not in PROPORTIONS or _GROWTH.search(metric) is not None
+
+
+def measure(unit: str | None, currency: str | None) -> str | None:
+    """What a figure is counted in: a proportion's own unit, for the currency stored on it is only
+    the one behind it; else the currency; else the unit."""
+    return unit if unit in PROPORTIONS else currency or unit
+
+
+def _input_ids(stored: object) -> list[int]:
+    """The fact ids an ``inputs_json`` names; none for a carried derivation without them."""
+    try:
+        loaded: object = json.loads(str(stored or "null"))
+    except ValueError:
+        return []
+    given = cast(dict[str, Any], loaded).get("inputs") if isinstance(loaded, dict) else None
+    named = cast(list[object], given) if isinstance(given, list) else []
+    ids = [cast(dict[str, Any], item).get("fact_id") for item in named if isinstance(item, dict)]
+    return [i for i in ids if isinstance(i, int)]
+
+
+def basis_currencies(store: KernelStore, fact_ids: Sequence[int]) -> dict[int, str]:
+    """The ISO currency each fact is in, or its percentage rests on. A fact that states none
+    takes the one currency its inputs share, up to ``BASIS_DEPTH`` derivations back. A derived
+    financial ratio stored with no inputs (a carried legacy row) takes the currency of the
+    issuer's revenue for that period. A fact with no currency to name is left out."""
+    rows: dict[int, sqlite3.Row] = {}
+    behind: dict[int, list[int]] = {}
+    wave = set(fact_ids)
+    for _ in range(BASIS_DEPTH + 1):
+        found = {int(row["id"]): row for row in store.facts_by_id(sorted(wave - rows.keys()))}
+        rows |= found
+        behind |= {
+            i: _input_ids(row["inputs_json"])
+            for i, row in found.items()
+            if _iso(row["currency"], row["unit"]) is None
+        }
+        wave = {i for fact_id in found for i in behind.get(fact_id, ())}
+    revenue: dict[int, dict[str, str]] = {}  # issuer -> period end -> currency of its revenue
+
+    def reported(row: sqlite3.Row) -> str | None:
+        issuer_id = int(row["issuer_id"])
+        if issuer_id not in revenue:
+            held = series(store, store.ticker(issuer_id), "fin:revenue").values()
+            stated = {f.period_end: _iso(f.currency, f.unit) for f in held}
+            revenue[issuer_id] = {end: code for end, code in stated.items() if code}
+        by_end = revenue[issuer_id]
+        end = facts.nearest_end(by_end, str(row["period_end"])[:10]) if row["period_end"] else None
+        return by_end[end or max(by_end)] if by_end else None
+
+    def basis(fact_id: int, depth: int) -> str | None:
+        row = rows.get(fact_id)
+        if row is None:
+            return None
+        if stated := _iso(row["currency"], row["unit"]):
+            return stated
+        if behind[fact_id]:
+            inputs = behind[fact_id] if depth else []
+            known = {basis(i, depth - 1) for i in inputs} - {None}
+            return known.pop() if len(known) == 1 else None
+        key = str(row["metric_key"])
+        financial = key.startswith("calc:") and ":kpi:" not in key and row["unit"] in PROPORTIONS
+        return reported(row) if financial else None
+
+    found = {fact_id: basis(fact_id, BASIS_DEPTH) for fact_id in fact_ids}
+    return {fact_id: code for fact_id, code in found.items() if code}
+
+
+def basis_currency(store: KernelStore, fact_id: int) -> str | None:
+    """``basis_currencies`` of one fact."""
+    return basis_currencies(store, [fact_id]).get(fact_id)
 
 
 def run(
@@ -777,8 +878,11 @@ def run(
     if isinstance(outcome, str):
         return Failure(formula_id, period_end, outcome)
     value, used = outcome
-    monetary = {
-        f.currency or f.unit for _, f in used if f.currency or _ISO_CURRENCY.fullmatch(f.unit or "")
+    monetary = {  # a derived percentage names the currency behind it, but it is not money
+        f.currency or f.unit
+        for _, f in used
+        if (f.currency or _ISO_CURRENCY.fullmatch(f.unit or ""))
+        and not (f.kind == "derived" and f.unit in PROPORTIONS)
     }
     if len(monetary) > 1:
         return Failure(formula_id, period_end, "mixed_or_unknown_currency")
@@ -817,7 +921,7 @@ def derived_row(
         "value": derivation.value,
         "text_value": None,
         "unit": derivation.unit,
-        "currency": derivation.unit if _ISO_CURRENCY.fullmatch(derivation.unit) else None,
+        "currency": derivation.currency,
         "scale": None,
         "basis": basis,
         "scope": None,
@@ -879,13 +983,34 @@ def _lender(store: KernelStore, issuer_id: int) -> str | None:
     return None if sector else "business_type_unknown"
 
 
+def derive_in_currency(
+    store: KernelStore,
+    ticker: str,
+    formula: str,
+    period_end: str,
+    period_type: str | None,
+    currency: str,
+) -> tuple[int, Derivation] | Failure:
+    """``derive`` on the figures the issuer states in ``currency``. When that is not its
+    reporting currency, the fact is stored beside the reporting-currency one, apart from it by
+    its dims (``{"currency": "USD"}``), so neither ever stands in for the other."""
+    return derive(store, ticker, formula, period_end, period_type, currency=currency)
+
+
 def derive(
-    store: KernelStore, ticker: str, formula_id: str, period_end: str, period_type: str | None
+    store: KernelStore,
+    ticker: str,
+    formula_id: str,
+    period_end: str,
+    period_type: str | None,
+    *,
+    currency: str | None = None,
 ) -> tuple[int, Derivation] | Failure:
     """``calc.run`` that stores the result as a citable derived fact (``calc:<formula>``).
 
     Idempotent: while the input figures stay the same, every call returns the same stored fact.
     ``period_end`` may be any date of the quarter end; the result carries the issuer's own.
+    ``currency`` is that of ``derive_in_currency``.
     """
     found = formula(formula_id)
     issuer_id = store.issuer_id(ticker)
@@ -897,6 +1022,11 @@ def derive(
     outcome = run(
         formula_id, [series(store, ticker, m) for m in found.inputs], period_end, period_type
     )
+    dims = "{}"
+    if currency is not None and (isinstance(outcome, Failure) or outcome.currency != currency):
+        dims = json.dumps({"currency": currency}, sort_keys=True)
+        stated = [series(store, ticker, m, currency) for m in found.inputs]
+        outcome = run(formula_id, stated, period_end, period_type)
     if isinstance(outcome, Failure):
         return outcome
     # a wrapper (``yoy_pp@1:``, ``ex_items@1:``) ends with the formula it wraps
@@ -924,6 +1054,8 @@ def derive(
     for fact in facts.get(
         store, ticker, [key], periods=[period_end], period_type=period_type
     ).facts:
+        if fact.dims != dims:
+            continue
         # Every stored derivation, best ranked first. When the inputs changed back, the match is
         # not the winner: a new row then supersedes the winner, so readers see current inputs.
         # An owner pick, or a carried figure that outranks every derivation, stays the winner, so
@@ -964,7 +1096,7 @@ def derive(
         {"issuer_id": issuer_id, "metric_key": key, "metric_def_version": formula_id},
         supersedes_id=supersedes,
         excerpt=break_excerpt,
-    )
+    ) | {"dims_json": dims}
     fact_id = store.insert_one("facts", row)
     if own:
         store.commit()

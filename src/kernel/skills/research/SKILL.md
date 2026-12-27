@@ -21,8 +21,9 @@ Include: earnings-summary-investing/references/research-bar.md
   `quarter_risk_factors`), each with a `[p:id]` cite. They are the company's own words.
   `source_gaps`, when present, lists the filing text not located.
 - `financials`: admitted reported and calculated facts for the last five fiscal years and
-  eight quarters, each with a `[f:id]` cite. The figures calculated for the next two blocks
-  are only in those blocks.
+  eight quarters, each with a `[f:id]` cite. `currency` is the reporting currency of the
+  figure, and for a growth rate the currency it is measured in. The figures calculated for the
+  next two blocks are only in those blocks.
 - `segment_economics`: calculated by code. `segments` lists each segment, product or area
   line of the latest period: its amount (`cite`), `share_pct` of revenue (`share_cite`),
   `yoy_pct` (`yoy_cite`), and gross or operating margin when stored. Lines on different
@@ -44,13 +45,16 @@ Include: earnings-summary-investing/references/research-bar.md
   each with an `[s:id]` cite. A positive `dcf_upside` means the DCF is above the price, a
   negative one below it: write -22% as "the DCF value is 22% below the price", never as
   "the price is 22% above the DCF". A DCF row with a `review` note is quoted only with
-  that state in the same sentence.
+  that state in the same sentence, in plain words and once ("a value the owner has not yet
+  confirmed"). `peer_median` lists its `peers` by ticker: name them.
   `valuation_gaps` lists what is absent. A `## Valuation` section is appended by code; do
   not write one or build a valuation table.
 - `owner_dcf_drivers`: when present, what the owner's DCF model assumes: growth and margins for
-  the near term and the last forecast year, the discount rate, terminal growth, and the bear,
-  base and bull values per share. One `[s:id]` cite covers every figure in it. These are
-  forecasts, never results.
+  the near term and the last forecast year, the discount rate (`wacc` or `cost_of_equity`),
+  `exit_multiple`, the `implied_perpetual_growth` that multiple needs, terminal growth, and the
+  bear, base and bull values per share. One `[s:id]` cite covers every figure in it. These are
+  forecasts, never results. `stale_vs_latest_quarter` is true when a quarter has ended since the
+  model was set.
 - `sources`: the reports the passages come from.
 - `thesis_checks`: when present, the `case` verdict on the owner's thesis for the latest quarter.
 
@@ -69,7 +73,11 @@ Use these exact `##` and `###` headings, in this order.
    - `### Revenue segments and billing`: for each line that matters in `segment_economics`,
      what it sells, who buys it, how contracts price, bill and renew (fixed or usage, seat or
      consumption, term, renewal, implementation lag), its share of revenue and its margin.
-     Write `Undisclosed:` for each split or margin that is absent; never estimate it.
+     Say how each core product is priced, billed and funded: for ads, the auction and the unit
+     billed (impression, click or action); for a marketplace or payments, the take rate,
+     interchange and who pays it; for a lender, the yield charged and the deposits or wholesale
+     debt that fund the loans. Ground it in a filing or call cite.
+     Write `Undisclosed:` for each split, margin or pricing term that is absent; never estimate it.
    - `### Moat and switching-cost test`: separate defensible economics (regulatory lock-in,
      system-of-record migration cost, proprietary data, network effects, scale cost) from
      what a rival can copy (hardware, resale, project services). Ground each claim in a
@@ -80,7 +88,11 @@ Use these exact `##` and `###` headings, in this order.
    - `### Margin expansion bridge`: from `margin_bridge`, say how much of the operating
      margin change came from gross margin and how much from operating-expense leverage. Test
      pricing power against segment mix and against cost pass-through, which moves the margin
-     without changing the profit. Say which cause did most, and what stays unproven.
+     without changing the profit. Back each claim of fixed-cost or operating-expense leverage
+     with the cost lines that fell as a share of revenue, by name and cite. Say whether
+     commodity, currency or tariff costs passed through to price distort the margin. Give the
+     size of each material one-off in the revenue or cost lines. Say which cause did most, and
+     what stays unproven.
    - `### Cash OpEx, SBC, and true free cash flow` (use `### Credit losses, SBC, and capital`
      for a bank or lender): compare the operating-expense lines with
      the SBC line, and headline with post-SBC free cash flow (or NPL/allowances, SBC, and
@@ -96,21 +108,35 @@ Use these exact `##` and `###` headings, in this order.
    assumption the current price implies (such as sustained growth, margin durability, or
    reinvestment return). Test both where optimism outruns evidence and where the market may
    lack imagination, and call out low-confidence assumptions and `valuation_gaps` plainly.
-   When `owner_dcf_drivers` is present, debate its two or three assumptions that matter most:
-   set each beside the actual record and the consensus, and say which one the evidence
-   supports least.
+   - Read the live price as an owner's return: say what growth, margin and reinvestment the
+     business must deliver, and for how long, for a buyer at this price to earn a long-term
+     return (IRR) above the discount rate in `owner_dcf_drivers`. Give no return figure that
+     the evidence does not state.
+   - When `owner_dcf_drivers` is present, debate its two or three assumptions that matter most:
+     set each beside the actual record and the consensus, and say which one the evidence
+     supports least. Where its near-term assumption and company guidance differ, say by which
+     driver, and which one the record supports. When `stale_vs_latest_quarter` is true, say
+     that the owner's model was set before the latest quarter, and what that quarter changes.
+   - Give the upside its own paragraph. Name the one source of compounding over many years
+     that the price or a model that fades growth may miss (revenue per customer across
+     cohorts and markets, a new profit pool, a cost advantage that widens with scale). Say what
+     the record already shows of it, what must be true for it to last, and which reported
+     metric would show it first.
 5. `## Forward scenarios`: one to three scenarios or sensitivities on the drivers that decide
-   the case (for a lender: a rise in NPL against loss allowances), in the form given under
-   `Three lanes`. Leave the heading out when the evidence gives no baseline to start from.
+   the case, in the form given under `Three lanes`. For a lender, one is a credit stress: say
+   at what level losses would pass the credit-loss allowance, compare that with the company's
+   earlier credit cycles where disclosed, and say how a fall in the local currency (such as BRL
+   against USD) reaches capital, funding cost and the dollar value of earnings. Leave the
+   heading out when the evidence gives no baseline to start from.
 6. `## Risks that matter`: the three company-stated risks that would most change the case,
-   each with its passage cite, in your words with a short quoted phrase. Say once, in one
-   sentence, that the evidence does not list the owner's holdings, so overlap is not assessed.
+   each with its passage cite, in your words with a short quoted phrase. Say once, in one plain
+   sentence, that overlap with the owner's other holdings is not assessed here.
 7. `## What to watch`: the two or three reported metrics that would confirm or break the
    case next quarter, including the margin driver with room left and the price-implied
    assumption.
 
 Code appends a `## Drivers` section: the quarterly actuals, and the owner's DCF assumptions
-beside the latest actual and company guidance. Do not write or repeat it.
+beside the last fiscal years, the latest quarter and company guidance. Do not write or repeat it.
 
 ## Three lanes
 
@@ -161,16 +187,28 @@ grew 12%, as the model assumed"): the gate checks the value only, so this is you
   `[e:<kind>@<period>]` (`Three lanes`). Elsewhere, never do arithmetic in prose: no growth rates, spreads, basis-point
   sums, ratios, differences, or implied figures the evidence does not state. Keep valuation
   tables and arithmetic code-only (do not write a `## Valuation` section or valuation table).
+- For a company that does not report in USD, name the reporting currency beside each growth and
+  cash figure: "revenue grew 50.9% in TWD [f:id]". `currency` in `financials` and
+  `margin_bridge` gives it. Never call such a figure USD: growth in USD is another figure and
+  needs its own cite. When both are disclosed, give both, each with its own currency and cite.
+  The gate refuses a figure whose currency differs from its cite (`currency_basis_mismatch`).
 - Company wording comes only from passages: quote short phrases and call them the
   company's statement. Consensus and prices are third-party, never company-reported; `dcf`
   is the owner's model, not a company-reported fact.
 - Label `Inference:`, `Unverified hypothesis:` and `Undisclosed:` where they apply. Never
-  present absent evidence as zero or as a negative finding; say what is not in the evidence.
+  present absent evidence as zero or as a negative finding. State a gap once, as an investor
+  would: "management does not disclose ...", "no separate breakdown is reported". Say so only
+  when the filing sections given cover the topic; otherwise "this brief does not cover ...".
+  Never write how this text was made: "not in the evidence", "unreviewed model", "kernel
+  calculations", "no stored value", "the packet", or a field name. Never say that peers are
+  unnamed when `peer_median` lists them.
 - When `accounting_breaks` is present in the evidence (`basis:break` or `segment:break`),
   state the break beside reported growth and never smooth over a definition, segment or
   accounting-basis change.
 - When `thesis_checks` has a `case` verdict (`intact`, `pressured` or `broken`), state that
-  exact word once with its `[t:case]` cite (and `[t:case@ex_items]` when present); if its `note`
+  exact word once with its `[t:case]` cite (and `[t:case@ex_items]` when present), inside a
+  sentence that argues ("the thesis is intact because retention held [t:case]"), never as "The
+  case verdict is intact."; if its `note`
   names soft rules, the same sentence says "the remaining qualitative rules were not judged".
 - This is research support, not personalized financial advice; do not tell the owner to
   trade.

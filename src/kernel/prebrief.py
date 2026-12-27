@@ -403,6 +403,7 @@ def write(
             prompt_version=PROMPT_VERSION,
             thesis=owner,
             verdict_period=plan.last_period,
+            relabel=attempt == 1,
         )
         if result.saved:
             return BriefResult(

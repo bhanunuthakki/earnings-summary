@@ -422,8 +422,12 @@ def get(
     periods: Sequence[str] | None = None,
     period_type: str | None = None,
     as_of: str | None = None,
+    currency: str | None = None,
 ) -> FactsResult:
     """Resolve admitted facts for metric keys or labels. Gaps come back as typed ``Missing``.
+
+    ``currency`` resolves among the facts stated in that currency only: an issuer that reports in
+    TWD and also states USD figures keeps both, and without it one of them wins the period.
 
     ``as_of`` drops facts captured after that instant. Facts with no capture clock stay
     in and keep ``captured_at=None``, so a caller can see the knowledge clock is unknown.
@@ -472,6 +476,7 @@ def get(
         row
         for row in known
         if (period_type is None or row["period_type"] == period_type)
+        and (currency is None or _row_currency(row) == currency)
         and int(row["id"]) not in replaced
     ]
     ends = store.fiscal_ends(issuer_id)

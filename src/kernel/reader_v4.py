@@ -91,10 +91,10 @@ def number(value: float | None, unit: str | None) -> str:
 
 def _measure(unit: str | None, currency: str | None = None) -> str:
     """What to print after a number: its currency code, ``bps`` or ``pp``. A percentage has its
-    sign already, and a count has nothing."""
+    sign already, and a ratio or a count has nothing."""
     if unit in _PERCENT:
         return ""
-    named = currency or unit or ""
+    named = calc.measure(unit, currency) or ""
     return f" {named}" if _CURRENCY.fullmatch(named) or named in {"bps", "pp"} else ""
 
 

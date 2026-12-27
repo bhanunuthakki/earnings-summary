@@ -2012,6 +2012,47 @@ def test_a_reported_and_a_derived_figure_of_one_metric_stay_apart(
     assert "58.00%" in margin["Reported"][0] and "60.00%" in margin["Derived"][0]
 
 
+@pytest.mark.parametrize(
+    ("unit", "currency", "after"),
+    [
+        ("bps", "USD", " bps"),
+        ("bps", "TWD", " bps"),
+        ("pp", "USD", " pp"),
+        ("percent", "TWD", ""),
+        ("ratio", "USD", ""),
+        ("USD", "USD", " USD"),
+        ("actual", "USD", " USD"),
+        ("count", None, ""),
+    ],
+)
+def test_only_an_amount_is_followed_by_its_currency(
+    unit: str, currency: str | None, after: str
+) -> None:
+    measure = reader_v4._measure  # pyright: ignore[reportPrivateUsage]
+    assert measure(unit, currency) == after
+
+
+def test_a_margin_change_is_never_shown_as_money(store: KernelStore, tmp_path: Path) -> None:
+    """A derived proportion keeps the currency behind it: the page and its Copy text give the
+    figure's own unit."""
+    store.begin()
+    for ident, key, value, unit in (
+        (50, "calc:change_bps:calc:gross_margin", -90.0, "bps"),
+        (51, "calc:yoy_pp:calc:gross_margin", -0.9, "pp"),
+    ):
+        store.ensure_metrics([{"key": key, "family": "financial", "label": key.partition(":")[2]}])
+        store.insert_one("facts", _fact(ident, 1, key, ENDS[-1], value, unit=unit, kind="derived"))
+    store.commit()
+    page = _section(
+        reader_v4.explorer(store, tmp_path / "holdings", "gross margin"),
+        "Matching company metrics",
+    )
+    copied = html.unescape(" ".join(re.findall(r"data-copy='([^']*)'", page)))
+    for text in (_words(page), copied):
+        assert "-90 bps" in text and "-0.9 pp" in text
+        assert "-90 USD" not in text and "-0.9 USD" not in text
+
+
 def test_a_phrase_is_found_behind_newer_passages_with_the_words_apart(
     store: KernelStore, tmp_path: Path
 ) -> None:
