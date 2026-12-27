@@ -606,6 +606,11 @@ def test_the_brief_is_given_the_case_verdict_the_gate_asks_for(
         ("bank_excess_return", "excess-return"),
         ("reit_affo", "AFFO"),
         ("meli_sotp", "sum-of-the-parts"),
+        ("driver:acv", "ACV driver"),
+        ("driver:capacity_capex", "capacity driver"),
+        ("driver:wafer", "wafer driver"),
+        ("driver:take_rate", "take-rate driver"),
+        ("driver:custom_unit", "custom unit driver"),
         ("legacy_value", "legacy value"),
     ],
 )
@@ -617,6 +622,7 @@ def test_code_written_sections_carry_no_internal_words(
     store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     assert not any("_" in valuation.engine_name(engine) for engine in dcf.ENGINES)
+    assert not any(":" in valuation.engine_name(engine) for engine in dcf.ENGINES)
 
     def row(key: str, value: float, kind: str, detail: dict[str, Any] | None = None) -> None:
         store.add_series(
