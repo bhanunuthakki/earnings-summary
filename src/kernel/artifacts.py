@@ -58,16 +58,17 @@ Rules (spec P2, with one tightening):
   growth is measured in TWD is refused (``currency_basis_mismatch``), also when the number is
   right: growth in the reporting currency and in US dollars are two figures. The rule reads only
   labels attached to the figure: before it (``$38 billion``), straight after it (``50.9% in US
-  dollars``), in brackets in its row label (``| Revenue (USD) |``), or opening its clause with
-  only the metric and its verb between (``In US dollars, revenue was ...``). Any other mention
-  (``50.9% with most sales in US dollars``) is of another thing and is never refused or changed.
-  ``¥`` may be the yen or the yuan, so it is right on a figure in either. A figure that another
+  dollars``), in brackets in its row label (``| Revenue (USD, bn) |``), or opening its clause at
+  most ten words before it (``In US dollars, revenue was ...``) with no comparison, negation or new
+  clause between. Any other mention (``50.9% with most sales in US dollars``, ``50.9% in euro, yen
+  and sterling markets``) is of another thing and is never refused or changed. ``¥`` may be the yen or the yuan, so it is right on a figure in either. A figure that another
   cite of its sentence states passes; one whose own labels disagree (``TWD989.9 billion (USD)``)
   is refused.
   ``save(relabel=True)``, a writer's last attempt, corrects such labels instead of refusing the
   text: each one names the cited fact's own currency. A label that another figure may share
-  stays, and the one wrong figure is marked as the exception (``50.9% (TWD, not USD)``). The
-  citation list records each corrected sentence (``lane: currency_label``).
+  stays, and the one wrong figure is marked as the exception (``50.9% (TWD, not USD)``). So is a
+  corrected figure whose row label or opening words still name another currency. The citation
+  list records each corrected sentence (``lane: currency_label``).
 
 Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
 ``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
@@ -601,59 +602,79 @@ _NAMED = (
 _CURRENCY_NAME = re.compile(_NAMED)
 _UNNAMED = re.sub(r"\?P<\w+>", "?:", _NAMED)
 _OR = r"\s*(?i:and|or|/|versus|vs\.?|against)\s*(?i:in\s+)?"
-# "50.9% and 41.2% in NT dollars and US dollars": the words do not say which figure is in which.
-_PAIRED_AFTER = re.compile(rf"{_OR}{_UNNAMED}(?!\s?\d)")
+# "50.9% and 41.2% in NT dollars and US dollars": the words do not say which figure is in which. Nor
+# do the currencies of a longer list: "in euro, yen and sterling markets".
+_PAIRED_AFTER = re.compile(rf"(?:(?:,\s*{_UNNAMED})+,?\s+(?i:and|or)\s+|{_OR}){_UNNAMED}(?!\s?\d)")
+# "in US dollar and other markets", "in euro and emerging markets": the currency describes the noun
+# that ends the list, not the figure.
+_THINGS = r"(?i:markets?|contracts?|regions?|countries|economies|zones?|areas?|customers?)"
+_LIST = rf"(?:,\s*(?>{_UNNAMED}|[\w-]+))*,?\s+(?i:and|or)\s+"
+_LISTED_AFTER = re.compile(
+    rf"{_LIST}(?i:other)\s+"
+    r"(?!(?i:income|costs?|expenses?|revenues?|sales|operating|comprehensive)\b)[A-Za-z]"
+    rf"|(?<![a-z]s){_LIST}(?:[A-Z][\w-]*\s+)?(?:[\w-]+\s+)?{_THINGS}(?=[\s*]*(?:$|[\[.,;:|)]))"
+)
 _CITED = r"(?:\[[a-z]:[^\]]*\][\s*]*)*"
+_ON_YEAR = r"(?i:(?:year[- ]over[- ]year|yoy|y/y)[\s*]+)?"
 _TERMS = r"(?:[\s-]+(?i:terms|basis|growth)\b)?+"
 _SAID_IN = (  # "in", "measured in", "on a" (US dollar basis)
     r"(?i:(?:(?:when\s+)?(?:measured|expressed|stated|reported)\s+)?in"
     r"|on\s+an?(?=\s[^,;()\[\]\d]{2,30}?[\s-](?:terms|basis)\b))\s+"
 )
-_CURRENCY_BEFORE = re.compile(rf"{_NAMED}\s?$")  # "TWD 989.9 billion", "US$38 billion"
-# "In US dollars, third quarter revenue was $989.9 billion": such words open the clause, and only a
-# metric and its verb stand between them and the figure. Both are lists of the words allowed, so a
-# phrase they do not know ("growth was slower than the 50.9% reported") leaves the figure alone.
-_METRIC = (
-    r"(?:(?:[\w&]+['\N{RIGHT SINGLE QUOTATION MARK}]s|the|our|its|their|in|for|of"
-    r"|total|net|gross|operating|free|adjusted|diluted|organic|core|consolidated|reported"
-    r"|cloud|subscription|services?|products?|segment"
-    r"|first|second|third|fourth|full|fiscal|quarter(?:ly)?|year|annual|year-over-year|yoy"
-    r"|Q[1-4]|[1-4]Q|FY(?:\d{2}){0,2}|20\d{2}"
-    r"|revenues?|sales|growth|income|profits?|earnings|ebitda|ebit|eps|cash|flows?|margin"
-    r"|costs?|expenses?|capex|capital|expenditures?)\s+)+"
+_ALONE = (  # what follows a currency that describes no noun: not "in euro markets"
+    r"(?=[\s*]*(?:$|[\[.,;:|)\N{EN DASH}\N{EM DASH}]|(?i:and|or|but|while|which|as|at|by|for"
+    r"|from|in|on|over|to|with|when|this|last|versus|vs|against|compared|despite|after|than"
+    r"|year)\b))"
 )
+_CURRENCY_BEFORE = re.compile(rf"{_NAMED}\s?$")  # "TWD 989.9 billion", "US$38 billion"
+# "In US dollars, third quarter revenue was $989.9 billion": the words that open a clause.
 _CURRENCY_OPENS = re.compile(
     r"(?:^\W*|[;:(\N{EN DASH}\N{EM DASH}]\s*|,\s+(?i:and|but|while|whereas)\s+)"
-    rf"{_SAID_IN}{_NAMED}{_TERMS}\**[,:]\**\s+"
-    rf"(?i:(?:{_METRIC}(?:was|were|grew|rose|fell|increased|decreased|declined|reached)"
-    rf"|(?:we|management)\s+expects?\s+{_METRIC}(?:of|to\s+(?:be|grow|reach)))\s+"
-    r"(?:(?:up|down|by|to|about|around|nearly|roughly|approximately)\s+)*)\**\s*$"
+    rf"{_SAID_IN}{_NAMED}{_TERMS}(?:(?P<stop>\**[,:]\**)|(?<=s))\s+"
+)
+# They lead to a figure up to ten words on, unless one of those words compares, denies or starts a
+# clause ("growth was slower than the 50.9% reported"), or a second label stands between ("and in
+# NT dollars it was 50.9%").
+_TURNS = (
+    r"(?i:than|below|above|vs|versus|against|trail(?:s|ed|ing)|lag(?:s|ged|ging)|short"
+    r"|not|never|\w+n['\N{RIGHT SINGLE QUOTATION MARK}]t"
+    r"|as|but|while|whereas|although|though|because|when|if|whose)(?![\w-])"
+)
+_LEADS = re.compile(
+    r"(?:(?![*\"\N{LEFT DOUBLE QUOTATION MARK}]*"
+    rf"{_TURNS})(?!{_SAID_IN}{_UNNAMED}{_TERMS}"
+    rf"(?:{_ALONE}|\s+(?i:it|they|we|the|was|were|is|rose|grew|fell)\b))"
+    r"(?:\([^()]*\)[,:]?|(?:[A-Za-z]\.)+[,:]?|(?i:approx|incl|inc|corp|ltd|co)\."
+    r"|[^\s;()\[\]!?]*[^\s;()\[\]!?.])\s+"
+    r"(?:(?:\[[a-z]:[^\]]*\][,:]?|[\N{EN DASH}\N{EM DASH}-])\s+)*+){0,10}[\s*~+-]*"
 )
 # What a correction writes after a figure's own currency when the label must stay: ", not USD".
 _DENIED = rf"(?:,\s+not\s+(?P<denied>{_UNNAMED}(?:\s+or\s+{_UNNAMED})*))?"
 # A label straight after the figure, cites aside. Any other word between them ("50.9% with most sales
 # in US dollars") makes the currency that of another thing.
 _CURRENCY_AFTER = (  # each starts where the figure ends
-    re.compile(  # "50.9% (USD)", "50.9% [f:1] (in US dollars)", "50.9% (TWD, not USD)"
-        rf"[\s*]*{_CITED}(?P<tag>\(\s*(?i:in\s+)?{_NAMED}{_TERMS}{_DENIED}\s*\))"
+    # "50.9% (USD)", "50.9% year over year [f:1] (in US dollars)", "50.9% (TWD, not USD)"
+    re.compile(
+        rf"[\s*]*{_CITED}{_ON_YEAR}{_CITED}(?P<tag>\(\s*(?i:in\s+)?{_NAMED}{_TERMS}{_DENIED}\s*\))"
     ),
     re.compile(rf"(?<=[\dkmbnd])\s*{_NAMED}(?=[\s*]*(?:$|[\[.,;|)]))"),  # "989.9 billion USD"
     re.compile(rf"\s*{_NAMED}(?=[\s-]+(?i:terms|basis|growth)\b)"),  # "50.9% USD terms"
     # "50.9% year over year [f:1] in US dollars", but not "in euro markets", "in USD contracts", nor
     # a parenthesis with a figure of its own: "50.9% [f:1] (in US dollars, 41.2% [p:1])".
     re.compile(
-        rf"[\s*]*(?i:(?:year[- ]over[- ]year|yoy|y/y)\s+)?{_CITED}"
+        rf"[\s*]*{_CITED}{_ON_YEAR}{_CITED}"
         r"(?:\((?!(?:\[[^\]]*\]|[^)\[\d])*\d))?"
-        rf"{_SAID_IN}{_NAMED}{_TERMS}"
-        r"(?=[\s*]*(?:$|[\[.,;:|)\N{EN DASH}\N{EM DASH}]|(?i:and|or|but|while|which|as|at|by|for"
-        r"|from|in|on|over|to|with|when|this|last|versus|vs|against|compared|despite|after|than"
-        r"|year)\b))"
+        rf"{_SAID_IN}{_NAMED}{_TERMS}{_ALONE}"
     ),
 )
-# A row label names its row's currency in brackets: "Revenue (USD)", "Revenue (US$ billion)".
+# A row label names its row's currency in brackets: "Revenue (USD)", "Revenue (US$ billion)",
+# "Growth (YoY, USD)", "Revenue (in billions of USD)", but not "Growth (ex-USD)".
 _ROW_TAG = re.compile(
-    rf"\(\s*(?i:in\s+)?{_UNNAMED}{_TERMS}"
-    r"(?:\s*(?i:(?:thousand|million|billion|trillion)s?|mn|bn|tn|[kmb]))?\s*\)"
+    r"\([^()|]*?(?<!(?i:ex[- ]))(?<!(?i:non-))(?<!(?i:not ))(?<!(?i:excluding ))(?:"
+    rf"(?<![A-Za-z])(?:{'|'.join(_CURRENCIES)})(?![A-Za-z]|[\s-]+(?:{_THINGS}|denominated)\b)"
+    rf"|{_UNNAMED}{_TERMS}"
+    r"(?=\s*(?:[),;/]|(?i:(?:thousand|million|billion|trillion)s?|mn|bn|tn|[kmb])\b))"
+    r")[^()|]*\)"
 )
 # "in US dollars and operating cash flow 21.5%": a figure after a label that may share it.
 _SHARES_LABEL = re.compile(
@@ -697,13 +718,18 @@ def _blanked(text: str, span: Span) -> str:
     return text[:a] + " " * (b - a) + text[b:]
 
 
+def _in_a_list(sentence: str, end: int) -> bool:
+    """Whether the currency named up to ``end`` is one of several, or describes a noun with them."""
+    return bool(_PAIRED_AFTER.match(sentence, end) or _LISTED_AFTER.match(sentence, end))
+
+
 def _labels_after(sentence: str, end: int, last: int) -> list[tuple[str, Span]]:
     """The labels that follow the figure ending at ``end``, in the text up to ``last``."""
     out: list[tuple[str, Span]] = []
     text = sentence[:last]
     while found := next(filter(None, (p.match(text, end) for p in _CURRENCY_AFTER)), None):
         code, span = _named_at(found)
-        if not _PAIRED_AFTER.match(sentence, span[1]):
+        if not _in_a_list(sentence, span[1]):
             out.append((code, span))
         text = _blanked(text, span)
     return out
@@ -713,6 +739,17 @@ def _cell(row: str, start: int, end: int) -> Span:
     """Where the table cell around a place of ``row`` starts and ends."""
     last = row.find("|", end)
     return row.rfind("|", 0, start) + 1, last if last >= 0 else len(row)
+
+
+def _opening(sentence: str, first: int, start: int) -> tuple[re.Match[str], str, Span] | None:
+    """The nearest words between ``first`` and the figure at ``start`` that open a clause in a
+    currency: their match in that text, the currency and where it is named."""
+    out = None
+    for found in _CURRENCY_OPENS.finditer(sentence[first:start]):
+        code, (a, b) = _named_at(found)
+        if not _in_a_list(sentence, first + b):
+            out = found, code, (first + a, first + b)
+    return out
 
 
 def _attached(sentence: str, start: int, end: int, money: bool) -> list[tuple[str, Span]]:
@@ -728,19 +765,43 @@ def _attached(sentence: str, start: int, end: int, money: bool) -> list[tuple[st
         code, (a, b) = _named_at(found)
         said.append((code, (first + a, first + b)))
         text = _blanked(text, (a, b))
-    if found := _CURRENCY_OPENS.search(text):
-        code, (a, b) = _named_at(found)
-        said.append((code, (first + a, first + b)))
+    if opening := _opening(sentence, first, start):
+        opens, code, span = opening
+        after = first + opens.end()
+        figure_between = any(after <= place < start for _, place, _ in _placed(sentence))
+        if opens["stop"] and not figure_between and _LEADS.fullmatch(text, opens.end()):
+            said.append((code, span))
     return said
+
+
+def _row_header(row: str) -> list[tuple[str, Span]]:
+    """Where the row label names the one currency its brackets give."""
+    last = max(row.find("|", 1), 0)
+    labels = [_named_at(m) for m in _CURRENCY_NAME.finditer(row, 0, last)]
+    one = len({code for code, _ in labels}) == 1
+    return labels if one and _ROW_TAG.search(row, 0, last) else []
+
+
+def _standing_over(sentence: str, start: int, end: int) -> list[tuple[str, Span]]:
+    """The labels a reader may still take for the figure's once its own are corrected: its row's,
+    and the words that open its clause whatever stands between."""
+    row = sentence.startswith("|")
+    first = _cell(sentence, start, end)[0] if row else 0
+    out = _row_header(sentence) if row else []
+    if opening := _opening(sentence, first, start):
+        opens, code, span = opening
+        between = sentence[first + opens.end() : start]
+        if ";" not in between and between.count(")") <= between.count("("):
+            out.append((code, span))
+    return out
 
 
 def _row_labels(row: str, start: int, end: int, money: bool) -> list[tuple[str, Span]]:
     """Where the row label names the currency of the figure at ``start``. A cell that names another
     one is an exception to the label, unless the label covers no other figure of the row."""
-    last = max(row.find("|", 1), 0)
-    labels = [_named_at(m) for m in _CURRENCY_NAME.finditer(row, 0, last)]
+    labels = _row_header(row)
     codes = {code for code, _ in labels}
-    if len(codes) != 1 or not _ROW_TAG.search(row, 0, last):
+    if not labels:
         return []
 
     def named(a: int, b: int, money: bool) -> tuple[set[str], set[str]]:
@@ -1003,6 +1064,7 @@ def check(
         cite may be the one in that currency."""
         based = [int(i) for k, i in cites if k == "f" and i.isdigit() and int(i) in bases]
         placed = _placed(sentence) if based else []
+        mended: list[tuple[int, Span, list[Fix], set[str]]] = []
         for figure, start, end in placed:
             held = [i for i in based if _fact_supports(figure, fact_rows[i])]
             if not held or _MARK.match(sentence, end):
@@ -1034,15 +1096,23 @@ def check(
                         shared.add(code)
                     else:
                         found.append((*span, own))
-                if shared:  # that label stays, and the figure says it is the exception
-                    words = f"({own}, not {' or '.join(sorted(shared))})"
-                    if tag := _CURRENCY_AFTER[0].match(sentence, end):
-                        a, b = tag.span("tag")
-                        found = [fix for fix in found if not a <= fix[0] < b] + [(a, b, words)]
-                    else:
-                        found.append((end, end, f" {words}"))
-                fixes.setdefault(sentence, []).extend((fix, f"[f:{held[0]}]") for fix in found)
+                mended.append((held[0], (start, end), found, shared))
             yield GateFailure(figure.text, sentence, CURRENCY_MISMATCH, told)
+        if fixes is None:
+            return
+        rewritten = {(a, b) for _, _, found, _ in mended for a, b, _ in found}
+        for fact_id, (start, end), found, shared in mended:
+            own = bases[fact_id]
+            over = _standing_over(sentence, start, end)
+            shared |= {code for code, span in over if code != own and span not in rewritten}
+            if shared:  # that label stays, and the figure says it is the exception
+                words = f"({own}, not {' or '.join(sorted(shared))})"
+                if tag := _CURRENCY_AFTER[0].match(sentence, end):
+                    a, b = tag.span("tag")
+                    found = [fix for fix in found if not a <= fix[0] < b] + [(a, b, words)]
+                else:
+                    found.append((end, end, f" {words}"))
+            fixes.setdefault(sentence, []).extend((fix, f"[f:{fact_id}]") for fix in found)
 
     stated_rules: set[str] = set()
     for sentence, line, forward in _laned(body):

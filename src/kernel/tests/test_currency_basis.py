@@ -356,7 +356,7 @@ def test_growth_guidance_takes_only_the_currency_its_figure_is_in(
 def test_a_label_opens_the_clause_of_its_figure_or_follows_it(
     text: str, currency: str | None
 ) -> None:
-    """Opening words count only for a figure that their metric and its verb lead straight to."""
+    """Opening words count only for the first figure of their own clause."""
     assert artifacts.rate_currency(text, 6.0, 8.0) == currency
 
 
@@ -435,6 +435,31 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "- **In USD**, reported revenue growth in the third quarter was 50.9% {own}.",
         "When measured in US dollars, third quarter revenue grew 50.9% {own}.",
         "Demand held; in US dollars, third quarter revenue grew 50.9% {own}.",
+        # Whatever the metric and the verb are called, up to ten words.
+        "In US dollars, net interest income was ${amount} billion {level}.",
+        "In US dollars, wafer revenue totaled ${amount} billion {level}.",
+        "In US dollars, wafer revenue totaled TWD{amount} billion {level}.",
+        "In US dollars, revenue jumped 50.9% {own}.",
+        "In US dollars, wafer revenue at the foundry grew 50.9% {own}.",
+        "In US dollars, revenue, net of returns, came in at ${amount} billion {level}.",
+        "In US dollars, U.S. revenue (net of returns) climbed 50.9% {own}.",
+        "In US dollars, revenue in euro markets grew 50.9% {own}.",
+        "In US dollars, one two three four five six seven eight nine ten 50.9% {own}.",
+        "In US dollars, the reported 50.9% {own} was lower.",
+        "In US dollars, reported growth of 50.9% {own} was lower.",
+        "In US dollar terms, the weaker currency trimmed revenue growth of 50.9% {own}.",
+        # A row label's brackets may hold more than the currency.
+        "| Revenue (USD, bn) | ${amount} billion {level} |",
+        "| Revenue (USD, bn) | TWD{amount} billion {level} |",
+        "| Revenue growth (YoY, USD) | 50.9% {own} |",
+        "| Revenue (in billions of USD) | ${amount} billion {level} |",
+        "| Revenue (in billions of US dollars) | {amount} billion {level} |",
+        # The year stands before a bracket as it does before "in USD".
+        "Revenue grew 50.9% year over year (USD) {own}.",
+        "Revenue grew 50.9% year-over-year (USD) {own}.",
+        "Revenue grew 50.9% YoY (USD) {own}.",
+        "Revenue grew 50.9% {own} YoY (in US dollars).",
+        "Revenue grew **50.9%** YoY (USD) {own}.",
     ],
 )
 def test_a_figure_in_a_currency_its_fact_is_not_in_is_refused(
@@ -556,6 +581,50 @@ def _healed(store: KernelStore, body: str) -> tuple[str, list[dict[str, object]]
         (
             "Revenue grew 50.9% (USD) {own} with debt in US dollars.",
             "Revenue grew 50.9% (TWD) {own} with debt in US dollars.",
+        ),
+        (
+            "In US dollars, net interest income was ${amount} billion {level}.",
+            "In TWD, net interest income was TWD{amount} billion {level}.",
+        ),
+        (
+            "| Revenue growth (YoY, USD) | 50.9% {own} |",
+            "| Revenue growth (YoY, TWD) | 50.9% {own} |",
+        ),
+        (
+            "Revenue grew 50.9% year over year (USD) {own}, or 41.2% in US dollars [p:1].",
+            "Revenue grew 50.9% year over year (TWD) {own}, or 41.2% in US dollars [p:1].",
+        ),
+        # A label that stays over a corrected figure never contradicts it: the row's other figure
+        # needs it,
+        (
+            "| Revenue (USD, bn) | ${amount} billion {level} | $52.3 billion [p:1] |",
+            "| Revenue (USD, bn) | TWD{amount} billion (TWD, not USD) {level} | $52.3 billion [p:1] |",
+        ),
+        (
+            "| Revenue (in billions of USD) | ${amount} billion (TWD) {level} | $52.3 billion [p:1] |",
+            "| Revenue (in billions of USD) | TWD{amount} billion (TWD, not USD) {level} "
+            "| $52.3 billion [p:1] |",
+        ),
+        (
+            "| Revenue (USD) | \N{EURO SIGN}{amount} billion {level} | $52.3 billion [p:1] |",
+            "| Revenue (USD) | TWD{amount} billion (TWD, not USD) {level} | $52.3 billion [p:1] |",
+        ),
+        (  # or its words open the clause too far from the figure to be read as its own.
+            "In US dollars, revenue was below ${amount} billion {level}.",
+            "In US dollars, revenue was below TWD{amount} billion (TWD, not USD) {level}.",
+        ),
+        (
+            "In US dollars, growth was 41.2% {usd} and revenue ${amount} billion {level}.",
+            "In US dollars, growth was 41.2% {usd} and revenue TWD{amount} billion "
+            "(TWD, not USD) {level}.",
+        ),
+        (
+            "In US dollars revenue was ${amount} billion {level}.",
+            "In US dollars revenue was TWD{amount} billion (TWD, not USD) {level}.",
+        ),
+        (  # Opening words corrected for one figure are right for the next.
+            "In US dollars, revenue was ${amount} billion {level}, up 50.9% (USD) {own}.",
+            "In TWD, revenue was TWD{amount} billion {level}, up 50.9% (TWD) {own}.",
         ),
     ],
 )
@@ -727,17 +796,28 @@ def test_a_currency_that_describes_another_thing_survives(
         "Revenue grew 50.9% {own} in USD contracts.",
         "Revenue grew 50.9% {own} on a stronger US dollar.",
         "In US dollars, ACME bills customers whose spend grew 50.9% {own}.",
-        # Opening words reach a figure through its metric and verb alone.
+        # A currency in a list that a noun ends describes the noun.
+        "Revenue rose 50.9% {own} in euro, yen and sterling markets.",
+        "Revenue rose 50.9% {own} in US dollar and other markets.",
+        "Revenue rose 50.9% {own} in USD, EUR or GBP contracts.",
+        "Revenue rose 50.9% {own} in euro, yen, sterling and other markets.",
+        "Revenue rose 50.9% {own} in euro and emerging markets.",
+        "Revenue rose 50.9% in US dollar and other markets {own}.",
+        "In euro, yen and sterling markets, revenue rose 50.9% {own}.",
+        "In US dollar and other markets, revenue rose 50.9% {own}.",
+        "| Revenue growth (ex-USD) | 50.9% {own} |",
+        "| Revenue growth (USD contracts) | 50.9% {own} |",
+        # Opening words do not reach past a comparison, a negation, a new clause or ten words.
         "In US dollars, growth was slower than the 50.9% reported {own}.",
         "In US dollars, growth was slower than the 50.9% in NT dollars {own}.",
         "In US dollars, growth was below the 50.9% reported {own}.",
         "In US dollars, growth lagged the reported 50.9% {own}.",
         "In US dollars, revenue growth trailed the 50.9% {own} in NT dollars.",
         "In US dollars, growth was not 50.9% {own}.",
-        "In US dollars, the reported 50.9% {own} was lower.",
-        "In US dollars, reported growth of 50.9% {own} was lower.",
         "In US dollars, growth was lower, as revenue grew 50.9% {own}.",
-        "In US dollar terms, the weaker currency trimmed revenue growth of 50.9% {own}.",
+        "In US dollars, growth was lower, and in NT dollars it was 50.9% {own}.",
+        "In US dollars, growth was lower (50.9% in NT dollars {own}).",
+        "In US dollars, one two three four five six seven eight nine ten eleven 50.9% {own}.",
         "Demand held; in US dollars, growth fell short of the 50.9% reported {own}.",
         "Revenue was TWD{amount} billion {level} on contracts priced in US dollars.",
         "| Sales to US dollar customers | 50.9% {own} |",
@@ -747,7 +827,6 @@ def test_a_currency_that_describes_another_thing_survives(
         "Revenue growth (USD) was 50.9% {own}.",
         "Revenue grew 50.9% in the quarter (USD) {own}.",
         "Revenue grew 50.9% {own} on strong demand, measured in US dollars.",
-        "In US dollars, wafer revenue at the foundry grew 50.9% {own}.",
     ],
 )
 def test_a_currency_not_attached_to_the_figure_is_left_alone(
