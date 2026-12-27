@@ -942,3 +942,134 @@ def test_drivers_section_surfaces_active_basis_break_and_passes_gate(store: Kern
         "Active breaks in window (do not smooth across boundary): basis break (2026-09-30" in table
     )
     assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
+
+
+NON_GAAP_CALL = (
+    "Unless otherwise noted, all financial measures and related growth rates we discuss today are "
+    "non-GAAP, except for revenues, remaining performance obligations, or RPO, current RPO, and "
+    "cash and investments."
+)
+MARGIN_AND_SHARES = (
+    "We expect operating margin of 31.5% and free cash flow margin of 35%, and GAAP diluted "
+    "weighted average outstanding shares of 1.04 billion."
+)
+
+
+def _guide(
+    store: KernelStore, metric: str, low: float, quote: str, *, opening: str = "Welcome.",
+    unit: str = "percent", high: float | None = None, basis: str | None = None,
+) -> tuple[str, dict[str, list[str]]]:  # fmt: skip
+    """The section once a call that starts with ``opening`` guides ``metric`` and revenue, and the
+    owner-model rows."""
+    dcf.save(store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"})
+    actuals = {"fin:gross_profit": 30e6, "fin:operating_income": 6e6, "fin:eps_diluted": 0.8}
+    store.begin()
+    store.ensure_metrics([{"key": k, "family": "financial", "label": k[4:]} for k in actuals])
+    store.ensure_metrics(
+        [{"key": f"claim:{k}", "family": "kpi", "label": k} for k in (metric, "fin:revenue")]
+    )
+    base: dict[str, Any] = {"issuer_id": 1, "document_id": 1, "status": "admitted"}
+    store.insert_rows(
+        "facts",
+        [
+            base
+            | {"metric_key": key, "period_end": end, "period_type": _QUARTER[end[5:]]}
+            | {"value": value, "unit": "per_share" if key == "fin:eps_diluted" else "USD"}
+            | {"currency": "USD", "dims_json": "{}", "kind": "reported"}
+            for end in ENDS[-2:]
+            for key, value in actuals.items()
+        ],
+    )
+    sales = "We expect revenue of $52 million."
+    call: dict[str, Any] = {"document_id": 1, "kind": "transcript_turn", "locator_json": "{}"}
+    store.insert_rows(
+        "passages",
+        [call | {"id": 20, "text": opening}, call | {"id": 21, "text": f"{sales} {quote}"}],
+    )
+    for key, value, top, words, held, stated in (
+        (metric, low, high, quote, unit, basis),
+        ("fin:revenue", 52e6, None, sales, "USD", None),
+    ):
+        bounds = {"comparator": "range" if top else "eq", "low": value, "high": top, "span": "year"}
+        store.insert_one(
+            "facts",
+            base
+            | {"metric_key": f"claim:{key}", "period_end": "2026-12-31", "value": value}
+            | {"dims_json": '{"made": "2026-09-30", "span": "year"}', "kind": "management_claim"}
+            | {"text_value": json.dumps(bounds), "excerpt": words, "unit": held, "basis": stated}
+            | {"passage_id": 21, "extractor": "kernel.commitments"}
+            | {"captured_at": "2026-11-01T00:00:00+00:00"},
+        )
+    store.commit()
+    table = drivers.section(store, "ACME", ENDS, as_of=dt.date(2026, 11, 20))
+    return table, _model(store)[1]  # which also passes the whole section through the save gate
+
+
+@pytest.mark.parametrize(
+    ("metric", "low", "high", "unit", "quote", "shown"),
+    [
+        ("fin:eps_diluted", 0.95, 0.99, "USD", "We expect Q4 Non-GAAP EPS of $0.95-0.99.",
+         "$0.95-$0.99 (non-GAAP) [p:21]"),
+        ("calc:operating_margin", 25.0, None, "percent",
+         "We expect adjusted operating margin of 25%.", "25.0% (non-GAAP) [f:"),
+        # Both bases in one quote: the words before the claim's own figure decide.
+        ("calc:operating_margin", 31.0, None, "percent",
+         "We expect GAAP operating margin of 14% and non-GAAP operating margin of 31%.",
+         "31.0% (non-GAAP) [f:"),
+        ("calc:operating_margin", 14.0, None, "percent",
+         "We expect GAAP operating margin of 14% and non-GAAP operating margin of 31%.",
+         "14.0% [f:"),
+        ("calc:operating_margin", 14.0, None, "percent", "We expect operating margin of 14%.",
+         "14.0% [f:"),
+    ],
+)  # fmt: skip
+def test_guidance_whose_own_words_are_non_gaap_says_so(
+    store: KernelStore, metric: str, low: float, high: float | None, unit: str, quote: str,
+    shown: str,
+) -> None:  # fmt: skip
+    table, _ = _guide(store, metric, low, quote, unit=unit, high=high)
+    assert f"FY 2026-12-31: {shown}" in table
+
+
+def test_a_calls_opening_statement_tags_a_margin_in_both_tables_but_not_revenue(
+    store: KernelStore,
+) -> None:
+    table, model = _guide(
+        store, "calc:operating_margin", 31.5, MARGIN_AND_SHARES, opening=NON_GAAP_CALL
+    )
+    tagged = "FY 2026-12-31: 31.5% (non-GAAP) [f:"
+    margin = next(line for line in table.splitlines() if line.startswith("| Operating margin |"))
+    assert tagged in margin
+    assert any(cell.startswith(tagged) for cell in model["Operating margin (GAAP)"])
+    revenue = next(line for line in table.splitlines() if line.startswith("| Revenue |"))
+    assert "FY 2026-12-31: $52.0mn [f:" in revenue
+
+
+@pytest.mark.parametrize(
+    ("quote", "opening"),
+    [
+        ("We expect GAAP operating margin of 18%.", NON_GAAP_CALL),
+        ("We expect operating margin of 18% on a GAAP basis.", NON_GAAP_CALL),
+        # The statement leaves this measure out, or is about GAAP or a few measures only.
+        ("We expect operating margin of 18%.",
+         NON_GAAP_CALL.replace("revenues,", "revenues, operating margin,")),
+        ("We expect operating margin of 18%.",
+         "Unless otherwise noted, all measures are GAAP, except adjusted EBITDA, which is "
+         "non-GAAP."),
+        ("We expect operating margin of 18%.",
+         "All figures are GAAP unless we say they are non-GAAP."),
+        ("We expect operating margin of 18%.",
+         "We show EBITDA and free cash flow. All of these measures are non-GAAP."),
+    ],
+)  # fmt: skip
+def test_gaap_guidance_is_never_tagged_non_gaap(
+    store: KernelStore, quote: str, opening: str
+) -> None:
+    table, _ = _guide(store, "calc:operating_margin", 18.0, quote, opening=opening)
+    assert "FY 2026-12-31: 18.0% [f:" in table and "(non-GAAP)" not in table
+
+
+def test_a_claims_stored_basis_tags_it(store: KernelStore) -> None:
+    quote = "We expect operating margin of 18%."
+    table, _ = _guide(store, "calc:operating_margin", 18.0, quote, basis="non_gaap")
+    assert "FY 2026-12-31: 18.0% (non-GAAP) [f:" in table

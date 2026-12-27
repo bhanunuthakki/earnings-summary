@@ -113,6 +113,8 @@ class Claim:
     span: str = "quarter"  # quarter | year
     legacy: Mapping[str, Any] | None = None  # a carried-over legacy outcome and realized value
     passage_id: int | None = None
+    document_id: int | None = None
+    basis: str | None = None  # the accounting basis stored with the fact
 
 
 @dataclass(frozen=True)
@@ -524,14 +526,7 @@ def claims(
         return []
     keys = [k for k in store.issuer_metric_keys(issuer_id) if k.startswith(CLAIM)]
     found = facts.get(store, ticker, keys, periods=[target] if target else None).facts
-    pids = (
-        {
-            int(row["id"]): None if row["passage_id"] is None else int(row["passage_id"])
-            for row in store.facts_by_id([f.fact_id for f in found])
-        }
-        if found
-        else {}
-    )
+    stored = {int(row["id"]): row for row in store.facts_by_id([f.fact_id for f in found])}
     reads = _last_reads(store, ticker) if found else {}
     out: list[tuple[Claim, bool]] = []
     for fact in found:
@@ -542,6 +537,7 @@ def claims(
         if fact.extractor == EXTRACTOR and made in reads and read < reads[made]:
             continue
         bounds = cast(dict[str, Any], json.loads(fact.text_value or "{}"))
+        row = stored[fact.fact_id]
         claim = Claim(
             fact.fact_id,
             fact.metric_key.removeprefix(CLAIM),
@@ -556,7 +552,9 @@ def claims(
             formula=bounds.get("formula"),
             legacy=bounds.get("legacy"),
             span=str(bounds.get("span") or "quarter"),
-            passage_id=pids.get(fact.fact_id),
+            passage_id=row["passage_id"],
+            document_id=row["document_id"],
+            basis=row["basis"],
         )
         out.append((claim, fact.extractor == EXTRACTOR))
     kept = [claim for claim, _ in out] if every else _standing(out)

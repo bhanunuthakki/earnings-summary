@@ -57,6 +57,31 @@ _WORD = {"lt": "below", "gt": "above"}
 _GUIDE = {"gt": "above ", "ge": "at least ", "lt": "below ", "le": "at most ", "eq": ""}
 _CC_QUOTE = re.compile(r"\b(?:constant[- ]currency|fx[- ]neutral|cer|organic)\b", re.IGNORECASE)
 _REPORTED_GROWTH_KEYS = frozenset({"calc:revenue_yoy", "calc:operating_income_yoy"})
+_PNL_WORDS = {  # a row of GAAP actuals -> how a call names its measure
+    "fin:gross_profit": r"gross profit",
+    "calc:gross_margin": r"gross margins?",
+    "fin:operating_income": r"operating (?:income|profit)|income from operations",
+    "calc:operating_margin": r"operating margins?",
+    "fin:net_income": r"net (?:income|profit|earnings)(?! per\b)",
+    "fin:eps_diluted": r"eps|(?:earnings|net income) per (?:diluted )?share",
+}
+_GAAP_PNL_KEYS = frozenset(_PNL_WORDS)
+_NON = r"non\W?gaap"  # a source may print any dash
+_ADJUSTED = rf"\b(?:{_NON}|adjusted|pro[- ]?forma|core|underlying)\b"
+_ADJUSTED_WORD = re.compile(_ADJUSTED, re.IGNORECASE)
+_ADJUSTED_BASIS = re.compile(r"non[-_ ]?gaap|adjusted", re.IGNORECASE)
+# "Unless otherwise noted, all financial measures we discuss today are non-GAAP, except for
+# revenues": the basis of every figure of a call that names none, and what it leaves out.
+_NON_GAAP_DEFAULT = re.compile(
+    r"\bunless otherwise (?:noted|stated|specified|indicated)\b(?:(?!\bgaap\b).){0,160}?"
+    rf"\b(?:are|is|be|on an?|refer(?:ring)? to|discuss(?:ing)?) {_NON}\b"
+    r"|\ball\b(?! (?:of )?(?:these|those|such)\b).{0,80}"
+    r"\b(?:measures?|metrics?|margins?|figures?|results?)\b(?:(?!\bgaap\b).){0,40}"
+    rf"\b(?:are|on an?) {_NON}\b",
+    re.IGNORECASE,
+)
+_CARVED_OUT = re.compile(r"\b(?:except|exception|other than)\b.*", re.IGNORECASE)
+_OPENING = 8  # passages at the start of a call that can hold that statement
 # A soft rule names the stored metrics it reads: "marketing_expense, gross_bookings", "revenue".
 _STORED_NAME = re.compile(r"[a-z][a-z0-9]*(?:_[a-z0-9]+)*")
 _ACRONYMS = frozenset({"arr", "nrr", "rpo", "crpo", "npl", "gmv", "tpv", "fcf", "ebitda", "roe"})
@@ -259,11 +284,64 @@ def _claim_currency(claim: Claim) -> str | None:
     return artifacts.rate_currency(claim.quote, claim.low, claim.high)
 
 
+def _non_gaap_default(store: KernelStore, document_id: int) -> tuple[bool, str]:
+    """Whether a call opens by calling its figures non-GAAP, and its words for those that are
+    not."""
+    for passage in store.passages(document_id=document_id)[:_OPENING]:
+        for sentence in artifacts.sentences(" ".join(str(passage["text"]).split())):
+            if _NON_GAAP_DEFAULT.search(sentence):
+                carved = _CARVED_OUT.search(sentence)
+                return True, carved[0] if carved else ""
+    return False, ""
+
+
+def _is_non_gaap_claim(
+    store: KernelStore, claim: Claim, doc_defaults: dict[int, tuple[bool, str]]
+) -> bool:
+    """Whether guidance on a GAAP profit line is a non-GAAP figure: by the words on this measure,
+    then the stored basis, then any such word in the quote, then the call's opening statement."""
+    from kernel import commitments  # commitments builds on loop, which imports drivers
+
+    quote = " ".join(commitments.stating(claim).split())  # not a whole carried call section
+    words = _PNL_WORDS.get(claim.metric_key) or "|".join(_PNL_WORDS.values())
+    # "GAAP operating margin of 14% and non-GAAP operating margin of 31%": the words before the
+    # figure decide. GAAP on another measure ("GAAP diluted shares of 1.04 billion") never does.
+    named = rf"(?:{_ADJUSTED}|\bgaap) (?:(?:diluted|basic|consolidated|total) )*(?:{words})\b"
+    said = [
+        (m.start(), _ADJUSTED_WORD.match(m[0]) is not None)
+        for m in re.finditer(named, quote, re.IGNORECASE)
+    ]
+    if said:
+        figures, low = artifacts.figures(quote), abs(claim.low)
+        text = next((f.text for f in figures if abs(f.value - low) <= f.tolerance), "")
+        at = quote.find(text)
+        return next((adjusted for start, adjusted in reversed(said) if start < at), said[0][1])
+    near = r"(?:(?!\band\b|[,;]).){0,60}?"
+    basis = r"\bon a gaap basis\b"
+    on_gaap = rf"\b(?:{words})\b{near}{basis}|{basis},?{near}\b(?:{words})\b"
+    if re.search(on_gaap, quote, re.IGNORECASE):
+        return False
+    if _ADJUSTED_BASIS.search(claim.basis or "") or _ADJUSTED_WORD.search(quote):
+        return True
+    if claim.document_id is None:
+        return False
+    if claim.document_id not in doc_defaults:
+        doc_defaults[claim.document_id] = _non_gaap_default(store, claim.document_id)
+    default, carved = doc_defaults[claim.document_id]
+    return default and not re.search(rf"\b(?:{words})\b", carved, re.IGNORECASE)
+
+
 def _guided(
-    forward: Sequence[Claim], keys: set[str], label: str, currency: str | None = None
+    store: KernelStore,
+    forward: Sequence[Claim],
+    keys: set[str],
+    label: str,
+    currency: str | None,
+    doc_defaults: dict[int, tuple[bool, str]],
 ) -> str:
     """Most recent forward management guidance claim for a driver row, cited. ``currency`` is
-    that of the row's actuals: guidance in another one says so."""
+    that of the row's actuals: guidance in another one says so, as does non-GAAP guidance on a
+    row of GAAP actuals. ``doc_defaults`` keeps what each call's opening said."""
     matched = [
         c
         for c in forward
@@ -278,7 +356,9 @@ def _guided(
         key=lambda c: (c.target, -c.fact_id),
     )
     prefix = f"FY {best.target}: " if best.span == "year" else f"{best.target}: "
-    cc_tag = " (CC)" if (keys & _REPORTED_GROWTH_KEYS) and _CC_QUOTE.search(best.quote) else ""
+    tags = " (CC)" if (keys & _REPORTED_GROWTH_KEYS) and _CC_QUOTE.search(best.quote) else ""
+    if keys & _GAAP_PNL_KEYS and _is_non_gaap_claim(store, best, doc_defaults):
+        tags += " (non-GAAP)"
     said = _claim_currency(best) if currency else None
     jump = f" ({said} guidance vs {currency} actuals)" if said and said != currency else ""
     if best.comparator == "range":
@@ -286,12 +366,12 @@ def _guided(
             return ""
         return (
             f"{prefix}{shown(best.low, best.unit)}-{shown(best.high, best.unit)}"
-            f"{cc_tag} [p:{best.passage_id}]{jump}"
+            f"{tags} [p:{best.passage_id}]{jump}"
         )
     if best.comparator not in _GUIDE:
         return ""
     return (
-        f"{prefix}{_GUIDE[best.comparator]}{shown(best.low, best.unit)}{cc_tag} "
+        f"{prefix}{_GUIDE[best.comparator]}{shown(best.low, best.unit)}{tags} "
         f"[f:{best.fact_id}]{jump}"
     )
 
@@ -670,6 +750,7 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
 
     claims = commitments.claims(store, ticker, every=True)  # a later restatement hides none
     forward = [c for c in claims if ends and _given(c, ends[-1])]
+    doc_defaults: dict[int, tuple[bool, str]] = {}
     found = facts.get(
         store, ticker, [k for _, k in CORE_ROWS if "@" not in k], periods=list(ends)
     ).facts
@@ -720,7 +801,7 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
     for row in core:
         currency, row.mixed = currencies(row.cells)
         key = calc.metric_key(row.source) if "@" in row.source else row.source
-        row.guided = _guided(forward, {key}, row.label, currency)
+        row.guided = _guided(store, forward, {key}, row.label, currency, doc_defaults)
         if currency not in {None, "USD"}:
             row.label += f" ({currency})"
     named = {label: row for row in core for label in (plain[row.source], row.label)}
@@ -749,7 +830,8 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
         held = [stored[i] for i in _fact_ids(kpi.cells)]
         name, (currency, mixed) = kpi.label, currencies(kpi.cells)
         keys, guided_as = {str(row["metric_key"]) for row in held}, kpi.rule.kpi_name
-        guided, bar = _guided(forward, keys, guided_as, currency), "; ".join(kpi.bars)
+        guided = _guided(store, forward, keys, guided_as, currency, doc_defaults)
+        bar = "; ".join(kpi.bars)
         shared = [end for end in ends if end in kpi.cells]
         twin = next(
             (

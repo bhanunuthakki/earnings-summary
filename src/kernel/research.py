@@ -35,11 +35,12 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
+# 10: non-GAAP guidance says so in the Drivers and owner DCF tables;
 # 9: valuation before sections and full driver:* forecast bridge; 8: the currency of every figure,
 # peers by name, an old DCF flagged, how products are priced and funded, owner return; 7: the
 # owner's DCF assumptions, marked estimates; 6: sections by filing regime, the case verdict;
 # 5: segment economics, margin bridge, breaks
-PROMPT_VERSION = "kernel-research@9"
+PROMPT_VERSION = "kernel-research@10"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
