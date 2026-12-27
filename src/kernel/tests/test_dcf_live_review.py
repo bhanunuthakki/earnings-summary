@@ -12,6 +12,7 @@ from typing import Any
 import pytest
 
 from kernel import (
+    commitments,
     dcf_check,
     dcf_drivers,
     dcf_history,
@@ -519,7 +520,7 @@ def test_the_revenue_of_a_segment_is_never_total_revenue(tmp_path: Path) -> None
 def test_the_basis_is_read_from_the_words_about_the_figure(
     quote: str, value: float, basis: str | None
 ) -> None:
-    read = dcf_readiness._basis(quote, value)  # pyright: ignore[reportPrivateUsage]
+    read = commitments._basis(quote, value)  # pyright: ignore[reportPrivateUsage]
     assert read == basis
 
 
