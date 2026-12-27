@@ -1005,6 +1005,19 @@ def _said(
         ("GAAP {om} of 14%, and non-GAAP of 31%, up from 29%", {14.0: GAAP, 29.0: ADJUSTED}),
         ("a gap from GAAP {om} to non-GAAP {om} of 31%", {31.0: ADJUSTED}),
         ("GAAP and non-GAAP {om} of 14%", {14.0: None}),
+        ("GAAP or non-GAAP {om} of 14%", {14.0: None}),
+        ("{om} on both a GAAP and a non-GAAP basis of 14%", {14.0: None}),
+        # Two bases that are not one label: the last one is the figure's.
+        ("GAAP net income and non-GAAP {om} of 31% and $4 billion of cash", {31.0: ADJUSTED}),
+        ("positive GAAP {om} and adjusted tax rate of 20%", {20.0: ADJUSTED}),
+        ("GAAP and non-GAAP growth, with non-GAAP {om} of 31%", {31.0: ADJUSTED}),
+        # A basis that is no figure's.
+        ("to be GAAP profitable and deliver non-GAAP {om} of 31% and 35% growth",
+         {31.0: ADJUSTED}),
+        ("to be GAAP profitable with {om} of 31%", {31.0: None}),
+        ("GAAP profitability and {om} of 31%", {31.0: None}),
+        ("GAAP profitability of 14%", {14.0: GAAP}),
+        ("net income, GAAP and non-GAAP, of $14 and $31", {14.0: GAAP, 31.0: ADJUSTED}),
         # The basis after the figure.
         ("{om} of 14% on a GAAP basis and 31% on a non-GAAP basis", {14.0: GAAP, 31.0: ADJUSTED}),
         ("{om} of 31% (non-GAAP) and 14% (GAAP)", {14.0: GAAP, 31.0: ADJUSTED}),
@@ -1037,6 +1050,22 @@ def test_each_figure_of_a_quote_keeps_its_own_basis(
 ) -> None:
     text = f"We expect {quote.format(om='operating margin')}."
     assert {low: commitments.claim_basis(_said(text, low)) for low in bases} == bases
+
+
+@pytest.mark.parametrize(
+    ("quote", "basis"),
+    [
+        ("We expect to be GAAP profitable and deliver non-GAAP operating margin of 31%.", ADJUSTED),
+        ("While we don't guide to GAAP, we expect non-GAAP operating margin of 31%.", ADJUSTED),
+        ("While we don\N{RIGHT SINGLE QUOTATION MARK}t guide to GAAP, we expect operating margin "
+         "of 31%.", None),
+        ("We do not provide GAAP guidance, but we expect operating margin of 31%.", None),
+        ("We do not expect GAAP operating margin above 31%.", GAAP),
+        ("All our guidance is non-GAAP. We expect operating margin of 31%.", ADJUSTED),
+    ],
+)  # fmt: skip
+def test_a_basis_named_for_something_else_is_not_the_figures(quote: str, basis: str | None) -> None:
+    assert commitments.claim_basis(_said(quote, 31.0)) == basis
 
 
 @pytest.mark.parametrize(

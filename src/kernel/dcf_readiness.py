@@ -735,7 +735,6 @@ def _is_figure(shown: float, value: float) -> bool:
     return any(abs(shown * scale - abs(value)) <= room for scale in (1, 1e3, 1e6, 1e9))
 
 
-_basis = commitments._basis  # pyright: ignore[reportPrivateUsage]
 _claimed_basis = commitments.claim_basis
 
 

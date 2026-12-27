@@ -106,6 +106,18 @@ _BASIS_AFTER = re.compile(
     rf"|(?: in)? ({_BASIS}){_ON}{{0,4}}?(?=[),;.]|$| {_TURN})",
     re.IGNORECASE,
 )
+# Joins two bases of one label: "GAAP and non-GAAP", "on a GAAP basis and a non-GAAP basis".
+_JOIN = r"(?: basis)?,? ?(?:/|&|(?:and|or|versus|vs|as well as)\b\.?),? ?(?:on )?(?:an? )?"
+_JOINED = re.compile(_JOIN, re.IGNORECASE)
+_LABEL = rf"(?:{_BASIS}{_JOIN})?{_BASIS}"
+# A basis that is no figure's: "GAAP profitable", "we don't guide to GAAP, but".
+_NO_FIGURE = re.compile(
+    rf"{_LABEL} profitab(?:le\b|ility\b(?! (?:margins?|of|at|is)\b))"
+    rf"|(?:n[{_LOOKALIKES[0]}]t|not)(?: [a-z]+){{1,3}} {_LABEL}(?=[),;.]| guidance\b| {_TURN})",
+    re.IGNORECASE,
+)
+# From a basis to its figure with no measure between them: "non-GAAP of about 31%".
+_STRAIGHT = re.compile(r"(?: [a-z]+){0,4}:? ?[$€£(-]*$", re.IGNORECASE)
 _MEASURE_AFTER = re.compile(rf"{_ON}{{0,3}}? {_MEASURE.pattern}", re.IGNORECASE)
 _TO = re.compile(r"\s*(?:-|to)\s*-?")  # joins the two ends of a range
 _BETWEEN = re.compile(r"\b(?:between|from)\W*$", re.IGNORECASE)
@@ -339,10 +351,12 @@ def _off(figure: artifacts.Figure, value: float) -> float | None:
 
 def _basis(quote: str, value: float) -> str | None:
     """Whether a quote states ``value`` as a ``gaap`` figure or a ``non_gaap`` one; None when it
-    does not say. Only the words about that figure count: those right after it ("31% (non-GAAP)"),
-    else those before it, back to the last measure named: "operating margin of 30%, and GAAP shares
-    of 1.04 billion" names no basis for the 30%."""
+    does not say. The words right after the figure decide first ("31% (non-GAAP)"), else the last
+    basis named before it. The search goes back over earlier figures only until some words name a
+    measure or a basis: "operating margin of 30%, and GAAP shares of 1.04 billion" names no basis
+    for the 30%. A basis that is no figure's ("GAAP profitable") does not count."""
     quote = re.sub(f"[{_LOOKALIKES[2]}]", "-", " ".join(quote.split()))
+    quote = _NO_FIGURE.sub("", quote)
     placed = _placed_figures(quote)
     offs = [[off for f in held if (off := _off(f, value)) is not None] for *_, held in placed]
     if not any(offs):
@@ -370,13 +384,19 @@ def _basis(quote: str, value: float) -> str | None:
         basis = _one_basis([m[0] for m in said])
         if basis is not None:
             return basis
-        # "GAAP and non-GAAP operating margin of 14% and 31%": each figure has the basis in its
-        # place. "From GAAP operating margin to non-GAAP operating margin of 31%": the last one.
-        if len(said) == 2 and n - at < 2 and paired(at):
-            return _one_basis([said[n - at][0]])
-        before, last = said[-2:]
-        apart = _MEASURE.search(leads[at], before.end(), last.start())
-        return _one_basis([last[0]]) if apart and _MEASURE.search(leads[at], last.end()) else None
+        lead, (before, last) = leads[at], said[-2:]
+        between = lead[before.end() : last.start()]
+        joined = _JOINED.fullmatch(between)
+        first, named = _MEASURE.search(between), _MEASURE.search(lead, last.end())
+        again = first and named and first[0].lower() == named[0].lower()
+        # "GAAP and non-GAAP operating margin of 14% and 31%", or the same with the measure said
+        # twice: each figure has the basis in its place.
+        if (joined or again) and n - at < 2 and paired(at):
+            return _one_basis([(before, last)[n - at][0]])
+        if joined:
+            return _one_basis([before[0], last[0]])
+        # "From GAAP operating margin to non-GAAP operating margin of 31%": the last one.
+        return _one_basis([last[0]]) if named or _STRAIGHT.match(lead, last.end()) else None
 
     nearest = min(min(off) for off in offs if off)
     found = {read(n) for n, off in enumerate(offs) if off and min(off) == nearest} - {None}
