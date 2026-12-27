@@ -139,11 +139,23 @@ def history(d: Draft, first: dt.date) -> None:
     }
     found[f"fin:{EPS}"], wrong = _per_share(found.get(f"fin:{EPS}", []), income)
 
+    rev_held = _held(found.get("fin:revenue", []), periods, balance=False)
+    rev_done = 0
+    while THIS_YEAR + rev_done in rev_held and rev_done < 3:
+        rev_done += 1
+
     def put(items: Sequence[Item]) -> None:
         for item in items:
             words = filed if item.name in (SHARE_COUNT, EPS) else ""
             words = f"{words} {wrong}".strip() if item.name == EPS else words
-            _reported(d, item, found.get(f"fin:{item.name}", []), periods, words)
+            _reported(
+                d,
+                item,
+                found.get(f"fin:{item.name}", []),
+                periods,
+                words,
+                expected_ytd=0 if item.name == "revenue" else rev_done,
+            )
 
     d.section(_H, "1. Income statement")
     put(INCOME)
@@ -291,7 +303,13 @@ def _split_of(d: Draft, ratio: float, after: dt.date) -> str:
 
 
 def _reported(
-    d: Draft, item: Item, facts: Sequence[Any], periods: Mapping[int, Span], words: str = ""
+    d: Draft,
+    item: Item,
+    facts: Sequence[Any],
+    periods: Mapping[int, Span],
+    words: str = "",
+    *,
+    expected_ytd: int = 0,
 ) -> None:
     held = _held(facts, periods, balance=item.kind == "balance")
     name = f"hist:{NAMES.get(item.name, item.name)}"
@@ -307,12 +325,14 @@ def _reported(
     while THIS_YEAR + done in held:
         done += 1
     done = min(done, 3)
+    if expected_ytd and done != expected_ytd:
+        done = 0
     if item.kind == "flow" and done:
         end = THIS_YEAR + done - 1
         cells[YEAR_TO_DATE] = lambda: added(d.span(name, THIS_YEAR, end))
         if all(c in held for c in (LAST_YEAR, *range(QUARTERS, QUARTERS + done))):
             cells[LAST_TWELVE] = partial(_last_twelve, d, name, done)
-    elif item.kind == "flow" and LAST_YEAR in held:
+    elif item.kind == "flow" and not expected_ytd and LAST_YEAR in held:
         cells[LAST_TWELVE] = lambda: d.ref(name, LAST_YEAR)
     elif item.kind == "balance" and held:
         newest = max((c for c in held if c >= QUARTERS), default=LAST_YEAR)

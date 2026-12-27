@@ -15,9 +15,9 @@ from dataclasses import dataclass, field
 from functools import partial
 from typing import Any
 
-from kernel import dcf, dcf_onon
+from kernel import dcf, dcf_drivers, dcf_onon
 from kernel.dcf_book import COMPARISON, FORECAST, Look, formula
-from kernel.dcf_cells import X, iff, section
+from kernel.dcf_cells import X, iff, section, vmax
 from kernel.dcf_draft import ACTIVE, CASE_COL, CASES, Draft, year_col
 from kernel.dcf_tabs import (
     CASE_HEADS,
@@ -38,6 +38,7 @@ from kernel.dcf_tabs import (
     table,
     value_rows,
 )
+from kernel.dcf_terminal import FADE_YEARS, LONG_RUN_G, RONIC
 
 __all__ = ["TITLES", "headline"]
 
@@ -162,8 +163,39 @@ def _fcff(i: Mapping[str, Any]) -> Kind:
         ("wacc", "cost of capital", "p2"),
         ("exit", "exit multiple", "x1"),
     )
+    check_why = "Used by the tests of the exit multiple only"
+    check_inputs = (
+        Given(
+            "ronic",
+            "Return on new capital after the forecast",
+            "p",
+            check_why,
+            default=RONIC,
+            cross=True,
+        ),
+        Given(
+            "long_run_g",
+            "Growth in the long run",
+            "p",
+            check_why,
+            default=LONG_RUN_G,
+            cross=True,
+        ),
+        Given(
+            "fade_years",
+            "Years for growth to fade",
+            "n",
+            check_why,
+            default=FADE_YEARS,
+            cross=True,
+        ),
+    )
+    has_ytd = i.get("ytd:fcf_m") is not None
     return Kind(
         market=(
+            _fact("valuation_date", "Valuation date", "date", optional=True),
+            _fact("balance_date", "Balance sheet date", "date", optional=True),
+            _fact("fiscal_year_end", "End of the first forecast year", "date", optional=True),
             _PRICE,
             _fact("diluted_shares_m", "Diluted shares (millions)", "d1"),
             _ADR,
@@ -203,6 +235,7 @@ def _fcff(i: Mapping[str, Any]) -> Kind:
                 optional=True,
                 options=dcf.BASES,
             ),
+            *check_inputs,
             *(
                 _fact(f"mc_sd:{k}", f"{spread}: {words}", fmt, default=dcf.MC_SD[k], cross=True)
                 for k, words, fmt in trials
@@ -243,7 +276,19 @@ def _fcff(i: Mapping[str, Any]) -> Kind:
                 default=dcf.NWC_PCT,
             ),
         ),
-        opening=tuple(_fact(f"seg:{s}:base", f"{s}: revenue, last year") for s in names),
+        opening=(
+            *(_fact(f"seg:{s}:base", f"{s}: revenue, last year") for s in names),
+            _fact(
+                "ytd:quarters", "Quarters of the first year already reported", "d1", optional=True
+            ),
+            _fact(
+                "ytd:fcf_m",
+                "Free cash flow already reported in the first year",
+                "n",
+                "Subtracted from Year-1 discounted flow",
+                optional=True,
+            ),
+        ),
         lines={
             2: (
                 *(Figure(f"revenue:{s}", s) for s in names),
@@ -267,7 +312,14 @@ def _fcff(i: Mapping[str, Any]) -> Kind:
             Figure("terminal_sbc", "Stock compensation charged, last year", "p"),
             Figure("capex_da_y1", "Capital expenditure over depreciation, first year", "d2"),
         ),
-        streams=(Stream("fcf", "Free cash flow", "wacc", "pv_fcf"),),
+        streams=(
+            Stream(
+                "fcf_to_come" if has_ytd else "fcf",
+                "Free cash flow still to come" if has_ytd else "Free cash flow",
+                "wacc",
+                "pv_fcf",
+            ),
+        ),
         steps=(
             Figure("pv_flows", "Present value of the ten years"),
             Figure("terminal_ebit", "Operating income after stock compensation, last year"),
@@ -733,8 +785,14 @@ _SAID: dict[str, dict[str, str]] = {
     "meli_sotp": {"Debt": "Net cash outside the credit book is added to the value"},
     "platform_fcfe": {"Debt": _OWNERS},
     "bank_excess_return": {"Debt": _OWNERS},
-    "holdco_sotp": {"Debt": "Corporate debt and preferred shares are taken from the parts"},
-    "fintech_sotp": {"Debt": "Net corporate debt is taken from the parts"},
+    "holdco_sotp": {
+        "Stock compensation": "Not a line of its own: fee-related earnings and corporate costs must reflect it",
+        "Debt": "Corporate debt and preferred shares are taken from the parts",
+    },
+    "fintech_sotp": {
+        "Stock compensation": "Not a line of its own: segment contribution profits and corporate costs must reflect it",
+        "Debt": "Net corporate debt is taken from the parts",
+    },
     "onon_economic_fcff": {
         "Stock compensation": "A real cost: charged once in each year, never added back",
         "Debt": "Financial debt is taken from the value. Rent is a cost, so leases are not debt",
@@ -1024,15 +1082,38 @@ def flows(d: Draft, years: Mapping[int, str]) -> None:
         return
     d.sub(_V, "The scenario in use", heads)
     onon = d.engine == "onon_economic_fcff"
+    dated = (
+        d.engine == "fcff"
+        and d.inputs.get("valuation_date") is not None
+        and d.inputs.get("fiscal_year_end") is not None
+    )
     count: dict[int, Any] = {
         y + 1: lambda y=y: d.ref("discount_years", y) + 1 for y in span if y > 1
     }
-    count[2] = (lambda: 1 + d.ref("stub_years")) if onon else 1
-    note = "Each flow is counted at the end of its year"
+    if dated:
+        count[2] = lambda: vmax(
+            (d.ref("fiscal_year_end", fixed=True) - d.ref("valuation_date", fixed=True))
+            / dcf_drivers.DAYS,
+            0.0,
+        )
+        note = "Years from the valuation date to the end of each forecast year"
+    else:
+        count[2] = (lambda: 1 + d.ref("stub_years")) if onon else 1
+        note = "Each flow is counted at the end of its year"
     d.line(_V, "Years to the flow", count, fmt="d3", name="discount_years", note=note)
     for n, stream in enumerate(kind.streams):
         _stream(d, stream, span, "flows" if n == 0 else f"flows:{stream.flow}")
     d.sub(_V, "Each case", heads)
+    if d.engine == "fcff" and d.inputs.get("ytd:fcf_m") is not None:
+        for case in CASES:
+            number = d.line(
+                _V,
+                f"{case.title()}: flow still to come",
+                name=f"{case}:fcf_to_come",
+                note="First year less free cash flow already reported",
+            )
+            for y in span:
+                d.slot(_V, number, y + 1, case, "fcf_to_come", y, Look("n", fill=COMPARISON))
     for stream in kind.streams:
         for case in CASES:
             flow = stream.words[:1].lower() + stream.words[1:]
@@ -1117,24 +1198,31 @@ def _carried(d: Draft) -> None:
 
 
 def _terminal_checks(d: Draft) -> None:
-    """What the exit multiple of the base case assumes, from the figures stored with the run."""
-    held = dcf.terminal_checks(d.detail)
-    if held is None:
-        _absent(d, _V, "Exit multiple test", "The run has no exit multiple of EBITDA to test")
+    """Live reverse checks of the exit multiple across bear, base and bull cases."""
+    if "risk_free_rate" not in d.inputs:
+        _absent(d, _V, "Exit multiple test", "The run has no Treasury yield to test against")
         return
-    stated = "From the figures stored with the run; an edit does not move it"
-    if held["assumed"]:
-        stated = "From the stored run, with the policy defaults for what the run does not state"
-    for name, label, fmt in (
-        ("implied_g", "Growth for ever that the exit value implies", "p2"),
-        ("fade_low", "Low end of the supported range", "x1"),
-        ("fade_high", "High end of the supported range", "x1"),
-        ("implied_g_check", "Implied growth test", "text"),
-        ("fade_check", "Fade range test", "text"),
-    ):
-        cells = {2: None, 3: held[name], 4: None}
-        known = "implied_growth_check" if name == "implied_g_check" else name
-        d.line(_V, label, cells, fmt=fmt, note=stated, name=known)
+    by_case(d, "terminal_nopat", "Profit after tax in the last year", "n")
+    by_case(d, "exit_value_mid_year", "Exit value", "n")
+    note = "From the equation that sets Gordon growth equal to the exit value"
+    by_case(d, "growth_middle_term", "Middle term of the growth equation", "n", note=note)
+    by_case(d, "growth_last_term", "Last term of the growth equation", "n", note=note)
+    note = "The growth for ever that makes Gordon growth equal the exit value"
+    by_case(d, "implied_growth", "Growth for ever that the exit value implies", "p2", note=note)
+    by_case(d, "final_revenue_growth", "Revenue growth in the last year", "p")
+    by_case(d, "final_profit_growth", "Profit growth in the last year", "p")
+    fade = "The multiple that growth fading to the long-run rate supports"
+    by_case(d, "fade_from_revenue", "Multiple if revenue growth fades", "x1", note=fade)
+    by_case(d, "fade_from_profit", "Multiple if profit growth fades", "x1", note=fade)
+    same_note = "Equals high end when operating margin is flat in the last year"
+    by_case(d, "fade_low", "Low end of the supported range", "x1", note=same_note)
+    by_case(d, "fade_high", "High end of the supported range", "x1")
+    by_case(d, "treasury_value", "Terminal value at growth equal to the Treasury yield", "n")
+    by_case(d, "treasury_multiple", "Multiple at growth equal to the Treasury yield", "x1")
+    note = "REVIEW when the implied growth is above the Treasury yield"
+    by_case(d, "implied_growth_check", "Implied growth test", "text", note=note)
+    note = "REVIEW when the exit multiple is outside the supported range"
+    by_case(d, "fade_check", "Fade range test", "text", note=note)
 
 
 def returns(d: Draft, years: Mapping[int, str]) -> None:
