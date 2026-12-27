@@ -8,6 +8,7 @@ consensus and the peers say. A gap is stated, never filled, and nothing here mov
 from __future__ import annotations
 
 import datetime as dt
+import itertools
 import json
 import re
 import sqlite3
@@ -338,7 +339,23 @@ def _sentence(text: str) -> str:
 # --- thesis limits ---------------------------------------------------------------------------
 
 _FILLER = frozenset(
-    {"gaap", "usd", "total", "company", "consolidated", "reported", "of", "cc", "fxn", "and", "the"}
+    {
+        "gaap",
+        "usd",
+        "total",
+        "company",
+        "consolidated",
+        "reported",
+        "of",
+        "cc",
+        "fxn",
+        "fx",
+        "neutral",
+        "constant",
+        "currency",
+        "and",
+        "the",
+    }
 )
 _EXPAND = {
     "ads": ("advertising",),
@@ -433,6 +450,15 @@ def line_of(kpi: str, spec: dcf_drivers.Spec | None = None) -> tuple[str | None,
     direct = _LINES.get(frozenset(words))
     if direct is not None:
         return direct, LINE_NAMES[direct]
+    if spec is not None and spec.overlay:
+        ov_tokens = re.findall(r"[a-z]+", spec.overlay.lower())
+        overlay_words = _norm_words(spec.overlay) | {
+            a + b for a, b in itertools.pairwise(ov_tokens)
+        }
+        without_overlay = frozenset(words - overlay_words)
+        direct_overlay = _LINES.get(without_overlay)
+        if direct_overlay is not None:
+            return direct_overlay, LINE_NAMES[direct_overlay]
     if spec is None or "growth" not in words or (words & _DISQUALIFY_GROWTH):
         return None, None
     core = words - {"growth", "revenue", "revenues", "sales", "segment", "net"}
