@@ -11,7 +11,15 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf_check, dcf_history, dcf_readiness, dcf_workbook, thesis, valuation
+from kernel import (
+    dcf_check,
+    dcf_drivers,
+    dcf_history,
+    dcf_readiness,
+    dcf_workbook,
+    thesis,
+    valuation,
+)
 from kernel.dcf_draft import CASE_COL
 from kernel.dcf_reading import Line, Reading
 from kernel.store import KernelStore
@@ -362,8 +370,70 @@ def test_the_largest_judgment_says_which_way_it_moves_the_value(
 
 
 def test_a_held_path_is_one_way_and_a_level_is_not() -> None:
-    held = {x.key: x.one_way for x in dcf_readiness.judgments(ENGINE, synthetic.ACV_CORE)}
-    assert held["operating_expenses"] and not held["exit_multiple"]
+    ranked = dcf_readiness.judgments(ENGINE, synthetic.ACV_CORE)
+    held = {x.key: x for x in ranked}
+    assert not held["operating_expenses"].one_way and not held["exit_multiple"].one_way
+    assert held["operating_expenses"].how == "Base set to its bear or bull path"
+    assert held["exit_multiple"].how == "Base set to its bear or bull level"
+
+
+def test_hypergrowth_segment_judgment_uses_bear_and_bull_not_year_one_flat() -> None:
+    from kernel.tests.test_dcf_archetypes import SETS
+
+    inputs = {
+        **SETS["GOOGL"],
+        "base:seg_c_volume:y1": 0.925,
+        "base:seg_c_volume:y2": 0.55,
+        "base:seg_c_volume:y5": 0.22,
+        "base:seg_c_volume:y10": 0.12,
+    }
+    ranked = dcf_readiness.judgments("driver:capacity_capex", inputs)
+    top = ranked[0]
+    base_val = dcf_drivers.value("driver:capacity_capex", inputs)
+    assert abs(top.effect) < base_val * 3
+
+
+def test_segment_and_lever_thesis_limits_match_spec_lines() -> None:
+    amzn_spec = dcf_drivers.load_spec("AMZN")
+    googl_spec = dcf_drivers.load_spec("GOOGL")
+    meta_spec = dcf_drivers.load_spec("META")
+    rbrk_spec = dcf_drivers.load_spec("RBRK")
+    meli_spec = dcf_drivers.load_spec("MELI")
+    assert dcf_readiness.line_of("AWS YoY Growth", amzn_spec)[0] == "seg:seg_a:revenue_growth"
+    assert (
+        dcf_readiness.line_of("Advertising Revenue Growth", amzn_spec)[0]
+        == "seg:seg_c:revenue_growth"
+    )
+    assert dcf_readiness.line_of("AWS Operating Margin", amzn_spec)[0] is None
+    assert (
+        dcf_readiness.line_of("GCP Revenue YoY Growth", googl_spec)[0] == "seg:seg_c:revenue_growth"
+    )
+    assert (
+        dcf_readiness.line_of("Google Search Revenue Growth", googl_spec)[0]
+        == "seg:seg_a:revenue_growth"
+    )
+    assert dcf_readiness.line_of("DAP YoY Growth", meta_spec)[0] == "seg:seg_a:volume_growth"
+    assert dcf_readiness.line_of("FoA Revenue Growth", meta_spec)[0] == "seg:seg_a:revenue_growth"
+    assert dcf_readiness.line_of("Subscription ARR YoY Growth", rbrk_spec)[0] == "acv_growth"
+    assert dcf_readiness.line_of("GMV YoY Growth", meli_spec)[0] == "gross_volume_growth"
+    assert dcf_readiness.line_of("TPV YoY Growth", meli_spec)[0] == "payment_volume_growth"
+
+
+def test_low_capital_return_case_flags_terminal_checks_as_review() -> None:
+    from kernel.tests.test_dcf_archetypes import SETS
+
+    inputs = {
+        **SETS["AMZN"],
+        "ronic": 0.35,
+        "bear:capex:y1": 0.25,
+        "bear:capex:y2": 0.25,
+        "bear:capex:y5": 0.22,
+        "bear:capex:y10": 0.18,
+    }
+    out = dcf_drivers.ENGINES["driver:capacity_capex"](inputs)
+    assert out["new_capital_check"]["bear"] == "REVIEW"
+    assert out["fade_check"]["bear"] == "REVIEW"
+    assert out["implied_g_check"]["bear"] == "REVIEW"
 
 
 # --- company guidance ----------------------------------------------------------------------------

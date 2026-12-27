@@ -190,6 +190,7 @@ def _segment_rows(f: Numbers, lever: Paths, volume: str) -> list[dict[str, Any]]
         label = f"{slot}_amount" if keeps else f"{slot}_revenue"
         for k, r in enumerate(rows):
             y, grown = k + 1, 1 + lever[f"{slot}_volume"][k]
+            r[f"{slot}_volume_growth"] = lever[f"{slot}_volume"][k]
             if priced:
                 units = line(f"{slot}_units", y, units * grown)
                 price = line(f"{slot}_unit_price", y, price * (1 + lever[f"{slot}_price"][k]))
@@ -263,6 +264,7 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
         revenue, gross = core, core * lever["gross_margin"][k]
         if sleeve:
             paid = line("payment_volume", y, paid * (1 + lever["payment_volume"][k]))
+            r["payment_volume_growth"] = lever["payment_volume"][k]
             fees = line("payment_revenue", y, paid * lever["payment_take_rate"][k])
             before, book = book, line("credit_book", y, book * (1 + lever["credit_book"][k]))
             average = line("average_credit_book", y, (before + book) / 2)
