@@ -91,6 +91,10 @@ class Row:
 
 
 _GROWTH, _GROSS, _OPERATING = ("revenue_yoy@1",), ("gross_margin@1",), ("operating_margin@1",)
+_FCF_MARGIN, _CAPEX_PCT = ("fcf_margin@1",), ("capex_intensity@1",)
+_DELTA_WORDS = re.compile(
+    r"\b(?:change|delta|additions?|net adds?|growth|qoq|yoy|bps|pp)\b", re.IGNORECASE
+)
 # Each DCF engine's paired assumptions: (label, near-term input, last-year input, where the same
 # measure's actuals are: the source with the most recent figure, the first of two as recent, with
 # {T} for the ticker). Empty when the issuer reports no such measure. A starting level or a multiple
@@ -358,8 +362,32 @@ def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> Owner
     for label, near, term, actual in _PATHS.get(engine, ()):
         add(label, text(near), text(term), actual)
     by_drivers = engine in dcf_drivers.ENGINES
-    if by_drivers:  # its yearly levers are its own; the growth they end on is a summary figure
-        add("Revenue growth", "", text("terminal_growth"), _GROWTH)
+    if by_drivers:
+        add("Revenue growth", text("driver_rev_growth_y1"), text("terminal_growth"), _GROWTH)
+        add(
+            "Gross margin",
+            text("driver_gross_margin_y1"),
+            text("driver_gross_margin_y10"),
+            _GROSS,
+        )
+        add(
+            "Operating margin (GAAP)",
+            text("driver_op_margin_y1"),
+            text("driver_op_margin_y10"),
+            _OPERATING,
+        )
+        add(
+            "Capital spending, share of revenue",
+            text("driver_capex_pct_y1"),
+            text("driver_capex_pct_y10"),
+            _CAPEX_PCT,
+        )
+        add(
+            "Free cash flow margin",
+            text("driver_fcf_margin_y1"),
+            text("driver_fcf_margin_y10"),
+            _FCF_MARGIN,
+        )
     if rate := text("wacc"):
         model.wacc = rate
         add("Discount rate (WACC)", rate, rate)
@@ -735,6 +763,11 @@ def _rows(store: KernelStore, ticker: str, ends: Sequence[str], body: str) -> li
         if bar and not name and kpi.rule.kpi_name:  # no words for its calculation, yet cited
             read = " and ".join(_named(part.strip()) for part in kpi.rule.kpi_name.split(","))
             name = f"{read[:1].upper()}{read[1:]}, {AS_READ}"
+        if name and keys and not _DELTA_WORDS.search(name):
+            if all(k.startswith("calc:delta:") or ":delta@1:" in k for k in keys):
+                name = f"{name}, QoQ change"
+            elif all(k.startswith("calc:yoy_delta:") or ":yoy_delta@1:" in k for k in keys):
+                name = f"{name}, YoY change"
         label, said = reconcile_currency_label(name, currency)
         row = Row(label, kpi.cells, guided, bar, mixed=mixed)
         if twin is not None:  # one figure, one row

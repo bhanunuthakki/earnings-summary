@@ -51,6 +51,10 @@ ENGINE_NAMES = {
     "excess_return": "excess-return",
     "bank_excess_return": "excess-return",
     "reit_affo": "AFFO",
+    "driver:acv": "ACV driver",
+    "driver:capacity_capex": "capacity driver",
+    "driver:wafer": "wafer driver",
+    "driver:take_rate": "take-rate driver",
 }
 
 
@@ -497,7 +501,9 @@ def trailing_pe(
         if eps and eps[0] > 0:
             history.append((float(row["value"]) / eps[0], str(row["observed_on"])))
     now = eps_at(day)
-    if now is None or now[0] <= 0:
+    if now is None:
+        return {}, "incomplete_four_quarter_earnings"
+    if now[0] <= 0:
         return {}, "no_positive_ttm_earnings"
     pe = float(price["value"]) / now[0]
     formula = (
@@ -706,7 +712,12 @@ def engine_name(engine: str) -> str:
     """A DCF engine's name in prose."""
     if engine.endswith("_sotp"):
         return "sum-of-the-parts"
-    return ENGINE_NAMES.get(engine, engine.replace("_", " "))
+    if engine in ENGINE_NAMES:
+        return ENGINE_NAMES[engine]
+    if engine.startswith("driver:"):
+        kind = engine.removeprefix("driver:").replace("_", " ")
+        return f"{kind} driver"
+    return engine.replace("_", " ")
 
 
 def _pct(value: float) -> str:

@@ -840,7 +840,7 @@ def test_a_driver_model_shows_its_rate_multiple_and_implied_growth(store: Kernel
     run = dcf.save(
         store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"}
     )
-    _, rows = _model(store)
+    table, rows = _model(store)
     out, cite = json.loads(run["detail_json"])["outputs"], f"[s:{run['id']}]"
     assert rows["Assumption"][-1] == f"{drivers.OWNER}: Year-10"
     assert rows["Discount rate (WACC)"][-1] == f"{out['wacc']:.1%} {cite}"
@@ -849,6 +849,71 @@ def test_a_driver_model_shows_its_rate_multiple_and_implied_growth(store: Kernel
     needs = rows["Implied perpetual growth (what the multiple needs)"][-1]
     assert needs == f"{out['implied_g']['base']:.1%} {cite}"
     assert rows["Revenue growth"][0].startswith("20.0% [f:")
+    # Near-term and Year-10 forecast rows populate for driver:* engines and pass the save gate.
+    assert rows["Revenue growth"][-2].endswith(cite)
+    assert rows["Gross margin"][-2].endswith(cite) and rows["Gross margin"][-1].endswith(cite)
+    assert rows["Operating margin (GAAP)"][-2].endswith(cite)
+    assert rows["Capital spending, share of revenue"][-2].endswith(cite)
+    assert rows["Free cash flow margin"][-2].endswith(cite)
+    assert artifacts.check(store, table, thesis.get("ACME"), require_case=False)[0] == []
+
+
+def test_qoq_delta_thesis_rule_is_labelled_as_qoq_change(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A thesis rule whose stored facts are calc:delta:* / :delta@1: never shows as a raw level."""
+    metric = "calc:trend_low:4:2:delta@1:kpi:ACME:total_customers_millions"
+    store.begin()
+    store.ensure_metrics(
+        [
+            {
+                "key": metric,
+                "issuer_id": 1,
+                "family": "kpi",
+                "label": "Total customers (millions)",
+            }
+        ]
+    )
+    fids: dict[str, int] = {}
+    for end, val in zip(ENDS[1:], (4.0, 4.07, 3.62, 3.34), strict=True):
+        fids[end] = store.insert_one(
+            "facts",
+            {
+                "issuer_id": 1,
+                "metric_key": metric,
+                "period_end": end,
+                "period_type": "Q3",
+                "dims_json": "{}",
+                "value": val,
+                "unit": "millions",
+                "kind": "derived",
+                "status": "admitted",
+                "captured_at": "t",
+            },
+        )
+    store.commit()
+    rule = thesis.Rule("cust_adds_low", "Total customers (millions)", "lt", 1.0, "millions", 2, "")
+    owner = thesis.Thesis("ACME", "sha", {}, {rule.rule_id: rule})
+
+    def get(*_: object) -> thesis.Thesis:
+        return owner
+
+    def check(_store: object, _ticker: str, end: str, *_: object, **__: object) -> list[Any]:
+        if end not in fids:
+            return []
+        val = {ENDS[1]: 4.0, ENDS[2]: 4.07, ENDS[3]: 3.62, ENDS[4]: 3.34}[end]
+        held = ((end, _QUARTER[end[5:]], val, fids[end]),)
+        return [
+            thesis.Verdict(
+                rule.rule_id, "met", "holds", end, "Q", None, "millions", "fact", quarters=held
+            )
+        ]
+
+    monkeypatch.setattr(thesis, "get", get)
+    monkeypatch.setattr(thesis, "check", check)
+    table = drivers.section(store, "ACME", ENDS)
+    assert "| Total customers (millions), QoQ change |" in table
+    assert "| Total customers (millions) |" not in table
 
 
 def test_drivers_section_surfaces_active_basis_break_and_passes_gate(store: KernelStore) -> None:

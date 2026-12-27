@@ -519,7 +519,7 @@ def test_an_issuer_with_no_figures_states_gaps(store: KernelStore) -> None:
 
 
 def test_the_skill_carries_the_reading_spine_and_the_evidence_blocks() -> None:
-    assert research.PROMPT_VERSION == "kernel-research@8"
+    assert research.PROMPT_VERSION == "kernel-research@9"
     text = loop.skill("research")
     spine = [
         "## The case in brief", "## How it makes money", "### Revenue segments and billing",
@@ -535,3 +535,12 @@ def test_the_skill_carries_the_reading_spine_and_the_evidence_blocks() -> None:
         assert f"- `{name}`" in text
     for label in ("`Inference:`", "`Unverified hypothesis:`", "`Undisclosed:`"):
         assert label in text
+
+
+def test_evidence_places_valuation_before_sections(store: KernelStore) -> None:
+    store.begin()
+    store.ensure_issuer("ACME")
+    store.commit()
+    keys = list(research.evidence(store, "ACME", dt.date(2026, 12, 26)).keys())
+    assert keys.index("valuation") < keys.index("sections")
+    assert keys.index("valuation_gaps") < keys.index("sections")

@@ -343,6 +343,44 @@ def dcf_held(detail: Mapping[str, Any]) -> dict[str, Any]:
         held.pop("exit_multiple", None)
     for unread in _DCF_UNREAD.get(str(detail.get("engine")), ()):
         held.pop(unread, None)
+    raw_rows: object = outputs.get("rows")
+    rows = cast(list[object], raw_rows) if isinstance(raw_rows, list) else []
+    if (
+        str(detail.get("engine") or "").startswith("driver:")
+        and len(rows) >= 2
+        and isinstance(rows[0], dict)
+        and isinstance(rows[-1], dict)
+    ):
+        y1 = cast(dict[str, Any], rows[0])
+        y10 = cast(dict[str, Any], rows[-1])
+        r1, r10 = y1.get("revenue"), y10.get("revenue")
+        open_rev = inputs.get("open:revenue_m")
+        if isinstance(r1, (int, float)) and r1 > 0:
+            if isinstance(open_rev, (int, float)) and open_rev > 0:
+                held["driver_rev_growth_y1"] = float(r1) / float(open_rev) - 1.0
+            elif isinstance(rows[1], dict):
+                y2_rev = cast(dict[str, Any], rows[1]).get("revenue")
+                if isinstance(y2_rev, (int, float)) and not isinstance(y2_rev, bool):
+                    held["driver_rev_growth_y1"] = float(y2_rev) / float(r1) - 1.0
+            for key, field in (
+                ("driver_gross_margin_y1", "gross_profit"),
+                ("driver_op_margin_y1", "ebit"),
+                ("driver_capex_pct_y1", "capex"),
+                ("driver_fcf_margin_y1", "owner_fcf"),
+            ):
+                val = y1.get(field)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    held[key] = float(val) / float(r1)
+        if isinstance(r10, (int, float)) and r10 > 0:
+            for key, field in (
+                ("driver_gross_margin_y10", "gross_profit"),
+                ("driver_op_margin_y10", "ebit"),
+                ("driver_capex_pct_y10", "capex"),
+                ("driver_fcf_margin_y10", "owner_fcf"),
+            ):
+                val = y10.get(field)
+                if isinstance(val, (int, float)) and not isinstance(val, bool):
+                    held[key] = float(val) / float(r10)
     return held
 
 

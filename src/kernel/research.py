@@ -35,10 +35,11 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-# 8: the currency of every figure, peers by name, an old DCF flagged, how products are priced and
-# funded, owner return; 7: the owner's DCF assumptions, marked estimates; 6: sections by filing
-# regime, the case verdict; 5: segment economics, margin bridge, breaks
-PROMPT_VERSION = "kernel-research@8"
+# 9: valuation before sections and full driver:* forecast bridge; 8: the currency of every figure,
+# peers by name, an old DCF flagged, how products are priced and funded, owner return; 7: the
+# owner's DCF assumptions, marked estimates; 6: sections by filing regime, the case verdict;
+# 5: segment economics, margin bridge, breaks
+PROMPT_VERSION = "kernel-research@9"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
@@ -550,11 +551,16 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     out |= {"segment_economics": economics, "margin_bridge": bridge}
     if owner_dcf := _owner_dcf(store, ticker, today):
         out["owner_dcf_drivers"] = owner_dcf
+    v = valuation.compute(store, ticker, today)
+    if lender and v.rows.pop("fcf_yield", None) is not None:  # its own test misses the sector
+        v.gaps.append("FCF yield: not_meaningful_for_a_lender")
+    out["valuation"] = v.evidence()
+    out["valuation_gaps"] = v.gaps
+    if routed.period_end and (case := _case(store, ticker, issuer_id, routed.period_end)):
+        out["thesis_checks"] = case
     out |= {"sources": routed.sources, "sections": routed.sections}
     if routed.gaps:
         out["source_gaps"] = routed.gaps
-    if routed.period_end and (case := _case(store, ticker, issuer_id, routed.period_end)):
-        out["thesis_checks"] = case
     found = [
         f
         for f in facts.get(store, ticker, store.issuer_metric_keys(issuer_id)).facts
@@ -592,11 +598,6 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         }
         for f in given_facts
     ]
-    v = valuation.compute(store, ticker, today)
-    if lender and v.rows.pop("fcf_yield", None) is not None:  # its own test misses the sector
-        v.gaps.append("FCF yield: not_meaningful_for_a_lender")
-    out["valuation"] = v.evidence()
-    out["valuation_gaps"] = v.gaps
     calls = sorted(
         store.documents(issuer_id=issuer_id, kinds=["ir_transcript", "earnings_call_transcript"]),
         key=lambda d: (str(d["period_end"] or ""), int(d["id"])),
