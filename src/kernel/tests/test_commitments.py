@@ -1085,6 +1085,11 @@ def test_each_figure_of_a_quote_keeps_its_own_basis(
          "of 31%.", None),
         ("We do not provide GAAP guidance, but we expect operating margin of 31%.", None),
         ("While we don't guide on a GAAP basis, we expect operating margin of 31%.", None),
+        (
+            "We do not provide guidance on a GAAP basis, but we expect operating margin of 31%.",
+            None,
+        ),
+        ("We do not expect margin on a GAAP basis to exceed 31%.", GAAP),
         ("We do not expect GAAP operating margin above 31%.", GAAP),
         ("We don't guide to GAAP, and non-GAAP operating margin should be 31%.", ADJUSTED),
         ("We don't guide to GAAP or non-GAAP, but we expect operating margin of 31%.", None),

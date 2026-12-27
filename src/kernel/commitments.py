@@ -117,7 +117,7 @@ _NO_FIGURE = re.compile(
     rf"{_LABEL} profitab(?:le\b|ility\b(?! (?:margins?|of|at|is)\b))"
     rf"|\bprofitab(?:le{_ON}{{0,4}}?|ility) (?:on|in)(?: both)?(?: an?)? {_LABEL} (?:basis|terms)\b"
     r"(?! (?:of|at|is)\b)"
-    rf"|(?:n[{_LOOKALIKES[0]}]t|not)(?: [a-z]+){{1,3}} {_LABEL}(?: (?:basis|terms))?"
+    rf"|(?:n[{_LOOKALIKES[0]}]t|not)(?: [a-z]+){{1,3}}(?: guidance on an?)? {_LABEL}(?: (?:basis|terms))?"
     rf"(?=[),;.]| guidance\b|(?!{_JOIN}{_BASIS}) {_TURN})",
     re.IGNORECASE,
 )
