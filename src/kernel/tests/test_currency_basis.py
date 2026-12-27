@@ -307,7 +307,7 @@ SPREAD = "revenue growth of 6% to 8%"
         ("USD", f"We expect {SPREAD} in euros.", "(EUR guidance vs USD actuals)"),
         ("TWD", f"We expect {SPREAD} in US dollar terms.", "(USD guidance vs TWD actuals)"),
         ("TWD", f"We expect {SPREAD} on a US dollar basis.", "(USD guidance vs TWD actuals)"),
-        ("TWD", f"We expect US dollar {SPREAD}.", "(USD guidance vs TWD actuals)"),
+        ("TWD", f"We expect US dollar {SPREAD}.", ""),  # not attached to the figure
         (
             "TWD",
             f"In US dollar terms, we expect fourth quarter {SPREAD}, despite a weaker euro.",
@@ -343,14 +343,17 @@ def test_growth_guidance_takes_only_the_currency_its_figure_is_in(
     ("text", "currency"),
     [
         ("In US dollars, revenue from the top 10 customers grew 6% to 8%.", "USD"),
-        ("In US dollars, revenue of $52.3 billion, up 6% to 8%.", "USD"),
-        ("In US dollars, revenue of $52.3 billion, against growth of 6% to 8%.", None),
-        ("Growth of 6% to 8% in the quarter, measured in euros.", "EUR"),
+        ("In US dollars, revenue of $52.3 billion, up 6% to 8%.", None),
+        ("In US dollars, ACME bills customers whose spend grew 6% to 8%.", None),
+        ("Growth of 6% to 8% measured in euros.", "EUR"),
+        ("Growth of 6% to 8% in the quarter, measured in euros.", None),
         ("Growth of 6% to 8% in the quarter, or 4% in euros.", None),
     ],
 )
-def test_a_label_that_stands_apart_covers_one_figure(text: str, currency: str | None) -> None:
-    """The next one when it leads to it, past a count, and a change told in the same breath."""
+def test_a_label_opens_the_clause_of_its_figure_or_follows_it(
+    text: str, currency: str | None
+) -> None:
+    """Opening words count for the first figure of their own clause, past a count, and no other."""
     assert artifacts.rate_currency(text, 6.0, 8.0) == currency
 
 
@@ -381,15 +384,17 @@ def cites(store: KernelStore) -> Callable[[str], str]:
     [
         "Revenue grew 50.9% in US dollars {own}.",
         "Revenue grew 50.9% (USD) {own}.",
-        "Revenue grew 50.9% year over year, in USD {own}.",
+        "Revenue grew 50.9% year over year in USD {own}.",
         "Revenue grew 50.9% {own} in US dollars.",
         "Revenue grew 50.9% (in US dollars {own}).",
+        "Revenue grew 50.9% (in US dollars) {own}.",
+        "Revenue grew **50.9%** (USD) {own}.",
+        "Revenue grew 50.9% USD terms {own}.",
+        "Revenue grew 50.9% on a USD basis {own}.",
+        "Revenue grew 50.9% measured in USD {own}.",
+        "Revenue grew 50.9% expressed in US dollars {own}.",
         "Revenue grew 50.9% {own} in US dollar terms, and demand was strong.",
-        "Revenue in US dollars: 50.9% {own}.",
         "Revenue grew 50.9% {own} in euro and beat the guide.",
-        "USD revenue rose 50.9% {own}.",
-        "US-dollar revenue growth of 50.9% {own} beat the guide.",
-        "Revenue growth (USD) was 50.9% {own}.",
         "In US dollar terms, ACME's revenue rose 50.9% {own}.",
         "Revenue grew 50.9% in euros {own}.",
         "Revenue was ${amount} billion {level}.",
@@ -403,13 +408,13 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "Revenue was USD ${amount} billion {level}.",
         "In US dollars, revenue was ${amount} billion {level}.",
         "In US dollars, revenue was US${amount} billion {level}.",
-        "In US dollars, revenue (USD) was ${amount} billion {level}.",
+        "In US dollars, revenue was **${amount} billion** (USD) {level}.",
         "| Revenue (USD) | ${amount} billion {level} |",
+        "| Revenue (US$ billion) | {amount} billion {level} |",
         "| Revenue (USD) | ${amount} billion (USD) {level} |",
         "| Revenue in US dollars (USD) | ${amount} billion {level} | n/a |",
-        "US dollar revenue was US${amount} billion {level}.",
         "On a US dollar basis, revenue was ${amount} billion USD {level}.",
-        "USD revenue grew 50.9% (USD) {own} in US dollars.",
+        "Revenue grew 50.9% (USD) {own} in US dollars.",
         # The labels disagree: the right one does not excuse the wrong one.
         "Revenue was TWD{amount} billion (USD) {level}.",
         "Revenue was ${amount} billion (TWD) {level}.",
@@ -418,37 +423,15 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "Revenue was {amount} billion NT dollars {level} (USD).",
         "In US dollars, revenue grew 50.9% (TWD) {own}.",
         "| Revenue (USD) | TWD{amount} billion {level} |",
-        # The label stands apart: any words may come between it and the figure.
+        # The words open the clause of the figure, whatever its metric is called.
         "In US dollars, third quarter revenue was ${amount} billion {level}.",
         "In US dollars, third quarter revenue was TWD{amount} billion {level}.",
         "In US dollars, third quarter revenue grew 50.9% {own}.",
-        "Revenue, in US dollars, was ${amount} billion {level}.",
-        "Revenue, in US dollars, was TWD{amount} billion {level}.",
-        "Revenue was ${amount} billion in the quarter (USD) {level}.",
-        "Revenue was TWD{amount} billion in the quarter (USD) {level}.",
-        "Revenue grew 50.9% in the quarter (USD) {own}.",
-        "Revenue grew 50.9% in the third quarter, in US dollars {own}.",
-        "Revenue grew 50.9% {own} on strong demand, measured in US dollars.",
-        "Revenue grew 50.9% in Asia and Europe in US dollars {own}.",
-        "Revenue grew 50.9% in Asia and India in US dollars {own}.",
-        "Revenue was ${amount} billion {level}, a record in US dollar terms for ACME.",
-        "Revenue (USD) for the third quarter was TWD{amount} billion {level}.",
-        "Third quarter revenue in US dollars for ACME was TWD{amount} billion {level}.",
-        "Growth, expressed in US dollar terms, was a strong 50.9% {own}.",
         "On a US dollar basis, the company's third quarter revenue grew 50.9% {own}.",
-        "In US dollars, as expected, wafer revenue grew 50.9% {own}.",
         "In US dollars, we saw Q3 2026 revenue climb 50.9% {own}.",
-        "In US dollars, revenue, profit, and cash flow all grew 50.9% {own}.",
         "- **In USD**, wafer revenue at the foundry grew 50.9% {own}.",
-        "In US dollars, demand held, and third quarter revenue grew 50.9% {own}.",
-        "In US dollars, the quarter was strong: revenue at the foundry grew 50.9% {own}.",
-        "Translated into US dollars, third quarter revenue grew 50.9% {own}.",
-        "Third quarter revenue, converted to US dollars, was TWD{amount} billion {level}.",
         "When measured in US dollars, third quarter revenue grew 50.9% {own}.",
-        "Revenue grew 50.9% in the quarter {own}, in US dollars, beating the 41.2% guide [p:1].",
-        "US dollar third quarter revenue rose 50.9% {own}.",
-        "USD revenue for the third quarter rose 50.9% {own}.",
-        "| Revenue | ${amount} billion in the quarter (USD) {level} |",
+        "Demand held; in US dollars, third quarter revenue grew 50.9% {own}.",
     ],
 )
 def test_a_figure_in_a_currency_its_fact_is_not_in_is_refused(
@@ -475,10 +458,6 @@ def _healed(store: KernelStore, body: str) -> tuple[str, list[dict[str, object]]
         (  # the passage's figure keeps the label it stands under
             "In US dollars, revenue grew 50.9% {own} and operating cash flow 21.5% [p:2].",
             "In US dollars, revenue grew 50.9% (TWD, not USD) {own} and operating cash flow 21.5% [p:2].",
-        ),
-        (
-            "USD revenue rose 50.9% {own} and operating cash flow 21.5% [p:2].",
-            "USD revenue rose 50.9% (TWD, not USD) {own} and operating cash flow 21.5% [p:2].",
         ),
         (
             "Operating cash flow grew 21.5% [p:2] and revenue 50.9% {own} in US dollars.",
@@ -558,28 +537,22 @@ def _healed(store: KernelStore, body: str) -> tuple[str, list[dict[str, object]]
             "Revenue was USD ${amount} billion {level}, against $52.3 billion [p:1].",
             "Revenue was TWD {amount} billion {level}, against $52.3 billion [p:1].",
         ),
-        (  # the label stands apart from the figure
+        (  # the label opens the clause
             "In US dollars, third quarter revenue was ${amount} billion {level}.",
             "In TWD, third quarter revenue was TWD{amount} billion {level}.",
-        ),
-        (
-            "Revenue was ${amount} billion in the quarter (USD) {level}.",
-            "Revenue was TWD{amount} billion in the quarter (TWD) {level}.",
         ),
         (
             "In US dollars, third quarter revenue grew 50.9% {own} and cash flow 21.5% [p:2].",
             "In US dollars, third quarter revenue grew 50.9% (TWD, not USD) {own} and cash flow "
             "21.5% [p:2].",
         ),
-        (
-            "In US dollars, third quarter revenue was US$52.3 billion [p:1], up 50.9% {own}.",
-            "In US dollars, third quarter revenue was US$52.3 billion [p:1], up 50.9% "
-            "(TWD, not USD) {own}.",
+        (  # only the attached label is corrected: the other words are of another thing
+            "Revenue was ${amount} billion {level} with most sales in US dollars.",
+            "Revenue was TWD{amount} billion {level} with most sales in US dollars.",
         ),
-        (  # words that are no figure's still speak in USD
-            "In US dollars growth slowed, but third quarter revenue was ${amount} billion {level}.",
-            "In US dollars growth slowed, but third quarter revenue was TWD{amount} billion "
-            "(TWD, not USD) {level}.",
+        (
+            "Revenue grew 50.9% (USD) {own} with debt in US dollars.",
+            "Revenue grew 50.9% (TWD) {own} with debt in US dollars.",
         ),
     ],
 )
@@ -710,6 +683,63 @@ def test_a_contrast_or_a_price_beside_foreign_growth_passes(
     store: KernelStore, cites: Callable[[str], str], text: str
 ) -> None:
     assert _refused(store, cites(text)) == []
+
+
+@pytest.mark.parametrize(
+    ("metric", "value", "unit", "currency", "text", "kept"),
+    [
+        ("calc:revenue_yoy", 50.9, "percent", "TWD",
+         "Revenue grew 50.9% {f} with most sales in US dollars.", "in US dollars"),
+        ("calc:revenue_yoy", 50.9, "percent", "TWD",
+         "Revenue grew 50.9% in TWD {f} with most sales in US dollars.", "in US dollars"),
+        ("fin:net_income", 783e6, "USD", "USD",
+         "Net income was $783 million {f} on a loan book mostly in Brazilian reais.",
+         "in Brazilian reais"),
+        ("calc:operating_margin", 42.1, "percent", "USD",
+         "Operating margin was 42.1% {f} with most costs in euros.", "in euros"),
+        ("fin:free_cash_flow", 476.6e9, "TWD", "TWD",
+         "Free cash flow was TWD476.6 billion {f} with debt in US dollars.", "in US dollars"),
+    ],
+)  # fmt: skip
+def test_a_currency_that_describes_another_thing_survives(
+    store: KernelStore, metric: str, value: float, unit: str, currency: str, text: str, kept: str
+) -> None:
+    """Words after a noun of their own are the writer's: never refused, never rewritten."""
+    _facts(store, metric, {ENDS[-1]: value}, unit, currency=currency, extractor="survival")
+    (fact_id,) = [
+        int(row["id"])
+        for row in store.conn.execute("SELECT id FROM facts WHERE extractor = 'survival'")
+    ]
+    body = text.format(f=f"[f:{fact_id}]")
+    assert _refused(store, body) == []
+    assert _healed(store, body) == (body, []) and kept in body
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Revenue grew 50.9% {own} as ACME invoices its largest customers in US dollars.",
+        "Revenue grew 50.9% {own}, and it holds most of its cash in US dollars.",
+        "Revenue grew 50.9% {own} despite costs in euros and debt in US dollars.",
+        "Revenue grew 50.9% {own} in USD contracts.",
+        "Revenue grew 50.9% {own} on a stronger US dollar.",
+        "In US dollars, ACME bills customers whose spend grew 50.9% {own}.",
+        "Revenue was TWD{amount} billion {level} on contracts priced in US dollars.",
+        "| Sales to US dollar customers | 50.9% {own} |",
+        "| Revenue growth | 50.9% {own} with most sales in US dollars |",
+        # The price of that: a label with other words between it and the figure is not read.
+        "USD revenue rose 50.9% {own}.",
+        "Revenue growth (USD) was 50.9% {own}.",
+        "Revenue grew 50.9% in the quarter (USD) {own}.",
+        "Revenue grew 50.9% {own} on strong demand, measured in US dollars.",
+    ],
+)
+def test_a_currency_not_attached_to_the_figure_is_left_alone(
+    store: KernelStore, cites: Callable[[str], str], text: str
+) -> None:
+    body = cites(text)
+    assert _refused(store, body) == []
+    assert _healed(store, body) == (body, [])
 
 
 def test_a_margin_is_the_same_in_every_currency(store: KernelStore) -> None:

@@ -754,6 +754,48 @@ def test_growth_the_model_assumes_is_read_from_the_level_on_file(
     assert _model(store)[1][label][0].startswith(f"{shown} [f:")
 
 
+@pytest.mark.parametrize(
+    ("label", "first", "second", "unit"),
+    [
+        ("Monthly revenue per active customer, starting level", "arpac", "monthly_arpac_usd",
+         "USD"),
+        ("Return on equity after the forecast", "roe", "roe_annualized_consolidated", "percent"),
+    ],
+)  # fmt: skip
+def test_a_name_no_longer_reported_never_hides_the_newer_one(
+    store: KernelStore, label: str, first: str, second: str, unit: str
+) -> None:
+    """Of two names for one measure the one with the latest quarter shows; list order breaks a
+    tie."""
+    dcf.save(
+        store, "ACME", "platform_fcfe", synthetic.PLATFORM, on="2026-11-19", source={"kind": "test"}
+    )
+
+    def report(name: str, end: str, period: str, value: float) -> None:
+        key = f"kpi:ACME:{name}"
+        store.begin()
+        store.ensure_metrics([{"key": key, "issuer_id": 1, "family": "kpi", "label": name}])
+        store.insert_one(
+            "facts",
+            {"issuer_id": 1, "metric_key": key, "period_end": end, "period_type": period,
+             "dims_json": "{}", "value": value, "unit": unit,
+             "currency": "USD" if unit == "USD" else None, "kind": "reported", "document_id": 1,
+             "status": "admitted"},
+        )  # fmt: skip
+        store.commit()
+
+    def latest() -> str:
+        return _model(store)[1][label][0]
+
+    report(first, ENDS[-2], "Q2", 11.5)
+    assert latest().startswith(f"{drivers.shown(11.5, unit)} [f:")
+    report(second, ENDS[-1], "Q3", 13.4)
+    assert latest().startswith(f"{drivers.shown(13.4, unit)} [f:")
+    assert latest().endswith(f"({ENDS[-1]})")
+    report(first, ENDS[-1], "Q3", 12.6)
+    assert latest().startswith(f"{drivers.shown(12.6, unit)} [f:")
+
+
 def test_a_driver_model_shows_its_rate_multiple_and_implied_growth(store: KernelStore) -> None:
     run = dcf.save(
         store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"}
