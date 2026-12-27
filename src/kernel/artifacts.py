@@ -58,10 +58,12 @@ Rules (spec P2, with one tightening):
   growth is measured in TWD is refused (``currency_basis_mismatch``), also when the number is
   right: growth in the reporting currency and in US dollars are two figures. The rule reads only
   labels attached to the figure: before it (``$38 billion``), straight after it (``50.9% in US
-  dollars``), in brackets in its row label (``| Revenue (USD) |``), or opening its clause (``In US
-  dollars, revenue was ...``). Any other mention (``50.9% with most sales in US dollars``) is of
-  another thing and is never refused or changed. A figure that another cite of its sentence
-  states passes; one whose own labels disagree (``TWD989.9 billion (USD)``) is refused.
+  dollars``), in brackets in its row label (``| Revenue (USD) |``), or opening its clause with
+  only the metric and its verb between (``In US dollars, revenue was ...``). Any other mention
+  (``50.9% with most sales in US dollars``) is of another thing and is never refused or changed.
+  ``¥`` may be the yen or the yuan, so it is right on a figure in either. A figure that another
+  cite of its sentence states passes; one whose own labels disagree (``TWD989.9 billion (USD)``)
+  is refused.
   ``save(relabel=True)``, a writer's last attempt, corrects such labels instead of refusing the
   text: each one names the cited fact's own currency. A label that another figure may share
   stays, and the one wrong figure is marked as the exception (``50.9% (TWD, not USD)``). The
@@ -117,6 +119,7 @@ _SCALE = {
     "trillion": 1e12,
     "tn": 1e12,
 }
+_SIGNS = "$€£¥"  # each makes the number after it an amount of money
 _UNIT = (
     r"%|percent|percentage points?|pp|bps|basis points|x|"
     r"thousand|million|billion|trillion|mn|bn|tn|[kmb](?![a-z])"
@@ -130,9 +133,10 @@ _PERIOD_OR_PHASE = re.compile(
     rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))"
 )
 # Numeric Asian exchange tickers ("7974.T", "2330.TW", "2269.HK", "005930.KS") are names, not figures.
-_NUMERIC_TICKER = re.compile(r"(?<![\w$€£.,])\d{4,6}\.(?:HK|TW|TWO|T|KS|KQ|SS|SZ)\b")
+_NUMERIC_TICKER = re.compile(rf"(?<![\w{_SIGNS}.,])\d{{4,6}}\.(?:HK|TW|TWO|T|KS|KQ|SS|SZ)\b")
 _NUMBER = re.compile(
-    r"(?<![\w.:\[])(?P<currency>[$€£])?(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
+    rf"(?<![\w.:\[])(?P<currency>[{_SIGNS}])?"
+    r"(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
     rf"(?:\s?(?P<unit>{_UNIT}))?(?![\w])",
     re.IGNORECASE,
 )
@@ -150,7 +154,7 @@ _LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
 # bare numbers after it, up to the next one (one release passage can hold both kinds of table).
 _SCALE_HEADING = re.compile(
     r"\((?:[^()\n]{0,60}\b)?in\s+(thousand|million|billion)s\b([^()]{0,80})\)"
-    r"|\(\s*(?:U\.?S\.?)?\s*[$€£]\s?(?:in\s+)?(thousand|million|billion)s?\s*\)"
+    rf"|\(\s*(?:U\.?S\.?)?\s*[{_SIGNS}]\s?(?:in\s+)?(thousand|million|billion)s?\s*\)"
     r"|\b(?:amounts?|figures?|dollars)\s+(?:are\s+)?in\s+(thousand|million|billion)s\b",
     re.IGNORECASE,
 )
@@ -377,7 +381,7 @@ def _dcf_numbers(row: sqlite3.Row) -> list[tuple[str, float]]:
 def _dcf_supports(figure: Figure, numbers: Sequence[tuple[str, float]]) -> bool:
     """Whether a DCF run stores the figure, stated as what it is: 14.0x is no price of $14.00."""
     text, factor = figure.text.lower(), 1.0
-    money = text[0] in "$€£"
+    money = text[0] in _SIGNS
     if figure.percent_like:
         units, factor = {"rate"}, 1e4 if text.endswith(("bps", "basis points")) else 1e2
     elif text.endswith("x"):
@@ -435,7 +439,7 @@ def _label_states(figure: Figure, cells: Sequence[Mapping[str, Any]]) -> bool:
     if figure.percent_like:
         return False
     amounts = {
-        (found.value, float(cell.get("scale") or 1.0) if found.text[0] in "$€£" else 1.0)
+        (found.value, float(cell.get("scale") or 1.0) if found.text[0] in _SIGNS else 1.0)
         for cell in cells
         for found in figures(html.unescape(str(cell["label"])))
         if found.scale == 1.0 and not found.percent_like and len(_DIGIT.findall(found.text)) >= 4
@@ -583,10 +587,11 @@ _CURRENCIES = {  # ISO code -> how prose names it; a code is read as it is writt
     "BRL": r"BRL|R\$|(?i:(?:brazilian )?reais|brazilian real)",
     "CAD": r"CAD|C\$|(?i:canadian dollars?)",
     "GBP": r"GBP|\N{POUND SIGN}|(?i:pounds? sterling|sterling|british pounds?)",
-    "CNY": r"CNY|RMB|(?i:renminbi|(?:chinese )?yuan)",
+    "CNY": r"CNY|RMB|CN\N{YEN SIGN}|(?i:renminbi|(?:chinese )?yuan)",
     **{code: code for code in ("HKD", "KRW", "SEK", "NOK", "AUD", "SGD", "INR", "MXN")},
 }
-_SYMBOLS = {"$": "USD", "\N{EURO SIGN}": "EUR", "\N{POUND SIGN}": "GBP"}
+_YEN = "\N{YEN SIGN}"  # also the sign of the yuan (``mislabelled``)
+_SYMBOLS = {"$": "USD", "\N{EURO SIGN}": "EUR", "\N{POUND SIGN}": "GBP", _YEN: "JPY"}
 # The group that matched names the currency, so no other group of these patterns captures.
 _NAMED = (
     "(?<![A-Za-z])(?:"
@@ -605,14 +610,24 @@ _SAID_IN = (  # "in", "measured in", "on a" (US dollar basis)
     r"|on\s+an?(?=\s[^,;()\[\]\d]{2,30}?[\s-](?:terms|basis)\b))\s+"
 )
 _CURRENCY_BEFORE = re.compile(rf"{_NAMED}\s?$")  # "TWD 989.9 billion", "US$38 billion"
-# "In US dollars, third quarter revenue was $989.9 billion": such words open the clause and lead to
-# its first figure, with no other clause, figure or cite between.
+# "In US dollars, third quarter revenue was $989.9 billion": such words open the clause, and only a
+# metric and its verb stand between them and the figure. Both are lists of the words allowed, so a
+# phrase they do not know ("growth was slower than the 50.9% reported") leaves the figure alone.
+_METRIC = (
+    r"(?:(?:[\w&]+['\N{RIGHT SINGLE QUOTATION MARK}]s|the|our|its|their|in|for|of"
+    r"|total|net|gross|operating|free|adjusted|diluted|organic|core|consolidated|reported"
+    r"|cloud|subscription|services?|products?|segment"
+    r"|first|second|third|fourth|full|fiscal|quarter(?:ly)?|year|annual|year-over-year|yoy"
+    r"|Q[1-4]|[1-4]Q|FY(?:\d{2}){0,2}|20\d{2}"
+    r"|revenues?|sales|growth|income|profits?|earnings|ebitda|ebit|eps|cash|flows?|margin"
+    r"|costs?|expenses?|capex|capital|expenditures?)\s+)+"
+)
 _CURRENCY_OPENS = re.compile(
     r"(?:^\W*|[;:(\N{EN DASH}\N{EM DASH}]\s*|,\s+(?i:and|but|while|whereas)\s+)"
     rf"{_SAID_IN}{_NAMED}{_TERMS}\**[,:]\**\s+"
-    r"(?:(?!(?i:and|or|but|so|as|while|whereas|because|since|after|before|although|though|despite"
-    r"|with|if|when|where|that|which|who|whose)\b)[\w&'\N{RIGHT SINGLE QUOTATION MARK}-]+\s+){0,10}"
-    r"\**\s*$"
+    rf"(?i:(?:{_METRIC}(?:was|were|grew|rose|fell|increased|decreased|declined|reached)"
+    rf"|(?:we|management)\s+expects?\s+{_METRIC}(?:of|to\s+(?:be|grow|reach)))\s+"
+    r"(?:(?:up|down|by|to|about|around|nearly|roughly|approximately)\s+)*)\**\s*$"
 )
 # What a correction writes after a figure's own currency when the label must stay: ", not USD".
 _DENIED = rf"(?:,\s+not\s+(?P<denied>{_UNNAMED}(?:\s+or\s+{_UNNAMED})*))?"
@@ -994,7 +1009,10 @@ def check(
                 continue
             money = any(fact_rows[i]["unit"] not in calc.PROPORTIONS for i in held)
             said = _said_currency(sentence, start, end, money)
-            wrong = sorted(said.keys() - {bases[i] for i in held})
+            right = {bases[i] for i in held}
+            if "CNY" in right and all(sentence[a:b] == _YEN for a, b in said.get("JPY", ())):
+                right.add("JPY")
+            wrong = sorted(said.keys() - right)
             if not wrong:
                 continue
             rest = [c for c in cites if c not in {("f", str(i)) for i in held}]

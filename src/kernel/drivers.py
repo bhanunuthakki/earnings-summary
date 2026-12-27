@@ -93,9 +93,9 @@ class Row:
 _GROWTH, _GROSS, _OPERATING = ("revenue_yoy@1",), ("gross_margin@1",), ("operating_margin@1",)
 # Each DCF engine's paired assumptions: (label, near-term input, last-year input, where the same
 # measure's actuals are: the source with the most recent figure, the first of two as recent, with
-# {T} for the ticker). Empty when the issuer reports no such measure. A starting level or a multiple has one input only. The MELI and NU keys
-# are those on file (2026-12-26; NU has no credit book total there); no holding uses the bank
-# engine, so its loss and cost keys are only expected.
+# {T} for the ticker). Empty when the issuer reports no such measure. A starting level or a multiple
+# has one input only. The MELI and NU keys are those on file (2026-12-26; NU has no credit book
+# total there); no holding uses the bank engine, so its loss and cost keys are only expected.
 _PATHS: dict[str, tuple[tuple[str, str, str, tuple[str, ...]], ...]] = {
     "fcff": (
         (
@@ -473,17 +473,19 @@ def dcf_drivers_section(
         return f"{text} {model.cite}" if re.search(r"\d", text) else text or "n/a"
 
     def actuals(sources: Sequence[str]) -> tuple[dict[str, Cell], dict[str, Cell], str]:
-        """The quarters, fiscal years and guidance of the source with the most recent figure; of
-        two as recent, the first named. A name no longer reported never hides the one in use."""
-        best: tuple[dict[str, Cell], dict[str, Cell], str] = ({}, {}, "")
-        newest = ""
+        """The quarters and fiscal years of the source with the most recent figure; of two as
+        recent, the first named. A name no longer reported never hides the one in use. Guidance
+        needs no figure on file: the first source that has some gives it."""
+        best: tuple[dict[str, Cell], dict[str, Cell]] = ({}, {})
+        newest = guide = ""
         for source in (s.replace("{T}", issuers.kernel_ticker(ticker)) for s in sources):
             row = core.get(source)
             found = row.cells if row else _cells(store, ticker, source, quarters)
             annual = _cells(store, ticker, source, years)
+            guide = guide or (row.guided if row else "")
             if (last := max((*found, *annual), default="")) > newest:
-                best, newest = (found, annual, row.guided if row else ""), last
-        return best
+                best, newest = (found, annual), last
+        return *best, guide
 
     held = [(path, *actuals(path[3])) for path in model.paths]
     years = [year for year in years if any(year[0] in annual for _, _, annual, _ in held)]

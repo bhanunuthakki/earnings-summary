@@ -342,7 +342,10 @@ def test_growth_guidance_takes_only_the_currency_its_figure_is_in(
 @pytest.mark.parametrize(
     ("text", "currency"),
     [
-        ("In US dollars, revenue from the top 10 customers grew 6% to 8%.", "USD"),
+        ("In US dollars, revenue grew 6% to 8%.", "USD"),
+        ("In US dollars, we expect revenue to grow 6% to 8%.", "USD"),
+        ("In US dollars, revenue from the top 10 customers grew 6% to 8%.", None),
+        ("In US dollars, we expect less than the revenue growth of 6% to 8%.", None),
         ("In US dollars, revenue of $52.3 billion, up 6% to 8%.", None),
         ("In US dollars, ACME bills customers whose spend grew 6% to 8%.", None),
         ("Growth of 6% to 8% measured in euros.", "EUR"),
@@ -353,7 +356,7 @@ def test_growth_guidance_takes_only_the_currency_its_figure_is_in(
 def test_a_label_opens_the_clause_of_its_figure_or_follows_it(
     text: str, currency: str | None
 ) -> None:
-    """Opening words count for the first figure of their own clause, past a count, and no other."""
+    """Opening words count only for a figure that their metric and its verb lead straight to."""
     assert artifacts.rate_currency(text, 6.0, 8.0) == currency
 
 
@@ -423,13 +426,13 @@ def cites(store: KernelStore) -> Callable[[str], str]:
         "Revenue was {amount} billion NT dollars {level} (USD).",
         "In US dollars, revenue grew 50.9% (TWD) {own}.",
         "| Revenue (USD) | TWD{amount} billion {level} |",
-        # The words open the clause of the figure, whatever its metric is called.
+        # The words open the clause, and a metric and its verb lead to the figure.
         "In US dollars, third quarter revenue was ${amount} billion {level}.",
         "In US dollars, third quarter revenue was TWD{amount} billion {level}.",
         "In US dollars, third quarter revenue grew 50.9% {own}.",
         "On a US dollar basis, the company's third quarter revenue grew 50.9% {own}.",
-        "In US dollars, we saw Q3 2026 revenue climb 50.9% {own}.",
-        "- **In USD**, wafer revenue at the foundry grew 50.9% {own}.",
+        "In US dollars, Q3 2026 revenue was up about 50.9% {own}.",
+        "- **In USD**, reported revenue growth in the third quarter was 50.9% {own}.",
         "When measured in US dollars, third quarter revenue grew 50.9% {own}.",
         "Demand held; in US dollars, third quarter revenue grew 50.9% {own}.",
     ],
@@ -724,6 +727,18 @@ def test_a_currency_that_describes_another_thing_survives(
         "Revenue grew 50.9% {own} in USD contracts.",
         "Revenue grew 50.9% {own} on a stronger US dollar.",
         "In US dollars, ACME bills customers whose spend grew 50.9% {own}.",
+        # Opening words reach a figure through its metric and verb alone.
+        "In US dollars, growth was slower than the 50.9% reported {own}.",
+        "In US dollars, growth was slower than the 50.9% in NT dollars {own}.",
+        "In US dollars, growth was below the 50.9% reported {own}.",
+        "In US dollars, growth lagged the reported 50.9% {own}.",
+        "In US dollars, revenue growth trailed the 50.9% {own} in NT dollars.",
+        "In US dollars, growth was not 50.9% {own}.",
+        "In US dollars, the reported 50.9% {own} was lower.",
+        "In US dollars, reported growth of 50.9% {own} was lower.",
+        "In US dollars, growth was lower, as revenue grew 50.9% {own}.",
+        "In US dollar terms, the weaker currency trimmed revenue growth of 50.9% {own}.",
+        "Demand held; in US dollars, growth fell short of the 50.9% reported {own}.",
         "Revenue was TWD{amount} billion {level} on contracts priced in US dollars.",
         "| Sales to US dollar customers | 50.9% {own} |",
         "| Revenue growth | 50.9% {own} with most sales in US dollars |",
@@ -732,6 +747,7 @@ def test_a_currency_that_describes_another_thing_survives(
         "Revenue growth (USD) was 50.9% {own}.",
         "Revenue grew 50.9% in the quarter (USD) {own}.",
         "Revenue grew 50.9% {own} on strong demand, measured in US dollars.",
+        "In US dollars, wafer revenue at the foundry grew 50.9% {own}.",
     ],
 )
 def test_a_currency_not_attached_to_the_figure_is_left_alone(
@@ -740,6 +756,30 @@ def test_a_currency_not_attached_to_the_figure_is_left_alone(
     body = cites(text)
     assert _refused(store, body) == []
     assert _healed(store, body) == (body, [])
+
+
+@pytest.mark.parametrize(
+    ("currency", "text", "saved"),
+    [
+        ("USD", "Sales were ¥989.9 billion {f}.", "Sales were USD989.9 billion {f}."),
+        ("TWD", "Sales were ¥989.9 billion (JPY) {f}.", "Sales were TWD989.9 billion (TWD) {f}."),
+        ("TWD", "Sales were CN¥989.9 billion {f}.", "Sales were TWD989.9 billion {f}."),
+        ("JPY", "Sales were ¥989.9 billion {f}.", None),
+        ("CNY", "Sales were ¥989.9 billion {f}.", None),  # the yuan has the same sign
+        ("CNY", "Sales were ¥989.9 billion (RMB) {f}.", None),
+        ("CNY", "Sales were CN¥989.9 billion {f}.", None),
+        ("CNY", "Sales were ¥989.9 billion (JPY) {f}.", "Sales were CNY989.9 billion (CNY) {f}."),
+        ("JPY", "Sales were ¥989.9 billion (RMB) {f}.", "Sales were ¥989.9 billion (JPY) {f}."),
+    ],
+)
+def test_the_yen_sign_is_read_as_yen_or_yuan(
+    store: KernelStore, currency: str, text: str, saved: str | None
+) -> None:
+    _facts(store, "fin:sales", {ENDS[-1]: 989.9e9}, currency)
+    (row,) = store.admitted_facts(1, ["fin:sales"])
+    body = text.format(f=f"[f:{row['id']}]")
+    assert [reason for reason, _ in _refused(store, body)] == ([MISMATCH] if saved else [])
+    assert _healed(store, body)[0] == (saved or text).format(f=f"[f:{row['id']}]")
 
 
 def test_a_margin_is_the_same_in_every_currency(store: KernelStore) -> None:

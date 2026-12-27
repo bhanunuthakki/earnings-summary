@@ -796,6 +796,46 @@ def test_a_name_no_longer_reported_never_hides_the_newer_one(
     assert latest().startswith(f"{drivers.shown(12.6, unit)} [f:")
 
 
+@pytest.mark.parametrize("other_name", [False, True])
+def test_guidance_shows_beside_the_model_without_an_actual(
+    store: KernelStore, other_name: bool
+) -> None:
+    """A company with no gross profit on file has guided its margin: the model's row says so, also
+    when the figures come from a KPI of another name."""
+    dcf.save(
+        store, "ACME", "platform_fcfe", synthetic.PLATFORM, on="2026-11-19", source={"kind": "test"}
+    )
+    store.begin()
+    claim, stated = "claim:calc:gross_margin", "kpi:ACME:gross_margin"
+    store.ensure_metrics(
+        [
+            {"key": claim, "family": "kpi", "label": "guidance: gross margin"},
+            {"key": stated, "issuer_id": 1, "family": "kpi", "label": "gross_margin"},
+        ]
+    )
+    base: dict[str, Any] = {"issuer_id": 1, "unit": "percent", "document_id": 1}
+    base |= {"status": "admitted"}
+    store.insert_one(
+        "facts",
+        base
+        | {"metric_key": claim, "period_end": "2026-12-31", "value": 44.0}
+        | {"dims_json": '{"made": "2026-09-30", "span": "quarter"}', "kind": "management_claim"}
+        | {"text_value": '{"comparator": "eq", "high": null, "low": 44.0, "span": "quarter"}'}
+        | {"extractor": "kernel.commitments", "captured_at": "2026-11-01T00:00:00+00:00"},
+    )
+    if other_name:
+        store.insert_one(
+            "facts",
+            base
+            | {"metric_key": stated, "period_end": ENDS[-1], "period_type": "Q3", "value": 43.0}
+            | {"dims_json": "{}", "kind": "reported"},
+        )
+    store.commit()
+    actual, guided = _model(store)[1]["Gross margin"][:2]
+    assert guided.startswith("2026-12-31: 44.0% [f:")
+    assert actual.startswith("43.0% [f:") if other_name else actual == "n/a"
+
+
 def test_a_driver_model_shows_its_rate_multiple_and_implied_growth(store: KernelStore) -> None:
     run = dcf.save(
         store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"}
