@@ -145,6 +145,25 @@
  "RBRK:prose": [
   {"metric": "kpi:RBRK:customers_100k_growth", "pattern": "customers with Subscription ARR of \\$100,000 or more, up (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "Customers with $100K+ Subscription ARR, year/year growth"}
  ],
+ "SPCX": [
+  {"metric": "kpi:SPCX:starlink_consumer_subscribers", "label": "starlink (consumer )?subscribers \\(#.*", "context": "connectivity segment operating", "unit": "count", "name": "Starlink consumer subscribers", "scale": 1000000.0},
+  {"metric": "kpi:SPCX:starlink_consumer_arpu", "label": "starlink (consumer )?arpu \\(.*", "context": "connectivity segment operating", "unit": "currency", "name": "Starlink consumer ARPU per month", "scale": 1},
+  {"metric": "kpi:SPCX:consumer_revenue", "label": "consumer revenues", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity consumer revenue"},
+  {"metric": "kpi:SPCX:enterprise_government_revenue", "label": "enterprise & government revenues", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity enterprise and government revenue"},
+  {"metric": "kpi:SPCX:connectivity_adjusted_ebitda", "label": "connectivity adjusted ebitda", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity segment adjusted EBITDA"},
+  {"metric": "kpi:SPCX:connectivity_capex", "label": "connectivity capex", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity segment capital expenditure"},
+  {"metric": "kpi:SPCX:nameplate_compute_gw", "label": "nameplate compute \\(in gw\\)", "context": "(?:si|ai) segment operating", "unit": "count", "name": "Nameplate compute installed, GW", "scale": 1},
+  {"metric": "kpi:SPCX:si_adjusted_ebitda", "label": "(?:si|ai) adjusted ebitda", "context": "(?:si|ai) segment operating", "unit": "currency", "name": "SI (formerly AI) segment adjusted EBITDA"},
+  {"metric": "kpi:SPCX:si_capex", "label": "(?:si|ai) capex", "context": "(?:si|ai) segment operating", "unit": "currency", "name": "SI (formerly AI) segment capital expenditure"},
+  {"metric": "kpi:SPCX:si_solutions_infrastructure_revenue", "label": "(?:si|ai) solutions & infrastructure revenues", "context": "(?:si|ai) segment operating", "unit": "currency", "name": "SI solutions and infrastructure revenue"},
+  {"metric": "kpi:SPCX:space_adjusted_ebitda", "label": "space adjusted ebitda", "context": "space segment operating", "unit": "currency", "name": "Space segment adjusted EBITDA"},
+  {"metric": "kpi:SPCX:space_capex", "label": "space capex", "context": "space segment operating", "unit": "currency", "name": "Space segment capital expenditure"},
+  {"metric": "kpi:SPCX:total_launches", "label": "total launches \\(#\\)", "context": "space segment operating", "unit": "count", "name": "Total launches", "scale": 1},
+  {"metric": "kpi:SPCX:customer_launches", "label": "customer launches \\(#\\)", "context": "space segment operating", "unit": "count", "name": "Customer launches", "scale": 1},
+  {"metric": "kpi:SPCX:mass_to_orbit", "label": "mass to orbit \\(in metric tons\\)", "context": "space segment operating", "unit": "count", "name": "Mass to orbit, metric tons", "scale": 1},
+  {"metric": "kpi:SPCX:adjusted_ebitda", "label": "adjusted ebitda", "context": "reconciliation of net income", "unit": "currency", "name": "Adjusted EBITDA, company total"},
+  {"metric": "fin:stock_based_compensation", "label": "share-based compensation", "context": "statements? of cash flows", "unit": "currency"}
+ ],
  "VEEV": [
   {"metric": "kpi:VEEV:rd_quality_subscription_revenue", "label": "veeva r&d and quality solutions", "section": "includes subscription revenues", "unit": "currency", "name": "Veeva R&D and Quality Solutions subscription revenue"},
   {"metric": "kpi:VEEV:non_gaap_operating_margin", "label": "operating margin on a non-gaap basis", "unit": "percent", "name": "Operating margin on a non-GAAP basis"}

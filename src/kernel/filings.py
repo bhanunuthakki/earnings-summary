@@ -5,10 +5,13 @@ annual report of a US filer is a 10-K; of a foreign private issuer, a 20-F, whos
 "Identity of Directors" and not the business; of a Canadian issuer, a 40-F, whose text sits in
 its EX-99 exhibits (the Annual Information Form and the annual MD&A). Foreign and Canadian
 issuers report quarters on a 6-K. An issuer outside SEC has only its own releases and slides.
+A recent IPO has filed no annual report yet: its prospectus answers the annual questions until
+the first one (:func:`recent_ipo` is the whole rule).
 """
 
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
 import sqlite3
@@ -24,7 +27,14 @@ Place = tuple[str, str]  # (part, item)
 ANNUAL, QUARTERLY = "sec_annual_report", "sec_quarterly_report"
 EXHIBIT, EARNINGS = "sec_annual_exhibit", "sec_earnings_filing"
 RELEASE, DECK = "ir_press_release", "ir_presentation"
-SOURCE_KINDS = (ANNUAL, QUARTERLY, EXHIBIT, EARNINGS, RELEASE, DECK)
+PROSPECTUS = "sec_prospectus"
+# An IPO registers on S-1 (US) or F-1 (foreign) and closes with a 424B4 or 424B1. The first annual
+# report is due within 15 months of listing: a fiscal year and 90 days.
+ANNUAL_FORMS = ("10-K", "20-F", "40-F")
+IPO_REGISTRATIONS = ("S-1", "S-1/A", "F-1", "F-1/A")
+IPO_PROSPECTUSES = ("424B4", "424B1")
+IPO_WINDOW_DAYS = 456
+SOURCE_KINDS = (ANNUAL, QUARTERLY, EXHIBIT, EARNINGS, RELEASE, DECK, PROSPECTUS)
 
 FORM_SECTIONS = {  # (form layout, part, item) -> evidence slot
     ("10-K", "I", "1"): "business",
@@ -51,6 +61,8 @@ LIMITS = {  # passages kept per slot
     "quarter_risk_factors": 4,
 }
 ANNUAL_SLOTS = ("business", "risk_factors", "annual_mdna")
+# A prospectus has no item numbers, and its sections open with long general text.
+PROSPECTUS_LIMITS = {"business": 24, "risk_factors": 24, "annual_mdna": 16}
 # What each 40-F exhibit can fill: its own slot first, then risks the other one lacks.
 EXHIBIT_SLOTS = {
     "business": ("business", "risk_factors"),
@@ -102,6 +114,19 @@ _HEADINGS = {
         "Business overview",
     ),
     "risk_factors": _heading("Risk Factors", "Risks and Uncertainties"),
+}
+
+# A prospectus section starts a page: its title follows a page number or the "Table of Contents"
+# link, and text follows it. A contents entry has dots or a page number after it instead, and a
+# mention sits inside a sentence.
+_PROSPECTUS_TITLES = {
+    slot: re.compile(rf"(?:\bTable of Contents|\b\d{{1,3}})\s+(?:{title})\s+[\"\u201c]?[A-Z]")
+    for slot, title in {
+        "business": r"(?:BUSINESS|Business)(?!\s+(?i:combination|day))",
+        "risk_factors": r"(?:RISK FACTORS|Risk Factors)(?!\s+(?i:summary))",
+        "annual_mdna": r"(?:MANAGEMENT|Management)(?i:.s discussion and analysis of financial "
+        r"condition and results o\s?f operations)",
+    }.items()
 }
 
 
@@ -293,6 +318,32 @@ def _route_40f(
         out.gaps.append(f"40-F annual exhibits (AIF/MD&A) {why}; using 40-F cover and 6-K filings")
 
 
+def recent_ipo(forms: Sequence[str], filed: Sequence[str], today: dt.date) -> int | None:
+    """The index of a recent IPO's prospectus among its SEC filings (newest first), or None.
+
+    A recent IPO has no annual report and registered its shares within ``IPO_WINDOW_DAYS``. Its
+    newest final prospectus is read, or before pricing its newest draft."""
+    if any(form.split("/")[0] in ANNUAL_FORMS for form in forms):
+        return None
+    since = (today - dt.timedelta(days=IPO_WINDOW_DAYS)).isoformat()
+    late = [
+        (i, form) for i, (form, day) in enumerate(zip(forms, filed, strict=False)) if day >= since
+    ]
+    drafts = [i for i, form in late if form in IPO_REGISTRATIONS]
+    final = [i for i, form in late if form in IPO_PROSPECTUSES]
+    return (final or drafts)[0] if drafts else None
+
+
+def _route_prospectus(out: RoutedFiling, rows: Sequence[sqlite3.Row]) -> None:
+    """The prospectus from each section's own title on, and what no title was found for."""
+    for slot, title in _PROSPECTUS_TITLES.items():
+        first = next((i for i, row in enumerate(rows) if title.search(str(row["text"]))), None)
+        if first is None:
+            out.gaps.append(f"prospectus {slot.replace('_', ' ')}: section not located")
+        else:
+            out.keep(slot, rows[first:], PROSPECTUS_LIMITS)
+
+
 def _route_latest(
     store: KernelStore,
     out: RoutedFiling,
@@ -347,6 +398,11 @@ def route_research(
             out.gaps += [
                 f"{form} {name}: section not located in the stored text" for name in missing
             ]
+    prospectus = next((d for d in docs if d["kind"] == PROSPECTUS), None)
+    if annual is None and prospectus is not None:
+        out.add(prospectus)
+        _route_prospectus(out, store.passages(document_id=int(prospectus["id"])))
+        out.gaps.append("no annual report stored; the IPO prospectus stands in for it")
     if quarterly is not None and (annual is None or _end(quarterly) > since):
         out.add(quarterly)
         _route_items(out, store.passages(document_id=int(quarterly["id"])), "10-Q", limits)
@@ -358,6 +414,6 @@ def route_research(
         if out.sources:
             who = "non-SEC issuer" if out.regime == "ir_only" else "no SEC report stored"
             out.gaps.append(f"{who}; using IR release/presentation passages")
-    elif annual is None:
+    elif annual is None and prospectus is None:
         out.gaps.append("no annual report stored")
     return out

@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 
 from kernel import (
+    acquire,
     artifacts,
     ask,
     calc,
@@ -840,3 +842,50 @@ def test_repair_facts_applies_mixed_extractor_replacements_atomically(tmp_path: 
     # Idempotent after apply
     assert extract.repair_facts(db, "SOFI", apply=False)["counts"] == {}
     db.close()
+
+
+def test_a_segment_table_never_gives_company_totals_and_repair_withdraws_them(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A segment's own table repeats "Income (loss) from operations" for that segment alone."""
+    header = (
+        "<tr><td></td><td>Three Months Ended September 30, 2026</td>"
+        "<td>Three Months Ended September 30, 2025</td></tr>"
+    )
+    page = (
+        "<html><body><p>Space Segment Operating and Financial Data</p><p>$, in millions</p>"
+        f"<table>{header}<tr><td>Income (loss) from operations</td><td>$(7)</td><td>$259</td></tr>"
+        "</table><p>Consolidated Statements of Operations</p><p>(in millions)</p>"
+        f"<table>{header}<tr><td>Net income (loss)</td><td>$4,404</td><td>$(1,054)</td></tr>"
+        "</table></body></html>"
+    )
+    db = KernelStore.create(tmp_path / "segment.db")
+    iid = db.ensure_issuer("ACME")
+    db.set_fiscal_year_end(iid, "1231")
+    with monkeypatch.context() as old:  # as read before the rule
+        old.setattr(release, "_SEGMENT_TABLE", re.compile(r"(?!)"))
+        held = acquire.store_bytes(
+            db,
+            ticker="ACME",
+            source="sec_edgar",
+            kind="sec_earnings_filing",
+            url="https://www.sec.gov/x.htm",
+            content=page.encode(),
+            period_end="2026-09-30",
+            filed_at="2026-10-20T20:00:00+00:00",
+            accession="0001-26-1",
+        )
+        assert held.document_id is not None
+        extract.document(db, held.document_id)
+
+    def current() -> set[tuple[str, float]]:
+        rows = db.release_facts(iid, (release.EXTRACTOR,))
+        return {(r["metric_key"], r["value"]) for r in rows if r["status"] == "admitted"}
+
+    net = {("fin:net_income", 4.404e9), ("fin:net_income", -1.054e9)}
+    wrong = {("fin:operating_income", -7e6), ("fin:operating_income", 2.59e8)}
+    assert current() == net | wrong
+    assert extract.repair_facts(db, "ACME")["counts"] == {"withdraw": 2}
+    assert current() == net | wrong  # a preview writes nothing
+    extract.repair_facts(db, "ACME", apply=True)
+    assert current() == net

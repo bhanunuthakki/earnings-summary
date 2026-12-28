@@ -659,3 +659,108 @@ def test_code_written_sections_carry_no_internal_words(
     table = drivers.section(store, "ACME", [YEAR, QUARTER])
     assert "Reported and derived figures; n/a means unavailable, not zero." in table
     assert "no stored value" not in table and "Built by code" not in table
+
+
+# A new registrant: no annual report, an IPO prospectus and one 10-Q.
+CONTENTS = "RISK FACTORS ........ 28 MANAGEMENT\N{RIGHT SINGLE QUOTATION MARK}S DISCUSSION AND ANALYSIS OF FINANCIAL CONDITION AND RESULTS OF OPERATIONS ........ 74 BUSINESS ........ 131"
+PROSPECTUS_TEXT = (
+    CONTENTS,
+    "See “RISK FACTORS” and the section “Business” before you invest.",
+    f"27 Table of Contents RISK FACTORS {prose('The power supply')}",
+    f"74 Table of Contents MANAGEMENT\N{RIGHT SINGLE QUOTATION MARK}S DISCUSSION AND ANALYSIS OF FINANCIAL CONDITION AND RESULTS OF OPERATIONS {prose('Compute revenue')}",
+    f"130 Table of Contents BUSINESS {prose('The rocket')}",
+)
+
+
+def test_a_prospectus_stands_in_until_the_first_annual_report(store: KernelStore) -> None:
+    file(store, filings.PROSPECTUS, "2026-03-31", plain(*PROSPECTUS_TEXT))
+    file(store, filings.QUARTERLY, QUARTER, [item("I", "2", "The quarter grew.")])
+    routed = filings.route_research(store, 1)
+    assert (routed.regime, routed.annual_form, routed.period_end) == ("10-K/10-Q", None, QUARTER)
+    assert texts(routed, "risk_factors") == list(PROSPECTUS_TEXT[2:])
+    assert texts(routed, "annual_mdna") == list(PROSPECTUS_TEXT[3:])
+    assert texts(routed, "business") == [PROSPECTUS_TEXT[4]]
+    assert texts(routed, "quarter_mdna") == ["The quarter grew."]
+    assert routed.gaps == ["no annual report stored; the IPO prospectus stands in for it"]
+
+    file(store, filings.ANNUAL, "2026-12-31", [item("I", "1", "We launch rockets.")])
+    routed = filings.route_research(store, 1)
+    assert texts(routed, "business") == ["We launch rockets."]
+    assert [s["kind"] for s in routed.sources] == [filings.ANNUAL]
+
+
+def test_a_prospectus_section_is_found_by_its_page_and_not_its_capitals(store: KernelStore) -> None:
+    pages = (
+        "Risk Factors 28 Business 131",
+        "12 Table of Contents Risk Factors Summary Our growth may slow.",
+        "within 10 Business Days of closing. 14 Table of Contents Business Combinations We buy firms.",
+        "31 Table of Contents Risk Factors Investing in our stock involves risk.",
+        "131 Table of Contents Business Overview We launch rockets.",
+    )
+    file(store, filings.PROSPECTUS, "2026-03-31", plain(*pages))
+    routed = filings.route_research(store, 1)
+    assert texts(routed, "risk_factors") == list(pages[3:])
+    assert texts(routed, "business") == [pages[4]]
+
+
+def test_a_prospectus_section_with_no_title_is_a_stated_gap(store: KernelStore) -> None:
+    file(store, filings.PROSPECTUS, "2026-03-31", plain(*PROSPECTUS_TEXT[:3]))
+    routed = filings.route_research(store, 1)
+    assert set(routed.sections) == {"risk_factors"}
+    assert "prospectus business: section not located" in routed.gaps
+    assert "prospectus annual mdna: section not located" in routed.gaps
+
+
+@pytest.mark.parametrize(
+    ("forms", "days_ago", "found"),
+    [
+        (["10-Q", "424B4", "S-1/A", "S-1"], 200, 1),  # listed: the final prospectus
+        (["6-K", "424B4", "F-1"], 200, 1),  # a foreign issuer
+        (["S-1/A", "S-1/A", "S-1"], 200, 0),  # not priced yet: the newest draft
+        (["10-Q", "10-K", "424B4", "S-1"], 200, None),  # the first annual report ends the exception
+        (["10-K/A", "424B4", "S-1"], 200, None),
+        (["10-Q", "424B4", "424B2"], 200, None),  # an old issuer selling new securities
+        (["10-Q", "424B4", "S-1"], 500, None),  # an old listing whose annual report is missing
+        ([], 0, None),
+    ],
+)
+def test_the_recent_ipo_rule(forms: list[str], days_ago: int, found: int | None) -> None:
+    today = dt.date(2026, 12, 27)
+    filed = [(today - dt.timedelta(days=days_ago)).isoformat()] * len(forms)
+    assert filings.recent_ipo(forms, filed, today) == found
+
+
+@pytest.mark.parametrize(
+    ("forms", "wanted"),
+    [
+        (["10-Q", "424B4", "S-1/A", "S-1"], ["d0.htm", "d1.htm"]),
+        (["10-Q", "10-K", "424B4", "S-1"], ["d0.htm", "d1.htm"]),  # an annual report exists
+    ],
+)
+def test_sec_reports_takes_the_prospectus_only_without_an_annual_report(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, forms: list[str], wanted: list[str]
+) -> None:
+    count = len(forms)
+    recent = {
+        "form": forms,
+        "accessionNumber": [f"0001-26-00{n}" for n in range(count)],
+        "primaryDocument": [f"d{n}.htm" for n in range(count)],
+        "reportDate": [QUARTER if form.startswith("10-") else "" for form in forms],
+        "filingDate": ["2026-10-22"] * count,
+        "acceptanceDateTime": ["2026-10-22T12:00:00.000Z"] * count,
+    }
+    asked: list[str] = []
+
+    def get(url: str) -> bytes:
+        if "submissions" in url:
+            return json.dumps({"fiscalYearEnd": "1231", "filings": {"recent": recent}}).encode()
+        asked.append(url.rsplit("/", 1)[1])
+        return f"<html><body><p>{url}</p></body></html>".encode()
+
+    monkeypatch.setattr(acquire, "_get", get)
+    assert [a.status for a in acquire.sec_reports(store, ticker="ACME", today=DAY, cik="1")] == [
+        "acquired"
+    ] * len(wanted)
+    assert sorted(asked) == wanted
+    held = store.documents(issuer_id=1, kinds=[filings.PROSPECTUS])
+    assert len(held) == (0 if "10-K" in forms else 1)

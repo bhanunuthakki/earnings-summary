@@ -68,6 +68,9 @@ _NOT_CONSOLIDATED = re.compile(
     r"family of apps|reality labs|mobility|delivery|freight|brazil|mexico|argentina|"
     r"non-gaap|adjusted|excluding|constant currency|ttm|guidance|outlook"
 )
+# A segment's own table ("Space Segment Operating and Financial Data") repeats the labels of the
+# income statement ("Income (loss) from operations") for that segment alone.
+_SEGMENT_TABLE = re.compile(r"(?i)\bsegment operating (?:and financial )?data\b")
 # A heading that mentions per-share amounts over rows that are money: "(In millions, except per
 # share amounts)", "Shares used in computing net income per share", a net income to EPS bridge.
 _MONEY_HEADING = re.compile(
@@ -309,7 +312,9 @@ def _matches(line: Line, table: Table, cell: Cell, row: Sequence[Cell], *, gener
     if line.unit == "per_share" and not _per_share(cell, row):
         return False
     if generic and (
-        _NOT_CONSOLIDATED.search(cell.section) or _NOT_CONSOLIDATED.search(cell.header)
+        _NOT_CONSOLIDATED.search(cell.section)
+        or _NOT_CONSOLIDATED.search(cell.header)
+        or _SEGMENT_TABLE.search(table.context)
     ):
         return False
     if line.label is None or not line.label.match(normalize(cell.label)):

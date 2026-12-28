@@ -539,7 +539,7 @@ def sec_reports(
 ) -> list[Acquired]:
     """``acquire.sec_reports``: the latest annual report and the latest 10-Q filed after it
     (primary documents, and a 40-F's annual exhibits), so research reads the issuer's own
-    business, risk and MD&A text."""
+    business, risk and MD&A text. A recent IPO gives its prospectus."""
     loaded = _submissions(store, ticker, today.isoformat(), "sec_annual_report", cik)
     if isinstance(loaded, Acquired):
         return [loaded]
@@ -551,6 +551,9 @@ def sec_reports(
         if kind and kind not in chosen and recent["primaryDocument"][i]:
             chosen[kind] = i
     annual = chosen.get("sec_annual_report")
+    prospectus = filings.recent_ipo(recent.get("form", []), recent.get("filingDate", []), today)
+    if prospectus is not None:
+        chosen[filings.PROSPECTUS] = prospectus
     if annual is not None and chosen.get("sec_quarterly_report", -1) > annual:
         del chosen["sec_quarterly_report"]  # a 10-Q older than the annual report adds nothing
     if not chosen:
