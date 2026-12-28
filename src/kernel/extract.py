@@ -1085,7 +1085,8 @@ def _fresh_release_rows(
 def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dict[str, Any]:
     """Re-read kept companyfacts and releases for ``ticker`` and compare against currently
     admitted rows. Preview-only unless ``apply=True``; applying marks replaced admitted rows
-    ``superseded`` and inserts replacement rows with ``supersedes_id``."""
+    ``superseded`` and inserts replacement rows with ``supersedes_id``. A release row that the
+    release no longer gives is withdrawn: superseded with no replacement."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         raise ValueError(f"unknown ticker: {ticker}")
@@ -1107,9 +1108,13 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
                 )
                 break
     rel_rows: list[dict[str, Any]] = []
+    reread: set[int] = set()  # releases whose tables gave facts again
     for doc in store.documents(issuer_id=issuer_id, kinds=sorted(RELEASE_KINDS)):
         if doc["bytes_status"] == "copied" and doc["sha256"]:
-            rel_rows.extend(_fresh_release_rows(store, doc, canonical, issuer_id, fye_month))
+            fresh = _fresh_release_rows(store, doc, canonical, issuer_id, fye_month)
+            rel_rows.extend(fresh)
+            if any(r.get("extractor") == release.EXTRACTOR for r in fresh):
+                reread.add(int(doc["id"]))
     if rel_rows:
         fresh_by_ext[release.PROSE_EXTRACTOR] = [
             r for r in rel_rows if r.get("extractor") == release.PROSE_EXTRACTOR
@@ -1199,6 +1204,23 @@ def repair_facts(store: KernelStore, ticker: str, *, apply: bool = False) -> dic
                     }
                 )
                 to_apply.append((old_id, {**cand, "supersedes_id": old_id}))
+            elif ext == release.EXTRACTOR and int(old["document_id"]) in reread:
+                # The release was read again and this row is no longer one of its facts, such as a
+                # segment's operating income once kept as the company's.
+                changes.append(
+                    {
+                        "action": "withdraw",
+                        "old_fact_id": old_id,
+                        "metric_key": s[0],
+                        "period_end": s[1],
+                        "old_period_type": old_pt,
+                        "new_period_type": None,
+                        "old_value": old_val,
+                        "new_value": None,
+                        "extractor": ext,
+                    }
+                )
+                to_apply.append((old_id, None))
 
     counts = dict(Counter(c["action"] for c in changes))
     if apply and to_apply:
