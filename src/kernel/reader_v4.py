@@ -26,6 +26,7 @@ from urllib.parse import quote, urlencode
 from kernel import (
     acquire,
     calc,
+    cohesion,
     commitments,
     dcf,
     dcf_judge,
@@ -3400,6 +3401,7 @@ _STEPS = {
     extract.TEXT_ONLY_JOB: "Release with no table",
     dcf_judge.JOB: "DCF workbook grade",
     dcf_judge.RUN_JOB: "DCF model grade",
+    cohesion.JOB: "Cross-artifact cohesion grade",
 }
 _COMPANY_STEPS = {  # jobs with one name for each company, ``<job>:<ticker>``
     "dcf_signoff": "DCF sign-off",
@@ -3427,6 +3429,7 @@ _FAILED = {  # what ``failed`` means for a job where it is not a step that stopp
     "decision_clarity_eval": "Below the bar",
     dcf_judge.JOB: "On hold",
     dcf_judge.RUN_JOB: "On hold",
+    cohesion.JOB: "On hold",
 }
 
 
