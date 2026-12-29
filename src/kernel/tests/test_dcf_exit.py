@@ -94,22 +94,18 @@ def test_stub_year_holding_period_and_negative_exit_reasons() -> None:
 def test_spec_supports_optional_exit_multiple_y5_and_keeps_old_runs_valid() -> None:
     now = dcf_drivers.load_spec("NOW")
     assert now is not None
+    assert any(v.key == "exit_multiple_y5" for v in now.levers)
     raw = json.loads(
         (Path(__file__).resolve().parents[1] / "dcf_specs" / "NOW.json").read_text("utf-8")
     )
-    raw["levers"].append(
-        {
-            "key": "exit_multiple_y5",
-            "label": "Mid-horizon EV/EBITDA after stock compensation",
-            "unit": "turns",
-            "better": "up",
-            "disclosed": False,
-        }
-    )
-    parsed = dcf_drivers.parse_spec(raw)
-    assert any(v.key == "exit_multiple_y5" for v in parsed.levers)
+    raw_without = {
+        **raw,
+        "levers": [lv for lv in raw["levers"] if lv["key"] != "exit_multiple_y5"],
+    }
+    parsed = dcf_drivers.parse_spec(raw_without)
+    assert not any(v.key == "exit_multiple_y5" for v in parsed.levers)
     # A run saved without exit_multiple_y5 still passes spec_check against a spec that lists it
-    dcf_drivers.spec_check(parsed, ENGINE, DOLLARS)
+    dcf_drivers.spec_check(now, ENGINE, DOLLARS)
 
 
 def test_dcf_edit_can_add_exit_multiple_y5_to_an_existing_run(tmp_path: Path) -> None:
@@ -366,7 +362,7 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
     pkt = dcf_judge.packet_run(store, row, on="2026-11-21")
     assert "run:scenarios:expected" in pkt.run_fields
     assert "run:assumption:narrative" in pkt.run_fields
-    assert "run:assumption:record:exit_multiple" in pkt.run_fields
+    assert "run:assumption:why:exit_multiple" in pkt.run_fields
 
     _, dims = dcf_judge.rubric()
     good_reply = json.dumps(

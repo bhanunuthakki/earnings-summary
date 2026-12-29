@@ -2934,13 +2934,9 @@ def make_handler(
                     if not preview:
                         store.begin()
                     base = dcf.latest(store, who)
-                    if (
-                        not preview
-                        and expected
-                        and base is not None
-                        and str(base["id"]) != expected
-                    ):
-                        store.rollback()
+                    if expected and base is not None and str(base["id"]) != expected:
+                        if not preview:
+                            store.rollback()
                         msg = (
                             f"Stale tab: another edit saved run [s:{base['id']}] while you were "
                             f"editing [s:{expected}]. Reload the page before saving."

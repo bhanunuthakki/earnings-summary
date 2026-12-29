@@ -63,7 +63,7 @@ def drive() -> Client:
     """A Drive v3 client from the service-account key or saved OAuth token."""
     path = secret("gsheets_credentials.json", "DCF_GSHEETS_CREDENTIALS")
     if not path.is_file():
-        raise DriveError(f"no Google credentials at {path} (then run kernel auth-drive)")
+        raise DriveError(f"no Google credentials at {path} (then run kernel dcf auth)")
     try:
         kind = json.loads(path.read_text("utf-8")).get("type")
     except (OSError, ValueError, AttributeError) as error:
@@ -79,7 +79,7 @@ def drive() -> Client:
                 else secret("gsheets_token.json", "DCF_GSHEETS_TOKEN")
             )
             if not token.is_file():
-                raise DriveError(f"no OAuth token at {token}; run kernel auth-drive once")
+                raise DriveError(f"no OAuth token at {token}; run kernel dcf auth once")
             user_creds = UserCredentials.from_authorized_user_file(token, SCOPES)
             if not user_creds.valid and user_creds.refresh_token:
                 user_creds.refresh()

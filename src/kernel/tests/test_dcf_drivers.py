@@ -109,7 +109,7 @@ def _edit(path: str, value: Any) -> dict[str, Any]:
         ("levers.0.debate", "a private argument", "unknown key 'debate'"),
         ("levers.0.label", "Lost customers, 2% a year", "holds a figure"),
         ("levers.0.label", "a long argument " * 9, "stays in the run"),
-        ("levers.14", KeyError, "see exit_multiple"),
+        ("levers.15", KeyError, "see exit_multiple"),
         ("cross_checks.0.feeds_value", True, "feeds_value must be false"),
         ("cross_checks.0.feeds_value", KeyError, "missing feeds_value"),
         ("cross_checks.0.metric", "cRPO growth", "not a stored metric key"),

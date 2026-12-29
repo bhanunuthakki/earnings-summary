@@ -115,10 +115,11 @@ def _speaker_quotes(store: KernelStore, ticker: str) -> dict[str, list[dict[str,
         return {}
     out: dict[str, list[dict[str, str]]] = {}
     for topic, keywords in _TOPIC_KEYWORDS.items():
+        pats = [re.compile(rf"\b{re.escape(kw)}\b", re.IGNORECASE) for kw in keywords]
         scored = [
-            (sum(1 for kw in keywords if kw in t["text"].lower()), t)
+            (sum(1 for pat in pats if pat.search(t["text"])), t)
             for t in turns
-            if any(kw in t["text"].lower() for kw in keywords)
+            if any(pat.search(t["text"]) for pat in pats)
         ]
         scored.sort(key=lambda pair: (-pair[0], -len(pair[1]["text"])))
         picked: list[dict[str, str]] = []
@@ -131,9 +132,7 @@ def _speaker_quotes(store: KernelStore, ticker: str) -> dict[str, list[dict[str,
                 continue
             seen.add(key)
             sents = re.split(r"(?<=[.!?])\s+", item["text"])
-            hit = next(
-                (i for i, s in enumerate(sents) if any(kw in s.lower() for kw in keywords)), 0
-            )
+            hit = next((i for i, s in enumerate(sents) if any(pat.search(s) for pat in pats)), 0)
             excerpt = " ".join(sents[hit : hit + 2])
             if len(excerpt) > 360:
                 excerpt = excerpt[:357].rsplit(" ", 1)[0] + "..."
@@ -236,7 +235,7 @@ def workspace_html(
     outputs = cast(dict[str, Any], active.get("outputs") or {})
     scenarios = cast(dict[str, Any], active.get("scenarios") or {})
     engine = str(active.get("engine") or detail.get("engine") or "")
-    hist = _ensure_history(store, ticker, row, detail)
+    hist = _ensure_history(store, ticker, row, active if preview is not None else detail)
     currency = str(hist.get("currency") or row["currency"] or "USD")
     sym = _currency_symbol(currency)
     run_id = int(row["id"])
@@ -255,13 +254,18 @@ def workspace_html(
         else None
     )
     exit_base = cast(
-        dict[str, Any], cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {}
+        dict[Any, Any], cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {}
     )
-    y5 = cast(dict[str, Any], exit_base.get("5") or {})
-    y10 = cast(dict[str, Any], exit_base.get("10") or {})
-    report = dcf_check.check_run(store, row)
-    cleared = dcf_judge.is_cleared(store, ticker)
-    grade_lbl = "Cleared" if cleared else "Ungraded / not cleared"
+    y5 = cast(dict[str, Any], exit_base.get("5") or exit_base.get(5) or {})
+    y10 = cast(dict[str, Any], exit_base.get("10") or exit_base.get(10) or {})
+    if preview is not None:
+        grade_lbl = "Preview (unsaved)"
+        checks_sub = "Not checked or graded until saved"
+    else:
+        report = dcf_check.check_run(store, row)
+        cleared = dcf_judge.is_cleared(store, ticker)
+        grade_lbl = "Cleared" if cleared else "Ungraded / not cleared"
+        checks_sub = f"{len(report.blocks)} blocks · {len(report.flags)} flags"
 
     kpis = [
         (
@@ -298,7 +302,7 @@ def workspace_html(
         (
             "Grade & checks",
             grade_lbl,
-            f"{len(report.blocks)} blocks · {len(report.flags)} flags",
+            checks_sub,
         ),
     ]
     kpi_strip = (
@@ -351,7 +355,7 @@ def workspace_html(
         )
 
     def _ebit(r: dict[str, Any]) -> Any:
-        return r["ebit"] if r.get("ebit") is not None else r.get("profit")
+        return r.get("ebit")
 
     specs: list[_RowSpec] = [
         _RowSpec(
@@ -416,7 +420,7 @@ def workspace_html(
             "gross_margin",
             False,
             True,
-            "Gross profit divided by net revenue.",
+            "Gross profit divided by net revenue. Basis break at forecast start: historicals are GAAP incl. D&A/SBC; forecasts are ex-D&A/SBC where modeled.",
         ),
         _RowSpec(
             "sales_marketing",
@@ -428,7 +432,7 @@ def workspace_html(
             "sales_marketing",
             False,
             True,
-            "Sales and marketing operating expense.",
+            "Sales and marketing expense (historicals: GAAP; driver forecasts: ex-SBC/D&A where modeled).",
         ),
         _RowSpec(
             "research_dev",
@@ -440,7 +444,7 @@ def workspace_html(
             "research_development",
             False,
             True,
-            "Product and technology development expense.",
+            "Product and technology development expense (historicals: GAAP; driver forecasts: ex-SBC/D&A where modeled).",
         ),
         _RowSpec(
             "general_admin",
@@ -452,7 +456,7 @@ def workspace_html(
             "general_admin",
             False,
             True,
-            "General and administrative expense.",
+            "General and administrative expense (historicals: GAAP; driver forecasts: ex-SBC/D&A where modeled).",
         ),
         _RowSpec(
             "credit_losses",

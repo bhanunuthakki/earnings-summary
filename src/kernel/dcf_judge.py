@@ -305,9 +305,9 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
         why = ap.get("why")
         if isinstance(why, dict):
             for fld, rec in sorted(cast(dict[str, Any], why).items()):
-                emit(f"run:assumption:record:{fld}", rec)
-        for rec in cast(list[dict[str, Any]], ap.get("records") or []):
-            emit(f"run:assumption:record:{rec.get('field', 'unknown')}", rec)
+                emit(f"run:assumption:why:{fld}", rec)
+        for idx, rec in enumerate(cast(list[dict[str, Any]], ap.get("records") or []), 1):
+            emit(f"run:assumption:record:{idx}:{rec.get('field', 'unknown')}", rec)
 
     cites: list[tuple[str, str]] = []
     for text_val in fields.values():
