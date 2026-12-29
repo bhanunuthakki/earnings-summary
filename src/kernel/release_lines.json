@@ -122,7 +122,13 @@
  "MELI": [
   {"metric": "kpi:MELI:gmv_growth_fxn", "label": "total meli", "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*Gross merchandise volume Q\\S+ Q\\S+ Q\\S+ Q\\S+ Q\\S+$", "unit": "percent", "change": true, "name": "GMV growth, FX-neutral"},
   {"metric": "kpi:MELI:tpv_growth_fxn", "label": "tpv total", "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*$", "unit": "percent", "change": true, "name": "TPV growth, FX-neutral"},
-  {"metric": "kpi:MELI:nimal", "label": "nimal", "unit": "percent", "name": "NIMAL"}
+  {"metric": "kpi:MELI:nimal", "label": "nimal", "unit": "percent", "name": "NIMAL"},
+  {"metric": "kpi:MELI:gmv", "label": "(?:total )?gross merchandise volume(?: \\(gmv\\))?|gmv", "not_context": "growth rates|fx[- ]neutral", "unit": "currency", "name": "Gross merchandise volume"},
+  {"metric": "kpi:MELI:tpv", "label": "total payment volume(?: \\(tpv\\))?|tpv", "not_context": "growth rates|fx[- ]neutral", "unit": "currency", "name": "Total payment volume"},
+  {"metric": "kpi:MELI:commerce_revenue", "label": "(?:total )?commerce(?: revenues?)?", "context": "revenues?", "not_context": "growth rates|fx[- ]neutral|brazil|mexico|argentina", "unit": "currency", "name": "Commerce revenue"},
+  {"metric": "kpi:MELI:fintech_revenue", "label": "(?:total )?fintech(?: revenues?)?", "context": "revenues?", "not_context": "growth rates|fx[- ]neutral|brazil|mexico|argentina", "unit": "currency", "name": "Fintech revenue"},
+  {"metric": "kpi:MELI:credit_portfolio", "label": "(?:total |gross )?credit portfolio|gross loans receivable", "not_context": "growth rates", "unit": "currency", "instant": true, "name": "Gross credit portfolio"},
+  {"metric": "kpi:MELI:adjusted_fcf", "label": "adjusted free cash flow(?: \\(non-gaap\\))?", "unit": "currency", "basis": "non-GAAP", "name": "Adjusted free cash flow"}
  ],
  "MELI:prose": [
   {"metric": "kpi:MELI:npl_15_90", "pattern": "15[\u2013-]90 day NPL of (?P<value>\\d+(?:\\.\\d+)?)%", "unit": "percent", "name": "15-90 day NPL"}

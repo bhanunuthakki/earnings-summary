@@ -185,7 +185,10 @@ grew 12%, as the model assumed"): the gate checks the value only, so this is you
 ## Rules
 
 - Every number sits in a sentence with a cite token from the evidence (`[f:id]`, `[p:id]`,
-  `[s:id]`) whose value matches it at the precision you show. A calculated share, growth
+  `[s:id]`) whose value matches it at the precision you show. Never wrap figures, percentages,
+  multiples or cite tokens in backticks, write dates in ISO format (`2026-12-28`, never
+  "December 28, 2026"), spell out uncited labels in prose (e.g. "ninety-day delinquency" when
+  undisclosed), and use `- ` bullets rather than numbered lists. A calculated share, growth
   rate, margin or basis-point change has its own cite: use that one, not the cite of the
   amounts behind it. The one exception is an estimate of your own, marked
   `[e:<kind>@<period>]` (`Three lanes`). Elsewhere, never do arithmetic in prose: no growth rates, spreads, basis-point

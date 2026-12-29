@@ -23,7 +23,13 @@ from typing import Any, cast
 
 from openpyxl.utils import get_column_letter
 
-from kernel import dcf, dcf_drivers, dcf_readiness, valuation
+from kernel import (
+    dcf,
+    dcf_drivers,
+    dcf_history,
+    dcf_readiness,
+    valuation,
+)
 from kernel.dcf_book import (
     BLACK,
     BLUE,
@@ -908,3 +914,538 @@ def check(store: KernelStore, row: sqlite3.Row, path: Path, *, on: str | None = 
             for cells, words in test(subject)
         )
     )
+
+
+# --- run-native gate (9 lean checks: M1-M4 math, E1-E2 evidence, W1-W3 warnings) ------------
+
+STALE_BRIEF_GAP = 0.05  # >5% gap between a brief's cited [s:id] DCF value and the current run
+_FACT_CITE = re.compile(r"^\[f:(\d+)\]$")
+_PASSAGE_CITE = re.compile(r"^\[p:(\d+)\]$")
+_BRIEF_KINDS = ("post_earnings_readout", "pre_earnings_brief", "research_memo")
+
+
+def _scenario_value(scenarios: Mapping[str, Any], case: str) -> float | None:
+    entry = scenarios.get(case)
+    if isinstance(entry, Mapping):
+        val = cast(Mapping[str, Any], entry).get("value_per_share")
+        return float(val) if is_number(val) else None
+    return float(entry) if is_number(entry) else None
+
+
+def _check_bridge(
+    engine: str,
+    inputs: Mapping[str, Any],
+    outputs: Mapping[str, Any],
+    scenarios: Mapping[str, Any],
+    source: Mapping[str, Any],
+    stored_value: float,
+) -> list[Finding]:
+    """M1: value bridge adds up, case order holds, and owner overrides are preserved."""
+    findings: list[Finding] = []
+    vps = outputs.get("value_per_share")
+    if is_number(vps) and _apart(float(vps), stored_value):
+        findings.append(
+            Finding(
+                "M1",
+                "block",
+                ("run:outputs:value_per_share",),
+                f"Stored value {stored_value:.2f} disagrees with outputs.value_per_share {float(vps):.2f}",
+            )
+        )
+    pv_flows = outputs.get("pv_flows_m")
+    pv_term = outputs.get("pv_terminal_m")
+    op_val = outputs.get("operating_value_m")
+    eq_val = outputs.get("equity_value_m")
+    if (
+        is_number(pv_flows)
+        and is_number(pv_term)
+        and is_number(op_val)
+        and _apart(float(pv_flows) + float(pv_term), float(op_val))
+    ):
+        findings.append(
+            Finding(
+                "M1",
+                "block",
+                ("run:outputs:operating_value_m",),
+                "PV of flows plus PV of terminal value does not equal operating value",
+            )
+        )
+    if is_number(op_val) and is_number(eq_val) and is_number(inputs.get("cash_m")):
+        cash = float(inputs["cash_m"])
+        strategic = float(inputs.get("strategic_investments_m") or 0.0)
+        debt = float(inputs.get("total_debt_m") or 0.0)
+        if _apart(float(op_val) + cash + strategic - debt, float(eq_val)):
+            findings.append(
+                Finding(
+                    "M1",
+                    "block",
+                    ("run:outputs:equity_value_m",),
+                    "Operating value plus net cash does not equal equity value",
+                )
+            )
+    if is_number(eq_val) and is_number(vps) and is_number(inputs.get("diluted_shares_m")):
+        traded = float(inputs.get("adr_ratio") or 1.0) * float(inputs.get("fx_to_usd") or 1.0)
+        expected = float(eq_val) / float(inputs["diluted_shares_m"]) * traded
+        if _apart(expected, float(vps)):
+            findings.append(
+                Finding(
+                    "M1",
+                    "block",
+                    ("run:outputs:value_per_share",),
+                    "Equity value divided by diluted shares does not equal value per share",
+                )
+            )
+    if engine in dcf_drivers.ENGINES:
+        vals = [_scenario_value(scenarios, c) for c in _CASES]
+        if all(v is not None for v in vals):
+            bear, base, bull = (cast(float, v) for v in vals)
+            if not (bear <= base <= bull):
+                findings.append(
+                    Finding(
+                        "M1",
+                        "block",
+                        ("run:scenarios",),
+                        f"Cases do not rise in order: bear {bear:.2f}, base {base:.2f}, bull {bull:.2f}",
+                    )
+                )
+    last_override: dict[str, Any] = {}
+    for entry in cast(list[dict[str, Any]], source.get("overrides") or []):
+        last_override[str(entry["key"])] = entry["to"]
+    for key, val in last_override.items():
+        if inputs.get(key) != val:
+            findings.append(
+                Finding(
+                    "M1",
+                    "block",
+                    (f"run:inputs:{key}",),
+                    f"Owner override {key}={val} was lost (run has {inputs.get(key)})",
+                )
+            )
+    return findings
+
+
+def _check_wacc_and_exit(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> list[Finding]:
+    """M2: WACC/Ke match inputs, and any stored Exit IRR solves its own dated cash flows."""
+    if engine not in dcf_drivers.ENGINES:
+        return []
+    findings: list[Finding] = []
+    if is_number(outputs.get("wacc")):
+        want_wacc = float(dcf_drivers.driver_wacc(inputs))
+        if _apart(want_wacc, float(outputs["wacc"])):
+            findings.append(
+                Finding(
+                    "M2",
+                    "block",
+                    ("run:outputs:wacc",),
+                    f"WACC {float(outputs['wacc']):.4%} does not match inputs ({want_wacc:.4%})",
+                )
+            )
+    if is_number(outputs.get("cost_of_equity")):
+        want_ke = float(dcf_drivers.cost_of_equity(inputs))
+        if _apart(want_ke, float(outputs["cost_of_equity"])):
+            findings.append(
+                Finding(
+                    "M2",
+                    "block",
+                    ("run:outputs:cost_of_equity",),
+                    f"Cost of equity {float(outputs['cost_of_equity']):.4%} disagrees with inputs",
+                )
+            )
+    exit_data = outputs.get("exit")
+    if isinstance(exit_data, dict):
+        traded = float(inputs.get("adr_ratio") or 1.0) * float(inputs.get("fx_to_usd") or 1.0)
+        want_purchase = -(float(inputs["price"]) / traded) * float(inputs["diluted_shares_m"])
+        for case, horizons in cast(dict[str, Any], exit_data).items():
+            if not isinstance(horizons, dict):
+                continue
+            for h_key, entry in cast(dict[str, Any], horizons).items():
+                if not isinstance(entry, dict):
+                    continue
+                item = cast(dict[str, Any], entry)
+                addr = (f"run:exit:{case}:{h_key}",)
+                irr = item.get("irr")
+                flows = cast(list[list[float]], item.get("flows") or [])
+                if irr is None:
+                    if not item.get("irr_reason"):
+                        findings.append(
+                            Finding(
+                                "M2",
+                                "block",
+                                addr,
+                                f"Exit {case} year {h_key} has null IRR with no irr_reason",
+                            )
+                        )
+                elif is_number(irr):
+                    if not flows:
+                        findings.append(
+                            Finding(
+                                "M2",
+                                "block",
+                                addr,
+                                f"Exit {case} year {h_key} has an IRR without dated flows",
+                            )
+                        )
+                    else:
+                        first_t, first_a = float(flows[0][0]), float(flows[0][1])
+                        if abs(first_t) > 1e-4 or _apart(first_a, want_purchase):
+                            findings.append(
+                                Finding(
+                                    "M2",
+                                    "block",
+                                    addr,
+                                    f"Exit {case} year {h_key} purchase flow disagrees with price times shares",
+                                )
+                            )
+                        purchase = abs(first_a)
+                        residual = sum(float(a) / (1.0 + float(irr)) ** float(t) for t, a in flows)
+                        if purchase > 0 and abs(residual) > 1e-4 * purchase:
+                            findings.append(
+                                Finding(
+                                    "M2",
+                                    "block",
+                                    addr,
+                                    f"Exit {case} year {h_key} IRR does not solve its own dated flows",
+                                )
+                            )
+    return findings
+
+
+def _check_history(
+    store: KernelStore,
+    ticker: str,
+    engine: str,
+    detail: Mapping[str, Any],
+) -> list[Finding]:
+    """M3 (segments sum to revenue), M4 (EBIT tie-out), E1 (reported facts resolve), W1 (implied Q4)."""
+    raw_hist = detail.get("history")
+    if not isinstance(raw_hist, dict):
+        return []
+    hist = cast(dict[str, Any], raw_hist)
+    columns = cast(list[str], hist.get("columns") or [])
+    rows = cast(list[dict[str, Any]], hist.get("rows") or [])
+    outputs = cast(dict[str, Any], detail.get("outputs") or {})
+    spec = dcf_drivers.load_spec(ticker) if engine in dcf_drivers.ENGINES else None
+    hist_map = dict(spec.historical_metrics) if spec is not None else {}
+    findings: list[Finding] = []
+
+    by_key: dict[str, dict[str, Any]] = {}
+    cited_fact_ids: set[int] = set()
+    for r in rows:
+        rk = str(r.get("key") or "")
+        by_key[rk] = r
+        for cell in cast(dict[str, dict[str, Any]], r.get("cells") or {}).values():
+            for cite in cast(list[str], cell.get("cites") or []):
+                if m := _FACT_CITE.fullmatch(str(cite)):
+                    cited_fact_ids.add(int(m[1]))
+
+    issuer_id = store.issuer_id(ticker)
+    known_facts = {int(f["id"]): f for f in store.facts_by_id(sorted(cited_fact_ids))}
+
+    # E1: every reported history cell resolves to an admitted filing fact of the right issuer/metric
+    for r in rows:
+        rk = str(r.get("key") or "")
+        row_metric = r.get("metric")
+        for col, cell in cast(dict[str, dict[str, Any]], r.get("cells") or {}).items():
+            if cell.get("tier") != "reported":
+                continue
+            addr = (f"run:history:{rk}:{col}",)
+            cites = cast(list[str], cell.get("cites") or [])
+            if not cites:
+                findings.append(
+                    Finding("E1", "block", addr, "Reported history cell has no fact cite")
+                )
+                continue
+            for cite in cites:
+                m = _FACT_CITE.fullmatch(str(cite))
+                fact_row = known_facts.get(int(m[1])) if m is not None else None
+                if fact_row is None:
+                    findings.append(
+                        Finding(
+                            "E1",
+                            "block",
+                            addr,
+                            f"Reported history cell cite {cite!r} does not resolve",
+                        )
+                    )
+                elif (issuer_id is not None and int(fact_row["issuer_id"]) != issuer_id) or (
+                    isinstance(row_metric, str) and str(fact_row["metric_key"]) != row_metric
+                ):
+                    findings.append(
+                        Finding(
+                            "E1",
+                            "block",
+                            addr,
+                            f"Reported history cell cite {cite!r} disagrees with issuer or metric",
+                        )
+                    )
+
+    # M3: segments sum to total revenue
+    rev_row = by_key.get("revenue")
+    seg_keys = [
+        k
+        for k in (
+            "seg_a_revenue",
+            "seg_b_revenue",
+            "seg_c_revenue",
+            "seg_d_revenue",
+            "overlay_revenue",
+        )
+        if k in by_key
+    ]
+    if rev_row is not None and seg_keys:
+        sev_m3 = "block" if any(k in hist_map for k in seg_keys) else "flag"
+        rev_cells = cast(dict[str, dict[str, Any]], rev_row.get("cells") or {})
+        for col in (*dcf_history.FY_COLS, "ltm"):
+            rv = rev_cells.get(col, {}).get("value")
+            parts = [
+                cast(dict[str, dict[str, Any]], by_key[k].get("cells") or {})
+                .get(col, {})
+                .get("value")
+                for k in seg_keys
+            ]
+            if is_number(rv) and all(is_number(p) for p in parts):
+                tot = sum(float(p) for p in parts if is_number(p))
+                tol = max(1.0, 0.001 * abs(float(rv)))
+                if abs(tot - float(rv)) > tol:
+                    findings.append(
+                        Finding(
+                            "M3",
+                            sev_m3,
+                            (f"run:history:revenue:{col}",),
+                            f"Segments sum to {tot:,.1f}m vs total revenue {float(rv):,.1f}m",
+                        )
+                    )
+
+    # M4: EBIT ties out (GP - OpEx [- opex_provision if declared] == EBIT)
+    gp_row, ebit_row = by_key.get("gross_profit"), by_key.get("ebit")
+    rd_row = by_key.get("research_and_development")
+    sm_row, ga_row, sga_row = (
+        by_key.get("sales_and_marketing"),
+        by_key.get("general_and_administrative"),
+        by_key.get("sga"),
+    )
+    prov_row = by_key.get("opex_provision") if "opex_provision" in hist_map else None
+    if rev_row is not None and gp_row is not None and ebit_row is not None:
+        sev_m4 = "block" if "opex_provision" in hist_map else "flag"
+        for col in (*dcf_history.FY_COLS, "ltm"):
+            rv = cast(dict[str, dict[str, Any]], rev_row["cells"]).get(col, {}).get("value")
+            gpv = cast(dict[str, dict[str, Any]], gp_row["cells"]).get(col, {}).get("value")
+            ebv = cast(dict[str, dict[str, Any]], ebit_row["cells"]).get(col, {}).get("value")
+            rdv = (
+                cast(dict[str, dict[str, Any]], rd_row["cells"]).get(col, {}).get("value")
+                if rd_row
+                else None
+            )
+            if not (is_number(rv) and is_number(gpv) and is_number(ebv) and is_number(rdv)):
+                continue
+            smv = (
+                cast(dict[str, dict[str, Any]], sm_row["cells"]).get(col, {}).get("value")
+                if sm_row
+                else None
+            )
+            gav = (
+                cast(dict[str, dict[str, Any]], ga_row["cells"]).get(col, {}).get("value")
+                if ga_row
+                else None
+            )
+            sgav = (
+                cast(dict[str, dict[str, Any]], sga_row["cells"]).get(col, {}).get("value")
+                if sga_row
+                else None
+            )
+            if is_number(smv) and is_number(gav):
+                opex = float(smv) + float(gav) + float(rdv)
+            elif is_number(sgav):
+                opex = float(sgav) + float(rdv)
+            else:
+                continue
+            if prov_row is not None:
+                pv = cast(dict[str, dict[str, Any]], prov_row["cells"]).get(col, {}).get("value")
+                if not is_number(pv):
+                    continue
+                opex += float(pv)
+            implied_ebit = float(gpv) - opex
+            tol = max(1.0, 0.001 * abs(float(rv)))
+            if abs(implied_ebit - float(ebv)) > tol:
+                findings.append(
+                    Finding(
+                        "M4",
+                        sev_m4,
+                        (f"run:history:ebit:{col}",),
+                        f"GP minus OpEx gives EBIT {implied_ebit:,.1f}m vs reported {float(ebv):,.1f}m",
+                    )
+                )
+
+    # W1: implied Q4 shown when 3 YTD quarters and FY1E forecast exist, labeled inferred
+    if rev_row is not None:
+        rev_cells = cast(dict[str, dict[str, Any]], rev_row.get("cells") or {})
+        ytd_c = rev_cells.get("ytd")
+        has_3q = (
+            ytd_c is not None
+            and ytd_c.get("basis") == "YTD"
+            and ytd_c.get("value") is not None
+            and len(cast(list[str], ytd_c.get("cites") or [])) >= 3
+        )
+        has_fy1 = isinstance(outputs.get("rows"), list) and bool(outputs["rows"])
+        if has_3q and has_fy1 and "implied_q4" not in columns:
+            findings.append(
+                Finding(
+                    "W1",
+                    "flag",
+                    ("run:history:columns",),
+                    "9M YTD and FY1E forecast exist but implied_q4 column is not shown",
+                )
+            )
+        if "implied_q4" in columns:
+            iq4 = rev_cells.get("implied_q4")
+            if iq4 is not None and iq4.get("value") is not None and iq4.get("tier") != "inferred":
+                findings.append(
+                    Finding(
+                        "W1",
+                        "flag",
+                        ("run:history:revenue:implied_q4",),
+                        f"implied_q4 must be labeled inferred, got {iq4.get('tier')!r}",
+                    )
+                )
+    return findings
+
+
+def _norm_ws(text: str) -> str:
+    return " ".join(text.split())
+
+
+def _check_quotes(store: KernelStore, detail: Mapping[str, Any]) -> list[Finding]:
+    """E2: quotes attached to a DCF run are exact substrings with the right speaker."""
+    raw = detail.get("quotes")
+    if raw is None:
+        source = cast(dict[str, Any], detail.get("source") or {})
+        raw = source.get("quotes")
+    if not isinstance(raw, list) or not raw:
+        return []
+    quotes = cast(list[dict[str, Any]], raw)
+    ids: list[int] = []
+    for item in quotes:
+        pid = item.get("passage_id")
+        if isinstance(pid, int):
+            ids.append(pid)
+        elif isinstance(item.get("cite"), str) and (
+            m := _PASSAGE_CITE.fullmatch(str(item["cite"]))
+        ):
+            ids.append(int(m[1]))
+    passages = {int(p["id"]): p for p in store.passages(ids=sorted(set(ids)))}
+    findings: list[Finding] = []
+    for idx, item in enumerate(quotes):
+        addr = (f"run:quotes:{idx}",)
+        pid = item.get("passage_id")
+        if not isinstance(pid, int) and isinstance(item.get("cite"), str):
+            m = _PASSAGE_CITE.fullmatch(str(item["cite"]))
+            pid = int(m[1]) if m else None
+        row = passages.get(pid) if isinstance(pid, int) else None
+        if row is None:
+            findings.append(
+                Finding(
+                    "E2", "block", addr, f"Quote cites unknown passage {item.get('cite') or pid!r}"
+                )
+            )
+            continue
+        wanted_speaker = _norm_ws(str(item.get("speaker") or "")).lower()
+        actual_speaker = _norm_ws(str(row["speaker"] or "")).lower()
+        if wanted_speaker and actual_speaker and wanted_speaker != actual_speaker:
+            findings.append(
+                Finding(
+                    "E2",
+                    "block",
+                    addr,
+                    f"Quote speaker {item.get('speaker')!r} disagrees with passage speaker {row['speaker']!r}",
+                )
+            )
+        excerpt = _norm_ws(str(item.get("quote") or ""))
+        if not excerpt or excerpt not in _norm_ws(str(row["text"] or "")):
+            findings.append(
+                Finding("E2", "block", addr, f"Quote is not an exact match in passage [p:{pid}]")
+            )
+    return findings
+
+
+def _check_brief_links(
+    store: KernelStore, ticker: str, row: sqlite3.Row, current_value: float
+) -> list[Finding]:
+    """W2 (ungraded DCF cited by a brief) & W3 (brief cites an old DCF via citations_json [s:id])."""
+    from kernel import dcf_judge
+
+    findings: list[Finding] = []
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None:
+        return findings
+    current_cite = f"[s:{int(row['id'])}]"
+    cleared = dcf_judge.is_cleared(store, ticker)
+    for kind in _BRIEF_KINDS:
+        listed = store.artifacts_for(issuer_id, kind)
+        if not listed:
+            continue
+        art = store.artifact_by_id(int(listed[0]["id"]))
+        if art is None:
+            continue
+        raw_cites = json.loads(art["citations_json"] or "[]")
+        if not isinstance(raw_cites, list):
+            continue
+        for entry in cast(list[Any], raw_cites):
+            if not isinstance(entry, dict):
+                continue
+            item = cast(dict[str, Any], entry)
+            series_key = str(item.get("series_key") or "")
+            if not series_key.startswith("dcf:"):
+                continue
+            cited = str(item.get("cite") or "")
+            if cited == current_cite and not cleared:
+                findings.append(
+                    Finding(
+                        "W2",
+                        "flag",
+                        (f"artifact:{art['id']}",),
+                        f"Latest {kind} ({art['period_end']}) cites ungraded DCF {cited}",
+                    )
+                )
+                break
+            if cited and cited != current_cite:
+                val = item.get("value")
+                gap = (
+                    abs(float(val) - current_value) / current_value
+                    if is_number(val) and current_value > 0
+                    else 1.0
+                )
+                if gap > STALE_BRIEF_GAP or not is_number(val):
+                    shown_old = f"{float(val):,.2f}" if is_number(val) else "n/a"
+                    findings.append(
+                        Finding(
+                            "W3",
+                            "flag",
+                            (f"artifact:{art['id']}",),
+                            f"Latest {kind} ({art['period_end']}) cites older DCF {cited} ({shown_old}) "
+                            f"vs current {current_cite} ({current_value:,.2f})",
+                        )
+                    )
+                    break
+    return findings
+
+
+def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) -> Report:
+    """Run-native deterministic gate (9 lean checks directly on a stored DCF run)."""
+    del on
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+    engine = str(detail.get("engine") or "")
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    outputs = cast(dict[str, Any], detail.get("outputs") or {})
+    scenarios = cast(dict[str, Any], detail.get("scenarios") or {})
+    source = cast(dict[str, Any], detail.get("source") or {})
+    stored_value = float(row["value"])
+    ticker = str(row["ticker"])
+    findings: list[Finding] = []
+    findings += _check_bridge(engine, inputs, outputs, scenarios, source, stored_value)
+    findings += _check_wacc_and_exit(engine, inputs, outputs)
+    findings += _check_history(store, ticker, engine, detail)
+    findings += _check_quotes(store, detail)
+    findings += _check_brief_links(store, ticker, row, stored_value)
+    return Report(tuple(findings))

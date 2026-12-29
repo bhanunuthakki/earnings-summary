@@ -1213,6 +1213,18 @@ def save(
     if (currency := _quote_currency(store, source, price_cite)) != "USD":
         source["quote_currency"] = currency
     whole = {**result, "source": source, "price_cite": price_cite, "rules": rules}
+    if engine in dcf_drivers.ENGINES:
+        from kernel import dcf_history
+
+        whole["history"] = dcf_history.model_history(
+            store,
+            ticker,
+            engine,
+            inputs,
+            on=on,
+            spec=spec,
+            outputs=result["outputs"],
+        )
     fresh = json.loads(json.dumps(whole, default=float))
     key = f"dcf:{ticker}:{engine}"
     for row in store.series(key, start=on, end=on):
@@ -1470,13 +1482,15 @@ def signoff(
 
 def _apply(engine: str, inputs: Inputs, changes: Mapping[str, str]) -> Inputs:
     """The inputs with the owner's text values. A driver run also takes a lever's year between
-    its anchors, and drops one again when the text is empty."""
+    its anchors or an optional lever such as ``exit_multiple_y5``, and drops one again when empty."""
     out: Inputs = dict(inputs)
     for key, text in changes.items():
-        between = dcf_drivers.between_anchors(engine, key)
-        if between and not text.strip():
+        optional = dcf_drivers.between_anchors(engine, key) or dcf_drivers.optional_lever(
+            engine, key
+        )
+        if optional and not text.strip():
             out.pop(key, None)
-        elif key in out or between:
+        elif key in out or optional:
             out[key] = text if isinstance(out.get(key), str) else float(text)
         else:
             raise DcfError(f"unknown input {key!r}")

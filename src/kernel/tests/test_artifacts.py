@@ -110,3 +110,12 @@ def test_a_text_about_several_issuers_cites_each_of_them(store: KernelStore, riv
     assert artifacts.check(store, body, require_case=False)[0] == []
     assert artifacts.check(store, body, require_case=False, issuer_id=None)[0] == []
     assert artifacts.settled(store, body, require_case=False)[1] == []
+
+
+def test_multi_month_period_labels_and_ordered_list_markers_are_not_figures() -> None:
+    assert (
+        list(artifacts.figures("Revenue rose in 9M 2026 and 6M 2025, matching 3M and 12M.")) == []
+    )
+    assert [f.value for f in artifacts.figures("Revenue was $9M in 9M 2026.")] == [9_000_000.0]
+    body = "1. First point without numbers.\n2. Second point with 2026 outlook."
+    assert [f.text for s in artifacts.sentences(body) for f in artifacts.figures(s)] == []

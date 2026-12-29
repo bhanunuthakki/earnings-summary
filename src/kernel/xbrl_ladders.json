@@ -107,6 +107,47 @@
   ]
  },
  {
+  "line_item": "sales_and_marketing",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "SellingAndMarketingExpense"
+   ],
+   [
+    "ifrs-full",
+    "SalesAndMarketingExpense"
+   ]
+  ]
+ },
+ {
+  "line_item": "general_and_administrative",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "GeneralAndAdministrativeExpense"
+   ],
+   [
+    "ifrs-full",
+    "GeneralAndAdministrativeExpense"
+   ]
+  ]
+ },
+ {
+  "line_item": "provision_for_doubtful_accounts",
+  "kind": "monetary",
+  "sign": 1,
+  "rungs": [
+   [
+    "us-gaap",
+    "ProvisionForDoubtfulAccounts"
+   ]
+  ]
+ },
+ {
   "line_item": "operating_income",
   "kind": "monetary",
   "sign": 1,

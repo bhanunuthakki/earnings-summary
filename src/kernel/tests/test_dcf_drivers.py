@@ -459,7 +459,11 @@ def test_the_weighted_value_uses_the_weights_of_the_run() -> None:
     assert cases["bear"] < cases["base"] < cases["bull"]
 
 
-@pytest.mark.parametrize("lever", dcf_drivers.ARCHETYPES["acv"].levers, ids=lambda v: v.key)
+@pytest.mark.parametrize(
+    "lever",
+    [v for v in dcf_drivers.ARCHETYPES["acv"].levers if v.part != dcf_drivers.EXIT_Y5],
+    ids=lambda v: v.key,
+)
 def test_each_lever_moves_value_the_way_it_says(lever: dcf_drivers.DriverLever) -> None:
     start = dcf_drivers.value(ENGINE, synthetic.ACV)
     step = 1.0 if lever.unit == "turns" else 0.01

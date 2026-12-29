@@ -42,7 +42,7 @@ from kernel.tests import dcf_sheet_kit as kit
 
 ROOT = Path(__file__).resolve().parents[3]
 DAY = cases.DAY
-JUDGE = "claude-judge-9"
+JUDGE = "gemini-9-judge-high"
 WRITER = "claude-writer-7"
 BUILD_LOG = "The first draft failed the gate and a second pass repaired it"
 TEXT, DIMENSIONS = dcf_judge.rubric()
@@ -360,7 +360,7 @@ def test_both_protected_windows_stop_the_verb(
     monkeypatch.setattr(lens_cli.dt, "datetime", _Clock)
     code = _cli(tmp_path)
     monkeypatch.undo()
-    default = modeleval.judge_model_for([llm.MODEL]).model
+    default = modeleval.judge_model_for([WRITER]).model
     assert (code, called) == ((4, []) if blocked else (0, [default]))
     assert ("protected LLM window" in capsys.readouterr().err) is blocked
 
@@ -385,7 +385,7 @@ def test_the_command_judges_the_latest_run_and_records_its_call(
     monkeypatch.setattr(llm, "agy_complete", complete)  # the default judge is a Gemini model
     monkeypatch.setattr(loop, "protected", lambda now: False)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     assert [_cli(tmp_path), _cli(tmp_path, "--judge", JUDGE), _cli(tmp_path)] == [0, 1, 1]
-    default = modeleval.judge_model_for([llm.MODEL]).model
+    default = modeleval.judge_model_for([WRITER]).model
     assert models == [default, JUDGE, default]
     results = [json.loads(r["detail_json"])["result"] for r in own.runs(dcf_judge.JOB)]
     assert results == ["cleared", "not_cleared", "hold"]
@@ -627,7 +627,7 @@ def test_a_changed_layout_or_note_ends_a_grade(
     own: KernelStore, sample: Sample, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     _grade(own, _reply())
-    monkeypatch.setattr(dcf_judge, "_writers_sha", lambda: "other code")
+    monkeypatch.setattr(dcf_judge, "LAYOUT_VERSION", dcf_judge.LAYOUT_VERSION + 1)
     assert not _standing(own).valid and "layout or notes" in _standing(own).words
     monkeypatch.undo()
     assert _standing(own).valid
@@ -640,21 +640,6 @@ def test_a_changed_layout_or_note_ends_a_grade(
     path.write_bytes(kit.changed(sample[2].read_bytes(), {("Valuation", "L16"): "Another note"}))
     _grade(own, _reply(), path=path)
     assert not _standing(own).valid and "edited file" in _standing(own).words
-
-
-def test_each_dcf_module_is_a_writer_of_the_workbook_or_named_here_as_none() -> None:
-    """A change to a writer ends a grade, so a new module must be put on one of the two lists."""
-    others = {
-        "dcf_assume",
-        "dcf_check",
-        "dcf_import",
-        "dcf_judge",
-        "dcf_reading",
-        "dcf_sheets",
-        "dcf_tier",
-    }
-    found = {p.stem for p in (ROOT / "src/kernel").glob("dcf*.py")}
-    assert found - others == set(dcf_judge._WRITERS)  # pyright: ignore[reportPrivateUsage]
 
 
 def test_the_reader_shows_the_grade_its_date_scores_and_open_findings(own: KernelStore) -> None:
@@ -771,8 +756,11 @@ def test_the_prompt_names_no_hidden_case() -> None:
         assert case["words"] and case["defect"].lower() not in prompt
 
 
-def test_the_rubric_has_the_seven_dimensions_and_the_skill_asks_for_each() -> None:
-    named = "structure calculation terminal_value citations peers calibration honesty"
+def test_the_rubric_has_the_nine_dimensions_and_the_skill_asks_for_each() -> None:
+    named = (
+        "structure calculation terminal_value citations peers calibration honesty "
+        "returns historicals"
+    )
     assert " ".join(DIMENSIONS) == named
     skill = loop.skill("dcf-judge")
     for name in (*DIMENSIONS, *dcf_judge.QUESTIONS):

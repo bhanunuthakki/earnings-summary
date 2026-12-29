@@ -212,7 +212,9 @@ Include: earnings-summary-investing/references/research-bar.md
   - Use one or two at most, under **What is in the price** or **Risk buffers**, and only where
     they test the case. A readout saved by hand with `kernel save` takes none.
 - Years and quarter names (`2026`, `Q3`, `FY2026`) need no cite. Spell out small counts
-  that are not data ("two quarters").
+  that are not data ("two quarters"). Write calendar dates in ISO format (`2026-12-28`, never
+  "December 28, 2026"), never wrap figures or `[f:id]`/`[s:id]`/`[p:id]` cite tokens in
+  backticks, and use `- ` bullets rather than numbered lists.
 
 ## Evidence limits to state
 
