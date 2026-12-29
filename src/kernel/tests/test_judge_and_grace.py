@@ -15,8 +15,7 @@ from typing import Any, cast
 import pytest
 
 from kernel import __main__ as cli
-from kernel import lens_cli, lenses, llm, modeleval, ownerbar, reader, reader_v4, style
-from kernel.judge import STAND_IN, STAND_IN_JUDGE
+from kernel import judge, lens_cli, lenses, llm, modeleval, ownerbar, reader, reader_v4, style
 from kernel.store import KernelStore
 
 LIMIT = "You've hit your session limit · resets 4:20pm"
@@ -282,16 +281,14 @@ def _cases(*purposes: str) -> list[dict[str, Any]]:
 
 
 @pytest.mark.parametrize(
-    ("writer", "judge"),
+    ("writer", "expected_judge"),
     [
         (OPUS, llm.AGY_MODEL),
         ("gemini-4-neon", OPUS),
-        ("purpose:post_earnings_readout", OPUS),  # as the loop stores it (default writer is Gemini)
-        (None, OPUS),
     ],
 )
 def test_a_grade_goes_to_another_family_than_the_writers(
-    store: KernelStore, monkeypatch: pytest.MonkeyPatch, writer: str | None, judge: str
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, writer: str, expected_judge: str
 ) -> None:
     def evidence(*_: object) -> None:
         return None
@@ -305,50 +302,47 @@ def test_a_grade_goes_to_another_family_than_the_writers(
         return llm.Completion("{}", model)
 
     out = ownerbar.grade(store, "readout", "ACME", answer)
-    assert asked == [judge] and out["judge"] == judge
+    assert asked == [expected_judge] and out["judge"] == expected_judge
     assert out["judge_independence"] == modeleval.CROSS
+    assert out["author_known"] is True
 
 
-@pytest.mark.parametrize(
-    ("writer", "stand_in"),
-    [
-        (OPUS, STAND_IN_JUDGE),
-        (STAND_IN_JUDGE, OPUS),  # never the model that wrote it
-    ],
-)
-def test_a_claude_report_gets_a_labelled_grade_while_gemini_cannot_answer(
-    store: KernelStore, monkeypatch: pytest.MonkeyPatch, writer: str, stand_in: str
+@pytest.mark.parametrize("writer", ["purpose:post_earnings_readout", None, "m"])
+def test_unknown_legacy_author_is_not_coerced_to_gemini(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, writer: str | None
 ) -> None:
     def evidence(*_: object) -> None:
         return None
 
     monkeypatch.setattr(modeleval, "case_prompt", evidence)
     _artifact(store, writer)
+    asked: list[str] = []
 
     def answer(_prompt: str, model: str) -> llm.Completion:
-        if llm.is_gemini(model):
-            raise llm.LLMError("auth", model=model, transport=llm.AGY_TRANSPORT)
+        asked.append(model)
         return llm.Completion("{}", model)
 
     out = ownerbar.grade(store, "readout", "ACME", answer)
-    assert (out["judge"], out["judge_independence"]) == (stand_in, STAND_IN)
-    assert out["independent_grade"] == {
-        "status": "queued", "judge": llm.AGY_MODEL, "reason": "auth",
-    }  # fmt: skip
-    queued, graded = store.runs(ownerbar.JOB)
-    assert (queued["status"], queued["reason_code"]) == ("queued", "auth")
-    assert json.loads(graded["detail_json"]) == out
+    assert len(asked) == 1
+    assert out["judge_independence"] == judge.UNKNOWN_AUTHOR
+    assert out["author_known"] is False
 
 
 @pytest.mark.parametrize(
     ("writer", "pinned", "reason", "raises"),
     [
-        ("gemini-4-neon", None, "quota", False),  # Claude is the independent judge: it waits
-        (OPUS, "gemini-4-neon", "auth", False),  # a judge the owner named is not replaced
+        (
+            OPUS,
+            None,
+            "auth",
+            False,
+        ),  # independent Gemini judge pauses -> queues cleanly (no stand-in)
+        ("gemini-4-neon", None, "quota", False),  # independent Claude judge pauses -> queues
+        (OPUS, "gemini-4-neon", "auth", False),  # pinned judge pauses -> queues
         (OPUS, None, "bad_output", True),  # a broken answer is a failure, not a pause
     ],
 )
-def test_no_stand_in_for_a_named_judge_a_claude_judge_or_a_failure(
+def test_paused_independent_judge_queues_cleanly_without_stand_in(
     store: KernelStore,
     monkeypatch: pytest.MonkeyPatch,
     writer: str,
@@ -571,11 +565,7 @@ def test_a_paused_eval_exits_0_and_trust_shows_it_quietly(
     def open_window(_args: argparse.Namespace) -> bool:
         return False
 
-    def limited(prompt: str, *, model: str) -> llm.Completion:
-        raise llm.LLMError("quota", model=model)  # the stand-in judge cannot answer either
-
     monkeypatch.setattr(llm, "agy_complete", paused)
-    monkeypatch.setattr(llm, "complete", limited)
     monkeypatch.setattr(modeleval, "case_prompt", evidence)
     monkeypatch.setattr(lens_cli, "_blocked", open_window)
     grade = ["eval", "grade", "--db", str(db), "--ticker", "acme", "--purpose", "readout"]

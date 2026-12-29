@@ -1,5 +1,6 @@
-"""What the evals share: which model judges, how its JSON reply is read and the ``runs`` row that
-keeps the result. ``directives/model_policy.md`` owns the judge rules.
+"""What the evals share: which model judges, how packets stay blind, how JSON replies are read
+and retried, and the ``runs`` row that keeps each result. ``directives/model_policy.md`` owns
+the judge rules.
 """
 
 from __future__ import annotations
@@ -7,11 +8,13 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, NamedTuple, cast
+from typing import Any, NamedTuple, TypeGuard, cast
 
 from kernel import llm
 from kernel.store import KernelStore
@@ -21,6 +24,41 @@ PASS_MARK = 4.0
 SEVERITIES = ("P0", "P1", "P2")
 DIMENSION_RE = re.compile(r"^## Dimension: (\w+)", re.MULTILINE)
 CITE_RE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
+# A model ID that states its version; an alias ("opus") can mean any model.
+FULL_MODEL_ID_RE = re.compile(
+    r"claude-[a-z]+-\d+(?:-\d+)*|gemini-\d+(?:\.\d+)*(?:-[a-z0-9.]+)*"
+    r"|gpt-\d+(?:\.\d+)*(?:-[a-z0-9.]+)*|o\d+(?:-[a-z0-9.]+)*"
+)
+_MODEL_LINE_RE = re.compile(
+    r"^(?:written\s+by|authored\s+by|model|generated\s+by)\s*[:\-].*$",
+    re.IGNORECASE | re.MULTILINE,
+)
+_MODEL_ID_ANY_RE = re.compile(
+    r"\b(?:claude-[a-z]+-\d[a-z0-9.-]*|gemini-\d[a-z0-9.-]*|gpt-\d[a-z0-9.-]*|"
+    r"gemini\s+\d+(?:\.\d+)?\s+[a-z]+|"
+    r"(?:claude\s+)?(?:opus|sonnet|haiku|fable)\s+\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
+
+JUDGES = {"gemini": llm.AGY_MODEL, "claude": llm.FALLBACK_MODEL}  # families the kernel can call
+ORDER = ("gemini", "claude", "codex")  # the fleet's order, when no policy file gives one
+DISABLED = ("codex",)
+CROSS, NO_THIRD, PINNED_SAME, UNKNOWN_AUTHOR = (
+    "cross_family",
+    "same_family_no_third_backend",
+    "same_family_pinned",
+    "unknown_author",
+)
+
+Ask = Callable[[str], str | llm.Completion]
+
+
+class BlindnessError(ValueError):
+    """Raised when a judge packet leaks a judge or author model identifier."""
+
+    def __init__(self, leaks: Sequence[str]) -> None:
+        self.leaks = tuple(leaks)
+        super().__init__(f"packet leaks model identifier(s): {', '.join(self.leaks[:5])}")
 
 
 def sha256_text(text: str) -> str:
@@ -36,22 +74,18 @@ def rubric_dimensions(path: Path) -> tuple[str, tuple[str, ...]]:
     return text, tuple(DIMENSION_RE.findall(text))
 
 
-JUDGES = {"gemini": llm.AGY_MODEL, "claude": "claude-opus-5-6"}  # families the kernel can call
-ORDER = ("gemini", "claude", "codex")  # the fleet's order, when no policy file gives one
-DISABLED = ("codex",)
-CROSS, NO_THIRD, PINNED_SAME, STAND_IN = (
-    "cross_family",
-    "same_family_no_third_backend",
-    "same_family_pinned",
-    "same_family_stand_in",
-)
-STAND_IN_JUDGE = "claude-fable-5-1"  # judged the report grades of 2026-12-27 and 2026-12-28
+def is_number(value: object) -> TypeGuard[int | float]:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(float(value))
+    )
 
 
 class Judge(NamedTuple):
     model: str
     family: str
-    independence: str  # CROSS, NO_THIRD, PINNED_SAME or STAND_IN
+    independence: str  # CROSS, NO_THIRD, PINNED_SAME or UNKNOWN_AUTHOR
 
     def detail(self, answered: str | None = None) -> dict[str, str]:
         """What a stored result says about its judge. ``answered`` is the model that judged: when
@@ -68,6 +102,71 @@ def family(model: str) -> str:
     """``claude``, ``gemini`` or ``codex`` (OpenAI's); another model's family is its first word."""
     name = model.rpartition("/")[2].lower()
     return "codex" if re.match(r"gpt|codex|o\d", name) else name.partition("-")[0]
+
+
+def canonical_id(name: str) -> str:
+    """A model ID without provider prefix, context bracket, or 8-digit date suffix."""
+    bare = name.strip().lower().rpartition("/")[2]
+    return re.sub(r"-\d{8}$", "", re.sub(r"\[[^\]]*\]$", "", bare))
+
+
+def full_model_id(name: str) -> bool:
+    """Whether ``name`` is a versioned model ID rather than a bare alias."""
+    return FULL_MODEL_ID_RE.fullmatch(canonical_id(name)) is not None
+
+
+def same_family(judge_model: str, authors: Sequence[str]) -> bool:
+    """Whether ``judge_model`` shares a model family with any model in ``authors``."""
+    return family(judge_model) in {family(name) for name in authors if name}
+
+
+def model_markers(name: str) -> set[str]:
+    """Canonical model ID plus common prose spellings (e.g. ``opus 5.6``, ``gemini 4 neon``)."""
+    base = canonical_id(name)
+    if not base:
+        return set()
+    out = {base}
+    if m := re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)", base):
+        out.add(f"{m[1]} {m[2]}.{m[3]}")
+        out.add(f"claude {m[1]} {m[2]}.{m[3]}")
+    if m := re.fullmatch(r"gemini-(\d+(?:\.\d+)?)-([a-z]+)(?:-[a-z]+)?", base):
+        out.add(f"gemini {m[1]} {m[2]}")
+    return out
+
+
+def strip_models(text: str, extra_models: Iterable[str] = ()) -> str:
+    """Redact model attribution lines and model identifiers so a packet stays strictly blind."""
+    cleaned = _MODEL_LINE_RE.sub("", text)
+    cleaned = _MODEL_ID_ANY_RE.sub("[redacted-model]", cleaned)
+    markers = {
+        marker
+        for name in extra_models
+        if name
+        for marker in model_markers(name)
+        if len(marker) >= 4
+    }
+    for marker in sorted(markers, key=len, reverse=True):
+        cleaned = re.sub(re.escape(marker), "[redacted-model]", cleaned, flags=re.IGNORECASE)
+    return cleaned.strip()
+
+
+def blind_leaks(text: str, models: Sequence[str] = ()) -> list[str]:
+    """Any judge/author or fleet model identifiers still visible in ``text``."""
+    lower = text.lower()
+    found: list[str] = []
+    for name in models:
+        for marker in sorted(model_markers(name)):
+            if len(marker) >= 4 and marker in lower:
+                found.append(marker)
+    for match in _MODEL_ID_ANY_RE.findall(text):
+        found.append(match.lower())
+    return list(dict.fromkeys(found))
+
+
+def assert_blind(text: str, models: Sequence[str] = ()) -> None:
+    """Raise ``BlindnessError`` if ``text`` exposes any model identifier."""
+    if leaks := blind_leaks(text, models):
+        raise BlindnessError(leaks)
 
 
 def _routing(path: Path | None) -> tuple[list[str], set[str]]:
@@ -108,16 +207,6 @@ def judge_model_for(
     return Judge(JUDGES[name], name, NO_THIRD)
 
 
-def stand_in(judge: Judge, writer: str) -> Judge | None:
-    """The Claude judge of what Claude wrote while ``judge``, the independent one, cannot answer:
-    never the model that wrote it, and named as no independent judge. None when ``judge`` is
-    itself no independent judge, or is Claude."""
-    if judge.independence != CROSS or judge.family == "claude" or family(writer) != "claude":
-        return None
-    model = STAND_IN_JUDGE if writer != STAND_IN_JUDGE else JUDGES["claude"]
-    return Judge(model, "claude", STAND_IN)
-
-
 def parse_json(text: str) -> dict[str, Any] | None:
     """The one JSON object in a reply, with or without a code fence or prose around it."""
     body = text.strip()
@@ -131,10 +220,36 @@ def parse_json(text: str) -> dict[str, Any] | None:
     return cast(dict[str, Any], loaded) if isinstance(loaded, dict) else None
 
 
+def validate_scores(
+    raw: object,
+    dimensions: Sequence[str],
+    *,
+    lo: float = 1.0,
+    hi: float = 5.0,
+    half_points: bool = True,
+) -> tuple[dict[str, float], list[str]]:
+    """Validate dimension scores in ``[lo, hi]`` (with optional 0.5-increment enforcement)."""
+    scores = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
+    faults: list[str] = []
+    parsed: dict[str, float] = {}
+    for name in dimensions:
+        val = scores.get(name)
+        if not is_number(val) or not lo <= float(val) <= hi:
+            faults.append(f"scores.{name} is not a number from {lo:g} to {hi:g}")
+        elif half_points and abs(float(val) * 2.0 - round(float(val) * 2.0)) > 1e-9:
+            faults.append(f"scores.{name} must be in 0.5 increments")
+        else:
+            parsed[name] = float(val)
+    for k in scores:
+        if k not in dimensions:
+            faults.append(f"scores.{k} is not a dimension of the rubric")
+    return ({} if faults else parsed), faults
+
+
 def record(store: KernelStore, row: Mapping[str, Any], detail: Mapping[str, Any]) -> int:
     """Write one eval result as a ``runs`` row, committed unless the caller has a transaction.
     ``row`` gives the job and status where the caller writes them: a test finds job names there."""
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    stamp = utc_now()
     own = not store.in_transaction
     if own:
         store.begin()
@@ -142,7 +257,7 @@ def record(store: KernelStore, row: Mapping[str, Any], detail: Mapping[str, Any]
         "runs",
         {"started_at": stamp, "ended_at": stamp}
         | dict(row)
-        | {"detail_json": json.dumps(detail, sort_keys=True, default=str)},
+        | {"detail_json": json.dumps(detail, sort_keys=True, ensure_ascii=False, default=str)},
     )
     if own:
         store.commit()
@@ -153,11 +268,110 @@ def queue(
     store: KernelStore, job: str, error: llm.LLMError, detail: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Record an eval that stopped at a pause (``llm.deferrable``) as a ``queued`` run."""
-    result = {
+    result = dict(detail) | {
         "status": QUEUED,
         "reason": error.reason,
         "next": "queued_for_next_pass",
         "waiting_on": {"model": error.model, "transport": error.transport},
-    } | dict(detail)
+    }
     row = {"job": job, "status": QUEUED, "reason_code": error.reason}
     return result | {"run_id": record(store, row, result)}
+
+
+@dataclass(frozen=True)
+class BlindJudgeRun:
+    """Outcome of one shared blind-judge execution (fail-fast, blindness, 2-attempt retry)."""
+
+    ok: bool
+    parsed: dict[str, Any] = field(default_factory=lambda: dict[str, Any]())
+    hold_reason: tuple[str, str] | None = None  # (reason_code, reason_words)
+    retried: list[str] = field(default_factory=list[str])
+    answered_model: str | None = None
+    fallback_from: str | None = None
+    queued: dict[str, Any] | None = None
+
+
+def run_blind_judge(
+    *,
+    packet_text: str,
+    packet_limit: int,
+    models: Sequence[str],
+    prompt_text: str,
+    ask: Ask,
+    parse_reply: Callable[[str], tuple[dict[str, Any], list[str]]],
+    retry_prompt: Callable[[str, str, Sequence[str]], str],
+    tier1_blocks: Sequence[Any] = (),
+    unresolved: Sequence[str] = (),
+    store: KernelStore | None = None,
+    job: str | None = None,
+    queue_detail: Mapping[str, Any] | None = None,
+) -> BlindJudgeRun:
+    """Run a blind judge call with fail-fast Tier-1 blocks, packet size/blindness enforcement,
+    deferrable error queuing, and one structured retry on verification faults."""
+    if tier1_blocks:
+        return BlindJudgeRun(
+            ok=False,
+            hold_reason=("tier1_blocked", f"the gate has {len(tier1_blocks)} block(s)"),
+        )
+    if unresolved:
+        return BlindJudgeRun(
+            ok=False,
+            hold_reason=("unresolved_cite", f"no stored row for {', '.join(unresolved)}"),
+        )
+    if len(packet_text) > packet_limit:
+        return BlindJudgeRun(
+            ok=False,
+            hold_reason=(
+                "packet_too_long",
+                f"the packet has {len(packet_text):,} characters; the limit is {packet_limit:,}",
+            ),
+        )
+    try:
+        assert_blind(packet_text, models)
+    except BlindnessError:
+        return BlindJudgeRun(
+            ok=False,
+            hold_reason=("packet_not_blind", "the packet names the judge or a model identifier"),
+        )
+    asked = prompt_text
+    earlier: list[str] = []
+    answered_model: str | None = None
+    fallback_from: str | None = None
+    faults: list[str] = []
+    for attempt in (1, 2):
+        try:
+            raw = ask(asked)
+        except llm.LLMError as error:
+            if llm.deferrable(error) and store is not None and job is not None:
+                queued = queue(store, job, error, queue_detail or {})
+                return BlindJudgeRun(ok=False, retried=earlier, queued=queued)
+            return BlindJudgeRun(
+                ok=False,
+                hold_reason=("judge_failed", f"the judge call failed: {error.reason}"),
+                retried=earlier,
+            )
+        if isinstance(raw, llm.Completion):
+            reply = raw.text
+            answered_model = raw.model
+            fallback_from = raw.fallback_from
+        else:
+            reply = raw
+        held, faults = parse_reply(reply)
+        if not faults:
+            return BlindJudgeRun(
+                ok=True,
+                parsed=held,
+                retried=earlier,
+                answered_model=answered_model,
+                fallback_from=fallback_from,
+            )
+        if attempt == 1:
+            earlier = list(faults)
+            asked = retry_prompt(prompt_text, reply, faults)
+    return BlindJudgeRun(
+        ok=False,
+        hold_reason=("judge_degraded", f"two replies were not valid: {'; '.join(faults)}"),
+        retried=earlier,
+        answered_model=answered_model,
+        fallback_from=fallback_from,
+    )

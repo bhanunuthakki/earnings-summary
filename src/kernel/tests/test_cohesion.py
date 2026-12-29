@@ -1,4 +1,4 @@
-"""Comprehensive tests for the Cross-Artifact Cohesion Layer (Tier-1 C1-C7/C10, Tier-2 X1-X6, CLI)."""
+"""Comprehensive tests for the Cross-Artifact Cohesion Layer (Tier-1 C1-C6/C10, Tier-2 X1-X6, CLI)."""
 
 from __future__ import annotations
 
@@ -237,6 +237,20 @@ def test_c1_blocks_ungraded_dcf_and_passes_once_cleared(tmp_path: Path) -> None:
     rep_clean = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
     assert "C1" not in {f.id for f in rep_clean.findings}
     assert rep_clean.ok
+
+    # Per-run check: drafting a newer ungraded DCF must NOT false-positive C1 on a brief citing
+    # the earlier cleared DCF (C3 banner fires instead, never C1).
+    kit.saved(
+        store,
+        "NOW",
+        ENGINE,
+        {**DOLLARS, "price": 960.0},
+        on="2026-11-19",
+        source={"assumption_pass": {"model": "claude-sonnet-5-6"}},
+    )
+    rep_draft = cohesion.check_cohesion(store, "NOW", on="2026-11-19")
+    assert "C1" not in {f.id for f in rep_draft.findings}
+    assert "C3" in {f.id for f in rep_draft.banners}
     store.close()
 
 
@@ -415,23 +429,29 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
     c4_blocks = [f for f in rep_bad.blocks if f.id == "C4"]
     assert len(c4_blocks) >= 2  # both DCF history and brief caught
 
-    # Also test GAAP FCF vs Adjusted/Owner FCF prose mixing
+    # Also test GAAP FCF vs Adjusted/Owner FCF structured fact mixing
+    f_fcf_gaap = _add_fact(store, "NOW", "calc:free_cash_flow", "2026-06-30", 1_000.0, basis="GAAP")
+    f_fcf_adj = _add_fact(
+        store, "NOW", "calc:free_cash_flow", "2026-09-30", 1_400.0, basis="non_GAAP"
+    )
     _save_brief(
         store,
         "NOW",
         "research_memo",
         "2026-09-30",
-        "## Cash flow\nFree cash flow grew from $1.0B GAAP FCF to $1.4B adjusted FCF this year.",
+        "## Cash flow\n"
+        f"Free cash flow grew from $1.0B [f:{f_fcf_gaap}] to $1.4B [f:{f_fcf_adj}] this year.",
         sha_salt="fcf-mixed",
     )
     rep_fcf = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
     assert any(
-        f.id == "C4" and "free_cash_flow" in str(f.detail.get("metric") or "")
+        f.id == "C4" and "free_cash_flow" in list(f.detail.get("metrics") or [])
         for f in rep_fcf.blocks
     )
     store.close()
 
-    # Clean case: disclosed basis break in DCF history and explicit reconciliation in brief
+    # Clean case: disclosed basis break in DCF history, explicit reconciliation in brief,
+    # and a code-written ## Drivers row with GAAP actual + (non-GAAP) guidance claim.
     disclosed_history: dict[str, Any] = {
         **mixed_history,
         "breaks": [{"row": "gross_margin", "note": "basis break: switched to GAAP basis"}],
@@ -441,6 +461,15 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
     )
     f1 = _add_fact(store2, "NOW", "calc:gross_margin", "2026-06-30", 78.0, basis="GAAP")
     f2 = _add_fact(store2, "NOW", "calc:gross_margin", "2026-09-30", 79.0, basis="GAAP")
+    f_guide = _add_fact(
+        store2,
+        "NOW",
+        "claim:calc:gross_margin",
+        "2026-12-31",
+        82.0,
+        basis="non_GAAP",
+        kind="management_claim",
+    )
     _save_brief(
         store2,
         "NOW",
@@ -448,8 +477,13 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
         "2026-09-30",
         "## What changed\n"
         f"GAAP gross margin expanded from 78.0% [f:{f1}] to 79.0% [f:{f2}]. "
-        "GAAP operating margin was 18.0% (vs 17.5% in Q2), while non-GAAP operating margin was 28.0%. "
-        "Note on basis break: GAAP FCF and owner FCF are on separate bases and not directly comparable.\n",
+        "GAAP operating margin was 18.0% (vs. 17.5% in Q2), while non-GAAP operating margin was 28.0%. "
+        "Note on basis break: GAAP FCF and owner FCF are on separate bases and not directly comparable.\n\n"
+        "## Drivers\n"
+        "| Driver | Actual | Guidance |\n| --- | --- | --- |\n"
+        f"| Gross margin | 79.0% [f:{f2}] | 2026-12-31: 82.0% (non-GAAP) [f:{f_guide}] |\n"
+        "| Operating margin | 18.0% | 25.0% (non-GAAP) |\n"
+        "Footnote: guidance is on a separate basis from GAAP actuals.\n",
         sha_salt="clean-basis",
     )
     rep_ok = cohesion.check_cohesion(store2, "NOW", on="2026-11-18")
@@ -528,7 +562,19 @@ def test_c5_blocks_post_release_evidence_and_allows_pre_release_or_retrospective
     assert len(c5) == 1
     assert len(c5[0].detail["offenders"]) == 3
 
-    # Explicitly tagged retrospective -> C5 bypassed cleanly
+    # Mid-prose "hindsight" must NOT disable C5!
+    _save_brief(
+        store,
+        "NOW",
+        "pre_earnings_brief",
+        "2026-09-30",
+        f"## Setup\nIn hindsight, Q2 capex was cautious.\nShares traded at $920 [s:{p_post}].",
+        sha_salt="hindsight-prose",
+    )
+    rep_hindsight = cohesion.check_cohesion(store, "NOW", on="2026-11-01")
+    assert "C5" in {f.id for f in rep_hindsight.blocks}
+
+    # Explicitly tagged retrospective on opening header -> C5 bypassed cleanly
     _save_brief(
         store,
         "NOW",
@@ -581,51 +627,7 @@ def test_c6_flags_weekend_price_and_stale_divergence_and_passes_fresh_weekday(
     store.close()
 
 
-# --- C7: Pre-brief -> Readout trigger handshake ----------------------------------------------
-
-
-def test_c7_surfaces_unacknowledged_prebrief_triggers_and_passes_when_resolved(
-    tmp_path: Path,
-) -> None:
-    store = kit.store_for(tmp_path, "NOW")
-    pre_body = (
-        "## Asymmetry, candor, and post-print triggers\n"
-        "- If the print shows cRPO deceleration below 18% constant currency, re-underwrite enterprise demand.\n"
-        "- If the print shows federal agency renewals slip into next fiscal year, widen bear discount.\n"
-    )
-    _save_brief(store, "NOW", "pre_earnings_brief", "2026-09-30", pre_body, sha_salt="pre")
-
-    # Readout resolves cRPO but completely omits federal agency renewals -> C7 banner
-    _save_brief(
-        store,
-        "NOW",
-        "post_earnings_readout",
-        "2026-09-30",
-        "## What changed\ncRPO grew 22% in constant currency, clearing the enterprise demand bar.",
-        sha_salt="ro-partial",
-    )
-    rep_open = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
-    c7 = [f for f in rep_open.banners if f.id == "C7"]
-    assert len(c7) == 1
-    assert c7[0].detail["resolved_triggers"] == 1
-    assert len(c7[0].detail["open_triggers"]) == 1
-    assert "federal agency renewals" in c7[0].detail["open_triggers"][0]
-
-    # Updated readout resolves both triggers -> zero C7
-    _save_brief(
-        store,
-        "NOW",
-        "post_earnings_readout",
-        "2026-09-30",
-        "## What changed\ncRPO grew 22% in constant currency, and federal agency renewals closed on schedule.",
-        sha_salt="ro-complete",
-    )
-    rep_clean = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
-    assert "C7" not in {f.id for f in rep_clean.findings}
-    store.close()
-
-
-# --- C10: Hygiene scan -----------------------------------------------------------------------
+# --- C10: Hygiene scan (briefs + DCF why/review_reasons, ccTLD safe) -------------------------
 
 
 def test_c10_blocks_leaked_tokens_prs_filenames_enums_and_passes_clean_prose(
@@ -634,13 +636,14 @@ def test_c10_blocks_leaked_tokens_prs_filenames_enums_and_passes_clean_prose(
     store = kit.store_for(tmp_path, "NOW")
     f_id = _add_fact(store, "NOW", "fin:revenue", "2026-09-30", 2_900.0)
 
-    # Clean brief with normal markdown citation [f:id] -> zero C10
+    # Clean brief with normal markdown citation [f:id] and .py ccTLD URL -> zero C10
     _save_brief(
         store,
         "NOW",
         "post_earnings_readout",
         "2026-09-30",
-        f"## Quarter in one line\nSubscription revenue reached $2.9 billion [f:{f_id}].",
+        f"## Quarter in one line\nSubscription revenue reached $2.9 billion [f:{f_id}] "
+        "across https://www.mercadolibre.com.py/store and mercadolibre.com.py.",
         sha_salt="clean-hygiene",
     )
     rep_clean = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
@@ -671,6 +674,32 @@ def test_c10_blocks_leaked_tokens_prs_filenames_enums_and_passes_clean_prose(
         "review_note",
     ):
         assert expected in leaks_text
+    store.close()
+
+
+def test_c10_scans_dcf_why_records_and_review_reasons(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    kit.saved(
+        store,
+        "NOW",
+        ENGINE,
+        DOLLARS,
+        on="2026-11-18",
+        source={
+            "assumption_pass": {
+                "model": "claude-sonnet-5-6",
+                "prose": {"narrative": "Clean narrative."},
+                "review_reasons": {"fade_check": "See PR #2005 for details."},
+                "why": {"base:exit_multiple": {"anchor": "Value is {s:99} and not_cleared."}},
+            }
+        },
+    )
+    rep = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
+    c10 = [f for f in rep.blocks if f.id == "C10"]
+    assert len(c10) == 1
+    leaks = " ".join(c10[0].detail["leaks"])
+    assert "PR #2005" in leaks and "{s:99}" in leaks and "not_cleared" in leaks
     store.close()
 
 
@@ -804,6 +833,101 @@ def test_tier2_packet_blindness_quote_verification_retry_and_hold(tmp_path: Path
     )
     assert res_fail["verdict"] == "hold"
     assert res_fail["reason_code"] == "judge_failed"
+    store.close()
+
+
+def test_grade_cohesion_fail_fast_blindness_same_family_downgrade_and_completion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, dcf_row = _setup_dcf_store(tmp_path, observed_on="2026-11-18")
+    dcf_id = int(dcf_row["id"])
+    # Ungraded DCF cited in brief -> C1 Tier-1 block!
+    _save_brief(
+        store,
+        "NOW",
+        "post_earnings_readout",
+        "2026-09-30",
+        f"## Summary\nDCF [s:{dcf_id}] written by Gemini 4 Neon and claude-fable-5-1.",
+        model="claude-sonnet-5-6",
+        sha_salt="ff-1",
+    )
+
+    def never_called(_p: str) -> str:
+        raise AssertionError("LLM must not be called")
+
+    # 1. Bare model alias rejected
+    with pytest.raises(ValueError, match="not a full model ID"):
+        cohesion.grade_cohesion(store, "NOW", "opus", never_called, on="2026-11-18")
+
+    # 2. Fail fast on Tier-1 block without calling the LLM
+    blocked = cohesion.grade_cohesion(
+        store, "NOW", "gemini-4-neon-high", never_called, on="2026-11-18"
+    )
+    assert blocked["verdict"] == "contradictions_found"
+    assert blocked["reason_code"] == "tier1_blocked"
+
+    # 3. Packet strips "gemini 4 neon", "claude-fable-5-1", and judge_model
+    _clear_dcf(store, "NOW", on="2026-11-18")
+    pkt = cohesion.packet_cohesion(store, "NOW", on="2026-11-18", judge_model="gemini-4-neon-high")
+    assert "gemini 4 neon" not in pkt.text.lower()
+    assert "claude-fable-5-1" not in pkt.text.lower()
+
+    # 4. Same-family judge can NEVER clear "coherent" -> downgraded to "review_note"
+    _, dims = cohesion.rubric()
+    coherent_json = json.dumps(
+        {"scores": dict.fromkeys(dims, 4.5), "contradictions": [], "summary": "Aligned."}
+    )
+    same_fam = cohesion.grade_cohesion(
+        store, "NOW", "claude-opus-5-6", lambda _p: coherent_json, on="2026-11-18"
+    )
+    assert same_fam["verdict"] == "review_note"
+    assert same_fam["reason_code"] == "same_family_override"
+    assert same_fam["judge_independence"] == "same_family"
+
+    # 5. Completion preserves fallback_from AND downgrades if fallback lands in author family
+    comp_ok = cohesion.grade_cohesion(
+        store,
+        "NOW",
+        "gemini-4-neon-high",
+        lambda _p: llm.Completion(
+            coherent_json, "gemini-4-neon-medium", fallback_from="gemini-4-neon-high"
+        ),
+        on="2026-11-18",
+    )
+    assert comp_ok["verdict"] == "coherent"
+    assert comp_ok["judge_model"] == "gemini-4-neon-medium"
+    assert comp_ok["judge_fallback_from"] == "gemini-4-neon-high"
+
+    comp_same = cohesion.grade_cohesion(
+        store,
+        "NOW",
+        "gemini-4-neon-high",
+        lambda _p: llm.Completion(
+            coherent_json, "claude-opus-5-6", fallback_from="gemini-4-neon-high"
+        ),
+        on="2026-11-18",
+    )
+    assert comp_same["verdict"] == "review_note"
+    assert comp_same["judge_independence"] == "same_family"
+
+    # 6. Unredacted packet leak triggers packet_not_blind hold without calling LLM
+    leaked_pkt = cohesion.CohesionPacket(
+        ticker=pkt.ticker,
+        as_of=pkt.as_of,
+        text=pkt.text + "\nLeaked Gemini 4 Neon mention.",
+        artifact_texts=pkt.artifact_texts,
+        artifacts_checked=pkt.artifacts_checked,
+        report=pkt.report,
+    )
+
+    def _leaked_packet(*_a: object, **_kw: object) -> cohesion.CohesionPacket:
+        return leaked_pkt
+
+    monkeypatch.setattr(cohesion, "packet_cohesion", _leaked_packet)
+    blind_hold = cohesion.grade_cohesion(
+        store, "NOW", "gemini-4-neon-high", never_called, on="2026-11-18"
+    )
+    assert blind_hold["verdict"] == "hold" and blind_hold["reason_code"] == "packet_not_blind"
     store.close()
 
 

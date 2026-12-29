@@ -174,14 +174,27 @@ _HEADING_SCALE = {
     "billions": 1e9,
     "kpcs": 1e3,
 }
+_SCALE_OF_CURRENCY = (
+    rf"(?:(?:U\.?S\.?|New\s+Taiwan|NT|Canadian|British|Swiss|Danish|Brazilian|Japanese|Chinese)\s+)?"
+    rf"(?:dollars?|euros?|pounds?(?:\s+sterling)?|yen|yuan|renminbi|kron(?:er?|or)|francs?|reais|"
+    rf"pesos|rupees|won|{_ISO_CURRENCIES})\b"
+)
+_BARE_SCALE_TAIL = (
+    rf"(?:\s*(?:[,;]|\bunless\b)[^()]{{0,80}}|\s+of\s+{_SCALE_OF_CURRENCY}[^()]{{0,50}}|\s*)"
+)
 # "(in millions, except per share data)", "(In NT$ billions)", "(US$ millions, except ...)",
 # "(MILLIONS)", "(DKK million)", "(Unit:NT$ million)", "(Kpcs, ...)", "amounts in thousands":
 # the scale of the bare numbers after it, up to the next one (one release passage can hold both
-# kinds of table). Never matches a parenthetical figure like "($35.5 million)".
+# kinds of table). Never matches a parenthetical figure like "($35.5 million)" or a prose
+# parenthetical like "(millions of users)" / "(thousands of customers)".
 _SCALE_HEADING = re.compile(
-    rf"\((?:[^()\n]{{0,60}}\b)?in\s+(?:{_CURRENCY_MARK})?(?P<s1>thousands?|millions?|billions?|kpcs)\b(?P<t1>[^()]{{0,80}})\)"
-    rf"|\(\s*(?:unit\s*:\s*)?(?:{_CURRENCY_MARK})?(?:in\s+)?(?P<s2>thousands?|millions?|billions?|kpcs)\b(?P<t2>[^()]{{0,80}})\)"
-    rf"|\b(?:amounts?|figures?|dollars)\s+(?:are\s+)?in\s+(?:{_CURRENCY_MARK})?(?P<s3>thousands?|millions?|billions?)\b",
+    rf"\((?:[^()\n]{{0,60}}\b)?in\s+(?:{_CURRENCY_MARK})?(?P<s1>thousands?|millions?|billions?|kpcs)\b"
+    rf"(?!\s+of\s+(?!{_SCALE_OF_CURRENCY}))(?P<t1>[^()]{{0,80}})\)"
+    rf"|\(\s*(?:unit\s*:\s*)?(?:{_CURRENCY_MARK}(?:in\s+)?(?P<s2a>thousands?|millions?|billions?|kpcs)\b(?P<t2a>[^()]{{0,80}})"
+    rf"|(?P<s2b>kpcs)\b(?P<t2b>[^()]{{0,80}})"
+    rf"|(?P<s2c>thousands?|millions?|billions?)\b(?P<t2c>{_BARE_SCALE_TAIL}))\)"
+    rf"|\b(?:amounts?|figures?|dollars)\s+(?:are\s+)?in\s+(?:{_CURRENCY_MARK})?(?P<s3>thousands?|millions?|billions?)\b"
+    rf"(?!\s+of\s+(?!{_SCALE_OF_CURRENCY}))",
     re.IGNORECASE,
 )
 _SERIES_SCALE = {"usd_m": 1e6, "usd_b": 1e9}  # DCF parts are stored in millions or billions
@@ -520,8 +533,10 @@ def _dcf_supports(figure: Figure, numbers: Sequence[tuple[str, float]]) -> bool:
 
 
 def _heading_info(heading: re.Match[str]) -> tuple[float, bool]:
-    word = str(heading["s1"] or heading["s2"] or heading["s3"]).lower()
-    tail = str(heading["t1"] or heading["t2"] or "").lower()
+    word = str(
+        heading["s1"] or heading["s2a"] or heading["s2b"] or heading["s2c"] or heading["s3"]
+    ).lower()
+    tail = str(heading["t1"] or heading["t2a"] or heading["t2b"] or heading["t2c"] or "").lower()
     return _HEADING_SCALE[word], "per share" in tail
 
 
@@ -911,6 +926,71 @@ def _rule_supports(figure: Figure, rule: Rule) -> bool:
     return any(abs(value - figure.value) <= figure.tolerance + 1e-9 for value in values)
 
 
+_RAW_BRACE_TOKEN = re.compile(r"\{(?:f|p|s|t):[^}\n]*\}")
+_RAW_NON_FACT_BRACE = re.compile(r"\{(?:p|s|t):[^}\n]*\}")
+_BACKTICK_CITE = re.compile(r"`\[(?:f|p|s|t):[^`\n]*\]`")
+_ESCAPED_OR_MALFORMED_CITE = re.compile(
+    r"\\\[(?:f|p|s|t):[^\]]*\\\]|\[\[(?:f|p|s|t):[^\]]+\]\]|"
+    r"\[(?:f|p|s|t):\s+\d+\]|\[(?:f|p|s|t):\]"
+)
+_FENCED_CODE = re.compile(r"```[\s\S]*?```")
+_PR_NUMBER = re.compile(r"\bPR\s*#\s*\d+\b", re.IGNORECASE)
+_URL_RE = re.compile(r"https?://\S+|\bwww\.[^\s)]+", re.IGNORECASE)
+_CODE_FILENAME = re.compile(
+    r"(?<![.\w])[a-zA-Z0-9][a-zA-Z0-9_-]*\.(?:py|sql|tsx?|jsx?|sh|bat|lock)\b(?!\.[a-zA-Z0-9])"
+)
+_STATUS_ENUM = re.compile(
+    r"\b(?:not_cleared|review_note|cannot_judge|judge_degraded|packet_not_blind|"
+    r"same_family_override|unresolved_cite|unknown_author|issuer_mismatch|verdict_mismatch)\b"
+)
+
+
+def hygiene_leaks(
+    text: str, *, check_headings_and_tables: bool = True, include_raw_f: bool = True
+) -> list[str]:
+    """Presentation hygiene leaks (C10) that must never reach saved prose: unrendered
+    ``{f/p/s/t:...}`` tokens, backticked/escaped/malformed cites, raw cites in fenced code
+    blocks, headings, or table headers, PR numbers, code filenames (excluding URLs/ccTLDs),
+    and internal status enums."""
+    leaks: list[str] = []
+    brace_re = _RAW_BRACE_TOKEN if include_raw_f else _RAW_NON_FACT_BRACE
+    for m in brace_re.findall(text):
+        leaks.append(f"raw token {m}")
+    for m in _BACKTICK_CITE.findall(text):
+        leaks.append(f"raw cite token {m}")
+    for m in _ESCAPED_OR_MALFORMED_CITE.findall(text):
+        leaks.append(f"malformed cite token {m}")
+    for block in _FENCED_CODE.findall(text):
+        for m in _CITE.finditer(block):
+            leaks.append(f"raw cite token {m.group(0)} in code block")
+    if check_headings_and_tables:
+        lines = text.splitlines()
+        for idx, line in enumerate(lines):
+            s = line.strip()
+            if s.startswith("#"):
+                for m in _CITE.finditer(s):
+                    leaks.append(f"raw cite token {m.group(0)} in heading")
+            elif (
+                s.startswith("|")
+                and idx + 1 < len(lines)
+                and lines[idx + 1].strip().startswith("|")
+                and all(
+                    set(c.strip()) <= set("-: ")
+                    for c in lines[idx + 1].strip().strip("|").split("|")
+                )
+            ):
+                for m in _CITE.finditer(s):
+                    leaks.append(f"raw cite token {m.group(0)} in table header")
+    prose = _URL_RE.sub(" ", _CITE.sub("", text))
+    for m in _PR_NUMBER.findall(prose):
+        leaks.append(f"PR number {m}")
+    for m in _CODE_FILENAME.findall(prose):
+        leaks.append(f"filename {m}")
+    for m in _STATUS_ENUM.findall(prose):
+        leaks.append(f"status enum {m}")
+    return list(dict.fromkeys(leaks))
+
+
 def check(
     store: KernelStore,
     body: str,
@@ -934,7 +1014,34 @@ def check(
     state the case verdict (``require_case``); an Ask answer states it only when it cites it.
     ``issuer_id`` is the one issuer the text is about; without it, any issuer's facts may be cited.
     """
+    _, failures, citations = settled(
+        store,
+        body,
+        thesis,
+        verdicts,
+        unported,
+        require_case=require_case,
+        reported=reported,
+        issuer_id=issuer_id,
+    )
+    return failures, citations
+
+
+def settled(
+    store: KernelStore,
+    body: str,
+    thesis: Thesis | None = None,
+    verdicts: Mapping[str, str] | None = None,
+    unported: Collection[str] = (),
+    *,
+    require_case: bool = True,
+    reported: Reported | None = None,
+    issuer_id: int | None = None,
+) -> tuple[str, list[GateFailure], list[dict[str, object]]]:
+    """``check``, with the text it is about: ``body`` with its fact tokens written out once."""
     body, failures = render_facts(store, body, issuer_id=issuer_id)
+    for leak in hygiene_leaks(body, check_headings_and_tables=True, include_raw_f=False):
+        failures.append(GateFailure(leak, "", "presentation_hygiene", leak))
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
     series_rows = {int(row["id"]): row for row in store.series_by_id(_ids(body, "s"))}
@@ -1156,39 +1263,17 @@ def check(
         }
         for i, row in sorted(series_rows.items())
     ]
-    return failures, [
-        *fact_citations,
-        *passage_citations,
-        *rule_citations,
-        *series_citations,
-        *estimates,
-    ]
-
-
-def settled(
-    store: KernelStore,
-    body: str,
-    thesis: Thesis | None = None,
-    verdicts: Mapping[str, str] | None = None,
-    unported: Collection[str] = (),
-    *,
-    require_case: bool = True,
-    reported: Reported | None = None,
-    issuer_id: int | None = None,
-) -> tuple[str, list[GateFailure], list[dict[str, object]]]:
-    """``check``, with the text it is about: ``body`` with its fact tokens written out."""
-    body, _ = render_facts(store, body, issuer_id=issuer_id)  # ``check`` reports what is left
-    failures, citations = check(
-        store,
+    return (
         body,
-        thesis,
-        verdicts,
-        unported,
-        require_case=require_case,
-        reported=reported,
-        issuer_id=issuer_id,
+        failures,
+        [
+            *fact_citations,
+            *passage_citations,
+            *rule_citations,
+            *series_citations,
+            *estimates,
+        ],
     )
-    return body, failures, citations
 
 
 def stored_verdicts(

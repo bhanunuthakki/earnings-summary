@@ -161,9 +161,31 @@ def test_grade_reads_the_newest_artifact_and_stores_a_run(
 
         out = ownerbar.grade(store, "readout", "RBRK", judge)
         assert out["status"] == "graded" and out["passed"] is True and out["score"] == 1.0
+        assert out["judge_independence"] == "unknown_author" and out["author_known"] is False
         assert "RESPONSE:\nNEW BODY" in seen[0] and "THE EVIDENCE" in seen[0]
         assert "OLD BODY" not in seen[0]
         run = store.runs(ownerbar.JOB)[-1]
         assert json.loads(run["detail_json"])["rubric"] == "post_earnings_readout.md"
     finally:
         store.close()
+
+
+def test_prompt_redacts_model_ids_in_reference_task_and_body() -> None:
+    from kernel import judge
+
+    asked = ownerbar.prompt(
+        "readout",
+        "RBRK",
+        "Evidence written by gemini 4 neon and claude-opus-5-6.",
+        "Written by: claude-sonnet-5-6\nBody mentions claude-fable-5-1 and Gemini 4 Neon.",
+        extra_models=("claude-opus-5-6", "gemini-4-neon-high"),
+    )
+    for leaked in (
+        "gemini-4-neon",
+        "gemini 4 neon",
+        "claude-opus-5-6",
+        "claude-sonnet-5-6",
+        "claude-fable-5-1",
+    ):
+        assert leaked not in asked.lower()
+    judge.assert_blind(asked, ("claude-opus-5-6", "gemini-4-neon-high"))

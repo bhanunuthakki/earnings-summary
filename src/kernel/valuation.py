@@ -617,7 +617,7 @@ def dcf_withheld_reason(store: KernelStore, ticker: str, run: sqlite3.Row | None
 
     detail = json.loads(run["detail_json"] or "{}")
     engine = str(detail.get("engine") or "")
-    if dcf_judge.is_cleared(store, ticker):
+    if dcf_judge.is_run_cleared(store, ticker, int(run["id"])):
         return None
     for job in (dcf_judge.JOB, dcf_judge.RUN_JOB):
         held = dcf_judge.standing(store, ticker, job=job)

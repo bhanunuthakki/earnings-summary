@@ -423,3 +423,103 @@ def test_verified_ref_line_cell_is_accepted_and_review_reasons_emitted(own: Kern
     bad = finding | {"quote": "definitely not present in ref line"}
     hold = _grade(own, _reply(bad), _reply(bad))
     assert hold["result"] == "hold" and hold["reason_code"] == "judge_degraded"
+
+    # Tautological cell == evidence when cell is a ref_line must be rejected!
+    tautology = finding | {"evidence": [ref]}
+    hold_taut = _grade(own, _reply(tautology), _reply(tautology))
+    assert hold_taut["result"] == "hold" and hold_taut["reason_code"] == "judge_degraded"
+    assert any("evidence for itself" in f for f in hold_taut["retried"])
+
+
+def test_authors_unions_audit_passes_and_breaks_inside_inputs_from(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    # Latest pass used Gemini on pass1 and fell back to Claude on repair; older inputs_from
+    # holds a superseded pass from another model that must NOT leak in.
+    row = _saved(
+        store,
+        source={
+            "assumption_pass": {
+                "model": "gemini-4-neon-high",
+                "audit": {
+                    "passes": {
+                        "pass1": {"model": "gemini-4-neon-high"},
+                        "pass2": {"model": "gemini-4-neon-high"},
+                        "repair": {"model": "claude-opus-5-6"},
+                    }
+                },
+            },
+            "inputs_from": {
+                "assumption_pass": {"model": "gpt-5-2"},
+            },
+        },
+    )
+    got_authors = dcf_judge.authors(store, row)
+    assert got_authors == ["gemini-4-neon-high", "claude-opus-5-6"]
+    assert "gpt-5-2" not in got_authors
+    # Both Gemini and Claude are blocked from independently grading a mixed-pass run
+    with pytest.raises(ValueError, match="shares a model family"):
+        dcf_judge.grade_run(store, "NOW", "claude-opus-5-6", _never, on=DAY)
+    with pytest.raises(ValueError, match="shares a model family"):
+        dcf_judge.grade_run(store, "NOW", "gemini-4-neon-high", _never, on=DAY)
+    store.close()
+
+
+def test_grade_run_accepts_completion_and_emits_source_reasons_and_missing_facts(
+    own: KernelStore,
+) -> None:
+    dcf.save(
+        own,
+        "NOW",
+        "driver:acv",
+        INPUTS,
+        on=DAY,
+        source={
+            "reasons": {
+                "strategic_investments_m": "Carried from FY25 10-K note 6 by gemini-4-neon-high."
+            },
+            "missing_facts": ["ytd:operating_cash_flow_m"],
+            "assumption_pass": {"model": WRITER},
+        },
+    )
+    own.commit()
+    row = dcf.latest(own, "NOW")
+    assert row is not None
+    p = dcf_judge.packet_run(own, row, on=DAY)
+    assert "run:source:reasons" in p.run_fields
+    assert "run:source:missing_facts" in p.run_fields
+    assert "gemini-4-neon-high" not in p.run_fields["run:source:reasons"]
+
+    # Completion preserves answered_model & fallback_from
+    res = dcf_judge.grade_run(
+        own,
+        "NOW",
+        JUDGE,
+        lambda _p: llm.Completion(_reply(), "gemini-9-fallback-high", fallback_from=JUDGE),
+        on=DAY,
+    )
+    assert res["result"] == "cleared"
+    assert res["judge_model"] == "gemini-9-fallback-high"
+    assert res["judge_fallback_from"] == JUDGE
+
+    # Fallback into author's family downgrades to review_note (never cleared!)
+    downgraded = dcf_judge.grade_run(
+        own,
+        "NOW",
+        JUDGE,
+        lambda _p: llm.Completion(_reply(), "claude-opus-5-6", fallback_from=JUDGE),
+        on=DAY,
+    )
+    assert downgraded["result"] == "review_note"
+    assert downgraded["reason_code"] == "same_family_override"
+
+    # Non-half-point score is rejected
+    bad_score = _grade(own, _reply(scores={"structure": 3.99}), _reply(scores={"structure": 3.99}))
+    assert bad_score["result"] == "hold" and bad_score["reason_code"] == "judge_degraded"
+
+    # A deferrable quota pause queues cleanly without clobbering an existing cleared grade
+    assert _grade(own, _reply())["result"] == "cleared"
+    assert dcf_judge.is_cleared(own, "NOW")
+    queued = _grade(own, llm.LLMError("quota", model=JUDGE, transport=llm.AGY_TRANSPORT))
+    assert queued["status"] == "queued" and queued["result"] == "hold"
+    assert dcf_judge.is_cleared(own, "NOW")

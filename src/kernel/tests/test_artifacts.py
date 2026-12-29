@@ -227,3 +227,77 @@ def test_split_chunk_carries_open_scale_heading_without_leaking_prior_numbers(
     assert [(f.figure, f.reason) for f in wrong_scale] == [
         ("2,751.06 thousand", "figure_not_in_cited_source")
     ]
+
+
+def test_scale_heading_rejects_prose_parentheticals() -> None:
+    for prose_source, hallucinated in (
+        ("Platform scale (millions of users) added 120 partners.", "$120 million"),
+        ("Enterprise reach (thousands of customers) covered 45 regions.", "$45 thousand"),
+        ("Search volume (billions of queries) served 80 markets.", "$80 billion"),
+        ("Revenue per share (millions of shares) was 12.", "$12 million"),
+    ):
+        fig = next(artifacts.figures(hallucinated))
+        assert artifacts.stated_in(fig, prose_source) is None, (prose_source, hallucinated)
+
+    # Financial currency-qualified "of" parentheticals still work as scale headings.
+    fig_usd = next(artifacts.figures("$450 million"))
+    assert (
+        artifacts.stated_in(fig_usd, "Income Statement (millions of U.S. dollars) Revenue 450")
+        is not None
+    )
+
+
+def test_check_and_save_block_c10_presentation_hygiene_leaks_and_allow_cctlds(
+    store: KernelStore,
+) -> None:
+    dirty_cases = (
+        "See passage {p:1} for context.",
+        "Price {s:1} and rule {t:npl} leaked.",
+        "NPL was 7.3% `[f:1]`.",
+        r"NPL was 7.3% \[f:1\].",
+        "## Headline [f:1]\nNPL was 7.3% [f:1].",
+        "| Metric [f:1] |\n| --- |\n| 7.3% [f:1] |",
+        "```text\nNPL 7.3% [f:1]\n```",
+        "Fixed after PR #2004 in dcf_drivers.py.",
+        "The model is currently not_cleared with a review_note.",
+    )
+    for body in dirty_cases:
+        failures, _ = artifacts.check(store, body, require_case=False, issuer_id=1)
+        assert any(f.reason == "presentation_hygiene" for f in failures), body
+        res = artifacts.save(
+            store, kind="readout", ticker="ACME", period_end=END, body_md=body, input_sha256=body
+        )
+        assert not res.saved, body
+
+    # Paraguay (.py) and .sh URLs / domains must NOT false-positive as code filenames.
+    clean_url = (
+        "Marketplace listings on https://www.mercadolibre.com.py/item and mercadolibre.com.py "
+        "saw NPL of 7.3% [f:1]."
+    )
+    assert artifacts.check(store, clean_url, require_case=False, issuer_id=1)[0] == []
+    saved = artifacts.save(
+        store,
+        kind="readout",
+        ticker="ACME",
+        period_end=END,
+        body_md=clean_url,
+        input_sha256="clean-url",
+    )
+    assert saved.saved
+
+
+def test_settled_runs_render_facts_once(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+    real = artifacts.render_facts
+
+    def counted(*args: Any, **kwargs: Any) -> tuple[str, list[artifacts.GateFailure]]:
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "render_facts", counted)
+    body, failures, _ = artifacts.settled(store, "NPL was {f:1}.", require_case=False, issuer_id=1)
+    assert calls == 1
+    assert failures == [] and "7.3% [f:1]" in body

@@ -3,13 +3,10 @@
 The bar is the owner's own judging: the weighted rubric of the purpose
 (``evals/rubrics/``), the yes/no checks in ``evals/owner_bar.json`` (each holds the owner's
 words) and one owner-approved example (``evals/references/``). One judge call, by a family
-other than the writer's (``judge.judge_model_for``). The score is the rubric's weighted
-facet score, capped by its gate; the checks are reported as misses so the writer skill can be
-fixed. The result is a ``runs`` row (job ``owner_bar_grade``), ``queued`` when the judge's
-subscription is at its limit or signed out. Then, for a report Claude wrote, another Claude model
-grades it at once (``judge.stand_in``): that grade says ``same_family_stand_in`` and which
-judge is still owed, and the ``queued`` run stays. Running the command again asks the independent
-judge again.
+other than the writer's (``judge.judge_model_for``), blind to author and judge model IDs. The
+score is the rubric's weighted facet score, capped by its gate; the checks are reported as
+misses so the writer skill can be fixed. The result is a ``runs`` row (job ``owner_bar_grade``),
+``queued`` when the independent judge's subscription is at its limit or signed out.
 """
 
 from __future__ import annotations
@@ -17,20 +14,23 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any, cast
 
 from kernel import llm, modeleval
 from kernel.judge import (
     ORDER,
-    QUEUED,
+    UNKNOWN_AUTHOR,
+    Judge,
+    assert_blind,
     family,
     judge_model_for,
     parse_json,
     queue,
     record,
-    stand_in,
+    same_family,
+    strip_models,
 )
 from kernel.store import KernelStore
 
@@ -41,6 +41,7 @@ TASK_CHARS = 80_000  # the judge sees the head of the evidence; at 30,000 six br
 _FACET = re.compile(r"^## Facet: (\w+) \[weight: ([0-9.]+)\]", re.MULTILINE)
 _GATE = re.compile(r"^## Gate: (\w+) \[cap: ([0-9.]+)\]", re.MULTILINE)
 _INCLUDE = re.compile(r"^Include: (\S+)$", re.MULTILINE)
+_HTML_COMMENT = re.compile(r"<!--[\s\S]*?-->")
 
 
 def bar() -> dict[str, Any]:
@@ -68,17 +69,28 @@ def checks(purpose: str, ticker: str) -> list[dict[str, Any]]:
     ]
 
 
-def prompt(purpose: str, ticker: str, task: str, body: str) -> str:
+def prompt(
+    purpose: str,
+    ticker: str,
+    task: str,
+    body: str,
+    *,
+    extra_models: Iterable[str] = (),
+) -> str:
     spec = cast(dict[str, str], bar()["purposes"][purpose])
     text, _, weights, caps = rubric(spec["rubric"])
     asked = "\n".join(f"- {c['id']}: {c['question']}" for c in checks(purpose, ticker))
-    example = (EVALS / "references" / spec["reference"]).read_text("utf-8")
+    raw_example = (EVALS / "references" / spec["reference"]).read_text("utf-8")
+    models = tuple(extra_models)
+    example = strip_models(_HTML_COMMENT.sub("", raw_example), models)
+    blind_task = strip_models(task[:TASK_CHARS], models)
+    blind_body = strip_models(body, models)
     return (
         f"{text}\n\nOWNER CHECKS (answer each yes or no from the RESPONSE alone):\n{asked}\n\n"
         "REFERENCE (an example the owner approved, on another company; use it for depth and "
         f"shape, never for facts):\n{example}\n\n"
-        f"PROMPT (the evidence the response was written from):\n{task[:TASK_CHARS]}\n\n"
-        f"RESPONSE:\n{body}\n\n"
+        f"PROMPT (the evidence the response was written from):\n{blind_task}\n\n"
+        f"RESPONSE:\n{blind_body}\n\n"
         'Return only JSON: {"scores": {"<facet or gate>": 0.0 | 0.5 | 1.0, ...}, '
         '"checks": {"<check id>": true | false, ...}, "rationale": "<two sentences>"}\n'
         f"Score every one of: {', '.join([*weights, *caps])}."
@@ -129,9 +141,10 @@ def grade(
     *,
     pinned: str | None = None,
 ) -> dict[str, Any]:
-    """Grade the newest saved artifact of ``purpose`` for ``ticker``: one ``judge`` call, given
-    the prompt and the model that judges (``pinned``, else one of another family). The stored
-    grade names the model that answered."""
+    """Grade the newest saved artifact of ``purpose`` for ``ticker``: one blind ``judge`` call,
+    given the prompt and the model that judges (``pinned``, else one of another family). Unknown
+    or legacy non-model author tags stay recorded as ``unknown_author`` rather than coerced to
+    a model family."""
     spec = cast(dict[str, str], bar()["purposes"][purpose])
     issuer_id = store.issuer_id(ticker)
     saved = store.artifacts_for(issuer_id, spec["kind"]) if issuer_id is not None else []
@@ -142,34 +155,43 @@ def grade(
     assert row is not None
     period, made = str(row["period_end"])[:10], dt.date.fromisoformat(str(row["created_at"])[:10])
     task = modeleval.case_prompt(store, purpose, ticker, period, made)
-    writer = str(row["model"] or "")
-    if family(writer) not in ORDER:
-        writer = llm.MODEL  # the loop stores its purpose here, not a model
-    chosen = judge_model_for([writer], pinned=pinned)
-    about: dict[str, Any] = {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
-    about |= {"period_end": period, "rubric": spec["rubric"], "bar_version": bar()["version"]}
-    asked = prompt(purpose, ticker, task[0] if task else "", str(row["body_md"]))
+    writer = str(row["model"] or "").strip()
+    author_known = bool(writer) and family(writer) in ORDER
+    chosen = judge_model_for([writer] if author_known else [], pinned=pinned)
+    if not author_known:
+        chosen = Judge(chosen.model, chosen.family, UNKNOWN_AUTHOR)
+    about: dict[str, Any] = {
+        "artifact_id": int(row["id"]),
+        "ticker": ticker,
+        "purpose": purpose,
+        "period_end": period,
+        "rubric": spec["rubric"],
+        "bar_version": bar()["version"],
+        "author_known": author_known,
+    }
+    blind_models = [chosen.model, *([writer] if author_known else [])]
+    asked = prompt(
+        purpose,
+        ticker,
+        task[0] if task else "",
+        str(row["body_md"]),
+        extra_models=blind_models,
+    )
+    assert_blind(asked, blind_models)
     try:
         done = judge(asked, chosen.model)
     except llm.LLMError as error:
         if not llm.deferrable(error):
             raise
-        queued = queue(store, JOB, error, about | chosen.detail())
-        other = None if pinned else stand_in(chosen, writer)
-        if other is None:
-            return queued
-        about["independent_grade"] = {
-            "status": QUEUED,
-            "judge": chosen.model,
-            "reason": error.reason,
-        }
-        chosen = other
-        try:
-            done = judge(asked, chosen.model)
-        except llm.LLMError as second:
-            if not llm.deferrable(second):
-                raise
-            return queued  # neither judge can answer now
-    result = score(purpose, ticker, done.text) | about | chosen.detail(done.model)
+        return queue(store, JOB, error, about | chosen.detail())
+    answered = done.model or chosen.model
+    effective = chosen
+    if (
+        author_known
+        and same_family(answered, [writer])
+        and chosen.independence != "same_family_pinned"
+    ):
+        effective = Judge(chosen.model, family(answered), "same_family_fallback")
+    result = score(purpose, ticker, done.text) | about | effective.detail(answered)
     record(store, {"job": JOB, "status": result["status"]}, result)
     return result
