@@ -935,9 +935,7 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     out["exit"] = {c: dcf_exit.paid_out(f, done[c]["rows"], c, float(wacc)) for c in CASES}
     if base["rows"] and "credit_allowance" in base["rows"][0]:
         per_case = {
-            c: got
-            for c in CASES
-            if (got := _min_implied_writeoffs(f, done[c]["rows"])) is not None
+            c: got for c in CASES if (got := _min_implied_writeoffs(f, done[c]["rows"])) is not None
         }
         if per_case:
             out["credit_min_implied_writeoffs"] = per_case
