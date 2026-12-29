@@ -349,6 +349,7 @@ class KernelStore:
 
     def rollback(self) -> None:
         self.conn.rollback()
+        self._ends_at = None  # ``total_changes`` does not go back
 
     def savepoint(self, name: str) -> None:
         self.conn.execute(f"SAVEPOINT {name}")
