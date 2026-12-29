@@ -28,9 +28,11 @@ from importlib import resources
 from itertools import pairwise
 from typing import Any, cast
 
+from kernel import dcf_exit
 from kernel.dcf_archetypes import (
     ARCHETYPES,
     DAYS,
+    EXIT_Y5,
     OVERLAY,
     SLOTS,
     SUPPORT,
@@ -56,7 +58,6 @@ from kernel.dcf_terminal import (
 
 PREFIX = "driver:"
 CASES = ("bear", "base", "bull")
-RETURN_YEARS = (6, 10)
 OPENING_GAP = 0.01  # how far the opening parts of revenue may be from the whole
 SHARE_FLOOR = 0.5  # buybacks stop when this part of today's shares is left
 CREDIT_CASH = "ytd:credit_cash_m"  # the cash of a credit book in the reported part of year 1
@@ -110,6 +111,7 @@ class Spec:
     guidance_tests: tuple[str, ...]
     not_modeled: tuple[str, ...]
     segments: tuple[Segment, ...] = ()
+    historical_metrics: tuple[tuple[str, str], ...] = ()
 
 
 class SpecError(ValueError):
@@ -119,6 +121,18 @@ class SpecError(ValueError):
 _SPEC_KEYS = frozenset(
     {"ticker", "schema", "archetype", "margin_basis", "overlay", "levers", "cross_checks"}
     | {"guidance_tests", "not_modeled"}
+)
+_OPTIONAL_SPEC_KEYS = frozenset({"historical_metrics"})
+_HISTORY_SLOTS = frozenset(
+    {
+        *(f"{s}_volume" for s in SLOTS),
+        *(f"{s}_revenue" for s in SLOTS),
+        "payment_volume",
+        "overlay_revenue",
+        "credit_book",
+        "adjusted_fcf",
+        "opex_provision",
+    }
 )
 _LEVER_KEYS = frozenset({"key", "label", "unit", "better", "disclosed"})
 _SEGMENT_KEYS = frozenset({"key", "label", "units", "price"})
@@ -206,7 +220,13 @@ def parse_spec(body: Any) -> Spec:
     figure except the schema number."""
     stated = str(cast(dict[str, Any], body).get("archetype")) if isinstance(body, dict) else ""
     segmented = stated in ARCHETYPES and ARCHETYPES[stated].segments[1] > 0
-    got = _fields("spec", body, _SPEC_KEYS | {"segments"} if segmented else _SPEC_KEYS)
+    required = _SPEC_KEYS | {"segments"} if segmented else _SPEC_KEYS
+    present_opt: frozenset[str] = (
+        frozenset(_OPTIONAL_SPEC_KEYS & set(cast(dict[str, Any], body)))
+        if isinstance(body, dict)
+        else frozenset()
+    )
+    got = _fields("spec", body, required | present_opt)
     if got["schema"] != 1:
         raise SpecError(f"unknown schema {got['schema']!r}")
     _no_figures("spec", {k: v for k, v in got.items() if k != "schema"})
@@ -227,9 +247,10 @@ def parse_spec(body: Any) -> Spec:
     parts = {"", *(v.key for v in segments), *(f"{v.key}_price" for v in segments if v.units)}
     parts |= {OVERLAY} if named else set()
     listed = _items("levers", got["levers"])
-    support = {v.key for v in kind.levers if v.part == SUPPORT}
-    if any(isinstance(v, dict) and cast(dict[str, Any], v).get("key") in support for v in listed):
-        parts.add(SUPPORT)
+    for optional in (SUPPORT, EXIT_Y5):
+        names = {v.key for v in kind.levers if v.part == optional}
+        if any(isinstance(v, dict) and cast(dict[str, Any], v).get("key") in names for v in listed):
+            parts.add(optional)
     known = {v.key: v for v in kind.levers if v.part in parts}
     levers = tuple(_spec_lever(v, known) for v in listed)
     keys = [v.key for v in levers]
@@ -255,6 +276,20 @@ def parse_spec(body: Any) -> Spec:
     if unknown := [t for t in tests if t not in GUIDANCE_LINES]:
         raise SpecError(f"guidance_tests: no line {unknown[0]!r}")
     gaps = [_text("not_modeled", v) for v in _items("not_modeled", got["not_modeled"])]
+    hist_metrics: list[tuple[str, str]] = []
+    if "historical_metrics" in got:
+        raw_hm = got["historical_metrics"]
+        if not isinstance(raw_hm, dict):
+            raise SpecError("historical_metrics: an object is needed")
+        for slot_key, metric_val in cast(dict[str, Any], raw_hm).items():
+            if slot_key not in _HISTORY_SLOTS:
+                raise SpecError(f"historical_metrics: unknown slot {slot_key!r}")
+            m = _METRIC.fullmatch(metric_val) if isinstance(metric_val, str) else None
+            if m is None or m[1] not in (None, got["ticker"]):
+                raise SpecError(
+                    f"historical_metrics.{slot_key}: metric is not a stored metric key of the issuer"
+                )
+            hist_metrics.append((slot_key, metric_val))
     return Spec(
         ticker=got["ticker"],
         archetype=got["archetype"],
@@ -265,6 +300,7 @@ def parse_spec(body: Any) -> Spec:
         guidance_tests=tuple(tests),
         not_modeled=tuple(gaps),
         segments=segments,
+        historical_metrics=tuple(hist_metrics),
     )
 
 
@@ -286,7 +322,7 @@ def spec_check(spec: Spec, engine: str, inputs: Mapping[str, Any]) -> None:
     if bool(inputs.get("overlay")) != (spec.overlay is not None):
         raise SpecError(f"{spec.ticker}: the run's overlay switch differs from the spec")
     stated, used = {v.key for v in spec.levers}, {v.key for v in levers_in_use(engine, inputs)}
-    if differ := sorted(stated ^ used):
+    if differ := sorted((stated ^ used) - {"exit_multiple_y5"}):
         raise SpecError(f"{spec.ticker}: the run and the spec differ on {', '.join(differ[:4])}")
 
 
@@ -352,6 +388,15 @@ def between_anchors(engine: str, key: str) -> bool:
     """Whether an input is a lever's year between its anchors: one a run may leave out."""
     got = lever_year(engine, key)
     return got is not None and got[2] not in got[1].anchors
+
+
+def optional_lever(engine: str, key: str) -> bool:
+    """Whether an input is an optional driver lever (such as ``exit_multiple_y5``) a run may add."""
+    lever = lever_of(engine, key)
+    if lever is None or lever.part != EXIT_Y5:
+        return False
+    case, _, rest = key.partition(":")
+    return case in CASES and rest == lever.key
 
 
 def _path_keys(case: str, v: DriverLever) -> list[str]:
@@ -469,13 +514,17 @@ def _local_price(f: Numbers) -> Any:
     return line("local_price", None, f["price"] / traded)
 
 
+def cost_of_equity(f: Numbers) -> Any:
+    """CAPM cost of equity with full country risk premium."""
+    equity_cost = f["risk_free_rate"] + f["beta"] * f["equity_risk_premium"]
+    return equity_cost + f.get("country_risk_premium", 0.0)
+
+
 def driver_wacc(f: Numbers) -> Any:
     """CAPM WACC with market-value weights; without debt it is the cost of equity."""
     cap = _local_price(f) * f["diluted_shares_m"]
     debt = line("debt_weight", None, f["total_debt_m"] / (f["total_debt_m"] + cap))
-    equity_cost = f["risk_free_rate"] + f["beta"] * f["equity_risk_premium"]
-    equity_cost = equity_cost + f.get("country_risk_premium", 0.0)
-    equity_cost = line("cost_of_equity", None, equity_cost)
+    equity_cost = line("cost_of_equity", None, cost_of_equity(f))
     after_tax = f.get("cost_of_debt", 0.0) * (1 - f["long_run_tax_rate"])
     return (1 - debt) * equity_cost + debt * after_tax
 
@@ -647,6 +696,7 @@ def _valued(
         "equity_value_m": equity,
         "operating_value_m": enterprise,
         "pv_flows_m": present,
+        "pv_terminal_m": ended,
         "terminal_share": line("terminal_share", None, share),
         "terminal_ebitda_m": last["ebitda"],
         "terminal_nopat_m": nopat,
@@ -747,12 +797,6 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
             "non_gaap_eps": first["non_gaap_eps"],
         }
     }
-    times, sale = _discount_years(f), f.get(f"{case}:exit_fcf_multiple")
-    for y in RETURN_YEARS if sale is not None else ():
-        sold = rows[y - 1]["owner_fcf_per_share"] * sale / price
-        sold = line(f"money_multiple_{y}", None, sold)
-        rate = iff(sold > 0, lambda s=sold, y=y: s ** (1 / (times[y - 1] + 0.5)) - 1, None)
-        out[f"return_year_{y}"] = line(f"return_year_{y}", None, rate)
     return out
 
 
@@ -794,12 +838,17 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         with section(name.title()):
             case(name)
     base = done["base"]
-    out: dict[str, Any] = {"value_per_share": base["value_per_share"], "wacc": wacc}
-    whole = ("equity_value_m", "operating_value_m", "pv_flows_m", "terminal_share")
+    out: dict[str, Any] = {
+        "value_per_share": base["value_per_share"],
+        "wacc": wacc,
+        "cost_of_equity": cost_of_equity(f),
+    }
+    whole = ("equity_value_m", "operating_value_m", "pv_flows_m", "pv_terminal_m", "terminal_share")
     out |= {k: base[k] for k in whole}
+    if not sym(*f.values()):
+        out["exit"] = {c: dcf_exit.paid_out(f, done[c]["rows"], c, float(wacc)) for c in CASES}
     each = ("terminal_ebitda_m", "terminal_nopat_m", "implied_g", "treasury_g_multiple")
     each += ("fade_low", "fade_high", "implied_g_check", "fade_check", "cross_check_value")
-    each += tuple(f"return_year_{y}" for y in RETURN_YEARS if f"return_year_{y}" in base)
     each += ("new_capital_return", "new_capital_check") if kind.capital else ()
     out |= {k: {c: done[c].get(k) for c in CASES} for k in each}
     out["guidance"] = base["guidance"]

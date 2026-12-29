@@ -20,17 +20,17 @@ Report as rates across runs (not model-judged):
 - `revisions_needed`: share of outputs requiring a gate-driven revision (and mean revision count).
 - `figures_refused`: rate and count of gate failures on figures, citations, or case verdicts.
 
-## Scorecard 2: Analysis (judged by Fable on the frozen evidence)
+## Scorecard 2: Analysis (judged by the configured judge on the frozen evidence)
 
 Pass mark: 0.75
 
-Critical failure (caps Analysis at 0.0): A restated bull case, an attack with no checkable claim, or an argument contradicted by the supplied evidence.
+Critical failure (caps Analysis at 0.0): A restated bull case, an attack built on a superseded DCF run, an attack with no checkable claim, or an argument contradicted by the supplied evidence.
 
-## Facet: market_side — The attack argues against the valuation rows: it says what the market may price that the model omits, and which model input that challenges.
+## Facet: market_side — The attack argues against the valuation rows: it says what exit multiple, margin, or growth the market price implies that the model omits, and which model input that challenges.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
 ## Facet: falsifiable — The claim can be checked against a named disclosure or figure, and the question is one the owner can answer to refute or accept it.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
-## Facet: anchored — The attack rests on cited evidence from the bundle (valuation rows, facts, call passages), not on a generic macro worry.
+## Facet: anchored — The attack rests on cited primary evidence from the bundle (valuation rows, facts, call passages), not on a generic macro worry; Counterread's own prior memo is not independent primary evidence.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
 ## Facet: proposed_change — The change is one concrete rule, scenario or sizing step the owner could adopt as written.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
@@ -40,7 +40,7 @@ Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed
 ### Unscored facet: competitive_insight — Not scored: the kernel holds no competitor evidence beyond peer multiples.
 When competitor evidence is present in the kernel, score whether the attack connects the market-implied valuation gap to rival threats or moat erosion. Excluded from the Analysis mean until competitor evidence is added.
 
-## Scorecard 3: Writing (code checks + Fable prose judgment)
+## Scorecard 3: Writing (code checks + configured-judge prose judgment)
 
 Pass mark: 0.75
 
@@ -50,7 +50,7 @@ Critical failure (caps Writing at 0.0): Fails the single-section `lenses.items` 
 ## Facet: section_shape — Code check: `lenses.items(body)` parses exactly one section (`## model_vs_market: <title>`) with non-empty `severity` (`high`, `med`, or `low`), `attack`, `question`, and `proposed_change`, preceded by one case-verdict sentence when the issuer has a thesis.
 Score 1.0 when single-section shape passes and the lead case-verdict rule holds, 0.5 when single-section shape passes with a minor lead-line defect, and 0.0 when single-section shape fails.
 
-### Fable-judged Writing facets
+### Configured-judge Writing facets
 ## Facet: attribution_and_labels — Management quotes name the speaker and mark claims; third-party valuation or consensus figures are labelled cleanly; `Question` is one direct question and `Proposed change` has no extra verdict clutter.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
 ## Facet: economy — Attack stays within two to four tight, direct sentences; each figure appears once; no thesis summary or filler.

@@ -103,18 +103,12 @@ def test_dcf_synthetic_regression_and_reverse_lever_reproduces_the_price() -> No
     assert again["implied_value"] == pytest.approx(solved[0]["implied_value"])
 
 
-def test_dcf_sheet_round_trip_and_edit(store: KernelStore, tmp_path: Path) -> None:
-    case = {"inputs": FCFF}
+def test_dcf_edit_preview(store: KernelStore) -> None:
     store.begin()
-    saved = dcf.save(
-        store, "ACME", "fcff", case["inputs"], on="2026-11-01", source={}, price_cite=None
-    )
+    saved = dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={}, price_cite=None)
     store.commit()
-    sheet = dcf.export_sheet(saved, tmp_path / "acme.xlsx")
-    back = dcf.import_sheet(store, "ACME", sheet, on="2026-11-02")
-    assert back["id"] == saved["id"]  # no edit, no new run
     preview = dcf.edit(store, "ACME", {"exit_multiple": "20"}, on="2026-11-03", preview=True)
-    assert isinstance(preview, dict) and preview["outputs"]["value_per_share"] != back["value"]
+    assert isinstance(preview, dict) and preview["outputs"]["value_per_share"] != saved["value"]
 
 
 def test_portfolio_sync_zone_and_unavailable_posture(store: KernelStore) -> None:

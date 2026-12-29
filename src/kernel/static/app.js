@@ -789,4 +789,48 @@
       held = setTimeout(() => { held = 0; }, 1200);
     }));
   }
+
+  /* Browser DCF workspace: compact/full columns and clickable row side-panel popout. */
+  $$('[data-dcf-ws]').forEach((ws) => {
+    const side = $('[data-dcf-side]', ws);
+    const title = $('[data-dcf-side-title]', ws);
+    const bodyBox = $('[data-dcf-side-body]', ws);
+    const tog = $('[data-dcf-toggle-cols]', ws);
+    const expand = $('[data-dcf-expand]', ws);
+    const shut = $('[data-dcf-close]', ws);
+    if (tog) {
+      tog.addEventListener('click', () => {
+        const showAll = tog.dataset.all !== '1';
+        tog.dataset.all = showAll ? '1' : '0';
+        tog.textContent = showAll ? 'Compact view' : 'Show all 5Y hist + 10Y forecast';
+        $$('[data-dcf-extra]', ws).forEach((cell) => { cell.hidden = !showAll; });
+      });
+    }
+    if (expand && side) {
+      expand.addEventListener('click', () => {
+        const wide = side.classList.toggle('expanded');
+        expand.textContent = wide ? 'Standard width' : 'Split 50/50';
+      });
+    }
+    if (shut && side) {
+      shut.addEventListener('click', () => {
+        side.hidden = true;
+        side.classList.remove('expanded');
+        $$('tr.dcf-row.on', ws).forEach((r) => r.classList.remove('on'));
+      });
+    }
+    $$('tr[data-dcf-row]', ws).forEach((row) => {
+      row.addEventListener('click', () => {
+        if (!side || !title || !bodyBox) return;
+        const key = row.dataset.dcfRow;
+        const tpl = document.getElementById('dcf-tpl-' + key);
+        if (!(tpl instanceof HTMLTemplateElement)) return;
+        $$('tr.dcf-row.on', ws).forEach((r) => r.classList.remove('on'));
+        row.classList.add('on');
+        title.textContent = tpl.dataset.title || key;
+        bodyBox.replaceChildren(tpl.content.cloneNode(true));
+        side.hidden = false;
+      });
+    });
+  });
 })();

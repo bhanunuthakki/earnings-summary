@@ -37,7 +37,6 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import datetime as dt
-import hashlib
 import json
 import math
 import random
@@ -45,7 +44,6 @@ import re
 import sqlite3
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, cast
 
 from kernel import dcf_drivers, dcf_onon, issuers, market
@@ -1213,6 +1211,18 @@ def save(
     if (currency := _quote_currency(store, source, price_cite)) != "USD":
         source["quote_currency"] = currency
     whole = {**result, "source": source, "price_cite": price_cite, "rules": rules}
+    if engine in dcf_drivers.ENGINES:
+        from kernel import dcf_history
+
+        whole["history"] = dcf_history.model_history(
+            store,
+            ticker,
+            engine,
+            inputs,
+            on=on,
+            spec=spec,
+            outputs=result["outputs"],
+        )
     fresh = json.loads(json.dumps(whole, default=float))
     key = f"dcf:{ticker}:{engine}"
     for row in store.series(key, start=on, end=on):
@@ -1470,13 +1480,15 @@ def signoff(
 
 def _apply(engine: str, inputs: Inputs, changes: Mapping[str, str]) -> Inputs:
     """The inputs with the owner's text values. A driver run also takes a lever's year between
-    its anchors, and drops one again when the text is empty."""
+    its anchors or an optional lever such as ``exit_multiple_y5``, and drops one again when empty."""
     out: Inputs = dict(inputs)
     for key, text in changes.items():
-        between = dcf_drivers.between_anchors(engine, key)
-        if between and not text.strip():
+        optional = dcf_drivers.between_anchors(engine, key) or dcf_drivers.optional_lever(
+            engine, key
+        )
+        if optional and not text.strip():
             out.pop(key, None)
-        elif key in out or between:
+        elif key in out or optional:
             out[key] = text if isinstance(out.get(key), str) else float(text)
         else:
             raise DcfError(f"unknown input {key!r}")
@@ -3207,131 +3219,7 @@ def rebuild(
 
 # --- sheets ----------------------------------------------------------------------------------
 
-STRUCTURAL = ("years", "corp_years", "forecast_start_year")  # they set a workbook's rows
-
-
 SHIFTED = ("fcff", "meli_sotp", "platform_fcfe", "bank_excess_return")  # seeded bull and bear
-
-
-def export_sheet(row: sqlite3.Row, path: Path, store: KernelStore | None = None) -> Path:
-    """The workbook of a run in the five tabs of ``dcf_workbook``: its inputs are cells, and the
-    engine itself writes the formulas (``dcf_cells``) that value the three cases from them.
-    ``store`` gives the history, the consensus and the peers. The solved figures and the Monte
-    Carlo percentiles are the run's own. ``import_sheet`` reads the edits back as a run."""
-    from kernel import dcf_workbook
-
-    dcf_workbook.write(row, path, store)
-    return path
-
-
-def import_sheet(
-    store: KernelStore,
-    ticker: str,
-    path: Path,
-    *,
-    on: str,
-    reason: str | None = None,
-    cell_map: Mapping[str, Any] | None = None,
-    pushed: str | None = None,
-) -> sqlite3.Row:
-    """Save the owner's edits of an exported workbook as a run (``dcf_import``). They are made to
-    the latest run, so a price or a rebuild stored after the export stays; a workbook without
-    edits returns that run."""
-    from openpyxl import load_workbook
-
-    book = load_workbook(path, data_only=True)
-    if "Inputs" in book.sheetnames:
-        return _import_inputs(store, ticker, path, book, on=on, reason=reason)
-    from kernel import dcf_import
-
-    ticker = issuers.kernel_ticker(ticker)
-    got = dcf_import.edits(store, ticker, path, reason=reason, cell_map=cell_map, pushed=pushed)
-    base = latest(store, ticker) or got.run
-    detail, engine = detail_of(base), str(detail_of(got.run)["engine"])
-    if detail["engine"] != engine:
-        raise DcfError(
-            f"{ticker}: the latest run is a {detail['engine']} model and the workbook a {engine} "
-            "model; push the latest run, then edit it"
-        )
-    inputs: Inputs = {**detail["inputs"], **got.back, **got.values}
-    inputs = {k: v for k, v in inputs.items() if v is not None or k not in got.back}
-    changed = sorted({*got.back, *got.values})
-    if not changed:
-        return base
-    source, seen = cast(dict[str, Any], detail.get("source") or {}), f"[s:{got.run['id']}]"
-    checks = {
-        **_kept_basis(source),
-        **_checks(store, ticker, engine, inputs, on),
-        **_missing_facts(source, changed),
-        **_shared_from(detail, changed),
-        **_overrides(
-            base,
-            inputs,
-            got.values,
-            on=on,
-            actor=SHEET_OWNER,
-            reasons=got.reasons,
-            undone=got.back,
-            seen=seen,
-            formulas=got.formulas,
-        ),
-    }
-    _refuse_leases(ticker, checks, changed)
-    made = {
-        "kind": "sheet_import",
-        "path": path.name,
-        "sha256": got.digest,
-        "from_run": f"[s:{base['id']}]",
-        "workbook_run": seen,
-        "edited": changed,
-        "inputs_as_of": on,
-    }
-    return save(store, ticker, engine, inputs, on=on, source=made | checks)
-
-
-def _import_inputs(
-    store: KernelStore, ticker: str, path: Path, book: Any, *, on: str, reason: str | None
-) -> sqlite3.Row:
-    """An older workbook, with every input on one ``Inputs`` tab."""
-    sheet = book["Inputs"]
-    header = str(sheet.cell(1, 3).value or "")
-    engine = next((e for e in ENGINES if f" {e} DCF" in header), None)
-    if engine is None:
-        raise DcfError("not a kernel DCF sheet: the Inputs header names no engine")
-    inputs: Inputs = {}
-    for key, value, *_ in sheet.iter_rows(min_row=2, values_only=True):
-        if key is not None:
-            text = isinstance(value, str) or value is None  # None: a carried value not recorded
-            inputs[str(key)] = value if text else float(cast(float, value))
-    digest = hashlib.sha256(path.read_bytes()).hexdigest()
-    base = latest(store, ticker)
-    detail: dict[str, Any] = json.loads(base["detail_json"]) if base is not None else {}
-    old: Inputs = detail.get("inputs") or {}
-    changed = [k for k in inputs if inputs[k] != old.get(k)]
-    checks = {
-        **_checks(store, ticker, engine, inputs, on),
-        **_missing_facts(detail.get("source") or {}, changed),
-    }
-    if base is not None and detail["engine"] == engine:
-        own, why = [k for k in changed if k in old], dict.fromkeys(changed, reason)
-        checks = _kept_basis(detail.get("source") or {}) | checks
-        checks |= _overrides(base, inputs, own, on=on, actor=SHEET_OWNER, reasons=why)
-    _refuse_leases(ticker, checks, changed)
-    return save(
-        store,
-        ticker,
-        engine,
-        inputs,
-        on=on,
-        source={
-            "kind": "sheet_import",
-            "path": path.name,
-            "sha256": digest,
-            **({} if base is None else {"from_run": f"[s:{base['id']}]"}),
-            "inputs_as_of": on,
-            **checks,
-        },
-    )
 
 
 def as_dict(row: sqlite3.Row) -> dict[str, Any]:

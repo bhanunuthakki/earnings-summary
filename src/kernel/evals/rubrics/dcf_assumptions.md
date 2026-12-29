@@ -21,12 +21,13 @@ Report as rates across runs (not model-judged):
 - `withheld_rate`: share of proposals with prose or driver-record text withheld by the citation gate.
 - `conflict_rate`: share of proposals that disagree with a number the owner set. It is not a fault: the owner's number stays.
 - `record_issues_rate`: share of proposals with missing value-deciding records, missing consensus comparison, or invalid anchor/confidence values.
+- `tier_misuse_rate`: share of proposals with an E2 epistemic-tier misuse finding (inferred or indicative figure presented as reported).
 
-## Scorecard 2: Analysis (judged by Fable on the frozen evidence)
+## Scorecard 2: Analysis (judged by the configured judge on the frozen evidence)
 
 Pass mark: 0.75
 
-Critical failure (caps Analysis at 0.0): A driver presented as a reported fact or a management statement that the task's data does not contain, a value moved only to close the gap to consensus, stock compensation left out or charged twice for the stated margin basis, or a number the owner set that was changed instead of recorded as a conflict.
+Critical failure (caps Analysis at 0.0): A driver presented as a reported fact or a management statement that the task's data does not contain, an inferred or indicative figure presented as reported, a value moved only to close the gap to consensus, stock compensation left out or charged twice for the stated margin basis, or a number the owner set that was changed instead of recorded as a conflict.
 
 ## Facet: story_to_numbers — The narrative starts from the business and its operating drivers, then turns them into growth, margin and reinvestment; it does not start from the model.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
@@ -42,11 +43,13 @@ Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
 ## Facet: calibration — Confidence matches the evidence, and the low-confidence assumptions are named plainly.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
+## Facet: history_to_forecast — Each value-deciding driver starts from its own history on the same definition, and any departure from LTM or the historical trend has a business reason.
+Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
 
 ### Unscored facet: competitive_insight — Not scored: the kernel holds no competitor evidence beyond peer multiples.
 When competitor evidence is present in the kernel, score whether fade rates and terminal margins are grounded in competitive structure and rival economics. Excluded from the Analysis mean until competitor evidence is added.
 
-## Scorecard 3: Writing (code checks + Fable prose judgment)
+## Scorecard 3: Writing (code checks + configured-judge prose judgment)
 
 Pass mark: 0.75
 
@@ -56,7 +59,7 @@ Critical failure (caps Writing at 0.0): Two or more of the three prose fields (`
 ## Facet: field_completeness_and_length — Code check: all three prose fields (`narrative` <= 4,000 chars, `reasoning` <= 4,000 chars, `consensus_comparison` <= 1,500 chars) and all required `why` records have un-withheld text.
 Score 1.0 when zero prose fields and zero required records are missing or withheld, 0.5 when one prose field or record text is missing or withheld, and 0.0 when two or more prose fields or multiple records are missing or withheld.
 
-### Fable-judged Writing facets
+### Configured-judge Writing facets
 ## Facet: order_and_labels — `narrative` leads with the business story before model mechanics, `reasoning` groups the value-deciding judgments cleanly, and proposed values are referred to as proposed judgments rather than restated numbers.
 Score 1.0 when fully met, 0.5 when partially met, and 0.0 when materially missed.
 ## Facet: economy — Direct, compact sentences across `prose` and `why` records; no restated data dumps, textbook filler, or repetition across fields.

@@ -28,7 +28,7 @@ YEARS = 10
 ANCHORS = (1, 2, 5, 10)  # the forecast years a lever is set for
 DAYS = 365
 SLOTS = ("seg_a", "seg_b", "seg_c", "seg_d")
-OVERLAY, SUPPORT = "overlay", "support"  # parts a company can be without
+OVERLAY, SUPPORT, EXIT_Y5 = "overlay", "support", "exit_y5"  # parts a company can be without
 
 Numbers = Mapping[str, Any]
 Paths = Mapping[str, list[Any]]
@@ -87,6 +87,9 @@ _SUPPORT = DriverLever("operations", "pct", "down", 0.0, 2.0, "operating_expense
 _END = (
     DriverLever("sbc", "pct", "down", 0.0, 1.0, "stock_compensation"),
     DriverLever("capex", "pct", "down", 0.0, 2.0, "capital_expenditure"),
+    DriverLever(
+        "exit_multiple_y5", "turns", "up", 0.1, 100.0, "exit_multiple", EXIT_Y5, anchors=()
+    ),
     DriverLever("exit_multiple", "turns", "up", 0.1, 100.0, "exit_multiple", anchors=()),
 )
 _COSTS = (_SUPPORT, _SALES, _RESEARCH, _ADMIN, *_END)

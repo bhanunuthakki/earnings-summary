@@ -123,12 +123,13 @@ _UNIT = (
     r"%|percent|percentage points?|pp|bps|basis points|x|"
     r"thousand|million|billion|trillion|mn|bn|tn|[kmb](?![a-z])"
 )
-# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period), "phase 3", "phase 2/3" and
-# "Year-10" (a model's forecast year); not "Q3-50 Million", a figure, but still "Q3-26 PP&E", "M&A", "B2B" or "Xbox", which hold no unit.
+# "Q3-26", "3Q'26", "FY'28", "Sep-24" (how slides print a period), "9M", "9M 2026", "6M",
+# "phase 3", "phase 2/3" and "Year-10" (a model's forecast year); not "$9M" or "Q3-50 Million".
 _PERIOD_OR_PHASE = re.compile(
-    r"\b(?:(?:Q[1-4]|[1-4]Q|H[12]|[12]H|FY|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
+    rf"(?:(?<![{_SIGNS}\w])(?:3|6|9|12)M(?:\s*(?:['\u2019]?\d{{2}}|\d{{4}}))?\b"
+    r"|\b(?:(?:Q[1-4]|[1-4]Q|H[12]|[12]H|FY|Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sept?|Oct|Nov|Dec)"
     r"[-\u2011\u2013'\u2019]\d{2}|[Pp]hase\s[1-4](?:/[1-4])?"
-    r"|Year[- ](?:10|[1-9]))\b"
+    r"|Year[- ](?:10|[1-9]))\b)"
     rf"(?![.,]\d|\s?(?!(?i:pp&?e|m&a|b2b|x[a-z]))(?i:{_UNIT}|points?))"
 )
 # Numeric Asian exchange tickers ("7974.T", "2330.TW", "2269.HK", "005930.KS") are names, not figures.
@@ -159,7 +160,8 @@ _SCALE_HEADING = re.compile(
 )
 _SERIES_SCALE = {"usd_m": 1e6, "usd_b": 1e9}  # DCF parts are stored in millions or billions
 _DIGIT = re.compile(r"\d")
-_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
+_SENTENCE = re.compile(r"(?<!^\d\.)(?<!\n\d\.)(?<=[.!?])\s+(?=[A-Z(*\"\u201c])|\n+")
+_LIST_NUM = re.compile(r"^\s*\d+\.\s+")
 
 
 @dataclass(frozen=True)
@@ -234,7 +236,7 @@ def _is_year(match: re.Match[str]) -> bool:
 def _placed(sentence: str) -> list[tuple[Figure, int, int]]:
     """Each number that needs support, and where it starts and ends in the sentence. What is no
     figure is blanked at its full length, so the places hold."""
-    text = sentence
+    text = _LIST_NUM.sub(lambda found: " " * len(found[0]), sentence)
     for name in (_ESTIMATE, _CITE, _NUMERIC_TICKER, _PERIOD_OR_PHASE, _ISO_DATE, _WINDOW):
         text = name.sub(lambda found: " " * len(found[0]), text)
     text = _GLUED_CURRENCY.sub(lambda code: code[0][:-1] + " ", text)

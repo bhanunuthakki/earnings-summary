@@ -7,23 +7,15 @@ tests that recalculate a workbook run with ``-m recalc`` (``test_dcf_recalc`` sa
 
 from __future__ import annotations
 
-import datetime as dt
-import json
-import sqlite3
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 import pytest
-from openpyxl.utils import get_column_letter
 
-from kernel import dcf, dcf_check, dcf_drivers, dcf_tier, dcf_workbook, valuation
+from kernel import dcf, dcf_check, dcf_drivers, dcf_tier, valuation
 from kernel.dcf_archetypes import ARCHETYPES
-from kernel.dcf_book import TABS
-from kernel.dcf_draft import WEIGHTED
-from kernel.dcf_drivers import CASES, load_spec
-from kernel.dcf_reading import Reading
-from kernel.store import KernelStore
+from kernel.dcf_drivers import CASES
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
 from kernel.tests.test_dcf_drivers import GOLDEN, SETS
@@ -368,130 +360,6 @@ def test_the_segments_come_in_order() -> None:
         dcf.run(_engine("ONON"), moved)
 
 
-# --- the workbook of each company --------------------------------------------------------------
-
-EDITS: dict[str, dict[str, Any]] = {  # what an owner could type, by kind
-    "acv": {"base:expansion:y5": 0.2, "bull:capex:y10": 0.02},
-    "capacity_capex": {"base:seg_a_volume:y5": 0.145, "bear:capex:y2": 0.2, "beta": 1.4},
-    "take_rate": {"base:seg_a_take_rate:y5": 0.28, "bear:capex:y2": 0.06},
-    "wafer": {"base:seg_b_price:y5": 0.02, "bear:gross_margin:y10": 0.66, "adr_ratio": 4.0},
-    "units_dtc": {"base:inventory_days:y5": 160.0, "bear:seg_b_gross_margin:y2": 0.7},
-}
-SHARED = {"base:exit_multiple": 12.5, "weight:bear": 0.4, "weight:bull": 0.2}
-Made = tuple[KernelStore, sqlite3.Row, dcf_workbook.Built, Path, str]
-
-
-@pytest.fixture(scope="module", params=SPECCED)
-def ticker(request: pytest.FixtureRequest) -> str:
-    return request.param
-
-
-@pytest.fixture(scope="module")
-def made(ticker: str, tmp_path_factory: pytest.TempPathFactory) -> Made:
-    """A company's run with evidence around it, as its workbook."""
-    path, on = tmp_path_factory.mktemp("archetype"), GOLDEN[ticker]["dates"]["valuation_date"]
-    store = kit.store_for(path, ticker)
-    kit.evidence(store, ticker, on=on, price=SETS[ticker]["price"])
-    row = kit.saved(store, ticker, _engine(ticker), SETS[ticker], on=on)
-    built = dcf_workbook.build(row, store, on)
-    (file := path / "model.xlsx").write_bytes(built.content)
-    return store, row, built, file, on
-
-
-def _edits(ticker: str) -> dict[str, Any]:
-    more = {"country_risk_premium": 0.03} if "country_risk_premium" in SETS[ticker] else {}
-    more |= {"base:credit_losses:y5": 0.22} if SETS[ticker]["overlay"] else {}
-    return EDITS[KIND[ticker]] | SHARED | more
-
-
-def test_the_file_has_the_house_form_and_no_block(ticker: str, made: Made) -> None:
-    store, row, built, file, on = made
-    read, report = Reading(built.content), dcf_check.check(store, row, file, on=on)
-    assert not report.blocks, report.blocks
-    assert not [f.words for f in report.findings if f.id == "S8"]  # no text is cut off
-    lends = "credit_funded_share" in SETS[ticker]
-    assert lends is any(f.id == "A10" and "twice" in f.words for f in report.flags)
-    assert tuple(read.book.sheetnames) == TABS
-    for ws in read.book.worksheets:
-        assert ws.freeze_panes is None and not ws.merged_cells.ranges
-        assert not len(ws.conditional_formatting)
-        assert {d.height for d in ws.row_dimensions.values()} == {20.0}
-        for cells in ws.iter_rows():
-            for c in cells:
-                assert not c.alignment.wrap_text
-    spec, shown = load_spec(ticker), {str(v) for v in read.figures.values()}
-    assert spec is not None
-    for name in (*(s.label for s in spec.segments), *spec.not_modeled):
-        assert any(name in words for words in shown), name
-
-
-def test_each_stated_input_has_one_cell(ticker: str, made: Made) -> None:
-    _, row, built, _, _ = made
-    entries = [e["key"] for e in built.cell_map["entries"]]
-    assert len(entries) == len(set(entries))
-    unseen = json.loads(row["detail_json"])["inputs"].keys() - set(entries)
-    assert unseen == ({"overlay"} if not SETS[ticker]["overlay"] else set())
-
-
-def test_an_edit_in_the_file_comes_back_as_a_run(ticker: str, made: Made) -> None:
-    store, row, built, file, on = made
-    edits = _edits(ticker)
-    content = kit.edited(row, store, built.content, edits, day=on)
-    file.with_name("edited.xlsx").write_bytes(content)
-    store.begin()
-    try:
-        back = dcf.import_sheet(
-            store, ticker, file.with_name("edited.xlsx"), on=on, reason="A test of the edit"
-        )
-        detail = json.loads(back["detail_json"])
-    finally:
-        store.rollback()
-    want = dcf.case_values(_engine(ticker), SETS[ticker] | edits)
-    assert float(back["value"]) == pytest.approx(want["base"], rel=1e-9)
-    assert want["base"] != pytest.approx(float(row["value"]))
-    assert detail["source"]["edited"] == sorted(edits)
-    assert {k: detail["inputs"][k] for k in edits} == edits
-
-
-@pytest.mark.recalc
-def test_the_workbook_recalculates_as_the_kernel_values(ticker: str, made: Made) -> None:
-    _, _, built, file, _ = made
-    assert not kit.differences(file)
-    sheet, cells = kit.Recalculated(file), dict(built.cell_map["results"]["cells"])
-    cells["expected"] = f"{get_column_letter(WEIGHTED)}{cells['base'].lstrip('ABCDEF')}"
-    engine, i, edits = _engine(ticker), SETS[ticker], _edits(ticker)
-    typed = {kit.cells_of(built, k): v for k, v in edits.items()}
-    for changes, inputs in ((None, i), (typed, i | edits)):
-        solution, want = sheet.solve(changes), dcf.run(engine, inputs)["scenarios"]
-        for case, cell in cells.items():
-            value = want[case] if case == "expected" else want[case]["value_per_share"]
-            got = float(sheet.cell(solution, "Valuation", cell))
-            assert got == pytest.approx(value, rel=1e-9), case
-
-
-@pytest.mark.recalc
-@pytest.mark.parametrize("name", ["MELI ramp", "MELI mid-year"])
-def test_a_credit_book_recalculates_as_the_kernel_values(tmp_path: Path, name: str) -> None:
-    """The same with a funded share that moves, and with a part of the year reported."""
-    engine, i = _engine(name), RUNS[name]
-    on = dt.date.fromordinal(i["valuation_date"]).isoformat()
-    store = kit.store_for(tmp_path, "MELI")
-    kit.evidence(store, "MELI", on=on, price=i["price"])
-    row = kit.saved(store, "MELI", engine, i, on=on)
-    built = dcf_workbook.build(row, store, on)
-    store.close()
-    (file := tmp_path / "model.xlsx").write_bytes(built.content)
-    assert not kit.differences(file)
-    sheet = kit.Recalculated(file)
-    share = {"credit_funded_share:4": 0.5} if name == "MELI ramp" else {"ytd:credit_cash_m": -400.0}
-    for changes, inputs in ((None, i), (share, i | share)):
-        typed = {kit.cells_of(built, k): v for k, v in changes.items()} if changes else None
-        solution, want = sheet.solve(typed), dcf.run(engine, inputs)["scenarios"]
-        for case, cell in built.cell_map["results"]["cells"].items():
-            got = float(sheet.cell(solution, "Valuation", cell))
-            assert got == pytest.approx(want[case]["value_per_share"], rel=1e-9), case
-
-
 @pytest.mark.parametrize(
     ("name", "engine", "inputs", "edit"),
     [
@@ -507,8 +375,7 @@ def test_an_older_run_of_a_company_with_a_spec_still_works(
     store = kit.store_for(tmp_path, name)
     kit.evidence(store, name, price=inputs["price"])
     row = kit.saved(store, name, engine, inputs)
-    (file := tmp_path / "old.xlsx").write_bytes(dcf_workbook.build(row, store, kit.ON).content)
-    assert not dcf_check.check(store, row, file, on=kit.ON).blocks
+    assert not dcf_check.check_run(store, row, on=kit.ON).blocks
     done = dcf.edit(store, name, edit, on=kit.ON)
     want = dcf.value_of(engine, inputs | {k: float(v) for k, v in edit.items()})
     assert done["value"] == pytest.approx(want)
