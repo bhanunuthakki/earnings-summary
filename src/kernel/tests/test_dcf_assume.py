@@ -275,3 +275,85 @@ def test_a_driver_run_without_a_spec_is_refused_before_any_call(tmp_path: Path) 
     with pytest.raises(dcf.DcfError, match="needs a spec"):
         _propose(store, "ACME", {})
     assert store.runs("llm_call") == []
+
+
+def test_context_includes_extra_opex_consensus_eps_and_spec_historical_metrics(
+    tmp_path: Path,
+) -> None:
+    store = _store(tmp_path, "NOW")
+    issuer_id = store.issuer_id("NOW")
+    assert issuer_id is not None
+    doc_id = int(store.documents(issuer_id=issuer_id)[0]["id"])
+    store.begin()
+    store.ensure_metrics(
+        [
+            {"key": "fin:research_and_development", "family": "financial", "label": "R&D"},
+            {"key": "kpi:NOW:adjusted_fcf", "family": "kpi", "label": "Adjusted FCF"},
+        ]
+    )
+    store.insert_rows(
+        "facts",
+        [
+            {
+                "issuer_id": issuer_id,
+                "document_id": doc_id,
+                "metric_key": "fin:research_and_development",
+                "period_end": "2025-12-31",
+                "period_type": "FY",
+                "value": 2_500_000_000.0,
+                "unit": "USD",
+                "currency": "USD",
+                "dims_json": "{}",
+                "kind": "reported",
+                "status": "admitted",
+            },
+            {
+                "issuer_id": issuer_id,
+                "document_id": doc_id,
+                "metric_key": "kpi:NOW:adjusted_fcf",
+                "period_end": "2025-12-31",
+                "period_type": "FY",
+                "value": 3_400_000_000.0,
+                "unit": "USD",
+                "currency": "USD",
+                "dims_json": "{}",
+                "kind": "reported",
+                "status": "admitted",
+            },
+        ],
+    )
+    store.commit()
+    base = dcf.latest(store, "NOW")
+    assert base is not None
+    detail = json.loads(base["detail_json"])
+    spec = dcf_drivers.load_spec("NOW")
+    assert spec is not None
+    ctx = dcf_assume.context(store, "NOW", detail["inputs"], on=kit.ON, spec=spec)
+    assert "fin:research_and_development FY 2025-12-31" in ctx
+    assert "consensus EPS 2026-12-31:" in ctx and "consensus EPS 2027-12-31:" in ctx
+    assert "3,400,000,000" in ctx and "e+" not in ctx
+
+
+def test_save_blocks_and_rolls_back_when_dcf_gate_has_block(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kernel import dcf_check
+
+    store = _store(tmp_path, "NOW")
+    before = dcf.latest(store, "NOW")
+    assert before is not None
+    answer = _answer("NOW", _cite(store, "NOW"), base__expansion=[0.21, 0.19, 0.15, 0.11])
+    got, _ = _propose(store, "NOW", answer)
+    blocked = dcf_check.Report((dcf_check.Finding("M1", "block", ("run:outputs",), "broken"),))
+
+    def fake_check(*_a: object, **_kw: object) -> dcf_check.Report:
+        return blocked
+
+    monkeypatch.setattr(dcf_check, "check_run", fake_check)
+    # Also verify savepoint rollback works inside a caller-owned outer transaction
+    store.begin()
+    with pytest.raises(dcf.DcfError, match="blocked by DCF gate"):
+        dcf_assume.save(store, "NOW", got, on=kit.ON)
+    store.commit()
+    after = dcf.latest(store, "NOW")
+    assert after is not None and int(after["id"]) == int(before["id"])

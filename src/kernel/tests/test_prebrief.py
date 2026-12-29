@@ -515,3 +515,60 @@ def test_prebrief_omits_earlier_quarter_red_team_and_keeps_current_cycle(
     assert b["earlier_red_team_count"] == 1
     # Stale red-team item stays open in journal
     assert len(store.journal(issuer_id=1, status="open")) == 3
+
+
+def test_bundle_caps_evidence_at_release_cutoff_to_prevent_c5_leakage(store: KernelStore) -> None:
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    store.begin()
+    # Suppose the upcoming quarter's earnings release was already filed on 2027-02-01
+    store.insert_one(
+        "documents",
+        {
+            "issuer_id": 1,
+            "kind": "sec_earnings_filing",
+            "period_end": plan.period_end,
+            "filed_at": "2027-02-01T21:00:00+00:00",
+            "fetched_at": "2027-02-01T21:05:00+00:00",
+            "url": "https://example.invalid/release",
+            "bytes_status": "copied",
+            "sha256": "deadbeef" * 8,
+        },
+    )
+    # Post-release consensus row dated 2027-02-05 should NOT be picked up when as_of is 2027-02-10
+    store.insert_rows(
+        "series",
+        [
+            {
+                "ticker": "ACME",
+                "kind": "consensus",
+                "series_key": f"consensus:ACME:eps_q:{plan.period_end}",
+                "observed_on": "2027-01-25",
+                "value": 2.10,
+                "unit": "per_share",
+                "currency": "USD",
+                "publisher": "yahoo_finance",
+                "detail_json": "{}",
+                "captured_at": "2027-01-25T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+            {
+                "ticker": "ACME",
+                "kind": "consensus",
+                "series_key": f"consensus:ACME:eps_q:{plan.period_end}",
+                "observed_on": "2027-02-05",
+                "value": 2.95,
+                "unit": "per_share",
+                "currency": "USD",
+                "publisher": "yahoo_finance",
+                "detail_json": "{}",
+                "captured_at": "2027-02-05T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+        ],
+    )
+    store.commit()
+    b = prebrief.bundle(store, plan, dt.date(2027, 2, 10))
+    eps_rows = [c for c in b["consensus"] if c["measure"] == "eps"]
+    assert len(eps_rows) == 1
+    assert eps_rows[0]["observed_on"] == "2027-01-25" and eps_rows[0]["value"] == 2.10

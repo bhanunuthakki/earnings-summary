@@ -325,20 +325,39 @@ def _check_history(
                         )
                     )
 
-    # M3: segments sum to total revenue
+    # M3: segments sum to total revenue (only block when all declared spec segments are mapped;
+    # overlay is optional in history since forecast-only overlays have no historical rows; emit a
+    # visible flag if declared segments are partially unmapped so gaps are never silent)
     rev_row = by_key.get("revenue")
-    seg_keys = [
-        k
-        for k in (
-            "seg_a_revenue",
-            "seg_b_revenue",
-            "seg_c_revenue",
-            "seg_d_revenue",
-            "overlay_revenue",
+    declared_segs = [f"{s.key}_revenue" for s in spec.segments] if spec is not None else []
+    missing_segs = [k for k in declared_segs if k not in by_key]
+    if declared_segs:
+        seg_keys = [
+            *[k for k in declared_segs if k in by_key],
+            *(["overlay_revenue"] if "overlay_revenue" in by_key else []),
+        ]
+    else:
+        seg_keys = [
+            k
+            for k in (
+                "seg_a_revenue",
+                "seg_b_revenue",
+                "seg_c_revenue",
+                "seg_d_revenue",
+                "overlay_revenue",
+            )
+            if k in by_key
+        ]
+    if rev_row is not None and missing_segs and seg_keys:
+        findings.append(
+            Finding(
+                "M3",
+                "flag",
+                ("run:history:revenue",),
+                f"Segment sum not checked: missing history for {', '.join(missing_segs)}",
+            )
         )
-        if k in by_key
-    ]
-    if rev_row is not None and seg_keys:
+    elif rev_row is not None and seg_keys:
         sev_m3 = "block" if any(k in hist_map for k in seg_keys) else "flag"
         rev_cells = cast(dict[str, dict[str, Any]], rev_row.get("cells") or {})
         for col in (*dcf_history.FY_COLS, "ltm"):

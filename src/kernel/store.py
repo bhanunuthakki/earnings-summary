@@ -351,6 +351,17 @@ class KernelStore:
         self.conn.rollback()
         self._ends_at = None  # ``total_changes`` does not go back
 
+    def savepoint(self, name: str) -> None:
+        self.conn.execute(f"SAVEPOINT {name}")
+
+    def release_savepoint(self, name: str) -> None:
+        self.conn.execute(f"RELEASE SAVEPOINT {name}")
+
+    def rollback_to(self, name: str) -> None:
+        self.conn.execute(f"ROLLBACK TO SAVEPOINT {name}")
+        self.conn.execute(f"RELEASE SAVEPOINT {name}")
+        self._ends_at = None  # ``total_changes`` does not go back
+
     def check(self) -> list[str]:
         """Return integrity and foreign-key problems; an empty list means clean."""
         problems = [

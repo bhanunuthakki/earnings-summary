@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -836,10 +837,35 @@ def test_guidance_shows_beside_the_model_without_an_actual(
     assert actual.startswith("43.0% [f:") if other_name else actual == "n/a"
 
 
+def _clear_driver(store: KernelStore, run: sqlite3.Row) -> None:
+    """Record a cleared run-native grade for ``run`` so ``owner_model`` admits it."""
+    from kernel import dcf_judge
+
+    ticker = str(run["ticker"])
+    _, dims = dcf_judge.rubric()
+    has_hist = isinstance(json.loads(run["detail_json"] or "{}").get("history"), dict)
+    reply = json.dumps(
+        {
+            "scores": {d: 4.5 for d in dims if d != "historicals" or has_hist},
+            "questions": {k: "checked" for k in dcf_judge.QUESTIONS},
+            "findings": [],
+        }
+    )
+    dcf_judge.grade_run(
+        store, ticker, "gemini-4-neon-high", lambda _p: reply, on="2026-11-19", gate=False
+    )
+
+
+def test_ungraded_driver_dcf_is_withheld_from_owner_model(store: KernelStore) -> None:
+    dcf.save(store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"})
+    assert drivers.owner_model(store, "ACME") is None
+
+
 def test_a_driver_model_shows_its_rate_multiple_and_implied_growth(store: KernelStore) -> None:
     run = dcf.save(
         store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"}
     )
+    _clear_driver(store, run)
     table, rows = _model(store)
     out, cite = json.loads(run["detail_json"])["outputs"], f"[s:{run['id']}]"
     assert rows["Assumption"][-1] == f"{drivers.OWNER}: Year-10"
@@ -961,7 +987,10 @@ def _guide(
 ) -> tuple[str, dict[str, list[str]]]:  # fmt: skip
     """The section once a call that starts with ``opening`` guides ``metric`` and revenue, and the
     owner-model rows."""
-    dcf.save(store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"})
+    run = dcf.save(
+        store, "ACME", "driver:acv", synthetic.ACV, on="2026-11-19", source={"kind": "test"}
+    )
+    _clear_driver(store, run)
     actuals = {"fin:gross_profit": 30e6, "fin:operating_income": 6e6, "fin:eps_diluted": 0.8}
     store.begin()
     store.ensure_metrics([{"key": k, "family": "financial", "label": k[4:]} for k in actuals])

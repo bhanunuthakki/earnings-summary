@@ -12,7 +12,6 @@ stores a ``runs`` row (``job = "cohesion_grade"``).
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import re
 import sqlite3
@@ -28,8 +27,8 @@ from kernel.store import KernelStore
 
 JOB = "cohesion_grade"
 RUBRIC = Path(__file__).resolve().parent / "evals" / "rubrics" / "cohesion.md"
-PASS_MARK = 4.0
-SEVERITIES = ("P0", "P1", "P2")
+PASS_MARK = judge.PASS_MARK
+SEVERITIES = judge.SEVERITIES
 STALE_PRICE_DAYS = 7
 ARTIFACT_CHAR_BUDGET = 25_000
 PACKET_CHARS = 180_000
@@ -56,8 +55,8 @@ RELEASE_DOC_KINDS = frozenset(
     }
 )
 CALL_DOC_KINDS = frozenset({"earnings_call", "ir_transcript", "ir_presentation"})
-_DIMENSION = re.compile(r"^## Dimension: (\w+)", re.MULTILINE)
-_CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
+_DIMENSION = judge.DIMENSION_RE
+_CITE = judge.CITE_RE
 _SERIES_CITE = re.compile(r"\[s:(\d+)\]")
 _FACT_CITE = re.compile(r"\[f:(\d+)\]")
 _PASSAGE_CITE = re.compile(r"\[p:(\d+)\]")
@@ -261,16 +260,15 @@ Ask = Callable[[str], str]
 
 def rubric() -> tuple[str, tuple[str, ...]]:
     """The cohesion rubric text and its dimensions (``X1``–``X6``)."""
-    text = RUBRIC.read_text("utf-8")
-    return text, tuple(_DIMENSION.findall(text))
+    return judge.rubric_dimensions(RUBRIC)
 
 
 def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return judge.sha256_text(text)
 
 
 def _now() -> str:
-    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    return judge.utc_now()
 
 
 def _norm_ws(text: str) -> str:
