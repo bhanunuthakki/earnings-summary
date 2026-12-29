@@ -22,8 +22,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from kernel.dcf_cells import iff, line, same
-
 YEARS = 10
 ANCHORS = (1, 2, 5, 10)  # the forecast years a lever is set for
 DAYS = 365
@@ -149,31 +147,30 @@ def _acv_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
         y, before, overlay_before = k + 1, acv, overlay
         kept = 1 - lever["lost_customers"][k] - lever["contraction"][k] + lever["expansion"][k]
         acquired = before * yearly(f, "acquired_acv_pct", y)
-        core = line("core_acv", y, core * kept + acquired)
+        core = core * kept + acquired
         overlay = 0.0
         if sold:
             price = lever["overlay_uplift"][k] * lever["overlay_usage"][k]
             on_core = core * lever["overlay_penetration"][k] * price
-            overlay = line("overlay_acv", y, iff(same(f["overlay"], 1), on_core, 0.0))
-        acv = line("acv", y, core + overlay)
+            overlay = on_core if f["overlay"] == 1 else 0.0
+        acv = core + overlay
         earned = yearly(f, "acv_to_revenue", y, 1.0)
-        subscription = line("subscription_revenue", y, earned * (before + acv) / 2)
+        subscription = earned * (before + acv) / 2
         services_pct = yearly(f, "services_pct", y)
         margin = lever["core_gross_margin"][k]
         gross = subscription * (margin + services_pct * yearly(f, "services_gross_margin", y))
         if sold:
             overlay_revenue = earned * (overlay_before + overlay) / 2
-            overlay_revenue = line("overlay_revenue", y, overlay_revenue)
             gross = gross - overlay_revenue * (margin - lever["overlay_gross_margin"][k])
         rows.append(
             {
                 "acv": acv,
                 "subscription_revenue": subscription,
-                "revenue": line("revenue", y, subscription * (1 + services_pct)),
+                "revenue": subscription * (1 + services_pct),
                 # before stock compensation, amortization and one-offs
-                "gross_profit": line("gross_profit", y, gross),
-                "deferred_revenue": line("deferred_revenue", y, lever["deferred_revenue"][k] * acv),
-                "contracts_added": line("contracts_added", y, acv - before),
+                "gross_profit": gross,
+                "deferred_revenue": lever["deferred_revenue"][k] * acv,
+                "contracts_added": acv - before,
             }
         )
     return rows
@@ -190,21 +187,20 @@ def _segment_rows(f: Numbers, lever: Paths, volume: str) -> list[dict[str, Any]]
         priced, keeps = f"{slot}_price" in lever, f"{slot}_take_rate" in lever
         units = f[f"open:{slot}_units_m"] if priced else 0.0
         price = amount / units if priced else 0.0
-        label = f"{slot}_amount" if keeps else f"{slot}_revenue"
         for k, r in enumerate(rows):
-            y, grown = k + 1, 1 + lever[f"{slot}_volume"][k]
+            grown = 1 + lever[f"{slot}_volume"][k]
             r[f"{slot}_volume_growth"] = lever[f"{slot}_volume"][k]
             if priced:
-                units = line(f"{slot}_units", y, units * grown)
-                price = line(f"{slot}_unit_price", y, price * (1 + lever[f"{slot}_price"][k]))
-                amount = line(label, y, units * price)
+                units = units * grown
+                price = price * (1 + lever[f"{slot}_price"][k])
+                amount = units * price
                 r["units"] = r.get("units", 0.0) + units
             else:
-                amount = line(label, y, amount * grown)
+                amount = amount * grown
             kept = amount
             if keeps:
                 r["volume"] = r.get("volume", 0.0) + amount
-                kept = line(f"{slot}_revenue", y, amount * lever[f"{slot}_take_rate"][k])
+                kept = amount * lever[f"{slot}_take_rate"][k]
             r[slot] = kept
     return rows
 
@@ -218,7 +214,7 @@ def _other(f: Numbers, year: int, own: Any) -> Any:
     """The revenue of no segment, as a share of theirs; a run without an opening one has none."""
     if "open:other_revenue_m" not in f:
         return 0.0
-    return line("other_revenue", year, own * yearly(f, "other_revenue_pct", year))
+    return own * yearly(f, "other_revenue_pct", year)
 
 
 def _capacity_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
@@ -227,8 +223,8 @@ def _capacity_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     for k, r in enumerate(rows):
         y, own = k + 1, _segments_of(r)
         other = _other(f, y, own)
-        r["revenue"] = line("revenue", y, own + other)
-        r["gross_profit"] = line("gross_profit", y, r["revenue"] * lever["gross_margin"][k])
+        r["revenue"] = own + other
+        r["gross_profit"] = r["revenue"] * lever["gross_margin"][k]
     return rows
 
 
@@ -237,11 +233,9 @@ def _wafer_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     rows = _segment_rows(f, lever, "revenue")
     for k, r in enumerate(rows):
         y, own = k + 1, _segments_of(r)
-        shipped = line("wafers", y, r["units"])
-        line("blended_price", y, own / shipped)
         other = _other(f, y, own)
-        r["revenue"] = line("revenue", y, own + other)
-        r["gross_profit"] = line("gross_profit", y, r["revenue"] * lever["gross_margin"][k])
+        r["revenue"] = own + other
+        r["gross_profit"] = r["revenue"] * lever["gross_margin"][k]
     return rows
 
 
@@ -257,7 +251,7 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     sleeve = "payment_volume" in lever
 
     def held(v: Any) -> Any:
-        return iff(same(f["overlay"], 1), v, 0.0)
+        return v if f["overlay"] == 1 else 0.0
 
     paid = held(f["open:payment_volume_m"]) if sleeve else 0.0
     book = held(f["open:credit_book_m"]) if sleeve else 0.0
@@ -274,34 +268,32 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     )
     for k, r in enumerate(rows):
         y, own = k + 1, _segments_of(r)
-        line("gross_volume", y, r["volume"])
         other = _other(f, y, own)
         core = own + other
         revenue, gross = core, core * lever["gross_margin"][k]
         if sleeve:
-            paid = line("payment_volume", y, paid * (1 + lever["payment_volume"][k]))
+            paid = paid * (1 + lever["payment_volume"][k])
             r["payment_volume_growth"] = lever["payment_volume"][k]
-            fees = line("payment_revenue", y, paid * lever["payment_take_rate"][k])
-            before, book = book, line("credit_book", y, book * (1 + lever["credit_book"][k]))
+            fees = paid * lever["payment_take_rate"][k]
+            before, book = book, book * (1 + lever["credit_book"][k])
             r["credit_book"] = book
-            average = line("average_credit_book", y, (before + book) / 2)
-            earned = line("credit_revenue", y, average * lever["credit_yield"][k])
+            average = (before + book) / 2
+            earned = average * lever["credit_yield"][k]
             was, funded = funded, yearly(f, "credit_funded_share", y)
             interest = average * funded * yearly(f, "credit_funding_cost", y)
-            interest = line("credit_funding_cost", y, interest)
-            r["credit_losses"] = line("credit_losses", y, average * lever["credit_losses"][k])
+            r["credit_losses"] = average * lever["credit_losses"][k]
             if has_allowance:
                 prev_allow = allowance
-                allowance = line("credit_allowance", y, book * yearly(f, "credit_allowance_pct", y))
+                allowance = book * yearly(f, "credit_allowance_pct", y)
                 r["credit_allowance"] = allowance
                 own_cash = before * (1 - was) - book * (1 - funded) + (allowance - prev_allow)
             else:
                 own_cash = before * (1 - was) - book * (1 - funded)
-            r["credit_cash"] = line("credit_cash", y, own_cash)
+            r["credit_cash"] = own_cash
             revenue = core + fees + earned
             gross = gross + (fees + earned) * lever["sleeve_gross_margin"][k] - interest
-        r["revenue"] = line("revenue", y, revenue)
-        r["gross_profit"] = line("gross_profit", y, gross)
+        r["revenue"] = revenue
+        r["gross_profit"] = gross
     return rows
 
 
@@ -309,12 +301,11 @@ def _channel_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     """Channels with their own gross margins, and inventory in days of the cost of what is sold."""
     rows = _segment_rows(f, lever, "revenue")
     for k, r in enumerate(rows):
-        y = k + 1
         earned = [r[s] * lever[f"{s}_gross_margin"][k] for s in SLOTS if s in r]
-        r["revenue"] = line("revenue", y, _segments_of(r))
-        r["gross_profit"] = line("gross_profit", y, sum(earned))
+        r["revenue"] = _segments_of(r)
+        r["gross_profit"] = sum(earned)
         cost = r["revenue"] - r["gross_profit"]
-        r["inventory"] = line("inventory", y, cost * lever["inventory_days"][k] / DAYS)
+        r["inventory"] = cost * lever["inventory_days"][k] / DAYS
     return rows
 
 
