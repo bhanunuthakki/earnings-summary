@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import json
 import socket
 import ssl
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, cast
 
 import pytest
+import requests
 
 from kernel import __main__ as kernel_cli
 from kernel import acquire, ir_docs, transcripts
 from kernel.store import KernelStore
+from kernel.tests.conftest import serve_http
 
 
 @pytest.fixture(autouse=True)
@@ -432,3 +437,143 @@ def test_feeds_deck_links_lists_the_pages_and_takes_the_links(
     assert json.loads(capsys.readouterr().out)["links"][0]["status"] == "acquired"
     said.write_text('{"url": 1}', encoding="utf-8")
     assert kernel_cli.main([*base, "--links", str(said)]) == 4
+
+
+# --- the public fetch -----------------------------------------------------------------------------
+
+PUBLIC = "93.184.216.34"
+
+
+class Site:
+    """Synthetic public hosts on one loopback server: a path answers (status, headers, body).
+    ``hosts`` is the name service; ``dialled`` is each address a socket was opened to."""
+
+    def __init__(self) -> None:
+        self.pages: dict[str, tuple[int, dict[str, str], bytes]] = {}
+        self.hosts: dict[str, list[str]] = {"example.com": [PUBLIC], "other.example": [PUBLIC]}
+        self.dialled: list[tuple[str, int]] = []
+        self.asked: list[tuple[str, str, str]] = []  # host, path, user agent
+
+    def resolve(
+        self, host: str, port: int | None, *_args: object, **_kwargs: object
+    ) -> list[tuple[int, int, int, str, tuple[str, int]]]:
+        answers = self.hosts.get(host, [host])  # a literal address is its own answer
+        address = answers.pop(0) if len(answers) > 1 else answers[0]
+        return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", (address, port or 0))]
+
+
+@contextmanager
+def public_site(monkeypatch: pytest.MonkeyPatch) -> Generator[Site]:
+    site = Site()
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+        def do_GET(self) -> None:
+            agent = self.headers["User-Agent"]
+            site.asked.append((self.headers["Host"], self.path, agent))
+            status, headers, body = site.pages.get(self.path, (404, {}, b""))
+            self.send_response(status)
+            for name, value in ({"Content-Length": str(len(body))} | headers).items():
+                self.send_header(name, value)
+            self.end_headers()
+            self.wfile.write(body)
+
+    with serve_http(Handler) as base:
+        here = ("127.0.0.1", int(base.rsplit(":", 1)[1]))
+
+        class Wire(socket.socket):
+            def connect(self, address: Any) -> None:
+                site.dialled.append(tuple(address))
+                super().connect(here)
+
+        with monkeypatch.context() as patched:
+            patched.setattr(socket, "getaddrinfo", site.resolve)
+            patched.setattr(socket, "socket", Wire)
+            yield site
+
+
+def test_a_public_file_is_fetched_from_the_address_that_was_checked(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("http_proxy", "http://127.0.0.1:9")  # never used
+    with public_site(monkeypatch) as site:
+        site.pages["/a%20b.pdf"] = (200, {}, b"%PDF-1")
+        assert ir_docs.fetch_public_bytes("http://example.com/a b.pdf") == b"%PDF-1"
+        assert site.dialled == [(PUBLIC, 80)]
+        assert site.asked == [("example.com", "/a%20b.pdf", acquire.DEFAULT_USER_AGENT)]
+        # The name answers a public address to the check and a private one to the connection.
+        site.dialled.clear()
+        site.hosts["example.com"] = [PUBLIC, "127.0.0.1"]
+        with pytest.raises(ir_docs.UnsafeURLError, match="private_address"):
+            ir_docs.fetch_public_bytes("http://example.com/a b.pdf")
+        assert site.dialled == []
+
+
+@pytest.mark.parametrize(
+    ("url", "reason"),
+    [
+        ("http://127.0.0.1/x", "private_address"),
+        ("http://localhost/x", "private_address"),
+        ("http://[::1]/x", "private_address"),
+        ("http://10.0.0.5/x", "private_address"),
+        ("http://192.168.1.1/x", "private_address"),
+        ("http://100.100.1.1/x", "private_address"),  # a tailnet address
+        ("http://169.254.169.254/latest/meta-data", "private_address"),
+        ("http://[::ffff:127.0.0.1]/x", "private_address"),
+        ("ftp://example.com/x", "not_http"),
+        ("file:///etc/passwd", "not_http"),
+    ],
+)
+def test_a_private_address_is_refused_first_hand_and_as_a_redirect(
+    url: str, reason: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with public_site(monkeypatch) as site:
+        with pytest.raises(ir_docs.UnsafeURLError, match=reason):
+            ir_docs.fetch_public_bytes(url)
+        assert site.dialled == []
+        site.pages["/go"] = (302, {"Location": url}, b"")
+        with pytest.raises((ir_docs.UnsafeURLError, requests.HTTPError)):
+            ir_docs.fetch_public_bytes("http://example.com/go")  # urllib refuses ``file:`` itself
+        assert site.dialled == [(PUBLIC, 80)]
+
+
+def test_a_redirect_to_a_public_host_is_followed_without_the_sec_contact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(acquire.SEC_CONTACT_ENV, "Owner owner@example.com")
+    with public_site(monkeypatch) as site:
+        site.hosts["www.sec.gov"] = [PUBLIC]
+        site.pages["/old"] = (301, {"Location": "http://other.example/new"}, b"")
+        site.pages["/new"] = (200, {}, b"moved")
+        assert ir_docs.fetch_public_bytes("http://www.sec.gov/old") == b"moved"
+        assert [(host, agent) for host, _, agent in site.asked] == [
+            ("www.sec.gov", "Owner owner@example.com"),
+            ("other.example", acquire.DEFAULT_USER_AGENT),
+        ]
+        site.pages["/port"] = (302, {"Location": "http://example.com:99999/x"}, b"")
+        with pytest.raises(ir_docs.UnsafeURLError, match="malformed_url"):
+            ir_docs.fetch_public_bytes("http://example.com/port")
+        site.pages["/loop"] = (302, {"Location": "/loop"}, b"")
+        with pytest.raises(requests.HTTPError):
+            ir_docs.fetch_public_bytes("http://example.com/loop")
+
+
+def test_a_response_over_the_limit_or_cut_short_is_refused(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with public_site(monkeypatch) as site:
+        packed = gzip.compress(b"x" * 5000)
+        site.pages |= {
+            "/ten": (200, {}, b"x" * 10),
+            "/bomb": (200, {"Content-Encoding": "gzip"}, packed),
+            "/cut": (200, {"Content-Length": "99"}, b"x" * 10),
+        }
+        assert ir_docs.fetch_public_bytes("http://example.com/ten", max_bytes=10) == b"x" * 10
+        assert ir_docs.fetch_public_bytes("http://example.com/bomb") == b"x" * 5000
+        for path, limit in (("/ten", 9), ("/bomb", 4999)):
+            with pytest.raises(ir_docs.OversizeError, match="too_large"):
+                ir_docs.fetch_public_bytes(f"http://example.com{path}", max_bytes=limit)
+        with pytest.raises(requests.ConnectionError, match="incomplete_response"):
+            ir_docs.fetch_public_bytes("http://example.com/cut")

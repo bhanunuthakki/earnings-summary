@@ -95,7 +95,6 @@ class Lensed:
     items: list[int] = field(default_factory=list[int])
     failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     reason: str | None = None
-    relabelled: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
 
 def lens_for(ticker: str, day: dt.date) -> str:
@@ -403,7 +402,6 @@ def write(
             model=model,
             prompt_version=PROMPT_VERSION,
             thesis=thesis.get(ticker),
-            relabel=attempt == 1,
         )
         if result.saved or attempt:
             break
@@ -412,11 +410,11 @@ def write(
         failures = [asdict(f) for f in result.failures][:20]
         return Lensed(kind, ticker, "refused", None, period, bundle.get("lens"), failures=failures)
     done = Lensed(kind, ticker, "reused" if result.reused else "saved", result.artifact_id, period)
-    done.lens, done.relabelled = bundle.get("lens"), result.relabelled
+    done.lens = bundle.get("lens")
     if result.reused or result.artifact_id is None:
         return done
     if kind == "red_team":
-        saved = store.artifact_by_id(result.artifact_id)  # a currency label may be corrected in it
+        saved = store.artifact_by_id(result.artifact_id)  # its fact tokens are written out
         attacks = items(str(saved["body_md"]) if saved is not None else body)
         done.items = record_items(store, ticker, attacks, result.artifact_id, today.isoformat()[:7])
     return done
@@ -436,10 +434,9 @@ def write_book(
     asked = prompt("red_team", bundle | {"lens": "book"})
     body = writer(asked, "BOOK").strip()
     failures: list[artifacts.GateFailure] = []
-    citations: list[dict[str, object]] = []
     for attempt in range(2):
-        body, failures, citations = artifacts.settled(
-            store, body, None, verdicts, unported, require_case=False, relabel=attempt == 1
+        body, failures, _ = artifacts.settled(
+            store, body, None, verdicts, unported, require_case=False
         )
         if not failures or attempt:
             break
@@ -449,7 +446,6 @@ def write_book(
         return Lensed("red_team", "BOOK", "refused", period_end=bundle["as_of"], failures=shown)
     found = items(body)
     done = Lensed("red_team", "BOOK", "saved", period_end=bundle["as_of"], lens="book")
-    done.relabelled = artifacts.corrections(citations)
     style_read = {"style": bundle["style_loadings"]}
     done.items = record_items(store, None, found, None, month, {"style_drift": style_read})
     return done
@@ -462,7 +458,6 @@ def acquire_proxy(store: KernelStore, ticker: str, today: dt.date) -> dict[str, 
 
 
 RESPONSES = ("refute", "accept", "defer")
-EARLIER_QUARTER_TAG = "from an earlier quarter"
 
 
 def is_earlier_quarter(item: Mapping[str, Any], latest_period_end: str | None) -> bool:
@@ -483,21 +478,6 @@ def is_earlier_quarter(item: Mapping[str, Any], latest_period_end: str | None) -
     if not created and detail.get("month"):
         created = f"{str(detail['month'])[:7]}-28"
     return bool(created) and created <= latest_period_end[:10]
-
-
-def annotate_quarter_age(
-    items_list: list[Any] | tuple[Any, ...], latest_period_end: str | None
-) -> list[dict[str, Any]]:
-    """Return open red-team items with an explicit ``quarter_age`` tag for earlier-quarter items,
-    keeping every open item open until the owner responds."""
-    out: list[dict[str, Any]] = []
-    for row in items_list:
-        entry = dict(row)
-        entry["quarter_age"] = (
-            EARLIER_QUARTER_TAG if is_earlier_quarter(entry, latest_period_end) else None
-        )
-        out.append(entry)
-    return out
 
 
 def respond(

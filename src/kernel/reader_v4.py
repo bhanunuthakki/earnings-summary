@@ -154,6 +154,40 @@ def grid(
     )
 
 
+def empty(line: str) -> str:
+    return f"<p class='k-empty'>{escape(line)}</p>"
+
+
+def pct(value: object, signed: bool = True, digits: int = 1) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "—"
+    return f"{value:+.{digits}f}%" if signed else f"{value:.{digits}f}%"
+
+
+def cell_grid(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    """A plain table inside a box or a drawer, from cells already escaped. A cell that starts
+    with '#' is a figure, and its header takes the same side."""
+    if not rows:
+        return empty("None.")
+    head = "".join(
+        column(h, num=any(len(r) > i and r[i].startswith("#") for r in rows))
+        for i, h in enumerate(headers)
+    )
+    body = "".join(
+        "<tr>"
+        + "".join(
+            f"<td class='num'>{c[1:]}</td>" if c.startswith("#") else f"<td>{c}</td>" for c in r
+        )
+        + "</tr>"
+        for r in rows
+    )
+    slim = " slim" if len(headers) < 4 else ""
+    return (
+        f"<div class='scroll'><table class='tbl dense{slim}'><thead><tr>{head}</tr></thead>"
+        f"<tbody>{body}</tbody></table></div>"
+    )
+
+
 def _title(title: str, lede: str, aside: str = "") -> str:
     return (
         f"<div class='head-row'><div class='k-doc-mast'><h1 class='k-section-title'>{escape(title)}"
@@ -3395,164 +3429,6 @@ AUTOMATIONS = (
 )
 
 
-class ChatTool(NamedTuple):
-    tool: str
-    title: str
-    saves: str
-    summary: str
-    included: Sequence[tuple[str, str]]
-    why: str
-    technical: Sequence[str]
-
-
-CHAT_TOOLS = (
-    ChatTool(
-        "ownership_disclosure_scan",
-        "13F & Congress ownership scan",
-        "Nothing",
-        "Shows what 20 well-known growth, technology and macro investors bought and sold in the "
-        "latest reported quarter, and what members of Congress reported trading.",
-        (
-            (
-                "Agreement and divergent positioning",
-                "lists the names where investors moved the same way apart from the names where some "
-                "bought and others sold. Their mandates differ: a macro fund can hedge what a "
-                "long-term holder adds to.",
-            ),
-            (
-                "13F limits",
-                "holdings are as of quarter end and arrive up to 45 days later. Short positions are "
-                "not reported.",
-            ),
-            (
-                "House trades",
-                "are downloaded automatically from the House Clerk. A scanned paper report is "
-                "listed with its link, not read.",
-            ),
-            (
-                "Senate trades",
-                "need a visible browser, because the Senate site blocks automatic downloads. If that "
-                "check is skipped, the answer says the Senate was not checked.",
-            ),
-        ),
-        "It is background on what other people did, not evidence about your companies. So it is "
-        "never scheduled, and nothing from it is stored in the database.",
-        (
-            "src/kernel/skills/ownership-disclosure-scan/SKILL.md",
-            "src/kernel/skills/ownership-disclosure-scan/scripts/ownership_scan.py 13f --all",
-            "src/kernel/skills/ownership-disclosure-scan/scripts/ownership_scan.py house --days 60",
-            "https://efdsearch.senate.gov/search/",
-        ),
-    ),
-    ChatTool(
-        "kernel_operate",
-        "On-demand lenses & kernel jobs",
-        "Reports, factors and model runs",
-        "Writes a deeper review of a company, or refreshes one part of the research, when you ask.",
-        (
-            ("Bear case and red team", "argue against a company you hold, or the whole portfolio."),
-            ("Executive pay", "reads the latest proxy statement and reviews how leaders are paid."),
-            ("Research memo", "writes a full memo from the company's SEC reports."),
-            (
-                "Tenets",
-                "proposes investing rules from your past decisions. None applies until you approve it.",
-            ),
-            ("Business factors", "scores what drives each company you hold."),
-            (
-                "DCF re-pricing",
-                "previews every model on new shared assumptions, and saves only after you say yes. "
-                "The Shared DCF assumptions page does this too.",
-            ),
-            (
-                "DCF check and sign-off",
-                "has a second AI model grade a workbook, and records your reason when a value far "
-                "from the price stands.",
-            ),
-            (
-                "DCF list and Sheets",
-                "lists every model with its Google Sheet, brings the Sheets up to date after a "
-                "preview, and records the kind of model you want for a company.",
-            ),
-            ("Limits", "most of these use AI calls, and they do not run in the protected hours."),
-        ),
-        "Each job answers one question you have now, and most share your AI subscription limit with "
-        "the scheduled work. Saved reports open in this reader.",
-        (
-            "src/kernel/skills/operate/SKILL.md",
-            "python -m kernel lens bear_case|red_team|exec_pay",
-            "python -m kernel research",
-            "python -m kernel tenets distill",
-            "python -m kernel feeds factors",
-            "python -m kernel dcf shared",
-            "python -m kernel dcf reprice-all",
-            "python -m kernel dcf check|signoff",
-            "python -m kernel dcf index|push-all|link|set-tier",
-            "python -m kernel eval dcf",
-        ),
-    ),
-    ChatTool(
-        "process_scorecard",
-        "Decision journal & process scorecard",
-        "Your notes, grades and tenets",
-        "Records why you made a decision before the result is known, and later compares the quality "
-        "of your reasoning with the result.",
-        (
-            (
-                "Trade notes",
-                "keeps your own words. Later thoughts are added below, never over them.",
-            ),
-            (
-                "Clarity check",
-                "asks what would prove you wrong, and sends a vague note back before it is saved. "
-                "You can choose to save it as it is.",
-            ),
-            (
-                "Scorecard",
-                "sorts decisions into four groups: clear or thin reasoning, ahead of or behind SPY.",
-            ),
-            (
-                "Tenets",
-                "lists your investing rules, and adds, approves or retires one when you say so.",
-            ),
-            ("Limits", "a decision with no grade is counted apart, not guessed."),
-        ),
-        "A note gets better in conversation, and only you can supply the reason. This reader shows "
-        "the trades that still need one in Triage.",
-        (
-            "src/kernel/skills/process/SKILL.md",
-            "python -m kernel decisions record|explain|revise|grade|review",
-            "python -m kernel decisions scorecard",
-            "python -m kernel tenets list|add|approve|reject|revert",
-        ),
-    ),
-    ChatTool(
-        "positioning_audit",
-        "Ex-post positioning audit",
-        "Nothing",
-        "Looks back at how the portfolio really behaved, and whether your sizing decisions helped.",
-        (
-            (
-                "Drawdown",
-                "finds the largest fall in the period, the holdings that caused it, and whether it "
-                "was worse than the risk model expected.",
-            ),
-            (
-                "Sizing calls",
-                "checks whether you followed through on each call, and how often it was right "
-                "against SPY.",
-            ),
-            ("Unrecorded changes", "lists large weight changes that have no decision on file."),
-            (
-                "Limits",
-                "it uses stored weights and prices, so a period without them is not judged. It shows "
-                "percentages, never dollar amounts.",
-            ),
-        ),
-        "Risk shows the portfolio you hold now. This judges past decisions, so it stays off that "
-        "page and runs when you want a review.",
-        ("python -m kernel risk audit", "src/kernel/audit.py"),
-    ),
-)
 REGISTRY = Path(__file__).with_name("schedule") / "registry.json"
 RUNNERS = {
     "windows_task_scheduler": "Windows Task Scheduler",
@@ -3720,39 +3596,6 @@ def _automations(store: KernelStore) -> str:
     )
 
 
-def _chat_tools() -> str:
-    rows: list[str] = []
-    panels: list[str] = []
-    for tool in CHAT_TOOLS:
-        ident = f"panel-{tool.tool}"
-        rows.append(
-            f"<tr data-panel='{ident}'><td><button type='button' class='row'>{escape(tool.title)}"
-            f"</button><div class='sub'>{escape(tool.tool)}</div></td><td>{escape(tool.saves)}</td>"
-            f"<td class='sub'>{escape(tool.summary)}</td></tr>"
-        )
-        included = "".join(f"<li><b>{escape(a)}:</b> {escape(b)}</li>" for a, b in tool.included)
-        lines = "".join(f"<li><code>{escape(line)}</code></li>" for line in tool.technical)
-        panels.append(
-            side_panel(
-                ident,
-                "Chat-only tool · On request",
-                tool.title,
-                f"<p>{escape(tool.summary)}</p><h3>What is included</h3>"
-                f"<ul class='check-list'>{included}</ul>"
-                f"<h3>Why it stays in chat</h3><p>{escape(tool.why)}</p>"
-                + drawer("Technical details", "Skill and commands", f"<ul>{lines}</ul>"),
-            )
-        )
-    return (
-        sub_head(
-            f"Chat-only & On-demand Tools ({len(CHAT_TOOLS)})",
-            "These never run on a timer. Ask for one in chat; press one to see what it does.",
-        )
-        + grid([column(h) for h in ("Tool", "What it saves", "What it does")], rows)
-        + "".join(panels)
-    )
-
-
 def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
     since = (dt.datetime.now(dt.UTC) - dt.timedelta(days=RUN_DAYS)).isoformat(timespec="seconds")
     found = [
@@ -3760,7 +3603,10 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
         for job in (*_STEPS, *(f"{job}:{c.ticker}" for job in _COMPANY_STEPS for c in companies))
         for row in store.runs(job, since=since)
     ]
-    note = "Steps inside the automations above, not separate tasks"
+    note = (
+        "Steps inside the automations above, not separate tasks. A queued, partial or unfinished "
+        "step is tried again on the next pass."
+    )
     head = sub_head(f"Recent Step & Call Logs ({RUN_DAYS} days)", note)
     if not found:
         return head + f"<p class='k-empty'>No step was logged in the last {RUN_DAYS} days.</p>"
@@ -3769,39 +3615,18 @@ def _run_log(store: KernelStore, companies: Sequence[Company]) -> str:
         slot = (step_name(job), plain_status(row, job))
         held, last = grouped.get(slot, (0, ""))
         grouped[slot] = (held + 1, max(last, str(row["started_at"])))
-    stored = Counter((job, str(row["status"])) for job, row in found)
     rows = [
         f"<tr><td class='name'>{escape(step)}</td><td>{_status_html(text)}</td>"
         f"<td class='num'>{held:,}</td><td class='sub'>{escape(_moment(last))}</td></tr>"
         for (step, text), (held, last) in sorted(grouped.items())
     ]
-    raw = "".join(
-        f"<li><code>{escape(job)}</code> {escape(status)}: {count:,}</li>"
-        for (job, status), count in sorted(stored.items())
-    )
-    meanings = (
-        "<p><b>Queued (quota):</b> the AI subscription limit was reached; the next pass tries again. "
-        "You do not need to do anything. <b>Queued (Antigravity unavailable):</b> a test waits "
-        "because Antigravity is signed out or not installed. <b>Completed (fallback model):</b> the "
-        "Claude plan does not include the model asked for, so Sonnet answered. <b>Sent back for rewrite:</b> a draft did not pass the fact check. <b>Partial pass:</b> "
-        "some items finished and some wait for the next pass. <b>Did not finish:</b> the step "
-        "stopped, and the next pass tries it again. <b>No answer:</b> an AI call failed for a cause "
-        "other than the subscription limit. <b>Below the bar:</b> a test ran and some cases did not "
-        "pass. <b>On hold:</b> a workbook could not be graded.</p>"
-    )
-    return (
-        head
-        + grid(
-            [column("Step"), column("Status"), column("Count", num=True), column("Last seen")], rows
-        )
-        + drawer("Methodology", "What each status means", meanings)
-        + drawer("Technical details", "Job names and stored statuses", f"<ul>{raw}</ul>")
+    return head + grid(
+        [column("Step"), column("Status"), column("Count", num=True), column("Last seen")], rows
     )
 
 
 def trust(store: KernelStore, root: Path, waiting: Mapping[str, int]) -> str:
-    """What is wrong, what a source does not give, what waits for the owner, what runs, and what
-    runs only when asked in chat."""
+    """What is wrong, what a source does not give, what waits for the owner, and what runs."""
     found = issues(store, root, waiting)
     closed = _resolved(store)
     cells = "".join(
@@ -3857,6 +3682,5 @@ def trust(store: KernelStore, root: Path, waiting: Mapping[str, int]) -> str:
             else ""
         )
         + _automations(store)
-        + _chat_tools()
         + _run_log(store, tracked(store, root))
     )

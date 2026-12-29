@@ -87,10 +87,8 @@ jobs:
         run: |
           .venv/bin/python -m ruff format --check .
           .venv/bin/python -m ruff check .
-      - name: Validate directives, folder contract, instruction tests and pre-push hook
+      - name: Run instruction tests and pre-push hook tests
         run: |
-          .venv/bin/python execution/validate_directive_manifest.py
-          .venv/bin/python execution/validate_folder_contract.py
           .venv/bin/python -m pytest -q instruction_tests
           .githooks/test_pre_push.sh
 

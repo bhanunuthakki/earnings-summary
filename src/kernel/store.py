@@ -102,6 +102,13 @@ MIGRATIONS: dict[int, str] = {
     # threshold. ``_migrate_v8`` does all of it: the repeated rows must go before the unique
     # indexes can be built.
     8: "",
+    # v9: the look-ups by document, accession, URL and job no longer read their whole table.
+    9: """
+        CREATE INDEX IF NOT EXISTS documents_accession ON documents (accession);
+        CREATE INDEX IF NOT EXISTS documents_url ON documents (url);
+        CREATE INDEX IF NOT EXISTS facts_document ON facts (document_id);
+        CREATE INDEX IF NOT EXISTS runs_job ON runs (job, id);
+    """,
 }
 SCHEMA_VERSION = max(MIGRATIONS)
 # A filing split again by a newer section parser keeps its earlier ``filing_section``
@@ -318,7 +325,9 @@ class KernelStore:
         return self.conn.in_transaction
 
     def begin(self) -> None:
-        self.conn.execute("BEGIN")
+        """Take the write lock now, waiting ``BUSY_SECONDS`` for another writer. A plain ``BEGIN``
+        that reads and then writes fails at once when another connection wrote in between."""
+        self.conn.execute("BEGIN IMMEDIATE")
 
     def commit(self) -> None:
         self.conn.commit()
@@ -735,7 +744,7 @@ class KernelStore:
         return (
             self.conn.execute(
                 "SELECT 1 FROM facts WHERE document_id = ? AND kind = 'reported' "
-                "AND status = 'admitted' LIMIT 1",
+                "AND +status = 'admitted' LIMIT 1",
                 (document_id,),
             ).fetchone()
             is not None

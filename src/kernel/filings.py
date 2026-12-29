@@ -28,6 +28,9 @@ ANNUAL, QUARTERLY = "sec_annual_report", "sec_quarterly_report"
 EXHIBIT, EARNINGS = "sec_annual_exhibit", "sec_earnings_filing"
 RELEASE, DECK = "ir_press_release", "ir_presentation"
 PROSPECTUS = "sec_prospectus"
+OTHER_FILING = "sec_filing_other"  # an 8-K or 6-K that reports no quarter
+LATER_FILINGS, LATER_PASSAGES = 6, 4  # announcements read after the quarter, passages of each
+_ITEM_8K = re.compile(r"(?i)\bItem\s+\d\.\d{2}\b")
 # An IPO registers on S-1 (US) or F-1 (foreign) and closes with a 424B4 or 424B1. The first annual
 # report is due within 15 months of listing: a fiscal year and 90 days.
 ANNUAL_FORMS = ("10-K", "20-F", "40-F")
@@ -371,6 +374,35 @@ def _route_latest(
     used = [d for d, rows in held if any(f"[p:{r['id']}]" in cited for r in rows)]
     for doc in used or found[:1]:
         out.add(doc)
+
+
+def later_announcements(
+    store: KernelStore, issuer_id: int, since: str, until: str
+) -> list[dict[str, Any]]:
+    """What the company announced after the quarter end ``since``, up to ``until``, newest first.
+    An 8-K is read from its first numbered item, past the cover page, then its exhibits. A filing
+    with no stored text (an ownership form about another company) is passed over."""
+    found: dict[str, list[tuple[str, sqlite3.Row]]] = {}  # filing -> its (event date, document)
+    for doc in store.documents(issuer_id=issuer_id, kinds=[OTHER_FILING]):
+        event_date = str(doc["period_end"] or doc["filed_at"] or "")[:10]
+        if since[:10] < event_date <= until[:10]:
+            found.setdefault(str(doc["accession"] or doc["id"]), []).append((event_date, doc))
+    out: list[dict[str, Any]] = []
+    read = 0
+    for docs in sorted(found.values(), key=lambda docs: docs[0][0], reverse=True):
+        kept: list[dict[str, Any]] = []
+        for event_date, doc in sorted(docs, key=lambda item: int(item[1]["id"])):
+            rows = store.passages(document_id=int(doc["id"]))
+            first = next((i for i, r in enumerate(rows) if _ITEM_8K.search(str(r["text"]))), 0)
+            kept += [
+                {"cite": f"[p:{r['id']}]", "event_date": event_date, "text": r["text"]}
+                for r in rows[first:]
+            ]
+        out += kept[:LATER_PASSAGES]
+        read += bool(kept)
+        if read == LATER_FILINGS:
+            break
+    return out
 
 
 def route_research(

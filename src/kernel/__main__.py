@@ -89,7 +89,7 @@ def _llm_writer(
         body = done.text.strip()
         if body.startswith("```"):
             body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return body
+        return artifacts.Written(body, done.model)
 
     return write
 
@@ -576,7 +576,7 @@ def _command(argv: list[str] | None) -> int:
             args.db,
             since=args.since,
             writer=writer,
-            model="purpose:post_earnings_readout",
+            model=llm.MODEL,  # the one asked for; a saved readout names the one that answered
             sec=not args.no_sec,
             tracker=None
             if args.no_tracker
@@ -742,8 +742,8 @@ def _command(argv: list[str] | None) -> int:
         store = KernelStore.open(args.db)
         today, ticker = dt.date.today(), args.ticker.upper()
         try:
-            got = [] if args.no_acquire else research.acquire_sources(store, ticker, today)
-            store.commit()
+            with store.autocommit():  # no fetch holds the write lock
+                got = [] if args.no_acquire else research.acquire_sources(store, ticker, today)
             memo = research.write(
                 store,
                 ticker,
@@ -897,29 +897,28 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command == "acquire":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
-        store.begin()
-        got = (
-            acquire.sec_sync(store, ticker=args.ticker, period_end=args.period, cik=args.cik)
-            if args.sec
-            else acquire.local_file(
-                store,
-                ticker=args.ticker,
-                name=args.file.name,
-                content=args.file.read_bytes(),
-                kind=args.kind,
-                period_end=args.period,
+        with store.autocommit():  # no fetch holds the write lock
+            got = (
+                acquire.sec_sync(store, ticker=args.ticker, period_end=args.period, cik=args.cik)
+                if args.sec
+                else acquire.local_file(
+                    store,
+                    ticker=args.ticker,
+                    name=args.file.name,
+                    content=args.file.read_bytes(),
+                    kind=args.kind,
+                    period_end=args.period,
+                )
+                if args.file
+                else acquire.fetch(
+                    store,
+                    ticker=args.ticker,
+                    url=args.url,
+                    kind=args.kind,
+                    period_end=args.period,
+                )
             )
-            if args.file
-            else acquire.fetch(
-                store,
-                ticker=args.ticker,
-                url=args.url,
-                kind=args.kind,
-                period_end=args.period,
-            )
-        )
-        done = extract.document(store, got.document_id) if got.document_id is not None else None
-        store.commit()
+            done = extract.document(store, got.document_id) if got.document_id is not None else None
         store.close()
         print(json.dumps({"acquire": asdict(got), "extract": done and asdict(done)}, indent=2))
         return 0 if done is not None and done.status in {"extracted", "reused"} else 1
@@ -928,7 +927,9 @@ def _command(argv: list[str] | None) -> int:
         body = args.body.read_text(encoding="utf-8")
         store = KernelStore.open(args.db)
         owner_thesis = thesis.get(args.ticker, args.thesis_root)
-        failures, citations = artifacts.check(store, body, owner_thesis)
+        failures, citations = artifacts.check(
+            store, body, owner_thesis, issuer_id=store.issuer_id(args.ticker)
+        )
         if failures or args.dry_run:
             store.close()
             print(json.dumps({"saved": False, "failures": [asdict(f) for f in failures]}, indent=2))
@@ -993,7 +994,8 @@ def _command(argv: list[str] | None) -> int:
         try:
             day = dt.date.fromisoformat(args.as_of) if args.as_of else dt.date.today()
             if args.verb == "sync":
-                got: object = risk.sync(store, market.Yahoo(), today=day)
+                with store.autocommit():  # it fetches between writes
+                    got: object = risk.sync(store, market.Yahoo(), today=day)
             elif args.verb == "audit":
                 got = audit.audit(
                     store, day.isoformat(), root=args.root, lookback_days=args.lookback
@@ -1123,13 +1125,18 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
         if args.feed == "ir-docs":
             out[ticker] = [asdict(item) for item in ir_docs.sync(store, ticker, since=args.since)]
             continue
+        if args.feed in {"transcripts", "insiders", "sweep"}:
+            with store.autocommit():  # they fetch between writes: no fetch holds the write lock
+                if args.feed == "transcripts":
+                    found = transcripts.sync(store, ticker, since=args.since, today=today)
+                    out[ticker] = [asdict(f) for f in found]
+                elif args.feed == "insiders":
+                    out[ticker] = insiders.sync(store, ticker, since=args.since)
+                else:
+                    out[ticker] = sweep.run(store, ticker)
+            continue
         store.begin()
-        if args.feed == "transcripts":
-            found = transcripts.sync(store, ticker, since=args.since, today=today)
-            out[ticker] = [asdict(f) for f in found]
-        elif args.feed == "insiders":
-            out[ticker] = insiders.sync(store, ticker, since=args.since)
-        elif args.feed == "releases":
+        if args.feed == "releases":
             issuer_id = store.issuer_id(ticker)
             kept = (
                 store.documents(issuer_id=issuer_id, kinds=sorted(extract.RELEASE_KINDS))
@@ -1137,13 +1144,11 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
                 else []
             )
             out[ticker] = sum(extract.reread_release(store, int(doc["id"])) for doc in kept)
-        elif args.feed == "sections":
+        else:
             issuer_id = store.issuer_id(ticker)
             out[ticker] = (
                 extract.resection_issuer(store, issuer_id, since=args.since) if issuer_id else 0
             )
-        else:
-            out[ticker] = sweep.run(store, ticker)
         store.commit()
     if args.feed == "factors":
         out["book"] = factors.book_vector(store)
@@ -1261,7 +1266,6 @@ def _valuation_command(args: argparse.Namespace) -> int:
                             "saved": got.saved,
                             "artifact_id": got.artifact_id,
                             "failures": [asdict(f) for f in got.failures][:5],
-                            "relabelled": got.relabelled,
                         }
                     )
             print(json.dumps(stamped, indent=2))

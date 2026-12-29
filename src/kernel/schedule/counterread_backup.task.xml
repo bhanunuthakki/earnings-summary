@@ -1,7 +1,7 @@
 <?xml version="1.0"?>
 <Task version="1.4" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Counterread backup (14 kept), off-host copy to Drive (30 kept), monthly restore drill and doctor, daily 02:40; no LLM call (directives/llm_quota_scheduling.md: counterread_backup). The data folder is the argument %COUNTERREAD_HOME%: the cutover script registers the private path there, and a folder that does not exist makes the wrapper exit 2. No end date.</Description>
+    <Description>Counterread backup (14 kept), off-host copy to Drive (30 kept), monthly restore drill and doctor, daily 02:40; no LLM call (src/kernel/schedule/registry.json: counterread_backup). The data folder is the argument %COUNTERREAD_HOME%: the cutover script registers the private path there, and a folder that does not exist makes the wrapper exit 2. No end date.</Description>
     <URI>\earnings-summary\counterread_backup</URI>
   </RegistrationInfo>
   <Triggers>

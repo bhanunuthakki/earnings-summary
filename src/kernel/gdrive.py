@@ -83,8 +83,9 @@ class TokenSource(Protocol):
     def access_token(self, *, force_refresh: bool = False) -> str: ...
 
 
-class _No308RedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Leave Google's ``308 Resume Incomplete`` as an HTTPError instead of redirecting."""
+class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Follow a redirect only to the same scheme and host: urllib sends every header again, the
+    bearer token too. Google's ``308 Resume Incomplete`` stays an HTTPError."""
 
     def http_error_308(
         self,
@@ -96,9 +97,28 @@ class _No308RedirectHandler(urllib.request.HTTPRedirectHandler):
     ) -> IO[bytes]:
         raise urllib.error.HTTPError(req.full_url, code, msg, headers, fp)
 
+    def redirect_request(
+        self,
+        req: urllib.request.Request,
+        fp: IO[bytes],
+        code: int,
+        msg: str,
+        headers: http.client.HTTPMessage,
+        newurl: str,
+    ) -> urllib.request.Request | None:
+        if _origin(newurl) != _origin(req.full_url):
+            fp.close()
+            raise DriveError("refused a redirect to another host", status=code)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _origin(url: str) -> tuple[str, str]:
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme, parsed.netloc
+
 
 def default_opener() -> urllib.request.OpenerDirector:
-    return urllib.request.build_opener(_No308RedirectHandler())
+    return urllib.request.build_opener(_GuardedRedirectHandler())
 
 
 def _allowed_endpoint(url: str) -> None:
@@ -584,7 +604,10 @@ class _ResumableRequest:
         location = resp_headers.get("location")
         if status != 200 or not location:
             raise DriveError(f"Drive resumable init HTTP {status}", status=status)
-        return urllib.parse.urljoin(url, location)
+        session_uri = urllib.parse.urljoin(url, location)
+        if _origin(session_uri) != _origin(url):  # each chunk carries the bearer token there
+            raise DriveError("refused an upload address on another host", status=status)
+        return session_uri
 
     def _query_offset(self, session_uri: str, total: int) -> dict[str, Any] | None:
         status, resp_headers, raw = self._client.send_raw(

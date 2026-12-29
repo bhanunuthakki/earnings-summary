@@ -165,7 +165,7 @@ def test_agy_gets_the_prompt_on_stdin_and_no_key(monkeypatch: pytest.MonkeyPatch
     assert not any(PROMPT in part for part in argv)
     assert argv[3:] == [
         "--model", "gemini-4-neon-high", "--output-format", "json",
-        "--disable-slash-commands", "--no-server",
+        "--disable-slash-commands", "--no-server", "--sandbox", "--print-timeout", "1200s",
     ]  # fmt: skip
     assert not set(KEYS) & set(call["env"])
 

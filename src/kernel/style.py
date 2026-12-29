@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import market, portfolio
+from kernel.judge import parse_json, record
 from kernel.store import KernelStore
 
 FACTORS = (  # key, label, long, short
@@ -283,9 +284,7 @@ def grade(
         f"RESPONSE (the attack):\n{json.dumps(shown, indent=1)}\n\n"
         'Return only JSON: {"scores": {"<facet>": 0.0 | 0.5 | 1.0, ...}, "rationale": "<one sentence>"}'
     )
-    start, end = reply.find("{"), reply.rfind("}")
-    parsed: object = json.loads(reply[start : end + 1]) if 0 <= start < end else {}
-    raw = cast(dict[str, object], parsed).get("scores") if isinstance(parsed, dict) else None
+    raw = (parse_json(reply) or {}).get("scores")
     scores = cast(dict[str, object], raw) if isinstance(raw, dict) else {}
     marks = [float(v) for f in facets if isinstance(v := scores.get(f), (int, float))]
     status = "graded" if len(marks) == len(facets) else "judge_degraded"
@@ -299,16 +298,5 @@ def grade(
         "threshold": threshold,
         "passed": score is not None and score >= threshold,
     }
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    store.insert_one(
-        "runs",
-        {
-            "job": "style_drift_grade",
-            "started_at": stamp,
-            "ended_at": stamp,
-            "status": status,
-            "detail_json": json.dumps(result, sort_keys=True),
-        },
-    )
-    store.commit()
+    record(store, {"job": "style_drift_grade", "status": status}, result)
     return result

@@ -73,8 +73,6 @@ FAST_STEPS = [
     [PY, "-m", "ruff", "format", "--check", "."],
     [PY, "-m", "ruff", "check", "."],
     [PY, "execution/verify_public_tree.py"],
-    [PY, "execution/validate_directive_manifest.py"],
-    [PY, "execution/validate_folder_contract.py"],
     [PY, "-m", "pytest", "-q", "instruction_tests"],
 ]
 
@@ -121,8 +119,6 @@ def test_pre_push_checks_changed_python_and_tests() -> None:
     changed = ["src/kernel/store.py", "src/kernel/tests/test_k7.py", "execution/gate.py"]
     assert run_main(["pre-push"], runner, changed=changed) == 0
     assert runner.commands == [
-        [PY, "execution/validate_directive_manifest.py"],
-        [PY, "execution/validate_folder_contract.py"],
         [PY, "execution/verify_public_tree.py", "--pre-push", BASE],
         [PY, "-m", "ruff", "format", "--check", *changed],
         [PY, "-m", "ruff", "check", *changed],
@@ -131,14 +127,10 @@ def test_pre_push_checks_changed_python_and_tests() -> None:
     ]
 
 
-def test_pre_push_without_python_changes_runs_only_layout_and_history() -> None:
+def test_pre_push_without_python_changes_runs_only_history() -> None:
     runner = FakeRunner()
     assert run_main(["pre-push"], runner, changed=[]) == 0
-    assert [command[1] for command in runner.commands] == [
-        "execution/validate_directive_manifest.py",
-        "execution/validate_folder_contract.py",
-        "execution/verify_public_tree.py",
-    ]
+    assert runner.commands == [[PY, "execution/verify_public_tree.py", "--pre-push", BASE]]
 
 
 TESTS = [f"instruction_tests/test_{name}.py" for name in "abcd"]
@@ -194,7 +186,7 @@ def test_pre_push_leak_scan_uses_the_local_cache() -> None:
 def test_pre_push_falls_back_to_parent_commit_without_origin_main() -> None:
     runner = FakeRunner()
     assert run_main(["pre-push"], runner, merge_base=None) == 0
-    assert runner.commands[2] == [PY, "execution/verify_public_tree.py", "--pre-push", "p" * 40]
+    assert runner.commands[0] == [PY, "execution/verify_public_tree.py", "--pre-push", "p" * 40]
 
 
 def test_pre_push_fails_closed_when_the_diff_cannot_be_read() -> None:
@@ -221,7 +213,7 @@ def test_pre_push_accepts_head_and_deleted_refs_from_stdin() -> None:
         "\n",
     ]
     assert run_main(["pre-push", "--stdin-refs"], runner, stdin=refs) == 0
-    assert runner.commands[0] == [PY, "execution/validate_directive_manifest.py"]
+    assert runner.commands == [[PY, "execution/verify_public_tree.py", "--pre-push", BASE]]
 
 
 def test_pre_push_failure_is_labelled_for_the_hook(capsys: pytest.CaptureFixture[str]) -> None:

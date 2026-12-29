@@ -2,8 +2,9 @@
 
 Tool-less by design: the evidence is the readout bundle for the quarter (``loop.evidence``),
 every admitted quarterly fact of the issuer, and the passages that best match the question's
-words. One membership call writes the answer; ``artifacts.check`` verifies every figure and
-verdict; a refused answer gets one revision, then the failures are shown instead of the text.
+words. One membership call writes the answer, or first asks for up to ``FOLLOW_UPS`` searches of
+the stored passages (``SEARCH: <query>``), each answered by one more call;
+``artifacts.check`` verifies every figure and verdict; a refused answer gets one revision, then the failures are shown above the unverified draft.
 Each exchange is stored in ``conversations``/``messages``; a follow-up turn names its
 conversation and sees the earlier turns. The ``PORTFOLIO`` scope answers next-dollar and swap
 questions from ``portfolio.evidence`` (weights, posture, valuation and case verdicts) plus the
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any
@@ -22,12 +24,14 @@ from typing import Any
 from kernel import artifacts, facts, issuers, loop, passages, portfolio, tenets, thesis
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-ask@4"
+PROMPT_VERSION = "kernel-ask@6"  # 6: follow-up searches, calculation tokens; 5: fact tokens
 PORTFOLIO = "PORTFOLIO"
 HISTORY_TURNS = 6  # earlier messages a follow-up shows the writer
 NO_EVIDENCE = "Not in the evidence:"
 QUARTERS = 6  # quarterly history offered to the writer
 SEARCH_LIMIT = 12
+FOLLOW_UPS, FOLLOW_UP_PASSAGES = 2, 8  # searches the writer may ask for, new passages of each
+_SEARCH = re.compile(r"[\s`*]*SEARCH(?:\s+([A-Za-z0-9.-]+))?\s*:[ \t]*([^\n`]*)")
 _STOP = frozenset(
     [
         "the",
@@ -130,8 +134,12 @@ def bundle(
         and f.cite not in cited
         and f.value is not None
     ]
-    terms = " ".join(w for w in question.lower().split() if w.strip("?.,'s") not in _STOP)
-    shown = {row["cite"] for row in evidence["passages"]}
+    terms = _terms(question)
+    shown = {
+        row["cite"]
+        for name in ("passages", "later_announcements")
+        for row in evidence.get(name, ())
+    }
     allowed_docs = (
         {
             int(d["id"])
@@ -149,12 +157,46 @@ def bundle(
     return evidence
 
 
+def _terms(question: str) -> str:
+    return " ".join(w for w in question.lower().split() if w.strip("?.,'s") not in _STOP)
+
+
+def _follow_up(
+    store: KernelStore, wanted: re.Match[str], scope: str, evidence: Mapping[str, Any]
+) -> dict[str, Any]:
+    """One search the writer asked for, with the passages it adds to the evidence. It reads the
+    named issuer, else the question's own; a question about the book searches every issuer."""
+    ticker, query = (wanted[1] or scope).upper(), wanted[2].strip()
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is None and ticker != PORTFOLIO:
+        return {"search": query, "ticker": ticker, "passages": [], "note": "unknown ticker"}
+    match = passages.match_expression(_terms(query), any_term=True)
+    limit = SEARCH_LIMIT + FOLLOW_UP_PASSAGES  # the best matches are often in the evidence
+    found = store.search_passages(match, issuer_id=issuer_id, limit=limit) if match else []
+    given = json.dumps(evidence, default=str)
+    new = [
+        {
+            "cite": f"[p:{row['id']}]",
+            "ticker": store.ticker(int(row["issuer_id"])),
+            "period_end": row["doc_period_end"],
+            "speaker": row["speaker"],
+            "kind": row["doc_kind"],
+            "text": row["text"],
+        }
+        for row in found
+        if f"[p:{row['id']}]" not in given
+    ]
+    return {"search": query, "ticker": ticker, "passages": new[:FOLLOW_UP_PASSAGES]}
+
+
 def prompt(
     question: str,
     evidence: Mapping[str, Any],
     history: Sequence[Mapping[str, str]] = (),
     skill: str = "ask",
+    searches: int = 0,
 ) -> str:
+    """``searches`` is how many follow-up searches the writer may still ask for."""
     earlier = (
         "<conversation>\n"
         + "\n\n".join(f"{m['role']}: {m['body']}" for m in history)
@@ -164,7 +206,14 @@ def prompt(
     )
     return (
         f"<skill>\n{loop.skill(skill)}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1, default=str)}\n"
-        f"</evidence>\n\n{earlier}<question>\n{question}\n</question>\n\nReturn only the answer in Markdown."
+        f"</evidence>\n\n{earlier}<question>\n{question}\n</question>\n\nReturn only the answer in Markdown"
+        + (
+            f", or one line to search the stored passages first ({searches} left): "
+            "SEARCH: <query> or SEARCH <TICKER>: <query>"
+            if searches
+            else ". No search is left"
+        )
+        + "."
     )
 
 
@@ -183,6 +232,13 @@ def history(
         if m["role"] in {"user", "assistant"}
     ]
     return str(found[0]["scope"]), turns[-HISTORY_TURNS:]
+
+
+def _answer(reply: str) -> str:
+    """The answer in a reply; one that still asks for a search has none."""
+    if _SEARCH.match(reply):
+        return f"{NO_EVIDENCE} the follow-up searches did not find it."
+    return reply.strip()
 
 
 def ask(
@@ -224,20 +280,37 @@ def ask(
         evidence = bundle(store, ticker, question, period)
         owner = thesis.get(ticker)
         verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period, owner)
-    asked = prompt(question, evidence, earlier, "portfolio" if ticker == PORTFOLIO else "ask")
-    body = writer(asked).strip()
+    skill = "portfolio" if ticker == PORTFOLIO else "ask"
+    asked = prompt(question, evidence, earlier, skill, FOLLOW_UPS)
+    reply = writer(asked)
+    for left in reversed(range(FOLLOW_UPS)):
+        if (wanted := _SEARCH.match(reply)) is None:
+            break
+        found = _follow_up(store, wanted, ticker, evidence)
+        evidence.setdefault("follow_up_searches", []).append(found)
+        asked = prompt(question, evidence, earlier, skill, left)
+        reply = writer(asked)
+    body = _answer(reply)
     failures: Sequence[artifacts.GateFailure] = ()
     citations: list[dict[str, object]] = []
     revisions = 0
     for attempt in range(2):
         body, failures, citations = artifacts.settled(
-            store, body, owner, verdicts, unported, require_case=False, relabel=attempt == 1
+            store,
+            body,
+            owner,
+            verdicts,
+            unported,
+            require_case=False,
+            issuer_id=None if ticker == PORTFOLIO else issuer_id,
         )
         if not failures:
             break
         if attempt == 0:
             revisions = 1
-            body = writer(loop.revision(body, list(failures), asked, store=store)).strip()
+            reply = writer(loop.revision(body, list(failures), asked, store=store))
+            body = _answer(reply)
+    model = artifacts.answered_by(reply, model)
     if failures:
         status = "refused"
     elif body.startswith(NO_EVIDENCE):
@@ -255,13 +328,14 @@ def ask(
         citations=citations if not failures else [],
         failures=shown,
     )
-    reply = (
+    said = (
         {"role": "assistant", "body": body, "citations_json": json.dumps(citations)}
         if not failures
         else {
             "role": "gate",
             "body": "The gate refused the answer:\n"
-            + "\n".join(f"- {f['reason']}: {f['figure']}" for f in shown),
+            + "\n".join(f"- {f['reason']}: {f['figure']}" for f in shown)
+            + f"\n\n---\nUnverified draft (gate refused the figures above):\n\n{body}",
             "citations_json": json.dumps({"failures": shown, "refused_body": body}),
         }
     )
@@ -275,7 +349,7 @@ def ask(
                     {"period_end": period, "model": model, "prompt_version": PROMPT_VERSION}
                 ),
             },
-            reply,
+            said,
         ],
         conversation_id,
     )

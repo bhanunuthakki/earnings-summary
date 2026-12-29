@@ -125,7 +125,7 @@ def test_inferred_6k_needs_a_table_for_its_quarter(
     assert release is not None and release["kind"] == acquire.EARNINGS_KIND
     notice = store.document_by_accession("0000000001-26-000002")
     assert notice is not None and notice["kind"] == acquire.OTHER_FILING_KIND
-    assert notice["period_end"] == "2026-09-30"
+    assert notice["period_end"] == "2026-10-13"
     store.close()
 
 

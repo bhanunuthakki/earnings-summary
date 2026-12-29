@@ -1,9 +1,9 @@
 """Cross-platform local quality gate for Mac, Linux and Windows checkouts.
 
 Subcommands:
-  fast      format, lint, public tree, directives, folder contract, instruction tests
-  pre-push  directives, folder contract, outgoing public history, and Ruff, Pyright
-            and pytest on the changed Python files (FULL_PUSH=1 runs the full suite)
+  fast      format, lint, public tree, instruction tests
+  pre-push  outgoing public history, and Ruff, Pyright and pytest on the changed
+            Python files (FULL_PUSH=1 runs the full suite)
   full      fast, then strict Pyright and the full kernel test suite
 
 Every tool runs under the interpreter that runs this script. The command runner and
@@ -83,16 +83,10 @@ def pytest_worker_args(workers: str | None, *, is_windows: bool) -> list[str]:
     return ["-n", chosen, "--dist=loadfile"]
 
 
-def validate_layout(gate: Gate) -> None:
-    gate.tool("execution/validate_directive_manifest.py")
-    gate.tool("execution/validate_folder_contract.py")
-
-
 def run_fast(gate: Gate) -> None:
     gate.tool("-m", "ruff", "format", "--check", ".")
     gate.tool("-m", "ruff", "check", ".")
     gate.tool("execution/verify_public_tree.py")
-    validate_layout(gate)
     gate.tool("-m", "pytest", "-q", "instruction_tests")
 
 
@@ -151,7 +145,6 @@ def run_pre_push(
         if not head:
             raise GateError("PRE-PUSH FAILED: cannot resolve HEAD.")
         check_pushed_refs(stdin_refs, head.strip())
-    validate_layout(gate)
     base = comparison_base(gate)
     gate.tool("execution/verify_public_tree.py", "--pre-push", base)
 

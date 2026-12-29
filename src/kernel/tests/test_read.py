@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, facts, passages, thesis
+from kernel import artifacts, ask, calc, facts, passages, thesis
 from kernel.store import KernelStore
 
 _FACT: dict[str, Any] = {
@@ -595,3 +595,123 @@ def test_only_the_store_runs_sql() -> None:
     assert offenders == [], (
         f"Add a KernelStore method in store.py and call it; no SQL in {offenders}"
     )
+
+
+def test_cli_dry_run_refuses_another_issuers_fact_as_the_save_does(
+    store: KernelStore, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kernel.__main__ import main
+
+    store.insert_rows("issuers", [{"id": 2, "ticker": "BETA"}])
+    margin = _fact(1, value=20.1, metric_key="kpi:1", unit="percent")
+    store.insert_rows("facts", [margin | {"issuer_id": 2}])
+    store.commit()
+    body = tmp_path / "body.md"
+    body.write_text("Margin was 20.1% [f:1].\n")
+
+    def saved(ticker: str, *more: str) -> tuple[int, list[str]]:
+        args = ["save", "--db", str(tmp_path / "k.db"), "--kind", "readout", "--ticker", ticker]
+        args += ["--period", "2026-09-30", "--body", str(body), "--thesis-root", str(tmp_path)]
+        code = main([*args, *more])
+        failures = json.loads(capsys.readouterr().out)["failures"]
+        return code, [f["reason"].partition(":")[0] for f in failures]
+
+    refused = (1, [artifacts.ISSUER_MISMATCH])
+    assert saved("ACME", "--dry-run") == saved("ACME") == refused
+    assert saved("BETA", "--dry-run") == (0, [])
+
+
+def test_a_refused_answer_keeps_its_draft_under_the_flagged_figures(store: KernelStore) -> None:
+    store.insert_rows("facts", [_fact(1, value=20.1, metric_key="kpi:3", unit="percent")])
+    store.commit()
+    draft = "ROE was {f:1}. It should reach 35% next year."
+    got = ask.ask(store, "ACME", "How is ROE?", lambda _: draft, period_end="2026-09-30")
+    assert (got.status, got.revisions) == ("refused", 1)
+    reply = store.messages(got.conversation_id or 0)[-1]
+    shown = "ROE was 20.1% [f:1]. It should reach 35% next year."
+    assert reply["role"] == "gate" and reply["body"] == (
+        "The gate refused the answer:\n- uncited_figure: 35%\n\n---\n"
+        f"Unverified draft (gate refused the figures above):\n\n{shown}"
+    )
+    assert json.loads(reply["citations_json"])["refused_body"] == got.body == shown
+    # A follow-up never shows the writer a refused draft.
+    assert [turn["role"] for turn in ask.history(store, got.conversation_id)[1]] == ["user"]
+
+
+def _searchable(store: KernelStore) -> None:
+    """Twelve ACME passages on tariffs and one of BETA on pricing; none matches "ROE"."""
+    store.insert_rows("issuers", [{"id": 2, "ticker": "BETA"}])
+    store.insert_rows("documents", [{"id": 9, "issuer_id": 2, "kind": "ir_transcript"}])
+    said = [(4, f"Tariff cost item {n}.") for n in range(12)] + [(9, "Beta raised its pricing.")]
+    rows: list[dict[str, Any]] = [
+        {"id": 100 + n, "document_id": doc, "kind": "transcript_turn", "locator_json": "{}",
+         "text": text}
+        for n, (doc, text) in enumerate(said)
+    ]  # fmt: skip
+    store.insert_rows("passages", rows)
+    store.index_passages()
+    store.insert_rows("facts", [_fact(1, value=20.1, metric_key="kpi:3", unit="percent")])
+    store.commit()
+
+
+def _asked(store: KernelStore, *replies: str, scope: str = "ACME") -> tuple[ask.Answer, list[Any]]:
+    """The answer to scripted replies, and the searches each prompt carried."""
+    said, seen = iter(replies), list[Any]()
+
+    def writer(prompt: str) -> str:
+        shown = json.loads(prompt.split("<evidence>\n")[1].split("\n</evidence>")[0])
+        seen.append(shown.get("follow_up_searches", []))
+        return artifacts.Written(next(said), f"model {len(seen)}")
+
+    got = ask.ask(store, scope, "How is ROE?", writer, period_end="2026-09-30", model="asked")
+    assert next(said, None) is None  # every scripted reply was used
+    return got, seen
+
+
+def test_a_follow_up_search_adds_new_passages_and_the_answer_cites_one(store: KernelStore) -> None:
+    _searchable(store)
+    got, seen = _asked(store, "SEARCH: tariff cost", "Management named a tariff cost [p:100].")
+    assert (got.status, len(seen)) == ("answered", 2) and seen[0] == []
+    (search,) = seen[1]
+    assert (search["search"], search["ticker"]) == ("tariff cost", "ACME")
+    assert len(search["passages"]) == ask.FOLLOW_UP_PASSAGES
+    question = store.messages(got.conversation_id or 0)[0]
+    assert json.loads(question["citations_json"])["model"] == "model 2"  # the one that answered
+
+
+def test_follow_up_searches_stop_after_two_and_repeat_no_passage(store: KernelStore) -> None:
+    _searchable(store)
+    got, seen = _asked(store, "SEARCH: tariff", "SEARCH ACME: tariff", "SEARCH: tariff again")
+    assert (got.status, len(seen)) == ("no_evidence", 3) and "SEARCH" not in got.body
+    first, second = ({p["cite"] for p in search["passages"]} for search in seen[2])
+    assert (len(first), len(second), first & second) == (8, 4, set())
+
+
+@pytest.mark.parametrize(
+    ("line", "cites"),
+    [
+        ("SEARCH BETA: pricing", ["[p:112]"]),
+        ("SEARCH beta: pricing", ["[p:112]"]),
+        ("SEARCH: pricing", []),  # the question's own issuer
+        ("SEARCH ZZZ: pricing", []),  # not on file
+        ("SEARCH: ", []),
+    ],
+)
+def test_a_follow_up_search_reads_the_issuer_it_names(
+    store: KernelStore, line: str, cites: list[str]
+) -> None:
+    _searchable(store)
+    _, seen = _asked(store, line, "Not in the evidence: pricing.")
+    assert [p["cite"] for p in seen[1][0]["passages"]] == cites
+
+
+def test_a_question_about_the_book_searches_every_issuer(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def book(*_: object, **__: object) -> tuple[dict[str, Any], dict[str, str], set[str]]:
+        return {"as_of": "2026-09-30"}, {}, set()
+
+    monkeypatch.setattr(ask.portfolio, "evidence", book)
+    _searchable(store)
+    _, seen = _asked(store, "SEARCH: pricing", "Not in the evidence: pricing.", scope=ask.PORTFOLIO)
+    assert [(p["cite"], p["ticker"]) for p in seen[1][0]["passages"]] == [("[p:112]", "BETA")]

@@ -7,7 +7,9 @@ beside its reading spine; ``reader_v4`` builds Home, the hub, Library, Explorer 
 ``/b/<sha>`` serves stored bytes. Writes are owner actions only (POST, same origin, loopback): lists, the DCF editor and its workbook (download, upload, Google Sheets
 push and pull, rebuild, assumption pass), Ask with follow-up turns, answers to agents'
 open questions (``/review``), and the owner's queues (``/triage``: trades without a reason,
-red-team challenges, alerts). Calls outside the database come in as ``Tools``.
+red-team challenges, alerts). Calls outside the database come in as ``Tools``; the long LLM ones
+run behind a status page (``/jobs/<id>``). Scripts and styles come from ``/static``: no page
+carries a script of its own, and the content policy runs none.
 """
 
 from __future__ import annotations
@@ -20,8 +22,10 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+import threading
+import time
+from collections.abc import Callable, Collection, Mapping, Sequence
+from dataclasses import dataclass, replace
 from email.parser import BytesParser
 from email.policy import HTTP
 from html import escape
@@ -31,6 +35,7 @@ from itertools import groupby
 from pathlib import Path
 from typing import Any, NamedTuple, cast
 from urllib.parse import parse_qs, quote, urlsplit
+from uuid import uuid4
 
 from kernel import (
     acquire,
@@ -63,18 +68,12 @@ from kernel import (
     valuation,
 )
 from kernel.artifacts import GATE_VERSION
-from kernel.reader_style import (
-    RAIL_JS,
-    THEME_JS,
-    controls_css,
-    controls_js,
-    drawer,
-    palette_css,
-    shell_css,
-    shell_js,
-)
+from kernel.reader_style import app_css, drawer, static_text, theme_js
+from kernel.reader_v4 import cell_grid as _grid
 from kernel.reader_v4 import column, grid, sub_head
+from kernel.reader_v4 import empty as _empty
 from kernel.reader_v4 import number as _number
+from kernel.reader_v4 import pct as _pct
 from kernel.reader_v4 import pill as _pill
 from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
 
@@ -87,45 +86,23 @@ _ESTIMATE_TAGS = {
     "scenario": ("Scen.", "Analyst scenario"),
 }
 _SHA = re.compile(r"[0-9a-f]{64}")
-_LOCAL_CSS = """
-.k-doc { margin: 0 auto; }
-.prose h2 { font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
-.nowrap { white-space: nowrap; }
-.wrap { overflow-wrap: anywhere; }
-.mono { font-family: var(--mono); }
-td.num { white-space: nowrap; }
-a.k-fn + a.k-fn { margin-left: 3px; }
-.k-est { color: var(--muted); font-size: var(--fs-caption); white-space: nowrap; }
-section { margin-top: var(--sp-5); }
-form.inline { display: inline-flex; gap: 4px; margin: 0; }
-form.add { display: grid; gap: var(--sp-2); grid-template-columns: 8rem minmax(0, 1fr) auto; }
-form.add textarea { min-height: 2.4rem; font: inherit; }
-input, select, textarea { font: inherit; background: var(--surface); color: var(--fg);
-  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 3px 6px; }
-.scroll { overflow-x: auto; }
-dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px var(--sp-3); margin: 0; }
-dl.kv dt { color: var(--muted); font-size: var(--fs-caption); }
-dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-pre.passage { white-space: pre-wrap; font-family: var(--sans); line-height: 1.5; background: var(--paper);
-  padding: var(--sp-3); border-radius: var(--radius); max-height: 32rem; overflow: auto; }
-.dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
-  margin-top: var(--sp-2); }
-.dcf-tools input { min-width: 0; max-width: 100%; }
-form.inline { flex-wrap: wrap; max-width: 100%; }
-form.add.ask-more { grid-template-columns: 1fr auto; }
-.arm { display: inline-flex; gap: var(--sp-1); align-items: center; flex-wrap: wrap; }
-.arm[hidden] { display: none; }
-form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
-form.add[hidden] { display: none; }
-tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
-form.upload input[type=file] { max-width: 100%; }
-@media (max-width: 720px) {
-  form.add { grid-template-columns: 1fr; }
-  form.add textarea, form.add button { grid-column: 1 / -1; }
-  form.add.ask-more { grid-template-columns: 1fr; }
-  .hide-narrow { display: none; }
+# ``risk_view`` puts its script in its page: ``risk_page`` takes it out, and ``app.js`` holds it.
+_RISK_SCRIPT = risk_view._RISK_JS  # pyright: ignore[reportPrivateUsage]
+_CSS_TYPE, _JS_TYPE = "text/css; charset=utf-8", "application/javascript; charset=utf-8"
+_STATIC = {  # path: (type, bytes)
+    "/static/app.css": (_CSS_TYPE, app_css().encode()),
+    # not deferred: it sets the theme and the rail before the first paint
+    "/static/theme.js": (_JS_TYPE, theme_js().encode()),
+    "/static/app.js": (
+        _JS_TYPE,
+        "\n".join(
+            (
+                static_text("app.js"),
+                _RISK_SCRIPT.strip().removeprefix("<script>").removesuffix("</script>"),
+            )
+        ).encode(),
+    ),
 }
-"""
 
 
 _TRIAGE_LINK = "<a href='/triage'>Triage</a>"
@@ -187,10 +164,12 @@ def _page(
     report: bool = False,
     ctx: str = "",
     secbar: Sequence[tuple[str, str]] = (),
+    refresh: bool = False,
 ) -> str:
     """The one page shell: rail, topbar, content and the side panel (closed). ``active`` is the
     rail path to mark; a ``report`` brings its own column. ``ctx`` is a company's page links
-    (``reader_v4.context``) and ``secbar`` the page's sections, pinned under the topbar."""
+    (``reader_v4.context``) and ``secbar`` the page's sections, pinned under the topbar.
+    ``refresh`` loads the page again every two seconds."""
 
     def here(path: str) -> str:
         return " aria-current='page'" if path == active else ""
@@ -210,8 +189,10 @@ def _page(
     return (
         "<!doctype html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width, initial-scale=1'>"
-        f"<title>{escape(title)} · Counterread</title><script>{THEME_JS};{RAIL_JS}</script>"
-        f"<style>{palette_css()}{controls_css()}{shell_css()}{_LOCAL_CSS}</style></head><body>"
+        + ("<meta http-equiv='refresh' content='2'>" if refresh else "")
+        + f"<title>{escape(title)} · Counterread</title><script src='/static/theme.js'></script>"
+        "<link rel='stylesheet' href='/static/app.css'>"
+        "<script src='/static/app.js' defer></script></head><body>"
         "<a class='skip' href='#content'>Skip to the content</a>"
         "<aside class='rail'><div class='rail-top'><a class='brand' href='/'>Counterread</a>"
         "<button type='button' class='rail-tog' aria-label='Collapse the menu'>"
@@ -224,7 +205,6 @@ def _page(
         "<button type='button' class='k-btn k-btn-quiet k-btn-sm theme'>Theme</button></header>"
         f"{pinned}<div class='view' id='content'>{content}</div></div>"
         "<aside class='side-panel' id='side-panel' aria-label='Details' tabindex='-1' hidden></aside>"
-        f"<script data-k-select-runtime>{controls_js()}</script><script>{shell_js()}</script>"
         "</body></html>"
     )
 
@@ -239,10 +219,6 @@ def _mast(title: str, meta: str = "") -> str:
 def _section(title: str, inner: str, ident: str = "") -> str:
     where = f" id='{ident}'" if ident else ""
     return f"<section{where}><h2 class='k-section-title'>{escape(title)}</h2>{inner}</section>"
-
-
-def _empty(line: str) -> str:
-    return f"<p class='k-empty'>{escape(line)}</p>"
 
 
 def _table(headers: Sequence[str], rows: Sequence[str]) -> str:
@@ -1609,16 +1585,13 @@ def upload_document(
 
 def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
     """A form that asks again in the page before it posts (browser dialogs are not shown in
-    every browser). The first press shows ``warning``; the second press posts."""
+    every browser). The first press shows ``warning``; the second press posts (``static/app.js``)."""
     return (
-        f"<form class='inline' method='post' action='{escape(action)}' onsubmit=\"if "
-        "(this.dataset.armed) return true; this.dataset.armed = '1'; "
-        "this.querySelector('.arm').hidden = false; return false;\">"
+        f"<form class='inline' method='post' action='{escape(action)}'>"
         f"{hidden}<button class='k-btn k-btn-quiet k-btn-sm'>{escape(button)}</button>"
         f"<span class='arm k-label' role='alert' hidden>{escape(warning)} Press "
         f"{escape(button)} again to confirm. <button type='button' class='k-chip k-chip-btn' "
-        'onclick="delete this.form.dataset.armed; this.parentElement.hidden = true;">'
-        "Cancel</button></span></form>"
+        "data-arm-cancel>Cancel</button></span></form>"
     )
 
 
@@ -1708,6 +1681,16 @@ def _seed_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None)
     )
 
 
+def _signoff_form(ticker: str, run: int) -> str:
+    return (
+        f"<div class='dcf-tools'><form class='inline' method='post' "
+        f"action='/dcf/{quote(ticker)}/signoff'><input type='hidden' name='run' value='{run}'>"
+        "<input name='reason' placeholder='Why the value stands (optional)' "
+        "aria-label='Why the value stands'>"
+        "<button class='k-btn k-btn-primary k-btn-sm'>Sign off this value</button></form></div>"
+    )
+
+
 def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = None) -> str:
     """The latest dated DCF and its editor: change yellow inputs, preview, then save a run."""
     row = dcf.latest(store, ticker)
@@ -1733,7 +1716,7 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
     signable = review.state == "unreviewed" and review.gap is not None
     head = (
         f"**Review state: {review.state.replace('_', ' ')}**. {review.why[0].upper()}{review.why[1:]}. "
-        + ("Sign it off with kernel dcf signoff. " if signable else "")
+        + ("Sign it off below, or with kernel dcf signoff. " if signable else "")
         + f"{detail.get('engine')} run [s:{row['id']}], dated {row['observed_on']}, assumptions set "
         f"{dcf.inputs_as_of(row)}. The DCF is the owner's model, not a reported fact."
     )
@@ -1754,6 +1737,7 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
     tests = _dcf_tests(store, row, detail)
     return (
         f"<div class='prose'>{markdown(head)}</div>"
+        + (_signoff_form(ticker, int(row["id"])) if signable else "")
         + "<p class='k-label'><a href='/dcf/assumptions'>Shared assumptions</a> (risk-free rate, "
         "equity premium, tax rate)"
         + (f": this run used version {escape(str(common['version']))}" if common else "")
@@ -1923,7 +1907,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         "Rebuild from the latest print</button></form>"
     ) + (
         f"<form class='inline' method='post' action='{base}/assume'>"
-        "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (about a minute)"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (a minute or two)"
         "</button></form>"
         if dcf_assume.covers(engine)
         else ""
@@ -2407,23 +2391,6 @@ def portfolio_page(store: KernelStore) -> str:
     )
 
 
-def _pct(value: object, signed: bool = True, digits: int = 1) -> str:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return "—"
-    return f"{value:+.{digits}f}%" if signed else f"{value:.{digits}f}%"
-
-
-def _grid(headers: Sequence[str], cells: Iterable[Sequence[str]]) -> str:
-    """A table from cells already escaped; a cell that starts with '#' is numeric."""
-    rows = [
-        "<tr>"
-        + "".join(f"<td class='num'>{c[1:]}</td>" if c[:1] == "#" else f"<td>{c}</td>" for c in row)
-        + "</tr>"
-        for row in cells
-    ]
-    return _table(headers, rows) if rows else _empty("None.")
-
-
 def _what_if(
     store: KernelStore, ticker: str, raw_weight: str, day: str, funding: str = "new_cash"
 ) -> str:
@@ -2463,10 +2430,10 @@ def _what_if(
     fit = w["fit"]
     table = _grid(
         ["Fit factor", "Multiplier", "Basis"],
-        (
+        [
             [escape(f["label"]), f"#{f['multiplier']:.2f}", escape(f["detail"])]
             for f in fit["factors"]
-        ),
+        ],
     )
     trend = f", correlation {fit['corr_trend']}" if fit["corr_trend"] else ""
     partial = ", partial" if fit["partial"] else ""
@@ -2489,7 +2456,7 @@ def _what_if(
 
 def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
     """Positioning and risk (ratios only)."""
-    return risk_view.render(
+    html = risk_view.render(
         store,
         root,
         query,
@@ -2499,6 +2466,7 @@ def risk_page(store: KernelStore, root: Path, query: dict[str, str]) -> str:
         cites=_cites,
         what_if_block=_what_if,
     )
+    return html.replace(_RISK_SCRIPT, "")
 
 
 def explorer_page(store: KernelStore, root: Path, query: Mapping[str, str]) -> str:
@@ -2537,7 +2505,7 @@ def _ask_form(ticker: str | None) -> str:
         "<form class='add' method='post' action='/a'>"
         f"<input name='ticker' placeholder='Ticker or PORTFOLIO' value='{escape(ticker or '')}' required aria-label='Ticker or PORTFOLIO'>"
         "<textarea name='question' required placeholder='Question' aria-label='Question'></textarea>"
-        "<button class='k-btn k-btn-primary'>Ask (about a minute)</button></form>"
+        "<button class='k-btn k-btn-primary'>Ask (a minute or two)</button></form>"
     )
 
 
@@ -2567,7 +2535,7 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
         f"<input type='hidden' name='conversation' value='{conversation_id}'>"
         "<textarea name='question' required placeholder='Follow-up question' "
         "aria-label='Follow-up question'></textarea>"
-        "<button class='k-btn k-btn-primary'>Ask a follow-up (about a minute)</button></form>"
+        "<button class='k-btn k-btn-primary'>Ask a follow-up (a minute or two)</button></form>"
     )
     meta = f"Ask · {scope}" if scope else "Ask"
     return _page(
@@ -2607,6 +2575,66 @@ def move_listed(store: KernelStore, form: Mapping[str, str]) -> None:
     ):
         raise ValueError(f"{symbol} could not be moved")  # the caller rolls back
     store.commit()
+
+
+# --- background jobs --------------------------------------------------------------------------
+
+
+# One long LLM call: it returns the reader path that shows the answer, or the page itself.
+Work = Callable[[KernelStore], str]
+JOB_SECONDS = 3600.0  # how long a finished job is kept
+
+
+@dataclass
+class _Job:
+    title: str
+    back: str  # where the page of a failed job leads
+    shown: str = ""  # what the work returned
+    error: str = ""
+    ended: float | None = None  # ``time.monotonic``; None while it runs
+
+
+_JOBS: dict[str, _Job] = {}  # in memory only: a restart of the reader forgets them
+_JOBS_LOCK = threading.Lock()
+
+
+def start_job(db: Path, title: str, back: str, work: Work) -> str:
+    """Run ``work`` on its own thread and its own database connection; the job's page."""
+    ident, job = uuid4().hex, _Job(title, back)
+
+    def run() -> None:
+        shown = error = ""
+        try:
+            store = KernelStore.open(db)
+            try:
+                shown = work(store)
+            finally:
+                store.close()
+        except ValueError as refused:
+            error = str(refused) or "refused"
+        except Exception as failure:  # the page gets its kind only
+            error = f"The call failed ({type(failure).__name__})."
+        with _JOBS_LOCK:
+            job.shown, job.error, job.ended = shown, error, time.monotonic()
+
+    with _JOBS_LOCK:
+        oldest = time.monotonic() - JOB_SECONDS
+        for key in [k for k, j in _JOBS.items() if j.ended is not None and j.ended < oldest]:
+            del _JOBS[key]
+        _JOBS[ident] = job
+    threading.Thread(target=run, daemon=True).start()
+    return f"/jobs/{ident}"
+
+
+def job_page(job: _Job) -> str:
+    """The page a finished job made, why it failed, or a status that loads itself again."""
+    if job.shown:
+        return job.shown
+    if job.error:
+        said = f"<p>{escape(job.error)}</p><p>{_anchor(job.back, 'Back')}</p>"
+        return _page(job.title, _mast("Not done", job.title) + said)
+    said = "<p role='status'>Running, a minute or two. The answer opens here when it is ready.</p>"
+    return _page(job.title, _mast(job.title, "Running") + said, refresh=True)
 
 
 # --- server ----------------------------------------------------------------------------------
@@ -2677,6 +2705,17 @@ def import_workbook(
 
 
 PRIVATE_ORIGIN_ENV = "EARNINGS_SUMMARY_PRIVATE_BASE_URL"
+_WEB_PORTS = {"http": 80, "https": 443}
+_INLINE_TYPES = {
+    "application/pdf",
+    "text/plain",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+}
+_PACKED = (b"PK\x03\x04", b"\xd0\xcf\x11\xe0")  # a zip (.xlsx, .pptx, .docx), an older Office file
+_DOWNLOADS = {".xlsx", ".xlsm", ".xls", ".pptx", ".ppt", ".docx", ".doc", ".zip"}
 
 
 def private_origin(raw: str | None = None) -> str | None:
@@ -2703,6 +2742,38 @@ def private_origin(raw: str | None = None) -> str | None:
     return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
+def _served(host: str, origins: Collection[str]) -> bool:
+    """Whether a request's ``Host`` is one this reader answers to: the host of one of
+    ``origins``, with its port or none. A page elsewhere that points its own name at this
+    machine (DNS rebinding) sends that name."""
+    try:
+        asked = urlsplit(f"//{host}")
+        name, port = asked.hostname, asked.port
+    except ValueError:
+        return False
+    if asked.netloc != host or asked.username is not None:  # more than a host and a port
+        return False
+    served = [urlsplit(origin) for origin in origins]
+    return any(
+        name == own.hostname and port in {None, own.port or _WEB_PORTS[own.scheme]}
+        for own in served
+    )
+
+
+def _shown_as(url: str, content: bytes) -> tuple[str, str]:
+    """The type and disposition stored bytes are sent with: a PDF or a picture as itself, an Office
+    file or an archive as a download, and all else (HTML, SVG, XHTML, an unknown type) as plain
+    text, so nothing stored ever runs."""
+    if content.startswith(b"%PDF-"):  # an issuer's address often names no type
+        return "application/pdf", "inline"
+    name = Path(urlsplit(url).path).name
+    if content.startswith(_PACKED) or Path(name).suffix.lower() in _DOWNLOADS:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)[-80:] or "document"
+        return "application/octet-stream", f'attachment; filename="{safe}"'
+    guessed = mimetypes.guess_type(name)[0]
+    return guessed if guessed in _INLINE_TYPES else "text/plain; charset=utf-8", "inline"
+
+
 def health(db: Path) -> tuple[int, dict[str, object]]:
     """``/healthz``: whether the database opens at this code's schema (no data is read)."""
     out: dict[str, object] = {"service": "kernel-reader", "schema": SCHEMA_VERSION}
@@ -2718,9 +2789,17 @@ def health(db: Path) -> tuple[int, dict[str, object]]:
 
 
 def make_handler(
-    db: Path, root: Path, since: str, port: int, tools: Tools | None = None
+    db: Path,
+    root: Path,
+    since: str,
+    port: int,
+    tools: Tools | None = None,
+    *,
+    background: bool = False,
 ) -> type[BaseHTTPRequestHandler]:
-    origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    """The request handler. ``background`` (on in ``serve``) puts each long LLM call behind a job
+    page; without it the request waits for the answer."""
+    origins = {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
     extra_origin = private_origin()
     if extra_origin:
         origins.add(extra_origin)
@@ -2741,7 +2820,7 @@ def make_handler(
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header(
                 "Content-Security-Policy",
-                "default-src 'self'; img-src 'self' data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'; frame-ancestors 'none'",
+                "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; frame-ancestors 'none'",
             )
             for key, value in (extra or {}).items():
                 self.send_header(key, value)
@@ -2764,6 +2843,9 @@ def make_handler(
                 store.close()
 
         def do_GET(self) -> None:
+            if not _served(self.headers.get("Host") or "", origins):
+                self._send(HTTPStatus.FORBIDDEN, b"unknown host refused", "text/plain")
+                return
             path = urlsplit(self.path).path.rstrip("/") or "/"
             parts = path.strip("/").split("/")
             query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -2798,11 +2880,37 @@ def make_handler(
                 self._with_store(lambda s: triage_page(s, query.get("t", "")))
             elif len(parts) == 3 and parts[0] == "dcf" and parts[2] == "workbook":
                 self._workbook(parts[1].upper())
+            elif path in _STATIC:
+                content_type, content = _STATIC[path]
+                self._send(HTTPStatus.OK, content, content_type, {"Cache-Control": "no-cache"})
+            elif parts[0] == "jobs" and len(parts) == 2:
+                self._job(parts[1])
             elif path == "/healthz":
                 status, said = health(db)
                 self._send(status, json.dumps(said).encode(), "application/json")
             else:
                 self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
+
+        def _see_other(self, path: str) -> None:
+            self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": path})
+
+        def _long(self, store: KernelStore, title: str, back: str, work: Work) -> str:
+            """What to show for one long LLM call: its job page, or the answer without one."""
+            return start_job(db, title, back, work) if background else work(store)
+
+        def _job(self, ident: str) -> None:
+            with _JOBS_LOCK:
+                job = replace(_JOBS[ident]) if ident in _JOBS else None
+
+            def render(_: KernelStore) -> str:
+                if job is None:
+                    raise NotFoundError("this job (the reader forgets it after an hour)")
+                return job_page(job)
+
+            if job is not None and _reader_path(job.shown):
+                self._see_other(job.shown)
+            else:
+                self._with_store(render)
 
         def _workbook(self, ticker: str) -> None:
             store = KernelStore.open(db)
@@ -2826,16 +2934,17 @@ def make_handler(
             if doc is None or not path.is_file():
                 self._send(HTTPStatus.NOT_FOUND, b"bytes not stored", "text/plain")
                 return
-            guessed = mimetypes.guess_type(str(doc["url"] or ""))[0] or "application/octet-stream"
-            if guessed == "text/html":
-                guessed = "text/plain; charset=utf-8"  # stored issuer HTML is shown, never run
-            self._send(HTTPStatus.OK, path.read_bytes(), guessed, {"Content-Disposition": "inline"})
+            content = path.read_bytes()
+            shown, disposition = _shown_as(str(doc["url"] or ""), content)
+            self._send(HTTPStatus.OK, content, shown, {"Content-Disposition": disposition})
 
         def do_POST(self) -> None:
-            origin = self.headers.get("Origin")
-            if (origin and origin not in origins) or self.headers.get(
-                "Sec-Fetch-Site"
-            ) == "cross-site":
+            # A browser names the origin of every form it posts, so a write that names none is
+            # refused too: another machine of the same tailnet counts as "same-site".
+            if (
+                self.headers.get("Origin") not in origins
+                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            ):
                 self._send(HTTPStatus.FORBIDDEN, b"cross-origin write refused", "text/plain")
                 return
             content_type = self.headers.get("Content-Type") or ""
@@ -2888,7 +2997,8 @@ def make_handler(
                     )
                     store.commit()
                 elif path == ["a"]:
-                    if kit.ask is None:
+                    ask = kit.ask
+                    if ask is None:
                         raise ValueError("Ask is not available: the reader runs without a writer")
                     question = form.get("question", "").strip()
                     if not question:
@@ -2900,8 +3010,13 @@ def make_handler(
                     ticker = form.get("ticker", "").strip().upper()
                     if follow is None and not ticker:
                         raise ValueError("name a ticker or PORTFOLIO")
-                    cid = kit.ask(store, ticker, question, follow)
-                    back = f"/a/{cid}" if cid is not None else "/a"
+
+                    def answer(own: KernelStore) -> str:
+                        cid = ask(own, ticker, question, follow)
+                        return f"/a/{cid}" if cid is not None else "/a"
+
+                    asked_from = f"/a/{follow}" if follow is not None else "/a"
+                    back = self._long(store, "Ask", asked_from, answer)
                 elif path == ["review"]:
                     review.answer(store, form.get("key", ""), form.get("answer", ""))
                     back = "/review"
@@ -2926,11 +3041,11 @@ def make_handler(
                         return
                     back = "/dcf/assumptions"
                 elif len(path) == 3 and path[0] == "dcf":
-                    page = self._dcf_tool(store, path[1].upper(), path[2], form, files)
-                    if page is not None:
-                        self._send_page(store, page)
+                    shown = self._dcf_tool(store, path[1].upper(), path[2], form, files)
+                    if shown is not None and not _reader_path(shown):
+                        self._send_page(store, shown)
                         return
-                    back = f"/c/{quote(path[1].upper())}"
+                    back = shown or f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "dcf":
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
                     base = dcf.latest(store, path[1].upper())
@@ -2979,7 +3094,7 @@ def make_handler(
                 return
             finally:
                 store.close()
-            self._send(HTTPStatus.SEE_OTHER, b"", "text/plain", {"Location": back})
+            self._see_other(back)
 
         def _dcf_tool(
             self,
@@ -2989,8 +3104,8 @@ def make_handler(
             form: dict[str, str],
             files: dict[str, tuple[str, bytes]],
         ) -> str | None:
-            """One workbook action; a page to show (rebuild preview, the assumption pass) or
-            None to go back to the company page."""
+            """One workbook action; a page to show (rebuild preview, the assumption pass), the
+            path of a job's page, or None to go back to the company page."""
             day = dt.date.today().isoformat()
             why = form.get("reason", "").strip() or None
             if verb == "import":
@@ -3022,6 +3137,11 @@ def make_handler(
                 if isinstance(done, dict):
                     return rebuild_page(ticker, done)
                 store.commit()
+            elif verb == "signoff":
+                run = dcf.latest(store, ticker)
+                if run is not None and form.get("run", str(run["id"])) != str(run["id"]):
+                    raise ValueError("a newer run is stored: review it before you sign it off")
+                dcf.signoff(store, ticker, why or "No reason given", on=day, save_run=True)
             elif verb == "assume" and form.get("action") == "save":
                 loaded: object = json.loads(form.get("proposal") or "{}")
                 if not isinstance(loaded, dict):
@@ -3029,10 +3149,13 @@ def make_handler(
                 dcf_assume.save(store, ticker, cast(dict[str, Any], loaded), on=day)
                 store.commit()
             elif verb == "assume":
-                if kit.assume is None:
+                assume = kit.assume
+                if assume is None:
                     raise ValueError("the assumption pass needs the LLM writer (kernel serve)")
-                proposal = kit.assume(store, ticker)
-                return assume_page(store, ticker, proposal)
+                title, back = f"{ticker} DCF assumptions", f"/c/{quote(ticker)}"
+                return self._long(
+                    store, title, back, lambda own: assume_page(own, ticker, assume(own, ticker))
+                )
             else:
                 raise ValueError(f"unknown DCF action {verb!r}")
             return None
@@ -3045,7 +3168,8 @@ def serve(
 ) -> None:
     """Serve on loopback only until interrupted."""
     KernelStore.open(db).close()  # refuse early on a wrong schema version
-    server = ThreadingHTTPServer(("127.0.0.1", port), make_handler(db, root, since, port, tools))
+    handler = make_handler(db, root, since, port, tools, background=True)
+    server = ThreadingHTTPServer(("127.0.0.1", port), handler)
     print(f"kernel reader on http://127.0.0.1:{port}/", flush=True)
     try:
         server.serve_forever()

@@ -15,6 +15,7 @@ import pytest
 from kernel import __main__ as kernel_cli
 from kernel import acquire, ir_docs, issuers, roster, transcripts
 from kernel.store import KernelStore
+from kernel.tests.test_ir_docs import public_site
 
 
 def _roic_call(tag: str) -> bytes:
@@ -380,3 +381,23 @@ def test_the_same_links_reader_finds_a_deck_by_title_or_by_name(
     assert transcripts.page_links(page, 2026, 3, "presentation") == [
         "https://ir.beta.example/f/2026/Q3-2026-full-presentation.pdf"
     ]
+
+
+def test_a_transcript_link_to_a_private_address_is_never_opened(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def profile(_ticker: str) -> dict[str, Any]:
+        return {"transcript_page": "http://example.com/results"}
+
+    monkeypatch.setattr(issuers, "profile", profile)
+    inside = "http://169.254.169.254/Q3-2026-transcript.pdf"
+    with public_site(monkeypatch) as site:
+        for link in (inside, "/go/Q3-2026-transcript.pdf"):
+            site.pages = {
+                "/results": (200, {}, f"<a href='{link}'>Call</a>".encode()),
+                "/go/Q3-2026-transcript.pdf": (302, {"Location": inside}, b""),
+            }
+            found = transcripts.find(store, "ACME", "2026-09-30", dt.date(2026, 11, 5))
+            assert (found.status, found.reason) == ("failed", "fetch_failed:UnsafeURLError")
+        assert {address for address, _ in site.dialled} == {"93.184.216.34"}
+    assert store.documents(issuer_id=store.ensure_issuer("ACME")) == []

@@ -46,6 +46,36 @@ def test_success_parses_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
     assert seen["input"] == PRIVATE_PROMPT and "-p" in seen["argv"]
 
 
+@pytest.mark.parametrize(
+    ("said", "recorded"),
+    [
+        ({"model": "claude-sonnet-5-6"}, "claude-sonnet-5-6"),
+        ({"model": "claude-sonnet-5-6", "modelUsage": {llm.MODEL: {}}}, "claude-sonnet-5-6"),
+        ({"modelUsage": {"claude-sonnet-5-6": {}}}, "claude-sonnet-5-6"),
+        ({"modelUsage": {f"{llm.MODEL}[1m]": {}}}, llm.MODEL),  # a context size, not a model
+        ({"modelUsage": {"claude-haiku-4-5": {}, llm.MODEL: {}}}, llm.MODEL),  # a helper beside it
+        ({"modelUsage": {"claude-haiku-4-5": {}, "claude-sonnet-5-6": {}}}, "unknown"),
+        ({"model": None, "modelUsage": {}}, llm.MODEL),
+        ({}, llm.MODEL),
+    ],
+)
+def test_the_model_that_answered_is_recorded(
+    monkeypatch: pytest.MonkeyPatch, said: dict[str, Any], recorded: str
+) -> None:
+    _fake(monkeypatch, {}, out=json.dumps({"result": "x"} | said))
+    assert llm.complete("p").model == recorded
+
+
+def test_agy_runs_in_its_sandbox_with_its_own_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    _fake(monkeypatch, seen, out=json.dumps({"status": "SUCCESS", "response": "x"}))
+    assert llm.agy_complete(PRIVATE_PROMPT, timeout_s=90).text == "x"
+    argv = seen["argv"]
+    assert "--sandbox" in argv and "--disable-slash-commands" in argv and "--no-server" in argv
+    assert argv[argv.index("--print-timeout") + 1] == "90s" and seen["timeout"] == 90
+    assert seen["input"] == PRIVATE_PROMPT and PRIVATE_PROMPT not in " ".join(argv)
+
+
 def test_documents_go_as_pdf_blocks_and_the_answer_is_the_stream_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

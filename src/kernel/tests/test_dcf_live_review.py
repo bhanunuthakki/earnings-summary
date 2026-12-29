@@ -12,7 +12,6 @@ from typing import Any
 import pytest
 
 from kernel import (
-    commitments,
     dcf_check,
     dcf_drivers,
     dcf_history,
@@ -503,25 +502,6 @@ def test_the_revenue_of_a_segment_is_never_total_revenue(tmp_path: Path) -> None
     held = _guided(store)
     assert held["revenue"].high == pytest.approx(1_100.0)
     assert "subscription_revenue" not in held
-
-
-@pytest.mark.parametrize(
-    ("quote", "value", "basis"),
-    [
-        ("operating margin of 31.5%, and gaap diluted shares of 1.04 billion", 31.5, None),
-        ("gaap eps of $1.20 and operating margin of 31.5%", 31.5, None),
-        ("gaap operating margin 10 %", 10.0, "gaap"),
-        ("on a non-gaap basis, operating margin for 2026 of 31.5%", 31.5, "non_gaap"),
-        ("non-gaap operating margin, before 30%, is now 31.5%", 31.5, "non_gaap"),
-        ("gaap eps of $1.20 and non-gaap eps of $3.90", 3.9, "non_gaap"),
-        ("adjusted operating margin above last year", 31.5, "non_gaap"),
-    ],
-)
-def test_the_basis_is_read_from_the_words_about_the_figure(
-    quote: str, value: float, basis: str | None
-) -> None:
-    read = commitments._basis(quote, value)  # pyright: ignore[reportPrivateUsage]
-    assert read == basis
 
 
 def _reported_year(store: KernelStore, income: float, paid: float) -> None:
