@@ -357,3 +357,212 @@ def test_save_blocks_and_rolls_back_when_dcf_gate_has_block(
     store.commit()
     after = dcf.latest(store, "NOW")
     assert after is not None and int(after["id"]) == int(before["id"])
+
+
+def test_review_mode_two_pass_diagnostics_non_monotonic_and_save(tmp_path: Path) -> None:
+    store = _store(tmp_path, "NOW")
+    cite = _cite(store, "NOW")
+    # Pass 1 has a sharp V-shaped Bear expansion typo [0.22, 0.10, 0.20, 0.08]
+    p1 = _answer(
+        "NOW",
+        cite,
+        bear__expansion=[0.22, 0.10, 0.20, 0.08],
+        base__expansion=[0.21, 0.19, 0.15, 0.11],
+    )
+    # Pass 2 fixes the V-shaped typo monotonically and explains any remaining review flags
+    p2 = _answer(
+        "NOW",
+        cite,
+        bear__expansion=[0.22, 0.18, 0.14, 0.08],
+        base__expansion=[0.21, 0.19, 0.15, 0.11],
+    )
+    p2["revision_reason"] = "Smoothed accidental V-shaped bear expansion anchor path."
+    p2["review_reasons"] = {
+        "implied_g": "Exit multiple reflects mature software cash conversion.",
+        "fade_check": "Exit multiple sits modestly outside default fade band due to recurring durability.",
+        "cross_check_gap": "Perpetuity cross-check diverges because near-term expansion outpaces fade.",
+        "bear_implied_g_above_base": "Bear margin compression lowers Y10 FCF base.",
+        "implied_q4": "Q4 seasonality lifts billings and margin.",
+        "wc_sanity": "Working capital ratios reflect latest quarter.",
+        "negative_cash_floor": "Revolving credit covers peak capex.",
+    }
+    prompts: list[str] = []
+    replies = [json.dumps(p1), json.dumps(p2)]
+
+    def fake(prompt: str) -> llm.Completion:
+        prompts.append(prompt)
+        return llm.Completion(text=replies.pop(0), model="gemini-4-neon-high")
+
+    got = dcf_assume.propose(store, "NOW", on=kit.ON, complete=fake, review=True)
+    assert len(prompts) == 2
+    assert '"price":' not in prompts[0]  # Pass 1 is blind to live price
+    assert "non_monotonic_levers" in prompts[1] and "non_monotonic_lever" in prompts[1]
+    assert "base_min_cash" in prompts[1] and "largest_judgments_per_share" in prompts[1]
+    assert got["audit"]["revised_levers"] == ["bear:expansion:y2", "bear:expansion:y5"]
+    assert got["record_issues"] == [] and got["withheld"] == {}
+    assert "non_monotonic_levers" not in got["diagnostics"]
+    row = dcf_assume.save(store, "NOW", got, on=kit.ON)
+    saved_ap = json.loads(row["detail_json"])["source"]["assumption_pass"]
+    assert saved_ap["diagnostics"]["base_value_per_share"] > 0
+    assert saved_ap["audit"]["revision_reason"] == p2["revision_reason"]
+
+
+def test_review_mode_repairs_withheld_prose_and_record_preserving_levers(tmp_path: Path) -> None:
+    store = _store(tmp_path, "NOW")
+    cite = _cite(store, "NOW")
+    p1 = _answer("NOW", cite, base__expansion=[0.21, 0.19, 0.15, 0.11])
+    # Pass 2 deliberately embeds a mismatched number next to a real cite in BOTH narrative & a record
+    p2 = _answer("NOW", cite, base__expansion=[0.21, 0.19, 0.15, 0.11])
+    p2["revision_reason"] = None
+    p2["narrative"] = f"Revenue was $999,999 million {cite}. Expansion carries the growth."
+    p2["assumption_records"][0]["anchor"] = f"Reported revenue was $888,888 million {cite}."
+    p2["review_reasons"] = {
+        "implied_g": "Exit multiple reflects mature software cash conversion.",
+        "fade_check": "Exit multiple sits modestly outside default fade band.",
+        "cross_check_gap": "Perpetuity cross-check diverges due to growth duration.",
+        "bear_implied_g_above_base": "Bear margin compression lowers Y10 FCF base.",
+        "implied_q4": "Q4 seasonality lifts billings and margin.",
+        "wc_sanity": "Working capital ratios reflect latest quarter.",
+        "negative_cash_floor": "Revolving credit covers peak capex.",
+    }
+    repair = {
+        "narrative": f"Revenue was $950 million {cite}. Expansion carries the growth.",
+        "reasoning": p2["reasoning"],
+        "consensus_comparison": p2["consensus_comparison"],
+        "review_reasons": p2["review_reasons"],
+        "repaired_records": [
+            {
+                **p2["assumption_records"][0],
+                "anchor": f"Revenue was $950 million {cite}. Expansion is inferred from renewals.",
+            }
+        ],
+    }
+    prompts: list[str] = []
+    replies = [json.dumps(p1), json.dumps(p2), json.dumps(repair)]
+
+    def fake(prompt: str) -> llm.Completion:
+        prompts.append(prompt)
+        return llm.Completion(text=replies.pop(0), model="gemini-4-neon-high")
+
+    got = dcf_assume.propose(store, "NOW", on=kit.ON, complete=fake, review=True)
+    assert len(prompts) == 3  # Pass 1 + Pass 2 + 1-shot text-only repair
+    assert "withheld_records" in prompts[2] and "figure_not_in_cited_source" in prompts[2]
+    assert got["withheld"] == {}
+    assert all("withheld" not in rec for rec in got["why"].values())
+    assert got["record_issues"] == []
+    # Numeric levers preserved identically
+    assert got["changes"]["base:expansion:y1"] == "0.21"
+    assert got["changes"]["base:expansion:y10"] == "0.11"
+
+
+def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unexplained_flags(
+    tmp_path: Path,
+) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    kit.saved(
+        store,
+        "NOW",
+        ENGINE,
+        MODELS["NOW"] | {"price": 123.45},
+        source={
+            "reasons": {"ytd:operating_cash_flow_m": "Q3 10-Q CFO line."},
+            "overrides": [{"key": "price", "to": 123.45, "reason": "Owner test price 123.45"}],
+        },
+    )
+    cite = _cite(store, "NOW")
+    p1 = _answer(
+        "NOW",
+        cite,
+        bear__expansion=[0.22, 0.10, 0.20, 0.08],
+        base__expansion=[0.21, 0.19, 0.15, 0.11],
+    )
+    p2 = _answer(
+        "NOW",
+        cite,
+        bear__expansion=[0.22, 0.18, 0.14, 0.08],
+        base__expansion=[0.21, 0.19, 0.15, 0.11],
+    )
+    p2["revision_reason"] = "Smoothed V-shaped bear expansion anchor path."
+    p2["review_reasons"] = {
+        "implied_g": "Mature software cash conversion.",
+        "fade_check": "Recurring durability.",
+        "cross_check_gap": "Near-term expansion outpaces fade.",
+        "bear_implied_g_above_base": "Bear margin compression lowers Y10 FCF base.",
+        "implied_q4": "Q4 seasonality.",
+        "wc_sanity": "Working capital ratios reflect latest quarter.",
+        "negative_cash_floor": "Revolving credit covers peak capex.",
+    }
+    prompts: list[str] = []
+    replies = [json.dumps(p1), json.dumps(p2)]
+
+    def fake(prompt: str) -> llm.Completion:
+        prompts.append(prompt)
+        return llm.Completion(text=replies.pop(0), model="gemini-4-neon-high")
+
+    got = dcf_assume.propose(store, "NOW", on=kit.ON, complete=fake, review=True)
+    # P0 #1: owner-set price must not leak into blind Pass 1
+    assert "123.45" not in prompts[0]
+    # P0 #3: carried source.reasons survive save alongside synced reasons
+    row = dcf_assume.save(store, "NOW", got, on=kit.ON)
+    saved_reasons: dict[str, Any] = json.loads(row["detail_json"])["source"].get("reasons") or {}
+    assert saved_reasons.get("ytd:operating_cash_flow_m") == "Q3 10-Q CFO line."
+    # P1 #6: save() blocks if open review_flags lack explanations
+    bad_prop: dict[str, Any] = {
+        **got,
+        "from_run": f"[s:{row['id']}]",
+        "review_flags": ["implied_g"],
+        "review_reasons": {},
+    }
+    with pytest.raises(dcf.DcfError, match="open REVIEW flags lack explanations"):
+        dcf_assume.save(store, "NOW", bad_prop, on=kit.ON)
+
+
+def test_fcff_repair_matches_response_field_names_and_rejects_worse_repair(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "ACME")
+    kit.evidence(store, "ACME")
+    kit.saved(store, "ACME", "fcff", FCFF)
+    cite = revenue_cite(store)
+    p1 = assumption_answer(cite)
+    p2 = assumption_answer(cite)
+    p2["revision_reason"] = None
+    p2["review_reasons"] = {
+        "implied_g": "Steady state.",
+        "fade_check": "Durability.",
+        "cross_check_gap": "Growth fade.",
+        "bear_implied_g_above_base": "Bear base.",
+        "implied_q4": "Seasonality.",
+        "wc_sanity": "Working capital.",
+        "negative_cash_floor": "Cash flow.",
+    }
+    # Deliberately break the segments.Core.near_term_growth record citation (FCFF mapped key != field name)
+    p2["assumption_records"][0]["anchor"] = f"Reported revenue was $999,999 million {cite}."
+    repaired = {
+        "narrative": p2["narrative"],
+        "reasoning": p2["reasoning"],
+        "consensus_comparison": p2["consensus_comparison"],
+        "review_reasons": p2["review_reasons"],
+        "revision_reason": None,
+        "repaired_records": [
+            {
+                **p2["assumption_records"][0],
+                "anchor_class": "judgment",  # must be ignored by text-only merge!
+                "anchor": f"Revenue was $950 million {cite}. Near-term growth reflects demand.",
+            }
+        ],
+    }
+    prompts: list[str] = []
+    replies = [json.dumps(p1), json.dumps(p2), json.dumps(repaired)]
+
+    def fake(prompt: str) -> llm.Completion:
+        prompts.append(prompt)
+        return llm.Completion(text=replies.pop(0), model="gemini-4-neon-high")
+
+    got = dcf_assume.propose(store, "ACME", on=kit.ON, complete=fake, review=True)
+    assert len(prompts) == 3
+    assert "segments.Core.near_term_growth" in prompts[2]
+    assert "withheld" not in got["why"]["seg:Core:near"]
+    # Text-only merge preserves original anchor_class metadata
+    assert (
+        got["why"]["seg:Core:near"]["anchor_class"] == p2["assumption_records"][0]["anchor_class"]
+    )

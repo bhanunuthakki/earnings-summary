@@ -29,7 +29,7 @@ import hashlib
 import json
 import re
 import sqlite3
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, cast
 
@@ -40,6 +40,7 @@ from kernel import (
     dcf_archetypes,
     dcf_check,
     dcf_drivers,
+    dcf_history,
     dcf_readiness,
     facts,
     issuers,
@@ -90,7 +91,7 @@ BOUNDS = {  # a proposal outside these is refused, never clipped
 METHODS, BASES = ("Exit multiple", "Perpetuity"), ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
 CLASSES = ("reported_fact", "management_statement", "calculation", "external_estimate", "judgment")
 CONFIDENCE = ("high", "medium", "low")
-PROSE = {"narrative": 4_000, "reasoning": 4_000, "consensus_comparison": 1_500}  # legacy caps
+PROSE = {"narrative": 4_000, "reasoning": 4_000, "consensus_comparison": 2_500}  # legacy caps
 RECORD_TEXT = {"anchor": 800, "counter_argument": 600, "observable": 400}
 CONFLICT_TEXT = 600
 _FIELD = {  # a record's field (the response key) -> the run input it explains
@@ -208,6 +209,75 @@ def _owner_lines(held: Mapping[str, Any], reasons: Mapping[str, Any]) -> list[st
     ]
 
 
+def _history_lines(
+    store: KernelStore,
+    ticker: str,
+    engine: str,
+    inputs: Mapping[str, Any],
+    spec: dcf_drivers.Spec | None,
+    on: str,
+) -> list[str]:
+    """Compact like-for-like historicals from ``dcf_history.model_history`` (FYs, LTM, and
+    matching YTD vs prior_YTD), plus accounting breaks."""
+    if "fiscal_year_end" not in inputs:
+        return []
+    try:
+        hist = dcf_history.model_history(store, ticker, engine, inputs, on=on, spec=spec)
+    except (KeyError, ValueError, TypeError):
+        return []
+    lines: list[str] = [
+        f"Historical table ({hist['currency']}; millions except pct; compare like-for-like FY vs FY "
+        "or YTD vs prior_YTD only; items marked [derived] are computed ratios/sums — use them for "
+        "modeling direction, and cite single-fact [f:ID] levels in prose):"
+    ]
+    for brk in hist.get("breaks") or ():
+        lines.append(f"accounting break {brk['date']} {brk['cite']}: {brk['summary']}")
+    cols = [*dcf_history.FY_COLS, "ltm", "prior_ytd", "ytd"]
+    for row in hist.get("rows") or ():
+        cells = cast(dict[str, Any], row.get("cells") or {})
+        parts: list[str] = []
+        for col in cols:
+            cell = cells.get(col)
+            if not cell or cell.get("value") is None:
+                continue
+            val = float(cell["value"])
+            unit = str(row.get("unit") or "")
+            if unit == "pct":
+                fmt = f"{val:.1%}"
+            elif unit in ("", "m", "usd_m", "millions", "currency"):
+                fmt = f"{val:,.1f}m"
+            else:
+                fmt = f"{val:,.2f} {unit}".strip()
+            raw_cites = cast(list[str], cell.get("cites") or ())
+            derived = unit == "pct" or len(raw_cites) != 1
+            cites = "[derived]" if derived else raw_cites[0]
+            end_str = str(cell.get("end") or "")[:7]
+            label_col = (
+                f"{col}({end_str})" if col in ("ytd", "prior_ytd", "ltm") and end_str else col
+            )
+            parts.append(f"{label_col}={fmt} {cites}".strip())
+        if parts:
+            lines.append(f"history {row['key']} ({row['label']}): " + "; ".join(parts))
+    return lines
+
+
+def _carried_source_lines(source: Mapping[str, Any], *, hide_price: bool = False) -> list[str]:
+    """Carried input notes (YTD OCF adjustments, opening balances, WACC, credit funding) so
+    the writer knows how non-lever inputs are grounded."""
+    lines: list[str] = []
+    reasons = cast(dict[str, Any], source.get("reasons") or {})
+    for key in sorted(reasons):
+        if hide_price and "price" in key.lower():
+            continue
+        if not key.startswith(("base:", "bear:", "bull:")):
+            lines.append(f"carried input note {key}: {reasons[key]}")
+    for key, text in sorted(cast(dict[str, Any], source.get("missing_facts") or {}).items()):
+        if hide_price and "price" in key.lower():
+            continue
+        lines.append(f"known disclosure limit ({key}): {text}")
+    return lines
+
+
 def context(
     store: KernelStore,
     ticker: str,
@@ -216,26 +286,46 @@ def context(
     on: str,
     spec: dcf_drivers.Spec | None = None,
     source: Mapping[str, Any] | None = None,
+    engine: str = "fcff",
+    hide_price: bool = False,
 ) -> str:
-    """Reported history and management's statements with fact cites, stored consensus revenue, a
-    driver model's own evidence, the owner's overrides, the current inputs."""
+    """Reported history and management's statements with fact cites, stored consensus,
+    structured model historicals, a driver model's own evidence, carried input notes,
+    the owner's overrides, and the current inputs."""
     lines, closed = _reported(store, ticker, on)
     lines += _stated(store, ticker, closed)
     for measure, label in (("revenue", "revenue"), ("eps", "EPS"), ("ebit", "EBIT")):
         for end, row in market.current_consensus(store, ticker, measure, on).items():
             val = float(row["value"])
             fmt = f"{val:,.2f}" if measure == "eps" or abs(val) < 1_000 else f"{val:,.0f}"
-            lines.append(f"consensus {label} {end}: {fmt} {row['currency'] or ''} [s:{row['id']}]")
+            detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+            ago = cast(dict[str, Any], detail.get("trend") or {}).get("90")
+            trend = ""
+            if isinstance(ago, (int, float)) and ago > 0:
+                chg = val / float(ago) - 1.0
+                trend = f" (90d change {chg:+.1%} [derived])"
+            lines.append(
+                f"consensus {label} {end}: {fmt} {row['currency'] or ''} [s:{row['id']}]{trend}"
+            )
     if spec is not None:
+        lines += _history_lines(store, ticker, engine, inputs, spec, on)
         lines += _driver_evidence(store, ticker, inputs, spec, on)
+    if source:
+        lines += _carried_source_lines(source, hide_price=hide_price)
     if spec is None and inputs.get("margin_basis") == "gaap":
         inputs = {**inputs, **_moved(inputs, 1)}  # the pass works before stock compensation
     stored = cast(list[dict[str, Any]], (source or {}).get("overrides") or [])
-    held = {k: inputs.get(k, v) for k, v in dcf.owned(source or {}).items()}
+    held = {
+        k: inputs.get(k, v)
+        for k, v in dcf.owned(source or {}).items()
+        if not (hide_price and k == "price")
+    }
     lines += _owner_lines(held, {str(x["key"]): x.get("reason") for x in stored})
-    left_out = (
+    left_out: tuple[str, ...] = (
         ("weight:", "margin_basis") if spec else ("bull:", "bear:", "weight:", "margin_basis")
     )
+    if hide_price:
+        left_out = (*left_out, "price")
     shown = {k: v for k, v in inputs.items() if not k.startswith(left_out)}
     return "\n".join([*lines, "Current model inputs:", json.dumps(shown, sort_keys=True)])
 
@@ -743,55 +833,688 @@ def covers(engine: str) -> bool:
     return engine == "fcff" or engine in dcf_drivers.ENGINES
 
 
-def propose(
+def _diagnostics(
     store: KernelStore,
     ticker: str,
-    *,
+    engine: str,
+    base_row: sqlite3.Row,
+    inputs: Mapping[str, Any],
+    preview: Mapping[str, Any],
+    spec: dcf_drivers.Spec | None,
     on: str,
-    complete: Callable[[str], llm.Completion] = llm.complete,
+) -> tuple[dict[str, Any], list[str]]:
+    """Deterministic post-preview diagnostics and the list of open ``REVIEW`` flag keys that
+    Pass 2 must either fix or explicitly explain in ``review_reasons``."""
+    outputs = cast(dict[str, Any], preview.get("outputs") or {})
+    scenarios = cast(dict[str, Any], preview.get("scenarios") or {})
+    rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    quote = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
+    live_price = (
+        float(quote[0]["value"])
+        if quote and quote[0]["value"] is not None
+        else float(inputs.get("price") or 0.0)
+    )
+    price_cite = f"[s:{quote[0]['id']}]" if quote and quote[0]["value"] is not None else None
+    base_val = float(outputs.get("value_per_share") or 0.0)
+    prior_val = float(base_row["value"]) if base_row["value"] is not None else None
+
+    def _by_case_round(raw: Any, ndigits: int) -> Any:
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+            return round(float(raw), ndigits)
+        if isinstance(raw, dict):
+            return {
+                k: round(float(v), ndigits)
+                for k, v in cast(dict[str, Any], raw).items()
+                if isinstance(v, (int, float)) and not isinstance(v, bool)
+            }
+        return None
+
+    def _has_review(raw: Any) -> bool:
+        if raw == "REVIEW":
+            return True
+        if isinstance(raw, dict):
+            return any(v == "REVIEW" for v in cast(dict[str, Any], raw).values())
+        return False
+
+    cc_raw: Any = outputs.get("cross_check_value")
+    cc_base_raw: Any = (
+        cast(dict[str, Any], cc_raw).get("base") if isinstance(cc_raw, dict) else cc_raw
+    )
+    cc_base = (
+        float(cc_base_raw)
+        if isinstance(cc_base_raw, (int, float)) and not isinstance(cc_base_raw, bool)
+        else None
+    )
+    diag: dict[str, Any] = {
+        "base_value_per_share": round(base_val, 2),
+        "scenarios": {
+            k: round(float(cast(float, v["value_per_share"])), 2)
+            for k, v in scenarios.items()
+            if isinstance(v, dict) and isinstance(v.get("value_per_share"), (int, float))
+        },
+        "live_price": round(live_price, 2) if live_price else None,
+        "live_price_cite": price_cite,
+        "upside_vs_live_price": round(base_val / live_price - 1.0, 4) if live_price > 0 else None,
+        "prior_run_cite": f"[s:{base_row['id']}]",
+        "prior_value_per_share": round(prior_val, 2) if prior_val else None,
+        "change_vs_prior": round(base_val / prior_val - 1.0, 4)
+        if prior_val and prior_val > 0
+        else None,
+        "wacc": round(float(outputs["wacc"]), 4)
+        if isinstance(outputs.get("wacc"), (int, float))
+        else None,
+        "cost_of_equity": round(float(outputs["cost_of_equity"]), 4)
+        if isinstance(outputs.get("cost_of_equity"), (int, float))
+        else None,
+        "cross_check_value": round(cc_base, 2) if cc_base is not None else None,
+        "cross_check_value_by_case": _by_case_round(cc_raw, 2),
+        "terminal_checks": {
+            "implied_g": _by_case_round(outputs.get("implied_g"), 4),
+            "implied_g_check": outputs.get("implied_g_check"),
+            "fade_low": _by_case_round(outputs.get("fade_low"), 2),
+            "fade_high": _by_case_round(outputs.get("fade_high"), 2),
+            "fade_check": outputs.get("fade_check"),
+            "risk_free_rate": inputs.get("risk_free_rate"),
+            "long_run_g": inputs.get("long_run_g"),
+        },
+    }
+    if isinstance(outputs.get("exit"), dict):
+        diag["exit_by_case"] = {
+            case: {
+                h: {
+                    "exit_multiple": e.get("exit_multiple"),
+                    "implied_g": round(float(cast(float, e["implied_g"])), 4)
+                    if isinstance(e.get("implied_g"), (int, float))
+                    else None,
+                    "exit_ev_ufcf": round(float(cast(float, e["exit_ev_ufcf"])), 2)
+                    if isinstance(e.get("exit_ev_ufcf"), (int, float))
+                    else None,
+                    "irr": round(float(cast(float, e["irr"])), 4)
+                    if isinstance(e.get("irr"), (int, float))
+                    else None,
+                }
+                for h, e in cast(dict[str, Any], horizons).items()
+                if isinstance(e, dict)
+            }
+            for case, horizons in cast(dict[str, Any], outputs["exit"]).items()
+            if isinstance(horizons, dict)
+        }
+    review_flags: list[str] = []
+    if _has_review(outputs.get("implied_g_check")):
+        review_flags.append("implied_g")
+    if _has_review(outputs.get("fade_check")):
+        review_flags.append("fade_check")
+    if cc_base is not None and base_val > 0 and abs(cc_base / base_val - 1.0) > 0.15:
+        diag["cross_check_gap"] = round(cc_base / base_val - 1.0, 4)
+        review_flags.append("cross_check_gap")
+    if isinstance(outputs.get("exit"), dict):
+        ex = cast(dict[str, Any], outputs["exit"])
+        base_h10 = cast(dict[str, Any], cast(dict[str, Any], ex.get("base") or {}).get("10") or {})
+        bear_h10 = cast(dict[str, Any], cast(dict[str, Any], ex.get("bear") or {}).get("10") or {})
+        base_g10: Any = base_h10.get("implied_g")
+        bear_g10: Any = bear_h10.get("implied_g")
+        if (
+            isinstance(base_g10, (int, float))
+            and isinstance(bear_g10, (int, float))
+            and bear_g10 > base_g10 + 0.002
+        ):
+            review_flags.append("bear_implied_g_above_base")
+
+    # Y1-Y10 base cash floor check (catches negative cash balances needing funding explanation)
+    cash_vals = [
+        (int(r["year"]), float(r["cash"]))
+        for r in rows
+        if isinstance(r.get("cash"), (int, float)) and isinstance(r.get("year"), (int, float))
+    ]
+    if cash_vals:
+        min_yr, min_cash = min(cash_vals, key=lambda pair: pair[1])
+        diag["base_min_cash"] = {"year": min_yr, "cash_m": round(min_cash, 1)}
+        if min_cash < 0:
+            review_flags.append("negative_cash_floor")
+
+    # Non-monotonic 4-anchor lever paths across Bear/Base/Bull (catches V-shaped typos)
+    if spec is not None:
+        v_shaped: list[dict[str, Any]] = []
+        for v in spec.levers:
+            for case in dcf_drivers.CASES:
+                vals = [inputs.get(f"{case}:{v.key}:y{y}") for y in dcf_archetypes.ANCHORS]
+                if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in vals):
+                    continue
+                nums = [float(cast(float, x)) for x in vals]
+                thresh = 15.0 if v.unit == "days" else (0.05 - 1e-9 if v.unit == "pct" else 0.0)
+                if thresh <= 0:
+                    continue
+                for idx in range(len(nums) - 2):
+                    d1, d2 = nums[idx + 1] - nums[idx], nums[idx + 2] - nums[idx + 1]
+                    if d1 * d2 < 0 and abs(d1) >= thresh and abs(d2) >= thresh:
+                        v_shaped.append(
+                            {
+                                "case": case,
+                                "lever": v.key,
+                                "anchors": [round(n, 4) for n in nums],
+                            }
+                        )
+                        break
+        if v_shaped:
+            diag["non_monotonic_levers"] = v_shaped
+            review_flags.append("non_monotonic_lever")
+
+    # W4 working-capital sanity flags (single source of truth in dcf_check)
+    try:
+        wc_flags = [
+            str(f) for f in dcf_check.working_capital_findings(engine, inputs, outputs, preview)
+        ]
+        if wc_flags:
+            diag["wc_flags"] = wc_flags
+            review_flags.append("wc_sanity")
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    # Dollar sensitivities (largest judgment first, deduplicated) + Rf +100bps + credit ramp
+    try:
+        ranked = dcf_readiness.judgments(engine, inputs)
+        deduped: list[dict[str, Any]] = []
+        seen_effects: set[float] = set()
+        for j in ranked:
+            eff = round(j.effect, 2)
+            if eff in seen_effects:
+                continue
+            seen_effects.add(eff)
+            deduped.append({"key": j.key, "label": j.label, "effect_per_share": eff})
+            if len(deduped) >= 5:
+                break
+        diag["largest_judgments_per_share"] = deduped
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    try:
+        if isinstance(inputs.get("risk_free_rate"), (int, float)):
+            bumped = dict(inputs)
+            bumped["risk_free_rate"] = float(inputs["risk_free_rate"]) + 0.01
+            bumped_val = dcf.value_of(engine, bumped)
+            if isinstance(bumped_val, (int, float)) and base_val > 0:
+                diag["risk_free_plus_100bps_effect_per_share"] = round(
+                    float(bumped_val) - base_val, 2
+                )
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    try:
+        if inputs.get("overlay") and inputs.get("open:credit_book_m"):
+            y1_share = float(dcf_archetypes.yearly(inputs, "credit_funded_share", 1))
+            varies = any(
+                abs(float(dcf_archetypes.yearly(inputs, "credit_funded_share", y)) - y1_share)
+                > 1e-4
+                for y in range(2, dcf_archetypes.YEARS + 1)
+            )
+            if varies:
+                flat_funded = {
+                    k: v
+                    for k, v in inputs.items()
+                    if k != "credit_funded_share" and not k.startswith("credit_funded_share:")
+                }
+                flat_funded["credit_funded_share"] = y1_share
+                flat_val = dcf.value_of(engine, flat_funded)
+                if isinstance(flat_val, (int, float)) and base_val > 0:
+                    diag["credit_funded_share_flat_y1_effect_per_share"] = round(
+                        float(flat_val) - base_val, 2
+                    )
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    # Current EV/EBITDA (Y1/Y2) and implied exit P/E (Y5/Y10) for comps context
+    if rows and live_price > 0:
+        shares_m = float(inputs.get("shares_m") or inputs.get("diluted_shares_m") or 0.0)
+        debt_m = float(inputs.get("total_debt_m") or inputs.get("debt_m") or 0.0)
+        net_debt_m = debt_m - float(inputs.get("cash_m") or 0.0)
+        if shares_m > 0:
+            ev_m = live_price * shares_m + net_debt_m
+            ev_ebitda: dict[str, float] = {}
+            for idx, lbl in ((0, "y1"), (1, "y2")):
+                if idx < len(rows):
+                    ebitda_val = rows[idx].get("ebitda_post_sbc") or rows[idx].get("ebitda")
+                    if isinstance(ebitda_val, (int, float)) and float(ebitda_val) > 0:
+                        ev_ebitda[lbl] = round(ev_m / float(ebitda_val), 2)
+            if ev_ebitda:
+                diag["current_ev_ebitda"] = ev_ebitda
+    if isinstance(diag.get("exit_by_case"), dict) and rows:
+        base_exit = cast(
+            dict[str, Any], cast(dict[str, Any], diag["exit_by_case"]).get("base") or {}
+        )
+        raw_base_exit = cast(
+            dict[str, Any],
+            cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {},
+        )
+        for h_key, row_idx in (("5", 4), ("10", 9)):
+            if h_key in base_exit and row_idx < len(rows):
+                ex_eq = cast(dict[str, Any], raw_base_exit.get(h_key) or {}).get("exit_equity_m")
+                ni = rows[row_idx].get("net_income")
+                if (
+                    isinstance(ex_eq, (int, float))
+                    and isinstance(ni, (int, float))
+                    and float(ni) > 0
+                ):
+                    cast(dict[str, Any], base_exit[h_key])["implied_exit_pe"] = round(
+                        float(ex_eq) / float(ni), 2
+                    )
+
+    # Model Y1/Y2 vs consensus revenue & EPS
+    if rows and "fiscal_year_end" in inputs:
+        first_end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
+        try:
+            est_rows = dcf_readiness.estimates(store, ticker, first_end, on)
+        except (KeyError, ValueError, TypeError, dcf.DcfError):
+            est_rows = []
+        comp: list[dict[str, Any]] = []
+        for e in est_rows:
+            if e.year > len(rows):
+                continue
+            r = rows[e.year - 1]
+            if e.measure == "revenue":
+                pairs: list[tuple[str, Any]] = [("revenue", r.get("revenue"))]
+            else:
+                pairs = []
+                if isinstance(r.get("non_gaap_eps"), (int, float)):
+                    pairs.append(("non_gaap_eps", r.get("non_gaap_eps")))
+                if isinstance(r.get("eps"), (int, float)):
+                    pairs.append(("gaap_eps", r.get("eps")))
+            for label, model_val in pairs:
+                if isinstance(model_val, (int, float)) and e.value:
+                    gap = (
+                        round((float(model_val) - e.value) / abs(e.value), 4)
+                        if e.value != 0
+                        else None
+                    )
+                    comp.append(
+                        {
+                            "year": e.year,
+                            "measure": label,
+                            "model": round(float(model_val), 2),
+                            "consensus": round(e.value, 2),
+                            "gap_pct": gap,
+                            "cite": f"[s:{e.row['id']}]",
+                        }
+                    )
+        if comp:
+            diag["consensus_vs_model"] = comp
+
+        # Implied Q4 check (exact fiscal Q3 and prior-year Q4, same currency)
+        try:
+            hist = dcf_history.model_history(
+                store, ticker, engine, inputs, on=on, spec=spec, outputs=outputs
+            )
+            hist_ccy = str(hist.get("currency") or "").upper()
+            by_k: dict[str, dict[str, Any]] = {
+                row["key"]: cast(dict[str, Any], row["cells"]) for row in hist.get("rows") or ()
+            }
+            iq4_rev: Any = cast(
+                dict[str, Any], by_k.get("revenue", {}).get("implied_q4") or {}
+            ).get("value")
+            iq4_ebit: Any = cast(dict[str, Any], by_k.get("ebit", {}).get("implied_q4") or {}).get(
+                "value"
+            )
+            iq4_m: Any = cast(
+                dict[str, Any], by_k.get("ebit_margin", {}).get("implied_q4") or {}
+            ).get("value")
+            if isinstance(iq4_rev, (int, float)) and isinstance(iq4_ebit, (int, float)):
+
+                def _same_ccy(ccy: str | None) -> bool:
+                    return not hist_ccy or not ccy or ccy.upper() == hist_ccy
+
+                def _in_window(end_str: str, lo_days: int, hi_days: int) -> bool:
+                    delta = (first_end - dt.date.fromisoformat(end_str[:10])).days
+                    return lo_days <= delta <= hi_days
+
+                q_revs = sorted(
+                    (
+                        f
+                        for f in facts.get(store, ticker, ["fin:revenue"]).facts
+                        if f.dims == "{}"
+                        and f.period_end <= on
+                        and f.period_type
+                        and f.period_type.startswith("Q")
+                        and f.value is not None
+                        and _same_ccy(f.currency)
+                    ),
+                    key=lambda f: f.period_end,
+                )
+                q_ebits = sorted(
+                    (
+                        f
+                        for f in facts.get(store, ticker, ["fin:operating_income"]).facts
+                        if f.dims == "{}"
+                        and f.period_end <= on
+                        and f.period_type
+                        and f.period_type.startswith("Q")
+                        and f.value is not None
+                        and _same_ccy(f.currency)
+                    ),
+                    key=lambda f: f.period_end,
+                )
+                iq4_info: dict[str, Any] = {
+                    "implied_q4_revenue_m": round(float(iq4_rev), 1),
+                    "implied_q4_ebit_m": round(float(iq4_ebit), 1),
+                    "implied_q4_ebit_margin": round(float(iq4_m), 4)
+                    if isinstance(iq4_m, (int, float))
+                    else None,
+                }
+                q4_flagged = False
+                q3_ebits = [
+                    f
+                    for f in q_ebits
+                    if f.period_type == "Q3" and _in_window(f.period_end, 60, 125)
+                ]
+                q3_revs = [
+                    f for f in q_revs if f.period_type == "Q3" and _in_window(f.period_end, 60, 125)
+                ]
+                if q3_ebits:
+                    q3_ebit_m = float(q3_ebits[-1].value or 0.0) / 1e6
+                    iq4_info["q3_ebit_m"] = round(q3_ebit_m, 1)
+                    iq4_info["q3_ebit_cite"] = q3_ebits[-1].cite
+                    if q3_ebit_m > 0:
+                        qoq = float(iq4_ebit) / q3_ebit_m - 1.0
+                        iq4_info["qoq_ebit_change_vs_q3"] = round(qoq, 4)
+                        if abs(qoq) > 0.25:
+                            q4_flagged = True
+                    elif float(iq4_ebit) > 0:
+                        q4_flagged = True
+                if q3_revs:
+                    iq4_info["q3_revenue_m"] = round(float(q3_revs[-1].value or 0.0) / 1e6, 1)
+                q4_prior = [
+                    f
+                    for f in q_ebits
+                    if f.period_type == "Q4" and _in_window(f.period_end, 330, 400)
+                ]
+                if q4_prior:
+                    p_ebit_m = float(q4_prior[-1].value or 0.0) / 1e6
+                    iq4_info["prior_q4_ebit_m"] = round(p_ebit_m, 1)
+                    iq4_info["prior_q4_ebit_cite"] = q4_prior[-1].cite
+                    if p_ebit_m > 0:
+                        yoy = float(iq4_ebit) / p_ebit_m - 1.0
+                        iq4_info["yoy_ebit_change_vs_prior_q4"] = round(yoy, 4)
+                        if abs(yoy) > 0.30:
+                            q4_flagged = True
+                    elif float(iq4_ebit) > 0:
+                        q4_flagged = True
+                if q4_flagged:
+                    review_flags.append("implied_q4")
+                diag["implied_q4"] = iq4_info
+        except (KeyError, ValueError, TypeError, dcf.DcfError):
+            pass
+
+    return diag, review_flags
+
+
+def _review_prompt(
+    ticker: str,
+    first_prompt: str,
+    pass1_got: Mapping[str, Any],
+    diagnostics: Mapping[str, Any],
+    review_flags: Sequence[str],
+) -> str:
+    """Pass 2 prompt: inspect computed preview diagnostics, optionally apply ONE consistency
+    revision (never solving backward to market price), and write final prose, records, and
+    keyed ``review_reasons``."""
+    flags_line = ", ".join(f'"{k}"' for k in review_flags) if review_flags else "none"
+    return (
+        f"You are completing Pass 2 (post-preview audit and final narrative) of the DCF assumption "
+        f"pass for {ticker}.\n\n"
+        "Rules for Pass 2:\n"
+        "- The computed diagnostics below were calculated by Python from your Pass 1 levers.\n"
+        "- Do NOT solve backward to market price or to the prior DCF value. Treat fade_range as a "
+        "diagnostic check, never a mandatory target.\n"
+        "- You may revise levers ONLY to fix a factual or internal-consistency defect (for example: "
+        "a V-shaped typo in non_monotonic_levers, bear implied_g exceeding base implied_g, "
+        "an unfinanced negative cash balance in base_min_cash, an unintended implied Q4 jump, "
+        "or an exit multiple that implies perpetual growth well above long-run economics without "
+        "a business reason). If you revise any lever, explain the exact consistency reason in "
+        '"revision_reason"; otherwise set "revision_reason" to null and return Pass 1 levers unchanged.\n'
+        '- Lead "narrative" and "reasoning" with the largest value driver from '
+        "largest_judgments_per_share, compare exit_multiple dollar sensitivity directly against "
+        "total upside to live price (never claim upside does not rely on the exit multiple when "
+        "exit_multiple sensitivity exceeds upside), state the direction of the bridge vs the prior "
+        "DCF run (cite its [s:ID]), and mention the discount rate regime.\n"
+        '- In "consensus_comparison", cover BOTH revenue AND earnings (EPS) using the consensus '
+        "[s:ID] cites in the evidence, state whether the model sits above or below each, and label "
+        "model EPS accurately (never call non_gaap_eps GAAP EPS; explicitly check whether any Y1 "
+        "non-GAAP EPS gap above or below consensus comes from SBC/amortization/one-off add-backs "
+        "vs operating differences).\n"
+        "- In the exit_multiple record and reasoning, note how diagnostics current_ev_ebitda and "
+        "exit_by_case.base implied_exit_pe qualitatively relate the EV/EBITDA exit multiple to "
+        "peer forward P/Es, and mention any material shared-lever sensitivity "
+        "(risk_free_plus_100bps_effect_per_share or credit_funded_share_flat_y1_effect_per_share) "
+        "when present in diagnostics.\n"
+        '- Every open review flag must have a concise business explanation in "review_reasons" '
+        f"(required keys if still triggered: {flags_line}).\n"
+        '- HARD LENGTH CAPS (enforced by save gate): "narrative" <= 3500 chars, "reasoning" <= '
+        '3500 chars (hard cap 4000), "consensus_comparison" <= 2500 chars, each record "anchor" '
+        '<= 650 chars (hard cap 800), "counter_argument" <= 500 chars, "observable" <= 350 chars.\n'
+        "- CITATION HYGIENE (enforced by save gate): Code attaches the computed diagnostics table "
+        "automatically beside your prose. Place cited historical/peer/consensus figures in sentences "
+        "with their exact [f:ID] or [s:ID] tokens, and NEVER put unsaved preview numbers, proposed "
+        "model inputs, or [derived] ratios in the same sentence as an unrelated cite token — describe "
+        "preview/derived findings qualitatively by direction, rank, and business cause so every "
+        "field passes the citation gate with zero withheld text.\n\n"
+        f"<pass1_proposal>\n{json.dumps(pass1_got, indent=1)}\n</pass1_proposal>\n\n"
+        f"<computed_diagnostics>\n{json.dumps(diagnostics, indent=1)}\n</computed_diagnostics>\n\n"
+        "Return ONLY one JSON object with the same keys as Pass 1 plus:\n"
+        '  "revision_reason": null or "short explanation of any lever consistency fix",\n'
+        '  "review_reasons": {"<flag_key>": "business explanation citing [f:ID]/[s:ID] where needed"}\n\n'
+        f"Reference Pass 1 context:\n{first_prompt}"
+    )
+
+
+def _review_issues(
+    store: KernelStore,
+    got: Mapping[str, Any],
+    review_flags: Sequence[str],
+    *,
+    revised_levers: Sequence[str] = (),
+) -> tuple[dict[str, str], list[str]]:
+    """Gate ``review_reasons`` for open ``REVIEW`` flags and gate ``revision_reason`` when
+    Pass 2 revised levers."""
+    open_set = set(review_flags)
+    raw = got.get("review_reasons")
+    kept: dict[str, str] = {}
+    issues: list[str] = []
+    if isinstance(raw, dict):
+        for k, v in cast(dict[str, Any], raw).items():
+            key = str(k)
+            if key not in open_set:
+                continue
+            if not isinstance(v, str) or not v.strip() or len(v.strip()) > CONFLICT_TEXT:
+                issues.append(
+                    f"review_reasons.{key} is empty or longer than {CONFLICT_TEXT} characters"
+                )
+                continue
+            text = v.strip()
+            failed = _gate(store, text)
+            if failed:
+                first_f = failed[0]
+                detail_s = f" ({first_f['detail']})" if first_f.get("detail") else ""
+                issues.append(
+                    f"review_reasons.{key} failed gate: {first_f['reason']} on "
+                    f"{first_f['figure']!r}{detail_s}"
+                )
+            else:
+                kept[key] = text
+    for flag in review_flags:
+        if flag not in kept:
+            issues.append(f"missing review_reasons explanation for REVIEW flag {flag!r}")
+    if revised_levers:
+        rev_reason = got.get("revision_reason")
+        if not isinstance(rev_reason, str) or not rev_reason.strip():
+            issues.append(
+                f"Pass 2 revised levers {list(revised_levers)} without a non-empty revision_reason"
+            )
+        elif len(rev_reason.strip()) > CONFLICT_TEXT:
+            issues.append(f"revision_reason is longer than {CONFLICT_TEXT} characters")
+        elif failed_rev := _gate(store, rev_reason.strip()):
+            first_f = failed_rev[0]
+            issues.append(
+                f"revision_reason failed gate: {first_f['reason']} on {first_f['figure']!r}"
+            )
+    return kept, issues
+
+
+def _failing_record_fields(
+    record_issues: Sequence[str],
+    withheld_records: Mapping[str, list[dict[str, str]]],
+) -> set[str]:
+    return {
+        line.split(":", 1)[0].strip()
+        for line in record_issues
+        if ":" in line and not line.startswith(("review_reasons.", "revision_reason", "Pass 2 "))
+    } | set(withheld_records)
+
+
+def _repair_prompt(
+    ticker: str,
+    got: Mapping[str, Any],
+    prose_issues: Sequence[str],
+    record_issues: Sequence[str],
+    withheld: Mapping[str, list[dict[str, str]]],
+    withheld_records: Mapping[str, list[dict[str, str]]] | None = None,
+    diagnostics: Mapping[str, Any] | None = None,
+) -> str:
+    """One targeted text-only repair pass for char-cap or citation-gate failures without
+    altering any numeric lever values."""
+    w_recs = dict(withheld_records or {})
+    failing_fields = _failing_record_fields(record_issues, w_recs)
+    raw_recs = got.get("assumption_records")
+    recs: list[dict[str, Any]] = []
+    if isinstance(raw_recs, list):
+        for item in cast(list[object], raw_recs):
+            if isinstance(item, dict):
+                rec = cast(dict[str, Any], item)
+                if str(rec.get("field") or "") in failing_fields:
+                    recs.append(rec)
+    payload: dict[str, Any] = {
+        "narrative": got.get("narrative"),
+        "reasoning": got.get("reasoning"),
+        "consensus_comparison": got.get("consensus_comparison"),
+        "review_reasons": got.get("review_reasons"),
+        "revision_reason": got.get("revision_reason"),
+        "failing_records": recs,
+    }
+    diag_block = (
+        f"<final_diagnostics>\n{json.dumps(dict(diagnostics), indent=1)}\n</final_diagnostics>\n\n"
+        if diagnostics
+        else ""
+    )
+    return (
+        f"Your Pass 2 DCF proposal text for {ticker} failed deterministic save-gate checks. "
+        "Repair ONLY the failing prose, review_reasons, revision_reason, or record text below so "
+        "every field passes the gate with zero withheld text. Do NOT alter any model levers, "
+        "anchor_class, or confidence values.\n\n"
+        "Hard character limits:\n"
+        "- narrative <= 3500 chars\n"
+        "- reasoning <= 3500 chars (hard cap 4000)\n"
+        "- consensus_comparison <= 2500 chars\n"
+        "- each review_reason and revision_reason <= 600 chars\n"
+        "- each record anchor <= 650 chars (hard cap 800), counter_argument <= 500, observable <= 350\n\n"
+        "Citation rule: every digit in a sentence that contains [f:ID] or [s:ID] must match that "
+        "cited stored row. Move proposed model assumptions/multiples into a separate sentence "
+        "without cite tokens, or state preview/[derived] figures in qualitative directional terms "
+        "to eliminate figure_not_in_cited_source.\n\n"
+        f"{diag_block}"
+        f"<failures>\n{json.dumps({'prose_issues': list(prose_issues), 'record_issues': list(record_issues), 'withheld': dict(withheld), 'withheld_records': w_recs}, indent=1)}\n</failures>\n\n"
+        f"<current_fields>\n{json.dumps(payload, indent=1)}\n</current_fields>\n\n"
+        "Return ONLY one JSON object with keys: narrative, reasoning, consensus_comparison, "
+        "review_reasons, revision_reason, and repaired_records (list of repaired record dicts for "
+        "the failing fields only)."
+    )
+
+
+def _merge_repairs(
+    base_got: Mapping[str, Any],
+    repaired: Mapping[str, Any],
+    *,
+    failing_prose: set[str],
+    failing_records: set[str],
+    failing_review_keys: set[str],
+    repair_revision_reason: bool,
 ) -> dict[str, Any]:
-    """One call: the proposed ``--set`` edits with their records, the gated prose, the refused
-    fields, the conflicts with the owner's numbers and a valued preview."""
-    base = dcf.latest(store, ticker)
-    if base is None:
-        raise dcf.DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
-    detail = json.loads(base["detail_json"])
-    engine = str(detail["engine"])
-    if not covers(engine):
-        raise dcf.DcfError(f"{ticker}: the assumption pass covers FCFF and driver runs only")
-    inputs = cast(dict[str, Any], detail["inputs"])
-    source = cast(dict[str, Any], detail.get("source") or {})
-    spec = None if engine == "fcff" else _spec(ticker, engine, inputs)
-    text = context(store, ticker, inputs, on=on, spec=spec, source=source)
-    if spec is None:
-        asked = prompt(ticker, text, dcf.segments(inputs))
-    else:
-        asked = driver_prompt(ticker, text, engine, spec)
-    try:
-        outcome: llm.Completion | llm.LLMError = complete(asked)
-    except llm.LLMError as error:
-        outcome = error
-    llm.record(store, outcome, ticker=ticker, purpose=PURPOSE, prompt=asked)
-    if isinstance(outcome, llm.LLMError):
-        raise dcf.DcfError(f"assumption pass failed: {outcome.reason}")
-    got = _parse(outcome.text)
-    if spec is None:
-        read = _read_fcff(got, inputs, float(detail["outputs"]["rows"][0]["revenue"]))
-    else:
-        read = _read_drivers(got, engine, spec)
-    moved = {k: v for k, v in read.changes.items() if str(inputs.get(k)) != v}
-    conflicts, issues = _conflicts(store, got, moved, inputs, source, spec)
-    changes = {k: v for k, v in moved.items() if k not in conflicts}
-    checks: dict[str, Any] = {}
-    preview: dict[str, Any] = {}
-    try:
-        preview = cast(dict[str, Any], dcf.edit(store, ticker, changes, on=on, preview=True,
-                                                note={"assumption_pass": {}}))  # fmt: skip
-        valued: dict[str, Any] = {k: v["value_per_share"] for k, v in preview["scenarios"].items()
-                                  if isinstance(v, dict)}  # fmt: skip
-        checks = cast(dict[str, Any], preview["source"])
-    except dcf.DcfError as error:
-        valued = {"error": str(error)}
+    """Merge ONLY allowlisted text keys for fields that actually failed; never overwrite passing
+    prose or alter record metadata (``field``, ``anchor_class``, ``confidence``)."""
+    merged = dict(base_got)
+    for k in failing_prose:
+        val = repaired.get(k)
+        if isinstance(val, str) and val.strip():
+            merged[k] = val
+    if failing_review_keys and isinstance(repaired.get("review_reasons"), dict):
+        old_rr = (
+            dict(cast(dict[str, Any], base_got["review_reasons"]))
+            if isinstance(base_got.get("review_reasons"), dict)
+            else {}
+        )
+        for k in failing_review_keys:
+            val = cast(dict[str, Any], repaired["review_reasons"]).get(k)
+            if isinstance(val, str) and val.strip():
+                old_rr[k] = val
+        merged["review_reasons"] = old_rr
+    if repair_revision_reason:
+        val = repaired.get("revision_reason")
+        if isinstance(val, str) and val.strip():
+            merged["revision_reason"] = val
+    fixed_recs = repaired.get("repaired_records")
+    if (
+        failing_records
+        and isinstance(fixed_recs, list)
+        and isinstance(base_got.get("assumption_records"), list)
+    ):
+        by_field: dict[str, dict[str, Any]] = {}
+        for item in cast(list[object], fixed_recs):
+            if isinstance(item, dict):
+                rec = cast(dict[str, Any], item)
+                fld = str(rec.get("field") or "")
+                if fld in failing_records:
+                    by_field[fld] = rec
+        updated: list[object] = []
+        for item in cast(list[object], base_got["assumption_records"]):
+            if isinstance(item, dict):
+                rec = dict(cast(dict[str, Any], item))
+                fld = str(rec.get("field") or "")
+                if fld in by_field:
+                    for text_key in RECORD_TEXT:
+                        new_text = by_field[fld].get(text_key)
+                        if isinstance(new_text, str) and new_text.strip():
+                            rec[text_key] = new_text
+                updated.append(rec)
+            else:
+                updated.append(item)
+        merged["assumption_records"] = updated
+    return merged
+
+
+def _gate_text(
+    store: KernelStore,
+    ticker: str,
+    got: Mapping[str, Any],
+    inputs: Mapping[str, Any],
+    changes: Mapping[str, str],
+    preview: Mapping[str, Any],
+    spec: dcf_drivers.Spec | None,
+    review_flags: Sequence[str],
+    on: str,
+    *,
+    is_review: bool,
+    revised_levers: Sequence[str] = (),
+) -> tuple[
+    dict[str, dict[str, Any]],
+    dict[str, str],
+    dict[str, list[dict[str, str]]],
+    dict[str, str],
+    list[str],
+    list[str],
+]:
+    issues: list[str] = []
+    review_reasons: dict[str, str] = {}
+    if is_review:
+        review_reasons, rev_issues = _review_issues(
+            store, got, review_flags, revised_levers=revised_levers
+        )
+        issues += rev_issues
     if spec is None:
         names = dcf.segments(inputs)
         method = str(changes.get("terminal_method", inputs.get("terminal_method")))
@@ -807,7 +1530,311 @@ def propose(
         why, wrong = _records(store, got, {k: k for k in levers}.get, levers, driver=True)
         issues += wrong + _driver_sbc_issues(store, ticker, preview, on)
     shown, withheld, prose_issues = _prose(store, got)
-    return {
+    return why, shown, withheld, review_reasons, prose_issues, issues
+
+
+def _quote_for_sync(
+    store: KernelStore, ticker: str, inputs: Mapping[str, Any], on: str
+) -> tuple[str | None, str | None, str | None]:
+    """Latest quote price, cite, and reason when currency matches the model's trading currency."""
+    quote = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
+    if not quote or quote[0]["value"] is None:
+        return None, None, None
+    row = quote[0]
+    q_ccy = str(row["currency"] or "").strip()
+    m_ccy = str(inputs.get("currency") or issuers.currency(ticker) or "").strip()
+    # Case-sensitive check rejects minor-unit mismatches like GBp vs GBP
+    if q_ccy and m_ccy and q_ccy != m_ccy:
+        return None, None, None
+    latest_price = float(row["value"])
+    if inputs.get("price") == latest_price:
+        return None, None, None
+    cite = f"[s:{row['id']}]"
+    return repr(latest_price), cite, f"Market close on {row['observed_on']} {cite}."
+
+
+def propose(
+    store: KernelStore,
+    ticker: str,
+    *,
+    on: str,
+    complete: Callable[[str], llm.Completion] = llm.complete,
+    review: bool = False,
+) -> dict[str, Any]:
+    """Propose ``--set`` edits with records, gated prose, conflicts, and a valued preview.
+    When ``review=True``, runs a 2-pass blind-levers -> computed-diagnostics -> review pass
+    plus a 1-shot text-only gate-repair pass whenever any prose or record text is withheld."""
+    base = dcf.latest(store, ticker)
+    if base is None:
+        raise dcf.DcfError(f"no DCF stored for {ticker}; start one with kernel dcf new")
+    detail = json.loads(base["detail_json"])
+    engine = str(detail["engine"])
+    if not covers(engine):
+        raise dcf.DcfError(f"{ticker}: the assumption pass covers FCFF and driver runs only")
+    inputs = cast(dict[str, Any], detail["inputs"])
+    source = cast(dict[str, Any], detail.get("source") or {})
+    spec = None if engine == "fcff" else _spec(ticker, engine, inputs)
+    text = context(
+        store,
+        ticker,
+        inputs,
+        on=on,
+        spec=spec,
+        source=source,
+        engine=engine,
+        hide_price=review,
+    )
+    if spec is None:
+        asked = prompt(ticker, text, dcf.segments(inputs))
+    else:
+        asked = driver_prompt(ticker, text, engine, spec)
+    try:
+        outcome: llm.Completion | llm.LLMError = complete(asked)
+    except llm.LLMError as error:
+        outcome = error
+    llm.record(store, outcome, ticker=ticker, purpose=PURPOSE, prompt=asked)
+    if isinstance(outcome, llm.LLMError):
+        raise dcf.DcfError(f"assumption pass failed: {outcome.reason}")
+    got = _parse(outcome.text)
+    pass_provenance: dict[str, dict[str, str]] = {
+        "pass1": {
+            "model": outcome.model,
+            "prompt_sha256": hashlib.sha256(asked.encode()).hexdigest(),
+        }
+    }
+
+    held_owner = dcf.owned(source)
+    synced_changes: dict[str, str] = {}
+    sync_reasons: dict[str, str] = {}
+    sync_price_cite: str | None = None
+    if review:
+        if "price" not in held_owner:
+            sync_price, sync_price_cite, price_reason = _quote_for_sync(store, ticker, inputs, on)
+            if sync_price and price_reason:
+                synced_changes["price"] = sync_price
+                sync_reasons["price"] = price_reason
+        on_ord = dt.date.fromisoformat(on).toordinal()
+        bal_ord = inputs.get("balance_date")
+        fye_ord = inputs.get("fiscal_year_end")
+        val_ord = inputs.get("valuation_date")
+        if (
+            isinstance(val_ord, (int, float))
+            and "valuation_date" not in held_owner
+            and isinstance(bal_ord, (int, float))
+            and isinstance(fye_ord, (int, float))
+            and int(bal_ord) <= on_ord <= int(fye_ord)
+            and int(val_ord) < on_ord
+        ):
+            synced_changes["valuation_date"] = repr(on_ord)
+            sync_reasons["valuation_date"] = f"Review date {on}."
+
+    def _evaluate(
+        candidate: Mapping[str, Any],
+    ) -> tuple[
+        _Read,
+        dict[str, str],
+        dict[str, dict[str, Any]],
+        list[str],
+        dict[str, Any],
+        dict[str, Any],
+        dict[str, Any],
+    ]:
+        if spec is None:
+            rd = _read_fcff(candidate, inputs, float(detail["outputs"]["rows"][0]["revenue"]))
+        else:
+            rd = _read_drivers(candidate, engine, spec)
+        moved = {k: v for k, v in rd.changes.items() if str(inputs.get(k)) != v}
+        confs, iss = _conflicts(store, candidate, moved, inputs, source, spec)
+        chgs = {k: v for k, v in moved.items() if k not in confs}
+        preview_chgs = {**synced_changes, **chgs}
+        chk: dict[str, Any] = {}
+        prv: dict[str, Any] = {}
+        try:
+            prv = cast(
+                dict[str, Any],
+                dcf.edit(
+                    store, ticker, preview_chgs, on=on, preview=True, note={"assumption_pass": {}}
+                ),
+            )
+            val: dict[str, Any] = {
+                k: v["value_per_share"] for k, v in prv["scenarios"].items() if isinstance(v, dict)
+            }
+            chk = cast(dict[str, Any], prv["source"])
+        except dcf.DcfError as error:
+            val = {"error": str(error)}
+        return rd, chgs, confs, iss, prv, val, chk
+
+    read, changes, conflicts, issues, preview, valued, checks = _evaluate(got)
+    audit: dict[str, Any] = {}
+    diagnostics: dict[str, Any] = {}
+    review_flags: list[str] = []
+    revised_keys: list[str] = []
+    if review:
+        if not preview or "error" in valued:
+            issues.append(
+                f"Pass 1 preview failed; review pass did not run: {valued.get('error', 'unknown')}"
+            )
+        else:
+            preview_inputs = cast(dict[str, Any], preview["inputs"])
+            diagnostics, review_flags = _diagnostics(
+                store, ticker, engine, base, preview_inputs, preview, spec, on
+            )
+            pass2_prompt = _review_prompt(ticker, asked, got, diagnostics, review_flags)
+            try:
+                outcome2: llm.Completion | llm.LLMError = complete(pass2_prompt)
+            except llm.LLMError as error:
+                outcome2 = error
+            llm.record(
+                store, outcome2, ticker=ticker, purpose=f"{PURPOSE}_review", prompt=pass2_prompt
+            )
+            if isinstance(outcome2, llm.LLMError):
+                raise dcf.DcfError(f"assumption review pass failed: {outcome2.reason}")
+            pass_provenance["pass2"] = {
+                "model": outcome2.model,
+                "prompt_sha256": hashlib.sha256(pass2_prompt.encode()).hexdigest(),
+            }
+            got2 = _parse(outcome2.text)
+            before_valued = dict(valued)
+            before_changes = dict(changes)
+            before_flags = list(review_flags)
+            read, changes, conflicts, issues, preview, valued, checks = _evaluate(got2)
+            revised_keys = sorted(
+                k
+                for k in set(before_changes) | set(changes)
+                if before_changes.get(k) != changes.get(k)
+            )
+            if revised_keys and not before_flags:
+                issues.append(
+                    f"Pass 2 revised levers {revised_keys} without any open consistency flag"
+                )
+            rev_reason = got2.get("revision_reason")
+            audit = {
+                "before_preview": before_valued,
+                "after_preview": valued,
+                "revised_levers": revised_keys,
+                "revision_reason": rev_reason.strip() if isinstance(rev_reason, str) else None,
+                "passes": pass_provenance,
+            }
+            if preview and "error" not in valued:
+                preview_inputs2 = cast(dict[str, Any], preview["inputs"])
+                diagnostics, review_flags = _diagnostics(
+                    store, ticker, engine, base, preview_inputs2, preview, spec, on
+                )
+            else:
+                diagnostics = {}
+                review_flags = []
+                issues.append(f"Pass 2 preview failed: {valued.get('error', 'unknown')}")
+            got = got2
+            outcome = outcome2
+
+    base_issues = list(issues)
+    why, shown, withheld, review_reasons, prose_issues, text_issues = _gate_text(
+        store,
+        ticker,
+        got,
+        inputs,
+        changes,
+        preview,
+        spec,
+        review_flags if preview and "error" not in valued else (),
+        on,
+        is_review=bool(review and audit),
+        revised_levers=revised_keys,
+    )
+    # Key withheld_records by response field name (so FCFF records like segments.X.near_term_growth match)
+    withheld_records = {
+        str(v.get("field") or k): cast(list[dict[str, str]], v["withheld"])
+        for k, v in why.items()
+        if isinstance(v.get("withheld"), list)
+    }
+    repairable_text_issues = [
+        i
+        for i in text_issues
+        if not any(
+            marker in i
+            for marker in (
+                "is not clear of the GAAP operating margin",
+                "is not the reported stock compensation rate",
+                "stock compensation is",
+            )
+        )
+    ]
+    if (
+        review
+        and audit
+        and (prose_issues or repairable_text_issues or withheld or withheld_records)
+    ):
+        failing_prose = set(withheld) | {
+            name for name in PROSE if any(issue.startswith(f"{name} ") for issue in prose_issues)
+        }
+        failing_rec_fields = _failing_record_fields(repairable_text_issues, withheld_records)
+        failing_rr_keys = {flag for flag in review_flags if flag not in review_reasons}
+        repair_rev = any(
+            i.startswith(("revision_reason", "Pass 2 revised levers"))
+            for i in repairable_text_issues
+        )
+        rep_prompt = _repair_prompt(
+            ticker,
+            got,
+            prose_issues,
+            repairable_text_issues,
+            withheld,
+            withheld_records,
+            diagnostics=diagnostics,
+        )
+        try:
+            rep_out: llm.Completion | llm.LLMError = complete(rep_prompt)
+        except llm.LLMError as error:
+            rep_out = error
+        llm.record(store, rep_out, ticker=ticker, purpose=f"{PURPOSE}_repair", prompt=rep_prompt)
+        if not isinstance(rep_out, llm.LLMError):
+            pass_provenance["repair"] = {
+                "model": rep_out.model,
+                "prompt_sha256": hashlib.sha256(rep_prompt.encode()).hexdigest(),
+            }
+            try:
+                cand = _merge_repairs(
+                    got,
+                    _parse(rep_out.text),
+                    failing_prose=failing_prose,
+                    failing_records=failing_rec_fields,
+                    failing_review_keys=failing_rr_keys,
+                    repair_revision_reason=repair_rev,
+                )
+                c_why, c_shown, c_withheld, c_rr, c_p_iss, c_t_iss = _gate_text(
+                    store,
+                    ticker,
+                    cand,
+                    inputs,
+                    changes,
+                    preview,
+                    spec,
+                    review_flags if preview and "error" not in valued else (),
+                    on,
+                    is_review=True,
+                    revised_levers=revised_keys,
+                )
+                c_w_recs = sum(1 for v in c_why.values() if isinstance(v.get("withheld"), list))
+                before_score = (
+                    len(prose_issues) + len(text_issues) + len(withheld) + len(withheld_records)
+                )
+                after_score = len(c_p_iss) + len(c_t_iss) + len(c_withheld) + c_w_recs
+                if after_score < before_score:
+                    got = cand
+                    why, shown, withheld, review_reasons, prose_issues, text_issues = (
+                        c_why,
+                        c_shown,
+                        c_withheld,
+                        c_rr,
+                        c_p_iss,
+                        c_t_iss,
+                    )
+                    if repair_rev and isinstance(got.get("revision_reason"), str):
+                        audit["revision_reason"] = got["revision_reason"].strip()
+            except dcf.DcfError:
+                pass
+    issues = base_issues + text_issues
+    out: dict[str, Any] = {
         "from_run": f"[s:{base['id']}]",
         "changes": changes,
         "why": why,
@@ -823,6 +1850,21 @@ def propose(
         "model": outcome.model,
         "prompt_sha256": hashlib.sha256(asked.encode()).hexdigest(),
     }
+    if synced_changes:
+        out["synced_changes"] = synced_changes
+    if sync_reasons:
+        out["sync_reasons"] = sync_reasons
+    if sync_price_cite:
+        out["sync_price_cite"] = sync_price_cite
+    if diagnostics:
+        out["diagnostics"] = diagnostics
+    if review_flags:
+        out["review_flags"] = review_flags
+    if review_reasons:
+        out["review_reasons"] = review_reasons
+    if audit:
+        out["audit"] = audit
+    return out
 
 
 def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: str) -> sqlite3.Row:
@@ -836,23 +1878,59 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
     edits = cast(dict[str, Any], proposal.get("changes") or {})
     if not edits:
         raise dcf.DcfError(f"{ticker}: the proposal changes no input")
-    held = dcf.owned(json.loads(base["detail_json"]).get("source") or {})
+    base_detail = json.loads(base["detail_json"])
+    base_source = cast(dict[str, Any], base_detail.get("source") or {})
+    held = dcf.owned(base_source)
     kept = {str(k): v for k, v in edits.items() if k in held}
     changes = {str(k): str(v) for k, v in edits.items() if k not in held}
     if not changes:
         raise dcf.DcfError(f"{ticker}: the proposal changes only numbers the owner set")
+    # Apply the exact synced price/date that were previewed in propose() (never a silent new value)
+    synced = cast(dict[str, Any], proposal.get("synced_changes") or {})
+    for k, v in synced.items():
+        if k not in held and k not in changes:
+            changes[str(k)] = str(v)
     prose = cast(dict[str, Any], proposal.get("prose") or {})
     why = cast(dict[str, dict[str, Any]], proposal.get("why") or {})
     conflicts = cast(dict[str, dict[str, Any]], proposal.get("conflicts") or {})
+    review_flags = cast(list[str], proposal.get("review_flags") or [])
+    review_reasons = cast(dict[str, str], proposal.get("review_reasons") or {})
+    missing_flags = [f for f in review_flags if not str(review_reasons.get(f) or "").strip()]
+    if missing_flags:
+        raise dcf.DcfError(
+            f"{ticker}: open REVIEW flags lack explanations: {', '.join(missing_flags)}"
+        )
+    audit = cast(dict[str, Any], proposal.get("audit") or {})
+    rev_reason = audit.get("revision_reason")
+    if audit.get("revised_levers") and (not isinstance(rev_reason, str) or not rev_reason.strip()):
+        raise dcf.DcfError(f"{ticker}: Pass 2 revised levers without a revision_reason")
     texts = [str(v) for k, v in prose.items() if k in PROSE] + [
         str(r[n]) for r in why.values() for n in RECORD_TEXT if n in r
     ]
     texts += [str(c["conflict"]) for c in conflicts.values() if "conflict" in c]
+    texts += [str(v) for v in review_reasons.values()]
+    if isinstance(rev_reason, str) and rev_reason.strip():
+        texts.append(rev_reason.strip())
     if any(_gate(store, text) for text in texts):
         raise dcf.DcfError(f"{ticker}: a released text no longer passes the gate")
-    note = {k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")}
+    note: dict[str, Any] = {
+        k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")
+    }
+    if proposal.get("diagnostics"):
+        note["diagnostics"] = proposal["diagnostics"]
+    if review_reasons:
+        note["review_reasons"] = review_reasons
+    if audit:
+        note["audit"] = audit
     note |= {"kept_for_owner": kept} if kept else {}
     note |= {"owner_conflicts": conflicts} if conflicts else {}
+    edit_note: dict[str, Any] = {"assumption_pass": note}
+    sync_reasons = cast(dict[str, str], proposal.get("sync_reasons") or {})
+    carried_reasons = cast(dict[str, Any], base_source.get("reasons") or {})
+    if sync_reasons or carried_reasons:
+        edit_note["reasons"] = {**carried_reasons, **sync_reasons}
+    if proposal.get("sync_price_cite"):
+        edit_note["price_cite"] = str(proposal["sync_price_cite"])
     own = not store.in_transaction
     if own:
         store.begin()
@@ -861,7 +1939,7 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
     try:
         row = cast(
             sqlite3.Row,
-            dcf.edit(store, ticker, changes, on=on, note={"assumption_pass": note}),
+            dcf.edit(store, ticker, changes, on=on, note=edit_note),
         )
         report = dcf_check.check_run(store, row, on=on)
         if report.blocks:

@@ -604,7 +604,7 @@ _WC_MIN_DELTA = 0.01  # >1% of revenue shift
 _OTHER_OP_LIMIT = 0.005  # ±0.5% persistent other_operating_pct in Y5/Y10
 
 
-def _check_working_capital(
+def working_capital_findings(
     engine: str,
     inputs: Mapping[str, Any],
     outputs: Mapping[str, Any],
@@ -681,5 +681,5 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     findings += _check_history(store, ticker, engine, detail)
     findings += _check_quotes(store, detail)
     findings += _check_brief_links(store, ticker, row, stored_value)
-    findings += _check_working_capital(engine, inputs, outputs, detail)
+    findings += working_capital_findings(engine, inputs, outputs, detail)
     return Report(tuple(findings))

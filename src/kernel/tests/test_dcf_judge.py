@@ -383,3 +383,43 @@ def test_packet_run_excludes_w3_stale_brief_flag_from_judge(
     pkt = dcf_judge.packet_run(own, row, on=DAY, gate=True)
     assert "stale brief" not in pkt.text
     assert "implied q4 missing" in pkt.text
+
+
+def test_verified_ref_line_cell_is_accepted_and_review_reasons_emitted(own: KernelStore) -> None:
+    dcf.save(
+        own,
+        "NOW",
+        "driver:acv",
+        INPUTS,
+        on=DAY,
+        source={
+            "assumption_pass": {
+                "model": WRITER,
+                "review_reasons": {
+                    "fade_check": "Exit multiple reflects recurring SaaS durability."
+                },
+                "diagnostics": {"base_value_per_share": 42.5},
+            }
+        },
+    )
+    own.commit()
+    row = dcf.latest(own, "NOW")
+    assert row is not None
+    p = dcf_judge.packet_run(own, row, on=DAY)
+    assert "run:assumption:review_reasons" in p.run_fields
+    assert "run:assumption:diagnostics" in p.run_fields
+    ref = next(k for k in p.ref_lines if k.startswith("[e:"))
+    finding = {
+        "cell": ref,
+        "quote": p.ref_lines[ref][:20],
+        "evidence": ["run:outputs:value_per_share"],
+        "severity": "P2",
+        "dimension": "peers",
+        "defect": "Context note checked.",
+        "effect": "Informational.",
+    }
+    got = _grade(own, _reply(finding))
+    assert got["result"] == "cleared" and got["retried"] == []
+    bad = finding | {"quote": "definitely not present in ref line"}
+    hold = _grade(own, _reply(bad), _reply(bad))
+    assert hold["result"] == "hold" and hold["reason_code"] == "judge_degraded"

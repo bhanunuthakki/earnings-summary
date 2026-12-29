@@ -36,9 +36,11 @@ in the rubric. Report no defect that you cannot show in a cell. A stated limit, 
 
 Each finding has all of these fields:
 
-- `cell`: one address of a cell or run field that has content, for example `Valuation!B65` or
-  `run:exit:base:5`. For something that is missing, use the cell, field, or heading where it should
-  be stated.
+- `cell`: one `run:...` field key printed in the packet (for example `run:inputs:base:capex:y2`,
+  `run:exit:base:5`, `run:assumption:reasoning`, or `run:history:revenue`). For something that is
+  missing or omitted, point `cell` to the `run:...` field where it should be stated (such as
+  `run:assumption:reasoning` or `run:inputs:base:exit_multiple`), and put packet context cites
+  (`[e:12]`, `[f:12]`, `[s:12]`) in `evidence` rather than `cell`.
 - `quote`: the exact text or value of that cell, or an exact part of its text.
 - `evidence`: a list with at least one cite from the packet (`[f:12]`, `[s:12]`, `[p:12]`,
   `[e:12]`) or cell address that proves the defect.
@@ -62,7 +64,7 @@ Return only a JSON object, with no other text and no overall verdict:
   "questions": {"largest_judgment": "<answer>", "missing_peer": "<answer>",
                 "notes_match": "<answer>"},
   "findings": [
-    {"cell": "<tab>!<cell>", "quote": "<text or value>", "evidence": ["<cite or cell>"],
+    {"cell": "run:<section>:<key>", "quote": "<text or value>", "evidence": ["<cite or field>"],
      "severity": "P0" | "P1" | "P2", "dimension": "<name>", "defect": "<what is wrong>",
      "effect": "<what it does>"}
   ]
