@@ -1192,10 +1192,13 @@ def save(
     source: Mapping[str, Any],
     price_cite: str | None = None,
     rules: int | None = None,
+    enforce_gate: bool = True,
 ) -> sqlite3.Row:
     """Store one dated run. ``source`` says where the inputs came from (an owner edit, a sheet,
     a legacy run); identical inputs on the same date return the stored run. ``rules`` names the
-    ``RULES`` its reported facts were read under; an edit or a reprice keeps those of its base."""
+    ``RULES`` its reported facts were read under; an edit or a reprice keeps those of its base.
+    When ``enforce_gate`` is True (default), the insert is wrapped in a savepoint and rolled back
+    if ``dcf_check.check_run`` reports any blocking defect."""
     ticker = issuers.kernel_ticker(ticker)
     if rules is None:
         base = latest(store, ticker)
@@ -1233,25 +1236,48 @@ def save(
     value = result["outputs"]["value_per_share"]
     if (steps := _changes(store, ticker, fresh, value, on)) is not None:
         fresh["changes"] = steps
-    row_id = store.add_series(
-        [
-            {
-                "series_key": key,
-                "ticker": ticker,
-                "kind": "dcf",
-                "observed_on": on,
-                "period_end": None,
-                "value": value,
-                "unit": "per_share",
-                "currency": currency,
-                "publisher": PUBLISHER,
-                "detail_json": json.dumps(fresh, sort_keys=True),
-                "captured_at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
-                "supersedes_id": None,
-            }
-        ]
-    )[0]
-    return store.series_by_id([row_id])[0]
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    sp = "dcf_save_gate"
+    store.savepoint(sp)
+    try:
+        row_id = store.add_series(
+            [
+                {
+                    "series_key": key,
+                    "ticker": ticker,
+                    "kind": "dcf",
+                    "observed_on": on,
+                    "period_end": None,
+                    "value": value,
+                    "unit": "per_share",
+                    "currency": currency,
+                    "publisher": PUBLISHER,
+                    "detail_json": json.dumps(fresh, sort_keys=True),
+                    "captured_at": dt.datetime.now(dt.UTC).isoformat(timespec="microseconds"),
+                    "supersedes_id": None,
+                }
+            ]
+        )[0]
+        row = store.series_by_id([row_id])[0]
+        if enforce_gate:
+            from kernel import dcf_check
+
+            report = dcf_check.check_run(store, row, on=on)
+            if report.blocks:
+                raise DcfError(
+                    f"{ticker}: blocked by DCF gate: {'; '.join(str(b) for b in report.blocks)}"
+                )
+    except Exception:
+        store.rollback_to(sp)
+        if own and store.in_transaction:
+            store.rollback()
+        raise
+    store.release_savepoint(sp)
+    if own and store.in_transaction:
+        store.commit()
+    return row
 
 
 def _made_from(store: KernelStore, source: Mapping[str, Any]) -> sqlite3.Row | None:
@@ -2693,6 +2719,8 @@ def edit(
     note: Mapping[str, Any] | None = None,
     reason: str | None = None,
     release: Iterable[str] = (),
+    price_cite: str | None = None,
+    enforce_gate: bool = True,
 ) -> dict[str, Any] | sqlite3.Row:
     """The editor: apply owner field edits to the latest run and save (or only preview) it.
     Each edited input is kept in ``source.overrides`` with its ``reason``, and no refresh moves
@@ -2721,7 +2749,22 @@ def edit(
     }
     _refuse_leases(ticker, checks, changes)
     if preview:
-        return {**run(detail["engine"], inputs), "source": checks}
+        result = run(detail["engine"], inputs)
+        out: dict[str, Any] = {**result, "source": checks}
+        if detail["engine"] in dcf_drivers.ENGINES:
+            from kernel import dcf_history
+
+            spec = dcf_drivers.load_spec(ticker)
+            out["history"] = dcf_history.model_history(
+                store,
+                ticker,
+                detail["engine"],
+                inputs,
+                on=on,
+                spec=spec,
+                outputs=result["outputs"],
+            )
+        return out
     prev_source = cast(dict[str, Any], detail.get("source") or {})
     edited_keys = set(changes) | {k.rsplit(":", 1)[0] for k in changes if ":" in k}
     edited_keys |= {
@@ -2741,9 +2784,13 @@ def edit(
     if note and isinstance(note.get("reasons"), dict):
         kept_reasons |= cast(dict[str, Any], note["reasons"])
     kept_price_cite = (
-        note.get("price_cite")
-        if note and note.get("price_cite")
-        else (None if "price" in changes else detail.get("price_cite"))
+        price_cite
+        if price_cite is not None
+        else (
+            note.get("price_cite")
+            if note and note.get("price_cite")
+            else (None if "price" in changes else detail.get("price_cite"))
+        )
     )
     merged_source: dict[str, Any] = {
         "kind": "owner_edit",
@@ -2763,6 +2810,7 @@ def edit(
         inputs,
         on=on,
         price_cite=str(kept_price_cite) if kept_price_cite else None,
+        enforce_gate=enforce_gate,
         source=merged_source,
     )
 
