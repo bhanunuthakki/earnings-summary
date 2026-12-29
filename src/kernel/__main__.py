@@ -711,6 +711,7 @@ def _command(argv: list[str] | None) -> int:
                 _llm_writer(store, purpose=research.KIND),
                 today=today,
                 model=llm.MODEL,
+                plan_first=True,
             )
         finally:
             store.close()

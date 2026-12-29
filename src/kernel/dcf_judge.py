@@ -318,6 +318,19 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
         for idx, rec in enumerate(cast(list[dict[str, Any]], ap.get("records") or []), 1):
             emit(f"run:assumption:record:{idx}:{rec.get('field', 'unknown')}", rec)
 
+    # Carried input provenance, reasons, and missing-fact disclosures
+    reasons = cast(dict[str, Any], source.get("reasons") or {})
+    missing_facts = cast(dict[str, Any], source.get("missing_facts") or {})
+    price_cite = detail.get("price_cite")
+    if reasons or missing_facts or price_cite:
+        p.head("Input sources and notes")
+        if price_cite:
+            emit("run:source:price_cite", price_cite)
+        for rk, rv in sorted(reasons.items()):
+            emit(f"run:source:reason:{rk}", rv)
+        for mk, mv in sorted(missing_facts.items()):
+            emit(f"run:source:missing_facts:{mk}", mv)
+
     cites: list[tuple[str, str]] = []
     for text_val in fields.values():
         cites.extend(_CITE.findall(text_val))

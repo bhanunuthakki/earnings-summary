@@ -14,7 +14,7 @@ import datetime as dt
 import json
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from kernel import (
     acquire,
@@ -72,11 +72,16 @@ CASH_RATIOS = {
 CASH = {"headline_fcf": "headline_fcf@1", "post_sbc_fcf": "post_sbc_fcf@1"}
 # A lender's profitability line -> the KPI names its figures are stored under.
 LENDER_KPIS = {
-    "risk_adjusted_nim": ("risk_adjusted_nim", "nimal"),
-    "npl_15_90d": ("npl_15_90", "npl_15_90d"),
-    "npl_90d": ("npl_90", "npl_90d"),
+    "risk_adjusted_nim": (
+        "risk_adjusted_nim",
+        "risk_adjusted_nim_nim_minus_cost_of_risk",
+        "nimal",
+        "nimal_net_interest_margin_after_losses",
+    ),
+    "npl_15_90d": ("credit_portfolio_15_90_day_npl", "npl_15_90", "npl_15_90d"),
+    "npl_90d": ("credit_portfolio_90_day_npl", "npl_90", "npl_90d"),
     "roe": ("roe", "roe_annualized_consolidated"),
-    "car": ("capital_adequacy_ratio",),
+    "car": ("capital_adequacy_ratio", "capital_adequacy_ratio_cet1_basel_iii_total"),
 }
 CREDIT_LINES = ("risk_adjusted_nim", "npl_15_90d", "npl_90d")  # any of them marks a lender
 # Stored figures only the calculated blocks may show: a break recorded later withholds one
@@ -541,6 +546,7 @@ def _owner_dcf(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any
 def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
+    thesis.require_if_checked(store, ticker, thesis.get(ticker))
     routed = filings.route_research(store, issuer_id)
     out: dict[str, Any] = {"ticker": ticker, "as_of": today.isoformat()}
     # The calculated blocks come first: a judge that sees only the head of the prompt sees them,
@@ -559,6 +565,32 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     out["valuation_gaps"] = v.gaps
     if routed.period_end and (case := _case(store, ticker, issuer_id, routed.period_end)):
         out["thesis_checks"] = case
+    calls = sorted(
+        store.documents(issuer_id=issuer_id, kinds=["ir_transcript", "earnings_call_transcript"]),
+        key=lambda d: (str(d["period_end"] or ""), int(d["id"])),
+        reverse=True,
+    )
+    qa: list[dict[str, Any]] = []
+    for doc in calls[:2]:
+        turns = sorted(
+            (r for r in store.passages(document_id=int(doc["id"])) if r["speaker"]),
+            key=lambda r: int(r["id"]),
+        )
+        for row in turns[-CALL_TURNS:]:  # Q&A sits at the tail of an earnings call
+            qa.append(
+                {
+                    "cite": f"[p:{row['id']}]",
+                    "period_end": doc["period_end"],
+                    "speaker": row["speaker"],
+                    "text": row["text"],
+                }
+            )
+    if qa:
+        out["call_qa"] = qa
+    if (since := routed.period_end) and (
+        later := filings.later_announcements(store, issuer_id, since, today.isoformat())
+    ):
+        out["later_announcements"] = later
     out |= {"sources": routed.sources, "sections": routed.sections}
     if routed.gaps:
         out["source_gaps"] = routed.gaps
@@ -599,42 +631,70 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         }
         for f in given_facts
     ]
-    calls = sorted(
-        store.documents(issuer_id=issuer_id, kinds=["ir_transcript", "earnings_call_transcript"]),
-        key=lambda d: (str(d["period_end"] or ""), int(d["id"])),
-        reverse=True,
-    )
-    qa: list[dict[str, Any]] = []
-    for doc in calls[:2]:
-        turns = sorted(
-            (r for r in store.passages(document_id=int(doc["id"])) if r["speaker"]),
-            key=lambda r: int(r["id"]),
-        )
-        for row in turns[-CALL_TURNS:]:  # Q&A sits at the tail of an earnings call
-            qa.append(
-                {
-                    "cite": f"[p:{row['id']}]",
-                    "period_end": doc["period_end"],
-                    "speaker": row["speaker"],
-                    "text": row["text"],
-                }
-            )
-    if qa:
-        out["call_qa"] = qa
-    if (since := routed.period_end) and (
-        later := filings.later_announcements(store, issuer_id, since, today.isoformat())
-    ):
-        out["later_announcements"] = later
     return out
+
+
+def _compact_bundle(bundle: dict[str, Any]) -> str:
+    """Serialize ``bundle`` with compact 1-line ``financials`` rows (cuts ~40-50% of prompt
+    bloat while preserving every cite and keeping high-signal blocks at the head)."""
+    head = {k: v for k, v in bundle.items() if k != "financials"}
+    parts = [json.dumps(head, indent=1, default=str)]
+    fin = bundle.get("financials")
+    if isinstance(fin, list) and fin:
+        rows_fin = cast(list[dict[str, Any]], fin)
+        lines = [
+            json.dumps(
+                {k: v for k, v in row.items() if v is not None}, separators=(",", ":"), default=str
+            )
+            for row in rows_fin
+        ]
+        parts.append("financials:\n" + "\n".join(lines))
+    return "\n\n".join(parts)
 
 
 def prompt(bundle: dict[str, Any]) -> str:
     return (
         f"<skill>\n{loop.skill('research')}\n</skill>\n\n<evidence>\n"
-        f"{json.dumps(bundle, indent=1, default=str)}\n</evidence>\n\nReturn only the memo in Markdown."
+        f"{_compact_bundle(bundle)}\n</evidence>\n\nReturn only the memo in Markdown."
     )
 
 
+def _claim_plan_prompt(bundle: dict[str, Any]) -> str:
+    """Pass 1 prompt for 2-pass memos: select the 2-3 load-bearing debates, segment billing/moat
+    claims, margin-bridge thesis, and exact ``call_qa`` / financial cites BEFORE drafting prose."""
+    return (
+        "You are planning an MBI-style deep-dive research memo BEFORE writing prose. "
+        "Do NOT write the memo yet. Return ONLY a concise JSON object:\n"
+        '{"deciding_question": "one sentence tying operating drivers to price",\n'
+        ' "debates": [{"topic": "...", "driver": "...", "cites": ["[f:...]", "[p:...]"], "implication": "..."}],\n'
+        ' "segment_billing_and_moat": [{"segment": "...", "billing_mechanic": "...", "moat_or_copyable": "...", "cites": ["[p:...]"]}],\n'
+        ' "margin_bridge_thesis": {"primary_driver": "...", "tapped_out": "...", "runway": "...", "cites": ["[f:...]"]},\n'
+        ' "call_qa_points": [{"speaker": "...", "concession_or_tension": "...", "cite": "[p:...]"}],\n'
+        ' "price_inversion": {"implied_path": "...", "low_confidence": ["..."], "upside_imagination": "...", "cites": ["[s:...]"]}}\n\n'
+        "Rules: Pick 2-3 debates max. Include call_qa_points whenever `call_qa` is present in the "
+        "evidence. Cite ONLY real tokens from `<evidence>`.\n\n"
+        f"<evidence>\n{_compact_bundle(bundle)}\n</evidence>"
+    )
+
+
+def _present_topics(bundle: dict[str, Any]) -> dict[str, str]:
+    topics: dict[str, str] = {}
+    if bundle.get("call_qa"):
+        cites = ", ".join(r["cite"] for r in bundle["call_qa"][:4])
+        topics["call_qa"] = f"{len(bundle['call_qa'])} earnings-call Q&A turns ({cites}...)"
+    bridge = cast(dict[str, Any], bundle.get("margin_bridge") or {})
+    lender = cast(dict[str, Any], bridge.get("lender") or {})
+    if "npl_90d" in lender:
+        npl = cast(dict[str, Any], lender["npl_90d"])
+        topics["npl_90d"] = f"90+ day NPL {npl['value']} {npl['cite']}"
+    if isinstance(bundle.get("owner_dcf_drivers"), dict):
+        topics["owner_dcf"] = drivers.owner_dcf_topic_hint(
+            cast(dict[str, Any], bundle["owner_dcf_drivers"])
+        )
+    return topics
+
+
+MAX_WORDS = 3_200
 REVISIONS = 1
 
 
@@ -644,9 +704,16 @@ def last_attempt(attempt: int, _: Sequence[artifacts.GateFailure] = ()) -> bool:
 
 
 def write(
-    store: KernelStore, ticker: str, writer: Writer, *, today: dt.date, model: str | None
+    store: KernelStore,
+    ticker: str,
+    writer: Writer,
+    *,
+    today: dt.date,
+    model: str | None,
+    plan_first: bool = False,
 ) -> Memo:
     ticker = ticker.upper()
+    owner = thesis.require_if_checked(store, ticker, thesis.get(ticker))
     bundle = evidence(store, ticker, today)
     if not bundle["sections"]:
         return Memo(ticker, "no_source")
@@ -658,11 +725,46 @@ def write(
     if same is not None:  # unchanged evidence (it is dated today): no new call
         return Memo(ticker, "reused", int(same["id"]), period_end)
     asked = prompt(bundle)
+    draft_prompt = asked
+    if plan_first:
+        plan_text = writer(_claim_plan_prompt(bundle), ticker)
+        draft_prompt = (
+            f"{asked}\n\n<claim_plan>\n{plan_text}\n</claim_plan>\n\n"
+            "Draft the memo strictly around `<claim_plan>`. Lead every paragraph with the operating "
+            "claim (never an inventory dump of figures), weave the planned `call_qa` tensions into "
+            "the business and margin analysis, cite stored facts accurately with `[f:id]` (or "
+            "`{f:id}` using the integer fact ID only), and stay "
+            f"under {MAX_WORDS} words."
+        )
     priced = valuation.section(store, ticker, period_end, today)
+    present = _present_topics(bundle)
     # Today's DCF, as in the evidence, even when a later quarter than the newest report is on file.
-    body = loop.assembled(store, ticker, period_end, writer(asked, ticker), priced, as_of=today)
+    body = loop.assembled(
+        store, ticker, period_end, writer(draft_prompt, ticker), priced, as_of=today
+    )
     result = artifacts.SaveResult(saved=False)
-    for attempt in range(REVISIONS + 1):
+    revisions = 2 if plan_first else REVISIONS
+    for attempt in range(revisions + 1):
+        prose_fails = artifacts.prose_checks(
+            body,
+            max_words=MAX_WORDS if attempt == 0 else None,
+            present_topics=present,
+            store=store,
+            check_voice=(attempt == 0),
+        )
+        blocking_prose = [f for f in prose_fails if f.reason == "false_absence_claim"]
+        if prose_fails and attempt < revisions:
+            _, gate_fails, _ = artifacts.settled(
+                store, body, owner, require_case=False, issuer_id=issuer_id
+            )
+            revised = writer(
+                loop.revision(body, [*prose_fails, *gate_fails], asked, store=store), ticker
+            )
+            body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
+            continue
+        if blocking_prose:
+            result = artifacts.SaveResult(saved=False, failures=blocking_prose)
+            break
         result = artifacts.save(
             store,
             kind=KIND,
@@ -672,14 +774,27 @@ def write(
             input_sha256=key,
             model=model,
             prompt_version=PROMPT_VERSION,
-            thesis=thesis.get(ticker),
+            thesis=owner,
         )
         if result.saved:
             status = "reused" if result.reused else "saved"
             return Memo(ticker, status, result.artifact_id, period_end)
-        if last_attempt(attempt):
+        if attempt >= revisions:
             break
-        revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
+        comb = [*prose_fails, *result.failures]
+        repaired = loop.targeted_repair(
+            body,
+            comb,
+            writer,
+            ticker,
+            store=store,
+            extra_hints=list(present.values()),
+        )
+        revised = (
+            repaired
+            if repaired is not None
+            else writer(loop.revision(body, comb, asked, store=store), ticker)
+        )
         body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]

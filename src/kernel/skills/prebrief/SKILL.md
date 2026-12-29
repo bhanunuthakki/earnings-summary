@@ -90,8 +90,9 @@ Include: earnings-summary-investing/references/research-bar.md
   disappearing disclosures, `owner_open_items`, and `last_readout`'s verification items.
 - **Asymmetry, candor, and post-print triggers:** candidly name the one or two assumptions
   that remain genuinely low-confidence ahead of the print. Map bounded multi-year
-  compounding asymmetry — citing `dcf_bear`, `dcf`, `dcf_bull`, and `dcf_implied_*`
-  `[s:<id>]` when stored, or grounded operational return bounds otherwise — testing both
+  compounding asymmetry — citing `dcf_bear`, `dcf`, `dcf_bull`, `owner_dcf` WACC/values, and
+  `dcf_implied_*` `[s:<id>]` when stored and cleared (never claim "no DCF is available" when
+  `owner_dcf` is present), or grounded operational return bounds otherwise — testing both
   downside breaking points and where the market may lack imagination about multi-year
   operational compounding. Never predict a one-day post-earnings stock move and never give
   a pre-earnings trade call (`Buy`/`Sell`). When `case` is present in the evidence, state
@@ -103,14 +104,18 @@ Include: earnings-summary-investing/references/research-bar.md
   empirical thesis, followed by one line per gap in `gaps` not already stated.
 
 600–1,100 words; match length to the evidence, never pad, and cover only the rules that
-matter this quarter in full. No preamble, no sign-off.
+matter this quarter in full. Lead each paragraph with the operating driver behind the numbers in
+plain-spoken voice — never dump raw rule thresholds or stack four or more cited figures into one
+sentence. No preamble, no sign-off.
 
 ## Citation rules (the gate enforces them)
 
-- Put the cite token in the same sentence as the figure, before the full stop.
-- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
-  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
-  currency or cite to it.
+- **Prefer `{f:<id>}` tokens for stored facts:** write `Revenue reached {f:12}.` — code renders
+  `$64.6 billion [f:12]` with exact value, currency, scale, and sign (add no number, unit, currency,
+  or `[f:id]` beside it). For passages, series, and rules, put the cite token in the same sentence
+  as the figure, before the full stop.
+- Stay strictly concise (600–1,100 words, hard ceiling 1,300 words excluding code-appended tables):
+  lead with the operational mechanism rather than stacking figures into long sentences.
 - `[f:<id>]` cites a fact; `[p:<id>]` a passage that states the number; `[s:<id>]` a dated
   market, consensus, multiple or DCF row; `[t:<rule_id>]` a rule. A threshold from a rule
   needs its `[t:<rule_id>]` in the sentence.

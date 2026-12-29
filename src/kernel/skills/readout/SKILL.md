@@ -130,7 +130,9 @@ Include: earnings-summary-investing/references/research-bar.md
   `peer_median`, `fcf_yield`, `trailing_pe`, `price_to_sales`, `dcf`, `dcf_bull`,
   `dcf_bear`, `dcf_upside` and reverse-DCF `dcf_base_*` / `dcf_implied_*` levers, each with
   `[s:id]`; or state `valuation_gaps` once and reason from operating returns when
-  unpriced). `dcf_upside` = `DCF / price - 1`: positive means the DCF is above the price,
+  unpriced). When `owner_dcf` is in the evidence, use its bear/base/bull values and WACC
+  (`[s:id]`) to bound prospective multi-year return paths against a hurdle; never say "no DCF is
+  available" when `owner_dcf` is present. `dcf_upside` = `DCF / price - 1`: positive means the DCF is above the price,
   negative below it. Write -20% as "the DCF value is 20% below the price", never as "the
   price is 20% above the DCF". A DCF row with a `review` note is quoted only with that
   state in the same sentence. State as `Inference:` what multi-year operating path the
@@ -139,6 +141,9 @@ Include: earnings-summary-investing/references/research-bar.md
   the price or fade model may lack imagination about long-run unit-economics compounding.
   Do not write a `## Valuation` heading or valuation table (code appends that section), and
   never compute unstored spreads or ratios in prose.
+  Write in plain-spoken owner voice: explain the business driver behind each number, never echo
+  raw slide labels or stack four or more cited figures into one dense sentence, and close with a
+  clear verdict on what remains unproven.
 - **Thesis check:** one sentence per break rule with its `[t:<rule_id>]`, the cited
   quarter values and exactly one verdict word: `met`, `on watch`, `broken` or `cannot be judged`
   (with the reason, in plain prose without raw snake_case rule IDs outside cite tokens).
@@ -160,13 +165,12 @@ Include: earnings-summary-investing/references/research-bar.md
 
 ## Citation rules (the gate enforces them)
 
-- Put the cite token in the same sentence as the figure, before the full stop:
-  `Revenue was $64.6 billion [f:522657].`
-  A cite in the next sentence does not count: a sentence with two figures needs a cite
-  that supports both, or split it.
-- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
-  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
-  currency or cite to it.
+- **Prefer `{f:<id>}` tokens for stored facts:** write `Revenue reached {f:12}.` — code renders
+  `$64.6 billion [f:12]` with exact value, currency, scale, and sign (add no number, unit, currency,
+  or `[f:id]` beside it). Use manual numbers with `[p:<id>]` / `[s:<id>]` / `[t:<rule_id>]` only for
+  passages, series, or rule thresholds, and put each cite in the same sentence before the full stop.
+- Keep prose crisp and scannable (under 2,200 words, excluding code-appended tables): lead each
+  paragraph with the operating claim, not a stacked list of figures.
 - `[f:<id>]` cites a fact. `[p:<id>]` cites a transcript turn or a release page or
   table. `[s:<id>]` cites a dated market, consensus, multiple or DCF row. The number must
   match: a fact or series row at the precision you show (`$64.6 billion` matches

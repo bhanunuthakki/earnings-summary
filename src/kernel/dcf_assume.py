@@ -119,6 +119,7 @@ def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict
     lines: list[str] = []
     periods: dict[tuple[str, str], dict[str, facts.ResolvedFact]] = {}
     closed: dict[str, str] = {}
+    stale_cutoff = _years_before(on, 3)
     for key in HISTORY:
         found = sorted(
             (f for f in facts.get(store, ticker, [key]).facts if f.dims == "{}"),
@@ -137,7 +138,8 @@ def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict
         for f in shown:
             periods.setdefault((f.period_end, f.period_type or "period"), {})[key] = f
         lines += [
-            f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} {f.cite}"
+            f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} "
+            f"{f.cite}{' [STALE — older than 3 years; do not cite as recent]' if f.period_end < stale_cutoff else ''}"
             for f in shown
         ] or [f"{key}: no reported figure on file"]
     for key in HISTORY_EXTRA:
@@ -157,7 +159,8 @@ def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict
         ]
         shown = [f for f in years if f.period_end > first] + newer
         lines += [
-            f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} {f.cite}"
+            f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} "
+            f"{f.cite}{' [STALE — older than 3 years; do not cite as recent]' if f.period_end < stale_cutoff else ''}"
             for f in shown
         ]
     for (end, kind), got in sorted(periods.items()):
@@ -341,12 +344,24 @@ def _driver_evidence(
     ]
     lines += [f"not modeled: {text}" for text in spec.not_modeled]
     for label, metric in spec.cross_checks:
-        found = [
-            f
-            for f in facts.get(store, ticker, [metric]).facts
-            if f.dims == "{}" and f.value is not None and f.period_end <= on
-        ]
-        newest = sorted(found, key=lambda f: f.period_end)[-4:]
+        found = sorted(
+            (
+                f
+                for f in facts.get(store, ticker, [metric]).facts
+                if f.dims == "{}" and f.value is not None and f.period_end <= on
+            ),
+            key=lambda f: (f.period_end, f.period_type or ""),
+        )
+        by_year: dict[str, facts.ResolvedFact] = {}
+        for f in found:
+            if f.period_type in ("FY", "Q4"):
+                yr = f.period_end[:4]
+                if yr not in by_year or f.period_type == "FY":
+                    by_year[yr] = f
+        annuals = [by_year[yr] for yr in sorted(by_year)][-3:]
+        recent = found[-3:]
+        picked_map = {(f.period_end, f.period_type or ""): f for f in (*annuals, *recent)}
+        newest = [picked_map[k] for k in sorted(picked_map)]
         lines += [
             f"cross-check, {label}, {f.period_type or 'period'} {f.period_end}: {f.value:g} "
             f"{f.unit or ''} {f.cite}"
@@ -535,10 +550,15 @@ def _num(value: object, bound: tuple[float, float]) -> float | None:
     return float(value) if bound[0] <= float(value) <= bound[1] else None
 
 
+def _settle(store: KernelStore, text: str) -> tuple[str, list[dict[str, str]]]:
+    """Render ``{f:id}`` tokens and return ``(rendered_text, failures)`` without sentences."""
+    rendered, failures, _ = artifacts.settled(store, text, require_case=False)
+    return rendered, [{k: v for k, v in asdict(f).items() if k != "sentence"} for f in failures]
+
+
 def _gate(store: KernelStore, text: str) -> list[dict[str, str]]:
     """The gate's failures, without the sentence: withheld prose is not shown or stored."""
-    failures, _ = artifacts.check(store, text, require_case=False)
-    return [{k: v for k, v in asdict(f).items() if k != "sentence"} for f in failures]
+    return _settle(store, text)[1]
 
 
 def _key(field: str, names: list[str]) -> str | None:
@@ -584,7 +604,7 @@ def _records(
         elif (
             driver
             and rec["anchor_class"] in ("reported_fact", "calculation")
-            and not re.search(r"\[[fs]:\d+\]", str(rec.get("anchor")))
+            and not re.search(r"\[[fs]:\d+\]|\{f:\d+\}", str(rec.get("anchor")))
         ):
             bad.append(f"{name}: a {rec['anchor_class']} anchor needs the cite of its figure")
         for part, cap in RECORD_TEXT.items():
@@ -596,9 +616,13 @@ def _records(
             issues += bad
             continue
         kept = {k: rec[k] for k in ("field", "anchor_class", "confidence")}
-        texts = {part: str(rec[part]).strip() for part in RECORD_TEXT}
-        failed = _gate(store, "\n".join(texts.values()))
-        why[key] = kept | ({"withheld": failed} if failed else texts)
+        rendered_texts: dict[str, str] = {}
+        rec_failed: list[dict[str, str]] = []
+        for part in RECORD_TEXT:
+            rendered, failed = _settle(store, str(rec[part]).strip())
+            rendered_texts[part] = rendered
+            rec_failed += failed
+        why[key] = kept | ({"withheld": rec_failed} if rec_failed else rendered_texts)
     issues += [f"missing record for {f}" for f in needed if f not in fields]
     return why, issues
 
@@ -614,10 +638,12 @@ def _prose(
         text = got.get(name)
         if not isinstance(text, str) or not text.strip() or len(text) > cap:
             issues.append(f"{name} is empty or longer than {cap} characters")
-        elif failed := _gate(store, text.strip()):
-            withheld[name] = failed
         else:
-            shown[name] = text.strip()
+            rendered, failed = _settle(store, text.strip())
+            if failed:
+                withheld[name] = failed
+            else:
+                shown[name] = rendered
     return shown, withheld, issues
 
 
@@ -1328,7 +1354,7 @@ def _review_issues(
                 )
                 continue
             text = v.strip()
-            failed = _gate(store, text)
+            rendered, failed = _settle(store, text)
             if failed:
                 first_f = failed[0]
                 detail_s = f" ({first_f['detail']})" if first_f.get("detail") else ""
@@ -1337,7 +1363,7 @@ def _review_issues(
                     f"{first_f['figure']!r}{detail_s}"
                 )
             else:
-                kept[key] = text
+                kept[key] = rendered
     for flag in review_flags:
         if flag not in kept:
             issues.append(f"missing review_reasons explanation for REVIEW flag {flag!r}")
@@ -1926,9 +1952,8 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
     note |= {"owner_conflicts": conflicts} if conflicts else {}
     edit_note: dict[str, Any] = {"assumption_pass": note}
     sync_reasons = cast(dict[str, str], proposal.get("sync_reasons") or {})
-    carried_reasons = cast(dict[str, Any], base_source.get("reasons") or {})
-    if sync_reasons or carried_reasons:
-        edit_note["reasons"] = {**carried_reasons, **sync_reasons}
+    if sync_reasons:
+        edit_note["reasons"] = dict(sync_reasons)
     if proposal.get("sync_price_cite"):
         edit_note["price_cite"] = str(proposal["sync_price_cite"])
     own = not store.in_transaction

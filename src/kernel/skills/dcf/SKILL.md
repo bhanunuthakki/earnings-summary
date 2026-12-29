@@ -60,12 +60,24 @@ them in the ratio again.
   growth and the fade range are tests of that multiple. They never replace it.
 - Mature company: perpetual growth is the primary method. The exit multiple is the cross-check.
 - When the spec includes a mid-horizon exit multiple, pick both the mid-horizon and final-year
-  exit multiples deliberately from the full curated peer median (not cherry-picking the lowest
-  one or two peers), the company's current and historical multiples, and your assessment of the
-  business's growth, margin, and competitive state at each exit horizon. When peer multiples are
-  forward P/E while the model exits on EV/EBITDA, bridge P/E to EV/EBITDA explicitly.
+  exit multiples deliberately from the full curated peer set (including the lowest multiple peer,
+  or state why it is omitted), the company's current and historical multiples, and your assessment
+  of the business's growth, margin, and competitive state at each exit horizon.
+- When peer multiples in the evidence are forward price-to-earnings while the model exits on
+  enterprise-value-to-EBITDA, state plainly that peer multiples are on a price-to-earnings basis
+  and never claim an explicit bridge to enterprise-value-to-EBITDA unless those peer
+  enterprise-value-to-EBITDA figures are actually given in the evidence.
 - Match each exit multiple to the growth, margin and reinvestment of its exit year, not blindly to
   today's multiple. Peers and the company's own history anchor the judgment.
+
+## Like-for-like history and completeness
+
+- Never compare a full fiscal year against a partial year-to-date period and call the dollar
+  difference compression or growth; always compare like-for-like periods (fiscal year against
+  fiscal year, or current year-to-date against prior-year year-to-date).
+- Check the historical table and carried input notes before claiming any line item or consensus
+  estimate is absent. If consensus earnings are in the evidence, cover both revenue and earnings
+  in `consensus_comparison`.
 
 ## One record for each lever
 
@@ -79,7 +91,9 @@ them in the ratio again.
 - **Confidence.** A judgment never has high confidence.
 - **Observable**: the disclosure that would prove the value wrong, or `none`.
 
-State the largest judgment first in `reasoning`. Say whether growth or margin carries the case.
+State the largest judgment first in `reasoning` (and in `narrative` when a computed diagnostic
+summary is supplied). Say whether growth or margin carries the case, and when the cross-check
+value sits materially below the headline value, state that gap upfront.
 
 ## Missing evidence
 
@@ -95,8 +109,8 @@ the evidence disagrees, put your value and the reason in `owner_conflicts`.
 
 A code gate checks every figure in your text.
 
-- Cite each reported figure with the `[f:ID]` or `[s:ID]` shown beside it. Text with an uncited
-  figure is withheld.
+- Cite each reported figure with the `[f:ID]` or `[s:ID]` shown beside it, or write `{f:ID}` alone
+  and code renders the exact figure, unit, and cite. Text with an uncited figure is withheld.
 - Do not restate a value you propose, because the owner sees it beside your text. Write "the
   proposed margin", not the number.
 - Write short, plain sentences. Do not repeat the evidence or explain what a DCF is.

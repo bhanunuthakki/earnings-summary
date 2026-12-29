@@ -184,19 +184,18 @@ grew 12%, as the model assumed"): the gate checks the value only, so this is you
 
 ## Rules
 
-- Every number sits in a sentence with a cite token from the evidence (`[f:id]`, `[p:id]`,
-  `[s:id]`) whose value matches it at the precision you show. Never wrap figures, percentages,
-  multiples or cite tokens in backticks, write dates in ISO format (`2026-12-28`, never
-  "December 28, 2026"), spell out uncited labels in prose (e.g. "ninety-day delinquency" when
-  undisclosed), and use `- ` bullets rather than numbered lists. A calculated share, growth
-  rate, margin or basis-point change has its own cite: use that one, not the cite of the
-  amounts behind it. The one exception is an estimate of your own, marked
-  `[e:<kind>@<period>]` (`Three lanes`). Elsewhere, never do arithmetic in prose: no growth rates, spreads, basis-point
-  sums, ratios, differences, or implied figures the evidence does not state. Keep valuation
-  tables and arithmetic code-only (do not write a `## Valuation` section or valuation table).
-- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
-  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
-  currency or cite to it.
+- **Prefer `{f:<id>}` tokens for stored facts:** write `Revenue reached {f:12}.` — code renders
+  `$64.6 billion [f:12]` with exact value, currency, scale, and sign (add no number, unit, currency,
+  or `[f:id]` beside it). For passages and series, every number sits in a sentence with a cite token
+  from the evidence (`[p:id]`, `[s:id]`) whose value matches it at the precision you show. Never
+  wrap figures, percentages, multiples or cite tokens in backticks, write dates in ISO format
+  (`2026-12-28`, never "December 28, 2026"), spell out uncited labels in prose (e.g. "ninety-day
+  delinquency" when undisclosed), and use `- ` bullets rather than numbered lists. A calculated
+  share, growth rate, margin or basis-point change has its own cite: use that one, not the cite of
+  the amounts behind it. The one exception is an estimate of your own, marked `[e:<kind>@<period>]`
+  (`Three lanes`). Elsewhere, never do arithmetic in prose: no growth rates, spreads, basis-point
+  sums, ratios, differences, or implied figures the evidence does not state. Keep valuation tables
+  and arithmetic code-only (do not write a `## Valuation` section or valuation table).
 - For a company that does not report in USD, name the reporting currency beside each growth and
   cash figure: "revenue grew 50.9% in TWD [f:id]". `currency` in `financials` and
   `margin_bridge` gives it. Never call such a figure USD: growth in USD is another figure and
