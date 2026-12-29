@@ -19,17 +19,19 @@ QUEUED = "queued"
 JUDGES = {"gemini": llm.AGY_MODEL, "claude": "claude-opus-5-6"}  # families the kernel can call
 ORDER = ("gemini", "claude", "codex")  # the fleet's order, when no policy file gives one
 DISABLED = ("codex",)
-CROSS, NO_THIRD, PINNED_SAME = (
+CROSS, NO_THIRD, PINNED_SAME, STAND_IN = (
     "cross_family",
     "same_family_no_third_backend",
     "same_family_pinned",
+    "same_family_stand_in",
 )
+STAND_IN_JUDGE = "claude-fable-5-1"  # judged the report grades of 2026-12-27 and 2026-12-28
 
 
 class Judge(NamedTuple):
     model: str
     family: str
-    independence: str  # CROSS, NO_THIRD or PINNED_SAME
+    independence: str  # CROSS, NO_THIRD, PINNED_SAME or STAND_IN
 
     def detail(self, answered: str | None = None) -> dict[str, str]:
         """What a stored result says about its judge. ``answered`` is the model that judged: when
@@ -84,6 +86,16 @@ def judge_model_for(
             return Judge(JUDGES[name], name, CROSS)
     name = next((f for f in wrote if f in usable), usable[0])
     return Judge(JUDGES[name], name, NO_THIRD)
+
+
+def stand_in(judge: Judge, writer: str) -> Judge | None:
+    """The Claude judge of what Claude wrote while ``judge``, the independent one, cannot answer:
+    never the model that wrote it, and named as no independent judge. None when ``judge`` is
+    itself no independent judge, or is Claude."""
+    if judge.independence != CROSS or judge.family == "claude" or family(writer) != "claude":
+        return None
+    model = STAND_IN_JUDGE if writer != STAND_IN_JUDGE else JUDGES["claude"]
+    return Judge(model, "claude", STAND_IN)
 
 
 def parse_json(text: str) -> dict[str, Any] | None:

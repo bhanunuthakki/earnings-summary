@@ -16,6 +16,7 @@ import pytest
 
 from kernel import __main__ as cli
 from kernel import lens_cli, lenses, llm, modeleval, ownerbar, reader, reader_v4, style
+from kernel.judge import STAND_IN, STAND_IN_JUDGE
 from kernel.store import KernelStore
 
 LIMIT = "You've hit your session limit · resets 4:20pm"
@@ -174,6 +175,8 @@ def test_agy_gets_the_prompt_on_stdin_and_no_key(monkeypatch: pytest.MonkeyPatch
     ("answer", "reason"),
     [
         ((1, "", "Error: Please sign in to view available models."), "auth"),
+        ((1, "", "Authentication required. Please visit the URL to log in:"), "auth"),
+        ((1, '{"status": "ERROR", "error": "authentication failed or timed out"}', ""), "auth"),
         ((1, "", "You have exhausted your quota for this model"), "quota"),
         (_agy("Weekly limit reached", status="ERROR"), "quota"),
         ((1, "", "The input exceeds the context window limit"), "prompt_too_long"),
@@ -305,6 +308,74 @@ def test_a_grade_goes_to_another_family_than_the_writers(
     out = ownerbar.grade(store, "readout", "ACME", answer)
     assert asked == [judge] and out["judge"] == judge
     assert out["judge_independence"] == modeleval.CROSS
+
+
+@pytest.mark.parametrize(
+    ("writer", "stand_in"),
+    [
+        (OPUS, STAND_IN_JUDGE),
+        (STAND_IN_JUDGE, OPUS),  # never the model that wrote it
+    ],
+)
+def test_a_claude_report_gets_a_labelled_grade_while_gemini_cannot_answer(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, writer: str, stand_in: str
+) -> None:
+    def evidence(*_: object) -> None:
+        return None
+
+    monkeypatch.setattr(modeleval, "case_prompt", evidence)
+    _artifact(store, writer)
+
+    def answer(_prompt: str, model: str) -> llm.Completion:
+        if llm.is_gemini(model):
+            raise llm.LLMError("auth", model=model, transport=llm.AGY_TRANSPORT)
+        return llm.Completion("{}", model)
+
+    out = ownerbar.grade(store, "readout", "ACME", answer)
+    assert (out["judge"], out["judge_independence"]) == (stand_in, STAND_IN)
+    assert out["independent_grade"] == {
+        "status": "queued", "judge": llm.AGY_MODEL, "reason": "auth",
+    }  # fmt: skip
+    queued, graded = store.runs(ownerbar.JOB)
+    assert (queued["status"], queued["reason_code"]) == ("queued", "auth")
+    assert json.loads(graded["detail_json"]) == out
+
+
+@pytest.mark.parametrize(
+    ("writer", "pinned", "reason", "raises"),
+    [
+        ("gemini-4-neon", None, "quota", False),  # Claude is the independent judge: it waits
+        (OPUS, "gemini-4-neon", "auth", False),  # a judge the owner named is not replaced
+        (OPUS, None, "bad_output", True),  # a broken answer is a failure, not a pause
+    ],
+)
+def test_no_stand_in_for_a_named_judge_a_claude_judge_or_a_failure(
+    store: KernelStore,
+    monkeypatch: pytest.MonkeyPatch,
+    writer: str,
+    pinned: str | None,
+    reason: str,
+    raises: bool,
+) -> None:
+    def evidence(*_: object) -> None:
+        return None
+
+    monkeypatch.setattr(modeleval, "case_prompt", evidence)
+    _artifact(store, writer)
+    asked: list[str] = []
+
+    def answer(_prompt: str, model: str) -> llm.Completion:
+        asked.append(model)
+        transport = llm.AGY_TRANSPORT if llm.is_gemini(model) else llm.TRANSPORT
+        raise llm.LLMError(reason, model=model, transport=transport)
+
+    if raises:
+        with pytest.raises(llm.LLMError):
+            ownerbar.grade(store, "readout", "ACME", answer, pinned=pinned)
+    else:
+        out = ownerbar.grade(store, "readout", "ACME", answer, pinned=pinned)
+        assert out["status"] == "queued" and "independent_grade" not in out
+    assert len(asked) == 1
 
 
 def test_a_comparison_stops_at_the_limit_and_queues_what_is_left(store: KernelStore) -> None:
@@ -501,7 +572,11 @@ def test_a_paused_eval_exits_0_and_trust_shows_it_quietly(
     def open_window(_args: argparse.Namespace) -> bool:
         return False
 
+    def limited(prompt: str, *, model: str) -> llm.Completion:
+        raise llm.LLMError("quota", model=model)  # the stand-in judge cannot answer either
+
     monkeypatch.setattr(llm, "agy_complete", paused)
+    monkeypatch.setattr(llm, "complete", limited)
     monkeypatch.setattr(modeleval, "case_prompt", evidence)
     monkeypatch.setattr(lens_cli, "_blocked", open_window)
     grade = ["eval", "grade", "--db", str(db), "--ticker", "acme", "--purpose", "readout"]
@@ -524,7 +599,8 @@ def test_a_paused_eval_exits_0_and_trust_shows_it_quietly(
     shown = "Queued (quota)" if reason == "quota" else "Queued (Antigravity unavailable)"
     assert rows["Report grade"] == rows["Style review grade"] == shown
     # the call itself: quiet at a limit, a warning when the owner has to sign in
-    assert ("k-pill-warn" in rows["AI call"]) is (reason == "auth")
+    calls = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td>", log)
+    assert any("k-pill-warn" in shown for shown in calls) is (reason == "auth")
 
 
 def test_an_eval_that_fails_for_another_cause_still_fails(

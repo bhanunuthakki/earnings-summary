@@ -6,7 +6,10 @@ words) and one owner-approved example (``evals/references/``). One judge call, b
 other than the writer's (``judge.judge_model_for``). The score is the rubric's weighted
 facet score, capped by its gate; the checks are reported as misses so the writer skill can be
 fixed. The result is a ``runs`` row (job ``owner_bar_grade``), ``queued`` when the judge's
-subscription is at its limit.
+subscription is at its limit or signed out. Then, for a report Claude wrote, another Claude model
+grades it at once (``judge.stand_in``): that grade says ``same_family_stand_in`` and which
+judge is still owed, and the ``queued`` run stays. Running the command again asks the independent
+judge again.
 """
 
 from __future__ import annotations
@@ -19,7 +22,16 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import llm, modeleval
-from kernel.judge import ORDER, family, judge_model_for, parse_json, queue, record
+from kernel.judge import (
+    ORDER,
+    QUEUED,
+    family,
+    judge_model_for,
+    parse_json,
+    queue,
+    record,
+    stand_in,
+)
 from kernel.store import KernelStore
 
 JOB = "owner_bar_grade"
@@ -134,7 +146,7 @@ def grade(
     if family(writer) not in ORDER:
         writer = llm.MODEL  # the loop stores its purpose here, not a model
     chosen = judge_model_for([writer], pinned=pinned)
-    about = {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
+    about: dict[str, Any] = {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
     about |= {"period_end": period, "rubric": spec["rubric"], "bar_version": bar()["version"]}
     asked = prompt(purpose, ticker, task[0] if task else "", str(row["body_md"]))
     try:
@@ -142,7 +154,22 @@ def grade(
     except llm.LLMError as error:
         if not llm.deferrable(error):
             raise
-        return queue(store, JOB, error, about | chosen.detail())
+        queued = queue(store, JOB, error, about | chosen.detail())
+        other = None if pinned else stand_in(chosen, writer)
+        if other is None:
+            return queued
+        about["independent_grade"] = {
+            "status": QUEUED,
+            "judge": chosen.model,
+            "reason": error.reason,
+        }
+        chosen = other
+        try:
+            done = judge(asked, chosen.model)
+        except llm.LLMError as second:
+            if not llm.deferrable(second):
+                raise
+            return queued  # neither judge can answer now
     result = score(purpose, ticker, done.text) | about | chosen.detail(done.model)
     record(store, {"job": JOB, "status": result["status"]}, result)
     return result
