@@ -54,7 +54,7 @@ SWITCH, KEEP, HOLD = "SWITCH_DOWN", "KEEP_INCUMBENT", "HOLD"
 NEUTRAL = {"no_cases", "candidate_errored", "judge_degraded", "insufficient_data"}
 MIN_N, PARITY, AGREEMENT, ERROR_RATE = 4, 0.8, 0.6, 0.5
 STREAK, WILSON_LB = 3, 0.70
-TASK_CHARS = 30_000  # the judge sees the head of the task prompt
+TASK_CHARS = 80_000  # the judge sees the head of the task prompt (aligned with ownerbar)
 Complete = Callable[[str, str, str], llm.Completion]  # (prompt, model, ticker); raises LLMError
 
 
@@ -223,13 +223,6 @@ def gate(store: KernelStore, case: Mapping[str, Any], body: str) -> list[artifac
     return _settled(store, case, body)[1]
 
 
-def _body(text: str) -> str:
-    body = text.strip()
-    if body.startswith("```"):
-        body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-    return body
-
-
 def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Complete) -> Written:
     """One contestant on one case: a draft and, while the gate refuses it, the revisions
     production gives: up to ``loop.REVISIONS`` for a readout, those of ``research.last_attempt``
@@ -259,7 +252,7 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
         if done.fallback_from:
             out.error = "model_unavailable"
             return out
-        out.body, failures = _settled(store, case, _body(done.text))
+        out.body, failures = _settled(store, case, llm.strip_fences(done.text))
         out.refused = bool(failures)
         if not failures or attempt == revisions:
             return out

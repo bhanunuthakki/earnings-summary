@@ -427,10 +427,47 @@ def test_the_doctor_fails_on_a_missing_agy_only_when_it_is_the_writer(
 
     monkeypatch.setattr(protect.shutil, "which", which)
     monkeypatch.setattr(llm, "signed_in", lambda: True)
+    monkeypatch.setattr(llm, "agy_signed_in", lambda: installed)
     monkeypatch.setattr(llm, "MODEL", model)
     store = KernelStore.create(tmp_path / "k.db")
     report = protect.doctor(store, since="2026-06-30")
     store.close()
-    assert report["agy_installed"] is installed and report["ok"] is (problems == 0)
+    assert report["agy_installed"] is installed and report["agy_signed_in"] is installed
+    assert report["ok"] is (problems == 0)
     said = [[line for line in report[key] if "agy" in line] for key in ("problems", "warnings")]
     assert [len(lines) for lines in said] == [problems, warnings]
+
+
+@pytest.mark.parametrize(
+    ("model", "signed_in", "problems", "warnings"),
+    [
+        (llm.MODEL, True, 0, 0),
+        (llm.MODEL, False, 1, 0),  # Gemini primary writer: signed-out agy is a problem
+        (llm.FALLBACK_MODEL, False, 0, 1),  # Claude primary: signed-out agy is a warning
+    ],
+)
+def test_the_doctor_checks_agy_sign_in_when_installed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    model: str,
+    signed_in: bool,
+    problems: int,
+    warnings: int,
+) -> None:
+    def which(name: str) -> str:
+        return f"/bin/{name}"
+
+    monkeypatch.setattr(protect.shutil, "which", which)
+    monkeypatch.setattr(llm, "signed_in", lambda: True)
+    monkeypatch.setattr(llm, "agy_signed_in", lambda: signed_in)
+    monkeypatch.setattr(llm, "MODEL", model)
+    store = KernelStore.create(tmp_path / "k.db")
+    report = protect.doctor(store, since="2026-06-30")
+    store.close()
+    assert report["agy_installed"] is True and report["agy_signed_in"] is signed_in
+    assert report["ok"] is (problems == 0)
+    said = [[line for line in report[key] if "agy" in line] for key in ("problems", "warnings")]
+    assert [len(lines) for lines in said] == [problems, warnings]
+    if not signed_in:
+        bucket = report["problems"] if problems else report["warnings"]
+        assert any("not signed in" in line for line in bucket)
