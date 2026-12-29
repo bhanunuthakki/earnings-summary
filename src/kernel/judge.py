@@ -30,7 +30,7 @@ FULL_MODEL_ID_RE = re.compile(
     r"|gpt-\d+(?:\.\d+)*(?:-[a-z0-9.]+)*|o\d+(?:-[a-z0-9.]+)*"
 )
 _MODEL_LINE_RE = re.compile(
-    r"^(?:written\s+by|authored\s+by|model|generated\s+by)\s*[:\-].*$",
+    r"^(?:written[ \t]+by|authored[ \t]+by|model|generated[ \t]+by)[ \t]*[:\-].*$",
     re.IGNORECASE | re.MULTILINE,
 )
 _MODEL_ID_ANY_RE = re.compile(

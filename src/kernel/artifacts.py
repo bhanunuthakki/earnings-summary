@@ -174,12 +174,18 @@ _HEADING_SCALE = {
     "billions": 1e9,
     "kpcs": 1e3,
 }
+_CURRENCY_SYMBOL_MARK = rf"(?:(?:(?-i:U\.?S\.?|[A-Z]{{1,3}})\s?)?[{_SIGNS}])"
 _SCALE_OF_CURRENCY = (
-    rf"(?:(?:U\.?S\.?|New\s+Taiwan|NT|Canadian|British|Swiss|Danish|Brazilian|Japanese|Chinese)\s+)?"
+    rf"(?:{_CURRENCY_SYMBOL_MARK}"
+    rf"|(?-i:{_ISO_CURRENCIES})\b"
+    rf"|(?:[A-Za-z.]+\s+){{0,2}}"
     rf"(?:dollars?|euros?|pounds?(?:\s+sterling)?|yen|yuan|renminbi|kron(?:er?|or)|francs?|reais|"
-    rf"pesos|rupees|won|{_ISO_CURRENCIES})\b"
+    rf"pesos|rupees|won|ringgit|baht|rand|shekels?)\b)"
 )
-_BARE_SCALE_TAIL = rf"(?:\s*(?:[,;]|\b(?:unless|except)\b)[^()]{{0,80}}|\s+of\s+{_SCALE_OF_CURRENCY}[^()]{{0,50}}|\s*)"
+_BARE_SCALE_TAIL = (
+    rf"(?:\s*(?:[,;]|\b(?:unless|except)\b)[^()]{{0,80}}"
+    rf"|\s+(?:of\s+)?{_SCALE_OF_CURRENCY}[^()]{{0,50}}|\s*)"
+)
 # "(in millions, except per share data)", "(In NT$ billions)", "(US$ millions, except ...)",
 # "(MILLIONS)", "(DKK million)", "(Unit:NT$ million)", "(Kpcs, ...)", "amounts in thousands":
 # the scale of the bare numbers after it, up to the next one (one release passage can hold both

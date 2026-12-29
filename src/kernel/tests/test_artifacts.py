@@ -239,21 +239,41 @@ def test_scale_heading_rejects_prose_parentheticals() -> None:
         fig = next(artifacts.figures(hallucinated))
         assert artifacts.stated_in(fig, prose_source) is None, (prose_source, hallucinated)
 
-    # Financial currency-qualified "of" parentheticals and comma-less "(Millions except ...)" work.
+    # Financial currency-qualified "of" parentheticals, trailing ISO/symbol, and comma-less
+    # "(Millions except ...)" all work as scale headings and override prior scale headings.
     fig_usd = next(artifacts.figures("$450 million"))
+    for valid_heading in (
+        "Income Statement (millions of U.S. dollars) Revenue 450",
+        "Income Statement (in millions of US$) Revenue 450",
+        "Income Statement (in millions of $) Revenue 450",
+        "Income Statement (in millions of €) Revenue 450",
+        "Income Statement (Millions of US$) Revenue 450",
+        "Income Statement (Millions USD) Revenue 450",
+        "Income Statement (in millions of Hong Kong dollars) Revenue 450",
+        "Income Statement (in millions of Korean won) Revenue 450",
+        "Income Statement (in millions of Mexican pesos) Revenue 450",
+        "Income Statement (in millions of Swedish kronor) Revenue 450",
+    ):
+        assert artifacts.stated_in(fig_usd, valid_heading) is not None, valid_heading
     assert (
-        artifacts.stated_in(fig_usd, "Income Statement (millions of U.S. dollars) Revenue 450")
+        artifacts.stated_in(
+            next(artifacts.figures("450 thousand")), "Guarantees (in thousands of NT$) Total 450"
+        )
         is not None
     )
     no_comma = "Income Statement (Millions except per share data) Revenue 450 EPS 2.50"
     assert artifacts.stated_in(fig_usd, no_comma) is not None
     assert artifacts.stated_in(next(artifacts.figures("$2.50 million")), no_comma) is None
-    # Comma-less "(Millions except ...)" also overrides an earlier differing scale heading.
-    switched = (
-        "Detail (in thousands) Items 900 Summary (Millions except per share data) Revenue 450"
-    )
-    assert artifacts.stated_in(fig_usd, switched) is not None
-    assert artifacts.stated_in(next(artifacts.figures("$450 thousand")), switched) is None
+    # Switching from "(in thousands)" to "(in millions of US$)" or "(Millions except ...)" overrides.
+    for switched in (
+        "Detail (in thousands) Items 900 Summary (Millions except per share data) Revenue 450",
+        "Detail (in thousands) Items 900 Summary (in millions of US$) Revenue 450",
+        "Detail (in thousands) Items 900 Summary (Millions USD) Revenue 450",
+    ):
+        assert artifacts.stated_in(fig_usd, switched) is not None, switched
+        assert artifacts.stated_in(next(artifacts.figures("$450 thousand")), switched) is None, (
+            switched
+        )
 
 
 def test_check_and_save_block_c10_presentation_hygiene_leaks_and_allow_cctlds(
