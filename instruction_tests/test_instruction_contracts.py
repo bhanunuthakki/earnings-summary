@@ -9,8 +9,6 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
-import pytest
-
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -29,30 +27,7 @@ def test_agent_stubs_point_to_agents_md() -> None:
     assert "@./AGENTS.md" in _read("GEMINI.md")
 
 
-MODEL_POLICY = "directives/model_policy.md"
-FORBIDDEN_HISTORY = (
-    re.compile(r"\bPR\s*#?\d+\b", re.IGNORECASE),
-    re.compile(r"#[0-9]{3,}"),
-    re.compile(r"\b[A-Z]:\\"),
-    re.compile(r"\$[\d.,]+\s*/\s*M(?:Tok|tokens?)", re.IGNORECASE),
-)
 DIRECTIVE_REFERENCE = re.compile(r"directives/[\w/-]+\.md")
-
-
-@pytest.mark.parametrize("sample", ["PR 1234", "#1234", "C:\\", "$3.00/MTok"])
-def test_every_history_pattern_can_fire(sample: str) -> None:
-    assert any(pattern.search(sample) for pattern in FORBIDDEN_HISTORY)
-
-
-def test_model_policy_references_only_directives_that_exist() -> None:
-    references = DIRECTIVE_REFERENCE.findall(_read(MODEL_POLICY))
-    assert [reference for reference in references if not (ROOT / reference).is_file()] == []
-
-
-def test_model_policy_carries_no_change_history_or_price_snapshots() -> None:
-    text = _read(MODEL_POLICY)
-    assert [pattern.pattern for pattern in FORBIDDEN_HISTORY if pattern.search(text)] == []
-    assert len(text.splitlines()) < 80, f"{MODEL_POLICY} must stay under 80 lines"
 
 
 def test_kernel_files_reference_only_directives_that_exist() -> None:

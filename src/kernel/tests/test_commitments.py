@@ -1018,11 +1018,6 @@ def test_a_stored_basis_stands_over_the_quote(stored: str | None, basis: str | N
     assert commitments.claim_basis(_said(both, 31.0, basis=stored)) == basis
 
 
-def test_the_prompt_asks_for_the_basis_of_each_figure() -> None:
-    asked = commitments.prompt("ACME", "2026-09-30", ["fin:revenue"], [])
-    assert '"basis": "gaap" or "non_gaap"' in asked and "else null}" in asked
-
-
 MARGIN = "we expect operating margin of 31%"
 
 

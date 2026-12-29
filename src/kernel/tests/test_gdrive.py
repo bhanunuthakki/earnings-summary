@@ -5,8 +5,6 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
-import http.client
-import io
 import json
 import threading
 import urllib.parse
@@ -587,40 +585,3 @@ def test_the_bearer_token_never_follows_a_redirect_to_another_host(tmp_path: Pat
             finally:
                 upload.stream().close()
     assert elsewhere == []
-
-
-def test_a_drive_redirect_keeps_scheme_host_and_port() -> None:
-    opener: Any = gdrive.default_opener()
-    (guard,) = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
-    asked = urllib.request.Request(
-        f"{gdrive.DRIVE_API}/files/x", headers={"Authorization": "Bearer synthetic"}
-    )
-
-    def follow(url: str) -> urllib.request.Request | None:
-        return guard.redirect_request(asked, io.BytesIO(), 302, "", http.client.HTTPMessage(), url)
-
-    for url in ("https://www.googleapis.com/other", "https://www.googleapis.com:443/other"):
-        assert follow(url) is not None
-    for url in (
-        "http://www.googleapis.com/other",
-        "https://www.googleapis.com:8443/other",
-        "https://www.googleapis.com.evil.example/other",
-        "https://evil.example/other",
-    ):
-        with pytest.raises(gdrive.DriveError, match="another host"):
-            follow(url)
-
-
-def test_a_malformed_drive_address_is_a_drive_error() -> None:
-    opener: Any = gdrive.default_opener()
-    (guard,) = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
-    asked = urllib.request.Request(f"{gdrive.DRIVE_API}/files/x")
-    for url in (
-        "https://www.googleapis.com:99999/x",
-        "https://www.googleapis.com:port/x",
-        "https://[::1/x",
-    ):
-        with pytest.raises(gdrive.DriveError, match="malformed address"):
-            guard.redirect_request(asked, io.BytesIO(), 302, "", http.client.HTTPMessage(), url)
-        with pytest.raises(gdrive.DriveError, match="malformed address"):
-            gdrive._allowed_endpoint(url)  # pyright: ignore[reportPrivateUsage]

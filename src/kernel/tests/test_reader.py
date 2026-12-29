@@ -18,7 +18,7 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, decisions, lenses, reader, reader_style, reader_v4
+from kernel import dcf, decisions, lenses, reader, reader_v4
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
 from kernel.tests.dcf_synthetic import FCFF
@@ -840,32 +840,6 @@ def test_the_static_files_are_typed_and_checked_again_on_each_load(base: str) ->
     assert _sent(base + "/static/other.js")[0] == 404
 
 
-def test_the_pages_are_served_the_files_in_the_static_folder(base: str) -> None:
-    folder = Path(reader.__file__).with_name("static")
-    assert sorted(p.name for p in folder.iterdir()) == ["app.css", "app.js", "theme.js"]
-    for name in ("app.css", "app.js", "theme.js"):
-        held = (folder / name).read_text(encoding="utf-8")
-        assert held in _sent(f"{base}/static/{name}")[1], name
-    css = (folder / "app.css").read_text(encoding="utf-8")
-    # the palette stays in ``reader_style``, and each part has its rules
-    assert not re.search(r"#[0-9a-fA-F]{3,8}\b(?=[^\n]*[;}])|\b(?:rgba?|hsla?)\(", css)
-    assert ".k-btn {" in reader_style.controls_css() and ".qdrawer {" in reader_style.shell_css()
-    assert "KSelect" in reader_style.controls_js() and "'use strict'" in reader_style.shell_js()
-    assert reader_style.THEME_JS in reader_style.theme_js()
-    assert reader_style.RAIL_JS in reader_style.theme_js()
-
-
-def test_glyph_ink_tracks_the_palette() -> None:
-    light, dark = reader_style.controls_css().split(':root[data-theme="dark"]', 1)
-    for css, palette in (
-        (light, reader_style.PALETTE_LIGHT),
-        (dark, reader_style.PALETTE_DARK),
-        (reader_style.controls_css("dark"), reader_style.PALETTE_DARK),
-    ):
-        inks = re.findall(r"stroke=%22%23([0-9a-f]{6})%22", css)
-        assert inks == [palette[key].lstrip("#") for key in ("muted", "accent-contrast")]
-
-
 # --- background jobs ------------------------------------------------------------------------------
 
 
@@ -946,38 +920,6 @@ def test_the_assumption_pass_is_shown_on_its_job_page(
         assert status == 303 and headers["Location"].startswith("/jobs/")
         status, page, _ = _ended(base + headers["Location"])
         assert status == 200 and "Proposal (not saved)" in page and "a proposal" in page
-
-
-def test_only_an_old_finished_job_is_forgotten(db: Path, jobs: dict[str, Any]) -> None:
-    now, job = time.monotonic(), reader._Job  # pyright: ignore[reportPrivateUsage]
-    jobs["old"] = job("Ask", "/a", shown="/a/1", ended=now - reader.JOB_SECONDS - 1)
-    jobs["recent"] = job("Ask", "/a", shown="/a/2", ended=now)
-    jobs["running"] = job("Ask", "/a")
-    path = reader.start_job(db, "Ask", "/a", lambda _: "/a/3")
-    assert set(jobs) == {"recent", "running", path.removeprefix("/jobs/")}
-
-
-def test_the_served_reader_runs_long_calls_in_the_background(
-    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    given: dict[str, Any] = {}
-
-    class Server:
-        def __init__(self, *_: object) -> None:
-            pass
-
-        def serve_forever(self) -> None:
-            pass
-
-        server_close = serve_forever
-
-    def handler(*_: object, **options: object) -> None:
-        given.update(options)
-
-    monkeypatch.setattr(reader, "ThreadingHTTPServer", Server)
-    monkeypatch.setattr(reader, "make_handler", handler)
-    reader.serve(db, root=tmp_path, since="2026-09-30")
-    assert given == {"background": True}
 
 
 # --- the DCF sign-off -----------------------------------------------------------------------------

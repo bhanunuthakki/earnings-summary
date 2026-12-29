@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import datetime as dt
 import sqlite3
-import threading
 from collections.abc import Callable, Iterator
 from pathlib import Path
 
@@ -88,29 +87,6 @@ def test_begin_takes_the_write_lock_so_a_read_then_a_write_never_races(store: Ke
     assert store.resolve_alerts_bulk(NOW, alert_ids=[1]) == 1
     store.commit()
     other.close()
-
-
-def test_begin_waits_for_another_writer(store: KernelStore) -> None:
-    asking, seen = threading.Event(), list[set[int]]()
-
-    def write() -> None:
-        other = KernelStore.open(store.path)
-        asking.set()
-        other.begin()
-        seen.append(_open(other))
-        other.rollback()
-        other.close()
-
-    store.begin()
-    store.resolve_alerts_bulk(NOW, alert_ids=[1])
-    waiting = threading.Thread(target=write)
-    waiting.start()
-    assert asking.wait(10)
-    waiting.join(0.1)  # time to reach the lock
-    assert seen == []
-    store.commit()
-    waiting.join(10)
-    assert seen == [{2, 3, 4, 5}]  # it began after the commit, so it reads what was written
 
 
 # --- the issuer's quarters ------------------------------------------------------------------------

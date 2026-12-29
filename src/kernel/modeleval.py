@@ -1,5 +1,5 @@
 """``kernel eval``: the owner's model-eval procedure for the kernel's LLM purposes: readout,
-prebrief, research, ask and the lenses. ``directives/model_policy.md`` owns the pin and judge rules.
+prebrief, research, ask and the lenses. ``directives/model_policy.md`` owns the judge rules.
 
 - ``capture`` freezes the case set: for each purpose, the evidence of its newest saved artifacts
   rebuilt into the exact writer prompt (Ask: questions from an Ask set), one JSON file per case
@@ -7,8 +7,7 @@ prebrief, research, ask and the lenses. ``directives/model_policy.md`` owns the 
 - ``run`` has the incumbent and the candidate write every case from the same prompt, with the
   gate-driven revisions production gives: up to two for a readout (``loop.REVISIONS``), one for
   every other purpose, and a second for a research memo that still has a wrong currency label
-  (``research.last_attempt``). The last attempt has such a label corrected in code, as a saved
-  one has. The gate comes first: a refused body is a deterministic loss, judged by
+  (``research.last_attempt``). The gate comes first: a refused body is a deterministic loss, judged by
   no model; a transport failure is an error, not a loss. Pairs that both pass go brand-blind to
   the judge twice, in both orders. Each (purpose, candidate) gets exactly one recommendation,
   ``SWITCH_DOWN``, ``KEEP_INCUMBENT`` or ``HOLD``, stored as a ``runs`` row (job
@@ -193,7 +192,7 @@ def _sha(text: str) -> str:
 
 
 def _settled(
-    store: KernelStore, case: Mapping[str, Any], body: str, *, relabel: bool
+    store: KernelStore, case: Mapping[str, Any], body: str
 ) -> tuple[str, list[artifacts.GateFailure]]:
     """``artifacts.settled`` for this case's issuer, thesis and verdict quarter: as
     ``artifacts.save`` runs it, or as Ask does, which takes no marked estimate."""
@@ -214,7 +213,6 @@ def _settled(
         unported,
         require_case=bool(case.get("require_case")),
         reported=reported,
-        relabel=relabel,
         issuer_id=issuer_id,
     )
     return body, failures
@@ -222,7 +220,7 @@ def _settled(
 
 def gate(store: KernelStore, case: Mapping[str, Any], body: str) -> list[artifacts.GateFailure]:
     """Why the production gate refuses a body for this case; empty when it does not."""
-    return _settled(store, case, body, relabel=False)[1]
+    return _settled(store, case, body)[1]
 
 
 def _body(text: str) -> str:
@@ -235,9 +233,9 @@ def _body(text: str) -> str:
 def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Complete) -> Written:
     """One contestant on one case: a draft and, while the gate refuses it, the revisions
     production gives: up to ``loop.REVISIONS`` for a readout, those of ``research.last_attempt``
-    for a memo, one for any other purpose. The last attempt has a wrong currency label corrected,
-    and is judged as it would be saved. A pause (``llm.deferrable``) is raised. A draft from the
-    plan's fallback model is an error: it says nothing about the contestant."""
+    for a memo, one for any other purpose. The last attempt is judged as it would be
+    saved. A pause (``llm.deferrable``) is raised. A draft from the plan's fallback model is an
+    error: it says nothing about the contestant."""
     purpose = str(case.get("purpose"))
     revisions = {"readout": loop.REVISIONS, "research": research.REVISIONS}.get(purpose, 1)
     out = Written()
@@ -261,7 +259,7 @@ def write(store: KernelStore, case: Mapping[str, Any], model: str, complete: Com
         if done.fallback_from:
             out.error = "model_unavailable"
             return out
-        out.body, failures = _settled(store, case, _body(done.text), relabel=attempt == revisions)
+        out.body, failures = _settled(store, case, _body(done.text))
         out.refused = bool(failures)
         if not failures or attempt == revisions:
             return out

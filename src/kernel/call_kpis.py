@@ -3,9 +3,8 @@
 ``call_kpis.json`` names the KPIs per issuer. One membership call per call transcript reads
 the turns that name a KPI's terms; a transcript with no such turn costs no call. Code admits
 a figure only when its quote is an exact substring of the cited passage and its value text
-(``"over 119%"``) is in that quote and states the value: the grounded-citation
-rule in ``directives/model_policy.md``. An admitted figure is a fact for the transcript's
-quarter with the speaker, passage and quote. The model labels it ``reported`` (a figure
+(``"over 119%"``) is in that quote and states the value.
+An admitted figure is a fact for the transcript's quarter with the speaker, passage and quote. The model labels it ``reported`` (a figure
 stated for the quarter) or ``management_claim`` (a bound or an approximation: "over",
 "about"). A transcript read once (same prompt version and KPI set) is never sent again;
 the loop runs this after each transcript fetch (``loop._pass``). An answer that is not JSON

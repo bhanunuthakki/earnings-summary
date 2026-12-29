@@ -1,8 +1,7 @@
 /* The reader's runtime: the searchable select and the read request (kit), then the page shell.
-   kernel.reader_style splits this file at the @section lines; kernel.reader serves it with the
-   risk page's own script after it. */
+   kernel.reader serves it with the risk page's own script after it. */
 
-/* @section kit */
+/* ==== Kit ==== */
 (function () {
   'use strict';
   if (window.KSelect && window.KSelect.version === '1') return;
@@ -393,7 +392,7 @@
   };
 }());
 
-/* @section shell */
+/* ==== Shell ==== */
 (() => {
   'use strict';
   const $ = (q, from = document) => from.querySelector(q);

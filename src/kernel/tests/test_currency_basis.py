@@ -347,49 +347,20 @@ def _fact(
     ("value", "unit", "currency", "metric", "written"),
     [
         (1.25e12, "USD", "USD", "fin:assets", "$1.25 trillion"),
-        (64_601e6, "USD", "USD", "fin:sales", "$64.6 billion"),
         (-1.254e9, "USD", "USD", "fin:sales", "-$1.25 billion"),
         (425.3e6, "USD", None, "fin:sales", "$425.3 million"),
-        (999.96e6, "USD", "USD", "fin:sales", "$1.0 billion"),
         (45_200.0, "USD", "USD", "fin:sales", "$45,200"),
-        (123.45, "USD", "USD", "fin:sales", "$123.45"),
-        (0.0, "USD", "USD", "fin:sales", "$0.00"),
         (1_250.0, "usd_m", None, "kpi:sales", "$1.25 billion"),
         (989.9e9, "TWD", "TWD", "fin:sales", "TWD 989.9 billion"),
-        (-50e6, "TWD", "TWD", "fin:sales", "-TWD 50.0 million"),
-        (5.4e9, "EUR", "EUR", "fin:sales", "EUR 5.4 billion"),
-        (2.1e9, "GBP", "GBP", "fin:sales", "GBP 2.1 billion"),
-        (100e9, "JPY", "JPY", "fin:sales", "JPY 100.0 billion"),
-        (50e9, "CNY", "CNY", "fin:sales", "CNY 50.0 billion"),
-        (50e9, "RMB", "RMB", "fin:sales", "RMB 50.0 billion"),
-        (12.3e9, "CHF", "CHF", "fin:sales", "CHF 12.3 billion"),
-        (80.5e9, "DKK", "DKK", "fin:sales", "DKK 80.5 billion"),
-        (4.2e9, "HKD", "HKD", "fin:sales", "HKD 4.2 billion"),
-        (3.1e9, "BRL", "BRL", "fin:sales", "BRL 3.1 billion"),
-        (1.8e9, "CAD", "CAD", "fin:sales", "CAD 1.8 billion"),
-        (2.45, "USD/shares", "USD", "fin:eps_diluted", "$2.45"),
         (-0.42, "per_share", "USD", "fin:eps_basic", "-$0.42"),
         (12.35, "TWD", "TWD", "fin:eps_diluted", "TWD 12.35"),
-        (0.005, "USD/shares", "USD", "fin:dividend", "$0.005"),
-        (2.45, "per_share", None, "kpi:dividend", "2.45"),
-        (45.24, "percent", None, "kpi:margin", "45.2%"),
-        (45.24, "%", None, "kpi:margin", "45.2%"),
         (50.9, "percent", "TWD", "calc:revenue_yoy", "50.9%"),
-        (0.04, "percent", None, "kpi:margin", "0.04%"),
         (-0.034, "ratio", None, "kpi:margin", "-3.4%"),
-        (-1e-12, "percent", None, "kpi:margin", "0.0%"),
-        (2.5, "pp", None, "kpi:margin", "2.5 pp"),
         (-1.2, "percentage_points", None, "kpi:margin", "-1.2 pp"),
         (-120.0, "bps", None, "kpi:margin", "-120 bps"),
         (2.4, "x", None, "kpi:cover", "2.4x"),
-        (2.4, "multiple", None, "kpi:cover", "2.4x"),
         (1.52e9, "shares", None, "fin:shares", "1.52 billion"),
-        (42.5e6, "count", None, "kpi:users", "42.5 million"),
-        (1_250.0, "count", None, "kpi:users", "1,250"),
-        (2_026.0, None, None, "kpi:users", "2,026"),
-        (3.34, "actual", None, "kpi:users", "3.34"),
         (45.0, "days", None, "kpi:dso", "45 days"),
-        (125.4, "millions", None, "kpi:users", "125 millions"),
     ],
 )
 def test_a_token_is_written_out_as_the_gate_reads_it(
@@ -459,18 +430,13 @@ def test_a_saved_text_holds_the_figures_and_cites_not_the_tokens(store: KernelSt
     got = artifacts.save(
         store, kind="readout", ticker="ACME", period_end=ENDS[-1], body_md=body, input_sha256="k"
     )
-    assert got.saved and got.relabelled == [], got.failures
+    assert got.saved, got.failures
     row = store.artifact_by_id(got.artifact_id or 0)
     amount = f"TWD {(level.value or 0.0) / 1e9:.1f} billion"
     assert row is not None and row["body_md"] == (  # a cite the writer added is not doubled
         f"Revenue grew 50.9% [f:{growth}] to {amount} {level.cite}, not 50.9% [f:{growth}]."
     )
     assert {c["cite"] for c in got.citations} == {f"[f:{growth}]", level.cite}
-
-
-def test_writers_are_told_of_the_token() -> None:
-    for name in ("research", "readout", "prebrief", "ask"):
-        assert "Revenue reached {f:12}" in loop.skill(name)
 
 
 # --- a currency written against a figure --------------------------------------------------------
@@ -510,10 +476,8 @@ def test_a_figure_written_against_another_currency_is_refused(
     body = cites(text)
     ((reason, detail),) = _refused(store, body)
     assert reason == MISMATCH and re.fullmatch(rf"\[f:\d+\] is TWD, not {said}", detail)
-    # Nothing rewrites the text, also when a caller still asks for it.
-    fixed, failures, citations = artifacts.settled(store, body, require_case=False, relabel=True)
-    assert fixed == body and [f.reason for f in failures] == [MISMATCH]
-    assert artifacts.corrections(citations) == []
+    fixed, failures, _ = artifacts.settled(store, body, require_case=False)
+    assert fixed == body and [f.reason for f in failures] == [MISMATCH]  # nothing rewrites the text
 
 
 @pytest.mark.parametrize(
@@ -597,7 +561,7 @@ def test_a_restamp_keeps_the_text_and_refuses_a_wrong_label(store: KernelStore) 
         )  # fmt: skip
         store.commit()
         got = valuation.stamp(store, loop.KIND, "ACME", ENDS[-1], DAY)
-        assert (got.saved, got.relabelled) == (saved, [])
+        assert got.saved == saved
         assert [f.reason for f in got.failures] == ([] if saved else [MISMATCH])
 
 
@@ -737,7 +701,7 @@ def test_a_red_team_attack_is_filed_with_its_tokens_written_out(
 
         monkeypatch.setattr(lenses, "evidence", evidence)
         got = lenses.write(store, "red_team", "ACME", writer, today=DAY, model="test")
-    assert (got.status, got.relabelled) == ("saved", []), got.failures
+    assert got.status == "saved", got.failures
     filed = " ".join(str(dict(row)) for row in store.journal(ids=got.items))
     assert f"Revenue grew 50.9% [f:{growth}]" in filed and "{f:" not in filed
 

@@ -1,6 +1,6 @@
 """Option B v4 reader: Home, the company hub, report spine and side panel, Explorer, Library,
-Trust, Risk and Triage. Synthetic data only. The rules here are the owner's: no coloured left rule, no white folded card, no
-absent figure shown as zero, no stored token in the reading text."""
+Trust, Risk and Triage. Synthetic data only. The rules here are the owner's: no absent
+figure shown as zero, no stored token in the reading text."""
 
 from __future__ import annotations
 
@@ -333,30 +333,6 @@ def test_a_missing_page_and_a_posted_page_keep_the_company_picker(base: str, db:
         shell(response.read().decode())
 
 
-def test_no_coloured_left_rule_and_no_white_folded_card(base: str) -> None:
-    neutral = re.compile(r"(0|1px solid var\(--(border|hairline)\))$")
-    for path in PAGES:
-        page = _get(base + path)
-        for value in re.findall(r"border-(?:left|inline-start)\s*:\s*([^;}]+)", page):
-            assert neutral.match(value.strip()), (path, value)
-        content = _content(page)
-        for details in re.finditer(r"<details([^>]*)>", content):
-            before = content[: details.start()]
-            pinned = re.search(
-                r"<div class='qdrawer qdrawer-pin'><span class='role-tag'>[^<]+</span>$", before
-            )
-            assert "qdrawer" in details[1] or pinned, (path, details[0])
-        roles = set(re.findall(r"<span class='role-tag'>([^<]+)</span>", content))
-        assert roles <= {
-            "Methodology", "Supporting data", "Diagnostics", "Technical details", "Coverage note",
-        }  # fmt: skip
-        assert content.count("<details") == content.count("class='role-tag'"), path
-    drawer = re.search(r"\.qdrawer \{([^}]*)\}", reader_style.shell_css())
-    assert drawer and "background: var(--drawer-bg)" in drawer[1] and "border:" not in drawer[1]
-    for palette in (reader_style.PALETTE_LIGHT, reader_style.PALETTE_DARK):
-        assert palette["drawer-bg"] not in {palette["surface"], "#ffffff"}
-
-
 def _luminance(colour: str) -> float:
     parts = [int(colour[i : i + 2], 16) / 255 for i in (1, 3, 5)]
     r, g, b = (c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4 for c in parts)
@@ -443,14 +419,6 @@ def test_a_report_has_a_nested_spine_an_audit_and_the_narrow_rail(base: str) -> 
     assert "body.panel-open .view { margin-right: var(--panel-width); }" in css
     assert "shell.classList.add('panel-open')" in script and "IntersectionObserver" in script
     assert "e.key === 'Escape'" in script and "if (shown === href) close()" in script
-
-
-def test_prose_is_never_narrower_than_its_column(base: str) -> None:
-    css = _get(base + "/static/app.css")
-    prose = re.search(r"\n\.prose \{([^}]*)\}", css)
-    assert prose and "max-width: none" in prose[1]
-    assert "--col: 95ch" in css and "66ch" not in css and "74ch" not in css
-    assert not re.search(r"\.prose[^{}]*\{[^}]*max-width: (?!none)", css)
 
 
 def test_cites_are_numbered_and_lead_to_their_source(base: str) -> None:
@@ -540,7 +508,7 @@ def test_the_side_panel_leaves_the_write_form_on_the_source_page(base: str) -> N
     page = _get(base + "/s/f1")
     kept = page[page.index("<div data-audit-only>") :]
     assert "action='/fact/1/override'" in kept
-    assert "[data-audit-only]" in reader_style.shell_js()
+    assert "[data-audit-only]" in reader_style.static_text("app.js")
 
 
 # --- shell: rail, section bar, tables, tabs --------------------------------------------------
@@ -552,22 +520,13 @@ def test_the_rail_choice_is_restored_before_the_first_paint(base: str) -> None:
     assert first in page[: page.index("<link rel='stylesheet'")]
     early = _get(base + "/static/theme.js")
     assert "localStorage.getItem('counterread-rail')" in early and "'rail-min'" in early
-    script = reader_style.shell_js()
+    script = reader_style.static_text("app.js")
     assert "document.documentElement.classList.toggle('rail-min')" in script
     assert "localStorage.setItem('counterread-rail'" in script
-    css = reader_style.shell_css()
+    css = reader_style.static_text("app.css")
     assert ":root.rail-min { --sidebar-width: var(--sidebar-collapsed-width); }" in css
     for name in ("Home", "Risk", "Library", "Explorer", "Trust"):  # named when only icons show
         assert re.search(rf"title='{name}' aria-label='{name}'><svg", page)
-
-
-def test_the_shell_runtime_sorts_filters_and_tabs() -> None:
-    script = reader_style.shell_js()
-    assert "if (!a || !c) return !a - !c;" in script  # absent last, whichever way it sorts
-    assert "Number.isFinite(x) && Number.isFinite(y)" in script and "x - y" in script
-    for hook in ("data-filter-group", "data-table-search", "data-filter-trigger", "data-tab-panel",
-                 "hashchange", "ArrowRight", ".secbar a"):  # fmt: skip
-        assert hook in script, hook
 
 
 # --- Home ------------------------------------------------------------------------------------
@@ -1111,7 +1070,7 @@ def test_the_forward_multiple_and_its_peers_are_the_stored_ones(
 
 
 def test_only_a_marked_section_opens_its_drawer_for_a_link(base: str) -> None:
-    script = reader_style.shell_js()
+    script = reader_style.static_text("app.js")
     assert "spot.matches('[data-unfold]') ? $(':scope > details', spot) : null" in script
     assert "try { id = decodeURIComponent(id); } catch {}" in script  # ``#%`` stops nothing
     assert script.count("decodeURIComponent") == 1
@@ -1126,7 +1085,7 @@ def test_only_a_marked_section_opens_its_drawer_for_a_link(base: str) -> None:
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the shell script")
 def test_the_shell_runs_its_arrival_and_its_sort() -> None:
     """The two parts of the shell script that need no layout, run as they ship."""
-    script = reader_style.shell_js()
+    script = reader_style.static_text("app.js")
     arrive = script[script.index("const target = ()") : script.index("arrive();")]
     compare = script[script.index("const compare = (") : script.index("heads.forEach((th, i)")]
     stub = """
@@ -2318,14 +2277,6 @@ def test_the_step_log_reads_only_its_seven_days(
     rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
     assert {(_words(status), n) for status, n in rows} == {("No answer", "1"), ("Completed", "1")}
     assert asked and None not in asked
-
-
-def test_other_failed_words_fit_their_job() -> None:
-    row = {"status": "failed", "detail_json": "{}"}
-    assert reader_v4.plain_status(row, "decision_clarity_eval") == "Below the bar"
-    assert reader_v4.plain_status(row, "roster") == "Did not finish"
-    row = {"status": "text_only", "detail_json": "{}"}
-    assert reader_v4.plain_status(row, "release_text_only") == "Completed"
 
 
 def test_the_log_names_every_job_the_kernel_writes() -> None:

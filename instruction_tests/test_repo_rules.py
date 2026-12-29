@@ -413,31 +413,6 @@ def test_deploy_and_host_never_run_destructive_git_or_rogue_ssh() -> None:
     )
 
 
-def test_etf_module_is_static_snapshot_only() -> None:
-    etf_text = (KERNEL / "etf.py").read_text(encoding="utf-8")
-    tree = ast.parse(etf_text)
-    forbidden_imports = {"requests", "urllib", "http", "yfinance", "httpx", "aiohttp"}
-    found: list[str] = []
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                if alias.name.split(".")[0] in forbidden_imports:
-                    found.append(alias.name)
-        elif (
-            isinstance(node, ast.ImportFrom)
-            and node.module
-            and node.module.split(".")[0] in forbidden_imports
-        ):
-            found.append(node.module)
-    assert found == [], f"ETF collection is retired; src/kernel/etf.py cannot import {found}"
-    assert re.search(r"^COMPLETE\s*=\s*0\.98\b", etf_text, re.MULTILINE), (
-        "src/kernel/etf.py must keep COMPLETE = 0.98 partial-snapshot threshold"
-    )
-    assert "missing_weights" in etf_text and "raw_value is None" in etf_text, (
-        "src/kernel/etf.py must never coerce missing holding weights (None) to 0.0"
-    )
-
-
 def test_yfinance_writes_series_only_never_facts() -> None:
     market_text = (KERNEL / "market.py").read_text(encoding="utf-8")
     tree = ast.parse(market_text)

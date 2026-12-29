@@ -1,7 +1,5 @@
-/* Runs in the head, before the first paint. kernel.reader_style splits this file at the @section
-   lines. */
+/* Runs in the head, before the first paint. */
 
-/* @section theme */
 /* The saved choice, else the system's. */
 (() => {
   let t = null;
@@ -12,7 +10,6 @@
   document.documentElement.dataset.theme = t;
 })();
 
-/* @section rail */
 /* A collapsed rail never opens and shuts again while the page loads. */
 (() => {
   try {

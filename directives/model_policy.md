@@ -4,13 +4,6 @@ This directive owns the model rules that code cannot decide alone.
 `src/kernel/llm.py` owns the pin and the transports, `src/kernel/modeleval.py` the eval and its
 judge, and `src/kernel/schedule/registry.json` the scheduled times and protected windows.
 
-## The production pin
-
-- `MODEL` in `src/kernel/llm.py` changes only with the owner's explicit approval and eval
-  evidence for that candidate. A price, a benchmark or a reputation is not evidence.
-- A pin change is its own pull request. Never bundle it into feature, fix or cleanup work.
-- An eval reports a recommendation. It never changes the pin.
-
 ## Judges and provenance
 
 - Never judge a candidate with a judge of the candidate's own model family.
@@ -38,21 +31,6 @@ judge, and `src/kernel/schedule/registry.json` the scheduled times and protected
   (terminal restrictions) and `--print-timeout`, and runs in an empty directory with no provider
   keys. But `agy` 1.6.4 has no equivalent of `claude --tools ""`: its other tools, such as file
   reads, stay on, and only the prompt asks for none. `agy --settings` was tested and rejects
-  `disallowedTools` (`unknown setting`), so it cannot deny them either. Do not make an `agy` model
-  the production `MODEL` until `agy` has a flag that turns its tools off.
-
-## Grounded citations
-
-- A citation supports a figure only when the cited object matches its metric, period, sign,
-  scale and issuer. An equal raw number is not a match.
-- When one of these cannot be confirmed, the figure is unsupported: refuse it or mark it
-  unavailable.
-- The save gate (`src/kernel/artifacts.py`) enforces, on fact cites (`[f:]`): the value, the currency
-  of an attached label, and the issuer of a text about one issuer (`issuer_mismatch`).
-- Writers should emit `{f:<id>}` fact tokens so `artifacts.render_facts()` prints exact value,
-  scale, sign, and currency directly from the stored admitted fact. For legacy `[f:<id>]` prose
-  citations, the save gate enforces value, attached currency, and `issuer_mismatch` (not prose
-  scale, sign, or period).
-- Rubrics and independent cross-family judges own meaning: whether the words name the cited metric,
-  how prose frames a figure (a loss called a profit, a fall called a rise), and the context of a
-  passage or series cite.
+  `disallowedTools` (`unknown setting`), so it cannot deny them either. Hostile text could
+  therefore make an `agy` call read files on its machine. Whether a Gemini `MODEL` is worth that
+  risk is the owner's decision; this policy records the risk and does not forbid the model.

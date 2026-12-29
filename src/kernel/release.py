@@ -62,13 +62,15 @@ CURRENCIES = {
     "RMB": "CNY",
 }
 _FOOTNOTE = re.compile(r"\s*\((?:\d{1,2}|[a-z])\)|\*+")
-# A generic (all-issuer) line reads consolidated statement rows only. A table of segments is left
-# out whole by its ``scope``; these words mark a part of a table that also holds company totals.
+# A generic (all-issuer) line reads consolidated statement rows only.
 _NOT_CONSOLIDATED = re.compile(
-    r"(?i)segment|by geography|by region|geographic|disaggregated|"
+    r"(?i)segment|north america|international|\baws\b|google services|google cloud|other bets|"
+    r"family of apps|reality labs|mobility|delivery|freight|brazil|mexico|argentina|"
     r"non-gaap|adjusted|excluding|constant currency|ttm|guidance|outlook"
 )
-_SEGMENT_TABLE = re.compile("segment")  # the ``Table.scope`` a generic line is never read from
+# A segment's own table ("Space Segment Operating and Financial Data") repeats the labels of the
+# income statement ("Income (loss) from operations") for that segment alone.
+_SEGMENT_TABLE = re.compile(r"(?i)\bsegment operating (?:and financial )?data\b")
 # A heading that mentions per-share amounts over rows that are money: "(In millions, except per
 # share amounts)", "Shares used in computing net income per share", a net income to EPS bridge.
 _MONEY_HEADING = re.compile(
@@ -312,7 +314,7 @@ def _matches(line: Line, table: Table, cell: Cell, row: Sequence[Cell], *, gener
     if generic and (
         _NOT_CONSOLIDATED.search(cell.section)
         or _NOT_CONSOLIDATED.search(cell.header)
-        or _SEGMENT_TABLE.fullmatch(table.scope)
+        or _SEGMENT_TABLE.search(table.context)
     ):
         return False
     if line.label is None or not line.label.match(normalize(cell.label)):

@@ -1907,7 +1907,7 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         "Rebuild from the latest print</button></form>"
     ) + (
         f"<form class='inline' method='post' action='{base}/assume'>"
-        "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (about a minute)"
+        "<button class='k-btn k-btn-quiet k-btn-sm'>Propose assumptions (a minute or two)"
         "</button></form>"
         if dcf_assume.covers(engine)
         else ""
@@ -2505,7 +2505,7 @@ def _ask_form(ticker: str | None) -> str:
         "<form class='add' method='post' action='/a'>"
         f"<input name='ticker' placeholder='Ticker or PORTFOLIO' value='{escape(ticker or '')}' required aria-label='Ticker or PORTFOLIO'>"
         "<textarea name='question' required placeholder='Question' aria-label='Question'></textarea>"
-        "<button class='k-btn k-btn-primary'>Ask (about a minute)</button></form>"
+        "<button class='k-btn k-btn-primary'>Ask (a minute or two)</button></form>"
     )
 
 
@@ -2535,7 +2535,7 @@ def ask_history(store: KernelStore, conversation_id: int | None = None) -> str:
         f"<input type='hidden' name='conversation' value='{conversation_id}'>"
         "<textarea name='question' required placeholder='Follow-up question' "
         "aria-label='Follow-up question'></textarea>"
-        "<button class='k-btn k-btn-primary'>Ask a follow-up (about a minute)</button></form>"
+        "<button class='k-btn k-btn-primary'>Ask a follow-up (a minute or two)</button></form>"
     )
     meta = f"Ask · {scope}" if scope else "Ask"
     return _page(
@@ -2633,7 +2633,7 @@ def job_page(job: _Job) -> str:
     if job.error:
         said = f"<p>{escape(job.error)}</p><p>{_anchor(job.back, 'Back')}</p>"
         return _page(job.title, _mast("Not done", job.title) + said)
-    said = "<p role='status'>Running, about a minute. The answer opens here when it is ready.</p>"
+    said = "<p role='status'>Running, a minute or two. The answer opens here when it is ready.</p>"
     return _page(job.title, _mast(job.title, "Running") + said, refresh=True)
 
 

@@ -84,8 +84,8 @@ class TokenSource(Protocol):
 
 
 class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
-    """Follow a redirect only to the same scheme, host and port: urllib sends every header again,
-    the bearer token too. Google's ``308 Resume Incomplete`` stays an HTTPError."""
+    """Follow a redirect only to the same scheme and host: urllib sends every header again, the
+    bearer token too. Google's ``308 Resume Incomplete`` stays an HTTPError."""
 
     def http_error_308(
         self,
@@ -112,13 +112,9 @@ class _GuardedRedirectHandler(urllib.request.HTTPRedirectHandler):
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
-def _origin(url: str) -> tuple[str, str | None, int | None]:
-    try:
-        parsed = urllib.parse.urlsplit(url)
-        port = parsed.port
-    except ValueError:  # a malformed host or port
-        raise DriveError("malformed address") from None
-    return parsed.scheme, parsed.hostname, port or {"https": 443, "http": 80}.get(parsed.scheme)
+def _origin(url: str) -> tuple[str, str]:
+    parsed = urllib.parse.urlsplit(url)
+    return parsed.scheme, parsed.netloc
 
 
 def default_opener() -> urllib.request.OpenerDirector:
@@ -126,10 +122,10 @@ def default_opener() -> urllib.request.OpenerDirector:
 
 
 def _allowed_endpoint(url: str) -> None:
-    scheme, host, _ = _origin(url)
-    if scheme == "https" and host:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme == "https" and parsed.hostname:
         return
-    if scheme == "http" and host == "127.0.0.1":
+    if parsed.scheme == "http" and parsed.hostname == "127.0.0.1":
         return
     raise DriveError("insecure endpoint")
 

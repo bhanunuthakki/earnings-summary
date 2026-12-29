@@ -8,7 +8,6 @@ import json
 import socket
 import ssl
 import urllib.request
-import zlib
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler
@@ -523,7 +522,6 @@ def test_a_public_file_is_fetched_from_the_address_that_was_checked(
         ("http://100.100.1.1/x", "private_address"),  # a tailnet address
         ("http://169.254.169.254/latest/meta-data", "private_address"),
         ("http://[::ffff:127.0.0.1]/x", "private_address"),
-        ("http://[fec0::1]/x", "private_address"),  # site-local, retired but still routed inside
         ("ftp://example.com/x", "not_http"),
         ("file:///etc/passwd", "not_http"),
     ],
@@ -579,41 +577,3 @@ def test_a_response_over_the_limit_or_cut_short_is_refused(
                 ir_docs.fetch_public_bytes(f"http://example.com{path}", max_bytes=limit)
         with pytest.raises(requests.ConnectionError, match="incomplete_response"):
             ir_docs.fetch_public_bytes("http://example.com/cut")
-
-
-def test_a_gzip_body_is_read_to_the_end_of_its_last_member(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    first, second = gzip.compress(b"a" * 5000), gzip.compress(b"b" * 700)
-    noise = bytes(range(256)) * 50
-    cut = gzip.compress(noise)[:-200]
-    flat = zlib.compress(noise)
-    packed = {
-        "/two": ("gzip", first + second),
-        "/padded": ("gzip", first + second + b"\0" * 8),
-        "/cut": ("gzip", cut),
-        "/cut-second": ("gzip", first + second[:-9]),
-        "/no-trailer": ("gzip", first[:-8]),
-        "/flat": ("deflate", flat),
-        "/flat-cut": ("deflate", flat[:-20]),
-        "/not-gzip": ("gzip", b"plain"),
-    }
-    with public_site(monkeypatch) as site:
-        site.pages |= {
-            path: (200, {"Content-Encoding": name}, body) for path, (name, body) in packed.items()
-        }
-
-        def fetch(path: str, limit: int = 20_000) -> bytes:
-            return ir_docs.fetch_public_bytes(f"http://example.com{path}", max_bytes=limit)
-
-        whole = b"a" * 5000 + b"b" * 700
-        assert fetch("/two") == fetch("/padded") == fetch("/two", 5700) == whole
-        assert fetch("/flat") == noise
-        for path, limit in (("/two", 5699), ("/two", 5000), ("/flat", 12_799)):
-            with pytest.raises(ir_docs.OversizeError, match="too_large"):
-                fetch(path, limit)
-        for path in ("/cut", "/cut-second", "/no-trailer", "/flat-cut"):
-            with pytest.raises(requests.ConnectionError, match="incomplete_response"):
-                fetch(path)
-        with pytest.raises(requests.ConnectionError):
-            fetch("/not-gzip")

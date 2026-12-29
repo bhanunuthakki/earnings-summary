@@ -399,19 +399,6 @@ def test_a_missing_cli_has_a_concrete_fix(
     assert "Queued (Antigravity unavailable): owner bar grade x1" in said["quiet"]
 
 
-def test_a_missing_antigravity_cli_alone_needs_no_action(
-    machine: Machine, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    def which(name: str, path: str | None = None) -> str | None:
-        return None if name == "agy" else f"/bin/{name}"
-
-    assert "The Antigravity CLI is installed" in machine.check(capsys)[1]["quiet"]
-    monkeypatch.setattr(host_remote.shutil, "which", which)
-    code, said = machine.check(capsys)
-    assert code == 0 and said["action"] == "Action needed (0)"
-    assert "The Antigravity CLI was not found" in said["quiet"]
-
-
 def test_a_failure_followed_by_a_good_run_needs_no_action(
     machine: Machine, capsys: pytest.CaptureFixture[str]
 ) -> None:

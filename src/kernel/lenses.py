@@ -95,7 +95,6 @@ class Lensed:
     items: list[int] = field(default_factory=list[int])
     failures: list[dict[str, str]] = field(default_factory=list[dict[str, str]])
     reason: str | None = None
-    relabelled: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
 
 
 def lens_for(ticker: str, day: dt.date) -> str:

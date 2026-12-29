@@ -10,27 +10,18 @@ Every colour is a token here; pages use the tokens and the small HTML helpers be
 
 from __future__ import annotations
 
-import re
 from functools import cache
 from html import escape
 from pathlib import Path
 from typing import Literal
 
 STATIC = Path(__file__).with_name("static")
-_SECTION = re.compile(r"^/\* @section (\w+) \*/\n", re.MULTILINE)
 
 
 @cache
 def static_text(name: str) -> str:
     """A file of ``static/``, read once: a changed file is served after a restart."""
     return (STATIC / name).read_text(encoding="utf-8")
-
-
-@cache
-def _sections(name: str) -> dict[str, str]:
-    """A static file's parts by the name on their ``@section`` line."""
-    _, *parts = _SECTION.split(static_text(name))
-    return dict(zip(parts[::2], parts[1::2], strict=True))
 
 
 # ---------------------------------------------------------------------------
@@ -239,7 +230,7 @@ def _glyph_ink(hex_color: str) -> str:
 
 
 # The two theme-dependent glyphs take their ink from the palette, so a palette edit repaints
-# them (``test_glyph_ink_tracks_the_palette``).
+# them.
 _CHEVRON_TEMPLATE = (
     "url('data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 "
     "viewBox=%220 0 16 16%22%3E%3Cpath d=%22M4 6l4 4 4-4%22 stroke=%22{ink}%22 "
@@ -264,15 +255,7 @@ _CHECK_LIGHT = _CHECK_TEMPLATE.format(ink=_glyph_ink(PALETTE_LIGHT["accent-contr
 _CHECK_DARK = _CHECK_TEMPLATE.format(ink=_glyph_ink(PALETTE_DARK["accent-contrast"]))
 
 
-def _glyph_css(default: str) -> str:
-    if default == "dark":
-        return (
-            ":root { color-scheme: dark; "
-            "--k-chevron: " + _CHEVRON_DARK + "; "
-            "--k-check: " + _CHECK_DARK + "; }\n"
-        )
-    if default != "paper":
-        raise ValueError(f"default must be 'paper' or 'dark', got {default!r}")
+def _glyph_css() -> str:
     return (
         ":root { color-scheme: light; "
         "--k-chevron: " + _CHEVRON_LIGHT + "; "
@@ -285,50 +268,12 @@ def _glyph_css(default: str) -> str:
 
 def app_css() -> str:
     """The whole style sheet: the palette and glyph tokens, then ``static/app.css``."""
-    return palette_css() + _glyph_css("paper") + static_text("app.css")
-
-
-def controls_css(default: str = "paper") -> str:
-    """The control kit as a CSS block; compose right after ``palette_css``.
-
-    Mirrors ``palette_css``'s two modes: ``"dark"`` pins a dark
-    ``color-scheme`` (native select menus, date pickers, and scrollbars render
-    dark) and the dark chevron; ``"paper"`` emits light-scheme defaults plus
-    the ``[data-theme="dark"]`` overrides for theme-switching surfaces.
-    """
-    return _glyph_css(default) + _sections("app.css")["kit"]
-
-
-def shell_css() -> str:
-    """The Option B v4 page shell; compose after ``controls_css``."""
-    return _sections("app.css")["shell"]
-
-
-def controls_js() -> str:
-    """The searchable single-select runtime and the read request.
-
-    The runtime progressively enhances every single native ``select`` and any
-    dynamically mounted descendants. The native element remains the hidden
-    typed/form-value carrier, so existing ``change`` handlers and submissions
-    keep their exact behavior.
-    """
-    return _sections("app.js")["kit"]
-
-
-def shell_js() -> str:
-    """The shell's runtime: theme, rail, company jump, copy buttons, forms that ask again,
-    sortable and filtered tables, tabs, the section bar, the one side panel and the reading
-    spine. Every link it enhances also works without it."""
-    return _sections("app.js")["shell"]
+    return palette_css() + _glyph_css() + static_text("app.css")
 
 
 def theme_js() -> str:
     """The head script: the theme and the rail, before the first paint."""
     return static_text("theme.js")
-
-
-THEME_JS = _sections("theme.js")["theme"]
-RAIL_JS = _sections("theme.js")["rail"]
 
 
 Role = Literal[

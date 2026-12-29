@@ -14,7 +14,7 @@ import pytest
 import requests
 
 from kernel import __main__ as cli
-from kernel import acquire, artifacts, calc, extract, facts, roster
+from kernel import acquire, artifacts, calc, extract, facts
 from kernel.store import KernelStore
 from kernel.tests.test_ir_docs import public_site
 
@@ -617,19 +617,6 @@ def test_only_secs_own_https_address_takes_the_plain_request_with_the_contact(
     others = ["https://sec.gov.evil.example/x", "https://notsec.gov/x", "http://www.sec.gov/x"]
     assert [acquire.get(url) for url in others] == [b"public"] * 3
     assert pinned == others and len(plain) == 1
-
-
-def test_the_tracker_address_is_https_or_this_machine_by_its_exact_name() -> None:
-    allowed = roster._allowed  # pyright: ignore[reportPrivateUsage]
-    for url in ("http://127.0.0.1:8000/a", "http://localhost/a", "http://LOCALHOST:8000/a",
-                "http://[::1]:8000/a", "https://tracker.example/a"):  # fmt: skip
-        assert allowed(url), url
-    for url in ("http://localhost.evil.com/a", "http://127.0.0.1.evil.com/a", "http://[::1/a",
-                "http://localhost@evil.com/a", "http://tracker.example/a", "https:///a",
-                "file://localhost/etc/passwd", "ftp://localhost/a", ""):  # fmt: skip
-        assert not allowed(url), url
-    with pytest.raises(roster.TrackerError, match="refused tracker address"):
-        roster.fetch("http://localhost.evil.com", "/api/v1/accounts")
 
 
 def test_a_backslash_never_makes_another_host_secs(

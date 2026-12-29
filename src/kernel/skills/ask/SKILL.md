@@ -15,9 +15,6 @@ have; you cannot run commands or search the web.
 - Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
   `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
   currency or cite to it.
-- For a share, multiple, difference or change that no fact states, write `{c:pct(f:12,f:40)}`,
-  `{c:ratio(f:12,f:40)}`, `{c:diff(f:12,f:40)}` or `{c:pct_change(f:12,f:40)}` (from `f:40` to
-  `f:12`) on two facts in the same unit. The code writes `24.5% [f:12][f:40]`; add nothing to it.
 - When the passages given are not enough, you may answer with one line only, `SEARCH: <query>` or
   `SEARCH <TICKER>: <query>`. The passages found come back under `follow_up_searches`. You have
   at most two searches; then answer from what you have.

@@ -948,14 +948,3 @@ def test_accounting_breaks_propagate_across_calc_thesis_loop_ask_and_skills(
     ask_ev = ask.bundle(store, "UBER", "Why did revenue slow?", "2026-09-30")
     assert len(ask_ev["accounting_breaks"]) == 1
     store.close()
-
-
-def test_revision_says_how_to_fix_a_fact_of_another_issuer() -> None:
-    def asked(reason: str) -> str:
-        failures = [loop.artifacts.GateFailure("[f:1]", "", reason)]
-        return loop.revision("Revenue was $64.6 billion [f:1].", failures, "ORIGINAL")
-
-    hint = "cite this issuer's own fact"
-    reason = "issuer_mismatch: [f:1] is a fact of BETA (issuer 2)"
-    assert reason in asked(reason) and hint in asked(reason)
-    assert hint not in asked("figure_not_in_cited_source")

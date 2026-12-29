@@ -20,14 +20,12 @@ import os
 import urllib.request
 from collections.abc import Mapping, Sequence
 from typing import Any, cast
-from urllib.parse import urlparse
 
 from kernel import issuers
 from kernel.store import KernelStore
 
 TRACKER_URL = "http://127.0.0.1:8000"  # the tracker API's loopback address on the host
 LISTS: tuple[str, ...] = ("evaluation", "watchlist")
-_LOOPBACK = {"localhost", "127.0.0.1", "::1"}
 TIMEOUT_S = 20
 
 
@@ -39,21 +37,9 @@ def _now() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
-def _allowed(url: str) -> bool:
-    """HTTPS to any host, or plain HTTP to this machine by its exact name."""
-    try:
-        parts = urlparse(url)
-        host = (parts.hostname or "").lower()
-    except ValueError:  # a malformed IPv6 host
-        return False
-    return bool(host) and (
-        parts.scheme == "https" or (parts.scheme == "http" and host in _LOOPBACK)
-    )
-
-
 def fetch(base: str, path: str) -> dict[str, Any]:
     url = base.rstrip("/") + path
-    if not _allowed(url):
+    if not url.startswith(("http://127.0.0.1", "http://localhost", "https://")):
         raise TrackerError(f"refused tracker address {base!r}")
     try:
         with urllib.request.urlopen(url, timeout=TIMEOUT_S) as response:

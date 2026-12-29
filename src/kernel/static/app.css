@@ -1,8 +1,7 @@
 /* The reader's one style sheet: the control kit, the page shell, then page details.
-   Colours are tokens: kernel.reader_style writes the palette and glyph tokens above this file,
-   and splits it at the @section lines. */
+   Colours are tokens: kernel.reader_style writes the palette and glyph tokens above this file. */
 
-/* @section kit */
+/* ==== Kit ==== */
 /* ---- Global application baseline ---- */
 :where(body) {
   font-family: var(--sans); font-size: var(--fs-body);
@@ -627,7 +626,7 @@ details[open] > *:not(summary) { animation: k-overlay-rise var(--transition); }
 .desk-stats-strip { display: flex; align-items: center; gap: var(--sp-4); flex-wrap: wrap; }
 .desk-tabs-bar { display: flex; gap: var(--sp-2); border-bottom: 1px solid var(--border); padding-bottom: var(--sp-1); margin: var(--sp-2) 0; }
 
-/* @section shell */
+/* ==== Shell ==== */
 *, *::before, *::after { box-sizing: border-box; }
 html { scroll-behavior: smooth; }
 body { margin: 0; line-height: 1.5; font-variant-numeric: tabular-nums; }
@@ -1013,7 +1012,7 @@ body.panel-open .view { margin-right: var(--panel-width); }
   .qdrawer summary::after { transition: none; }
 }
 
-/* @section pages */
+/* ==== Pages ==== */
 .k-doc { margin: 0 auto; }
 .prose h2 { font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
 .nowrap { white-space: nowrap; }

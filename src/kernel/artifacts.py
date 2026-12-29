@@ -58,10 +58,6 @@ Rules (spec P2, with one tightening):
   sign, currency, scale and cite (``render_facts``: ``$64.6 billion [f:12]``). A token of no fact
   with a value (``unknown_fact``), of a fact not admitted (``unadmitted_fact``) or of another issuer
   stays as written and is refused.
-- Or a calculation on two facts of one issuer in one unit: ``{c:pct(f:12,f:40)}``, ``ratio``,
-  ``diff`` or ``pct_change`` (from the second fact to the first) becomes ``24.5% [f:12][f:40]``. The
-  gate works such a figure out again from the two facts beside it. One it cannot calculate is refused
-  (``invalid_calculation``, ``non_numeric_fact``, ``incompatible_units``, ``division_by_zero``).
 - A figure is in the currency written straight against it: its sign (``$38 billion``), a code
   before it (``TWD 989.9 billion``) or a code after it (``50.9% (USD)``). When its cited fact is in
   another one it is refused (``currency_basis_mismatch``), also when the number is right: growth in
@@ -97,7 +93,7 @@ from kernel import calc, dcf, facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v18"  # v18: {f:<id>} and {c:<op>(f:<id>,f:<id>)} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v18"  # v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 ISSUER_MISMATCH = "issuer_mismatch"
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
@@ -206,15 +202,6 @@ class SaveResult:
     reused: bool = False
     failures: list[GateFailure] = field(default_factory=list[GateFailure])
     citations: list[dict[str, object]] = field(default_factory=list[dict[str, object]])
-
-    @property
-    def relabelled(self) -> list[dict[str, object]]:
-        return corrections(self.citations)
-
-
-def corrections(citations: Sequence[dict[str, object]]) -> list[dict[str, object]]:
-    """The sentences whose currency label the code corrected; none since gate-v18."""
-    return [c for c in citations if c.get("lane") == "currency_label"]
 
 
 def _figure(match: re.Match[str], unit_override: str | None = None) -> Figure:
@@ -715,20 +702,16 @@ def _printed(size: float, places: int, digits: int) -> str:
     return f"{whole}.{part}" if part else whole
 
 
-def _per_share(row: sqlite3.Row) -> bool:
-    return any(_PER_SHARE.search(str(row[name] or "")) for name in ("unit", "metric_key"))
-
-
-def _written(row: sqlite3.Row, value: float) -> str:
-    """A value of the fact as the gate reads it: ``-$1.25 billion``, ``TWD 12.35``, ``45.2%``."""
-    unit = str(row["unit"] or "").strip()
+def _written(row: sqlite3.Row) -> str:
+    """A fact's value as the gate reads it: ``-$1.25 billion``, ``TWD 12.35``, ``45.2%``."""
+    unit, value = str(row["unit"] or "").strip(), float(row["value"])
     size, before, after = abs(value), "", ""
     if unit.lower() in _WRITTEN:
         factor, after = _WRITTEN[unit.lower()]
         number = _printed(size * factor, 0 if unit.lower() == "bps" else 1, 2)
     else:
         code = "USD" if unit in _SERIES_SCALE else str(row["currency"] or unit[:3])
-        per_share = _per_share(row)
+        per_share = _PER_SHARE.search(unit) or _PER_SHARE.search(str(row["metric_key"]))
         size *= _SERIES_SCALE.get(unit, 1.0)
         if (per_share or unit in {code, "", *_SERIES_SCALE}) and re.fullmatch("[A-Z]{3}", code):
             before = "$" if code == "USD" else f"{code} "
@@ -742,52 +725,7 @@ def _written(row: sqlite3.Row, value: float) -> str:
         else:
             number = _printed(size, 0, 3)
     sign = "-" if value < 0 and re.search("[1-9]", number) else ""
-    return f"{sign}{before}{number}{after}"
-
-
-_CALC_TOKEN = re.compile(r"\{c:([^{}\n]*)\}")
-_CALC = re.compile(r"(pct|ratio|diff|pct_change)\(\s*f:(\d+)\s*,\s*f:(\d+)\s*\)")
-_CALC_CITES = re.compile(r" \[f:(\d+)\]\[f:(\d+)\]")
-
-
-def _counted_in(row: sqlite3.Row) -> tuple[object, ...]:
-    """What two facts must share before one is set against the other."""
-    unit = str(row["unit"] or "").strip()
-    return _WRITTEN.get(unit.lower()) or (unit, row["currency"] or unit[:3], _per_share(row))
-
-
-def _calculated(op: str, a: sqlite3.Row, b: sqlite3.Row) -> tuple[str, str]:
-    """The figure ``op`` gives for two admitted facts, or ``""`` and why there is none."""
-    x, y = a["value"], b["value"]
-    if a["issuer_id"] != b["issuer_id"]:
-        return "", f"{ISSUER_MISMATCH}: [f:{a['id']}] and [f:{b['id']}] are of two issuers"
-    if not all(isinstance(v, (int, float)) and math.isfinite(v) for v in (x, y)):
-        return "", "non_numeric_fact"
-    if _counted_in(a) != _counted_in(b):
-        return "", "incompatible_units"
-    if op == "diff":  # two percentages differ by percentage points
-        return _written(a, x - y).replace("%", " pp"), ""
-    if not y:
-        return "", "division_by_zero"
-    if op == "ratio":
-        return f"{x / y:z,.2f}x", ""
-    return (f"{x / y * 100:z,.1f}%" if op == "pct" else f"{(x - y) / abs(y) * 100:+z,.1f}%"), ""
-
-
-def _without_calculations(sentence: str, facts_cited: Mapping[int, sqlite3.Row]) -> str:
-    """The sentence with each figure blanked that a calculation on the two facts cited straight
-    after it gives, as printed."""
-    for cites in _CALC_CITES.finditer(sentence):
-        a, b = (facts_cited.get(int(i)) for i in cites.groups())
-        if a is None or b is None or not a["status"] == b["status"] == "admitted":
-            continue
-        for op in ("pct", "ratio", "diff", "pct_change"):
-            text, _ = _calculated(op, a, b)
-            start = cites.start() - len(text)
-            whole = not re.match(rf"[\w.,+{_SIGNS}-]", sentence[max(start - 1, 0) : start])
-            if text and whole and sentence.endswith(text, 0, cites.start()):
-                sentence = sentence[:start] + " " * len(text) + sentence[cites.start() :]
-    return sentence
+    return f"{sign}{before}{number}{after} [f:{row['id']}]"
 
 
 def _foreign(store: KernelStore, row: sqlite3.Row, issuer_id: int | None) -> str | None:
@@ -803,52 +741,26 @@ def _foreign(store: KernelStore, row: sqlite3.Row, issuer_id: int | None) -> str
 def render_facts(
     store: KernelStore, body: str, *, issuer_id: int | None = None
 ) -> tuple[str, list[GateFailure]]:
-    """``body`` with each ``{f:<id>}`` and ``{c:<op>(f:<id>,f:<id>)}`` token written out from its
-    facts, cites included, and the tokens that cannot be, which stay as they are."""
-    asked = {token: _CALC.fullmatch(token) for token in _CALC_TOKEN.findall(body)}
+    """``body`` with each ``{f:<id>}`` token written out from its fact, cite included, and the
+    tokens that cannot be, which stay as they are."""
     named = {token for token in _FACT_TOKEN.findall(body) if token.isdecimal()}
-    named |= {i for found in asked.values() if found for i in found.groups()[1:]}
     rows = {str(row["id"]): row for row in store.facts_by_id(sorted(map(int, named)))}
-
-    def fault(fact_id: str) -> tuple[str, str] | None:
-        """Why a fact's value may not be written, with the detail."""
-        row = rows.get(fact_id)
-        if row is None or row["value"] is None:
-            return "unknown_fact", ""
-        if foreign := _foreign(store, row, issuer_id):
-            return foreign, ""
-        return (
-            None if row["status"] == "admitted" else ("unadmitted_fact", f"status={row['status']}")
-        )
-
-    def calculation(token: str) -> tuple[str, str, str]:
-        """The text of a ``{c:}`` token, or ``""``, why there is none and the detail."""
-        if (found := asked[token]) is None:
-            return "", "invalid_calculation", "use pct, ratio, diff or pct_change(f:<id>,f:<id>)"
-        op, *ids = found.groups()
-        for i in ids:
-            if wrong := fault(i):
-                return "", wrong[0], f"f:{i} {wrong[1]}".strip()
-        text, reason = _calculated(op, *(rows[i] for i in ids))
-        return f"{text} [f:{ids[0]}][f:{ids[1]}]", reason, ""
-
     shown: dict[str, str] = {}
     failures: list[GateFailure] = []
-    for sentence in sentences(body) if "{f:" in body or asked else ():
+    for sentence in sentences(body) if "{f:" in body else ():
         for token in dict.fromkeys(_FACT_TOKEN.findall(sentence)):
-            if wrong := fault(token):
-                failures.append(GateFailure(f"{{f:{token}}}", sentence, *wrong))
+            row, detail = rows.get(token), ""
+            if row is None or row["value"] is None:
+                reason = "unknown_fact"
+            elif foreign := _foreign(store, row, issuer_id):
+                reason = foreign
+            elif row["status"] != "admitted":
+                reason, detail = "unadmitted_fact", f"status={row['status']}"
             else:
-                shown[token] = f"{_written(rows[token], float(rows[token]['value']))} [f:{token}]"
-        for token in dict.fromkeys(_CALC_TOKEN.findall(sentence)):
-            text, reason, detail = calculation(token)
-            if reason:
-                failures.append(GateFailure(f"{{c:{token}}}", sentence, reason, detail))
-            else:
-                shown[token] = text
-    for pattern in (_FACT_TOKEN, _CALC_TOKEN):
-        body = pattern.sub(lambda found: shown.get(found[1], found[0]), body)
-    return body, failures
+                shown[token] = _written(row)
+                continue
+            failures.append(GateFailure(f"{{f:{token}}}", sentence, reason, detail))
+    return _FACT_TOKEN.sub(lambda found: shown.get(found[1], found[0]), body), failures
 
 
 def _ids(body: str, kind: str) -> list[int]:
@@ -1024,8 +936,7 @@ def check(
         quoted = [
             cell for k, i in cites if k == "p" and i.isdigit() for cell in tables.get(int(i), ())
         ]
-        stated = _without_calculations(sentence, fact_rows)
-        read, stray = _marked(_without_row_labels(stated, quoted))
+        read, stray = _marked(_without_row_labels(sentence, quoted))
         failures += [GateFailure(token, sentence, "estimate_marks_no_figure") for token in stray]
         failures += mislabelled(sentence, cites)
         anchors = [f"[{k}:{i}]" for k, i in _CITE.findall(line) if baseline(k, i)]
@@ -1118,11 +1029,9 @@ def settled(
     *,
     require_case: bool = True,
     reported: Reported | None = None,
-    relabel: bool = False,
     issuer_id: int | None = None,
 ) -> tuple[str, list[GateFailure], list[dict[str, object]]]:
-    """``check``, with the text it is about: ``body`` with its fact tokens written out.
-    ``relabel`` does nothing: no currency label is corrected any more."""
+    """``check``, with the text it is about: ``body`` with its fact tokens written out."""
     body, _ = render_facts(store, body, issuer_id=issuer_id)  # ``check`` reports what is left
     failures, citations = check(
         store,
@@ -1177,15 +1086,13 @@ def save(
     prompt_version: str | None = None,
     thesis: Thesis | None = None,
     verdict_period: str | None = None,
-    relabel: bool = False,
 ) -> SaveResult:
     """Gate and store an artifact of one issuer, which cites no other issuer's facts. Nothing is
     written when any figure fails. Rule cites are
     checked against the verdicts of ``verdict_period`` (default: the artifact's own quarter;
     a pre-earnings brief cites the last judged quarter), and an estimate may not be of a period
     that had ended by it. The stored body has the fact tokens of ``body_md`` written out, and the
-    row names the model that wrote it (``Written``), or ``model`` when the text does not say.
-    ``relabel`` does nothing, as in ``settled``."""
+    row names the model that wrote it (``Written``), or ``model`` when the text does not say."""
     issuer_id = store.issuer_id(ticker)
     if issuer_id is None:
         return SaveResult(False, failures=[GateFailure(ticker, "", "unknown_issuer")])
