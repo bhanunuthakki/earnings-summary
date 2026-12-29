@@ -47,29 +47,12 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, cast
 
 from kernel import dcf_drivers, dcf_onon, issuers, market
-from kernel.dcf_cells import (
-    X,
-    both,
-    flag,
-    iff,
-    known,
-    line,
-    now,
-    num,
-    part,
-    same,
-    section,
-    sym,
-    vmax,
-    vmin,
-)
 from kernel.dcf_terminal import (
     FADE_YEARS,
     LONG_RUN_G,
     RONIC,
     fade_check,
     fade_range,
-    gordon_value,
     growth_check,
     implied_growth,
     terminal_policy,
@@ -101,16 +84,16 @@ class DcfError(ValueError):
     """An input set the engine cannot value (stated, never repaired)."""
 
 
-def _fade(near: Any, term: Any, t: int, n: int, curvature: Any = 2.0) -> Any:
+def _fade(near: float, term: float, t: int, n: int, curvature: float = 2.0) -> float:
     """Convex growth fade: year 1 = near, year n = term, front-loaded deceleration."""
-    return near if n <= 1 else term + (near - term) * part(n - t, n - 1) ** curvature
+    return near if n <= 1 else term + (near - term) * ((n - t) / (n - 1)) ** curvature
 
 
-def _ramp(near: Any, term: Any, t: int, n: int) -> Any:
+def _ramp(near: float, term: float, t: int, n: int) -> float:
     return near if n <= 1 else near + (term - near) * (t - 1) / (n - 1)
 
 
-def capm(i: Mapping[str, Any], beta_key: str = "beta") -> Any:
+def capm(i: Mapping[str, Any], beta_key: str = "beta") -> float:
     f = _nums(i)
     return (
         f["risk_free_rate"]
@@ -122,29 +105,25 @@ def capm(i: Mapping[str, Any], beta_key: str = "beta") -> Any:
 def _switched(
     f: Mapping[str, Any],
     switch: str,
-    derive: Callable[[], Any],
-    given: Callable[[], Any],
-    beta: str,
-) -> Any:
-    """``derive`` (CAPM) when the 0/1 ``switch`` input is on, else ``given``. A sheet whose run
-    lacks the CAPM inputs keeps the given rate (its switch has nothing to derive from)."""
-    if not {"risk_free_rate", beta, "equity_risk_premium"} <= f.keys():
-        return derive() if flag(dict(f), switch) is True else given()
-    return iff(flag(dict(f), switch), derive, given)
+    derive: Callable[[], float],
+    given: Callable[[], float],
+) -> float:
+    """``derive`` (CAPM) when the 0/1 ``switch`` input is on, else ``given``."""
+    return derive() if f.get(switch) else given()
 
 
-# --- engines (one code path: numbers value a run, sheet cells write its formulas) -----------
+# --- engines ---------------------------------------------------------------------------------
 
 
-def _nums(i: Mapping[str, Any]) -> dict[str, Any]:
-    return {k: num(v) for k, v in i.items() if isinstance(v, (int, float, X))}
+def _nums(i: Mapping[str, Any]) -> dict[str, float]:
+    return {k: float(v) for k, v in i.items() if isinstance(v, (int, float))}
 
 
 def segments(i: Mapping[str, Any]) -> list[str]:
     return [k.split(":")[1] for k in i if k.startswith("seg:") and k.endswith(":base")]
 
 
-def fcff_wacc(i: Mapping[str, Any]) -> Any:
+def fcff_wacc(i: Mapping[str, Any]) -> float:
     """CAPM WACC with market-value weights. With ``adr_ratio`` the price is the US listing's
     quote per depositary share, so the market cap is put in the reporting currency first
     (price / (ADR ratio x FX) per ordinary share); without it the legacy rule stands."""
@@ -152,10 +131,8 @@ def fcff_wacc(i: Mapping[str, Any]) -> Any:
     cap = f["price"] * f["diluted_shares_m"]
     if "adr_ratio" in f:
         cap = cap / (f["adr_ratio"] * f.get("fx_to_usd", 1.0))
-    cap = line("market_cap_m", None, cap)
-    weight = iff(cap + f["total_debt_m"] > 0, lambda: cap / (cap + f["total_debt_m"]), 1.0)
-    weight = line("equity_weight", None, weight)
-    owners = line("cost_of_equity", None, capm(f))
+    weight = cap / (cap + f["total_debt_m"]) if cap + f["total_debt_m"] > 0 else 1.0
+    owners = capm(f)
     return weight * owners + (1 - weight) * f["cost_of_debt"] * (1 - f["tax_rate"])
 
 
@@ -163,17 +140,16 @@ BASES = ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
 MARGIN_BASES = ("gaap", "ex_sbc")  # after or before stock compensation
 
 
-def _sbc_rates(i: Mapping[str, Any]) -> tuple[Any, Any]:
+def _sbc_rates(i: Mapping[str, Any]) -> tuple[float, float]:
     """The near and terminal stock compensation the model subtracts from the margin: none from a
     ``gaap`` margin, which is already after it. A run that states no basis is read as
     ``ex_sbc``, as it was before the input existed."""
     f, basis = _nums(i), i.get("margin_basis")
-    rates = f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
-    if basis is not None and not sym(basis) and basis not in MARGIN_BASES:
+    if basis is not None and basis not in MARGIN_BASES:
         raise DcfError(f"unknown margin_basis {basis!r}; one of {', '.join(MARGIN_BASES)}")
-    after = same(basis, "gaap")
-    near, term = (iff(after, 0.0, r) for r in rates)
-    return line("near_sbc", None, near), line("terminal_sbc", None, term)
+    if basis == "gaap":
+        return 0.0, 0.0
+    return f.get("near_sbc_pct", 0.0), f.get("terminal_sbc_pct", 0.0)
 
 
 def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
@@ -186,144 +162,63 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     for j in range(n):
         for s in names:
             near, term = f[f"seg:{s}:near"], f[f"seg:{s}:term"]
-            grown = seg[s] * (1 + term + (near - term) * part(n - 1 - j, n - 1) ** curve)
-            seg[s] = line(f"revenue:{s}", j + 1, grown)
-        rev = line("revenue", j + 1, sum(seg.values()))
-        ramp = iff(steps > 0, lambda j=j: vmin(1.0, j / steps), 1.0)
-        margin = line(
-            "op_margin",
-            j + 1,
-            f["near_op_margin"] + (f["terminal_op_margin"] - f["near_op_margin"]) * ramp,
-        )
-        ebit, da = line("ebit", j + 1, rev * margin), line("da", j + 1, rev * f["da_ratio"])
+            seg[s] = seg[s] * (1 + term + (near - term) * ((n - 1 - j) / (n - 1)) ** curve)
+        rev = sum(seg.values())
+        ramp = min(1.0, j / steps) if steps > 0 else 1.0
+        margin = f["near_op_margin"] + (f["terminal_op_margin"] - f["near_op_margin"]) * ramp
+        ebit, da = rev * margin, rev * f["da_ratio"]
         rows.append({"year": j + 1, "revenue": rev, "ebit": ebit, "da": da})
     d0 = rows[0]["da"]
-    capex_da0 = line("capex_da_y1", None, f["capex_y1_m"] / iff(same(d0, 0), 1.0, d0))
+    capex_da0 = f["capex_y1_m"] / (1.0 if d0 == 0 else d0)
     previous = sum(f[f"seg:{s}:base"] for s in names)
-    first_sbc: Any = 0.0
+    first_sbc = 0.0
     for j, r in enumerate(rows):
         tcd = f["terminal_capex_da"]
-        r["capex"] = line("capex", j + 1, r["da"] * (capex_da0 + (tcd - capex_da0) * j / (n - 1)))
-        sbc = line(
-            "sbc",
-            j + 1,
-            (near_sbc + (term_sbc - near_sbc) * j / (n - 1)) * r["revenue"] * (1 - tax),
-        )
+        r["capex"] = r["da"] * (capex_da0 + (tcd - capex_da0) * j / (n - 1))
+        sbc = (near_sbc + (term_sbc - near_sbc) * j / (n - 1)) * r["revenue"] * (1 - tax)
         if j == 0:
             first_sbc = sbc
-        r["fcf"] = line(
-            "fcf",
-            j + 1,
-            r["ebit"] * (1 - tax) + r["da"] - r["capex"] - (r["revenue"] - previous) * nwc - sbc,
+        r["fcf"] = (
+            r["ebit"] * (1 - tax) + r["da"] - r["capex"] - (r["revenue"] - previous) * nwc - sbc
         )
         previous = r["revenue"]
     override = f.get("wacc_override")
-    wacc = line(
-        "wacc",
-        None,
-        fcff_wacc(i)
-        if override is None
-        else iff(same(override, 0), lambda: fcff_wacc(i), override),
-    )
+    wacc = override if override else fcff_wacc(i)
     last, method, g = rows[-1], i["terminal_method"], f.get("terminal_growth_g", 0.0)
 
-    def perpetuity() -> tuple[Any, Any]:
-        if not sym(wacc, g) and wacc <= g:
+    def perpetuity() -> tuple[float, float]:
+        if wacc <= g:
             raise DcfError(f"perpetuity needs WACC {wacc:.4f} above terminal growth {g:.4f}")
         return last["fcf"], (1 + g) / (wacc - g)
 
-    def exit_multiple() -> tuple[Any, Any, Any]:
-        ebit = last["ebit"] - term_sbc * last["revenue"]
-        ebit = line("terminal_ebit", None, ebit)  # after stock compensation
-        metrics: dict[str, Any] = dict(
+    def exit_multiple() -> tuple[float, float]:
+        ebit = last["ebit"] - term_sbc * last["revenue"]  # after stock compensation
+        metrics: dict[str, float] = dict(
             zip(BASES, (ebit + last["da"], last["revenue"], ebit, last["fcf"]), strict=True)
         )
-        basis = i["terminal_basis"]
-        if not isinstance(basis, X):
-            return metrics[str(basis)], f["exit_multiple"], ebit
-        chosen = metrics["EV/FCF"]
-        for name in ("EV/EBIT", "EV/Sales", "EV/EBITDA"):
-            chosen = iff(same(basis, name), metrics[name], chosen)
-        return chosen, f["exit_multiple"], ebit
+        return metrics[str(i["terminal_basis"])], f["exit_multiple"]
 
-    exit_metric: Any = None
-    exit_mult: Any = None
-    term_ebit: Any = None
-    if isinstance(method, X):
-        (pm, pk), (em, ek, term_ebit) = perpetuity(), exit_multiple()
-        exit_metric, exit_mult = em, ek
-        chose = same(method, "Perpetuity")
-        metric, multiple = iff(chose, pm, em), iff(chose, pk, ek)
-    elif method == "Perpetuity":
-        metric, multiple = perpetuity()
-    else:
-        exit_metric, exit_mult, term_ebit = exit_multiple()
-        metric, multiple = exit_metric, exit_mult
-    if not sym(multiple) and multiple <= 0:
+    metric, multiple = perpetuity() if method == "Perpetuity" else exit_multiple()
+    if multiple <= 0:
         raise DcfError("terminal multiple must be positive")
-    metric = line("terminal_metric", None, metric)
-    multiple = line("terminal_multiple", None, multiple)
     dated = "valuation_date" in f and "fiscal_year_end" in f
     if dated:
-        left = vmax((f["fiscal_year_end"] - f["valuation_date"]) / dcf_drivers.DAYS, 0.0)
-        times: list[Any] = [left + k for k in range(n)]
-        t_tv: Any = left + (n - 1)
+        left = max((f["fiscal_year_end"] - f["valuation_date"]) / dcf_drivers.DAYS, 0.0)
+        times: list[float] = [left + k for k in range(n)]
+        t_tv: float = left + (n - 1)
     else:
-        times = [k + 1 for k in range(n)]
-        t_tv = n
+        times = [float(k + 1) for k in range(n)]
+        t_tv = float(n)
     if "ytd:fcf_m" in f:
         to_come = [rows[0]["fcf"] - f["ytd:fcf_m"], *(r["fcf"] for r in rows[1:])]
-        to_come = [line("fcf_to_come", k + 1, v) for k, v in enumerate(to_come)]
     else:
         to_come = [r["fcf"] for r in rows]
-    pv = sum(
-        line("pv_fcf", k + 1, v / (1 + wacc) ** t)
-        for k, (v, t) in enumerate(zip(to_come, times, strict=True))
-    )
-    pv = line("pv_flows", None, pv)
-    pv_tv = line("pv_terminal", None, metric * multiple / (1 + wacc) ** t_tv)
-    equity = line("equity_value_m", None, pv + pv_tv + f["cash_m"] - f["total_debt_m"])
-    per_share = line("value_per_share_reporting", None, equity / f["diluted_shares_m"])
-    operating = line("operating_value_m", None, pv + pv_tv)
-    share = iff(same(operating, 0), 0.0, lambda: pv_tv / operating)
-    if (
-        len(rows) >= 2
-        and "risk_free_rate" in f
-        and exit_metric is not None
-        and exit_mult is not None
-        and term_ebit is not None
-    ):
-        prior = rows[-2]
-        prior_sbc = near_sbc + (term_sbc - near_sbc) * (n - 2) / (n - 1)
-        prior_ebit = prior["ebit"] - prior_sbc * prior["revenue"]
-        nopat = line("terminal_nopat", None, term_ebit * (1 - tax))
-        ronic = f.get("ronic", RONIC)
-        long_run_g = f.get("long_run_g", LONG_RUN_G)
-        fade_yrs = f.get("fade_years", float(FADE_YEARS))
-        treasury = f["risk_free_rate"]
-        implied = line(
-            "implied_growth",
-            None,
-            implied_growth(exit_metric * exit_mult, nopat, wacc, ronic, mid_year=False),
-        )
-        rev_g = line("final_revenue_growth", None, last["revenue"] / prior["revenue"] - 1)
-        prof_g = line(
-            "final_profit_growth",
-            None,
-            iff(prior_ebit > 0, lambda: term_ebit / prior_ebit - 1, rev_g),
-        )
-        low, high = fade_range(
-            nopat, rev_g, prof_g, long_run_g, fade_yrs, wacc, ronic, exit_metric, mid_year=False
-        )
-        line("fade_low", None, low)
-        line("fade_high", None, high)
-        at_tr = line(
-            "treasury_value", None, gordon_value(nopat, treasury, wacc, ronic, mid_year=False)
-        )
-        usable = both(known(at_tr), nopat > 0, exit_metric > 0)
-        line("treasury_multiple", None, iff(usable, lambda: at_tr / exit_metric, None))
-        line("implied_growth_check", None, growth_check(implied, treasury))
-        line("fade_check", None, fade_check(exit_mult, low, high))
+    pv = sum(v / (1 + wacc) ** t for v, t in zip(to_come, times, strict=True))
+    pv_tv = metric * multiple / (1 + wacc) ** t_tv
+    equity = pv + pv_tv + f["cash_m"] - f["total_debt_m"]
+    per_share = equity / f["diluted_shares_m"]
+    operating = pv + pv_tv
+    share = 0.0 if operating == 0 else pv_tv / operating
     first = rows[0]
     first_rev = first["revenue"]
     guidance_out: dict[str, Any] = {
@@ -332,20 +227,17 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         "capital_expenditure": first["capex"],
         "free_cash_flow_margin": (first["fcf"] + first_sbc) / first_rev,
     }
-    if now(i.get("margin_basis")) != "gaap":
+    if i.get("margin_basis") != "gaap":
         guidance_out["non_gaap_operating_margin"] = first["ebit"] / first_rev
         guidance_out["adjusted_ebitda_margin"] = (first["ebit"] + first["da"]) / first_rev
     return {
-        "value_per_share": line(  # per traded share: ADR ratio x FX (as bank_excess_return)
-            "value_per_share",
-            None,
-            per_share * f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0),
-        ),
+        # per traded share: ADR ratio x FX (as bank_excess_return)
+        "value_per_share": per_share * f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0),
         "value_per_share_reporting": per_share,
         "wacc": wacc,
         "operating_value_m": operating,
         "equity_value_m": equity,
-        "terminal_share": line("terminal_share", None, share),
+        "terminal_share": share,
         "guidance": guidance_out,
         "rows": rows,
     }
@@ -372,43 +264,35 @@ def charges_no_sbc(margin: float, gaap_margin: float, sbc_pct: float) -> bool:
 def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
     f = _nums(i)
     n, tax = int(f["years"]), f["tax"]
-    wacc = _switched(f, "derive_capm", lambda: capm(f, "beta_op"), lambda: f["wacc"], "beta_op")
-    ke = _switched(
-        f, "derive_capm", lambda: capm(f, "beta_credit"), lambda: f["credit_ke"], "beta_credit"
-    )
-    wacc, ke = line("wacc", None, wacc), line("credit_ke", None, ke)
+    wacc = _switched(f, "derive_capm", lambda: capm(f, "beta_op"), lambda: f["wacc"])
+    ke = _switched(f, "derive_capm", lambda: capm(f, "beta_credit"), lambda: f["credit_ke"])
     comm, fpay, book = f["comm_rev0"], f["fpay_rev0"], f["cb0"]
     op_prev, cap_prev = comm + fpay, f["cap_ratio"] * book
     rows: list[dict[str, Any]] = []
     pv_op = pv_cr = 0.0
     for t in range(1, n + 1):
 
-        def growth(name: str, t: int = t) -> Any:
-            return line(f"{name}_g", t, _fade(f[f"{name}_g_near"], f[f"{name}_g_term"], t, n))
+        def growth(name: str, t: int = t) -> float:
+            return _fade(f[f"{name}_g_near"], f[f"{name}_g_term"], t, n)
 
-        def margin(name: str, t: int = t) -> Any:
-            rate = _ramp(f[f"{name}_margin_near"], f[f"{name}_margin_term"], t, n)
-            return line(f"{name}_margin", t, rate)
+        def margin(name: str, t: int = t) -> float:
+            return _ramp(f[f"{name}_margin_near"], f[f"{name}_margin_term"], t, n)
 
-        comm = line("commerce_revenue", t, comm * (1 + growth("comm")))
-        fpay = line("fintech_revenue", t, fpay * (1 + growth("fpay")))
-        op_rev = line("operating_revenue", t, comm + fpay)
-        ebit = line("operating_ebit", t, comm * margin("comm") + fpay * margin("fpay"))
+        comm = comm * (1 + growth("comm"))
+        fpay = fpay * (1 + growth("fpay"))
+        op_rev = comm + fpay
+        ebit = comm * margin("comm") + fpay * margin("fpay")
         capex = op_rev * _ramp(f["capex_pct_near"], f["capex_pct_term"], t, n)
-        fcf = line(
-            "operating_fcff",
-            t,
-            ebit * (1 - tax) + op_rev * f["da_pct"] - capex - (op_rev - op_prev) * f["nwc_pct"],
-        )
-        cbg = line("cbg", t, _fade(f["cbg_near"], f["cbg_term"], t, n))
-        new_book = line("credit_book", t, book * (1 + cbg))
-        nimal = line("nimal", t, _ramp(f["nimal_near"], f["nimal_term"], t, n))
+        fcf = ebit * (1 - tax) + op_rev * f["da_pct"] - capex - (op_rev - op_prev) * f["nwc_pct"]
+        cbg = _fade(f["cbg_near"], f["cbg_term"], t, n)
+        new_book = book * (1 + cbg)
+        nimal = _ramp(f["nimal_near"], f["nimal_term"], t, n)
         spread = nimal - f["credit_opex_ratio"]
-        credit_ni = line("credit_net_income", t, (new_book + book) / 2 * spread * (1 - tax))
+        credit_ni = (new_book + book) / 2 * spread * (1 - tax)
         capital = f["cap_ratio"] * new_book
-        fcfe = line("credit_fcfe", t, credit_ni - (capital - cap_prev))
-        pv_op += line("pv_operating", t, fcf / (1 + wacc) ** t)
-        pv_cr += line("pv_credit", t, fcfe / (1 + ke) ** t)
+        fcfe = credit_ni - (capital - cap_prev)
+        pv_op += fcf / (1 + wacc) ** t
+        pv_cr += fcfe / (1 + ke) ** t
         rows.append(
             {
                 "year": t,
@@ -426,15 +310,13 @@ def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
     last = rows[-1]
     ebitda = last["operating_ebit"] + last["operating_revenue"] * f["da_pct"]
     exit_pv = ebitda * f["op_exit_ebitda_mult"] / (1 + wacc) ** n
-    exit_pv = line("operating_terminal_m", None, exit_pv)
-    operating = line("operating_ev_m", None, pv_op + exit_pv)
+    operating = pv_op + exit_pv
     g, roe = f["credit_g_term"], f["credit_terminal_roe"]
     steady = last["credit_net_income"] * (1 + g) * (1 - g / roe) / (ke - g) / (1 + ke) ** n
-    steady = line("credit_terminal_m", None, steady)
-    credit = line("credit_equity_value_m", None, pv_cr + steady)
-    equity = line("equity_value_m", None, operating + f["net_cash"] + credit)
+    credit = pv_cr + steady
+    equity = operating + f["net_cash"] + credit
     return {
-        "value_per_share": line("value_per_share", None, equity / f["shares"]),
+        "value_per_share": equity / f["shares"],
         "wacc": wacc,
         "credit_ke": ke,
         "operating_ev_m": operating,
@@ -447,27 +329,27 @@ def meli_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
 def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
     f = _nums(i)
     n = int(f["years"])
-    ke = line("ke", None, _switched(f, "derive_ke_capm", lambda: capm(f), lambda: f["ke"], "beta"))
+    ke = _switched(f, "derive_ke_capm", lambda: capm(f), lambda: f["ke"])
     cust, arpac, book, equity = f["cust0"], f["arpac0"], f["cb0"], f["eq0"]
     cap_prev = f["cap_ratio"] * book
     rows: list[dict[str, Any]] = []
     pv = pv_ri = 0.0
     for t in range(1, n + 1):
 
-        def at(name: str, t: int = t) -> Any:
-            return line(name, t, _ramp(f[f"{name}_near"], f[f"{name}_term"], t, n))
+        def at(name: str, t: int = t) -> float:
+            return _ramp(f[f"{name}_near"], f[f"{name}_term"], t, n)
 
-        cust = line("customers_m", t, cust * (1 + at("custg")))
-        arpac = line("arpac", t, arpac * (1 + at("arpacg")))
-        rev = line("revenue", t, cust * f["activity"] * arpac * 12.0)
-        gp = line("gross_profit", t, rev * at("gpm"))
-        ni = line("net_income", t, (gp - rev * at("opex")) * (1 - f["tax"]))
-        book = line("credit_book", t, book * (1 + at("cbg")))
+        cust = cust * (1 + at("custg"))
+        arpac = arpac * (1 + at("arpacg"))
+        rev = cust * f["activity"] * arpac * 12.0
+        gp = rev * at("gpm")
+        ni = (gp - rev * at("opex")) * (1 - f["tax"])
+        book = book * (1 + at("cbg"))
         capital = f["cap_ratio"] * book
-        fcfe = line("fcfe", t, ni - (capital - cap_prev))
-        pv += line("pv_fcfe", t, fcfe / (1 + ke) ** t)
-        pv_ri += line("pv_excess", t, (ni - ke * equity) / (1 + ke) ** t)
-        equity = line("book_equity", t, equity + ni)
+        fcfe = ni - (capital - cap_prev)
+        pv += fcfe / (1 + ke) ** t
+        pv_ri += (ni - ke * equity) / (1 + ke) ** t
+        equity = equity + ni
         rows.append(
             {
                 "year": t,
@@ -482,20 +364,17 @@ def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
         )
         cap_prev = capital
     last, df, g = rows[-1], 1 / (1 + ke) ** n, f["g_term"]
-    pv = line("pv_flows", None, pv)
     steady = last["net_income"] * (1 + g) * (1 - g / f["terminal_roe"]) / (ke - g) * df
-    value = line("equity_value_m", None, pv + line("pv_terminal", None, steady))
-    steady = line(
-        "pv_terminal_excess", None, (last["net_income"] / equity - ke) * equity / (ke - g) * df
-    )
-    residual = f["eq0"] + pv_ri + steady
+    value = pv + steady
+    steady_excess = (last["net_income"] / equity - ke) * equity / (ke - g) * df
+    residual = f["eq0"] + pv_ri + steady_excess
     by_pe = (last["net_income"] * f["exit_pe"] * df + pv) / f["shares"]
     return {
-        "value_per_share": line("value_per_share", None, value / f["shares"]),
+        "value_per_share": value / f["shares"],
         "ke": ke,
         "equity_value_m": value,
-        "value_per_share_residual_income": line("by_excess", None, residual / f["shares"]),
-        "value_per_share_exit_pe": line("by_exit_pe", None, by_pe),
+        "value_per_share_residual_income": residual / f["shares"],
+        "value_per_share_exit_pe": by_pe,
         "rows": rows,
     }
 
@@ -512,10 +391,9 @@ def holdco_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
         "invested_capital_b": f["ic_listed"] + f["ic_private"] * (1 - f["ic_re_haircut"]),
         "corporate_b": -(f["corp_recourse_debt"] + f["corp_preferred"] + f["corp_overhead_pv"]),
     }
-    parts = {k: line(k, None, v) for k, v in parts.items()}
-    equity = line("sotp_equity_b", None, sum(parts.values()))
+    equity = sum(parts.values())
     return {
-        "value_per_share": line("value_per_share", None, equity * millions / f["shares_m"]),
+        "value_per_share": equity * millions / f["shares_m"],
         "sotp_equity_b": equity,
         **parts,
         "rows": [{"part": k, "value_b": v} for k, v in parts.items()],
@@ -524,25 +402,23 @@ def holdco_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
 
 def bank_excess_return(i: Mapping[str, Any]) -> dict[str, Any]:
     f = _nums(i)
-    n, ke = int(f["years"]), line("ke", None, capm(f))
+    n, ke = int(f["years"]), capm(f)
     book, ea, equity = f["book"], f["earning_assets"], f["equity"]
     rows: list[dict[str, Any]] = []
     pv = 0.0
     for t in range(1, n + 1):
 
-        def at(name: str, t: int = t) -> Any:
-            return line(name, t, _ramp(f[f"{name}_near"], f[f"{name}_term"], t, n))
+        def at(name: str, t: int = t) -> float:
+            return _ramp(f[f"{name}_near"], f[f"{name}_term"], t, n)
 
-        new_book = line("book", t, book * (1 + at("g")))
-        avg_book, new_ea = (new_book + book) / 2, line("earning_assets", t, new_book * f["ea_mult"])
-        nii = line("net_interest_income", t, at("nim") * (new_ea + ea) / 2)
+        new_book = book * (1 + at("g"))
+        avg_book, new_ea = (new_book + book) / 2, new_book * f["ea_mult"]
+        nii = at("nim") * (new_ea + ea) / 2
         fees = at("fee") * avg_book
-        fees = line("fees", t, fees)
         ni = (nii - at("cor") * avg_book + fees - at("eff") * (nii + fees)) * (1 - f["tax"])
-        ni = line("net_income", t, ni)
-        new_equity = line("equity", t, equity + ni * (1 - at("pay")))
-        roe = line("roe", t, ni / ((new_equity + equity) / 2))
-        pv += line("pv_excess", t, (roe - ke) * equity / (1 + ke) ** t)
+        new_equity = equity + ni * (1 - at("pay"))
+        roe = ni / ((new_equity + equity) / 2)
+        pv += (roe - ke) * equity / (1 + ke) ** t
         rows.append(
             {
                 "year": t,
@@ -555,13 +431,10 @@ def bank_excess_return(i: Mapping[str, Any]) -> dict[str, Any]:
         )
         book, ea, equity = new_book, new_ea, new_equity
     terminal = (rows[-1]["roe"] - ke) * equity / (ke - f["g_terminal"]) / (1 + ke) ** n
-    terminal = line("pv_terminal", None, terminal)
-    total = line("equity_value_m", None, f["equity"] + pv + terminal)
-    per_share = line("value_per_share_reporting", None, total / f["shares"])
+    total = f["equity"] + pv + terminal
+    per_share = total / f["shares"]
     return {
-        "value_per_share": line(
-            "value_per_share", None, per_share * f["adr_ratio"] * f["fx_to_usd"]
-        ),
+        "value_per_share": per_share * f["adr_ratio"] * f["fx_to_usd"],
         "value_per_share_reporting": per_share,
         "ke": ke,
         "rows": rows,
@@ -582,33 +455,24 @@ def fintech_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
         "derive_ke_capm",
         lambda: f["risk_free_rate"] + f["beta"] * f["equity_risk_premium"],
         lambda: f["ke"],
-        "beta",
     )
-    ke, n, g = line("ke", None, ke), int(f["corp_years"]), f["corp_growth"]
-    pv = sum(
-        line("corporate_pv", t, f["corp_cost"] * (1 + g) ** t / (1 + ke) ** t)
-        for t in range(1, n + 1)
-    )
+    n, g = int(f["corp_years"]), f["corp_growth"]
+    pv = sum(f["corp_cost"] * (1 + g) ** t / (1 + ke) ** t for t in range(1, n + 1))
     corp_n = f["corp_cost"] * (1 + g) ** n
-    tail = line("corporate_terminal_m", None, corp_n * f["corp_terminal_mult"] / (1 + ke) ** n)
-    drag = line("corporate_drag_m", None, pv + tail)
+    tail = corp_n * f["corp_terminal_mult"] / (1 + ke) ** n
+    drag = pv + tail
 
-    def value(mults: list[Any]) -> tuple[Any, list[Any]]:
+    def value(mults: list[float]) -> tuple[float, list[float]]:
         parts = [f[f"{s}_cp"] * m for s, m in zip(FINTECH_SEGMENTS, mults, strict=True)]
         return (parts[0] + parts[1] + parts[2] - drag - f["net_corp_debt"]), parts
 
     equity, parts = value([f[f"{s}_mult"] for s in FINTECH_SEGMENTS])
-    parts = [line(f"{s}_value_m", None, p) for s, p in zip(FINTECH_SEGMENTS, parts, strict=True)]
-    equity = line("sotp_equity_m", None, equity)
-    own: dict[str, Any] = {}
-    with section("Scenarios", labelled=False):
-        for case, seeds in FINTECH_CASES.items():
-            mults = [
-                f.get(f"{case}:{s}_mult", m) for s, m in zip(FINTECH_SEGMENTS, seeds, strict=True)
-            ]
-            own[case] = value(mults)[0] / f["shares_m"]
+    own: dict[str, float] = {}
+    for case, seeds in FINTECH_CASES.items():
+        mults = [f.get(f"{case}:{s}_mult", m) for s, m in zip(FINTECH_SEGMENTS, seeds, strict=True)]
+        own[case] = value(mults)[0] / f["shares_m"]
     return {
-        "value_per_share": line("value_per_share", None, equity / f["shares_m"]),
+        "value_per_share": equity / f["shares_m"],
         "sotp_equity_m": equity,
         **{f"{s}_value_m": p for s, p in zip(FINTECH_SEGMENTS, parts, strict=True)},
         "corporate_drag_m": drag,
@@ -620,9 +484,9 @@ def fintech_sotp(i: Mapping[str, Any]) -> dict[str, Any]:
 # --- scenarios, levers, sensitivity ----------------------------------------------------------
 
 
-def _add(i: Inputs, keys: tuple[str, ...], delta: Any) -> None:
+def _add(i: Inputs, keys: tuple[str, ...], delta: float) -> None:
     for key in keys:
-        i[key] = num(i[key]) + delta
+        i[key] = float(i[key]) + delta
 
 
 def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]) -> Inputs:
@@ -634,7 +498,7 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]
         else:
             i |= {"carry_accrued_gross": 0.0, "carry_future_net_annual": 0.0, "ic_private": 0.0}
         return i
-    gn, gt, mn, mt, em, tg = (num(d.get(k, 0.0)) for k in LEVERS)
+    gn, gt, mn, mt, em, tg = (float(d.get(k, 0.0)) for k in LEVERS)
     room = i.get("rate_room", 0.01)  # how far the growth stays under the rate and the return
     if engine == "fcff":
         names = segments(i)
@@ -649,17 +513,17 @@ def shift(engine: str, base: Mapping[str, Any], which: str, d: Mapping[str, Any]
         _add(i, ("comm_g_term", "fpay_g_term", "cbg_term"), gt)
         _add(i, ("comm_margin_near", "fpay_margin_near", "nimal_near"), mn)
         _add(i, ("comm_margin_term", "fpay_margin_term", "nimal_term"), mt)
-        i["op_exit_ebitda_mult"] = vmax(1.0, num(i["op_exit_ebitda_mult"]) + em)
+        i["op_exit_ebitda_mult"] = max(1.0, float(i["op_exit_ebitda_mult"]) + em)
         _add(i, ("credit_g_term", "g_term"), tg)
     elif engine == "platform_fcfe":
         _add(i, ("custg_near", "arpacg_near"), gn)
         _add(i, ("custg_term", "arpacg_term"), gt)
         _add(i, ("gpm_near",), mn)
         _add(i, ("gpm_term",), mt)
-        i["terminal_roe"] = num(i["terminal_roe"]) + em / i.get("points", 100.0)
-        ke = _switched(i, "derive_ke_capm", lambda: capm(i), lambda: num(i["ke"]), "beta")
-        i["g_term"] = vmin(num(i["g_term"]) + tg, ke - room)
-        i["terminal_roe"] = vmax(num(i["terminal_roe"]), num(i["g_term"]) + room)
+        i["terminal_roe"] = float(i["terminal_roe"]) + em / i.get("points", 100.0)
+        ke = _switched(i, "derive_ke_capm", lambda: capm(i), lambda: float(i["ke"]))
+        i["g_term"] = min(float(i["g_term"]) + tg, ke - room)
+        i["terminal_roe"] = max(float(i["terminal_roe"]), float(i["g_term"]) + room)
     elif engine == "bank_excess_return":
         _add(i, ("g_near",), gn)
         _add(i, ("g_term",), gt)
@@ -689,7 +553,7 @@ def _set(key: str) -> Callable[[Inputs, Any], Inputs]:
 
 def _cagr5(i: Inputs, x: Any) -> Any:
     shifted = shift("fcff", i, "lever", {"growth_near": x})
-    base = sum(num(i[f"seg:{s}:base"]) for s in segments(i))
+    base = sum(float(i[f"seg:{s}:base"]) for s in segments(i))
     year5 = fcff(shifted)["rows"][4]["revenue"]
     return (year5 / base) ** 0.2 - 1 if base > 0 and year5 > 0 else None
 
@@ -699,10 +563,10 @@ def _cagr5_base(i: Inputs) -> Any:
     return 0.0 if got is None else got
 
 
-def _onon_growth_base(i: Inputs) -> Any:
-    total: Any = 1
+def _onon_growth_base(i: Inputs) -> float:
+    total = 1.0
     for y in range(1, 6):
-        total = total * (1 + num(i[f"base_growth_{y}"]))
+        total = total * (1 + float(i[f"base_growth_{y}"]))
     return total**0.2 - 1
 
 
@@ -721,7 +585,7 @@ def _driver_levers(engine: str) -> tuple[Lever, ...]:
             "exit_multiple",
             "Implied exit multiple",
             "turns",
-            lambda i: num(i["base:exit_multiple"]),
+            lambda i: float(i["base:exit_multiple"]),
             _set("base:exit_multiple"),
             (0.5, 75.0),
         ),
@@ -743,7 +607,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             "exit_multiple",
             "Implied exit multiple",
             "turns",
-            lambda i: num(i["exit_multiple"]),
+            lambda i: float(i["exit_multiple"]),
             _set("exit_multiple"),
             (0.5, 75.0),
         ),
@@ -753,7 +617,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             "op_exit_ebitda_mult",
             "Implied operating exit EBITDA multiple",
             "turns",
-            lambda i: num(i["op_exit_ebitda_mult"]),
+            lambda i: float(i["op_exit_ebitda_mult"]),
             _set("op_exit_ebitda_mult"),
             (1.0, 75.0),
         ),
@@ -766,8 +630,8 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             lambda i: 0.0,
             lambda i, x: {
                 **i,
-                "custg_near": num(i["custg_near"]) + x,
-                "arpacg_near": num(i["arpacg_near"]) + x,
+                "custg_near": float(i["custg_near"]) + x,
+                "arpacg_near": float(i["arpacg_near"]) + x,
             },
             (-0.5, 0.5),
         ),
@@ -775,7 +639,7 @@ LEVER_SETS: dict[str, tuple[Lever, ...]] = {
             "terminal_roe",
             "Implied terminal ROE",
             "pct",
-            lambda i: num(i["terminal_roe"]),
+            lambda i: float(i["terminal_roe"]),
             _set("terminal_roe"),
             (0.0, 1.0),
         ),
@@ -807,7 +671,7 @@ TERMINAL_G = Lever(
     "terminal_growth_g",
     "Implied terminal growth (g)",
     "pct",
-    lambda i: num(i["terminal_growth_g"]),
+    lambda i: float(i["terminal_growth_g"]),
     _set("terminal_growth_g"),
     (-0.05, 0.10),
 )
@@ -913,7 +777,7 @@ def residuals(
         }
 
     if engine == "meli_sotp":
-        implied = price * num(i["shares"]) - out["operating_ev_m"] - num(i["net_cash"])
+        implied = price * float(i["shares"]) - out["operating_ev_m"] - float(i["net_cash"])
         return [
             item(
                 "implied_credit_equity_value",
@@ -925,8 +789,8 @@ def residuals(
         ]
     if engine == "holdco_sotp":
         floor = out["asset_management_b"] + out["insurance_b"] + out["corporate_b"]
-        implied = price * num(i["shares_m"]) / 1000.0 - floor - num(i["ic_listed"])
-        modeled = out["carry_b"] + num(i["ic_private"]) * (1 - num(i["ic_re_haircut"]))
+        implied = price * float(i["shares_m"]) / 1000.0 - floor - float(i["ic_listed"])
+        modeled = out["carry_b"] + float(i["ic_private"]) * (1 - float(i["ic_re_haircut"]))
         return [
             item(
                 "implied_carry_private_re_value",
@@ -939,8 +803,8 @@ def residuals(
     if engine == "fintech_sotp":
         parts = [out[f"{s}_value_m"] for s in FINTECH_SEGMENTS]
         subtotal = parts[0] + parts[1] + parts[2]
-        cp = num(i["lending_cp"]) + num(i["fs_cp"]) + num(i["tech_cp"])
-        implied = price * num(i["shares_m"]) + out["corporate_drag_m"] + num(i["net_corp_debt"])
+        cp = float(i["lending_cp"]) + float(i["fs_cp"]) + float(i["tech_cp"])
+        implied = price * float(i["shares_m"]) + out["corporate_drag_m"] + float(i["net_corp_debt"])
         return [
             item(
                 "implied_segment_value",
@@ -969,7 +833,7 @@ def grid(engine: str, i: Inputs) -> dict[str, Any] | None:
         return None
     wacc = fcff_wacc(i)
     steps = (-0.015, -0.01, -0.005, 0.0, 0.005, 0.01, 0.015)
-    mults = [num(i["exit_multiple"]) + d for d in (-3, -2, -1, 0, 1, 2, 3)]
+    mults = [float(i["exit_multiple"]) + d for d in (-3, -2, -1, 0, 1, 2, 3)]
     rows = []
     for m in mults:
         row = []

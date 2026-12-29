@@ -3,16 +3,13 @@
 An exit multiple is a price, not a forecast, so two checks say what it assumes. ``implied_growth``
 is the growth for ever that a Gordon value with reinvestment (``g / RONIC`` of profit) needs to
 equal it. ``fade_range`` is the multiple that growth from today's terminal rate, fading over
-``fade_years`` to a long-run rate, would support (the H-model). Neither moves a value. All of it
-runs on numbers and on sheet cells (``dcf_cells``).
+``fade_years`` to a long-run rate, would support (the H-model). Neither moves a value.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from typing import Any
-
-from kernel.dcf_cells import both, iff, known, line, vmax, vmin
 
 CLASSES = ("growth", "mature", "financial", "unclassified")
 GROWTH_ROOM = 0.01  # terminal growth further than this above the risk-free rate suggests growth
@@ -46,104 +43,99 @@ def terminal_policy(company_class: str | None) -> Policy:
     return _POLICIES[name]
 
 
-def _mid(wacc: Any, mid_year: bool) -> Any:
+def _mid(wacc: float, mid_year: bool) -> float:
     """A mid-year model discounts the flows half a year less than an exit value."""
     return (1 + wacc) ** 0.5 if mid_year else 1.0
 
 
-def gordon_value(nopat: Any, g: Any, wacc: Any, ronic: Any, mid_year: bool = True) -> Any:
+def gordon_value(
+    nopat: float, g: float, wacc: float, ronic: float, mid_year: bool = True
+) -> float | None:
     """The terminal value of profit after tax ``nopat`` that grows at ``g`` for ever and reinvests
     ``g / ronic`` of itself. None without a positive spread."""
-    return iff(
-        wacc > g,
-        lambda: nopat * (1 + g) * (1 - g / ronic) / (wacc - g) * _mid(wacc, mid_year),
-        None,
-    )
+    if not (wacc > g):
+        return None
+    return nopat * (1 + g) * (1 - g / ronic) / (wacc - g) * _mid(wacc, mid_year)
 
 
-def implied_growth(tv: Any, nopat: Any, wacc: Any, ronic: Any, mid_year: bool = True) -> Any:
+def implied_growth(
+    tv: float, nopat: float, wacc: float, ronic: float, mid_year: bool = True
+) -> float | None:
     """The growth at which ``gordon_value`` equals the exit value ``tv``: the smaller root of
     ``(N/R)g^2 - (Y + N(1 - 1/R))g + (Y*W - N) = 0``. None when profit or the exit value is not
     positive, new capital earns no more than its cost, or no real growth rate gives ``tv``."""
-
-    def root() -> Any:
-        y = line("exit_value_mid_year", None, tv / _mid(wacc, mid_year))
-        a = nopat / ronic
-        b = line("growth_middle_term", None, y + nopat * (1 - 1 / ronic))
-        c = line("growth_last_term", None, y * wacc - nopat)
-        disc = b * b - 4 * a * c
-        return iff(disc >= 0, lambda: (b - vmax(disc, 0.0) ** 0.5) / (2 * a), None)
-
-    return iff(both(nopat > 0, tv > 0, ronic > wacc), root, None)
+    if not (nopat > 0 and tv > 0 and ronic > wacc):
+        return None
+    y = tv / _mid(wacc, mid_year)
+    a = nopat / ronic
+    b = y + nopat * (1 - 1 / ronic)
+    c = y * wacc - nopat
+    disc = b * b - 4 * a * c
+    if not (disc >= 0):
+        return None
+    return (b - max(disc, 0.0) ** 0.5) / (2 * a)
 
 
 def fade_multiple(
-    nopat: Any,
-    start_g: Any,
-    long_run_g: Any,
-    fade_years: Any,
-    wacc: Any,
-    ronic: Any,
-    terminal_metric: Any,
+    nopat: float,
+    start_g: float,
+    long_run_g: float,
+    fade_years: float,
+    wacc: float,
+    ronic: float,
+    terminal_metric: float,
     mid_year: bool = True,
-) -> Any:
+) -> float | None:
     """The multiple of ``terminal_metric`` that growth fading in a straight line from ``start_g``
     to ``long_run_g`` supports; growth above the long-run rate is worth its spread over WACC."""
-
-    def multiple() -> Any:
-        steady = (1 + long_run_g) * (1 - long_run_g / ronic)
-        faded = fade_years / 2 * (start_g - long_run_g) * (1 - wacc / ronic)
-        value = nopat * (steady + faded) / (wacc - long_run_g) * _mid(wacc, mid_year)
-        return value / terminal_metric
-
-    usable = both(nopat > 0, terminal_metric > 0, wacc > long_run_g, ronic > 0)
-    return iff(usable, multiple, None)
+    if not (nopat > 0 and terminal_metric > 0 and wacc > long_run_g and ronic > 0):
+        return None
+    steady = (1 + long_run_g) * (1 - long_run_g / ronic)
+    faded = fade_years / 2 * (start_g - long_run_g) * (1 - wacc / ronic)
+    value = nopat * (steady + faded) / (wacc - long_run_g) * _mid(wacc, mid_year)
+    return value / terminal_metric
 
 
 def fade_range(
-    nopat: Any,
-    terminal_rev_growth: Any,
-    terminal_profit_growth: Any,
-    long_run_g: Any,
-    fade_years: Any,
-    wacc: Any,
-    ronic: Any,
-    terminal_metric: Any,
+    nopat: float,
+    terminal_rev_growth: float,
+    terminal_profit_growth: float,
+    long_run_g: float,
+    fade_years: float,
+    wacc: float,
+    ronic: float,
+    terminal_metric: float,
     mid_year: bool = True,
 ) -> tuple[Any, Any]:
     """The low and high exit multiple a fade supports: one starts at the terminal year's revenue
     growth, the other at its profit growth. ``(None, None)`` when no fade can be valued."""
-    first, second = (
-        line(
-            label,
-            None,
-            fade_multiple(nopat, g, long_run_g, fade_years, wacc, ronic, terminal_metric, mid_year),
-        )
-        for label, g in (
-            ("fade_from_revenue", terminal_rev_growth),
-            ("fade_from_profit", terminal_profit_growth),
-        )
+    first = fade_multiple(
+        nopat, terminal_rev_growth, long_run_g, fade_years, wacc, ronic, terminal_metric, mid_year
     )
-    usable = both(known(first), known(second))
-    return (
-        iff(usable, lambda: vmin(first, second), None),
-        iff(usable, lambda: vmax(first, second), None),
+    second = fade_multiple(
+        nopat,
+        terminal_profit_growth,
+        long_run_g,
+        fade_years,
+        wacc,
+        ronic,
+        terminal_metric,
+        mid_year,
     )
+    if first is None or second is None:
+        return None, None
+    return min(first, second), max(first, second)
 
 
-def growth_check(implied: Any, risk_free_rate: Any) -> Any:
+def growth_check(implied: float | None, risk_free_rate: float) -> str:
     """``REVIEW`` when an exit value needs growth for ever above the Treasury yield."""
-    return iff(
-        known(implied),
-        lambda: iff(implied <= risk_free_rate, "OK", "REVIEW"),
-        "UNAVAILABLE",
-    )
+    if implied is None:
+        return "UNAVAILABLE"
+    return "OK" if implied <= risk_free_rate else "REVIEW"
 
 
-def fade_check(multiple: Any, low: Any, high: Any) -> Any:
+def fade_check(multiple: float, low: float | None, high: float | None) -> str:
     """``REVIEW`` when an exit multiple is outside the range a fade supports."""
-    return iff(
-        known(low),
-        lambda: iff(both(low <= multiple, multiple <= high), "OK", "REVIEW"),
-        "UNAVAILABLE",
-    )
+    if low is None or high is None:
+        return "UNAVAILABLE"
+    return "OK" if low <= multiple <= high else "REVIEW"

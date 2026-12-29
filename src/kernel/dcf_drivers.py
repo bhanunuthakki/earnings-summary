@@ -42,7 +42,6 @@ from kernel.dcf_archetypes import (
     Numbers,
     yearly,
 )
-from kernel.dcf_cells import both, iff, known, line, num, same, section, sym, vmax, vmin
 from kernel.dcf_terminal import (
     CLASSES,
     FADE_YEARS,
@@ -342,9 +341,7 @@ def _in_use(kind: Archetype, i: Mapping[str, Any]) -> tuple[DriverLever, ...]:
     for v in kind.levers:
         if v.part and any(k in i for case in CASES for k in _path_keys(case, v)):
             parts.add(v.part)
-    switch = i.get("overlay")
-    if not sym(switch):  # a sheet has overlay cells only when its run has the overlay
-        parts = parts | {OVERLAY} if switch else parts - {OVERLAY}
+    parts = parts | {OVERLAY} if i.get("overlay") else parts - {OVERLAY}
     if kind.priced:
         parts |= {f"{slot}_price" for slot in SLOTS if slot in parts}
     return tuple(v for v in kind.levers if v.part in parts)
@@ -447,9 +444,10 @@ def _opening_adds_up(f: Numbers, parts: set[str]) -> None:
 
 
 def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
-    """The numeric inputs of a run; a missing or impossible one fails closed. On a sheet only
-    their presence is checked: the kernel checks the values when it reads the sheet back."""
-    f = {k: num(v) for k, v in i.items() if not isinstance(v, (str, dict, list, type(None)))}
+    """The numeric inputs of a run; a missing or impossible one fails closed."""
+    f: dict[str, Any] = {
+        k: float(v) for k, v in i.items() if not isinstance(v, (str, dict, list, type(None)))
+    }
     f.setdefault("overlay", 0.0)
     f.setdefault("basic_shares_m", f.get("diluted_shares_m"))
     used = _in_use(kind, f)
@@ -459,8 +457,6 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     if missing:
         raise ValueError(f"driver inputs missing: {', '.join(missing[:8])}")
     f["levers"] = used
-    if sym(*f.values()):
-        return f
     if (stated := i.get("company_class")) is not None and stated not in CLASSES:
         raise ValueError(f"unknown company_class {stated!r}; one of {', '.join(CLASSES)}")
     if stated == "financial":
@@ -547,41 +543,40 @@ def _levers(f: Numbers, case: str) -> dict[str, list[Any]]:
         for (a, b), (low, high) in zip(pairwise(v.anchors), pairwise(at), strict=True):
             years += [low + (high - low) * n / (b - a) for n in range(1, b - a)] + [high]
         stated = zip(_path_keys(case, v), years, strict=True)
-        out[v.key] = [line(f"lever:{v.key}", k + 1, f.get(*x)) for k, x in enumerate(stated)]
+        out[v.key] = [f.get(*x) for x in stated]
     return out
 
 
 # --- shared valuation ------------------------------------------------------------------------
 
 
-def _local_price(f: Numbers) -> Any:
+def _local_price(f: Numbers) -> float:
     """The quote per ordinary share in the reporting currency."""
     traded = f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0)
-    return line("local_price", None, f["price"] / traded)
+    return f["price"] / traded
 
 
-def cost_of_equity(f: Numbers) -> Any:
+def cost_of_equity(f: Numbers) -> float:
     """CAPM cost of equity with full country risk premium."""
     equity_cost = f["risk_free_rate"] + f["beta"] * f["equity_risk_premium"]
     return equity_cost + f.get("country_risk_premium", 0.0)
 
 
-def driver_wacc(f: Numbers) -> Any:
+def driver_wacc(f: Numbers) -> float:
     """CAPM WACC with market-value weights; without debt it is the cost of equity."""
     cap = _local_price(f) * f["diluted_shares_m"]
-    debt = line("debt_weight", None, f["total_debt_m"] / (f["total_debt_m"] + cap))
-    equity_cost = line("cost_of_equity", None, cost_of_equity(f))
+    debt = f["total_debt_m"] / (f["total_debt_m"] + cap)
+    equity_cost = cost_of_equity(f)
     after_tax = f.get("cost_of_debt", 0.0) * (1 - f["long_run_tax_rate"])
     return (1 - debt) * equity_cost + debt * after_tax
 
 
-def _discount_years(f: Numbers) -> list[Any]:
+def _discount_years(f: Numbers) -> list[float]:
     """Years from the valuation date to the middle of each forecast year. Year 1 holds only the
     flow after the balance date; its middle is not before the valuation date."""
     left = f["fiscal_year_end"] - f["valuation_date"]
     middle = (f["balance_date"] + f["fiscal_year_end"]) / 2 - f["valuation_date"]
-    times = [vmax(middle / DAYS, 0.0), *(k - 0.5 + left / DAYS for k in range(1, YEARS))]
-    return [line("discount_years", k + 1, t) for k, t in enumerate(times)]
+    return [max(middle / DAYS, 0.0), *(k - 0.5 + left / DAYS for k in range(1, YEARS))]
 
 
 def _statement(f: Numbers, kind: Archetype, case: str) -> list[dict[str, Any]]:
@@ -595,30 +590,30 @@ def _statement(f: Numbers, kind: Archetype, case: str) -> list[dict[str, Any]]:
     held_stock, payables = (f.get(f"open:{k}_m", 0.0) for k in ("inventory", "payables"))
     for k, r in enumerate(rows):
         y, rev = k + 1, r["revenue"]
-        dep = line("depreciation", y, yearly(f, "depreciation_rate", y) * ppe)
+        dep = yearly(f, "depreciation_rate", y) * ppe
         # The part of depreciation the cost ratios already hold; what is above it is a cost. By
         # default that is all of it, or none where the archetype sets depreciation apart.
         within = f"depreciation_in_costs_pct:{y}", "depreciation_in_costs_pct"
         held = 0.0 if kind.depreciates else dep
         held = yearly(f, within[1], y) * rev if any(w in f for w in within) else held
-        opex = line("operating_costs", y, rev * sum(lever[c][k] for c in costs))
+        opex = rev * sum(lever[c][k] for c in costs)
         before_sbc = r["gross_profit"] - opex - r.get("credit_losses", 0.0) - dep + held
-        r["non_gaap_operating_income"] = line("non_gaap_operating_income", y, before_sbc)
-        r["sbc"] = line("sbc_cost", y, rev * lever["sbc"][k])
-        r["one_offs"] = line("one_offs", y, rev * yearly(f, "one_off_pct", y))
-        r["amortization"] = line("amortization", y, yearly(f, "amortization_m", y))
+        r["non_gaap_operating_income"] = before_sbc
+        r["sbc"] = rev * lever["sbc"][k]
+        r["one_offs"] = rev * yearly(f, "one_off_pct", y)
+        r["amortization"] = yearly(f, "amortization_m", y)
         ebit = before_sbc - r["sbc"] - r["one_offs"] - r["amortization"]
-        r["ebit"] = ebit = line("gaap_operating_income", y, ebit)
+        r["ebit"] = ebit
         r["tax_rate"] = yearly(f, "tax_rate", y)
         cash_tax = r["tax_rate"] * (1 - yearly(f, "deferred_tax_share", y))
-        r["cash_tax"] = line("cash_tax", y, vmax(ebit, 0.0) * cash_tax)
-        r["capex"] = line("capital_expenditure", y, rev * lever["capex"][k])
+        r["cash_tax"] = max(ebit, 0.0) * cash_tax
+        r["capex"] = rev * lever["capex"][k]
         r["depreciation"] = dep
-        ppe = line("property_and_equipment", y, ppe - dep + r["capex"])
-        owed = line("receivables", y, yearly(f, "receivables_pct", y) * rev)
+        ppe = ppe - dep + r["capex"]
+        owed = yearly(f, "receivables_pct", y) * rev
         for name in ("deferred_revenue", "inventory", "payables"):
             if name not in r and f"open:{name}_m" in f:
-                r[name] = line(name, y, yearly(f, f"{name}_pct", y) * rev)
+                r[name] = yearly(f, f"{name}_pct", y) * rev
         now_deferred, now_stock = r.get("deferred_revenue", 0.0), r.get("inventory", 0.0)
         working = now_deferred - deferred - yearly(f, "acquired_deferred_revenue_m", y)
         working = working + (receivables - owed) + (held_stock - now_stock)
@@ -627,19 +622,19 @@ def _statement(f: Numbers, kind: Archetype, case: str) -> list[dict[str, Any]]:
         deferred, receivables, held_stock = now_deferred, owed, now_stock
         payables = r.get("payables", 0.0)
         working = working + yearly(f, "other_operating_pct", y) * rev
-        r["working_capital"] = line("working_capital", y, working)
+        r["working_capital"] = working
         flow = ebit - r["cash_tax"] + dep + r["amortization"] + r["working_capital"] - r["capex"]
-        r["owner_ufcf"] = line("owner_unlevered_fcf", y, flow)
+        r["owner_ufcf"] = flow
         r["profit"] = ebit + r["amortization"]
-        r["ebitda"] = line("ebitda_after_sbc", y, r["profit"] + dep)
+        r["ebitda"] = r["profit"] + dep
         if kind.capital:
             r["capital"] = ppe + receivables + held_stock - payables - deferred
     return rows
 
 
-def _over(part: Any, whole: Any) -> Any:
+def _over(part: float, whole: float) -> float | None:
     """``part / whole``, or nothing when there is no positive whole to divide by."""
-    return iff(whole > 0, lambda: part / whole, None)
+    return part / whole if whole > 0 else None
 
 
 def _capital_check(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any]:
@@ -650,26 +645,23 @@ def _capital_check(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any]:
     kept = 1 - f["long_run_tax_rate"]
     opening = f["open:ppe_m"] + f.get("open:receivables_m", 0.0) + f.get("open:inventory_m", 0.0)
     opening = opening - f.get("open:payables_m", 0.0) - f.get("open:deferred_revenue_m", 0.0)
-    opening = line("opening_capital", None, opening)
     held = [opening, *(r["capital"] for r in rows)]
     for k, r in enumerate(rows):
-        y, before = k + 1, held[k]
-        nopat = r["nopat"] = line("nopat", y, r["profit"] * kept)
-        r["return_on_capital"] = line("return_on_capital", y, _over(nopat, before))
-        held[y] = r["capital"] = line("operating_capital", y, r["capital"])
+        before = held[k]
+        nopat = r["nopat"] = r["profit"] * kept
+        r["return_on_capital"] = _over(nopat, before)
     added, more = held[-2] - opening, rows[-1]["nopat"] - rows[0]["nopat"]
-    got = line("new_capital_return", None, _over(more, added))
-    low = lambda: iff(got < f.get("ronic", RONIC), "REVIEW", "OK")  # noqa: E731
-    check = line("new_capital_check", None, iff(known(got), low, "UNAVAILABLE"))
+    got = _over(more, added)
+    check = "UNAVAILABLE" if got is None else ("REVIEW" if got < f.get("ronic", RONIC) else "OK")
     return {"new_capital_return": got, "new_capital_check": check}
 
 
-def _elapsed(f: Numbers) -> Any:
+def _elapsed(f: Numbers) -> float:
     """The part of year 1 not yet reported: whole quarters after the year-to-date figures."""
-    return line("year_part_left", None, 1 - f.get("ytd:quarters", 0.0) / 4)
+    return 1 - f.get("ytd:quarters", 0.0) / 4
 
 
-def _interest_expense(f: Numbers, year: int, floating: Any) -> Any:
+def _interest_expense(f: Numbers, year: int, floating: float) -> float:
     """Year 1 is the reported part plus the rest at the run rate; then the fixed cost of notes
     plus the floating debt still owed."""
     whole = f.get("fixed_interest_m", 0.0) + floating * yearly(f, "floating_debt_rate", year)
@@ -679,75 +671,72 @@ def _interest_expense(f: Numbers, year: int, floating: Any) -> Any:
     return f.get("ytd:interest_expense_m", 0.0) + (_elapsed(f) * whole if rest is None else rest)
 
 
-def _reported(f: Numbers) -> tuple[Any, Any]:
+def _reported(f: Numbers) -> tuple[float, float]:
     """The owner free cash flow already reported in year 1, before and after interest. The cash a
     credit book took is not in operating cash flow, so it is an input of its own, with the sign of
     the ``credit_cash`` line."""
     levered = f.get("ytd:operating_cash_flow_m", 0.0) - f.get("ytd:capex_m", 0.0)
     levered = levered - f.get("ytd:sbc_m", 0.0) + f.get(CREDIT_CASH, 0.0)
     interest = f.get("ytd:interest_income_m", 0.0) - f.get("ytd:interest_expense_m", 0.0)
-    levered = line("reported_levered_fcf", None, levered)
     unlevered = levered - interest * (1 - yearly(f, "tax_rate", 1))
-    return line("reported_unlevered_fcf", None, unlevered), levered
+    return unlevered, levered
 
 
-def _equity(f: Numbers, enterprise: Any) -> Any:
+def _equity(f: Numbers, enterprise: float) -> float:
     held = f["cash_m"] + f.get("strategic_investments_m", 0.0)
     return enterprise + held - f["total_debt_m"]
 
 
-def _per_share(f: Numbers, equity: Any) -> Any:
+def _per_share(f: Numbers, equity: float) -> float:
     traded = f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0)
     return equity / f["diluted_shares_m"] * traded
 
 
-def _flows(f: Numbers, rows: list[dict[str, Any]]) -> list[Any]:
+def _flows(f: Numbers, rows: list[dict[str, Any]]) -> list[float]:
     """The flows that are still to come: year 1 without its reported part."""
-    flows = [rows[0]["owner_ufcf"] - _reported(f)[0], *(r["owner_ufcf"] for r in rows[1:])]
-    return [line("owner_fcf_to_come", k + 1, v) for k, v in enumerate(flows)]
+    return [rows[0]["owner_ufcf"] - _reported(f)[0], *(r["owner_ufcf"] for r in rows[1:])]
 
 
 def _valued(
-    f: Numbers, rows: list[dict[str, Any]], multiple: Any, wacc: Any, mature: Any
+    f: Numbers, rows: list[dict[str, Any]], multiple: float, wacc: float, mature: bool
 ) -> dict[str, Any]:
     """A case's value from its flows and a terminal value: the exit multiple of EBITDA after
     stock compensation, or for a mature company Gordon growth with reinvestment. The other
     method is its cross-check."""
     years, last = _discount_years(f), rows[-1]
-    present = sum(
-        line("pv_owner_fcf", k + 1, v / (1 + wacc) ** t)
-        for k, (v, t) in enumerate(zip(_flows(f, rows), years, strict=True))
-    )
-    present = line("pv_flows", None, present)
-    nopat = line("terminal_nopat", None, last["profit"] * (1 - f["long_run_tax_rate"]))
-    exit_tv = line("exit_value", None, last["ebitda"] * multiple)
+    present = sum(v / (1 + wacc) ** t for v, t in zip(_flows(f, rows), years, strict=True))
+    nopat = last["profit"] * (1 - f["long_run_tax_rate"])
+    exit_tv = last["ebitda"] * multiple
     g, ronic = f.get("long_run_g", LONG_RUN_G), f.get("ronic", RONIC)
-    gordon_tv = line("gordon_value", None, gordon_value(nopat, g, wacc, ronic))
-    if gordon_tv is None and mature is True:
-        raise ValueError("a mature company needs WACC above long_run_g")
-    to_now = line("terminal_discount", None, (1 + wacc) ** (years[-1] + 0.5))
+    gordon_tv = gordon_value(nopat, g, wacc, ronic)
+    if mature:
+        if gordon_tv is None:
+            raise ValueError("a mature company needs WACC above long_run_g")
+        tv = gordon_tv
+    else:
+        tv = exit_tv
+    to_now = (1 + wacc) ** (years[-1] + 0.5)
 
-    def valued(tv: Any) -> Any:
-        return _per_share(f, _equity(f, present + tv / to_now))
+    def valued(terminal: float) -> float:
+        return _per_share(f, _equity(f, present + terminal / to_now))
 
-    tv = line("terminal_value", None, iff(mature, gordon_tv, exit_tv))
-    ended = line("pv_terminal", None, tv / to_now)
-    enterprise = line("operating_value", None, present + ended)
-    equity = line("equity_value_m", None, _equity(f, enterprise))
-    share = iff(same(enterprise, 0), 0.0, lambda: ended / enterprise)
-    by_gordon = iff(known(gordon_tv), lambda: valued(gordon_tv), None)
-    other = iff(mature, lambda: valued(exit_tv), by_gordon)
+    ended = tv / to_now
+    enterprise = present + ended
+    equity = _equity(f, enterprise)
+    share = 0.0 if enterprise == 0 else ended / enterprise
+    by_gordon = valued(gordon_tv) if gordon_tv is not None else None
+    other = valued(exit_tv) if mature else by_gordon
     return {
-        "value_per_share": line("value_per_share", None, _per_share(f, equity)),
+        "value_per_share": _per_share(f, equity),
         "equity_value_m": equity,
         "operating_value_m": enterprise,
         "pv_flows_m": present,
         "pv_terminal_m": ended,
-        "terminal_share": line("terminal_share", None, share),
+        "terminal_share": share,
         "terminal_ebitda_m": last["ebitda"],
         "terminal_nopat_m": nopat,
         "terminal_value_m": tv,
-        "cross_check_value": line("cross_check_value", None, other),
+        "cross_check_value": other,
     }
 
 
@@ -755,9 +744,9 @@ def _terminal_checks(
     f: Numbers,
     rows: list[dict[str, Any]],
     got: Mapping[str, Any],
-    multiple: Any,
-    wacc: Any,
-    capital_check: Any = None,
+    multiple: float,
+    wacc: float,
+    capital_check: str | None = None,
 ) -> dict[str, Any]:
     """What the case's exit multiple assumes (``dcf_terminal``), against the Treasury yield and
     the range a fade supports. Never an input to the value. When the case's own forecast return
@@ -767,28 +756,25 @@ def _terminal_checks(
     nopat, metric = got["terminal_nopat_m"], last["ebitda"]
     g, ronic = f.get("long_run_g", LONG_RUN_G), f.get("ronic", RONIC)
     treasury, years = f["risk_free_rate"], f.get("fade_years", float(FADE_YEARS))
-    implied = line("implied_growth", None, implied_growth(metric * multiple, nopat, wacc, ronic))
+    implied = implied_growth(metric * multiple, nopat, wacc, ronic)
     growth = last["revenue"] / prior["revenue"] - 1
-    profit = iff(prior["profit"] > 0, lambda: last["profit"] / prior["profit"] - 1, growth)
-    growth = line("final_revenue_growth", None, growth)
-    profit = line("final_profit_growth", None, profit)
+    profit = last["profit"] / prior["profit"] - 1 if prior["profit"] > 0 else growth
     low, high = fade_range(nopat, growth, profit, g, years, wacc, ronic, metric)
-    low, high = line("fade_low", None, low), line("fade_high", None, high)
-    at_treasury = line("treasury_value", None, gordon_value(nopat, treasury, wacc, ronic))
-    usable = both(known(at_treasury), nopat > 0, metric > 0)
-    supported = iff(usable, lambda: at_treasury / metric, None)
+    at_treasury = gordon_value(nopat, treasury, wacc, ronic)
+    supported = (
+        at_treasury / metric if at_treasury is not None and nopat > 0 and metric > 0 else None
+    )
     ig_check = growth_check(implied, treasury)
     f_check = fade_check(multiple, low, high)
-    if capital_check is not None:
-        ig_check = iff(same(capital_check, "REVIEW"), "REVIEW", ig_check)
-        f_check = iff(same(capital_check, "REVIEW"), "REVIEW", f_check)
+    if capital_check == "REVIEW":
+        ig_check = f_check = "REVIEW"
     return {
         "implied_g": implied,
-        "treasury_g_multiple": line("treasury_multiple", None, supported),
+        "treasury_g_multiple": supported,
         "fade_low": low,
         "fade_high": high,
-        "implied_g_check": line("implied_growth_check", None, ig_check),
-        "fade_check": line("fade_check", None, f_check),
+        "implied_g_check": ig_check,
+        "fade_check": f_check,
     }
 
 
@@ -806,29 +792,27 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
         income = cash * yearly(f, "cash_yield", y)
         if y == 1:
             income = f.get("ytd:interest_income_m", 0.0) + elapsed * income
-        interest = line("net_interest", y, income - _interest_expense(f, y, floating))
+        interest = income - _interest_expense(f, y, floating)
         flow = r["owner_ufcf"] + interest * (1 - r["tax_rate"])
-        r["owner_fcf"] = flow = line("owner_levered_fcf", y, flow)
+        r["owner_fcf"] = flow
         average = shares + dilutive
         if y == 1:
             cash = cash + flow - _reported(f)[1]
             average = f.get("first_year_diluted_m", average)
         else:
             repaid = yearly(f, "floating_debt_repaid_m", y)
-            paid = line("buyback_price", y, price * (1 + rise) ** (y - 1.5))
+            paid = price * (1 + rise) ** (y - 1.5)
             room = (shares - f["basic_shares_m"] * SHARE_FLOOR) * paid
-            spent = line("buybacks", y, vmin(yearly(f, "buyback_share", y) * flow, room))
-            before, shares = shares, line("basic_shares", y, shares - spent / paid)
+            spent = min(yearly(f, "buyback_share", y) * flow, room)
+            before, shares = shares, shares - spent / paid
             cash, floating = cash + flow - spent - repaid, floating - repaid
             average = (before + shares) / 2 + dilutive
-        floating = line("floating_debt", y, floating)
-        average = line("diluted_shares", y, average)
-        r["cash"] = cash = line("cash", y, cash)
-        r["shares"] = shares = line("basic_shares", y, shares)
-        r["owner_fcf_per_share"] = line("owner_fcf_per_share", y, flow / average)
+        r["cash"] = cash
+        r["shares"] = shares
+        r["owner_fcf_per_share"] = flow / average
         after_tax = 1 - yearly(f, "non_gaap_tax_rate", y, 0.21)
         adjusted = (r["non_gaap_operating_income"] + interest) * after_tax / average
-        r["non_gaap_eps"] = line("non_gaap_eps", y, adjusted)
+        r["non_gaap_eps"] = adjusted
     first = rows[0]
     out: dict[str, Any] = {
         "guidance": {
@@ -846,29 +830,29 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
     return out
 
 
-def _class(i: Mapping[str, Any]) -> Any:
+def _class(i: Mapping[str, Any]) -> str:
     stated = i.get("company_class")
-    return "unclassified" if stated is None else stated
+    return "unclassified" if stated is None else str(stated)
 
 
-def _mature(i: Mapping[str, Any]) -> Any:
+def _mature(i: Mapping[str, Any]) -> bool:
     """Whether the class policy (``terminal_policy``) puts Gordon growth first."""
-    return same(_class(i), "mature")
+    return _class(i) == "mature"
 
 
-def value(engine: str, i: Mapping[str, Any]) -> Any:
+def value(engine: str, i: Mapping[str, Any]) -> float:
     """The base value per share alone: what a reverse DCF solves on."""
     kind = ARCHETYPES[engine.removeprefix(PREFIX)]
     f = _check(i, kind)
     rows = _statement(f, kind, "base")
-    wacc = line("wacc", None, driver_wacc(f))
-    return _valued(f, rows, f["base:exit_multiple"], wacc, _mature(i))["value_per_share"]
+    wacc = driver_wacc(f)
+    return float(_valued(f, rows, f["base:exit_multiple"], wacc, _mature(i))["value_per_share"])
 
 
 def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     """The base case, the checks of all three and the class test."""
     f, mature = _check(i, kind), _mature(i)
-    wacc = line("wacc", None, driver_wacc(f))
+    wacc = driver_wacc(f)
     done: dict[str, dict[str, Any]] = {}
 
     def case(name: str) -> None:
@@ -879,10 +863,8 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
         got |= checks | _owners(f, rows, name) | cap
         done[name] = got | {"rows": rows}
 
-    case("base")
-    for name in ("bear", "bull"):
-        with section(name.title()):
-            case(name)
+    for name in ("base", "bear", "bull"):
+        case(name)
     base = done["base"]
     out: dict[str, Any] = {
         "value_per_share": base["value_per_share"],
@@ -891,8 +873,7 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     }
     whole = ("equity_value_m", "operating_value_m", "pv_flows_m", "pv_terminal_m", "terminal_share")
     out |= {k: base[k] for k in whole}
-    if not sym(*f.values()):
-        out["exit"] = {c: dcf_exit.paid_out(f, done[c]["rows"], c, float(wacc)) for c in CASES}
+    out["exit"] = {c: dcf_exit.paid_out(f, done[c]["rows"], c, float(wacc)) for c in CASES}
     each = ("terminal_ebitda_m", "terminal_nopat_m", "implied_g", "treasury_g_multiple")
     each += ("fade_low", "fade_high", "implied_g_check", "fade_check", "cross_check_value")
     each += ("new_capital_return", "new_capital_check") if kind.capital else ()
@@ -901,13 +882,12 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     last, prior = base["rows"][-1]["revenue"], base["rows"][-2]["revenue"]
     out["terminal_growth"] = last / prior - 1
     grows = out["terminal_growth"] - f["risk_free_rate"] > f.get("growth_room", GROWTH_ROOM)
-    out["class_suggested"] = iff(grows, "growth", "mature")
+    out["class_suggested"] = "growth" if grows else "mature"
     stated = _class(i)
-    out["class_check"] = iff(
-        same(stated, "unclassified"),
-        "UNCLASSIFIED",
-        lambda: iff(same(stated, out["class_suggested"]), "OK", "REVIEW"),
-    )
+    if stated == "unclassified":
+        out["class_check"] = "UNCLASSIFIED"
+    else:
+        out["class_check"] = "OK" if stated == out["class_suggested"] else "REVIEW"
     out["rows"] = [{"year": k + 1, **r} for k, r in enumerate(base["rows"])]
     out["scenarios"] = {c: done[c]["value_per_share"] for c in CASES}
     return out
@@ -975,7 +955,7 @@ _GROWTH = frozenset(key for kind in ARCHETYPES.values() for key in kind.growth)
 def growth_lever(i: Mapping[str, Any], x: Any) -> dict[str, Any]:
     """Reverse DCF: a parallel shift of the base growth paths (for contracts, of expansion)."""
     keys = [k for k in i if k.startswith("base:") and k.split(":")[1] in _GROWTH and ":y" in k]
-    return {**i, **{k: num(i[k]) + x for k in keys}}
+    return {**i, **{k: float(i[k]) + x for k in keys}}
 
 
 def ordinal(day: str) -> int:
