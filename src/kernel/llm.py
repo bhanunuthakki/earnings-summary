@@ -74,7 +74,9 @@ _AUTH = ("authentication", "oauth token", "token has expired", "invalid api key"
 _AUTH += ("not logged in", "credit balance")
 _AGY_SIZE = re.compile(r"(context|token|length|size|input)\w*( window)? limit|too (long|large)")
 _AGY_QUOTA = re.compile(r"quota|limit|resource.?exhausted")
-_AGY_AUTH = re.compile(r"sign in|signed out|not logged in|unauthenticated")
+_AGY_AUTH = re.compile(
+    r"sign in|signed out|not logged in|unauthenticated|authentication (required|failed|timed out)"
+)
 
 
 class LLMError(Exception):
