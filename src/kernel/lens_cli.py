@@ -12,14 +12,26 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf, dcf_judge, decisions, lenses, llm, loop, modeleval, ownerbar, style, tenets
+from kernel import (
+    cohesion,
+    dcf,
+    dcf_judge,
+    decisions,
+    lenses,
+    llm,
+    loop,
+    modeleval,
+    ownerbar,
+    style,
+    tenets,
+)
 from kernel.store import KernelStore
 
 COMMANDS = ("lens", "respond", "tenets", "eval")
 _LLM = {
     "lens": None,
     "tenets": {"distill"},
-    "eval": {"run", "style", "grade", "decisions", "dcf"},
+    "eval": {"run", "style", "grade", "decisions", "dcf", "cohesion"},
 }
 
 
@@ -45,13 +57,21 @@ def register(commands: Any) -> None:
     held.add_argument("--scope", help="add: tenet:<slug> or macro:<slug> to revise a belief")
     trial = commands.add_parser("eval", help="the model-eval procedure over frozen cases")
     trial.add_argument(
-        "verb", choices=["capture", "run", "status", "style", "grade", "decisions", "dcf"]
+        "verb",
+        choices=["capture", "run", "status", "style", "grade", "decisions", "dcf", "cohesion"],
     )
     trial.add_argument("--db", type=Path, required=True)
     trial.add_argument("--cases", type=Path, help="the case folder (outside the repository)")
     trial.add_argument("--purpose", action="append", choices=sorted(modeleval.KINDS))
     trial.add_argument("--per-purpose", type=int, default=3)
-    trial.add_argument("--ticker", help="grade, dcf: the issuer whose newest artifact is graded")
+    trial.add_argument(
+        "--ticker", help="grade, dcf, cohesion: the issuer whose newest artifacts are graded"
+    )
+    trial.add_argument(
+        "--deterministic-only",
+        action="store_true",
+        help="cohesion: run Tier-1 deterministic checks only (zero LLM calls)",
+    )
     trial.add_argument(
         "--allow-same-family",
         action="store_true",
@@ -162,9 +182,15 @@ def _blocked(args: argparse.Namespace) -> bool:
         return False
     if args.command == "eval" and args.verb == "dcf" and args.accept_p1 is not None:
         return False
+    if args.command == "eval" and args.verb == "cohesion" and args.deterministic_only:
+        return False
     now = dt.datetime.now()
     morning = 3 * 60 + 55 <= now.hour * 60 + now.minute < 5 * 60 + 5
-    return morning if args.command == "eval" and args.verb != "dcf" else loop.protected(now)
+    return (
+        morning
+        if args.command == "eval" and args.verb not in {"dcf", "cohesion"}
+        else loop.protected(now)
+    )
 
 
 def run(args: argparse.Namespace) -> int:
@@ -312,6 +338,25 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             allow_same_family=bool(args.allow_same_family),
         )
         return graded, graded["result"] == "cleared"
+    if args.verb == "cohesion":
+        if not args.ticker:
+            raise ValueError("pass --ticker")
+        ticker, on = str(args.ticker).upper(), today.isoformat()
+        if args.deterministic_only:
+            report = cohesion.check_cohesion(store, ticker, on=on)
+            return report.as_dict(), report.ok
+        complete = recorded(store, cohesion.JOB)
+        wrote = cohesion.artifact_authors(store, ticker, on=on)
+        grader = modeleval.judge_model_for(wrote or [llm.MODEL], pinned=args.judge).model
+        graded = cohesion.grade_cohesion(
+            store,
+            ticker,
+            grader,
+            lambda p: complete(p, grader, ticker).text,
+            on=on,
+            gate=not args.no_gate,
+        )
+        return graded, graded["verdict"] == "coherent"
     if args.cases is None:
         raise ValueError("pass --cases")
     purposes = args.purpose or sorted(modeleval.KINDS)
