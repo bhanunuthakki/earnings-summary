@@ -406,3 +406,114 @@ def test_a_portfolio_company_with_a_spec_is_tier_a(tmp_path: Path) -> None:
     states = {t: dcf_tier.of(store, t).state for t in (*built, *waiting)}
     store.close()
     assert states == dict.fromkeys(built, "tier_a") | dict.fromkeys(waiting, "tier_a_pending")
+
+
+def test_credit_allowance_avoids_double_counting_provision_in_owner_ufcf(tmp_path: Path) -> None:
+    """Loan roll-forward identity: EBITDA deducts full provision (= write-offs + dAllowance),
+    so credit_cash must deduct net book growth less debt funding (= -dGross + dDebt + dAllowance)."""
+    engine = _engine("MELI")
+    base = SETS["MELI"] | {"credit_funded_share": 0.55}
+    # 1. Flat book + constant allowance -> credit_cash is identically 0 every year.
+    flat_book = (
+        base
+        | _flat("credit_book", 0.0)
+        | {
+            "credit_allowance_pct": 0.25,
+            "open:credit_allowance_m": base["open:credit_book_m"] * 0.25,
+        }
+    )
+    flat_rows = dcf_drivers.ENGINES[engine](flat_book)["rows"]
+    assert all(r["credit_cash"] == pytest.approx(0.0) for r in flat_rows)
+
+    # 2. Growing book + constant 25% allowance + 55% funding -> owners fund only 20% of gross growth.
+    growing = base | {
+        "credit_allowance_pct": 0.25,
+        "open:credit_allowance_m": base["open:credit_book_m"] * 0.25,
+    }
+    g_rows = dcf_drivers.ENGINES[engine](growing)["rows"]
+    raw_rows = dcf_drivers.ENGINES[engine](base)["rows"]
+    prev_book = base["open:credit_book_m"]
+    for r_allow, r_raw in zip(g_rows, raw_rows, strict=True):
+        d_gross = r_allow["credit_book"] - prev_book
+        d_allow = d_gross * 0.25
+        assert r_allow["credit_allowance"] == pytest.approx(r_allow["credit_book"] * 0.25)
+        assert r_allow["credit_cash"] == pytest.approx(-d_gross * (1 - 0.25 - 0.55))
+        assert r_allow["credit_cash"] - r_raw["credit_cash"] == pytest.approx(d_allow)
+        assert r_allow["owner_ufcf"] - r_raw["owner_ufcf"] == pytest.approx(d_allow)
+        prev_book = r_allow["credit_book"]
+    assert dcf_drivers.value(engine, growing) > dcf_drivers.value(engine, base)
+
+    # 3. Covenant & input guards:
+    with pytest.raises(ValueError, match="exceeds 100%"):
+        dcf_drivers.ENGINES[engine](
+            base | {"credit_allowance_pct": 0.30, "credit_funded_share": 0.75}
+        )
+    with pytest.raises(ValueError, match="credit_allowance_pct"):
+        dcf_drivers.ENGINES[engine](base | {"open:credit_allowance_m": 3000.0})
+    with pytest.raises(ValueError, match="opening debt would exceed net loans"):
+        dcf_drivers.ENGINES[engine](
+            base
+            | {
+                "open:credit_allowance_m": base["open:credit_book_m"] * 0.50,
+                "credit_allowance_pct": 0.25,
+            }
+        )
+    with pytest.raises(ValueError, match="no credit book"):
+        dcf_drivers.ENGINES[engine](_CORE_ONLY | {"credit_allowance_pct": 0.25})
+
+    # 4. Changing allowance ratio + mid-year ytd:credit_cash_m telescopes cleanly
+    ramp_allow = {
+        f"credit_allowance_pct:{y}": round(0.27 - 0.005 * (y - 1), 4) for y in range(1, 11)
+    }
+    mid = _MID_YEAR | {
+        "credit_funded_share": 0.55,
+        "open:credit_allowance_m": _MID_YEAR["open:credit_book_m"] * 0.26,
+        **ramp_allow,
+    }
+    mid_out = dcf_drivers.ENGINES[engine](mid)
+    y1_book = mid_out["rows"][0]["credit_book"]
+    assert mid_out["rows"][0]["credit_cash"] == pytest.approx(
+        _MID_YEAR["open:credit_book_m"] * 0.45
+        - y1_book * 0.45
+        + (y1_book * 0.27 - _MID_YEAR["open:credit_book_m"] * 0.26)
+    )
+
+    # 5. dcf_check flags C1 (missing allowance), C2 (tight funding), C3 (negative implied write-offs)
+    store = kit.store_for(tmp_path, "MELI")
+    try:
+        kit.evidence(store, "MELI", price=base["price"])
+        r_no_allow = kit.saved(store, "MELI", engine, base)
+        assert "C1" in {f.id for f in dcf_check.check_run(store, r_no_allow).flags}
+        tight = base | {
+            "open:credit_allowance_m": base["open:credit_book_m"] * 0.26,
+            **ramp_allow,
+            "credit_funded_share": 0.70,
+        }
+        r_tight = kit.saved(store, "MELI", engine, tight)
+        rep_tight = dcf_check.check_run(store, r_tight, on=kit.ON)
+        assert not rep_tight.blocks
+        flags_tight = {f.id for f in rep_tight.flags}
+        assert "C1" not in flags_tight and "C2" in flags_tight
+        neg_wo = (
+            base
+            | _flat("credit_book", 0.0)
+            | _flat("credit_losses", 0.01)
+            | {
+                "open:credit_allowance_m": base["open:credit_book_m"] * 0.10,
+                "credit_allowance_pct": 0.30,
+            }
+        )
+        r_c3 = kit.saved(store, "MELI", engine, neg_wo)
+        assert "C3" in {f.id for f in dcf_check.check_run(store, r_c3).flags}
+        edited = dcf.edit(
+            store,
+            "MELI",
+            {"open:credit_allowance_m": "3000.0", "credit_allowance_pct": "0.25"},
+            on=kit.ON,
+        )
+        assert not isinstance(edited, dict) and float(edited["value"]) > float(r_no_allow["value"])
+        rep_edited = dcf_check.check_run(store, edited, on=kit.ON)
+        assert not rep_edited.blocks
+        assert "C1" not in {f.id for f in rep_edited.flags}
+    finally:
+        store.close()
