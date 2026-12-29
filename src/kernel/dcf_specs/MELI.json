@@ -25,8 +25,18 @@
     {"key": "general_admin", "label": "General and administrative, share of revenue, before SBC and depreciation", "unit": "pct", "better": "down", "disclosed": true},
     {"key": "sbc", "label": "Stock compensation, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
     {"key": "capex", "label": "Capital expenditure, share of revenue", "unit": "pct", "better": "down", "disclosed": true},
+    {"key": "exit_multiple_y5", "label": "Mid-horizon EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false},
     {"key": "exit_multiple", "label": "Terminal EV/EBITDA after stock compensation", "unit": "turns", "better": "up", "disclosed": false}
   ],
+  "historical_metrics": {
+    "seg_a_volume": "kpi:MELI:gmv",
+    "seg_a_revenue": "kpi:MELI:commerce_revenue",
+    "payment_volume": "kpi:MELI:tpv",
+    "overlay_revenue": "kpi:MELI:fintech_revenue",
+    "credit_book": "kpi:MELI:credit_portfolio",
+    "adjusted_fcf": "kpi:MELI:adjusted_fcf",
+    "opex_provision": "fin:provision_for_doubtful_accounts"
+  },
   "cross_checks": [
     {"label": "Gross merchandise volume, growth at constant currency", "metric": "kpi:MELI:gmv_growth_fxn", "feeds_value": false},
     {"label": "Payment volume, growth at constant currency", "metric": "kpi:MELI:tpv_growth_fxn", "feeds_value": false},

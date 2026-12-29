@@ -1,10 +1,8 @@
-"""K8 DCF remainder: the ONON engine, carried-over legacy runs, live sheet formulas, the
-Google Sheets round trip, the full refresh and the assumption pass.
-Synthetic inputs only; the legacy parity values were computed from legacy ``onon_model``."""
+"""K8 DCF remainder: ONON engine, carried-over legacy runs, Drive OAuth consent, full refresh,
+ADR currency seeding, assumption pass, and shared-assumptions rate banner. Synthetic data only."""
 
 from __future__ import annotations
 
-import datetime as dt
 import json
 from collections.abc import Iterator
 from pathlib import Path
@@ -12,10 +10,8 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, dcf_assume, dcf_sheets, dcf_workbook, llm
-from kernel.dcf_reading import Reading
+from kernel import dcf, dcf_assume, gdrive, llm
 from kernel.store import KernelStore
-from kernel.tests.dcf_sheet_kit import Drive, cells_of, edited, edited_file, saved
 from kernel.tests.dcf_synthetic import FCFF, ONON
 from kernel.tests.test_k7 import seedable, series_row
 
@@ -47,26 +43,6 @@ def test_onon_matches_legacy_replay() -> None:
         dcf.run("onon_economic_fcff", {**ONON, "base_terminal_g": 0.2})
 
 
-def test_an_onon_edit_comes_back_and_a_carried_value_has_nothing_to_edit(
-    store: KernelStore, tmp_path: Path
-) -> None:
-    row = saved(store, "ONX", "onon_economic_fcff", ONON)
-    path = edited_file(row, store, tmp_path / "onx.xlsx", {"wacc": 0.11})
-    back = dcf.import_sheet(store, "ONX", path, on="2026-11-21")
-    want = dcf.run("onon_economic_fcff", {**ONON, "wacc": 0.11})["outputs"]["value_per_share"]
-    assert back["id"] != row["id"] and back["value"] == pytest.approx(want, rel=1e-12)
-    old = saved(store, "OLDV", "legacy_value", {"value_per_share": 5.0, "bull": None, "bear": 4.0})
-    path = dcf.export_sheet(old, tmp_path / "oldv.xlsx", store)
-    read = Reading(path.read_bytes())
-    value = next(
-        x for x in read.lines if (x.tab, x.label) == ("Valuation", "Value per share (US$)")
-    )
-    assert [read.figures["Valuation", value.number, c] for c in (2, 3, 4)] == [4.0, 5.0, "n/a"]
-    assert "No model is stored" in {str(v) for v in read.figures.values()}
-    with pytest.raises(dcf.DcfError, match="no model to read a workbook into"):
-        dcf.import_sheet(store, "OLDV", path, on="2026-11-21")
-
-
 def test_a_carried_legacy_value_has_no_model(store: KernelStore) -> None:
     inputs = {"value_per_share": 50.0, "bull": 70.0, "bear": None, "price": 40.0}
     out = dcf.run("legacy_value", inputs)
@@ -78,37 +54,6 @@ def test_a_carried_legacy_value_has_no_model(store: KernelStore) -> None:
         dcf.edit(store, "ACME", {"value_per_share": "60"}, on="2026-11-29")
 
 
-def test_push_creates_once_and_refuses_over_owner_edits_until_pulled_or_overwritten(
-    store: KernelStore,
-) -> None:
-    dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={})
-    store.commit()
-    fake = Drive()
-    first = dcf_sheets.push(store, "ACME", fake, share_with="owner@example.com", media=str)
-    assert first["created"] and first["sheet_id"] == "sheet-1"
-    second = dcf_sheets.push(store, "ACME", fake, media=str)  # nobody edited: updates in place
-    assert not second["created"] and fake.calls == ["create", "share", "update:sheet-1"]
-    fake.owner_edits()
-    with pytest.raises(dcf_sheets.SheetEditedError, match="pull first"):
-        dcf_sheets.push(store, "ACME", fake, media=str)
-    assert fake.calls == ["create", "share", "update:sheet-1"]  # the refused push sent nothing
-    with pytest.raises(dcf.DcfError, match="push one first"):
-        dcf_sheets.pull(store, "OTHER", fake, on="2026-11-02")
-    (row,), day = store.series("dcf:ACME:fcff"), dt.datetime.now(dt.UTC).date().isoformat()
-    why = {"exit_multiple": "A richer exit"}
-    fake.data = edited(row, store, fake.data, {"exit_multiple": 20.0}, why, day=day)
-    back = dcf_sheets.pull(store, "ACME", fake, on="2026-11-02")
-    detail = json.loads(back["detail_json"])
-    assert detail["source"]["kind"] == "sheet_import" and detail["inputs"]["exit_multiple"] == 20
-    dcf_sheets.push(store, "ACME", fake, media=str)  # the pull recorded Drive's time
-    fake.owner_edits()
-    dcf_sheets.push(store, "ACME", fake, media=str, overwrite=True)
-    records = [json.loads(r["detail_json"]) for r in store.runs("dcf_sheet:ACME")]
-    assert [r["op"] for r in records] == ["push", "push", "pull", "push", "push"]
-    assert {r["sheet_id"] for r in records} == {"sheet-1"}  # one Sheet per company
-    assert records[-1]["overwrote"] and records[-1]["modified_time"] == fake.stamp()
-
-
 def test_auth_saves_the_token_owner_only_and_never_returns_it(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -117,11 +62,11 @@ def test_auth_saves_the_token_owner_only_and_never_returns_it(
     monkeypatch.setenv("EARNINGS_SUMMARY_SECRETS_DIR", str(tmp_path))
     client = tmp_path / "gsheets_credentials.json"
     # the legacy order: no env override, so the secrets dir holds the client file
-    assert dcf_sheets.secret("gsheets_credentials.json", "DCF_GSHEETS_CREDENTIALS") == client
-    with pytest.raises(dcf.DcfError, match="no Google credentials"):
-        dcf_sheets.drive()
-    with pytest.raises(dcf.DcfError, match="no Google OAuth client"):
-        dcf_sheets.authorize()
+    assert gdrive.secret("gsheets_credentials.json", "DCF_GSHEETS_CREDENTIALS") == client
+    with pytest.raises(gdrive.DriveError, match="no Google credentials"):
+        gdrive.drive()
+    with pytest.raises(gdrive.DriveError, match="no Google OAuth client"):
+        gdrive.authorize()
     client.write_text(json.dumps({"installed": {"client_id": "synthetic"}}))
 
     class _Creds:
@@ -129,13 +74,13 @@ def test_auth_saves_the_token_owner_only_and_never_returns_it(
             return '{"token": "synthetic-token"}'
 
     seen: list[Path] = []
-    path = dcf_sheets.authorize(lambda secrets: seen.append(secrets) or _Creds())
+    path = gdrive.authorize(lambda secrets: seen.append(secrets) or _Creds())
     assert seen == [client] and path == tmp_path / "gsheets_token.json"
     assert path.read_text() == '{"token": "synthetic-token"}'
     assert path.stat().st_mode & 0o777 == 0o600
     client.write_text(json.dumps({"type": "service_account"}))
-    with pytest.raises(dcf.DcfError, match="service account"):
-        dcf_sheets.authorize(lambda secrets: _Creds())
+    with pytest.raises(gdrive.DriveError, match="service account"):
+        gdrive.authorize(lambda secrets: _Creds())
 
 
 def test_rebuild_takes_new_data_and_keeps_owner_assumptions(store: KernelStore) -> None:
@@ -191,7 +136,7 @@ def test_an_adr_is_valued_per_depositary_share_in_the_listing_currency() -> None
 
 
 def test_dcf_new_seeds_an_adr_from_local_currency_facts(
-    store: KernelStore, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seedable(store, "NVO", 2, 2_400e6, unit="DKK")  # a DKK reporter quoted as a USD ADR
     with pytest.raises(dcf.DcfError, match="DKKUSD"):
@@ -216,9 +161,6 @@ def test_dcf_new_seeds_an_adr_from_local_currency_facts(
     assert detail["outputs"]["value_per_share"] == pytest.approx(
         detail["outputs"]["value_per_share_reporting"] * 0.3
     )
-    tab, cell = cells_of(dcf_workbook.build(two, store), "adr_ratio")
-    path = dcf.export_sheet(two, tmp_path / "nvo.xlsx", store)
-    assert Reading(path.read_bytes()).book[tab][cell].value == 2.0  # a cell, not a formula
     rebuilt = dcf.rebuild(store, "NVO", on="2026-11-21", preview=True)
     assert isinstance(rebuilt, dict) and rebuilt["inputs"]["adr_ratio"] == 2.0  # owner's ratio kept
     monkeypatch.setattr(dcf.issuers, "adr_ratio", _no_ratio)
@@ -276,60 +218,6 @@ def test_assumption_pass_previews_in_range_edits_only(store: KernelStore) -> Non
     assert got["preview"]["base"] > 0 and "Current model inputs" in seen[0]
     assert len(store.series("dcf:ACME:fcff")) == 1  # nothing saved
     assert [r["status"] for r in store.runs("llm_call")] == ["ok"]
-
-
-def test_the_upload_body_does_not_hold_the_workbook_open(tmp_path: Path) -> None:
-    """On Windows an open handle stopped the temporary folder's cleanup after the Sheet was
-    created, so the Sheet id was never recorded. The body is read into memory instead."""
-    path = tmp_path / "ACME.xlsx"
-    path.write_bytes(b"PK workbook bytes")
-    body = dcf_sheets.upload_body(path)
-    path.unlink()
-    assert body.getbytes(0, 17) == b"PK workbook bytes"
-
-
-def test_sheet_keys_canonicalize_aliases_and_mark_behind_in_reader(tmp_path: Path) -> None:
-    """M-74: GOOG and GOOGL share one canonical Sheet key, and a newer local DCF run marks the
-    linked Sheet as 'behind' and surfaces a 'Sheet behind' indicator in reader.dcf_page."""
-    from kernel import reader
-
-    store = KernelStore.create(tmp_path / "m74.db")
-    store.begin()
-    store.ensure_issuer("GOOGL")
-    store.commit()
-    run1 = dcf.save(store, "GOOGL", "fcff", FCFF, on="2026-11-01", source={"kind": "owner"})
-    # Legacy alias run recorded under GOOG is found when looking up GOOGL!
-    store.begin()
-    store.insert_one(
-        "runs",
-        {
-            "job": "dcf_sheet:GOOG",
-            "started_at": "2026-11-02T00:00:00+00:00",
-            "ended_at": "2026-11-02T00:00:00+00:00",
-            "status": "ok",
-            "detail_json": json.dumps(
-                {"sheet_id": "sheet-abc", "op": "push", "from_run": f"[s:{run1['id']}]"}
-            ),
-        },
-    )
-    store.commit()
-    assert dcf_sheets.sheet_id(store, "GOOGL") == "sheet-abc"
-    assert dcf_sheets.sheet_status(store, "GOOGL")["status"] == "synced"
-
-    # A newer local DCF run marks the Sheet as behind (push stays manual)
-    dcf.save(
-        store,
-        "GOOGL",
-        "fcff",
-        {**FCFF, "price": FCFF["price"] * 1.1},
-        on="2026-12-01",
-        source={"kind": "price_refresh"},
-    )
-    status = dcf_sheets.sheet_status(store, "GOOGL")
-    assert status["status"] == "behind" and status["sheet_id"] == "sheet-abc"
-    html = reader.dcf_panel(store, "GOOGL")
-    assert "Sheet behind" in html and "sheet-abc" in html
-    store.close()
 
 
 def test_shared_page_renders_rate_check_only_on_drift(tmp_path: Path) -> None:

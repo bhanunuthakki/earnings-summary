@@ -16,6 +16,7 @@ from kernel import llm
 from kernel.store import KernelStore
 
 PRIVATE_PROMPT = "PRIVATE-PROMPT-TEXT"
+CLAUDE = "claude-opus-5-6"
 
 
 def _fake(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], **kw: Any) -> None:
@@ -25,11 +26,34 @@ def _fake(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], **kw: Any) -> N
             raise kw["raises"]
         return subprocess.CompletedProcess(argv, kw.get("code", 0), kw.get("out", ""), "")
 
-    def which(_name: str) -> str:
-        return "/bin/claude"
+    def which(name: str) -> str:
+        return f"/bin/{name}"
 
     monkeypatch.setattr(llm.shutil, "which", which)
     monkeypatch.setattr(llm.subprocess, "run", run)
+
+
+def test_default_complete_uses_agy_for_gemini_model(monkeypatch: pytest.MonkeyPatch) -> None:
+    seen: dict[str, Any] = {}
+    body = {
+        "status": "SUCCESS",
+        "response": " hello ",
+        "usage": {"input_tokens": 7, "output_tokens": 3},
+    }
+    _fake(monkeypatch, seen, out=json.dumps(body))
+    done = llm.complete(PRIVATE_PROMPT)
+    assert (done.text, done.input_tokens, done.output_tokens, done.cost_usd) == (
+        "hello",
+        7,
+        3,
+        None,
+    )
+    assert (done.model, done.transport, done.fallback_from) == (
+        "gemini-4-neon-high",
+        "antigravity_cli",
+        None,
+    )
+    assert seen["argv"][0] == "/bin/agy" and seen["input"] == PRIVATE_PROMPT
 
 
 def test_success_parses_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -40,9 +64,9 @@ def test_success_parses_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
         "usage": {"input_tokens": 7, "output_tokens": 3},
     }
     _fake(monkeypatch, seen, out=json.dumps(envelope))
-    done = llm.complete(PRIVATE_PROMPT)
+    done = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
     assert (done.text, done.input_tokens, done.output_tokens, done.cost_usd) == ("hello", 7, 3, 0.5)
-    assert (done.model, done.transport) == ("claude-opus-5-6", "subscription_cli")
+    assert (done.model, done.transport) == (CLAUDE, "subscription_cli")
     assert seen["input"] == PRIVATE_PROMPT and "-p" in seen["argv"]
 
 
@@ -50,20 +74,20 @@ def test_success_parses_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
     ("said", "recorded"),
     [
         ({"model": "claude-sonnet-5-6"}, "claude-sonnet-5-6"),
-        ({"model": "claude-sonnet-5-6", "modelUsage": {llm.MODEL: {}}}, "claude-sonnet-5-6"),
+        ({"model": "claude-sonnet-5-6", "modelUsage": {CLAUDE: {}}}, "claude-sonnet-5-6"),
         ({"modelUsage": {"claude-sonnet-5-6": {}}}, "claude-sonnet-5-6"),
-        ({"modelUsage": {f"{llm.MODEL}[1m]": {}}}, llm.MODEL),  # a context size, not a model
-        ({"modelUsage": {"claude-haiku-4-5": {}, llm.MODEL: {}}}, llm.MODEL),  # a helper beside it
+        ({"modelUsage": {f"{CLAUDE}[1m]": {}}}, CLAUDE),  # a context size, not a model
+        ({"modelUsage": {"claude-haiku-4-5": {}, CLAUDE: {}}}, CLAUDE),  # a helper beside it
         ({"modelUsage": {"claude-haiku-4-5": {}, "claude-sonnet-5-6": {}}}, "unknown"),
-        ({"model": None, "modelUsage": {}}, llm.MODEL),
-        ({}, llm.MODEL),
+        ({"model": None, "modelUsage": {}}, CLAUDE),
+        ({}, CLAUDE),
     ],
 )
 def test_the_model_that_answered_is_recorded(
     monkeypatch: pytest.MonkeyPatch, said: dict[str, Any], recorded: str
 ) -> None:
     _fake(monkeypatch, {}, out=json.dumps({"result": "x"} | said))
-    assert llm.complete("p").model == recorded
+    assert llm.complete("p", model=CLAUDE).model == recorded
 
 
 def test_agy_runs_in_its_sandbox_with_its_own_time_limit(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -123,16 +147,16 @@ def test_nonzero_exit_hides_prompt(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_auth_and_bad_output(monkeypatch: pytest.MonkeyPatch) -> None:
     _fake(monkeypatch, {}, out=json.dumps({"is_error": True, "result": "Please run /login"}))
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete("p")
+        llm.complete("p", model=CLAUDE)
     assert caught.value.reason == "auth"
     _fake(monkeypatch, {}, out="not json")
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete("p")
+        llm.complete("p", model=CLAUDE)
     assert caught.value.reason == "bad_output"
 
 
 def test_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
-    _fake(monkeypatch, {}, raises=subprocess.TimeoutExpired(["claude"], 1))
+    _fake(monkeypatch, {}, raises=subprocess.TimeoutExpired(["agy"], 1))
     with pytest.raises(llm.LLMError) as caught:
         llm.complete(PRIVATE_PROMPT, timeout_s=1)
     assert caught.value.reason == "timeout" and PRIVATE_PROMPT not in str(caught.value)
@@ -145,11 +169,11 @@ def test_base_url_stripped_unless_explicit(monkeypatch: pytest.MonkeyPatch) -> N
     monkeypatch.delenv("ES_CLAUDE_BASE_URL", raising=False)
     seen: dict[str, Any] = {}
     _fake(monkeypatch, seen, out=json.dumps({"result": "x"}))
-    llm.complete("p")
+    llm.complete("p", model=CLAUDE)
     assert "ANTHROPIC_BASE_URL" not in seen["env"]
     assert not set(llm.DROP_ENV) & set(seen["env"])
     monkeypatch.setenv("ES_CLAUDE_BASE_URL", "http://chosen")
-    llm.complete("p")
+    llm.complete("p", model=CLAUDE)
     assert seen["env"]["ANTHROPIC_BASE_URL"] == "http://chosen"
 
 
@@ -210,7 +234,7 @@ def test_quota_without_permission_never_reads_key(
     key_file.write_text(f"CLAUDE_API_KEY={PLACEHOLDER_KEY}\n")
     envs = _sequence(monkeypatch, [QUOTA_OUT])
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete("p")
+        llm.complete("p", model=CLAUDE)
     assert caught.value.reason == "quota" and len(envs) == 1
     assert "ANTHROPIC_API_KEY" not in envs[0]
 
@@ -220,7 +244,7 @@ def test_quota_with_permission_retries_on_claude_api_key(
 ) -> None:
     key_file.write_text(f"EDGAR_USER_AGENT=x\nexport CLAUDE_API_KEY='{PLACEHOLDER_KEY}'\n")
     envs = _sequence(monkeypatch, [QUOTA_OUT, OK_OUT])
-    done = llm.complete("p", allow_api_key=True)
+    done = llm.complete("p", model=CLAUDE, allow_api_key=True)
     assert done.text == "readout" and done.transport == llm.API_KEY_TRANSPORT
     assert "ANTHROPIC_API_KEY" not in envs[0]
     assert envs[1]["ANTHROPIC_API_KEY"] == PLACEHOLDER_KEY
@@ -238,7 +262,7 @@ def test_permission_without_key_fails_closed(
 ) -> None:
     envs = _sequence(monkeypatch, [QUOTA_OUT])
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete("p", allow_api_key=True)
+        llm.complete("p", model=CLAUDE, allow_api_key=True)
     assert caught.value.reason == "quota_no_api_key" and len(envs) == 1
 
 
@@ -248,8 +272,112 @@ def test_permission_does_not_spend_on_non_quota_failure(
     key_file.write_text(f"CLAUDE_API_KEY={PLACEHOLDER_KEY}\n")
     envs = _sequence(monkeypatch, ["not json"])
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete("p", allow_api_key=True)
+        llm.complete("p", model=CLAUDE, allow_api_key=True)
     assert caught.value.reason == "bad_output" and len(envs) == 1
+
+
+@pytest.mark.parametrize(
+    ("agy_err", "missing_agy"),
+    [
+        ("You have exhausted your quota for this model", False),
+        ("Please sign in to view available models.", False),
+        ("Unknown model: gemini-4-neon-high", False),
+        ("", True),
+    ],
+)
+def test_gemini_falls_back_to_claude_opus_on_deferrable_or_unavailable(
+    monkeypatch: pytest.MonkeyPatch, key_file: Path, agy_err: str, missing_agy: bool
+) -> None:
+    key_file.write_text(f"CLAUDE_API_KEY={PLACEHOLDER_KEY}\n")
+    calls: list[dict[str, Any]] = []
+
+    def which(name: str) -> str | None:
+        if missing_agy and name == "agy":
+            return None
+        return f"/bin/{name}"
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append({"argv": argv, **kwargs})
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", agy_err)
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.shutil, "which", which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    done = llm.complete(PRIVATE_PROMPT)
+    assert (done.text, done.model, done.transport, done.fallback_from) == (
+        "readout",
+        llm.FALLBACK_MODEL,
+        llm.TRANSPORT,
+        llm.MODEL,
+    )
+    claude_call = calls[-1]
+    assert claude_call["argv"][0] == "/bin/claude"
+    assert claude_call["argv"][claude_call["argv"].index("--model") + 1] == llm.FALLBACK_MODEL
+    assert not any(set(llm.DROP_ENV) & set(c["env"]) for c in calls)
+
+
+def test_gemini_non_deferrable_failure_does_not_fall_back(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 1, "", "The input exceeds the context window limit"
+        )
+
+    def which(name: str) -> str:
+        return f"/bin/{name}"
+
+    monkeypatch.setattr(llm.shutil, "which", which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(PRIVATE_PROMPT)
+    assert (caught.value.reason, caught.value.transport) == ("prompt_too_long", llm.AGY_TRANSPORT)
+    assert len(calls) == 1 and calls[0][0] == "/bin/agy"
+
+
+def test_gemini_fallback_preserves_allow_api_key_without_leaking_keys(
+    monkeypatch: pytest.MonkeyPatch, key_file: Path
+) -> None:
+    key_file.write_text(f"CLAUDE_API_KEY={PLACEHOLDER_KEY}\n")
+    calls: list[dict[str, Any]] = []
+    claude_replies = [QUOTA_OUT, OK_OUT]
+
+    def which(name: str) -> str:
+        return f"/bin/{name}"
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append({"argv": argv, **kwargs})
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", "quota exceeded")
+        return subprocess.CompletedProcess(argv, 0, claude_replies.pop(0), "")
+
+    monkeypatch.setattr(llm.shutil, "which", which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    with pytest.raises(llm.LLMError) as blocked:
+        llm.complete("p")
+    assert (blocked.value.reason, blocked.value.model, blocked.value.fallback_from) == (
+        "quota",
+        llm.FALLBACK_MODEL,
+        llm.MODEL,
+    )
+    assert all("ANTHROPIC_API_KEY" not in c["env"] for c in calls)
+
+    calls.clear()
+    claude_replies[:] = [QUOTA_OUT, OK_OUT]
+    done = llm.complete("p", allow_api_key=True)
+    assert (done.text, done.model, done.transport, done.fallback_from) == (
+        "readout",
+        llm.FALLBACK_MODEL,
+        llm.API_KEY_TRANSPORT,
+        llm.MODEL,
+    )
+    assert "ANTHROPIC_API_KEY" not in calls[0]["env"]
+    assert "ANTHROPIC_API_KEY" not in calls[1]["env"]
+    assert calls[2]["env"]["ANTHROPIC_API_KEY"] == PLACEHOLDER_KEY
 
 
 # --- the Gemini candidate transport (monthly model eval only) ------------------------------

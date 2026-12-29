@@ -21,7 +21,6 @@ import mimetypes
 import os
 import re
 import sqlite3
-import tempfile
 import threading
 import time
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -46,7 +45,7 @@ from kernel import (
     dcf_changes,
     dcf_judge,
     dcf_readiness,
-    dcf_sheets,
+    dcf_workspace,
     decisions,
     etf,
     extract,
@@ -1645,14 +1644,21 @@ def _lever_rows(levers: list[dict[str, Any]]) -> list[str]:
 _REASON = "<input name='reason' placeholder='Why the numbers changed' aria-label='Reason'>"
 
 
-def _editor(ticker: str, inputs: dict[str, Any], *, open_: bool = False) -> str:
+def _editor(
+    ticker: str, inputs: dict[str, Any], *, open_: bool = False, run_id: int | None = None
+) -> str:
     fields = "".join(
         f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
         for k, v in sorted(inputs.items())
         if isinstance(v, (int, float, str)) and not isinstance(v, bool)
     )
+    guard = (
+        f"<input type='hidden' name='expected_run_id' value='{run_id}'>"
+        if run_id is not None
+        else ""
+    )
     form = (
-        f"<form method='post' action='/dcf/{quote(ticker)}'>"
+        f"<form method='post' action='/dcf/{quote(ticker)}'>{guard}"
         f"{_table(['Input', 'Value'], [fields])}"
         f"{_REASON} <button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
         "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form>"
@@ -1711,7 +1717,8 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
                 [*_scenario_rows(out)],
             ),
         )
-    editor = _editor(ticker, inputs)
+    editor = _editor(ticker, inputs, run_id=int(row["id"]))
+    workspace = dcf_workspace.workspace_html(store, ticker, row, detail, preview)
     review = dcf.review_state(store, row, dt.date.today().isoformat())
     signable = review.state == "unreviewed" and review.gap is not None
     head = (
@@ -1736,7 +1743,8 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
     common = cast(dict[str, Any], detail.get("source") or {}).get("shared")
     tests = _dcf_tests(store, row, detail)
     return (
-        f"<div class='prose'>{markdown(head)}</div>"
+        workspace
+        + f"<div class='prose'>{markdown(head)}</div>"
         + (_signoff_form(ticker, int(row["id"])) if signable else "")
         + "<p class='k-label'><a href='/dcf/assumptions'>Shared assumptions</a> (risk-free rate, "
         "equity premium, tax rate)"
@@ -1854,54 +1862,15 @@ def _grade_body(held: dcf_judge.Standing) -> str:
 
 
 def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -> str:
-    """Legacy's workbook actions: download, upload an edited copy, push to and pull from the
-    Google Sheet, rebuild after a print and the assumption pass (both shown for review)."""
+    """Model rebuild and assumption pass actions (both previewed before saving)."""
+    del store, row
     base = f"/dcf/{quote(ticker)}"
-    download = (
-        f"<a class='k-btn k-btn-quiet k-btn-sm' href='/dcf/{quote(ticker)}/workbook' download>"
-        "Download workbook</a>"
-    )
     if engine == "legacy_value":
         return (
-            f"<div class='dcf-tools'>{download}<span class='k-label'>A carried legacy value: "
-            "no model to edit, upload or rebuild.</span></div>"
+            "<div class='dcf-tools'><span class='k-label'>A carried legacy value: "
+            "no model to edit or rebuild.</span></div>"
         )
-    upload = (
-        f"<form class='inline' method='post' action='{base}/import' enctype='multipart/form-data'>"
-        "<input type='file' name='workbook' accept='.xlsx' required aria-label='Edited workbook'>"
-        f"{_REASON}"
-        "<button class='k-btn k-btn-quiet k-btn-sm'>Upload and revalue</button></form>"
-    )
-    sync_state = dcf_sheets.sheet_status(store, ticker)
-    sheet = sync_state["sheet_id"]
-    if sheet:
-        behind_pill = (
-            " <span class='k-pill k-pill-warn'>Sheet behind</span>"
-            if sync_state["status"] == "behind"
-            else ""
-        )
-        sheets = (
-            "<a class='k-btn k-btn-quiet k-btn-sm' "
-            f"href='https://docs.google.com/spreadsheets/d/{quote(sheet)}/edit' target='_blank' "
-            "rel='noopener noreferrer'>Open the Sheet</a>"
-            + behind_pill
-            + f"<form class='inline' method='post' action='{base}/pull'>"
-            f"{_REASON}<button class='k-btn k-btn-quiet k-btn-sm'>Pull edits from the Sheet</button></form>"
-            + _armed(
-                f"{base}/push",
-                "Push to the Sheet",
-                "This replaces the Sheet's contents with the newest run. If the Sheet was "
-                "edited since the last push or pull, the push stops and asks you to pull first.",
-            )
-        )
-    else:
-        sheets = (
-            f"<form class='inline' method='post' action='{base}/push'>"
-            "<input name='share_with' type='email' placeholder='Share with (optional)' "
-            "aria-label='Google account to share the new Sheet with'>"
-            "<button class='k-btn k-btn-quiet k-btn-sm'>Create the Google Sheet</button></form>"
-        )
-    refresh = (  # every engine but legacy_value rebuilds
+    refresh = (
         f"<form class='inline' method='post' action='{base}/rebuild'>"
         "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='preview'>"
         "Rebuild from the latest print</button></form>"
@@ -1913,45 +1882,9 @@ def _dcf_tools(store: KernelStore, ticker: str, row: sqlite3.Row, engine: str) -
         else ""
     )
     return (
-        f"<div class='dcf-tools'>{download}{upload}</div><div class='dcf-tools'>{sheets}</div>"
-        + f"<div class='dcf-tools'>{refresh}</div>"
+        f"<div class='dcf-tools'>{refresh}</div>"
         + "<p class='k-label'>Rebuild and the assumption pass show a preview; nothing is saved "
         "until you press Save.</p>"
-    )
-
-
-def sheet_edited_page(ticker: str, reason: str) -> str:
-    """The push stopped because the owner edited the Sheet: pull those edits, or overwrite."""
-    base = f"/dcf/{quote(ticker)}"
-    return _page(
-        f"{ticker} Sheet edited",
-        _mast(f"{ticker} DCF", "Push stopped") + f"<p>{escape(reason)}</p><div class='dcf-tools'>"
-        f"<form class='inline' method='post' action='{base}/pull'>"
-        f"{_REASON}<button class='k-btn k-btn-primary k-btn-sm'>Pull edits from the Sheet</button></form>"
-        + _armed(
-            f"{base}/push",
-            "Overwrite the Sheet's edits",
-            "The Sheet's current contents are replaced; Google's version history still has them.",
-            "<input type='hidden' name='overwrite' value='1'>",
-        )
-        + f"</div><p><a href='/c/{quote(ticker)}'>Back to {escape(ticker)}</a></p>",
-    )
-
-
-def sheet_gone_page(ticker: str, reason: str) -> str:
-    """The push stopped because the Sheet is in the trash or gone: restore it, or make another."""
-    return _page(
-        f"{ticker} Sheet missing",
-        _mast(f"{ticker} DCF", "Push stopped")
-        + f"<p>{escape(reason)}</p><div class='dcf-tools'>"
-        + _armed(
-            f"/dcf/{quote(ticker)}/push",
-            "Make a new Sheet",
-            "The newest run goes to a new Sheet, and this page links to that one from now on. "
-            "Edits left in the old Sheet are not read.",
-            "<input type='hidden' name='overwrite' value='1'>",
-        )
-        + f"</div><p><a href='/c/{quote(ticker)}'>Back to {escape(ticker)}</a></p>",
     )
 
 
@@ -2494,9 +2427,6 @@ class Tools:
     fakes. A control whose tool is missing refuses with a reason."""
 
     ask: Asker | None = None
-    # Sheets: (store, ticker, share_with, overwrite the owner's Sheet edits)
-    push: Callable[[KernelStore, str, str | None, bool], dict[str, Any]] | None = None
-    pull: Callable[[KernelStore, str, str | None], object] | None = None  # why they changed
     assume: Callable[[KernelStore, str], dict[str, Any]] | None = None  # one LLM call
 
 
@@ -2665,43 +2595,6 @@ def _multipart(
         elif name:
             form[name] = data.decode("utf-8", "replace")
     return form, files
-
-
-def workbook(store: KernelStore, ticker: str) -> tuple[str, bytes]:
-    """The latest run's live workbook as (file name, bytes); nothing is stored."""
-    row = dcf.latest(store, ticker)
-    if row is None:
-        raise NotFoundError(f"no DCF for {ticker}")
-    name = f"{ticker}_dcf_s{row['id']}_{row['observed_on']}.xlsx"
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        return name, dcf.export_sheet(row, Path(tmp) / name, store).read_bytes()
-
-
-def import_workbook(
-    store: KernelStore, ticker: str, filename: str, data: bytes, reason: str | None = None
-) -> object:
-    """Save the edits of an uploaded workbook as a new run, once it names ``ticker``."""
-    from openpyxl import load_workbook
-
-    safe = re.sub(r"[^A-Za-z0-9._-]", "_", Path(filename).name)[:80] or "upload.xlsx"
-    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
-        path = Path(tmp) / safe
-        path.write_bytes(data)
-        try:
-            book = load_workbook(path, read_only=True)
-            old = "Inputs" in book.sheetnames  # the import itself reads the ticker of a newer one
-            header = str(book["Inputs"].cell(1, 3).value or "") if old else ticker
-            book.close()
-        except Exception as error:  # not an xlsx
-            raise ValueError(f"not a kernel DCF workbook ({type(error).__name__})") from None
-        if header.split(" ", 1)[0] != ticker:
-            raise ValueError(
-                f"this workbook is for {header.split(' ', 1)[0] or 'no ticker'}, not {ticker}"
-            )
-        day = dt.date.today().isoformat()
-        row = dcf.import_sheet(store, ticker, path, on=day, reason=reason)
-    store.commit()
-    return row
 
 
 PRIVATE_ORIGIN_ENV = "EARNINGS_SUMMARY_PRIVATE_BASE_URL"
@@ -2878,8 +2771,6 @@ def make_handler(
                 self._with_store(review_page)
             elif path == "/triage":
                 self._with_store(lambda s: triage_page(s, query.get("t", "")))
-            elif len(parts) == 3 and parts[0] == "dcf" and parts[2] == "workbook":
-                self._workbook(parts[1].upper())
             elif path in _STATIC:
                 content_type, content = _STATIC[path]
                 self._send(HTTPStatus.OK, content, content_type, {"Cache-Control": "no-cache"})
@@ -2911,18 +2802,6 @@ def make_handler(
                 self._see_other(job.shown)
             else:
                 self._with_store(render)
-
-        def _workbook(self, ticker: str) -> None:
-            store = KernelStore.open(db)
-            try:
-                name, data = workbook(store, ticker)
-            except NotFoundError as missing:
-                self._send(HTTPStatus.NOT_FOUND, str(missing).encode(), "text/plain")
-                return
-            finally:
-                store.close()
-            disposition = f'attachment; filename="{name}"'
-            self._send(HTTPStatus.OK, data, _XLSX, {"Content-Disposition": disposition})
 
         def _bytes(self, sha: str) -> None:
             store = KernelStore.open(db)
@@ -3047,9 +2926,28 @@ def make_handler(
                         return
                     back = shown or f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "dcf":
+                    who = path[1].upper()
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
-                    base = dcf.latest(store, path[1].upper())
                     today = dt.date.today().isoformat()
+                    preview = form.get("action") != "save"
+                    expected = form.get("expected_run_id", "").strip()
+                    if not preview:
+                        store.begin()
+                    base = dcf.latest(store, who)
+                    if expected and base is not None and str(base["id"]) != expected:
+                        if not preview:
+                            store.rollback()
+                        msg = (
+                            f"Stale tab: another edit saved run [s:{base['id']}] while you were "
+                            f"editing [s:{expected}]. Reload the page before saving."
+                        )
+                        page = _page(
+                            "Conflict",
+                            _mast("Stale tab", "Conflict")
+                            + f"<p>{escape(msg)}</p><p>{_anchor(f'/c/{quote(who)}', 'Reload')}</p>",
+                        )
+                        self._send_page(store, page, HTTPStatus.CONFLICT)
+                        return
                     loaded: object = json.loads(base["detail_json"] or "{}") if base else {}
                     stored = (
                         cast(dict[str, object], loaded).get("inputs")
@@ -3059,11 +2957,10 @@ def make_handler(
                     known = (
                         cast(dict[str, object], stored)
                         if isinstance(stored, dict)
-                        else dict(dcf.seed(store, path[1].upper(), on=today)[0])
+                        else dict(dcf.seed(store, who, on=today)[0])
                     )
                     changes = {k: v for k, v in changes.items() if str(known.get(k)) != v}
-                    preview = form.get("action") != "save"
-                    who, why = path[1].upper(), form.get("reason")
+                    why = form.get("reason")
                     done = (
                         dcf.edit(store, who, changes, on=today, preview=preview, reason=why)
                         if base
@@ -3072,13 +2969,12 @@ def make_handler(
                     if preview and isinstance(done, dict):
                         page = _page(
                             "DCF preview",
-                            _mast(f"{path[1].upper()} DCF", "Preview")
-                            + dcf_panel(store, path[1].upper(), done),
+                            _mast(f"{who} DCF", "Preview") + dcf_panel(store, who, done),
                         )
                         self._send_page(store, page)
                         return
                     store.commit()
-                    back = f"/c/{quote(path[1].upper())}"
+                    back = f"/c/{quote(who)}"
                 else:
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return
@@ -3104,34 +3000,12 @@ def make_handler(
             form: dict[str, str],
             files: dict[str, tuple[str, bytes]],
         ) -> str | None:
-            """One workbook action; a page to show (rebuild preview, the assumption pass), the
-            path of a job's page, or None to go back to the company page."""
+            """One DCF action; a page to show (rebuild preview, assumption pass), the path
+            of a job's page, or None to go back to the company page."""
+            del files
             day = dt.date.today().isoformat()
             why = form.get("reason", "").strip() or None
-            if verb == "import":
-                if "workbook" not in files or not files["workbook"][1]:
-                    raise ValueError("choose the edited workbook first")
-                import_workbook(store, ticker, *files["workbook"], why)
-            elif verb == "push":
-                if kit.push is None:
-                    raise ValueError("Google Sheets is not wired in this reader")
-                try:
-                    kit.push(
-                        store,
-                        ticker,
-                        form.get("share_with", "").strip() or None,
-                        form.get("overwrite") == "1",
-                    )
-                except dcf_sheets.SheetEditedError as edited:
-                    return sheet_edited_page(ticker, str(edited))
-                except dcf_sheets.SheetGoneError as gone:
-                    return sheet_gone_page(ticker, str(gone))
-            elif verb == "pull":
-                if kit.pull is None:
-                    raise ValueError("Google Sheets is not wired in this reader")
-                kit.pull(store, ticker, why)
-                store.commit()
-            elif verb == "rebuild":
+            if verb == "rebuild":
                 saving = form.get("action") == "save"
                 done = dcf.rebuild(store, ticker, on=day, preview=not saving)
                 if isinstance(done, dict):

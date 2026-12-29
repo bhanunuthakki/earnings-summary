@@ -16,13 +16,16 @@ dollars. Do not state a figure that you calculated.
 2. Ground each lever in the evidence below. A long history shows what is normal; one good year
    does not.
 3. Fade growth toward a mature rate. A step up after the first years needs a business reason.
-   Margins move through named operating leverage, not by default.
+   Margins move through named operating leverage, not by default. When nine-month actuals are in
+   the evidence, check that your first-year full-year forecast minus nine-month actuals implies a
+   plausible fourth-quarter growth rate and operating margin (or explain any sharp fourth-quarter step).
 4. Reinvestment must support the growth you propose.
 5. Form your own view first. Then compare it with consensus in `consensus_comparison`: the
-   direction of the gap and the business reason for it. Never move a value only to close a gap.
-   Do the same with company guidance.
+   direction of the gap and the business reason for it, covering both revenue and earnings. Never
+   move a value only to close a gap. Do the same with company guidance.
 6. Cases differ because the business differs. Each case is a story that could happen, not a fixed
-   step around the base.
+   step around the base. Keep stress direction monotonic: the bear case must worsen risk drivers
+   (such as credit losses, slower volume, or weaker margins), never improve them.
 
 ## The kind of company
 
@@ -51,13 +54,18 @@ them in the ratio again.
 - When the basis is `gaap`, never add stock compensation back.
 - Do not change basis between history and forecast, or between levers.
 
-## Terminal value
+## Terminal value and exit multiples
 
-- Growth company: the exit multiple sets the whole terminal value. Implied long-run growth and the
-  fade range are tests of that multiple. They never replace it.
+- Growth company: the final-year exit multiple sets the whole terminal value. Implied long-run
+  growth and the fade range are tests of that multiple. They never replace it.
 - Mature company: perpetual growth is the primary method. The exit multiple is the cross-check.
-- Match the multiple to the growth, margin and reinvestment of the last forecast year, not to
-  today's. Peers and the company's own history check it. They do not set it.
+- When the spec includes a mid-horizon exit multiple, pick both the mid-horizon and final-year
+  exit multiples deliberately from the full curated peer median (not cherry-picking the lowest
+  one or two peers), the company's current and historical multiples, and your assessment of the
+  business's growth, margin, and competitive state at each exit horizon. When peer multiples are
+  forward P/E while the model exits on EV/EBITDA, bridge P/E to EV/EBITDA explicitly.
+- Match each exit multiple to the growth, margin and reinvestment of its exit year, not blindly to
+  today's multiple. Peers and the company's own history anchor the judgment.
 
 ## One record for each lever
 

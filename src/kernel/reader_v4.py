@@ -29,7 +29,6 @@ from kernel import (
     commitments,
     dcf,
     dcf_judge,
-    dcf_sheets,
     dcf_tier,
     decisions,
     extract,
@@ -1527,10 +1526,6 @@ def explorer(store: KernelStore, root: Path, term: str = "", only: str = "") -> 
 _REPORTS = (prebrief.KIND, loop.KIND, research.KIND)
 
 
-def _push_command(ticker: str) -> str:
-    return f"python -m kernel dcf push --ticker {ticker} --db <live kernel database>"
-
-
 def _newest_reports(store: KernelStore, issuer_id: int) -> dict[str, sqlite3.Row]:
     """The newest quarter's newest edition of each report kind."""
     out: dict[str, sqlite3.Row] = {}
@@ -1539,40 +1534,20 @@ def _newest_reports(store: KernelStore, issuer_id: int) -> dict[str, sqlite3.Row
     return out
 
 
-def _sheet_link(sheet: object, label: str, cls: str = "") -> str:
-    """The model in Google Sheets, in a tab of its own."""
-    look = f"class='{cls}' " if cls else ""
-    return (
-        f"<a {look}href='https://docs.google.com/spreadsheets/d/{quote(str(sheet))}/edit' "
-        f"target='_blank' rel='noopener noreferrer'>{label} ↗</a>"
-    )
-
-
 def _model_cell(store: KernelStore, ticker: str, *, short: bool = False) -> str:
-    """The model's Sheet, else its saved run with the command that pushes it. ``short`` is the
-    form for Home, whose tables have thirteen columns and show the review state by the value;
-    the other form adds each exception of the model."""
+    """The company's browser DCF model cell, linked directly to the DCF workspace."""
     run = dcf.latest(store, ticker)
     marks, look = "", "nw" if short else ""  # the marks of the longer form wrap
     if run and not short:
         review = dcf.review_state(store, run, dt.date.today().isoformat())
         marks = "".join(f" {m.html}" for m in dcf_marks(store, ticker, run, review) if m.tone)
-    state = dcf_sheets.sheet_status(store, ticker)
-    if sheet := state["sheet_id"]:
-        behind = state["status"] == "behind"
-        return (
-            f"<td class='{look}' data-v='{escape(str(run['observed_on']) if run else '')}'>"
-            + _sheet_link(sheet, "Google Sheet")
-            + (" <span class='k-pill k-pill-warn'>Sheet behind</span>" if behind else "")
-            + f"{marks}</td>"
-        )
     if run is None:
         return f"<td class='sub' data-v=''>{'—' if short else 'None yet'}</td>"
     return (
         f"<td class='{look}' data-v='{escape(str(run['observed_on']))}'><a href='/c/{quote(ticker)}#dcf' "
         f"title='Run of {escape(day(run['observed_on']))}'>"
-        f"{escape(short_day(run['observed_on']) if short else day(run['observed_on']))}</a> "
-        f"{copy_button(_push_command(ticker), 'Copy push' if short else 'Copy kernel dcf push')}{marks}</td>"
+        f"{escape(short_day(run['observed_on']) if short else day(run['observed_on']))}</a>"
+        f"{marks}</td>"
     )
 
 
@@ -2043,10 +2018,7 @@ def context(store: KernelStore, issuer_id: int, ticker: str, here: str) -> str:
             if row
             else f"<span aria-disabled='true' title='{escape(kind_name(kind))}: not written'>{label}</span>"
         )
-    sheet = dcf_sheets.sheet_status(store, ticker)["sheet_id"]
-    if sheet:
-        out += _sheet_link(sheet, "DCF")
-    elif here == "hub":
+    if here == "hub":
         out += "<a href='#dcf'>DCF</a>"
     else:
         out += f"<a href='/c/{quote(ticker)}#dcf'>DCF</a>"
@@ -2676,32 +2648,16 @@ def _reports_section(store: KernelStore, company: Company, state: Standing, refu
                 f"<p>{copy_button(command, 'Copy the command')}</p>",
             )
         )
-    sheet = dcf_sheets.sheet_status(store, company.ticker)
     marks = (
         "".join(m.html for m in dcf_marks(store, company.ticker, state.run, state.review) if m.tone)
         if state.run
         else ""
     )
-    if sheet["sheet_id"]:
-        behind = sheet["status"] == "behind"
+    if state.run:
         model = (
-            "<div class='box hub-card' data-href='https://docs.google.com/spreadsheets/d/"
-            f"{quote(str(sheet['sheet_id']))}/edit'>"
-            + _sheet_link(sheet["sheet_id"], "DCF", "k-btn k-btn-primary")
-            + "<span class='sub'>"
-            + (
-                f"Run of {escape(day(state.run['observed_on']))}"
-                if state.run
-                else "In Google Sheets"
-            )
-            + (" <span class='k-pill k-pill-warn'>Sheet behind</span>" if behind else "")
-            + f"</span>{marks}</div>"
-        )
-    elif state.run:
-        model = (
-            "<div class='box hub-card' data-href='#dcf'><a class='k-btn k-btn-quiet' href='#dcf'>"
-            f"DCF · Push</a><span class='sub'>Run of {escape(day(state.run['observed_on']))}, not in "
-            f"Google Sheets</span>{marks}{copy_button(_push_command(company.ticker), 'Copy kernel dcf push')}</div>"
+            "<div class='box hub-card' data-href='#dcf'><a class='k-btn k-btn-primary' href='#dcf'>"
+            f"DCF</a><span class='sub'>Run of {escape(day(state.run['observed_on']))}</span>"
+            f"{marks}</div>"
         )
     else:
         model = (
@@ -3048,7 +3004,6 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                     [f"{c.ticker}: {_many(n, 'period')} of fin:revenue" for c, n in part],
                 )
             )
-    unlinked: list[str] = []
     absent: list[str] = []
     unpriced: dict[str, str] = {}
     failed: list[tuple[str, DcfMark]] = []
@@ -3061,24 +3016,8 @@ def _coverage_issues(store: KernelStore, companies: Sequence[Company], root: Pat
                 unpriced[c.ticker] = review.why
             if (graded := _grade_mark(store, c.ticker)).tone:
                 (unproven if graded.label == UNPROVEN else failed).append((c.ticker, graded))
-        state = dcf_sheets.sheet_status(store, c.ticker)
-        if state["status"] in {"pending_push", "behind"}:
-            unlinked.append(c.ticker)
-        elif state["latest_run"] is None and dcf_tier.of(store, c.ticker, c.group).tier != "none":
+        elif dcf_tier.of(store, c.ticker, c.group).tier != "none":
             absent.append(c.ticker)
-    if unlinked:
-        out.append(
-            Issue(
-                MODEL,
-                f"{_many(len(unlinked), 'DCF model is', 'DCF models are')} not up to date in Google Sheets",
-                _names(unlinked),
-                "The newest model is saved here only, or the Sheet holds an older version.",
-                "Counterread uses the newest model. Only the Sheet is behind.",
-                "Open the company page and press the Google Sheet button under DCF.",
-                [_push_command(t) for t in unlinked],
-                "library",
-            )
-        )
     if unpriced:
         out.append(
             Issue(
@@ -3460,9 +3399,9 @@ _STEPS = {
     "decision_clarity_eval": "Decision note test",
     extract.TEXT_ONLY_JOB: "Release with no table",
     dcf_judge.JOB: "DCF workbook grade",
+    dcf_judge.RUN_JOB: "DCF model grade",
 }
 _COMPANY_STEPS = {  # jobs with one name for each company, ``<job>:<ticker>``
-    "dcf_sheet": "Google Sheet sync",
     "dcf_signoff": "DCF sign-off",
     dcf_tier.JOB: "DCF tier choice",
 }
@@ -3487,6 +3426,7 @@ _FAILED = {  # what ``failed`` means for a job where it is not a step that stopp
     "llm_call": "No answer",
     "decision_clarity_eval": "Below the bar",
     dcf_judge.JOB: "On hold",
+    dcf_judge.RUN_JOB: "On hold",
 }
 
 

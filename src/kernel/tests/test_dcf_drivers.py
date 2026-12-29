@@ -109,7 +109,7 @@ def _edit(path: str, value: Any) -> dict[str, Any]:
         ("levers.0.debate", "a private argument", "unknown key 'debate'"),
         ("levers.0.label", "Lost customers, 2% a year", "holds a figure"),
         ("levers.0.label", "a long argument " * 9, "stays in the run"),
-        ("levers.14", KeyError, "see exit_multiple"),
+        ("levers.15", KeyError, "see exit_multiple"),
         ("cross_checks.0.feeds_value", True, "feeds_value must be false"),
         ("cross_checks.0.feeds_value", KeyError, "missing feeds_value"),
         ("cross_checks.0.metric", "cRPO growth", "not a stored metric key"),
@@ -179,8 +179,11 @@ def test_a_driver_run_is_shown_and_edited_like_any_other(store: KernelStore) -> 
 
 
 NEUTRAL = [
-    *("dcf_archetypes.py", "dcf_drivers.py", "dcf_terminal.py", "dcf_tabs_driver.py"),
-    *("dcf_workbook.py", "dcf_import.py", "dcf_check.py"),
+    "dcf_archetypes.py",
+    "dcf_drivers.py",
+    "dcf_terminal.py",
+    "dcf_check.py",
+    "dcf_workspace.py",
 ]
 
 
@@ -459,7 +462,11 @@ def test_the_weighted_value_uses_the_weights_of_the_run() -> None:
     assert cases["bear"] < cases["base"] < cases["bull"]
 
 
-@pytest.mark.parametrize("lever", dcf_drivers.ARCHETYPES["acv"].levers, ids=lambda v: v.key)
+@pytest.mark.parametrize(
+    "lever",
+    [v for v in dcf_drivers.ARCHETYPES["acv"].levers if v.part != dcf_drivers.EXIT_Y5],
+    ids=lambda v: v.key,
+)
 def test_each_lever_moves_value_the_way_it_says(lever: dcf_drivers.DriverLever) -> None:
     start = dcf_drivers.value(ENGINE, synthetic.ACV)
     step = 1.0 if lever.unit == "turns" else 0.01

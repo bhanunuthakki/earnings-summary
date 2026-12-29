@@ -17,8 +17,10 @@ import pytest
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
-from kernel import dcf_sheets, gdrive
+from kernel import gdrive
 from kernel.tests.conftest import serve_http
+
+_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 
 def _b64url_decode(segment: str) -> bytes:
@@ -78,13 +80,13 @@ def test_user_credentials_refresh_round_trip_and_secret_free_errors(tmp_path: Pa
                     "token_uri": f"{base}/token",
                     "client_id": "test-client-id",
                     "client_secret": _FAKE_SECRET,
-                    "scopes": dcf_sheets.SCOPES,
+                    "scopes": gdrive.SCOPES,
                     "expiry": "2020-01-01T00:00:00Z",
                 }
             ),
             encoding="utf-8",
         )
-        creds = gdrive.UserCredentials.from_authorized_user_file(token_file, dcf_sheets.SCOPES)
+        creds = gdrive.UserCredentials.from_authorized_user_file(token_file, gdrive.SCOPES)
         assert not creds.valid
         assert creds.access_token() == "dummy-fresh-token"
         assert creds.valid
@@ -97,7 +99,7 @@ def test_user_credentials_refresh_round_trip_and_secret_free_errors(tmp_path: Pa
         assert serialized["refresh_token"] == "synthetic-refresh-token"
         assert str(serialized["expiry"]).endswith("Z")
 
-        reloaded = gdrive.UserCredentials.from_authorized_user_info(serialized, dcf_sheets.SCOPES)
+        reloaded = gdrive.UserCredentials.from_authorized_user_info(serialized, gdrive.SCOPES)
         assert reloaded.valid and reloaded.access_token() == "dummy-fresh-token"
 
         fail_next[0] = True
@@ -147,7 +149,7 @@ def test_service_account_jwt_signature_and_dcf_sheets_drive_loading(
             encoding="utf-8",
         )
         monkeypatch.setenv("DCF_GSHEETS_CREDENTIALS", str(sa_path))
-        client = dcf_sheets.drive()
+        client = gdrive.drive()
         assert isinstance(client, gdrive.Client)
         creds = cast(gdrive.ServiceAccountCredentials, client.creds)
         assert creds.access_token() == "dummy-sa-token"
@@ -158,7 +160,7 @@ def test_service_account_jwt_signature_and_dcf_sheets_drive_loading(
         claims = json.loads(_b64url_decode(claims_b64))
         assert header == {"alg": "RS256", "typ": "JWT", "kid": "test-kid-1"}
         assert claims["iss"] == "test-sa@example.iam.gserviceaccount.com"
-        assert claims["scope"] == " ".join(dcf_sheets.SCOPES)
+        assert claims["scope"] == " ".join(gdrive.SCOPES)
         assert claims["aud"] == f"{base}/token"
         assert claims["exp"] - claims["iat"] == 3600
         rsa_key.public_key().verify(
@@ -188,7 +190,7 @@ def test_service_account_jwt_signature_and_dcf_sheets_drive_loading(
             encoding="utf-8",
         )
         monkeypatch.setenv("DCF_GSHEETS_CREDENTIALS", str(user_path))
-        user_client = dcf_sheets.drive()
+        user_client = gdrive.drive()
         assert isinstance(user_client, gdrive.Client)
 
 
@@ -245,7 +247,7 @@ def test_consent_local_server_pkce_and_state_verification(tmp_path: Path) -> Non
             return True
 
         creds = gdrive.consent_local_server(
-            secrets_path, dcf_sheets.SCOPES, open_browser=fake_browser, timeout_s=5.0
+            secrets_path, gdrive.SCOPES, open_browser=fake_browser, timeout_s=5.0
         )
         assert creds.token == "dummy-consent-access"
         assert creds.refresh_token == "synthetic-consent-refresh"
@@ -271,7 +273,7 @@ def test_consent_local_server_pkce_and_state_verification(tmp_path: Path) -> Non
 
         with pytest.raises(gdrive.DriveError, match="state or code mismatch"):
             gdrive.consent_local_server(
-                secrets_path, dcf_sheets.SCOPES, open_browser=bad_state_browser, timeout_s=5.0
+                secrets_path, gdrive.SCOPES, open_browser=bad_state_browser, timeout_s=5.0
             )
 
 
@@ -462,7 +464,7 @@ def test_drive_v3_rest_operations_multipart_export_401_and_resumable_retry(
             client.files()
             .create(
                 body={"name": "ACME DCF"},
-                media_body=gdrive.MemoryUpload(b"PK-sheet-v1", mimetype=dcf_sheets.XLSX),
+                media_body=gdrive.MemoryUpload(b"PK-sheet-v1", mimetype=_XLSX),
                 fields="id,modifiedTime",
             )
             .execute()
@@ -473,7 +475,7 @@ def test_drive_v3_rest_operations_multipart_export_401_and_resumable_retry(
             client.files()
             .update(
                 fileId="f1",
-                media_body=gdrive.MemoryUpload(b"PK-sheet-v2", mimetype=dcf_sheets.XLSX),
+                media_body=gdrive.MemoryUpload(b"PK-sheet-v2", mimetype=_XLSX),
                 fields="id,modifiedTime",
             )
             .execute()
@@ -492,7 +494,7 @@ def test_drive_v3_rest_operations_multipart_export_401_and_resumable_retry(
         )
         assert perm == {"id": "perm-1"}
 
-        exported = client.files().export(fileId="f1", mimeType=dcf_sheets.XLSX).execute()
+        exported = client.files().export(fileId="f1", mimeType=_XLSX).execute()
         assert exported == b"PK-exported-sheet"
 
         trashed = client.files().update(fileId="f1", body={"trashed": True}).execute()

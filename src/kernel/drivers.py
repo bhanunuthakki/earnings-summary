@@ -392,8 +392,13 @@ def quarter_ends(store: KernelStore, ticker: str, period_end: str) -> list[str]:
 
 def owner_model(store: KernelStore, ticker: str, on: str | None = None) -> OwnerModel | None:
     """The newest DCF run on or before ``on`` as plain-English assumptions, or None."""
+    from kernel import valuation
+
     run = dcf.latest(store, ticker, on)
     if run is None:
+        return None
+    withheld = valuation.dcf_withheld_reason(store, ticker, run)
+    if withheld is not None and withheld != "withheld (ungraded)":
         return None
     detail = cast(dict[str, Any], json.loads(run["detail_json"] or "{}"))
     engine, currency = str(detail.get("engine") or ""), str(run["currency"] or "USD")

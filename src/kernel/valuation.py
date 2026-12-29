@@ -576,6 +576,10 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
     _add_peers(store, ticker, result, as_of)
     run = dcf.latest(store, ticker, result.as_of)
     price = result.rows.get("price")
+    withheld = dcf_withheld_reason(store, ticker, run)
+    if withheld is not None:
+        result.gaps.append(f"DCF: {withheld}")
+        return result
     review = dcf.review_state(store, run, result.as_of) if run is not None else None
     if review is not None:
         result.review = review.note
@@ -603,6 +607,25 @@ def compute(store: KernelStore, ticker: str, as_of: dt.date) -> Valuation:
             result.rows["dcf"] = run  # shown with its review note, without an upside
         result.gaps.append(f"DCF upside: {why}")
     return result
+
+
+def dcf_withheld_reason(store: KernelStore, ticker: str, run: sqlite3.Row | None) -> str | None:
+    """Withhold ungraded or non-cleared driver DCFs (and any non-cleared graded DCF) from briefs."""
+    if run is None:
+        return None
+    from kernel import dcf_drivers, dcf_judge
+
+    detail = json.loads(run["detail_json"] or "{}")
+    engine = str(detail.get("engine") or "")
+    if dcf_judge.is_cleared(store, ticker):
+        return None
+    for job in (dcf_judge.JOB, dcf_judge.RUN_JOB):
+        held = dcf_judge.standing(store, ticker, job=job)
+        if held is not None and held.valid and held.result != "cleared":
+            return f"withheld ({held.result})"
+    if engine in dcf_drivers.ENGINES:
+        return "withheld (ungraded)"
+    return None
 
 
 def _add_peers(store: KernelStore, ticker: str, result: Valuation, as_of: dt.date) -> None:

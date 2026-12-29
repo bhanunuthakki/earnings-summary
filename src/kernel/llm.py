@@ -1,15 +1,19 @@
-"""The kernel's LLM transports: the membership ``claude -p`` CLI, Gemini through the Antigravity
-subscription (``agy -p``), and (for a model eval run given a spend cap only) Gemini's REST
+"""The kernel's LLM transports: Gemini through the Antigravity subscription (``agy -p``), the
+membership ``claude -p`` CLI, and (for a model eval run given a spend cap only) Gemini's REST
 ``generateContent``. No legacy imports.
 
-A subscription is the only automatic path for kernel work. ``CLAUDE_API_KEY`` (metered billing) is read
-only when the caller passes ``allow_api_key=True`` for one run and the subscription reports
-quota exhaustion. No provider key is inherited by a child process, so an ambient key cannot
-switch a call to metered billing. When the Claude plan does not include the model asked for,
-the call is made once more on ``FALLBACK_MODEL``, on the same subscription.
+A subscription is the only automatic path for kernel work. Default prompts run on ``MODEL``
+(``gemini-4-neon-high`` through ``agy -p``); when ``agy`` cannot run (quota, auth, missing CLI, or
+model unavailable), the call falls back once to ``FALLBACK_MODEL`` (``claude-opus-5-6``) on the
+Claude subscription CLI. PDF document reads go directly to ``claude -p``. ``CLAUDE_API_KEY``
+(metered billing) is read only when the caller passes ``allow_api_key=True`` for one run and the
+Claude subscription reports quota exhaustion. No provider key is inherited by a child process, so
+an ambient key cannot switch a call to metered billing. When a Claude plan does not include the
+Claude model asked for, the call is made once more on ``CLAUDE_FALLBACK_MODEL``, on the same
+subscription.
 
-``gemini`` is metered (the owner directed it for the monthly eval candidate, with a per-run
-spend cap). ``GEMINI_API_KEY`` comes from the app env file or the process and is sent only in
+``gemini`` is metered (available for a model eval candidate with a per-run spend cap).
+``GEMINI_API_KEY`` comes from the app env file or the process and is sent only in
 the ``x-goog-api-key`` header: never in a URL, an argument or a log. Its errors carry a reason
 code only (HTTP status or exception class), never response text, so nothing echoes the key.
 """
@@ -35,8 +39,9 @@ import requests
 
 from kernel.store import KernelStore
 
-MODEL = "claude-opus-5-6"  # owner decision 2026-12-25
-FALLBACK_MODEL = "claude-sonnet-5-6"  # for a Claude plan without the model asked for
+MODEL = "gemini-4-neon-high"  # owner decision 2026-12-28
+FALLBACK_MODEL = "claude-opus-5-6"  # Claude fallback when Gemini/agy is unavailable
+CLAUDE_FALLBACK_MODEL = "claude-sonnet-5-6"  # for a Claude plan without the model asked for
 TRANSPORT = "subscription_cli"
 API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
 API_KEY_VAR = "CLAUDE_API_KEY"  # pragma: allowlist secret
@@ -76,6 +81,9 @@ _AGY_SIZE = re.compile(r"(context|token|length|size|input)\w*( window)? limit|to
 _AGY_QUOTA = re.compile(r"quota|limit|resource.?exhausted")
 _AGY_AUTH = re.compile(
     r"sign in|signed out|not logged in|unauthenticated|authentication (required|failed|timed out)"
+)
+_AGY_UNAVAILABLE = re.compile(
+    r"model\b[^.\n]{0,40}\b(not (available|found|supported)|unavailable)|unknown model"
 )
 
 
@@ -213,31 +221,29 @@ def _num(value: object) -> int | None:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
-def complete(
+def _claude_complete(
     prompt: str,
     *,
-    model: str = MODEL,
-    timeout_s: int = 1200,
-    allow_api_key: bool = False,
+    model: str,
+    timeout_s: int,
+    allow_api_key: bool,
     documents: Sequence[bytes] = (),
 ) -> Completion:
-    """Run one prompt through ``claude -p`` on the subscription. ``documents`` are PDFs the
-    model reads as pages (text and image) before the prompt.
-
-    A plan that does not include ``model`` gets one more try on ``FALLBACK_MODEL``, still on the
-    subscription; the result names the model that answered and, in ``fallback_from``, ``model``.
-
-    With ``allow_api_key`` (the owner's per-run permission), a ``quota`` failure retries once
-    on ``CLAUDE_API_KEY``. A missing key fails as ``quota_no_api_key``.
-    """
+    """Run one prompt through ``claude -p`` on the subscription. A plan without ``model`` gets
+    one try on ``CLAUDE_FALLBACK_MODEL``; with ``allow_api_key``, a ``quota`` failure retries once
+    on ``CLAUDE_API_KEY`` (failing closed as ``quota_no_api_key`` when no key is configured)."""
     try:
         return _run(prompt, model=model, timeout_s=timeout_s, key=None, documents=documents)
     except LLMError as error:
         failed = error
-    if failed.reason == "model_unavailable" and model != FALLBACK_MODEL:
+    if failed.reason == "model_unavailable" and model != CLAUDE_FALLBACK_MODEL:
         try:
             done = _run(
-                prompt, model=FALLBACK_MODEL, timeout_s=timeout_s, key=None, documents=documents
+                prompt,
+                model=CLAUDE_FALLBACK_MODEL,
+                timeout_s=timeout_s,
+                key=None,
+                documents=documents,
             )
             return replace(done, fallback_from=model)
         except LLMError as error:
@@ -249,6 +255,59 @@ def complete(
     if key is None:
         raise LLMError("quota_no_api_key", model=model, transport=API_KEY_TRANSPORT)
     return _run(prompt, model=model, timeout_s=timeout_s, key=key, documents=documents)
+
+
+def complete(
+    prompt: str,
+    *,
+    model: str = MODEL,
+    timeout_s: int = 1200,
+    allow_api_key: bool = False,
+    documents: Sequence[bytes] = (),
+) -> Completion:
+    """Run one prompt on the active subscription transport. ``documents`` are PDFs the model reads
+    as pages (text and image) before the prompt; since ``agy -p`` accepts text only, PDF reads run
+    through ``claude -p`` on ``FALLBACK_MODEL``.
+
+    Gemini models run through ``agy -p``. When ``agy`` fails with a deferrable error (quota, auth,
+    missing CLI) or unavailable model, the call falls back once to ``FALLBACK_MODEL`` on the Claude
+    subscription CLI; the result names the model that answered and, in ``fallback_from``, ``model``.
+
+    With ``allow_api_key`` (the owner's per-run permission), a Claude ``quota`` failure retries
+    once on ``CLAUDE_API_KEY``. A missing key fails as ``quota_no_api_key``.
+    """
+    if is_gemini(model):
+        if documents:
+            return _claude_complete(
+                prompt,
+                model=FALLBACK_MODEL,
+                timeout_s=timeout_s,
+                allow_api_key=allow_api_key,
+                documents=documents,
+            )
+        try:
+            return agy_complete(prompt, model=agy_model(model), timeout_s=timeout_s)
+        except LLMError as failed:
+            if not (deferrable(failed) or failed.reason == "model_unavailable"):
+                raise
+        try:
+            done = _claude_complete(
+                prompt,
+                model=FALLBACK_MODEL,
+                timeout_s=timeout_s,
+                allow_api_key=allow_api_key,
+            )
+            return replace(done, fallback_from=model)
+        except LLMError as error:
+            error.fallback_from = model
+            raise
+    return _claude_complete(
+        prompt,
+        model=model,
+        timeout_s=timeout_s,
+        allow_api_key=allow_api_key,
+        documents=documents,
+    )
 
 
 # The CLI drops a message's PDFs over about 19 MB in total and still answers, as if there were none
@@ -402,6 +461,8 @@ def _agy_reason(text: str, default: str) -> str:
         return "auth"
     if _AGY_SIZE.search(low):  # waiting would not help
         return "prompt_too_long"
+    if _MODEL_UNAVAILABLE.search(low) or _AGY_UNAVAILABLE.search(low):
+        return "model_unavailable"
     return "quota" if _AGY_QUOTA.search(low) else default
 
 

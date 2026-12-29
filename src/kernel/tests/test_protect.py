@@ -412,10 +412,10 @@ def test_cli_backup_keep_and_drill(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("model", "installed", "problems", "warnings"),
     [
+        (llm.FALLBACK_MODEL, True, 0, 0),
+        (llm.FALLBACK_MODEL, False, 0, 1),  # it only judges: no failure
+        (llm.MODEL, False, 1, 0),  # it writes: nothing can run
         (llm.MODEL, True, 0, 0),
-        (llm.MODEL, False, 0, 1),  # it only judges: no failure
-        (llm.AGY_MODEL, False, 1, 0),  # it writes: nothing can run
-        (llm.AGY_MODEL, True, 0, 0),
     ],
 )
 def test_the_doctor_fails_on_a_missing_agy_only_when_it_is_the_writer(
