@@ -1,0 +1,668 @@
+"""``dcf_workspace``: lean personal-scale browser DCF workspace rendered by ``reader``.
+
+Delivers the four high-value pieces directly in Counterread without Excel or Google Sheets:
+1. Historical columns (5 FYs + LTM + implied Q4) beside the 10-year forecast (compact default).
+2. Top KPI strip with Base/Bear/Bull/Expected fair values, WACC, and Year-5 / Year-10 paid-out Exit IRR.
+3. Inline editable yellow anchor inputs calculated strictly in Python with a stale-tab 409 save guard.
+4. Clickable row side-panel popout with model rationale and verbatim speaker-labeled P/C call quotes.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import re
+import sqlite3
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
+from html import escape
+from typing import Any, cast
+from urllib.parse import quote
+
+from kernel import dcf_check, dcf_drivers, dcf_history, dcf_judge
+from kernel.store import KernelStore
+
+
+@dataclass(frozen=True)
+class _RowSpec:
+    rkey: str
+    label: str
+    fmt: str
+    hkey: str | None
+    f_fn: Callable[[dict[str, Any]], Any]
+    topic: str
+    lever: str | None
+    bold: bool
+    sub: bool
+    defn: str
+
+
+_CITE_STRIP = re.compile(r"\s*\[[fpsqt]:[A-Za-z0-9_.\-@]+\]")
+_HIST_COLS: tuple[str, ...] = ("fy_4", "fy_3", "fy_2", "fy_1", "fy_0", "ltm", "implied_q4")
+_COMPACT_HIST = frozenset({"fy_1", "fy_0", "ltm", "implied_q4"})
+_COMPACT_FC = frozenset({1, 2, 5, 10})
+
+_TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "revenue": ("revenue", "growth", "demand", "volume"),
+    "commerce": ("gmv", "marketplace", "commerce", "take rate", "items"),
+    "payments": ("tpv", "payment", "fintech", "acquiring", "take rate"),
+    "gross_profit": ("gross margin", "gross profit", "shipping", "fulfillment", "cost of"),
+    "sales_marketing": ("marketing", "sales", "customer acquisition", "incentive"),
+    "research_development": ("product development", "research", "r&d", "engineering", "ai"),
+    "credit": ("credit", "provision", "nimal", "npl", "delinquency", "portfolio"),
+    "ebit": ("operating income", "operating margin", "ebit", "leverage", "profitability"),
+    "capex": ("capex", "capital expenditure", "fulfillment center", "capacity", "infrastructure"),
+    "exit": ("long-term", "scale", "cash flow", "margin", "returns"),
+}
+
+
+def _clean_text(text: str) -> str:
+    return _CITE_STRIP.sub("", text).strip()
+
+
+def _fmt_usd(val: Any) -> str:
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return "—"
+    return f"${float(val):,.2f}"
+
+
+def _fmt_pct(val: Any) -> str:
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return "—"
+    return f"{float(val) * 100:.1f}%"
+
+
+def _fmt_cell(val: Any, fmt: str, sym: str = "$") -> str:
+    if not isinstance(val, (int, float)) or isinstance(val, bool):
+        return "<span class='dcf-na'>—</span>"
+    num = float(val)
+    if fmt == "pct":
+        return f"{num * 100:.1f}%"
+    sign = "-" if num < 0 else ""
+    return f"{sign}{sym}{abs(num):,.0f}"
+
+
+def _currency_symbol(currency: str) -> str:
+    return {"USD": "$", "EUR": "€", "GBP": "£", "JPY": "¥", "CHF": "CHF ", "TWD": "NT$"}.get(
+        currency.upper(), f"{currency.upper()} " if currency else "$"
+    )
+
+
+def _speaker_quotes(store: KernelStore, ticker: str) -> dict[str, list[dict[str, str]]]:
+    """Verbatim speaker-labeled quotes (P = prepared remarks, C = Q&A) from recent call transcripts."""
+    iid = store.issuer_id(ticker)
+    if iid is None:
+        return {}
+    calls = sorted(
+        store.documents(issuer_id=iid, kinds=["ir_transcript", "earnings_call_transcript"]),
+        key=lambda d: (str(d["period_end"] or ""), int(d["id"])),
+        reverse=True,
+    )
+    turns: list[dict[str, str]] = []
+    for doc in calls[:2]:
+        period = str(doc["period_end"] or "")[:10]
+        for row in store.passages(document_id=int(doc["id"])):
+            speaker = str(row["speaker"] or "").strip()
+            text = " ".join(str(row["text"] or "").split())
+            if (
+                not speaker
+                or len(text) < 70
+                or speaker.lower() in ("operator", "conference operator")
+            ):
+                continue
+            tag = "C" if "q&a" in str(row["kind"] or "").lower() else "P"
+            turns.append({"tag": tag, "speaker": speaker, "period": period, "text": text})
+    if not turns:
+        return {}
+    out: dict[str, list[dict[str, str]]] = {}
+    for topic, keywords in _TOPIC_KEYWORDS.items():
+        scored = [
+            (sum(1 for kw in keywords if kw in t["text"].lower()), t)
+            for t in turns
+            if any(kw in t["text"].lower() for kw in keywords)
+        ]
+        scored.sort(key=lambda pair: (-pair[0], -len(pair[1]["text"])))
+        picked: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for _, item in scored:
+            if len(picked) >= 2:
+                break
+            key = f"{item['speaker']}:{item['period']}"
+            if key in seen and len(scored) > 2:
+                continue
+            seen.add(key)
+            sents = re.split(r"(?<=[.!?])\s+", item["text"])
+            hit = next(
+                (i for i, s in enumerate(sents) if any(kw in s.lower() for kw in keywords)), 0
+            )
+            excerpt = " ".join(sents[hit : hit + 2])
+            if len(excerpt) > 360:
+                excerpt = excerpt[:357].rsplit(" ", 1)[0] + "..."
+            picked.append(
+                {
+                    "tag": item["tag"],
+                    "speaker": item["speaker"],
+                    "period": item["period"],
+                    "quote": excerpt,
+                }
+            )
+        out[topic] = picked
+    return out
+
+
+def _ensure_history(
+    store: KernelStore, ticker: str, row: sqlite3.Row, detail: Mapping[str, Any]
+) -> dict[str, Any]:
+    raw = detail.get("history")
+    if isinstance(raw, dict):
+        return cast(dict[str, Any], raw)
+    engine = str(detail.get("engine") or "")
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    if engine in dcf_drivers.ENGINES and "fiscal_year_end" in inputs:
+        spec = dcf_drivers.load_spec(ticker)
+        return cast(
+            dict[str, Any],
+            dcf_history.model_history(
+                store,
+                ticker,
+                engine,
+                inputs,
+                on=str(row["observed_on"])[:10],
+                spec=spec,
+                outputs=cast(dict[str, Any], detail.get("outputs") or {}),
+            ),
+        )
+    return {}
+
+
+def _hist_labels(inputs: Mapping[str, Any], hist: Mapping[str, Any]) -> dict[str, str]:
+    base_fy = dt.date.today().year
+    if isinstance(inputs.get("fiscal_year_end"), (int, float)):
+        base_fy = dt.date.fromordinal(int(inputs["fiscal_year_end"])).year
+    last_fy = base_fy - 1
+    out = {
+        "fy_4": f"FY{str(last_fy - 4)[-2:]}A",
+        "fy_3": f"FY{str(last_fy - 3)[-2:]}A",
+        "fy_2": f"FY{str(last_fy - 2)[-2:]}A",
+        "fy_1": f"FY{str(last_fy - 1)[-2:]}A",
+        "fy_0": f"FY{str(last_fy)[-2:]}A",
+        "ltm": "LTM",
+        "implied_q4": f"Imp. Q4'{str(base_fy)[-2:]}",
+    }
+    cols = cast(list[str], hist.get("columns") or [])
+    return {c: out.get(c, c) for c in _HIST_COLS if c in cols}
+
+
+def _key_editable_inputs(engine: str, inputs: Mapping[str, Any]) -> list[tuple[str, str, Any]]:
+    """Curated high-leverage yellow inputs shown inline above the full drawer."""
+    wanted: list[tuple[str, str]] = [
+        ("base:exit_multiple_y5", "Base Y5 Exit Multiple (x)"),
+        ("base:exit_multiple", "Base Y10 Exit Multiple (x)"),
+        ("bear:exit_multiple", "Bear Y10 Exit Multiple (x)"),
+        ("bull:exit_multiple", "Bull Y10 Exit Multiple (x)"),
+        ("base:gross_margin:y1", "Base Gross Margin Y1"),
+        ("base:gross_margin:y10", "Base Gross Margin Y10"),
+        ("base:sales_marketing:y10", "Base S&M % Y10"),
+        ("base:capex:y10", "Base CapEx % Y10"),
+        ("base:sbc:y10", "Base SBC % Y10"),
+        ("beta", "CAPM Beta"),
+        ("country_risk_premium", "Country Risk Premium"),
+        ("risk_free_rate", "Risk-Free Rate"),
+        ("exit_multiple", "Exit Multiple (x)"),
+        ("near_op_margin", "Near Operating Margin"),
+        ("terminal_op_margin", "Terminal Operating Margin"),
+        ("terminal_growth_g", "Terminal Growth g"),
+    ]
+    del engine
+    return [
+        (key, label, inputs[key])
+        for key, label in wanted
+        if key in inputs
+        and isinstance(inputs[key], (int, float))
+        and not isinstance(inputs[key], bool)
+    ][:10]
+
+
+def workspace_html(
+    store: KernelStore,
+    ticker: str,
+    row: sqlite3.Row,
+    detail: Mapping[str, Any],
+    preview: Mapping[str, Any] | None = None,
+) -> str:
+    """Render the lean browser DCF workspace (KPI strip + historical/forecast grid + inline
+    yellow inputs with 409 stale-tab guard + clickable row side-panel popout)."""
+    active = preview if preview is not None else detail
+    inputs = cast(dict[str, Any], active.get("inputs") or {})
+    outputs = cast(dict[str, Any], active.get("outputs") or {})
+    scenarios = cast(dict[str, Any], active.get("scenarios") or {})
+    engine = str(active.get("engine") or detail.get("engine") or "")
+    hist = _ensure_history(store, ticker, row, detail)
+    currency = str(hist.get("currency") or row["currency"] or "USD")
+    sym = _currency_symbol(currency)
+    run_id = int(row["id"])
+
+    # --- 1. Top KPI strip ---
+    base_val = cast(dict[str, Any], scenarios.get("base") or {}).get("value_per_share")
+    bear_val = cast(dict[str, Any], scenarios.get("bear") or {}).get("value_per_share")
+    bull_val = cast(dict[str, Any], scenarios.get("bull") or {}).get("value_per_share")
+    exp_val = scenarios.get("expected")
+    price = inputs.get("price")
+    upside = (
+        (float(base_val) / float(price) - 1.0)
+        if isinstance(base_val, (int, float))
+        and isinstance(price, (int, float))
+        and float(price) > 0
+        else None
+    )
+    exit_base = cast(
+        dict[str, Any], cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {}
+    )
+    y5 = cast(dict[str, Any], exit_base.get("5") or {})
+    y10 = cast(dict[str, Any], exit_base.get("10") or {})
+    report = dcf_check.check_run(store, row)
+    cleared = dcf_judge.is_cleared(store, ticker)
+    grade_lbl = "Cleared" if cleared else "Ungraded / not cleared"
+
+    kpis = [
+        (
+            "Base fair value" + (" (preview)" if preview is not None else ""),
+            _fmt_usd(base_val),
+            f"Price {_fmt_usd(price)}" + (f" ({upside:+.1%})" if upside is not None else ""),
+        ),
+        (
+            "Bear / Bull",
+            f"{_fmt_usd(bear_val)} / {_fmt_usd(bull_val)}",
+            f"Expected {_fmt_usd(exp_val)}",
+        ),
+        (
+            "WACC / Cost of equity",
+            f"{_fmt_pct(outputs.get('wacc'))} / {_fmt_pct(outputs.get('cost_of_equity'))}",
+            engine,
+        ),
+        (
+            "Year-5 Exit IRR",
+            _fmt_pct(y5.get("irr")),
+            f"Paid-out · {y5['exit_multiple']}x EBITDA"
+            if y5.get("exit_multiple")
+            else "Not configured",
+        ),
+        (
+            "Year-10 Exit IRR",
+            _fmt_pct(y10.get("irr")),
+            (
+                f"Paid-out · {y10['exit_multiple']}x · {float(y10['moic']):.2f}x MOIC"
+                if y10.get("exit_multiple") and y10.get("moic")
+                else "Paid-out basis"
+            ),
+        ),
+        (
+            "Grade & checks",
+            grade_lbl,
+            f"{len(report.blocks)} blocks · {len(report.flags)} flags",
+        ),
+    ]
+    kpi_strip = (
+        "<div class='dcf-kpi-strip'>"
+        + "".join(
+            f"<div class='dcf-kpi'><span class='k-label'>{escape(lbl)}</span>"
+            f"<strong class='dcf-kpi-val'>{escape(val)}</strong>"
+            f"<span class='dcf-kpi-sub'>{escape(note)}</span></div>"
+            for lbl, val, note in kpis
+        )
+        + "</div>"
+    )
+
+    # --- 2. Historical + Forecast Model Grid + Side-Panel Templates ---
+    f_rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    hist_rows = {str(r["key"]): r for r in cast(list[dict[str, Any]], hist.get("rows") or [])}
+    h_labels = _hist_labels(inputs, hist)
+    h_cols = list(h_labels)
+    fc_years = list(range(1, len(f_rows) + 1))
+    first_fy = (
+        dt.date.fromordinal(int(inputs["fiscal_year_end"])).year
+        if isinstance(inputs.get("fiscal_year_end"), (int, float))
+        else dt.date.today().year
+    )
+    ap = cast(
+        dict[str, Any],
+        cast(dict[str, Any], detail.get("source") or {}).get("assumption_pass") or {},
+    )
+    ap_why = cast(dict[str, Any], ap.get("why") or {})
+    quotes_by_topic = _speaker_quotes(store, ticker)
+
+    def hval(hkey: str | None, col: str) -> tuple[Any, str]:
+        if not hkey or hkey not in hist_rows:
+            return None, "missing"
+        cell = cast(dict[str, Any], (hist_rows[hkey].get("cells") or {}).get(col) or {})
+        return cell.get("value"), str(cell.get("tier") or "missing")
+
+    fy0_rev = hval("revenue", "fy_0")[0]
+
+    def _rev_growth(r: dict[str, Any]) -> Any:
+        y = int(r.get("year") or 0)
+        rev = r.get("revenue")
+        if not isinstance(rev, (int, float)):
+            return None
+        prev = f_rows[y - 2].get("revenue") if y > 1 else fy0_rev
+        return (
+            (float(rev) / float(prev) - 1.0)
+            if isinstance(prev, (int, float)) and float(prev) > 0
+            else None
+        )
+
+    def _ebit(r: dict[str, Any]) -> Any:
+        return r["ebit"] if r.get("ebit") is not None else r.get("profit")
+
+    specs: list[_RowSpec] = [
+        _RowSpec(
+            "revenue",
+            "Net revenue",
+            "m",
+            "revenue",
+            lambda r: r.get("revenue"),
+            "revenue",
+            None,
+            True,
+            False,
+            "Consolidated net revenue.",
+        ),
+        _RowSpec(
+            "revenue_growth",
+            "Revenue growth YoY",
+            "pct",
+            "revenue_growth",
+            _rev_growth,
+            "revenue",
+            None,
+            False,
+            True,
+            "Year-over-year net revenue growth.",
+        ),
+        _RowSpec(
+            "seg_a",
+            "Primary segment revenue",
+            "m",
+            "seg_a_revenue",
+            lambda r: r.get("seg_a"),
+            "commerce",
+            "seg_a_take_rate",
+            False,
+            True,
+            "Primary operating segment revenue.",
+        ),
+        _RowSpec(
+            "gross_profit",
+            "Gross profit",
+            "m",
+            "gross_profit",
+            lambda r: r.get("gross_profit"),
+            "gross_profit",
+            "gross_margin",
+            True,
+            False,
+            "Historicals: GAAP incl. D&A. Forecast: ex-D&A and ex-SBC where modeled.",
+        ),
+        _RowSpec(
+            "gross_margin",
+            "Gross margin %",
+            "pct",
+            "gross_margin",
+            lambda r: (
+                float(r["gross_profit"]) / float(r["revenue"])
+                if r.get("gross_profit") is not None and r.get("revenue")
+                else None
+            ),
+            "gross_profit",
+            "gross_margin",
+            False,
+            True,
+            "Gross profit divided by net revenue.",
+        ),
+        _RowSpec(
+            "sales_marketing",
+            "Sales & marketing",
+            "m",
+            "sales_and_marketing",
+            lambda r: r.get("sales_marketing"),
+            "sales_marketing",
+            "sales_marketing",
+            False,
+            True,
+            "Sales and marketing operating expense.",
+        ),
+        _RowSpec(
+            "research_dev",
+            "Research & development",
+            "m",
+            "research_and_development",
+            lambda r: r.get("research_development"),
+            "research_development",
+            "research_development",
+            False,
+            True,
+            "Product and technology development expense.",
+        ),
+        _RowSpec(
+            "general_admin",
+            "General & administrative",
+            "m",
+            "general_and_administrative",
+            lambda r: r.get("general_admin"),
+            "ebit",
+            "general_admin",
+            False,
+            True,
+            "General and administrative expense.",
+        ),
+        _RowSpec(
+            "credit_losses",
+            "Credit loss provisions",
+            "m",
+            "opex_provision",
+            lambda r: r.get("credit_losses"),
+            "credit",
+            "credit_loss_rate",
+            False,
+            True,
+            "Provision for credit losses on lending portfolio.",
+        ),
+        _RowSpec(
+            "ebit",
+            "Operating income (EBIT)",
+            "m",
+            "ebit",
+            _ebit,
+            "ebit",
+            None,
+            True,
+            False,
+            "GAAP operating income after D&A and SBC.",
+        ),
+        _RowSpec(
+            "ebit_margin",
+            "Operating margin %",
+            "pct",
+            "ebit_margin",
+            lambda r: (
+                float(_ebit(r)) / float(r["revenue"])
+                if _ebit(r) is not None and r.get("revenue")
+                else None
+            ),
+            "ebit",
+            None,
+            False,
+            True,
+            "Operating income divided by net revenue.",
+        ),
+        _RowSpec(
+            "capex",
+            "Capital expenditure",
+            "m",
+            "capex",
+            lambda r: r.get("capex"),
+            "capex",
+            "capex",
+            False,
+            True,
+            "Capital expenditures.",
+        ),
+        _RowSpec(
+            "sbc",
+            "Stock-based compensation",
+            "m",
+            "sbc",
+            lambda r: r.get("sbc"),
+            "ebit",
+            "sbc",
+            False,
+            True,
+            "Stock-based compensation expensed in owner cash flow.",
+        ),
+        _RowSpec(
+            "owner_fcf",
+            "Owner free cash flow",
+            "m",
+            "owner_fcf",
+            lambda r: r.get("owner_ufcf") if r.get("owner_ufcf") is not None else r.get("fcf"),
+            "exit",
+            None,
+            True,
+            False,
+            "Historicals: CFO minus CapEx minus SBC. Forecast: unlevered owner FCF.",
+        ),
+    ]
+
+    grid_html = ""
+    templates: list[str] = []
+    if f_rows or h_cols:
+        head_cells = ["<th>Line item</th>"]
+        for c in h_cols:
+            extra = "" if c in _COMPACT_HIST else " data-dcf-extra hidden"
+            head_cells.append(f"<th class='num'{extra}>{escape(h_labels[c])}</th>")
+        for idx, y in enumerate(fc_years):
+            extra = "" if y in _COMPACT_FC else " data-dcf-extra hidden"
+            div = " dcf-divider" if idx == 0 else ""
+            fy_lbl = f"FY{str(first_fy + y - 1)[-2:]}E"
+            head_cells.append(f"<th class='num{div}'{extra}>{escape(fy_lbl)}</th>")
+
+        body_rows: list[str] = []
+        for sp in specs:
+            rkey, label, fmt, hkey, f_fn, topic, lever, bold, sub, defn = (
+                sp.rkey,
+                sp.label,
+                sp.fmt,
+                sp.hkey,
+                sp.f_fn,
+                sp.topic,
+                sp.lever,
+                sp.bold,
+                sp.sub,
+                sp.defn,
+            )
+            h_cells_data = [hval(hkey, c) for c in h_cols]
+            f_cells_data = [f_fn(f_rows[y - 1]) for y in fc_years]
+            if all(v is None for v, _ in h_cells_data) and all(v is None for v in f_cells_data):
+                continue
+            row_cls = " ".join(
+                p for p in ("dcf-row", "dcf-bold" if bold else "", "dcf-sub" if sub else "") if p
+            )
+            tds = [f"<td title='{escape(label)}'>{escape(label)}</td>"]
+            for c, (val, tier) in zip(h_cols, h_cells_data, strict=True):
+                extra = "" if c in _COMPACT_HIST else " data-dcf-extra hidden"
+                dot = (
+                    f"<span class='dcf-dot dcf-t-{escape(tier)}' title='{escape(tier)}'></span>"
+                    if val is not None
+                    else ""
+                )
+                tds.append(f"<td class='num'{extra}>{dot}{_fmt_cell(val, fmt, sym)}</td>")
+            for idx, (y, val) in enumerate(zip(fc_years, f_cells_data, strict=True)):
+                extra = "" if y in _COMPACT_FC else " data-dcf-extra hidden"
+                div = " dcf-divider" if idx == 0 else ""
+                tds.append(f"<td class='num{div}'{extra}>{_fmt_cell(val, fmt, sym)}</td>")
+            body_rows.append(
+                f"<tr class='{row_cls}' data-dcf-row='{escape(rkey)}'>{''.join(tds)}</tr>"
+            )
+
+            # Build clickable side-panel <template> for this row
+            sp_parts: list[str] = []
+            rec = ap_why.get(lever) if lever else None
+            if isinstance(rec, dict):
+                rec_d = cast(dict[str, Any], rec)
+                texts = [
+                    _clean_text(str(rec_d[k])) for k in ("anchor", "reasoning") if rec_d.get(k)
+                ]
+                if texts:
+                    sp_parts.append(
+                        "<div class='dcf-sp-sec'><span class='k-label'>Model rationale</span>"
+                        f"<p>{escape(' '.join(texts))}</p></div>"
+                    )
+            quotes = quotes_by_topic.get(topic) or []
+            if quotes:
+                cards = "".join(
+                    f"<div class='dcf-quote dcf-q-{escape(q['tag'])}'>"
+                    f"<div class='dcf-q-meta'><span class='dcf-q-badge'>{escape(q['tag'])}</span>"
+                    f"<span>{escape(q['speaker'])} · {escape(q['period'])}</span></div>"
+                    f"<p>“{escape(q['quote'])}”</p></div>"
+                    for q in quotes
+                )
+                sp_parts.append(
+                    "<div class='dcf-sp-sec'><span class='k-label'>Verbatim call quotes (P = prepared, C = Q&amp;A)</span>"
+                    f"{cards}</div>"
+                )
+            else:
+                sp_parts.append(
+                    "<p class='sub'>No direct earnings call quotes matched for this line.</p>"
+                )
+            sp_parts.append(
+                f"<details class='dcf-def'><summary class='sub'>Definition &amp; accounting basis</summary>"
+                f"<p class='sub'>{escape(defn)}</p></details>"
+            )
+            templates.append(
+                f"<template id='dcf-tpl-{escape(rkey)}' data-title='{escape(label)}'>{''.join(sp_parts)}</template>"
+            )
+
+        grid_html = (
+            "<div class='dcf-ws' data-dcf-ws>"
+            "<div class='dcf-ws-bar'>"
+            "<span class='sub'>Click any row for context &amp; verbatim call quotes · "
+            "<span class='dcf-dot dcf-t-reported'></span>Reported "
+            "<span class='dcf-dot dcf-t-derived'></span>Derived "
+            "<span class='dcf-dot dcf-t-inferred'></span>Inferred</span>"
+            "<div class='dcf-ws-btns'>"
+            "<button type='button' class='k-btn k-btn-quiet k-btn-sm' data-dcf-toggle-cols>Show all 5Y hist + 10Y forecast</button>"
+            "</div></div>"
+            "<div class='dcf-ws-split' data-dcf-split>"
+            "<div class='dcf-grid-scroll'>"
+            f"<table class='dcf-grid'><thead><tr>{''.join(head_cells)}</tr></thead>"
+            f"<tbody>{''.join(body_rows)}</tbody></table></div>"
+            "<aside class='dcf-side' data-dcf-side hidden>"
+            "<div class='dcf-side-head'><h3 data-dcf-side-title>Line context</h3>"
+            "<div class='dcf-ws-btns'>"
+            "<button type='button' class='k-btn k-btn-quiet k-btn-sm' data-dcf-expand>Split 50/50</button>"
+            "<button type='button' class='k-btn k-btn-quiet k-btn-sm' data-dcf-close>Close</button>"
+            "</div></div><div data-dcf-side-body></div></aside>"
+            "</div>"
+            f"{''.join(templates)}</div>"
+        )
+
+    # --- 3. Inline editable yellow anchor inputs (Python recalc + 409 stale-tab guard) ---
+    quick = _key_editable_inputs(engine, inputs)
+    quick_html = ""
+    if quick:
+        cells = "".join(
+            f"<label class='dcf-yellow-item'><span class='k-label'>{escape(lbl)}</span>"
+            f"<input class='dcf-yellow-input' name='in:{escape(key)}' value='{escape(str(val))}' aria-label='{escape(key)}'></label>"
+            for key, lbl, val in quick
+        )
+        quick_html = (
+            f"<form class='dcf-quick-form' method='post' action='/dcf/{quote(ticker)}'>"
+            f"<input type='hidden' name='expected_run_id' value='{run_id}'>"
+            f"<div class='dcf-yellow-grid'>{cells}</div>"
+            "<div class='dcf-tools'>"
+            "<input name='reason' placeholder='Why the inputs changed (optional)' aria-label='Reason'>"
+            "<button class='k-btn k-btn-quiet k-btn-sm' name='action' value='preview'>Recalculate in Python</button>"
+            "<button class='k-btn k-btn-primary k-btn-sm' name='action' value='save'>Save as new run</button>"
+            "</div></form>"
+        )
+
+    return kpi_strip + grid_html + quick_html

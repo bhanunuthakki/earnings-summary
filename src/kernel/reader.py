@@ -47,6 +47,7 @@ from kernel import (
     dcf_judge,
     dcf_readiness,
     dcf_sheets,
+    dcf_workspace,
     decisions,
     etf,
     extract,
@@ -1645,14 +1646,21 @@ def _lever_rows(levers: list[dict[str, Any]]) -> list[str]:
 _REASON = "<input name='reason' placeholder='Why the numbers changed' aria-label='Reason'>"
 
 
-def _editor(ticker: str, inputs: dict[str, Any], *, open_: bool = False) -> str:
+def _editor(
+    ticker: str, inputs: dict[str, Any], *, open_: bool = False, run_id: int | None = None
+) -> str:
     fields = "".join(
         f"<tr><td class='mono'>{escape(k)}</td><td><input name='in:{escape(k)}' value='{escape(str(v))}' aria-label='{escape(k)}'></td></tr>"
         for k, v in sorted(inputs.items())
         if isinstance(v, (int, float, str)) and not isinstance(v, bool)
     )
+    guard = (
+        f"<input type='hidden' name='expected_run_id' value='{run_id}'>"
+        if run_id is not None
+        else ""
+    )
     form = (
-        f"<form method='post' action='/dcf/{quote(ticker)}'>"
+        f"<form method='post' action='/dcf/{quote(ticker)}'>{guard}"
         f"{_table(['Input', 'Value'], [fields])}"
         f"{_REASON} <button class='k-btn k-btn-quiet' name='action' value='preview'>Preview</button> "
         "<button class='k-btn k-btn-primary' name='action' value='save'>Save as a new run</button></form>"
@@ -1711,7 +1719,8 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
                 [*_scenario_rows(out)],
             ),
         )
-    editor = _editor(ticker, inputs)
+    editor = _editor(ticker, inputs, run_id=int(row["id"]))
+    workspace = dcf_workspace.workspace_html(store, ticker, row, detail, preview)
     review = dcf.review_state(store, row, dt.date.today().isoformat())
     signable = review.state == "unreviewed" and review.gap is not None
     head = (
@@ -1736,7 +1745,8 @@ def dcf_panel(store: KernelStore, ticker: str, preview: dict[str, Any] | None = 
     common = cast(dict[str, Any], detail.get("source") or {}).get("shared")
     tests = _dcf_tests(store, row, detail)
     return (
-        f"<div class='prose'>{markdown(head)}</div>"
+        workspace
+        + f"<div class='prose'>{markdown(head)}</div>"
         + (_signoff_form(ticker, int(row["id"])) if signable else "")
         + "<p class='k-label'><a href='/dcf/assumptions'>Shared assumptions</a> (risk-free rate, "
         "equity premium, tax rate)"
@@ -3047,9 +3057,32 @@ def make_handler(
                         return
                     back = shown or f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "dcf":
+                    who = path[1].upper()
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
-                    base = dcf.latest(store, path[1].upper())
                     today = dt.date.today().isoformat()
+                    preview = form.get("action") != "save"
+                    expected = form.get("expected_run_id", "").strip()
+                    if not preview:
+                        store.begin()
+                    base = dcf.latest(store, who)
+                    if (
+                        not preview
+                        and expected
+                        and base is not None
+                        and str(base["id"]) != expected
+                    ):
+                        store.rollback()
+                        msg = (
+                            f"Stale tab: another edit saved run [s:{base['id']}] while you were "
+                            f"editing [s:{expected}]. Reload the page before saving."
+                        )
+                        page = _page(
+                            "Conflict",
+                            _mast("Stale tab", "Conflict")
+                            + f"<p>{escape(msg)}</p><p>{_anchor(f'/c/{quote(who)}', 'Reload')}</p>",
+                        )
+                        self._send_page(store, page, HTTPStatus.CONFLICT)
+                        return
                     loaded: object = json.loads(base["detail_json"] or "{}") if base else {}
                     stored = (
                         cast(dict[str, object], loaded).get("inputs")
@@ -3059,11 +3092,10 @@ def make_handler(
                     known = (
                         cast(dict[str, object], stored)
                         if isinstance(stored, dict)
-                        else dict(dcf.seed(store, path[1].upper(), on=today)[0])
+                        else dict(dcf.seed(store, who, on=today)[0])
                     )
                     changes = {k: v for k, v in changes.items() if str(known.get(k)) != v}
-                    preview = form.get("action") != "save"
-                    who, why = path[1].upper(), form.get("reason")
+                    why = form.get("reason")
                     done = (
                         dcf.edit(store, who, changes, on=today, preview=preview, reason=why)
                         if base
@@ -3072,13 +3104,12 @@ def make_handler(
                     if preview and isinstance(done, dict):
                         page = _page(
                             "DCF preview",
-                            _mast(f"{path[1].upper()} DCF", "Preview")
-                            + dcf_panel(store, path[1].upper(), done),
+                            _mast(f"{who} DCF", "Preview") + dcf_panel(store, who, done),
                         )
                         self._send_page(store, page)
                         return
                     store.commit()
-                    back = f"/c/{quote(path[1].upper())}"
+                    back = f"/c/{quote(who)}"
                 else:
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return

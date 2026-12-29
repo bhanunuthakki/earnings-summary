@@ -273,6 +273,9 @@ def _seed_meli_store(
     return store, row
 
 
+seed_meli_store = _seed_meli_store
+
+
 def test_model_history_implied_q4_split_opex_and_break_propagation(tmp_path: Path) -> None:
     store3, row3 = _seed_meli_store(tmp_path / "q3", q_count=3, add_break=True)
     detail3 = json.loads(row3["detail_json"])
