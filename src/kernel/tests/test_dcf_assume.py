@@ -138,7 +138,11 @@ def test_an_fcff_run_keeps_its_answer_shape_and_basis(tmp_path: Path, basis: str
     store = kit.store_for(tmp_path, "ACME")
     kit.evidence(store, "ACME")
     kit.saved(store, "ACME", "fcff", FCFF | ({"margin_basis": basis} if basis else {}))
-    got, asked = _propose(store, "ACME", assumption_answer(revenue_cite(store)))
+    cite = revenue_cite(store)
+    ans = assumption_answer(cite, narrative=f"Revenue was $950 million {cite}. Growth fades.")
+    for rec in ans["assumption_records"]:
+        rec["anchor"] = f"FY2025 revenue was $950 million {cite}."
+    got, asked = _propose(store, "ACME", ans)
     assert "Margin basis of this task: ex_sbc." in asked and '"levers"' not in asked
     assert got["changes"]["near_op_margin"] == "0.22" and got["record_issues"] == []
     assert got["changes"]["seg:Core:near"] == "0.1" and got["conflicts"] == {}
@@ -288,6 +292,7 @@ def test_context_includes_extra_opex_consensus_eps_and_spec_historical_metrics(
     store.ensure_metrics(
         [
             {"key": "fin:research_and_development", "family": "financial", "label": "R&D"},
+            {"key": "fin:sga", "family": "financial", "label": "SG&A"},
             {"key": "kpi:NOW:adjusted_fcf", "family": "kpi", "label": "Adjusted FCF"},
         ]
     )
@@ -301,6 +306,19 @@ def test_context_includes_extra_opex_consensus_eps_and_spec_historical_metrics(
                 "period_end": "2025-12-31",
                 "period_type": "FY",
                 "value": 2_500_000_000.0,
+                "unit": "USD",
+                "currency": "USD",
+                "dims_json": "{}",
+                "kind": "reported",
+                "status": "admitted",
+            },
+            {
+                "issuer_id": issuer_id,
+                "document_id": doc_id,
+                "metric_key": "fin:sga",
+                "period_end": "2025-12-31",
+                "period_type": "FY",
+                "value": 1_800_000_000.0,
                 "unit": "USD",
                 "currency": "USD",
                 "dims_json": "{}",
@@ -330,6 +348,7 @@ def test_context_includes_extra_opex_consensus_eps_and_spec_historical_metrics(
     assert spec is not None
     ctx = dcf_assume.context(store, "NOW", detail["inputs"], on=kit.ON, spec=spec)
     assert "fin:research_and_development FY 2025-12-31" in ctx
+    assert "fin:sga FY 2025-12-31" in ctx
     assert "consensus EPS 2026-12-31:" in ctx and "consensus EPS 2027-12-31:" in ctx
     assert "3,400,000,000" in ctx and "e+" not in ctx
 
@@ -407,52 +426,65 @@ def test_review_mode_two_pass_diagnostics_non_monotonic_and_save(tmp_path: Path)
     assert saved_ap["audit"]["revision_reason"] == p2["revision_reason"]
 
 
-def test_review_mode_repairs_withheld_prose_and_record_preserving_levers(tmp_path: Path) -> None:
+def test_save_fails_closed_on_withheld_prose_records_and_foreign_issuer_cites(
+    tmp_path: Path,
+) -> None:
     store = _store(tmp_path, "NOW")
     cite = _cite(store, "NOW")
-    p1 = _answer("NOW", cite, base__expansion=[0.21, 0.19, 0.15, 0.11])
-    # Pass 2 deliberately embeds a mismatched number next to a real cite in BOTH narrative & a record
-    p2 = _answer("NOW", cite, base__expansion=[0.21, 0.19, 0.15, 0.11])
-    p2["revision_reason"] = None
-    p2["narrative"] = f"Revenue was $999,999 million {cite}. Expansion carries the growth."
-    p2["assumption_records"][0]["anchor"] = f"Reported revenue was $888,888 million {cite}."
-    p2["review_reasons"] = {
-        "implied_g": "Exit multiple reflects mature software cash conversion.",
-        "fade_check": "Exit multiple sits modestly outside default fade band.",
-        "cross_check_gap": "Perpetuity cross-check diverges due to growth duration.",
-        "bear_implied_g_above_base": "Bear margin compression lowers Y10 FCF base.",
-        "implied_q4": "Q4 seasonality lifts billings and margin.",
-        "wc_sanity": "Working capital ratios reflect latest quarter.",
-        "negative_cash_floor": "Revolving credit covers peak capex.",
+    # 1. Withheld narrative & record in propose() populate record_issues and block save()
+    bad = _answer("NOW", cite, base__expansion=[0.21, 0.19, 0.15, 0.11])
+    bad["narrative"] = f"Revenue was $999,999 million {cite}. Expansion carries the growth."
+    bad["assumption_records"][0]["anchor"] = f"Reported revenue was $888,888 million {cite}."
+    got, _ = _propose(store, "NOW", bad)
+    assert "narrative" in got["withheld"]
+    assert "withheld" in got["why"][bad["assumption_records"][0]["field"]]
+    assert any("narrative: withheld" in i for i in got["record_issues"])
+    with pytest.raises(dcf.DcfError, match="cannot be saved"):
+        dcf_assume.save(store, "NOW", got, on=kit.ON)
+    # Even if a caller strips record_issues, save() still fails closed on withheld prose/records
+    tampered: dict[str, Any] = {**got, "record_issues": []}
+    with pytest.raises(dcf.DcfError, match="withheld"):
+        dcf_assume.save(store, "NOW", tampered, on=kit.ON)
+    tampered_rec: dict[str, Any] = {
+        **got,
+        "record_issues": [],
+        "withheld": {},
+        "prose": {**got["prose"], "narrative": f"Revenue was $950 million {cite}."},
     }
-    repair = {
-        "narrative": f"Revenue was $950 million {cite}. Expansion carries the growth.",
-        "reasoning": p2["reasoning"],
-        "consensus_comparison": p2["consensus_comparison"],
-        "review_reasons": p2["review_reasons"],
-        "repaired_records": [
-            {
-                **p2["assumption_records"][0],
-                "anchor": f"Revenue was $950 million {cite}. Expansion is inferred from renewals.",
-            }
-        ],
-    }
-    prompts: list[str] = []
-    replies = [json.dumps(p1), json.dumps(p2), json.dumps(repair)]
+    with pytest.raises(dcf.DcfError, match="withheld or incomplete records"):
+        dcf_assume.save(store, "NOW", tampered_rec, on=kit.ON)
 
-    def fake(prompt: str) -> llm.Completion:
-        prompts.append(prompt)
-        return llm.Completion(text=replies.pop(0), model="gemini-4-neon-high")
-
-    got = dcf_assume.propose(store, "NOW", on=kit.ON, complete=fake, review=True)
-    assert len(prompts) == 3  # Pass 1 + Pass 2 + 1-shot text-only repair
-    assert "withheld_records" in prompts[2] and "figure_not_in_cited_source" in prompts[2]
-    assert got["withheld"] == {}
-    assert all("withheld" not in rec for rec in got["why"].values())
-    assert got["record_issues"] == []
-    # Numeric levers preserved identically
-    assert got["changes"]["base:expansion:y1"] == "0.21"
-    assert got["changes"]["base:expansion:y10"] == "0.11"
+    # 2. Foreign-issuer fact cited in NOW prose is blocked by issuer_id in _gate()
+    other_id = store.insert_one(
+        "issuers", {"ticker": "OTHER", "list_type": "watchlist", "name": "Other Corp"}
+    )
+    other_doc = store.insert_one(
+        "documents", {"issuer_id": other_id, "kind": "sec_annual_report", "source": "sec_edgar"}
+    )
+    foreign_fid = store.insert_one(
+        "facts",
+        {
+            "issuer_id": other_id,
+            "document_id": other_doc,
+            "metric_key": "fin:revenue",
+            "period_end": "2025-12-31",
+            "period_type": "FY",
+            "value": 500_000_000.0,
+            "unit": "USD",
+            "currency": "USD",
+            "dims_json": "{}",
+            "kind": "reported",
+            "status": "admitted",
+        },
+    )
+    store.commit()
+    foreign_ans = _answer("NOW", cite, base__expansion=[0.21, 0.19, 0.15, 0.11])
+    foreign_ans["narrative"] = f"Revenue was $500 million [f:{foreign_fid}]."
+    got_foreign, _ = _propose(store, "NOW", foreign_ans)
+    assert "narrative" in got_foreign["withheld"]
+    assert "issuer_mismatch" in got_foreign["withheld"]["narrative"][0]["reason"]
+    with pytest.raises(dcf.DcfError, match="cannot be saved"):
+        dcf_assume.save(store, "NOW", got_foreign, on=kit.ON)
 
 
 def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unexplained_flags(
@@ -492,6 +524,7 @@ def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unex
         "implied_q4": "Q4 seasonality.",
         "wc_sanity": "Working capital ratios reflect latest quarter.",
         "negative_cash_floor": "Revolving credit covers peak capex.",
+        "class_check": "Growth class reflects durable expansion.",
     }
     prompts: list[str] = []
     replies = [json.dumps(p1), json.dumps(p2)]
@@ -503,6 +536,9 @@ def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unex
     got = dcf_assume.propose(store, "NOW", on=kit.ON, complete=fake, review=True)
     # P0 #1: owner-set price must not leak into blind Pass 1
     assert "123.45" not in prompts[0]
+    # Top-level prompt_sha256 matches Pass 2 (same pass as out["model"])
+    assert got["prompt_sha256"] == got["audit"]["passes"]["pass2"]["prompt_sha256"]
+    assert got["model"] == got["audit"]["passes"]["pass2"]["model"]
     # P0 #3: carried source.reasons survive save alongside synced reasons
     row = dcf_assume.save(store, "NOW", got, on=kit.ON)
     saved_reasons: dict[str, Any] = json.loads(row["detail_json"])["source"].get("reasons") or {}
@@ -518,51 +554,221 @@ def test_review_mode_hides_owner_price_preserves_carried_reasons_and_blocks_unex
         dcf_assume.save(store, "NOW", bad_prop, on=kit.ON)
 
 
-def test_fcff_repair_matches_response_field_names_and_rejects_worse_repair(tmp_path: Path) -> None:
-    store = kit.store_for(tmp_path, "ACME")
-    kit.evidence(store, "ACME")
-    kit.saved(store, "ACME", "fcff", FCFF)
-    cite = revenue_cite(store)
-    p1 = assumption_answer(cite)
-    p2 = assumption_answer(cite)
-    p2["revision_reason"] = None
-    p2["review_reasons"] = {
-        "implied_g": "Steady state.",
-        "fade_check": "Durability.",
-        "cross_check_gap": "Growth fade.",
-        "bear_implied_g_above_base": "Bear base.",
-        "implied_q4": "Seasonality.",
-        "wc_sanity": "Working capital.",
-        "negative_cash_floor": "Cash flow.",
+def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_anchor_years(
+    tmp_path: Path,
+) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    # Seed a run with a stale price, a stale bear:expansion:y3 cliff, and an owner-set bull:expansion:y3
+    seeded = MODELS["NOW"] | {
+        "price": 100.0,
+        "bear:expansion:y3": 0.01,
+        "bull:expansion:y3": 0.25,
     }
-    # Deliberately break the segments.Core.near_term_growth record citation (FCFF mapped key != field name)
-    p2["assumption_records"][0]["anchor"] = f"Reported revenue was $999,999 million {cite}."
-    repaired = {
-        "narrative": p2["narrative"],
-        "reasoning": p2["reasoning"],
-        "consensus_comparison": p2["consensus_comparison"],
-        "review_reasons": p2["review_reasons"],
+    kit.saved(
+        store,
+        "NOW",
+        ENGINE,
+        seeded,
+        source={"overrides": [{"key": "bull:expansion:y3", "to": 0.25, "reason": "Owner y3"}]},
+    )
+    cite = _cite(store, "NOW")
+    p1 = _answer(
+        "NOW",
+        cite,
+        bear__expansion=[0.20, 0.18, 0.12, 0.08],
+        base__expansion=[0.21, 0.19, 0.15, 0.11],
+        bull__expansion=[0.28, 0.26, 0.20, 0.14],
+    )
+    p2 = {
+        **p1,
         "revision_reason": None,
-        "repaired_records": [
+        "review_reasons": {
+            "implied_g": "Cash conversion.",
+            "fade_check": "Durability.",
+            "cross_check_gap": "Growth fade.",
+            "bear_implied_g_above_base": "Bear base.",
+            "implied_q4": "Seasonality.",
+            "wc_sanity": "Working capital.",
+            "negative_cash_floor": "Cash floor.",
+            "class_check": "Growth class.",
+        },
+    }
+    replies = [json.dumps(p1), json.dumps(p2)]
+    got = dcf_assume.propose(
+        store,
+        "NOW",
+        on=kit.ON,
+        complete=lambda _p: llm.Completion(text=replies.pop(0), model="gemini-4-neon-high"),
+        review=True,
+    )
+    # Stale bear:expansion:y3 linearly interpolated between y2=0.18 and y5=0.12 -> 0.16
+    assert float(got["changes"]["bear:expansion:y3"]) == pytest.approx(0.16)
+    # Owner-overridden bull:expansion:y3 stays untouched (no spurious change or conflict)
+    assert "bull:expansion:y3" not in got["changes"]
+    assert "bull:expansion:y3" not in got["conflicts"]
+    assert got.get("sync_price_cite")
+    row = dcf_assume.save(store, "NOW", got, on=kit.ON)
+    detail = json.loads(row["detail_json"])
+    assert detail["price_cite"] == got["sync_price_cite"]
+    assert detail["inputs"]["bear:expansion:y3"] == pytest.approx(0.16)
+    assert detail["inputs"]["bull:expansion:y3"] == pytest.approx(0.25)
+
+
+def test_diagnostics_adr_fx_ev_ebitda_implied_exit_pe_fx_consensus_and_terminal_notes(
+    tmp_path: Path,
+) -> None:
+    from kernel import dcf_diagnostics
+
+    # Build a TSM-like ADR/TWD run: adr_ratio=5, fx_to_usd=1/32, strategic_investments_m=2000
+    store = kit.store_for(tmp_path, "ADRT")
+    iid = store.issuer_id("ADRT")
+    assert iid is not None
+    doc_id = store.insert_one(
+        "documents", {"issuer_id": iid, "kind": "sec_annual_report", "source": "sec_edgar"}
+    )
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "Revenue"}])
+    store.insert_rows(
+        "facts",
+        [
             {
-                **p2["assumption_records"][0],
-                "anchor_class": "judgment",  # must be ignored by text-only merge!
-                "anchor": f"Revenue was $950 million {cite}. Near-term growth reflects demand.",
+                "issuer_id": iid,
+                "document_id": doc_id,
+                "metric_key": "fin:revenue",
+                "period_end": "2025-12-31",
+                "period_type": "FY",
+                "value": 30_000_000_000.0,
+                "unit": "TWD",
+                "currency": "TWD",
+                "dims_json": "{}",
+                "kind": "reported",
+                "status": "admitted",
             }
         ],
-    }
-    prompts: list[str] = []
-    replies = [json.dumps(p1), json.dumps(p2), json.dumps(repaired)]
-
-    def fake(prompt: str) -> llm.Completion:
-        prompts.append(prompt)
-        return llm.Completion(text=replies.pop(0), model="gemini-4-neon-high")
-
-    got = dcf_assume.propose(store, "ACME", on=kit.ON, complete=fake, review=True)
-    assert len(prompts) == 3
-    assert "segments.Core.near_term_growth" in prompts[2]
-    assert "withheld" not in got["why"]["seg:Core:near"]
-    # Text-only merge preserves original anchor_class metadata
-    assert (
-        got["why"]["seg:Core:near"]["anchor_class"] == p2["assumption_records"][0]["anchor_class"]
     )
+    # Seed FX rate TWDUSD = 1/32, NYSE ADR price = $200, and USD consensus for FY2026
+    store.add_series(
+        [
+            {
+                "series_key": "fx:TWDUSD",
+                "ticker": "FX",
+                "kind": "fx",
+                "observed_on": kit.ON,
+                "period_end": None,
+                "value": 1.0 / 32.0,
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": "{}",
+                "captured_at": "2026-11-20T00:00:00Z",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "price:ADRT",
+                "ticker": "ADRT",
+                "kind": "price",
+                "observed_on": kit.ON,
+                "period_end": None,
+                "value": 200.0,
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": "{}",
+                "captured_at": "2026-11-20T00:00:00Z",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "consensus:ADRT:revenue:2026-12-31",
+                "ticker": "ADRT",
+                "kind": "consensus",
+                "observed_on": kit.ON,
+                "period_end": "2026-12-31",
+                "value": 1_000_000_000.0,  # $1,000M USD
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": "{}",
+                "captured_at": "2026-11-20T00:00:00Z",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "consensus:ADRT:eps:2026-12-31",
+                "ticker": "ADRT",
+                "kind": "consensus",
+                "observed_on": kit.ON,
+                "period_end": "2026-12-31",
+                "value": 6.25,  # $6.25 USD per ADR
+                "unit": "per_share",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": "{}",
+                "captured_at": "2026-11-20T00:00:00Z",
+                "supersedes_id": None,
+            },
+        ]
+    )
+    store.commit()
+    twd_inputs = {
+        **DOLLARS,
+        "price": 200.0,
+        "adr_ratio": 5.0,
+        "fx_to_usd": 1.0 / 32.0,
+        "diluted_shares_m": 100.0,
+        "basic_shares_m": 98.0,
+        "cash_m": 10_000.0,
+        "strategic_investments_m": 2_000.0,
+        "total_debt_m": 4_000.0,
+        "company_class": "mature",  # forces class_check == REVIEW if growth > rf + room
+    }
+    # Scale ACV opening figures up to TWD millions (~32x) so EBITDA & revenue are in TWD
+    for k in (
+        "open:core_acv_m",
+        "open:overlay_acv_m",
+        "open:revenue_m",
+        "open:ppe_m",
+        "open:receivables_m",
+        "open:deferred_revenue_m",
+    ):
+        if k in twd_inputs:
+            twd_inputs[k] = float(twd_inputs[k]) * 32.0
+    row = dcf.save(
+        store,
+        "ADRT",
+        ENGINE,
+        twd_inputs,
+        on=kit.ON,
+        source={"kind": "test"},
+    )
+    preview = dcf.edit(store, "ADRT", {}, on=kit.ON, preview=True)
+    assert isinstance(preview, dict)
+    diag, flags = dcf_diagnostics.compute(
+        store, "ADRT", ENGINE, row, preview["inputs"], preview, None, kit.ON
+    )
+    # 1. ADR/FX current_ev_ebitda uses local_price = 200 / (5/32) = 1280 TWD & strategic_investments
+    y1_ebitda = float(preview["outputs"]["rows"][0]["ebitda"])
+    expected_ev = (200.0 / (5.0 / 32.0)) * 100.0 + 4_000.0 - 10_000.0 - 2_000.0
+    assert diag["current_ev_ebitda"]["y1"] == pytest.approx(round(expected_ev / y1_ebitda, 2))
+    # 2. implied_exit_pe is populated for both Y5 and Y10 on driver models
+    assert diag["exit_by_case"]["base"]["5"]["implied_exit_pe"] > 0
+    assert diag["exit_by_case"]["base"]["10"]["implied_exit_pe"] > 0
+    # 3. consensus_vs_model converts TWD model revenue & ordinary EPS -> USD & USD/ADR
+    by_measure = {c["measure"]: c for c in diag["consensus_vs_model"] if c["year"] == 1}
+    y1_rev_usd = float(preview["outputs"]["rows"][0]["revenue"]) / 32.0
+    assert by_measure["revenue"]["currency"] == "USD"
+    assert by_measure["revenue"]["model"] == pytest.approx(round(y1_rev_usd, 2))
+    y1_eps_usd_adr = float(preview["outputs"]["rows"][0]["non_gaap_eps"]) * 5.0 / 32.0
+    assert by_measure["non_gaap_eps"]["model"] == pytest.approx(round(y1_eps_usd_adr, 2))
+    assert "gaap_eps" in by_measure
+    # 4. terminal_checks surfaces ronic, cross_check_formula, and class_check REVIEW flag
+    tc = diag["terminal_checks"]
+    assert "Year-10 NOPAT" in tc["cross_check_formula"]
+    assert tc["ronic"] == pytest.approx(0.30)
+    if preview["outputs"].get("class_check") == "REVIEW":
+        assert "class_check" in flags
+    # 5. preview attaches history so W4 matches check_run() identically (no fy_0 vs y1_rev drift)
+    assert "history" in preview
+    from kernel import dcf_check
+
+    saved_w4 = [str(f) for f in dcf_check.check_run(store, row).flags if f.id == "W4"]
+    assert diag.get("wc_flags", []) == saved_w4
+    store.close()

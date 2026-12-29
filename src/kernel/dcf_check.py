@@ -1,4 +1,4 @@
-"""``dcf_check``: the lean deterministic run-native DCF gate (M1-M4, E1-E2, W1-W4, C1-C3).
+"""``dcf_check``: the lean deterministic run-native DCF gate (M1-M4, E1-E2, W1, W4, C1-C3).
 
 ``check_run`` checks a stored DCF run directly against the store — no ``.xlsx`` workbook is
 required. A **block** says the run has a math or evidence defect; a **flag** says the run is
@@ -60,12 +60,10 @@ class Report:
         return not self.blocks
 
 
-# --- run-native gate (9 lean checks: M1-M4 math, E1-E2 evidence, W1-W3 warnings) ------------
+# --- run-native gate (M1-M4 math, E1-E2 evidence, W1/W4/C1-C3 warnings) ----------------------
 
-STALE_BRIEF_GAP = 0.05  # >5% gap between a brief's cited [s:id] DCF value and the current run
 _FACT_CITE = re.compile(r"^\[f:(\d+)\]$")
 _PASSAGE_CITE = re.compile(r"^\[p:(\d+)\]$")
-_BRIEF_KINDS = ("post_earnings_readout", "pre_earnings_brief", "research_memo")
 
 
 def _scenario_value(scenarios: Mapping[str, Any], case: str) -> float | None:
@@ -128,17 +126,28 @@ def _check_bridge(
                 )
             )
     if is_number(eq_val) and is_number(vps) and is_number(inputs.get("diluted_shares_m")):
+        shares_m = float(inputs["diluted_shares_m"])
         traded = float(inputs.get("adr_ratio") or 1.0) * float(inputs.get("fx_to_usd") or 1.0)
-        expected = float(eq_val) / float(inputs["diluted_shares_m"]) * traded
-        if _apart(expected, float(vps)):
+        if shares_m <= 0 or traded <= 0:
             findings.append(
                 Finding(
                     "M1",
                     "block",
                     ("run:outputs:value_per_share",),
-                    "Equity value divided by diluted shares does not equal value per share",
+                    "Diluted shares and traded conversion must be positive",
                 )
             )
+        else:
+            expected = float(eq_val) / shares_m * traded
+            if _apart(expected, float(vps)):
+                findings.append(
+                    Finding(
+                        "M1",
+                        "block",
+                        ("run:outputs:value_per_share",),
+                        "Equity value divided by diluted shares does not equal value per share",
+                    )
+                )
     if engine in dcf_drivers.ENGINES:
         vals = [_scenario_value(scenarios, c) for c in _CASES]
         if all(v is not None for v in vals):
@@ -200,7 +209,12 @@ def _check_wacc_and_exit(
     exit_data = outputs.get("exit")
     if isinstance(exit_data, dict):
         traded = float(inputs.get("adr_ratio") or 1.0) * float(inputs.get("fx_to_usd") or 1.0)
-        want_purchase = -(float(inputs["price"]) / traded) * float(inputs["diluted_shares_m"])
+        raw_price, raw_shares = inputs.get("price"), inputs.get("diluted_shares_m")
+        want_purchase = (
+            -(float(raw_price) / traded) * float(raw_shares)
+            if traded > 0 and is_number(raw_price) and is_number(raw_shares)
+            else None
+        )
         for case, horizons in cast(dict[str, Any], exit_data).items():
             if not isinstance(horizons, dict):
                 continue
@@ -222,7 +236,16 @@ def _check_wacc_and_exit(
                             )
                         )
                 elif is_number(irr):
-                    if not flows:
+                    if float(irr) <= -1.0:
+                        findings.append(
+                            Finding(
+                                "M2",
+                                "block",
+                                addr,
+                                f"Exit {case} year {h_key} IRR {float(irr):.4%} must exceed -100%",
+                            )
+                        )
+                    elif not flows:
                         findings.append(
                             Finding(
                                 "M2",
@@ -233,7 +256,11 @@ def _check_wacc_and_exit(
                         )
                     else:
                         first_t, first_a = float(flows[0][0]), float(flows[0][1])
-                        if abs(first_t) > 1e-4 or _apart(first_a, want_purchase):
+                        if (
+                            abs(first_t) > 1e-4
+                            or want_purchase is None
+                            or _apart(first_a, want_purchase)
+                        ):
                             findings.append(
                                 Finding(
                                     "M2",
@@ -348,7 +375,7 @@ def _check_history(
             )
             if k in by_key
         ]
-    if rev_row is not None and missing_segs and seg_keys:
+    if rev_row is not None and missing_segs:
         findings.append(
             Finding(
                 "M3",
@@ -479,8 +506,8 @@ def _norm_ws(text: str) -> str:
     return " ".join(text.split())
 
 
-def _check_quotes(store: KernelStore, detail: Mapping[str, Any]) -> list[Finding]:
-    """E2: quotes attached to a DCF run are exact substrings with the right speaker."""
+def _check_quotes(store: KernelStore, ticker: str, detail: Mapping[str, Any]) -> list[Finding]:
+    """E2: quotes attached to a DCF run are exact substrings from the issuer's passage with the right speaker."""
     raw = detail.get("quotes")
     if raw is None:
         source = cast(dict[str, Any], detail.get("source") or {})
@@ -498,6 +525,9 @@ def _check_quotes(store: KernelStore, detail: Mapping[str, Any]) -> list[Finding
         ):
             ids.append(int(m[1]))
     passages = {int(p["id"]): p for p in store.passages(ids=sorted(set(ids)))}
+    issuer_id = store.issuer_id(ticker)
+    doc_ids = sorted({int(p["document_id"]) for p in passages.values() if p["document_id"]})
+    docs = {int(d["id"]): d for d in store.documents_by_id(doc_ids)} if doc_ids else {}
     findings: list[Finding] = []
     for idx, item in enumerate(quotes):
         addr = (f"run:quotes:{idx}",)
@@ -510,6 +540,17 @@ def _check_quotes(store: KernelStore, detail: Mapping[str, Any]) -> list[Finding
             findings.append(
                 Finding(
                     "E2", "block", addr, f"Quote cites unknown passage {item.get('cite') or pid!r}"
+                )
+            )
+            continue
+        doc = docs.get(int(row["document_id"])) if row["document_id"] else None
+        if issuer_id is not None and (doc is None or int(doc["issuer_id"]) != issuer_id):
+            findings.append(
+                Finding(
+                    "E2",
+                    "block",
+                    addr,
+                    f"Quote passage [p:{pid}] belongs to another issuer",
                 )
             )
             continue
@@ -529,68 +570,6 @@ def _check_quotes(store: KernelStore, detail: Mapping[str, Any]) -> list[Finding
             findings.append(
                 Finding("E2", "block", addr, f"Quote is not an exact match in passage [p:{pid}]")
             )
-    return findings
-
-
-def _check_brief_links(
-    store: KernelStore, ticker: str, row: sqlite3.Row, current_value: float
-) -> list[Finding]:
-    """W2 (ungraded DCF cited by a brief) & W3 (brief cites an old DCF via citations_json [s:id])."""
-    from kernel import dcf_judge
-
-    findings: list[Finding] = []
-    issuer_id = store.issuer_id(ticker)
-    if issuer_id is None:
-        return findings
-    current_cite = f"[s:{int(row['id'])}]"
-    cleared = dcf_judge.is_cleared(store, ticker)
-    for kind in _BRIEF_KINDS:
-        listed = store.artifacts_for(issuer_id, kind)
-        if not listed:
-            continue
-        art = store.artifact_by_id(int(listed[0]["id"]))
-        if art is None:
-            continue
-        raw_cites = json.loads(art["citations_json"] or "[]")
-        if not isinstance(raw_cites, list):
-            continue
-        for entry in cast(list[Any], raw_cites):
-            if not isinstance(entry, dict):
-                continue
-            item = cast(dict[str, Any], entry)
-            series_key = str(item.get("series_key") or "")
-            if not series_key.startswith("dcf:"):
-                continue
-            cited = str(item.get("cite") or "")
-            if cited == current_cite and not cleared:
-                findings.append(
-                    Finding(
-                        "W2",
-                        "flag",
-                        (f"artifact:{art['id']}",),
-                        f"Latest {kind} ({art['period_end']}) cites ungraded DCF {cited}",
-                    )
-                )
-                break
-            if cited and cited != current_cite:
-                val = item.get("value")
-                gap = (
-                    abs(float(val) - current_value) / current_value
-                    if is_number(val) and current_value > 0
-                    else 1.0
-                )
-                if gap > STALE_BRIEF_GAP or not is_number(val):
-                    shown_old = f"{float(val):,.2f}" if is_number(val) else "n/a"
-                    findings.append(
-                        Finding(
-                            "W3",
-                            "flag",
-                            (f"artifact:{art['id']}",),
-                            f"Latest {kind} ({art['period_end']}) cites older DCF {cited} ({shown_old}) "
-                            f"vs current {current_cite} ({current_value:,.2f})",
-                        )
-                    )
-                    break
     return findings
 
 
@@ -747,7 +726,6 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     findings += _check_wacc_and_exit(engine, inputs, outputs)
     findings += _check_credit_sleeve(engine, inputs, outputs)
     findings += _check_history(store, ticker, engine, detail)
-    findings += _check_quotes(store, detail)
-    findings += _check_brief_links(store, ticker, row, stored_value)
+    findings += _check_quotes(store, ticker, detail)
     findings += working_capital_findings(engine, inputs, outputs, detail)
     return Report(tuple(findings))

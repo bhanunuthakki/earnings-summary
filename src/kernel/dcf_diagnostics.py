@@ -1,0 +1,592 @@
+"""``dcf_diagnostics``: deterministic post-preview diagnostics for Pass 2 of ``dcf_assume``.
+
+Computes FX/ADR-accurate multiples, implied exit P/E, FX-converted consensus comparisons,
+single-pass historical/implied-Q4 checks, W4 working-capital sanity flags, lever monotonicity,
+dollar sensitivities, and every ``REVIEW`` flag that Pass 2 must fix or explicitly explain.
+"""
+
+from __future__ import annotations
+
+import datetime as dt
+import sqlite3
+from collections.abc import Mapping
+from typing import Any, cast
+
+from kernel import (
+    dcf,
+    dcf_archetypes,
+    dcf_check,
+    dcf_drivers,
+    dcf_history,
+    dcf_readiness,
+    dcf_terminal,
+    facts,
+    issuers,
+    market,
+)
+from kernel.store import KernelStore
+
+_CROSS_CHECK_FORMULA = (
+    "Gordon perpetuity cross-check uses Year-10 NOPAT (GAAP EBIT + amortization after "
+    "long_run_tax_rate): NOPAT * (1 + g) * (1 - g / RONIC) / (WACC - g) * (1 + WACC)^0.5 "
+    "(NOT Year-10 UFCF)."
+)
+
+
+def _by_case_round(raw: Any, ndigits: int) -> Any:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return round(float(raw), ndigits)
+    if isinstance(raw, dict):
+        return {
+            k: round(float(v), ndigits)
+            for k, v in cast(dict[str, Any], raw).items()
+            if isinstance(v, (int, float)) and not isinstance(v, bool)
+        }
+    return None
+
+
+def _has_review(raw: Any) -> bool:
+    if raw == "REVIEW":
+        return True
+    if isinstance(raw, dict):
+        return any(v == "REVIEW" for v in cast(dict[str, Any], raw).values())
+    return False
+
+
+def _row_ebitda(row: Mapping[str, Any]) -> float | None:
+    ebitda = row.get("ebitda")
+    if isinstance(ebitda, (int, float)) and not isinstance(ebitda, bool):
+        return float(ebitda)
+    ebit, da = row.get("ebit"), row.get("da")
+    if (
+        isinstance(ebit, (int, float))
+        and not isinstance(ebit, bool)
+        and isinstance(da, (int, float))
+        and not isinstance(da, bool)
+    ):
+        return float(ebit) + float(da)
+    return None
+
+
+def _row_net_income(row: Mapping[str, Any]) -> float | None:
+    """GAAP net income (reporting currency millions) from a forecast row."""
+    ni = row.get("net_income")
+    if isinstance(ni, (int, float)) and not isinstance(ni, bool):
+        return float(ni)
+    ebit, tax_rate = row.get("ebit"), row.get("tax_rate")
+    if not (
+        isinstance(ebit, (int, float))
+        and not isinstance(ebit, bool)
+        and isinstance(tax_rate, (int, float))
+        and not isinstance(tax_rate, bool)
+    ):
+        return None
+    after_tax_ebit = float(ebit) * (1.0 - float(tax_rate))
+    ofcf, oufcf = row.get("owner_fcf"), row.get("owner_ufcf")
+    after_tax_interest = (
+        float(ofcf) - float(oufcf)
+        if isinstance(ofcf, (int, float))
+        and not isinstance(ofcf, bool)
+        and isinstance(oufcf, (int, float))
+        and not isinstance(oufcf, bool)
+        else 0.0
+    )
+    return after_tax_ebit + after_tax_interest
+
+
+def _row_gaap_eps(row: Mapping[str, Any], inputs: Mapping[str, Any]) -> float | None:
+    """GAAP EPS in reporting currency per ordinary share."""
+    eps = row.get("eps")
+    if isinstance(eps, (int, float)) and not isinstance(eps, bool):
+        return float(eps)
+    ni = _row_net_income(row)
+    if ni is None:
+        return None
+    ofcf, ofcf_ps = row.get("owner_fcf"), row.get("owner_fcf_per_share")
+    if (
+        isinstance(ofcf, (int, float))
+        and not isinstance(ofcf, bool)
+        and isinstance(ofcf_ps, (int, float))
+        and not isinstance(ofcf_ps, bool)
+        and abs(float(ofcf_ps)) > 1e-12
+    ):
+        shares = float(ofcf) / float(ofcf_ps)
+    else:
+        raw_sh = inputs.get("diluted_shares_m") or inputs.get("shares_m")
+        shares = float(raw_sh) if isinstance(raw_sh, (int, float)) and float(raw_sh) > 0 else 0.0
+    return ni / shares if shares > 0 else None
+
+
+def _convert_currency(
+    store: KernelStore,
+    value: float,
+    rep_ccy: str,
+    target_ccy: str,
+    inputs: Mapping[str, Any],
+    on: str,
+) -> float | None:
+    if rep_ccy == target_ccy:
+        return value
+    converted = market.to_currency(store, value, rep_ccy, target_ccy, on)
+    if converted is not None:
+        return float(converted[0])
+    if target_ccy == "USD" and isinstance(inputs.get("fx_to_usd"), (int, float)):
+        fx = float(inputs["fx_to_usd"])
+        if fx > 0:
+            return value * fx
+    return None
+
+
+def _current_ev_ebitda(
+    inputs: Mapping[str, Any],
+    rows: list[dict[str, Any]],
+    live_price: float,
+) -> dict[str, float]:
+    """Current EV / Y1 & Y2 EBITDA in the model's reporting currency (ADR & FX aware)."""
+    if not rows or live_price <= 0:
+        return {}
+    shares_m = float(inputs.get("diluted_shares_m") or inputs.get("shares_m") or 0.0)
+    if shares_m <= 0:
+        return {}
+    local_price = float(
+        dcf_drivers._local_price({**inputs, "price": live_price})  # pyright: ignore[reportPrivateUsage]
+    )
+    debt_m = float(inputs.get("total_debt_m") or inputs.get("debt_m") or 0.0)
+    cash_m = float(inputs.get("cash_m") or 0.0)
+    strategic_m = float(inputs.get("strategic_investments_m") or 0.0)
+    ev_m = local_price * shares_m + debt_m - cash_m - strategic_m
+    out: dict[str, float] = {}
+    for idx, lbl in ((0, "y1"), (1, "y2")):
+        if idx < len(rows):
+            ebitda = _row_ebitda(rows[idx])
+            if ebitda is not None and ebitda > 0:
+                out[lbl] = round(ev_m / ebitda, 2)
+    return out
+
+
+def _consensus_comparison(
+    store: KernelStore,
+    ticker: str,
+    inputs: Mapping[str, Any],
+    rows: list[dict[str, Any]],
+    rep_ccy: str,
+    first_end: dt.date,
+    on: str,
+) -> list[dict[str, Any]]:
+    try:
+        est_rows = dcf_readiness.estimates(store, ticker, first_end, on)
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        return []
+    adr_ratio = float(inputs.get("adr_ratio") or 1.0)
+    comp: list[dict[str, Any]] = []
+    for e in est_rows:
+        if e.year > len(rows) or not e.value:
+            continue
+        r = rows[e.year - 1]
+        cons_ccy = str(e.row["currency"] or "USD").upper()
+        if e.measure == "revenue":
+            raw_pairs: list[tuple[str, Any, float]] = [("revenue", r.get("revenue"), 1.0)]
+        else:
+            eps_mult = adr_ratio if (cons_ccy != rep_ccy and cons_ccy == "USD") else 1.0
+            raw_pairs = []
+            if isinstance(r.get("non_gaap_eps"), (int, float)):
+                raw_pairs.append(("non_gaap_eps", r.get("non_gaap_eps"), eps_mult))
+            gaap_eps = _row_gaap_eps(r, inputs)
+            if gaap_eps is not None:
+                raw_pairs.append(("gaap_eps", gaap_eps, eps_mult))
+        for label, model_val, mult in raw_pairs:
+            if not isinstance(model_val, (int, float)) or isinstance(model_val, bool):
+                continue
+            converted = _convert_currency(
+                store, float(model_val) * mult, rep_ccy, cons_ccy, inputs, on
+            )
+            if converted is None:
+                continue
+            gap = round((converted - e.value) / abs(e.value), 4) if e.value != 0 else None
+            comp.append(
+                {
+                    "year": e.year,
+                    "measure": label,
+                    "currency": cons_ccy,
+                    "model": round(converted, 2),
+                    "consensus": round(e.value, 2),
+                    "gap_pct": gap,
+                    "cite": f"[s:{e.row['id']}]",
+                }
+            )
+    return comp
+
+
+def _implied_q4_check(
+    store: KernelStore,
+    ticker: str,
+    hist: Mapping[str, Any],
+    first_end: dt.date,
+    on: str,
+) -> tuple[dict[str, Any] | None, bool]:
+    hist_ccy = str(hist.get("currency") or "").upper()
+    by_k: dict[str, dict[str, Any]] = {
+        row["key"]: cast(dict[str, Any], row["cells"])
+        for row in cast(list[dict[str, Any]], hist.get("rows") or [])
+    }
+    iq4_rev: Any = cast(dict[str, Any], by_k.get("revenue", {}).get("implied_q4") or {}).get(
+        "value"
+    )
+    iq4_ebit: Any = cast(dict[str, Any], by_k.get("ebit", {}).get("implied_q4") or {}).get("value")
+    iq4_m: Any = cast(dict[str, Any], by_k.get("ebit_margin", {}).get("implied_q4") or {}).get(
+        "value"
+    )
+    if not (isinstance(iq4_rev, (int, float)) and isinstance(iq4_ebit, (int, float))):
+        return None, False
+
+    def _same_ccy(ccy: str | None) -> bool:
+        return not hist_ccy or not ccy or ccy.upper() == hist_ccy
+
+    def _in_window(end_str: str, lo_days: int, hi_days: int) -> bool:
+        delta = (first_end - dt.date.fromisoformat(end_str[:10])).days
+        return lo_days <= delta <= hi_days
+
+    def _quarterly(metric_key: str) -> list[facts.ResolvedFact]:
+        return sorted(
+            (
+                f
+                for f in facts.get(store, ticker, [metric_key]).facts
+                if f.dims == "{}"
+                and f.period_end <= on
+                and f.period_type
+                and f.period_type.startswith("Q")
+                and f.value is not None
+                and _same_ccy(f.currency)
+            ),
+            key=lambda f: f.period_end,
+        )
+
+    q_revs, q_ebits = _quarterly("fin:revenue"), _quarterly("fin:operating_income")
+    info: dict[str, Any] = {
+        "implied_q4_revenue_m": round(float(iq4_rev), 1),
+        "implied_q4_ebit_m": round(float(iq4_ebit), 1),
+        "implied_q4_ebit_margin": round(float(iq4_m), 4)
+        if isinstance(iq4_m, (int, float))
+        else None,
+    }
+    flagged = False
+    q3_ebits = [f for f in q_ebits if f.period_type == "Q3" and _in_window(f.period_end, 60, 125)]
+    q3_revs = [f for f in q_revs if f.period_type == "Q3" and _in_window(f.period_end, 60, 125)]
+    if q3_ebits:
+        q3_ebit_m = dcf_history.scale_millions(q3_ebits[-1])
+        info["q3_ebit_m"] = round(q3_ebit_m, 1)
+        info["q3_ebit_cite"] = q3_ebits[-1].cite
+        if q3_ebit_m > 0:
+            qoq = float(iq4_ebit) / q3_ebit_m - 1.0
+            info["qoq_ebit_change_vs_q3"] = round(qoq, 4)
+            if abs(qoq) > 0.25:
+                flagged = True
+        elif float(iq4_ebit) > 0:
+            flagged = True
+    if q3_revs:
+        info["q3_revenue_m"] = round(dcf_history.scale_millions(q3_revs[-1]), 1)
+    q4_prior = [f for f in q_ebits if f.period_type == "Q4" and _in_window(f.period_end, 330, 400)]
+    if q4_prior:
+        p_ebit_m = dcf_history.scale_millions(q4_prior[-1])
+        info["prior_q4_ebit_m"] = round(p_ebit_m, 1)
+        info["prior_q4_ebit_cite"] = q4_prior[-1].cite
+        if p_ebit_m > 0:
+            yoy = float(iq4_ebit) / p_ebit_m - 1.0
+            info["yoy_ebit_change_vs_prior_q4"] = round(yoy, 4)
+            if abs(yoy) > 0.30:
+                flagged = True
+        elif float(iq4_ebit) > 0:
+            flagged = True
+    return info, flagged
+
+
+def compute(
+    store: KernelStore,
+    ticker: str,
+    engine: str,
+    base_row: sqlite3.Row,
+    inputs: Mapping[str, Any],
+    preview: Mapping[str, Any],
+    spec: dcf_drivers.Spec | None,
+    on: str,
+) -> tuple[dict[str, Any], list[str]]:
+    """Deterministic post-preview diagnostics and the list of open ``REVIEW`` flag keys that
+    Pass 2 must either fix or explicitly explain in ``review_reasons``."""
+    outputs = cast(dict[str, Any], preview.get("outputs") or {})
+    scenarios = cast(dict[str, Any], preview.get("scenarios") or {})
+    rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    quote = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
+    live_price = (
+        float(quote[0]["value"])
+        if quote and quote[0]["value"] is not None
+        else float(inputs.get("price") or 0.0)
+    )
+    price_cite = f"[s:{quote[0]['id']}]" if quote and quote[0]["value"] is not None else None
+    base_val = float(outputs.get("value_per_share") or 0.0)
+    prior_val = float(base_row["value"]) if base_row["value"] is not None else None
+
+    cc_raw: Any = outputs.get("cross_check_value")
+    cc_base_raw: Any = (
+        cast(dict[str, Any], cc_raw).get("base") if isinstance(cc_raw, dict) else cc_raw
+    )
+    cc_base = (
+        float(cc_base_raw)
+        if isinstance(cc_base_raw, (int, float)) and not isinstance(cc_base_raw, bool)
+        else None
+    )
+
+    terminal_checks: dict[str, Any] = {
+        "implied_g": _by_case_round(outputs.get("implied_g"), 4),
+        "implied_g_check": outputs.get("implied_g_check"),
+        "fade_low": _by_case_round(outputs.get("fade_low"), 2),
+        "fade_high": _by_case_round(outputs.get("fade_high"), 2),
+        "fade_check": outputs.get("fade_check"),
+        "risk_free_rate": inputs.get("risk_free_rate"),
+        "long_run_g": inputs.get("long_run_g", dcf_terminal.LONG_RUN_G),
+        "ronic": inputs.get("ronic", dcf_terminal.RONIC),
+        "cross_check_formula": _CROSS_CHECK_FORMULA,
+    }
+    if outputs.get("new_capital_return") is not None:
+        terminal_checks["new_capital_return"] = _by_case_round(outputs.get("new_capital_return"), 4)
+    if outputs.get("new_capital_check") is not None:
+        terminal_checks["new_capital_check"] = outputs.get("new_capital_check")
+    if outputs.get("class_suggested") is not None:
+        terminal_checks["class_suggested"] = outputs.get("class_suggested")
+    if outputs.get("class_check") is not None:
+        terminal_checks["class_check"] = outputs.get("class_check")
+    if isinstance(outputs.get("terminal_growth"), (int, float)):
+        terminal_checks["terminal_growth"] = round(float(outputs["terminal_growth"]), 4)
+
+    diag: dict[str, Any] = {
+        "base_value_per_share": round(base_val, 2),
+        "scenarios": {
+            k: round(float(cast(float, v["value_per_share"])), 2)
+            for k, v in scenarios.items()
+            if isinstance(v, dict) and isinstance(v.get("value_per_share"), (int, float))
+        },
+        "live_price": round(live_price, 2) if live_price else None,
+        "live_price_cite": price_cite,
+        "upside_vs_live_price": round(base_val / live_price - 1.0, 4) if live_price > 0 else None,
+        "prior_run_cite": f"[s:{base_row['id']}]",
+        "prior_value_per_share": round(prior_val, 2) if prior_val else None,
+        "change_vs_prior": round(base_val / prior_val - 1.0, 4)
+        if prior_val and prior_val > 0
+        else None,
+        "wacc": round(float(outputs["wacc"]), 4)
+        if isinstance(outputs.get("wacc"), (int, float))
+        else None,
+        "cost_of_equity": round(float(outputs["cost_of_equity"]), 4)
+        if isinstance(outputs.get("cost_of_equity"), (int, float))
+        else None,
+        "cross_check_value": round(cc_base, 2) if cc_base is not None else None,
+        "cross_check_value_by_case": _by_case_round(cc_raw, 2),
+        "terminal_checks": terminal_checks,
+    }
+    if isinstance(outputs.get("exit"), dict):
+        diag["exit_by_case"] = {
+            case: {
+                h: {
+                    "exit_multiple": e.get("exit_multiple"),
+                    "implied_g": round(float(cast(float, e["implied_g"])), 4)
+                    if isinstance(e.get("implied_g"), (int, float))
+                    else None,
+                    "exit_ev_ufcf": round(float(cast(float, e["exit_ev_ufcf"])), 2)
+                    if isinstance(e.get("exit_ev_ufcf"), (int, float))
+                    else None,
+                    "irr": round(float(cast(float, e["irr"])), 4)
+                    if isinstance(e.get("irr"), (int, float))
+                    else None,
+                }
+                for h, e in cast(dict[str, Any], horizons).items()
+                if isinstance(e, dict)
+            }
+            for case, horizons in cast(dict[str, Any], outputs["exit"]).items()
+            if isinstance(horizons, dict)
+        }
+
+    review_flags: list[str] = []
+    if _has_review(outputs.get("implied_g_check")):
+        review_flags.append("implied_g")
+    if _has_review(outputs.get("fade_check")):
+        review_flags.append("fade_check")
+    if _has_review(outputs.get("class_check")):
+        review_flags.append("class_check")
+    if _has_review(outputs.get("new_capital_check")):
+        review_flags.append("new_capital_check")
+    for k, v in outputs.items():
+        if (
+            k.endswith("_check")
+            and k not in ("implied_g_check", "fade_check", "class_check", "new_capital_check")
+            and _has_review(v)
+        ):
+            review_flags.append(k)
+    if cc_base is not None and base_val > 0 and abs(cc_base / base_val - 1.0) > 0.15:
+        diag["cross_check_gap"] = round(cc_base / base_val - 1.0, 4)
+        review_flags.append("cross_check_gap")
+    if isinstance(outputs.get("exit"), dict):
+        ex = cast(dict[str, Any], outputs["exit"])
+        base_g10: Any = cast(
+            dict[str, Any], cast(dict[str, Any], ex.get("base") or {}).get("10") or {}
+        ).get("implied_g")
+        bear_g10: Any = cast(
+            dict[str, Any], cast(dict[str, Any], ex.get("bear") or {}).get("10") or {}
+        ).get("implied_g")
+        if (
+            isinstance(base_g10, (int, float))
+            and isinstance(bear_g10, (int, float))
+            and bear_g10 > base_g10 + 0.002
+        ):
+            review_flags.append("bear_implied_g_above_base")
+
+    cash_vals = [
+        (int(r["year"]), float(r["cash"]))
+        for r in rows
+        if isinstance(r.get("cash"), (int, float)) and isinstance(r.get("year"), (int, float))
+    ]
+    if cash_vals:
+        min_yr, min_cash = min(cash_vals, key=lambda pair: pair[1])
+        diag["base_min_cash"] = {"year": min_yr, "cash_m": round(min_cash, 1)}
+        if min_cash < 0:
+            review_flags.append("negative_cash_floor")
+
+    if spec is not None:
+        v_shaped: list[dict[str, Any]] = []
+        for v in spec.levers:
+            for case in dcf_drivers.CASES:
+                vals = [inputs.get(f"{case}:{v.key}:y{y}") for y in dcf_archetypes.ANCHORS]
+                if not all(isinstance(x, (int, float)) and not isinstance(x, bool) for x in vals):
+                    continue
+                nums = [float(cast(float, x)) for x in vals]
+                thresh = 15.0 if v.unit == "days" else (0.05 - 1e-9 if v.unit == "pct" else 0.0)
+                if thresh <= 0:
+                    continue
+                for idx in range(len(nums) - 2):
+                    d1, d2 = nums[idx + 1] - nums[idx], nums[idx + 2] - nums[idx + 1]
+                    if d1 * d2 < 0 and abs(d1) >= thresh and abs(d2) >= thresh:
+                        v_shaped.append(
+                            {"case": case, "lever": v.key, "anchors": [round(n, 4) for n in nums]}
+                        )
+                        break
+        if v_shaped:
+            diag["non_monotonic_levers"] = v_shaped
+            review_flags.append("non_monotonic_lever")
+
+    # Single-pass model_history: reuse preview["history"] when present so W4 & implied Q4 align
+    hist: Mapping[str, Any] | None = (
+        cast(Mapping[str, Any], preview["history"])
+        if isinstance(preview.get("history"), Mapping)
+        else None
+    )
+    if hist is None and engine in dcf_drivers.ENGINES and "fiscal_year_end" in inputs:
+        try:
+            hist = dcf_history.model_history(
+                store, ticker, engine, inputs, on=on, spec=spec, outputs=outputs
+            )
+        except (KeyError, ValueError, TypeError, dcf.DcfError):
+            hist = None
+    detail_with_hist: Mapping[str, Any] = (
+        preview if "history" in preview or hist is None else {**preview, "history": hist}
+    )
+
+    try:
+        wc_flags = [
+            str(f)
+            for f in dcf_check.working_capital_findings(engine, inputs, outputs, detail_with_hist)
+        ]
+        if wc_flags:
+            diag["wc_flags"] = wc_flags
+            review_flags.append("wc_sanity")
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    try:
+        ranked = dcf_readiness.judgments(engine, inputs)
+        deduped: list[dict[str, Any]] = []
+        seen_effects: set[float] = set()
+        for j in ranked:
+            eff = round(j.effect, 2)
+            if eff in seen_effects:
+                continue
+            seen_effects.add(eff)
+            deduped.append({"key": j.key, "label": j.label, "effect_per_share": eff})
+            if len(deduped) >= 5:
+                break
+        diag["largest_judgments_per_share"] = deduped
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    try:
+        if isinstance(inputs.get("risk_free_rate"), (int, float)):
+            bumped = {**inputs, "risk_free_rate": float(inputs["risk_free_rate"]) + 0.01}
+            bumped_val = dcf.value_of(engine, bumped)
+            if isinstance(bumped_val, (int, float)) and base_val > 0:
+                diag["risk_free_plus_100bps_effect_per_share"] = round(
+                    float(bumped_val) - base_val, 2
+                )
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    try:
+        if inputs.get("overlay") and inputs.get("open:credit_book_m"):
+            y1_share = float(dcf_archetypes.yearly(inputs, "credit_funded_share", 1))
+            varies = any(
+                abs(float(dcf_archetypes.yearly(inputs, "credit_funded_share", y)) - y1_share)
+                > 1e-4
+                for y in range(2, dcf_archetypes.YEARS + 1)
+            )
+            if varies:
+                flat_funded = {
+                    k: v
+                    for k, v in inputs.items()
+                    if k != "credit_funded_share" and not k.startswith("credit_funded_share:")
+                }
+                flat_funded["credit_funded_share"] = y1_share
+                flat_val = dcf.value_of(engine, flat_funded)
+                if isinstance(flat_val, (int, float)) and base_val > 0:
+                    diag["credit_funded_share_flat_y1_effect_per_share"] = round(
+                        float(flat_val) - base_val, 2
+                    )
+    except (KeyError, ValueError, TypeError, dcf.DcfError):
+        pass
+
+    if ev_ebitda := _current_ev_ebitda(inputs, rows, live_price):
+        diag["current_ev_ebitda"] = ev_ebitda
+
+    if isinstance(diag.get("exit_by_case"), dict) and rows:
+        base_exit = cast(
+            dict[str, Any], cast(dict[str, Any], diag["exit_by_case"]).get("base") or {}
+        )
+        raw_base_exit = cast(
+            dict[str, Any],
+            cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {},
+        )
+        for h_key, row_idx in (("5", 4), ("10", 9)):
+            if h_key in base_exit and row_idx < len(rows):
+                ex_eq = cast(dict[str, Any], raw_base_exit.get(h_key) or {}).get("exit_equity_m")
+                ni = _row_net_income(rows[row_idx])
+                if isinstance(ex_eq, (int, float)) and ni is not None and ni > 0:
+                    cast(dict[str, Any], base_exit[h_key])["implied_exit_pe"] = round(
+                        float(ex_eq) / ni, 2
+                    )
+
+    if rows and "fiscal_year_end" in inputs:
+        first_end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
+        hist_ccy = str(hist.get("currency") or "").upper() if hist is not None else ""
+        rep_ccy = (
+            hist_ccy
+            if hist_ccy and hist_ccy != "USD"
+            else str(issuers.currency(ticker) or "USD").upper()
+        )
+        if comp := _consensus_comparison(store, ticker, inputs, rows, rep_ccy, first_end, on):
+            diag["consensus_vs_model"] = comp
+        if hist is not None:
+            try:
+                iq4_info, q4_flagged = _implied_q4_check(store, ticker, hist, first_end, on)
+                if iq4_info is not None:
+                    diag["implied_q4"] = iq4_info
+                if q4_flagged:
+                    review_flags.append("implied_q4")
+            except (KeyError, ValueError, TypeError, dcf.DcfError):
+                pass
+
+    return diag, review_flags

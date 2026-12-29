@@ -14,14 +14,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, cast
 
-from kernel import dcf_drivers, dcf_readiness, thesis
+from kernel import dcf_drivers, dcf_readiness
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
 YEARS, LAST_YEAR = 5, 6
 QUARTERS, THIS_YEAR = 7, 11
-_MILLIONS = {"usd_m": 1.0, "millions": 1.0, "thousands": 1e-3, "usd_b": 1e3, "billions": 1e3}
-UNIT_PRICE = 1e4
 
 
 @dataclass(frozen=True)
@@ -65,20 +63,6 @@ def facts_by_column(
         if near:
             out[col] = max(near, key=lambda f: (f.period_type in span.types, f.period_end))
     return out
-
-
-def in_units(value: float, unit: str | None) -> tuple[float, str, str]:
-    """A stored measure in millions, its format, and any unit note."""
-    name = "percent" if unit == "pct" else str(unit or "").lower()
-    if (share := thesis.convert(value, name, "ratio")) is not None:
-        return share, "p", ""
-    if name in _MILLIONS:
-        return value * _MILLIONS[name], "n", ""
-    if re.fullmatch(r"[a-z]{3}", name):
-        if 0 < abs(value) < UNIT_PRICE:
-            return value, "d2", "In single units of the currency, not in millions"
-        return value / 1e6, "n", ""
-    return value, "n", "A count, not in millions" if name == "count" else "As stored, not scaled"
 
 
 # --- run-native model history (single builder for browser workspace & checks) ----------------
@@ -239,16 +223,43 @@ def _reporting_currency(found: Mapping[str, Sequence[Any]]) -> str:
     return "USD"
 
 
-def _scale_millions(fact: Any, sign: int = 1) -> float:
+_UNSCALED_UNITS = frozenset(
+    {
+        "pct",
+        "percent",
+        "%",
+        "ratio",
+        "bps",
+        "pp",
+        "percentage_points",
+        "x",
+        "multiple",
+        "days",
+        "count",
+        "shares",
+        "per_share",
+    }
+)
+
+
+def scale_millions(fact: Any, sign: int = 1) -> float:
+    """Scale a currency-denominated fact into millions without altering ratios or counts."""
     val = float(fact.value) * sign
-    unit = str(getattr(fact, "unit", "") or "").lower()
+    unit = str(getattr(fact, "unit", "") or "").strip().lower()
+    if unit in _UNSCALED_UNITS or unit.endswith("_per_share"):
+        return val
     if unit in ("millions",) or unit.endswith("_m"):
         return val
     if unit in ("billions",) or unit.endswith("_b"):
         return val * 1e3
-    if unit == "thousands":
+    if unit in ("thousands",) or unit.endswith("_k"):
         return val * 1e-3
-    return val / 1e6
+    if not unit or re.fullmatch(r"[a-z]{3}", unit):
+        return val / 1e6
+    return val
+
+
+_scale_millions = scale_millions
 
 
 def _reported_row(
@@ -528,7 +539,11 @@ def _derived_ratio(
     columns: Sequence[str],
 ) -> HistoryRow:
     cells: dict[str, HistoryCell] = {}
-    for col in columns:
+    all_keys = [*columns]
+    for extra in ("ytd", "prior_ytd"):
+        if extra in num_row["cells"] and extra in den_row["cells"]:
+            all_keys.append(extra)
+    for col in all_keys:
         top, bot = num_row["cells"][col], den_row["cells"][col]
         basis, start, end = top["basis"], top["start"], top["end"]
         brk = top["break_id"] or bot["break_id"]

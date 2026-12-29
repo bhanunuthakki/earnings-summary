@@ -15,11 +15,10 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from typing import Any
 
-from kernel.dcf_archetypes import DAYS, YEARS, yearly
+from kernel.dcf_archetypes import DAYS, yearly
 from kernel.dcf_terminal import RONIC, implied_growth
 
 HORIZONS: tuple[tuple[int, str], ...] = ((5, "exit_multiple_y5"), (10, "exit_multiple"))
-CREDIT_CASH = "ytd:credit_cash_m"
 
 # Dense grid across [-0.99, 10.0] to isolate unique roots even when intermediate cash flows dip negative.
 _XIRR_GRID: tuple[float, ...] = tuple(
@@ -82,27 +81,6 @@ def xirr(flows: Sequence[tuple[float, float]]) -> float | None:
     return (low + high) / 2.0
 
 
-def _reported_ufcf(f: Mapping[str, Any]) -> float:
-    levered = (
-        float(f.get("ytd:operating_cash_flow_m", 0.0))
-        - float(f.get("ytd:capex_m", 0.0))
-        - float(f.get("ytd:sbc_m", 0.0))
-        + float(f.get(CREDIT_CASH, 0.0))
-    )
-    interest = float(f.get("ytd:interest_income_m", 0.0)) - float(
-        f.get("ytd:interest_expense_m", 0.0)
-    )
-    return levered - interest * (1.0 - float(yearly(f, "tax_rate", 1)))
-
-
-def _discount_times(f: Mapping[str, Any]) -> list[float]:
-    left = float(f["fiscal_year_end"]) - float(f["valuation_date"])
-    middle = (float(f["balance_date"]) + float(f["fiscal_year_end"])) / 2.0 - float(
-        f["valuation_date"]
-    )
-    return [max(middle / DAYS, 0.0), *(k - 0.5 + left / DAYS for k in range(1, YEARS))]
-
-
 def paid_out(
     f: Mapping[str, Any],
     rows: Sequence[Mapping[str, Any]],
@@ -110,20 +88,20 @@ def paid_out(
     wacc: float,
 ) -> dict[str, dict[str, Any]]:
     """Compute Option B (``paid_out``) Exit IRR and exit multiples for each configured horizon."""
-    traded = float(f.get("adr_ratio", 1.0)) * float(f.get("fx_to_usd", 1.0))
-    local_price = float(f["price"]) / traded
+    from kernel import dcf_drivers  # local import: dcf_drivers imports dcf_exit at top level
+
+    local_price = float(dcf_drivers._local_price(f))  # pyright: ignore[reportPrivateUsage]
     shares = float(f["diluted_shares_m"])
     purchase = -local_price * shares
     cash = float(f["cash_m"])
-    strategic = float(f.get("strategic_investments_m", 0.0))
     debt = float(f["total_debt_m"])
     cost_of_debt = float(f.get("cost_of_debt", 0.0))
     tax_keep = 1.0 - float(f["long_run_tax_rate"])
     ronic = float(f.get("ronic", RONIC))
-    times = _discount_times(f)
+    times = [float(t) for t in dcf_drivers._discount_years(f)]  # pyright: ignore[reportPrivateUsage]
     left_days = float(f["fiscal_year_end"]) - float(f["valuation_date"])
     first_share = (float(f["fiscal_year_end"]) - float(f["balance_date"])) / DAYS
-    reported_ufcf = _reported_ufcf(f)
+    reported_ufcf = float(dcf_drivers._reported(f)[0])  # pyright: ignore[reportPrivateUsage]
 
     payouts: list[float] = []
     for k, row in enumerate(rows):
@@ -147,7 +125,7 @@ def paid_out(
         nopat_n = float(row["profit"]) * tax_keep
         holding_years = left_days / DAYS + (horizon - 1)
         ev = multiple * ebitda
-        exit_equity = ev + cash + strategic - debt
+        exit_equity = float(dcf_drivers._equity(f, ev))  # pyright: ignore[reportPrivateUsage]
         ev_sales = ev / revenue if revenue > 0.0 else None
         ev_ufcf = ev / ufcf_n if ufcf_n > 0.0 else None
         imp_g = implied_growth(ev, nopat_n, wacc, ronic)

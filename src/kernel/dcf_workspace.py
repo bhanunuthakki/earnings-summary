@@ -59,10 +59,12 @@ def _clean_text(text: str) -> str:
     return _CITE_STRIP.sub("", text).strip()
 
 
-def _fmt_usd(val: Any) -> str:
+def _fmt_money(val: Any, sym: str = "$") -> str:
     if not isinstance(val, (int, float)) or isinstance(val, bool):
         return "—"
-    return f"${float(val):,.2f}"
+    num = float(val)
+    sign = "-" if num < 0 else ""
+    return f"{sign}{sym}{abs(num):,.2f}"
 
 
 def _fmt_pct(val: Any) -> str:
@@ -238,6 +240,8 @@ def workspace_html(
     hist = _ensure_history(store, ticker, row, active if preview is not None else detail)
     currency = str(hist.get("currency") or row["currency"] or "USD")
     sym = _currency_symbol(currency)
+    quote_currency = str(row["currency"] or hist.get("currency") or "USD")
+    quote_sym = _currency_symbol(quote_currency)
     run_id = int(row["id"])
 
     # --- 1. Top KPI strip ---
@@ -270,13 +274,14 @@ def workspace_html(
     kpis = [
         (
             "Base fair value" + (" (preview)" if preview is not None else ""),
-            _fmt_usd(base_val),
-            f"Price {_fmt_usd(price)}" + (f" ({upside:+.1%})" if upside is not None else ""),
+            _fmt_money(base_val, quote_sym),
+            f"Price {_fmt_money(price, quote_sym)}"
+            + (f" ({upside:+.1%})" if upside is not None else ""),
         ),
         (
             "Bear / Bull",
-            f"{_fmt_usd(bear_val)} / {_fmt_usd(bull_val)}",
-            f"Expected {_fmt_usd(exp_val)}",
+            f"{_fmt_money(bear_val, quote_sym)} / {_fmt_money(bull_val, quote_sym)}",
+            f"Expected {_fmt_money(exp_val, quote_sym)}",
         ),
         (
             "WACC / Cost of equity",
@@ -592,13 +597,23 @@ def workspace_html(
             rec = ap_why.get(lever) if lever else None
             if isinstance(rec, dict):
                 rec_d = cast(dict[str, Any], rec)
-                texts = [
-                    _clean_text(str(rec_d[k])) for k in ("anchor", "reasoning") if rec_d.get(k)
+                rationale_items = [
+                    (title, _clean_text(str(rec_d[k])))
+                    for title, k in (
+                        ("Anchor", "anchor"),
+                        ("Counter-argument", "counter_argument"),
+                        ("Observable", "observable"),
+                    )
+                    if rec_d.get(k)
                 ]
-                if texts:
+                if rationale_items:
+                    body = "".join(
+                        f"<p><strong>{escape(title)}:</strong> {escape(text)}</p>"
+                        for title, text in rationale_items
+                    )
                     sp_parts.append(
                         "<div class='dcf-sp-sec'><span class='k-label'>Model rationale</span>"
-                        f"<p>{escape(' '.join(texts))}</p></div>"
+                        f"{body}</div>"
                     )
             quotes = quotes_by_topic.get(topic) or []
             if quotes:
