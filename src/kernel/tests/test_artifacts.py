@@ -227,3 +227,108 @@ def test_split_chunk_carries_open_scale_heading_without_leaking_prior_numbers(
     assert [(f.figure, f.reason) for f in wrong_scale] == [
         ("2,751.06 thousand", "figure_not_in_cited_source")
     ]
+
+
+def test_scale_heading_rejects_prose_parentheticals() -> None:
+    for prose_source, hallucinated in (
+        ("Platform scale (millions of users) added 120 partners.", "$120 million"),
+        ("Enterprise reach (thousands of customers) covered 45 regions.", "$45 thousand"),
+        ("Search volume (billions of queries) served 80 markets.", "$80 billion"),
+        ("Revenue per share (millions of shares) was 12.", "$12 million"),
+    ):
+        fig = next(artifacts.figures(hallucinated))
+        assert artifacts.stated_in(fig, prose_source) is None, (prose_source, hallucinated)
+
+    # Financial currency-qualified "of" parentheticals, trailing ISO/symbol, and comma-less
+    # "(Millions except ...)" all work as scale headings and override prior scale headings.
+    fig_usd = next(artifacts.figures("$450 million"))
+    for valid_heading in (
+        "Income Statement (millions of U.S. dollars) Revenue 450",
+        "Income Statement (in millions of US$) Revenue 450",
+        "Income Statement (in millions of $) Revenue 450",
+        "Income Statement (in millions of €) Revenue 450",
+        "Income Statement (Millions of US$) Revenue 450",
+        "Income Statement (Millions USD) Revenue 450",
+        "Income Statement (in millions of Hong Kong dollars) Revenue 450",
+        "Income Statement (in millions of Korean won) Revenue 450",
+        "Income Statement (in millions of Mexican pesos) Revenue 450",
+        "Income Statement (in millions of Swedish kronor) Revenue 450",
+    ):
+        assert artifacts.stated_in(fig_usd, valid_heading) is not None, valid_heading
+    assert (
+        artifacts.stated_in(
+            next(artifacts.figures("450 thousand")), "Guarantees (in thousands of NT$) Total 450"
+        )
+        is not None
+    )
+    no_comma = "Income Statement (Millions except per share data) Revenue 450 EPS 2.50"
+    assert artifacts.stated_in(fig_usd, no_comma) is not None
+    assert artifacts.stated_in(next(artifacts.figures("$2.50 million")), no_comma) is None
+    # Switching from "(in thousands)" to "(in millions of US$)" or "(Millions except ...)" overrides.
+    for switched in (
+        "Detail (in thousands) Items 900 Summary (Millions except per share data) Revenue 450",
+        "Detail (in thousands) Items 900 Summary (in millions of US$) Revenue 450",
+        "Detail (in thousands) Items 900 Summary (Millions USD) Revenue 450",
+        "Detail (in thousands) Items 900 Summary (in millions of Swedish krona) Revenue 450",
+    ):
+        assert artifacts.stated_in(fig_usd, switched) is not None, switched
+        assert artifacts.stated_in(next(artifacts.figures("$450 thousand")), switched) is None, (
+            switched
+        )
+
+
+def test_check_and_save_block_c10_presentation_hygiene_leaks_and_allow_cctlds(
+    store: KernelStore,
+) -> None:
+    dirty_cases = (
+        "See passage {p:1} for context.",
+        "Price {s:1} and rule {t:npl} leaked.",
+        "NPL was 7.3% `[f:1]`.",
+        r"NPL was 7.3% \[f:1\].",
+        "## Headline [f:1]\nNPL was 7.3% [f:1].",
+        "| Metric [f:1] |\n| --- |\n| 7.3% [f:1] |",
+        "```text\nNPL 7.3% [f:1]\n```",
+        "Fixed after PR #2004 in dcf_drivers.py.",
+        "The model is currently not_cleared with a review_note.",
+    )
+    for body in dirty_cases:
+        failures, _ = artifacts.check(store, body, require_case=False, issuer_id=1)
+        assert any(f.reason == "presentation_hygiene" for f in failures), body
+        res = artifacts.save(
+            store, kind="readout", ticker="ACME", period_end=END, body_md=body, input_sha256=body
+        )
+        assert not res.saved, body
+
+    # Paraguay (.py) / .sh URLs, JS framework names, and "#1 ..." prose must NOT false-positive.
+    assert artifacts.hygiene_leaks("#1 in market share [f:1].") == []
+    clean_url = (
+        "Marketplace listings on https://www.mercadolibre.com.py/item and mercadolibre.com.py "
+        "built on Node.js and Next.js saw NPL of 7.3% [f:1]."
+    )
+    assert artifacts.check(store, clean_url, require_case=False, issuer_id=1)[0] == []
+    saved = artifacts.save(
+        store,
+        kind="readout",
+        ticker="ACME",
+        period_end=END,
+        body_md=clean_url,
+        input_sha256="clean-url",
+    )
+    assert saved.saved
+
+
+def test_settled_runs_render_facts_once(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = 0
+    real = artifacts.render_facts
+
+    def counted(*args: Any, **kwargs: Any) -> tuple[str, list[artifacts.GateFailure]]:
+        nonlocal calls
+        calls += 1
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(artifacts, "render_facts", counted)
+    body, failures, _ = artifacts.settled(store, "NPL was {f:1}.", require_case=False, issuer_id=1)
+    assert calls == 1
+    assert failures == [] and "7.3% [f:1]" in body
