@@ -460,6 +460,7 @@ def test_the_doctor_checks_agy_sign_in_when_installed(
     monkeypatch.setattr(protect.shutil, "which", which)
     monkeypatch.setattr(llm, "signed_in", lambda: True)
     monkeypatch.setattr(llm, "agy_signed_in", lambda: signed_in)
+    monkeypatch.setattr(llm, "windows_ssh_session", lambda: False)
     monkeypatch.setattr(llm, "MODEL", model)
     store = KernelStore.create(tmp_path / "k.db")
     report = protect.doctor(store, since="2026-06-30")
@@ -471,3 +472,91 @@ def test_the_doctor_checks_agy_sign_in_when_installed(
     if not signed_in:
         bucket = report["problems"] if problems else report["warnings"]
         assert any("not signed in" in line for line in bucket)
+
+
+@pytest.mark.parametrize(
+    (
+        "win_ssh",
+        "installed",
+        "run_kind",
+        "expected_ok",
+        "expected_signed_in",
+        "expected_problems",
+        "expected_warnings",
+    ),
+    [
+        # (1) Windows SSH + agy models False + recent ok antigravity_cli run -> ok, warning only
+        (True, True, "ok", True, None, 0, 1),
+        # Windows SSH + agy models False + no antigravity_cli runs yet -> ok, warning only
+        (True, True, "none", True, None, 0, 1),
+        # (2a) Windows SSH + agy models False + unrecovered direct auth failure -> hard fail
+        (True, True, "auth_direct", False, False, 1, 0),
+        # (2b) Windows SSH + agy models False + unrecovered fallback auth failure -> hard fail
+        (True, True, "auth_fallback", False, False, 1, 0),
+        # (3) Non-SSH + agy models False + no recent ok run -> hard fail
+        (False, True, "none", False, False, 1, 0),
+        # Non-SSH + agy models False + recent ok run -> warning only
+        (False, True, "ok", True, False, 0, 1),
+        # (4) agy not installed -> hard fail even over Windows SSH
+        (True, False, "ok", False, False, 1, 0),
+    ],
+)
+def test_the_doctor_handles_agy_windows_ssh_and_run_history(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    win_ssh: bool,
+    installed: bool,
+    run_kind: str,
+    expected_ok: bool,
+    expected_signed_in: bool | None,
+    expected_problems: int,
+    expected_warnings: int,
+) -> None:
+    def which(name: str) -> str | None:
+        return f"/bin/{name}" if (name != "agy" or installed) else None
+
+    monkeypatch.setattr(protect.shutil, "which", which)
+    monkeypatch.setattr(llm, "signed_in", lambda: True)
+    monkeypatch.setattr(llm, "agy_signed_in", lambda: False)
+    monkeypatch.setattr(llm, "windows_ssh_session", lambda: win_ssh)
+    monkeypatch.setattr(llm, "MODEL", llm.MODEL)
+    store = KernelStore.create(tmp_path / "k.db")
+    try:
+        if run_kind == "ok":
+            llm.record(
+                store,
+                llm.Completion("ok", llm.MODEL, transport=llm.AGY_TRANSPORT),
+                ticker="TSM",
+                purpose="readout",
+                prompt="p",
+            )
+        elif run_kind == "auth_direct":
+            llm.record(
+                store,
+                llm.LLMError("auth", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
+                ticker="TSM",
+                purpose="judge",
+                prompt="p",
+            )
+        elif run_kind == "auth_fallback":
+            llm.record(
+                store,
+                llm.Completion(
+                    "ok",
+                    llm.FALLBACK_MODEL,
+                    transport=llm.TRANSPORT,
+                    fallback_from=llm.MODEL,
+                    primary_error=f"{llm.AGY_TRANSPORT}:auth",
+                ),
+                ticker="TSM",
+                purpose="readout",
+                prompt="p",
+            )
+        report = protect.doctor(store, since="2026-06-30")
+    finally:
+        store.close()
+    assert report["agy_installed"] is installed
+    assert report["agy_signed_in"] is expected_signed_in
+    assert report["ok"] is expected_ok
+    said = [[line for line in report[key] if "agy" in line] for key in ("problems", "warnings")]
+    assert [len(lines) for lines in said] == [expected_problems, expected_warnings]

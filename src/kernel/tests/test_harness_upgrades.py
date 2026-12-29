@@ -897,11 +897,14 @@ def test_dcf_assume_renders_fact_tokens_in_conflicts_and_revision_reason(tmp_pat
 
 
 def test_version_constants_bumped_for_gate_and_prompts() -> None:
-    assert artifacts.GATE_VERSION == "gate-v20"
+    assert artifacts.GATE_VERSION == "gate-v21"
     assert loop.PROMPT_VERSION == "kernel-loop-readout@18"
     assert loop.DECK_PROMPT_VERSION == "kernel-loop-readout@19"
     assert prebrief.PROMPT_VERSION == "kernel-prebrief@10"
     assert research.PROMPT_VERSION == "kernel-research@13"
+    readout_skill = loop.skill("readout")
+    assert "never invent a numeric cutoff" in readout_skill
+    assert "`[t:<rule_id>]` in the same bullet" in readout_skill
 
 
 def test_topic_absence_false_positives_and_true_positives() -> None:

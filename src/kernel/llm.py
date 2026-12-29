@@ -252,6 +252,40 @@ def agy_signed_in() -> bool:
     return not _AGY_AUTH.search(combined)
 
 
+def windows_ssh_session(
+    env: Mapping[str, str] | None = None, *, os_name: str | None = None
+) -> bool:
+    """True under a Windows OpenSSH network logon where DPAPI / Credential Manager is locked."""
+    mapping = os.environ if env is None else env
+    name = os.name if os_name is None else os_name
+    return name == "nt" and bool(mapping.get("SSH_CONNECTION") or mapping.get("SSH_CLIENT"))
+
+
+def agy_recent_status(store: KernelStore, *, since: str | None = None) -> str | None:
+    """Latest sign-in health of ``antigravity_cli`` in ``runs`` (``'ok'``, ``'auth_failed'``,
+    or ``None`` when no conclusive run is recorded since ``since``). A later ``ok`` run on
+    ``antigravity_cli`` clears an earlier ``auth`` failure; a fallback row carrying
+    ``antigravity_cli:auth`` in ``primary_error`` counts as an ``auth`` failure."""
+    state: str | None = None
+    auth_tag = f"{AGY_TRANSPORT}:auth"
+    for row in store.runs("llm_call", since=since):
+        try:
+            loaded: object = json.loads(str(row["detail_json"] or "{}"))
+        except ValueError:
+            loaded = {}
+        detail = cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else {}
+        transport = str(detail.get("transport") or "")
+        primary = [part.strip() for part in str(detail.get("primary_error") or "").split("->")]
+        if transport == AGY_TRANSPORT:
+            if row["status"] == "ok":
+                state = "ok"
+            elif row["reason_code"] == "auth":
+                state = "auth_failed"
+        elif auth_tag in primary:
+            state = "auth_failed"
+    return state
+
+
 def _reason(text: str, default: str) -> str:
     low = text.lower()
     if any(p in low for p in _QUOTA):
