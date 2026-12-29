@@ -1190,3 +1190,111 @@ def test_an_eps_note_that_states_its_scale_on_the_share_count_keeps_it() -> None
         "Weighted average shares outstanding (in thousands)": {1e3},
         "Diluted earnings per share": {1.0},
     }
+
+
+# --- scope: parts of the company, or its totals ----------------------------------------------
+
+_PERIODS = (
+    "<tr><td></td><td colspan='2'>Three Months Ended September 30,</td></tr>"
+    "<tr><td></td><td>2026</td><td>2025</td></tr>"
+)
+_INCOME = ("Total revenues|200|180", "Operating income|17|15")
+_BLOCKS = (
+    *("Cloud & AI||", "Net sales|112|106", "Operating income|5|4"),
+    *("Diagnostics||", "Net sales|40|38", "Operating income|1|1"),
+)
+
+
+def _scoped(before: str, *rows: str, header: str = _PERIODS) -> str:
+    body = "".join(
+        "<tr>" + "".join(f"<td>{cell}</td>" for cell in row.split("|")) + "</tr>" for row in rows
+    )
+    (table,) = tables.parse(f"{before}<table>{header}{body}</table>")
+    return table.scope
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "<p>Condensed Consolidated Statements of Operations</p><p>(in millions)</p>",
+        "<p>Consolidated Balance Sheets</p>",
+        "<p>Results</p>",
+        # a segment named in prose, in an earlier heading or in a bullet is not this table's title
+        "<p>Our Cloud segment grew.</p><p>Consolidated Statements of Income</p><p>Unaudited</p>",
+        "<h2>Segment Information</h2><p>Consolidated Statements of Income</p>",
+        "<p>We report two operating segments, and revenue by segment is shown below.</p>",
+        "<ul><li>Cloud segment revenue up 12%</li></ul><p>Financial summary</p>",
+        "<p>Revenue by quarter</p>",
+    ],
+)
+def test_a_company_statement_is_consolidated(before: str) -> None:
+    assert _scoped(before, *_INCOME) == "consolidated"
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        "<p>Segment Information</p><p>Acme, Inc.</p><p>(in millions)</p><p>(unaudited)</p>",
+        "<p>Space Segment Operating and Financial Data</p><p>$, in millions</p>",
+        "<p>Consolidated Statements of Income</p><p>Reportable segments</p>",
+        "<p>Condensed Consolidated Statements of Operations by Segment</p>",
+        "<p>Net sales by geographic region:</p>",
+        "<p>Disaggregated revenue</p>",
+        "<p>Revenue by product line</p>",
+    ],
+)
+def test_a_title_that_names_segments_or_places_makes_a_segment_table(before: str) -> None:
+    assert _scoped(before, *_INCOME) == "segment"
+
+
+def test_a_title_inside_the_table_is_nearer_than_the_text_before_it() -> None:
+    def titled(title: str) -> str:
+        return f"<tr><td colspan='3'>Acme, Inc.</td></tr><tr><td colspan='3'>{title}</td></tr>"
+
+    statement, parts = titled("Consolidated Statements of Income"), titled("Segment Results")
+    assert _scoped("<p>Segment Results</p>", *_INCOME, header=statement + _PERIODS) == (
+        "consolidated"
+    )
+    assert _scoped("<p>Balance Sheets</p>", *_INCOME, header=parts + _PERIODS) == "segment"
+
+
+def test_the_rows_and_columns_of_an_untitled_table_show_its_scope() -> None:
+    assert _scoped("<p>Results</p>", *_BLOCKS) == "segment"
+    assert _scoped("<p>Results</p>", "Operating segments:||", "Cloud & AI|60|50") == "segment"
+    rolled = ("Cloud & AI|60|50", "Eliminations|(2)|(1)", "Total revenues|58|49")
+    assert _scoped("<p>Results</p>", *rolled) == "segment"
+    # the same company again, on another basis or in another period
+    for one, two in (("GAAP", "Non-GAAP"), ("Third quarter", "First nine months")):
+        again = [row.replace("Cloud & AI", one).replace("Diagnostics", two) for row in _BLOCKS]
+        assert _scoped("<p>Results</p>", *again) == "consolidated"
+    # highlights that end in a breakdown still hold the company's own totals
+    mixed = (*_INCOME, "Diluted EPS|1.10|1.00", "Revenue by segment||", *rolled[:2])
+    assert _scoped("<p>Financial highlights</p>", *mixed) == "consolidated"
+
+
+def test_a_column_for_each_part_makes_a_segment_table_whatever_its_title() -> None:
+    def columns(*names: str) -> str:
+        cells = "".join(f"<td>{name}</td>" for name in names)
+        return (
+            "<tr><td></td><td colspan='3'>Three Months Ended September 30, 2026</td></tr>"
+            f"<tr><td></td>{cells}</tr>"
+        )
+
+    row = "Total revenues|60|40|100"
+    header = columns("Cloud & AI", "Diagnostics", "Total")
+    assert _scoped("<p>Results</p>", row, header=header) == "segment"
+    header = columns("Cloud & AI", "Eliminations", "Consolidated")
+    assert _scoped("<p>Consolidated Statements of Income</p>", row, header=header) == "segment"
+
+
+@pytest.mark.parametrize(
+    ("before", "scope"),
+    [
+        ("Our segment grew 5% in 2026. Segment Information (in millions)", "segment"),
+        ("We have two segments. Consolidated Statements of Operations", "consolidated"),
+        ("Total segment operating income 500 400 Results", "consolidated"),
+    ],
+)
+def test_a_table_in_flattened_text_takes_the_title_right_before_it(before: str, scope: str) -> None:
+    text = f"{before} Three Months Ended September 30, 2026 2025 Total revenues 60 50"
+    assert [table.scope for table in tables.text_tables(text)] == [scope]

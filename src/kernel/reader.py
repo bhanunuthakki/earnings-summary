@@ -68,16 +68,7 @@ from kernel import (
     valuation,
 )
 from kernel.artifacts import GATE_VERSION
-from kernel.reader_style import (
-    RAIL_JS,
-    THEME_JS,
-    controls_css,
-    controls_js,
-    drawer,
-    palette_css,
-    shell_css,
-    shell_js,
-)
+from kernel.reader_style import app_css, drawer, static_text, theme_js
 from kernel.reader_v4 import cell_grid as _grid
 from kernel.reader_v4 import column, grid, sub_head
 from kernel.reader_v4 import empty as _empty
@@ -95,61 +86,18 @@ _ESTIMATE_TAGS = {
     "scenario": ("Scen.", "Analyst scenario"),
 }
 _SHA = re.compile(r"[0-9a-f]{64}")
-_LOCAL_CSS = """
-.k-doc { margin: 0 auto; }
-.prose h2 { font-size: var(--fs-title); margin: var(--sp-5) 0 var(--sp-2); }
-.nowrap { white-space: nowrap; }
-.wrap { overflow-wrap: anywhere; }
-.mono { font-family: var(--mono); }
-td.num { white-space: nowrap; }
-a.k-fn + a.k-fn { margin-left: 3px; }
-.k-est { color: var(--muted); font-size: var(--fs-caption); white-space: nowrap; }
-section { margin-top: var(--sp-5); }
-form.inline { display: inline-flex; gap: 4px; margin: 0; }
-form.add { display: grid; gap: var(--sp-2); grid-template-columns: 8rem minmax(0, 1fr) auto; }
-form.add textarea { min-height: 2.4rem; font: inherit; }
-input, select, textarea { font: inherit; background: var(--surface); color: var(--fg);
-  border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 3px 6px; }
-.scroll { overflow-x: auto; }
-dl.kv { display: grid; grid-template-columns: max-content 1fr; gap: 4px var(--sp-3); margin: 0; }
-dl.kv dt { color: var(--muted); font-size: var(--fs-caption); }
-dl.kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
-pre.passage { white-space: pre-wrap; font-family: var(--sans); line-height: 1.5; background: var(--paper);
-  padding: var(--sp-3); border-radius: var(--radius); max-height: 32rem; overflow: auto; }
-.dcf-tools { display: flex; flex-wrap: wrap; gap: var(--sp-1) var(--sp-2); align-items: center;
-  margin-top: var(--sp-2); }
-.dcf-tools input { min-width: 0; max-width: 100%; }
-form.inline { flex-wrap: wrap; max-width: 100%; }
-form.add.ask-more { grid-template-columns: 1fr auto; }
-.arm { display: inline-flex; gap: var(--sp-1); align-items: center; flex-wrap: wrap; }
-.arm[hidden] { display: none; }
-form.add.fact-decide { grid-template-columns: 1fr; max-width: 48rem; }
-form.add[hidden] { display: none; }
-tr.why td { padding-top: 0; padding-left: var(--sp-4); white-space: normal; }
-form.upload input[type=file] { max-width: 100%; }
-@media (max-width: 720px) {
-  form.add { grid-template-columns: 1fr; }
-  form.add textarea, form.add button { grid-column: 1 / -1; }
-  form.add.ask-more { grid-template-columns: 1fr; }
-  .hide-narrow { display: none; }
-}
-"""
 # ``risk_view`` puts its script in its page: ``risk_page`` takes it out, and ``app.js`` holds it.
 _RISK_SCRIPT = risk_view._RISK_JS  # pyright: ignore[reportPrivateUsage]
 _CSS_TYPE, _JS_TYPE = "text/css; charset=utf-8", "application/javascript; charset=utf-8"
 _STATIC = {  # path: (type, bytes)
-    "/static/app.css": (
-        _CSS_TYPE,
-        f"{palette_css()}{controls_css()}{shell_css()}{_LOCAL_CSS}".encode(),
-    ),
+    "/static/app.css": (_CSS_TYPE, app_css().encode()),
     # not deferred: it sets the theme and the rail before the first paint
-    "/static/theme.js": (_JS_TYPE, f"{THEME_JS};{RAIL_JS};".encode()),
+    "/static/theme.js": (_JS_TYPE, theme_js().encode()),
     "/static/app.js": (
         _JS_TYPE,
         "\n".join(
             (
-                controls_js(),
-                shell_js(),
+                static_text("app.js"),
                 _RISK_SCRIPT.strip().removeprefix("<script>").removesuffix("</script>"),
             )
         ).encode(),
@@ -1637,7 +1585,7 @@ def upload_document(
 
 def _armed(action: str, button: str, warning: str, hidden: str = "") -> str:
     """A form that asks again in the page before it posts (browser dialogs are not shown in
-    every browser). The first press shows ``warning``; the second press posts (``shell_js``)."""
+    every browser). The first press shows ``warning``; the second press posts (``static/app.js``)."""
     return (
         f"<form class='inline' method='post' action='{escape(action)}'>"
         f"{hidden}<button class='k-btn k-btn-quiet k-btn-sm'>{escape(button)}</button>"

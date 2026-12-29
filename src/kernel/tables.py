@@ -145,6 +145,43 @@ _DASH = {"-", "\u2014", "\u2013", "\u2012", "\u2212"}
 _INVISIBLE = re.compile(r"[\u200b-\u200d\u2060\ufeff]")
 _HIDDEN = re.compile(r"(?i)\bdisplay\s*:\s*none\b")
 _SUP_FOOTNOTE = re.compile(r"^(?:\(?\d+(?:\s*,\s*\d+)*\)?|\([a-z]\)|[*†‡§]+)$")
+# tags that end a line of the text between tables
+_LINE_TAGS = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+# --- table scope: words any issuer uses, never the name of a segment, product or place
+_BREAKDOWN = r"\bby (?:[\w&/-]+ ){0,3}(?:segments?|geograph\w*|regions?|countr(?:y|ies)|business)\b"
+_SEGMENT_TITLE = re.compile(
+    rf"(?i){_BREAKDOWN}|\bgeographic(?:al)?\b|\bdisaggregat"
+    r"|\b(?:reportable|operating|business) segments?\b|\bsegments?\W*$"
+    r"|\bsegments? (?:information|data|disclosures?|reporting|results?|performance|summary|"
+    r"highlights|financial|operating|adjusted|revenues?|sales|income|profit|loss|ebitda)\b"
+    r"|\b(?:revenues?|sales) by (?!(?:fiscal |calendar )?(?:quarter|month|year|period)s?\b)"
+)
+_STATEMENT_TITLE = re.compile(
+    r"(?i)\bstatements? of (?:(?!segment)[\w'\u2019() -]){0,40}?"
+    r"(?:operations|income|earnings|loss|cash flows?|position|condition|equity)\b"
+    r"|\b(?:income|cash flows?) statements?\b|\bbalance sheets?\b"
+)
+# what makes a statement title one segment's or a breakdown: "... by segment", "... - X Segment"
+_STATEMENT_PART = re.compile(rf"(?i){_BREAKDOWN}|[-\u2013\u2014:(].*\bsegments?\W*$")
+_UNIT_NOTE = re.compile(rf"(?i)\s*\([^()]*(?:{_SCALE_WORD}|\bexcept\b|audited\b)[^()]*\)")
+# a row or column that adds segments up to the company, found only beside segments
+_ROLLUP = re.compile(
+    r"(?i)total (?:(?:reportable|operating|business) )?segments?\b.*"
+    r"|(?:(?:inter-?segment|inter-?company|adjustments and) )?eliminations?"
+    r"|corporate (?:and|&) (?:unallocated\b.*|other|eliminations)|unallocated corporate\b.*"
+    r"|(?:total )?reconciling items\b.*"
+)
+_TOTAL_COLUMN = re.compile(r"(?i)(?:company |group )?total(?: company| group)?|consolidated")
+_COMPANY_ROW = re.compile(r"(?i)\bnet cash\b.*\bactivities\b")
+_OPERATING_LABEL = re.compile(
+    r"(?i)(?:segment )?operating \(?(?:income|profit|loss)\b|\(?(?:income|profit|loss)\b.* from operations"
+)
+# headings that show the same company again: another period or another basis
+_SAME_COMPANY = re.compile(
+    r"(?i)gaap|ifrs|adjust|report|restat|constant|currency|organic|pro forma|margin|growth|"
+    r"quarter|months?\b|weeks?\b|year|\d{4}"
+)
 
 
 def _clean(text: str) -> str:
@@ -179,6 +216,7 @@ class Table:
     rows: list[tuple[str, str, list[Cell]]] = field(
         default_factory=list[tuple[str, str, list[Cell]]]
     )
+    scope: str = "consolidated"  # consolidated | segment: parts of the company, not its totals
 
     @property
     def cells(self) -> list[Cell]:
@@ -203,6 +241,7 @@ class _Grid(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.tables: list[tuple[str, list[list[tuple[int, str]]]]] = []
         self.captions: list[str] = []
+        self.headings: list[list[str]] = []  # the lines of text before each table
         self._depth = 0
         self._rows: list[list[tuple[int, str]]] = []
         self._cell: list[str] | None = None
@@ -215,6 +254,7 @@ class _Grid(HTMLParser):
         self._row_index = -1
         self._carry: dict[int, tuple[int, str]] = {}
         self._text: list[str] = []
+        self._lines: list[list[str]] = [[]]
         self._skip = 0
 
     def _flush_carry(self) -> None:
@@ -252,6 +292,8 @@ class _Grid(HTMLParser):
         self._cell = None
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if self._depth == 0 and tag in _LINE_TAGS:
+            self._lines.append([])
         if tag in {"script", "style"}:
             self._skip += 1
         elif tag == "table":
@@ -287,6 +329,8 @@ class _Grid(HTMLParser):
             self._caption.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
+        if self._depth == 0 and tag in _LINE_TAGS:
+            self._lines.append([])
         if tag in {"script", "style"}:
             self._skip = max(0, self._skip - 1)
         elif tag == "sup" and self._sup is not None:
@@ -310,7 +354,10 @@ class _Grid(HTMLParser):
                 context = _clean(" ".join(["".join(self._text), caption]))[-1500:]
                 self.tables.append((context, self._rows))
                 self.captions.append(caption)
+                lines = (_clean("".join(line)) for line in self._lines)
+                self.headings.append([line for line in lines if line])
                 self._text = []
+                self._lines = [[]]
 
     def handle_data(self, data: str) -> None:
         if self._skip:
@@ -323,6 +370,7 @@ class _Grid(HTMLParser):
             self._caption.append(data)
         elif self._depth == 0:
             self._text.append(data)
+            self._lines[-1].append(data)
 
 
 def _value(raw: str) -> tuple[float, bool] | None:
@@ -881,13 +929,108 @@ def _unlabelled(rows: list[list[tuple[int, str]]], fye_month: int) -> str:
     return " ".join(texts)
 
 
+def _title_scope(line: str) -> str | None:
+    """The scope a title states. The last statement it names is the table's own."""
+    line = _UNIT_NOTE.sub("", line)
+    named = list(_STATEMENT_TITLE.finditer(line))
+    if named:
+        return "segment" if _STATEMENT_PART.search(line, named[-1].end()) else "consolidated"
+    return "segment" if _SEGMENT_TITLE.search(line) else None
+
+
+def _heading_scope(lines: Sequence[str]) -> str | None:
+    """The scope the heading right above a table states. Units, dates and one other line, such as
+    the company's name, can stand between; prose ends the search, so a segment it mentions says
+    nothing about the table."""
+    others = 0
+    for line in reversed(lines):
+        words = len(line.split())
+        if words > 16 or (words > 4 and line.endswith(".")) or re.search(r"\d%|[$€£]\d", line):
+            return None
+        stated = _title_scope(line)
+        if stated:
+            return stated
+        if _find_scale(line) or _YEAR.search(line) or re.search(r"(?i)\b(?:un)?audited\b", line):
+            continue
+        others += 1
+        if others == 2:
+            return None
+    return None
+
+
+def _plain(label: str) -> str:
+    return re.sub(r"\s*(?:\((?:\d{1,2}|[a-z])\)|[*†‡:])+$", "", label).strip()
+
+
+def _of_the_company(table: Table) -> bool:
+    """A per-share amount or a cash flow total, which no segment has."""
+    names = [name for label, section, _ in table.rows for name in (label, section)]
+    return any(
+        _COMPANY_ROW.search(name) or (PER_SHARE.search(name) and not _NOT_PER_SHARE.search(name))
+        for name in names
+    )
+
+
+def _rows_scope(table: Table) -> str:
+    """The scope the rows themselves show, for a table no title settles: ``segment`` for a row
+    that adds segments up, or two headings that each hold their own revenue and operating
+    income."""
+    if _of_the_company(table):
+        return "consolidated"
+    if any(_ROLLUP.fullmatch(_plain(n)) for label, name, _ in table.rows for n in (label, name)):
+        return "segment"
+    revenue: set[str] = set()
+    operating: set[str] = set()
+    for label, section, _ in table.rows:
+        if not section or _SAME_COMPANY.search(section):
+            continue
+        if _REVENUE_LABEL.fullmatch(_plain(label)):
+            revenue.add(section)
+        elif _OPERATING_LABEL.match(label):
+            operating.add(section)
+    return "segment" if len(revenue & operating) >= 2 else "consolidated"
+
+
+def _html_scope(
+    table: Table, headings: Sequence[str], rows: list[list[tuple[int, str]]], fye_month: int
+) -> str:
+    """``segment`` for a table of segments or places, by its title, its headings or its rows."""
+    top: list[list[tuple[int, str]]] = []  # the rows above the first figure
+    for row in rows:
+        if not _is_header(row, fye_month) and _numbers(row):
+            break
+        top.append(row)
+    columns = {_plain(text) for row in top for _, text in row[1:] if text}
+    if any(_ROLLUP.fullmatch(name) for name in columns):
+        return "segment"  # its first column is one segment, whatever the title says
+    head = next((n for n, row in enumerate(top) if _is_header(row, fye_month)), 0)
+    titles = [" ".join(dict.fromkeys(text for _, text in row if text)) for row in top[:head]]
+    stated = _heading_scope([*headings, *titles])
+    if stated or _of_the_company(table):
+        return stated or "consolidated"
+    if any(len(text.split()) <= 16 and _title_scope(_plain(text)) == "segment"
+           for row in top[head:] for _, text in row):  # fmt: skip
+        return "segment"
+    parts = [
+        name
+        for name in columns
+        if not (_TOTAL_COLUMN.fullmatch(name) or _SAME_COMPANY.search(name))
+        and not _is_header_token(name, fye_month)
+        and any(c.isalpha() for c in name)
+        and _find_scale(name) is None
+    ]
+    if len(parts) >= 2 and any(_TOTAL_COLUMN.fullmatch(name) for name in columns):
+        return "segment"  # one column for each part, and one for the company
+    return _rows_scope(table)
+
+
 def parse(content: str, *, fye_month: int = 12) -> list[Table]:
     """Tables with at least one number, in document order."""
     grid = _Grid()
     grid.feed(html.unescape(content) if "&lt;table" in content[:5000] else content)
     tables: list[Table] = []
-    for index, ((context, rows), caption) in enumerate(
-        zip(grid.tables, grid.captions, strict=True)
+    for index, ((context, rows), caption, lines) in enumerate(
+        zip(grid.tables, grid.captions, grid.headings, strict=True)
     ):
         rows = [row for row in rows if any(text for _, text in row)]
         body_text = " ".join(text for row in rows for _, text in row)
@@ -931,6 +1074,9 @@ def parse(content: str, *, fye_month: int = 12) -> list[Table]:
             block_rows.append((number, label, section, values))
         _emit_block(table, headers, banners, caption, block_rows, fye_month)
         if table.rows:
+            table.scope = _html_scope(
+                table, [*lines, caption] if caption else lines, rows, fye_month
+            )
             tables.append(table)
     if not tables:
         text = html.unescape(re.sub(r"(?is)<(script|style)\b.*?</\1>|<[^>]+>", " ", content))
@@ -1432,6 +1578,15 @@ def section_of(name: str) -> str:
     return name.rpartition(": ")[0]
 
 
+def _title_before(tokens: list[str], start: int) -> str:
+    """The words right before a header, back to the last figure or sentence end: the title of a
+    table in flattened text, if it has one."""
+    at = start
+    while at and start - at < 15 and _token_value(tokens[at - 1]) is None:
+        at -= 1
+    return re.split(r"(?<=[a-z)][.!?]) ", " ".join(tokens[at:start]))[-1]
+
+
 def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
     tokens = text.split()
     tables: list[Table] = []
@@ -1441,6 +1596,7 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
         if header is None:
             index += 1
             continue
+        title = _title_before(tokens, index)
         index, columns = header
         before = " ".join(tokens[max(0, index - 250) : index])
         index, subheader, has_notes = _consume_subheader(tokens, index)
@@ -1557,5 +1713,6 @@ def text_tables(text: str, *, fye_month: int = 12) -> list[Table]:
             idle += 1
             index += 1
         if table.rows and not _labels_shifted(table):
+            table.scope = _title_scope(title) or _rows_scope(table)
             tables.append(table)
     return tables
