@@ -154,6 +154,40 @@ def grid(
     )
 
 
+def empty(line: str) -> str:
+    return f"<p class='k-empty'>{escape(line)}</p>"
+
+
+def pct(value: object, signed: bool = True, digits: int = 1) -> str:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "—"
+    return f"{value:+.{digits}f}%" if signed else f"{value:.{digits}f}%"
+
+
+def cell_grid(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
+    """A plain table inside a box or a drawer, from cells already escaped. A cell that starts
+    with '#' is a figure, and its header takes the same side."""
+    if not rows:
+        return empty("None.")
+    head = "".join(
+        column(h, num=any(len(r) > i and r[i].startswith("#") for r in rows))
+        for i, h in enumerate(headers)
+    )
+    body = "".join(
+        "<tr>"
+        + "".join(
+            f"<td class='num'>{c[1:]}</td>" if c.startswith("#") else f"<td>{c}</td>" for c in r
+        )
+        + "</tr>"
+        for r in rows
+    )
+    slim = " slim" if len(headers) < 4 else ""
+    return (
+        f"<div class='scroll'><table class='tbl dense{slim}'><thead><tr>{head}</tr></thead>"
+        f"<tbody>{body}</tbody></table></div>"
+    )
+
+
 def _title(title: str, lede: str, aside: str = "") -> str:
     return (
         f"<div class='head-row'><div class='k-doc-mast'><h1 class='k-section-title'>{escape(title)}"

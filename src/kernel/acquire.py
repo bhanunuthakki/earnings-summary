@@ -17,11 +17,9 @@ import datetime as dt
 import functools
 import hashlib
 import html
-import ipaddress
 import json
 import os
 import re
-import socket
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -71,6 +69,7 @@ class Acquired:
     reason: str | None = None
 
 
+MAX_SEC_REDIRECTS = 5
 SEC_CONTACT_ENV = "EDGAR_USER_AGENT"  # set by the caller; SEC refuses anonymous agents
 
 
@@ -78,10 +77,24 @@ class SecContactMissing(requests.RequestException):
     """No SEC contact in the environment, so no request is sent."""
 
 
+def _is_sec(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host == "sec.gov" or host.endswith(".sec.gov")
+
+
+def _is_sec_https(url: str) -> bool:
+    return url.startswith("https://") and _is_sec(url)
+
+
+def _as_sent(url: str) -> str:
+    """The address ``requests`` connects to. ``urlparse`` reads the host of
+    ``https://evil.example\\@www.sec.gov/`` as SEC's, and ``requests`` as ``evil.example``."""
+    return requests.Request("GET", url).prepare().url or ""
+
+
 def user_agent(url: str) -> str:
     """SEC gets the operator's declared contact; other hosts get a generic agent."""
-    host = urlparse(url).hostname or ""
-    if host != "sec.gov" and not host.endswith(".sec.gov"):
+    if not _is_sec(url):
         return DEFAULT_USER_AGENT
     contact = os.environ.get(SEC_CONTACT_ENV, "").strip()
     if not contact:
@@ -90,9 +103,21 @@ def user_agent(url: str) -> str:
 
 
 def _get(url: str) -> bytes:
-    response = requests.get(url, headers={"User-Agent": user_agent(url)}, timeout=60)
-    response.raise_for_status()
-    return response.content
+    """SEC's own files by a plain request; any other host's by the pinned public fetch, for its
+    address can come from a page or a feed. A redirect may not take the SEC contact elsewhere."""
+    url = _as_sent(url)
+    if not _is_sec_https(url):
+        return _fetch_public(url)
+    for _ in range(MAX_SEC_REDIRECTS + 1):
+        headers = {"User-Agent": user_agent(url)}
+        response = requests.get(url, headers=headers, timeout=60, allow_redirects=False)
+        if not response.is_redirect:
+            response.raise_for_status()
+            return response.content
+        url = _as_sent(urljoin(url, response.headers["Location"]))
+        if not _is_sec_https(url):
+            raise requests.exceptions.InvalidURL("redirect_left_sec")
+    raise requests.TooManyRedirects("too_many_redirects")
 
 
 def get(url: str) -> bytes:
@@ -210,31 +235,9 @@ MAX_BYTES = 200_000_000
 
 def _fetch_public(url: str) -> bytes:
     """One http(s) file, refusing a loopback or private address at every redirect hop."""
-    for _ in range(5):
-        parts = urlparse(url)
-        if parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise ValueError("not_http")
-        for info in socket.getaddrinfo(parts.hostname, parts.port or 443):
-            if not ipaddress.ip_address(str(info[4][0])).is_global:
-                raise ValueError("private_address")
-        with requests.get(
-            url,
-            headers={"User-Agent": user_agent(url)},
-            timeout=60,
-            stream=True,
-            allow_redirects=False,
-        ) as response:
-            if response.is_redirect:
-                url = urljoin(url, response.headers.get("Location", ""))
-                continue
-            response.raise_for_status()
-            body = bytearray()
-            for chunk in response.iter_content(1 << 20):
-                body += chunk
-                if len(body) > MAX_BYTES:
-                    raise ValueError("too_large")
-            return bytes(body)
-    raise ValueError("too_many_redirects")
+    from kernel import ir_docs  # builds on this module
+
+    return ir_docs.fetch_public_bytes(url, 60.0, MAX_BYTES)
 
 
 def restore_bytes(

@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import datetime as dt
 import hashlib
+import http.client
+import io
 import json
 import threading
 import urllib.parse
@@ -522,3 +524,103 @@ def test_drive_v3_rest_operations_multipart_export_401_and_resumable_retry(
         assert bytes(resumable_buf) == payload
         assert done["size"] == str(len(payload))
         assert done["md5Checksum"] == hashlib.md5(payload).hexdigest()
+
+
+def test_the_bearer_token_never_follows_a_redirect_to_another_host(tmp_path: Path) -> None:
+    class _StaticCreds:
+        def access_token(self, *, force_refresh: bool = False) -> str:
+            return "synthetic-bearer"
+
+    seen: list[tuple[str, str | None]] = []
+    elsewhere: list[str] = []
+
+    class Other(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            elsewhere.append(self.path)
+            self.send_response(200)
+            self.end_headers()
+
+        def do_PUT(self) -> None:
+            self.do_GET()
+
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return
+
+    with serve_http(Other) as other:
+
+        class Drive(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen.append((self.path, self.headers.get("Authorization")))
+                name = self.path.split("?")[0].rsplit("/", 1)[1]
+                target = {"away": f"{other}/files/x", "near": "/files/here"}.get(name)
+                self.send_response(302 if target else 200)
+                if target:
+                    self.send_header("Location", target)
+                body = b"" if target else b'{"id": "here"}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self) -> None:
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Location", f"{other}/upload/session")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+        with serve_http(Drive) as base:
+            client = gdrive.Client(_StaticCreds(), base_url=base, upload_url=base)
+            with pytest.raises(gdrive.DriveError, match="another host") as refused:
+                client.files().get(fileId="away").execute()
+            assert refused.value.status == 302 and "bearer" not in str(refused.value)
+            assert client.files().get(fileId="near").execute() == {"id": "here"}
+            assert seen[-1] == ("/files/here", "Bearer synthetic-bearer")
+            blob = tmp_path / "b.enc"
+            blob.write_bytes(b"data")
+            upload = gdrive.FileUpload(blob, mimetype="application/octet-stream")
+            try:  # the session address of a resumable upload is the server's word too
+                with pytest.raises(gdrive.DriveError, match="another host"):
+                    client.files().create(body={}, media_body=upload).execute()
+            finally:
+                upload.stream().close()
+    assert elsewhere == []
+
+
+def test_a_drive_redirect_keeps_scheme_host_and_port() -> None:
+    opener: Any = gdrive.default_opener()
+    (guard,) = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+    asked = urllib.request.Request(
+        f"{gdrive.DRIVE_API}/files/x", headers={"Authorization": "Bearer synthetic"}
+    )
+
+    def follow(url: str) -> urllib.request.Request | None:
+        return guard.redirect_request(asked, io.BytesIO(), 302, "", http.client.HTTPMessage(), url)
+
+    for url in ("https://www.googleapis.com/other", "https://www.googleapis.com:443/other"):
+        assert follow(url) is not None
+    for url in (
+        "http://www.googleapis.com/other",
+        "https://www.googleapis.com:8443/other",
+        "https://www.googleapis.com.evil.example/other",
+        "https://evil.example/other",
+    ):
+        with pytest.raises(gdrive.DriveError, match="another host"):
+            follow(url)
+
+
+def test_a_malformed_drive_address_is_a_drive_error() -> None:
+    opener: Any = gdrive.default_opener()
+    (guard,) = [h for h in opener.handlers if isinstance(h, urllib.request.HTTPRedirectHandler)]
+    asked = urllib.request.Request(f"{gdrive.DRIVE_API}/files/x")
+    for url in (
+        "https://www.googleapis.com:99999/x",
+        "https://www.googleapis.com:port/x",
+        "https://[::1/x",
+    ):
+        with pytest.raises(gdrive.DriveError, match="malformed address"):
+            guard.redirect_request(asked, io.BytesIO(), 302, "", http.client.HTTPMessage(), url)
+        with pytest.raises(gdrive.DriveError, match="malformed address"):
+            gdrive._allowed_endpoint(url)  # pyright: ignore[reportPrivateUsage]

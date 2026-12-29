@@ -1,14 +1,17 @@
-"""Store reads and writes: bulk alert dismissal, and which dates are an issuer's quarters."""
+"""Store reads and writes: bulk alert dismissal, which dates are an issuer's quarters, schema v9 and
+the reads it serves."""
 
 from __future__ import annotations
 
 import datetime as dt
-from collections.abc import Iterator
+import sqlite3
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 import pytest
 
 from kernel import facts
+from kernel import store as kernel_store
 from kernel.store import KernelStore
 
 NOW = "2026-12-01T00:00:00+00:00"
@@ -141,3 +144,75 @@ def test_two_judged_dates_of_one_quarter_are_listed_once(store: KernelStore) -> 
     _fact(store, "2026-09-30")
     _fact(store, "2026-06-30")  # the facts' own date, but nothing was judged there
     assert store.thesis_periods(1) == ["2026-09-30", "2026-06-28"]
+
+
+# --- schema v9 and the reads it serves -----------------------------------------------------------
+
+V9 = {"documents_accession", "documents_url", "facts_document", "runs_job"}
+
+
+def _version_eight(path: Path) -> None:
+    KernelStore.create(path).close()
+    conn = sqlite3.connect(path)
+    conn.executescript("".join(f"DROP INDEX {name};" for name in V9) + "PRAGMA user_version = 8;")
+    conn.close()
+
+
+def _schema(path: Path) -> set[tuple[str, str]]:
+    conn = sqlite3.connect(path)
+    try:
+        return set(conn.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"))
+    finally:
+        conn.close()
+
+
+def test_v9_adds_the_look_up_indexes_to_a_v8_file_once(tmp_path: Path) -> None:
+    fresh, old = tmp_path / "fresh.db", tmp_path / "old.db"
+    KernelStore.create(fresh).close()
+    _version_eight(old)
+    assert {name for name, _ in _schema(fresh) - _schema(old)} == V9
+    conn = sqlite3.connect(old)
+    conn.execute("INSERT INTO issuers (ticker) VALUES ('ACME')")
+    conn.execute("INSERT INTO documents (issuer_id, accession, url) VALUES (1, '0-1', 'u')")
+    conn.commit()
+    conn.close()
+    with pytest.raises(kernel_store.SchemaVersionError, match="kernel migrate"):
+        KernelStore.open(old)
+    assert kernel_store.migrate(old) == [9] and kernel_store.migrate(old) == []
+    for _ in range(2):  # a file opened again is as it was
+        kernel = KernelStore.open(old)
+        assert kernel.version == kernel_store.SCHEMA_VERSION == 9
+        assert kernel.document_by_accession("0-1") is not None and kernel.check() == []
+        kernel.close()
+        assert _schema(old) == _schema(fresh)
+
+
+def _plans(store: KernelStore, read: Callable[[], object]) -> list[str]:
+    """The query plan of each statement ``read`` runs."""
+    ran: list[str] = []
+    store.conn.set_trace_callback(ran.append)
+    read()
+    store.conn.set_trace_callback(None)
+    assert ran
+    return [
+        " | ".join(str(row["detail"]) for row in store.conn.execute(f"EXPLAIN QUERY PLAN {sql}"))
+        for sql in ran
+    ]
+
+
+def test_look_ups_by_document_accession_url_and_job_use_their_index(store: KernelStore) -> None:
+    reads: tuple[tuple[str, Callable[[], object]], ...] = (
+        ("facts_document (document_id=?)", lambda: store.fact_count(1, "xbrl")),
+        ("facts_document (document_id=?)", lambda: store.document_metric_keys(1)),
+        ("facts_document (document_id=?)", lambda: store.has_reported_facts(1)),
+        ("facts_document (document_id=?)", lambda: store.document_lines(1)),
+        ("documents_accession (accession=?)", lambda: store.document_by_accession("0-1")),
+        ("documents_url (url=?)", lambda: store.document_by_url("https://x.example/a")),
+        ("runs_job (job=?)", lambda: store.last_run("roster")),
+        ("runs_job (job=?)", lambda: store.last_detail("roster")),
+        ("runs_job (job=?)", lambda: store.runs("roster")),
+    )
+    for index, read in reads:
+        for plan in _plans(store, read):
+            assert index in plan and "facts_status" not in plan, plan
+            assert "SCAN facts" not in plan and "SCAN runs" not in plan, plan

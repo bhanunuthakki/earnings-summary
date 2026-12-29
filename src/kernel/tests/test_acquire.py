@@ -12,8 +12,9 @@ from typing import Any
 import pytest
 import requests
 
-from kernel import acquire, artifacts, calc, extract, facts
+from kernel import acquire, artifacts, calc, extract, facts, roster
 from kernel.store import KernelStore
+from kernel.tests.test_ir_docs import public_site
 
 
 @pytest.fixture
@@ -555,3 +556,138 @@ def test_a_refused_quarter_leaves_its_place_to_the_next_tag() -> None:
         ("fin:revenue", 110.0, "admitted", None),
         ("fin:net_income", -40.0, "admitted", None),  # a line that can be negative
     ]
+
+
+# --- addresses taken from a page or a feed --------------------------------------------------------
+
+
+def test_a_scraped_link_to_a_private_address_is_a_recorded_failure(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fetch(url: str) -> str | None:
+        kind, end = "ir_press_release", "2026-09-30"
+        return acquire.fetch(store, ticker="ACME", url=url, kind=kind, period_end=end).reason
+
+    monkeypatch.setattr(acquire, "MAX_BYTES", 100)
+    with public_site(monkeypatch) as site:
+        site.pages |= {
+            "/good": (200, {}, b"release"),
+            "/big": (200, {}, b"x" * 101),
+            "/go": (302, {"Location": "http://169.254.169.254/latest/meta-data"}, b""),
+        }
+        assert fetch("http://example.com/good") is None
+        assert fetch("http://127.0.0.1:7421/secret") == "fetch_failed:UnsafeURLError"
+        assert fetch("http://example.com/go") == "fetch_failed:UnsafeURLError"
+        assert fetch("http://example.com/big") == "fetch_failed:OversizeError"
+        assert fetch("http://example.com/none") == "fetch_failed:HTTPError"
+        with pytest.raises(requests.HTTPError) as missing:
+            acquire.get("http://example.com/none")
+        assert missing.value.response is not None and missing.value.response.status_code == 404
+        assert {address for address, _ in site.dialled} == {"93.184.216.34"}
+        _carried(store, "ACME", b"a", "http://example.com/go")
+        _carried(store, "ACME", b"b", "http://example.com/big")
+        done = acquire.restore_bytes(store)
+        assert [f["reason"] for f in done["failed"]] == ["private_address", "too_large"]
+
+
+def test_only_secs_own_https_address_takes_the_plain_request_with_the_contact(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    plain: list[tuple[str, str]] = []
+    pinned: list[str] = []
+
+    def request(url: str, *, headers: dict[str, str], **_kwargs: object) -> requests.Response:
+        plain.append((url, headers["User-Agent"]))
+        answer = requests.Response()
+        answer.status_code = 200
+        answer._content = b"sec"  # pyright: ignore[reportPrivateUsage]
+        return answer
+
+    def public(url: str) -> bytes:
+        pinned.append(url)
+        return b"public"
+
+    monkeypatch.setenv(acquire.SEC_CONTACT_ENV, "Owner owner@example.com")
+    monkeypatch.setattr(requests, "get", request)
+    monkeypatch.setattr(acquire, "_fetch_public", public)
+    assert acquire.get("https://data.sec.gov/submissions/x.json") == b"sec"
+    assert plain == [("https://data.sec.gov/submissions/x.json", "Owner owner@example.com")]
+    others = ["https://sec.gov.evil.example/x", "https://notsec.gov/x", "http://www.sec.gov/x"]
+    assert [acquire.get(url) for url in others] == [b"public"] * 3
+    assert pinned == others and len(plain) == 1
+
+
+def test_the_tracker_address_is_https_or_this_machine_by_its_exact_name() -> None:
+    allowed = roster._allowed  # pyright: ignore[reportPrivateUsage]
+    for url in ("http://127.0.0.1:8000/a", "http://localhost/a", "http://LOCALHOST:8000/a",
+                "http://[::1]:8000/a", "https://tracker.example/a"):  # fmt: skip
+        assert allowed(url), url
+    for url in ("http://localhost.evil.com/a", "http://127.0.0.1.evil.com/a", "http://[::1/a",
+                "http://localhost@evil.com/a", "http://tracker.example/a", "https:///a",
+                "file://localhost/etc/passwd", "ftp://localhost/a", ""):  # fmt: skip
+        assert not allowed(url), url
+    with pytest.raises(roster.TrackerError, match="refused tracker address"):
+        roster.fetch("http://localhost.evil.com", "/api/v1/accounts")
+
+
+def test_a_backslash_never_makes_another_host_secs(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``urlparse`` reads SEC's host in these, and ``requests`` connects to the other one."""
+    monkeypatch.setenv(acquire.SEC_CONTACT_ENV, "Owner owner@example.com")
+
+    def plain(url: str, **_kwargs: object) -> requests.Response:
+        raise AssertionError(f"plain request to {url}")
+
+    monkeypatch.setattr(requests, "get", plain)
+    with public_site(monkeypatch) as site:
+        site.pages["/%5C@www.sec.gov/Q3-2026-transcript.pdf"] = (200, {}, b"other")
+        for host, scheme in (("169.254.169.254", "https"), ("127.0.0.1", "https")):
+            link = f"{scheme}://{host}\\@www.sec.gov/Q3-2026-transcript.pdf"
+            got = acquire.fetch(
+                store, ticker="ACME", url=link, kind="ir_transcript", period_end="2026-09-30"
+            )
+            assert got.reason == "fetch_failed:UnsafeURLError"
+        assert site.dialled == [] and site.asked == []
+        assert acquire.get("http://other.example\\@www.sec.gov/Q3-2026-transcript.pdf") == b"other"
+        assert [(host, agent) for host, _, agent in site.asked] == [
+            ("other.example", acquire.DEFAULT_USER_AGENT)
+        ]
+
+
+def test_a_redirect_never_takes_the_sec_contact_off_sec(monkeypatch: pytest.MonkeyPatch) -> None:
+    asked: list[str] = []
+    moved = {
+        "https://www.sec.gov/old": "/new",
+        "https://www.sec.gov/data": "https://data.sec.gov/new",
+        "https://www.sec.gov/away": "https://evil.example/x",
+        "https://www.sec.gov/plain": "http://www.sec.gov/new",
+        "https://www.sec.gov/inside": "http://169.254.169.254/latest/meta-data",
+        "https://www.sec.gov/trick": "https://evil.example\\@www.sec.gov/x",
+        "https://www.sec.gov/loop": "/loop",
+    }
+
+    def request(
+        url: str, *, headers: dict[str, str], timeout: float, allow_redirects: bool
+    ) -> requests.Response:
+        assert headers["User-Agent"] == "Owner owner@example.com" and not allow_redirects
+        asked.append(url)
+        answer = requests.Response()
+        answer.status_code = 302 if url in moved else 200
+        if url in moved:
+            answer.headers["Location"] = moved[url]
+        answer._content = b"sec"  # pyright: ignore[reportPrivateUsage]
+        return answer
+
+    monkeypatch.setenv(acquire.SEC_CONTACT_ENV, "Owner owner@example.com")
+    monkeypatch.setattr(requests, "get", request)
+    assert acquire.get("https://www.sec.gov/old") == b"sec"
+    assert acquire.get("https://www.sec.gov/data") == b"sec"
+    assert asked[1::2] == ["https://www.sec.gov/new", "https://data.sec.gov/new"]
+    for path in ("away", "plain", "inside", "trick"):
+        asked.clear()
+        with pytest.raises(requests.exceptions.InvalidURL, match="redirect_left_sec"):
+            acquire.get(f"https://www.sec.gov/{path}")
+        assert asked == [f"https://www.sec.gov/{path}"]
+    with pytest.raises(requests.TooManyRedirects):
+        acquire.get("https://www.sec.gov/loop")

@@ -13,7 +13,10 @@ from urllib.parse import quote
 
 from kernel import risk
 from kernel.reader_style import drawer, pinned_drawer
+from kernel.reader_v4 import cell_grid as _grid
 from kernel.reader_v4 import column, grid, side_panel, tile
+from kernel.reader_v4 import empty as _empty
+from kernel.reader_v4 import pct as _pct
 from kernel.store import KernelStore
 
 _SEVERITY = {"bad": "bad", "warn": "warn", "ok": "ok", "BREACH": "bad", "WARN": "warn", "OK": "ok"}
@@ -271,12 +274,6 @@ _RISK_JS = """
 """
 
 
-def _pct(value: float | None, signed: bool = True, digits: int = 1) -> str:
-    if value is None:
-        return "—"
-    return f"{value:+.{digits}f}%" if signed else f"{value:.{digits}f}%"
-
-
 def _x(value: object) -> str:
     return f"{value:.1f}x" if isinstance(value, (int, float)) else "—"
 
@@ -293,34 +290,6 @@ def _tone(label: str, tone: str) -> str:
     if kind not in {"warn", "bad"}:
         return f"<span class='k-state'>{escape(label)}</span>"
     return f"<span class='k-pill k-pill-{kind}'>{escape(label)}</span>"
-
-
-def _empty(line: str) -> str:
-    return f"<p class='k-empty'>{escape(line)}</p>"
-
-
-def _grid(headers: Sequence[str], rows: Sequence[Sequence[str]]) -> str:
-    """A plain table inside a box or a drawer. A cell that starts with '#' is a figure, and its
-    header takes the same side."""
-    if not rows:
-        return _empty("None.")
-    head = "".join(
-        column(h, num=any(len(r) > i and r[i].startswith("#") for r in rows))
-        for i, h in enumerate(headers)
-    )
-    body = "".join(
-        "<tr>"
-        + "".join(
-            f"<td class='num'>{c[1:]}</td>" if c.startswith("#") else f"<td>{c}</td>" for c in r
-        )
-        + "</tr>"
-        for r in rows
-    )
-    slim = " slim" if len(headers) < 4 else ""
-    return (
-        f"<div class='scroll'><table class='tbl dense{slim}'><thead><tr>{head}</tr></thead>"
-        f"<tbody>{body}</tbody></table></div>"
-    )
 
 
 def _part(title: str, inner: str, *, ident: str = "", note: str = "", tip: str = "") -> str:

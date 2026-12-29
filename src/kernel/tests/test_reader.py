@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import http.client
 import json
 import urllib.error
 import urllib.request
@@ -205,10 +207,12 @@ def test_bytes_are_shown_not_run(base: str) -> None:
     assert _get(f"{base}/b/{'b' * 64}")[0] == 404
 
 
-def _post(url: str, data: bytes, origin: str | None) -> int:
+def _post(url: str, data: bytes, origin: str | None, site: str | None = None) -> int:
     request = urllib.request.Request(url, data=data, method="POST")
     if origin:
         request.add_header("Origin", origin)
+    if site:
+        request.add_header("Sec-Fetch-Site", site)
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(request) as response:
@@ -598,3 +602,131 @@ def test_latest_readout_uses_newest_period_over_higher_id(db: Path, tmp_path: Pa
         assert "href='/s/f1'" in reader.artifact_page(store, 1, tmp_path)
     finally:
         store.close()
+
+
+# --- who may ask, who may write, and what stored bytes may do -------------------------------------
+
+
+def _asked_as(base: str, host: str, path: str = "/healthz") -> int:
+    """The status of a GET that names ``host``, whatever address it is sent to."""
+    conn = http.client.HTTPConnection(base.removeprefix("http://"), timeout=5)
+    try:
+        conn.request("GET", path, headers={"Host": host})
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def test_a_page_is_served_only_to_a_name_of_this_reader(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(reader.PRIVATE_ORIGIN_ENV, "https://host.example.ts.net")
+    with serve_http(lambda port: reader.make_handler(db, tmp_path, "2026-09-30", port)) as base:
+        port = base.rsplit(":", 1)[1]
+        for host in (
+            *("127.0.0.1", "localhost", "[::1]", "LocalHost"),
+            *(f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"),
+            *("host.example.ts.net", "host.example.ts.net:443"),
+        ):
+            assert _asked_as(base, host) == 200, host
+        for host in (
+            *("evil.example", f"evil.example:{port}", "localhost.evil.example", "127.0.0.1.nip.io"),
+            *("localhost:1", "localhost:x", "[::1", "::1", "", "a@localhost", "localhost/x"),
+            *("other.example.ts.net", f"host.example.ts.net:{port}", "10.0.0.5"),
+        ):
+            for path in ("/", "/healthz", f"/b/{'a' * 64}"):
+                assert _asked_as(base, host, path) == 403, host
+    monkeypatch.delenv(reader.PRIVATE_ORIGIN_ENV)
+    with serve_http(lambda port: reader.make_handler(db, tmp_path, "2026-09-30", port)) as base:
+        assert _asked_as(base, "host.example.ts.net") == 403
+
+
+def test_a_write_must_name_this_readers_origin(base: str, db: Path) -> None:
+    note = b"list=watchlist&ticker=ACME&next=/"
+    for origin, site in (
+        (None, None),
+        (None, "same-site"),  # another machine of the tailnet
+        (None, "same-origin"),
+        ("null", "same-origin"),
+        ("https://evil.example", "same-site"),
+        (base.replace("127.0.0.1", "127.0.0.1.evil.example"), None),
+        (base, "cross-site"),
+    ):
+        assert _post(base + "/l/add", note, origin, site) == 403, (origin, site)
+    store = KernelStore.open(db)
+    assert store.owner_list("watchlist") == []
+    store.close()
+    assert _post(base + "/l/add", note, base, "same-origin") == 303
+
+
+def test_stored_bytes_run_nothing_and_only_a_pdf_or_a_picture_keeps_its_type(
+    base: str, db: Path
+) -> None:
+    script = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+    text = "text/plain; charset=utf-8"
+    cases = (
+        ("https://x.example/a.svg", script, text),
+        ("https://x.example/a.xhtml", script, text),
+        ("https://x.example/a.html", script, text),
+        ("https://x.example/a.xml", script, text),
+        ("https://x.example/a.js", script, text),
+        ("https://x.example/a.unknown", script, text),
+        ("https://x.example/svg?name=a.png", script, text),
+        ("", script, text),
+        ("https://x.example/a.txt", b"plain", "text/plain"),
+        ("https://x.example/a.pdf?v=2", b"%PDF-1", "application/pdf"),
+        ("file:deck.pdf#sha256=ab", b"%PDF-1", "application/pdf"),
+        ("https://x.example/download/7", b"%PDF-1", "application/pdf"),
+        ("https://x.example/a.png", b"png", "image/png"),
+        ("https://x.example/a.jpg", b"jpg", "image/jpeg"),
+        ("https://x.example/a.webp", b"webp", "image/webp"),
+        ("https://x.example/a.gif", b"gif", "image/gif"),
+    )
+    store = KernelStore.open(db)
+    shas: list[str] = []
+    for n, (url, body, _) in enumerate(cases):
+        body += str(n).encode()
+        shas.append(hashlib.sha256(body).hexdigest())
+        store.insert_one("documents", {"issuer_id": 1, "url": url, "sha256": shas[-1]})
+        store.blob(shas[-1]).write_bytes(body)
+    store.commit()
+    store.close()
+    for sha, (url, body, expected) in zip(shas, cases, strict=True):
+        with urllib.request.urlopen(f"{base}/b/{sha}") as response:
+            assert response.read().startswith(body)
+            assert response.headers["Content-Type"] == expected, url
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_a_stored_office_file_is_a_download(base: str, db: Path) -> None:
+    zipped, old = b"PK\x03\x04sheet", b"\xd0\xcf\x11\xe0book"
+    script = b"<html><script>alert(1)</script></html>"
+    cases = (
+        ("https://x.example/q3/model.xlsx?v=2", zipped, "model.xlsx"),
+        ("https://x.example/Q3%20deck.pptx", zipped, "Q3_20deck.pptx"),
+        ("https://x.example/book.xls", old, "book.xls"),
+        ("https://x.example/download/7", zipped, "7"),  # the bytes say what it is
+        ("https://x.example/page.html", zipped, "page.html"),
+        ("", zipped, "document"),
+        ("https://x.example/error.xlsx", script, "error.xlsx"),
+        ("https://x.example/page.html", script, None),
+        ("https://x.example/a.svg", script, None),
+    )
+    store = KernelStore.open(db)
+    shas: list[str] = []
+    for n, (url, body, _) in enumerate(cases):
+        body += str(n).encode()
+        shas.append(hashlib.sha256(body).hexdigest())
+        store.insert_one("documents", {"issuer_id": 1, "url": url, "sha256": shas[-1]})
+        store.blob(shas[-1]).write_bytes(body)
+    store.commit()
+    store.close()
+    for sha, (url, body, name) in zip(shas, cases, strict=True):
+        with urllib.request.urlopen(f"{base}/b/{sha}") as response:
+            assert response.read().startswith(body)
+            sent = (response.headers["Content-Type"], response.headers["Content-Disposition"])
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+        if name is None:
+            assert sent == ("text/plain; charset=utf-8", "inline"), url
+        else:
+            assert sent == ("application/octet-stream", f'attachment; filename="{name}"'), url

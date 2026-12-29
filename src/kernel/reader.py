@@ -20,7 +20,7 @@ import os
 import re
 import sqlite3
 import tempfile
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from email.parser import BytesParser
 from email.policy import HTTP
@@ -73,8 +73,11 @@ from kernel.reader_style import (
     shell_css,
     shell_js,
 )
+from kernel.reader_v4 import cell_grid as _grid
 from kernel.reader_v4 import column, grid, sub_head
+from kernel.reader_v4 import empty as _empty
 from kernel.reader_v4 import number as _number
+from kernel.reader_v4 import pct as _pct
 from kernel.reader_v4 import pill as _pill
 from kernel.store import SCHEMA_VERSION, KernelStore, SchemaVersionError
 
@@ -239,10 +242,6 @@ def _mast(title: str, meta: str = "") -> str:
 def _section(title: str, inner: str, ident: str = "") -> str:
     where = f" id='{ident}'" if ident else ""
     return f"<section{where}><h2 class='k-section-title'>{escape(title)}</h2>{inner}</section>"
-
-
-def _empty(line: str) -> str:
-    return f"<p class='k-empty'>{escape(line)}</p>"
 
 
 def _table(headers: Sequence[str], rows: Sequence[str]) -> str:
@@ -2407,23 +2406,6 @@ def portfolio_page(store: KernelStore) -> str:
     )
 
 
-def _pct(value: object, signed: bool = True, digits: int = 1) -> str:
-    if not isinstance(value, (int, float)) or isinstance(value, bool):
-        return "—"
-    return f"{value:+.{digits}f}%" if signed else f"{value:.{digits}f}%"
-
-
-def _grid(headers: Sequence[str], cells: Iterable[Sequence[str]]) -> str:
-    """A table from cells already escaped; a cell that starts with '#' is numeric."""
-    rows = [
-        "<tr>"
-        + "".join(f"<td class='num'>{c[1:]}</td>" if c[:1] == "#" else f"<td>{c}</td>" for c in row)
-        + "</tr>"
-        for row in cells
-    ]
-    return _table(headers, rows) if rows else _empty("None.")
-
-
 def _what_if(
     store: KernelStore, ticker: str, raw_weight: str, day: str, funding: str = "new_cash"
 ) -> str:
@@ -2463,10 +2445,10 @@ def _what_if(
     fit = w["fit"]
     table = _grid(
         ["Fit factor", "Multiplier", "Basis"],
-        (
+        [
             [escape(f["label"]), f"#{f['multiplier']:.2f}", escape(f["detail"])]
             for f in fit["factors"]
-        ),
+        ],
     )
     trend = f", correlation {fit['corr_trend']}" if fit["corr_trend"] else ""
     partial = ", partial" if fit["partial"] else ""
@@ -2677,6 +2659,17 @@ def import_workbook(
 
 
 PRIVATE_ORIGIN_ENV = "EARNINGS_SUMMARY_PRIVATE_BASE_URL"
+_WEB_PORTS = {"http": 80, "https": 443}
+_INLINE_TYPES = {
+    "application/pdf",
+    "text/plain",
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+}
+_PACKED = (b"PK\x03\x04", b"\xd0\xcf\x11\xe0")  # a zip (.xlsx, .pptx, .docx), an older Office file
+_DOWNLOADS = {".xlsx", ".xlsm", ".xls", ".pptx", ".ppt", ".docx", ".doc", ".zip"}
 
 
 def private_origin(raw: str | None = None) -> str | None:
@@ -2703,6 +2696,38 @@ def private_origin(raw: str | None = None) -> str | None:
     return f"{parts.scheme}://{host}" + (f":{port}" if port is not None else "")
 
 
+def _served(host: str, origins: Collection[str]) -> bool:
+    """Whether a request's ``Host`` is one this reader answers to: the host of one of
+    ``origins``, with its port or none. A page elsewhere that points its own name at this
+    machine (DNS rebinding) sends that name."""
+    try:
+        asked = urlsplit(f"//{host}")
+        name, port = asked.hostname, asked.port
+    except ValueError:
+        return False
+    if asked.netloc != host or asked.username is not None:  # more than a host and a port
+        return False
+    served = [urlsplit(origin) for origin in origins]
+    return any(
+        name == own.hostname and port in {None, own.port or _WEB_PORTS[own.scheme]}
+        for own in served
+    )
+
+
+def _shown_as(url: str, content: bytes) -> tuple[str, str]:
+    """The type and disposition stored bytes are sent with: a PDF or a picture as itself, an Office
+    file or an archive as a download, and all else (HTML, SVG, XHTML, an unknown type) as plain
+    text, so nothing stored ever runs."""
+    if content.startswith(b"%PDF-"):  # an issuer's address often names no type
+        return "application/pdf", "inline"
+    name = Path(urlsplit(url).path).name
+    if content.startswith(_PACKED) or Path(name).suffix.lower() in _DOWNLOADS:
+        safe = re.sub(r"[^A-Za-z0-9._-]", "_", name)[-80:] or "document"
+        return "application/octet-stream", f'attachment; filename="{safe}"'
+    guessed = mimetypes.guess_type(name)[0]
+    return guessed if guessed in _INLINE_TYPES else "text/plain; charset=utf-8", "inline"
+
+
 def health(db: Path) -> tuple[int, dict[str, object]]:
     """``/healthz``: whether the database opens at this code's schema (no data is read)."""
     out: dict[str, object] = {"service": "kernel-reader", "schema": SCHEMA_VERSION}
@@ -2720,7 +2745,7 @@ def health(db: Path) -> tuple[int, dict[str, object]]:
 def make_handler(
     db: Path, root: Path, since: str, port: int, tools: Tools | None = None
 ) -> type[BaseHTTPRequestHandler]:
-    origins = {f"http://127.0.0.1:{port}", f"http://localhost:{port}"}
+    origins = {f"http://{host}:{port}" for host in ("127.0.0.1", "localhost", "[::1]")}
     extra_origin = private_origin()
     if extra_origin:
         origins.add(extra_origin)
@@ -2764,6 +2789,9 @@ def make_handler(
                 store.close()
 
         def do_GET(self) -> None:
+            if not _served(self.headers.get("Host") or "", origins):
+                self._send(HTTPStatus.FORBIDDEN, b"unknown host refused", "text/plain")
+                return
             path = urlsplit(self.path).path.rstrip("/") or "/"
             parts = path.strip("/").split("/")
             query = {k: v[0] for k, v in parse_qs(urlsplit(self.path).query).items()}
@@ -2826,16 +2854,17 @@ def make_handler(
             if doc is None or not path.is_file():
                 self._send(HTTPStatus.NOT_FOUND, b"bytes not stored", "text/plain")
                 return
-            guessed = mimetypes.guess_type(str(doc["url"] or ""))[0] or "application/octet-stream"
-            if guessed == "text/html":
-                guessed = "text/plain; charset=utf-8"  # stored issuer HTML is shown, never run
-            self._send(HTTPStatus.OK, path.read_bytes(), guessed, {"Content-Disposition": "inline"})
+            content = path.read_bytes()
+            shown, disposition = _shown_as(str(doc["url"] or ""), content)
+            self._send(HTTPStatus.OK, content, shown, {"Content-Disposition": disposition})
 
         def do_POST(self) -> None:
-            origin = self.headers.get("Origin")
-            if (origin and origin not in origins) or self.headers.get(
-                "Sec-Fetch-Site"
-            ) == "cross-site":
+            # A browser names the origin of every form it posts, so a write that names none is
+            # refused too: another machine of the same tailnet counts as "same-site".
+            if (
+                self.headers.get("Origin") not in origins
+                or self.headers.get("Sec-Fetch-Site") == "cross-site"
+            ):
                 self._send(HTTPStatus.FORBIDDEN, b"cross-origin write refused", "text/plain")
                 return
             content_type = self.headers.get("Content-Type") or ""

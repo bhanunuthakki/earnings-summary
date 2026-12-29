@@ -53,6 +53,8 @@ CREATE TABLE documents (
 );
 CREATE INDEX documents_issuer_period ON documents (issuer_id, period_end);
 CREATE INDEX documents_sha256 ON documents (sha256);
+CREATE INDEX documents_accession ON documents (accession);
+CREATE INDEX documents_url ON documents (url);
 
 CREATE TABLE passages (
     id INTEGER PRIMARY KEY,
@@ -106,6 +108,7 @@ CREATE TABLE facts (
 CREATE INDEX facts_lookup ON facts (issuer_id, metric_key, period_end);
 CREATE INDEX facts_status ON facts (status);
 CREATE INDEX facts_supersedes ON facts (supersedes_id);
+CREATE INDEX facts_document ON facts (document_id);
 
 CREATE TRIGGER facts_values_immutable
 BEFORE UPDATE OF issuer_id, metric_key, metric_def_version, period_start, period_end, period_type,
@@ -185,6 +188,7 @@ CREATE TABLE runs (
     reason_code TEXT,
     detail_json TEXT
 );
+CREATE INDEX runs_job ON runs (job, id);
 
 -- Dated market and model observations: prices, third-party consensus, FX, portfolio weights,
 -- valuation multiples and DCF runs. None of it is company-reported, so it never enters `facts`

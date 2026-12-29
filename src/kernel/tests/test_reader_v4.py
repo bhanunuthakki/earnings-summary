@@ -326,10 +326,14 @@ def test_a_missing_page_and_a_posted_page_keep_the_company_picker(base: str, db:
         ("/a", b"ticker=ACME&question=", 400),
     ):
         with pytest.raises(urllib.error.HTTPError) as refused:
-            urllib.request.urlopen(urllib.request.Request(base + path, data=form))
+            urllib.request.urlopen(
+                urllib.request.Request(base + path, data=form, headers={"Origin": base})
+            )
         assert refused.value.code == code
         shell(refused.value.read().decode())
-    preview = urllib.request.Request(base + "/dcf/ACME", data=b"action=preview")
+    preview = urllib.request.Request(
+        base + "/dcf/ACME", data=b"action=preview", headers={"Origin": base}
+    )
     with urllib.request.urlopen(preview) as response:
         shell(response.read().decode())
 
