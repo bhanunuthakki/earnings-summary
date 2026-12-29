@@ -93,7 +93,7 @@ from kernel import calc, dcf, facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v18"  # v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v19"  # v19: currency-qualified/bare scale headings and Kpcs, split-chunk scale carry-over, process-node/wafer specs (2-nanometer, 12-inch) are not figures; v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 ISSUER_MISMATCH = "issuer_mismatch"
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
@@ -134,6 +134,12 @@ _PERIOD_OR_PHASE = re.compile(
 )
 # Numeric Asian exchange tickers ("7974.T", "2330.TW", "2269.HK", "005930.KS") are names, not figures.
 _NUMERIC_TICKER = re.compile(rf"(?<![\w{_SIGNS}.,])\d{{4,6}}\.(?:HK|TW|TWO|T|KS|KQ|SS|SZ)\b")
+# Semiconductor process nodes and hyphenated wafer sizes ("2-nanometer", "3 nm", "18-angstrom",
+# "12-inch") are technology names, not financial figures.
+_TECH_SPEC = re.compile(
+    rf"(?<![\w{_SIGNS}.,])\d+(?:\.\d+)?(?:[-\u2011\s](?:nanomet(?:er|re)s?|nm|angstroms?)|[-\u2011]inch(?:es)?)\b",
+    re.IGNORECASE,
+)
 _NUMBER = re.compile(
     rf"(?<![\w.:\[])(?P<currency>[{_SIGNS}])?"
     r"(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
@@ -142,20 +148,33 @@ _NUMBER = re.compile(
 )
 _RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
 _FORM = re.compile(r"-(?:K|Q|F)\b")
-# "TWD920 billion" (TSM's transcripts): an ISO code glued to the number is a currency.
-_GLUED_CURRENCY = re.compile(
-    r"\b(USD|EUR|GBP|JPY|CNY|RMB|TWD|NTD|DKK|SEK|NOK|CHF|CAD|AUD|HKD|SGD|INR|KRW|BRL|MXN|ARS"
-    r"|COP|CLP|ZAR)(?=\d)"
+_ISO_CURRENCIES = (
+    "USD|EUR|GBP|JPY|CNY|RMB|TWD|NTD|DKK|SEK|NOK|CHF|CAD|AUD|HKD|SGD|INR|KRW|BRL|MXN|ARS"
+    "|COP|CLP|ZAR"
 )
+# "TWD920 billion" (TSM's transcripts): an ISO code glued to the number is a currency.
+_GLUED_CURRENCY = re.compile(rf"\b({_ISO_CURRENCIES})(?=\d)")
 # "IAS 34", "IFRS 15", "ASC 606", "Topic 842": a standard's number is part of its name.
 _STANDARD = re.compile(r"\b(?:IAS|IFRS|ASC|SFAS|FAS|Topic)\s*$")
 _LABEL_NUMBER = re.compile(r"\d+(?:\.\d+)?")
-# "(in millions, except per share data)", "($ billions)", "amounts in thousands": the scale of the
-# bare numbers after it, up to the next one (one release passage can hold both kinds of table).
+_CURRENCY_MARK = rf"(?:(?:(?-i:U\.?S\.?|[A-Z]{{1,3}})\s?)?[{_SIGNS}]\s?|(?-i:{_ISO_CURRENCIES})\s+)"
+_HEADING_SCALE = {
+    "thousand": 1e3,
+    "thousands": 1e3,
+    "million": 1e6,
+    "millions": 1e6,
+    "billion": 1e9,
+    "billions": 1e9,
+    "kpcs": 1e3,
+}
+# "(in millions, except per share data)", "(In NT$ billions)", "(US$ millions, except ...)",
+# "(MILLIONS)", "(DKK million)", "(Unit:NT$ million)", "(Kpcs, ...)", "amounts in thousands":
+# the scale of the bare numbers after it, up to the next one (one release passage can hold both
+# kinds of table). Never matches a parenthetical figure like "($35.5 million)".
 _SCALE_HEADING = re.compile(
-    r"\((?:[^()\n]{0,60}\b)?in\s+(thousand|million|billion)s\b([^()]{0,80})\)"
-    rf"|\(\s*(?:U\.?S\.?)?\s*[{_SIGNS}]\s?(?:in\s+)?(thousand|million|billion)s?\s*\)"
-    r"|\b(?:amounts?|figures?|dollars)\s+(?:are\s+)?in\s+(thousand|million|billion)s\b",
+    rf"\((?:[^()\n]{{0,60}}\b)?in\s+(?:{_CURRENCY_MARK})?(?P<s1>thousands?|millions?|billions?|kpcs)\b(?P<t1>[^()]{{0,80}})\)"
+    rf"|\(\s*(?:unit\s*:\s*)?(?:{_CURRENCY_MARK})?(?:in\s+)?(?P<s2>thousands?|millions?|billions?|kpcs)\b(?P<t2>[^()]{{0,80}})\)"
+    rf"|\b(?:amounts?|figures?|dollars)\s+(?:are\s+)?in\s+(?:{_CURRENCY_MARK})?(?P<s3>thousands?|millions?|billions?)\b",
     re.IGNORECASE,
 )
 _SERIES_SCALE = {"usd_m": 1e6, "usd_b": 1e9}  # DCF parts are stored in millions or billions
@@ -237,7 +256,15 @@ def _placed(sentence: str) -> list[tuple[Figure, int, int]]:
     """Each number that needs support, and where it starts and ends in the sentence. What is no
     figure is blanked at its full length, so the places hold."""
     text = _LIST_NUM.sub(lambda found: " " * len(found[0]), sentence)
-    for name in (_ESTIMATE, _CITE, _NUMERIC_TICKER, _PERIOD_OR_PHASE, _ISO_DATE, _WINDOW):
+    for name in (
+        _ESTIMATE,
+        _CITE,
+        _NUMERIC_TICKER,
+        _TECH_SPEC,
+        _PERIOD_OR_PHASE,
+        _ISO_DATE,
+        _WINDOW,
+    ):
         text = name.sub(lambda found: " " * len(found[0]), text)
     text = _GLUED_CURRENCY.sub(lambda code: code[0][:-1] + " ", text)
     matches = [
@@ -446,13 +473,32 @@ def _dcf_supports(figure: Figure, numbers: Sequence[tuple[str, float]]) -> bool:
     return any(unit in units and _matches(figure, size * factor) for unit, size in numbers)
 
 
-def _headed_figures(text: str) -> Iterator[tuple[float, str]]:
+def _heading_info(heading: re.Match[str]) -> tuple[float, bool]:
+    word = str(heading["s1"] or heading["s2"] or heading["s3"]).lower()
+    tail = str(heading["t1"] or heading["t2"] or "").lower()
+    return _HEADING_SCALE[word], "per share" in tail
+
+
+def _headed_figures(text: str, prefix: str = "") -> Iterator[tuple[float, str]]:
     """Each bare number under a scale heading, scaled, with the line around it. Under "except
-    per share" a number with decimals may be a per-share amount, so it is left out."""
+    per share" a number with decimals may be a per-share amount, so it is left out. When
+    ``prefix`` (earlier chunks of a split page) carries a heading still open at the chunk
+    boundary, it scales only bare numbers before ``text``'s first heading."""
     headings = list(_SCALE_HEADING.finditer(text))
+    if prefix:
+        first_end = headings[0].start() if headings else len(text)
+        joined = f"{prefix} {text[:first_end]}"
+        carried = [m for m in _SCALE_HEADING.finditer(joined) if m.start() < len(prefix)]
+        if carried:
+            last = carried[-1]
+            scale, per_share = _heading_info(last)
+            start = max(0, last.end() - len(prefix) - 1)
+            for found in figures(text[start:first_end]):
+                bare = found.scale == 1.0 and not found.percent_like
+                if bare and not (per_share and "." in found.text):
+                    yield found.value * scale, f"{last[0]} … {found.text}"
     for heading, following in zip(headings, [*headings, None][1:], strict=True):
-        scale = _SCALE[str(heading[1] or heading[3] or heading[4]).lower()]
-        per_share = "per share" in (heading[2] or "").lower()
+        scale, per_share = _heading_info(heading)
         under = text[heading.end() : following.start() if following else len(text)]
         for found in figures(under):
             bare = found.scale == 1.0 and not found.percent_like
@@ -460,7 +506,7 @@ def _headed_figures(text: str) -> Iterator[tuple[float, str]]:
                 yield found.value * scale, f"{heading[0]} … {found.text}"
 
 
-def stated_in(figure: Figure, text: str) -> str | None:
+def stated_in(figure: Figure, text: str, *, prefix: str = "") -> str | None:
     """The part of a source text that states the figure, or ``None``."""
     text = html.unescape(text)  # older extractions kept codes: "3.64&#160;billion"
     for sentence in sentences(text) or [text]:
@@ -469,7 +515,30 @@ def stated_in(figure: Figure, text: str) -> str | None:
                 return sentence
     if figure.scale == 1.0 or figure.percent_like:
         return None
-    return next((line for value, line in _headed_figures(text) if _matches(figure, value)), None)
+    pre = html.unescape(prefix) if prefix else ""
+    return next(
+        (line for value, line in _headed_figures(text, pre) if _matches(figure, value)), None
+    )
+
+
+def _preceding_text(store: KernelStore, row: sqlite3.Row) -> str:
+    """Earlier chunks of the same split page or section, for carrying an open scale heading."""
+    if row["kind"] != "document_text":
+        return ""
+    loc = cast(dict[str, Any], json.loads(row["locator_json"] or "{}"))
+    part = loc.get("part")
+    if not isinstance(part, int) or part <= 0:
+        return ""
+    slot = (loc.get("page"), loc.get("item"))
+    earlier: list[tuple[int, str]] = []
+    for sibling in store.passages(document_id=int(row["document_id"])):
+        if sibling["kind"] != "document_text" or int(sibling["id"]) == int(row["id"]):
+            continue
+        sloc = cast(dict[str, Any], json.loads(sibling["locator_json"] or "{}"))
+        spart = sloc.get("part")
+        if (sloc.get("page"), sloc.get("item")) == slot and isinstance(spart, int) and spart < part:
+            earlier.append((spart, str(sibling["text"])))
+    return " ".join(text for _, text in sorted(earlier))
 
 
 def _without_row_labels(sentence: str, cells: Sequence[Mapping[str, Any]]) -> str:
@@ -855,6 +924,8 @@ def check(
             return int(i) in series_rows and series_rows[int(i)]["value"] is not None
         return int(i) in passage_rows
 
+    prefixes: dict[int, str] = {}
+
     def unsupported(figure: Figure, sentence: str, cites: Sequence[tuple[str, str]]) -> str | None:
         """Why no cite of the sentence supports the figure, or ``None`` when one does."""
         reason = "figure_not_in_cited_source" if cites else "uncited_figure"
@@ -879,12 +950,16 @@ def check(
                 if found is None:
                     return None
                 reason = found if found == "table_cell_ambiguous" else reason
-            elif (
-                kind == "p"
-                and int(i) in passage_rows
-                and stated_in(figure, str(passage_rows[int(i)]["text"]))
-            ):
-                return None
+            elif kind == "p" and int(i) in passage_rows:
+                pid = int(i)
+                text = str(passage_rows[pid]["text"])
+                if stated_in(figure, text):
+                    return None
+                if figure.scale > 1.0 and not figure.percent_like:
+                    if pid not in prefixes:
+                        prefixes[pid] = _preceding_text(store, passage_rows[pid])
+                    if prefixes[pid] and stated_in(figure, text, prefix=prefixes[pid]):
+                        return None
         return reason
 
     behind = calc.basis_currencies(

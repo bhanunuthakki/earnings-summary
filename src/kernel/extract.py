@@ -626,7 +626,8 @@ def html_turns(content: bytes) -> list[tuple[str, str]]:
 def _chunks(text: str, limit: int = 1500) -> Iterator[str]:
     piece = ""
     for sentence in _SENTENCE_END.split(text):
-        if piece and len(piece) + len(sentence) + 1 > limit:
+        unclosed = piece.count("(") > piece.count(")") and len(piece) < limit * 2
+        if piece and not unclosed and len(piece) + len(sentence) + 1 > limit:
             yield piece
             piece = sentence
         else:

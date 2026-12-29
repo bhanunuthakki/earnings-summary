@@ -459,6 +459,18 @@ def test_pdf_pages_reconstructs_visual_rows_for_out_of_order_content_stream() ->
     ]
 
 
+def test_chunks_does_not_split_inside_unclosed_parenthetical() -> None:
+    lead = "A" * 1470 + '. Shipment (Kpcs, 12"-equiv. Wafer) 4,476 4,336 4,085. Next sentence.'
+    chunks = list(extract._chunks(lead, limit=1500))  # pyright: ignore[reportPrivateUsage]
+    assert len(chunks) == 2
+    assert 'Shipment (Kpcs, 12"-equiv. Wafer)' in chunks[0]
+    assert chunks[1] == "Next sentence."
+    # An unmatched "(" in malformed HTML is still bounded so chunks never grow without limit.
+    unmatched = "(" + " ".join("word." for _ in range(800))
+    bounded = list(extract._chunks(unmatched, limit=1500))  # pyright: ignore[reportPrivateUsage]
+    assert len(bounded) >= 2
+
+
 def test_pdf_pages_falls_back_when_visitor_emits_no_fragments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -191,7 +191,7 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert "uncited_figure" in prompts[1] and "<evidence>" in prompts[0]
     assert "Jane Roe" in prompts[0]  # the call is evidence for the readout
     assert loop.LATER_RULE in prompts[0] and "talks with Beta ended" in prompts[0]
-    assert '"event_date": "2026-10-20"' in prompts[0]
+    assert '"event_date":"2026-10-20"' in prompts[0]
     assert result["status"] == "ok"
 
     again = loop.run_once(
@@ -947,4 +947,61 @@ def test_accounting_breaks_propagate_across_calc_thesis_loop_ask_and_skills(
     assert ev["accounting_breaks"][0]["type"] == "basis:break"
     ask_ev = ask.bundle(store, "UBER", "Why did revenue slow?", "2026-09-30")
     assert len(ask_ev["accounting_breaks"]) == 1
+    store.close()
+
+
+def test_prompt_orders_structured_evidence_before_passages_and_revision_leads_with_failures() -> (
+    None
+):
+    bundle: dict[str, Any] = {
+        "ticker": "ACME",
+        "period_end": "2026-09-30",
+        "passages": [{"cite": "[p:1]", "text": "x" * 2000}],
+        "later_announcements": [{"cite": "[p:2]", "event_date": "2026-11-01", "text": "y" * 500}],
+        "facts": [{"cite": "[f:1]", "value": 100.0}],
+        "rules": [{"cite": "[t:r1]", "verdict": "met"}],
+        "case": [{"cite": "[t:case]", "verdict": "intact"}],
+        "valuation": [{"cite": "[s:1]", "metric": "price", "value": 50.0}],
+        "sources": [{"kind": "sec_earnings_filing"}],
+        "thesis_sha256": "abc",
+    }
+    notes = [{"cite": "[p:9]", "text": "deck note"}]
+    built = loop.prompt(bundle, notes)
+    evidence_json = built.split("<evidence>\n", 1)[1].split("\n</evidence>", 1)[0]
+    # Compact JSON (no indent=1 newlines) and high-value structured keys precede passages.
+    assert "\n" not in evidence_json
+    for key in ('"valuation":', '"rules":', '"case":', '"facts":', '"deck_notes":'):
+        assert evidence_json.index(key) < evidence_json.index('"passages":'), key
+    # Revision places failures and <first_body> ahead of the original prompt.
+    failed = [artifacts.GateFailure("$5 million", "Revenue was $5 million.", "uncited_figure")]
+    rev = loop.revision("FIRST DRAFT", failed, built)
+    assert rev.index("Your first body was refused by the gate:") < rev.index("<skill>")
+    assert rev.index("<first_body>\nFIRST DRAFT\n</first_body>") < rev.index("<evidence>")
+
+
+def test_revision_unscaled_hint_covers_document_text_passages(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "rev_text.db")
+    store.begin()
+    iid = store.ensure_issuer("ACME")
+    store.insert_rows("documents", [{"id": 1, "issuer_id": iid, "kind": "sec_earnings_filing"}])
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 42,
+                "document_id": 1,
+                "kind": "document_text",
+                "locator_json": "{}",
+                "text": "Cash balance 2,751.06 at quarter end.",
+            }
+        ],
+    )
+    store.commit()
+    failed = artifacts.GateFailure(
+        "2,751.06 billion",
+        "Cash balance was NT$2,751.06 billion [p:42].",
+        "figure_not_in_cited_source",
+    )
+    asked = loop.revision("body", [failed], "orig", store=store)
+    assert "Leave these figures out: 2,751.06 billion" in asked
     store.close()

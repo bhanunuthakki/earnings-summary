@@ -44,6 +44,7 @@ from __future__ import annotations
 
 import datetime as dt
 import hashlib
+import html
 import json
 import os
 import re
@@ -457,8 +458,32 @@ LATER_RULE = (
 )
 
 
+# Compact structured evidence precedes bulky passages so CLI stdin limits never drop valuation,
+# thesis verdicts, facts, or deck notes.
+_PROMPT_ORDER = (
+    "ticker",
+    "period_end",
+    "thesis_sha256",
+    "valuation",
+    "valuation_gaps",
+    "case",
+    "rules",
+    "facts",
+    "claims_due",
+    "disclosure_changes",
+    "accounting_breaks",
+    "deck_notes",
+    "sources",
+    "later_announcements",
+    "passages",
+)
+
+
 def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
-    shown = {**bundle, "deck_notes": list(notes)} if notes else bundle
+    raw = {**bundle, "deck_notes": list(notes)} if notes else bundle
+    shown = {k: raw[k] for k in _PROMPT_ORDER if k in raw} | {
+        k: v for k, v in raw.items() if k not in _PROMPT_ORDER
+    }
     later = "later_announcements" in bundle
     return (
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
@@ -473,7 +498,7 @@ def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
         "it without a count). Put each figure and its cite in one sentence, before the full stop: "
         "a cite in the next sentence does not count. "
         f"{DECK_RULE + ' ' if notes else ''}{LATER_RULE + ' ' if later else ''}Return only the Markdown body.\n\n"
-        f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(shown, indent=1)}\n</evidence>"
+        f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(shown, separators=(',', ':'))}\n</evidence>"
     )
 
 
@@ -505,24 +530,35 @@ def _is_year(cell: Mapping[str, Any]) -> bool:
 
 
 def _unscaled(store: KernelStore, failures: Sequence[artifacts.GateFailure]) -> list[str]:
-    """Failed figures with a scale word whose digits a cited table prints with no scale on file.
-    A bare year (``2026``, not ``$2026`` or ``2010.0``) is a date, not the digits of
-    ``$2.0 billion``."""
+    """Failed figures with a scale word whose digits a cited table or text passage prints with no
+    scale on file. A bare year (``2026``, not ``$2026`` or ``2010.0``) is a date, not the digits
+    of ``$2.0 billion``."""
     found: list[str] = []
     for failure in failures:
         wanted = next(artifacts.figures(failure.figure), None)
         pids = {int(m) for m in re.findall(r"\[p:(\d+)\]", failure.sentence)}
         if failure.reason not in MISCITED or wanted is None or wanted.scale == 1.0 or not pids:
             continue
-        printed = (
-            abs(float(cell["value"]))
-            for row in store.passages(ids=sorted(pids))
-            for cell in json.loads(row["cells_json"] or "[]")
-            if float(cell.get("scale") or 1.0) == 1.0
-            and not cell.get("percent")
-            and not _is_year(cell)
-        )
-        if any(abs(v * s - wanted.value) <= wanted.tolerance for v in printed for s in (1e3, 1e6)):
+        printed: list[float] = []
+        for row in store.passages(ids=sorted(pids)):
+            cells = json.loads(row["cells_json"] or "[]")
+            if cells:
+                printed += [
+                    abs(float(cell["value"]))
+                    for cell in cells
+                    if float(cell.get("scale") or 1.0) == 1.0
+                    and not cell.get("percent")
+                    and not _is_year(cell)
+                ]
+            elif row["kind"] == "document_text":
+                printed += [
+                    fig.value
+                    for fig in artifacts.figures(html.unescape(str(row["text"])))
+                    if fig.scale == 1.0 and not fig.percent_like
+                ]
+        if any(
+            abs(v * s - wanted.value) <= wanted.tolerance for v in printed for s in (1e3, 1e6, 1e9)
+        ):
             found.append(failure.figure)
     return list(dict.fromkeys(found))[:12]
 
@@ -662,8 +698,8 @@ def revision(
         )
     if store is not None and (bare := _unscaled(store, failures)):
         listed += (
-            "\nThe cited table has no scale on file, so thousand or million cannot be checked "
-            f"there. Leave these figures out: {'; '.join(bare)}"
+            "\nThe cited table or passage has no scale on file, so thousand, million or billion "
+            f"cannot be checked there. Leave these figures out: {'; '.join(bare)}"
         )
     if ambig := [f for f in failures if f.reason == "table_cell_ambiguous"]:
         listed += (
@@ -676,10 +712,10 @@ def revision(
             listed += "\nRow labels in cited table(s): " + "; ".join(labels)
     listed += currency_corrections(failures, store)
     return (
-        f"{original}\n\nYour first body was refused by the gate:\n{listed}\n\n"
+        f"Your first body was refused by the gate:\n{listed}\n\n"
         f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
         "or re-cite every failing figure; do not invent a cite, and add no figure that the first "
-        "body did not have, except one this message allows."
+        f"body did not have, except one this message allows.\n\n{original}"
     )
 
 
