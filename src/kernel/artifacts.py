@@ -99,6 +99,13 @@ _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
 ESTIMATE_KINDS = ("estimate", "scenario")
 _ISO_DATE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+# English calendar dates ("December 28, 2026", "Feb 23, 2027") are dates, not figures.
+_PROSE_DATE = re.compile(
+    r"\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|"
+    r"Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+"
+    r"(?:[12]\d|3[01]|0?[1-9])(?:st|nd|rd|th)?,?\s+(?:19|20)\d{2}\b",
+    re.IGNORECASE,
+)
 # A look-back window ("over 90 days", "the past 12 months") is a period, not a figure;
 # "DSO was 45 days" and a "30-day" NPL bucket still need support.
 _WINDOW = re.compile(
@@ -143,7 +150,7 @@ _TECH_SPEC = re.compile(
 _NUMBER = re.compile(
     rf"(?<![\w.:\[])(?P<currency>[{_SIGNS}])?"
     r"(?P<int>\d{1,3}(?:,\d{3})+|\d+)(?:\.(?P<dec>\d+))?"
-    rf"(?:\s?(?P<unit>{_UNIT}))?(?![\w])",
+    rf"(?:\s?(?P<unit>{_UNIT})|-(?P<hyphen_unit>thousand|million|billion|trillion))?(?![\w])",
     re.IGNORECASE,
 )
 _RANGE_JOIN = re.compile(r"^\s*(?:\u2013|\u2014|-|to)\s*$")  # en dash, em dash, hyphen
@@ -228,7 +235,7 @@ class SaveResult:
 def _figure(match: re.Match[str], unit_override: str | None = None) -> Figure:
     digits = match.group("int").replace(",", "")
     decimals = match.group("dec") or ""
-    unit = (unit_override or match.group("unit") or "").lower()
+    unit = (unit_override or match.group("unit") or match.group("hyphen_unit") or "").lower()
     scale = _SCALE.get(unit, 1.0)
     value = float(f"{digits}.{decimals}" if decimals else digits)
     tolerance = 0.5 * 10 ** (-len(decimals))
@@ -246,6 +253,7 @@ def _is_year(match: re.Match[str]) -> bool:
     return (
         not match.group("currency")
         and not match.group("unit")
+        and not match.group("hyphen_unit")
         and not match.group("dec")
         and len(match.group("int")) == 4
         and match.group("int")[:2] in {"19", "20"}
@@ -263,6 +271,7 @@ def _placed(sentence: str) -> list[tuple[Figure, int, int]]:
         _TECH_SPEC,
         _PERIOD_OR_PHASE,
         _ISO_DATE,
+        _PROSE_DATE,
         _WINDOW,
     ):
         text = name.sub(lambda found: " " * len(found[0]), text)
@@ -276,14 +285,22 @@ def _placed(sentence: str) -> list[tuple[Figure, int, int]]:
     ]
     out: list[tuple[Figure, int, int]] = []
     for index, match in enumerate(matches):
-        unit = match.group("unit")
-        if unit is None and index + 1 < len(matches):
+        unit = match.group("unit") or match.group("hyphen_unit")
+        if (
+            unit is None
+            and match.start() > 0
+            and text[match.start() - 1] == "("
+            and text[match.end() : match.end() + 2] == ")%"
+        ):
+            unit = "%"
+        elif unit is None and index + 1 < len(matches):
             following = matches[index + 1]
+            following_unit = following.group("unit") or following.group("hyphen_unit")
             # each end of "$900.00 [f:1] to $1.2 million [f:2]" has its own cite and scale
             cited = "[f:" in sentence[match.end() : following.start()]
             joined = _RANGE_JOIN.match(text[match.end() : following.start()])
-            if joined and not cited and following.group("unit"):
-                unit = following.group("unit")
+            if joined and not cited and following_unit:
+                unit = following_unit
         out.append((_figure(match, unit), match.start(), match.end()))
     return out
 
@@ -454,6 +471,35 @@ def _dcf_numbers(row: sqlite3.Row) -> list[tuple[str, float]]:
     return out
 
 
+def _series_meta_supports(figure: Figure, row: sqlite3.Row) -> bool:
+    """Support distribution metadata stored inside ``valuation:*_percentile`` ``detail_json``
+    (month count as a bare integer, and low/median/high multiples with ``x``)."""
+    if (
+        str(row["kind"] or "") != "valuation"
+        or not str(row["series_key"] or "").endswith("_percentile")
+        or not row["detail_json"]
+    ):
+        return False
+    try:
+        loaded: object = json.loads(str(row["detail_json"]))
+    except ValueError:
+        return False
+    if not isinstance(loaded, dict):
+        return False
+    meta = cast(dict[str, Any], loaded)
+    text = figure.text.lower()
+    if figure.percent_like or text[0] in _SIGNS or figure.scale > 1.0:
+        return False
+    if text.endswith("x"):
+        vals = [meta.get(k) for k in ("low", "median", "high")]
+    else:
+        vals = [meta.get("months")]
+    return any(
+        isinstance(v, (int, float)) and not isinstance(v, bool) and _matches(figure, abs(float(v)))
+        for v in vals
+    )
+
+
 def _dcf_supports(figure: Figure, numbers: Sequence[tuple[str, float]]) -> bool:
     """Whether a DCF run stores the figure, stated as what it is: 14.0x is no price of $14.00."""
     text, factor = figure.text.lower(), 1.0
@@ -528,6 +574,25 @@ def _preceding_text(store: KernelStore, row: sqlite3.Row) -> str:
     loc = cast(dict[str, Any], json.loads(row["locator_json"] or "{}"))
     part = loc.get("part")
     if not isinstance(part, int) or part <= 0:
+        raw = str(row["text"] or "")
+        if re.match(r"^\s*[^(\n]{1,80}\)", raw) and row["document_id"] is not None:
+            pid = int(row["id"])
+            prev = max(
+                (
+                    s
+                    for s in store.passages(document_id=int(row["document_id"]))
+                    if int(s["id"]) < pid
+                ),
+                key=lambda s: int(s["id"]),
+                default=None,
+            )
+            if prev is not None and prev["text"]:
+                tail = str(prev["text"])[-160:]
+                pos = tail.rfind("(")
+                if pos != -1 and ")" not in tail[pos:]:
+                    cand = tail[pos:] + " " + raw[:120]
+                    if _SCALE_HEADING.search(cand):
+                        return tail[pos:]
         return ""
     slot = (loc.get("page"), loc.get("item"))
     earlier: list[tuple[int, str]] = []
@@ -622,8 +687,9 @@ _FORWARD_HEADING = re.compile(
 )
 _ESTIMATE_LABEL = re.compile(r"^(?:[-*+>]\s+)?[*_]{0,2}(?:Estimate|Scenario)[*_]{0,2}:")
 _MARK = re.compile(rf"[\s*_]*\[e:({'|'.join(ESTIMATE_KINDS)})(?:@([^\]]*))?\]")
-# A range is written with a dash: "8.3% to 9.0%" may start from an actual.
-_DASH = re.compile(r"[-\N{NON-BREAKING HYPHEN}\N{EN DASH}]")
+# A range is written with a dash (including negative upper bounds like "-8.0%--2.0%"):
+# "8.3% to 9.0%" may start from an actual.
+_DASH = re.compile(r"[-\N{NON-BREAKING HYPHEN}\N{EN DASH}]{1,2}")
 # The period a token declares: a forecast horizon, or a fiscal year, half or quarter.
 _HORIZON = re.compile(r"Y(?:[1-9]|10)|terminal", re.IGNORECASE)
 _DATED = re.compile(
@@ -943,6 +1009,8 @@ def check(
             elif kind == "s" and int(i) in series_rows:
                 if _fact_supports(figure, series_rows[int(i)], "series_key"):
                     return None
+                if _series_meta_supports(figure, series_rows[int(i)]):
+                    return None
                 if _dcf_supports(figure, dcf_runs.get(int(i), ())):
                     return None
             elif kind == "p" and int(i) in tables:
@@ -1233,3 +1301,128 @@ def input_hash(parts: Sequence[str]) -> str:
         digest.update(part.encode())
         digest.update(b"\0")
     return digest.hexdigest()
+
+
+_CALL_ADJUNCT = (
+    r"(?:commentary|disclosure|disclosures|guidance|detail|details|mention|discussion|"
+    r"question|questions|breakdown|data|color|colour|update|clarity|visibility|figures?|"
+    r"numbers?|metrics?|context|remarks?)"
+)
+_DCF_ADJUNCT = (
+    r"(?:commentary|disclosure|disclosures|guidance|override|overrides|sensitivity|"
+    r"sensitivities|target|targets|question|questions|discussion|update|revision|change|"
+    r"changes|assumption|assumptions|bridge|detail|details|check|checks)"
+)
+_DOC_SUBJECT = r"(?:brief|memo|readout|report|evidence|bundle|packet|package)"
+_TOPIC_ABSENCE: Mapping[str, re.Pattern[str]] = {
+    "call_qa": re.compile(
+        rf"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+)?(?:earnings[- ]call|call\s+q&a|q&a\s+transcript|transcript)(?!\s+{_CALL_ADJUNCT}\b)\b"
+        rf"|\b(?:earnings[- ]call|call\s+q&a|transcript)(?!\s+{_CALL_ADJUNCT}\b)(?:\s+\w+){{0,3}}\s+(?:is|are|was|were)\s+(?:not\s+(?:available|provided|included|covered|stored|on\s+file)|missing|absent|unavailable)\b"
+        rf"|\b{_DOC_SUBJECT}\s+does\s+not\s+(?:cover|include|contain)\s+(?:the\s+)?(?:earnings[- ]call|call\s+q&a|q&a|transcript)\b",
+        re.IGNORECASE,
+    ),
+    "npl_90d": re.compile(
+        r"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+|separate\s+)?(?:90\+|ninety[- ]day|over[- ]90[- ]day)\s+(?:day\s+)?(?:npl|delinquenc|past[- ]due)"
+        r"|\b(?:90\+|ninety[- ]day|over[- ]90[- ]day)(?:\s+day)?\s+(?:npl|delinquenc\w*|past[- ]due)(?:\s+\w+){0,3}\s+(?:is|are|was|were)\s+(?:not\s+(?:disclosed|reported|provided|tabulated|available|shown|on\s+file)|omitted|missing|absent|unavailable)\b"
+        rf"|\b{_DOC_SUBJECT}\s+does\s+not\s+(?:cover|include|disclose|report)\b[^.]{{0,60}}(?:\b90\+(?!\w)|\bbeyond\s+ninety\s+days\b|\bover\s+90\s+days\b)",
+        re.IGNORECASE,
+    ),
+    "owner_dcf": re.compile(
+        rf"\b(?:no|without\s+a)\s+(?:stored\s+|available\s+|owner\s+)?dcf(?:\s+(?:model|valuation|is\s+available))?(?!\s+{_DCF_ADJUNCT}\b)\b"
+        r"|\b(?:owner\s+)?dcf(?:\s+model)?\s+(?:is|was)\s+(?:not\s+(?:available|stored|provided|included|on\s+file)|unavailable|absent|missing)\b",
+        re.IGNORECASE,
+    ),
+}
+_UNCLEARED_DCF_EXEMPT = re.compile(
+    r"\b(?:withheld|under\s+review|pending\s+review|uncleared|not\s+cleared|ungraded)\b",
+    re.IGNORECASE,
+)
+
+
+def prose_body(body: str) -> str:
+    """The writer's prose alone, stripping code-appended ``## Drivers`` and ``## Valuation``."""
+    cut = re.split(r"(?m)^## (?:Drivers|Valuation)\s*$", body, maxsplit=1)[0]
+    return cut.strip()
+
+
+_RAW_SLIDE_LABEL = re.compile(
+    r"(?:['\"`])?(?:P&L|KPIs?|Balance Sheet|Cash Flow|Segment):\s+[A-Z][A-Za-z0-9 &/\-]+\s*"
+    r"\((?:[%$x]|[$€£][MBK]|bps|YoY %|FXN %)\)(?:['\"`])?",
+)
+_ANY_CITE = re.compile(r"(?:\[(?:f|p|t|s|e):[A-Za-z0-9_.@-]+\]|\{f:\d+\})")
+
+
+def prose_checks(
+    body: str,
+    *,
+    max_words: int | None = None,
+    present_topics: Mapping[str, str] | None = None,
+    store: KernelStore | None = None,
+    check_voice: bool = False,
+) -> list[GateFailure]:
+    """Deterministic brief-quality checks:
+    - ``prose_too_long`` when writer prose exceeds ``max_words`` (prevents evidence dumps).
+    - ``false_absence_claim`` when prose directly claims a present topic is absent.
+    - ``raw_table_label`` / ``evidence_dump_sentence`` (when ``check_voice=True``) to push
+      dense citation-stacked prose and raw slide labels into plain-spoken synthesis.
+    """
+    prose = prose_body(body)
+    if store is not None and "{f:" in prose:
+        prose, _ = render_facts(store, prose)
+    failures: list[GateFailure] = []
+    if max_words is not None:
+        words = len(prose.split())
+        if words > max_words:
+            failures.append(
+                GateFailure(
+                    f"{words} words",
+                    f"Prose length is {words} words (limit {max_words}).",
+                    "prose_too_long",
+                    f"Cut figure-stacked recaps and redundant bullets to stay under {max_words} words.",
+                )
+            )
+    if present_topics:
+        for sentence in sentences(prose):
+            for topic, hint in present_topics.items():
+                pat = _TOPIC_ABSENCE.get(topic)
+                if pat is None or not pat.search(sentence):
+                    continue
+                if topic == "owner_dcf" and _UNCLEARED_DCF_EXEMPT.search(sentence):
+                    continue
+                failures.append(
+                    GateFailure(
+                        topic,
+                        sentence[:240],
+                        "false_absence_claim",
+                        f"Evidence includes {topic}: {hint}",
+                    )
+                )
+    if check_voice:
+        dense: list[str] = []
+        for line in prose.splitlines():
+            stripped = line.strip()
+            if not stripped or stripped.startswith(("#", "|", ">", "- ", "* ", "+ ")):
+                continue
+            for sentence in sentences(stripped):
+                if m := _RAW_SLIDE_LABEL.search(sentence):
+                    failures.append(
+                        GateFailure(
+                            m.group(0),
+                            sentence[:240],
+                            "raw_table_label",
+                            "Replace raw slide/table label jargon with plain English prose.",
+                        )
+                    )
+                if len(_ANY_CITE.findall(sentence)) >= 5:
+                    dense.append(sentence[:220])
+        if len(dense) >= 3:
+            failures.append(
+                GateFailure(
+                    f"{len(dense)} dense sentences",
+                    dense[0],
+                    "evidence_dump_sentence",
+                    f"{len(dense)} prose sentences stack 5+ citations in one sentence; split "
+                    "figure-stacked sentences and lead each paragraph with the operating driver.",
+                )
+            )
+    return failures

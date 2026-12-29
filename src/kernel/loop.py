@@ -269,7 +269,7 @@ def evidence(
                     "text": passage.text,
                 }
             )
-    owner = thesis.get(ticker)
+    owner = thesis.require_if_checked(store, ticker, thesis.get(ticker))
     verdicts = {v.rule_id: v for v in thesis.check(store, ticker, periods[0], owner)}
     rules: list[dict[str, Any]] = []
     owned: list[thesis.Rule] = list(owner.rules.values()) if owner else []
@@ -340,6 +340,8 @@ def evidence(
         bundle["valuation"] = priced.evidence()
     if priced.gaps:
         bundle["valuation_gaps"] = priced.gaps
+    if model := drivers.owner_model(store, ticker, day.isoformat()):
+        bundle["owner_dcf"] = drivers.owner_dcf_evidence(model)
     return bundle
 
 
@@ -402,7 +404,7 @@ def readout_key(bundle: Mapping[str, Any]) -> str:
 def _exact_key(bundle: Mapping[str, Any]) -> str:
     """The key readouts were saved under before ``readout_key``: the exact bundle, ids and all.
     A quarter whose stored evidence has not moved since keeps that readout."""
-    left_out = {"valuation", "valuation_gaps", "later_announcements"}
+    left_out = {"valuation", "valuation_gaps", "later_announcements", "owner_dcf"}
     exact = {k: v for k, v in bundle.items() if k not in left_out}
     exact["sources"] = [
         {k: v for k, v in s.items() if k not in {"period_end", "sha256"}} for s in bundle["sources"]
@@ -446,8 +448,9 @@ DECK_RULE = (
     "release does, each checked against the slide. Use only those that change a judgment: put "
     "guidance and targets under What management said as management's claims, and a metric or a "
     "reporting change where it bears on the argument. Say that a figure comes from the slides, "
-    "cite the note's own [p:] token, and keep the row label's words when the note has rows. Where "
-    "a note and the call or the release differ, give both and say so. Never list the notes."
+    "cite the note's own [p:] token, and use plain English rather than raw colon-prefixed table "
+    "labels (copy a row label verbatim only if two rows on that slide share the same figure). "
+    "Where a note and the call or the release differ, give both and say so. Never list the notes."
 )
 
 
@@ -466,6 +469,7 @@ _PROMPT_ORDER = (
     "thesis_sha256",
     "valuation",
     "valuation_gaps",
+    "owner_dcf",
     "case",
     "rules",
     "facts",
@@ -710,12 +714,159 @@ def revision(
         )
         if store is not None and (labels := _table_labels(store, ambig)):
             listed += "\nRow labels in cited table(s): " + "; ".join(labels)
+    if any(f.reason == "prose_too_long" for f in failures):
+        listed += (
+            "\nprose_too_long: tighten the prose sharply — cut figure-stacked recaps and redundant "
+            "bullets, keep the 2-3 load-bearing operational arguments, and stay under the word limit."
+        )
+    if any(f.reason == "false_absence_claim" for f in failures):
+        listed += (
+            "\nfalse_absence_claim: the evidence actually contains the item you called absent. "
+            "Use the provided cites instead of claiming it is not covered or disclosed:\n"
+            + "\n".join(
+                f"- {f.detail}" for f in failures if f.reason == "false_absence_claim" and f.detail
+            )
+        )
+    if any(f.reason == "raw_table_label" for f in failures):
+        listed += (
+            "\nraw_table_label: replace raw slide/table label strings (such as 'P&L: Gross Profit "
+            "Margin (%)') with plain English metric names."
+        )
+    if any(f.reason == "evidence_dump_sentence" for f in failures):
+        listed += (
+            "\nevidence_dump_sentence: several paragraphs stack 5+ cited figures into one dense "
+            "sentence. Break up figure-stacked sentences, state the business driver behind each "
+            "number, and keep only the load-bearing figures."
+        )
     listed += currency_corrections(failures, store)
     return (
         f"Your first body was refused by the gate:\n{listed}\n\n"
         f"<first_body>\n{first}\n</first_body>\n\nReturn the corrected full body only. Remove "
         "or re-cite every failing figure; do not invent a cite, and add no figure that the first "
         f"body did not have, except one this message allows.\n\n{original}"
+    )
+
+
+_LOCAL_REPAIR_REASONS = frozenset(
+    {
+        "uncited_figure",
+        "figure_not_in_cited_source",
+        artifacts.CURRENCY_MISMATCH,
+        artifacts.ISSUER_MISMATCH,
+        "unknown_citation",
+    }
+)
+
+
+def failure_sig(failures: Sequence[artifacts.GateFailure]) -> tuple[tuple[str, str, str], ...]:
+    return tuple((f.reason, f.figure, f.sentence) for f in failures)
+
+
+def targeted_repair(
+    body: str,
+    failures: Sequence[artifacts.GateFailure],
+    writer: Writer,
+    ticker: str,
+    passages: Sequence[dict[str, Any]] = (),
+    *,
+    store: KernelStore | None = None,
+    extra_hints: Sequence[str] = (),
+    max_paragraphs: int = 8,
+    max_failures: int = 16,
+) -> str | None:
+    """Surgical paragraph-only citation repair for long drafts with local citation failures
+    clustered in up to ``max_paragraphs`` unique paragraphs (at most ``max_failures`` total).
+    Strictly allowlists local citation reasons so structural failures (``table_cell_ambiguous``,
+    ``verdict_*``, ``case_*``, ``estimate_*``, prose/voice/absence checks) always fall back to
+    ``loop.revision()`` with its specialized diagnostic hints."""
+    if not failures or len(failures) > max_failures:
+        return None
+    if any(f.reason not in _LOCAL_REPAIR_REASONS for f in failures):
+        return None
+    prose = artifacts.prose_body(body)
+    paragraphs = prose.split("\n\n")
+    if len(paragraphs) < 6:
+        return None
+    rendered_paras = [
+        artifacts.render_facts(store, p)[0] if (store is not None and "{f:" in p) else p
+        for p in paragraphs
+    ]
+    target_idxs: list[int] = []
+    for fail in failures:
+        sent = fail.sentence.strip()
+        if not sent:
+            return None
+        matched = next(
+            (
+                i
+                for i, (orig, rend) in enumerate(zip(paragraphs, rendered_paras, strict=True))
+                if sent in orig or sent in rend or (len(sent) >= 24 and sent[:80] in rend)
+            ),
+            None,
+        )
+        if matched is None:
+            return None
+        if matched not in target_idxs:
+            target_idxs.append(matched)
+    if not target_idxs or len(target_idxs) > max_paragraphs:
+        return None
+    listed = "\n".join(
+        f"- {f.reason} on `{f.figure}`{f' ({f.detail})' if f.detail else ''}: {f.sentence}"
+        for f in failures
+    )
+    if found := candidates(failures, passages):
+        listed += f"\nCandidate cites:\n{found}"
+    if store is not None and (bare := _unscaled(store, failures)):
+        listed += (
+            "\nThe cited table or passage has no scale on file, so thousand, million or billion "
+            f"cannot be checked there. Leave these figures out: {'; '.join(bare)}"
+        )
+    listed += currency_corrections(failures, store)
+    if extra_hints:
+        listed += "\nContext hints:\n" + "\n".join(f"- {h}" for h in extra_hints)
+    chunk_map = {str(i): paragraphs[i] for i in target_idxs}
+    repair_prompt = (
+        f"Fix ONLY the failing sentences inside the numbered paragraphs below for {ticker} so "
+        "every figure passes the citation gate (every number needs a matching [f:id], [p:id], "
+        "[s:id], [t:rule], or [e:scenario@FY20XX] cite in the same sentence, or remove/rephrase "
+        "an unsupported number qualitatively). Preserve any markdown heading line and do NOT "
+        "invent any cite token or alter passing figures.\n\n"
+        f"<gate_failures>\n{listed}\n</gate_failures>\n\n"
+        f"<paragraphs_to_repair>\n{json.dumps(chunk_map, indent=1)}\n</paragraphs_to_repair>\n\n"
+        "Return ONLY a JSON object mapping EVERY string paragraph index above to its repaired "
+        "paragraph text."
+    )
+    raw = writer(repair_prompt, ticker)
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*|\s*```$", "", text, flags=re.DOTALL).strip()
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end <= start:
+        return None
+    try:
+        loaded: object = json.loads(text[start : end + 1])
+    except ValueError:
+        return None
+    if not isinstance(loaded, dict):
+        return None
+    fixed = cast(dict[str, Any], loaded)
+    if not all(
+        str(i) in fixed and isinstance(fixed[str(i)], str) and str(fixed[str(i)]).strip()
+        for i in target_idxs
+    ):
+        return None
+    updated = list(paragraphs)
+    for i in target_idxs:
+        repaired_p = str(fixed[str(i)]).strip()
+        orig_first = paragraphs[i].splitlines()[0] if paragraphs[i].splitlines() else ""
+        if orig_first.startswith("#") and not repaired_p.startswith("#"):
+            repaired_p = f"{orig_first}\n{repaired_p}"
+        updated[i] = repaired_p
+    repaired_prose = "\n\n".join(updated)
+    return (
+        artifacts.Written(repaired_prose, raw.model)
+        if isinstance(raw, artifacts.Written)
+        else repaired_prose
     )
 
 
@@ -773,7 +924,7 @@ def write_readout(
     if read_deck is not None:
         read_deck(ticker, period_end)
     notes = deck_notes.evidence(store, issuer_id, period_end)
-    owner = thesis.get(ticker)
+    owner = thesis.require_if_checked(store, ticker, thesis.get(ticker))
     asked = prompt(bundle, notes)
     texts = [*bundle["passages"], *bundle.get("later_announcements", ()), *notes]
     priced = (  # code-written
@@ -785,7 +936,46 @@ def write_readout(
     result = artifacts.SaveResult(saved=False)
     first: list[dict[str, str]] = []  # why the first draft failed: kept in the run record
     stopped = f"The gate refused every draft of the {period_end} readout."  # the alert's key
+    present_topics: dict[str, str] = {}
+    if isinstance(bundle.get("owner_dcf"), dict):
+        present_topics["owner_dcf"] = drivers.owner_dcf_topic_hint(
+            cast(dict[str, Any], bundle["owner_dcf"])
+        )
+    verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period_end, owner)
+    reported = artifacts.Reported(period_end, store.fiscal_year_end_month(issuer_id))
+    blocking_prose: list[artifacts.GateFailure] = []
+    failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
     for attempt in range(REVISIONS + 1):
+        prose_fails = artifacts.prose_checks(
+            body,
+            max_words=2_600 if attempt == 0 else None,
+            present_topics=present_topics,
+            store=store,
+            check_voice=(attempt == 0),
+        )
+        blocking_prose = [f for f in prose_fails if f.reason == "false_absence_claim"]
+        if prose_fails and attempt < REVISIONS:
+            _, gate_fails, _ = artifacts.settled(
+                store,
+                body,
+                owner,
+                verdicts,
+                unported,
+                reported=reported,
+                issuer_id=issuer_id,
+            )
+            combined = [*prose_fails, *gate_fails]
+            if attempt == 0:
+                first = [asdict(f) for f in combined][:20]
+            revised = writer(
+                revision(body, combined, asked, texts, store=store),
+                ticker,
+            )
+            body = assembled(store, ticker, period_end, revised, priced)
+            continue
+        if blocking_prose:
+            result = artifacts.SaveResult(saved=False, failures=blocking_prose)
+            break
         result = artifacts.save(
             store,
             kind=KIND,
@@ -809,11 +999,67 @@ def write_readout(
         if attempt == 0:
             first = [asdict(f) for f in result.failures][:20]
         if attempt < REVISIONS:
-            revised = writer(
-                revision(body, result.failures, asked, texts, store=store),
+            comb = [*prose_fails, *result.failures]
+            repaired = targeted_repair(
+                body,
+                comb,
+                writer,
                 ticker,
+                texts,
+                store=store,
+                extra_hints=list(present_topics.values()),
+            )
+            if repaired is None:
+                failed_targeted_sig = failure_sig(comb)
+            revised = (
+                repaired
+                if repaired is not None
+                else writer(revision(body, comb, asked, texts, store=store), ticker)
             )
             body = assembled(store, ticker, period_end, revised, priced)
+    if (
+        not result.saved
+        and not blocking_prose
+        and result.failures
+        and failure_sig(result.failures) != failed_targeted_sig
+    ):
+        rescued = targeted_repair(
+            body,
+            result.failures,
+            writer,
+            ticker,
+            texts,
+            store=store,
+            extra_hints=list(present_topics.values()),
+            max_paragraphs=4,
+        )
+        if rescued is not None:
+            body = assembled(store, ticker, period_end, rescued, priced)
+            result = artifacts.save(
+                store,
+                kind=KIND,
+                ticker=ticker,
+                period_end=period_end,
+                body_md=body,
+                input_sha256=key,
+                model=model,
+                prompt_version=DECK_PROMPT_VERSION if notes else PROMPT_VERSION,
+                thesis=owner,
+            )
+            if result.saved:
+                if store.alert_exists(issuer_id, REFUSED_ALERT, stopped, open_only=True):
+                    own = not store.in_transaction
+                    store.resolve_alerts(issuer_id, REFUSED_ALERT, stopped, _now())
+                    if own:
+                        store.commit()
+                return ReadoutResult(
+                    ticker,
+                    period_end,
+                    "saved",
+                    result.artifact_id,
+                    REVISIONS + 1,
+                    first_draft=first,
+                )
     failures = [asdict(f) for f in result.failures][:20]
     detail = {
         "ticker": ticker,

@@ -31,9 +31,51 @@ from typing import Any, cast
 from kernel import calc, facts, issuers
 from kernel.store import KernelStore
 
+
+def _common_holdings() -> Path | None:
+    """In a git worktree (when cwd is the worktree root, outside pytest), return the main
+    checkout's ``micro_thesis/holdings`` folder where gitignored holding files live, or ``None``."""
+    if os.environ.get("PYTEST_CURRENT_TEST"):
+        return None
+    base = Path.cwd()
+    git_marker = base / ".git"
+    if not git_marker.is_file():
+        return None
+    try:
+        text = git_marker.read_text("utf-8").strip()
+        if text.startswith("gitdir:"):
+            gitdir = (base / text.split(":", 1)[1].strip()).resolve()
+            commondir_file = gitdir / "commondir"
+            common = (
+                (gitdir / commondir_file.read_text("utf-8").strip()).resolve()
+                if commondir_file.is_file()
+                else gitdir
+            )
+            candidate = common.parent / "micro_thesis" / "holdings"
+            if candidate.is_dir():
+                return candidate
+    except OSError:
+        pass
+    return None
+
+
 DEFAULT_ROOT = Path(os.environ.get("KERNEL_THESIS_ROOT") or "micro_thesis/holdings")
 PROSE = "soft_prose_"  # a prose-only soft rule (FRVO): shown as cannot_judge, never dropped
 EX_ITEMS_BASIS = "@ex_items"  # the verdict line of a rule judged excluding one-time items
+
+
+def require_if_checked(store: KernelStore, ticker: str, owner: Thesis | None) -> Thesis | None:
+    """Fail loudly when the store already holds judged thesis checks for ``ticker`` but no thesis
+    file was loaded (e.g. a worktree missing gitignored ``micro_thesis/holdings/``)."""
+    if owner is not None:
+        return owner
+    issuer_id = store.issuer_id(ticker)
+    if issuer_id is not None and store.thesis_periods(issuer_id):
+        raise RuntimeError(
+            f"{ticker}: thesis_checks exist in store but thesis file was not found under "
+            f"{DEFAULT_ROOT}; set KERNEL_THESIS_ROOT"
+        )
+    return None
 
 
 @dataclass(frozen=True)
@@ -64,7 +106,17 @@ class Thesis:
 
 
 def get(ticker: str, root: Path = DEFAULT_ROOT) -> Thesis | None:
-    path = root / f"{issuers.thesis_file(ticker)}.json"
+    filename = f"{issuers.thesis_file(ticker)}.json"
+    path = root / filename
+    if (
+        not path.is_file()
+        and root == DEFAULT_ROOT
+        and not os.environ.get("KERNEL_THESIS_ROOT")
+        and (common := _common_holdings()) is not None
+    ):
+        alt = common / filename
+        if alt.is_file():
+            path = alt
     if not path.is_file():
         return None
     raw = path.read_bytes()

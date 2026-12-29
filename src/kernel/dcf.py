@@ -2722,21 +2722,48 @@ def edit(
     _refuse_leases(ticker, checks, changes)
     if preview:
         return {**run(detail["engine"], inputs), "source": checks}
+    prev_source = cast(dict[str, Any], detail.get("source") or {})
+    edited_keys = set(changes) | {k.rsplit(":", 1)[0] for k in changes if ":" in k}
+    edited_keys |= {
+        k.split(":", 1)[1].rsplit(":", 1)[0]
+        for k in changes
+        if k.startswith(("base:", "bear:", "bull:"))
+    }
+    fresh_pass = bool(note and "assumption_pass" in note)
+    stale_prefixes = ("consensus:", "base:", "bear:", "bull:")
+    stale_exact = {"exit_multiple", "exit_multiple_y5", "exit_fcf_multiple", "company_class"}
+    kept_reasons = {
+        k: v
+        for k, v in cast(dict[str, Any], prev_source.get("reasons") or {}).items()
+        if k not in edited_keys
+        and not (fresh_pass and (k.startswith(stale_prefixes) or k in stale_exact))
+    }
+    if note and isinstance(note.get("reasons"), dict):
+        kept_reasons |= cast(dict[str, Any], note["reasons"])
+    kept_price_cite = (
+        note.get("price_cite")
+        if note and note.get("price_cite")
+        else (None if "price" in changes else detail.get("price_cite"))
+    )
+    merged_source: dict[str, Any] = {
+        "kind": "owner_edit",
+        "edited": sorted(changes),
+        "from_run": f"[s:{base['id']}]",
+        "inputs_as_of": on,
+        **checks,
+        **_shared_from(detail, changes),
+        **({k: v for k, v in (note or {}).items() if k not in {"reasons", "price_cite"}}),
+    }
+    if kept_reasons:
+        merged_source["reasons"] = kept_reasons
     return save(
         store,
         ticker,
         detail["engine"],
         inputs,
         on=on,
-        source={
-            "kind": "owner_edit",
-            "edited": sorted(changes),
-            "from_run": f"[s:{base['id']}]",
-            "inputs_as_of": on,
-            **checks,
-            **_shared_from(detail, changes),
-            **(note or {}),
-        },
+        price_cite=str(kept_price_cite) if kept_price_cite else None,
+        source=merged_source,
     )
 
 

@@ -17,7 +17,7 @@ import datetime as dt
 import json
 import re
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, cast
 
 from kernel import (
     artifacts,
@@ -201,6 +201,7 @@ def _release_cutoff(store: KernelStore, issuer_id: int, period_end: str) -> dt.d
 def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(plan.ticker)
     assert issuer_id is not None
+    thesis.require_if_checked(store, plan.ticker, thesis.get(plan.ticker))
     cutoff = _release_cutoff(store, issuer_id, plan.period_end)
     capped_as_of = min(as_of, cutoff - dt.timedelta(days=1)) if cutoff is not None else as_of
     priced_day = min(capped_as_of, dt.date.today())
@@ -284,6 +285,10 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         if row["value"] is not None
     ]
     evidence["call_tone"] = call_tone(store, plan.ticker, issuer_id, through=plan.last_period)
+    from kernel import drivers as _drivers
+
+    if model := _drivers.owner_model(store, plan.ticker, priced_day.isoformat()):
+        evidence["owner_dcf"] = _drivers.owner_dcf_evidence(model)
     evidence["gaps"] = ([] if evidence["consensus"] else [NO_CONSENSUS]) + (
         [] if len(evidence["call_tone"]) >= 2 else [NO_TONE]
     )
@@ -372,7 +377,7 @@ def write(
     stable = {
         k: v
         for k, v in evidence.items()
-        if k not in {"print", "consensus", "valuation", "valuation_gaps"}
+        if k not in {"print", "consensus", "valuation", "valuation_gaps", "owner_dcf"}
     } | {
         "plan": asdict(plan),
         # a deck is read late and on its own schedule: it informs a brief and never causes one
@@ -398,13 +403,57 @@ def write(
     gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}/{model}"
     if store.refused(KIND, key, gate):
         return BriefResult(ticker, "refused_unchanged", **head)
-    owner = thesis.get(ticker)
+    owner = thesis.require_if_checked(store, ticker, thesis.get(ticker))
     asked = prompt(evidence)
     # code-written, priced on the latest stored day (a run ahead of the season is not priced ahead)
     priced = valuation.section(store, ticker, plan.last_period, min(as_of, dt.date.today()))
     body = loop.assembled(store, ticker, plan.last_period, writer(asked, ticker), priced)
     result = artifacts.SaveResult(saved=False)
+    from kernel import drivers as _drivers
+
+    present_topics: dict[str, str] = {}
+    if isinstance(evidence.get("owner_dcf"), dict):
+        present_topics["owner_dcf"] = _drivers.owner_dcf_topic_hint(
+            cast(dict[str, Any], evidence["owner_dcf"])
+        )
+    verdicts, unported = artifacts.stored_verdicts(store, issuer_id, plan.last_period, owner)
+    reported = artifacts.Reported(plan.last_period, store.fiscal_year_end_month(issuer_id))
+    blocking_prose: list[artifacts.GateFailure] = []
+    failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
     for attempt in range(2):
+        prose_fails = artifacts.prose_checks(
+            body,
+            max_words=1_300 if attempt == 0 else None,
+            present_topics=present_topics,
+            store=store,
+            check_voice=(attempt == 0),
+        )
+        blocking_prose = [f for f in prose_fails if f.reason == "false_absence_claim"]
+        if prose_fails and attempt == 0:
+            _, gate_fails, _ = artifacts.settled(
+                store,
+                body,
+                owner,
+                verdicts,
+                unported,
+                reported=reported,
+                issuer_id=issuer_id,
+            )
+            revised = writer(
+                loop.revision(
+                    body,
+                    [*prose_fails, *gate_fails],
+                    asked,
+                    evidence["guidance_passages"],
+                    store=store,
+                ),
+                ticker,
+            )
+            body = loop.assembled(store, ticker, plan.last_period, revised, priced)
+            continue
+        if blocking_prose:
+            result = artifacts.SaveResult(saved=False, failures=blocking_prose)
+            break
         result = artifacts.save(
             store,
             kind=KIND,
@@ -422,13 +471,67 @@ def write(
                 ticker, "saved", artifact_id=result.artifact_id, revisions=attempt, **head
             )
         if attempt == 0:
-            revised = writer(
-                loop.revision(
-                    body, result.failures, asked, evidence["guidance_passages"], store=store
-                ),
+            comb = [*prose_fails, *result.failures]
+            repaired = loop.targeted_repair(
+                body,
+                comb,
+                writer,
                 ticker,
+                evidence["guidance_passages"],
+                store=store,
+                extra_hints=list(present_topics.values()),
+            )
+            if repaired is None:
+                failed_targeted_sig = loop.failure_sig(comb)
+            revised = (
+                repaired
+                if repaired is not None
+                else writer(
+                    loop.revision(
+                        body,
+                        comb,
+                        asked,
+                        evidence["guidance_passages"],
+                        store=store,
+                    ),
+                    ticker,
+                )
             )
             body = loop.assembled(store, ticker, plan.last_period, revised, priced)
+    if (
+        not result.saved
+        and not blocking_prose
+        and result.failures
+        and loop.failure_sig(result.failures) != failed_targeted_sig
+    ):
+        rescued = loop.targeted_repair(
+            body,
+            result.failures,
+            writer,
+            ticker,
+            evidence["guidance_passages"],
+            store=store,
+            extra_hints=list(present_topics.values()),
+            max_paragraphs=4,
+        )
+        if rescued is not None:
+            body = loop.assembled(store, ticker, plan.last_period, rescued, priced)
+            result = artifacts.save(
+                store,
+                kind=KIND,
+                ticker=ticker,
+                period_end=plan.period_end,
+                body_md=body,
+                input_sha256=key,
+                model=model,
+                prompt_version=PROMPT_VERSION,
+                thesis=owner,
+                verdict_period=plan.last_period,
+            )
+            if result.saved:
+                return BriefResult(
+                    ticker, "saved", artifact_id=result.artifact_id, revisions=2, **head
+                )
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     detail = head | {"ticker": ticker, "input_sha256": key, "gate": gate, "failures": failures}

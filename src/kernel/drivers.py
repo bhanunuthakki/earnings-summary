@@ -879,6 +879,49 @@ def _priced_on(store: KernelStore, ticker: str, ends: Sequence[str]) -> dt.date 
     return loop.priced_on(store, issuer_id, ends[-1], today) if issuer_id and ends else today
 
 
+def owner_dcf_evidence(model: OwnerModel) -> dict[str, Any]:
+    """Compact owner-DCF evidence block shared by readouts and pre-briefs."""
+    return {
+        "cite": model.cite,
+        "set_on": model.set_on,
+        "last_year": model.last_year,
+        "wacc": model.wacc,
+        "cost_of_equity": model.cost_of_equity,
+        "paths": [{"label": lbl, "near": near, "term": term} for lbl, near, term, _ in model.paths],
+        "values": dict(model.values),
+        "exit_multiple": model.exit_multiple,
+        "implied_growth": model.implied_growth,
+    }
+
+
+def owner_dcf_topic_hint(od: Mapping[str, Any]) -> str:
+    """Accurate false-absence hint for both ``owner_dcf_evidence`` and ``research._owner_dcf``."""
+    vals = od.get("values") or od.get("fair_value_per_share")
+    return f"owner DCF {od.get('cite')} is stored (cleared: {vals})"
+
+
+def _next_quarter_consensus(
+    store: KernelStore, ticker: str, ends: Sequence[str], day: dt.date | None
+) -> tuple[str, dict[str, str]]:
+    """Dated third-party Q+1 consensus revenue cell keyed by ``CORE_ROWS`` source.
+    Consensus EPS is intentionally omitted here so non-GAAP Street EPS never mixes into the
+    GAAP diluted-EPS row; revenue is omitted when its currency is unknown."""
+    if not ends or day is None:
+        return "", {}
+    next_end = facts.months_back(ends[-1], -issuers.period_months(ticker))
+    as_of = day.isoformat()
+    out: dict[str, str] = {}
+    found = store.series(
+        f"consensus:{issuers.kernel_ticker(ticker)}:revenue_q:{next_end}",
+        end=as_of,
+        latest_only=True,
+    )
+    if found and found[0]["value"] is not None and found[0]["currency"]:
+        row = found[0]
+        out["fin:revenue"] = f"{shown(float(row['value']), str(row['currency']))} [s:{row['id']}]"
+    return (next_end, out) if out else ("", {})
+
+
 def section(
     store: KernelStore,
     ticker: str,
@@ -895,7 +938,8 @@ def section(
     rows = _rows(store, ticker, ends, body)
     day = as_of or _priced_on(store, ticker, ends)
     model = dcf_drivers_section(store, ticker, ends, rows, day.isoformat()) if day else ""
-    kept: list[tuple[str, list[str], str, str]] = []
+    next_q_end, next_q_cons = _next_quarter_consensus(store, ticker, ends, day)
+    kept: list[tuple[str, list[str], str, str, str]] = []
 
     def admitted(*cells: str) -> bool:
         line = "| " + " | ".join(cells) + " |"
@@ -906,21 +950,41 @@ def section(
             continue
         marks = [_written(row.cells.get(end), row.mixed.get(end)) for end in ends]
         guided = row.guided if row.guided and admitted(row.label, row.guided) else ""
+        cons_raw = next_q_cons.get(row.source, "")
+        cons = cons_raw if cons_raw and admitted(row.label, cons_raw) else ""
         for bar in dict.fromkeys((row.bar, "")):  # a refused bar never costs a row its figures
             if admitted(row.label, *marks, bar):
-                kept.append((row.label, marks, guided, bar))
+                kept.append((row.label, marks, cons, guided, bar))
                 break
     if not kept:
         return f"{HEADING}\n{model}" if model else ""
-    show_guided = any(g for _, _, g, _ in kept)
+    show_cons = any(c for _, _, c, _, _ in kept)
+    show_guided = any(g for _, _, _, g, _ in kept)
     lines = [
-        f"| {label} | " + " | ".join([*marks, *([guided] if show_guided else []), bar]) + " |"
-        for label, marks, guided, bar in kept
+        f"| {label} | "
+        + " | ".join(
+            [
+                *marks,
+                *([cons or "n/a"] if show_cons else []),
+                *([guided] if show_guided else []),
+                bar,
+            ]
+        )
+        + " |"
+        for label, marks, cons, guided, bar in kept
     ]
-    cols = [*ends, *([GUIDANCE] if show_guided else []), "Thesis line"]
+    cons_col = f"Consensus ({next_q_end})"
+    cols = [
+        *ends,
+        *([cons_col] if show_cons else []),
+        *([GUIDANCE] if show_guided else []),
+        "Thesis line",
+    ]
     head = "| Driver | " + " | ".join(cols) + " |"
     rule = "|" + " --- |" * (len(cols) + 1)
     note = f"{ACTUALS} by quarter. Reported and derived figures; n/a means unavailable, not zero."
+    if show_cons:
+        note += f" {cons_col} is third-party consensus, not a result or guidance."
     if show_guided:
         note += f" {GUIDANCE} is what management said, not a result."
     from kernel import segments

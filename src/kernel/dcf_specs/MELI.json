@@ -33,14 +33,15 @@
     "seg_a_revenue": "kpi:MELI:commerce_revenue",
     "payment_volume": "kpi:MELI:tpv",
     "overlay_revenue": "kpi:MELI:fintech_revenue",
-    "credit_book": "kpi:MELI:credit_portfolio",
+    "credit_book": "kpi:MELI:total_credit_portfolio",
     "adjusted_fcf": "kpi:MELI:adjusted_fcf",
     "opex_provision": "fin:provision_for_doubtful_accounts"
   },
   "cross_checks": [
     {"label": "Gross merchandise volume, growth at constant currency", "metric": "kpi:MELI:gmv_growth_fxn", "feeds_value": false},
     {"label": "Payment volume, growth at constant currency", "metric": "kpi:MELI:tpv_growth_fxn", "feeds_value": false},
-    {"label": "Loans in arrears, first stage", "metric": "kpi:MELI:npl_15_90", "feeds_value": false},
+    {"label": "Loans in arrears, fifteen to ninety days", "metric": "kpi:MELI:credit_portfolio_15_90_day_npl", "feeds_value": false},
+    {"label": "Loans in arrears, over ninety days", "metric": "kpi:MELI:credit_portfolio_90_day_npl", "feeds_value": false},
     {"label": "Interest margin after losses", "metric": "kpi:MELI:nimal", "feeds_value": false}
   ],
   "guidance_tests": [],
