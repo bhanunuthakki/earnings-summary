@@ -19,6 +19,9 @@ judge, and `src/kernel/schedule/registry.json` the scheduled times and protected
 - Subscription transports are the default. A metered call needs the caller's explicit consent
   for that run: `allow_api_key=True`, or an explicit spend cap for the run.
 - Consent covers one run. A schedule, a retry or an exhausted quota never implies it.
+- One standing exception (owner, 2026-12-28): when the Claude CLI lacks Opus access (the plan, the
+  sign-in, the limit or the CLI itself), Vertex AI over OAuth2 (service account JSON or ADC), with
+  ephemeral prompt caching, is the authorized fallback.
 
 ## Untrusted input
 

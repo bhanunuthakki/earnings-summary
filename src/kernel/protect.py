@@ -369,6 +369,7 @@ def doctor(
         "blobs_checked": len(store.blob_hashes()),
         "cli_signed_in": signed_in,
         "agy_installed": agy,
+        "vertex_opus_fallback": llm.vertex_configured(),
         "overdue": overdue,
         "last_loop": store.last_run("earnings_loop"),
         "freshness": fresh,

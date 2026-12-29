@@ -434,6 +434,8 @@ def test_the_usage_limit_stops_the_pass_and_two_other_failures_stop_the_deck(
     limited.read("ACME", END)
     limited.read("BETA", END)
     assert [(s["ticker"], s["reason"]) for s in limited.said] == [("ACME", "quota")]
+    for _ in range(2):  # nor does a Vertex AI outage count against the deck
+        reader(store, Model(llm.LLMError("http_503"))).read("ACME", END)
     for _ in range(2):
         reader(store, Model(llm.LLMError("timeout"))).read("ACME", END)
     third = reader(store, Model())

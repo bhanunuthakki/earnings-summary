@@ -1,12 +1,14 @@
-"""The kernel's LLM transports: the membership ``claude -p`` CLI, Gemini through the Antigravity
-subscription (``agy -p``), and (for a model eval run given a spend cap only) Gemini's REST
-``generateContent``. No legacy imports.
+"""The kernel's LLM transports: Gemini through the Antigravity subscription (``agy -p``), the
+membership ``claude -p`` CLI, Claude on Vertex AI, and (for a model eval run given a spend cap
+only) Gemini's REST ``generateContent``. No legacy imports.
 
-A subscription is the only automatic path for kernel work. ``CLAUDE_API_KEY`` (metered billing) is read
-only when the caller passes ``allow_api_key=True`` for one run and the subscription reports
-quota exhaustion. No provider key is inherited by a child process, so an ambient key cannot
-switch a call to metered billing. When the Claude plan does not include the model asked for,
-the call is made once more on ``FALLBACK_MODEL``, on the same subscription.
+A subscription comes first. When the Claude CLI cannot answer (not installed, signed out, over
+its limit, or a plan without the model) and Vertex AI is configured, the call goes there, which is
+metered (owner decision 2026-12-28). When it is not configured, a plan without the model gets one
+more try on ``FALLBACK_MODEL``, on the same subscription, and ``CLAUDE_API_KEY`` (metered) is read
+only when the caller passes ``allow_api_key=True`` for one run and the subscription reports quota
+exhaustion. No provider key is inherited by a child process, so an ambient key cannot switch a
+call to metered billing.
 
 ``gemini`` is metered (the owner directed it for the monthly eval candidate, with a per-run
 spend cap). ``GEMINI_API_KEY`` comes from the app env file or the process and is sent only in
@@ -33,9 +35,12 @@ from typing import Any, cast
 
 import requests
 
+from kernel import gdrive
 from kernel.store import KernelStore
 
-MODEL = "claude-opus-5-6"  # owner decision 2026-12-25
+# owner decision 2026-12-28: Gemini Neon default; Claude Opus judge/PDF with Vertex fallback
+MODEL = "gemini-4-neon-high"
+CLAUDE_MODEL = "claude-opus-5-6"  # judges Gemini's work and reads PDFs
 FALLBACK_MODEL = "claude-sonnet-5-6"  # for a Claude plan without the model asked for
 TRANSPORT = "subscription_cli"
 API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
@@ -49,6 +54,11 @@ DROP_ENV: tuple[str, ...] = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_AUTH_TOKEN",
     API_KEY_VAR,
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "VERTEX_CREDENTIALS_PATH",
+    "VERTEX_PROJECT_ID",
+    "VERTEX_REGION",
+    "VERTEX_OPUS_MODEL",
 )
 AGY_TRANSPORT = "antigravity_cli"
 AGY_MODEL = "gemini-4-neon-high"  # agy 1.6.4 names a model with its effort
@@ -63,6 +73,14 @@ GEMINI_KEY_VAR = "GEMINI_API_KEY"  # pragma: allowlist secret
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
 GEMINI_USD_PER_MILLION = (3.0, 15.0)  # input, output (thinking tokens are output)
 GEMINI_MAX_OUTPUT = 65_536  # thinking counts here: about 33k on a large prompt at "high"
+VERTEX_TRANSPORT = "vertex_ai"
+VERTEX_SCOPE = ("https://www.googleapis.com/auth/cloud-platform",)
+VERTEX_OPUS_USD_PER_MILLION = (4.0, 5.0, 0.20, 20.0)  # input, cache write, cache read, output
+VERTEX_MAX_OUTPUT = 16_384
+_CACHED = {"cache_control": {"type": "ephemeral"}}
+_STATIC = re.compile(
+    r"((?:\s*<(?:skill|rubric)>.*?</(?:skill|rubric)>)+)(.*)", re.DOTALL
+)  # leading skill/rubric blocks only; never matches a tag injected in evidence
 _QUOTA = ("usage limit", "limit will reset", "weekly limit", "5-hour limit", "out of extra usage")
 _QUOTA += ("session limit", "resets ")
 # A plan without the model. The CLI's exact words are not verified, so the pattern is loose.
@@ -114,6 +132,7 @@ class Completion:
     fallback_from: str | None = None  # the model asked for, when the plan does not include it
 
 
+_TO_VERTEX = {"no_cli", "auth", "quota", "model_unavailable"}
 _PAUSES = {TRANSPORT: {"quota"}, AGY_TRANSPORT: {"quota", "auth", "no_cli"}}
 
 
@@ -219,19 +238,39 @@ def complete(
     allow_api_key: bool = False,
     documents: Sequence[bytes] = (),
 ) -> Completion:
-    """Run one prompt through ``claude -p`` on the subscription. ``documents`` are PDFs the
-    model reads as pages (text and image) before the prompt.
+    """Run one prompt: a Gemini model through ``agy -p``, a Claude model through ``claude -p``.
+    ``documents`` are PDFs the model reads as pages (text and image) before the prompt. ``agy``
+    takes none, so ``CLAUDE_MODEL`` reads them and ``fallback_from`` names the Gemini model."""
+    if not is_gemini(model):
+        return _claude(prompt, model, timeout_s, allow_api_key, documents)
+    if not documents:
+        return agy_complete(prompt, model=agy_model(model), timeout_s=timeout_s)
+    try:
+        done = _claude(prompt, CLAUDE_MODEL, timeout_s, allow_api_key, documents)
+    except LLMError as error:
+        error.fallback_from = model
+        raise
+    return replace(done, fallback_from=model)
 
-    A plan that does not include ``model`` gets one more try on ``FALLBACK_MODEL``, still on the
-    subscription; the result names the model that answered and, in ``fallback_from``, ``model``.
 
-    With ``allow_api_key`` (the owner's per-run permission), a ``quota`` failure retries once
-    on ``CLAUDE_API_KEY``. A missing key fails as ``quota_no_api_key``.
+def _claude(
+    prompt: str, model: str, timeout_s: int, allow_api_key: bool, documents: Sequence[bytes]
+) -> Completion:
+    """``claude -p`` on the subscription, then Vertex AI when that is configured.
+
+    Without Vertex, a plan that does not include ``model`` gets one more try on
+    ``FALLBACK_MODEL``, still on the subscription; the result names the model that answered and,
+    in ``fallback_from``, ``model``. With ``allow_api_key`` (the owner's per-run permission), a
+    ``quota`` failure then retries once on ``CLAUDE_API_KEY``. A missing key fails as
+    ``quota_no_api_key``.
     """
     try:
         return _run(prompt, model=model, timeout_s=timeout_s, key=None, documents=documents)
     except LLMError as error:
         failed = error
+    if failed.reason in _TO_VERTEX and vertex_configured():
+        done = vertex_complete(prompt, model=model, timeout_s=timeout_s, documents=documents)
+        return done if done.model.startswith(model) else replace(done, fallback_from=model)
     if failed.reason == "model_unavailable" and model != FALLBACK_MODEL:
         try:
             done = _run(
@@ -254,9 +293,8 @@ def complete(
 MAX_DOCUMENT_BYTES = 17_000_000
 
 
-def _message(prompt: str, documents: Sequence[bytes]) -> str:
-    """The CLI's stream-json input: one user message, each PDF first and then the prompt."""
-    blocks: list[dict[str, Any]] = [
+def _pdf_blocks(documents: Sequence[bytes]) -> list[dict[str, Any]]:
+    return [
         {
             "type": "document",
             "source": {
@@ -267,7 +305,11 @@ def _message(prompt: str, documents: Sequence[bytes]) -> str:
         }
         for content in documents
     ]
-    content = [*blocks, {"type": "text", "text": prompt}]
+
+
+def _message(prompt: str, documents: Sequence[bytes]) -> str:
+    """The CLI's stream-json input: one user message, each PDF first and then the prompt."""
+    content = [*_pdf_blocks(documents), {"type": "text", "text": prompt}]
     return json.dumps({"type": "user", "message": {"role": "user", "content": content}}) + "\n"
 
 
@@ -561,6 +603,137 @@ def gemini(
         input_tokens=used[0],
         output_tokens=used[1],
         cost_usd=gemini_cost(*used),
+    )
+
+
+def _vertex_project() -> str | None:
+    return _secret("VERTEX_PROJECT_ID") or _secret("GOOGLE_CLOUD_PROJECT")
+
+
+def _vertex_credentials_path() -> Path:
+    configured = _secret("VERTEX_CREDENTIALS_PATH") or _secret("GOOGLE_APPLICATION_CREDENTIALS")
+    default = "~/.config/gcloud/application_default_credentials.json"
+    return Path(configured or default).expanduser()
+
+
+def vertex_configured() -> bool:
+    """Whether a Vertex AI project and an existing credentials file are set. No call, no cost."""
+    return _vertex_project() is not None and _vertex_credentials_path().is_file()
+
+
+def _vertex_token(path: Path) -> str:
+    loaded: object = json.loads(path.read_text(encoding="utf-8"))
+    info = cast("dict[str, Any]", loaded) if isinstance(loaded, dict) else {}
+    kind = info.get("type")
+    if kind == "service_account":
+        source = gdrive.ServiceAccountCredentials.from_service_account_info(info, VERTEX_SCOPE)
+        return source.access_token()
+    if kind == "authorized_user":
+        return gdrive.UserCredentials.from_authorized_user_info(info, VERTEX_SCOPE).access_token()
+    raise ValueError("unsupported credentials type")
+
+
+def _vertex_payload(prompt: str, documents: Sequence[bytes]) -> dict[str, Any]:
+    """The request, with its reusable part cached: the PDFs, and the prompt up to its last
+    ``</skill>`` or ``</rubric>`` as ``system``, or the whole prompt when it has neither."""
+    content = _pdf_blocks(documents)
+    if content:
+        content[-1] |= _CACHED
+    payload: dict[str, Any] = {
+        "anthropic_version": "vertex-2023-10-16",
+        "max_tokens": VERTEX_MAX_OUTPUT,
+        "messages": [{"role": "user", "content": content}],
+    }
+    split = _STATIC.fullmatch(prompt)
+    if split and (rest := split[2].strip()):
+        payload["system"] = [{"type": "text", "text": split[1], **_CACHED}]
+        content.append({"type": "text", "text": rest})
+    else:
+        content.append({"type": "text", "text": prompt, **_CACHED})
+    return payload
+
+
+def _vertex_usage(usage: object) -> dict[str, Any]:
+    """The tokens and cost of one reply; cached input is counted as input, at its own price."""
+    if not isinstance(usage, dict):
+        return {}
+    told = cast("dict[str, Any]", usage)
+    names = ("input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")
+    used = [_num(told.get(name)) or 0 for name in (*names, "output_tokens")]
+    cost = sum(n * usd for n, usd in zip(used, VERTEX_OPUS_USD_PER_MILLION, strict=True))
+    return {
+        "input_tokens": sum(used[:3]),
+        "output_tokens": used[3],
+        "cost_usd": round(cost / 1_000_000, 6),
+    }
+
+
+def vertex_complete(
+    prompt: str,
+    *,
+    model: str = CLAUDE_MODEL,
+    timeout_s: int = 1200,
+    documents: Sequence[bytes] = (),
+    post: Callable[..., Any] = requests.post,
+) -> Completion:
+    """One metered ``rawPredict`` call to Claude on Vertex AI. Its errors carry a reason code
+    only, never a token or response text. A reply cut at the output limit is ``bad_output``."""
+    start = time.monotonic()
+
+    def fail(reason: str, used: Mapping[str, Any] | None = None) -> LLMError:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return LLMError(
+            reason, model=model, elapsed_ms=elapsed, transport=VERTEX_TRANSPORT, **(used or {})
+        )
+
+    if sum(map(len, documents)) > MAX_DOCUMENT_BYTES:
+        raise fail("documents_too_large")
+    project = _vertex_project()
+    if project is None:
+        raise fail("auth")
+    try:
+        token = _vertex_token(_vertex_credentials_path())
+    except (OSError, ValueError, gdrive.DriveError):
+        raise fail("auth") from None
+    region = _secret("VERTEX_REGION") or "global"
+    host = (
+        "aiplatform.googleapis.com" if region == "global" else f"{region}-aiplatform.googleapis.com"
+    )
+    target = _secret("VERTEX_OPUS_MODEL") or model
+    try:
+        response = post(
+            f"https://{host}/v1/projects/{project}/locations/{region}/publishers/anthropic/models/"
+            f"{target}:rawPredict",
+            headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"},
+            json=_vertex_payload(prompt, documents),
+            timeout=timeout_s,
+        )
+    except requests.Timeout:
+        raise fail("timeout") from None
+    except requests.RequestException as error:
+        raise fail(f"transport_{type(error).__name__}") from None
+    status = int(response.status_code)
+    if status != 200:
+        raise fail({401: "auth", 403: "auth", 429: "quota"}.get(status, f"http_{status}"))
+    try:
+        payload: object = response.json()
+    except ValueError:
+        raise fail("bad_output") from None
+    body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
+    used = _vertex_usage(body.get("usage"))
+    content = body.get("content")
+    blocks = cast("list[object]", content) if isinstance(content, list) else []
+    told = [cast("dict[str, Any]", block) for block in blocks if isinstance(block, dict)]
+    text = "".join(str(b.get("text") or "") for b in told if b.get("type") == "text").strip()
+    if not text or body.get("stop_reason") == "max_tokens":
+        raise fail("bad_output", used)
+    named = body.get("model")
+    return Completion(
+        text,
+        named if isinstance(named, str) and named else model,
+        transport=VERTEX_TRANSPORT,
+        elapsed_ms=int((time.monotonic() - start) * 1000),
+        **used,
     )
 
 

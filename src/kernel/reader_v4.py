@@ -3401,8 +3401,8 @@ AUTOMATIONS = (
             ("Judge blind", "compares each pair twice without naming the model."),
             (
                 "Cost",
-                "uses your subscriptions. The Windows task, while it is switched on, pays for the "
-                "candidate's calls instead, up to $25 a run.",
+                "uses your subscriptions. A call the Claude subscription cannot take is paid for "
+                "on Vertex AI, when that is set up.",
             ),
         ),
         "Windows task counterread_eval (run_kernel_eval.bat, 3.5 hour limit) does the same work: "

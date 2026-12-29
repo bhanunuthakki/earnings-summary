@@ -302,7 +302,7 @@ def test_eval_wrapper_defaults_cases_and_candidate(tmp_path: Path) -> None:
     capture = records[0]["argv"]
     assert capture[capture.index("--per-purpose") + 1] == "4"
     run = records[1]["argv"]
-    assert run[run.index("--candidate") + 1] == "gemini-4-neon"
+    assert run[run.index("--candidate") + 1] == "claude-opus-5-6"
     cases = Path(run[run.index("--cases") + 1])
     assert _same(str(cases.parent), home / "eval_cases")
 

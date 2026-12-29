@@ -81,7 +81,7 @@ def _agy(response: str, status: str = "SUCCESS") -> tuple[int, str, str]:
 def test_a_session_limit_is_a_quota(monkeypatch: pytest.MonkeyPatch) -> None:
     calls = _cli(monkeypatch, _said(LIMIT))
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete(PROMPT)
+        llm.complete(PROMPT, model=OPUS)
     assert caught.value.reason == "quota" and len(calls) == 1
 
 
@@ -101,7 +101,7 @@ def test_a_plan_without_opus_falls_back_once_to_sonnet_on_the_subscription(
     monkeypatch: pytest.MonkeyPatch, store: KernelStore, said: str
 ) -> None:
     calls = _cli(monkeypatch, _said(said), (0, json.dumps({"result": "written"}), ""))
-    done = llm.complete(PROMPT)
+    done = llm.complete(PROMPT, model=OPUS)
     assert (done.text, done.model, done.fallback_from) == ("written", SONNET, OPUS)
     assert done.transport == llm.TRANSPORT
     assert [c["argv"][c["argv"].index("--model") + 1] for c in calls] == [OPUS, SONNET]
@@ -124,7 +124,7 @@ def test_other_failures_do_not_fall_back(
 ) -> None:
     calls = _cli(monkeypatch, _said(said))
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete(PROMPT)
+        llm.complete(PROMPT, model=OPUS)
     assert caught.value.reason == reason and len(calls) == 1
 
 
@@ -134,7 +134,7 @@ def test_the_fallback_is_tried_once_and_its_limit_is_a_quota(
     refused = _said("not available on your plan")
     calls = _cli(monkeypatch, refused, refused)
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete(PROMPT)
+        llm.complete(PROMPT, model=OPUS)
     assert caught.value.reason == "model_unavailable" and len(calls) == 2
     assert (caught.value.model, caught.value.fallback_from) == (SONNET, OPUS)
     calls = _cli(monkeypatch, refused)
@@ -143,7 +143,7 @@ def test_the_fallback_is_tried_once_and_its_limit_is_a_quota(
     assert len(calls) == 1
     _cli(monkeypatch, refused, _said(LIMIT))
     with pytest.raises(llm.LLMError) as caught:
-        llm.complete(PROMPT)
+        llm.complete(PROMPT, model=OPUS)
     assert caught.value.reason == "quota"
 
 
@@ -198,9 +198,9 @@ def test_a_missing_agy_defers_but_a_missing_claude_fails(monkeypatch: pytest.Mon
         return None
 
     monkeypatch.setattr(llm.shutil, "which", which)
-    for call, waits in ((llm.agy_complete, True), (llm.complete, False)):
+    for model, waits in ((llm.MODEL, True), (OPUS, False)):
         with pytest.raises(llm.LLMError) as caught:
-            call(PROMPT)
+            llm.complete(PROMPT, model=model)
         assert caught.value.reason == "no_cli" and llm.deferrable(caught.value) is waits
 
 
@@ -314,7 +314,7 @@ def test_a_comparison_stops_at_the_limit_and_queues_what_is_left(store: KernelSt
         raise llm.LLMError("quota", model=model)
 
     cases = _cases("bear_case", "exec_pay")
-    out = modeleval.run(store, cases, candidate="gemini-4-neon-high", complete=complete)
+    out = modeleval.run(store, cases, candidate=OPUS, complete=complete)
     assert asked == [llm.MODEL]  # the second purpose would meet the same limit
     assert [(o["status"], o["purpose"], o["next"]) for o in out] == [
         ("queued", "bear_case", "queued_for_next_pass"),
@@ -330,9 +330,9 @@ def test_a_comparison_says_when_its_judge_is_not_independent(store: KernelStore)
         text = '{"winner": "tie"}' if "<response_a>" in prompt else "The pay rewards the thesis."
         return llm.Completion(text, model)
 
-    modeleval.run(store, _cases("exec_pay"), candidate="gemini-4-neon-high", complete=complete)
+    modeleval.run(store, _cases("exec_pay"), candidate=OPUS, complete=complete)
     detail = json.loads(store.runs(modeleval.JOB)[-1]["detail_json"])
-    assert (detail["judge"], detail["judge_family"]) == (OPUS, "claude")
+    assert (detail["judge"], detail["judge_family"]) == (llm.MODEL, "gemini")  # the incumbent's
     assert detail["judge_independence"] == "same_family_no_third_backend"
 
 
@@ -373,7 +373,13 @@ def test_a_verdict_has_one_judge(store: KernelStore) -> None:
             return llm.Completion('{"winner": "tie"}', model)
         return _sonnet_judges(prompt, model, ticker)
 
-    modeleval.run(store, _cases("exec_pay"), candidate="gemini-4-neon-high", complete=complete)
+    modeleval.run(
+        store,
+        _cases("exec_pay"),
+        candidate="gemini-4-neon-high",
+        incumbent=OPUS,
+        complete=complete,
+    )
     detail = json.loads(store.runs(modeleval.JOB)[-1]["detail_json"])
     assert (detail["judge"], detail["judged"], detail["judge_errors"]) == (OPUS, 0, 1)
     assert "judge_fallback_from" not in detail
@@ -408,9 +414,9 @@ def _attack(store: KernelStore) -> None:
 @pytest.mark.parametrize(
     ("pinned", "judge", "fell_back"),
     [
-        ([], [llm.AGY_MODEL, "gemini", modeleval.CROSS], None),
-        (["--judge", OPUS], [OPUS, "claude", modeleval.PINNED_SAME], None),
-        (["--judge", OPUS], [SONNET, "claude", modeleval.PINNED_SAME], OPUS),
+        ([], [OPUS, "claude", modeleval.CROSS], None),
+        ([], [SONNET, "claude", modeleval.CROSS], OPUS),
+        (["--judge", llm.MODEL], [llm.MODEL, "gemini", modeleval.PINNED_SAME], None),
     ],
 )
 def test_a_style_grade_records_its_judge(
@@ -500,7 +506,7 @@ def test_a_paused_eval_exits_0_and_trust_shows_it_quietly(
     grade = ["eval", "grade", "--db", str(db), "--ticker", "acme", "--purpose", "readout"]
     assert cli.main(grade) == 0
     assert json.loads(capsys.readouterr().out)["next"] == "queued_for_next_pass"
-    assert cli.main(["eval", "style", "--db", str(db), "--grade"]) == 0
+    assert cli.main(["eval", "style", "--db", str(db), "--grade", "--judge", llm.MODEL]) == 0
     assert json.loads(capsys.readouterr().out)["grade"]["status"] == "queued"
 
     kernel = KernelStore.open(db)
@@ -535,7 +541,7 @@ def test_an_eval_that_fails_for_another_cause_still_fails(
 
     monkeypatch.setattr(llm, "agy_complete", broken)
     monkeypatch.setattr(lens_cli, "_blocked", open_window)
-    assert cli.main(["eval", "style", "--db", str(db), "--grade"]) == 1
+    assert cli.main(["eval", "style", "--db", str(db), "--grade", "--judge", llm.MODEL]) == 1
     assert "timeout" in capsys.readouterr().err
 
 
@@ -567,6 +573,7 @@ def test_a_gemini_candidate_is_metered_only_with_a_spend_cap(
     monkeypatch.setattr(llm, "gemini", answered("metered"))
     monkeypatch.setattr(lens_cli, "_blocked", open_window)
     run = ["eval", "run", "--db", str(db), "--cases", str(folder), "--candidate", "gemini-4-neon"]
+    run += ["--incumbent", OPUS]
     assert cli.main(run) == 0
     assert set(used) == {"claude", "agy"}
     used.clear()
@@ -603,6 +610,7 @@ def test_one_metered_429_is_one_candidate_error_and_the_run_goes_on(
         store,
         _cases("bear_case", "bear_case", "exec_pay"),
         candidate="gemini-4-neon",
+        incumbent=OPUS,
         complete=lens_cli.recorded(store, "model_eval", spend_cap_usd=25.0),
     )
     assert statuses == [] and [o["purpose"] for o in out] == ["bear_case", "exec_pay"]
@@ -658,7 +666,7 @@ def test_each_portable_command_asks_for_what_its_windows_wrapper_does(
     given |= {"scratch": "/k/drill-scratch", "cases": "/k/eval_cases", "month": "2026-12"}
     given |= {"clone": "/clone", "sec_contact": "a@example.com"}
     assert set(given) == set(_registry("placeholders"))
-    batch = {k.upper(): v for k, v in given.items()} | {"KHOME": "/k", "CANDIDATE": "gemini-4-neon"}
+    batch = {k.upper(): v for k, v in given.items()} | {"KHOME": "/k", "CANDIDATE": OPUS}
     for name, spec in _registry().items():
         wrapper = (SCHEDULE / f"run_{name.replace('counterread', 'kernel')}.bat").read_text("utf-8")
         ran = re.findall(r'^"%PY%" -m kernel (.+?) >> ', wrapper, re.M)
@@ -669,10 +677,10 @@ def test_each_portable_command_asks_for_what_its_windows_wrapper_does(
             ours = _parsed(monkeypatch, step.removeprefix("python -m kernel ").format(**given))
             filled = re.sub(r"%(\w+)%", lambda m: batch[m[1]], line).replace("\\", "/")
             windows = _parsed(monkeypatch, filled)
-            if "eval run" in step:  # the wrapper pays for the candidate, the subscription does not
+            if "eval run" in step:  # the wrapper allows a metered gemini-* candidate, up to a cap
                 assert (ours.pop("spend_cap"), windows.pop("spend_cap")) == (None, 25.0)
             assert ours == windows, (name, step)
-    assert 'set "CANDIDATE=gemini-4-neon"' in (SCHEDULE / "run_kernel_eval.bat").read_text("utf-8")
+    assert f'set "CANDIDATE={OPUS}"' in (SCHEDULE / "run_kernel_eval.bat").read_text("utf-8")
 
 
 def test_the_registry_names_the_environment_the_wrappers_set() -> None:

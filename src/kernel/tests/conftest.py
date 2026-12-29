@@ -17,6 +17,9 @@ import pytest
 from kernel import issuers
 
 os.environ.pop("DCF_GSHEETS_FOLDER", None)  # the owner's Drive folder never reaches a test
+for _name in ("VERTEX_PROJECT_ID", "GOOGLE_CLOUD_PROJECT"):  # a failed fake call is never metered
+    os.environ.pop(_name, None)
+os.environ["EARNINGS_SUMMARY_ENV_FILE"] = os.devnull  # nor are the owner's secrets read
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:

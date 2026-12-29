@@ -16,7 +16,7 @@ from kernel import llm
 from kernel.store import KernelStore
 
 QUEUED = "queued"
-JUDGES = {"gemini": llm.AGY_MODEL, "claude": "claude-opus-5-6"}  # families the kernel can call
+JUDGES = {"gemini": llm.AGY_MODEL, "claude": llm.CLAUDE_MODEL}  # families the kernel can call
 ORDER = ("gemini", "claude", "codex")  # the fleet's order, when no policy file gives one
 DISABLED = ("codex",)
 CROSS, NO_THIRD, PINNED_SAME = (

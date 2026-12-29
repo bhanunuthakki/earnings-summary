@@ -360,7 +360,7 @@ def test_both_protected_windows_stop_the_verb(
     monkeypatch.setattr(lens_cli.dt, "datetime", _Clock)
     code = _cli(tmp_path)
     monkeypatch.undo()
-    default = modeleval.judge_model_for([llm.MODEL]).model
+    default = modeleval.judge_model_for([WRITER]).model
     assert (code, called) == ((4, []) if blocked else (0, [default]))
     assert ("protected LLM window" in capsys.readouterr().err) is blocked
 
@@ -382,10 +382,10 @@ def test_the_command_judges_the_latest_run_and_records_its_call(
         return llm.Completion(text=reply, model=model)
 
     monkeypatch.setattr(llm, "complete", complete)
-    monkeypatch.setattr(llm, "agy_complete", complete)  # the default judge is a Gemini model
+    monkeypatch.setattr(llm, "agy_complete", complete)  # a Claude model wrote it: Gemini judges
     monkeypatch.setattr(loop, "protected", lambda now: False)  # pyright: ignore[reportUnknownLambdaType, reportUnknownArgumentType]
     assert [_cli(tmp_path), _cli(tmp_path, "--judge", JUDGE), _cli(tmp_path)] == [0, 1, 1]
-    default = modeleval.judge_model_for([llm.MODEL]).model
+    default = modeleval.judge_model_for([WRITER]).model
     assert models == [default, JUDGE, default]
     results = [json.loads(r["detail_json"])["result"] for r in own.runs(dcf_judge.JOB)]
     assert results == ["cleared", "not_cleared", "hold"]

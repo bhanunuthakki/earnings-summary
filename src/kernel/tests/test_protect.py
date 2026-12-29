@@ -412,8 +412,8 @@ def test_cli_backup_keep_and_drill(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     ("model", "installed", "problems", "warnings"),
     [
-        (llm.MODEL, True, 0, 0),
-        (llm.MODEL, False, 0, 1),  # it only judges: no failure
+        (llm.CLAUDE_MODEL, True, 0, 0),
+        (llm.CLAUDE_MODEL, False, 0, 1),  # it only judges: no failure
         (llm.AGY_MODEL, False, 1, 0),  # it writes: nothing can run
         (llm.AGY_MODEL, True, 0, 0),
     ],
@@ -432,5 +432,6 @@ def test_the_doctor_fails_on_a_missing_agy_only_when_it_is_the_writer(
     report = protect.doctor(store, since="2026-06-30")
     store.close()
     assert report["agy_installed"] is installed and report["ok"] is (problems == 0)
+    assert report["vertex_opus_fallback"] is False  # said, never a problem
     said = [[line for line in report[key] if "agy" in line] for key in ("problems", "warnings")]
     assert [len(lines) for lines in said] == [problems, warnings]

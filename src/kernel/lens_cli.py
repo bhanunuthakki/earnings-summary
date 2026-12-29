@@ -12,7 +12,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
 
-from kernel import dcf_judge, decisions, lenses, llm, loop, modeleval, ownerbar, style, tenets
+from kernel import dcf, dcf_judge, decisions, lenses, llm, loop, modeleval, ownerbar, style, tenets
 from kernel.store import KernelStore
 
 COMMANDS = ("lens", "respond", "tenets", "eval")
@@ -295,7 +295,9 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         if args.accept_p1 is not None:
             return dcf_judge.accept_p1(store, ticker, args.accept_p1, args.reason, on=on), True
         complete = recorded(store, dcf_judge.JOB)
-        grader = modeleval.judge_model_for([llm.MODEL], pinned=args.judge).model
+        row = dcf.latest(store, ticker)
+        wrote = dcf_judge.authors(store, row) if row is not None else []
+        grader = modeleval.judge_model_for(wrote or [llm.MODEL], pinned=args.judge).model
         graded = dcf_judge.grade(
             store,
             ticker,

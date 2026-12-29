@@ -47,6 +47,7 @@ MAX_PAGES = 100  # in one request, as llm.MAX_DOCUMENT_BYTES is; a larger deck i
 CALL_CHARS, RELEASE_CHARS = 120_000, 160_000
 MAX_TRIES = 2  # failed reads of one deck; these say nothing about it, so they do not count
 _NOT_THE_DECK = {"quota", "auth", "no_cli", "spawn"}
+_NOT_THE_DECK |= {"http_404", "http_500", "http_503", "http_529", "transport_ConnectionError"}
 PER_PASS = 3
 
 _MARKS = re.compile("[\u00ad\u00b7\u2022\u2023\u25aa\u25cf\u25e6]")  # soft hyphen, bullets

@@ -132,7 +132,7 @@ def grade(
     task = modeleval.case_prompt(store, purpose, ticker, period, made)
     writer = str(row["model"] or "")
     if family(writer) not in ORDER:
-        writer = llm.MODEL  # the loop stores its purpose here, not a model
+        writer = llm.CLAUDE_MODEL  # an older row holds its purpose here: Claude wrote those
     chosen = judge_model_for([writer], pinned=pinned)
     about = {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
     about |= {"period_end": period, "rubric": spec["rubric"], "bar_version": bar()["version"]}
