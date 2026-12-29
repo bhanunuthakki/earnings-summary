@@ -766,33 +766,30 @@ def _read_drivers(
             if len(years) != len(lever.anchors):
                 out.refused[key] = value
                 continue
-            anchor_vals: list[float | None] = []
+            anchor_eff: list[tuple[float | None, bool]] = []
             for year, at in zip(lever.anchors, years, strict=True):
                 a_key = f"{key}:y{year}"
                 taken = out.take(a_key, at, bound)
+                cur = inputs.get(a_key) if inputs is not None else None
+                cur_num = (
+                    float(cur)
+                    if isinstance(cur, (int, float)) and not isinstance(cur, bool)
+                    else None
+                )
                 if inputs is not None and a_key in held_owner:
-                    cur = inputs.get(a_key)
-                    anchor_vals.append(
-                        float(cur)
-                        if isinstance(cur, (int, float)) and not isinstance(cur, bool)
-                        else taken
-                    )
+                    eff = cur_num if cur_num is not None else taken
                 elif taken is not None:
-                    anchor_vals.append(taken)
-                elif at is None and inputs is not None:
-                    cur = inputs.get(a_key)
-                    anchor_vals.append(
-                        float(cur)
-                        if isinstance(cur, (int, float)) and not isinstance(cur, bool)
-                        else None
-                    )
+                    eff = taken
                 else:
-                    anchor_vals.append(None)
-            if inputs is not None and all(x is not None for x in anchor_vals):
-                resolved = [cast(float, x) for x in anchor_vals]
-                for (a, b), (low, high) in zip(
-                    pairwise(lever.anchors), pairwise(resolved), strict=True
+                    eff = cur_num
+                changed = eff is not None and (cur_num is None or eff != cur_num)
+                anchor_eff.append((eff, changed))
+            if inputs is not None:
+                for (a, b), ((low, low_chg), (high, high_chg)) in zip(
+                    pairwise(lever.anchors), pairwise(anchor_eff), strict=True
                 ):
+                    if low is None or high is None or not (low_chg or high_chg):
+                        continue
                     for mid_y in range(a + 1, b):
                         mid_key = f"{key}:y{mid_y}"
                         if mid_key in inputs and mid_key not in held_owner:
