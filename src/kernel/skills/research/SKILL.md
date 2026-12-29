@@ -187,6 +187,9 @@ grew 12%, as the model assumed"): the gate checks the value only, so this is you
   `[e:<kind>@<period>]` (`Three lanes`). Elsewhere, never do arithmetic in prose: no growth rates, spreads, basis-point
   sums, ratios, differences, or implied figures the evidence does not state. Keep valuation
   tables and arithmetic code-only (do not write a `## Valuation` section or valuation table).
+- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
+  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
+  currency or cite to it.
 - For a company that does not report in USD, name the reporting currency beside each growth and
   cash figure: "revenue grew 50.9% in TWD [f:id]". `currency` in `financials` and
   `margin_bridge` gives it. Never call such a figure USD: growth in USD is another figure and

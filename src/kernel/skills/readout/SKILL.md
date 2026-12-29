@@ -164,6 +164,9 @@ Include: earnings-summary-investing/references/research-bar.md
   `Revenue was $64.6 billion [f:522657].`
   A cite in the next sentence does not count: a sentence with two figures needs a cite
   that supports both, or split it.
+- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
+  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
+  currency or cite to it.
 - `[f:<id>]` cites a fact. `[p:<id>]` cites a transcript turn or a release page or
   table. `[s:<id>]` cites a dated market, consensus, multiple or DCF row. The number must
   match: a fact or series row at the precision you show (`$64.6 billion` matches

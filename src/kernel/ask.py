@@ -3,7 +3,7 @@
 Tool-less by design: the evidence is the readout bundle for the quarter (``loop.evidence``),
 every admitted quarterly fact of the issuer, and the passages that best match the question's
 words. One membership call writes the answer; ``artifacts.check`` verifies every figure and
-verdict; a refused answer gets one revision, then the failures are shown instead of the text.
+verdict; a refused answer gets one revision, then the failures are shown above the unverified draft.
 Each exchange is stored in ``conversations``/``messages``; a follow-up turn names its
 conversation and sees the earlier turns. The ``PORTFOLIO`` scope answers next-dollar and swap
 questions from ``portfolio.evidence`` (weights, posture, valuation and case verdicts) plus the
@@ -22,7 +22,7 @@ from typing import Any
 from kernel import artifacts, facts, issuers, loop, passages, portfolio, tenets, thesis
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-ask@4"
+PROMPT_VERSION = "kernel-ask@5"  # 5: fact tokens
 PORTFOLIO = "PORTFOLIO"
 HISTORY_TURNS = 6  # earlier messages a follow-up shows the writer
 NO_EVIDENCE = "Not in the evidence:"
@@ -237,7 +237,6 @@ def ask(
             verdicts,
             unported,
             require_case=False,
-            relabel=attempt == 1,
             issuer_id=None if ticker == PORTFOLIO else issuer_id,
         )
         if not failures:
@@ -268,7 +267,8 @@ def ask(
         else {
             "role": "gate",
             "body": "The gate refused the answer:\n"
-            + "\n".join(f"- {f['reason']}: {f['figure']}" for f in shown),
+            + "\n".join(f"- {f['reason']}: {f['figure']}" for f in shown)
+            + f"\n\n---\nUnverified draft (gate refused the figures above):\n\n{body}",
             "citations_json": json.dumps({"failures": shown, "refused_body": body}),
         }
     )

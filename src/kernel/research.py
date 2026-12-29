@@ -35,12 +35,12 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-# 10: non-GAAP guidance says so in the Drivers and owner DCF tables;
+# 11: fact tokens; 10: non-GAAP guidance says so in the Drivers and owner DCF tables;
 # 9: valuation before sections and full driver:* forecast bridge; 8: the currency of every figure,
 # peers by name, an old DCF flagged, how products are priced and funded, owner return; 7: the
 # owner's DCF assumptions, marked estimates; 6: sections by filing regime, the case verdict;
 # 5: segment economics, margin bridge, breaks
-PROMPT_VERSION = "kernel-research@10"
+PROMPT_VERSION = "kernel-research@11"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
@@ -631,15 +631,12 @@ def prompt(bundle: dict[str, Any]) -> str:
     )
 
 
-REVISIONS = 2
+REVISIONS = 1
 
 
-def last_attempt(attempt: int, failures: Sequence[artifacts.GateFailure]) -> bool:
-    """Whether a refused memo gets no more revisions: one, and a second when a figure still has
-    the wrong currency beside it. After that the label is corrected in code, so a finished memo
-    is not lost to a label."""
-    mislabelled = any(f.reason == artifacts.CURRENCY_MISMATCH for f in failures)
-    return attempt == REVISIONS or (attempt == 1 and not mislabelled)
+def last_attempt(attempt: int, _: Sequence[artifacts.GateFailure] = ()) -> bool:
+    """Whether a refused memo gets no more revisions."""
+    return attempt >= REVISIONS
 
 
 def write(
@@ -671,12 +668,11 @@ def write(
             model=model,
             prompt_version=PROMPT_VERSION,
             thesis=thesis.get(ticker),
-            relabel=attempt == REVISIONS,
         )
         if result.saved:
             status = "reused" if result.reused else "saved"
             return Memo(ticker, status, result.artifact_id, period_end)
-        if last_attempt(attempt, result.failures):
+        if last_attempt(attempt):
             break
         revised = writer(loop.revision(body, result.failures, asked, store=store), ticker)
         body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)

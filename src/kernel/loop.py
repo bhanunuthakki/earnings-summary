@@ -80,12 +80,12 @@ from kernel import (
 from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
-# 13: 11 plus deck notes; 12: 10 plus deck notes, named as slides
-DECK_PROMPT_VERSION = "kernel-loop-readout@13"
-# 11: three lanes, estimates marked [e:] (a row of 2026-12-23 to 2026-12-25 under 11 is 10 plus deck
+# 15: 14 plus deck notes; 13: 11 plus deck notes; 12: 10 plus deck notes, named as slides
+DECK_PROMPT_VERSION = "kernel-loop-readout@15"
+# 14: fact tokens; 11: three lanes, estimates marked [e:] (a row of 2026-12-23 to 2026-12-25 under 11 is 10 plus deck
 # notes); 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in
 # evidence, Guided column
-PROMPT_VERSION = "kernel-loop-readout@11"
+PROMPT_VERSION = "kernel-loop-readout@14"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -741,7 +741,6 @@ def write_readout(
             model=model,
             prompt_version=DECK_PROMPT_VERSION if notes else PROMPT_VERSION,
             thesis=owner,
-            relabel=attempt == REVISIONS,
         )
         if result.saved:
             if store.alert_exists(issuer_id, REFUSED_ALERT, stopped, open_only=True):

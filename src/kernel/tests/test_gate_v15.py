@@ -124,7 +124,7 @@ def _estimates(store: KernelStore, body: str) -> list[dict[str, object]]:
 
 
 def test_every_figure_without_a_token_needs_its_source(store: KernelStore) -> None:
-    assert artifacts.GATE_VERSION == "gate-v17"  # the rules of v15, the currency and issuer checks
+    assert artifacts.GATE_VERSION == "gate-v18"  # the rules of v15, the issuer check, fact tokens
     assert _refused(store, "The 90-day NPL ratio was 7.3% [f:1].") == []
     for body, failure in (
         ("The NPL ratio was 7.3%.", ("7.3%", UNCITED)),

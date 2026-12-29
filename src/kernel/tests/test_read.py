@@ -9,7 +9,7 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, calc, facts, passages, thesis
+from kernel import artifacts, ask, calc, facts, passages, thesis
 from kernel.store import KernelStore
 
 _FACT: dict[str, Any] = {
@@ -619,3 +619,20 @@ def test_cli_dry_run_refuses_another_issuers_fact_as_the_save_does(
     refused = (1, [artifacts.ISSUER_MISMATCH])
     assert saved("ACME", "--dry-run") == saved("ACME") == refused
     assert saved("BETA", "--dry-run") == (0, [])
+
+
+def test_a_refused_answer_keeps_its_draft_under_the_flagged_figures(store: KernelStore) -> None:
+    store.insert_rows("facts", [_fact(1, value=20.1, metric_key="kpi:3", unit="percent")])
+    store.commit()
+    draft = "ROE was {f:1}. It should reach 35% next year."
+    got = ask.ask(store, "ACME", "How is ROE?", lambda _: draft, period_end="2026-09-30")
+    assert (got.status, got.revisions) == ("refused", 1)
+    reply = store.messages(got.conversation_id or 0)[-1]
+    shown = "ROE was 20.1% [f:1]. It should reach 35% next year."
+    assert reply["role"] == "gate" and reply["body"] == (
+        "The gate refused the answer:\n- uncited_figure: 35%\n\n---\n"
+        f"Unverified draft (gate refused the figures above):\n\n{shown}"
+    )
+    assert json.loads(reply["citations_json"])["refused_body"] == got.body == shown
+    # A follow-up never shows the writer a refused draft.
+    assert [turn["role"] for turn in ask.history(store, got.conversation_id)[1]] == ["user"]
