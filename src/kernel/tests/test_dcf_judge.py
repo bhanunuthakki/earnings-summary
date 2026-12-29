@@ -152,6 +152,26 @@ def test_unknown_author_is_flagged_and_lineage_author_cannot_judge(tmp_path: Pat
     _new_price(store)
     with pytest.raises(ValueError, match="shares a model family"):
         dcf_judge.grade_run(store, "NOW", "claude-opus-5-6", _never, on=DAY)
+
+
+def test_new_assumption_pass_supersedes_earlier_family_author(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    old = _saved(store, source={"assumption_pass": {"model": "gemini-4-neon-high"}})
+    new = _saved(
+        store,
+        source={
+            "from_run": f"[s:{old['id']}]",
+            "assumption_pass": {"model": "claude-opus-5-6"},
+        },
+    )
+    assert dcf_judge.authors(store, new) == ["claude-opus-5-6"]
+    # Gemini Neon can independently grade the new Opus-authored run (cross-family)
+    got = dcf_judge.grade_run(store, "NOW", "gemini-4-neon-high", _Judge(_reply()), on=DAY)
+    assert got["result"] == "cleared" and got["judge_independence"] == "cross_family"
+    # While Claude still cannot grade its own run
+    with pytest.raises(ValueError, match="shares a model family"):
+        dcf_judge.grade_run(store, "NOW", "claude-opus-5-6", _never, on=DAY)
     store.close()
 
 
