@@ -1,6 +1,6 @@
 @echo off
 rem Counterread monthly model eval, day 1 20:00 PT (task counterread_eval;
-rem directives/llm_quota_scheduling.md). Usage:
+rem src/kernel/schedule/registry.json). Usage:
 rem run_kernel_eval.bat RUNTIME_DIR CASES_DIR CANDIDATE_MODEL KERNEL_HOME ("" for a default:
 rem CASES_DIR KERNEL_HOME\eval_cases, CANDIDATE_MODEL gemini-4-neon)
 rem RUNTIME_DIR is accepted and not used; code, venv and thesis files come from this checkout

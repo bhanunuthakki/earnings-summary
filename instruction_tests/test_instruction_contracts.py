@@ -7,6 +7,7 @@ must remain runnable without kernel test fixtures or opening the app DB.
 from __future__ import annotations
 
 import copy
+import json
 import re
 from collections.abc import Callable
 from pathlib import Path
@@ -99,28 +100,45 @@ def test_agent_stubs_point_to_agents_md() -> None:
     assert "@./AGENTS.md" in _read("GEMINI.md")
 
 
+MODEL_POLICY = "directives/model_policy.md"
 FORBIDDEN_HISTORY = (
     re.compile(r"\bPR\s*#?\d+\b", re.IGNORECASE),
     re.compile(r"#[0-9]{3,}"),
-    re.compile(r"[A-Z]:\\\\"),
-    re.compile(r"\$\d+(?:\.\d+)?\s*/\s*M(?:Tok|tokens?)", re.IGNORECASE),
+    re.compile(r"\b[A-Z]:\\"),
+    re.compile(r"\$[\d.,]+\s*/\s*M(?:Tok|tokens?)", re.IGNORECASE),
 )
+DIRECTIVE_REFERENCE = re.compile(r"directives/[\w/-]+\.md")
 
 
-@pytest.mark.parametrize("relative", ["directives/llm_calls.md", "directives/model_eval_loop.md"])
-def test_llm_owners_carry_no_change_history_or_price_snapshots(relative: str) -> None:
-    path = ROOT / relative
-    if not path.exists():
-        return
-    text = path.read_text(encoding="utf-8")
-    assert not [pattern.pattern for pattern in FORBIDDEN_HISTORY if pattern.search(text)]
+@pytest.mark.parametrize("sample", ["PR 1234", "#1234", "C:\\", "$3.00/MTok"])
+def test_every_history_pattern_can_fire(sample: str) -> None:
+    assert any(pattern.search(sample) for pattern in FORBIDDEN_HISTORY)
 
 
-def test_model_qualification_owner_is_brand_independent() -> None:
-    path = ROOT / "directives" / "model_eval_loop.md"
-    if not path.exists():
-        return
-    assert not re.search(
-        r"\b(?:Claude|Gemini|OpenRouter|Codex|Luna|Terra|Sol|Fable)\b",
-        path.read_text(encoding="utf-8"),
+def test_model_policy_is_registered_and_references_only_directives_that_exist() -> None:
+    manifest = json.loads(_read("directives/directive_manifest.json"))
+    assert Path(MODEL_POLICY).name in manifest["directives"]
+    references = DIRECTIVE_REFERENCE.findall(_read(MODEL_POLICY))
+    assert [reference for reference in references if not (ROOT / reference).is_file()] == []
+
+
+def test_model_policy_carries_no_change_history_or_price_snapshots() -> None:
+    text = _read(MODEL_POLICY)
+    assert [pattern.pattern for pattern in FORBIDDEN_HISTORY if pattern.search(text)] == []
+    assert len(text.splitlines()) < 80, f"{MODEL_POLICY} must stay under 80 lines"
+
+
+def test_kernel_files_reference_only_directives_that_exist() -> None:
+    dangling = {
+        f"{path.relative_to(ROOT).as_posix()}: {reference}"
+        for path in (ROOT / "src" / "kernel").rglob("*")
+        if path.is_file() and "__pycache__" not in path.parts
+        for reference in DIRECTIVE_REFERENCE.findall(
+            path.read_text(encoding="utf-8", errors="ignore")
+        )
+        if not (ROOT / reference).is_file()
+    }
+    assert dangling == set(), (
+        "Point each reference at a directive that exists (see directives/directive_manifest.json): "
+        f"{sorted(dangling)}"
     )

@@ -462,7 +462,6 @@ def acquire_proxy(store: KernelStore, ticker: str, today: dt.date) -> dict[str, 
 
 
 RESPONSES = ("refute", "accept", "defer")
-EARLIER_QUARTER_TAG = "from an earlier quarter"
 
 
 def is_earlier_quarter(item: Mapping[str, Any], latest_period_end: str | None) -> bool:
@@ -483,21 +482,6 @@ def is_earlier_quarter(item: Mapping[str, Any], latest_period_end: str | None) -
     if not created and detail.get("month"):
         created = f"{str(detail['month'])[:7]}-28"
     return bool(created) and created <= latest_period_end[:10]
-
-
-def annotate_quarter_age(
-    items_list: list[Any] | tuple[Any, ...], latest_period_end: str | None
-) -> list[dict[str, Any]]:
-    """Return open red-team items with an explicit ``quarter_age`` tag for earlier-quarter items,
-    keeping every open item open until the owner responds."""
-    out: list[dict[str, Any]] = []
-    for row in items_list:
-        entry = dict(row)
-        entry["quarter_age"] = (
-            EARLIER_QUARTER_TAG if is_earlier_quarter(entry, latest_period_end) else None
-        )
-        out.append(entry)
-    return out
 
 
 def respond(

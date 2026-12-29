@@ -24,7 +24,7 @@ through the kernel gate, and you report what it wrote.
   Tell the owner when the window ends; do not retry inside it.
 - **Quota.** LLM calls use the membership pool (`src/kernel/llm.py`), shared with interactive
   sessions. Space a burst (many names, the eval) away from the windows in
-  `directives/llm_quota_scheduling.md`. A call that fails on quota shows reason `quota` in
+  `src/kernel/schedule/registry.json`. A call that fails on quota shows reason `quota` in
   `failures` or the `llm_call` row. Do not retry it in a loop. `--allow-api-key` (loop only)
   is metered: use it only with the owner's yes for that one run.
 - **Exit codes.** 0 done, 1 done with a refused or failed item, 2 bad input, 4 refused

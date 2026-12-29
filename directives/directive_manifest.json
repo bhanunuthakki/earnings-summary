@@ -34,6 +34,13 @@
       "authority_domains": [
         "dcf_valuation"
       ]
+    },
+    "model_policy.md": {
+      "class": "canonical",
+      "summary": "Model pin approval, judge independence, metered consent, untrusted input and citation rules.",
+      "authority_domains": [
+        "model_policy"
+      ]
     }
   }
 }

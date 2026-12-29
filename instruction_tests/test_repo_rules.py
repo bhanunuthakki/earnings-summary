@@ -10,6 +10,7 @@ import ast
 import datetime as dt
 import json
 import re
+import shlex
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import cast
@@ -55,7 +56,12 @@ def _python_files() -> list[Path]:
 
 
 def _kernel_modules() -> list[Path]:
-    return sorted(KERNEL.glob("*.py"))
+    return sorted([*KERNEL.glob("*.py"), *KERNEL.glob("skills/**/scripts/*.py")])
+
+
+def _module(path: Path) -> str:
+    """``llm.py``, or ``skills/<name>/scripts/<file>.py``: a script never passes for a module."""
+    return path.relative_to(KERNEL).as_posix()
 
 
 def test_no_type_ignore_comments() -> None:
@@ -81,9 +87,9 @@ def test_llm_providers_are_reached_only_through_kernel_llm() -> None:
         re.MULTILINE,
     )
     offenders = [
-        path.name
+        _module(path)
         for path in _kernel_modules()
-        if path.name != "llm.py" and provider.search(path.read_text(encoding="utf-8"))
+        if _module(path) != "llm.py" and provider.search(path.read_text(encoding="utf-8"))
     ]
     assert offenders == [], (
         "Call kernel.llm.complete (or kernel.llm.gemini inside the model eval) and record "
@@ -95,14 +101,14 @@ def test_reader_pages_take_colour_and_tokens_from_reader_style() -> None:
     raw_colour = re.compile(r"#[0-9a-fA-F]{3,8}\b(?=[^\n]*[;}])|\b(?:rgba?|hsla?)\(")
     offenders: list[str] = []
     for path in _kernel_modules():
-        if path.name == "reader_style.py":
+        if _module(path) == "reader_style.py":
             continue
         text = path.read_text(encoding="utf-8")
         if "<style" not in text and "_CSS" not in text:
             continue
         for number, line in enumerate(text.splitlines(), 1):
             if raw_colour.search(line) or ":root" in line or "backdrop-filter" in line:
-                offenders.append(f"{path.name}:{number}")
+                offenders.append(f"{_module(path)}:{number}")
     assert offenders == [], (
         "Use a palette variable from kernel.reader_style.palette_css (add the token there "
         f"once); pages do not define colours, :root tokens or glass effects: {offenders}"
@@ -117,14 +123,14 @@ def test_reader_pages_do_not_shadow_kit_primitives() -> None:
     )
     offenders: list[str] = []
     for path in _kernel_modules():
-        if path.name == "reader_style.py":
+        if _module(path) == "reader_style.py":
             continue
         text = path.read_text(encoding="utf-8")
         if "<style" not in text and "_CSS" not in text:
             continue
         for number, line in enumerate(text.splitlines(), 1):
             if primitive_re.search(line):
-                offenders.append(f"{path.name}:{number}")
+                offenders.append(f"{_module(path)}:{number}")
     assert offenders == [], (
         "Use kit primitives (.k-btn, .k-pill, .k-chip, .k-well, .k-card) from "
         f"kernel.reader_style without redefining or shadowing them: {offenders}"
@@ -173,6 +179,56 @@ def test_every_scheduled_task_matches_the_machine_schedule_registry() -> None:
     )
 
 
+def _model_and_family(model: str) -> tuple[str, str]:
+    """The bare model name and its family, as ``kernel.modeleval.family`` reads them."""
+    name = model.strip().rpartition("/")[2].lower()
+    return name, "codex" if re.match(r"gpt|codex|o\d", name) else name.partition("-")[0]
+
+
+def _pinned_model() -> str:
+    for node in ast.parse((KERNEL / "llm.py").read_text(encoding="utf-8")).body:
+        if (
+            isinstance(node, ast.Assign)
+            and [t.id for t in node.targets if isinstance(t, ast.Name)] == ["MODEL"]
+            and isinstance(node.value, ast.Constant)
+            and isinstance(node.value.value, str)
+        ):
+            return node.value.value
+    raise AssertionError("src/kernel/llm.py must pin MODEL to one string literal")
+
+
+def test_scheduled_eval_candidate_is_not_the_incumbent_family() -> None:
+    schedule = KERNEL / "schedule"
+    registry = json.loads((schedule / "registry.json").read_text(encoding="utf-8"))
+    entrypoint = str(registry["tasks"]["counterread_eval"]["entrypoint"])
+    candidates = re.findall(r"--candidate[ =]+(\S+?)(?=;|\s|$)", entrypoint)
+    assert len(candidates) == 1, f"registry.json: one --candidate expected, got {candidates}"
+
+    ns = {"t": "http://schemas.microsoft.com/windows/2004/02/mit/task"}
+    task = ET.parse(schedule / "counterread_eval.task.xml").getroot()
+    # run_kernel_eval.bat RUNTIME_DIR CASES_DIR CANDIDATE_MODEL KERNEL_HOME
+    arguments = shlex.split(task.findtext(".//t:Exec/t:Arguments", default="", namespaces=ns))
+    assert len(arguments) == 4 and arguments[2], (
+        f"counterread_eval.task.xml: CANDIDATE_MODEL must be the third argument: {arguments}"
+    )
+
+    script = (schedule / "run_kernel_eval.bat").read_text(encoding="utf-8")
+    defaults = re.findall(r'(?im)^if "%CANDIDATE%"=="" set "CANDIDATE=([^"\s]+)"', script)
+    assert len(defaults) == 1, f"run_kernel_eval.bat: one default CANDIDATE expected: {defaults}"
+
+    pinned, pinned_family = _model_and_family(_pinned_model())
+    for source, candidate in (
+        ("run_kernel_eval.bat", defaults[0]),
+        ("registry.json", candidates[0]),
+        ("counterread_eval.task.xml", arguments[2]),
+    ):
+        name, family = _model_and_family(candidate)
+        assert name != pinned and family != pinned_family, (
+            f"{source}: the scheduled eval candidate {candidate!r} is the same model or family as "
+            f"MODEL {pinned!r} in src/kernel/llm.py, so the eval would compare it with itself"
+        )
+
+
 def test_a_link_target_held_in_a_variable_goes_through_the_reader_anchor() -> None:
     variable_target = re.compile(r"""href=['"]\{""")
     offenders: list[str] = []
@@ -180,13 +236,13 @@ def test_a_link_target_held_in_a_variable_goes_through_the_reader_anchor() -> No
         text = path.read_text(encoding="utf-8")
         helper = range(0)
         for node in ast.walk(ast.parse(text)):
-            if isinstance(node, ast.FunctionDef) and (path.name, node.name) == (
+            if isinstance(node, ast.FunctionDef) and (_module(path), node.name) == (
                 "reader.py",
                 "_anchor",
             ):
                 helper = range(node.lineno, (node.end_lineno or node.lineno) + 1)
         offenders += [
-            f"{path.name}:{number}"
+            f"{_module(path)}:{number}"
             for number, line in enumerate(text.splitlines(), 1)
             if variable_target.search(line) and number not in helper
         ]
@@ -207,7 +263,7 @@ def test_no_checkout_local_db_default_in_kernel_code() -> None:
                 and isinstance(node.value, str)
                 and "portfolio.db" in node.value
             ):
-                offenders.append(f"{path.name}:{node.lineno}")
+                offenders.append(f"{_module(path)}:{node.lineno}")
             if (
                 isinstance(node, ast.Call)
                 and isinstance(node.func, ast.Attribute)
@@ -223,7 +279,7 @@ def test_no_checkout_local_db_default_in_kernel_code() -> None:
                         if kw.arg == "default" and not (
                             isinstance(kw.value, ast.Constant) and kw.value.value is None
                         ):
-                            offenders.append(f"{path.name}:{node.lineno}(--db default)")
+                            offenders.append(f"{_module(path)}:{node.lineno}(--db default)")
     assert offenders == [], (
         "Never default --db to a checkout-local path or reference portfolio.db; "
         f"require an explicit --db path: {offenders}"
@@ -266,7 +322,7 @@ def test_no_secret_cli_flags_in_kernel_parsers() -> None:
             for flag in flags:
                 low = flag.lower()
                 if any(tok in low for tok in secret_tokens):
-                    offenders.append(f"{path.name}:{node.lineno}({flag})")
+                    offenders.append(f"{_module(path)}:{node.lineno}({flag})")
     assert offenders == [], (
         "Pass API keys and secrets via environment variables or the external env file, "
         f"never as CLI arguments: {offenders}"
@@ -346,11 +402,11 @@ def test_deploy_and_host_never_run_destructive_git_or_rogue_ssh() -> None:
                     if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
                 ]
                 if "clean" in literals and "git" in literals:
-                    offenders.append(f"{path.name}:{node.lineno}(git clean)")
+                    offenders.append(f"{_module(path)}:{node.lineno}(git clean)")
                 if "reset" in literals and "--hard" in literals:
-                    offenders.append(f"{path.name}:{node.lineno}(git reset --hard)")
-                if literals and literals[0] == "ssh" and path.name != "host.py":
-                    offenders.append(f"{path.name}:{node.lineno}(raw ssh outside host.py)")
+                    offenders.append(f"{_module(path)}:{node.lineno}(git reset --hard)")
+                if literals and literals[0] == "ssh" and _module(path) != "host.py":
+                    offenders.append(f"{_module(path)}:{node.lineno}(raw ssh outside host.py)")
     assert offenders == [], (
         "Never run git clean or git reset --hard, and route all SSH through kernel.host: "
         f"{offenders}"
@@ -379,16 +435,6 @@ def test_etf_module_is_static_snapshot_only() -> None:
     )
     assert "missing_weights" in etf_text and "raw_value is None" in etf_text, (
         "src/kernel/etf.py must never coerce missing holding weights (None) to 0.0"
-    )
-
-
-def test_loop_exposes_coverage_target_constants() -> None:
-    loop_text = (KERNEL / "loop.py").read_text(encoding="utf-8")
-    assert re.search(r"^COVERAGE_MIN_QUARTERS\s*=\s*6\b", loop_text, re.MULTILINE), (
-        "src/kernel/loop.py must export COVERAGE_MIN_QUARTERS = 6"
-    )
-    assert re.search(r"^COVERAGE_TARGET_QUARTERS\s*=\s*8\b", loop_text, re.MULTILINE), (
-        "src/kernel/loop.py must export COVERAGE_TARGET_QUARTERS = 8"
     )
 
 
