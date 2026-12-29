@@ -325,7 +325,9 @@ class KernelStore:
         return self.conn.in_transaction
 
     def begin(self) -> None:
-        self.conn.execute("BEGIN")
+        """Take the write lock now, waiting ``BUSY_SECONDS`` for another writer. A plain ``BEGIN``
+        that reads and then writes fails at once when another connection wrote in between."""
+        self.conn.execute("BEGIN IMMEDIATE")
 
     def commit(self) -> None:
         self.conn.commit()

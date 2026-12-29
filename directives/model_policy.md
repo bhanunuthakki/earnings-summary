@@ -34,8 +34,10 @@ judge, and `src/kernel/schedule/registry.json` the scheduled times and protected
   transport's own controls. A sentence in the prompt that asks for no tools is not a control.
 - Sandbox the process: an empty working directory, no ambient secrets or provider keys in its
   environment, and no host tools or project servers.
-- Known gap: `agy_complete` in `src/kernel/llm.py` does not meet this rule yet. It only asks for no
-  tools in its prompt. The rule stands, and a separate change to `llm.py` must bring the control.
+- Known gap: `agy_complete` in `src/kernel/llm.py` meets this rule only in part. It passes `--sandbox`
+  (terminal restrictions) and `--print-timeout`, and runs in an empty directory with no provider
+  keys. But `agy` 1.6.4 has no equivalent of `claude --tools ""`: its other tools, such as file
+  reads, stay on, and only the prompt asks for none. Deny rules through `--settings` are untested.
 
 ## Grounded citations
 
@@ -45,8 +47,10 @@ judge, and `src/kernel/schedule/registry.json` the scheduled times and protected
   unavailable.
 - The save gate (`src/kernel/artifacts.py`) enforces, on fact cites (`[f:]`): the value, the currency
   of an attached label, and the issuer of a text about one issuer (`issuer_mismatch`).
-- The gate does not check the scale, sign or period the words give a figure. Facts rendered by code
-  are planned to hold these by structure; until then a writer can still misstate them.
+- Writers should emit `{f:<id>}` fact tokens so `artifacts.render_facts()` prints exact value,
+  scale, sign, and currency directly from the stored admitted fact. For legacy `[f:<id>]` prose
+  citations, the save gate enforces value, attached currency, and `issuer_mismatch` (not prose
+  scale, sign, or period).
 - Rubrics and independent cross-family judges own meaning: whether the words name the cited metric,
   how prose frames a figure (a loss called a profit, a fall called a rise), and the context of a
   passage or series cite.

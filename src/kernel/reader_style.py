@@ -1910,6 +1910,8 @@ _SHELL_JS = r"""
     if (!(e.target instanceof Element)) return;
     const button = e.target.closest('[data-copy]');
     if (button) { copied(button); return; }
+    const cancel = e.target.closest('[data-arm-cancel]');
+    if (cancel) { cancel.closest('.arm').hidden = true; return; }
     if (e.target.closest('.panel-close, .rail-expand')) { close(); return; }
     const link = e.target.closest('a[href]');
     if (link) {
@@ -1932,6 +1934,14 @@ _SHELL_JS = r"""
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape' && !e.defaultPrevented) close();
+  });
+
+  /* A form with a warning asks again: the first press shows it, the second press posts. */
+  document.addEventListener('submit', (e) => {
+    const warning = $('.arm[hidden]', e.target);
+    if (!warning) return;
+    e.preventDefault();
+    warning.hidden = false;
   });
 
   /* Sortable tables: ascending, descending, then the order they came in. The column a table
@@ -2119,9 +2129,9 @@ _SHELL_JS = r"""
 
 
 def shell_js() -> str:
-    """The shell's runtime: theme, rail, company jump, copy buttons, sortable and filtered
-    tables, tabs, the section bar, the one side panel and the reading spine. Every link it
-    enhances also works without it."""
+    """The shell's runtime: theme, rail, company jump, copy buttons, forms that ask again,
+    sortable and filtered tables, tabs, the section bar, the one side panel and the reading
+    spine. Every link it enhances also works without it."""
     return _SHELL_JS
 
 

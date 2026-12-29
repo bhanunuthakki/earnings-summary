@@ -255,16 +255,12 @@ def _get(url: str) -> str:
 
 
 def _content(page: str) -> str:
-    """The page between the topbar and the scripts, as the reader sees it."""
-    return page[page.index("<div class='view'") : page.index("<script data-k-select-runtime>")]
+    """The page between the topbar and the side panel, as the reader sees it."""
+    return page[page.index("<div class='view'") : page.index("<aside class='side-panel'")]
 
 
 def _words(markup: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
-
-
-def _css(page: str) -> str:
-    return "".join(re.findall(r"<style>(.*?)</style>", page, re.S))
 
 
 def _section(page: str, title: str) -> str:
@@ -291,10 +287,10 @@ def test_every_page_has_one_shell_a_closed_panel_and_a_theme_choice(base: str) -
         assert page.count("id='side-panel'") == 1, path
         assert re.search(r"<aside class='side-panel'[^>]* hidden></aside>", page), path
         assert "class='k-btn k-btn-quiet k-btn-sm theme'" in page
-        assert "localStorage.getItem('counterread-theme')" in page
-        assert "localStorage.setItem('counterread-theme'" in page
         assert "<option value='ACME'" in page and "<option value='WCH'" in page
         assert "<option value='PEER'" not in page  # not on a list of the owner
+    assert "localStorage.getItem('counterread-theme')" in _get(base + "/static/theme.js")
+    assert "localStorage.setItem('counterread-theme'" in _get(base + "/static/app.js")
     current = {"/": "/", "/risk": "/risk", "/library": "/library", "/explorer": "/explorer",
                "/trust": "/trust"}  # fmt: skip
     for path, marked in current.items():
@@ -440,7 +436,7 @@ def test_a_report_has_a_nested_spine_an_audit_and_the_narrow_rail(base: str) -> 
         "the-case-in-brief", "how-it-makes-money", "what-to-watch",
     ]  # fmt: skip
     assert "<h1 class='rep-h1'>Acme earns more from each seat</h1>" in shell
-    css, script = _css(page), page[page.index("<script data-k-select-runtime>") :]
+    css, script = _get(base + "/static/app.css"), _get(base + "/static/app.js")
     assert "--spine-width: 238px" in css and "--spine-rail-width: 56px" in css
     assert "--panel-width: 410px" in css
     opened = re.search(r"\.report-shell\.panel-open \{([^}]*)\}", css)
@@ -451,7 +447,7 @@ def test_a_report_has_a_nested_spine_an_audit_and_the_narrow_rail(base: str) -> 
 
 
 def test_prose_is_never_narrower_than_its_column(base: str) -> None:
-    css = _css(_get(base + "/r/1"))
+    css = _get(base + "/static/app.css")
     prose = re.search(r"\n\.prose \{([^}]*)\}", css)
     assert prose and "max-width: none" in prose[1]
     assert "--col: 95ch" in css and "66ch" not in css and "74ch" not in css
@@ -553,8 +549,10 @@ def test_the_side_panel_leaves_the_write_form_on_the_source_page(base: str) -> N
 
 def test_the_rail_choice_is_restored_before_the_first_paint(base: str) -> None:
     page = _get(base + "/")
-    head = page[: page.index("<style>")]
-    assert "localStorage.getItem('counterread-rail')" in head and "'rail-min'" in head
+    first = "<script src='/static/theme.js'></script>"  # not deferred, and before the styles
+    assert first in page[: page.index("<link rel='stylesheet'")]
+    early = _get(base + "/static/theme.js")
+    assert "localStorage.getItem('counterread-rail')" in early and "'rail-min'" in early
     script = reader_style.shell_js()
     assert "document.documentElement.classList.toggle('rail-min')" in script
     assert "localStorage.setItem('counterread-rail'" in script
