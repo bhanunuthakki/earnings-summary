@@ -795,3 +795,81 @@ def test_agy_signed_in_checks_models_subcommand(
     monkeypatch.setattr(llm.subprocess, "run", run)
     assert llm.agy_signed_in() is expected
     assert seen == ([["/bin/agy", "models"]] if installed else [])
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected_reason"),
+    [
+        ("You have exhausted your quota for this model", "warning: cache miss", "quota"),
+        ("Please sign in to view available models.", "warning: startup notice", "auth"),
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "rate limit exceeded",
+                    },
+                }
+            ),
+            "warning: retryable stderr noise",
+            "quota",
+        ),
+        (
+            json.dumps({"status": "RESOURCE_EXHAUSTED", "message": "try later"}),
+            "warning: retryable stderr noise",
+            "quota",
+        ),
+    ],
+)
+def test_agy_error_extracts_stdout_and_nested_dict_error_despite_stderr_noise(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, stderr: str, expected_reason: str
+) -> None:
+    calls: list[str] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[0])
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, stdout, stderr)
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    done = llm.complete(PRIVATE_PROMPT)
+    assert (done.model, done.fallback_from, done.primary_error) == (
+        llm.FALLBACK_MODEL,
+        llm.MODEL,
+        f"{llm.AGY_TRANSPORT}:{expected_reason}",
+    )
+    assert calls == ["/bin/agy", "/bin/claude"]
+
+
+def test_gemini_documents_with_fallback_false_refuses_silent_family_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called.append(argv)
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    store = KernelStore.create(tmp_path / "k.db")
+    with pytest.raises(llm.LLMError) as caught:
+        llm.call(
+            store,
+            "p",
+            ticker="ACME",
+            purpose="deck",
+            model=llm.MODEL,
+            fallback=False,
+            documents=[b"%PDF-1.4"],
+        )
+    assert (caught.value.reason, caught.value.transport) == (
+        "documents_unsupported",
+        llm.AGY_TRANSPORT,
+    )
+    assert called == []
+    store.close()

@@ -1371,7 +1371,13 @@ def run(args: Any) -> int:
             got = sync(store, args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL"), today)
             print(json.dumps(got, indent=2, default=str))
             return 0 if got["status"] == "ok" else 1
-    except (ValueError, llm.LLMError) as error:
+    except llm.LLMError as error:
+        if error.reason == "protected_window":
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
+            return 4
+        print(f"kernel: {error}", file=sys.stderr)
+        return 2
+    except ValueError as error:
         print(f"kernel: {error}", file=sys.stderr)
         return 2
     finally:

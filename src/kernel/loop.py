@@ -71,6 +71,7 @@ from kernel import (
     insiders,
     ir_docs,
     issuers,
+    llm,
     market,
     passages,
     portfolio,
@@ -1484,6 +1485,18 @@ def _pass(
                         model=model,
                         read_deck=decks.read if decks else None,
                     )
+            except llm.LLMError as error:
+                if store.in_transaction:
+                    store.rollback()
+                if error.reason == "protected_window":
+                    result = ReadoutResult(ticker, period_end, "skipped_protected")
+                else:
+                    result = ReadoutResult(
+                        ticker,
+                        period_end,
+                        "failed",
+                        reason=f"{type(error).__name__}: {str(error)[:200]}",
+                    )
             except Exception as error:  # one issuer's failure must not stop the rest
                 if store.in_transaction:
                     store.rollback()
@@ -1745,6 +1758,13 @@ def _commitments(
         return commitments.extract(
             store, ticker, period_end, lambda asked: writer(asked, ticker), model=model
         )
+    except llm.LLMError as error:
+        if store.in_transaction:
+            store.rollback()
+        if error.reason == "protected_window":
+            return {"ticker": ticker, "period_end": period_end, "status": "skipped_protected"}
+        reason = f"{type(error).__name__}: {str(error)[:200]}"
+        return {"ticker": ticker, "period_end": period_end, "status": "failed", "reason": reason}
     except Exception as error:
         if store.in_transaction:
             store.rollback()
@@ -1771,6 +1791,13 @@ def prebrief_step(
                     if item.document_id is not None and not item.reused:
                         _extracted(store, item.document_id)
         return asdict(prebrief.write(store, ticker, writer, as_of=today, model=model))
+    except llm.LLMError as error:
+        if store.in_transaction:
+            store.rollback()
+        if error.reason == "protected_window":
+            return asdict(prebrief.BriefResult(ticker, "skipped_protected"))
+        reason = f"{type(error).__name__}: {str(error)[:200]}"
+        return asdict(prebrief.BriefResult(ticker, "failed", reason=reason))
     except Exception as error:
         if store.in_transaction:
             store.rollback()

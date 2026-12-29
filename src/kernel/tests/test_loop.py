@@ -1114,3 +1114,87 @@ def test_commitments_step_is_skipped_when_protected_window_opens_mid_pass(
         {"ticker": "ACME", "period_end": "2026-09-30", "status": "skipped_protected"}
     ]
     store.close()
+
+
+def test_mid_flight_protected_window_between_draft_and_revision_skips_and_retries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kernel import lens_cli
+
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    _portfolio(store)
+    store.begin()
+    release = acquire.store_bytes(
+        store,
+        ticker="ACME",
+        source="ir_doc",
+        kind="ir_transcript",
+        url="https://ir.acme.example/call.txt",
+        content=b"Acme call.\n\nJane Roe, CFO\n\nWe expect steady demand.\n",
+        period_end="2026-09-30",
+    )
+    assert release.document_id is not None
+    extract.document(store, release.document_id)
+    store.commit()
+
+    # Pass 1: starts at 03:54 PT (open for draft #1, which fails gate), then clock enters 03:56 PT
+    # before revision #1 -> llm.call() raises protected_window -> recorded as skipped_protected.
+    clock = [dt.datetime(2026, 11, 2, 3, 54, tzinfo=loop.PT)]
+    monkeypatch.setattr(loop, "_clock", lambda: clock[0])
+    replies = iter(["Margin was 30%.", "Steady quarter."])
+
+    def fake_complete(prompt: str, *, model: str) -> llm.Completion:
+        text = next(replies)
+        clock[0] = dt.datetime(2026, 11, 2, 3, 56, tzinfo=loop.PT)  # window opens mid-flight
+        return llm.Completion(text, model)
+
+    monkeypatch.setattr(llm, "complete", fake_complete)
+    writer = llm.writer(store, "post_earnings_readout")
+    first = loop.run_once(
+        store,
+        db,
+        since="2026-06-30",
+        writer=writer,
+        model=llm.MODEL,
+        now=loop.now_pt,
+        sec=False,
+        root=tmp_path,
+    )
+    assert first["status"] == "ok"
+    assert first["readouts"][0]["status"] == "skipped_protected"
+    assert first["commitments"] == [
+        {"ticker": "ACME", "period_end": "2026-09-30", "status": "skipped_protected"}
+    ]
+
+    # Pass 2: after the window closes (06:00 PT), the readout retries and saves cleanly.
+    clock[0] = dt.datetime(2026, 11, 2, 6, 0, tzinfo=loop.PT)
+
+    def clean_complete(prompt: str, *, model: str) -> llm.Completion:
+        return llm.Completion("[]" if "<passages>" in prompt else "Steady quarter.", model)
+
+    monkeypatch.setattr(llm, "complete", clean_complete)
+    second = loop.run_once(
+        store,
+        db,
+        since="2026-06-30",
+        writer=writer,
+        model=llm.MODEL,
+        now=loop.now_pt,
+        sec=False,
+        root=tmp_path,
+    )
+    assert second["status"] == "ok" and second["readouts"][0]["status"] == "saved"
+    store.close()
+
+    # lens_cli.run() exits 4 (not 1) when protected_window triggers mid-flight.
+    def open_entry(_args: object) -> bool:
+        return False
+
+    def blocked_dispatch(_s: object, _a: object, _t: object) -> tuple[object, bool]:
+        raise llm.LLMError("protected_window", model=llm.MODEL)
+
+    monkeypatch.setattr(lens_cli, "_blocked", open_entry)
+    monkeypatch.setattr(lens_cli, "_dispatch", blocked_dispatch)
+    assert cli.main(["lens", "bear_case", "--db", str(db), "--ticker", "ACME"]) == 4
+    assert "protected LLM window" in capsys.readouterr().err

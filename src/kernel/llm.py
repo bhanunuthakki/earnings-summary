@@ -418,6 +418,8 @@ def complete(
     deadline = start + timeout_s
     if is_gemini(model):
         if documents:
+            if not fallback:
+                raise LLMError("documents_unsupported", model=model, transport=AGY_TRANSPORT)
             return _claude_complete(
                 prompt,
                 model=FALLBACK_MODEL,
@@ -637,6 +639,30 @@ def _agy_reason(text: str, default: str) -> str:
     return "quota" if _AGY_QUOTA.search(low) else default
 
 
+def _agy_error_text(body: Mapping[str, Any], stdout: str, stderr: str) -> str:
+    """Extract error text from an ``agy`` JSON envelope (including nested dict ``error``) plus
+    ``stderr``; when the envelope yields no error text, include raw ``stdout`` too."""
+    body_parts: list[str] = []
+    err_obj: object = body.get("error")
+    if isinstance(err_obj, dict):
+        err_map = cast("dict[str, Any]", err_obj)
+        for key in ("status", "message", "code"):
+            val: object = err_map.get(key)
+            if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val):
+                body_parts.append(str(val))
+    elif isinstance(err_obj, str) and err_obj:
+        body_parts.append(err_obj)
+    for key in ("status", "message", "response", "code"):
+        field_val: object = body.get(key)
+        if isinstance(field_val, (str, int)) and not isinstance(field_val, bool) and str(field_val):
+            body_parts.append(str(field_val))
+    if not body_parts and stdout:
+        body_parts.append(stdout)
+    if stderr:
+        body_parts.append(stderr)
+    return "\n".join(body_parts)
+
+
 def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) -> Completion:
     """Run one prompt (delivered on stdin) through ``agy --output-format json`` on the Antigravity
     subscription. Passing ``-p <arg>`` causes ``agy`` to ignore stdin, so the prompt goes on stdin
@@ -662,18 +688,7 @@ def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) 
     body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
     if run.returncode != 0 or body.get("status") != "SUCCESS":
         default = f"exit_{run.returncode}" if run.returncode else "bad_output"
-        parts = [
-            part
-            for part in (
-                body.get("error"),
-                body.get("message"),
-                body.get("response"),
-                run.stderr,
-            )
-            if isinstance(part, str) and part
-        ]
-        err_text = "\n".join(parts) if parts else (run.stdout + run.stderr)
-        raise fail(_agy_reason(err_text, default))
+        raise fail(_agy_reason(_agy_error_text(body, run.stdout, run.stderr), default))
     text = body.get("response")
     if not isinstance(text, str) or not text.strip():
         raise fail("bad_output")
@@ -887,7 +902,9 @@ def call(
                 raise
             spend_budget.spent_usd += got.cost_usd or 0.0
             return got
-        if is_gemini(model) and not fallback and not documents:
+        if is_gemini(model) and not fallback:
+            if documents:
+                raise LLMError("documents_unsupported", model=model, transport=AGY_TRANSPORT)
             return agy_complete(prompt, model=agy_model(model))
         extra: dict[str, Any] = {}
         if allow_api_key:

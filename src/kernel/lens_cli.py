@@ -173,6 +173,9 @@ def run(args: argparse.Namespace) -> int:
         print(f"kernel: {error}", file=sys.stderr)
         return 2
     except llm.LLMError as error:
+        if error.reason == "protected_window":
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
+            return 4
         print(f"kernel: the AI call failed: {error}", file=sys.stderr)
         return 1
     finally:

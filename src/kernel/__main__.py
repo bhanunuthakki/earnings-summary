@@ -72,6 +72,11 @@ def main(argv: list[str] | None = None) -> int:
     except kernel_store.SchemaVersionError as error:
         print(f"kernel: refused: {error}", file=sys.stderr)
         return 3
+    except llm.LLMError as error:
+        if error.reason == "protected_window":
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
+            return 4
+        raise
 
 
 def _command(argv: list[str] | None) -> int:
