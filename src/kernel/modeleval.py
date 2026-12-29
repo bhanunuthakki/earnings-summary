@@ -1,5 +1,5 @@
-"""``kernel eval``: the owner's model-eval procedure (``directives/model_eval_loop.md``) for the
-kernel's LLM purposes: readout, prebrief, research, ask and the lenses.
+"""``kernel eval``: the owner's model-eval procedure for the kernel's LLM purposes: readout,
+prebrief, research, ask and the lenses. ``directives/model_policy.md`` owns the pin and judge rules.
 
 - ``capture`` freezes the case set: for each purpose, the evidence of its newest saved artifacts
   rebuilt into the exact writer prompt (Ask: questions from an Ask set), one JSON file per case
@@ -312,6 +312,7 @@ def _settled(
         require_case=bool(case.get("require_case")),
         reported=reported,
         relabel=relabel,
+        issuer_id=issuer_id,
     )
     return body, failures
 

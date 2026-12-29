@@ -1,5 +1,6 @@
-"""Who may admit a marked estimate: only a caller that keeps the citation list, where each one is
-recorded. The other rules are in ``test_gate_v15``. Synthetic issuer; no network, no LLM."""
+"""What depends on who asks the gate: a marked estimate is admitted only for a caller that keeps the
+citation list, where each one is recorded, and a text about one issuer cites no other issuer's facts.
+The other rules are in ``test_gate_v15``. Synthetic issuers; no network, no LLM."""
 
 from __future__ import annotations
 
@@ -64,3 +65,48 @@ def test_a_caller_that_keeps_no_citations_admits_no_estimate(
     monkeypatch.setattr(lenses, "book_evidence", book)
     done = lenses.write_book(store, writer, today=dt.date(2026, 11, 20), force=True)
     assert done.status == "refused" and [f["figure"] for f in done.failures] == ["9.0%"]
+
+
+@pytest.fixture
+def rival(store: KernelStore) -> int:
+    """BETA's revenue, equal to nothing of ACME's; ACME's NPL ratio stays ``[f:1]``."""
+    store.begin()
+    store.insert_rows("issuers", [{"id": 2, "ticker": "BETA"}])
+    store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+    revenue: dict[str, Any] = {"issuer_id": 2, "metric_key": "fin:revenue", "value": 64.6e9}
+    revenue |= {"period_end": END, "period_type": "Q3", "unit": "USD", "currency": "USD"}
+    fact_id = store.insert_one("facts", revenue | {"kind": "reported", "status": "admitted"})
+    store.commit()
+    return fact_id
+
+
+def test_a_text_about_one_issuer_cites_no_fact_of_another(store: KernelStore, rival: int) -> None:
+    body = f"NPL was 7.3% [f:1]. Revenue was $64.6 billion [f:{rival}]."
+    told = (
+        f"{artifacts.ISSUER_MISMATCH}: [f:{rival}] is a fact of BETA (issuer 2), "
+        "not of the text's issuer (1)"
+    )
+    failures, _ = artifacts.check(store, body, require_case=False, issuer_id=1)
+    assert [(f.figure, f.reason) for f in failures] == [(f"[f:{rival}]", told)]
+    _, refused, _ = artifacts.settled(store, body, require_case=False, issuer_id=1)
+    assert refused == failures
+
+    def saved(ticker: str, text: str) -> artifacts.SaveResult:
+        return artifacts.save(
+            store, kind="readout", ticker=ticker, period_end=END, body_md=text, input_sha256=text
+        )
+
+    result = saved("ACME", body)
+    assert not result.saved and result.failures == failures
+    assert store.artifact(kind="readout", issuer_id=1, period_end=END) is None
+    assert saved("ACME", "NPL was 7.3% [f:1].").saved
+    assert saved("BETA", f"Revenue was $64.6 billion [f:{rival}].").saved
+    # The dangling cite alone is refused too, with no figure beside it.
+    assert [f.reason for f in saved("ACME", f"Revenue grew [f:{rival}].").failures] == [told]
+
+
+def test_a_text_about_several_issuers_cites_each_of_them(store: KernelStore, rival: int) -> None:
+    body = f"ACME's NPL ratio was 7.3% [f:1]; BETA's revenue was $64.6 billion [f:{rival}]."
+    assert artifacts.check(store, body, require_case=False)[0] == []
+    assert artifacts.check(store, body, require_case=False, issuer_id=None)[0] == []
+    assert artifacts.settled(store, body, require_case=False)[1] == []

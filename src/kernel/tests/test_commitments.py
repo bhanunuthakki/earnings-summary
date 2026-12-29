@@ -1122,3 +1122,55 @@ def test_the_top_of_a_range_gives_the_basis_its_bottom_does_not() -> None:
     quote = "Operating margin of 30% at the low end and 32% (non-GAAP) at the high end."
     assert commitments.claim_basis(_said(quote, 30.0)) is None
     assert commitments.claim_basis(_said(quote, 30.0, 32.0)) == ADJUSTED
+
+
+def test_the_prompt_asks_for_the_basis_of_each_figure() -> None:
+    asked = commitments.prompt("ACME", "2026-09-30", ["fin:revenue"], [])
+    assert '"basis": "gaap" or "non_gaap"' in asked and "else null}" in asked
+
+
+MARGIN = "we expect operating margin of 31%"
+
+
+@pytest.mark.parametrize(
+    ("said", "text", "basis"),
+    [
+        ("non_gaap", f"For 2027, {MARGIN} (non-GAAP).", ADJUSTED),
+        ("Non-GAAP", f"On a non-GAAP basis, {MARGIN}.", ADJUSTED),  # outside the quote
+        ("gaap", f"On a GAAP basis, {MARGIN}.", GAAP),
+        ("GAAP", f"On a GAAP basis, {MARGIN}.", GAAP),
+        ("non_gaap", f"All our guidance is non-GAAP. For 2027, {MARGIN}.", ADJUSTED),
+        # Words that are not there, that say the other basis, or that are another figure's.
+        ("gaap", f"For 2027, {MARGIN}.", None),
+        ("non_gaap", f"For 2027, {MARGIN}.", None),
+        ("non_gaap", f"Excluding stock-based compensation, {MARGIN}.", None),  # names no basis
+        ("gaap", f"On a non-GAAP basis, {MARGIN}.", None),
+        ("non_gaap", f"On a GAAP basis, {MARGIN}.", None),
+        ("gaap", f"All our guidance is non-GAAP. For 2027, {MARGIN}.", None),
+        ("non_gaap", f"Non-GAAP gross margin was 60%. For 2027, {MARGIN}.", None),
+        ("gaap", f"We do not provide GAAP guidance. For 2027, {MARGIN}.", None),
+        # Not a basis.
+        ("adjusted", f"On an adjusted basis, {MARGIN}.", None),
+        ("ifrs", f"On a GAAP basis, {MARGIN}.", None),
+        (["gaap"], f"On a GAAP basis, {MARGIN}.", None),
+        (None, f"On a GAAP basis, {MARGIN}.", None),
+    ],
+)
+def test_an_extracted_basis_is_stored_only_when_the_passage_bears_it_out(
+    store: KernelStore, said: object, text: str, basis: str | None
+) -> None:
+    _passage(store, 2, text)
+    claim = _claim(passage_id=2, quote=MARGIN, metric="calc:operating_margin", comparator="eq",
+                   low=31.0, high=None, unit="percent", basis=said)  # fmt: skip
+    assert _extract(store, claim)["admitted"] == 1  # an unsupported basis never costs the claim
+    (held,) = commitments.claims(store, "ACME")
+    (row,) = store.facts_by_id([held.fact_id])
+    assert (row["basis"], held.basis) == (basis, basis)
+    if basis is not None:
+        assert commitments.claim_basis(held) == basis
+
+
+def test_a_claim_with_no_basis_in_the_answer_is_admitted_without_one(store: KernelStore) -> None:
+    assert _extract(store, _claim())["admitted"] == 1
+    (held,) = commitments.claims(store, "ACME")
+    assert held.basis is None

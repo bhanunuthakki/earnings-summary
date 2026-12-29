@@ -928,7 +928,9 @@ def _command(argv: list[str] | None) -> int:
         body = args.body.read_text(encoding="utf-8")
         store = KernelStore.open(args.db)
         owner_thesis = thesis.get(args.ticker, args.thesis_root)
-        failures, citations = artifacts.check(store, body, owner_thesis)
+        failures, citations = artifacts.check(
+            store, body, owner_thesis, issuer_id=store.issuer_id(args.ticker)
+        )
         if failures or args.dry_run:
             store.close()
             print(json.dumps({"saved": False, "failures": [asdict(f) for f in failures]}, indent=2))

@@ -595,3 +595,27 @@ def test_only_the_store_runs_sql() -> None:
     assert offenders == [], (
         f"Add a KernelStore method in store.py and call it; no SQL in {offenders}"
     )
+
+
+def test_cli_dry_run_refuses_another_issuers_fact_as_the_save_does(
+    store: KernelStore, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from kernel.__main__ import main
+
+    store.insert_rows("issuers", [{"id": 2, "ticker": "BETA"}])
+    margin = _fact(1, value=20.1, metric_key="kpi:1", unit="percent")
+    store.insert_rows("facts", [margin | {"issuer_id": 2}])
+    store.commit()
+    body = tmp_path / "body.md"
+    body.write_text("Margin was 20.1% [f:1].\n")
+
+    def saved(ticker: str, *more: str) -> tuple[int, list[str]]:
+        args = ["save", "--db", str(tmp_path / "k.db"), "--kind", "readout", "--ticker", ticker]
+        args += ["--period", "2026-09-30", "--body", str(body), "--thesis-root", str(tmp_path)]
+        code = main([*args, *more])
+        failures = json.loads(capsys.readouterr().out)["failures"]
+        return code, [f["reason"].partition(":")[0] for f in failures]
+
+    refused = (1, [artifacts.ISSUER_MISMATCH])
+    assert saved("ACME", "--dry-run") == saved("ACME") == refused
+    assert saved("BETA", "--dry-run") == (0, [])

@@ -5,6 +5,8 @@ release pages. Code admits a claim only when its quote is an exact substring of 
 passage and every number the claim carries is a figure in that quote. An admitted claim is a
 ``management_claim`` fact of metric ``claim:<target metric>`` for the target quarter, with
 the quarter it was made in as a dimension and the quote, speaker and locator of its passage.
+Its accounting basis is kept when the passage's own words bear it out (``_admitted_basis``), so a
+reader need not work it out from the quote (``claim_basis``).
 A claim may name only a material metric (``targets``): a core financial line, a readout formula,
 or a metric one of the owner's thesis rules reads. An answer that is not JSON is a
 ``parse_failed`` run, never a quarter with no guidance, so a later pass asks again.
@@ -31,7 +33,7 @@ from kernel import artifacts, calc, facts, loop, passages, sweep, thesis
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
-PROMPT_VERSION = "kernel-commitments@3"
+PROMPT_VERSION = "kernel-commitments@4"
 EXTRACTOR = "kernel.commitments"
 CLAIM = "claim:"
 COMPARATORS = ("ge", "gt", "le", "lt", "eq", "range")
@@ -244,7 +246,9 @@ def prompt(
         'number, "metric": one key from the list, "comparator": one of ge gt le lt eq range, '
         '"low": number, "high": number or null (range only), "unit": "percent" or a currency '
         'code or "count", "span": "quarter" or "year" (a full fiscal-year figure or growth), '
-        '"target_period_end": YYYY-MM-DD of the quarter or fiscal-year end it is about}. '
+        '"target_period_end": YYYY-MM-DD of the quarter or fiscal-year end it is about, '
+        '"basis": "gaap" or "non_gaap" when that passage says which one this figure is on '
+        "(adjusted, or before a charge or stock compensation, is non_gaap), else null}. "
         "Write money in units (1.3 billion = 1300000000) and percents as 12.5. "
         "A metric that fits no key is left out.\n\n"
         f"<metrics>\n{json.dumps(list(keys))}\n</metrics>\n\n"
@@ -341,6 +345,11 @@ def _one_basis(words: Collection[str]) -> str | None:
     return said.pop() if len(said) == 1 else None
 
 
+def _plain(text: str) -> str:
+    """``text`` on one line, with one kind of dash."""
+    return re.sub(f"[{_LOOKALIKES[2]}]", "-", " ".join(text.split()))
+
+
 def _placed_figures(quote: str) -> list[tuple[int, int, list[artifacts.Figure]]]:
     """Where each figure of a quote starts and ends; a range is one place with two figures."""
     out: list[tuple[int, int, list[artifacts.Figure]]] = []
@@ -369,8 +378,7 @@ def _basis(quote: str, value: float) -> str | None:
     basis named before it. The search goes back over earlier figures only until some words name a
     measure or a basis: "operating margin of 30%, and GAAP shares of 1.04 billion" names no basis
     for the 30%. A basis that is no figure's ("GAAP profitable") does not count."""
-    quote = re.sub(f"[{_LOOKALIKES[2]}]", "-", " ".join(quote.split()))
-    quote = _NO_FIGURE.sub("", quote)
+    quote = _NO_FIGURE.sub("", _plain(quote))
     placed = _placed_figures(quote)
     offs = [[off for f in held if (off := _off(f, value)) is not None] for *_, held in placed]
     if not any(offs):
@@ -423,15 +431,44 @@ def _basis(quote: str, value: float) -> str | None:
     return found.pop() if len(found) == 1 else None
 
 
+def _bounds_basis(text: str, low: float, high: float | None) -> str | None:
+    """The basis a text gives a claim's figure, or the top of its range."""
+    said = _basis(text, low)
+    return _basis(text, high) if said is None and high is not None else said
+
+
+def _admitted_basis(
+    said: object, quote: str, text: str, low: float, high: float | None
+) -> str | None:
+    """The basis the model read, when its passage bears it out: by the words about the figure, in
+    the quote or in its whole sentences, else by a statement with no figure of its own ("All our
+    guidance is non-GAAP."). None when nothing there names it, or something names the other."""
+    named = re.sub(r"[\s_-]+", "_", str(said or "").strip().lower())
+    if named not in {"gaap", "non_gaap"}:
+        return None
+    first = text.find(quote)
+    around: list[str] = []
+    rest: list[str] = []
+    at = 0
+    for sentence in artifacts.sentences(text):
+        at = text.index(sentence, at)
+        apart = at + len(sentence) <= first or at >= first + len(quote)
+        (rest if apart else around).append(sentence)
+        at += len(sentence)
+    read = _bounds_basis(quote, low, high) or _bounds_basis(" ".join(around), low, high)
+    if read is None:
+        general = (_plain(s) for s in rest if next(artifacts.figures(s), None) is None)
+        read = _one_basis(_BASIS_WORD.findall(_NO_FIGURE.sub("", " ".join(general))))
+    return named if read == named else None
+
+
 def claim_basis(claim: Claim) -> str | None:
     """The accounting basis of a claim's figure, ``gaap`` or ``non_gaap``: the one stored with the
     fact, else the one its quote gives that figure; None when neither says."""
     stored = _one_basis(_BASIS_WORD.findall((claim.basis or "").replace("_", "-")))
     if stored is not None:
         return stored
-    quote = stating(claim)  # not a whole carried call section
-    said = _basis(quote, claim.low)
-    return _basis(quote, claim.high) if said is None and claim.high is not None else said
+    return _bounds_basis(stating(claim), claim.low, claim.high)  # not a whole carried call section
 
 
 def admit(
@@ -473,6 +510,7 @@ def admit(
         "high": high,
         "unit": str(raw.get("unit") or "") or None,
         "quote": quote,
+        "basis": _admitted_basis(raw.get("basis"), quote, passage.text, low, high),
         "passage": passage,
     }
     return claim, None
@@ -516,6 +554,7 @@ def _row(issuer_id: int, made: str, claim: Mapping[str, Any], stamp: str) -> dic
         "value": claim["low"],
         "text_value": json.dumps(bounds, sort_keys=True),
         "unit": claim["unit"],
+        "basis": claim["basis"],
         "raw_value_text": claim["quote"],
         "excerpt": claim["quote"],
         "speaker": passage.speaker,

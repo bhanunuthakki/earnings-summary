@@ -35,7 +35,7 @@ One run, for every portfolio issuer:
    or after all reports when that report exists; its notes inform a new report and never
    cause one.
 
-LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``. The schedule
+LLM calls skip the protected windows in ``kernel/schedule/registry.json``. The schedule
 is ``kernel/schedule/counterread_loop.task.xml`` (every 4 hours from 01:20). Backup, doctor and the restore drill are
 not loop work: ``kernel/schedule/run_kernel_backup.bat`` runs them daily at 02:40.
 """
@@ -80,8 +80,6 @@ from kernel import (
 from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
-COVERAGE_MIN_QUARTERS = 6
-COVERAGE_TARGET_QUARTERS = 8
 # 13: 11 plus deck notes; 12: 10 plus deck notes, named as slides
 DECK_PROMPT_VERSION = "kernel-loop-readout@13"
 # 11: three lanes, estimates marked [e:] (a row of 2026-12-23 to 2026-12-25 under 11 is 10 plus deck
@@ -611,6 +609,12 @@ def revision(
             "\nAn uncited_figure needs a cite token inside the same sentence as the figure, "
             "before its full stop. A cite in the next sentence does not count: put the cite "
             "after the figure in that sentence, or split the sentence so each figure has its own."
+        )
+    if any(f.reason.startswith(artifacts.ISSUER_MISMATCH) for f in failures):
+        listed += (
+            "\nFor an issuer_mismatch, cite this issuer's own fact for the figure. A figure of "
+            "another company needs a [p:] or [s:] cite that states it. If neither is on file, "
+            "remove it."
         )
     if any(f.reason == "estimate_not_recorded" for f in failures):
         listed += "\nThis text takes no estimates of your own: leave each [e:] figure out."

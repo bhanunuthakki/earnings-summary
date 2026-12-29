@@ -1190,3 +1190,39 @@ def test_a_claims_stored_basis_stands_over_the_calls_opening(
     quote = "We expect operating margin of 18%."
     table, _ = _guide(store, "calc:operating_margin", 18.0, quote, opening=opening, basis=basis)
     assert f"FY 2026-12-31: 18.0%{tag} [f:" in table
+
+
+def test_an_extracted_basis_reaches_the_drivers_table(store: KernelStore) -> None:
+    """The passage gives the basis outside the quote, so only the stored one can say it."""
+    text = "On a non-GAAP basis, we expect operating margin of 31%."
+    store.begin()
+    store.ensure_metrics(
+        [{"key": "fin:operating_income", "family": "financial", "label": "income"}]
+    )
+    row: dict[str, Any] = {"issuer_id": 1, "metric_key": "fin:operating_income", "dims_json": "{}"}
+    row |= {"unit": "USD", "currency": "USD", "kind": "reported", "status": "admitted"}
+    store.insert_rows(
+        "facts",
+        [
+            row | {"period_end": end, "period_type": _QUARTER[end[5:]], "value": 6e6}
+            for end in ENDS[-2:]
+        ],
+    )
+    call: dict[str, Any] = {"issuer_id": 1, "kind": "ir_transcript", "period_end": ENDS[-1]}
+    store.insert_one("documents", call | {"id": 9})
+    said: dict[str, Any] = {"document_id": 9, "kind": "transcript_turn", "locator_json": "{}"}
+    store.insert_one("passages", said | {"id": 90, "speaker": "CFO", "text": text})
+    store.commit()
+    claim = {"passage_id": 90, "quote": "we expect operating margin of 31%", "low": 31.0, "high": None,
+             "metric": "calc:operating_margin", "comparator": "eq", "unit": "percent",
+             "basis": "non_gaap", "target_period_end": "2026-12-31"}  # fmt: skip
+
+    def writer(_: str) -> str:
+        return json.dumps([claim])
+
+    assert commitments.extract(store, "ACME", ENDS[-1], writer, model="fake")["admitted"] == 1
+    table = drivers.section(store, "ACME", ENDS)
+    assert "2026-12-31: 31.0% (non-GAAP) [f:" in table
+    assert (
+        artifacts.check(store, table, thesis.get("ACME"), require_case=False, issuer_id=1)[0] == []
+    )

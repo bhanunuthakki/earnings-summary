@@ -231,7 +231,14 @@ def ask(
     revisions = 0
     for attempt in range(2):
         body, failures, citations = artifacts.settled(
-            store, body, owner, verdicts, unported, require_case=False, relabel=attempt == 1
+            store,
+            body,
+            owner,
+            verdicts,
+            unported,
+            require_case=False,
+            relabel=attempt == 1,
+            issuer_id=None if ticker == PORTFOLIO else issuer_id,
         )
         if not failures:
             break

@@ -70,6 +70,9 @@ Rules (spec P2, with one tightening):
   corrected figure whose row label or opening words still name another currency. The citation
   list records each corrected sentence (``lane: currency_label``).
 
+- A text about one issuer (``issuer_id``, which ``save`` always gives) cites no fact of another
+  (``issuer_mismatch``). Peers are compared on ``[s:]`` rows.
+
 Years, forecast years (``Year-10``), ISO dates (``2026-11-28``), quarter names (``Q3``,
 ``FY2026``, ``Q3-26``), SEC form names (``10-K``), accounting-standard names (``IAS 34``, ``ASC 606``), trial phases (``phase 3``),
 numeric Asian exchange tickers (``7974.T``, ``2330.TW``) and numbers inside cite tokens are not
@@ -96,7 +99,8 @@ from kernel import calc, dcf, facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v16"  # v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v17"  # v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+ISSUER_MISMATCH = "issuer_mismatch"
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
 ESTIMATE_KINDS = ("estimate", "scenario")
@@ -961,6 +965,7 @@ def check(
     require_case: bool = True,
     reported: Reported | None = None,
     fixes: Fixes | None = None,
+    issuer_id: int | None = None,
 ) -> tuple[list[GateFailure], list[dict[str, object]]]:
     """Verify every figure in ``body``. Returns failures and the frozen citation list, each
     admitted estimate after the sources.
@@ -973,6 +978,7 @@ def check(
     yet; the sentence stating such a case must say they were not judged. A readout must
     state the case verdict (``require_case``); an Ask answer states it only when it cites it.
     ``fixes`` is filled with the correction of each currency label refused (``relabelled``).
+    ``issuer_id`` is the one issuer the text is about; without it, any issuer's facts may be cited.
     """
     fact_ids = _ids(body, "f")
     passage_ids = _ids(body, "p")
@@ -993,6 +999,13 @@ def check(
         row = fact_rows.get(fact_id)
         if row is None:
             failures.append(GateFailure(f"[f:{fact_id}]", "", "unknown_citation"))
+        elif issuer_id is not None and int(row["issuer_id"]) != issuer_id:
+            told = (
+                f"{ISSUER_MISMATCH}: [f:{fact_id}] is a fact of "
+                f"{store.ticker(int(row['issuer_id']))} (issuer {row['issuer_id']}), not of the "
+                f"text's issuer ({issuer_id})"
+            )
+            failures.append(GateFailure(f"[f:{fact_id}]", "", told))
         elif row["status"] != "admitted":
             failures.append(GateFailure(f"[f:{fact_id}]", "", f"citation_{row['status']}"))
     for series_id in _ids(body, "s"):
@@ -1268,6 +1281,7 @@ def settled(
     require_case: bool = True,
     reported: Reported | None = None,
     relabel: bool = False,
+    issuer_id: int | None = None,
 ) -> tuple[str, list[GateFailure], list[dict[str, object]]]:
     """``check``, with the text it is about. ``relabel`` corrects a wrong currency label
     (``relabelled``) and checks the text again: for a writer's last attempt, so a label alone
@@ -1285,6 +1299,7 @@ def settled(
             require_case=require_case,
             reported=reported,
             fixes=fixes,
+            issuer_id=issuer_id,
         )
 
     fixes: Fixes = {}
@@ -1338,7 +1353,8 @@ def save(
     verdict_period: str | None = None,
     relabel: bool = False,
 ) -> SaveResult:
-    """Gate and store an artifact. Nothing is written when any figure fails. Rule cites are
+    """Gate and store an artifact of one issuer, which cites no other issuer's facts. Nothing is
+    written when any figure fails. Rule cites are
     checked against the verdicts of ``verdict_period`` (default: the artifact's own quarter;
     a pre-earnings brief cites the last judged quarter), and an estimate may not be of a period
     that had ended by it. ``relabel`` is that of ``settled``: the stored body may then differ from
@@ -1356,7 +1372,14 @@ def save(
     verdicts, unported = stored_verdicts(store, issuer_id, verdict_period or period_end, thesis)
     reported = Reported(verdict_period or period_end, store.fiscal_year_end_month(issuer_id))
     body_md, failures, citations = settled(
-        store, body_md, thesis, verdicts, unported, reported=reported, relabel=relabel
+        store,
+        body_md,
+        thesis,
+        verdicts,
+        unported,
+        reported=reported,
+        relabel=relabel,
+        issuer_id=issuer_id,
     )
     if failures:
         return SaveResult(False, failures=failures, citations=citations)
