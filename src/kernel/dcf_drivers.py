@@ -30,6 +30,7 @@ from typing import Any, cast
 
 from kernel import dcf_exit
 from kernel.dcf_archetypes import (
+    ALLOWANCE_YEAR_KEYS,
     ARCHETYPES,
     DAYS,
     EXIT_Y5,
@@ -60,6 +61,9 @@ CASES = ("bear", "base", "bull")
 OPENING_GAP = 0.01  # how far the opening parts of revenue may be from the whole
 SHARE_FLOOR = 0.5  # buybacks stop when this part of today's shares is left
 CREDIT_CASH = "ytd:credit_cash_m"  # the cash of a credit book in the reported part of year 1
+CREDIT_PROVISION_ADDBACK = (
+    "ytd:credit_provision_addback_m"  # credit provision added back in ytd OCF (0 if OCF is net)
+)
 GRID_WACC = (-0.01, -0.005, 0.0, 0.005, 0.01)
 GRID_TURNS = (-4, -2, 0, 2, 4)
 # The forecast lines of year 1 that a company's guidance can be tested against.
@@ -389,14 +393,14 @@ def between_anchors(engine: str, key: str) -> bool:
 
 def optional_lever(engine: str, key: str) -> bool:
     """Whether an input is an optional driver lever (such as ``exit_multiple_y5``) or optional
-    overlay credit-allowance input (``open:credit_allowance_m``, ``credit_allowance_pct``) a run
-    may add or drop."""
-    if engine == f"{PREFIX}take_rate":
-        if key in ("open:credit_allowance_m", "credit_allowance_pct"):
-            return True
-        head, sep, tail = key.partition(":")
-        if sep and head == "credit_allowance_pct" and tail.isdigit() and 1 <= int(tail) <= YEARS:
-            return True
+    overlay credit-allowance / credit-stub input (``open:credit_allowance_m``,
+    ``credit_allowance_pct``, ``credit_allowance_pct:1..10``, ``ytd:credit_provision_addback_m``)
+    a run may add or drop."""
+    if engine == f"{PREFIX}take_rate" and (
+        key in ("open:credit_allowance_m", "credit_allowance_pct", CREDIT_PROVISION_ADDBACK)
+        or key in ALLOWANCE_YEAR_KEYS
+    ):
+        return True
     lever = lever_of(engine, key)
     if lever is None or lever.part != EXIT_Y5:
         return False
@@ -466,23 +470,29 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     for key in ("open:overlay_acv_m", *(f"open:{k}" for k in kind.overlay_opening)):
         if not f["overlay"] and f.get(key):
             raise ValueError(f"{key} is set but the overlay is off: count it in the core")
+    allow_year_keys = [k for k in f if k.startswith("credit_allowance_pct:")]
     has_allow_keys = (
-        "open:credit_allowance_m" in f
-        or "credit_allowance_pct" in f
-        or any(k.startswith("credit_allowance_pct:") for k in f)
+        "open:credit_allowance_m" in f or "credit_allowance_pct" in f or bool(allow_year_keys)
     )
     if f["overlay"] and "credit_book_m" in kind.overlay_opening:
         if CREDIT_CASH not in f and any(f[k] for k in f if k.startswith("ytd:")):
             raise ValueError(
-                f"driver inputs missing: {CREDIT_CASH} (the owners' cash that the credit book has "
-                "taken in the reported part of the year, below zero when it took cash)"
+                f"driver inputs missing: {CREDIT_CASH} (actual cash if OCF adds back the "
+                "provision; change in net loans less debt if it does not; below zero when "
+                "the book took cash)"
+            )
+        if bad_allow := [k for k in allow_year_keys if k not in ALLOWANCE_YEAR_KEYS]:
+            raise ValueError(
+                f"invalid credit allowance key {bad_allow[0]!r}: "
+                f"use credit_allowance_pct:1..{YEARS}"
+            )
+        absent = [y for y in range(1, YEARS + 1) if f"credit_allowance_pct:{y}" not in f]
+        if has_allow_keys and "credit_allowance_pct" not in f and absent:
+            raise ValueError(
+                "driver inputs missing: credit_allowance_pct for forecast year(s) "
+                + ", ".join(map(str, absent))
             )
         open_allow = f.get("open:credit_allowance_m")
-        if has_allow_keys and "credit_allowance_pct" not in f and "credit_allowance_pct:1" not in f:
-            raise ValueError(
-                "driver inputs missing: credit_allowance_pct (required whenever "
-                "open:credit_allowance_m or a yearly credit_allowance_pct path is set)"
-            )
         if open_allow is not None:
             if open_allow < 0 or open_allow > f["open:credit_book_m"]:
                 raise ValueError(
@@ -510,6 +520,8 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     else:
         if f.get(CREDIT_CASH):
             raise ValueError(f"{CREDIT_CASH} is set but the run has no credit book")
+        if CREDIT_PROVISION_ADDBACK in f:
+            raise ValueError(f"{CREDIT_PROVISION_ADDBACK} is set but the run has no credit book")
         if has_allow_keys:
             raise ValueError("credit allowance inputs are set but the run has no credit book")
     slots = [slot in parts for slot in SLOTS]
@@ -674,7 +686,10 @@ def _interest_expense(f: Numbers, year: int, floating: float) -> float:
 def _reported(f: Numbers) -> tuple[float, float]:
     """The owner free cash flow already reported in year 1, before and after interest. The cash a
     credit book took is not in operating cash flow, so it is an input of its own, with the sign of
-    the ``credit_cash`` line."""
+    the ``credit_cash`` line: actual cash (-dGross - WO + dDebt) when ``ytd:operating_cash_flow_m``
+    adds back the credit provision, or net-loan basis (-dNet + dDebt) when OCF is already net of
+    provision (recorded via the optional memo input ``ytd:credit_provision_addback_m``, 0 if OCF
+    is already net)."""
     levered = f.get("ytd:operating_cash_flow_m", 0.0) - f.get("ytd:capex_m", 0.0)
     levered = levered - f.get("ytd:sbc_m", 0.0) + f.get(CREDIT_CASH, 0.0)
     interest = f.get("ytd:interest_income_m", 0.0) - f.get("ytd:interest_expense_m", 0.0)
@@ -695,6 +710,13 @@ def _per_share(f: Numbers, equity: float) -> float:
 def _flows(f: Numbers, rows: list[dict[str, Any]]) -> list[float]:
     """The flows that are still to come: year 1 without its reported part."""
     return [rows[0]["owner_ufcf"] - _reported(f)[0], *(r["owner_ufcf"] for r in rows[1:])]
+
+
+def flows_to_come(engine: str, i: Mapping[str, Any], case: str = "base") -> list[Any]:
+    """Forecast owner unlevered free cash flows still to come (year 1 net of YTD reported)."""
+    kind = ARCHETYPES[engine.removeprefix(PREFIX)]
+    f = _check(i, kind)
+    return _flows(f, _statement(f, kind, case))
 
 
 def _valued(
@@ -849,6 +871,43 @@ def value(engine: str, i: Mapping[str, Any]) -> float:
     return float(_valued(f, rows, f["base:exit_multiple"], wacc, _mature(i))["value_per_share"])
 
 
+def _min_implied_writeoffs(f: Numbers, rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Minimum implied loan write-offs (provision minus allowance build) across the forecast."""
+    if not rows or "credit_allowance" not in rows[0]:
+        return None
+    open_allow = f.get("open:credit_allowance_m")
+    prev_allow = (
+        float(open_allow)
+        if open_allow is not None
+        else float(f["open:credit_book_m"]) * float(yearly(f, "credit_allowance_pct", 1))
+    )
+    worst_year, worst_val = 1, float("inf")
+    for idx, r in enumerate(rows):
+        cur_allow = float(r["credit_allowance"])
+        prov = float(r.get("credit_losses") or 0.0)
+        wo = prov - (cur_allow - prev_allow)
+        if wo < worst_val:
+            worst_year, worst_val = idx + 1, wo
+        prev_allow = cur_allow
+    return {"year": worst_year, "amount": worst_val}
+
+
+def credit_min_implied_writeoffs(i: Mapping[str, Any]) -> dict[str, dict[str, Any]] | None:
+    """Per-case minimum implied loan write-offs for a ``driver:take_rate`` credit sleeve."""
+    kind = ARCHETYPES["take_rate"]
+    f = _check(i, kind)
+    if not f.get("overlay") or float(f.get("open:credit_book_m") or 0.0) <= 0:
+        return None
+    out: dict[str, dict[str, Any]] = {}
+    for case in CASES:
+        rows = _statement(f, kind, case)
+        got = _min_implied_writeoffs(f, rows)
+        if got is None:
+            return None
+        out[case] = got
+    return out
+
+
 def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     """The base case, the checks of all three and the class test."""
     f, mature = _check(i, kind), _mature(i)
@@ -874,6 +933,14 @@ def _run(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     whole = ("equity_value_m", "operating_value_m", "pv_flows_m", "pv_terminal_m", "terminal_share")
     out |= {k: base[k] for k in whole}
     out["exit"] = {c: dcf_exit.paid_out(f, done[c]["rows"], c, float(wacc)) for c in CASES}
+    if base["rows"] and "credit_allowance" in base["rows"][0]:
+        per_case = {
+            c: got
+            for c in CASES
+            if (got := _min_implied_writeoffs(f, done[c]["rows"])) is not None
+        }
+        if per_case:
+            out["credit_min_implied_writeoffs"] = per_case
     each = ("terminal_ebitda_m", "terminal_nopat_m", "implied_g", "treasury_g_multiple")
     each += ("fade_low", "fade_high", "implied_g_check", "fade_check", "cross_check_value")
     each += ("new_capital_return", "new_capital_check") if kind.capital else ()

@@ -24,6 +24,7 @@ from typing import Any
 
 YEARS = 10
 ANCHORS = (1, 2, 5, 10)  # the forecast years a lever is set for
+ALLOWANCE_YEAR_KEYS = frozenset(f"credit_allowance_pct:{y}" for y in range(1, YEARS + 1))
 DAYS = 365
 SLOTS = ("seg_a", "seg_b", "seg_c", "seg_d")
 OVERLAY, SUPPORT, EXIT_Y5 = "overlay", "support", "exit_y5"  # parts a company can be without
@@ -259,7 +260,7 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     has_allowance = sleeve and (
         "open:credit_allowance_m" in f
         or "credit_allowance_pct" in f
-        or any(k.startswith("credit_allowance_pct:") for k in f)
+        or any(k in ALLOWANCE_YEAR_KEYS for k in f)
     )
     allowance = (
         held(f["open:credit_allowance_m"])

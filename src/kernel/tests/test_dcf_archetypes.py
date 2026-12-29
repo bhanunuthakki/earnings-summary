@@ -7,6 +7,7 @@ tests that recalculate a workbook run with ``-m recalc`` (``test_dcf_recalc`` sa
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -461,22 +462,42 @@ def test_credit_allowance_avoids_double_counting_provision_in_owner_ufcf(tmp_pat
     with pytest.raises(ValueError, match="no credit book"):
         dcf_drivers.ENGINES[engine](_CORE_ONLY | {"credit_allowance_pct": 0.25})
 
-    # 4. Changing allowance ratio + mid-year ytd:credit_cash_m telescopes cleanly
+    # 4. Changing allowance ratio + mid-year ytd:credit_cash_m telescopes cleanly (P1-1 & P2-2)
     ramp_allow = {
         f"credit_allowance_pct:{y}": round(0.27 - 0.005 * (y - 1), 4) for y in range(1, 11)
     }
-    mid = _MID_YEAR | {
+    mid_net = _MID_YEAR | {
         "credit_funded_share": 0.55,
         "open:credit_allowance_m": _MID_YEAR["open:credit_book_m"] * 0.26,
         **ramp_allow,
+        "ytd:credit_provision_addback_m": 0.0,
     }
-    mid_out = dcf_drivers.ENGINES[engine](mid)
+    mid_out = dcf_drivers.ENGINES[engine](mid_net)
     y1_book = mid_out["rows"][0]["credit_book"]
     assert mid_out["rows"][0]["credit_cash"] == pytest.approx(
         _MID_YEAR["open:credit_book_m"] * 0.45
         - y1_book * 0.45
         + (y1_book * 0.27 - _MID_YEAR["open:credit_book_m"] * 0.26)
     )
+    # Assert _flows()[0] directly for BOTH OCF bases (net-of-provision vs GAAP provision add-back)
+    flows_net = dcf_drivers.flows_to_come(engine, mid_net)
+    expected_reported_net = (
+        mid_net["ytd:operating_cash_flow_m"]
+        - mid_net["ytd:capex_m"]
+        - mid_net["ytd:sbc_m"]
+        + mid_net["ytd:credit_cash_m"]
+    )
+    assert flows_net[0] == pytest.approx(mid_out["rows"][0]["owner_ufcf"] - expected_reported_net)
+
+    prov_addback = 1_650.0
+    mid_gaap = mid_net | {
+        "ytd:operating_cash_flow_m": mid_net["ytd:operating_cash_flow_m"] + prov_addback,
+        "ytd:credit_cash_m": mid_net["ytd:credit_cash_m"] - prov_addback,
+        "ytd:credit_provision_addback_m": prov_addback,
+    }
+    flows_gaap = dcf_drivers.flows_to_come(engine, mid_gaap)
+    assert flows_gaap[0] == pytest.approx(flows_net[0])
+    assert dcf_drivers.value(engine, mid_gaap) == pytest.approx(dcf_drivers.value(engine, mid_net))
 
     # 5. dcf_check flags C1 (missing allowance), C2 (tight funding), C3 (negative implied write-offs)
     store = kit.store_for(tmp_path, "MELI")
@@ -515,5 +536,138 @@ def test_credit_allowance_avoids_double_counting_provision_in_owner_ufcf(tmp_pat
         rep_edited = dcf_check.check_run(store, edited, on=kit.ON)
         assert not rep_edited.blocks
         assert "C1" not in {f.id for f in rep_edited.flags}
+    finally:
+        store.close()
+
+
+def test_credit_allowance_path_validation_and_zero_padded_keys() -> None:
+    """P1-2: reject zero-padded credit_allowance_pct keys and partial yearly paths."""
+    engine = _engine("MELI")
+    base = SETS["MELI"] | {"credit_funded_share": 0.55}
+
+    assert dcf_drivers.optional_lever(engine, "credit_allowance_pct")
+    assert dcf_drivers.optional_lever(engine, "credit_allowance_pct:1")
+    assert dcf_drivers.optional_lever(engine, "credit_allowance_pct:10")
+    assert dcf_drivers.optional_lever(engine, "open:credit_allowance_m")
+    assert dcf_drivers.optional_lever(engine, dcf_drivers.CREDIT_PROVISION_ADDBACK)
+    for bad in (
+        "credit_allowance_pct:02",
+        "credit_allowance_pct:0",
+        "credit_allowance_pct:11",
+        "credit_allowance_pct:two",
+    ):
+        assert not dcf_drivers.optional_lever(engine, bad), bad
+
+    with pytest.raises(ValueError, match="invalid credit allowance key"):
+        dcf_drivers.ENGINES[engine](base | {"credit_allowance_pct:02": 0.25})
+    with pytest.raises(ValueError, match="credit_allowance_pct for forecast year\\(s\\) 2, 3"):
+        dcf_drivers.ENGINES[engine](base | {"credit_allowance_pct:1": 0.25})
+    partial_nine = {f"credit_allowance_pct:{y}": 0.25 for y in range(1, 11) if y != 5}
+    with pytest.raises(ValueError, match="credit_allowance_pct for forecast year\\(s\\) 5"):
+        dcf_drivers.ENGINES[engine](base | partial_nine)
+
+    # Base key + specific year override is valid and does not drop Y2..Y10 to 0%.
+    override = base | {"credit_allowance_pct": 0.25, "credit_allowance_pct:1": 0.27}
+    rows = dcf_drivers.ENGINES[engine](override)["rows"]
+    assert rows[0]["credit_allowance"] == pytest.approx(rows[0]["credit_book"] * 0.27)
+    assert rows[1]["credit_allowance"] == pytest.approx(rows[1]["credit_book"] * 0.25)
+
+    # ytd:credit_provision_addback_m is refused without a credit book.
+    with pytest.raises(ValueError, match="no credit book"):
+        dcf_drivers.ENGINES[engine](_CORE_ONLY | {"ytd:credit_provision_addback_m": 0.0})
+
+
+def test_c3_checks_all_cases_and_c4_checks_mid_year_credit_stub(tmp_path: Path) -> None:
+    """P2-3 (C3 across bear/base/bull) and P1-1 (C4 mid-year credit stub consistency)."""
+    engine = _engine("MELI")
+    base = SETS["MELI"] | {
+        "credit_funded_share": 0.55,
+        "open:credit_allowance_m": SETS["MELI"]["open:credit_book_m"] * 0.25,
+        "credit_allowance_pct": 0.25,
+    }
+    store = kit.store_for(tmp_path, "MELI")
+    try:
+        kit.evidence(store, "MELI", price=base["price"])
+
+        # P2-3: Base and bear are healthy, only BULL implies negative write-offs (fast growth + low losses).
+        bull_bad = base | {
+            **{f"bull:credit_book:y{a}": 0.80 for a in ANCHORS},
+            **{f"bull:credit_losses:y{a}": 0.02 for a in ANCHORS},
+        }
+        r_bull = kit.saved(store, "MELI", engine, bull_bad)
+        detail = json.loads(r_bull["detail_json"])
+        min_wo = detail["outputs"]["credit_min_implied_writeoffs"]
+        assert min_wo["base"]["amount"] > 0 and min_wo["bear"]["amount"] > 0
+        assert min_wo["bull"]["amount"] < 0
+        rep_bull = dcf_check.check_run(store, r_bull, on=kit.ON)
+        assert not rep_bull.blocks
+        c3_flags = [f for f in rep_bull.flags if f.id == "C3"]
+        assert len(c3_flags) == 1 and "bull" in c3_flags[0].words
+
+        # Legacy stored run (no credit_min_implied_writeoffs in outputs) still catches bull-only C3.
+        legacy_detail = json.loads(r_bull["detail_json"])
+        legacy_detail["outputs"].pop("credit_min_implied_writeoffs")
+        legacy_ids = store.add_series(
+            [
+                {
+                    "series_key": r_bull["series_key"],
+                    "ticker": r_bull["ticker"],
+                    "kind": r_bull["kind"],
+                    "observed_on": r_bull["observed_on"],
+                    "value": r_bull["value"],
+                    "unit": r_bull["unit"],
+                    "currency": r_bull["currency"],
+                    "publisher": r_bull["publisher"],
+                    "detail_json": json.dumps(legacy_detail),
+                    "captured_at": r_bull["captured_at"],
+                    "supersedes_id": int(r_bull["id"]),
+                }
+            ]
+        )
+        legacy_row = store.series_by_id(legacy_ids)[0]
+        rep_legacy = dcf_check.check_run(store, legacy_row, on=kit.ON)
+        c3_legacy = [f for f in rep_legacy.flags if f.id == "C3"]
+        assert len(c3_legacy) == 1 and "bull" in c3_legacy[0].words
+
+        # P1-1: C4 on mid-year runs — missing basis is a flag (never a block).
+        mid_no_basis = _MID_YEAR | {
+            "credit_funded_share": 0.55,
+            "open:credit_allowance_m": _MID_YEAR["open:credit_book_m"] * 0.25,
+            "credit_allowance_pct": 0.25,
+        }
+        r_missing = kit.saved(store, "MELI", engine, mid_no_basis)
+        rep_missing = dcf_check.check_run(store, r_missing, on=kit.ON)
+        assert not rep_missing.blocks
+        c4_missing = [f for f in rep_missing.flags if f.id == "C4"]
+        assert len(c4_missing) == 1 and "basis not stated" in c4_missing[0].words
+
+        # Setting a consistent add-back clears C4 (both net-of-provision=0 and GAAP add-back).
+        mid_consistent_net = mid_no_basis | {"ytd:credit_provision_addback_m": 0.0}
+        r_ok_net = kit.saved(store, "MELI", engine, mid_consistent_net)
+        assert "C4" not in {f.id for f in dcf_check.check_run(store, r_ok_net, on=kit.ON).flags}
+
+        mid_consistent_gaap = mid_no_basis | {
+            "ytd:operating_cash_flow_m": mid_no_basis["ytd:operating_cash_flow_m"] + 1_650.0,
+            "ytd:credit_cash_m": mid_no_basis["ytd:credit_cash_m"] - 1_650.0,
+            "ytd:credit_provision_addback_m": 1_650.0,
+        }
+        r_ok_gaap = kit.saved(store, "MELI", engine, mid_consistent_gaap)
+        assert "C4" not in {f.id for f in dcf_check.check_run(store, r_ok_gaap, on=kit.ON).flags}
+
+        # Contradictory basis (actual cash -2460 with addback=0 -> remaining stub reverses sign) flags C4.
+        mid_mismatch = mid_no_basis | {
+            "ytd:credit_cash_m": -2_460.0,
+            "ytd:credit_provision_addback_m": 0.0,
+        }
+        r_mismatch = kit.saved(store, "MELI", engine, mid_mismatch)
+        rep_mismatch = dcf_check.check_run(store, r_mismatch, on=kit.ON)
+        assert not rep_mismatch.blocks
+        c4_mismatch = [f for f in rep_mismatch.flags if f.id == "C4"]
+        assert len(c4_mismatch) == 1 and "reverses the full-year sign" in c4_mismatch[0].words
+
+        # Owner can set ytd:credit_provision_addback_m via dcf.edit.
+        edited = dcf.edit(store, "MELI", {"ytd:credit_provision_addback_m": "1800"}, on=kit.ON)
+        assert not isinstance(edited, dict)
+        assert "C4" not in {f.id for f in dcf_check.check_run(store, edited, on=kit.ON).flags}
     finally:
         store.close()

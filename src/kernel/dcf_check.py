@@ -1,4 +1,4 @@
-"""``dcf_check``: the lean deterministic run-native DCF gate (M1-M4, E1-E2, W1, W4, C1-C3).
+"""``dcf_check``: the lean deterministic run-native DCF gate (M1-M4, E1-E2, W1, W4, C1-C4).
 
 ``check_run`` checks a stored DCF run directly against the store — no ``.xlsx`` workbook is
 required. A **block** says the run has a math or evidence defect; a **flag** says the run is
@@ -686,29 +686,98 @@ def _check_credit_sleeve(
                 "(thin net-loan covenant coverage)",
             )
         )
-    if max(allow_rates, default=0.0) > 0.0 and rows:
-        open_allow = inputs.get("open:credit_allowance_m")
-        prev_allow = (
-            float(open_allow)
-            if isinstance(open_allow, (int, float))
-            else float(inputs["open:credit_book_m"]) * allow_rates[0]
-        )
-        for idx, r in enumerate(rows):
-            cur_allow = float(r.get("credit_allowance") or 0.0)
-            prov = float(r.get("credit_losses") or 0.0)
-            if prov - (cur_allow - prev_allow) < -1e-6:
-                findings.append(
-                    Finding(
-                        "C3",
-                        "flag",
-                        (f"run:rows:y{idx + 1}",),
-                        f"Allowance build exceeds credit provision in year {idx + 1} "
-                        "(implies negative loan write-offs)",
+    if max(allow_rates, default=0.0) > 0.0:
+        per_case = outputs.get("credit_min_implied_writeoffs")
+        if not isinstance(per_case, Mapping):
+            try:
+                per_case = dcf_drivers.credit_min_implied_writeoffs(inputs)
+            except (KeyError, TypeError, ValueError):
+                per_case = None
+        if isinstance(per_case, Mapping):
+            for case in ("base", "bear", "bull"):
+                raw_entry = cast(Mapping[str, Any], per_case).get(case)
+                if not isinstance(raw_entry, Mapping):
+                    continue
+                entry = cast(Mapping[str, Any], raw_entry)
+                amt = entry.get("amount")
+                yr = entry.get("year")
+                if is_number(amt) and float(amt) < -1e-6 and isinstance(yr, int):
+                    cell = (f"run:rows:y{yr}",) if case == "base" else (f"run:{case}:rows:y{yr}",)
+                    findings.append(
+                        Finding(
+                            "C3",
+                            "flag",
+                            cell,
+                            f"Allowance build exceeds credit provision in {case} year {yr} "
+                            "(implies negative loan write-offs)",
+                        )
                     )
-                )
-                break
-            prev_allow = cur_allow
+        elif rows:
+            open_allow = inputs.get("open:credit_allowance_m")
+            prev_allow = (
+                float(open_allow)
+                if is_number(open_allow)
+                else float(inputs["open:credit_book_m"]) * allow_rates[0]
+            )
+            for idx, r in enumerate(rows):
+                cur_allow = float(r.get("credit_allowance") or 0.0)
+                prov = float(r.get("credit_losses") or 0.0)
+                if prov - (cur_allow - prev_allow) < -1e-6:
+                    findings.append(
+                        Finding(
+                            "C3",
+                            "flag",
+                            (f"run:rows:y{idx + 1}",),
+                            f"Allowance build exceeds credit provision in base year {idx + 1} "
+                            "(implies negative loan write-offs)",
+                        )
+                    )
+                    break
+                prev_allow = cur_allow
     return findings
+
+
+def _check_credit_stub(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> list[Finding]:
+    """C4: the reported credit cash must be comparable with the year-1 credit_cash line."""
+    rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    ytd = inputs.get(dcf_drivers.CREDIT_CASH)
+    if (
+        engine != "driver:take_rate"
+        or not inputs.get("overlay")
+        or float(inputs.get("open:credit_book_m") or 0.0) <= 0
+        or not rows
+        or not is_number(ytd)
+        or not float(inputs.get("ytd:quarters") or 0.0)
+    ):
+        return []
+    cell = (f"run:inputs:{dcf_drivers.CREDIT_CASH}",)
+    full = float(rows[0].get("credit_cash") or 0.0)
+    addback = inputs.get(dcf_drivers.CREDIT_PROVISION_ADDBACK)
+    if not is_number(addback):
+        return [
+            Finding(
+                "C4",
+                "flag",
+                cell,
+                f"Credit cash basis not stated: raw year-1 residual {full - float(ytd):+,.0f}m; "
+                f"set {dcf_drivers.CREDIT_PROVISION_ADDBACK} "
+                "(0 if OCF is already net of provision)",
+            )
+        ]
+    stub = full - (float(ytd) + float(addback))
+    if full * stub < 0 and abs(stub) > 0.25 * abs(full):
+        return [
+            Finding(
+                "C4",
+                "flag",
+                cell,
+                f"Like-for-like credit cash still to come ({stub:+,.0f}m) reverses the "
+                f"full-year sign ({full:+,.0f}m); verify the YTD basis",
+            )
+        ]
+    return []
 
 
 def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) -> Report:
@@ -726,6 +795,7 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     findings += _check_bridge(engine, inputs, outputs, scenarios, source, stored_value)
     findings += _check_wacc_and_exit(engine, inputs, outputs)
     findings += _check_credit_sleeve(engine, inputs, outputs)
+    findings += _check_credit_stub(engine, inputs, outputs)
     findings += _check_history(store, ticker, engine, detail)
     findings += _check_quotes(store, ticker, detail)
     findings += working_capital_findings(engine, inputs, outputs, detail)

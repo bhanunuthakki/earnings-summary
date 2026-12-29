@@ -35,7 +35,7 @@ _LEVER_GROUPS = {  # of a driver model
 STEPS: tuple[tuple[str, str], ...] = (
     (
         "Reported period and opening balances",
-        r"open:.*|ytd:.*|seg:.*:base|valuation_date.*|balance_date|fiscal_year_end|"
+        r"open:(?!credit_allowance_m$).*|ytd:.*|seg:.*:base|valuation_date.*|balance_date|fiscal_year_end|"
         r"forecast_start_year|first_year_diluted_m|(?:rest|fixed)_interest.*|guidance_.*|"
         r"revenue_anchor_chf_m|\w+_rev0|cb0|cust0|arpac0|eq0|book|earning_assets|equity|"
         r"carry_accrued_gross|bam_fre|bws_de|ic_listed|ic_private|\w+_cp",
@@ -66,7 +66,7 @@ STEPS: tuple[tuple[str, str], ...] = (
         "Investment, tax and working capital",
         r"\w*tax\w*|\w*capex\w*|da_\w+|depreciation\w*|nonlease_da|nwc_pct|incremental_nwc|"
         r"(?:receivables|inventory|payables|deferred_revenue|other_operating)_pct|"
-        r"credit_fund\w+|acquired_deferred_revenue_m|cap_ratio|pay_\w+",
+        r"credit_(?:fund|allowance_pct)\w*|open:credit_allowance_m|acquired_deferred_revenue_m|cap_ratio|pay_\w+",
     ),
     (
         "End value and case weights",
@@ -99,6 +99,7 @@ _PATHS: dict[str, tuple[str, str]] = {
     "other_revenue_pct": ("Other revenue, share of segment revenue", "p"),
     "credit_funded_share": ("Credit book, share funded by others", "p"),
     "credit_funding_cost": ("Interest rate on that funding", "p2"),
+    "credit_allowance_pct": ("Credit loss allowance, share of gross loans", "p"),
     "depreciation_rate": ("Depreciation, share of opening property and equipment", "p"),
     "depreciation_in_costs_pct": ("Depreciation in the cost ratios, share of revenue", "p"),
     "one_off_pct": ("One-off costs, share of revenue", "p"),
@@ -125,6 +126,7 @@ _OPENING: tuple[tuple[str, str], ...] = (
     ("open:overlay_revenue_m", "Payments and credit revenue"),
     ("open:payment_volume_m", "Payment volume"),
     ("open:credit_book_m", "Credit book"),
+    ("open:credit_allowance_m", "Credit loss allowance"),
     ("open:revenue_m", "Revenue"),
     ("open:deferred_revenue_m", "Deferred revenue"),
     ("open:receivables_m", "Receivables"),
@@ -140,6 +142,7 @@ _NAMED = {
     "ytd:capex_m": "Capital expenditure, reported part",
     "ytd:sbc_m": "Stock compensation, reported part",
     dcf_drivers.CREDIT_CASH: "Cash from the credit book's own funding, reported part",
+    dcf_drivers.CREDIT_PROVISION_ADDBACK: "Credit provision add-back in reported operating cash flow",
     "ytd:interest_income_m": "Interest income, reported part",
     "ytd:interest_expense_m": "Interest expense, reported part",
     "rest_interest_expense_m": "Interest expense, rest of the year",
@@ -286,7 +289,7 @@ def bridge(
 def _valued(engine: str, inputs: Mapping[str, Any]) -> float | None:
     try:
         return dcf.value_of(engine, inputs)
-    except KeyError:  # an input the group it belongs to has not brought yet
+    except (KeyError, ValueError):  # a group is incomplete until its other inputs arrive
         return None
 
 
