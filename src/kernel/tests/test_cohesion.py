@@ -955,6 +955,14 @@ def test_grade_cohesion_downgrades_when_any_artifact_has_unknown_author(tmp_path
     assert res["judge_independence"] == "unknown_author"
     assert res["verdict"] == "review_note"
     assert res["reason_code"] == "unknown_author"
+
+    # Deferrable pause returns queued dict with both "id" and "verdict": "hold"
+    def paused(_p: str) -> str:
+        raise llm.LLMError("quota", model="gemini-4-neon-high", transport=llm.AGY_TRANSPORT)
+
+    queued = cohesion.grade_cohesion(store, "NOW", "gemini-4-neon-high", paused, on="2026-11-18")
+    assert queued["status"] == "queued" and queued["verdict"] == "hold"
+    assert isinstance(queued["id"], int)
     store.close()
 
 

@@ -269,6 +269,7 @@ def test_scale_heading_rejects_prose_parentheticals() -> None:
         "Detail (in thousands) Items 900 Summary (Millions except per share data) Revenue 450",
         "Detail (in thousands) Items 900 Summary (in millions of US$) Revenue 450",
         "Detail (in thousands) Items 900 Summary (Millions USD) Revenue 450",
+        "Detail (in thousands) Items 900 Summary (in millions of Swedish krona) Revenue 450",
     ):
         assert artifacts.stated_in(fig_usd, switched) is not None, switched
         assert artifacts.stated_in(next(artifacts.figures("$450 thousand")), switched) is None, (
@@ -298,7 +299,8 @@ def test_check_and_save_block_c10_presentation_hygiene_leaks_and_allow_cctlds(
         )
         assert not res.saved, body
 
-    # Paraguay (.py) / .sh URLs and JS framework names (Node.js, Next.js) must NOT false-positive.
+    # Paraguay (.py) / .sh URLs, JS framework names, and "#1 ..." prose must NOT false-positive.
+    assert artifacts.hygiene_leaks("#1 in market share [f:1].") == []
     clean_url = (
         "Marketplace listings on https://www.mercadolibre.com.py/item and mercadolibre.com.py "
         "built on Node.js and Next.js saw NPL of 7.3% [f:1]."

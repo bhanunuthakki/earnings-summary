@@ -518,14 +518,16 @@ def test_grade_run_accepts_completion_and_emits_source_reasons_and_missing_facts
     assert bad_score["result"] == "hold" and bad_score["reason_code"] == "judge_degraded"
 
     # A deferrable quota pause queues cleanly without clobbering an existing cleared grade
+    # or overwriting the DCF series run_id.
     assert _grade(own, _reply())["result"] == "cleared"
     assert dcf_judge.is_cleared(own, "NOW")
+    run_id = int(row["id"])
     queued = _grade(own, llm.LLMError("quota", model=JUDGE, transport=llm.AGY_TRANSPORT))
     assert queued["status"] == "queued" and queued["result"] == "hold"
+    assert queued["run_id"] == run_id and isinstance(queued["id"], int)
     assert dcf_judge.is_cleared(own, "NOW")
 
     # P1-2: review_note and transient hold never revoke an independent cleared grade in is_run_cleared
-    run_id = int(row["id"])
     assert dcf_judge.is_run_cleared(own, "NOW", run_id)
     review_note = dcf_judge.grade_run(
         own, "NOW", "claude-opus-5-6", _Judge(_reply()), on=DAY, allow_same_family=True

@@ -280,7 +280,10 @@ def queue(
         "waiting_on": {"model": error.model, "transport": error.transport},
     }
     row = {"job": job, "status": QUEUED, "reason_code": error.reason}
-    return result | {"run_id": record(store, row, result)}
+    runs_row_id = record(store, row, result)
+    if "run_id" in result:
+        return {"id": runs_row_id, **result}
+    return result | {"id": runs_row_id, "run_id": runs_row_id}
 
 
 @dataclass(frozen=True)

@@ -179,12 +179,13 @@ _SCALE_OF_CURRENCY = (
     rf"(?:{_CURRENCY_SYMBOL_MARK}"
     rf"|(?-i:{_ISO_CURRENCIES})\b"
     rf"|(?:[A-Za-z.]+\s+){{0,2}}"
-    rf"(?:dollars?|euros?|pounds?(?:\s+sterling)?|yen|yuan|renminbi|kron(?:er?|or)|francs?|reais|"
-    rf"pesos|rupees|won|ringgit|baht|rand|shekels?)\b)"
+    rf"(?:dollars?|euros?|pounds?(?:\s+sterling)?|yen|yuan|renminbi|kron(?:a|e|er|or|ur)|francs?|"
+    rf"reais|real|pesos?|rupees?|won|ringgit|baht|rand|shekels?|zloty(?:s|ch)?|lira|riyals?|"
+    rf"dirhams?)\b)"
 )
 _BARE_SCALE_TAIL = (
     rf"(?:\s*(?:[,;]|\b(?:unless|except)\b)[^()]{{0,80}}"
-    rf"|\s+(?:of\s+)?{_SCALE_OF_CURRENCY}[^()]{{0,50}}|\s*)"
+    rf"|\s+(?:of\s+)?{_SCALE_OF_CURRENCY}[^()]{{0,80}}|\s*)"
 )
 # "(in millions, except per share data)", "(In NT$ billions)", "(US$ millions, except ...)",
 # "(MILLIONS)", "(DKK million)", "(Unit:NT$ million)", "(Kpcs, ...)", "amounts in thousands":
@@ -989,7 +990,7 @@ def hygiene_leaks(
         lines = text.splitlines()
         for idx, line in enumerate(lines):
             s = line.strip()
-            if s.startswith("#"):
+            if _HEADING_LINE.match(line):
                 for m in _CITE.finditer(s):
                     leaks.append(f"raw cite token {m.group(0)} in heading")
             elif (
