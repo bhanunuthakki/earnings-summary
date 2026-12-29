@@ -489,10 +489,10 @@ def test_year_end_break_and_q1_kpi_without_q1_revenue_stay_aligned(tmp_path: Pat
 
 def test_m3_flags_partial_segment_mapping_without_blocking(tmp_path: Path) -> None:
     """When a spec declares segments that lack historical_metrics rows (e.g. AMZN), M3 emits a
-    visible flag instead of a false total-revenue mismatch block."""
+    visible flag instead of a false total-revenue mismatch block — including when ALL declared
+    segments are unmapped."""
     store, row = _seed_meli_store(tmp_path)
-    # MELI has declared seg_a + overlay_revenue; dropping seg_a_revenue while keeping
-    # overlay_revenue simulates a partially mapped spec.
+    # Partial mapping: drop seg_a_revenue while keeping overlay_revenue
     partial = _tamper(
         row,
         lambda d: d["history"].__setitem__(
@@ -502,4 +502,64 @@ def test_m3_flags_partial_segment_mapping_without_blocking(tmp_path: Path) -> No
     rep = dcf_check.check_run(store, partial)
     assert "M3" not in {f.id for f in rep.blocks}
     assert any(f.id == "M3" and "missing history" in f.words for f in rep.flags)
+
+    # All declared segments unmapped: drop both seg_a_revenue and overlay_revenue
+    none_mapped = _tamper(
+        row,
+        lambda d: d["history"].__setitem__(
+            "rows",
+            [
+                r
+                for r in d["history"]["rows"]
+                if r["key"] not in ("seg_a_revenue", "overlay_revenue")
+            ],
+        ),
+    )
+    rep_all = dcf_check.check_run(store, none_mapped)
+    assert "M3" not in {f.id for f in rep_all.blocks}
+    assert any(f.id == "M3" and "seg_a_revenue" in f.words for f in rep_all.flags)
     store.close()
+
+
+def test_history_ytd_margins_and_scale_millions_guards_non_currency_units(tmp_path: Path) -> None:
+    from types import SimpleNamespace
+
+    from kernel import dcf_history
+
+    store, row = _seed_meli_store(tmp_path, q_count=3, add_break=False)
+    detail = json.loads(row["detail_json"])
+    rows_by_key = {r["key"]: r for r in detail["history"]["rows"]}
+    # Derived ratios include like-for-like YTD and prior_ytd margins
+    for ratio_key in ("gross_margin", "ebit_margin", "seg_a_take_rate"):
+        cells = rows_by_key[ratio_key]["cells"]
+        assert "ytd" in cells and "prior_ytd" in cells
+        assert cells["ytd"]["value"] is not None and cells["prior_ytd"]["value"] is not None
+    assert rows_by_key["gross_margin"]["cells"]["ytd"]["value"] == pytest.approx(0.45)
+    assert rows_by_key["ebit_margin"]["cells"]["ytd"]["value"] == pytest.approx(0.10)
+    store.close()
+
+    # scale_millions scales currency units and leaves ratios/counts untouched
+    assert dcf_history.scale_millions(
+        SimpleNamespace(value=2_500_000_000.0, unit="USD")
+    ) == pytest.approx(2500.0)
+    assert dcf_history.scale_millions(SimpleNamespace(value=2500.0, unit="usd_m")) == pytest.approx(
+        2500.0
+    )
+    assert dcf_history.scale_millions(SimpleNamespace(value=2.5, unit="billions")) == pytest.approx(
+        2500.0
+    )
+    assert dcf_history.scale_millions(
+        SimpleNamespace(value=2_500_000.0, unit="thousands")
+    ) == pytest.approx(2500.0)
+    for unit, val in (
+        ("pct", 18.5),
+        ("bps", 120.0),
+        ("ratio", 0.42),
+        ("count", 500.0),
+        ("days", 45.0),
+        ("usd_per_share", 6.25),
+    ):
+        assert dcf_history.scale_millions(SimpleNamespace(value=val, unit=unit)) == pytest.approx(
+            val
+        )
+    assert not hasattr(dcf_history, "in_units")

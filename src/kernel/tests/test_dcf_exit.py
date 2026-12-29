@@ -162,11 +162,13 @@ def test_check_run_passes_clean_run_and_catches_bridge_wacc_quotes_and_brief_lin
     )
     assert "M1" in {f.id for f in dcf_check.check_run(store, bad_order).blocks}
 
-    # M2: WACC mismatch, corrupted IRR root, or wrong purchase flow
+    # M2: WACC mismatch, corrupted IRR root, irr <= -1.0, or wrong purchase flow
     bad_wacc = _tamper(row, lambda d: d["outputs"].update({"wacc": 0.25}))
     assert "M2" in {f.id for f in dcf_check.check_run(store, bad_wacc).blocks}
     bad_irr = _tamper(row, lambda d: d["outputs"]["exit"]["base"]["10"].update({"irr": 0.42}))
     assert "M2" in {f.id for f in dcf_check.check_run(store, bad_irr).blocks}
+    bad_neg_irr = _tamper(row, lambda d: d["outputs"]["exit"]["base"]["10"].update({"irr": -1.0}))
+    assert "M2" in {f.id for f in dcf_check.check_run(store, bad_neg_irr).blocks}
     bad_buy = _tamper(
         row,
         lambda d: d["outputs"]["exit"]["base"]["10"]["flows"].__setitem__(0, [0.0, -1.0]),
@@ -235,56 +237,61 @@ def test_check_run_passes_clean_run_and_catches_bridge_wacc_quotes_and_brief_lin
     )
     assert "E2" in {f.id for f in dcf_check.check_run(store, bad_quote).blocks}
 
-    # W2: ungraded DCF cited in brief citations_json is flagged
-    cur_cite = f"[s:{int(row['id'])}]"
-    store.insert_one(
-        "artifacts",
+    # E2: passage belonging to another issuer is blocked
+    other_id = store.insert_one(
+        "issuers", {"ticker": "OTHER", "list_type": "watchlist", "name": "Other Corp"}
+    )
+    other_doc = store.insert_one(
+        "documents", {"issuer_id": other_id, "kind": "earnings_call", "source": "ir"}
+    )
+    other_pid = store.insert_one(
+        "passages",
         {
-            "issuer_id": store.issuer_id("NOW"),
-            "kind": "post_earnings_readout",
-            "period_end": "2026-09-30",
-            "body_md": f"Valuation cites {cur_cite}.",
-            "citations_json": json.dumps(
-                [
+            "document_id": other_doc,
+            "kind": "prepared_remarks",
+            "speaker": "Bill McDermott",
+            "locator_json": "{}",
+            "text": "Subscription growth remained durable above twenty percent.",
+        },
+    )
+    store.commit()
+    foreign_q = _tamper(
+        row,
+        lambda d: d.update(
+            {
+                "quotes": [
                     {
-                        "cite": cur_cite,
-                        "series_key": f"dcf:NOW:{ENGINE}",
-                        "value": float(row["value"]),
+                        "cite": f"[p:{other_pid}]",
+                        "speaker": "Bill McDermott",
+                        "quote": "Subscription growth remained durable",
                     }
                 ]
-            ),
-            "input_sha256": "abc0",
-            "policy_version": "p",
-            "model": "gemini-4-neon-high",
-            "prompt_version": "v",
-            "verification": "g",
-            "created_at": "2026-11-20T00:00:00+00:00",
-        },
+            }
+        ),
     )
-    store.commit()
-    assert "W2" in {f.id for f in dcf_check.check_run(store, row).flags}
+    assert "E2" in {f.id for f in dcf_check.check_run(store, foreign_q).blocks}
 
-    # W3: brief citing an older DCF [s:id] in citations_json is flagged (no $ regex)
-    store.insert_one(
-        "artifacts",
-        {
-            "issuer_id": store.issuer_id("NOW"),
-            "kind": "post_earnings_readout",
-            "period_end": "2026-10-01",
-            "body_md": "Valuation cites [s:999999].",
-            "citations_json": json.dumps(
-                [{"cite": "[s:999999]", "series_key": f"dcf:NOW:{ENGINE}", "value": 9999.0}]
-            ),
-            "input_sha256": "abc",
-            "policy_version": "p",
-            "model": "gemini-4-neon-high",
-            "prompt_version": "v",
-            "verification": "g",
-            "created_at": "2026-11-21T00:00:00+00:00",
-        },
-    )
-    store.commit()
-    assert "W3" in {f.id for f in dcf_check.check_run(store, row).flags}
+    # Cross-artifact W2/W3 brief checks live in cohesion.py, not dcf_check
+    assert not ({"W2", "W3"} & {f.id for f in dcf_check.check_run(store, row).flags})
+    store.close()
+
+
+def test_dcf_save_and_edit_enforce_gate_atomically(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    row = kit.saved(store, "NOW", ENGINE, DOLLARS)
+    before_id = int(row["id"])
+    # An owner edit that breaks M1 case order (bear > base) is blocked and rolled back by dcf.edit
+    with pytest.raises(dcf.DcfError, match="blocked by DCF gate"):
+        dcf.edit(
+            store,
+            "NOW",
+            {"bear:exit_multiple": "50.0", "base:exit_multiple": "10.0"},
+            on="2026-11-21",
+            reason="Broken order",
+        )
+    latest = dcf.latest(store, "NOW")
+    assert latest is not None and int(latest["id"]) == before_id
     store.close()
 
 

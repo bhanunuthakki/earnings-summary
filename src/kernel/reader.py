@@ -2927,6 +2927,7 @@ def make_handler(
                     back = shown or f"/c/{quote(path[1].upper())}"
                 elif len(path) == 2 and path[0] == "dcf":
                     who = path[1].upper()
+                    back = f"/c/{quote(who)}"
                     changes = {k[3:]: v for k, v in form.items() if k.startswith("in:")}
                     today = dt.date.today().isoformat()
                     preview = form.get("action") != "save"
@@ -2944,7 +2945,7 @@ def make_handler(
                         page = _page(
                             "Conflict",
                             _mast("Stale tab", "Conflict")
-                            + f"<p>{escape(msg)}</p><p>{_anchor(f'/c/{quote(who)}', 'Reload')}</p>",
+                            + f"<p>{escape(msg)}</p><p>{_anchor(back, 'Reload')}</p>",
                         )
                         self._send_page(store, page, HTTPStatus.CONFLICT)
                         return
@@ -2962,7 +2963,15 @@ def make_handler(
                     changes = {k: v for k, v in changes.items() if str(known.get(k)) != v}
                     why = form.get("reason")
                     done = (
-                        dcf.edit(store, who, changes, on=today, preview=preview, reason=why)
+                        dcf.edit(
+                            store,
+                            who,
+                            changes,
+                            on=today,
+                            preview=preview,
+                            reason=why,
+                            enforce_gate=True,
+                        )
                         if base
                         else dcf.new(store, who, changes, on=today, preview=preview)
                     )
@@ -2974,7 +2983,6 @@ def make_handler(
                         self._send_page(store, page)
                         return
                     store.commit()
-                    back = f"/c/{quote(who)}"
                 else:
                     self._send(HTTPStatus.NOT_FOUND, b"not found", "text/plain")
                     return

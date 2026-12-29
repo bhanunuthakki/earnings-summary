@@ -137,6 +137,56 @@ def test_browser_dcf_workspace_renders_kpis_historicals_quotes_and_enforces_409(
         latest3 = dcf.latest(check_store, "MELI")
         assert latest3 is not None and int(latest3["id"]) == second_id
         check_store.close()
+
+        # 4. Save that violates M1 (bear > bull) MUST be blocked (400) by unified dcf_check gate
+        code, body = _post(
+            f"{origin}/dcf/MELI",
+            {
+                "expected_run_id": str(second_id),
+                "in:bear:exit_multiple": "45.0",
+                "in:bull:exit_multiple": "5.0",
+                "reason": "Broken case order",
+                "action": "save",
+            },
+            origin,
+        )
+        assert code == 400 and "blocked by DCF gate" in body
+        check_store = KernelStore.open(db_path)
+        latest4 = dcf.latest(check_store, "MELI")
+        assert latest4 is not None and int(latest4["id"]) == second_id
+        check_store.close()
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_workspace_uses_issuer_currency_in_kpi_strip_and_renders_all_rationale_keys(
+    tmp_path: Path,
+) -> None:
+    import json
+    import sqlite3
+    from typing import cast
+
+    from kernel import dcf_workspace
+
+    store, row = seed_meli_store(tmp_path, q_count=2, add_break=False)
+    detail = json.loads(row["detail_json"])
+    detail["source"]["assumption_pass"] = {
+        "why": {
+            "gross_margin": {
+                "anchor": "Gross margin stabilized on logistics scale.",
+                "counter_argument": "Free shipping subsidies could compress margin.",
+                "observable": "Quarterly gross profit disclosure in 10-Q.",
+            }
+        }
+    }
+    chf_row = cast(sqlite3.Row, {**dict(row), "currency": "CHF"})
+    html = dcf_workspace.workspace_html(store, "MELI", chf_row, detail)
+    # KPI strip uses issuer quote currency (CHF ), never hardcoded $
+    kpi_section = html.split("<div class='dcf-ws'")[0]
+    assert "CHF " in kpi_section and "$" not in kpi_section
+    # Side panel renders anchor, counter_argument, and observable
+    assert "Gross margin stabilized on logistics scale." in html
+    assert "Free shipping subsidies could compress margin." in html
+    assert "Quarterly gross profit disclosure in 10-Q." in html
+    store.close()

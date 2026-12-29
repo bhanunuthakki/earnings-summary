@@ -198,13 +198,20 @@ def _release_cutoff(store: KernelStore, issuer_id: int, period_end: str) -> dt.d
     return dt.date.fromisoformat(dates[0]) if dates else None
 
 
+def _pricing_days(
+    store: KernelStore, issuer_id: int, period_end: str, as_of: dt.date
+) -> tuple[dt.date, dt.date]:
+    """``(capped_as_of, priced_day)`` capped before any stored release for ``period_end``."""
+    cutoff = _release_cutoff(store, issuer_id, period_end)
+    capped_as_of = min(as_of, cutoff - dt.timedelta(days=1)) if cutoff is not None else as_of
+    return capped_as_of, min(capped_as_of, dt.date.today())
+
+
 def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(plan.ticker)
     assert issuer_id is not None
     thesis.require_if_checked(store, plan.ticker, thesis.get(plan.ticker))
-    cutoff = _release_cutoff(store, issuer_id, plan.period_end)
-    capped_as_of = min(as_of, cutoff - dt.timedelta(days=1)) if cutoff is not None else as_of
-    priced_day = min(capped_as_of, dt.date.today())
+    capped_as_of, priced_day = _pricing_days(store, issuer_id, plan.period_end, as_of)
     evidence = ask.bundle(store, plan.ticker, GUIDANCE_TERMS, plan.last_period, as_of=priced_day)
     evidence.pop("passages")  # the full last-quarter text: only its guidance passages stay
     evidence.pop("question_passages")
@@ -337,13 +344,35 @@ def _date(text: str) -> dt.date:
     return dt.date.fromisoformat(text[:10])
 
 
+_PROMPT_ORDER = (
+    "ticker",
+    "period_end",
+    "print",
+    "valuation",
+    "valuation_gaps",
+    "consensus",
+    "case",
+    "rules",
+    "facts",
+    "open_claims",
+    "owner_open_items",
+    "gaps",
+    "history",
+    "last_readout",
+    "sources",
+)
+
+
 def prompt(evidence: dict[str, Any]) -> str:
+    shown = loop.compact_json(
+        evidence, priority=_PROMPT_ORDER, tail=("guidance_passages", "call_tone")
+    )
     return (
         "You write one pre-earnings brief. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only the "
         "cite tokens in that JSON; every number sits in a sentence with a cite whose value "
         "matches it at the precision you show. Return only the Markdown body.\n\n"
-        f"<skill>\n{loop.skill('prebrief')}\n</skill>\n\n<evidence>\n{json.dumps(evidence, indent=1)}\n"
+        f"<skill>\n{loop.skill('prebrief')}\n</skill>\n\n<evidence>\n{shown}\n"
         "</evidence>"
     )
 
@@ -405,9 +434,13 @@ def write(
         return BriefResult(ticker, "refused_unchanged", **head)
     owner = thesis.require_if_checked(store, ticker, thesis.get(ticker))
     asked = prompt(evidence)
-    # code-written, priced on the latest stored day (a run ahead of the season is not priced ahead)
-    priced = valuation.section(store, ticker, plan.last_period, min(as_of, dt.date.today()))
-    body = loop.assembled(store, ticker, plan.last_period, writer(asked, ticker), priced)
+    # code-written, capped at the same pre-release snapshot as bundle() so ## Drivers and
+    # ## Valuation share one price/DCF date (preventing C2/C5 conflicts).
+    _, priced_day = _pricing_days(store, issuer_id, plan.period_end, as_of)
+    priced = valuation.section(store, ticker, plan.last_period, priced_day)
+    body = loop.assembled(
+        store, ticker, plan.last_period, writer(asked, ticker), priced, as_of=priced_day
+    )
     result = artifacts.SaveResult(saved=False)
     from kernel import drivers as _drivers
 
@@ -449,7 +482,9 @@ def write(
                 ),
                 ticker,
             )
-            body = loop.assembled(store, ticker, plan.last_period, revised, priced)
+            body = loop.assembled(
+                store, ticker, plan.last_period, revised, priced, as_of=priced_day
+            )
             continue
         if blocking_prose:
             result = artifacts.SaveResult(saved=False, failures=blocking_prose)
@@ -497,7 +532,9 @@ def write(
                     ticker,
                 )
             )
-            body = loop.assembled(store, ticker, plan.last_period, revised, priced)
+            body = loop.assembled(
+                store, ticker, plan.last_period, revised, priced, as_of=priced_day
+            )
     if (
         not result.saved
         and not blocking_prose
@@ -515,7 +552,9 @@ def write(
             max_paragraphs=4,
         )
         if rescued is not None:
-            body = loop.assembled(store, ticker, plan.last_period, rescued, priced)
+            body = loop.assembled(
+                store, ticker, plan.last_period, rescued, priced, as_of=priced_day
+            )
             result = artifacts.save(
                 store,
                 kind=KIND,

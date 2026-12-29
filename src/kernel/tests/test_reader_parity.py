@@ -117,7 +117,8 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
     cite = revenue_cite(store)
     store.close()
     answers = [
-        assumption_answer(cite, tax_rate=0.9, reasoning="Margins reach 30% by the terminal year."),
+        assumption_answer(cite, tax_rate=0.9),
+        assumption_answer(cite, reasoning="Margins reach 30% by the terminal year."),
         assumption_answer(
             cite, consensus_comparison="", assumption_records=[assumption_record("beta", cite)]
         ),
@@ -136,7 +137,6 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
         assert "Refused (out of range, never clipped)" in page and "tax_rate 0.9" in page
         assert "The story" in page and "Growth fades" in page  # narrative, gated and shown
         assert "Against consensus" in page and "Competition could slow growth" in page
-        assert "Withheld by the citation gate" in page and "uncited_figure" in page
         assert "reported_fact" in page and "medium confidence" in page
         assert "name='in:" not in page and "Cannot be saved" not in page
         assert len(_runs(db)) == 1
@@ -145,11 +145,16 @@ def test_the_assumption_pass_is_shown_for_review_and_saves_through_dcf_assume(
         form = urlencode({"action": "save", "proposal": reviewed}).encode()
         assert _call(base + "/dcf/ACME/assume", form, base)[0] == 303
         kept = json.loads(_runs(db)[-1]["detail_json"])["source"]["assumption_pass"]
-        assert (
-            kept["prose"]["narrative"].startswith("Revenue was") and "reasoning" in kept["withheld"]
-        )
+        assert kept["prose"]["narrative"].startswith("Revenue was") and not kept["withheld"]
         assert kept["why"]["exit_multiple"]["anchor_class"] == "reported_fact"
         assert _call(base + "/dcf/ACME/assume", form, base)[0] == 400  # the run moved on
+        # Withheld prose fails closed: shown with Cannot be saved and no Save form
+        status, body, _ = _call(base + "/dcf/ACME/assume", b"x=1", base)
+        page = body.decode()
+        assert (
+            status == 200 and "Withheld by the citation gate" in page and "uncited_figure" in page
+        )
+        assert "Cannot be saved" in page and "name='proposal'" not in page
         status, body, _ = _call(base + "/dcf/ACME/assume", b"x=1", base)
         page = body.decode()  # incomplete records: shown, with no Save
         assert "Cannot be saved" in page and "missing record for exit_multiple" in page

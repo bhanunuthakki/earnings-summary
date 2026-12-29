@@ -1,16 +1,19 @@
-"""The kernel's LLM transports: Gemini through the Antigravity subscription (``agy -p``), the
-membership ``claude -p`` CLI, and (for a model eval run given a spend cap only) Gemini's REST
-``generateContent``. No legacy imports.
+"""The kernel's LLM transports and single recorded gateway: Gemini through the Antigravity
+subscription (``agy`` on stdin with ``--output-format json``), the membership ``claude -p`` CLI,
+and (for a model eval run given a spend cap only) Gemini's REST ``generateContent``. No legacy
+imports.
 
-A subscription is the only automatic path for kernel work. Default prompts run on ``MODEL``
-(``gemini-4-neon-high`` through ``agy -p``); when ``agy`` cannot run (quota, auth, missing CLI, or
-model unavailable), the call falls back once to ``FALLBACK_MODEL`` (``claude-opus-5-6``) on the
-Claude subscription CLI. PDF document reads go directly to ``claude -p``. ``CLAUDE_API_KEY``
-(metered billing) is read only when the caller passes ``allow_api_key=True`` for one run and the
-Claude subscription reports quota exhaustion. No provider key is inherited by a child process, so
-an ambient key cannot switch a call to metered billing. When a Claude plan does not include the
-Claude model asked for, the call is made once more on ``CLAUDE_FALLBACK_MODEL``, on the same
-subscription.
+A subscription is the only automatic path for kernel work. Callers go through ``llm.call()`` (or
+``llm.writer()``), which enforces the PT protected windows, routes default prompts on ``MODEL``
+(``gemini-4-neon-high`` through ``agy``), falls back once to ``FALLBACK_MODEL``
+(``claude-opus-5-6``) on the Claude subscription CLI when ``agy`` cannot run (quota, auth, missing
+CLI, or model unavailable) and ``fallback=True``, and records every attempt in ``runs``. Cross-
+family judges and ``modeleval`` contestants pass ``fallback=False``. PDF document reads go
+directly to ``claude -p``. ``CLAUDE_API_KEY`` (metered billing) is read only when the caller
+passes ``allow_api_key=True`` for one run and the Claude subscription reports quota exhaustion. No
+provider key is inherited by a child process, so an ambient key cannot switch a call to metered
+billing. When a Claude plan does not include the Claude model asked for, the call is made once
+more on ``CLAUDE_FALLBACK_MODEL``, on the same subscription.
 
 ``gemini`` is metered (available for a model eval candidate with a per-run spend cap).
 ``GEMINI_API_KEY`` comes from the app env file or the process and is sent only in
@@ -24,6 +27,7 @@ import base64
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -73,7 +77,11 @@ _MODEL_UNAVAILABLE = re.compile(
 _AUTH = ("authentication", "oauth token", "token has expired", "invalid api key", "/login")
 _AUTH += ("not logged in", "credit balance")
 _AGY_SIZE = re.compile(r"(context|token|length|size|input)\w*( window)? limit|too (long|large)")
-_AGY_QUOTA = re.compile(r"quota|limit|resource.?exhausted")
+_AGY_QUOTA = re.compile(
+    r"quota|resource.?exhausted|"
+    r"(?:rate|usage|weekly|daily|session|hourly|5-hour|spend|request|credit)s?[\s_-]+limit|"
+    r"limit\s+will\s+reset|too many requests|\b429\b"
+)
 _AGY_AUTH = re.compile(
     r"sign in|signed out|not logged in|unauthenticated|authentication (required|failed|timed out)"
 )
@@ -96,10 +104,12 @@ class LLMError(Exception):
         output_tokens: int | None = None,
         cost_usd: float | None = None,
         fallback_from: str | None = None,
+        primary_error: str | None = None,
     ) -> None:
         super().__init__(reason)
         self.reason, self.model, self.elapsed_ms = reason, model, elapsed_ms
         self.transport, self.fallback_from = transport, fallback_from
+        self.primary_error = primary_error
         self.input_tokens, self.output_tokens, self.cost_usd = (
             input_tokens,
             output_tokens,
@@ -116,7 +126,24 @@ class Completion:
     input_tokens: int | None = None
     output_tokens: int | None = None
     cost_usd: float | None = None
-    fallback_from: str | None = None  # the model asked for, when the plan does not include it
+    fallback_from: str | None = None  # the model(s) asked for before fallback answered
+    primary_error: str | None = None  # why the earlier attempt(s) fell back
+
+
+@dataclass
+class SpendBudget:
+    """Per-run USD cap for metered Gemini candidate calls inside ``eval run``."""
+
+    cap_usd: float
+    spent_usd: float = 0.0
+
+
+def strip_fences(text: str) -> str:
+    """Strip a single outer Markdown code fence (`` ```...``` ``) if present."""
+    body = text.strip()
+    if body.startswith("```") and "\n" in body:
+        body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    return body
 
 
 _PAUSES = {TRANSPORT: {"quota"}, AGY_TRANSPORT: {"quota", "auth", "no_cli"}}
@@ -203,6 +230,28 @@ def signed_in() -> bool:
     return isinstance(payload, dict) and cast("dict[str, Any]", payload).get("loggedIn") is True
 
 
+def agy_signed_in() -> bool:
+    """``agy models``: true when the Antigravity CLI is installed and signed in. No model call."""
+    binary = shutil.which("agy")
+    if binary is None:
+        return False
+    try:
+        run = subprocess.run(
+            [binary, "models"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            env=_env(),
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    if run.returncode != 0 or not run.stdout.strip():
+        return False
+    combined = (run.stdout + "\n" + run.stderr).lower()
+    return not _AGY_AUTH.search(combined)
+
+
 def _reason(text: str, default: str) -> str:
     low = text.lower()
     if any(p in low for p in _QUOTA):
@@ -216,6 +265,39 @@ def _num(value: object) -> int | None:
     return int(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
 
 
+def _chain(first: str | None, second: str | None) -> str | None:
+    if first and second and first != second:
+        return f"{first} -> {second}"
+    return first or second
+
+
+def _remaining(
+    deadline: float | None,
+    timeout_s: int,
+    *,
+    start: float,
+    model: str,
+    transport: str,
+    fallback_from: str | None = None,
+    primary_error: str | None = None,
+) -> int:
+    """Remaining seconds in the cumulative call budget; raises ``timeout`` once exhausted."""
+    if deadline is None:
+        return timeout_s
+    left = deadline - time.monotonic()
+    if left <= 0:
+        elapsed = int((time.monotonic() - start) * 1000)
+        raise LLMError(
+            "timeout",
+            model=model,
+            elapsed_ms=elapsed,
+            transport=transport,
+            fallback_from=fallback_from,
+            primary_error=primary_error,
+        )
+    return min(timeout_s, max(1, math.ceil(left)))
+
+
 def _claude_complete(
     prompt: str,
     *,
@@ -223,33 +305,89 @@ def _claude_complete(
     timeout_s: int,
     allow_api_key: bool,
     documents: Sequence[bytes] = (),
+    _deadline: float | None = None,
+    _start: float | None = None,
 ) -> Completion:
     """Run one prompt through ``claude -p`` on the subscription. A plan without ``model`` gets
     one try on ``CLAUDE_FALLBACK_MODEL``; with ``allow_api_key``, a ``quota`` failure retries once
-    on ``CLAUDE_API_KEY`` (failing closed as ``quota_no_api_key`` when no key is configured)."""
+    on ``CLAUDE_API_KEY`` using the active model (failing closed as ``quota_no_api_key`` when no
+    key is configured). All attempts share one cumulative ``timeout_s`` deadline."""
+    start = time.monotonic() if _start is None else _start
+    deadline = start + timeout_s if _deadline is None else _deadline
+    active_model = model
+    fallback_from: str | None = None
+    primary_error: str | None = None
     try:
-        return _run(prompt, model=model, timeout_s=timeout_s, key=None, documents=documents)
+        return _run(
+            prompt,
+            model=model,
+            timeout_s=_remaining(
+                deadline, timeout_s, start=start, model=model, transport=TRANSPORT
+            ),
+            key=None,
+            documents=documents,
+        )
     except LLMError as error:
         failed = error
     if failed.reason == "model_unavailable" and model != CLAUDE_FALLBACK_MODEL:
+        primary_error = f"{failed.transport}:{failed.reason}"
+        fallback_from = model
+        active_model = CLAUDE_FALLBACK_MODEL
         try:
             done = _run(
                 prompt,
-                model=CLAUDE_FALLBACK_MODEL,
-                timeout_s=timeout_s,
+                model=active_model,
+                timeout_s=_remaining(
+                    deadline,
+                    timeout_s,
+                    start=start,
+                    model=active_model,
+                    transport=TRANSPORT,
+                    fallback_from=fallback_from,
+                    primary_error=primary_error,
+                ),
                 key=None,
                 documents=documents,
             )
-            return replace(done, fallback_from=model)
+            return replace(done, fallback_from=fallback_from, primary_error=primary_error)
         except LLMError as error:
-            error.fallback_from = model
+            error.fallback_from = fallback_from
+            error.primary_error = primary_error
             failed = error
     if failed.reason != "quota" or not allow_api_key:
         raise failed
+    meter_error = _chain(primary_error, f"{failed.transport}:{failed.reason}")
     key = api_key()
     if key is None:
-        raise LLMError("quota_no_api_key", model=model, transport=API_KEY_TRANSPORT)
-    return _run(prompt, model=model, timeout_s=timeout_s, key=key, documents=documents)
+        raise LLMError(
+            "quota_no_api_key",
+            model=active_model,
+            elapsed_ms=int((time.monotonic() - start) * 1000),
+            transport=API_KEY_TRANSPORT,
+            fallback_from=fallback_from,
+            primary_error=meter_error,
+        )
+    try:
+        done = _run(
+            prompt,
+            model=active_model,
+            timeout_s=_remaining(
+                deadline,
+                timeout_s,
+                start=start,
+                model=active_model,
+                transport=API_KEY_TRANSPORT,
+                fallback_from=fallback_from,
+                primary_error=meter_error,
+            ),
+            key=key,
+            documents=documents,
+        )
+        return replace(done, fallback_from=fallback_from, primary_error=meter_error)
+    except LLMError as error:
+        error.fallback_from = fallback_from
+        error.primary_error = meter_error
+        raise
 
 
 def complete(
@@ -259,42 +397,80 @@ def complete(
     timeout_s: int = 1200,
     allow_api_key: bool = False,
     documents: Sequence[bytes] = (),
+    fallback: bool = True,
 ) -> Completion:
     """Run one prompt on the active subscription transport. ``documents`` are PDFs the model reads
-    as pages (text and image) before the prompt; since ``agy -p`` accepts text only, PDF reads run
+    as pages (text and image) before the prompt; since ``agy`` accepts text only, PDF reads run
     through ``claude -p`` on ``FALLBACK_MODEL``.
 
-    Gemini models run through ``agy -p``. When ``agy`` fails with a deferrable error (quota, auth,
-    missing CLI) or unavailable model, the call falls back once to ``FALLBACK_MODEL`` on the Claude
-    subscription CLI; the result names the model that answered and, in ``fallback_from``, ``model``.
+    Gemini models run through ``agy`` (prompt on stdin, ``--output-format json``). When ``agy``
+    fails with a deferrable error (quota, auth, missing CLI) or unavailable model and
+    ``fallback=True``, the call falls back once to ``FALLBACK_MODEL`` on the Claude subscription
+    CLI; the result names the model that answered, the fallback chain in ``fallback_from``, and
+    the primary failure reason in ``primary_error``. All attempts share one cumulative
+    ``timeout_s`` deadline budget. Pass ``fallback=False`` for cross-family judges and model-eval
+    contestants so a Gemini call never silently switches families to Claude.
 
     With ``allow_api_key`` (the owner's per-run permission), a Claude ``quota`` failure retries
     once on ``CLAUDE_API_KEY``. A missing key fails as ``quota_no_api_key``.
     """
+    start = time.monotonic()
+    deadline = start + timeout_s
     if is_gemini(model):
         if documents:
+            if not fallback:
+                raise LLMError("documents_unsupported", model=model, transport=AGY_TRANSPORT)
             return _claude_complete(
                 prompt,
                 model=FALLBACK_MODEL,
                 timeout_s=timeout_s,
                 allow_api_key=allow_api_key,
                 documents=documents,
+                _deadline=deadline,
+                _start=start,
             )
         try:
-            return agy_complete(prompt, model=agy_model(model), timeout_s=timeout_s)
+            return agy_complete(
+                prompt,
+                model=agy_model(model),
+                timeout_s=_remaining(
+                    deadline,
+                    timeout_s,
+                    start=start,
+                    model=agy_model(model),
+                    transport=AGY_TRANSPORT,
+                ),
+            )
         except LLMError as failed:
-            if not (deferrable(failed) or failed.reason == "model_unavailable"):
+            if not fallback or not (deferrable(failed) or failed.reason == "model_unavailable"):
                 raise
+            primary = f"{failed.transport}:{failed.reason}"
         try:
+            left = _remaining(
+                deadline,
+                timeout_s,
+                start=start,
+                model=FALLBACK_MODEL,
+                transport=TRANSPORT,
+                fallback_from=model,
+                primary_error=primary,
+            )
             done = _claude_complete(
                 prompt,
                 model=FALLBACK_MODEL,
-                timeout_s=timeout_s,
+                timeout_s=left,
                 allow_api_key=allow_api_key,
+                _deadline=deadline,
+                _start=start,
             )
-            return replace(done, fallback_from=model)
+            return replace(
+                done,
+                fallback_from=_chain(model, done.fallback_from),
+                primary_error=_chain(primary, done.primary_error),
+            )
         except LLMError as error:
-            error.fallback_from = model
+            error.fallback_from = _chain(model, error.fallback_from)
+            error.primary_error = _chain(primary, error.primary_error)
             raise
     return _claude_complete(
         prompt,
@@ -302,6 +478,8 @@ def complete(
         timeout_s=timeout_s,
         allow_api_key=allow_api_key,
         documents=documents,
+        _deadline=deadline,
+        _start=start,
     )
 
 
@@ -461,6 +639,30 @@ def _agy_reason(text: str, default: str) -> str:
     return "quota" if _AGY_QUOTA.search(low) else default
 
 
+def _agy_error_text(body: Mapping[str, Any], stdout: str, stderr: str) -> str:
+    """Extract error text from an ``agy`` JSON envelope (including nested dict ``error``) plus
+    ``stderr``; when the envelope yields no error text, include raw ``stdout`` too."""
+    body_parts: list[str] = []
+    err_obj: object = body.get("error")
+    if isinstance(err_obj, dict):
+        err_map = cast("dict[str, Any]", err_obj)
+        for key in ("status", "message", "code"):
+            val: object = err_map.get(key)
+            if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val):
+                body_parts.append(str(val))
+    elif isinstance(err_obj, str) and err_obj:
+        body_parts.append(err_obj)
+    for key in ("status", "message", "response", "code"):
+        field_val: object = body.get(key)
+        if isinstance(field_val, (str, int)) and not isinstance(field_val, bool) and str(field_val):
+            body_parts.append(str(field_val))
+    if not body_parts and stdout:
+        body_parts.append(stdout)
+    if stderr:
+        body_parts.append(stderr)
+    return "\n".join(body_parts)
+
+
 def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) -> Completion:
     """Run one prompt (delivered on stdin) through ``agy --output-format json`` on the Antigravity
     subscription. Passing ``-p <arg>`` causes ``agy`` to ignore stdin, so the prompt goes on stdin
@@ -486,7 +688,7 @@ def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) 
     body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
     if run.returncode != 0 or body.get("status") != "SUCCESS":
         default = f"exit_{run.returncode}" if run.returncode else "bad_output"
-        raise fail(_agy_reason(run.stdout + run.stderr, default))
+        raise fail(_agy_reason(_agy_error_text(body, run.stdout, run.stderr), default))
     text = body.get("response")
     if not isinstance(text, str) or not text.strip():
         raise fail("bad_output")
@@ -494,7 +696,7 @@ def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) 
     tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
     return Completion(
         text.strip(),
-        model,
+        _answered(body, model),
         transport=AGY_TRANSPORT,
         elapsed_ms=int((time.monotonic() - start) * 1000),
         input_tokens=_num(tokens.get("input_tokens")),
@@ -631,6 +833,7 @@ def record(
         "purpose": purpose,
         "model": outcome.model,
         "fallback_from": outcome.fallback_from,
+        "primary_error": outcome.primary_error,
         "transport": outcome.transport,
         "elapsed_ms": outcome.elapsed_ms,
         "input_tokens": outcome.input_tokens,
@@ -655,3 +858,96 @@ def record(
     )
     if own:
         store.commit()
+
+
+def call(
+    store: KernelStore,
+    prompt: str,
+    *,
+    ticker: str,
+    purpose: str,
+    model: str = MODEL,
+    fallback: bool = True,
+    allow_api_key: bool = False,
+    documents: Sequence[bytes] = (),
+    spend_budget: SpendBudget | None = None,
+    check_protected: bool = True,
+    allow_eval_evening: bool = False,
+) -> Completion:
+    """Single recorded LLM gateway: enforces PT protected windows, routes subscription or capped
+    metered-eval calls, controls cross-family fallback, and writes one ``llm_call`` row."""
+    if check_protected:
+        from kernel import loop
+
+        if loop.in_protected_window(allow_eval_evening=allow_eval_evening):
+            blocked = LLMError(
+                "protected_window",
+                model=model,
+                transport=AGY_TRANSPORT if is_gemini(model) else TRANSPORT,
+            )
+            record(store, blocked, ticker=ticker, purpose=purpose, prompt=prompt)
+            raise blocked
+
+    def dispatch() -> Completion:
+        if is_gemini(model) and spend_budget is not None and model != agy_model(model):
+            if spend_budget.spent_usd >= spend_budget.cap_usd:
+                raise LLMError("spend_cap", model=model, transport=GEMINI_TRANSPORT)
+            key = gemini_key()
+            if key is None:
+                raise LLMError("no_gemini_key", model=model, transport=GEMINI_TRANSPORT)
+            try:
+                got = gemini(prompt, model=model, key=key)
+            except LLMError as error:
+                spend_budget.spent_usd += error.cost_usd or 0.0
+                raise
+            spend_budget.spent_usd += got.cost_usd or 0.0
+            return got
+        if is_gemini(model) and not fallback:
+            if documents:
+                raise LLMError("documents_unsupported", model=model, transport=AGY_TRANSPORT)
+            return agy_complete(prompt, model=agy_model(model))
+        extra: dict[str, Any] = {}
+        if allow_api_key:
+            extra["allow_api_key"] = True
+        if documents:
+            extra["documents"] = documents
+        return complete(prompt, model=model, **extra)
+
+    try:
+        done = dispatch()
+    except LLMError as error:
+        record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
+        raise
+    record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
+    return done
+
+
+def writer(
+    store: KernelStore,
+    purpose: str,
+    *,
+    model: str = MODEL,
+    fallback: bool = True,
+    allow_api_key: bool = False,
+    check_protected: bool = True,
+    allow_eval_evening: bool = False,
+) -> Callable[..., str]:
+    """Return a recorded Markdown writer ``(prompt, ticker, documents=()) -> artifacts.Written``."""
+    from kernel import artifacts
+
+    def write(prompt: str, ticker: str, documents: Sequence[bytes] = ()) -> str:
+        done = call(
+            store,
+            prompt,
+            ticker=ticker,
+            purpose=purpose,
+            model=model,
+            fallback=fallback,
+            allow_api_key=allow_api_key,
+            documents=documents,
+            check_protected=check_protected,
+            allow_eval_evening=allow_eval_evening,
+        )
+        return artifacts.Written(strip_fences(done.text), done.model)
+
+    return write

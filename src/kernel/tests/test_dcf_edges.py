@@ -88,17 +88,23 @@ def test_the_assumption_pass_keeps_legacy_prose_and_a_record_beside_each_edit(
     store: KernelStore,
 ) -> None:
     cite = _fcff(store)
-    answer = assumption_answer(cite, reasoning="Margins reach 30% by the terminal year.")
-    got, seen = _propose(store, answer)
+    bad = assumption_answer(cite, reasoning="Margins reach 30% by the terminal year.")
+    bad_got, seen = _propose(store, bad)
     assert "assumption_records" in seen[0] and "consensus_comparison" in seen[0]
-    assert got["changes"]["near_op_margin"] == "0.22" and got["record_issues"] == []
-    assert got["why"]["near_op_margin"]["anchor"].endswith(f"{cite}.")
-    assert set(got["why"]) == {"seg:Core:near", "seg:New:near", "near_op_margin",
-                               "terminal_op_margin", "exit_multiple"}  # fmt: skip
-    assert set(got["prose"]) == {"narrative", "consensus_comparison"}
-    assert got["withheld"]["reasoning"][0]["reason"] == "uncited_figure"  # the gate held it
+    assert bad_got["changes"]["near_op_margin"] == "0.22"
+    assert bad_got["why"]["near_op_margin"]["anchor"].endswith(f"{cite}.")
+    assert set(bad_got["why"]) == {"seg:Core:near", "seg:New:near", "near_op_margin",
+                                   "terminal_op_margin", "exit_multiple"}  # fmt: skip
+    assert set(bad_got["prose"]) == {"narrative", "consensus_comparison"}
+    assert bad_got["withheld"]["reasoning"][0]["reason"] == "uncited_figure"  # the gate held it
+    assert any("reasoning: withheld" in i for i in bad_got["record_issues"])
     assert len(store.series("dcf:ACME:fcff")) == 1  # a preview stores no run
+    with pytest.raises(dcf.DcfError, match=r"cannot be saved|withheld"):
+        dcf_assume.save(store, "ACME", bad_got, on="2026-11-29")
 
+    answer = assumption_answer(cite)
+    got, _ = _propose(store, answer)
+    assert got["record_issues"] == [] and got["withheld"] == {}
     row = dcf_assume.save(store, "ACME", got, on="2026-11-29")
     store.commit()
     detail = json.loads(row["detail_json"])
@@ -107,7 +113,6 @@ def test_the_assumption_pass_keeps_legacy_prose_and_a_record_beside_each_edit(
     assert kept["prose"]["narrative"] == answer["narrative"]
     assert kept["why"]["exit_multiple"]["counter_argument"].startswith("Competition")
     assert kept["model"] == "test" and len(kept["prompt_sha256"]) == 64
-    assert answer["reasoning"] not in row["detail_json"]  # withheld: only its failures stay
     with pytest.raises(dcf.DcfError, match="run changed"):
         dcf_assume.save(store, "ACME", got, on="2026-11-29")
 
