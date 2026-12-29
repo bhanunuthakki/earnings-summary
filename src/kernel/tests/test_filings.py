@@ -43,7 +43,7 @@ def plain(*texts: str) -> Rows:
 
 
 def file(
-    store: KernelStore, kind: str, end: str, rows: Rows, url: str = "", passage: str = "text"
+    store: KernelStore, kind: str, end: str | None, rows: Rows, url: str = "", passage: str = "text"
 ) -> int:
     document_id = store.insert_one(
         "documents", {"issuer_id": 1, "kind": kind, "period_end": end, "url": url}
@@ -764,3 +764,117 @@ def test_sec_reports_takes_the_prospectus_only_without_an_annual_report(
     assert sorted(asked) == wanted
     held = store.documents(issuer_id=1, kinds=[filings.PROSPECTUS])
     assert len(held) == (0 if "10-K" in forms else 1)
+
+
+def announced(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch, rows: Sequence[tuple[str, ...]]
+) -> list[acquire.Acquired]:
+    """What ``sec_reports`` keeps, extracted, for (form, filed, report date, items, text) rows."""
+    names = [f"0001-26-{n:03}" for n in range(len(rows))]
+    recent = {
+        "form": [r[0] for r in rows],
+        "accessionNumber": names,
+        "primaryDocument": [f"d{n}.htm" for n in range(len(rows))],
+        "filingDate": [r[1] for r in rows],
+        "reportDate": [r[2] for r in rows],
+        "items": [r[3] for r in rows],
+        "acceptanceDateTime": [f"{r[1]}T21:00:00.000Z" for r in rows],
+    }
+
+    def get(url: str) -> bytes:
+        if "submissions" in url:
+            return json.dumps({"fiscalYearEnd": "1231", "filings": {"recent": recent}}).encode()
+        name = url.rsplit("/", 1)[1]
+        if name.endswith("-index.htm"):
+            n = names.index(name.removesuffix("-index.htm"))
+            listed = [("MAIN", f"d{n}.htm", rows[n][0])]
+            listed += [("PRESS RELEASE", f"x{n}.htm", "EX-99.1")] if rows[n][0] == "8-K" else []
+            return index(listed).encode()
+        text = rows[int(name[1:-4])][4] if name[0] == "d" else f"Exhibit to {name}."
+        return f"<html><body><p>{text}</p></body></html>".encode()
+
+    monkeypatch.setattr(acquire, "_get", get)
+    return reports(store)
+
+
+TEN_K = "PART I Item 1. Business " + prose("Widgets")
+TALKS = "FORM 8-K cover. " * 120 + "Item 1.02 The merger talks with Beta ended."
+
+
+def test_announcements_after_the_quarter_go_from_sec_to_the_memo(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    announced(store, monkeypatch, [
+        ("8-K", "2026-12-09", "2026-12-07", "1.02,9.01", TALKS),
+        ("8-K", "2026-12-02", "", "5.02", "Item 5.02 The CFO left."),
+        ("8-K", "2026-11-20", "2026-11-19", "5.07", "Item 5.07 Votes."),
+        ("8-K", "2026-10-29", "2026-10-29", "2.02,8.01", "Item 2.02 Results."),
+        ("10-Q", "2026-10-30", QUARTER, "", "Item 2. Management's Discussion " + prose("Sales")),
+        ("8-K", "2026-08-04", "2026-08-03", "8.01", "Item 8.01 Before the quarter ended."),
+        ("10-K", "2026-02-20", YEAR, "", TEN_K),
+    ])  # fmt: skip
+    held = store.documents(issuer_id=1, kinds=[filings.OTHER_FILING])
+    assert {(d["period_end"], d["filed_at"], d["accession"]) for d in held} == {
+        ("2026-12-07", "2026-12-09T21:00:00+00:00", "0001-26-000"),  # the event, not the quarter
+        ("2026-12-02", "2026-12-02T21:00:00+00:00", "0001-26-001"),  # no report date: as filed
+    }
+    later = research.evidence(store, "ACME", DAY)["later_announcements"]
+    assert [row["event_date"] for row in later] == ["2026-12-07"] * 2 + ["2026-12-02"] * 2
+    assert "talks with Beta ended" in later[0]["text"]  # past the cover, before the exhibit
+    assert later[1]["text"].startswith("Exhibit") and later[2]["text"] == "Item 5.02 The CFO left."
+    assert all(set(row) == {"cite", "event_date", "text"} for row in later)
+    assert filings.later_announcements(store, 1, QUARTER, "2026-12-06") == later[2:]
+    assert filings.later_announcements(store, 1, "2026-12-07", DAY.isoformat()) == []
+
+
+def test_a_6k_that_reports_no_quarter_is_dated_by_its_event(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results = "Acme Reports Q3 2026 Results</p><table><tr><td></td><td>Three months ended "
+    results += "September 30,</td></tr><tr><td></td><td>2026</td><td>2025</td></tr><tr><td>Revenue"
+    results += "</td><td>$ 450.1</td><td>$ 275.7</td></tr></table><p>"
+    announced(store, monkeypatch, [
+        ("6-K", "2026-12-10", "2026-12-08", "", "Acme signed a lease."),
+        ("6-K", "2026-12-01", "2026-12-01", "", "Acme bought back shares."),
+        ("6-K", "2026-11-12", "2026-11-12", "", results),
+        ("6-K", "2026-11-05", QUARTER, "", "Dated to its quarter: the earnings step reads it."),
+        ("20-F", "2026-03-20", YEAR, "", TEN_K),
+    ])  # fmt: skip
+    kept = {
+        (d["kind"], d["period_end"])
+        for d in store.documents(issuer_id=1, kinds=[filings.OTHER_FILING, filings.EARNINGS])
+    }
+    assert kept == {
+        (filings.OTHER_FILING, "2026-12-08"),
+        (filings.OTHER_FILING, "2026-12-01"),
+        (filings.EARNINGS, QUARTER),
+    }
+    acquire.sec_filings(store, ticker="ACME", since=QUARTER, cik="1")
+    notice = store.document_by_accession("0001-26-003")  # it holds no results: its filing day
+    assert notice is not None and notice["period_end"] == "2026-11-05"
+
+
+def test_at_most_six_announcements_of_four_passages_each_are_read(store: KernelStore) -> None:
+    for day in range(1, 9):
+        file(
+            store, filings.OTHER_FILING, f"2026-12-0{day}", plain(*(f"Text {n}." for n in range(6)))
+        )
+    file(store, filings.OTHER_FILING, "2026-12-09", [])  # an ownership form: no text
+    later = filings.later_announcements(store, 1, QUARTER, DAY.isoformat())
+    days = [f"2026-12-0{day}" for day in range(8, 2, -1)]
+    assert [row["event_date"] for row in later] == [day for day in days for _ in range(4)]
+
+
+def test_a_source_with_no_period_end_does_not_stop_the_memo(store: KernelStore) -> None:
+    file(store, filings.ANNUAL, None, [item("I", "1", "We sell widgets.")])
+    file(store, filings.OTHER_FILING, "2026-12-07", plain("Item 8.01 The talks ended."))
+    assert "later_announcements" not in research.evidence(store, "ACME", DAY)  # no quarter end
+
+    def writer(asked: str, ticker: str) -> str:
+        return "## The case in brief\n\nThe company sells widgets."
+
+    memo = research.write(store, "ACME", writer, today=DAY, model=None)
+    assert (memo.status, memo.period_end) == ("saved", DAY.isoformat())
+    file(store, filings.QUARTERLY, QUARTER, [item("I", "2", "Sales rose.")])
+    (row,) = research.evidence(store, "ACME", DAY)["later_announcements"]
+    assert (row["event_date"], row["text"]) == ("2026-12-07", "Item 8.01 The talks ended.")

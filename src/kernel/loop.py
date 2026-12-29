@@ -35,7 +35,7 @@ One run, for every portfolio issuer:
    or after all reports when that report exists; its notes inform a new report and never
    cause one.
 
-LLM calls skip the protected windows in ``directives/llm_quota_scheduling.md``. The schedule
+LLM calls skip the protected windows in ``kernel/schedule/registry.json``. The schedule
 is ``kernel/schedule/counterread_loop.task.xml`` (every 4 hours from 01:20). Backup, doctor and the restore drill are
 not loop work: ``kernel/schedule/run_kernel_backup.bat`` runs them daily at 02:40.
 """
@@ -64,6 +64,7 @@ from kernel import (
     drivers,
     extract,
     facts,
+    filings,
     guards,
     insiders,
     ir_docs,
@@ -80,14 +81,14 @@ from kernel import (
 from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
-COVERAGE_MIN_QUARTERS = 6
-COVERAGE_TARGET_QUARTERS = 8
-# 13: 11 plus deck notes; 12: 10 plus deck notes, named as slides
-DECK_PROMPT_VERSION = "kernel-loop-readout@13"
+# 17: 16 plus deck notes; 15: 14 plus deck notes; 13: 11 plus deck notes; 12: 10 plus deck
+# notes, named as slides
+DECK_PROMPT_VERSION = "kernel-loop-readout@17"
+# 16: later announcements; 14: fact tokens;
 # 11: three lanes, estimates marked [e:] (a row of 2026-12-23 to 2026-12-25 under 11 is 10 plus deck
 # notes); 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in
 # evidence, Guided column
-PROMPT_VERSION = "kernel-loop-readout@11"
+PROMPT_VERSION = "kernel-loop-readout@16"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -330,7 +331,10 @@ def evidence(
         bundle["accounting_breaks"] = active_breaks
     if unpriced:
         return bundle | {"valuation_gaps": [f"valuation: {UNPRICED}"]}
-    priced = valuation.compute(store, ticker, as_of or dt.date.today())
+    day = as_of or dt.date.today()
+    if later := filings.later_announcements(store, issuer_id, period_end, day.isoformat()):
+        bundle["later_announcements"] = later
+    priced = valuation.compute(store, ticker, day)
     if priced.rows:
         bundle["valuation"] = priced.evidence()
     if priced.gaps:
@@ -350,8 +354,9 @@ def readout_evidence(
 
 def _semantic_readout_payload(bundle: Mapping[str, Any]) -> dict[str, Any]:
     """What a readout's evidence says, without how it is stored: no fact, passage or document
-    id, no fetch time and no ``agreement``. Left out: the valuation (it moves with every price)
-    and the open disclosure changes (dismissing one, or a peer's filing, moves them). A key
+    id, no fetch time and no ``agreement``. Left out: the valuation (it moves with every price),
+    the open disclosure changes (dismissing one, or a peer's filing, moves them) and the later
+    announcements (they inform a new readout and never cause one). A key
     added to ``evidence`` that must renew a readout belongs here too."""
 
     def ordered(rows: Iterable[object]) -> list[str]:
@@ -396,7 +401,8 @@ def readout_key(bundle: Mapping[str, Any]) -> str:
 def _exact_key(bundle: Mapping[str, Any]) -> str:
     """The key readouts were saved under before ``readout_key``: the exact bundle, ids and all.
     A quarter whose stored evidence has not moved since keeps that readout."""
-    exact = {k: v for k, v in bundle.items() if k not in {"valuation", "valuation_gaps"}}
+    left_out = {"valuation", "valuation_gaps", "later_announcements"}
+    exact = {k: v for k, v in bundle.items() if k not in left_out}
     exact["sources"] = [
         {k: v for k, v in s.items() if k not in {"period_end", "sha256"}} for s in bundle["sources"]
     ]
@@ -425,11 +431,13 @@ def assembled(
     *,
     as_of: dt.date | None = None,
 ) -> str:
-    """The writer's text with the code-written sections: the drivers table, then valuation. The
-    table shows the DCF of ``as_of``, by default the day a readout of the quarter is priced."""
+    """The writer's text, still naming its model, with the code-written sections: the drivers
+    table, then valuation. The table shows the DCF of ``as_of``, by default the day a readout of
+    the quarter is priced."""
     ends = drivers.quarter_ends(store, ticker, period_end)
     table = drivers.section(store, ticker, ends, text, as_of=as_of)
-    return valuation.with_line(drivers.with_table(text, table), priced)
+    body = valuation.with_line(drivers.with_table(text, table), priced)
+    return artifacts.Written(body, text.model) if isinstance(text, artifacts.Written) else body
 
 
 DECK_RULE = (
@@ -442,8 +450,16 @@ DECK_RULE = (
 )
 
 
+LATER_RULE = (
+    "The JSON's later_announcements are what the company filed about events after the quarter "
+    "(event_date), newest first. Where one ends or changes what the call or the release describes, "
+    "give the newer state with its date and its [p:] token, never the older one as current."
+)
+
+
 def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
     shown = {**bundle, "deck_notes": list(notes)} if notes else bundle
+    later = "later_announcements" in bundle
     return (
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
@@ -456,7 +472,7 @@ def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
         "the soft rules were not judged when its reason lists soft rules not ported (write "
         "it without a count). Put each figure and its cite in one sentence, before the full stop: "
         "a cite in the next sentence does not count. "
-        f"{DECK_RULE + ' ' if notes else ''}Return only the Markdown body.\n\n"
+        f"{DECK_RULE + ' ' if notes else ''}{LATER_RULE + ' ' if later else ''}Return only the Markdown body.\n\n"
         f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(shown, indent=1)}\n</evidence>"
     )
 
@@ -612,6 +628,12 @@ def revision(
             "before its full stop. A cite in the next sentence does not count: put the cite "
             "after the figure in that sentence, or split the sentence so each figure has its own."
         )
+    if any(f.reason.startswith(artifacts.ISSUER_MISMATCH) for f in failures):
+        listed += (
+            "\nFor an issuer_mismatch, cite this issuer's own fact for the figure. A figure of "
+            "another company needs a [p:] or [s:] cite that states it. If neither is on file, "
+            "remove it."
+        )
     if any(f.reason == "estimate_not_recorded" for f in failures):
         listed += "\nThis text takes no estimates of your own: leave each [e:] figure out."
     elif any(f.reason.startswith("estimate_") for f in failures):
@@ -717,6 +739,7 @@ def write_readout(
     notes = deck_notes.evidence(store, issuer_id, period_end)
     owner = thesis.get(ticker)
     asked = prompt(bundle, notes)
+    texts = [*bundle["passages"], *bundle.get("later_announcements", ()), *notes]
     priced = (  # code-written
         f"{valuation.HEADING}\nNot calculated: {UNPRICED}."
         if day is None
@@ -737,7 +760,6 @@ def write_readout(
             model=model,
             prompt_version=DECK_PROMPT_VERSION if notes else PROMPT_VERSION,
             thesis=owner,
-            relabel=attempt == REVISIONS,
         )
         if result.saved:
             if store.alert_exists(issuer_id, REFUSED_ALERT, stopped, open_only=True):
@@ -752,7 +774,7 @@ def write_readout(
             first = [asdict(f) for f in result.failures][:20]
         if attempt < REVISIONS:
             revised = writer(
-                revision(body, result.failures, asked, [*bundle["passages"], *notes], store=store),
+                revision(body, result.failures, asked, texts, store=store),
                 ticker,
             )
             body = assembled(store, ticker, period_end, revised, priced)
@@ -1007,9 +1029,10 @@ def acquire_issuer(
         ]
         return [f"{str(doc['period_end'])[:10]}:{doc['kind']}:{text}" for doc, text in said]
 
-    def filings() -> list[str]:
+    def filed_with_sec() -> list[str]:
         shown: list[str] = []
         filed = acquire.sec_filings(store, ticker=ticker, since=since)
+        filed += acquire.sec_announcements(store, ticker=ticker, since=since)
         # segment history wants 8 quarters of instances, more than the readout window
         filed += acquire.sec_instances(store, ticker=ticker, since=quarter_before(since, 24))
         for item in filed:
@@ -1030,7 +1053,7 @@ def acquire_issuer(
     steps: dict[str, Callable[[], Any]] = {
         "retried": retried,  # first: a document this pass fails to read waits for the next
         "sec": companyfacts,
-        "filings": filings,
+        "filings": filed_with_sec,
         "ir_docs": lambda: [
             f"{item.period_end}:{item.kind}:{item.reason or item.status}"
             for item in ir_docs.sync(store, ticker, since=since)

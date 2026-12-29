@@ -16,6 +16,7 @@ import pytest
 
 from kernel import __main__ as cli
 from kernel import lens_cli, lenses, llm, modeleval, ownerbar, reader, reader_v4, style
+from kernel.judge import STAND_IN, STAND_IN_JUDGE
 from kernel.store import KernelStore
 
 LIMIT = "You've hit your session limit · resets 4:20pm"
@@ -165,7 +166,7 @@ def test_agy_gets_the_prompt_on_stdin_and_no_key(monkeypatch: pytest.MonkeyPatch
     assert not any(PROMPT in part for part in argv)
     assert argv[3:] == [
         "--model", "gemini-4-neon-high", "--output-format", "json",
-        "--disable-slash-commands", "--no-server",
+        "--disable-slash-commands", "--no-server", "--sandbox", "--print-timeout", "1200s",
     ]  # fmt: skip
     assert not set(KEYS) & set(call["env"])
 
@@ -311,9 +312,9 @@ def test_a_grade_goes_to_another_family_than_the_writers(
 @pytest.mark.parametrize(
     ("writer", "stand_in"),
     [
-        (OPUS, modeleval.STAND_IN_JUDGE),
-        ("purpose:post_earnings_readout", modeleval.STAND_IN_JUDGE),
-        (modeleval.STAND_IN_JUDGE, OPUS),  # never the model that wrote it
+        (OPUS, STAND_IN_JUDGE),
+        ("purpose:post_earnings_readout", STAND_IN_JUDGE),
+        (STAND_IN_JUDGE, OPUS),  # never the model that wrote it
     ],
 )
 def test_a_claude_report_gets_a_labelled_grade_while_gemini_cannot_answer(
@@ -331,7 +332,7 @@ def test_a_claude_report_gets_a_labelled_grade_while_gemini_cannot_answer(
         return llm.Completion("{}", model)
 
     out = ownerbar.grade(store, "readout", "ACME", answer)
-    assert (out["judge"], out["judge_independence"]) == (stand_in, modeleval.STAND_IN)
+    assert (out["judge"], out["judge_independence"]) == (stand_in, STAND_IN)
     assert out["independent_grade"] == {
         "status": "queued", "judge": llm.AGY_MODEL, "reason": "auth",
     }  # fmt: skip

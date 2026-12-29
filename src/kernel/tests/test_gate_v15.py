@@ -14,7 +14,18 @@ from typing import Any
 
 import pytest
 
-from kernel import artifacts, ask, dcf, drivers, loop, modeleval, reader, research, valuation
+from kernel import (
+    artifacts,
+    ask,
+    dcf,
+    drivers,
+    loop,
+    modeleval,
+    portfolio,
+    reader,
+    research,
+    valuation,
+)
 from kernel.store import KernelStore
 from kernel.tests import dcf_synthetic as synthetic
 
@@ -113,7 +124,7 @@ def _estimates(store: KernelStore, body: str) -> list[dict[str, object]]:
 
 
 def test_every_figure_without_a_token_needs_its_source(store: KernelStore) -> None:
-    assert artifacts.GATE_VERSION == "gate-v16"  # the rules of v15, and the currency check
+    assert artifacts.GATE_VERSION == "gate-v18"  # the rules of v15, the issuer check, fact tokens
     assert _refused(store, "The 90-day NPL ratio was 7.3% [f:1].") == []
     for body, failure in (
         ("The NPL ratio was 7.3%.", ("7.3%", UNCITED)),
@@ -681,3 +692,60 @@ def test_every_engine_shows_all_its_rows_in_plain_english(
     assert model is not None and set(model.values) == {"bear", "base", "bull"}
     for label, *_ in model.paths:  # the gate dropped none of them
         assert f"| {label} |" in table, label
+
+
+# --- a text about one issuer cites no fact of another --------------------------------------------
+
+
+def _peer_revenue(store: KernelStore) -> str:
+    """BETA's revenue of $9.0 billion: its cite."""
+    store.begin()
+    store.insert_rows("issuers", [{"id": 2, "ticker": "BETA"}])
+    row = {"issuer_id": 2, "metric_key": "fin:revenue", "value": 9e9, "period_end": ENDS[-1]}
+    row |= {"period_type": "Q3", "unit": "USD", "currency": "USD", "dims_json": "{}"}
+    fact_id = store.insert_one("facts", row | {"kind": "reported", "status": "admitted"})
+    store.commit()
+    return f"[f:{fact_id}]"
+
+
+def test_no_path_about_one_issuer_takes_a_fact_of_another(store: KernelStore) -> None:
+    body = f"BETA's revenue was $9.0 billion {_peer_revenue(store)}."
+    prompts: list[str] = []
+
+    def writer(prompt: str) -> str:
+        prompts.append(prompt)
+        return body
+
+    answer = ask.ask(store, "ACME", "How does BETA compare?", writer, period_end=ENDS[-1])
+    assert answer.status == "refused" and len(prompts) == 2
+    assert [f["reason"].partition(":")[0] for f in answer.failures] == [artifacts.ISSUER_MISMATCH]
+    assert "cite this issuer's own fact" in prompts[1]
+    price = _series("weight:BETA", "weight", 0.1, "ratio") | {"ticker": "BETA"}
+    store.add_series([price])
+    for purpose in ("readout", "ask"):
+        case = {"ticker": "ACME", "period_end": ENDS[-1], "purpose": purpose}
+        (failure,) = modeleval.gate(store, case, body)
+        assert failure.reason.startswith(artifacts.ISSUER_MISMATCH)
+        assert modeleval.gate(store, case | {"ticker": "BETA"}, body) == []
+
+
+def test_a_portfolio_question_cites_any_issuer(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store.begin()
+    store.insert_rows("issuers", [{"id": 3, "ticker": ask.PORTFOLIO}])
+    store.commit()
+    evidence: tuple[dict[str, Any], dict[str, str], set[str]] = ({"as_of": ENDS[-1]}, {}, set())
+
+    def held(
+        _store: KernelStore, *, on: dt.date
+    ) -> tuple[dict[str, Any], dict[str, str], set[str]]:
+        return evidence
+
+    monkeypatch.setattr(portfolio, "evidence", held)
+    body = (
+        f"BETA's revenue was $9.0 billion {_peer_revenue(store)} and "
+        "ACME's 90-day NPL ratio was 7.3% [f:1]."
+    )
+    answer = ask.ask(store, ask.PORTFOLIO, "Compare them", lambda _: body, today=DAY)
+    assert (answer.status, answer.failures) == ("answered", [])

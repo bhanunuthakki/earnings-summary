@@ -108,6 +108,9 @@ matter this quarter in full. No preamble, no sign-off.
 ## Citation rules (the gate enforces them)
 
 - Put the cite token in the same sentence as the figure, before the full stop.
+- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
+  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
+  currency or cite to it.
 - `[f:<id>]` cites a fact; `[p:<id>]` a passage that states the number; `[s:<id>]` a dated
   market, consensus, multiple or DCF row; `[t:<rule_id>]` a rule. A threshold from a rule
   needs its `[t:<rule_id>]` in the sentence.

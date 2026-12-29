@@ -1,3 +1,4 @@
 # Directives
 
-`directive_manifest.json` is the index and authority graph; `make instruction-check` validates it.
+One file per topic; each is the current policy or runbook for its subject. `make instruction-check`
+fails on a kernel reference to a directive that does not exist.

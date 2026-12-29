@@ -880,5 +880,4 @@ def stamp(
         prompt_version=last["prompt_version"],
         thesis=thesis.get(ticker),
         verdict_period=verdict_period,
-        relabel=True,
     )

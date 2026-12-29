@@ -1,8 +1,8 @@
 """``etf.overlap``: what a held ETF owns that the book already owns (look-through).
 
 Holdings snapshots are ``series`` rows (``kind`` ``weight``, key ``holding:<ETF>:<name>``)
-copied once from legacy at the K8 cutover; ETF collection is retired
-(``directives/etf_data.md``), so no fetcher refreshes them. A snapshot whose weights sum
+copied once from legacy at the K8 cutover; ETF collection is retired, so no fetcher refreshes
+them. A snapshot whose weights sum
 below 98% is partial: it supports only the matched weight it shows, never a total.
 """
 

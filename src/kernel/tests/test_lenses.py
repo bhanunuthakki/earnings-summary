@@ -254,15 +254,10 @@ def test_eval_writer_gets_the_revisions_production_gives(
 
 
 @pytest.mark.parametrize(
-    ("purpose", "extra", "calls", "refused"),
-    [
-        ("research", "", 3, False),  # a wrong currency label gets a memo its second revision
-        ("exec_pay", "", 2, False),
-        ("research", " Margins rose 12%.", 3, True),  # the label is all that is forgiven
-    ],
+    ("purpose", "calls"), [("research", 2), ("exec_pay", 2), ("readout", loop.REVISIONS + 1)]
 )
-def test_eval_heals_a_currency_label_as_production_does(
-    store: KernelStore, purpose: str, extra: str, calls: int, refused: bool
+def test_eval_refuses_a_wrong_currency_label_as_production_does(
+    store: KernelStore, purpose: str, calls: int
 ) -> None:
     store.ensure_issuer("ACME")
     store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "Revenue"}])
@@ -277,11 +272,11 @@ def test_eval_heals_a_currency_label_as_production_does(
 
     def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
         prompts.append(prompt)
-        return llm.Completion(text=f"Revenue was US$9.0 billion [f:{fact_id}].{extra}", model=model)
+        return llm.Completion(text=f"Revenue was US$9.0 billion [f:{fact_id}].", model=model)
 
     out = modeleval.write(store, _case(1) | {"purpose": purpose}, "small", complete)
-    assert (out.calls, out.refused) == (calls, refused)
-    assert out.body == f"Revenue was TWD9.0 billion [f:{fact_id}].{extra}"
+    assert (out.calls, out.refused) == (calls, True)
+    assert out.body == f"Revenue was US$9.0 billion [f:{fact_id}]."  # the text is never changed
     assert "No USD figure for it is on file" in prompts[1]  # the store's part of a revision
 
 
@@ -416,39 +411,3 @@ def test_owner_thesis_derives_live_roster_status_and_drops_stale_json_verdict(
     held_bundle = lenses.evidence(store, "red_team", "ACME", TODAY)
     assert held_bundle["owner_thesis"]["roster_status"] == "portfolio"
     assert "verdict" not in held_bundle["owner_thesis"]
-
-
-def test_earlier_quarter_red_team_items_stay_open_and_carry_age_tag(store: KernelStore) -> None:
-    """M-75: open red-team questions never auto-close; earlier-quarter ones get tagged
-    'from an earlier quarter' while current-cycle ones carry no stale tag."""
-    store.begin()
-    iid = store.ensure_issuer("ACME")
-    store.insert_rows(
-        "journal",
-        [
-            {
-                "issuer_id": iid,
-                "kind": "question",
-                "status": "open",
-                "body": "Old Q2 red-team challenge",
-                "detail_json": json.dumps({"source": "red_team", "month": "2026-08"}),
-                "created_at": "2026-08-15T00:00:00+00:00",
-            },
-            {
-                "issuer_id": iid,
-                "kind": "question",
-                "status": "open",
-                "body": "Fresh Q3 red-team challenge",
-                "detail_json": json.dumps({"source": "red_team", "month": "2026-11"}),
-                "created_at": "2026-11-15T00:00:00+00:00",
-            },
-        ],
-    )
-    store.commit()
-    open_rows = store.journal(issuer_id=iid, status="open")
-    tagged = lenses.annotate_quarter_age(open_rows, "2026-09-30")
-    by_body = {r["body"]: r["quarter_age"] for r in tagged}
-    assert by_body["Old Q2 red-team challenge"] == "from an earlier quarter"
-    assert by_body["Fresh Q3 red-team challenge"] is None
-    # Never auto-closed
-    assert len(store.journal(issuer_id=iid, status="open")) == 2

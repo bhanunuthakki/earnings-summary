@@ -11,7 +11,7 @@ import pytest
 import requests
 
 from kernel import __main__ as cli
-from kernel import acquire, artifacts, extract, facts, loop, market, passages, valuation
+from kernel import acquire, artifacts, extract, facts, llm, loop, market, passages, valuation
 from kernel.store import KernelStore
 
 
@@ -59,6 +59,22 @@ SEC = {
         b'<p data-transcript-speaker-name="true">Jane Roe</p><p>Revenue grew 12% this quarter.</p></div>'
     ),
 }
+
+
+def _filed(accession: str, form: str, text: str) -> dict[str, bytes]:
+    """The index and the one document of a filing with no exhibit."""
+    path = f"/Archives/edgar/data/1/{accession.replace('-', '')}/"
+    row = (
+        f'<tr><td>1</td><td>{form}</td><td><a href="{path}d.htm">d.htm</a></td><td>{form}</td></tr>'
+    )
+    return {
+        f"https://www.sec.gov{path}{accession}-index.htm": f"<table>{row}</table>".encode(),
+        f"https://www.sec.gov{path}d.htm": f"<html><p>{text}</p></html>".encode(),
+    }
+
+
+SEC |= _filed("0000000001-26-000009", "8-K", "Item 8.01 The merger talks with Beta ended.")
+SEC |= _filed("0000000001-26-000008", "6-K", "Acme signed a lease.")
 
 
 def _cik(ticker: str) -> str:
@@ -153,7 +169,8 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
         store, db, since="2026-06-30", writer=writer, model="fake", now=noon, root=tmp_path
     )
     assert quoted == [["ACME"]] and result["market"] == "ok"  # prices before readouts
-    assert result["filings"] == {"ACME": ["text_only"]}  # kept, and it gave no fact
+    # the release is kept and gave no fact; then what the company announced after the quarter
+    assert result["filings"] == {"ACME": ["text_only", "acquired", "acquired"]}
     assert result["transcripts"] == {"ACME": ["2026-09-30:roic:acquired"]}
     assert result["insiders"] == {"ACME": {"acquired": 0, "failed": 0}}
     assert result["sweep"] == {
@@ -173,6 +190,8 @@ def test_loop_syncs_writes_one_gated_readout_and_reuses_it(
     assert [(r["status"], r["revisions"]) for r in result["readouts"]] == [("saved", 1)]
     assert "uncited_figure" in prompts[1] and "<evidence>" in prompts[0]
     assert "Jane Roe" in prompts[0]  # the call is evidence for the readout
+    assert loop.LATER_RULE in prompts[0] and "talks with Beta ended" in prompts[0]
+    assert '"event_date": "2026-10-20"' in prompts[0]
     assert result["status"] == "ok"
 
     again = loop.run_once(
@@ -228,7 +247,7 @@ def test_no_fetch_holds_the_write_lock_and_a_bad_document_does_not_stop_the_pass
         store, db, since="2026-06-30", writer=None, model=None, now=noon, root=tmp_path
     )
     assert held and not any(held)  # every fetch ran outside a transaction
-    assert result["filings"] == {"ACME": ["failed: ValueError: unreadable"]}
+    assert result["filings"] == {"ACME": ["failed: ValueError: unreadable"] * 3}
     assert result["transcripts"]["ACME"].startswith("failed: ValueError")  # the step, not the pass
     assert result["status"] == "ok" and store.document_by_accession(ACCESSION) is not None
 
@@ -240,6 +259,30 @@ def test_no_fetch_holds_the_write_lock_and_a_bad_document_does_not_stop_the_pass
         loop.run_once(store, db, since="2026-06-30", writer=None, model=None, now=noon)
     last = store.last_run("earnings_loop")
     assert last is not None and last["status"] == "failed"  # not left at "running"
+    store.close()
+
+
+def test_a_saved_readout_names_the_model_that_answered(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    call = acquire.store_bytes(
+        store, ticker="ACME", source="ir_doc", kind="ir_transcript", url="https://ir.acme.example/c",
+        content=b"Acme call.\n\nJane Roe, CFO\n\nWe had a good quarter.\n", period_end="2026-09-30",
+    )  # fmt: skip
+    store.commit()
+    extract.document(store, call.document_id or 0)
+    replies = iter([("Margin was 30%.", llm.MODEL), ("A good quarter.", llm.FALLBACK_MODEL)])
+
+    def complete(prompt: str, **_: Any) -> llm.Completion:
+        return llm.Completion(*next(replies))
+
+    monkeypatch.setattr(llm, "complete", complete)
+    writer = cli._llm_writer(store)  # pyright: ignore[reportPrivateUsage]
+    done = loop.write_readout(store, "ACME", "2026-09-30", writer, model=llm.MODEL)
+    assert (done.status, done.revisions) == ("saved", 1)
+    saved = store.artifact_by_id(done.artifact_id or 0)
+    assert saved is not None and saved["model"] == llm.FALLBACK_MODEL  # it wrote the saved text
     store.close()
 
 

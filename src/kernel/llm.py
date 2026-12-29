@@ -285,6 +285,21 @@ def _envelope(stdout: str, streamed: bool) -> object:
     return None
 
 
+def _answered(body: Mapping[str, Any], asked: str) -> str:
+    """The model that answered, as the CLI's result names it; ``asked`` when it names none. A
+    small helper model can be listed beside it: then the one asked for, else ``unknown``."""
+    named = body.get("model")
+    if isinstance(named, str) and named.strip():
+        used = [named.strip()]
+    else:
+        usage = body.get("modelUsage")
+        used = list(cast("dict[str, Any]", usage)) if isinstance(usage, dict) else []
+    names = {name.partition("[")[0] for name in used}  # "[1m]" is a context size, not a model
+    if len(names) > 1:
+        names = {name for name in names if name.startswith(asked)}
+    return names.pop() if len(names) == 1 else "unknown" if used else asked
+
+
 def _spawn(
     argv: Sequence[str],
     sent: str,
@@ -362,7 +377,7 @@ def _run(
     )
     return Completion(
         result.strip(),
-        model,
+        _answered(body, model),
         transport=transport,
         elapsed_ms=elapsed_ms,
         input_tokens=_num(tokens.get("input_tokens")),
@@ -398,7 +413,8 @@ def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) 
     if binary is None:
         raise LLMError("no_cli", model=model, transport=AGY_TRANSPORT)
     argv = [binary, "-p", _AGY_ASK, "--model", model, "--output-format", "json"]
-    argv += ["--disable-slash-commands", "--no-server"]
+    argv += ["--disable-slash-commands", "--no-server", "--sandbox"]
+    argv += ["--print-timeout", f"{timeout_s}s"]  # its own stop, should it outlive the kill
     start = time.monotonic()
 
     def fail(reason: str) -> LLMError:

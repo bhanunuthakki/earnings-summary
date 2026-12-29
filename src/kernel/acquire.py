@@ -5,9 +5,10 @@ issuer's SEC companyfacts snapshot, or its SEC earnings filings (``sec_filings``
 2.02 exhibits and quarter 6-Ks, discovered from the submissions index, with SEC's
 acceptance time as the arrival time), or its latest periodic reports (``sec_reports``: the
 primary 10-K/20-F/40-F and 10-Q documents, split into item sections at extraction, and a
-40-F's Annual Information Form and MD&A exhibits). An issuer outside SEC names its own
-results pages in ``issuers.json`` (``ir_releases``). Other URL discovery is the skill's job.
-The same bytes fetched twice give one document (two when a 40-F and a 6-K both file them). A
+40-F's Annual Information Form and MD&A exhibits). What it announced since then
+(``sec_announcements``: other material 8-Ks and 6-Ks) is dated by the event, never by a quarter.
+An issuer outside SEC names its own results pages in ``issuers.json`` (``ir_releases``). Other
+URL discovery is the skill's job. The same bytes fetched twice give one document (two when a 40-F and a 6-K both file them). A
 failed fetch is recorded on ``coverage`` with a reason, never as an empty document.
 """
 
@@ -17,15 +18,13 @@ import datetime as dt
 import functools
 import hashlib
 import html
-import ipaddress
 import json
 import os
 import re
-import socket
 from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, cast
 from urllib.parse import urljoin, urlparse
@@ -41,7 +40,11 @@ SEC_COMPANYFACTS_URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK{cik}.json
 SEC_SUBMISSIONS_URL = "https://data.sec.gov/submissions/CIK{cik}.json"
 SEC_ARCHIVE_URL = "https://www.sec.gov/Archives/edgar/data/{cik}/{folder}/"
 EARNINGS_KIND = "sec_earnings_filing"
-OTHER_FILING_KIND = "sec_filing_other"  # kept (bytes and accession), never a readout source
+OTHER_FILING_KIND = filings.OTHER_FILING  # an 8-K or 6-K that reports no quarter
+# The 8-K items that can change a thesis: agreements, deals, debt, restructuring, impairment,
+# delisting, auditors, restatement, leadership, and Reg FD and other events.
+MATERIAL_ITEMS = {"1.01", "1.02", "2.01", "2.03", "2.05", "2.06"}
+MATERIAL_ITEMS |= {"3.01", "4.01", "4.02", "5.02", "7.01", "8.01"}
 REPORT_KINDS = {
     "10-K": "sec_annual_report",
     "20-F": "sec_annual_report",
@@ -71,6 +74,7 @@ class Acquired:
     reason: str | None = None
 
 
+MAX_SEC_REDIRECTS = 5
 SEC_CONTACT_ENV = "EDGAR_USER_AGENT"  # set by the caller; SEC refuses anonymous agents
 
 
@@ -78,10 +82,24 @@ class SecContactMissing(requests.RequestException):
     """No SEC contact in the environment, so no request is sent."""
 
 
+def _is_sec(url: str) -> bool:
+    host = urlparse(url).hostname or ""
+    return host == "sec.gov" or host.endswith(".sec.gov")
+
+
+def _is_sec_https(url: str) -> bool:
+    return url.startswith("https://") and _is_sec(url)
+
+
+def _as_sent(url: str) -> str:
+    """The address ``requests`` connects to. ``urlparse`` reads the host of
+    ``https://evil.example\\@www.sec.gov/`` as SEC's, and ``requests`` as ``evil.example``."""
+    return requests.Request("GET", url).prepare().url or ""
+
+
 def user_agent(url: str) -> str:
     """SEC gets the operator's declared contact; other hosts get a generic agent."""
-    host = urlparse(url).hostname or ""
-    if host != "sec.gov" and not host.endswith(".sec.gov"):
+    if not _is_sec(url):
         return DEFAULT_USER_AGENT
     contact = os.environ.get(SEC_CONTACT_ENV, "").strip()
     if not contact:
@@ -90,9 +108,21 @@ def user_agent(url: str) -> str:
 
 
 def _get(url: str) -> bytes:
-    response = requests.get(url, headers={"User-Agent": user_agent(url)}, timeout=60)
-    response.raise_for_status()
-    return response.content
+    """SEC's own files by a plain request; any other host's by the pinned public fetch, for its
+    address can come from a page or a feed. A redirect may not take the SEC contact elsewhere."""
+    url = _as_sent(url)
+    if not _is_sec_https(url):
+        return _fetch_public(url)
+    for _ in range(MAX_SEC_REDIRECTS + 1):
+        headers = {"User-Agent": user_agent(url)}
+        response = requests.get(url, headers=headers, timeout=60, allow_redirects=False)
+        if not response.is_redirect:
+            response.raise_for_status()
+            return response.content
+        url = _as_sent(urljoin(url, response.headers["Location"]))
+        if not _is_sec_https(url):
+            raise requests.exceptions.InvalidURL("redirect_left_sec")
+    raise requests.TooManyRedirects("too_many_redirects")
 
 
 def get(url: str) -> bytes:
@@ -210,31 +240,9 @@ MAX_BYTES = 200_000_000
 
 def _fetch_public(url: str) -> bytes:
     """One http(s) file, refusing a loopback or private address at every redirect hop."""
-    for _ in range(5):
-        parts = urlparse(url)
-        if parts.scheme not in {"http", "https"} or not parts.hostname:
-            raise ValueError("not_http")
-        for info in socket.getaddrinfo(parts.hostname, parts.port or 443):
-            if not ipaddress.ip_address(str(info[4][0])).is_global:
-                raise ValueError("private_address")
-        with requests.get(
-            url,
-            headers={"User-Agent": user_agent(url)},
-            timeout=60,
-            stream=True,
-            allow_redirects=False,
-        ) as response:
-            if response.is_redirect:
-                url = urljoin(url, response.headers.get("Location", ""))
-                continue
-            response.raise_for_status()
-            body = bytearray()
-            for chunk in response.iter_content(1 << 20):
-                body += chunk
-                if len(body) > MAX_BYTES:
-                    raise ValueError("too_large")
-            return bytes(body)
-    raise ValueError("too_many_redirects")
+    from kernel import ir_docs  # builds on this module
+
+    return ir_docs.fetch_public_bytes(url, 60.0, MAX_BYTES)
 
 
 def restore_bytes(
@@ -314,6 +322,7 @@ class Filing:
     accepted_at: str
     period_end: str
     inferred: bool = False  # the period comes from the filing date; a results table confirms it
+    event_date: str = field(default="", compare=False)  # its period when it reports no quarter
 
 
 def _month_end(year: int, month: int) -> dt.date:
@@ -344,6 +353,25 @@ def last_quarter_end(day: dt.date, fye_month: int, *, inclusive: bool = False) -
         year, month = (year, month - 1) if month > 1 else (year - 1, 12)
 
 
+def _items(recent: Mapping[str, Sequence[str]], i: int) -> set[str]:
+    """The item numbers SEC lists for an 8-K."""
+    return set(recent["items"][i].split(",")) if recent.get("items") else set()
+
+
+def _event_date(recent: Mapping[str, Sequence[str]], i: int) -> str:
+    """The day an 8-K or 6-K is about: its report date, else the day it was filed."""
+    try:
+        return dt.date.fromisoformat(recent["reportDate"][i]).isoformat()
+    except ValueError:
+        return recent["filingDate"][i]
+
+
+def _accepted(recent: Mapping[str, Sequence[str]], i: int) -> str:
+    """SEC's acceptance time, else the day of filing."""
+    stamp = recent["acceptanceDateTime"][i] or recent["filingDate"][i]
+    return stamp.replace(".000Z", "+00:00").replace("Z", "+00:00")
+
+
 def earnings_filings(submissions: dict[str, Any], *, since: str) -> list[Filing]:
     """Earnings filings in an SEC submissions index, each with the fiscal quarter it reports.
 
@@ -361,7 +389,7 @@ def earnings_filings(submissions: dict[str, Any], *, since: str) -> list[Filing]
         filed = dt.date.fromisoformat(recent["filingDate"][i])
         reported = recent["reportDate"][i]
         inferred = False
-        if form == "8-K" and "2.02" in recent["items"][i].split(","):
+        if form == "8-K" and "2.02" in _items(recent, i):
             end = last_quarter_end(filed, fye_month)
         elif form == "6-K" and reported and reported != recent["filingDate"][i]:
             end = dt.date.fromisoformat(reported)
@@ -375,8 +403,30 @@ def earnings_filings(submissions: dict[str, Any], *, since: str) -> list[Filing]
             continue
         if end.isoformat() < since:
             continue
-        accepted = recent["acceptanceDateTime"][i].replace(".000Z", "+00:00").replace("Z", "+00:00")
-        out.append(Filing(recent["accessionNumber"][i], form, accepted, end.isoformat(), inferred))
+        event = _event_date(recent, i)
+        if event == end.isoformat():  # a 6-K dated to its quarter names no event day
+            event = filed.isoformat()
+        accession, accepted = recent["accessionNumber"][i], _accepted(recent, i)
+        out.append(Filing(accession, form, accepted, end.isoformat(), inferred, event))
+    return out
+
+
+def announcements(submissions: dict[str, Any], *, since: str) -> list[Filing]:
+    """The 8-Ks with a ``MATERIAL_ITEMS`` item and no results, and the 6-Ks not dated to a quarter
+    end, filed after ``since``. Each period is the event's day; an undated 6-K stays as
+    ``earnings_filings`` infers it, because only its text tells whether it reports the quarter."""
+    recent = cast(dict[str, list[str]], submissions.get("filings", {}).get("recent", {}))
+    quarterly = {f.accession: f for f in earnings_filings(submissions, since=since)}
+    out: list[Filing] = []
+    for i, form in enumerate(recent.get("form", [])):
+        if form not in ("8-K", "6-K") or recent["filingDate"][i] <= since[:10]:
+            continue
+        accession = recent["accessionNumber"][i]
+        if (known := quarterly.get(accession)) is not None:
+            out += [known] if known.inferred else []
+        elif form == "6-K" or _items(recent, i) & MATERIAL_ITEMS:
+            event = _event_date(recent, i)
+            out.append(Filing(accession, form, _accepted(recent, i), event, event_date=event))
     return out
 
 
@@ -460,6 +510,12 @@ def exhibit_urls(index_html: str) -> list[str]:
     return exhibits or [url for _, url, kind in documents if kind in {"6-K", "8-K"}]
 
 
+def announcement_urls(index_html: str) -> list[str]:
+    """An 8-K's main document, whose items say what happened, before its EX-99 exhibits."""
+    main = [url for _, url, kind in _index_documents(index_html) if kind == "8-K"]
+    return list(dict.fromkeys([*main, *exhibit_urls(index_html)]))
+
+
 def annual_exhibits(index_html: str) -> list[tuple[str, str]]:
     """(description and file name, URL) of the EX-99 exhibits that may hold a 40-F's annual
     text: those named as the AIF or MD&A first, then financial ones, and those named as financial
@@ -539,7 +595,8 @@ def sec_reports(
 ) -> list[Acquired]:
     """``acquire.sec_reports``: the latest annual report and the latest 10-Q filed after it
     (primary documents, and a 40-F's annual exhibits), so research reads the issuer's own
-    business, risk and MD&A text. A recent IPO gives its prospectus."""
+    business, risk and MD&A text. A recent IPO gives its prospectus. What the company announced
+    after the newest of them comes too (``announcements``)."""
     loaded = _submissions(store, ticker, today.isoformat(), "sec_annual_report", cik)
     if isinstance(loaded, Acquired):
         return [loaded]
@@ -561,11 +618,15 @@ def sec_reports(
             _failed(store, ticker, today.isoformat(), "sec_annual_report", "no_periodic_report")
         ]
     out: list[Acquired] = []
+    # A foreign filer's newest report is its annual one: look back one reported quarter at most.
+    fye_month = fiscal_month(str(submissions.get("fiscalYearEnd") or "1231"))
+    since = last_quarter_end(today - dt.timedelta(days=90), fye_month).isoformat()
     for kind, i in chosen.items():
         accession = recent["accessionNumber"][i]
         folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=accession.replace("-", ""))
         url = folder + recent["primaryDocument"][i]
         period_end = recent["reportDate"][i] or recent["filingDate"][i]
+        since = max(since, period_end)
         try:
             content = _get(url)
         except requests.RequestException as error:
@@ -589,6 +650,8 @@ def sec_reports(
         )
         if recent["form"][i].startswith("40-F"):
             out += _annual_exhibits(store, ticker, folder, accession, period_end, accepted)
+    for filing in announcements(submissions, since=since):
+        out += _keep_filing(store, ticker, cik, filing, fye_month)
     return out
 
 
@@ -718,37 +781,66 @@ def sec_filings(
     fye_month = fiscal_month(str(submissions.get("fiscalYearEnd") or "1231"))
     out: list[Acquired] = []
     for filing in earnings_filings(submissions, since=since):
-        if store.document_by_accession(filing.accession) is not None:
-            continue
-        folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=filing.accession.replace("-", ""))
-        try:
-            index = _get(f"{folder}{filing.accession}-index.htm").decode("utf-8", "replace")
-            contents = [(url, _get(url)) for url in exhibit_urls(index)]
-        except requests.RequestException as error:
-            reason = f"fetch_failed:{type(error).__name__}"
-            out.append(_failed(store, ticker, filing.period_end, EARNINGS_KIND, reason))
-            continue
+        out += _keep_filing(store, ticker, cik, filing, fye_month)
+    return out
+
+
+def sec_announcements(
+    store: KernelStore, *, ticker: str, since: str, cik: str | None = None
+) -> list[Acquired]:
+    """``acquire.sec_announcements``: the ``announcements`` since ``since`` that the kernel lacks."""
+    if issuers.results_pages(ticker) or not issuers.is_sec_filer(ticker):
+        return []
+    loaded = _submissions(store, ticker, since, OTHER_FILING_KIND, cik)
+    if isinstance(loaded, Acquired):
+        return [loaded]
+    cik, submissions = loaded
+    fye_month = fiscal_month(str(submissions.get("fiscalYearEnd") or "1231"))
+    out: list[Acquired] = []
+    for filing in announcements(submissions, since=since):
+        out += _keep_filing(store, ticker, cik, filing, fye_month)
+    return out
+
+
+def _keep_filing(
+    store: KernelStore, ticker: str, cik: str, filing: Filing, fye_month: int
+) -> list[Acquired]:
+    """One 8-K or 6-K that is not held yet, kept whole or not at all. One that proves to report no
+    quarter is dated by its event."""
+    if store.document_by_accession(filing.accession) is not None:
+        return []
+    announced = filing.period_end == filing.event_date
+    kind = OTHER_FILING_KIND if announced else EARNINGS_KIND
+    folder = SEC_ARCHIVE_URL.format(cik=int(cik), folder=filing.accession.replace("-", ""))
+    try:
+        index = _get(f"{folder}{filing.accession}-index.htm").decode("utf-8", "replace")
+        urls = announcement_urls(index) if announced else exhibit_urls(index)
+        contents = [(url, _get(url)) for url in urls]
+    except requests.RequestException as error:
+        reason = f"fetch_failed:{type(error).__name__}"
+        return [_failed(store, ticker, filing.period_end, kind, reason)]
+    if not announced:
         confirm = filing.period_end if filing.inferred else None
         kind = filing_kind(ticker, contents, confirm=confirm, fye_month=fye_month)
-        own = not store.in_transaction  # one filing's documents commit together
-        if own:
-            store.begin()
-        for url, content in contents:
-            out.append(
-                store_bytes(
-                    store,
-                    ticker=ticker,
-                    source="sec_edgar",
-                    kind=kind,
-                    url=url,
-                    content=content,
-                    period_end=filing.period_end,
-                    filed_at=filing.accepted_at,
-                    accession=filing.accession,
-                )
-            )
-        if own:
-            store.commit()
+    own = not store.in_transaction  # one filing's documents commit together
+    if own:
+        store.begin()
+    out = [
+        store_bytes(
+            store,
+            ticker=ticker,
+            source="sec_edgar",
+            kind=kind,
+            url=url,
+            content=content,
+            period_end=filing.event_date if kind == OTHER_FILING_KIND else filing.period_end,
+            filed_at=filing.accepted_at,
+            accession=filing.accession,
+        )
+        for url, content in contents
+    ]
+    if own:
+        store.commit()
     return out
 
 

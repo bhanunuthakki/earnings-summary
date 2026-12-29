@@ -307,7 +307,7 @@ def test_script_needs_no_xml_package_and_runs_standalone() -> None:
             roots |= {alias.name.partition(".")[0] for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
             roots.add(str(node.module).partition(".")[0])
-    assert roots - sys.stdlib_module_names == {"requests", "pypdf"}
+    assert roots - sys.stdlib_module_names == {"requests", "pypdf", "kernel"}
     env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
     done = subprocess.run(
         [sys.executable, str(SCRIPT_PATH), "watchlist"],

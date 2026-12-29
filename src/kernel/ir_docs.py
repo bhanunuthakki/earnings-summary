@@ -12,18 +12,23 @@ sha256 and extracted at once.
 from __future__ import annotations
 
 import datetime as dt
+import gzip
 import http.client
+import io
 import ipaddress
 import re
 import socket
 import sqlite3
 import ssl
+import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import IO, Any, cast
 
+import requests
 from requests.utils import DEFAULT_CA_BUNDLE_PATH
 
 from kernel import acquire, extract, facts, issuers, transcripts
@@ -57,8 +62,13 @@ _RELEASE_LABEL_RX = re.compile(
 )
 
 
-class UnsafeURLError(ValueError):
-    """Raised when a URL is not a safe public HTTP(S) target."""
+class UnsafeURLError(requests.exceptions.InvalidURL):
+    """Not a safe public HTTP(S) target; the text is the reason's code. It is a ``ValueError``,
+    and a request that failed to a caller of ``requests``."""
+
+
+class OversizeError(requests.RequestException, ValueError):
+    """The response is over the caller's byte limit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,11 +90,11 @@ BytesFetcher = Callable[[str, float], bytes]
 # --- Public-IP-only pinned HTTP(S) transport ------------------------------------------------
 
 
-def _ensure_global_address(address: str, *, url: str) -> None:
+def _ensure_global_address(address: str) -> None:
     try:
         ip = ipaddress.ip_address(address)
     except ValueError as exc:
-        raise UnsafeURLError(f"unparseable resolved address blocked: {url!r}") from exc
+        raise UnsafeURLError("private_address") from exc
     if (
         not ip.is_global
         or ip.is_multicast
@@ -94,22 +104,22 @@ def _ensure_global_address(address: str, *, url: str) -> None:
         or ip.is_link_local
         or ip.is_unspecified
     ):
-        raise UnsafeURLError(f"non-public host blocked: {url!r}")
+        raise UnsafeURLError("private_address")
 
 
 def _resolve_public_addresses(
-    host: str, port: int, *, url: str
+    host: str, port: int
 ) -> tuple[tuple[int, int, int, tuple[Any, ...]], ...]:
     try:
         resolved = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (OSError, UnicodeError) as exc:
-        raise UnsafeURLError(f"host resolution failed: {url!r}") from exc
+        raise UnsafeURLError("unresolved_host") from exc
     if not resolved:
-        raise UnsafeURLError(f"host resolved to no addresses: {url!r}")
+        raise UnsafeURLError("unresolved_host")
     endpoints: list[tuple[int, int, int, tuple[Any, ...]]] = []
     seen: set[tuple[int, tuple[Any, ...]]] = set()
     for family, socktype, proto, _canonname, sockaddr in resolved:
-        _ensure_global_address(str(sockaddr[0]), url=url)
+        _ensure_global_address(str(sockaddr[0]))
         key = (family, tuple(sockaddr))
         if key not in seen:
             seen.add(key)
@@ -119,28 +129,30 @@ def _resolve_public_addresses(
 
 def ensure_safe_public_url(url: str) -> str:
     """Return ``url`` unchanged if it is a public HTTP(S) target, else raise."""
-    parsed = urllib.parse.urlparse(url)
+    try:
+        parsed = urllib.parse.urlparse(url)
+        host, port = parsed.hostname or "", parsed.port
+    except ValueError as exc:  # a malformed IPv6 host or port
+        raise UnsafeURLError("malformed_url") from exc
     if parsed.scheme not in ("http", "https"):
-        raise UnsafeURLError(f"non-http(s) URL scheme blocked: {url!r}")
-    host = parsed.hostname or ""
+        raise UnsafeURLError("not_http")
     if not host:
-        raise UnsafeURLError(f"URL has no host: {url!r}")
+        raise UnsafeURLError("no_host")
     if host.lower() == "localhost" or host.lower().endswith(".localhost"):
-        raise UnsafeURLError(f"loopback host blocked: {url!r}")
+        raise UnsafeURLError("private_address")
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-        _resolve_public_addresses(host, port, url=url)
+        _resolve_public_addresses(host, port or (443 if parsed.scheme == "https" else 80))
     else:
-        _ensure_global_address(host, url=url)
+        _ensure_global_address(host)
     return url
 
 
 def _connect_public_socket(
     host: str, port: int, *, timeout: Any, source_address: tuple[str, int] | None
 ) -> socket.socket:
-    endpoints = _resolve_public_addresses(host, port, url=f"tcp://{host}:{port}")
+    endpoints = _resolve_public_addresses(host, port)
     last_error: OSError | None = None
     for family, socktype, proto, sockaddr in endpoints:
         sock: socket.socket | None = None
@@ -160,7 +172,7 @@ def _connect_public_socket(
                 sock.close()
     if last_error is not None:
         raise last_error
-    raise UnsafeURLError(f"host resolved to no connectable public address: {host!r}")
+    raise UnsafeURLError("unresolved_host")
 
 
 class PinnedPublicHTTPConnection(http.client.HTTPConnection):
@@ -238,7 +250,7 @@ class _PinnedPublicHTTPSHandler(urllib.request.HTTPSHandler):
 
 def safe_redirect_url(current_url: str, location: str) -> str:
     if not location:
-        raise UnsafeURLError("redirect response has no Location header")
+        raise UnsafeURLError("no_redirect_target")
     return ensure_safe_public_url(urllib.parse.urljoin(current_url, location))
 
 
@@ -270,8 +282,11 @@ class _GuardedHTTPRedirectHandler(urllib.request.HTTPRedirectHandler):
         headers: http.client.HTTPMessage,
         newurl: str,
     ) -> urllib.request.Request | None:
-        safe_redirect_url(req.full_url, newurl)
-        return super().redirect_request(req, fp, code, msg, headers, newurl)
+        target = safe_redirect_url(req.full_url, newurl)
+        following = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if following is not None:  # the SEC contact is for SEC alone
+            following.add_header("User-Agent", acquire.user_agent(target))
+        return following
 
 
 def build_public_opener() -> urllib.request.OpenerDirector:
@@ -284,16 +299,38 @@ def build_public_opener() -> urllib.request.OpenerDirector:
     )
 
 
-def fetch_public_bytes(url: str, timeout_s: float = 30.0) -> bytes:
-    """Download one public URL through the pinned opener with a strict byte cap."""
+def fetch_public_bytes(
+    url: str, timeout_s: float = 30.0, max_bytes: int = _MAX_RESOURCE_BYTES
+) -> bytes:
+    """Download one public URL through the pinned opener with a strict byte cap. A failure is the
+    exception ``requests`` has for it, so a caller handles this fetch and an SEC one alike."""
+    url = requests.Request("GET", url).prepare().url or ""  # a scraped link can hold spaces
     ensure_safe_public_url(url)
-    req = urllib.request.Request(
-        url, headers={"User-Agent": acquire.DEFAULT_USER_AGENT}, method="GET"
-    )
-    with build_public_opener().open(req, timeout=timeout_s) as response:
-        body = cast(bytes, response.read(_MAX_RESOURCE_BYTES + 1))
-    if len(body) > _MAX_RESOURCE_BYTES:
-        raise ValueError(f"response exceeded {_MAX_RESOURCE_BYTES} bytes: {url!r}")
+    headers = {"User-Agent": acquire.user_agent(url), "Accept": "*/*"}
+    req = urllib.request.Request(url, headers=headers, method="GET")
+    try:
+        with build_public_opener().open(req, timeout=timeout_s) as response:
+            body = cast(bytes, response.read(max_bytes + 1))
+            if response.length and len(body) <= max_bytes:
+                raise requests.ConnectionError("incomplete_response")
+            packed = response.headers.get("Content-Encoding", "").lower() == "gzip"
+            if packed and len(body) <= max_bytes:
+                body = gzip.GzipFile(fileobj=io.BytesIO(body)).read(max_bytes + 1)
+    except requests.RequestException:
+        raise
+    except urllib.error.HTTPError as error:
+        error.close()
+        answer = requests.Response()
+        answer.status_code, answer.url = error.code, url
+        raise requests.HTTPError(f"HTTP {error.code}", response=answer) from None
+    except (OSError, EOFError, http.client.HTTPException, zlib.error) as error:
+        cause = error.reason if isinstance(error, urllib.error.URLError) else error
+        if isinstance(cause, requests.RequestException):  # refused when its host was resolved
+            raise cause from None
+        kind = requests.Timeout if isinstance(cause, TimeoutError) else requests.ConnectionError
+        raise kind(type(cause).__name__) from error
+    if len(body) > max_bytes:
+        raise OversizeError("too_large")
     return body
 
 

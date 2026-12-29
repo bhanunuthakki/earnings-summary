@@ -16,17 +16,20 @@ import json
 import os
 import re
 import statistics
+import sys
 import time
-import xml.etree.ElementTree as ET
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, NoReturn, cast
-from xml.parsers import expat
+from typing import Any, cast
 
 import requests
 from pypdf import PdfReader
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[4]))  # src/, when PYTHONPATH is not set
+
+from kernel import safe_xml
 
 SKILL_DIR = Path(__file__).resolve().parents[1]
 WATCHLIST_PATH = SKILL_DIR / "references" / "watchlist.json"
@@ -192,36 +195,6 @@ def _default_fetch(url: str, headers: Mapping[str, str]) -> bytes:
     raise last_exc
 
 
-class _PrologClearError(Exception):
-    """Raised on the root element once the XML prolog passes without entities."""
-
-
-def _forbid(*_args: object) -> NoReturn:
-    raise ET.ParseError("XML entity declarations and external references are forbidden")
-
-
-def _prolog_done(_name: str, _attrs: object) -> NoReturn:
-    raise _PrologClearError
-
-
-def parse_xml(data: bytes) -> ET.Element:
-    """Parse XML, rejecting entities: the ``kernel.safe_xml`` guard, inline so this script
-    also runs without ``PYTHONPATH=src``."""
-    guard = expat.ParserCreate()
-    guard.SetParamEntityParsing(expat.XML_PARAM_ENTITY_PARSING_NEVER)
-    guard.EntityDeclHandler = _forbid
-    guard.UnparsedEntityDeclHandler = _forbid
-    guard.ExternalEntityRefHandler = _forbid
-    guard.StartElementHandler = _prolog_done
-    try:
-        guard.Parse(data, True)
-    except _PrologClearError:
-        pass
-    except expat.ExpatError as err:
-        raise ET.ParseError(str(err)) from err
-    return ET.fromstring(data)
-
-
 def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -235,7 +208,7 @@ def _text_of(elem: Any, names: Sequence[str]) -> str:
 
 
 def parse_cover_xml(xml_bytes: bytes) -> CoverMeta:
-    root = parse_xml(xml_bytes)
+    root = safe_xml.fromstring(xml_bytes)
     period = _text_of(root, ("periodOfReport",))
     amend = _text_of(root, ("amendmentType",)).upper()
     entry_raw = _text_of(root, ("tableEntryTotal",))
@@ -256,7 +229,7 @@ def parse_cover_xml(xml_bytes: bytes) -> CoverMeta:
 
 def parse_info_table_xml(xml_bytes: bytes) -> tuple[list[Position], int]:
     """Parse 13F informationTable XML, returning raw positions and row count."""
-    root = parse_xml(xml_bytes)
+    root = safe_xml.fromstring(xml_bytes)
     rows: list[Position] = []
     for elem in root.iter():
         if _local(str(elem.tag)).lower() != "infotable":
@@ -674,7 +647,7 @@ def parse_house_index_xml(
     xml_bytes: bytes, *, since: dt.date, member_filter: str | None = None
 ) -> list[dict[str, str]]:
     """Parse House Clerk {year}FD.xml and return PTR rows filed on or after ``since``."""
-    root = parse_xml(xml_bytes)
+    root = safe_xml.fromstring(xml_bytes)
     needle = (member_filter or "").strip().lower()
     rows: list[dict[str, str]] = []
     for member in root.findall(".//Member"):

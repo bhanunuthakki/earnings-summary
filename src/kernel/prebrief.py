@@ -33,7 +33,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@8"  # 8: 3-lane DCF model drivers table; 7: dated valuation in evidence, price-implied setup, grounding rules
+PROMPT_VERSION = "kernel-prebrief@9"  # 9: fact tokens; 8: 3-lane DCF model drivers table; 7: dated valuation in evidence, price-implied setup, grounding rules
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 MAX_RELEASE_LAG_DAYS = 150  # ignore late backfilled fetch timestamps as proxy filing dates
 DUE_DAYS = 3  # the brief exists this many days before the print
@@ -403,7 +403,6 @@ def write(
             prompt_version=PROMPT_VERSION,
             thesis=owner,
             verdict_period=plan.last_period,
-            relabel=attempt == 1,
         )
         if result.saved:
             return BriefResult(

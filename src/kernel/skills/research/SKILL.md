@@ -40,6 +40,10 @@ Include: earnings-summary-investing/references/research-bar.md
   their period and summary.
 - `call_qa`: recent earnings-call speaker turns (Q&A) when stored, each with a `[p:id]` cite
   and speaker.
+- `later_announcements`: when present, what the company filed about events after the latest
+  quarter (`event_date`), newest first, each with a `[p:id]` cite. Where one ends or changes what
+  an older passage describes (talks, a deal, a financing, a leader), write the newer state with
+  its date, never the older one as current.
 - `valuation`: dated third-party price and consensus rows, calculated multiples, and the
   latest DCF value and its upside (`dcf`, `dcf_upside` = `DCF / price - 1`) when stored,
   each with an `[s:id]` cite. A positive `dcf_upside` means the DCF is above the price, a
@@ -187,6 +191,9 @@ grew 12%, as the model assumed"): the gate checks the value only, so this is you
   `[e:<kind>@<period>]` (`Three lanes`). Elsewhere, never do arithmetic in prose: no growth rates, spreads, basis-point
   sums, ratios, differences, or implied figures the evidence does not state. Keep valuation
   tables and arithmetic code-only (do not write a `## Valuation` section or valuation table).
+- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
+  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
+  currency or cite to it.
 - For a company that does not report in USD, name the reporting currency beside each growth and
   cash figure: "revenue grew 50.9% in TWD [f:id]". `currency` in `financials` and
   `margin_bridge` gives it. Never call such a figure USD: growth in USD is another figure and

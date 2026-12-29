@@ -519,7 +519,7 @@ def test_an_issuer_with_no_figures_states_gaps(store: KernelStore) -> None:
 
 
 def test_the_skill_carries_the_reading_spine_and_the_evidence_blocks() -> None:
-    assert research.PROMPT_VERSION == "kernel-research@10"
+    assert research.PROMPT_VERSION == "kernel-research@12"
     text = loop.skill("research")
     spine = [
         "## The case in brief", "## How it makes money", "### Revenue segments and billing",
@@ -531,7 +531,8 @@ def test_the_skill_carries_the_reading_spine_and_the_evidence_blocks() -> None:
     shape = text[text.index("## Shape") :]
     places = [shape.index(f"`{heading}`") for heading in spine]
     assert places == sorted(places)
-    for name in ("segment_economics", "margin_bridge", "accounting_breaks", "owner_dcf_drivers"):
+    blocks = ("segment_economics", "margin_bridge", "accounting_breaks", "owner_dcf_drivers")
+    for name in (*blocks, "later_announcements"):
         assert f"- `{name}`" in text
     for label in ("`Inference:`", "`Unverified hypothesis:`", "`Undisclosed:`"):
         assert label in text

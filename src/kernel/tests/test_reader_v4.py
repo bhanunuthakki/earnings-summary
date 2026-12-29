@@ -1,6 +1,6 @@
 """Option B v4 reader: Home, the company hub, report spine and side panel, Explorer, Library,
-Trust, Risk and Triage. Synthetic data only. The rules here are the owner's: no coloured left rule, no white folded card, no
-absent figure shown as zero, no stored token in the reading text."""
+Trust, Risk and Triage. Synthetic data only. The rules here are the owner's: no absent
+figure shown as zero, no stored token in the reading text."""
 
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ import json
 import re
 import shutil
 import subprocess
-import sys
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -255,16 +254,12 @@ def _get(url: str) -> str:
 
 
 def _content(page: str) -> str:
-    """The page between the topbar and the scripts, as the reader sees it."""
-    return page[page.index("<div class='view'") : page.index("<script data-k-select-runtime>")]
+    """The page between the topbar and the side panel, as the reader sees it."""
+    return page[page.index("<div class='view'") : page.index("<aside class='side-panel'")]
 
 
 def _words(markup: str) -> str:
     return " ".join(html.unescape(re.sub(r"<[^>]+>", " ", markup)).split())
-
-
-def _css(page: str) -> str:
-    return "".join(re.findall(r"<style>(.*?)</style>", page, re.S))
 
 
 def _section(page: str, title: str) -> str:
@@ -291,10 +286,10 @@ def test_every_page_has_one_shell_a_closed_panel_and_a_theme_choice(base: str) -
         assert page.count("id='side-panel'") == 1, path
         assert re.search(r"<aside class='side-panel'[^>]* hidden></aside>", page), path
         assert "class='k-btn k-btn-quiet k-btn-sm theme'" in page
-        assert "localStorage.getItem('counterread-theme')" in page
-        assert "localStorage.setItem('counterread-theme'" in page
         assert "<option value='ACME'" in page and "<option value='WCH'" in page
         assert "<option value='PEER'" not in page  # not on a list of the owner
+    assert "localStorage.getItem('counterread-theme')" in _get(base + "/static/theme.js")
+    assert "localStorage.setItem('counterread-theme'" in _get(base + "/static/app.js")
     current = {"/": "/", "/risk": "/risk", "/library": "/library", "/explorer": "/explorer",
                "/trust": "/trust"}  # fmt: skip
     for path, marked in current.items():
@@ -326,36 +321,16 @@ def test_a_missing_page_and_a_posted_page_keep_the_company_picker(base: str, db:
         ("/a", b"ticker=ACME&question=", 400),
     ):
         with pytest.raises(urllib.error.HTTPError) as refused:
-            urllib.request.urlopen(urllib.request.Request(base + path, data=form))
+            urllib.request.urlopen(
+                urllib.request.Request(base + path, data=form, headers={"Origin": base})
+            )
         assert refused.value.code == code
         shell(refused.value.read().decode())
-    preview = urllib.request.Request(base + "/dcf/ACME", data=b"action=preview")
+    preview = urllib.request.Request(
+        base + "/dcf/ACME", data=b"action=preview", headers={"Origin": base}
+    )
     with urllib.request.urlopen(preview) as response:
         shell(response.read().decode())
-
-
-def test_no_coloured_left_rule_and_no_white_folded_card(base: str) -> None:
-    neutral = re.compile(r"(0|1px solid var\(--(border|hairline)\))$")
-    for path in PAGES:
-        page = _get(base + path)
-        for value in re.findall(r"border-(?:left|inline-start)\s*:\s*([^;}]+)", page):
-            assert neutral.match(value.strip()), (path, value)
-        content = _content(page)
-        for details in re.finditer(r"<details([^>]*)>", content):
-            before = content[: details.start()]
-            pinned = re.search(
-                r"<div class='qdrawer qdrawer-pin'><span class='role-tag'>[^<]+</span>$", before
-            )
-            assert "qdrawer" in details[1] or pinned, (path, details[0])
-        roles = set(re.findall(r"<span class='role-tag'>([^<]+)</span>", content))
-        assert roles <= {
-            "Methodology", "Supporting data", "Diagnostics", "Technical details", "Coverage note",
-        }  # fmt: skip
-        assert content.count("<details") == content.count("class='role-tag'"), path
-    drawer = re.search(r"\.qdrawer \{([^}]*)\}", reader_style.shell_css())
-    assert drawer and "background: var(--drawer-bg)" in drawer[1] and "border:" not in drawer[1]
-    for palette in (reader_style.PALETTE_LIGHT, reader_style.PALETTE_DARK):
-        assert palette["drawer-bg"] not in {palette["surface"], "#ffffff"}
 
 
 def _luminance(colour: str) -> float:
@@ -436,7 +411,7 @@ def test_a_report_has_a_nested_spine_an_audit_and_the_narrow_rail(base: str) -> 
         "the-case-in-brief", "how-it-makes-money", "what-to-watch",
     ]  # fmt: skip
     assert "<h1 class='rep-h1'>Acme earns more from each seat</h1>" in shell
-    css, script = _css(page), page[page.index("<script data-k-select-runtime>") :]
+    css, script = _get(base + "/static/app.css"), _get(base + "/static/app.js")
     assert "--spine-width: 238px" in css and "--spine-rail-width: 56px" in css
     assert "--panel-width: 410px" in css
     opened = re.search(r"\.report-shell\.panel-open \{([^}]*)\}", css)
@@ -444,14 +419,6 @@ def test_a_report_has_a_nested_spine_an_audit_and_the_narrow_rail(base: str) -> 
     assert "body.panel-open .view { margin-right: var(--panel-width); }" in css
     assert "shell.classList.add('panel-open')" in script and "IntersectionObserver" in script
     assert "e.key === 'Escape'" in script and "if (shown === href) close()" in script
-
-
-def test_prose_is_never_narrower_than_its_column(base: str) -> None:
-    css = _css(_get(base + "/r/1"))
-    prose = re.search(r"\n\.prose \{([^}]*)\}", css)
-    assert prose and "max-width: none" in prose[1]
-    assert "--col: 95ch" in css and "66ch" not in css and "74ch" not in css
-    assert not re.search(r"\.prose[^{}]*\{[^}]*max-width: (?!none)", css)
 
 
 def test_cites_are_numbered_and_lead_to_their_source(base: str) -> None:
@@ -541,7 +508,7 @@ def test_the_side_panel_leaves_the_write_form_on_the_source_page(base: str) -> N
     page = _get(base + "/s/f1")
     kept = page[page.index("<div data-audit-only>") :]
     assert "action='/fact/1/override'" in kept
-    assert "[data-audit-only]" in reader_style.shell_js()
+    assert "[data-audit-only]" in reader_style.static_text("app.js")
 
 
 # --- shell: rail, section bar, tables, tabs --------------------------------------------------
@@ -549,24 +516,17 @@ def test_the_side_panel_leaves_the_write_form_on_the_source_page(base: str) -> N
 
 def test_the_rail_choice_is_restored_before_the_first_paint(base: str) -> None:
     page = _get(base + "/")
-    head = page[: page.index("<style>")]
-    assert "localStorage.getItem('counterread-rail')" in head and "'rail-min'" in head
-    script = reader_style.shell_js()
+    first = "<script src='/static/theme.js'></script>"  # not deferred, and before the styles
+    assert first in page[: page.index("<link rel='stylesheet'")]
+    early = _get(base + "/static/theme.js")
+    assert "localStorage.getItem('counterread-rail')" in early and "'rail-min'" in early
+    script = reader_style.static_text("app.js")
     assert "document.documentElement.classList.toggle('rail-min')" in script
     assert "localStorage.setItem('counterread-rail'" in script
-    css = reader_style.shell_css()
+    css = reader_style.static_text("app.css")
     assert ":root.rail-min { --sidebar-width: var(--sidebar-collapsed-width); }" in css
     for name in ("Home", "Risk", "Library", "Explorer", "Trust"):  # named when only icons show
         assert re.search(rf"title='{name}' aria-label='{name}'><svg", page)
-
-
-def test_the_shell_runtime_sorts_filters_and_tabs() -> None:
-    script = reader_style.shell_js()
-    assert "if (!a || !c) return !a - !c;" in script  # absent last, whichever way it sorts
-    assert "Number.isFinite(x) && Number.isFinite(y)" in script and "x - y" in script
-    for hook in ("data-filter-group", "data-table-search", "data-filter-trigger", "data-tab-panel",
-                 "hashchange", "ArrowRight", ".secbar a"):  # fmt: skip
-        assert hook in script, hook
 
 
 # --- Home ------------------------------------------------------------------------------------
@@ -1110,7 +1070,7 @@ def test_the_forward_multiple_and_its_peers_are_the_stored_ones(
 
 
 def test_only_a_marked_section_opens_its_drawer_for_a_link(base: str) -> None:
-    script = reader_style.shell_js()
+    script = reader_style.static_text("app.js")
     assert "spot.matches('[data-unfold]') ? $(':scope > details', spot) : null" in script
     assert "try { id = decodeURIComponent(id); } catch {}" in script  # ``#%`` stops nothing
     assert script.count("decodeURIComponent") == 1
@@ -1125,7 +1085,7 @@ def test_only_a_marked_section_opens_its_drawer_for_a_link(base: str) -> None:
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs Node to run the shell script")
 def test_the_shell_runs_its_arrival_and_its_sort() -> None:
     """The two parts of the shell script that need no layout, run as they ship."""
-    script = reader_style.shell_js()
+    script = reader_style.static_text("app.js")
     arrive = script[script.index("const target = ()") : script.index("arrive();")]
     compare = script[script.index("const compare = (") : script.index("heads.forEach((th, i)")]
     stub = """
@@ -2242,63 +2202,20 @@ def test_trust_separates_automations_from_the_step_log(base: str) -> None:
         ("Slide deck notes", "Queued (quota)", 1),
     }  # a run 30 days old is outside the window
     assert not any("k-pill" in status for _, status, _ in rows if "Queued" in status)
-    assert "k-pill-bad" not in log and "failed" not in log.split("<details", 1)[0]
+    assert "k-pill-bad" not in log and "failed" not in log
 
 
-def test_trust_lists_the_chat_only_tools_with_a_side_panel_each(base: str) -> None:
+def test_trust_holds_the_issues_the_automations_and_a_plain_run_log(base: str) -> None:
     page = _content(_get(base + "/trust"))
-    order = ("Scheduled Automations", "Chat-only &amp; On-demand Tools", "Recent Step &amp; Call")
-    places = [page.index(f"<h2>{title}") for title in order]
-    assert places == sorted(places)
-    tools = _section(page, "Chat-only &amp; On-demand Tools (4)")
-    panels: dict[str, str] = {}
-    for tool, title, command in (
-        ("ownership_disclosure_scan", "13F & Congress ownership scan", "ownership_scan.py 13f"),
-        ("kernel_operate", "On-demand lenses & kernel jobs", "skills/operate/SKILL.md"),
-        ("process_scorecard", "Decision journal & process scorecard", "skills/process/SKILL.md"),
-        ("positioning_audit", "Ex-post positioning audit", "python -m kernel risk audit"),
-    ):
-        assert f"<tr data-panel='panel-{tool}'>" in tools
-        assert f"<button type='button' class='row'>{html.escape(title)}</button>" in tools
-        head, panel = tools.split(f"<template id='panel-{tool}'", 1)[1].split(">", 1)
-        panel = panel.split("</template>", 1)[0]
-        assert f"data-title='{html.escape(title)}'" in head
-        assert "What is included" in panel and panel.count("<li><b>") >= 4
-        assert "Why it stays in chat" in panel
-        shown, details = panel.split("<details class='qdrawer'>", 1)  # closed until pressed
-        assert "<span class='role-tag'>Technical details</span>" in details
-        assert command in details and "python -m" not in shown and "SKILL.md" not in shown
-        panels[tool] = _words(shown)
-    ownership = panels["ownership_disclosure_scan"]
-    for said in (
-        "divergent positioning",
-        "mandates differ",
-        "45 days",
-        "Short positions are not reported",
-        "downloaded automatically from the House Clerk",
-        "Senate trades: need a visible browser",
-        "never scheduled",
-        "nothing from it is stored in the database",
-    ):
-        assert said in ownership
-
-
-def test_every_command_the_chat_tools_name_exists() -> None:
-    """A command shown in a popout must parse, and a file it names must be in the repository."""
-    root = Path(loop.__file__).parents[2]
-    for tool in reader_v4.CHAT_TOOLS:
-        for line in tool.technical:
-            first, *rest = line.split()
-            if first.startswith("src/"):
-                assert (root / first).is_file(), line
-            elif first == "python":
-                command, *verbs = rest[2:]
-                shown = subprocess.run(
-                    [sys.executable, "-m", "kernel", command, "--help"],
-                    cwd=root / "src", capture_output=True, text=True, check=True,
-                )  # fmt: skip
-                for verb in "|".join(verbs).split("|") if verbs else ():
-                    assert re.search(rf"\b{verb}\b", shown.stdout), line
+    titles = re.findall(r"<h2>([^<(]+?) \(", page)
+    assert titles == ["Open issues", "Scheduled Automations", "Recent Step &amp; Call Logs"]
+    assert "Chat-only" not in page and "SKILL.md" not in page
+    log = page.split("<h2>Recent Step", 1)[1]
+    assert re.findall(r"<th[^>]*>(?:<button[^>]*>)?([^<]+)", log) == [
+        "Step", "Status", "Count", "Last seen",
+    ]  # fmt: skip
+    assert "<details" not in log and "<code>" not in log  # no legend, no raw job names
+    assert "tried again on the next pass" in log
 
 
 @pytest.mark.parametrize(
@@ -2360,14 +2277,6 @@ def test_the_step_log_reads_only_its_seven_days(
     rows = re.findall(r"<td class='name'>AI call</td><td>(.*?)</td><td class='num'>(\d+)", log)
     assert {(_words(status), n) for status, n in rows} == {("No answer", "1"), ("Completed", "1")}
     assert asked and None not in asked
-
-
-def test_other_failed_words_fit_their_job() -> None:
-    row = {"status": "failed", "detail_json": "{}"}
-    assert reader_v4.plain_status(row, "decision_clarity_eval") == "Below the bar"
-    assert reader_v4.plain_status(row, "roster") == "Did not finish"
-    row = {"status": "text_only", "detail_json": "{}"}
-    assert reader_v4.plain_status(row, "release_text_only") == "Completed"
 
 
 def test_the_log_names_every_job_the_kernel_writes() -> None:

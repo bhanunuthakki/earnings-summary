@@ -3,17 +3,25 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import http.client
 import json
+import re
+import threading
+import time
 import urllib.error
 import urllib.request
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from kernel import decisions, lenses, reader, reader_v4
+from kernel import dcf, decisions, lenses, reader, reader_v4
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
+from kernel.tests.dcf_synthetic import FCFF
 
 BODY = "## Quarter\n\n- Revenue was **$1.2 billion** [f:1][p:1] and the case is broken [t:case].\n"
 
@@ -205,10 +213,12 @@ def test_bytes_are_shown_not_run(base: str) -> None:
     assert _get(f"{base}/b/{'b' * 64}")[0] == 404
 
 
-def _post(url: str, data: bytes, origin: str | None) -> int:
+def _post(url: str, data: bytes, origin: str | None, site: str | None = None) -> int:
     request = urllib.request.Request(url, data=data, method="POST")
     if origin:
         request.add_header("Origin", origin)
+    if site:
+        request.add_header("Sec-Fetch-Site", site)
     opener = urllib.request.build_opener(_NoRedirect)
     try:
         with opener.open(request) as response:
@@ -308,9 +318,6 @@ def test_coming_prints_show_a_refused_brief_and_decisions_show_their_call(db: Pa
 
 
 def test_k7_pages_and_the_dcf_editor(base: str, db: Path) -> None:
-    from kernel import dcf
-    from kernel.tests.dcf_synthetic import FCFF
-
     store = KernelStore.open(db)
     store.begin()
     run = dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={}, price_cite=None)
@@ -598,3 +605,350 @@ def test_latest_readout_uses_newest_period_over_higher_id(db: Path, tmp_path: Pa
         assert "href='/s/f1'" in reader.artifact_page(store, 1, tmp_path)
     finally:
         store.close()
+
+
+# --- who may ask, who may write, and what stored bytes may do -------------------------------------
+
+
+def _asked_as(base: str, host: str, path: str = "/healthz") -> int:
+    """The status of a GET that names ``host``, whatever address it is sent to."""
+    conn = http.client.HTTPConnection(base.removeprefix("http://"), timeout=5)
+    try:
+        conn.request("GET", path, headers={"Host": host})
+        return conn.getresponse().status
+    finally:
+        conn.close()
+
+
+def test_a_page_is_served_only_to_a_name_of_this_reader(
+    db: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(reader.PRIVATE_ORIGIN_ENV, "https://host.example.ts.net")
+    with serve_http(lambda port: reader.make_handler(db, tmp_path, "2026-09-30", port)) as base:
+        port = base.rsplit(":", 1)[1]
+        for host in (
+            *("127.0.0.1", "localhost", "[::1]", "LocalHost"),
+            *(f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"),
+            *("host.example.ts.net", "host.example.ts.net:443"),
+        ):
+            assert _asked_as(base, host) == 200, host
+        for host in (
+            *("evil.example", f"evil.example:{port}", "localhost.evil.example", "127.0.0.1.nip.io"),
+            *("localhost:1", "localhost:x", "[::1", "::1", "", "a@localhost", "localhost/x"),
+            *("other.example.ts.net", f"host.example.ts.net:{port}", "10.0.0.5"),
+        ):
+            for path in ("/", "/healthz", f"/b/{'a' * 64}"):
+                assert _asked_as(base, host, path) == 403, host
+    monkeypatch.delenv(reader.PRIVATE_ORIGIN_ENV)
+    with serve_http(lambda port: reader.make_handler(db, tmp_path, "2026-09-30", port)) as base:
+        assert _asked_as(base, "host.example.ts.net") == 403
+
+
+def test_a_write_must_name_this_readers_origin(base: str, db: Path) -> None:
+    note = b"list=watchlist&ticker=ACME&next=/"
+    for origin, site in (
+        (None, None),
+        (None, "same-site"),  # another machine of the tailnet
+        (None, "same-origin"),
+        ("null", "same-origin"),
+        ("https://evil.example", "same-site"),
+        (base.replace("127.0.0.1", "127.0.0.1.evil.example"), None),
+        (base, "cross-site"),
+    ):
+        assert _post(base + "/l/add", note, origin, site) == 403, (origin, site)
+    store = KernelStore.open(db)
+    assert store.owner_list("watchlist") == []
+    store.close()
+    assert _post(base + "/l/add", note, base, "same-origin") == 303
+
+
+def test_stored_bytes_run_nothing_and_only_a_pdf_or_a_picture_keeps_its_type(
+    base: str, db: Path
+) -> None:
+    script = b"<svg xmlns='http://www.w3.org/2000/svg'><script>alert(1)</script></svg>"
+    text = "text/plain; charset=utf-8"
+    cases = (
+        ("https://x.example/a.svg", script, text),
+        ("https://x.example/a.xhtml", script, text),
+        ("https://x.example/a.html", script, text),
+        ("https://x.example/a.xml", script, text),
+        ("https://x.example/a.js", script, text),
+        ("https://x.example/a.unknown", script, text),
+        ("https://x.example/svg?name=a.png", script, text),
+        ("", script, text),
+        ("https://x.example/a.txt", b"plain", "text/plain"),
+        ("https://x.example/a.pdf?v=2", b"%PDF-1", "application/pdf"),
+        ("file:deck.pdf#sha256=ab", b"%PDF-1", "application/pdf"),
+        ("https://x.example/download/7", b"%PDF-1", "application/pdf"),
+        ("https://x.example/a.png", b"png", "image/png"),
+        ("https://x.example/a.jpg", b"jpg", "image/jpeg"),
+        ("https://x.example/a.webp", b"webp", "image/webp"),
+        ("https://x.example/a.gif", b"gif", "image/gif"),
+    )
+    store = KernelStore.open(db)
+    shas: list[str] = []
+    for n, (url, body, _) in enumerate(cases):
+        body += str(n).encode()
+        shas.append(hashlib.sha256(body).hexdigest())
+        store.insert_one("documents", {"issuer_id": 1, "url": url, "sha256": shas[-1]})
+        store.blob(shas[-1]).write_bytes(body)
+    store.commit()
+    store.close()
+    for sha, (url, body, expected) in zip(shas, cases, strict=True):
+        with urllib.request.urlopen(f"{base}/b/{sha}") as response:
+            assert response.read().startswith(body)
+            assert response.headers["Content-Type"] == expected, url
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+
+
+def test_a_stored_office_file_is_a_download(base: str, db: Path) -> None:
+    zipped, old = b"PK\x03\x04sheet", b"\xd0\xcf\x11\xe0book"
+    script = b"<html><script>alert(1)</script></html>"
+    cases = (
+        ("https://x.example/q3/model.xlsx?v=2", zipped, "model.xlsx"),
+        ("https://x.example/Q3%20deck.pptx", zipped, "Q3_20deck.pptx"),
+        ("https://x.example/book.xls", old, "book.xls"),
+        ("https://x.example/download/7", zipped, "7"),  # the bytes say what it is
+        ("https://x.example/page.html", zipped, "page.html"),
+        ("", zipped, "document"),
+        ("https://x.example/error.xlsx", script, "error.xlsx"),
+        ("https://x.example/page.html", script, None),
+        ("https://x.example/a.svg", script, None),
+    )
+    store = KernelStore.open(db)
+    shas: list[str] = []
+    for n, (url, body, _) in enumerate(cases):
+        body += str(n).encode()
+        shas.append(hashlib.sha256(body).hexdigest())
+        store.insert_one("documents", {"issuer_id": 1, "url": url, "sha256": shas[-1]})
+        store.blob(shas[-1]).write_bytes(body)
+    store.commit()
+    store.close()
+    for sha, (url, body, name) in zip(shas, cases, strict=True):
+        with urllib.request.urlopen(f"{base}/b/{sha}") as response:
+            assert response.read().startswith(body)
+            sent = (response.headers["Content-Type"], response.headers["Content-Disposition"])
+            assert response.headers["X-Content-Type-Options"] == "nosniff"
+        if name is None:
+            assert sent == ("text/plain; charset=utf-8", "inline"), url
+        else:
+            assert sent == ("application/octet-stream", f'attachment; filename="{name}"'), url
+
+
+# --- the page's own scripts -----------------------------------------------------------------------
+
+
+def _dcf_run(db: Path, price: float | None = None) -> int:
+    """A stored FCFF run of ACME; with ``price``, today's price beside it."""
+    store = KernelStore.open(db)
+    run = dcf.save(store, "ACME", "fcff", FCFF, on="2026-11-01", source={}, price_cite=None)
+    if price is not None:
+        today = dt.date.today().isoformat()
+        store.add_series(
+            [
+                {
+                    "series_key": "price:ACME",
+                    "ticker": "ACME",
+                    "kind": "price",
+                    "value": price,
+                    "unit": "USD",
+                    "currency": "USD",
+                    "observed_on": today,
+                    "publisher": "test",
+                    "captured_at": f"{today}T00:00:00+00:00",
+                }
+            ]
+        )
+    store.commit()
+    store.close()
+    return int(run["id"])
+
+
+def _sent(url: str, data: bytes | None = None) -> tuple[int, str, Any]:
+    """Status, body and headers of one request, with no redirect followed; a POST names its own
+    origin."""
+    request = urllib.request.Request(url, data=data)
+    if data is not None:
+        request.add_header("Origin", "/".join(url.split("/")[:3]))
+    try:
+        with urllib.request.build_opener(_NoRedirect).open(request) as response:
+            return response.status, response.read().decode(), response.headers
+    except urllib.error.HTTPError as error:
+        return error.code, error.read().decode(), error.headers
+
+
+class _Inline(HTMLParser):
+    """What the content policy would block: a script with a body, and an ``on*`` attribute."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found: list[str] = []
+        self.sources: list[str] = []
+        self.in_script = False
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.in_script = tag == "script"
+        if tag == "script":
+            self.sources.append(dict(attrs).get("src") or "none")
+        self.found += [f"{tag} {name}" for name, _ in attrs if name.startswith("on")]
+
+    def handle_endtag(self, tag: str) -> None:
+        self.in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self.in_script and data.strip():
+            self.found.append(data)
+
+
+def test_no_page_carries_a_script_of_its_own(base: str, db: Path) -> None:
+    _queues(db)  # the triage forms that ask again
+    _dcf_run(db, price=1.0)
+    pages = [
+        _sent(base + path)
+        for path in (
+            *("/", "/c/ACME", "/r/1", "/risk", "/p", "/library", "/explorer", "/trust", "/triage"),
+            *("/a", "/review", "/dcf/assumptions", "/s/f1", "/s/p1", "/s/d1"),
+        )
+    ]
+    pages.append(_sent(base + "/dcf/ACME", b"action=preview&in:exit_multiple=9"))
+    assert {status for status, _, _ in pages} == {200}
+    pages += [_sent(base + "/c/NOPE"), _sent(base + "/a", b"ticker=ACME&question=")]
+    pages += [(200, page("ACME", "why"), pages[0][2])
+              for page in (reader.sheet_edited_page, reader.sheet_gone_page)]  # fmt: skip
+    for _, body, headers in pages:
+        seen = _Inline()
+        seen.feed(body)
+        assert seen.found == [] and "<style>" not in body.partition("</head>")[0]
+        assert seen.sources == ["/static/theme.js", "/static/app.js"]
+        policy = dict(p.split(" ", 1) for p in headers["Content-Security-Policy"].split("; "))
+        assert policy["script-src"] == "'self'"  # and so no 'unsafe-inline'
+        assert "'self'" in policy["style-src"].split()
+
+
+def test_the_static_files_are_typed_and_checked_again_on_each_load(base: str) -> None:
+    script = "application/javascript; charset=utf-8"
+    for path, expected, held in (
+        ("app.css", "text/css; charset=utf-8", ":root {"),
+        ("theme.js", script, "counterread-theme"),
+        ("app.js", script, "[data-arm-cancel]"),
+        ("app.js", script, "[data-crisis-tab]"),  # the risk page's own part
+    ):
+        status, body, headers = _sent(f"{base}/static/{path}")
+        assert status == 200 and headers["Content-Type"] == expected and held in body
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["Cache-Control"] == "no-cache" and "<script" not in body
+    assert _sent(base + "/static/other.js")[0] == 404
+
+
+# --- background jobs ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def jobs(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """An empty job list for one test."""
+    held: dict[str, Any] = {}
+    monkeypatch.setattr(reader, "_JOBS", held)
+    return held
+
+
+def _ended(url: str) -> tuple[int, str, Any]:
+    """The job's page once it no longer loads itself again."""
+    for _ in range(1000):
+        got = _sent(url)
+        if "http-equiv='refresh'" not in got[1]:
+            return got
+        time.sleep(0.01)
+    raise AssertionError("the job never ended")
+
+
+def _background(
+    db: Path, root: Path, tools: reader.Tools
+) -> Callable[[int], type[reader.BaseHTTPRequestHandler]]:
+    return lambda port: reader.make_handler(db, root, "2026-09-30", port, tools, background=True)
+
+
+def test_ask_runs_behind_a_job_page_that_leads_to_the_answer(
+    db: Path, tmp_path: Path, jobs: dict[str, Any]
+) -> None:
+    go, threads = threading.Event(), list[str]()
+
+    def asker(store: KernelStore, ticker: str, question: str, follow: int | None) -> int | None:
+        assert go.wait(10)
+        threads.append(threading.current_thread().name)
+        return store.add_conversation(ticker, [{"role": "user", "body": question}])
+
+    with serve_http(_background(db, tmp_path, reader.Tools(ask=asker))) as base:
+        assert _sent(base + "/a", b"ticker=ACME&question=")[0] == 400 and not jobs
+        status, _, headers = _sent(base + "/a", b"ticker=ACME&question=Why")
+        where = headers["Location"]
+        assert status == 303 and re.fullmatch(r"/jobs/[0-9a-f]{32}", where)
+        status, page, _ = _sent(base + where)
+        assert status == 200 and "<meta http-equiv='refresh' content='2'>" in page
+        assert "Running" in page and threads == []  # the POST came back before the answer
+        go.set()
+        status, _, headers = _ended(base + where)
+        assert (status, headers["Location"]) == (303, "/a/1") and len(threads) == 1
+        assert "Why" in _get(base + "/a/1")[2]  # stored through the job's own connection
+        assert _sent(base + "/jobs/" + "0" * 32)[0] == 404
+
+
+def test_a_failed_job_says_why_and_leads_back(
+    db: Path, tmp_path: Path, jobs: dict[str, Any]
+) -> None:
+    failures: list[Exception] = [ValueError("no <evidence>"), RuntimeError("SECRET detail")]
+
+    def asker(store: KernelStore, ticker: str, question: str, follow: int | None) -> int | None:
+        raise failures.pop(0)
+
+    with serve_http(_background(db, tmp_path, reader.Tools(ask=asker))) as base:
+        for said in ("no &lt;evidence&gt;", "The call failed (RuntimeError)."):
+            where = _sent(base + "/a", b"ticker=ACME&question=Why")[2]["Location"]
+            status, page, _ = _ended(base + where)
+            assert status == 200 and "Not done" in page and said in page
+            assert "<a href='/a'>Back</a>" in page and "SECRET" not in page
+
+
+def test_the_assumption_pass_is_shown_on_its_job_page(
+    db: Path, tmp_path: Path, jobs: dict[str, Any]
+) -> None:
+    def assume(store: KernelStore, ticker: str) -> dict[str, Any]:
+        assert store.issuer_id(ticker) == 1
+        return {"label": "a proposal"}
+
+    with serve_http(_background(db, tmp_path, reader.Tools(assume=assume))) as base:
+        status, _, headers = _sent(base + "/dcf/ACME/assume", b"x=1")
+        assert status == 303 and headers["Location"].startswith("/jobs/")
+        status, page, _ = _ended(base + headers["Location"])
+        assert status == 200 and "Proposal (not saved)" in page and "a proposal" in page
+
+
+# --- the DCF sign-off -----------------------------------------------------------------------------
+
+
+def test_the_dcf_is_signed_off_from_its_page(base: str, db: Path) -> None:
+    run = _dcf_run(db, price=1.0)  # far below the value, so it needs a review
+    form = "action='/dcf/ACME/signoff'"
+    page = _get(base + "/c/ACME")[2]
+    assert form in page and f"name='run' value='{run}'" in page
+    url = base + "/dcf/ACME/signoff"
+    assert _post(url, b"reason=x", "https://evil.example") == 403
+    assert _post(url, b"reason=x", None) == 403
+    status, body, _ = _sent(url, f"run={run + 1}&reason=x".encode())  # a stale page
+    assert status == 400 and "a newer run is stored" in body
+    assert _post(base + "/dcf/NOPE/signoff", b"reason=x", base) == 400
+
+    def signed() -> list[dict[str, Any]]:
+        store = KernelStore.open(db)
+        try:
+            return [json.loads(r["detail_json"]) for r in store.runs("dcf_signoff:ACME")]
+        finally:
+            store.close()
+
+    assert signed() == []
+    status, _, headers = _sent(url, f"run={run}&reason=Long+runway".encode())
+    assert (status, headers["Location"]) == (303, "/c/ACME")
+    assert [(s["run"], s["reason"]) for s in signed()] == [(run, "Long runway")]
+    page = _get(base + "/c/ACME")[2]
+    assert form not in page and "Review state: reviewed" in page and "Long runway" in page
+    assert _post(url, f"run={run}&reason=+".encode(), base) == 303  # the reason is optional
+    assert signed()[-1]["reason"] == "No reason given"

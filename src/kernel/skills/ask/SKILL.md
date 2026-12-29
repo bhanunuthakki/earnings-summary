@@ -12,6 +12,13 @@ have; you cannot run commands or search the web.
 
 - Every number sits in a sentence with a cite token from the evidence (`[f:id]`, `[p:id]`,
   `[t:rule]`) whose value matches it at the precision you show. Never do arithmetic in prose.
+- Or write `{f:<id>}` alone for a stored fact: `Revenue reached {f:12}.` The code writes
+  `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
+  currency or cite to it.
+- When the passages given are not enough, you may answer with one line only, `SEARCH: <query>` or
+  `SEARCH <TICKER>: <query>`. The passages found come back under `follow_up_searches`. You have
+  at most two searches; then answer from what you have.
+- `later_announcements` are company filings after the quarter: give the newer state with its date.
 - A thesis verdict is the code's: report it with its `[t:rule]` cite in the words `met`,
   `on watch`, `broken` or `cannot be judged`; do not re-judge it. When a rule has
   `excluding_one_time_items`, state both bases. Cite a rule only in a sentence that states

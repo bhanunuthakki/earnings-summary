@@ -57,6 +57,10 @@ _WORD = {"lt": "below", "gt": "above"}
 _GUIDE = {"gt": "above ", "ge": "at least ", "lt": "below ", "le": "at most ", "eq": ""}
 _CC_QUOTE = re.compile(r"\b(?:constant[- ]currency|fx[- ]neutral|cer|organic)\b", re.IGNORECASE)
 _REPORTED_GROWTH_KEYS = frozenset({"calc:revenue_yoy", "calc:operating_income_yoy"})
+# A currency beside one of these moves the rate or describes a market: the rate is not in it.
+_FX_EFFECT = re.compile(
+    r"\b(?:tailwinds?|headwinds?|strong\w*|weak\w*|stable|impact|adds?|markets?)\b", re.IGNORECASE
+)
 _PNL_WORDS = {  # a row of GAAP actuals -> how a call names its measure
     "fin:gross_profit": r"gross profit",
     "calc:gross_margin": r"gross margins?",
@@ -279,11 +283,15 @@ def shown(value: float, unit: str | None) -> str:
 
 
 def _claim_currency(claim: Claim) -> str | None:
-    """The currency guidance is given in: its unit, or the one its words put the rate in ("growth
-    of 30% in US dollar terms"), never one they name as a tailwind."""
+    """The currency guidance is given in: its unit, or the one currency its quote names beside no
+    other rate ("growth of 30% in US dollar terms"), never one named as an effect on the rate."""
     if claim.unit and len(claim.unit) == 3 and claim.unit.isupper():
         return claim.unit
-    return artifacts.rate_currency(claim.quote, claim.low, claim.high)
+    named = artifacts.currencies_named(claim.quote)
+    rates = sum(figure.percent_like for figure in artifacts.figures(claim.quote))
+    if len(named) != 1 or rates > 1 + (claim.high is not None) or _FX_EFFECT.search(claim.quote):
+        return None
+    return named.pop()
 
 
 def _non_gaap_default(store: KernelStore, document_id: int) -> tuple[bool, str]:
