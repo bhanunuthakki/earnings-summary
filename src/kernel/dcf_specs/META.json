@@ -101,7 +101,8 @@
     }
   ],
   "historical_metrics": {
-    "seg_a_revenue": "kpi:META:foa_revenue"
+    "seg_a_revenue": "kpi:META:foa_revenue",
+    "seg_b_revenue": "kpi:META:rl_revenue"
   },
   "cross_checks": [
     {

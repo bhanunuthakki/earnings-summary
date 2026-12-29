@@ -93,6 +93,9 @@
       "disclosed": false
     }
   ],
+  "historical_metrics": {
+    "adjusted_fcf": "kpi:RBRK:free_cash_flow"
+  },
   "cross_checks": [
     {
       "label": "Subscription recurring revenue, year end",

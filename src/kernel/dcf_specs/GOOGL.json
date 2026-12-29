@@ -121,6 +121,7 @@
   ],
   "historical_metrics": {
     "seg_a_revenue": "kpi:GOOGL:search_revenue",
+    "seg_b_revenue": "kpi:GOOGL:youtube_ads_revenue",
     "seg_c_revenue": "kpi:GOOGL:cloud_revenue"
   },
   "cross_checks": [

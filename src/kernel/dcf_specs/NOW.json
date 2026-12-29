@@ -121,6 +121,9 @@
       "disclosed": false
     }
   ],
+  "historical_metrics": {
+    "adjusted_fcf": "kpi:NOW:adjusted_fcf"
+  },
   "cross_checks": [
     {
       "label": "Current remaining performance obligations, growth at constant currency",

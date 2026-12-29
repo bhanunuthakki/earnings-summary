@@ -107,6 +107,12 @@
       "disclosed": false
     }
   ],
+  "historical_metrics": {
+    "seg_a_volume": "kpi:BKNG:merchant_gross_bookings",
+    "seg_a_revenue": "kpi:BKNG:merchant_revenue",
+    "seg_b_volume": "kpi:BKNG:agency_gross_bookings",
+    "seg_b_revenue": "kpi:BKNG:agency_revenue"
+  },
   "cross_checks": [
     {
       "label": "Gross bookings, all",

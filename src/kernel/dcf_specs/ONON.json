@@ -107,6 +107,10 @@
       "disclosed": false
     }
   ],
+  "historical_metrics": {
+    "seg_a_revenue": "kpi:ONON:wholesale_revenue",
+    "seg_b_revenue": "kpi:ONON:dtc_revenue"
+  },
   "cross_checks": [
     {
       "label": "Net sales, growth at constant currency",

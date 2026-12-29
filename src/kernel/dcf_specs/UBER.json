@@ -141,6 +141,14 @@
       "disclosed": false
     }
   ],
+  "historical_metrics": {
+    "seg_a_volume": "kpi:UBER:mobility_gross_bookings",
+    "seg_a_revenue": "kpi:UBER:mobility_revenue",
+    "seg_b_volume": "kpi:UBER:delivery_gross_bookings",
+    "seg_b_revenue": "kpi:UBER:delivery_revenue",
+    "seg_c_volume": "kpi:UBER:freight_gross_bookings",
+    "seg_c_revenue": "kpi:UBER:freight_revenue"
+  },
   "cross_checks": [
     {
       "label": "Trips, all segments",
