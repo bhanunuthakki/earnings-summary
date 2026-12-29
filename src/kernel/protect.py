@@ -37,6 +37,7 @@ DRILL_STALE_DAYS = 40
 DRILL_RECORD = "drill-latest.json"
 SERIES_STALE_DAYS = 5  # daily closes, macro series and book measures, across a long weekend
 DUTIES_STALE_HOURS = 36.0
+AGY_RUN_LOOKBACK_DAYS = 7
 FRESH = {"closes": "price:", "macro": "macro:", "book": "book:"}
 OWNER_SUFFIX = ".owner.tar"
 
@@ -353,7 +354,7 @@ def doctor(
     if cli and not signed_in:
         problems.append("claude CLI is not signed in")
     agy = shutil.which("agy") is not None if cli else None
-    agy_signed_in = llm.agy_signed_in() if agy else (False if agy is False else None)
+    agy_signed_in: bool | None = llm.agy_signed_in() if agy else (False if agy is False else None)
     warnings: list[str] = []
     if agy is False:  # it writes when the pin is a Gemini model; else it only judges
         gemini = llm.is_gemini(llm.MODEL)
@@ -366,7 +367,32 @@ def doctor(
             if gemini
             else "cross-family judging waits"
         )
-        (problems if gemini else warnings).append(f"agy CLI is not signed in: {use}")
+        since_runs = (clock - dt.timedelta(days=AGY_RUN_LOOKBACK_DAYS)).isoformat(
+            timespec="seconds"
+        )
+        run_state = llm.agy_recent_status(store, since=since_runs)
+        win_ssh = llm.windows_ssh_session()
+        if run_state == "auth_failed":
+            (problems if gemini else warnings).append(
+                f"agy CLI is not signed in (unrecovered {llm.AGY_TRANSPORT} auth failure): {use}"
+            )
+        elif win_ssh:
+            agy_signed_in = None
+            note = (
+                f"recent {llm.AGY_TRANSPORT} runs succeeded"
+                if run_state == "ok"
+                else f"no recent {llm.AGY_TRANSPORT} runs recorded"
+            )
+            warnings.append(
+                f"agy CLI sign-in cannot be checked over Windows SSH (DPAPI unavailable); {note}"
+            )
+        elif run_state == "ok":
+            warnings.append(
+                f"agy models check failed, but recent {llm.AGY_TRANSPORT} runs succeeded; "
+                "verify agy sign-in"
+            )
+        else:
+            (problems if gemini else warnings).append(f"agy CLI is not signed in: {use}")
     fresh, stale = freshness(store, clock)
     problems += stale + deck_problems(store, since, clock)
     if backup_folder is not None:

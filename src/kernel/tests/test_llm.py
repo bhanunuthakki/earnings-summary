@@ -873,3 +873,75 @@ def test_gemini_documents_with_fallback_false_refuses_silent_family_switch(
     )
     assert called == []
     store.close()
+
+
+def test_windows_ssh_session_detection() -> None:
+    assert llm.windows_ssh_session({"SSH_CONNECTION": "10.0.0.1 22 10.0.0.2 51234"}, os_name="nt")
+    assert llm.windows_ssh_session({"SSH_CLIENT": "10.0.0.1 51234 22"}, os_name="nt")
+    assert not llm.windows_ssh_session({}, os_name="nt")
+    assert not llm.windows_ssh_session(
+        {"SSH_CONNECTION": "10.0.0.1 22 10.0.0.2 51234"}, os_name="posix"
+    )
+
+
+def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    try:
+        assert llm.agy_recent_status(store) is None
+
+        llm.record(
+            store,
+            llm.Completion("ok", llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="readout",
+            prompt="p1",
+        )
+        assert llm.agy_recent_status(store) == "ok"
+
+        # Non-auth failure (quota) after an ok run does not look like an auth failure.
+        llm.record(
+            store,
+            llm.LLMError("quota", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="readout",
+            prompt="p2",
+        )
+        assert llm.agy_recent_status(store) == "ok"
+
+        # Direct antigravity_cli auth failure marks auth_failed.
+        llm.record(
+            store,
+            llm.LLMError("auth", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="judge",
+            prompt="p3",
+        )
+        assert llm.agy_recent_status(store) == "auth_failed"
+
+        # Later ok antigravity_cli run recovers the auth failure.
+        llm.record(
+            store,
+            llm.Completion("ok2", llm.MODEL, transport=llm.AGY_TRANSPORT),
+            ticker="TSM",
+            purpose="readout",
+            prompt="p4",
+        )
+        assert llm.agy_recent_status(store) == "ok"
+
+        # Fallback row whose primary_error carries antigravity_cli:auth marks auth_failed.
+        llm.record(
+            store,
+            llm.Completion(
+                "fallback-ok",
+                llm.FALLBACK_MODEL,
+                transport=llm.TRANSPORT,
+                fallback_from=llm.MODEL,
+                primary_error=f"{llm.AGY_TRANSPORT}:auth",
+            ),
+            ticker="TSM",
+            purpose="readout",
+            prompt="p5",
+        )
+        assert llm.agy_recent_status(store) == "auth_failed"
+    finally:
+        store.close()

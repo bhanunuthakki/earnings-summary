@@ -136,6 +136,49 @@ def test_process_nodes_and_wafer_specs_are_not_figures() -> None:
     ]
 
 
+def test_facility_generation_and_tier_ordinals_are_not_figures(store: KernelStore) -> None:
+    prose = (
+        "Arizona Fab 2 and Japan Fab 2 ramped beside Fab 18B, Gen 4 packaging, Gen4 servers, "
+        "and Tier 1, Tier 2, and Tier 3 customers."
+    )
+    assert list(artifacts.figures(prose)) == []
+
+    # Paraphrasing "our second fab" as "Arizona Fab 2 and Japan Fab 2" passes the gate.
+    store.begin()
+    doc_id = store.insert_one(
+        "documents",
+        {"issuer_id": 1, "kind": "ir_transcript", "source": "ir", "period_end": END},
+    )
+    pid = store.insert_one(
+        "passages",
+        {
+            "document_id": doc_id,
+            "kind": "turn",
+            "locator_json": "{}",
+            "speaker": "CEO",
+            "text": "Construction on our second fab in Arizona and our second fab in Japan is on track.",
+        },
+    )
+    store.commit()
+    ok_body = (
+        f"Management confirmed Arizona Fab 2 and Japan Fab 2 remain on schedule for Gen 4 "
+        f"Tier 1 demand [p:{pid}]."
+    )
+    assert artifacts.check(store, ok_body, require_case=False, issuer_id=1)[0] == []
+
+    # Real counts and dollar figures ("2 fabs", "$2 billion", "3 tiers") still require support.
+    for unsupported, expected_fig in (
+        (f"Management is building 2 fabs this year [p:{pid}].", "2"),
+        (f"Arizona Fab 2 capex reached $2 billion [p:{pid}].", "$2 billion"),
+        (f"Revenue spanned 3 tiers of pricing [p:{pid}].", "3"),
+        (f"Yield jumped Fab 2% on Gen 4x output [p:{pid}].", "2%"),
+    ):
+        fails, _ = artifacts.check(store, unsupported, require_case=False, issuer_id=1)
+        assert any(
+            f.reason == "figure_not_in_cited_source" and f.figure == expected_fig for f in fails
+        ), (unsupported, fails)
+
+
 def test_currency_qualified_and_bare_scale_headings() -> None:
     cases = (
         ("Balance Sheets (In NT$ billions) Cash 2,751.06 Dividends (155.59)", "2,751.06 billion"),

@@ -160,8 +160,11 @@ Include: earnings-summary-investing/references/research-bar.md
   is assigned, and do not cite `[t:case]`. A forward-looking sentence may cite a threshold
   with "would" or "if" and no verdict word.
 - **What to verify next quarter:** three to five concrete operational checks, each naming
-  the source document, the operational metric and the threshold that would alter
-  conviction.
+  the source document, the operational metric and what would alter conviction. Anchor any
+  numeric threshold to a cited thesis rule (`[t:<rule_id>]` in the same bullet) or cited
+  management guidance or baseline (`[p:]`/`[f:]`); otherwise state a directional or
+  qualitative trigger — never invent a numeric cutoff (estimates `[e:<kind>@<period>]`
+  are not allowed outside forward lanes).
 
 ## Citation rules (the gate enforces them)
 
