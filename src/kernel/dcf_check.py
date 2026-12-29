@@ -1,4 +1,4 @@
-"""``dcf_check``: the lean deterministic run-native DCF gate (9 checks: M1-M4, E1-E2, W1-W3).
+"""``dcf_check``: the lean deterministic run-native DCF gate (M1-M4, E1-E2, W1-W4, C1-C3).
 
 ``check_run`` checks a stored DCF run directly against the store — no ``.xlsx`` workbook is
 required. A **block** says the run has a math or evidence defect; a **flag** says the run is
@@ -664,6 +664,73 @@ def working_capital_findings(
     return findings
 
 
+def _check_credit_sleeve(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> list[Finding]:
+    """C1 (missing allowance on provisioning credit book), C2 (thin net-loan cover), C3 (negative implied write-offs)."""
+    if (
+        engine != "driver:take_rate"
+        or not inputs.get("overlay")
+        or float(inputs.get("open:credit_book_m") or 0.0) <= 0
+    ):
+        return []
+    from kernel.dcf_archetypes import YEARS, yearly
+
+    findings: list[Finding] = []
+    rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    has_provisions = any(float(r.get("credit_losses") or 0.0) > 0 for r in rows)
+    allow_rates = [float(yearly(inputs, "credit_allowance_pct", y)) for y in range(1, YEARS + 1)]
+    funded_rates = [float(yearly(inputs, "credit_funded_share", y)) for y in range(1, YEARS + 1)]
+    if has_provisions and max(allow_rates, default=0.0) == 0.0:
+        findings.append(
+            Finding(
+                "C1",
+                "flag",
+                ("run:inputs:credit_allowance_pct",),
+                "Credit book has positive provisions without credit_allowance_pct; gross book "
+                "growth plus full provision double-counts allowance build in owner_ufcf",
+            )
+        )
+    tight = [
+        y + 1
+        for y, (a, f_sh) in enumerate(zip(allow_rates, funded_rates, strict=True))
+        if a + f_sh > 0.95
+    ]
+    if tight:
+        findings.append(
+            Finding(
+                "C2",
+                "flag",
+                (f"run:inputs:credit_funded_share:{tight[0]}",),
+                f"Credit debt funding plus allowance exceeds 95% of gross loans in year {tight[0]} "
+                "(thin net-loan covenant coverage)",
+            )
+        )
+    if max(allow_rates, default=0.0) > 0.0 and rows:
+        open_allow = inputs.get("open:credit_allowance_m")
+        prev_allow = (
+            float(open_allow)
+            if isinstance(open_allow, (int, float))
+            else float(inputs["open:credit_book_m"]) * allow_rates[0]
+        )
+        for idx, r in enumerate(rows):
+            cur_allow = float(r.get("credit_allowance") or 0.0)
+            prov = float(r.get("credit_losses") or 0.0)
+            if prov - (cur_allow - prev_allow) < -1e-6:
+                findings.append(
+                    Finding(
+                        "C3",
+                        "flag",
+                        (f"run:rows:y{idx + 1}",),
+                        f"Allowance build exceeds credit provision in year {idx + 1} "
+                        "(implies negative loan write-offs)",
+                    )
+                )
+                break
+            prev_allow = cur_allow
+    return findings
+
+
 def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) -> Report:
     """Run-native deterministic gate (lean checks directly on a stored DCF run)."""
     del on
@@ -678,6 +745,7 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     findings: list[Finding] = []
     findings += _check_bridge(engine, inputs, outputs, scenarios, source, stored_value)
     findings += _check_wacc_and_exit(engine, inputs, outputs)
+    findings += _check_credit_sleeve(engine, inputs, outputs)
     findings += _check_history(store, ticker, engine, detail)
     findings += _check_quotes(store, detail)
     findings += _check_brief_links(store, ticker, row, stored_value)
