@@ -84,9 +84,10 @@ BOUNDS = {  # a proposal outside these is refused, never clipped
 METHODS, BASES = ("Exit multiple", "Perpetuity"), ("EV/EBITDA", "EV/Sales", "EV/EBIT", "EV/FCF")
 CLASSES = ("reported_fact", "management_statement", "calculation", "external_estimate", "judgment")
 CONFIDENCE = ("high", "medium", "low")
-PROSE = {"narrative": 4_000, "reasoning": 4_000, "consensus_comparison": 2_500}  # legacy caps
+PROSE = {"narrative": 6_000, "reasoning": 8_000, "consensus_comparison": 3_500}
 RECORD_TEXT = {"anchor": 800, "counter_argument": 600, "observable": 400}
 CONFLICT_TEXT = 600
+REVIEW_TEXT = 1_500  # review_reasons & revision_reason caps
 _FIELD = {  # a record's field (the response key) -> the run input it explains
     "near_term_op_margin": "near_op_margin",
     "terminal_op_margin": "terminal_op_margin",
@@ -251,6 +252,12 @@ def _history_lines(
     return lines
 
 
+def _is_stale_prose_gap(key: str) -> bool:
+    """Legacy run-specific workbook waiver notes used prose sentences with spaces as keys
+    (e.g. 'the parts of the $88.11 step from the earlier run'), unlike structural input keys."""
+    return " " in key.strip()
+
+
 def _carried_source_lines(source: Mapping[str, Any], *, hide_price: bool = False) -> list[str]:
     lines: list[str] = []
     reasons = cast(dict[str, Any], source.get("reasons") or {})
@@ -260,6 +267,8 @@ def _carried_source_lines(source: Mapping[str, Any], *, hide_price: bool = False
         if not key.startswith(("base:", "bear:", "bull:")):
             lines.append(f"carried input note {key}: {reasons[key]}")
     for key, text in sorted(cast(dict[str, Any], source.get("missing_facts") or {}).items()):
+        if _is_stale_prose_gap(str(key)):
+            continue
         if hide_price and "price" in key.lower():
             continue
         lines.append(f"known disclosure limit ({key}): {text}")
@@ -766,7 +775,7 @@ def _read_drivers(
             if len(years) != len(lever.anchors):
                 out.refused[key] = value
                 continue
-            anchor_eff: list[tuple[float | None, bool]] = []
+            anchor_eff: list[tuple[float | None, bool, bool]] = []
             for year, at in zip(lever.anchors, years, strict=True):
                 a_key = f"{key}:y{year}"
                 taken = out.take(a_key, at, bound)
@@ -783,18 +792,30 @@ def _read_drivers(
                 else:
                     eff = cur_num
                 changed = eff is not None and (cur_num is None or eff != cur_num)
-                anchor_eff.append((eff, changed))
+                anchor_eff.append((eff, changed, taken is not None))
             if inputs is not None:
-                for (a, b), ((low, low_chg), (high, high_chg)) in zip(
+                for (a, b), ((low, low_chg, low_prop), (high, high_chg, high_prop)) in zip(
                     pairwise(lever.anchors), pairwise(anchor_eff), strict=True
                 ):
-                    if low is None or high is None or not (low_chg or high_chg):
+                    if low is None or high is None:
                         continue
+                    lo_b, hi_b = min(low, high), max(low, high)
                     for mid_y in range(a + 1, b):
                         mid_key = f"{key}:y{mid_y}"
                         if mid_key in inputs and mid_key not in held_owner:
-                            interp = round(low + (high - low) * (mid_y - a) / (b - a), 6)
-                            out.changes[mid_key] = repr(interp)
+                            mid_raw = inputs.get(mid_key)
+                            mid_num = (
+                                float(mid_raw)
+                                if isinstance(mid_raw, (int, float))
+                                and not isinstance(mid_raw, bool)
+                                else None
+                            )
+                            out_of_band = mid_num is not None and (
+                                mid_num < lo_b - 1e-9 or mid_num > hi_b + 1e-9
+                            )
+                            if low_chg or high_chg or (low_prop and high_prop and out_of_band):
+                                interp = round(low + (high - low) * (mid_y - a) / (b - a), 6)
+                                out.changes[mid_key] = repr(interp)
     return out
 
 
@@ -930,9 +951,9 @@ def _review_issues(
             key = str(k)
             if key not in open_set:
                 continue
-            if not isinstance(v, str) or not v.strip() or len(v.strip()) > CONFLICT_TEXT:
+            if not isinstance(v, str) or not v.strip() or len(v.strip()) > REVIEW_TEXT:
                 issues.append(
-                    f"review_reasons.{key} is empty or longer than {CONFLICT_TEXT} characters"
+                    f"review_reasons.{key} is empty or longer than {REVIEW_TEXT} characters"
                 )
                 continue
             rendered, failed = _settle(store, v.strip(), issuer_id=issuer_id)
@@ -955,8 +976,8 @@ def _review_issues(
             issues.append(
                 f"Pass 2 revised levers {list(revised_levers)} without a non-empty revision_reason"
             )
-        elif len(rev_reason.strip()) > CONFLICT_TEXT:
-            issues.append(f"revision_reason is longer than {CONFLICT_TEXT} characters")
+        elif len(rev_reason.strip()) > REVIEW_TEXT:
+            issues.append(f"revision_reason is longer than {REVIEW_TEXT} characters")
         else:
             rev_text, failed_rev = _settle(store, rev_reason.strip(), issuer_id=issuer_id)
             if failed_rev:
@@ -969,7 +990,7 @@ def _review_issues(
     elif (
         isinstance(rev_reason, str)
         and rev_reason.strip()
-        and len(rev_reason.strip()) <= CONFLICT_TEXT
+        and len(rev_reason.strip()) <= REVIEW_TEXT
     ):
         rev_text, failed_rev = _settle(store, rev_reason.strip(), issuer_id=issuer_id)
         if not failed_rev:
@@ -1391,6 +1412,17 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
         note |= {"kept_for_owner": kept} if kept else {}
         note |= {"owner_conflicts": conflicts} if conflicts else {}
         edit_note: dict[str, Any] = {"assumption_pass": note}
+        # Drop stale run-specific prose missing_facts carried from superseded runs (keep structural keys)
+        old_missing = base_source.get("missing_facts")
+        if isinstance(old_missing, dict):
+            old_missing_map = cast(dict[str, Any], old_missing)
+            kept_missing = {
+                str(k): str(v)
+                for k, v in old_missing_map.items()
+                if not _is_stale_prose_gap(str(k))
+            }
+            if len(kept_missing) != len(old_missing_map):
+                edit_note["missing_facts"] = kept_missing
         sync_reasons = cast(dict[str, str], proposal.get("sync_reasons") or {})
         if sync_reasons:
             edit_note["reasons"] = dict(sync_reasons)

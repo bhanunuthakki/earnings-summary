@@ -447,6 +447,9 @@ def compute(
         min_yr, min_cash = min(cash_vals, key=lambda pair: pair[1])
         diag["base_min_cash"] = {"year": min_yr, "cash_m": round(min_cash, 1)}
         if min_cash < 0:
+            diag["negative_cash_years"] = [
+                {"year": yr, "cash_m": round(c, 1)} for yr, c in cash_vals if c < 0
+            ]
             review_flags.append("negative_cash_floor")
 
     if spec is not None:
