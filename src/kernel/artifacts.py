@@ -93,7 +93,7 @@ from kernel import calc, dcf, facts
 from kernel.store import KernelStore
 from kernel.thesis import CASE, EX_ITEMS_BASIS, UNPORTED_NOTE, Rule, Thesis
 
-GATE_VERSION = "gate-v19"  # v19: currency-qualified/bare scale headings and Kpcs, split-chunk scale carry-over, process-node/wafer specs (2-nanometer, 12-inch) are not figures; v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
+GATE_VERSION = "gate-v20"  # v20: parenthesized negative percents, prose dates, hyphenated scales, percentile series metadata, split scale headings, negative estimate ranges, tightened prose/absence checks; v19: currency-qualified/bare scale headings and Kpcs, split-chunk scale carry-over, process-node/wafer specs (2-nanometer, 12-inch) are not figures; v18: {f:<id>} tokens written out by code; only a currency straight against a figure is read, and no label is corrected; v17: a text about one issuer cites no fact of another; v16: a figure's currency label is held against its fact's currency; a DCF run's implied growth; v15: a DCF run's own assumptions, estimates marked [e:<kind>@<period>], forecast years (Year-10); v14: numeric Asian exchange tickers (7974.T, 2330.TW) are not figures; v13: short period labels (Q3-26, Sep-24) and trial phases are not figures; v12: scale headings in statement text, usd_m and usd_b series, amounts and marks in row labels, HTML codes; v11: a 52/53-week filer's verdicts are read at its own quarter end; v10: a look-back window is not a figure; v9: a series key's date digits support no figure; v8: a currency code glued to a number (TWD920) is read; v7: [s:] series cites, ISO dates; v6: accounting-standard names (IAS 34) are not figures; v5: a number in a cited fact's metric name; v4: [t:] verdicts stated once, both one-time bases; v3: table rows
 ISSUER_MISMATCH = "issuer_mismatch"
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
 _ESTIMATE = re.compile(r"\[e:([^\]]*)\]")  # names no source: the figure before it is an estimate
@@ -737,6 +737,26 @@ def _laned(body: str) -> Iterator[tuple[str, str, bool]]:
                 depth = 0
         for sentence in sentences(line):
             yield sentence, line, depth > 0
+
+
+def forward_paragraphs(paragraphs: Sequence[str]) -> list[bool]:
+    """For each paragraph in order, whether any body line sits under a forward heading
+    or opens with an ``Estimate:`` / ``Scenario:`` label."""
+    depth = 0
+    flags: list[bool] = []
+    for para in paragraphs:
+        in_forward = False
+        for line in para.split("\n"):
+            if found := _HEADING_LINE.match(line):
+                level = len(found[1])
+                if _FORWARD_HEADING.fullmatch(found[2]):
+                    depth = level
+                elif level <= depth:
+                    depth = 0
+            elif depth > 0 or _ESTIMATE_LABEL.match(line.strip()):
+                in_forward = True
+        flags.append(in_forward)
+    return flags
 
 
 def _marked(sentence: str) -> tuple[list[tuple[Figure, tuple[str, str] | None]], list[str]]:
@@ -1417,33 +1437,35 @@ def input_hash(parts: Sequence[str]) -> str:
     return digest.hexdigest()
 
 
-_CALL_ADJUNCT = (
-    r"(?:commentary|disclosure|disclosures|guidance|detail|details|mention|discussion|"
-    r"question|questions|breakdown|data|color|colour|update|clarity|visibility|figures?|"
-    r"numbers?|metrics?|context|remarks?)"
-)
-_DCF_ADJUNCT = (
-    r"(?:commentary|disclosure|disclosures|guidance|override|overrides|sensitivity|"
-    r"sensitivities|target|targets|question|questions|discussion|update|revision|change|"
-    r"changes|assumption|assumptions|bridge|detail|details|check|checks)"
+_ABSENT_END = (
+    r"(?=\s*(?:[.,;:)]|$)|\s+(?:is|are|was|were|exists?|available|stored|on\s+file|here|yet|"
+    r"in\s+(?:the\s+|this\s+)?(?:evidence|brief|memo|readout|report|bundle|packet|package|file|record)|"
+    r"for\s+this\s+(?:issuer|name|company|ticker|quarter|period))\b)"
 )
 _DOC_SUBJECT = r"(?:brief|memo|readout|report|evidence|bundle|packet|package)"
 _TOPIC_ABSENCE: Mapping[str, re.Pattern[str]] = {
     "call_qa": re.compile(
-        rf"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+)?(?:earnings[- ]call|call\s+q&a|q&a\s+transcript|transcript)(?!\s+{_CALL_ADJUNCT}\b)\b"
-        rf"|\b(?:earnings[- ]call|call\s+q&a|transcript)(?!\s+{_CALL_ADJUNCT}\b)(?:\s+\w+){{0,3}}\s+(?:is|are|was|were)\s+(?:not\s+(?:available|provided|included|covered|stored|on\s+file)|missing|absent|unavailable)\b"
-        rf"|\b{_DOC_SUBJECT}\s+does\s+not\s+(?:cover|include|contain)\s+(?:the\s+)?(?:earnings[- ]call|call\s+q&a|q&a|transcript)\b",
+        rf"\b(?:no|without|lacks?|missing)\s+(?:an?\s+)?(?:stored\s+|available\s+)?"
+        rf"(?:earnings[- ]call(?:\s+(?:transcript|q&a))?|call\s+q&a|q&a\s+transcript|transcript){_ABSENT_END}"
+        r"|\b(?:earnings[- ]call(?:\s+(?:transcript|q&a))?|call\s+q&a|q&a\s+transcript|transcript)\s+"
+        r"(?:is|are|was|were)\s+(?:not\s+(?:available|provided|included|covered|stored|on\s+file)|missing|absent|unavailable)\b"
+        rf"|\b{_DOC_SUBJECT}\s+does\s+not\s+(?:cover|include|contain)\s+(?:the\s+)?"
+        r"(?:earnings[- ]call(?:\s+(?:transcript|q&a))?|call\s+q&a|q&a(?:\s+transcript)?|transcript)\b",
         re.IGNORECASE,
     ),
     "npl_90d": re.compile(
-        r"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+|separate\s+)?(?:90\+|ninety[- ]day|over[- ]90[- ]day)\s+(?:day\s+)?(?:npl|delinquenc|past[- ]due)"
-        r"|\b(?:90\+|ninety[- ]day|over[- ]90[- ]day)(?:\s+day)?\s+(?:npl|delinquenc\w*|past[- ]due)(?:\s+\w+){0,3}\s+(?:is|are|was|were)\s+(?:not\s+(?:disclosed|reported|provided|tabulated|available|shown|on\s+file)|omitted|missing|absent|unavailable)\b"
+        rf"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+|separate\s+)?"
+        rf"(?:90\+|ninety[- ]day|over[- ]90[- ]day)(?:\s+day)?\s+"
+        rf"(?:npls?|delinquenc\w*|past[- ]due)(?:\s+(?:ratio|rate|balance|loans|figure|figures|data))?{_ABSENT_END}"
+        r"|\b(?:90\+|ninety[- ]day|over[- ]90[- ]day)(?:\s+day)?\s+"
+        r"(?:npls?|delinquenc\w*|past[- ]due)(?:\s+(?:ratio|rate|balance|loans|figure|figures))?\s+"
+        r"(?:is|are|was|were)\s+(?:not\s+(?:disclosed|reported|provided|tabulated|available|shown|on\s+file)|omitted|missing|absent|unavailable)\b"
         rf"|\b{_DOC_SUBJECT}\s+does\s+not\s+(?:cover|include|disclose|report)\b[^.]{{0,60}}(?:\b90\+(?!\w)|\bbeyond\s+ninety\s+days\b|\bover\s+90\s+days\b)",
         re.IGNORECASE,
     ),
     "owner_dcf": re.compile(
-        rf"\b(?:no|without\s+a)\s+(?:stored\s+|available\s+|owner\s+)?dcf(?:\s+(?:model|valuation|is\s+available))?(?!\s+{_DCF_ADJUNCT}\b)\b"
-        r"|\b(?:owner\s+)?dcf(?:\s+model)?\s+(?:is|was)\s+(?:not\s+(?:available|stored|provided|included|on\s+file)|unavailable|absent|missing)\b",
+        rf"\b(?:no|without|lacks?|missing)\s+(?:an?\s+)?(?:stored\s+|available\s+|owner\s+)?dcf(?:\s+(?:model|valuation))?{_ABSENT_END}"
+        r"|\b(?:owner\s+)?dcf(?:\s+(?:model|valuation))?\s+(?:is|was)\s+(?:not\s+(?:available|stored|provided|included|on\s+file)|unavailable|absent|missing)\b",
         re.IGNORECASE,
     ),
 }
@@ -1451,12 +1473,29 @@ _UNCLEARED_DCF_EXEMPT = re.compile(
     r"\b(?:withheld|under\s+review|pending\s+review|uncleared|not\s+cleared|ungraded)\b",
     re.IGNORECASE,
 )
+_CODE_SECTION_HEADING = re.compile(r"(?m)^## (?:Drivers|Valuation)\s*$")
 
 
 def prose_body(body: str) -> str:
     """The writer's prose alone, stripping code-appended ``## Drivers`` and ``## Valuation``."""
-    cut = re.split(r"(?m)^## (?:Drivers|Valuation)\s*$", body, maxsplit=1)[0]
+    cut = _CODE_SECTION_HEADING.split(body, maxsplit=1)[0]
     return cut.strip()
+
+
+def has_trailing_prose(body: str) -> bool:
+    """Whether writer-authored sections appear after the first ``## Drivers`` or ``## Valuation``
+    heading, so cutting at ``prose_body`` would drop trailing text."""
+    found = _CODE_SECTION_HEADING.search(body)
+    if found is None:
+        return False
+    tail = body[found.start() :]
+    headings = re.findall(r"(?m)^(#{1,2})\s+(.+?)\s*$", tail)
+    seen: set[str] = set()
+    for hashes, title in headings:
+        if hashes != "##" or title not in {"Drivers", "Valuation"} or title in seen:
+            return True
+        seen.add(title)
+    return False
 
 
 _RAW_SLIDE_LABEL = re.compile(

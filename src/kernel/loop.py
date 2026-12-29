@@ -84,14 +84,15 @@ from kernel import (
 from kernel.store import MAX_REFUSAL_RETRIES, KernelStore
 
 KIND = "post_earnings_readout"
-# 17: 16 plus deck notes; 15: 14 plus deck notes; 13: 11 plus deck notes; 12: 10 plus deck
-# notes, named as slides
-DECK_PROMPT_VERSION = "kernel-loop-readout@17"
-# 16: later announcements; 14: fact tokens;
+# 19: 18 plus deck notes with plain-English slide labels; 17: 16 plus deck notes; 15: 14 plus
+# deck notes; 13: 11 plus deck notes; 12: 10 plus deck notes, named as slides
+DECK_PROMPT_VERSION = "kernel-loop-readout@19"
+# 18: plain-spoken voice, owner DCF in evidence, prose/absence checks; 16: later announcements;
+# 14: fact tokens;
 # 11: three lanes, estimates marked [e:] (a row of 2026-12-23 to 2026-12-25 under 11 is 10 plus deck
 # notes); 10: operational prose, risk buffers, price-implied path, grounding rules; 9: valuation in
 # evidence, Guided column
-PROMPT_VERSION = "kernel-loop-readout@16"
+PROMPT_VERSION = "kernel-loop-readout@18"
 SOURCE_KINDS = {
     "ir_transcript",
     "earnings_call_transcript",
@@ -830,6 +831,8 @@ def targeted_repair(
         return None
     if any(f.reason not in _LOCAL_REPAIR_REASONS for f in failures):
         return None
+    if artifacts.has_trailing_prose(body):
+        return None
     prose = artifacts.prose_body(body)
     paragraphs = prose.split("\n\n")
     if len(paragraphs) < 6:
@@ -838,23 +841,60 @@ def targeted_repair(
         artifacts.render_facts(store, p)[0] if (store is not None and "{f:" in p) else p
         for p in paragraphs
     ]
+
+    def _norm(text: str) -> str:
+        return " ".join(text.split())
+
+    orig_sents = [
+        {_norm(s) for line in p.split("\n") for s in artifacts.sentences(line)} for p in paragraphs
+    ]
+    rend_sents = [
+        {_norm(s) for line in p.split("\n") for s in artifacts.sentences(line)}
+        for p in rendered_paras
+    ]
+    norm_orig = [_norm(p) for p in paragraphs]
+    norm_rend = [_norm(p) for p in rendered_paras]
     target_idxs: list[int] = []
     for fail in failures:
         sent = fail.sentence.strip()
-        if not sent:
+        norm_sent = _norm(sent)
+        if not norm_sent:
             return None
-        matched = next(
-            (
+        exact_sent = [
+            i
+            for i in range(len(paragraphs))
+            if norm_sent in orig_sents[i] or norm_sent in rend_sents[i]
+        ]
+        if exact_sent:
+            matched_idxs = exact_sent
+        else:
+            exact_sub = [
                 i
-                for i, (orig, rend) in enumerate(zip(paragraphs, rendered_paras, strict=True))
-                if sent in orig or sent in rend or (len(sent) >= 24 and sent[:80] in rend)
-            ),
-            None,
-        )
-        if matched is None:
-            return None
-        if matched not in target_idxs:
-            target_idxs.append(matched)
+                for i in range(len(paragraphs))
+                if sent in paragraphs[i]
+                or sent in rendered_paras[i]
+                or norm_sent in norm_orig[i]
+                or norm_sent in norm_rend[i]
+            ]
+            if len(exact_sub) == 1:
+                matched_idxs = exact_sub
+            elif len(exact_sub) > 1:
+                return None
+            elif len(norm_sent) >= 24:
+                prefix = norm_sent[:80]
+                prefix_hits = [
+                    i
+                    for i in range(len(paragraphs))
+                    if prefix in norm_orig[i] or prefix in norm_rend[i]
+                ]
+                if len(prefix_hits) != 1:
+                    return None
+                matched_idxs = prefix_hits
+            else:
+                return None
+        for idx in matched_idxs:
+            if idx not in target_idxs:
+                target_idxs.append(idx)
     if not target_idxs or len(target_idxs) > max_paragraphs:
         return None
     listed = "\n".join(
@@ -871,13 +911,32 @@ def targeted_repair(
     listed += currency_corrections(failures, store)
     if extra_hints:
         listed += "\nContext hints:\n" + "\n".join(f"- {h}" for h in extra_hints)
+    para_forward = artifacts.forward_paragraphs(paragraphs)
+    forward_targets = [i for i in target_idxs if para_forward[i]]
+    if not forward_targets:
+        cite_rule = (
+            "every number needs a matching [f:id], [p:id], [s:id], or [t:rule] cite in the same "
+            "sentence, or remove/rephrase an unsupported number qualitatively; do NOT add [e:...] "
+            "estimate tags outside forward sections"
+        )
+    elif len(forward_targets) == len(target_idxs):
+        cite_rule = (
+            "every number needs a matching [f:id], [p:id], [s:id], [t:rule], or (with a baseline "
+            "source cite in the same sentence) [e:scenario@FY20XX] cite, or remove/rephrase an "
+            "unsupported number qualitatively"
+        )
+    else:
+        allowed_list = ", ".join(str(i) for i in forward_targets)
+        cite_rule = (
+            "every number needs a matching [f:id], [p:id], [s:id], or [t:rule] cite in the same "
+            "sentence, or remove/rephrase an unsupported number qualitatively; [e:scenario@FY20XX] "
+            f"(with a baseline source cite) is allowed ONLY in forward paragraph(s) {allowed_list}"
+        )
     chunk_map = {str(i): paragraphs[i] for i in target_idxs}
     repair_prompt = (
         f"Fix ONLY the failing sentences inside the numbered paragraphs below for {ticker} so "
-        "every figure passes the citation gate (every number needs a matching [f:id], [p:id], "
-        "[s:id], [t:rule], or [e:scenario@FY20XX] cite in the same sentence, or remove/rephrase "
-        "an unsupported number qualitatively). Preserve any markdown heading line and do NOT "
-        "invent any cite token or alter passing figures.\n\n"
+        f"every figure passes the citation gate ({cite_rule}). Preserve any markdown heading line "
+        "and do NOT invent any cite token or alter passing figures.\n\n"
         f"<gate_failures>\n{listed}\n</gate_failures>\n\n"
         f"<paragraphs_to_repair>\n{json.dumps(chunk_map, indent=1)}\n</paragraphs_to_repair>\n\n"
         "Return ONLY a JSON object mapping EVERY string paragraph index above to its repaired "
@@ -992,6 +1051,7 @@ def write_readout(
     reported = artifacts.Reported(period_end, store.fiscal_year_end_month(issuer_id))
     blocking_prose: list[artifacts.GateFailure] = []
     failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
+    fallback: str | None = None
     for attempt in range(REVISIONS + 1):
         prose_fails = artifacts.prose_checks(
             body,
@@ -1011,6 +1071,8 @@ def write_readout(
                 reported=reported,
                 issuer_id=issuer_id,
             )
+            if not gate_fails and not blocking_prose and fallback is None:
+                fallback = body
             combined = [*prose_fails, *gate_fails]
             if attempt == 0:
                 first = [asdict(f) for f in combined][:20]
@@ -1107,6 +1169,33 @@ def write_readout(
                     REVISIONS + 1,
                     first_draft=first,
                 )
+    if not result.saved and fallback is not None:
+        body = fallback
+        result = artifacts.save(
+            store,
+            kind=KIND,
+            ticker=ticker,
+            period_end=period_end,
+            body_md=body,
+            input_sha256=key,
+            model=model,
+            prompt_version=DECK_PROMPT_VERSION if notes else PROMPT_VERSION,
+            thesis=owner,
+        )
+        if result.saved:
+            if store.alert_exists(issuer_id, REFUSED_ALERT, stopped, open_only=True):
+                own = not store.in_transaction
+                store.resolve_alerts(issuer_id, REFUSED_ALERT, stopped, _now())
+                if own:
+                    store.commit()
+            return ReadoutResult(
+                ticker,
+                period_end,
+                "saved",
+                result.artifact_id,
+                REVISIONS,
+                first_draft=first,
+            )
     failures = [asdict(f) for f in result.failures][:20]
     detail = {
         "ticker": ticker,

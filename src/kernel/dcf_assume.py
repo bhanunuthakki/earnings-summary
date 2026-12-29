@@ -966,7 +966,11 @@ def _review_issues(
                 )
             else:
                 rendered_rev = rev_text
-    elif isinstance(rev_reason, str) and rev_reason.strip():
+    elif (
+        isinstance(rev_reason, str)
+        and rev_reason.strip()
+        and len(rev_reason.strip()) <= CONFLICT_TEXT
+    ):
         rev_text, failed_rev = _settle(store, rev_reason.strip(), issuer_id=issuer_id)
         if not failed_rev:
             rendered_rev = rev_text
@@ -1201,12 +1205,11 @@ def propose(
                 issues.append(
                     f"Pass 2 revised levers {revised_keys} without any open consistency flag"
                 )
-            rev_reason = got2.get("revision_reason")
             audit = {
                 "before_preview": before_valued,
                 "after_preview": valued,
                 "revised_levers": revised_keys,
-                "revision_reason": rev_reason.strip() if isinstance(rev_reason, str) else None,
+                "revision_reason": None,
                 "passes": pass_provenance,
             }
             if preview and "error" not in valued:
@@ -1237,7 +1240,7 @@ def propose(
         revised_levers=revised_keys,
         issuer_id=issuer_id,
     )
-    if audit and rendered_rev is not None:
+    if audit:
         audit["revision_reason"] = rendered_rev
     out: dict[str, Any] = {
         "from_run": f"[s:{base['id']}]",

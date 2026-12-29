@@ -14,6 +14,7 @@ from kernel import dcf, dcf_assume, dcf_changes, reader
 from kernel.store import KernelStore
 from kernel.tests import dcf_sheet_kit as kit
 from kernel.tests import dcf_synthetic as synthetic
+from kernel.tests.test_dcf_drivers import SETS
 
 ENGINE, DAY, LATER = "driver:acv", kit.ON, "2026-11-23"
 DOLLARS = {k: v for k, v in synthetic.ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
@@ -137,3 +138,60 @@ def test_another_engine_is_one_step(tmp_path: Path) -> None:
     (step,) = held["steps"]
     assert step["label"] == dcf_changes.ENGINE_STEP
     assert step["effect"] == pytest.approx(then["value"] - first["value"])
+
+
+def test_bridge_pre_allowance_to_allowance_run_groups_allowance_cleanly(tmp_path: Path) -> None:
+    """Regression test (P1-3): bridging a pre-allowance take_rate run (like #482310) to one that
+    adds open:credit_allowance_m + credit_allowance_pct (like #482314) must keep both allowance
+    keys together in 'Investment, tax and working capital' without raising or falling into
+    'Model or calculation rule'."""
+    engine = "driver:take_rate"
+    assert dcf_changes.step_of(engine, "open:credit_allowance_m") == 5
+    assert dcf_changes.step_of(engine, "credit_allowance_pct") == 5
+    assert dcf_changes.step_of(engine, "credit_allowance_pct:1") == 5
+    assert dcf_changes.step_of(engine, "ytd:credit_provision_addback_m") == 0
+
+    store = kit.store_for(tmp_path, "MELI")
+    try:
+        pre = SETS["MELI"] | {"credit_funded_share": 0.55}
+        post = pre | {
+            "price": pre["price"] + 50.0,
+            "open:credit_allowance_m": pre["open:credit_book_m"] * 0.25,
+            "credit_allowance_pct": 0.25,
+            "ytd:quarters": 3,
+            "ytd:operating_cash_flow_m": 3_600.0,
+            "ytd:capex_m": 1_300.0,
+            "ytd:sbc_m": 270.0,
+            "ytd:credit_cash_m": -810.0,
+            "ytd:credit_provision_addback_m": 0.0,
+        }
+        first = kit.saved(store, "MELI", engine, pre, on=DAY)
+        then = kit.saved(store, "MELI", engine, post, on=LATER)
+        held = dcf_changes.bridge(first, then)
+        assert held is not None
+        labels = [s["label"] for s in held["steps"]]
+        assert dcf_changes.ENGINE_STEP not in labels
+        assert "Several groups of inputs together" not in labels
+        assert "Investment, tax and working capital" in labels
+        inv_step = next(
+            s for s in held["steps"] if s["label"] == "Investment, tax and working capital"
+        )
+        assert set(inv_step["inputs"]) == {"open:credit_allowance_m", "credit_allowance_pct"}
+        assert "Credit loss allowance" in inv_step["why"]
+        assert inv_step["effect"] > 0
+        total = sum(s["effect"] for s in held["steps"])
+        assert held["before"] + total == pytest.approx(held["after"], abs=1e-9)
+
+        # A subsequent allowance-rate-only edit must stay in Investment/tax/WC, not engine rules.
+        later_inputs = post | {"credit_allowance_pct": 0.28}
+        later_row = kit.saved(store, "MELI", engine, later_inputs, on="2026-11-24")
+        rate_bridge = dcf_changes.bridge(then, later_row)
+        (only_step,) = rate_bridge["steps"]
+        assert only_step["label"] == "Investment, tax and working capital"
+        assert only_step["inputs"] == ["credit_allowance_pct"]
+        assert "Credit loss allowance, share of gross loans: 25.00% to 28.00%" in only_step["why"]
+        assert rate_bridge["before"] + only_step["effect"] == pytest.approx(
+            rate_bridge["after"], abs=1e-9
+        )
+    finally:
+        store.close()

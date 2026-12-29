@@ -18,6 +18,7 @@ from kernel import (
     drivers,
     llm,
     loop,
+    prebrief,
     research,
     thesis,
 )
@@ -891,5 +892,414 @@ def test_dcf_assume_renders_fact_tokens_in_conflicts_and_revision_reason(tmp_pat
         assert f"[f:{rev_fact.fact_id}]" in str(got["audit"]["revision_reason"])
         row = dcf_assume.save(store, "NOW", got, on=kit.ON)
         assert f"{{f:{rev_fact.fact_id}}}" not in str(row["detail_json"])
+    finally:
+        store.close()
+
+
+def test_version_constants_bumped_for_gate_and_prompts() -> None:
+    assert artifacts.GATE_VERSION == "gate-v20"
+    assert loop.PROMPT_VERSION == "kernel-loop-readout@18"
+    assert loop.DECK_PROMPT_VERSION == "kernel-loop-readout@19"
+    assert prebrief.PROMPT_VERSION == "kernel-prebrief@10"
+    assert research.PROMPT_VERSION == "kernel-research@13"
+
+
+def test_topic_absence_false_positives_and_true_positives() -> None:
+    present = {
+        "owner_dcf": "owner DCF [s:1] is stored",
+        "call_qa": "12 turns [p:541]",
+        "npl_90d": "19.3% [f:27280]",
+    }
+    false_positive_sentences = (
+        "There is no DCF upside at this price. "
+        "We made no DCF model change. "
+        "On the earnings call margin guidance was not provided. "
+        "The 90+ day NPL ratio for Brazil was not disclosed. "
+        "There is no 90+ day NPL breakdown for Brazil. "
+        "There is no 90+ day NPL ratio for Argentina."
+    )
+    assert artifacts.prose_checks(false_positive_sentences, present_topics=present) == []
+
+    true_positives = (
+        ("Without a DCF valuation, asymmetry turns on margins.", "owner_dcf"),
+        ("No owner DCF is available.", "owner_dcf"),
+        ("The DCF model is unavailable.", "owner_dcf"),
+        ("There is no DCF model in the bundle.", "owner_dcf"),
+        ("There is no earnings-call transcript.", "call_qa"),
+        ("The earnings-call transcript is not available.", "call_qa"),
+        ("Call Q&A was not provided.", "call_qa"),
+        ("The 90+ day NPL ratio was not disclosed.", "npl_90d"),
+        ("There is no 90+ day NPL ratio on file.", "npl_90d"),
+        ("This brief does not cover 90+ day delinquencies.", "npl_90d"),
+    )
+    for sentence, expected_topic in true_positives:
+        found = artifacts.prose_checks(sentence, present_topics=present)
+        assert [(f.figure, f.reason) for f in found] == [(expected_topic, "false_absence_claim")], (
+            sentence
+        )
+
+
+def test_targeted_repair_exact_matching_ambiguity_forward_hint_and_trailing_prose() -> None:
+    shared_prefix = (
+        "Operating margin dynamics across the Latin American commerce and fintech franchise "
+        "reflected logistics scale and"
+    )
+    assert len(shared_prefix) > 80
+
+    paras = [
+        "## Section 0\nIntro paragraph stays untouched.",
+        f"## Section 1\n{shared_prefix} held at 12.0% [f:1].",
+        "## Section 2\nMiddle paragraph stays untouched.",
+        "## Section 3\nAnother untouched paragraph.",
+        f"## Section 4\n{shared_prefix} drifted toward 15.0%.",
+        "## Forward scenarios\nScenario: operating margin could reach 16.0%.",
+    ]
+    body = (
+        "\n\n".join(paras)
+        + "\n\n## Drivers\n| Metric | Value |\n### Owner DCF model drivers\n| Case | Base |\n\n"
+        "## Valuation\nPrice $100 [s:1]."
+    )
+
+    # 1) Exact match beats earlier 80-char prefix match, and non-forward repair omits [e:] hint
+    fail_p4 = artifacts.GateFailure(
+        "15.0%", f"{shared_prefix} drifted toward 15.0%.", "uncited_figure"
+    )
+    seen_prompts: list[str] = []
+
+    def writer_p4(prompt_text: str, _ticker: str) -> str:
+        seen_prompts.append(prompt_text)
+        assert '"4"' in prompt_text and '"1"' not in prompt_text
+        assert "[e:scenario@FY20XX]" not in prompt_text
+        assert "do NOT add [e:...]" in prompt_text
+        return json.dumps({"4": f"{shared_prefix} softened sequentially."})
+
+    repaired = loop.targeted_repair(body, [fail_p4], writer_p4, "MELI")
+    assert repaired is not None
+    assert f"{shared_prefix} held at 12.0% [f:1]." in repaired
+    assert f"{shared_prefix} softened sequentially." in repaired
+
+    # 2) Forward-only repair DOES offer [e:scenario@FY20XX]
+    fail_p5 = artifacts.GateFailure(
+        "16.0%", "Scenario: operating margin could reach 16.0%.", "uncited_figure"
+    )
+
+    def writer_p5(prompt_text: str, _ticker: str) -> str:
+        assert '"5"' in prompt_text
+        assert "[e:scenario@FY20XX]" in prompt_text
+        return json.dumps({"5": "Scenario: operating margin could expand over time."})
+
+    assert loop.targeted_repair(body, [fail_p5], writer_p5, "MELI") is not None
+
+    # 3) Mixed non-forward + forward repair restricts [e:scenario@FY20XX] to paragraph 5 only
+    def writer_mixed(prompt_text: str, _ticker: str) -> str:
+        assert "allowed ONLY in forward paragraph(s) 5" in prompt_text
+        return json.dumps(
+            {
+                "4": f"{shared_prefix} softened sequentially.",
+                "5": "Scenario: operating margin could expand over time.",
+            }
+        )
+
+    assert loop.targeted_repair(body, [fail_p4, fail_p5], writer_mixed, "MELI") is not None
+
+    # 4) Repeated identical failing sentence targets ALL matching paragraphs
+    dup_paras = list(paras)
+    dup_paras[2] = "## Section 2\nReaching 13.5% demands sharp leverage."
+    dup_paras[4] = "## Section 4\nReaching 13.5% demands sharp leverage."
+    dup_body = "\n\n".join(dup_paras)
+    dup_fail = artifacts.GateFailure(
+        "13.5%", "Reaching 13.5% demands sharp leverage.", "uncited_figure"
+    )
+
+    def writer_dup(prompt_text: str, _ticker: str) -> str:
+        assert '"2"' in prompt_text and '"4"' in prompt_text
+        return json.dumps(
+            {
+                "2": "Higher margins demand sharp leverage.",
+                "4": "Higher margins demand sharp leverage.",
+            }
+        )
+
+    repaired_dup = loop.targeted_repair(dup_body, [dup_fail], writer_dup, "MELI")
+    assert repaired_dup is not None and "13.5%" not in repaired_dup
+
+    # 5) Ambiguous 80-char prefix match (no exact sentence/substring match) bails out -> None
+    ambig_fail = artifacts.GateFailure(
+        "15.0%", f"{shared_prefix} non-matching altered ending.", "uncited_figure"
+    )
+    assert loop.targeted_repair(body, [ambig_fail], lambda _p, _t: "{}", "MELI") is None
+
+    # 6) Trailing writer prose after writer-written ## Valuation or ## Drivers bails out -> None
+    assert not artifacts.has_trailing_prose(body)
+    trailing_val = (
+        "\n\n".join(paras)
+        + "\n\n## Valuation\nPrice $100 [s:1].\n\n## What to watch\nWatch churn [p:1]."
+    )
+    trailing_drv = (
+        "\n\n".join(paras)
+        + "\n\n## Drivers\n| a | b |\n\n## Risks\nCredit losses could accelerate [p:1]."
+    )
+    assert artifacts.has_trailing_prose(trailing_val)
+    assert artifacts.has_trailing_prose(trailing_drv)
+    assert loop.targeted_repair(trailing_val, [fail_p4], writer_p4, "MELI") is None
+    assert loop.targeted_repair(trailing_drv, [fail_p4], writer_p4, "MELI") is None
+
+
+def test_style_only_prose_failure_falls_back_to_citation_clean_draft_across_writers(
+    tmp_path: Path,
+) -> None:
+    store = KernelStore.create(tmp_path / "fallback.db")
+    try:
+        store.begin()
+        iid = store.ensure_issuer("MELI")
+        store.ensure_metrics([{"key": "fin:revenue", "family": "financial", "label": "revenue"}])
+        fid = store.insert_one(
+            "facts",
+            {
+                "issuer_id": iid,
+                "metric_key": "fin:revenue",
+                "period_end": "2026-09-30",
+                "period_type": "Q3",
+                "dims_json": "{}",
+                "value": 10e9,
+                "unit": "USD",
+                "currency": "USD",
+                "kind": "reported",
+                "status": "admitted",
+            },
+        )
+        # SEC release from a year ago (for prebrief schedule) + current Q3 release + 10-K (for research)
+        store.insert_one(
+            "documents",
+            {
+                "id": 1,
+                "issuer_id": iid,
+                "kind": "sec_earnings_filing",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-02-20T21:00:00+00:00",
+            },
+        )
+        store.insert_one(
+            "documents",
+            {
+                "id": 2,
+                "issuer_id": iid,
+                "kind": "sec_earnings_filing",
+                "period_end": "2026-09-30",
+                "filed_at": "2026-10-30T21:00:00+00:00",
+            },
+        )
+        store.insert_one(
+            "passages",
+            {
+                "id": 101,
+                "document_id": 2,
+                "kind": "paragraph",
+                "locator_json": "{}",
+                "text": "Revenue reached $10.0 billion as commerce and fintech expanded.",
+            },
+        )
+        store.insert_one(
+            "documents",
+            {
+                "id": 3,
+                "issuer_id": iid,
+                "kind": "sec_annual_report",
+                "period_end": "2025-12-31",
+                "filed_at": "2026-02-20T21:00:00+00:00",
+            },
+        )
+        store.insert_one(
+            "passages",
+            {
+                "id": 102,
+                "document_id": 3,
+                "kind": "filing_section",
+                "locator_json": json.dumps({"part": "I", "item": "1"}),
+                "text": "MercadoLibre operates commerce and fintech across Latin America.",
+            },
+        )
+        store.insert_one(
+            "alerts",
+            {
+                "issuer_id": iid,
+                "kind": loop.REFUSED_ALERT,
+                "body": "The gate refused every draft of the 2026-09-30 readout. [q:2026-09-30]",
+                "created_at": "2026-11-01T00:00:00+00:00",
+            },
+        )
+        store.commit()
+
+        clean_style_draft = (
+            f"## Summary\nRevenue was $10.0 billion [f:{fid}] on 'P&L: Gross Profit ($M)' gains."
+        )
+        broken_rewrite = "## Summary\nRevenue jumped 99% with uncited margins of 42%."
+
+        # 1) Readout fallback saves draft 0 and resolves open refusal alert
+        readout_calls = 0
+
+        def readout_writer(_prompt: str, _ticker: str) -> str:
+            nonlocal readout_calls
+            readout_calls += 1
+            return clean_style_draft if readout_calls == 1 else broken_rewrite
+
+        res = loop.write_readout(store, "MELI", "2026-09-30", readout_writer, model="test")
+        assert res.status == "saved" and res.artifact_id is not None
+        saved_ro = store.artifact_by_id(res.artifact_id)
+        assert saved_ro is not None and "P&L: Gross Profit ($M)" in str(saved_ro["body_md"])
+        assert not store.alert_exists(
+            iid,
+            loop.REFUSED_ALERT,
+            "The gate refused every draft of the 2026-09-30 readout.",
+            open_only=True,
+        )
+
+        # 2) Pre-brief fallback saves draft 0 when revision 1 breaks citations
+        pb_calls = 0
+
+        def prebrief_writer(_prompt: str, _ticker: str) -> str:
+            nonlocal pb_calls
+            pb_calls += 1
+            return clean_style_draft if pb_calls == 1 else broken_rewrite
+
+        pb = prebrief.write(
+            store,
+            "MELI",
+            prebrief_writer,
+            as_of=dt.date(2027, 2, 16),
+            model="test",
+            window=False,
+        )
+        assert pb.status == "saved" and pb.artifact_id is not None
+        saved_pb = store.artifact_by_id(pb.artifact_id)
+        assert saved_pb is not None and "P&L: Gross Profit ($M)" in str(saved_pb["body_md"])
+
+        # 3) Research memo fallback saves draft 0 when revision 1 breaks citations
+        res_calls = 0
+
+        def research_writer(_prompt: str, _ticker: str) -> str:
+            nonlocal res_calls
+            res_calls += 1
+            return clean_style_draft if res_calls == 1 else broken_rewrite
+
+        memo = research.write(
+            store, "MELI", research_writer, today=dt.date(2026, 12, 28), model="test"
+        )
+        assert memo.status == "saved" and memo.artifact_id is not None
+        saved_memo = store.artifact_by_id(memo.artifact_id)
+        assert saved_memo is not None and "P&L: Gross Profit ($M)" in str(saved_memo["body_md"])
+
+        # 4) Hard false_absence_claim on draft 0 MUST NOT become a fallback
+        store.begin()
+        store.insert_one(
+            "documents",
+            {"id": 4, "issuer_id": iid, "kind": "ir_transcript", "period_end": "2026-09-30"},
+        )
+        store.insert_one(
+            "passages",
+            {
+                "id": 103,
+                "document_id": 4,
+                "kind": "turn",
+                "locator_json": "{}",
+                "speaker": "CEO",
+                "text": "Credit quality held.",
+            },
+        )
+        store.commit()
+        hard_absent_draft = (
+            f"## Summary\nRevenue was $10.0 billion [f:{fid}]. "
+            "There is no earnings-call transcript."
+        )
+        refused_memo = research.write(
+            store,
+            "MELI",
+            lambda _p, _t: hard_absent_draft,
+            today=dt.date(2026, 12, 28),
+            model="test",
+        )
+        assert refused_memo.status == "refused"
+    finally:
+        store.close()
+
+
+def test_dcf_assume_drops_invalid_optional_revision_reason_from_audit(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    try:
+        kit.evidence(store, "NOW")
+        dollars = {k: v for k, v in ACV.items() if k not in ("adr_ratio", "fx_to_usd")} | {
+            "beta": 1.1,
+            "bear:exit_multiple_y5": 10.0,
+            "base:exit_multiple_y5": 14.0,
+            "bull:exit_multiple_y5": 18.0,
+        }
+        kit.saved(store, "NOW", "driver:acv", dollars)
+        rev_fact = max(
+            (
+                f
+                for f in dcf_assume.facts.get(store, "NOW", ["fin:revenue"]).facts
+                if f.period_type == "FY"
+            ),
+            key=lambda f: f.period_end,
+        )
+        now_spec = dcf_drivers.load_spec("NOW")
+        assert now_spec is not None
+        levers: dict[str, dict[str, Any]] = {
+            v.key: {
+                case: [dollars[f"{case}:{v.key}:y{y}"] for y in dcf_assume.dcf_archetypes.ANCHORS]
+                if v.key not in ("exit_multiple", "exit_multiple_y5")
+                else dollars[f"{case}:{v.key}"]
+                for case in dcf_assume.dcf_drivers.CASES
+            }
+            for v in now_spec.levers
+        }
+        levers["exit_multiple"]["bull"] = 16.0
+        base_reply: dict[str, Any] = {
+            "levers": levers,
+            "narrative": f"Revenue reached {{f:{rev_fact.fact_id}}}. Expansion carries the case.",
+            "reasoning": "Expansion is the largest value driver.",
+            "consensus_comparison": "Both revenue and earnings reflect our expansion path.",
+            "owner_conflicts": [],
+            "assumption_records": [
+                {
+                    "field": v.key,
+                    "anchor_class": "judgment",
+                    "anchor": "Judgment anchored on operating record.",
+                    "counter_argument": "Slower renewals would lower value.",
+                    "confidence": "low",
+                    "observable": "Quarterly release.",
+                }
+                for v in now_spec.levers
+            ],
+        }
+        review_reasons = {
+            "implied_g": "Exit multiple reflects durable reinvestment runway.",
+            "fade_check": "Exit multiple reflects durable reinvestment runway.",
+            "cross_check_gap": "Cross-check uses a lower multiple than the growth exit.",
+            "bear_implied_g_above_base": "Bear margin lowers Y10 FCF base.",
+            "implied_q4": "Q4 seasonality lifts billings.",
+            "wc_sanity": "Working capital ratios reflect latest quarter.",
+            "negative_cash_floor": "Revolving credit covers peak capex.",
+        }
+        # Pass 2 makes NO lever changes and returns an optional revision_reason with an uncited figure
+        p2_bad_optional = {
+            **base_reply,
+            "revision_reason": "Kept all levers unchanged with 99% confidence.",
+            "review_reasons": review_reasons,
+        }
+        replies = [json.dumps(base_reply), json.dumps(p2_bad_optional)]
+        got = dcf_assume.propose(
+            store,
+            "NOW",
+            on=kit.ON,
+            complete=lambda _p: llm.Completion(replies.pop(0), "test"),
+            review=True,
+        )
+        assert got["record_issues"] == []
+        assert got["audit"]["revised_levers"] == []
+        assert got["audit"]["revision_reason"] is None
+        row = dcf_assume.save(store, "NOW", got, on=kit.ON)
+        saved_audit = json.loads(row["detail_json"])["source"]["assumption_pass"]["audit"]
+        assert saved_audit["revision_reason"] is None
     finally:
         store.close()

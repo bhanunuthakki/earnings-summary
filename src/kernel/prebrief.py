@@ -33,7 +33,7 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "pre_earnings_brief"
-PROMPT_VERSION = "kernel-prebrief@9"  # 9: fact tokens; 8: 3-lane DCF model drivers table; 7: dated valuation in evidence, price-implied setup, grounding rules
+PROMPT_VERSION = "kernel-prebrief@10"  # 10: plain-spoken voice, prose/absence checks; 9: fact tokens; 8: 3-lane DCF model drivers table; 7: dated valuation in evidence, price-implied setup, grounding rules
 PRINT_LAG_DAYS = 364  # a year on, the same weekday
 MAX_RELEASE_LAG_DAYS = 150  # ignore late backfilled fetch timestamps as proxy filing dates
 DUE_DAYS = 3  # the brief exists this many days before the print
@@ -453,6 +453,7 @@ def write(
     reported = artifacts.Reported(plan.last_period, store.fiscal_year_end_month(issuer_id))
     blocking_prose: list[artifacts.GateFailure] = []
     failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
+    fallback: str | None = None
     for attempt in range(2):
         prose_fails = artifacts.prose_checks(
             body,
@@ -472,6 +473,8 @@ def write(
                 reported=reported,
                 issuer_id=issuer_id,
             )
+            if not gate_fails and not blocking_prose:
+                fallback = body
             revised = writer(
                 loop.revision(
                     body,
@@ -571,6 +574,22 @@ def write(
                 return BriefResult(
                     ticker, "saved", artifact_id=result.artifact_id, revisions=2, **head
                 )
+    if not result.saved and fallback is not None:
+        body = fallback
+        result = artifacts.save(
+            store,
+            kind=KIND,
+            ticker=ticker,
+            period_end=plan.period_end,
+            body_md=body,
+            input_sha256=key,
+            model=model,
+            prompt_version=PROMPT_VERSION,
+            thesis=owner,
+            verdict_period=plan.last_period,
+        )
+        if result.saved:
+            return BriefResult(ticker, "saved", artifact_id=result.artifact_id, revisions=1, **head)
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     detail = head | {"ticker": ticker, "input_sha256": key, "gate": gate, "failures": failures}

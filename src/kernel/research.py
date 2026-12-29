@@ -35,12 +35,13 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
+# 13: claim-first voice, call Q&A ordering, prose/absence checks;
 # 12: company announcements after the latest quarter; 11: fact tokens; 10: non-GAAP guidance says so in the Drivers and owner DCF tables;
 # 9: valuation before sections and full driver:* forecast bridge; 8: the currency of every figure,
 # peers by name, an old DCF flagged, how products are priced and funded, owner return; 7: the
 # owner's DCF assumptions, marked estimates; 6: sections by filing regime, the case verdict;
 # 5: segment economics, margin bridge, breaks
-PROMPT_VERSION = "kernel-research@12"
+PROMPT_VERSION = "kernel-research@13"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
@@ -758,6 +759,7 @@ def write(
     revisions = 2 if plan_first else REVISIONS
     blocking_prose: list[artifacts.GateFailure] = []
     failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
+    fallback: str | None = None
     for attempt in range(revisions + 1):
         prose_fails = artifacts.prose_checks(
             body,
@@ -777,6 +779,8 @@ def write(
                 reported=reported,
                 issuer_id=issuer_id,
             )
+            if not gate_fails and not blocking_prose and fallback is None:
+                fallback = body
             revised = writer(
                 loop.revision(body, [*prose_fails, *gate_fails], asked, store=store), ticker
             )
@@ -849,6 +853,22 @@ def write(
             if result.saved:
                 status = "reused" if result.reused else "saved"
                 return Memo(ticker, status, result.artifact_id, period_end)
+    if not result.saved and fallback is not None:
+        body = fallback
+        result = artifacts.save(
+            store,
+            kind=KIND,
+            ticker=ticker,
+            period_end=period_end,
+            body_md=body,
+            input_sha256=key,
+            model=model,
+            prompt_version=PROMPT_VERSION,
+            thesis=owner,
+        )
+        if result.saved:
+            status = "reused" if result.reused else "saved"
+            return Memo(ticker, status, result.artifact_id, period_end)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]
     )
