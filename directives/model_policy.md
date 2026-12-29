@@ -37,7 +37,9 @@ judge, and `src/kernel/schedule/registry.json` the scheduled times and protected
 - Known gap: `agy_complete` in `src/kernel/llm.py` meets this rule only in part. It passes `--sandbox`
   (terminal restrictions) and `--print-timeout`, and runs in an empty directory with no provider
   keys. But `agy` 1.6.4 has no equivalent of `claude --tools ""`: its other tools, such as file
-  reads, stay on, and only the prompt asks for none. Deny rules through `--settings` are untested.
+  reads, stay on, and only the prompt asks for none. `agy --settings` was tested and rejects
+  `disallowedTools` (`unknown setting`), so it cannot deny them either. Do not make an `agy` model
+  the production `MODEL` until `agy` has a flag that turns its tools off.
 
 ## Grounded citations
 

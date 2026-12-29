@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, ir_docs, offsite, protect
+from kernel import acquire, ir_docs, llm, offsite, protect
 from kernel import store as kernel_store
 from kernel.store import KernelStore
 
@@ -407,3 +407,30 @@ def test_cli_backup_keep_and_drill(tmp_path: Path) -> None:
     _sent(folder, dt.datetime.now(dt.UTC))
     assert cli.main(["doctor", "--db", str(db), "--since", "2026-12-01", "--no-cli",
                      "--backups", str(folder)]) == 0  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    ("model", "installed", "problems", "warnings"),
+    [
+        (llm.MODEL, True, 0, 0),
+        (llm.MODEL, False, 0, 1),  # it only judges: no failure
+        (llm.AGY_MODEL, False, 1, 0),  # it writes: nothing can run
+        (llm.AGY_MODEL, True, 0, 0),
+    ],
+)
+def test_the_doctor_fails_on_a_missing_agy_only_when_it_is_the_writer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, installed: bool, problems: int,
+    warnings: int,
+) -> None:  # fmt: skip
+    def which(name: str) -> str | None:
+        return f"/bin/{name}" if installed else None
+
+    monkeypatch.setattr(protect.shutil, "which", which)
+    monkeypatch.setattr(llm, "signed_in", lambda: True)
+    monkeypatch.setattr(llm, "MODEL", model)
+    store = KernelStore.create(tmp_path / "k.db")
+    report = protect.doctor(store, since="2026-06-30")
+    store.close()
+    assert report["agy_installed"] is installed and report["ok"] is (problems == 0)
+    said = [[line for line in report[key] if "agy" in line] for key in ("problems", "warnings")]
+    assert [len(lines) for lines in said] == [problems, warnings]

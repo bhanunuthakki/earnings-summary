@@ -352,6 +352,12 @@ def doctor(
     ]
     if cli and not signed_in:
         problems.append("claude CLI is not signed in")
+    agy = shutil.which("agy") is not None if cli else None
+    warnings: list[str] = []
+    if agy is False:  # it writes when the pin is a Gemini model; else it only judges
+        gemini = llm.is_gemini(llm.MODEL)
+        use = f"{llm.MODEL} cannot run" if gemini else "cross-family judging waits"
+        (problems if gemini else warnings).append(f"agy CLI was not found: {use}")
     fresh, stale = freshness(store, clock)
     problems += stale + deck_problems(store, since, clock)
     if backup_folder is not None:
@@ -362,8 +368,10 @@ def doctor(
         "counts": store.counts(),
         "blobs_checked": len(store.blob_hashes()),
         "cli_signed_in": signed_in,
+        "agy_installed": agy,
         "overdue": overdue,
         "last_loop": store.last_run("earnings_loop"),
         "freshness": fresh,
         "problems": problems,
+        "warnings": warnings,
     }

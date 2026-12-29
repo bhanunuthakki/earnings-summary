@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import sqlite3
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -12,6 +13,7 @@ from typing import Any
 import pytest
 import requests
 
+from kernel import __main__ as cli
 from kernel import acquire, artifacts, calc, extract, facts, roster
 from kernel.store import KernelStore
 from kernel.tests.test_ir_docs import public_site
@@ -691,3 +693,53 @@ def test_a_redirect_never_takes_the_sec_contact_off_sec(monkeypatch: pytest.Monk
         assert asked == [f"https://www.sec.gov/{path}"]
     with pytest.raises(requests.TooManyRedirects):
         acquire.get("https://www.sec.gov/loop")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["acquire", "--period", "2026-09-30", "--sec"],
+        ["acquire", "--period", "2026-09-30", "--url", "https://ir.acme.example/q3.html"],
+        ["feeds", "transcripts", "--since", "2026-06-30"],
+        ["feeds", "insiders", "--since", "2026-06-30"],
+    ],
+)
+def test_no_command_holds_the_write_lock_while_it_fetches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, command: list[str]
+) -> None:
+    db = tmp_path / "k.db"
+    kernel = KernelStore.create(db)
+    for end in ("2026-06-30", "2026-09-30"):
+        acquire.store_bytes(kernel, ticker="ACME", source="ir_doc", kind="ir_press_release",
+                            url=f"https://ir.acme.example/{end}", content=end.encode(),
+                            period_end=end)  # fmt: skip
+    kernel.commit()
+    kernel.close()
+    recent = {
+        "form": ["4", "4"],
+        "accessionNumber": ["0001-26-2", "0001-26-1"],
+        "primaryDocument": ["b.xml", "a.xml"],
+        "filingDate": ["2026-11-02", "2026-11-01"],
+        "reportDate": ["2026-11-02", "2026-11-01"],
+        "acceptanceDateTime": ["2026-11-02T12:00:00.000Z"] * 2,
+    }
+    fetched: list[str] = []
+
+    def get(url: str) -> bytes:
+        other = sqlite3.connect(db, timeout=0)  # another writer gets the lock at once
+        other.execute("BEGIN IMMEDIATE")
+        other.close()
+        fetched.append(url)
+        if "submissions" in url:
+            return json.dumps({"fiscalYearEnd": "1231", "filings": {"recent": recent}}).encode()
+        if "companyfacts" in url:
+            return json.dumps(_payload()).encode()
+        return b"<html><p>" + url.encode() + b"</p></html>"
+
+    def cik(ticker: str) -> str:
+        return "0000000001"
+
+    monkeypatch.setattr(acquire, "_get", get)
+    monkeypatch.setattr(acquire, "cik_for", cik)
+    cli.main([*command, "--db", str(db), "--ticker", "ACME"])
+    assert fetched and (command[0] == "acquire" or len(fetched) >= 2)  # a fetch after a write

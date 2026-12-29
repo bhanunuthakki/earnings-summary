@@ -35,12 +35,12 @@ from kernel import (
 from kernel.store import KernelStore
 
 KIND = "research_memo"
-# 11: fact tokens; 10: non-GAAP guidance says so in the Drivers and owner DCF tables;
+# 12: company announcements after the latest quarter; 11: fact tokens; 10: non-GAAP guidance says so in the Drivers and owner DCF tables;
 # 9: valuation before sections and full driver:* forecast bridge; 8: the currency of every figure,
 # peers by name, an old DCF flagged, how products are priced and funded, owner return; 7: the
 # owner's DCF assumptions, marked estimates; 6: sections by filing regime, the case verdict;
 # 5: segment economics, margin bridge, breaks
-PROMPT_VERSION = "kernel-research@11"
+PROMPT_VERSION = "kernel-research@12"
 YEARS, QUARTERS, CALL_TURNS = 5, 8, 20
 Writer = Callable[[str, str], str]  # (prompt, ticker) -> Markdown
 Period = tuple[str, str]  # (period end, period type)
@@ -621,6 +621,10 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
             )
     if qa:
         out["call_qa"] = qa
+    if (since := routed.period_end) and (
+        later := filings.later_announcements(store, issuer_id, since, today.isoformat())
+    ):
+        out["later_announcements"] = later
     return out
 
 
@@ -646,7 +650,8 @@ def write(
     bundle = evidence(store, ticker, today)
     if not bundle["sections"]:
         return Memo(ticker, "no_source")
-    period_end = str(max(s["period_end"] for s in bundle["sources"]))[:10]
+    ends = [str(s["period_end"])[:10] for s in bundle["sources"] if s["period_end"]]
+    period_end = max(ends, default=today.isoformat())
     key = artifacts.input_hash([PROMPT_VERSION, json.dumps(bundle, sort_keys=True, default=str)])
     issuer_id = int(store.issuer_id(ticker) or 0)
     same = store.artifact(kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key)

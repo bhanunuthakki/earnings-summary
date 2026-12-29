@@ -40,6 +40,10 @@ Include: earnings-summary-investing/references/research-bar.md
   their period and summary.
 - `call_qa`: recent earnings-call speaker turns (Q&A) when stored, each with a `[p:id]` cite
   and speaker.
+- `later_announcements`: when present, what the company filed about events after the latest
+  quarter (`event_date`), newest first, each with a `[p:id]` cite. Where one ends or changes what
+  an older passage describes (talks, a deal, a financing, a leader), write the newer state with
+  its date, never the older one as current.
 - `valuation`: dated third-party price and consensus rows, calculated multiples, and the
   latest DCF value and its upside (`dcf`, `dcf_upside` = `DCF / price - 1`) when stored,
   each with an `[s:id]` cite. A positive `dcf_upside` means the DCF is above the price, a

@@ -636,3 +636,82 @@ def test_a_refused_answer_keeps_its_draft_under_the_flagged_figures(store: Kerne
     assert json.loads(reply["citations_json"])["refused_body"] == got.body == shown
     # A follow-up never shows the writer a refused draft.
     assert [turn["role"] for turn in ask.history(store, got.conversation_id)[1]] == ["user"]
+
+
+def _searchable(store: KernelStore) -> None:
+    """Twelve ACME passages on tariffs and one of BETA on pricing; none matches "ROE"."""
+    store.insert_rows("issuers", [{"id": 2, "ticker": "BETA"}])
+    store.insert_rows("documents", [{"id": 9, "issuer_id": 2, "kind": "ir_transcript"}])
+    said = [(4, f"Tariff cost item {n}.") for n in range(12)] + [(9, "Beta raised its pricing.")]
+    rows: list[dict[str, Any]] = [
+        {"id": 100 + n, "document_id": doc, "kind": "transcript_turn", "locator_json": "{}",
+         "text": text}
+        for n, (doc, text) in enumerate(said)
+    ]  # fmt: skip
+    store.insert_rows("passages", rows)
+    store.index_passages()
+    store.insert_rows("facts", [_fact(1, value=20.1, metric_key="kpi:3", unit="percent")])
+    store.commit()
+
+
+def _asked(store: KernelStore, *replies: str, scope: str = "ACME") -> tuple[ask.Answer, list[Any]]:
+    """The answer to scripted replies, and the searches each prompt carried."""
+    said, seen = iter(replies), list[Any]()
+
+    def writer(prompt: str) -> str:
+        shown = json.loads(prompt.split("<evidence>\n")[1].split("\n</evidence>")[0])
+        seen.append(shown.get("follow_up_searches", []))
+        return artifacts.Written(next(said), f"model {len(seen)}")
+
+    got = ask.ask(store, scope, "How is ROE?", writer, period_end="2026-09-30", model="asked")
+    assert next(said, None) is None  # every scripted reply was used
+    return got, seen
+
+
+def test_a_follow_up_search_adds_new_passages_and_the_answer_cites_one(store: KernelStore) -> None:
+    _searchable(store)
+    got, seen = _asked(store, "SEARCH: tariff cost", "Management named a tariff cost [p:100].")
+    assert (got.status, len(seen)) == ("answered", 2) and seen[0] == []
+    (search,) = seen[1]
+    assert (search["search"], search["ticker"]) == ("tariff cost", "ACME")
+    assert len(search["passages"]) == ask.FOLLOW_UP_PASSAGES
+    question = store.messages(got.conversation_id or 0)[0]
+    assert json.loads(question["citations_json"])["model"] == "model 2"  # the one that answered
+
+
+def test_follow_up_searches_stop_after_two_and_repeat_no_passage(store: KernelStore) -> None:
+    _searchable(store)
+    got, seen = _asked(store, "SEARCH: tariff", "SEARCH ACME: tariff", "SEARCH: tariff again")
+    assert (got.status, len(seen)) == ("no_evidence", 3) and "SEARCH" not in got.body
+    first, second = ({p["cite"] for p in search["passages"]} for search in seen[2])
+    assert (len(first), len(second), first & second) == (8, 4, set())
+
+
+@pytest.mark.parametrize(
+    ("line", "cites"),
+    [
+        ("SEARCH BETA: pricing", ["[p:112]"]),
+        ("SEARCH beta: pricing", ["[p:112]"]),
+        ("SEARCH: pricing", []),  # the question's own issuer
+        ("SEARCH ZZZ: pricing", []),  # not on file
+        ("SEARCH: ", []),
+    ],
+)
+def test_a_follow_up_search_reads_the_issuer_it_names(
+    store: KernelStore, line: str, cites: list[str]
+) -> None:
+    _searchable(store)
+    _, seen = _asked(store, line, "Not in the evidence: pricing.")
+    assert [p["cite"] for p in seen[1][0]["passages"]] == cites
+
+
+def test_a_question_about_the_book_searches_every_issuer(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def book(*_: object, **__: object) -> tuple[dict[str, Any], dict[str, str], set[str]]:
+        return {"as_of": "2026-09-30"}, {}, set()
+
+    monkeypatch.setattr(ask.portfolio, "evidence", book)
+    _searchable(store)
+    _, seen = _asked(store, "SEARCH: pricing", "Not in the evidence: pricing.", scope=ask.PORTFOLIO)
+    assert [(p["cite"], p["ticker"]) for p in seen[1][0]["passages"]] == [("[p:112]", "BETA")]
