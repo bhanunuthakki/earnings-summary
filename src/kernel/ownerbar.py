@@ -3,7 +3,7 @@
 The bar is the owner's own judging: the weighted rubric of the purpose
 (``evals/rubrics/``), the yes/no checks in ``evals/owner_bar.json`` (each holds the owner's
 words) and one owner-approved example (``evals/references/``). One judge call, by a family
-other than the writer's (``modeleval.judge_model_for``). The score is the rubric's weighted
+other than the writer's (``judge.judge_model_for``). The score is the rubric's weighted
 facet score, capped by its gate; the checks are reported as misses so the writer skill can be
 fixed. The result is a ``runs`` row (job ``owner_bar_grade``), ``queued`` when the judge's
 subscription is at its limit.
@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import llm, modeleval
+from kernel.judge import ORDER, family, judge_model_for, parse_json, queue, record
 from kernel.store import KernelStore
 
 JOB = "owner_bar_grade"
@@ -83,12 +84,7 @@ def _valid_mark(val: object) -> bool:
 def score(purpose: str, ticker: str, reply: str) -> dict[str, Any]:
     """The weighted, gate-capped score and the owner checks the response missed."""
     _, threshold, weights, caps = rubric(str(bar()["purposes"][purpose]["rubric"]))
-    start, end = reply.find("{"), reply.rfind("}")
-    try:
-        parsed: object = json.loads(reply[start : end + 1]) if 0 <= start < end else {}
-    except json.JSONDecodeError:
-        parsed = {}
-    data = cast(dict[str, Any], parsed) if isinstance(parsed, dict) else {}
+    data = parse_json(reply) or {}
     raw, told = data.get("scores"), data.get("checks")
     marks = cast(dict[str, Any], raw) if isinstance(raw, dict) else {}
     answers = cast(dict[str, Any], told) if isinstance(told, dict) else {}
@@ -135,9 +131,9 @@ def grade(
     period, made = str(row["period_end"])[:10], dt.date.fromisoformat(str(row["created_at"])[:10])
     task = modeleval.case_prompt(store, purpose, ticker, period, made)
     writer = str(row["model"] or "")
-    if modeleval.family(writer) not in modeleval.ORDER:
+    if family(writer) not in ORDER:
         writer = llm.MODEL  # the loop stores its purpose here, not a model
-    chosen = modeleval.judge_model_for([writer], pinned=pinned)
+    chosen = judge_model_for([writer], pinned=pinned)
     about = {"artifact_id": int(row["id"]), "ticker": ticker, "purpose": purpose}
     about |= {"period_end": period, "rubric": spec["rubric"], "bar_version": bar()["version"]}
     asked = prompt(purpose, ticker, task[0] if task else "", str(row["body_md"]))
@@ -146,18 +142,7 @@ def grade(
     except llm.LLMError as error:
         if not llm.deferrable(error):
             raise
-        return modeleval.queue(store, JOB, error, about | chosen.detail())
+        return queue(store, JOB, error, about | chosen.detail())
     result = score(purpose, ticker, done.text) | about | chosen.detail(done.model)
-    stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
-    store.insert_one(
-        "runs",
-        {
-            "job": JOB,
-            "started_at": stamp,
-            "ended_at": stamp,
-            "status": result["status"],
-            "detail_json": json.dumps(result, sort_keys=True),
-        },
-    )
-    store.commit()
+    record(store, {"job": JOB, "status": result["status"]}, result)
     return result

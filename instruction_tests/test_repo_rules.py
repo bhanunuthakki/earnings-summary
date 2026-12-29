@@ -180,7 +180,7 @@ def test_every_scheduled_task_matches_the_machine_schedule_registry() -> None:
 
 
 def _model_and_family(model: str) -> tuple[str, str]:
-    """The bare model name and its family, as ``kernel.modeleval.family`` reads them."""
+    """The bare model name and its family, as ``kernel.judge.family`` reads them."""
     name = model.strip().rpartition("/")[2].lower()
     return name, "codex" if re.match(r"gpt|codex|o\d", name) else name.partition("-")[0]
 

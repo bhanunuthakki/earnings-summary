@@ -28,6 +28,7 @@ from pathlib import Path
 from typing import Any, cast
 
 from kernel import audit, issuers, llm, loop, risk, roster, thesis
+from kernel.judge import parse_json
 from kernel.store import KernelStore
 
 ACTIONS = ("buy", "add", "trim", "sell", "hold", "pass", "size")
@@ -192,15 +193,7 @@ def grade_text(
         '"falsifiability": 0.0 | 0.5 | 1.0, "coherence": 0.0 | 0.5 | 1.0}, '
         '"critique": "<one concise coaching sentence>"}'
     )
-    reply = grader(prompt, ticker.upper())
-    start, end = reply.find("{"), reply.rfind("}")
-    parsed: object = {}
-    if 0 <= start < end:
-        try:
-            parsed = json.loads(reply[start : end + 1])
-        except ValueError:
-            parsed = {}
-    body = cast(dict[str, object], parsed) if isinstance(parsed, dict) else {}
+    body = parse_json(grader(prompt, ticker.upper())) or {}
     raw_scores = body.get("scores")
     score_map = cast(dict[str, object], raw_scores) if isinstance(raw_scores, dict) else {}
     extracted: dict[str, float] = {}
