@@ -119,3 +119,111 @@ def test_multi_month_period_labels_and_ordered_list_markers_are_not_figures() ->
     assert [f.value for f in artifacts.figures("Revenue was $9M in 9M 2026.")] == [9_000_000.0]
     body = "1. First point without numbers.\n2. Second point with 2026 outlook."
     assert [f.text for s in artifacts.sentences(body) for f in artifacts.figures(s)] == []
+
+
+def test_process_nodes_and_wafer_specs_are_not_figures() -> None:
+    prose = (
+        "Margins absorbed simultaneous 2-nanometer and 3-nanometer ramp dilution across "
+        "12-inch-equivalent wafers, 8-inch fabs, 1.4 nm test runs, and 18-angstrom research."
+    )
+    assert list(artifacts.figures(prose)) == []
+    # Financial/measurement figures beside similar words still require support.
+    assert [f.text for f in artifacts.figures("30-day NPL was 5x with 2 inches and 50 mm.")] == [
+        "30",
+        "5x",
+        "2",
+        "50",
+    ]
+
+
+def test_currency_qualified_and_bare_scale_headings() -> None:
+    cases = (
+        ("Balance Sheets (In NT$ billions) Cash 2,751.06 Dividends (155.59)", "2,751.06 billion"),
+        ("Balance Sheets (In NT$ billions) Cash 2,751.06 Dividends (155.59)", "155.59 billion"),
+        ("3. Guarantees (in NT$ thousands) TSMC*** 330,050,571", "330,050,571 thousand"),
+        ("Results (in $ millions) Revenue 58,443", "$58,443 million"),
+        ("Results (in $ billions) Cash 12.4", "$12.4 billion"),
+        ("Summary (DKK million) Sales 4,210", "4,210 million"),
+        ("Summary (Unit:NT$ million) Assets 9,500", "9,500 million"),
+        ("Summary (MILLIONS) Revenue 1,234", "1,234 million"),
+        ("Summary (US$ millions, except per share amounts) Revenue 450 EPS 2.50", "$450 million"),
+        ('Shipments (Kpcs, 12"-equiv. Wafer) 4,476 4,336', "4,476 thousand"),
+    )
+    for source, figure_text in cases:
+        fig = next(artifacts.figures(figure_text))
+        assert artifacts.stated_in(fig, source) is not None, (figure_text, source)
+
+    # "except per share amounts" in branch 2 still excludes decimals.
+    eps_fig = next(artifacts.figures("$2.50 million"))
+    assert (
+        artifacts.stated_in(
+            eps_fig, "Summary (US$ millions, except per share amounts) Revenue 450 EPS 2.50"
+        )
+        is None
+    )
+
+    # Parenthetical figures and non-currency English words must NEVER act as scale headings.
+    for false_heading in (
+        "Acquisitions ($35.5 million) added 120 stores.",
+        "Deal (C$66.0 million) closed with 45 units.",
+        "Consideration (equivalent to $15.0 million at closing) included 80 items.",
+        "Sold (the million) shares across 50 accounts.",
+        "Rate (per thousand) reached 25.",
+    ):
+        for candidate in ("120 million", "45 million", "80 million", "50 million", "25 thousand"):
+            assert artifacts.stated_in(next(artifacts.figures(candidate)), false_heading) is None
+
+
+def test_split_chunk_carries_open_scale_heading_without_leaking_prior_numbers(
+    store: KernelStore,
+) -> None:
+    store.begin()
+    store.insert_rows(
+        "documents",
+        [{"id": 10, "issuer_id": 1, "kind": "sec_earnings_filing", "source": "sec_edgar"}],
+    )
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 1231,
+                "document_id": 10,
+                "kind": "document_text",
+                "locator_json": json.dumps({"page": 1, "part": 1}),
+                "text": (
+                    "(In NT$ billions unless otherwise noted) Net Income 763.06 "
+                    'Shipment (Kpcs, 12"-equiv.'
+                ),
+            },
+            {
+                "id": 1232,
+                "document_id": 10,
+                "kind": "document_text",
+                "locator_json": json.dumps({"page": 1, "part": 2}),
+                "text": (
+                    "Wafer) 4,476 4,336 4,085 +3.2% +9.6% "
+                    "Balance Sheets (In NT$ billions) Cash 2,751.06"
+                ),
+            },
+        ],
+    )
+    store.commit()
+    ok = (
+        "Wafer shipments rose to 4,476 thousand 12-inch-equivalent wafers [p:1232]. "
+        "Cash was NT$2,751.06 billion [p:1232]."
+    )
+    assert artifacts.check(store, ok, require_case=False)[0] == []
+    # A number from the earlier chunk does NOT leak into [p:1232].
+    leaked, _ = artifacts.check(
+        store, "Net income was NT$763.06 billion [p:1232].", require_case=False
+    )
+    assert [(f.figure, f.reason) for f in leaked] == [
+        ("763.06 billion", "figure_not_in_cited_source")
+    ]
+    # A new heading inside [p:1232] overrides the carried Kpcs heading.
+    wrong_scale, _ = artifacts.check(
+        store, "Cash was NT$2,751.06 thousand [p:1232].", require_case=False
+    )
+    assert [(f.figure, f.reason) for f in wrong_scale] == [
+        ("2,751.06 thousand", "figure_not_in_cited_source")
+    ]
