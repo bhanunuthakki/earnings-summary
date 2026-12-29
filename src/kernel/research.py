@@ -656,7 +656,9 @@ def _compact_bundle(bundle: dict[str, Any]) -> str:
     fin = trimmed.get("financials")
     if isinstance(fin, list) and fin:
         rows_fin = cast(list[dict[str, Any]], fin)
-        trimmed["financials"] = [{k: v for k, v in row.items() if v is not None} for row in rows_fin]
+        trimmed["financials"] = [
+            {k: v for k, v in row.items() if v is not None} for row in rows_fin
+        ]
     return loop.compact_json(trimmed, priority=_PROMPT_ORDER, tail=("call_qa", "sections"))
 
 
