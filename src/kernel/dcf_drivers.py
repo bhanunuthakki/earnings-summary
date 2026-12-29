@@ -391,7 +391,15 @@ def between_anchors(engine: str, key: str) -> bool:
 
 
 def optional_lever(engine: str, key: str) -> bool:
-    """Whether an input is an optional driver lever (such as ``exit_multiple_y5``) a run may add."""
+    """Whether an input is an optional driver lever (such as ``exit_multiple_y5``) or optional
+    overlay credit-allowance input (``open:credit_allowance_m``, ``credit_allowance_pct``) a run
+    may add or drop."""
+    if engine == f"{PREFIX}take_rate":
+        if key in ("open:credit_allowance_m", "credit_allowance_pct"):
+            return True
+        head, sep, tail = key.partition(":")
+        if sep and head == "credit_allowance_pct" and tail.isdigit() and 1 <= int(tail) <= YEARS:
+            return True
     lever = lever_of(engine, key)
     if lever is None or lever.part != EXIT_Y5:
         return False
@@ -462,14 +470,52 @@ def _check(i: Mapping[str, Any], kind: Archetype) -> dict[str, Any]:
     for key in ("open:overlay_acv_m", *(f"open:{k}" for k in kind.overlay_opening)):
         if not f["overlay"] and f.get(key):
             raise ValueError(f"{key} is set but the overlay is off: count it in the core")
+    has_allow_keys = (
+        "open:credit_allowance_m" in f
+        or "credit_allowance_pct" in f
+        or any(k.startswith("credit_allowance_pct:") for k in f)
+    )
     if f["overlay"] and "credit_book_m" in kind.overlay_opening:
         if CREDIT_CASH not in f and any(f[k] for k in f if k.startswith("ytd:")):
             raise ValueError(
                 f"driver inputs missing: {CREDIT_CASH} (the owners' cash that the credit book has "
                 "taken in the reported part of the year, below zero when it took cash)"
             )
-    elif f.get(CREDIT_CASH):
-        raise ValueError(f"{CREDIT_CASH} is set but the run has no credit book")
+        open_allow = f.get("open:credit_allowance_m")
+        if has_allow_keys and "credit_allowance_pct" not in f and "credit_allowance_pct:1" not in f:
+            raise ValueError(
+                "driver inputs missing: credit_allowance_pct (required whenever "
+                "open:credit_allowance_m or a yearly credit_allowance_pct path is set)"
+            )
+        if open_allow is not None:
+            if open_allow < 0 or open_allow > f["open:credit_book_m"]:
+                raise ValueError(
+                    "open:credit_allowance_m must sit between 0 and open:credit_book_m"
+                )
+            y1_funded = yearly(f, "credit_funded_share", 1)
+            if (
+                f["open:credit_book_m"] > 0
+                and (open_allow / f["open:credit_book_m"]) + y1_funded > 1.0 + 1e-9
+            ):
+                raise ValueError(
+                    "open:credit_allowance_m / open:credit_book_m + credit_funded_share:1 "
+                    "exceeds 100% of gross loans (opening debt would exceed net loans)"
+                )
+        for y in range(1, YEARS + 1):
+            allow = yearly(f, "credit_allowance_pct", y)
+            funded = yearly(f, "credit_funded_share", y)
+            if not 0.0 <= allow <= 1.0:
+                raise ValueError(f"credit_allowance_pct:{y} must sit between 0 and 1")
+            if allow + funded > 1.0 + 1e-9:
+                raise ValueError(
+                    f"credit_allowance_pct ({allow:.2%}) + credit_funded_share ({funded:.2%}) "
+                    f"in year {y} exceeds 100% of gross loans (debt would exceed net loans)"
+                )
+    else:
+        if f.get(CREDIT_CASH):
+            raise ValueError(f"{CREDIT_CASH} is set but the run has no credit book")
+        if has_allow_keys:
+            raise ValueError("credit allowance inputs are set but the run has no credit book")
     slots = [slot in parts for slot in SLOTS]
     if slots != sorted(slots, reverse=True):
         raise ValueError(f"the segments are {', '.join(SLOTS)}, in that order")

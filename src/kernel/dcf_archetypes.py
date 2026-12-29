@@ -247,9 +247,12 @@ def _wafer_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
 
 def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     """Gross volume times take rate, and the payments and credit business of a company that has
-    one: its credit losses are a cost line of their own, the interest on its funding lowers
-    gross profit, and the part of the book that is not funded by others is the owners' cash: a year
-    takes the change in that part. The opening book is at the funded share of year 1."""
+    one: its credit losses (full provision) are a cost line of their own, the interest on its
+    funding lowers gross profit, and ``credit_cash`` equals the change in unfunded net loans
+    (gross book less allowance, less outside funding). When ``credit_allowance_pct`` or
+    ``open:credit_allowance_m`` is set, the non-cash allowance build is added back inside
+    ``credit_cash`` so EBITDA's full provision + gross book growth never double-charges the
+    allowance build. The opening book is at the funded share of year 1."""
     rows = _segment_rows(f, lever, "volume")
     sleeve = "payment_volume" in lever
 
@@ -259,6 +262,16 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
     paid = held(f["open:payment_volume_m"]) if sleeve else 0.0
     book = held(f["open:credit_book_m"]) if sleeve else 0.0
     funded = yearly(f, "credit_funded_share", 1)
+    has_allowance = sleeve and (
+        "open:credit_allowance_m" in f
+        or "credit_allowance_pct" in f
+        or any(k.startswith("credit_allowance_pct:") for k in f)
+    )
+    allowance = (
+        held(f["open:credit_allowance_m"])
+        if has_allowance and "open:credit_allowance_m" in f
+        else (book * yearly(f, "credit_allowance_pct", 1) if has_allowance else 0.0)
+    )
     for k, r in enumerate(rows):
         y, own = k + 1, _segments_of(r)
         line("gross_volume", y, r["volume"])
@@ -270,13 +283,20 @@ def _take_rate_lines(f: Numbers, lever: Paths) -> list[dict[str, Any]]:
             r["payment_volume_growth"] = lever["payment_volume"][k]
             fees = line("payment_revenue", y, paid * lever["payment_take_rate"][k])
             before, book = book, line("credit_book", y, book * (1 + lever["credit_book"][k]))
+            r["credit_book"] = book
             average = line("average_credit_book", y, (before + book) / 2)
             earned = line("credit_revenue", y, average * lever["credit_yield"][k])
             was, funded = funded, yearly(f, "credit_funded_share", y)
             interest = average * funded * yearly(f, "credit_funding_cost", y)
             interest = line("credit_funding_cost", y, interest)
             r["credit_losses"] = line("credit_losses", y, average * lever["credit_losses"][k])
-            own_cash = before * (1 - was) - book * (1 - funded)
+            if has_allowance:
+                prev_allow = allowance
+                allowance = line("credit_allowance", y, book * yearly(f, "credit_allowance_pct", y))
+                r["credit_allowance"] = allowance
+                own_cash = before * (1 - was) - book * (1 - funded) + (allowance - prev_allow)
+            else:
+                own_cash = before * (1 - was) - book * (1 - funded)
             r["credit_cash"] = line("credit_cash", y, own_cash)
             revenue = core + fees + earned
             gross = gross + (fees + earned) * lever["sleeve_gross_margin"][k] - interest
@@ -344,7 +364,12 @@ ARCHETYPES: dict[str, Archetype] = {
         opening=_SHEET,
         lines=_take_rate_lines,
         growth=(*_volumes(3), "payment_volume"),
-        paths=(*_SEGMENT_PATHS, "credit_funded_share", "credit_funding_cost"),
+        paths=(
+            *_SEGMENT_PATHS,
+            "credit_funded_share",
+            "credit_funding_cost",
+            "credit_allowance_pct",
+        ),
         needed_paths=_EVERY_YEAR,
         balances=_BALANCES,
         segments=(1, 3),
