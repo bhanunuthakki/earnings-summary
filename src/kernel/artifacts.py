@@ -179,9 +179,7 @@ _SCALE_OF_CURRENCY = (
     rf"(?:dollars?|euros?|pounds?(?:\s+sterling)?|yen|yuan|renminbi|kron(?:er?|or)|francs?|reais|"
     rf"pesos|rupees|won|{_ISO_CURRENCIES})\b"
 )
-_BARE_SCALE_TAIL = (
-    rf"(?:\s*(?:[,;]|\bunless\b)[^()]{{0,80}}|\s+of\s+{_SCALE_OF_CURRENCY}[^()]{{0,50}}|\s*)"
-)
+_BARE_SCALE_TAIL = rf"(?:\s*(?:[,;]|\b(?:unless|except)\b)[^()]{{0,80}}|\s+of\s+{_SCALE_OF_CURRENCY}[^()]{{0,50}}|\s*)"
 # "(in millions, except per share data)", "(In NT$ billions)", "(US$ millions, except ...)",
 # "(MILLIONS)", "(DKK million)", "(Unit:NT$ million)", "(Kpcs, ...)", "amounts in thousands":
 # the scale of the bare numbers after it, up to the next one (one release passage can hold both
@@ -937,7 +935,25 @@ _FENCED_CODE = re.compile(r"```[\s\S]*?```")
 _PR_NUMBER = re.compile(r"\bPR\s*#\s*\d+\b", re.IGNORECASE)
 _URL_RE = re.compile(r"https?://\S+|\bwww\.[^\s)]+", re.IGNORECASE)
 _CODE_FILENAME = re.compile(
-    r"(?<![.\w])[a-zA-Z0-9][a-zA-Z0-9_-]*\.(?:py|sql|tsx?|jsx?|sh|bat|lock)\b(?!\.[a-zA-Z0-9])"
+    r"(?<![.\w])(?P<stem>[a-zA-Z0-9][a-zA-Z0-9_-]*)\.(?P<ext>py|sql|tsx?|jsx?|sh|bat|lock)\b(?!\.[a-zA-Z0-9])"
+)
+_JS_FRAMEWORKS = frozenset(
+    {
+        "node",
+        "next",
+        "nuxt",
+        "react",
+        "vue",
+        "express",
+        "angular",
+        "ember",
+        "svelte",
+        "three",
+        "d3",
+        "chart",
+        "electron",
+        "nest",
+    }
 )
 _STATUS_ENUM = re.compile(
     r"\b(?:not_cleared|review_note|cannot_judge|judge_degraded|packet_not_blind|"
@@ -984,8 +1000,14 @@ def hygiene_leaks(
     prose = _URL_RE.sub(" ", _CITE.sub("", text))
     for m in _PR_NUMBER.findall(prose):
         leaks.append(f"PR number {m}")
-    for m in _CODE_FILENAME.findall(prose):
-        leaks.append(f"filename {m}")
+    for found in _CODE_FILENAME.finditer(prose):
+        if (
+            found["ext"].lower() == "js"
+            and found["stem"].lower() in _JS_FRAMEWORKS
+            and (found.start() == 0 or prose[found.start() - 1] != "/")
+        ):
+            continue
+        leaks.append(f"filename {found.group(0)}")
     for m in _STATUS_ENUM.findall(prose):
         leaks.append(f"status enum {m}")
     return list(dict.fromkeys(leaks))

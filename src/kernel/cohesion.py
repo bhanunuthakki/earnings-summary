@@ -75,7 +75,7 @@ _COMPARISON_VERB = re.compile(
     r"improved\s+from|dropped\s+from|jumped\s+from|compared\s+(?:to|with)|versus|vs\.?)\b",
     re.IGNORECASE,
 )
-_SENTENCE_SPLIT = re.compile(r"(?<!\bvs)(?<=[.!?])\s+|\n+", re.IGNORECASE)
+_SENTENCE_SPLIT = re.compile(r"(?<!\bvs\.)(?<=[.!?])\s+|\n+", re.IGNORECASE)
 
 
 def rubric() -> tuple[str, tuple[str, ...]]:
@@ -508,6 +508,8 @@ def _check_c3_superseded_lineage(
 def _table_footnote(lines: Sequence[str], row_idx: int) -> str:
     j = row_idx + 1
     while j < len(lines) and lines[j].strip().startswith("|"):
+        j += 1
+    if j < len(lines) and not lines[j].strip():
         j += 1
     notes: list[str] = []
     while j < len(lines) and (s := lines[j].strip()) and not s.startswith(("#", "|")):
@@ -1015,18 +1017,31 @@ class CohesionPacket:
     report: CohesionReport | None
 
 
-def artifact_authors(store: KernelStore, ticker: str, *, on: str | None = None) -> list[str]:
-    """Every author model recorded on the latest DCF and latest briefs for ``ticker``."""
+def _artifact_authorship(
+    store: KernelStore, ticker: str, *, on: str | None = None
+) -> tuple[list[str], bool]:
+    """Return ``(known_author_models, has_unknown_author)`` across the latest DCF and briefs."""
     ticker = kernel_ticker(ticker)
     as_of = _iso_date(on) or dt.date.today().isoformat()
     found: list[str] = []
+    has_unknown = False
     if (latest_dcf := dcf.latest(store, ticker, end=as_of)) is not None:
-        found.extend(dcf_judge.authors(store, latest_dcf))
+        if dcf_wrote := dcf_judge.authors(store, latest_dcf):
+            found.extend(dcf_wrote)
+        else:
+            has_unknown = True
     for art in _latest_briefs(store, store.issuer_id(ticker)).values():
         model = str(art["model"] or "").strip()
         if model and judge.family(model) in judge.ORDER:
             found.append(model)
-    return list(dict.fromkeys(found))
+        else:
+            has_unknown = True
+    return list(dict.fromkeys(found)), has_unknown
+
+
+def artifact_authors(store: KernelStore, ticker: str, *, on: str | None = None) -> list[str]:
+    """Every known author model recorded on the latest DCF and latest briefs for ``ticker``."""
+    return _artifact_authorship(store, ticker, on=on)[0]
 
 
 def _trim(text: str, limit: int) -> str:
@@ -1312,17 +1327,18 @@ def grade_cohesion(
     started = judge.utc_now()
     p = packet_cohesion(store, ticker, on=as_of, gate=gate, judge_model=judge_model)
     rubric_text, dimensions = rubric()
-    wrote = artifact_authors(store, ticker, on=as_of)
+    wrote, has_unknown_author = _artifact_authorship(store, ticker, on=as_of)
     same_fam = judge.same_family(judge_model, wrote)
     tier1_blocks = [f.as_dict() for f in p.report.blocks] if p.report is not None else []
     detail: dict[str, Any] = {
         "ticker": ticker,
         "judged_on": as_of,
         "judge_model": judge_model,
-        "judge_independence": judge.UNKNOWN_AUTHOR
-        if not wrote
-        else ("same_family" if same_fam else modeleval.CROSS),
+        "judge_independence": "same_family"
+        if same_fam
+        else (judge.UNKNOWN_AUTHOR if (has_unknown_author or not wrote) else modeleval.CROSS),
         "author_models": wrote,
+        "has_unknown_author": has_unknown_author,
         "rubric_sha256": judge.sha256_text(rubric_text),
         "skill_sha256": judge.sha256_text(loop.skill("cohesion-judge")),
         "artifacts_checked": dict(p.artifacts_checked),
@@ -1368,10 +1384,11 @@ def grade_cohesion(
     effective_same_fam = same_fam or (
         run.answered_model is not None and judge.same_family(run.answered_model, wrote)
     )
+    unproven_independence = has_unknown_author or not wrote
     detail["judge_independence"] = (
-        judge.UNKNOWN_AUTHOR
-        if not wrote
-        else ("same_family" if effective_same_fam else modeleval.CROSS)
+        "same_family"
+        if effective_same_fam
+        else (judge.UNKNOWN_AUTHOR if unproven_independence else modeleval.CROSS)
     )
     if run.hold_reason is not None:
         code, words = run.hold_reason
@@ -1391,11 +1408,17 @@ def grade_cohesion(
         cast(list[dict[str, Any]], run.parsed["contradictions"]),
         tier1_blocks,
     )
-    if effective_same_fam and v == "coherent":
+    if (effective_same_fam or unproven_independence) and v == "coherent":
+        note_code = "same_family_override" if effective_same_fam else judge.UNKNOWN_AUTHOR
+        note_why = (
+            "not independently graded"
+            if effective_same_fam
+            else "one or more artifact authors are unknown"
+        )
         detail |= {
             "verdict": "review_note",
-            "reason_code": "same_family_override",
-            "reason": f"Reviewed by {effective_model} (not independently graded); {reason}",
+            "reason_code": note_code,
+            "reason": f"Reviewed by {effective_model} ({note_why}); {reason}",
         }
     else:
         detail |= {"verdict": v, "reason_code": None, "reason": reason}

@@ -317,17 +317,6 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
         for idx, quote_entry in enumerate(cast(list[Any], detail["quotes"])):
             emit(f"run:quotes:{idx}", quote_entry)
 
-    # Surface carried input reasons / missing_facts (model names stripped) so the judge never
-    # files false P1s claiming carried inputs lack documentation.
-    source_reasons = source.get("reasons")
-    source_missing = source.get("missing_facts")
-    if source_reasons or source_missing:
-        p.head("Input provenance notes")
-        if source_reasons:
-            emit("run:source:reasons", _sanitize_meta(source_reasons))
-        if source_missing:
-            emit("run:source:missing_facts", _sanitize_meta(source_missing))
-
     # Include assumption prose/records without exposing model or build log
     ap = cast(dict[str, Any], source.get("assumption_pass") or {})
     if ap:
@@ -351,18 +340,28 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
             for fld, rec in sorted(cast(dict[str, Any], why).items()):
                 emit(f"run:assumption:why:{fld}", rec)
 
-    # Carried input provenance, reasons, and missing-fact disclosures
-    reasons = cast(dict[str, Any], source.get("reasons") or {})
-    missing_facts = cast(dict[str, Any], source.get("missing_facts") or {})
-    price_cite = detail.get("price_cite")
-    if reasons or missing_facts or price_cite:
+    # Carried input provenance, reasons, and missing-fact disclosures (model names stripped)
+    raw_reasons = source.get("reasons")
+    raw_missing = source.get("missing_facts")
+    price_cite = detail.get("price_cite") or source.get("price_cite")
+    if raw_reasons or raw_missing or price_cite:
         p.head("Input sources and notes")
         if price_cite:
-            emit("run:source:price_cite", price_cite)
-        for rk, rv in sorted(reasons.items()):
-            emit(f"run:source:reason:{rk}", rv)
-        for mk, mv in sorted(missing_facts.items()):
-            emit(f"run:source:missing_facts:{mk}", mv)
+            emit("run:source:price_cite", _sanitize_meta(price_cite))
+        if isinstance(raw_reasons, dict) and raw_reasons:
+            clean_reasons = cast(dict[str, Any], _sanitize_meta(raw_reasons))
+            fields["run:source:reasons"] = _json(clean_reasons)
+            for rk, rv in sorted(clean_reasons.items()):
+                emit(f"run:source:reason:{rk}", rv)
+        elif raw_reasons:
+            emit("run:source:reasons", _sanitize_meta(raw_reasons))
+        if isinstance(raw_missing, dict) and raw_missing:
+            clean_missing = cast(dict[str, Any], _sanitize_meta(raw_missing))
+            fields["run:source:missing_facts"] = _json(clean_missing)
+            for mk, mv in sorted(clean_missing.items()):
+                emit(f"run:source:missing_facts:{mk}", mv)
+        elif raw_missing:
+            emit("run:source:missing_facts", _sanitize_meta(raw_missing))
 
     cites: list[tuple[str, str]] = []
     for text_val in fields.values():
@@ -728,7 +727,7 @@ def is_run_cleared(store: KernelStore, ticker: str, run_id: int) -> bool:
                 and d.get("builder_sha256") == builder
                 and d.get("run_id") is not None
                 and int(d["run_id"]) in valid_run_ids
-                and "result" in d
+                and d.get("result") in {"cleared", "not_cleared"}
             ):
                 held.append((int(r["id"]), d))
     if not held:
@@ -843,6 +842,7 @@ def grade_run(
         retry_prompt=_again,
         tier1_blocks=p.blocks,
         unresolved=p.unresolved,
+        scan_any_model=False,
         store=store,
         job=RUN_JOB,
         queue_detail=detail | {"result": "hold"},

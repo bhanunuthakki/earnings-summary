@@ -150,22 +150,27 @@ def strip_models(text: str, extra_models: Iterable[str] = ()) -> str:
     return cleaned.strip()
 
 
-def blind_leaks(text: str, models: Sequence[str] = ()) -> list[str]:
-    """Any judge/author or fleet model identifiers still visible in ``text``."""
+def blind_leaks(text: str, models: Sequence[str] = (), *, scan_any: bool = True) -> list[str]:
+    """Any judge/author (and optionally fleet-wide) model identifiers still visible in ``text``."""
     lower = text.lower()
     found: list[str] = []
     for name in models:
         for marker in sorted(model_markers(name)):
             if len(marker) >= 4 and marker in lower:
                 found.append(marker)
-    for match in _MODEL_ID_ANY_RE.findall(text):
-        found.append(match.lower())
+    if scan_any:
+        for match in _MODEL_ID_ANY_RE.findall(text):
+            found.append(match.lower())
+    else:
+        for line in _MODEL_LINE_RE.findall(text):
+            for match in _MODEL_ID_ANY_RE.findall(line):
+                found.append(match.lower())
     return list(dict.fromkeys(found))
 
 
-def assert_blind(text: str, models: Sequence[str] = ()) -> None:
-    """Raise ``BlindnessError`` if ``text`` exposes any model identifier."""
-    if leaks := blind_leaks(text, models):
+def assert_blind(text: str, models: Sequence[str] = (), *, scan_any: bool = True) -> None:
+    """Raise ``BlindnessError`` if ``text`` exposes any disallowed model identifier."""
+    if leaks := blind_leaks(text, models, scan_any=scan_any):
         raise BlindnessError(leaks)
 
 
@@ -302,6 +307,7 @@ def run_blind_judge(
     retry_prompt: Callable[[str, str, Sequence[str]], str],
     tier1_blocks: Sequence[Any] = (),
     unresolved: Sequence[str] = (),
+    scan_any_model: bool = True,
     store: KernelStore | None = None,
     job: str | None = None,
     queue_detail: Mapping[str, Any] | None = None,
@@ -327,7 +333,7 @@ def run_blind_judge(
             ),
         )
     try:
-        assert_blind(packet_text, models)
+        assert_blind(packet_text, models, scan_any=scan_any_model)
     except BlindnessError:
         return BlindJudgeRun(
             ok=False,

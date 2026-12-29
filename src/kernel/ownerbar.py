@@ -186,11 +186,7 @@ def grade(
         return queue(store, JOB, error, about | chosen.detail())
     answered = done.model or chosen.model
     effective = chosen
-    if (
-        author_known
-        and same_family(answered, [writer])
-        and chosen.independence != "same_family_pinned"
-    ):
+    if author_known and same_family(answered, [writer]) and family(answered) != chosen.family:
         effective = Judge(chosen.model, family(answered), "same_family_fallback")
     result = score(purpose, ticker, done.text) | about | effective.detail(answered)
     record(store, {"job": JOB, "status": result["status"]}, result)

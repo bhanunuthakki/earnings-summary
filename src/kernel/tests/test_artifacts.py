@@ -239,12 +239,21 @@ def test_scale_heading_rejects_prose_parentheticals() -> None:
         fig = next(artifacts.figures(hallucinated))
         assert artifacts.stated_in(fig, prose_source) is None, (prose_source, hallucinated)
 
-    # Financial currency-qualified "of" parentheticals still work as scale headings.
+    # Financial currency-qualified "of" parentheticals and comma-less "(Millions except ...)" work.
     fig_usd = next(artifacts.figures("$450 million"))
     assert (
         artifacts.stated_in(fig_usd, "Income Statement (millions of U.S. dollars) Revenue 450")
         is not None
     )
+    no_comma = "Income Statement (Millions except per share data) Revenue 450 EPS 2.50"
+    assert artifacts.stated_in(fig_usd, no_comma) is not None
+    assert artifacts.stated_in(next(artifacts.figures("$2.50 million")), no_comma) is None
+    # Comma-less "(Millions except ...)" also overrides an earlier differing scale heading.
+    switched = (
+        "Detail (in thousands) Items 900 Summary (Millions except per share data) Revenue 450"
+    )
+    assert artifacts.stated_in(fig_usd, switched) is not None
+    assert artifacts.stated_in(next(artifacts.figures("$450 thousand")), switched) is None
 
 
 def test_check_and_save_block_c10_presentation_hygiene_leaks_and_allow_cctlds(
@@ -269,10 +278,10 @@ def test_check_and_save_block_c10_presentation_hygiene_leaks_and_allow_cctlds(
         )
         assert not res.saved, body
 
-    # Paraguay (.py) and .sh URLs / domains must NOT false-positive as code filenames.
+    # Paraguay (.py) / .sh URLs and JS framework names (Node.js, Next.js) must NOT false-positive.
     clean_url = (
         "Marketplace listings on https://www.mercadolibre.com.py/item and mercadolibre.com.py "
-        "saw NPL of 7.3% [f:1]."
+        "built on Node.js and Next.js saw NPL of 7.3% [f:1]."
     )
     assert artifacts.check(store, clean_url, require_case=False, issuer_id=1)[0] == []
     saved = artifacts.save(

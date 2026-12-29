@@ -523,3 +523,65 @@ def test_grade_run_accepts_completion_and_emits_source_reasons_and_missing_facts
     queued = _grade(own, llm.LLMError("quota", model=JUDGE, transport=llm.AGY_TRANSPORT))
     assert queued["status"] == "queued" and queued["result"] == "hold"
     assert dcf_judge.is_cleared(own, "NOW")
+
+    # P1-2: review_note and transient hold never revoke an independent cleared grade in is_run_cleared
+    run_id = int(row["id"])
+    assert dcf_judge.is_run_cleared(own, "NOW", run_id)
+    review_note = dcf_judge.grade_run(
+        own, "NOW", "claude-opus-5-6", _Judge(_reply()), on=DAY, allow_same_family=True
+    )
+    assert review_note["result"] == "review_note"
+    assert dcf_judge.is_run_cleared(own, "NOW", run_id)
+    transient_hold = _grade(own, llm.LLMError("timeout"))
+    assert transient_hold["result"] == "hold"
+    assert dcf_judge.is_run_cleared(own, "NOW", run_id)
+    # A controlling independent not_cleared DOES revoke is_run_cleared
+    p1 = _p1(dcf_judge.packet_run(own, row, on=DAY))
+    failed_indep = _grade(own, _reply(p1))
+    assert failed_indep["result"] == "not_cleared"
+    assert not dcf_judge.is_run_cleared(own, "NOW", run_id)
+
+
+def test_product_names_in_cited_passage_do_not_trigger_packet_not_blind(own: KernelStore) -> None:
+    # P1-1: Cited company transcript mentioning AI products ("Gemini 3 Pro", "GPT-5") must NOT
+    # permanently hold a DCF whose judge/author are unrelated models.
+    own.begin()
+    doc_id = own.insert_one(
+        "documents",
+        {"issuer_id": own.issuer_id("NOW"), "kind": "earnings_call", "source": "ir"},
+    )
+    passage_id = own.insert_one(
+        "passages",
+        {
+            "document_id": doc_id,
+            "kind": "turn",
+            "speaker": "CEO",
+            "locator_json": "{}",
+            "text": "Enterprise customers adopted Gemini 3 Pro and GPT-5 integrations this quarter.",
+        },
+    )
+    own.commit()
+    dcf.save(
+        own,
+        "NOW",
+        "driver:acv",
+        INPUTS,
+        on=DAY,
+        source={
+            "missing_facts": {"Segment margins": "Not disclosed in filing."},
+            "price_cite": "[s:1]",
+            "assumption_pass": {
+                "model": WRITER,
+                "prose": {"reasoning": f"AI demand supported by call commentary [p:{passage_id}]."},
+            },
+        },
+    )
+    own.commit()
+    row = dcf.latest(own, "NOW")
+    assert row is not None
+    pkt = dcf_judge.packet_run(own, row, on=DAY)
+    assert "run:source:missing_facts:Segment margins" in pkt.run_fields
+    assert "run:source:price_cite" in pkt.run_fields
+    assert "Gemini 3 Pro" in pkt.text and "GPT-5" in pkt.text
+    got = _grade(own, _reply())
+    assert got["result"] == "cleared"

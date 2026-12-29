@@ -429,7 +429,7 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
     c4_blocks = [f for f in rep_bad.blocks if f.id == "C4"]
     assert len(c4_blocks) >= 2  # both DCF history and brief caught
 
-    # Also test GAAP FCF vs Adjusted/Owner FCF structured fact mixing
+    # Also test GAAP FCF vs Adjusted/Owner FCF structured fact mixing (including "vs." sentence split)
     f_fcf_gaap = _add_fact(store, "NOW", "calc:free_cash_flow", "2026-06-30", 1_000.0, basis="GAAP")
     f_fcf_adj = _add_fact(
         store, "NOW", "calc:free_cash_flow", "2026-09-30", 1_400.0, basis="non_GAAP"
@@ -440,7 +440,7 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
         "research_memo",
         "2026-09-30",
         "## Cash flow\n"
-        f"Free cash flow grew from $1.0B [f:{f_fcf_gaap}] to $1.4B [f:{f_fcf_adj}] this year.",
+        f"Free cash flow was $1.0B [f:{f_fcf_gaap}] vs. $1.4B [f:{f_fcf_adj}] this year.",
         sha_salt="fcf-mixed",
     )
     rep_fcf = cohesion.check_cohesion(store, "NOW", on="2026-11-18")
@@ -482,7 +482,7 @@ def test_c4_blocks_unexplained_basis_mixing_and_allows_disclosed_breaks(tmp_path
         "## Drivers\n"
         "| Driver | Actual | Guidance |\n| --- | --- | --- |\n"
         f"| Gross margin | 79.0% [f:{f2}] | 2026-12-31: 82.0% (non-GAAP) [f:{f_guide}] |\n"
-        "| Operating margin | 18.0% | 25.0% (non-GAAP) |\n"
+        "| Operating margin | 18.0% | 25.0% (non-GAAP) |\n\n"
         "Footnote: guidance is on a separate basis from GAAP actuals.\n",
         sha_salt="clean-basis",
     )
@@ -928,6 +928,33 @@ def test_grade_cohesion_fail_fast_blindness_same_family_downgrade_and_completion
         store, "NOW", "gemini-4-neon-high", never_called, on="2026-11-18"
     )
     assert blind_hold["verdict"] == "hold" and blind_hold["reason_code"] == "packet_not_blind"
+    store.close()
+
+
+def test_grade_cohesion_downgrades_when_any_artifact_has_unknown_author(tmp_path: Path) -> None:
+    # P1-3: Claude DCF + legacy unknown-author brief -> Gemini must NOT get cross_family / coherent
+    store, _ = _setup_dcf_store(tmp_path, observed_on="2026-11-18")
+    _clear_dcf(store, "NOW", on="2026-11-18")
+    _save_brief(
+        store,
+        "NOW",
+        "post_earnings_readout",
+        "2026-09-30",
+        "## Summary\nRevenue compounded steadily.",
+        model="purpose:post_earnings_readout",
+        sha_salt="unk-1",
+    )
+    _, dims = cohesion.rubric()
+    coherent_json = json.dumps(
+        {"scores": dict.fromkeys(dims, 4.5), "contradictions": [], "summary": "Aligned."}
+    )
+    res = cohesion.grade_cohesion(
+        store, "NOW", "gemini-4-neon-high", lambda _p: coherent_json, on="2026-11-18"
+    )
+    assert res["has_unknown_author"] is True
+    assert res["judge_independence"] == "unknown_author"
+    assert res["verdict"] == "review_note"
+    assert res["reason_code"] == "unknown_author"
     store.close()
 
 
