@@ -572,3 +572,113 @@ def test_bundle_caps_evidence_at_release_cutoff_to_prevent_c5_leakage(store: Ker
     eps_rows = [c for c in b["consensus"] if c["measure"] == "eps"]
     assert len(eps_rows) == 1
     assert eps_rows[0]["observed_on"] == "2027-01-25" and eps_rows[0]["value"] == 2.10
+
+
+def test_prebrief_write_uses_same_capped_priced_day_for_valuation_and_drivers(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """P0 C2/C5 fix: prebrief.write() passes the exact same pre-release priced_day to
+    valuation.section() AND loop.assembled(..., as_of=priced_day) on both draft and revision."""
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    # Simulate a pre-release price on 2026-10-25 and a later price on 2026-12-15.
+    store.begin()
+    store.add_series(
+        [
+            {
+                "series_key": "price:ACME",
+                "ticker": "ACME",
+                "kind": "price",
+                "observed_on": "2026-10-25",
+                "value": 100.0,
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": None,
+                "captured_at": "2026-10-25T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "price:ACME",
+                "ticker": "ACME",
+                "kind": "price",
+                "observed_on": "2026-12-15",
+                "value": 180.0,
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": None,
+                "captured_at": "2026-12-15T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "consensus:ACME:eps:2027-12-31",
+                "ticker": "ACME",
+                "kind": "consensus",
+                "period_end": "2027-12-31",
+                "observed_on": "2026-10-25",
+                "value": 5.0,
+                "unit": "per_share",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": None,
+                "captured_at": "2026-10-25T00:00:00+00:00",
+                "supersedes_id": None,
+            },
+        ]
+    )
+    store.commit()
+    seen_val: list[dt.date] = []
+    seen_asm: list[dt.date | None] = []
+    real_section = prebrief.valuation.section
+    real_assembled = prebrief.loop.assembled
+
+    def spy_section(
+        s: KernelStore, ticker: str, period_end: str, day: dt.date, *args: object, **kwargs: object
+    ) -> str:
+        seen_val.append(day)
+        return real_section(s, ticker, period_end, day)
+
+    def spy_assembled(
+        s: KernelStore,
+        ticker: str,
+        period_end: str,
+        text: str,
+        priced: str,
+        *,
+        as_of: dt.date | None = None,
+    ) -> str:
+        seen_asm.append(as_of)
+        return real_assembled(s, ticker, period_end, text, priced, as_of=as_of)
+
+    monkeypatch.setattr(prebrief.valuation, "section", spy_section)
+    monkeypatch.setattr(prebrief.loop, "assembled", spy_assembled)
+
+    # Pretend a release cutoff exists at 2026-10-26 (so capped_as_of = 2026-10-25) while
+    # printed() returns False so write() proceeds as if pre-release.
+    def fake_cutoff(_s: KernelStore, _i: int, _p: str) -> dt.date:
+        return dt.date(2026, 10, 26)
+
+    monkeypatch.setattr(prebrief, "_release_cutoff", fake_cutoff)
+
+    attempts = 0
+
+    def writer(_prompt: str, _ticker: str) -> str:
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            return "## What this quarter must show\n\nRevenue must top $1.2 billion."
+        return "## What this quarter must show\n\nRevenue was $1.2 billion last quarter [f:1]."
+
+    res = prebrief.write(
+        store, "ACME", writer, as_of=dt.date(2026, 12, 20), model="fake", window=False
+    )
+    assert res.status == "saved" and res.revisions == 1
+    assert seen_val == [dt.date(2026, 10, 25)]
+    assert seen_asm == [dt.date(2026, 10, 25), dt.date(2026, 10, 25)]
+    saved = store.artifact_by_id(res.artifact_id or 0)
+    assert saved is not None
+    body_md = str(saved["body_md"])
+    assert "Valuation as of 2026-10-25" in body_md
+    assert "100.00 USD (price of 2026-10-25)" in body_md
+    assert "180.00" not in body_md and "2026-12-15" not in body_md

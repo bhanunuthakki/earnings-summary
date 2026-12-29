@@ -19,6 +19,10 @@ PRIVATE_PROMPT = "PRIVATE-PROMPT-TEXT"
 CLAUDE = "claude-opus-5-6"
 
 
+def _which(name: str) -> str:
+    return f"/bin/{name}"
+
+
 def _fake(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], **kw: Any) -> None:
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.update(argv=argv, **kwargs)
@@ -26,10 +30,7 @@ def _fake(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], **kw: Any) -> N
             raise kw["raises"]
         return subprocess.CompletedProcess(argv, kw.get("code", 0), kw.get("out", ""), "")
 
-    def which(name: str) -> str:
-        return f"/bin/{name}"
-
-    monkeypatch.setattr(llm.shutil, "which", which)
+    monkeypatch.setattr(llm.shutil, "which", _which)
     monkeypatch.setattr(llm.subprocess, "run", run)
 
 
@@ -555,3 +556,320 @@ def test_a_byte_order_mark_does_not_hide_the_first_key(
     monkeypatch.delenv(llm.GEMINI_KEY_VAR, raising=False)
     key_file.write_bytes(b"\xef\xbb\xbf" + f"GEMINI_API_KEY={FAKE_KEY}\r\nOTHER=1\r\n".encode())
     assert llm.gemini_key() == FAKE_KEY
+
+
+@pytest.mark.parametrize(
+    ("stderr", "expected"),
+    [
+        ("memory limit exceeded in subprocess", "exit_1"),
+        ("argument list limit reached", "exit_1"),
+        ("no limit on growth in partial output", "exit_1"),
+        ("rate limit exceeded", "quota"),
+        ("usage limit reached for this account", "quota"),
+        ("RESOURCE_EXHAUSTED: try again later", "quota"),
+        ("HTTP 429 Too Many Requests", "quota"),
+    ],
+)
+def test_agy_quota_precision_does_not_overmatch_bare_limit(
+    monkeypatch: pytest.MonkeyPatch, stderr: str, expected: str
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 1, "", stderr)
+
+    monkeypatch.setattr(llm.shutil, "which", _which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    with pytest.raises(llm.LLMError) as caught:
+        llm.agy_complete(PRIVATE_PROMPT)
+    assert caught.value.reason == expected
+
+
+def test_agy_complete_records_answered_model_from_envelope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    body = {"status": "SUCCESS", "response": "ok", "model": "gemini-4-neon-medium"}
+    _fake(monkeypatch, {}, out=json.dumps(body))
+    done = llm.agy_complete(PRIVATE_PROMPT, model="gemini-4-neon-high")
+    assert done.model == "gemini-4-neon-medium"
+
+
+def test_claude_metered_retry_uses_fallback_model_and_preserves_telemetry(
+    monkeypatch: pytest.MonkeyPatch, key_file: Path
+) -> None:
+    unavail = json.dumps(
+        {"is_error": True, "result": "claude-opus-5-6 is not available on your plan"}
+    )
+    models_asked: list[str] = []
+
+    def setup(replies: list[str]) -> None:
+        models_asked.clear()
+        queue = list(replies)
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            models_asked.append(argv[argv.index("--model") + 1])
+            return subprocess.CompletedProcess(argv, 0, queue.pop(0), "")
+
+        monkeypatch.setattr(llm.shutil, "which", _which)
+        monkeypatch.setattr(llm.subprocess, "run", run)
+
+    # Without API key: quota_no_api_key preserves active fallback model + telemetry
+    setup([unavail, QUOTA_OUT])
+    with pytest.raises(llm.LLMError) as no_key:
+        llm.complete("p", model=CLAUDE, allow_api_key=True)
+    assert (no_key.value.reason, no_key.value.model, no_key.value.fallback_from) == (
+        "quota_no_api_key",
+        llm.CLAUDE_FALLBACK_MODEL,
+        CLAUDE,
+    )
+    assert (
+        no_key.value.primary_error == "subscription_cli:model_unavailable -> subscription_cli:quota"
+    )
+
+    # With API key: metered retry sends CLAUDE_FALLBACK_MODEL (not unavailable CLAUDE)
+    key_file.write_text(f"CLAUDE_API_KEY={PLACEHOLDER_KEY}\n")
+    setup([unavail, QUOTA_OUT, OK_OUT])
+    done = llm.complete("p", model=CLAUDE, allow_api_key=True)
+    assert models_asked == [CLAUDE, llm.CLAUDE_FALLBACK_MODEL, llm.CLAUDE_FALLBACK_MODEL]
+    assert (done.transport, done.fallback_from) == (llm.API_KEY_TRANSPORT, CLAUDE)
+    assert done.primary_error == "subscription_cli:model_unavailable -> subscription_cli:quota"
+
+
+def test_double_fallback_preserves_chain_and_primary_error_in_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unavail = json.dumps(
+        {"is_error": True, "result": "claude-opus-5-6 is not available on your plan"}
+    )
+    claude_replies = [unavail, json.dumps({"result": "answered"})]
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", "You have exhausted your quota")
+        return subprocess.CompletedProcess(argv, 0, claude_replies.pop(0), "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    store = KernelStore.create(tmp_path / "k.db")
+    done = llm.call(store, "p", ticker="ACME", purpose="readout")
+    assert done.model == llm.CLAUDE_FALLBACK_MODEL
+    assert done.fallback_from == f"{llm.MODEL} -> {llm.FALLBACK_MODEL}"
+    assert done.primary_error == "antigravity_cli:quota -> subscription_cli:model_unavailable"
+    detail = json.loads(store.runs("llm_call")[-1]["detail_json"])
+    assert detail["fallback_from"] == done.fallback_from
+    assert detail["primary_error"] == done.primary_error
+    store.close()
+
+
+def test_cumulative_timeout_budget_caps_fallback_and_stops_when_exhausted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    timeouts: list[tuple[str, int]] = []
+
+    monkeypatch.setattr(llm.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(llm.shutil, "which", _which)
+
+    def run_partial(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        timeouts.append((argv[0], int(kwargs["timeout"])))
+        if argv[0] == "/bin/agy":
+            now[0] += 85.0
+            return subprocess.CompletedProcess(argv, 1, "", "quota exceeded")
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.subprocess, "run", run_partial)
+    done = llm.complete("p", timeout_s=100)
+    assert done.text == "readout"
+    assert timeouts == [("/bin/agy", 100), ("/bin/claude", 15)]
+
+    # When primary attempt exhausts the full budget, fallback is never spawned.
+    timeouts.clear()
+
+    def run_exhausted(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        timeouts.append((argv[0], int(kwargs["timeout"])))
+        now[0] += 105.0
+        return subprocess.CompletedProcess(argv, 1, "", "quota exceeded")
+
+    monkeypatch.setattr(llm.subprocess, "run", run_exhausted)
+    with pytest.raises(llm.LLMError) as timed_out:
+        llm.complete("p", timeout_s=100)
+    assert (
+        timed_out.value.reason,
+        timed_out.value.fallback_from,
+        timed_out.value.primary_error,
+    ) == (
+        "timeout",
+        llm.MODEL,
+        "antigravity_cli:quota",
+    )
+    assert timeouts == [("/bin/agy", 100)]
+
+
+def test_llm_call_enforces_pt_protected_window_and_fallback_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import datetime as dt
+
+    from kernel import artifacts, lens_cli, loop
+
+    store = KernelStore.create(tmp_path / "k.db")
+    calls: list[str] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[0])
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", "quota exceeded")
+        return subprocess.CompletedProcess(argv, 0, json.dumps({"result": "```md\nHello\n```"}), "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+
+    # 1. Protected morning window (04:15 PT) blocks before spawning any subprocess
+    morning_pt = dt.datetime(2026, 12, 2, 4, 15, tzinfo=loop.PT)
+    monkeypatch.setattr(loop, "_clock", lambda: morning_pt)
+    with pytest.raises(llm.LLMError) as blocked:
+        llm.call(store, "p", ticker="ACME", purpose="readout")
+    assert blocked.value.reason == "protected_window" and calls == []
+    assert store.runs("llm_call")[-1]["reason_code"] == "protected_window"
+
+    # 2. Day-1 evening window (20:30 PT) blocks normal calls but allows allow_eval_evening=True
+    evening_day1_pt = dt.datetime(2026, 12, 1, 20, 30, tzinfo=loop.PT)
+    monkeypatch.setattr(loop, "_clock", lambda: evening_day1_pt)
+    with pytest.raises(llm.LLMError, match="protected_window"):
+        llm.call(store, "p", ticker="ACME", purpose="readout")
+    done = llm.call(store, "p", ticker="ACME", purpose="model_eval", allow_eval_evening=True)
+    assert done.model == llm.FALLBACK_MODEL and calls == ["/bin/agy", "/bin/claude"]
+
+    # 3. fallback=False stops at agy (no cross-family Claude fallback); fallback=True falls back
+    calls.clear()
+    with pytest.raises(llm.LLMError) as no_fb:
+        lens_cli.recorded(store, "owner_bar_grade", allow_eval_evening=True)("p", llm.MODEL, "ACME")
+    assert (no_fb.value.reason, no_fb.value.transport) == ("quota", llm.AGY_TRANSPORT)
+    assert calls == ["/bin/agy"]
+
+    calls.clear()
+    fb_done = lens_cli.recorded(
+        store, "decision_clarity_eval", fallback=True, allow_eval_evening=True
+    )("p", llm.MODEL, "ACME")
+    assert (fb_done.model, fb_done.fallback_from) == (llm.FALLBACK_MODEL, llm.MODEL)
+    assert calls == ["/bin/agy", "/bin/claude"]
+
+    # 4. llm.writer() strips outer Markdown fences and preserves answering model
+    noon_pt = dt.datetime(2026, 12, 2, 12, 0, tzinfo=loop.PT)
+    monkeypatch.setattr(loop, "_clock", lambda: noon_pt)
+    written = llm.writer(store, "bear_case")("p", "ACME")
+    assert isinstance(written, artifacts.Written)
+    assert written == "Hello" and written.model == llm.FALLBACK_MODEL
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("installed", "code", "out", "err", "expected"),
+    [
+        (False, 0, "", "", False),
+        (True, 0, "gemini-4-neon-high\ngemini-4-neon-medium\n", "", True),
+        (True, 1, "", "Error: Please sign in to view available models.", False),
+        (True, 0, "Authentication required", "", False),
+        (True, 0, "", "", False),
+    ],
+)
+def test_agy_signed_in_checks_models_subcommand(
+    monkeypatch: pytest.MonkeyPatch,
+    installed: bool,
+    code: int,
+    out: str,
+    err: str,
+    expected: bool,
+) -> None:
+    seen: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.append(argv)
+        return subprocess.CompletedProcess(argv, code, out, err)
+
+    def which_installed(name: str) -> str | None:
+        return f"/bin/{name}" if installed else None
+
+    monkeypatch.setattr(llm.shutil, "which", which_installed)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    assert llm.agy_signed_in() is expected
+    assert seen == ([["/bin/agy", "models"]] if installed else [])
+
+
+@pytest.mark.parametrize(
+    ("stdout", "stderr", "expected_reason"),
+    [
+        ("You have exhausted your quota for this model", "warning: cache miss", "quota"),
+        ("Please sign in to view available models.", "warning: startup notice", "auth"),
+        (
+            json.dumps(
+                {
+                    "status": "ERROR",
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "message": "rate limit exceeded",
+                    },
+                }
+            ),
+            "warning: retryable stderr noise",
+            "quota",
+        ),
+        (
+            json.dumps({"status": "RESOURCE_EXHAUSTED", "message": "try later"}),
+            "warning: retryable stderr noise",
+            "quota",
+        ),
+    ],
+)
+def test_agy_error_extracts_stdout_and_nested_dict_error_despite_stderr_noise(
+    monkeypatch: pytest.MonkeyPatch, stdout: str, stderr: str, expected_reason: str
+) -> None:
+    calls: list[str] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[0])
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, stdout, stderr)
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    done = llm.complete(PRIVATE_PROMPT)
+    assert (done.model, done.fallback_from, done.primary_error) == (
+        llm.FALLBACK_MODEL,
+        llm.MODEL,
+        f"{llm.AGY_TRANSPORT}:{expected_reason}",
+    )
+    assert calls == ["/bin/agy", "/bin/claude"]
+
+
+def test_gemini_documents_with_fallback_false_refuses_silent_family_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        called.append(argv)
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    store = KernelStore.create(tmp_path / "k.db")
+    with pytest.raises(llm.LLMError) as caught:
+        llm.call(
+            store,
+            "p",
+            ticker="ACME",
+            purpose="deck",
+            model=llm.MODEL,
+            fallback=False,
+            documents=[b"%PDF-1.4"],
+        )
+    assert (caught.value.reason, caught.value.transport) == (
+        "documents_unsupported",
+        llm.AGY_TRANSPORT,
+    )
+    assert called == []
+    store.close()

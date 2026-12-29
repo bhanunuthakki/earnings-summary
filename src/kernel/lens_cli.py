@@ -7,7 +7,6 @@ import argparse
 import datetime as dt
 import json
 import sys
-from collections.abc import Callable
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, cast
@@ -117,64 +116,38 @@ def register(commands: Any) -> None:
 ASK_SET = Path(__file__).with_name("evals") / "ask_set.json"
 
 
-def _writer(store: KernelStore, purpose: str, model: str = llm.MODEL) -> Callable[[str, str], str]:
-    """One membership call per prompt, each recorded as a ``runs`` row."""
-
-    def write(prompt: str, ticker: str) -> str:
-        done = recorded(store, purpose)(prompt, model, ticker)
-        body = done.text.strip()
-        if body.startswith("```"):
-            body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return body
-
-    return write
-
-
 def recorded(
-    store: KernelStore, purpose: str, *, spend_cap_usd: float | None = None
+    store: KernelStore,
+    purpose: str,
+    *,
+    spend_cap_usd: float | None = None,
+    fallback: bool = False,
+    allow_eval_evening: bool = False,
 ) -> modeleval.Complete:
-    """Subscription calls, recorded: Claude through ``claude -p``, Gemini through ``agy -p``. Only
-    an eval run the owner gave a cap passes ``spend_cap_usd``: its ``gemini-*`` candidate then
-    goes through ``llm.gemini`` (metered), and its calls stop once their cost in this run
-    reaches the cap (``spend_cap``, counted as candidate errors). A model under Antigravity's
-    own name, as the judge has, is never metered."""
-    spent = [0.0]
-
-    def metered(prompt: str, model: str, cap: float) -> llm.Completion:
-        if spent[0] >= cap:
-            raise llm.LLMError("spend_cap", model=model, transport=llm.GEMINI_TRANSPORT)
-        key = llm.gemini_key()
-        if key is None:
-            raise llm.LLMError("no_gemini_key", model=model, transport=llm.GEMINI_TRANSPORT)
-        try:
-            done = llm.gemini(prompt, model=model, key=key)
-        except llm.LLMError as error:
-            spent[0] += error.cost_usd or 0.0
-            raise
-        spent[0] += done.cost_usd or 0.0
-        return done
-
-    def call(prompt: str, model: str) -> llm.Completion:
-        if not llm.is_gemini(model):
-            return llm.complete(prompt, model=model)
-        if spend_cap_usd is None or model == llm.agy_model(model):
-            return llm.agy_complete(prompt, model=llm.agy_model(model))
-        return metered(prompt, model, spend_cap_usd)
+    """Recorded LLM calls through ``llm.call()``: Claude through ``claude -p``, Gemini through
+    ``agy`` on stdin. Writers pass ``fallback=True``; cross-family judges and model-eval
+    contestants keep ``fallback=False``. Only an eval run given a cap passes ``spend_cap_usd``:
+    its ``gemini-*`` candidate then goes through ``llm.gemini`` (metered), stopping at the cap
+    (``spend_cap``). A model under Antigravity's own name, as the judge has, is never metered."""
+    budget = llm.SpendBudget(spend_cap_usd) if spend_cap_usd is not None else None
 
     def complete(prompt: str, model: str, ticker: str) -> llm.Completion:
-        try:
-            done = call(prompt, model)
-        except llm.LLMError as error:
-            llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
-            raise
-        llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
-        return done
+        return llm.call(
+            store,
+            prompt,
+            ticker=ticker,
+            purpose=purpose,
+            model=model,
+            fallback=fallback,
+            spend_budget=budget,
+            allow_eval_evening=allow_eval_evening,
+        )
 
     return complete
 
 
 def _blocked(args: argparse.Namespace) -> bool:
-    """LLM work stays out of the protected windows; the eval run owns the day-1 evening one."""
+    """LLM work stays out of the protected windows (PT); the eval run owns the day-1 evening one."""
     verbs = _LLM.get(args.command, set())
     if verbs is not None and getattr(args, "verb", None) not in verbs:
         return False
@@ -184,13 +157,8 @@ def _blocked(args: argparse.Namespace) -> bool:
         return False
     if args.command == "eval" and args.verb == "cohesion" and args.deterministic_only:
         return False
-    now = dt.datetime.now()
-    morning = 3 * 60 + 55 <= now.hour * 60 + now.minute < 5 * 60 + 5
-    return (
-        morning
-        if args.command == "eval" and args.verb not in {"dcf", "cohesion"}
-        else loop.protected(now)
-    )
+    allow_evening = args.command == "eval" and args.verb not in {"dcf", "cohesion"}
+    return loop.in_protected_window(allow_eval_evening=allow_evening)
 
 
 def run(args: argparse.Namespace) -> int:
@@ -205,6 +173,9 @@ def run(args: argparse.Namespace) -> int:
         print(f"kernel: {error}", file=sys.stderr)
         return 2
     except llm.LLMError as error:
+        if error.reason == "protected_window":
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
+            return 4
         print(f"kernel: the AI call failed: {error}", file=sys.stderr)
         return 1
     finally:
@@ -219,7 +190,7 @@ def _rows(rows: list[Any]) -> list[dict[str, Any]]:
 
 def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> tuple[Any, bool]:
     if args.command == "lens":
-        writer = _writer(store, args.kind)
+        writer = llm.writer(store, args.kind)
         if args.book:
             done = lenses.write_book(store, writer, today=today, force=args.force)
             return asdict(done), done.status in {"saved", "skipped"}
@@ -246,7 +217,7 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         if args.verb == "add":
             return {"id": tenets.add(store, args.body, args.scope)}, True
         if args.verb == "distill":
-            writer = _writer(store, "tenet_distill")
+            writer = llm.writer(store, "tenet_distill")
             return tenets.distill(store, lambda p: writer(p, "tenets"), on=today.isoformat()), True
         if args.verb in {"approve", "reject", "revert"}:
             act = {"approve": tenets.approve, "reject": tenets.reject, "revert": tenets.revert}
@@ -258,7 +229,7 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         out: dict[str, Any] = {"cases": style.run_cases()}
         ok = out["cases"]["passed"] == out["cases"]["cases"]
         if args.grade:
-            complete = recorded(store, "style_drift_grade")
+            complete = recorded(store, "style_drift_grade", allow_eval_evening=True)
             chosen = modeleval.judge_model_for([llm.MODEL], pinned=args.judge)
             about = chosen.detail()
 
@@ -277,7 +248,9 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         return out, ok
     if args.verb == "decisions":
         if args.grade:
-            complete = recorded(store, "decision_clarity_eval")
+            complete = recorded(
+                store, "decision_clarity_eval", fallback=True, allow_eval_evening=True
+            )
             grader = args.judge or llm.MODEL  # calibrates the grader that decisions use
             try:
                 eval_out = decisions.run_eval_cases(lambda p, t: complete(p, grader, t).text)
@@ -308,7 +281,7 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
             or args.purpose[0] not in ownerbar.bar()["purposes"]
         ):
             raise ValueError("pass --ticker and one --purpose (readout, prebrief or research)")
-        complete = recorded(store, ownerbar.JOB)
+        complete = recorded(store, ownerbar.JOB, allow_eval_evening=True)
         ticker = str(args.ticker).upper()
         graded = ownerbar.grade(
             store,
@@ -383,7 +356,9 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         store,
         cases,
         candidate=candidate,
-        complete=recorded(store, "model_eval", spend_cap_usd=args.spend_cap),
+        complete=recorded(
+            store, "model_eval", spend_cap_usd=args.spend_cap, allow_eval_evening=True
+        ),
         incumbent=args.incumbent,
         judge=args.judge,
         min_n=args.min_n,

@@ -15,10 +15,9 @@ import json
 import os
 import sqlite3
 import sys
-from collections.abc import Sequence
 from dataclasses import asdict
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 from kernel import (
     acquire,
@@ -66,30 +65,6 @@ from kernel import store as kernel_store
 from kernel.store import KernelStore
 
 
-class _Write(Protocol):
-    def __call__(self, prompt: str, ticker: str, documents: Sequence[bytes] = ()) -> str: ...
-
-
-def _llm_writer(
-    store: KernelStore, *, allow_api_key: bool = False, purpose: str = "post_earnings_readout"
-) -> _Write:
-    """Writer over the kernel's own membership CLI call; each call is a ``runs`` row."""
-
-    def write(prompt: str, ticker: str, documents: Sequence[bytes] = ()) -> str:
-        try:
-            done = llm.complete(prompt, allow_api_key=allow_api_key, documents=documents)
-        except llm.LLMError as error:
-            llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
-            raise
-        llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
-        body = done.text.strip()
-        if body.startswith("```"):
-            body = body.split("\n", 1)[1].rsplit("```", 1)[0].strip()
-        return artifacts.Written(body, done.model)
-
-    return write
-
-
 def main(argv: list[str] | None = None) -> int:
     """Run one command. A database at another schema version is refused with exit code 3."""
     try:
@@ -97,6 +72,11 @@ def main(argv: list[str] | None = None) -> int:
     except kernel_store.SchemaVersionError as error:
         print(f"kernel: refused: {error}", file=sys.stderr)
         return 3
+    except llm.LLMError as error:
+        if error.reason == "protected_window":
+            print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
+            return 4
+        raise
 
 
 def _command(argv: list[str] | None) -> int:
@@ -530,8 +510,12 @@ def _command(argv: list[str] | None) -> int:
 
     if args.command == "loop":
         store = KernelStore.open(args.db) if args.db.exists() else KernelStore.create(args.db)
-        writer = None if args.no_llm else _llm_writer(store, allow_api_key=args.allow_api_key)
-        grade = None if args.no_llm else _llm_writer(store, purpose="prediction_grade")
+        writer = (
+            None
+            if args.no_llm
+            else llm.writer(store, "post_earnings_readout", allow_api_key=args.allow_api_key)
+        )
+        grade = None if args.no_llm else llm.writer(store, "prediction_grade")
         result = loop.run_once(
             store,
             args.db,
@@ -544,15 +528,13 @@ def _command(argv: list[str] | None) -> int:
             else args.tracker or os.environ.get("PORTFOLIO_TRACKER_URL") or roster.TRACKER_URL,
             tone_writer=None
             if args.no_llm
-            else _llm_writer(
-                store, allow_api_key=args.allow_api_key, purpose="transcript_qa_judgment"
-            ),
+            else llm.writer(store, "transcript_qa_judgment", allow_api_key=args.allow_api_key),
             kpi_writer=None  # membership only: metered spend is not approved for it
             if args.no_llm
-            else _llm_writer(store, purpose="call_kpis"),
+            else llm.writer(store, "call_kpis"),
             deck_writer=None  # membership only, as call_kpis
             if args.no_llm
-            else _llm_writer(store, purpose="deck_notes"),
+            else llm.writer(store, "deck_notes"),
             risk_source=None if args.no_sec else market.Yahoo(),
             grade_writer=None if grade is None else lambda prompt: grade(prompt, "predictions"),
             root=args.root,
@@ -646,13 +628,13 @@ def _command(argv: list[str] | None) -> int:
         return 0
 
     if args.command == "call-kpis":
-        if loop.protected(dt.datetime.now()):
+        if loop.in_protected_window():
             print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
         try:
             ticker = args.ticker.upper()
-            written = _llm_writer(store, purpose="call_kpis")
+            written = llm.writer(store, "call_kpis")
             done = call_kpis.run(
                 store, ticker, lambda asked: written(asked, ticker), quarters=args.quarters,
                 model=llm.MODEL,
@@ -680,10 +662,10 @@ def _command(argv: list[str] | None) -> int:
             if not args.period:
                 print("kernel: refused: --period is required", file=sys.stderr)
                 return 4
-            if loop.protected(dt.datetime.now()):
+            if loop.in_protected_window():
                 print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
                 return 4
-            written = _llm_writer(store, purpose="commitments")
+            written = llm.writer(store, "commitments")
             done = commitments.extract(
                 store,
                 args.ticker.upper(),
@@ -697,7 +679,7 @@ def _command(argv: list[str] | None) -> int:
             store.close()
 
     if args.command == "research":
-        if loop.protected(dt.datetime.now()):
+        if loop.in_protected_window():
             print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
@@ -708,7 +690,7 @@ def _command(argv: list[str] | None) -> int:
             memo = research.write(
                 store,
                 ticker,
-                _llm_writer(store, purpose=research.KIND),
+                llm.writer(store, research.KIND),
                 today=today,
                 model=llm.MODEL,
                 plan_first=True,
@@ -720,11 +702,11 @@ def _command(argv: list[str] | None) -> int:
         return 0 if memo.status in {"saved", "reused"} else 1
 
     if args.command == "prebrief":
-        if loop.protected(dt.datetime.now()):
+        if loop.in_protected_window():
             print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
-        writer = _llm_writer(store, purpose=prebrief.KIND)
+        writer = llm.writer(store, prebrief.KIND)
         results: list[dict[str, Any]] = []
         try:
             for ticker in args.ticker or store.portfolio_tickers():
@@ -741,11 +723,11 @@ def _command(argv: list[str] | None) -> int:
         return 0 if all(r["status"] not in {"refused", "failed"} for r in results) else 1
 
     if args.command in {"ask", "ask-eval"}:
-        if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
+        if loop.in_protected_window():
             print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
             return 4
         store = KernelStore.open(args.db)
-        written = _llm_writer(store, purpose="ask")
+        written = llm.writer(store, "ask")
 
         def answer_writer(prompt: str) -> str:
             return written(prompt, (args.ticker or "ask") if args.command == "ask" else "ask-eval")
@@ -781,9 +763,9 @@ def _command(argv: list[str] | None) -> int:
         def asker(
             store: KernelStore, ticker: str, question: str, conversation: int | None
         ) -> int | None:
-            if loop.protected(dt.datetime.now()):
+            if loop.in_protected_window():
                 raise ValueError(loop.PROTECTED)
-            written = _llm_writer(store, purpose="ask")
+            written = llm.writer(store, "ask")
             try:
                 got = ask.ask(
                     store,
@@ -793,14 +775,14 @@ def _command(argv: list[str] | None) -> int:
                     model=llm.MODEL,
                     conversation_id=conversation,
                 )
-            except llm.LLMError as error:  # recorded in runs; the page gets the kind only
-                raise ValueError(f"the LLM call failed ({type(error).__name__})") from None
+            except llm.LLMError as error:  # recorded in runs; the page gets the reason only
+                raise ValueError(f"the LLM call failed ({error.reason})") from None
             if got.conversation_id is None:
                 raise ValueError(got.body)
             return got.conversation_id
 
         def assume(store: KernelStore, ticker: str) -> dict[str, Any]:
-            if loop.protected(dt.datetime.now()):
+            if loop.in_protected_window():
                 raise ValueError(loop.PROTECTED)
             return dcf_assume.propose(store, ticker, on=dt.date.today().isoformat(), review=True)
 
@@ -1040,11 +1022,11 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
         if len(names) != 1 or args.factor is None or args.loading is None:
             raise ValueError("factor needs one --ticker, --factor and --loading")
         return {"id": factors.edit(store, names[0], args.factor, args.loading, args.note)}
-    if args.feed in {"factors", "tone", "deck-notes"} and loop.protected(dt.datetime.now()):
+    if args.feed in {"factors", "tone", "deck-notes"} and loop.in_protected_window():
         raise ValueError(loop.PROTECTED)
     if args.feed == "deck-notes":
         decks = deck_notes.Reader(
-            store, _llm_writer(store, purpose="deck_notes"), model="purpose:deck_notes",
+            store, llm.writer(store, "deck_notes"), model="purpose:deck_notes",
             left=args.limit or deck_notes.PER_PASS,
         )  # fmt: skip
         for ticker in names:
@@ -1052,9 +1034,9 @@ def _feeds(store: KernelStore, args: argparse.Namespace) -> dict[str, Any]:
                 decks.read(ticker, period_end)
         return {"decks": decks.said}
     out: dict[str, Any] = {}
-    written = _llm_writer(
+    written = llm.writer(
         store,
-        purpose="business_factor_taxonomy" if args.feed == "factors" else "transcript_qa_judgment",
+        "business_factor_taxonomy" if args.feed == "factors" else "transcript_qa_judgment",
     )
     for ticker in names:
         if args.feed == "tone":
@@ -1252,7 +1234,7 @@ def _valuation_command(args: argparse.Namespace) -> int:
             print(json.dumps(dcf.as_dict(row), indent=2, default=str))
             return 0
         if args.verb == "assume":
-            if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
+            if loop.in_protected_window():
                 print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
                 return 4
             shown = json.dumps(
