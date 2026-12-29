@@ -197,6 +197,36 @@ jobs:
       - name: Run kernel tests
         run: .venv/bin/python -m pytest -q -n auto --dist=loadfile src/kernel/tests
 
+  recalc:
+    name: DCF Workbook Recalculation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        id: python
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          enable-cache: false
+      - name: Restore virtual environment
+        id: venv
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ runner.arch }}-${{ steps.python.outputs.python-version }}-${{ hashFiles('src/kernel/requirements-dev.lock') }}
+      - name: Create virtual environment
+        if: steps.venv.outputs.cache-hit != 'true'
+        run: |
+          uv venv --python "${{ steps.python.outputs.python-path }}" .venv
+          uv pip sync --python .venv/bin/python --require-hashes src/kernel/requirements-dev.lock
+      - name: Run DCF math, Exit IRR, history, and workspace tests
+        run: .venv/bin/python -m pytest -q src/kernel/tests/test_dcf_exit.py src/kernel/tests/test_dcf_model_history.py src/kernel/tests/test_dcf_workspace.py src/kernel/tests/test_dcf_drivers.py src/kernel/tests/test_dcf_archetypes.py
+
   windows:
     name: Windows Host Paths
     runs-on: windows-2025
