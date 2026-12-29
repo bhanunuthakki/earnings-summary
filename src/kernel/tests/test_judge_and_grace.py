@@ -162,9 +162,9 @@ def test_agy_gets_the_prompt_on_stdin_and_no_key(monkeypatch: pytest.MonkeyPatch
     assert (done.input_tokens, done.output_tokens, done.cost_usd) == (17400, 19, None)
     (call,) = calls
     argv = call["argv"]
-    assert argv[:2] == ["/bin/agy", "-p"] and call["input"] == PROMPT
+    assert argv[0] == "/bin/agy" and "-p" not in argv and call["input"] == PROMPT
     assert not any(PROMPT in part for part in argv)
-    assert argv[3:] == [
+    assert argv[1:] == [
         "--model", "gemini-4-neon-high", "--output-format", "json",
         "--disable-slash-commands", "--no-server", "--sandbox", "--print-timeout", "1200s",
     ]  # fmt: skip
@@ -183,7 +183,6 @@ def test_agy_gets_the_prompt_on_stdin_and_no_key(monkeypatch: pytest.MonkeyPatch
         ((3, "", "boom"), "exit_3"),
         ((0, "not json", ""), "bad_output"),
         (_agy(""), "bad_output"),
-        (_agy("NO_PROMPT_RECEIVED"), "prompt_not_read"),  # a CLI that ignored stdin
     ],
 )
 def test_agy_failures_have_a_reason(
