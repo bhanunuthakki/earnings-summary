@@ -35,7 +35,7 @@ from kernel.store import KernelStore
 
 JOB = "dcf_workbook_grade"  # legacy read-only job name kept for historical DB rows
 RUN_JOB = "dcf_run_grade"
-LAYOUT_VERSION = 2  # 2: exclude W3 downstream brief staleness from DCF judge packet
+LAYOUT_VERSION = 3  # 3: include review_reasons/diagnostics, allow verified packet ref_lines in cell
 RUBRIC = Path(__file__).resolve().parent / "evals" / "rubrics" / "dcf_workbook.md"
 PASS_MARK = judge.PASS_MARK
 PACKET_CHARS = 600_000  # a longer packet is a hold: it is never cut
@@ -77,6 +77,7 @@ class Packet:
     unresolved: tuple[str, ...]  # cites of the run that no stored row answers
     blocks: tuple[str, ...]
     run_fields: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
+    ref_lines: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
 
 
 @dataclass
@@ -85,6 +86,7 @@ class _Paper:
 
     lines: list[str] = field(default_factory=list[str])
     refs: set[str] = field(default_factory=set[str])
+    ref_lines: dict[str, str] = field(default_factory=dict[str, str])
     count: int = 0
 
     def head(self, text: str) -> None:
@@ -96,11 +98,15 @@ class _Paper:
     def fact(self, held: object) -> None:
         self.count += 1
         self.refs.add(ref := f"[e:{self.count}]")
-        self.say(f"{ref} {held if isinstance(held, str) else _json(held)}")
+        body = held if isinstance(held, str) else _json(held)
+        self.ref_lines[ref] = body
+        self.say(f"{ref} {body}")
 
     def row(self, cite: str, held: Mapping[str, Any]) -> None:
         self.refs.add(cite)
-        self.say(f"{cite} {_json(held)}")
+        body = _json(held)
+        self.ref_lines[cite] = body
+        self.say(f"{cite} {body}")
 
 
 def _json(held: object) -> str:
@@ -301,6 +307,10 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
             val = prose.get(k) or ap.get(k)
             if val:
                 emit(f"run:assumption:{k}", val)
+        if isinstance(ap.get("review_reasons"), dict) and ap["review_reasons"]:
+            emit("run:assumption:review_reasons", ap["review_reasons"])
+        if isinstance(ap.get("diagnostics"), dict) and ap["diagnostics"]:
+            emit("run:assumption:diagnostics", ap["diagnostics"])
         why = ap.get("why")
         if isinstance(why, dict):
             for fld, rec in sorted(cast(dict[str, Any], why).items()):
@@ -390,7 +400,9 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
                 p.fact(str(found))
         else:
             p.say("Gate ran: no findings.")
-    return Packet("\n".join(p.lines), frozenset(p.refs), tuple(missing), blocks, fields)
+    return Packet(
+        "\n".join(p.lines), frozenset(p.refs), tuple(missing), blocks, fields, p.ref_lines
+    )
 
 
 # --- the reply -------------------------------------------------------------------------------
@@ -418,9 +430,16 @@ def _fault(p: Packet, found: Any, dimensions: Sequence[str]) -> str | None:
     if x.get("dimension") not in dimensions:
         return f"has the dimension {x.get('dimension')!r}, which the rubric does not name"
     addr = str(x["cell"]).strip()
-    if addr not in p.run_fields:
-        return f"names {x['cell']!r}, which is not a field in the run packet"
-    if not _quoted_text(p.run_fields[addr], str(x["quote"])):
+    if addr in p.run_fields:
+        target_text = p.run_fields[addr]
+    elif addr in p.ref_lines:
+        target_text = p.ref_lines[addr]
+    else:
+        return (
+            f"names {x['cell']!r}, which is not a run:... field or cite line in the packet "
+            "(prefer a run:... key in cell and put cites in evidence)"
+        )
+    if not _quoted_text(target_text, str(x["quote"])):
         return f"quotes {str(x['quote'])!r}, which {addr} does not contain"
     proof = x.get("evidence")
     if not isinstance(proof, list) or not proof:

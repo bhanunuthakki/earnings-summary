@@ -287,6 +287,11 @@ def _command(argv: list[str] | None) -> int:
         "signoff/set-tier: record it; set-basis: save the new run",
     )
     model.add_argument(
+        "--review",
+        action="store_true",
+        help="assume: run 2-pass preview diagnostics review and 1-shot text-only gate repair",
+    )
+    model.add_argument(
         "--path",
         type=Path,
         help="assume: the proposal file",
@@ -796,7 +801,7 @@ def _command(argv: list[str] | None) -> int:
         def assume(store: KernelStore, ticker: str) -> dict[str, Any]:
             if loop.protected(dt.datetime.now()):
                 raise ValueError(loop.PROTECTED)
-            return dcf_assume.propose(store, ticker, on=dt.date.today().isoformat())
+            return dcf_assume.propose(store, ticker, on=dt.date.today().isoformat(), review=True)
 
         tools = reader.Tools(ask=asker, assume=assume)
         reader.serve(args.db, root=args.root, since=args.since, port=args.port, tools=tools)
@@ -1249,7 +1254,9 @@ def _valuation_command(args: argparse.Namespace) -> int:
             if loop.protected(dt.datetime.now()):  # local clock, as the loop uses
                 print(f"kernel: refused: {loop.PROTECTED}", file=sys.stderr)
                 return 4
-            shown = json.dumps(dcf_assume.propose(store, ticker, on=day), indent=2)
+            shown = json.dumps(
+                dcf_assume.propose(store, ticker, on=day, review=bool(args.review)), indent=2
+            )
             if args.path is not None:
                 args.path.write_text(shown, encoding="utf-8")
             print(shown)
