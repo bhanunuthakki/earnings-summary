@@ -187,7 +187,7 @@ def _consensus_comparison(
         if e.measure == "revenue":
             raw_pairs: list[tuple[str, Any, float]] = [("revenue", r.get("revenue"), 1.0)]
         else:
-            eps_mult = adr_ratio if (cons_ccy != rep_ccy and cons_ccy == "USD") else 1.0
+            eps_mult = adr_ratio if cons_ccy == "USD" else 1.0
             raw_pairs = []
             if isinstance(r.get("non_gaap_eps"), (int, float)):
                 raw_pairs.append(("non_gaap_eps", r.get("non_gaap_eps"), eps_mult))
@@ -571,10 +571,15 @@ def compute(
 
     if rows and "fiscal_year_end" in inputs:
         first_end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
+        hist_has_reported = hist is not None and any(
+            cell.get("tier") == "reported"
+            for r in cast(list[dict[str, Any]], hist.get("rows") or [])
+            for cell in cast(dict[str, dict[str, Any]], r.get("cells") or {}).values()
+        )
         hist_ccy = str(hist.get("currency") or "").upper() if hist is not None else ""
         rep_ccy = (
             hist_ccy
-            if hist_ccy and hist_ccy != "USD"
+            if hist_has_reported and hist_ccy
             else str(issuers.currency(ticker) or "USD").upper()
         )
         if comp := _consensus_comparison(store, ticker, inputs, rows, rep_ccy, first_end, on):

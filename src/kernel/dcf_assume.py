@@ -768,11 +768,19 @@ def _read_drivers(
                 continue
             anchor_vals: list[float | None] = []
             for year, at in zip(lever.anchors, years, strict=True):
-                taken = out.take(f"{key}:y{year}", at, bound)
-                if taken is not None:
+                a_key = f"{key}:y{year}"
+                taken = out.take(a_key, at, bound)
+                if inputs is not None and a_key in held_owner:
+                    cur = inputs.get(a_key)
+                    anchor_vals.append(
+                        float(cur)
+                        if isinstance(cur, (int, float)) and not isinstance(cur, bool)
+                        else taken
+                    )
+                elif taken is not None:
                     anchor_vals.append(taken)
                 elif at is None and inputs is not None:
-                    cur = inputs.get(f"{key}:y{year}")
+                    cur = inputs.get(a_key)
                     anchor_vals.append(
                         float(cur)
                         if isinstance(cur, (int, float)) and not isinstance(cur, bool)
@@ -1283,19 +1291,52 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
             raise dcf.DcfError(
                 f"{ticker}: the proposal cannot be saved: {proposal['record_issues']}"
             )
+        base_detail = json.loads(base["detail_json"])
+        base_inputs = cast(dict[str, Any], base_detail.get("inputs") or {})
+        base_source = cast(dict[str, Any], base_detail.get("source") or {})
+        edits = cast(dict[str, Any], proposal.get("changes") or {})
+        if not edits:
+            raise dcf.DcfError(f"{ticker}: the proposal changes no input")
+        held = dcf.owned(base_source)
+        kept = {str(k): v for k, v in edits.items() if k in held}
+        changes = {str(k): str(v) for k, v in edits.items() if k not in held}
+        if not changes:
+            raise dcf.DcfError(f"{ticker}: the proposal changes only numbers the owner set")
         withheld = cast(dict[str, Any], proposal.get("withheld") or {})
         if withheld:
             raise dcf.DcfError(
                 f"{ticker}: proposal has withheld prose: {', '.join(sorted(withheld))}"
             )
         prose = cast(dict[str, Any], proposal.get("prose") or {})
-        if any(k in proposal for k in ("prose", "withheld", "model")):
+        why = cast(dict[str, dict[str, Any]], proposal.get("why") or {})
+        is_full_proposal = bool(set(proposal) - {"from_run", "changes"})
+        if is_full_proposal:
             missing_prose = [k for k in PROSE if not str(prose.get(k) or "").strip()]
             if missing_prose:
                 raise dcf.DcfError(
                     f"{ticker}: proposal is missing required prose: {', '.join(missing_prose)}"
                 )
-        why = cast(dict[str, dict[str, Any]], proposal.get("why") or {})
+            engine = str(base_detail.get("engine") or "")
+            if engine == "fcff":
+                names = dcf.segments(base_inputs)
+                method = str(changes.get("terminal_method", base_inputs.get("terminal_method")))
+                terminal = "exit_multiple" if method == "Exit multiple" else "terminal_growth_g"
+                needed_keys = [
+                    *(f"seg:{s}:near" for s in names),
+                    "near_op_margin",
+                    "terminal_op_margin",
+                    terminal,
+                ]
+            elif engine in dcf_drivers.ENGINES:
+                spec = dcf_drivers.load_spec(issuers.kernel_ticker(ticker))
+                needed_keys = [v.key for v in spec.levers] if spec is not None else []
+            else:
+                needed_keys = []
+            missing_records = [k for k in needed_keys if k not in why]
+            if missing_records:
+                raise dcf.DcfError(
+                    f"{ticker}: proposal is missing required records: {', '.join(missing_records)}"
+                )
         bad_records = [
             k
             for k, rec in why.items()
@@ -1311,16 +1352,6 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
             raise dcf.DcfError(
                 f"{ticker}: proposal has withheld owner conflicts: {', '.join(sorted(withheld_conflicts))}"
             )
-        edits = cast(dict[str, Any], proposal.get("changes") or {})
-        if not edits:
-            raise dcf.DcfError(f"{ticker}: the proposal changes no input")
-        base_detail = json.loads(base["detail_json"])
-        base_source = cast(dict[str, Any], base_detail.get("source") or {})
-        held = dcf.owned(base_source)
-        kept = {str(k): v for k, v in edits.items() if k in held}
-        changes = {str(k): str(v) for k, v in edits.items() if k not in held}
-        if not changes:
-            raise dcf.DcfError(f"{ticker}: the proposal changes only numbers the owner set")
         synced = cast(dict[str, Any], proposal.get("synced_changes") or {})
         for k, v in synced.items():
             if k not in held and k not in changes:

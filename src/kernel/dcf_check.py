@@ -544,7 +544,8 @@ def _check_quotes(store: KernelStore, ticker: str, detail: Mapping[str, Any]) ->
             )
             continue
         doc = docs.get(int(row["document_id"])) if row["document_id"] else None
-        if issuer_id is not None and (doc is None or int(doc["issuer_id"]) != issuer_id):
+        doc_issuer = doc["issuer_id"] if doc is not None else None
+        if issuer_id is not None and (doc_issuer is None or int(doc_issuer) != issuer_id):
             findings.append(
                 Finding(
                     "E2",

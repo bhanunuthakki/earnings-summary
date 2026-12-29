@@ -453,6 +453,18 @@ def test_save_fails_closed_on_withheld_prose_records_and_foreign_issuer_cites(
     }
     with pytest.raises(dcf.DcfError, match="withheld or incomplete records"):
         dcf_assume.save(store, "NOW", tampered_rec, on=kit.ON)
+    # Stripping required records (empty why or omitting a required lever) or prose fails closed
+    clean_got, _ = _propose(
+        store, "NOW", _answer("NOW", cite, base__expansion=[0.21, 0.19, 0.15, 0.11])
+    )
+    with pytest.raises(dcf.DcfError, match="missing required records"):
+        dcf_assume.save(store, "NOW", {**clean_got, "why": {}}, on=kit.ON)
+    partial_why = {k: v for k, v in clean_got["why"].items() if k != "expansion"}
+    with pytest.raises(dcf.DcfError, match="missing required records"):
+        dcf_assume.save(store, "NOW", {**clean_got, "why": partial_why}, on=kit.ON)
+    stripped_prose = {k: v for k, v in clean_got.items() if k not in ("prose", "withheld", "model")}
+    with pytest.raises(dcf.DcfError, match="missing required prose"):
+        dcf_assume.save(store, "NOW", stripped_prose, on=kit.ON)
 
     # 2. Foreign-issuer fact cited in NOW prose is blocked by issuer_id in _gate()
     other_id = store.insert_one(
@@ -559,10 +571,12 @@ def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_
 ) -> None:
     store = kit.store_for(tmp_path, "NOW")
     kit.evidence(store, "NOW")
-    # Seed a run with a stale price, a stale bear:expansion:y3 cliff, and an owner-set bull:expansion:y3
+    # Seed a run with a stale price, a stale bear:expansion:y3 cliff, an owner-set bull:expansion:y3,
+    # and an owner-set bear:expansion:y5 anchor (interpolation must target owner's y5, not rejected LLM y5!)
     seeded = MODELS["NOW"] | {
         "price": 100.0,
         "bear:expansion:y3": 0.01,
+        "bear:expansion:y5": 0.15,
         "bull:expansion:y3": 0.25,
     }
     kit.saved(
@@ -570,13 +584,18 @@ def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_
         "NOW",
         ENGINE,
         seeded,
-        source={"overrides": [{"key": "bull:expansion:y3", "to": 0.25, "reason": "Owner y3"}]},
+        source={
+            "overrides": [
+                {"key": "bull:expansion:y3", "to": 0.25, "reason": "Owner y3"},
+                {"key": "bear:expansion:y5", "to": 0.15, "reason": "Owner y5"},
+            ]
+        },
     )
     cite = _cite(store, "NOW")
     p1 = _answer(
         "NOW",
         cite,
-        bear__expansion=[0.20, 0.18, 0.12, 0.08],
+        bear__expansion=[0.20, 0.18, 0.06, 0.04],
         base__expansion=[0.21, 0.19, 0.15, 0.11],
         bull__expansion=[0.28, 0.26, 0.20, 0.14],
     )
@@ -602,8 +621,10 @@ def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_
         complete=lambda _p: llm.Completion(text=replies.pop(0), model="gemini-4-neon-high"),
         review=True,
     )
-    # Stale bear:expansion:y3 linearly interpolated between y2=0.18 and y5=0.12 -> 0.16
-    assert float(got["changes"]["bear:expansion:y3"]) == pytest.approx(0.16)
+    # Stale bear:expansion:y3 linearly interpolated between y2=0.18 and owner-held y5=0.15 -> 0.17
+    # (NOT 0.14 toward the rejected LLM proposal 0.06!)
+    assert float(got["changes"]["bear:expansion:y3"]) == pytest.approx(0.17)
+    assert "bear:expansion:y5" in got["conflicts"] and "bear:expansion:y5" not in got["changes"]
     # Owner-overridden bull:expansion:y3 stays untouched (no spurious change or conflict)
     assert "bull:expansion:y3" not in got["changes"]
     assert "bull:expansion:y3" not in got["conflicts"]
@@ -611,7 +632,8 @@ def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_
     row = dcf_assume.save(store, "NOW", got, on=kit.ON)
     detail = json.loads(row["detail_json"])
     assert detail["price_cite"] == got["sync_price_cite"]
-    assert detail["inputs"]["bear:expansion:y3"] == pytest.approx(0.16)
+    assert detail["inputs"]["bear:expansion:y3"] == pytest.approx(0.17)
+    assert detail["inputs"]["bear:expansion:y5"] == pytest.approx(0.15)
     assert detail["inputs"]["bull:expansion:y3"] == pytest.approx(0.25)
 
 
@@ -756,8 +778,16 @@ def test_diagnostics_adr_fx_ev_ebitda_implied_exit_pe_fx_consensus_and_terminal_
     y1_rev_usd = float(preview["outputs"]["rows"][0]["revenue"]) / 32.0
     assert by_measure["revenue"]["currency"] == "USD"
     assert by_measure["revenue"]["model"] == pytest.approx(round(y1_rev_usd, 2))
+    assert by_measure["revenue"]["consensus"] == pytest.approx(1_000.0)
+    assert by_measure["revenue"]["gap_pct"] == pytest.approx(
+        round((y1_rev_usd - 1_000.0) / 1_000.0, 4)
+    )
     y1_eps_usd_adr = float(preview["outputs"]["rows"][0]["non_gaap_eps"]) * 5.0 / 32.0
     assert by_measure["non_gaap_eps"]["model"] == pytest.approx(round(y1_eps_usd_adr, 2))
+    assert by_measure["non_gaap_eps"]["consensus"] == pytest.approx(6.25)
+    assert by_measure["non_gaap_eps"]["gap_pct"] == pytest.approx(
+        round((y1_eps_usd_adr - 6.25) / 6.25, 4)
+    )
     assert "gaap_eps" in by_measure
     # 4. terminal_checks surfaces ronic, cross_check_formula, and class_check REVIEW flag
     tc = diag["terminal_checks"]
@@ -772,3 +802,57 @@ def test_diagnostics_adr_fx_ev_ebitda_implied_exit_pe_fx_consensus_and_terminal_
     saved_w4 = [str(f) for f in dcf_check.check_run(store, row).flags if f.id == "W4"]
     assert diag.get("wc_flags", []) == saved_w4
     store.close()
+
+    # 6. USD-reporting foreign ADR (rep_ccy == USD, cons_ccy == USD, adr_ratio=4.0) still scales EPS by adr_ratio
+    usd_adr_store = kit.store_for(tmp_path / "usd_adr", "ADRU")
+    usd_adr_store.add_series(
+        [
+            {
+                "series_key": "price:ADRU",
+                "ticker": "ADRU",
+                "kind": "price",
+                "observed_on": kit.ON,
+                "period_end": None,
+                "value": 200.0,
+                "unit": "USD",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": "{}",
+                "captured_at": "2026-11-20T00:00:00Z",
+                "supersedes_id": None,
+            },
+            {
+                "series_key": "consensus:ADRU:eps:2026-12-31",
+                "ticker": "ADRU",
+                "kind": "consensus",
+                "observed_on": kit.ON,
+                "period_end": "2026-12-31",
+                "value": 10.0,
+                "unit": "per_share",
+                "currency": "USD",
+                "publisher": "test",
+                "detail_json": "{}",
+                "captured_at": "2026-11-20T00:00:00Z",
+                "supersedes_id": None,
+            },
+        ]
+    )
+    usd_adr_store.commit()
+    usd_adr_inputs = {**DOLLARS, "price": 200.0, "adr_ratio": 4.0, "fx_to_usd": 1.0}
+    usd_row = dcf.save(
+        usd_adr_store, "ADRU", ENGINE, usd_adr_inputs, on=kit.ON, source={"kind": "test"}
+    )
+    usd_prv = dcf.edit(usd_adr_store, "ADRU", {}, on=kit.ON, preview=True)
+    assert isinstance(usd_prv, dict)
+    usd_diag, _ = dcf_diagnostics.compute(
+        usd_adr_store, "ADRU", ENGINE, usd_row, usd_prv["inputs"], usd_prv, None, kit.ON
+    )
+    usd_eps = next(
+        c
+        for c in usd_diag["consensus_vs_model"]
+        if c["year"] == 1 and c["measure"] == "non_gaap_eps"
+    )
+    want_eps = float(usd_prv["outputs"]["rows"][0]["non_gaap_eps"]) * 4.0
+    assert usd_eps["model"] == pytest.approx(round(want_eps, 2))
+    assert usd_eps["gap_pct"] == pytest.approx(round((want_eps - 10.0) / 10.0, 4))
+    usd_adr_store.close()
