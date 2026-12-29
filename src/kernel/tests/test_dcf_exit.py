@@ -462,3 +462,24 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
     )
     assert with_finding["result"] == "cleared" and len(with_finding["findings"]) == 1
     store.close()
+
+
+def test_w4_flags_large_wc_ratio_jump_and_persistent_other_operating_pct(tmp_path: Path) -> None:
+    store = kit.store_for(tmp_path, "NOW")
+    kit.evidence(store, "NOW")
+    base_inputs = dict(synthetic.ACV) | {
+        "open:inventory_m": 6.0,
+        "inventory_pct:1": 0.03,  # >2x jump and >1% of rev delta
+        "other_operating_pct:5": -0.01,
+        "other_operating_pct:10": 0.01,
+    }
+    row = dcf.save(
+        store, "NOW", "driver:acv", base_inputs, on="2026-11-20", source={"kind": "w4_test"}
+    )
+    rep = dcf_check.check_run(store, row)
+    assert rep.ok  # W4 is a warning flag, never a block
+    w4 = [f for f in rep.flags if f.id == "W4"]
+    assert any("inventory ratio" in f.words for f in w4)
+    assert any("Y5 (-1.0% of rev)" in f.words for f in w4)
+    assert any("Y10 (+1.0% of rev)" in f.words for f in w4)
+    store.close()

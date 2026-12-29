@@ -594,8 +594,78 @@ def _check_brief_links(
     return findings
 
 
+_WC_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("inventory", "open:inventory_m", "inventory_pct"),
+    ("receivables", "open:receivables_m", "receivables_pct"),
+    ("payables", "open:payables_m", "payables_pct"),
+)
+_WC_RATIO_HIGH, _WC_RATIO_LOW = 2.0, 0.5
+_WC_MIN_DELTA = 0.01  # >1% of revenue shift
+_OTHER_OP_LIMIT = 0.005  # ±0.5% persistent other_operating_pct in Y5/Y10
+
+
+def _check_working_capital(
+    engine: str,
+    inputs: Mapping[str, Any],
+    outputs: Mapping[str, Any],
+    detail: Mapping[str, Any],
+) -> list[Finding]:
+    """W4: symmetric warning when Y1 working-capital ratios jump >2x/<0.5x from opening balance
+    sheet (>1% of rev delta) or ``other_operating_pct`` stays >= ±0.5% in Y5/Y10."""
+    if engine not in dcf_drivers.ENGINES:
+        return []
+    rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    y1_rev = rows[0].get("revenue") if rows else None
+    if not is_number(y1_rev) or float(y1_rev) <= 0:
+        return []
+    # Match opening balance sheet to last closed fiscal year revenue when available
+    open_rev: float = float(y1_rev)
+    hist = detail.get("history")
+    if isinstance(hist, dict):
+        for r in cast(list[dict[str, Any]], hist.get("rows") or []):
+            if r.get("key") == "revenue":
+                fy0 = cast(dict[str, Any], (r.get("cells") or {}).get("fy_0") or {}).get("value")
+                if is_number(fy0) and float(fy0) > 0:
+                    open_rev = float(fy0)
+                break
+    findings: list[Finding] = []
+    for label, open_key, pct_key in _WC_PAIRS:
+        open_val = inputs.get(open_key)
+        y1_pct = inputs.get(f"{pct_key}:1", inputs.get(pct_key))
+        if not (is_number(open_val) and is_number(y1_pct)):
+            continue
+        open_ratio = float(open_val) / open_rev
+        y1_ratio = float(y1_pct)
+        if open_ratio <= 0 or abs(y1_ratio - open_ratio) <= _WC_MIN_DELTA:
+            continue
+        mult = y1_ratio / open_ratio
+        if mult > _WC_RATIO_HIGH or mult < _WC_RATIO_LOW:
+            findings.append(
+                Finding(
+                    "W4",
+                    "flag",
+                    (f"run:inputs:{pct_key}:1",),
+                    f"Y1 {label} ratio ({y1_ratio:.1%} of rev) shifts {mult:.2f}x vs opening "
+                    f"balance sheet ({open_ratio:.1%} of FY0 rev); verify against latest 10-Q",
+                )
+            )
+    for yr in (5, 10):
+        val = inputs.get(f"other_operating_pct:{yr}", inputs.get("other_operating_pct"))
+        if is_number(val) and abs(float(val)) >= _OTHER_OP_LIMIT:
+            findings.append(
+                Finding(
+                    "W4",
+                    "flag",
+                    (f"run:inputs:other_operating_pct:{yr}",),
+                    f"Persistent other_operating_pct in Y{yr} ({float(val):+.1%} of rev) "
+                    "materially shifts long-run FCF; verify cash-flow basis",
+                )
+            )
+    return findings
+
+
 def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) -> Report:
-    """Run-native deterministic gate (9 lean checks directly on a stored DCF run)."""
+    """Run-native deterministic gate (lean checks directly on a stored DCF run)."""
     del on
     detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
     engine = str(detail.get("engine") or "")
@@ -611,4 +681,5 @@ def check_run(store: KernelStore, row: sqlite3.Row, *, on: str | None = None) ->
     findings += _check_history(store, ticker, engine, detail)
     findings += _check_quotes(store, detail)
     findings += _check_brief_links(store, ticker, row, stored_value)
+    findings += _check_working_capital(engine, inputs, outputs, detail)
     return Report(tuple(findings))
