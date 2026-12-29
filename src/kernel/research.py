@@ -634,22 +634,30 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     return out
 
 
+_PROMPT_ORDER = (
+    "ticker",
+    "as_of",
+    "valuation",
+    "valuation_gaps",
+    "owner_dcf_drivers",
+    "financials",
+    "segments",
+    "margin_bridge",
+    "accounting_breaks",
+    "later_announcements",
+    "sources",
+)
+
+
 def _compact_bundle(bundle: dict[str, Any]) -> str:
-    """Serialize ``bundle`` with compact 1-line ``financials`` rows (cuts ~40-50% of prompt
-    bloat while preserving every cite and keeping high-signal blocks at the head)."""
-    head = {k: v for k, v in bundle.items() if k != "financials"}
-    parts = [json.dumps(head, indent=1, default=str)]
-    fin = bundle.get("financials")
+    """Serialize ``bundle`` via shared ``loop.compact_json`` with ``None`` values stripped from
+    ``financials`` rows and high-signal structured blocks placed before bulky Q&A and sections."""
+    trimmed = dict(bundle)
+    fin = trimmed.get("financials")
     if isinstance(fin, list) and fin:
         rows_fin = cast(list[dict[str, Any]], fin)
-        lines = [
-            json.dumps(
-                {k: v for k, v in row.items() if v is not None}, separators=(",", ":"), default=str
-            )
-            for row in rows_fin
-        ]
-        parts.append("financials:\n" + "\n".join(lines))
-    return "\n\n".join(parts)
+        trimmed["financials"] = [{k: v for k, v in row.items() if v is not None} for row in rows_fin]
+    return loop.compact_json(trimmed, priority=_PROMPT_ORDER, tail=("call_qa", "sections"))
 
 
 def prompt(bundle: dict[str, Any]) -> str:

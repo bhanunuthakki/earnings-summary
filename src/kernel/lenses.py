@@ -286,9 +286,10 @@ def book_evidence(
 
 
 def prompt(kind: str, bundle: Mapping[str, Any]) -> str:
+    shown = loop.compact_json(bundle, tail=("passages", "proxy_passages"))
     return (
         f"<skill>\n{loop.skill(KINDS[kind])}\n</skill>\n\n<evidence>\n"
-        f"{json.dumps(bundle, indent=1, default=str)}\n</evidence>\n\nReturn only the Markdown body."
+        f"{shown}\n</evidence>\n\nReturn only the Markdown body."
     )
 
 

@@ -57,6 +57,7 @@ from importlib import resources
 from itertools import islice
 from pathlib import Path
 from typing import Any, cast
+from zoneinfo import ZoneInfo
 
 from kernel import (
     acquire,
@@ -139,15 +140,47 @@ FINISHED = frozenset({"saved", "reused", "kept", "extracted"})  # and one that d
 
 
 # The two windows of ``protected``, as every refusal names them.
+PT = ZoneInfo("America/Los_Angeles")
 PROTECTED = "protected LLM window (03:55-05:05 PT every day; 19:55-23:35 PT on day 1 of the month)"
 
 
-def protected(now: dt.datetime) -> bool:
-    """The morning pipeline hour and the first-of-month model-eval sweep, with margins."""
+def _clock() -> dt.datetime:
+    return dt.datetime.now(PT)
+
+
+def now_pt() -> dt.datetime:
+    """Current wall-clock time in ``America/Los_Angeles``."""
+    now = _clock()
+    return now.astimezone(PT) if now.tzinfo is not None else now.replace(tzinfo=PT)
+
+
+def protected(now: dt.datetime | None = None) -> bool:
+    """The morning pipeline hour and the first-of-month model-eval sweep, with margins (PT).
+    A timezone-aware ``now`` is converted to ``America/Los_Angeles``; a naive ``now`` is read
+    as Pacific Time; ``None`` reads ``now_pt()``."""
+    if now is None:
+        now = now_pt()
+    elif now.tzinfo is not None:
+        now = now.astimezone(PT)
     minutes = now.hour * 60 + now.minute
     if 3 * 60 + 55 <= minutes < 5 * 60 + 5:
         return True
     return now.day == 1 and 19 * 60 + 55 <= minutes < 23 * 60 + 35
+
+
+def in_protected_window(
+    now: dt.datetime | None = None, *, allow_eval_evening: bool = False
+) -> bool:
+    """Whether ``now`` (current PT time when omitted) falls in a protected window.
+    Calls ``protected(pt)`` with one argument so test monkeypatches of ``loop.protected`` apply."""
+    pt = now_pt() if now is None else (now.astimezone(PT) if now.tzinfo is not None else now)
+    if not protected(pt):
+        return False
+    if allow_eval_evening:
+        minutes = pt.hour * 60 + pt.minute
+        if pt.day == 1 and 19 * 60 + 55 <= minutes < 23 * 60 + 35:
+            return False
+    return True
 
 
 def quarter_before(period_end: str, months: int) -> str:
@@ -483,11 +516,24 @@ _PROMPT_ORDER = (
 )
 
 
+def compact_json(
+    evidence: Mapping[str, Any],
+    *,
+    priority: Sequence[str] = _PROMPT_ORDER,
+    tail: Sequence[str] = ("passages",),
+) -> str:
+    """Compact JSON placing structured high-signal keys before bulky passages/sections."""
+    tail_set = set(tail)
+    ordered = (
+        {k: evidence[k] for k in priority if k in evidence and k not in tail_set}
+        | {k: v for k, v in evidence.items() if k not in priority and k not in tail_set}
+        | {k: evidence[k] for k in tail if k in evidence}
+    )
+    return json.dumps(ordered, separators=(",", ":"), default=str)
+
+
 def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
     raw = {**bundle, "deck_notes": list(notes)} if notes else bundle
-    shown = {k: raw[k] for k in _PROMPT_ORDER if k in raw} | {
-        k: v for k, v in raw.items() if k not in _PROMPT_ORDER
-    }
     later = "later_announcements" in bundle
     return (
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
@@ -502,7 +548,7 @@ def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
         "it without a count). Put each figure and its cite in one sentence, before the full stop: "
         "a cite in the next sentence does not count. "
         f"{DECK_RULE + ' ' if notes else ''}{LATER_RULE + ' ' if later else ''}Return only the Markdown body.\n\n"
-        f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{json.dumps(shown, separators=(',', ':'))}\n</evidence>"
+        f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{compact_json(raw)}\n</evidence>"
     )
 
 
@@ -932,7 +978,7 @@ def write_readout(
         if day is None
         else valuation.section(store, ticker, period_end, day)
     )
-    body = assembled(store, ticker, period_end, writer(asked, ticker), priced)
+    body = assembled(store, ticker, period_end, writer(asked, ticker), priced, as_of=day)
     result = artifacts.SaveResult(saved=False)
     first: list[dict[str, str]] = []  # why the first draft failed: kept in the run record
     stopped = f"The gate refused every draft of the {period_end} readout."  # the alert's key
@@ -971,7 +1017,7 @@ def write_readout(
                 revision(body, combined, asked, texts, store=store),
                 ticker,
             )
-            body = assembled(store, ticker, period_end, revised, priced)
+            body = assembled(store, ticker, period_end, revised, priced, as_of=day)
             continue
         if blocking_prose:
             result = artifacts.SaveResult(saved=False, failures=blocking_prose)
@@ -1016,7 +1062,7 @@ def write_readout(
                 if repaired is not None
                 else writer(revision(body, comb, asked, texts, store=store), ticker)
             )
-            body = assembled(store, ticker, period_end, revised, priced)
+            body = assembled(store, ticker, period_end, revised, priced, as_of=day)
     if (
         not result.saved
         and not blocking_prose
@@ -1034,7 +1080,7 @@ def write_readout(
             max_paragraphs=4,
         )
         if rescued is not None:
-            body = assembled(store, ticker, period_end, rescued, priced)
+            body = assembled(store, ticker, period_end, rescued, priced, as_of=day)
             result = artifacts.save(
                 store,
                 kind=KIND,
@@ -1164,7 +1210,7 @@ def run_once(
     since: str,
     writer: Writer | None,
     model: str | None,
-    now: Callable[[], dt.datetime] = dt.datetime.now,
+    now: Callable[[], dt.datetime] = now_pt,
     sec: bool = True,
     tracker: str | None = None,
     tone_writer: Writer | None = None,
@@ -1448,8 +1494,15 @@ def _pass(
                     reason=f"{type(error).__name__}: {str(error)[:200]}",
                 )
             detail["readouts"].append(asdict(result))
-            with _timed(seconds, "commitments"):
-                detail["commitments"].append(_commitments(store, ticker, period_end, writer, model))
+            if protected(now()):
+                detail["commitments"].append(
+                    {"ticker": ticker, "period_end": period_end, "status": "skipped_protected"}
+                )
+            else:
+                with _timed(seconds, "commitments"):
+                    detail["commitments"].append(
+                        _commitments(store, ticker, period_end, writer, model)
+                    )
         if writer is not None and not protected(now()):
             with _timed(seconds, "prebriefs"):
                 detail["prebriefs"].append(

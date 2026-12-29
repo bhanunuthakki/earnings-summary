@@ -1226,13 +1226,7 @@ def format_inbox(rows: Sequence[Mapping[str, Any]], store: KernelStore | None = 
 
 def _live_grader(store: KernelStore, purpose: str = "decision_clarity") -> Grader:
     def run_llm(prompt: str, ticker: str) -> str:
-        try:
-            done = llm.complete(prompt, model=llm.MODEL)
-        except llm.LLMError as error:
-            llm.record(store, error, ticker=ticker, purpose=purpose, prompt=prompt)
-            raise
-        llm.record(store, done, ticker=ticker, purpose=purpose, prompt=prompt)
-        return done.text
+        return llm.call(store, prompt, ticker=ticker, purpose=purpose).text
 
     return run_llm
 
@@ -1289,13 +1283,12 @@ def register(commands: Any) -> None:
 
 
 def run(args: Any) -> int:
-    now = dt.datetime.now()
     needs_llm = args.verb == "grade" or (
         args.verb in {"record", "explain", "revise"}
         and not args.as_is
         and getattr(args, "action", None) != "size"
     )
-    if needs_llm and loop.protected(now):
+    if needs_llm and loop.in_protected_window():
         hint = " (pass --as-is to save ungraded)" if args.verb != "grade" else ""
         print(f"kernel: refused: {loop.PROTECTED}{hint}", file=sys.stderr)
         return 4

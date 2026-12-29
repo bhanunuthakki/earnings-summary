@@ -278,7 +278,7 @@ def test_a_saved_readout_names_the_model_that_answered(
         return llm.Completion(*next(replies))
 
     monkeypatch.setattr(llm, "complete", complete)
-    writer = cli._llm_writer(store)  # pyright: ignore[reportPrivateUsage]
+    writer = llm.writer(store, "post_earnings_readout")
     done = loop.write_readout(store, "ACME", "2026-09-30", writer, model=llm.MODEL)
     assert (done.status, done.revisions) == ("saved", 1)
     saved = store.artifact_by_id(done.artifact_id or 0)
@@ -388,6 +388,17 @@ def test_protected_windows() -> None:
     assert loop.protected(dt.datetime(2026, 12, 1, 21, 0))
     assert not loop.protected(dt.datetime(2026, 12, 2, 21, 0))
     assert not loop.protected(dt.datetime(2026, 11, 2, 6, 0))
+    # Timezone-aware timestamps convert to America/Los_Angeles (PST = UTC-8 in Dec, PDT = UTC-7 in Jul)
+    assert loop.protected(dt.datetime(2026, 12, 2, 12, 30, tzinfo=dt.UTC))  # 04:30 PST
+    assert loop.protected(dt.datetime(2026, 12, 2, 4, 30, tzinfo=dt.UTC))  # Dec 1 20:30 PST
+    assert not loop.protected(dt.datetime(2026, 12, 3, 4, 30, tzinfo=dt.UTC))  # Dec 2 20:30 PST
+    assert loop.protected(dt.datetime(2026, 7, 2, 11, 30, tzinfo=dt.UTC))  # 04:30 PDT
+    # Monthly day-1 evening window is open only when allow_eval_evening=True
+    day1_evening_utc = dt.datetime(2026, 12, 2, 4, 30, tzinfo=dt.UTC)  # 2026-12-01 20:30 PST
+    assert loop.in_protected_window(day1_evening_utc, allow_eval_evening=False)
+    assert not loop.in_protected_window(day1_evening_utc, allow_eval_evening=True)
+    morning_utc = dt.datetime(2026, 12, 2, 12, 30, tzinfo=dt.UTC)  # 2026-12-02 04:30 PST
+    assert loop.in_protected_window(morning_utc, allow_eval_evening=True)
 
 
 def test_a_holding_with_no_quarter_fetches_a_year_of_filings_to_date_its_print(
@@ -1004,4 +1015,102 @@ def test_revision_unscaled_hint_covers_document_text_passages(tmp_path: Path) ->
     )
     asked = loop.revision("body", [failed], "orig", store=store)
     assert "Leave these figures out: 2,751.06 billion" in asked
+    store.close()
+
+
+def test_shared_compact_json_used_across_prompt_builders_and_modeleval_task_chars() -> None:
+    from kernel import lenses, modeleval, prebrief, research
+
+    assert modeleval.TASK_CHARS == 80_000
+
+    pre = prebrief.prompt(
+        {
+            "guidance_passages": [{"cite": "[p:1]", "text": "x" * 500}],
+            "call_tone": [{"period_end": "2026-09-30", "passages": []}],
+            "valuation": {"price": {"value": 100.0}},
+            "consensus": [{"measure": "eps", "value": 2.0}],
+            "ticker": "ACME",
+        }
+    )
+    pre_json = pre.split("<evidence>\n", 1)[1].split("\n</evidence>", 1)[0]
+    assert "\n" not in pre_json
+    assert pre_json.index('"valuation":') < pre_json.index('"guidance_passages":')
+    assert pre_json.index('"consensus":') < pre_json.index('"call_tone":')
+
+    res = research.prompt(
+        {
+            "sections": [{"cite": "[p:1]", "text": "y" * 500}],
+            "call_qa": [{"cite": "[p:2]", "text": "z" * 500}],
+            "valuation": {"price": {"value": 100.0}},
+            "financials": [{"cite": "[f:1]", "value": 10.0}],
+            "ticker": "ACME",
+        }
+    )
+    res_json = res.split("<evidence>\n", 1)[1].split("\n</evidence>", 1)[0]
+    assert "\n" not in res_json
+    assert res_json.index('"valuation":') < res_json.index('"sections":')
+    assert res_json.index('"financials":') < res_json.index('"call_qa":')
+
+    lens_p = lenses.prompt(
+        "bear_case",
+        {
+            "passages": [{"cite": "[p:1]", "text": "w" * 500}],
+            "valuation": {"price": {"value": 100.0}},
+            "ticker": "ACME",
+        },
+    )
+    lens_json = lens_p.split("<evidence>\n", 1)[1].split("\n</evidence>", 1)[0]
+    assert "\n" not in lens_json
+    assert lens_json.index('"valuation":') < lens_json.index('"passages":')
+
+
+def test_commitments_step_is_skipped_when_protected_window_opens_mid_pass(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "k.db"
+    store = KernelStore.create(db)
+    _portfolio(store)
+    store.begin()
+    release = acquire.store_bytes(
+        store,
+        ticker="ACME",
+        source="ir_doc",
+        kind="ir_transcript",
+        url="https://ir.acme.example/call.txt",
+        content=b"Acme call.\n\nJane Roe, CFO\n\nWe expect steady demand.\n",
+        period_end="2026-09-30",
+    )
+    assert release.document_id is not None
+    extract.document(store, release.document_id)
+    store.commit()
+    # Clock starts at 03:54 PT (open for readout) and advances into 04:00 PT before commitments.
+    ticks = iter(
+        [
+            dt.datetime(2026, 11, 2, 3, 54, tzinfo=loop.PT),  # readout check
+            dt.datetime(2026, 11, 2, 4, 0, tzinfo=loop.PT),  # commitments check
+            dt.datetime(2026, 11, 2, 4, 1, tzinfo=loop.PT),  # prebrief check
+            dt.datetime(2026, 11, 2, 4, 2, tzinfo=loop.PT),  # daily
+        ]
+    )
+    calls: list[str] = []
+
+    def writer(asked: str, ticker: str) -> str:
+        calls.append(ticker)
+        return "Steady quarter."
+
+    res = loop.run_once(
+        store,
+        db,
+        since="2026-06-30",
+        writer=writer,
+        model="fake",
+        now=lambda: next(ticks, dt.datetime(2026, 11, 2, 4, 5, tzinfo=loop.PT)),
+        sec=False,
+        root=tmp_path,
+    )
+    assert len(calls) == 1
+    assert res["readouts"][0]["status"] == "saved"
+    assert res["commitments"] == [
+        {"ticker": "ACME", "period_end": "2026-09-30", "status": "skipped_protected"}
+    ]
     store.close()

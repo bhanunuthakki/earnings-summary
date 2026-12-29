@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import os
 import threading
 from collections.abc import Callable, Generator
@@ -14,7 +15,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from kernel import issuers
+from kernel import issuers, loop
 
 os.environ.pop("DCF_GSHEETS_FOLDER", None)  # the owner's Drive folder never reaches a test
 
@@ -27,6 +28,14 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     if slow:
         config.hook.pytest_deselected(items=slow)
         items[:] = [item for item in items if not item.get_closest_marker("recalc")]
+
+
+@pytest.fixture(autouse=True)
+def _noon_pt_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep tests clock-deterministic outside the PT protected windows (03:55-05:05 PT,
+    day-1 19:55-23:35 PT). Tests exercising protected windows pass ``now`` or override ``_clock``."""
+    noon_pt = dt.datetime(2026, 11, 2, 12, 0, tzinfo=loop.PT)
+    monkeypatch.setattr(loop, "_clock", lambda: noon_pt)
 
 
 @pytest.fixture
