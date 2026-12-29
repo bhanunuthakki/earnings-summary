@@ -95,6 +95,7 @@ def test_agy_runs_in_its_sandbox_with_its_own_time_limit(monkeypatch: pytest.Mon
     _fake(monkeypatch, seen, out=json.dumps({"status": "SUCCESS", "response": "x"}))
     assert llm.agy_complete(PRIVATE_PROMPT, timeout_s=90).text == "x"
     argv = seen["argv"]
+    assert "-p" not in argv and "--print" not in argv
     assert "--sandbox" in argv and "--disable-slash-commands" in argv and "--no-server" in argv
     assert argv[argv.index("--print-timeout") + 1] == "90s" and seen["timeout"] == 90
     assert seen["input"] == PRIVATE_PROMPT and PRIVATE_PROMPT not in " ".join(argv)

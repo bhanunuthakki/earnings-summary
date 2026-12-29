@@ -536,7 +536,12 @@ def _lineage(store: KernelStore, row: sqlite3.Row) -> Iterator[sqlite3.Row]:
 
 
 def authors(store: KernelStore, row: sqlite3.Row) -> list[str]:
-    """Each model that wrote assumptions of this run or of a run behind it."""
+    """The model(s) that authored the current run's assumptions.
+
+    Walks lineage newest-first through price refreshes and owner edits, and stops at the most
+    recent ``assumption_pass`` that recorded a model so superseded passes from earlier quarters
+    do not deadlock cross-family grading between Gemini and Claude.
+    """
     found: list[str] = []
     for made in _lineage(store, row):
         at: Any = _source(made)
@@ -546,6 +551,8 @@ def authors(store: KernelStore, row: sqlite3.Row) -> list[str]:
             if isinstance(done, dict) and (name := cast(dict[str, Any], done).get("model")):
                 found.append(str(name))
             at = source.get("inputs_from")
+        if found:
+            break
     return list(dict.fromkeys(found))
 
 

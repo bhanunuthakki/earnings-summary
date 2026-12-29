@@ -58,11 +58,6 @@ DROP_ENV: tuple[str, ...] = (
 AGY_TRANSPORT = "antigravity_cli"
 AGY_MODEL = "gemini-4-neon-high"  # agy 1.6.4 names a model with its effort
 _AGY_EFFORTS = ("-low", "-medium", "-high", "-xhigh")
-_NO_PROMPT = "NO_PROMPT_RECEIVED"
-_AGY_ASK = (  # the prompt itself goes on stdin: Windows cuts a command line at 32,767 characters
-    "Do the task given on standard input. Use no tools. Output only the answer it asks for. If "
-    f"standard input is empty, output exactly {_NO_PROMPT}."
-)
 GEMINI_TRANSPORT = "gemini_api"
 GEMINI_KEY_VAR = "GEMINI_API_KEY"  # pragma: allowlist secret
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -467,13 +462,14 @@ def _agy_reason(text: str, default: str) -> str:
 
 
 def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) -> Completion:
-    """Run one prompt through ``agy -p`` on the Antigravity subscription. The child gets no
-    provider key, so the call cannot be metered. A CLI that ignores stdin fails as
-    ``prompt_not_read``: its answer would be about nothing."""
+    """Run one prompt (delivered on stdin) through ``agy --output-format json`` on the Antigravity
+    subscription. Passing ``-p <arg>`` causes ``agy`` to ignore stdin, so the prompt goes on stdin
+    only (matching ``fleetllm.agy_cli`` and avoiding Windows' 32,767-char command-line limit). The
+    child gets no provider key, so the call cannot be metered."""
     binary = shutil.which("agy")
     if binary is None:
         raise LLMError("no_cli", model=model, transport=AGY_TRANSPORT)
-    argv = [binary, "-p", _AGY_ASK, "--model", model, "--output-format", "json"]
+    argv = [binary, "--model", model, "--output-format", "json"]
     argv += ["--disable-slash-commands", "--no-server", "--sandbox"]
     argv += ["--print-timeout", f"{timeout_s}s"]  # its own stop, should it outlive the kill
     start = time.monotonic()
@@ -494,8 +490,6 @@ def agy_complete(prompt: str, *, model: str = AGY_MODEL, timeout_s: int = 1200) 
     text = body.get("response")
     if not isinstance(text, str) or not text.strip():
         raise fail("bad_output")
-    if text.strip() == _NO_PROMPT:
-        raise fail("prompt_not_read")
     usage = body.get("usage")
     tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
     return Completion(
