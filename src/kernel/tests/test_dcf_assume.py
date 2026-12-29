@@ -641,12 +641,27 @@ def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_
     # (b) all-null / unchanged anchors preserve deliberate non-linear y3/y4 untouched
     edge_store = kit.store_for(tmp_path / "interp_edges", "NOW")
     kit.evidence(edge_store, "NOW")
-    edge_inputs = MODELS["NOW"] | {
-        "bear:expansion:y3": 0.01,  # stale cliff whose y2/y5 will change while y10 is refused
-        "base:expansion:y3": 0.145,  # deliberate non-linear y3 whose y2/y5 are unproposed (null)
-        "bull:expansion:y3": 0.235,  # deliberate non-linear y3 whose y2/y5 are unchanged
-    }
-    kit.saved(edge_store, "NOW", ENGINE, edge_inputs)
+    edge_inputs = (
+        MODELS["NOW"]
+        | {
+            "bear:expansion:y3": 0.01,  # stale cliff whose y2/y5 will change while y10 is refused
+            "base:expansion:y3": 0.145,  # deliberate non-linear y3 whose y2/y5 are unproposed (null)
+            "bull:expansion:y3": 0.175,  # deliberate monotonic curvature y3 (in [0.16, 0.20]) whose y2/y5 are unchanged
+            "bull:contraction:y3": 0.50,  # out-of-band non-monotonic cliff whose y2/y5 are unchanged
+        }
+    )
+    kit.saved(
+        edge_store,
+        "NOW",
+        ENGINE,
+        edge_inputs,
+        source={
+            "missing_facts": {
+                "the parts of the $88.11 step from the earlier run": "Old run bridge note.",
+                "short_term_investments": "Not disclosed separately.",
+            }
+        },
+    )
     edge_cite = _cite(edge_store, "NOW")
     edge_ans = _answer(
         "NOW",
@@ -654,11 +669,21 @@ def test_review_mode_propagates_top_level_price_cite_and_interpolates_stale_non_
         bear__expansion=[0.20, 0.18, 0.12, 99.0],  # y10=99.0 refused out of bounds
         base__expansion=[None, None, None, None],  # all null (unproposed)
     )
-    edge_got, _ = _propose(edge_store, "NOW", edge_ans)
+    edge_got, edge_prompt = _propose(edge_store, "NOW", edge_ans)
     assert "bear:expansion:y10" in edge_got["refused"]
     assert float(edge_got["changes"]["bear:expansion:y3"]) == pytest.approx(0.16)
     assert "base:expansion:y3" not in edge_got["changes"]
     assert "bull:expansion:y3" not in edge_got["changes"]
+    # Out-of-band non-monotonic cliff (0.50 outside [y2, y5]) is healed even when endpoints match
+    assert "bull:contraction:y3" in edge_got["changes"]
+    # Stale prose missing_facts note from superseded run is filtered out of context & pruned on save
+    assert "$88.11 step" not in edge_prompt
+    assert "short_term_investments" in edge_prompt
+    saved_edge = dcf_assume.save(edge_store, "NOW", edge_got, on=kit.ON)
+    saved_mf: dict[str, Any] = (
+        json.loads(saved_edge["detail_json"])["source"].get("missing_facts") or {}
+    )
+    assert saved_mf == {"short_term_investments": "Not disclosed separately."}
     edge_store.close()
 
 
