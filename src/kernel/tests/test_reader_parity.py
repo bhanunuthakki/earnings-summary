@@ -3,7 +3,6 @@ responses and tenets work from the page, as legacy's controls did. Synthetic dat
 
 from __future__ import annotations
 
-import datetime as dt
 import html
 import json
 import urllib.error
@@ -15,11 +14,9 @@ from typing import Any
 
 import pytest
 
-from kernel import dcf, dcf_assume, dcf_sheets, llm, reader
+from kernel import dcf, dcf_assume, llm, reader
 from kernel.store import KernelStore
 from kernel.tests.conftest import serve_http
-from kernel.tests.dcf_sheet_kit import Drive
-from kernel.tests.dcf_sheet_kit import edited as edited_book
 from kernel.tests.dcf_synthetic import FCFF
 from kernel.tests.test_k7 import seedable
 
@@ -66,19 +63,6 @@ def _page(url: str) -> str:
     return body.decode()
 
 
-def _multipart(name: str, filename: str, data: bytes) -> tuple[bytes, str]:
-    edge = "kernel-test-boundary"
-    body = (
-        (
-            f'--{edge}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
-            "Content-Type: application/octet-stream\r\n\r\n"
-        ).encode()
-        + data
-        + f"\r\n--{edge}--\r\n".encode()
-    )
-    return body, f"multipart/form-data; boundary={edge}"
-
-
 def _runs(db: Path) -> list[Any]:
     store = KernelStore.open(db)
     try:
@@ -94,68 +78,14 @@ def _save_run(db: Path) -> None:
     store.close()
 
 
-def test_workbook_download_upload_and_the_sheet_round_trip(db: Path, tmp_path: Path) -> None:
+def test_dcf_workspace_tools_shown_without_excel_or_sheets(db: Path, tmp_path: Path) -> None:
     _save_run(db)
-    drive = Drive()
-    tools = reader.Tools(
-        push=lambda s, t, share, over: dcf_sheets.push(
-            s, t, drive, share_with=share, overwrite=over, media=str
-        ),
-        pull=lambda s, t, why: dcf_sheets.pull(s, t, drive, on="2026-11-03", reason=why),
-    )
-    with _serve(db, tmp_path, tools) as base:
+    with _serve(db, tmp_path) as base:
         company = _page(base + "/c/ACME")
-        for control in ("Download workbook", "Upload and revalue", "Create the Google Sheet"):
-            assert control in company
         assert "Rebuild from the latest print" in company and "Propose assumptions" in company
-        status, data, headers = _call(base + "/dcf/ACME/workbook")
-        assert (
-            status == 200
-            and data.startswith(b"PK")
-            and "attachment" in headers["Content-Disposition"]
-        )
-        assert len(_runs(db)) == 1  # the download stored nothing
-        store = KernelStore.open(db)
-        day, why = dt.date.today().isoformat(), {"exit_multiple": "A richer exit"}
-        edited = edited_book(_runs(db)[0], store, data, {"exit_multiple": 20.0}, why, day=day)
-        store.close()
-        body, ctype = _multipart("workbook", "ACME edited.xlsx", edited)
-        assert _call(base + "/dcf/ACME/import", body, base, ctype)[0] == 303
-        detail = json.loads(_runs(db)[-1]["detail_json"])
-        assert (
-            detail["source"]["kind"] == "sheet_import" and detail["inputs"]["exit_multiple"] == 20
-        )
-        assert detail["source"]["path"] == "ACME_edited.xlsx"
-        wrong, _ = _multipart("workbook", "x.xlsx", edited)
-        assert _call(base + "/dcf/OTHER/import", wrong, base, ctype)[0] == 400  # it names ACME
-        junk, _ = _multipart("workbook", "x.xlsx", b"not a workbook")
-        status, page, _ = _call(base + "/dcf/ACME/import", junk, base, ctype)
-        assert status == 400 and b"not a kernel DCF workbook" in page
-        assert _call(base + "/dcf/ACME/import", body, "https://evil.example", ctype)[0] == 403
-        push = b"share_with=owner%40example.com"
-        assert _call(base + "/dcf/ACME/push", push, base)[0] == 303
-        assert drive.calls == ["create", "share"]
-        company = _page(base + "/c/ACME")
-        assert "docs.google.com/spreadsheets/d/sheet-1/edit" in company
-        assert "Pull edits from the Sheet" in company and "Press Push to the Sheet again" in company
-        # test_dcf_k8 owns the push and pull rules; here, the routes and the refusal page
-        drive.owner_edits()  # the owner changes the Sheet: the next push stops
-        status, page, _ = _call(base + "/dcf/ACME/push", b"x=1", base)
-        assert status == 200 and b"pull first" in page and b"Overwrite the Sheet" in page
-        assert drive.calls == ["create", "share"]
-        assert _call(base + "/dcf/ACME/push", b"overwrite=1", base)[0] == 303
-        assert drive.calls == ["create", "share", "update:sheet-1"]
-        drive.owner_edits()
-        store = KernelStore.open(db)
-        day = dt.datetime.now(dt.UTC).date().isoformat()  # the push dates its tests so
-        richer = {"exit_multiple": 22.0}
-        drive.data = edited_book(_runs(db)[-1], store, drive.data, richer, why, day=day)
-        store.close()
-        assert _call(base + "/dcf/ACME/pull", b"x=1", base)[0] == 303
-    assert len(_runs(db)) == 3
-    with _serve(db, tmp_path) as base:  # no Sheets tool wired: refused, said plainly
-        status, page, _ = _call(base + "/dcf/ACME/push", b"x=1", base)
-        assert status == 400 and b"Google Sheets is not wired" in page
+        for removed in ("Download workbook", "Upload and revalue", "Create the Google Sheet"):
+            assert removed not in company
+        assert _call(base + "/dcf/ACME/workbook")[0] == 404
 
 
 def test_rebuild_previews_then_saves(db: Path, tmp_path: Path) -> None:

@@ -52,19 +52,13 @@ def register(commands: Any) -> None:
     trial.add_argument("--purpose", action="append", choices=sorted(modeleval.KINDS))
     trial.add_argument("--per-purpose", type=int, default=3)
     trial.add_argument("--ticker", help="grade, dcf: the issuer whose newest artifact is graded")
-    trial.add_argument("--path", type=Path, help="dcf: a workbook file, not the latest run's own")
-    trial.add_argument(
-        "--run-native",
-        action="store_true",
-        help="dcf: judge the stored run directly without building an .xlsx workbook",
-    )
     trial.add_argument(
         "--allow-same-family",
         action="store_true",
         help="dcf: allow same-family review as an exploration review_note (never cleared)",
     )
     trial.add_argument(
-        "--no-gate", action="store_true", help="dcf: calibrate on a seeded file, gate results out"
+        "--no-gate", action="store_true", help="dcf: run judge without deterministic gate findings"
     )
     trial.add_argument(
         "--accept-p1", type=int, metavar="N", help="dcf: accept finding N of the grade in force"
@@ -304,33 +298,19 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
         ticker, on = str(args.ticker).upper(), today.isoformat()
         if args.accept_p1 is not None:
             return dcf_judge.accept_p1(store, ticker, args.accept_p1, args.reason, on=on), True
-        complete = recorded(store, dcf_judge.JOB)
+        complete = recorded(store, dcf_judge.RUN_JOB)
         latest = dcf.latest(store, ticker)
         wrote = dcf_judge.authors(store, latest) if latest is not None else []
         grader = modeleval.judge_model_for(wrote or [llm.MODEL], pinned=args.judge).model
-        if args.run_native and args.path is not None:
-            raise ValueError("pass either --run-native or --path, not both")
-        if args.run_native:
-            graded = dcf_judge.grade_run(
-                store,
-                ticker,
-                grader,
-                lambda p: complete(p, grader, ticker).text,
-                on=on,
-                gate=not args.no_gate,
-                allow_same_family=bool(args.allow_same_family),
-            )
-        else:
-            graded = dcf_judge.grade(
-                store,
-                ticker,
-                grader,
-                lambda p: complete(p, grader, ticker).text,
-                on=on,
-                path=args.path,
-                gate=not args.no_gate,
-                allow_same_family=bool(args.allow_same_family),
-            )
+        graded = dcf_judge.grade_run(
+            store,
+            ticker,
+            grader,
+            lambda p: complete(p, grader, ticker).text,
+            on=on,
+            gate=not args.no_gate,
+            allow_same_family=bool(args.allow_same_family),
+        )
         return graded, graded["result"] == "cleared"
     if args.cases is None:
         raise ValueError("pass --cases")

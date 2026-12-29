@@ -17,8 +17,8 @@ dollars. Do not state a figure that you calculated.
    does not.
 3. Fade growth toward a mature rate. A step up after the first years needs a business reason.
    Margins move through named operating leverage, not by default. When nine-month actuals are in
-   the evidence, check that your Year-1 full-year forecast minus nine-month actuals implies a
-   plausible fourth-quarter growth rate and operating margin (or explain any sharp Q4 step).
+   the evidence, check that your first-year full-year forecast minus nine-month actuals implies a
+   plausible fourth-quarter growth rate and operating margin (or explain any sharp fourth-quarter step).
 4. Reinvestment must support the growth you propose.
 5. Form your own view first. Then compare it with consensus in `consensus_comparison`: the
    direction of the gap and the business reason for it, covering both revenue and earnings. Never

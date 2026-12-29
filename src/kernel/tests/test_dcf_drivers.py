@@ -179,8 +179,11 @@ def test_a_driver_run_is_shown_and_edited_like_any_other(store: KernelStore) -> 
 
 
 NEUTRAL = [
-    *("dcf_archetypes.py", "dcf_drivers.py", "dcf_terminal.py", "dcf_tabs_driver.py"),
-    *("dcf_workbook.py", "dcf_import.py", "dcf_check.py"),
+    "dcf_archetypes.py",
+    "dcf_drivers.py",
+    "dcf_terminal.py",
+    "dcf_check.py",
+    "dcf_workspace.py",
 ]
 
 

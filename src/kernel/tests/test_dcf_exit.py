@@ -333,7 +333,6 @@ def test_grade_run_cli_unknown_author_and_peers_context(
             str(db),
             "--ticker",
             "NOW",
-            "--run-native",
             "--judge",
             "claude-opus-5-6",
             "--allow-same-family",
@@ -394,9 +393,11 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
     assert note["result"] == "review_note"
     assert note["judge_independence"] == "same_family_override"
     assert note["workbook_sha256"] is None and note["run_native"] is True
-    # Run-native grades NEVER stand for an unbuilt workbook in standing()
-    assert dcf_judge.standing(store, "NOW") is None
+    # review_note is visible in standing() but NEVER clears the DCF
+    held_note = dcf_judge.standing(store, "NOW")
+    assert held_note is not None and held_note.result == "review_note"
     assert dcf_judge.run_standing(store, "NOW") is not None
+    assert not dcf_judge.is_cleared(store, "NOW")
     # Ungraded / review_note driver DCF is withheld from valuation.compute() for briefs
     v_ungraded = valuation.compute(store, "NOW", dt.date(2026, 11, 21))
     assert "dcf" not in v_ungraded.rows
@@ -436,7 +437,8 @@ def test_grade_run_enforces_family_independence_and_supports_same_family_review_
         store, "NOW", "gemini-4-neon-high", lambda _p: good_reply, on="2026-11-21"
     )
     assert cleared["result"] == "cleared" and cleared["judge_independence"] == "cross_family"
-    assert dcf_judge.standing(store, "NOW") is None  # still no workbook built
+    held_cleared = dcf_judge.standing(store, "NOW")
+    assert held_cleared is not None and held_cleared.valid and held_cleared.result == "cleared"
     assert dcf_judge.is_cleared(store, "NOW") is True
     # Once cleared, valuation.compute() exposes the DCF value to briefs
     v_cleared = valuation.compute(store, "NOW", dt.date(2026, 11, 21))

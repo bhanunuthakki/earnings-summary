@@ -39,7 +39,7 @@ from typing import Any, cast
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
-from kernel import dcf, dcf_sheets, gdrive
+from kernel import gdrive
 
 MAGIC = b"ESDB\x00"
 VERSION = 1
@@ -56,7 +56,7 @@ class OffsiteError(RuntimeError):
 
 
 def key() -> bytes:
-    path = dcf_sheets.secret("backup_encryption.key", "ES_DB_BACKUP_KEY_FILE")
+    path = gdrive.secret("backup_encryption.key", "ES_DB_BACKUP_KEY_FILE")
     if not path.is_file():
         raise OffsiteError(f"backup encryption key is missing at {path}")
     try:
@@ -158,7 +158,7 @@ def _children(client: Any, parent: str) -> list[dict[str, Any]]:
             pageSize=1000,
             pageToken=token,
         )
-        page = cast(dict[str, Any], dcf_sheets.send(listed))
+        page = cast(dict[str, Any], gdrive.send(listed))
         found += cast(list[dict[str, Any]], page.get("files", []))
         token = page.get("nextPageToken")
         if not token:
@@ -174,7 +174,7 @@ def _folder(client: Any, parent: str, name: str) -> str:
     if same:
         return str(same[0]["id"])
     body = {"name": name, "mimeType": FOLDER_MIME, "parents": [parent]}
-    return str(dcf_sheets.send(client.files().create(body=body, fields="id"))["id"])
+    return str(gdrive.send(client.files().create(body=body, fields="id"))["id"])
 
 
 def _md5(path: Path) -> str:
@@ -251,7 +251,7 @@ def upload(
         for old in (name, *(name.replace(".db.", f".{x}.") for x in ("json", "owner.tar"))):
             if old in files:
                 gone = client.files().update(fileId=files[old]["id"], body={"trashed": True})
-                dcf_sheets.send(gone)
+                gdrive.send(gone)
                 trashed.append(old)
     return {
         "backup": backup.name,
@@ -272,10 +272,10 @@ def run(folder: Path, *, keep: int, client: Any = None, media: Media = _media) -
         verdict |= {"ok": False, "problem": f"no backup in {folder}"}
     else:
         try:
-            done = upload(client or dcf_sheets.drive(), found[-1], key(), keep=keep, media=media)
+            done = upload(client or gdrive.drive(), found[-1], key(), keep=keep, media=media)
             verdict |= {"ok": True, **done}
         except Exception as error:  # the type and our own text only: never a provider payload
-            text = str(error) if isinstance(error, (OffsiteError, dcf.DcfError)) else ""
+            text = str(error) if isinstance(error, (OffsiteError, gdrive.DriveError)) else ""
             verdict |= {"ok": False, "problem": f"{type(error).__name__}: {text}".rstrip(": ")}
     if folder.is_dir():
         (folder / RECORD).write_text(json.dumps(verdict, indent=2), encoding="utf-8")

@@ -58,7 +58,6 @@ from kernel.dcf_terminal import (
 
 PREFIX = "driver:"
 CASES = ("bear", "base", "bull")
-RETURN_YEARS = (6, 10)
 OPENING_GAP = 0.01  # how far the opening parts of revenue may be from the whole
 SHARE_FLOOR = 0.5  # buybacks stop when this part of today's shares is left
 CREDIT_CASH = "ytd:credit_cash_m"  # the cash of a credit book in the reported part of year 1
@@ -798,15 +797,6 @@ def _owners(f: Numbers, rows: list[dict[str, Any]], case: str) -> dict[str, Any]
             "non_gaap_eps": first["non_gaap_eps"],
         }
     }
-    times, sale = _discount_years(f), f.get(f"{case}:exit_fcf_multiple")
-    # Symbolic-only legacy return formulas kept solely until Excel export is deleted;
-    # numeric runs use Option B paid-out Exit IRR in ``outputs["exit"]``.
-    if sym(*f.values()) and sale is not None:
-        for y in RETURN_YEARS:
-            sold = rows[y - 1]["owner_fcf_per_share"] * sale / price
-            sold = line(f"money_multiple_{y}", None, sold)
-            rate = iff(sold > 0, lambda s=sold, y=y: s ** (1 / (times[y - 1] + 0.5)) - 1, None)
-            out[f"return_year_{y}"] = line(f"return_year_{y}", None, rate)
     return out
 
 
