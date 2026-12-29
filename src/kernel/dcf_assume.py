@@ -557,8 +557,9 @@ def _settle(store: KernelStore, text: str) -> tuple[str, list[dict[str, str]]]:
 
 
 def _gate(store: KernelStore, text: str) -> list[dict[str, str]]:
-    """The gate's failures, without the sentence: withheld prose is not shown or stored."""
-    return _settle(store, text)[1]
+    """The gate's failures on rendered text, without the sentence: withheld prose is not stored."""
+    failures, _ = artifacts.check(store, text, require_case=False)
+    return [{k: v for k, v in asdict(f).items() if k != "sentence"} for f in failures]
 
 
 def _key(field: str, names: list[str]) -> str | None:
@@ -818,8 +819,8 @@ def _conflicts(
             number = _num(value, BOUNDS[key])
             value = None if number is None else _moved({**inputs, key: number}, -1)[key]
         entry = out.setdefault(key, {"owner": held[key], "proposed": value})
-        failed = _gate(store, text.strip())
-        entry |= {"withheld": failed} if failed else {"conflict": text.strip()}
+        rendered, failed = _settle(store, text.strip())
+        entry |= {"withheld": failed} if failed else {"conflict": rendered}
     return out, issues
 
 
@@ -1336,9 +1337,9 @@ def _review_issues(
     review_flags: Sequence[str],
     *,
     revised_levers: Sequence[str] = (),
-) -> tuple[dict[str, str], list[str]]:
+) -> tuple[dict[str, str], str | None, list[str]]:
     """Gate ``review_reasons`` for open ``REVIEW`` flags and gate ``revision_reason`` when
-    Pass 2 revised levers."""
+    Pass 2 revised levers (returning rendered ``revision_reason`` when present and valid)."""
     open_set = set(review_flags)
     raw = got.get("review_reasons")
     kept: dict[str, str] = {}
@@ -1367,20 +1368,29 @@ def _review_issues(
     for flag in review_flags:
         if flag not in kept:
             issues.append(f"missing review_reasons explanation for REVIEW flag {flag!r}")
+    rendered_rev: str | None = None
+    rev_reason = got.get("revision_reason")
     if revised_levers:
-        rev_reason = got.get("revision_reason")
         if not isinstance(rev_reason, str) or not rev_reason.strip():
             issues.append(
                 f"Pass 2 revised levers {list(revised_levers)} without a non-empty revision_reason"
             )
         elif len(rev_reason.strip()) > CONFLICT_TEXT:
             issues.append(f"revision_reason is longer than {CONFLICT_TEXT} characters")
-        elif failed_rev := _gate(store, rev_reason.strip()):
-            first_f = failed_rev[0]
-            issues.append(
-                f"revision_reason failed gate: {first_f['reason']} on {first_f['figure']!r}"
-            )
-    return kept, issues
+        else:
+            rev_text, failed_rev = _settle(store, rev_reason.strip())
+            if failed_rev:
+                first_f = failed_rev[0]
+                issues.append(
+                    f"revision_reason failed gate: {first_f['reason']} on {first_f['figure']!r}"
+                )
+            else:
+                rendered_rev = rev_text
+    elif isinstance(rev_reason, str) and rev_reason.strip():
+        rev_text, failed_rev = _settle(store, rev_reason.strip())
+        if not failed_rev:
+            rendered_rev = rev_text
+    return kept, rendered_rev, issues
 
 
 def _failing_record_fields(
@@ -1531,13 +1541,15 @@ def _gate_text(
     dict[str, str],
     dict[str, list[dict[str, str]]],
     dict[str, str],
+    str | None,
     list[str],
     list[str],
 ]:
     issues: list[str] = []
     review_reasons: dict[str, str] = {}
+    rendered_rev: str | None = None
     if is_review:
-        review_reasons, rev_issues = _review_issues(
+        review_reasons, rendered_rev, rev_issues = _review_issues(
             store, got, review_flags, revised_levers=revised_levers
         )
         issues += rev_issues
@@ -1556,7 +1568,7 @@ def _gate_text(
         why, wrong = _records(store, got, {k: k for k in levers}.get, levers, driver=True)
         issues += wrong + _driver_sbc_issues(store, ticker, preview, on)
     shown, withheld, prose_issues = _prose(store, got)
-    return why, shown, withheld, review_reasons, prose_issues, issues
+    return why, shown, withheld, review_reasons, rendered_rev, prose_issues, issues
 
 
 def _quote_for_sync(
@@ -1754,7 +1766,7 @@ def propose(
             outcome = outcome2
 
     base_issues = list(issues)
-    why, shown, withheld, review_reasons, prose_issues, text_issues = _gate_text(
+    why, shown, withheld, review_reasons, rendered_rev, prose_issues, text_issues = _gate_text(
         store,
         ticker,
         got,
@@ -1767,6 +1779,8 @@ def propose(
         is_review=bool(review and audit),
         revised_levers=revised_keys,
     )
+    if audit and rendered_rev is not None:
+        audit["revision_reason"] = rendered_rev
     # Key withheld_records by response field name (so FCFF records like segments.X.near_term_growth match)
     withheld_records = {
         str(v.get("field") or k): cast(list[dict[str, str]], v["withheld"])
@@ -1827,7 +1841,7 @@ def propose(
                     failing_review_keys=failing_rr_keys,
                     repair_revision_reason=repair_rev,
                 )
-                c_why, c_shown, c_withheld, c_rr, c_p_iss, c_t_iss = _gate_text(
+                c_why, c_shown, c_withheld, c_rr, c_rev, c_p_iss, c_t_iss = _gate_text(
                     store,
                     ticker,
                     cand,
@@ -1855,8 +1869,11 @@ def propose(
                         c_p_iss,
                         c_t_iss,
                     )
-                    if repair_rev and isinstance(got.get("revision_reason"), str):
-                        audit["revision_reason"] = got["revision_reason"].strip()
+                    if repair_rev:
+                        if c_rev is not None:
+                            audit["revision_reason"] = c_rev
+                        elif isinstance(got.get("revision_reason"), str):
+                            audit["revision_reason"] = got["revision_reason"].strip()
             except dcf.DcfError:
                 pass
     issues = base_issues + text_issues

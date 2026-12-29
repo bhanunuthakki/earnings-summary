@@ -1303,21 +1303,32 @@ def input_hash(parts: Sequence[str]) -> str:
     return digest.hexdigest()
 
 
+_CALL_ADJUNCT = (
+    r"(?:commentary|disclosure|disclosures|guidance|detail|details|mention|discussion|"
+    r"question|questions|breakdown|data|color|colour|update|clarity|visibility|figures?|"
+    r"numbers?|metrics?|context|remarks?)"
+)
+_DCF_ADJUNCT = (
+    r"(?:commentary|disclosure|disclosures|guidance|override|overrides|sensitivity|"
+    r"sensitivities|target|targets|question|questions|discussion|update|revision|change|"
+    r"changes|assumption|assumptions|bridge|detail|details|check|checks)"
+)
+_DOC_SUBJECT = r"(?:brief|memo|readout|report|evidence|bundle|packet|package)"
 _TOPIC_ABSENCE: Mapping[str, re.Pattern[str]] = {
     "call_qa": re.compile(
-        r"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+)?(?:earnings[- ]call|call\s+q&a|q&a\s+transcript|transcript)\b"
-        r"|\b(?:earnings[- ]call|call\s+q&a|transcript)\b(?:\s+\w+){0,3}\s+(?:is|are|was|were)\s+(?:not\s+(?:available|provided|included|covered|stored|on\s+file)|missing|absent|unavailable)\b"
-        r"|\b(?:brief|memo|readout|report|evidence|bundle|packet|package)\s+does\s+not\s+(?:cover|include|contain)\s+(?:the\s+)?(?:earnings[- ]call|call\s+q&a|q&a|transcript)\b",
+        rf"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+)?(?:earnings[- ]call|call\s+q&a|q&a\s+transcript|transcript)(?!\s+{_CALL_ADJUNCT}\b)\b"
+        rf"|\b(?:earnings[- ]call|call\s+q&a|transcript)(?!\s+{_CALL_ADJUNCT}\b)(?:\s+\w+){{0,3}}\s+(?:is|are|was|were)\s+(?:not\s+(?:available|provided|included|covered|stored|on\s+file)|missing|absent|unavailable)\b"
+        rf"|\b{_DOC_SUBJECT}\s+does\s+not\s+(?:cover|include|contain)\s+(?:the\s+)?(?:earnings[- ]call|call\s+q&a|q&a|transcript)\b",
         re.IGNORECASE,
     ),
     "npl_90d": re.compile(
-        r"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+|separate\s+)?(?:90\+|ninety[- ]day|over[- ]90[- ]day)\s+(?:day\s+)?(?:npl|delinquenc|past[- ]due)\b"
+        r"\b(?:no|without|lacks?|missing)\s+(?:stored\s+|available\s+|separate\s+)?(?:90\+|ninety[- ]day|over[- ]90[- ]day)\s+(?:day\s+)?(?:npl|delinquenc|past[- ]due)"
         r"|\b(?:90\+|ninety[- ]day|over[- ]90[- ]day)(?:\s+day)?\s+(?:npl|delinquenc\w*|past[- ]due)(?:\s+\w+){0,3}\s+(?:is|are|was|were)\s+(?:not\s+(?:disclosed|reported|provided|tabulated|available|shown|on\s+file)|omitted|missing|absent|unavailable)\b"
-        r"|\bdoes\s+not\s+(?:cover|include|disclose|report)\b[^.]{0,60}\b(?:90\+|beyond\s+ninety\s+days|over\s+90\s+days)\b",
+        rf"|\b{_DOC_SUBJECT}\s+does\s+not\s+(?:cover|include|disclose|report)\b[^.]{{0,60}}(?:\b90\+(?!\w)|\bbeyond\s+ninety\s+days\b|\bover\s+90\s+days\b)",
         re.IGNORECASE,
     ),
     "owner_dcf": re.compile(
-        r"\b(?:no|without\s+a)\s+(?:stored\s+|available\s+|owner\s+)?dcf(?:\s+(?:model|valuation|is\s+available))?\b"
+        rf"\b(?:no|without\s+a)\s+(?:stored\s+|available\s+|owner\s+)?dcf(?:\s+(?:model|valuation|is\s+available))?(?!\s+{_DCF_ADJUNCT}\b)\b"
         r"|\b(?:owner\s+)?dcf(?:\s+model)?\s+(?:is|was)\s+(?:not\s+(?:available|stored|provided|included|on\s+file)|unavailable|absent|missing)\b",
         re.IGNORECASE,
     ),

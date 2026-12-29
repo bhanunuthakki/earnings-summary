@@ -418,6 +418,8 @@ def write(
         )
     verdicts, unported = artifacts.stored_verdicts(store, issuer_id, plan.last_period, owner)
     reported = artifacts.Reported(plan.last_period, store.fiscal_year_end_month(issuer_id))
+    blocking_prose: list[artifacts.GateFailure] = []
+    failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
     for attempt in range(2):
         prose_fails = artifacts.prose_checks(
             body,
@@ -479,6 +481,8 @@ def write(
                 store=store,
                 extra_hints=list(present_topics.values()),
             )
+            if repaired is None:
+                failed_targeted_sig = loop.failure_sig(comb)
             revised = (
                 repaired
                 if repaired is not None
@@ -494,6 +498,40 @@ def write(
                 )
             )
             body = loop.assembled(store, ticker, plan.last_period, revised, priced)
+    if (
+        not result.saved
+        and not blocking_prose
+        and result.failures
+        and loop.failure_sig(result.failures) != failed_targeted_sig
+    ):
+        rescued = loop.targeted_repair(
+            body,
+            result.failures,
+            writer,
+            ticker,
+            evidence["guidance_passages"],
+            store=store,
+            extra_hints=list(present_topics.values()),
+            max_paragraphs=4,
+        )
+        if rescued is not None:
+            body = loop.assembled(store, ticker, plan.last_period, rescued, priced)
+            result = artifacts.save(
+                store,
+                kind=KIND,
+                ticker=ticker,
+                period_end=plan.period_end,
+                body_md=body,
+                input_sha256=key,
+                model=model,
+                prompt_version=PROMPT_VERSION,
+                thesis=owner,
+                verdict_period=plan.last_period,
+            )
+            if result.saved:
+                return BriefResult(
+                    ticker, "saved", artifact_id=result.artifact_id, revisions=2, **head
+                )
     failures = [asdict(f) for f in result.failures][:20]
     stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
     detail = head | {"ticker": ticker, "input_sha256": key, "gate": gate, "failures": failures}

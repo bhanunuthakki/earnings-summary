@@ -747,6 +747,21 @@ def revision(
     )
 
 
+_LOCAL_REPAIR_REASONS = frozenset(
+    {
+        "uncited_figure",
+        "figure_not_in_cited_source",
+        artifacts.CURRENCY_MISMATCH,
+        artifacts.ISSUER_MISMATCH,
+        "unknown_citation",
+    }
+)
+
+
+def failure_sig(failures: Sequence[artifacts.GateFailure]) -> tuple[tuple[str, str, str], ...]:
+    return tuple((f.reason, f.figure, f.sentence) for f in failures)
+
+
 def targeted_repair(
     body: str,
     failures: Sequence[artifacts.GateFailure],
@@ -756,17 +771,17 @@ def targeted_repair(
     *,
     store: KernelStore | None = None,
     extra_hints: Sequence[str] = (),
+    max_paragraphs: int = 8,
+    max_failures: int = 16,
 ) -> str | None:
-    """Surgical paragraph-only citation repair for long drafts with a handful (1..8) of local
-    gate failures and no word-count/voice/absence failure. Sends ONLY the failing paragraphs and
-    splices the repaired paragraphs back in, leaving all passing paragraphs byte-for-byte untouched."""
-    if not failures or len(failures) > 8:
+    """Surgical paragraph-only citation repair for long drafts with local citation failures
+    clustered in up to ``max_paragraphs`` unique paragraphs (at most ``max_failures`` total).
+    Strictly allowlists local citation reasons so structural failures (``table_cell_ambiguous``,
+    ``verdict_*``, ``case_*``, ``estimate_*``, prose/voice/absence checks) always fall back to
+    ``loop.revision()`` with its specialized diagnostic hints."""
+    if not failures or len(failures) > max_failures:
         return None
-    if any(
-        f.reason
-        in {"prose_too_long", "evidence_dump_sentence", "raw_table_label", "false_absence_claim"}
-        for f in failures
-    ):
+    if any(f.reason not in _LOCAL_REPAIR_REASONS for f in failures):
         return None
     prose = artifacts.prose_body(body)
     paragraphs = prose.split("\n\n")
@@ -793,7 +808,7 @@ def targeted_repair(
             return None
         if matched not in target_idxs:
             target_idxs.append(matched)
-    if not target_idxs or len(target_idxs) > 6:
+    if not target_idxs or len(target_idxs) > max_paragraphs:
         return None
     listed = "\n".join(
         f"- {f.reason} on `{f.figure}`{f' ({f.detail})' if f.detail else ''}: {f.sentence}"
@@ -801,6 +816,11 @@ def targeted_repair(
     )
     if found := candidates(failures, passages):
         listed += f"\nCandidate cites:\n{found}"
+    if store is not None and (bare := _unscaled(store, failures)):
+        listed += (
+            "\nThe cited table or passage has no scale on file, so thousand, million or billion "
+            f"cannot be checked there. Leave these figures out: {'; '.join(bare)}"
+        )
     listed += currency_corrections(failures, store)
     if extra_hints:
         listed += "\nContext hints:\n" + "\n".join(f"- {h}" for h in extra_hints)
@@ -924,6 +944,7 @@ def write_readout(
     verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period_end, owner)
     reported = artifacts.Reported(period_end, store.fiscal_year_end_month(issuer_id))
     blocking_prose: list[artifacts.GateFailure] = []
+    failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
     for attempt in range(REVISIONS + 1):
         prose_fails = artifacts.prose_checks(
             body,
@@ -988,12 +1009,57 @@ def write_readout(
                 store=store,
                 extra_hints=list(present_topics.values()),
             )
+            if repaired is None:
+                failed_targeted_sig = failure_sig(comb)
             revised = (
                 repaired
                 if repaired is not None
                 else writer(revision(body, comb, asked, texts, store=store), ticker)
             )
             body = assembled(store, ticker, period_end, revised, priced)
+    if (
+        not result.saved
+        and not blocking_prose
+        and result.failures
+        and failure_sig(result.failures) != failed_targeted_sig
+    ):
+        rescued = targeted_repair(
+            body,
+            result.failures,
+            writer,
+            ticker,
+            texts,
+            store=store,
+            extra_hints=list(present_topics.values()),
+            max_paragraphs=4,
+        )
+        if rescued is not None:
+            body = assembled(store, ticker, period_end, rescued, priced)
+            result = artifacts.save(
+                store,
+                kind=KIND,
+                ticker=ticker,
+                period_end=period_end,
+                body_md=body,
+                input_sha256=key,
+                model=model,
+                prompt_version=DECK_PROMPT_VERSION if notes else PROMPT_VERSION,
+                thesis=owner,
+            )
+            if result.saved:
+                if store.alert_exists(issuer_id, REFUSED_ALERT, stopped, open_only=True):
+                    own = not store.in_transaction
+                    store.resolve_alerts(issuer_id, REFUSED_ALERT, stopped, _now())
+                    if own:
+                        store.commit()
+                return ReadoutResult(
+                    ticker,
+                    period_end,
+                    "saved",
+                    result.artifact_id,
+                    REVISIONS + 1,
+                    first_draft=first,
+                )
     failures = [asdict(f) for f in result.failures][:20]
     detail = {
         "ticker": ticker,

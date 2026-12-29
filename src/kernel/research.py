@@ -743,7 +743,11 @@ def write(
         store, ticker, period_end, writer(draft_prompt, ticker), priced, as_of=today
     )
     result = artifacts.SaveResult(saved=False)
+    verdicts, unported = artifacts.stored_verdicts(store, issuer_id, period_end, owner)
+    reported = artifacts.Reported(period_end, store.fiscal_year_end_month(issuer_id))
     revisions = 2 if plan_first else REVISIONS
+    blocking_prose: list[artifacts.GateFailure] = []
+    failed_targeted_sig: tuple[tuple[str, str, str], ...] | None = None
     for attempt in range(revisions + 1):
         prose_fails = artifacts.prose_checks(
             body,
@@ -755,7 +759,13 @@ def write(
         blocking_prose = [f for f in prose_fails if f.reason == "false_absence_claim"]
         if prose_fails and attempt < revisions:
             _, gate_fails, _ = artifacts.settled(
-                store, body, owner, require_case=False, issuer_id=issuer_id
+                store,
+                body,
+                owner,
+                verdicts,
+                unported,
+                reported=reported,
+                issuer_id=issuer_id,
             )
             revised = writer(
                 loop.revision(body, [*prose_fails, *gate_fails], asked, store=store), ticker
@@ -790,12 +800,45 @@ def write(
             store=store,
             extra_hints=list(present.values()),
         )
+        if repaired is None:
+            failed_targeted_sig = loop.failure_sig(comb)
         revised = (
             repaired
             if repaired is not None
             else writer(loop.revision(body, comb, asked, store=store), ticker)
         )
         body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
+    if (
+        not result.saved
+        and not blocking_prose
+        and result.failures
+        and loop.failure_sig(result.failures) != failed_targeted_sig
+    ):
+        rescued = loop.targeted_repair(
+            body,
+            result.failures,
+            writer,
+            ticker,
+            store=store,
+            extra_hints=list(present.values()),
+            max_paragraphs=4,
+        )
+        if rescued is not None:
+            body = loop.assembled(store, ticker, period_end, rescued, priced, as_of=today)
+            result = artifacts.save(
+                store,
+                kind=KIND,
+                ticker=ticker,
+                period_end=period_end,
+                body_md=body,
+                input_sha256=key,
+                model=model,
+                prompt_version=PROMPT_VERSION,
+                thesis=owner,
+            )
+            if result.saved:
+                status = "reused" if result.reused else "saved"
+                return Memo(ticker, status, result.artifact_id, period_end)
     return Memo(
         ticker, "refused", None, period_end, failures=[asdict(f) for f in result.failures][:20]
     )
