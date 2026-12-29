@@ -1,104 +1,60 @@
-"""``kernel eval dcf``: one DCF workbook graded blind against ``evals/rubrics/dcf_workbook.md``.
+"""``kernel eval dcf``: run-native blind DCF judge against ``evals/rubrics/dcf_workbook.md``.
 
-The judge sees the raw cells of the file, the stored row behind each cite and the evidence that
-the workbook leaves out. It never sees how the file was built, which model wrote its assumptions
-or an earlier grade. It returns scores and findings; code proves each finding against the file,
-asks once more when one is false, and decides ``cleared``, ``not_cleared`` or ``hold``. The result
-is a ``runs`` row (job ``dcf_workbook_grade``) for one file hash. CI makes no call.
+The judge sees the stored DCF run's inputs, outputs, paid-out Exit IRRs, historical columns,
+assumption rationale, cited stored rows, and peer/market context — never which model wrote
+the assumptions or an earlier grade. Code verifies each finding against the packet, asks once
+more if a finding fails verification, and decides ``cleared``, ``not_cleared``, ``review_note``,
+or ``hold``. The result is stored as a ``runs`` row (job ``dcf_run_grade``).
 """
 
 from __future__ import annotations
 
 import datetime as dt
-import functools
 import hashlib
-import io
 import json
 import re
 import sqlite3
-import tempfile
-import zipfile
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, cast
 
-from openpyxl.utils import get_column_letter
-from openpyxl.utils.exceptions import InvalidFileException
-
 from kernel import (
-    commitments,
     dcf,
     dcf_check,
     dcf_readiness,
-    dcf_workbook,
     llm,
     loop,
+    modeleval,
     thesis,
     valuation,
 )
-from kernel.dcf_reading import (
-    Cell,
-    Reading,
-    colour,
-    fill,
-    is_formula,
-    is_number,
-    run_of,
-    shown,
-)
+from kernel.dcf_check import is_number
 from kernel.issuers import kernel_ticker
 from kernel.store import KernelStore
 
-JOB = "dcf_workbook_grade"
-CALIBRATION = "dcf_workbook_calibration"  # seeded files; no reader page shows these
+JOB = "dcf_workbook_grade"  # legacy read-only job name kept for historical DB rows
+RUN_JOB = "dcf_run_grade"
+LAYOUT_VERSION = 1  # bump when run packet schema or rubric expectations change meaningfully
 RUBRIC = Path(__file__).resolve().parent / "evals" / "rubrics" / "dcf_workbook.md"
 PASS_MARK = 4.0
 PACKET_CHARS = 600_000  # a longer packet is a hold: it is never cut
-ROW_FIGURES = 6  # a cited row with more figures is not repeated: its cells are in the packet
-QUOTE_CHARS = 400  # of a guidance quote: an old one can be a whole turn of a call
 FACT_ROWS = (
     "A stored fact [f:...] is a reported and admitted figure of this company, in the currency of "
     "its unit, from the SEC company facts file, and its value is as the source states it, unless "
     "its row says otherwise. A us-gaap label is on the GAAP basis."
 )
 SEC_FACTS = "sec_companyfacts_snapshot"
-GATE_COVERS = (
-    "The gate also tests tabs, fills and row heights, approved functions, loops, constants typed in "
-    "formulas, agreement with the stored run, stock compensation and lease cost charged once, "
-    "quarters that add up to the year, buyback parity, a price and a Treasury yield that match "
-    "their cited rows, peers that feed value and the steps of the change. Some of these tests apply "
-    "only to a model built from business drivers. A test that is not listed above has no finding."
-)
-# What a market row's own record says of how it was measured.
 MEASURED = ("trend", "method", "as_of", "months", "low", "median", "high", "low_on", "high_on")
 MEASURED += ("first_month", "last_month", "used", "missing")
 SEVERITIES = ("P0", "P1", "P2")
 QUESTIONS = ("largest_judgment", "missing_peer", "notes_match")
-QUOTE_ROOM = 0.02  # a rounded quote of a figure may be this far from it
 _DIMENSION = re.compile(r"^## Dimension: (\w+)", re.MULTILINE)
 _CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
-_REF = re.compile(r"\[(?:f|p|t|s|e):[A-Za-z0-9_.@-]+\]")
-_PLACE = re.compile(r"'?([^'!]+)'?!\$?([A-Z]{1,3})\$?([0-9]+)(?::\$?([A-Z]{1,3})\$?([0-9]+))?")
 _RUN = re.compile(r"\[s:(\d+)\]")
 # A model ID that states its version; an alias ("opus") can mean any model.
 _FULL_ID = re.compile(r"claude-[a-z]+-\d+(-\d+)*|gemini-\d+(\.\d+)*(-[a-z0-9.]+)*")
 NO_AUTHOR = "the author of the assumptions is not recorded"
-# What writes the workbook: a change to one of these can change its rows, notes or formulas.
-_WRITERS = (
-    *(
-        "dcf",
-        "dcf_archetypes",
-        "dcf_book",
-        "dcf_cells",
-        "dcf_changes",
-        "dcf_draft",
-        "dcf_drivers",
-        "dcf_history",
-    ),
-    *("dcf_onon", "dcf_readiness", "dcf_tabs", "dcf_tabs_driver", "dcf_tabs_other"),
-    *("dcf_terminal", "dcf_workbook"),
-)
 Ask = Callable[[str], str]
 
 
@@ -119,9 +75,9 @@ def _sha(text: str) -> str:
 class Packet:
     text: str
     refs: frozenset[str]  # every cite the judge can use as evidence
-    unresolved: tuple[str, ...]  # cites of the workbook that no stored row answers
+    unresolved: tuple[str, ...]  # cites of the run that no stored row answers
     blocks: tuple[str, ...]
-    read: Reading
+    run_fields: Mapping[str, str] = field(default_factory=lambda: dict[str, str]())
 
 
 @dataclass
@@ -157,87 +113,12 @@ def _some(held: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def _text(value: Any) -> str:
-    """A cell value on one line, as the packet shows it."""
+    """A value on one line, as the packet shows it."""
     if isinstance(value, dt.datetime):
         return value.date().isoformat() if value.time() == dt.time() else value.isoformat(" ")
     if is_number(value):
         return format(value, ".10g")
     return " ".join(str(value).split())
-
-
-def _around(quote: str, figures: Iterable[float | None], metric: str) -> str:
-    """The part of a long guidance quote that states one of ``figures``, where the most words of
-    the metric's name are. Without the figure in it, the part nearest to those words."""
-    text = " ".join(quote.split())
-    if len(text) <= QUOTE_CHARS:
-        return text
-    # A quote states a figure in units, thousands, millions or billions, or a ratio as a percentage.
-    wanted = [abs(v) / scale for v in figures if v for scale in (1.0, 1e3, 1e6, 1e9, 1e-2)]
-    words = [w for w in metric.rpartition(":")[2].lower().split("_") if len(w) > 2]
-    best, at = (False, 0), 0
-    for m in re.finditer(r"\d[\d,]*(?:\.\d+)?|[A-Za-z]{3,}", text):
-        start = max(0, min(m.start() - QUOTE_CHARS // 2, len(text) - QUOTE_CHARS))
-        near = text[start : start + QUOTE_CHARS].lower()
-        stated = float(m[0].replace(",", "")) if m[0][0].isdigit() else None
-        found = stated is not None and any(abs(stated - v) <= 1e-9 * v for v in wanted)
-        if (score := (found, sum(w in near for w in words))) > best:
-            best, at = score, start
-    cut = text[at : at + QUOTE_CHARS]
-    return f"{'... ' if at else ''}{cut}{' ...' if at + QUOTE_CHARS < len(text) else ''}"
-
-
-def _forms(p: _Paper, read: Reading) -> None:
-    p.head("Form of the workbook")
-    with zipfile.ZipFile(io.BytesIO(read.body)) as z:
-        media = [n for n in z.namelist() if re.search(r"/(charts|media)/|comments|vba", n)]
-    p.say(f"Charts, images, comments and macros: {', '.join(media) or 'none'}")
-    p.say(f"Defined names: {', '.join(read.book.defined_names) or 'none'}")
-    for ws in read.book.worksheets:
-        heights: set[Any] = {x.height for x in ws.row_dimensions.values() if x.height is not None}
-        hidden = [
-            str(k)
-            for held in (ws.row_dimensions, ws.column_dimensions)
-            for k, x in held.items()
-            if x.hidden
-        ]
-        cells: list[Any] = [c for row in ws.iter_rows() for c in row if c.value is not None]
-        p.say(
-            f"{ws.title}: {ws.sheet_state}; frozen panes: {ws.freeze_panes or 'none'}; merged "
-            f"cells: {ws.merged_cells.ranges or 'none'}; conditional formats: "
-            f"{len(ws.conditional_formatting)}; hidden rows or columns: {', '.join(hidden) or 'none'}"
-            f"; row heights: {sorted(heights)}; fonts: {sorted({str(c.font.name) for c in cells})}; "
-            f"wrapped cells: {sum(bool(c.alignment.wrap_text) for c in cells)}"
-        )
-
-
-def _cells(p: _Paper, read: Reading) -> None:
-    styles: dict[tuple[str, str, str], str] = {}
-    tabs: list[str] = []
-    for ws in read.book.worksheets:
-        tabs += ["", f"### Tab {ws.title}"]
-        for row in ws.iter_rows():
-            before = ""
-            for c in cast(tuple[Any, ...], row):
-                key: Cell = (ws.title, c.row, c.column)
-                if (typed := read.typed.get(key)) is None:
-                    continue
-                look = fill(c) or "none", colour(c.font.color) or "default", c.number_format
-                code = styles.setdefault(look, f"S{len(styles) + 1}")
-                line = f"{c.coordinate} {'' if code == before else f'{{{code}}} '}{_text(typed)}"
-                before = code
-                if is_formula(typed):
-                    got = read.figures.get(key)
-                    line += f" -> {'no saved figure' if got is None else _text(got)}"
-                tabs.append(line)
-    p.head("Cells of the workbook")
-    p.say(
-        "One line for each cell that has content: address, {style}, what is typed in it. A cell "
-        "without a {style} has the style of the cell before it in its row. A formula is followed "
-        "by -> and its saved figure."
-    )
-    p.say("Styles (fill, font colour, number format):")
-    p.lines += [f"{code}: {', '.join(look)}" for look, code in styles.items()]
-    p.lines += tabs
 
 
 class _Rows:
@@ -342,208 +223,181 @@ def _rule(rule: thesis.Rule) -> dict[str, Any]:
     return _some({k: getattr(rule, k) for k in names})
 
 
-def _claims(read: Reading) -> Iterator[tuple[Cell, list[tuple[str, str]]]]:
-    """Each cell that cites something, whether the cite is typed or a formula shows it."""
-    for cell in sorted(read.typed):
-        words = f"{read.typed[cell]} {read.figures.get(cell, '')}"
-        if cites := list(dict.fromkeys(_CITE.findall(words))):
-            yield cell, cites
-
-
-def _sources(p: _Paper, read: Reading, rows: _Rows) -> list[str]:
-    """Each cited claim with the stored rows behind it; gives back the cites without a row."""
-    p.head("Cited claims, each with the stored row of its cites")
-    p.say(FACT_ROWS)
-    missing: list[str] = []
-    for (tab, number, col), cites in _claims(read):
-        p.say(
-            f"{shown((tab, number, col))}, row {_text(read.typed.get((tab, number, 1), 'no label'))!r}:"
-        )
-        beside = sorted(k for k in read.figures if k[:2] == (tab, number) and k[2] not in (1, col))
-        figures = [f"{get_column_letter(k[2])} {_text(read.figures[k])}" for k in beside]
-        if len(figures) > ROW_FIGURES:
-            p.say(f"  the row shows {len(figures)} figures, from {figures[0]} to {figures[-1]}")
+def _emit_history(p: _Paper, hist: Mapping[str, Any], *, fields: dict[str, str] | None) -> None:
+    """Compact historicals section printed once (drops ytd/prior_ytd internal slots)."""
+    p.head("Historical record (tiers, definitions, breaks)")
+    cols = cast(list[str], hist.get("columns") or [])
+    p.fact({"columns": cols, "breaks": hist.get("breaks") or []})
+    for row in cast(list[dict[str, Any]], hist.get("rows") or []):
+        rk = str(row.get("key") or "")
+        cells = cast(dict[str, Any], row.get("cells") or {})
+        shown_cells = {c: cells[c] for c in cols if c in cells}
+        summary: dict[str, Any] = {
+            "key": rk,
+            "label": row.get("label"),
+            "definition_id": row.get("definition_id"),
+            "unit": row.get("unit"),
+            "cells": shown_cells,
+        }
+        if fields is not None:
+            text = _json(summary)
+            addr = f"run:history:{rk}"
+            fields[addr] = text
+            p.say(f"{addr}: {text}")
         else:
-            p.say(f"  the row shows {'; '.join(figures) or 'no figure'}")
+            p.fact(summary)
+
+
+def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = True) -> Packet:
+    """Blind judge packet built directly from a stored DCF run (no ``.xlsx`` required)."""
+    ticker = kernel_ticker(str(row["ticker"]))
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    outputs = cast(dict[str, Any], detail.get("outputs") or {})
+    source = cast(dict[str, Any], detail.get("source") or {})
+    fields: dict[str, str] = {}
+    p = _Paper()
+    p.say(f"Company: {ticker}. Date of this review: {on}. Engine: {detail.get('engine')}.")
+
+    def emit(addr: str, val: object) -> None:
+        text = _json(cast(object, val)) if isinstance(val, (dict, list)) else _text(val)
+        fields[addr] = text
+        p.say(f"{addr}: {text}")
+
+    p.head("Model inputs")
+    for k in sorted(inputs):
+        emit(f"run:inputs:{k}", inputs[k])
+
+    p.head("Valuation and outputs")
+    for k in sorted(outputs):
+        if k in ("rows", "exit"):
+            continue
+        emit(f"run:outputs:{k}", outputs[k])
+    if isinstance(detail.get("scenarios"), dict):
+        for case_key, case_val in sorted(cast(dict[str, Any], detail["scenarios"]).items()):
+            emit(f"run:scenarios:{case_key}", case_val)
+
+    if isinstance(outputs.get("exit"), dict):
+        p.head("Exit returns (paid_out, constant shares)")
+        for case, horizons in sorted(cast(dict[str, Any], outputs["exit"]).items()):
+            if not isinstance(horizons, dict):
+                continue
+            for h_key, entry in sorted(cast(dict[str, Any], horizons).items()):
+                emit(f"run:exit:{case}:{h_key}", entry)
+
+    if isinstance(outputs.get("rows"), list):
+        p.head("Base forecast rows")
+        for r in cast(list[dict[str, Any]], outputs["rows"]):
+            emit(f"run:rows:y{r.get('year')}", r)
+
+    if isinstance(detail.get("history"), dict):
+        _emit_history(p, cast(dict[str, Any], detail["history"]), fields=fields)
+
+    # Include assumption prose/records without exposing model or build log
+    ap = cast(dict[str, Any], source.get("assumption_pass") or {})
+    if ap:
+        p.head("Assumption rationale")
+        prose = cast(dict[str, Any], ap.get("prose") or {})
+        for k in ("narrative", "reasoning", "consensus_comparison", "main_risks"):
+            val = prose.get(k) or ap.get(k)
+            if val:
+                emit(f"run:assumption:{k}", val)
+        why = ap.get("why")
+        if isinstance(why, dict):
+            for fld, rec in sorted(cast(dict[str, Any], why).items()):
+                emit(f"run:assumption:why:{fld}", rec)
+        for idx, rec in enumerate(cast(list[dict[str, Any]], ap.get("records") or []), 1):
+            emit(f"run:assumption:record:{idx}:{rec.get('field', 'unknown')}", rec)
+
+    cites: list[tuple[str, str]] = []
+    for text_val in fields.values():
+        cites.extend(_CITE.findall(text_val))
+    cites = list(dict.fromkeys(cites))
+    rows = _Rows(store, ticker, cites)
+    missing: list[str] = []
+    if cites:
+        p.head("Cited stored rows")
+        p.say(FACT_ROWS)
         for kind, name in cites:
             cite = f"[{kind}:{name}]"
             if cite in p.refs:
-                p.say(f"  {cite} is given above")
-            elif (held := rows.get(kind, name)) is None:
+                continue
+            if (held := rows.get(kind, name)) is None:
                 missing.append(cite)
                 p.say(f"  {cite} HAS NO STORED ROW")
             else:
                 p.row(cite, held)
-    return list(dict.fromkeys(missing))
 
-
-def _unused(
-    p: _Paper, store: KernelStore, row: sqlite3.Row, read: Reading, rows: _Rows, on: str
-) -> None:
-    """What the store holds beside the workbook: a judge can only miss what it is not shown."""
-    ticker = kernel_ticker(str(row["ticker"]))
-    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
-
-    def series(found: Iterable[sqlite3.Row], **more: Any) -> None:
-        for x in found:
-            if (cite := f"[s:{x['id']}]") not in p.refs or more:
-                p.row(cite, (rows.observed(x) or {}) | more)
-
-    def none_since(count: int) -> None:
-        if len(p.lines) == count:
-            p.say("None")
-
-    p.head("Peers: the curated set, and each company with a stored forward P/E")
-    group = valuation.peer_set(ticker)
-    p.fact({"curated_set": group})
-    labels = [
-        _text(v) for (tab, _, col), v in read.typed.items() if tab == "Valuation" and col == 1
-    ]
-    others: list[sqlite3.Row] = []
-    for name in store.series_tickers("valuation"):
-        found = store.series(f"valuation:{name}:forward_pe", end=on, latest_only=True)
-        if name == ticker:
-            continue
-        # The label is the ticker alone, or ends with it for a peer shown beside the median.
-        if any(re.search(rf"(^|\W){re.escape(name)}$", x) for x in labels):
-            series(found, peer=f"{name} has a row in Valuation")
-        else:
-            others += found
-    p.say("Companies with no row in Valuation: forward P/E, its day and the fiscal year of its EPS")
-    for x in others:
-        p.refs.add(cite := f"[s:{x['id']}]")
-        multiple = "n/a" if x["value"] is None else f"{x['value']:.4g}x"
-        p.say(f"{cite} {x['ticker']} {multiple}, {x['observed_on']}, {x['period_end'] or 'n/a'}")
-
-    p.head("The company's own multiples and measures that the workbook does not cite")
-    start = len(p.lines)
-    series(store.latest_series(ticker, "valuation", f"valuation:{ticker}:"))
-    none_since(start)
-
-    p.head("Thesis: every stored check of the newest judged quarter, and the limits in the model")
-    issuer = store.issuer_id(ticker)
-    periods = store.thesis_periods(issuer) if issuer is not None else []
-    if issuer is None or not periods:
-        p.fact("No thesis check is stored")
-    else:
-        kept = ("line_key", "status", "reason", "value", "unit", "comparator", "threshold", "soft")
-        for x in store.thesis_checks(issuer, periods[0]):
-            rule = rows.rules.get(str(x["line_key"]))
-            p.fact(
-                _some({"quarter": periods[0]} | {k: x[k] for k in kept})
-                | ({"rule": _rule(rule)} if rule else {})
-            )
-    inputs = cast(dict[str, Any], detail.get("inputs") or {})
-    for limit in dcf_readiness.thesis_limits(ticker, str(detail.get("engine")), inputs):
+    # Market, peer, and historical multiple context for comps/lifecycle grounding
+    p.head("Peers and market context")
+    p.fact({"curated_set": valuation.peer_set(ticker)})
+    median_peers, beside_peers = dcf_readiness.peers(store, ticker, on)
+    for peer in (*median_peers, *beside_peers):
         p.fact(
-            {"limit": limit.text, "name": limit.name, "tested_in_model": limit.tested}
-            | {"first_year_crossed": {k: v[0] for k, v in limit.crossed.items()}}
+            _some(
+                {
+                    "peer": peer.ticker,
+                    "forward_pe": peer.multiple,
+                    "cite": peer.cite,
+                    "outside_median_reason": peer.reason,
+                }
+            )
         )
+    own_mult = dcf_readiness.own_multiple(store, ticker, on)
+    if own_mult.now is not None:
+        p.fact(
+            _some(
+                {
+                    "own_forward_pe": own_mult.now,
+                    "historical_median": own_mult.usual,
+                    "span": own_mult.span,
+                    "cite": own_mult.cite,
+                }
+            )
+        )
+    if (past_mult := dcf_readiness.own_trailing(store, ticker, on)) is not None:
+        p.fact(
+            _some(
+                {
+                    "own_trailing_gaap_pe": past_mult.now,
+                    "low": past_mult.low,
+                    "median": past_mult.usual,
+                    "high": past_mult.high,
+                    "span": past_mult.span,
+                    "cite": past_mult.cite,
+                }
+            )
+        )
+    for series_row in store.series(f"price:{ticker}", end=on, latest_only=True):
+        if (cite := f"[s:{series_row['id']}]") not in p.refs:
+            p.row(cite, rows.observed(series_row) or {})
+    for series_row in store.series(dcf.US_10Y, end=on, latest_only=True):
+        if (cite := f"[s:{series_row['id']}]") not in p.refs:
+            p.row(cite, rows.observed(series_row) or {})
+    for series_row in store.latest_series(ticker, "consensus", f"consensus:{ticker}:"):
+        if (cite := f"[s:{series_row['id']}]") not in p.refs:
+            p.row(cite, rows.observed(series_row) or {})
 
-    p.head("Latest guidance for periods that end after the run")
-    day = str(row["observed_on"])[:10]
-    claims = [c for c in commitments.claims(store, ticker) if c.target[:10] >= day]
-    p.say(
-        f"The latest statement for each metric and period. ... marks a quote cut to {QUOTE_CHARS} "
-        "characters around its figure"
-    )
-    for c in claims:
-        held = {"metric": c.metric_key, "made": c.made, "for_period_end": c.target, "span": c.span}
-        held |= {"comparator": c.comparator, "low": c.low, "high": c.high, "unit": c.unit}
-        quote = _around(c.quote, (c.low, c.high), c.metric_key)
-        p.row(f"[f:{c.fact_id}]", _some({**held, "quote": quote, "speaker": c.speaker}))
-    if not claims:
-        p.fact("No guidance is stored for a period that ends after the run")
-
-    p.head("The latest reported figure of each financial line that the workbook does not cite")
-    start = len(p.lines)
-    keys = store.issuer_metric_keys(issuer) if issuer is not None else []
-    lines = [k for k in keys if k.startswith("fin:")]
-    newest: dict[str, Any] = {}
-    for f in dcf_readiness.reported(store, ticker, lines, on):
-        if f.metric_key not in newest or f.period_end >= newest[f.metric_key].period_end:
-            newest[f.metric_key] = f
-    for x in store.facts_by_id([f.fact_id for f in newest.values()]):
-        if (cite := f"[f:{x['id']}]") not in p.refs:
-            p.row(cite, rows.fact(x) or {})
-    none_since(start)
-    unlisted = [k for k in keys if not k.startswith(("fin:", "claim:"))]
-    p.say(f"Other stored metrics, not listed here: {len(unlisted)}")
-
-    p.head("Newest market rows that the workbook does not cite")
-    start = len(p.lines)
-    series(store.series(f"price:{ticker}", end=on, latest_only=True))
-    series(store.series(dcf.US_10Y, end=on, latest_only=True))
-    series(store.latest_series(ticker, "consensus", f"consensus:{ticker}:"))
-    none_since(start)
-
-
-def packet(
-    store: KernelStore, row: sqlite3.Row, path: Path, *, on: str, gate: bool = True
-) -> Packet:
-    """Everything the judge sees of the workbook at ``path``, made from the stored run ``row``."""
-    read = Reading(path)
-    ticker = kernel_ticker(str(row["ticker"]))
-    p = _Paper()
-    p.say(f"Company: {ticker}. Date of this review: {on}.")
-    _forms(p, read)
-    _cells(p, read)
-    rows = _Rows(store, ticker, {c for _, cites in _claims(read) for c in cites})
-    missing = _sources(p, read, rows)
-    _unused(p, store, row, read, rows, on)
     blocks: tuple[str, ...] = ()
     if gate:
-        report = dcf_check.check(store, row, path)
+        report = dcf_check.check_run(store, row, on=on)
         blocks = tuple(str(f) for f in report.blocks)
         p.head("Results of the gate (facts from code)")
         for found in report.findings:
             p.fact(str(found))
-        p.say(GATE_COVERS)
-    return Packet("\n".join(p.lines), frozenset(p.refs), tuple(missing), blocks, read)
+    return Packet("\n".join(p.lines), frozenset(p.refs), tuple(missing), blocks, fields)
 
 
 # --- the reply -------------------------------------------------------------------------------
 
 
-def _place(text: str) -> list[Cell] | None:
-    """The cell an address names, or both ends of a range."""
-    if (m := _PLACE.fullmatch(text.strip())) is None:
-        return None
-    ends = [(m[2], m[3])] + ([(m[4], m[5])] if m[4] else [])
-    return [(m[1].strip(), int(row), _number(col)) for col, row in ends]
-
-
-def _number(col: str) -> int:
-    return functools.reduce(lambda n, letter: n * 26 + ord(letter) - 64, col, 0)
-
-
-def _same_figure(said: str, value: float) -> bool:
-    """A figure as the judge printed it: rounded to the places it shows, or as a percent."""
-    m = re.fullmatch(r"\$?(-?)\$?([0-9][0-9,]*(?:\.([0-9]+))?)(%|x)?", said.replace("US$", "$"))
-    if m is None:
-        return False
-    quoted = float(m[1] + m[2].replace(",", ""))
-    real = value * 100 if m[4] == "%" else value
-    near = abs(quoted - real) <= QUOTE_ROOM * abs(real)
-    return near and abs(quoted - real) <= 0.5000001 * 10 ** -len(m[3] or "")
-
-
-def _quoted(read: Reading, cell: Cell, quote: str) -> bool:
-    """Whether the cell holds the quote: all of it, or whole words of its text."""
+def _quoted_text(text: str, quote: str) -> bool:
     said = _text(quote)
-    for value in (read.typed.get(cell), read.figures.get(cell)):
-        if value is None:
-            continue
-        if is_number(value) and _same_figure(said, value):
-            return True
-        text = _text(value)
-        if said == text:
-            return True
-        edge = r"(?<![\w])(?<!\d[.,])" if said[:1].isalnum() else ""
-        tail = r"(?!\w)(?![.,]\d)" if said[-1:].isalnum() else ""
-        if len(said) >= 3 and re.search(edge + re.escape(said) + tail, text):
-            return True
-    return False
+    if said == text:
+        return True
+    edge = r"(?<![\w])(?<!\d[.,])" if said[:1].isalnum() else ""
+    tail = r"(?!\w)(?![.,]\d)" if said[-1:].isalnum() else ""
+    return len(said) >= 3 and bool(re.search(edge + re.escape(said) + tail, text))
 
 
 def _fault(p: Packet, found: Any, dimensions: Sequence[str]) -> str | None:
@@ -558,21 +412,18 @@ def _fault(p: Packet, found: Any, dimensions: Sequence[str]) -> str | None:
         return f"has the severity {x.get('severity')!r}; use P0, P1 or P2"
     if x.get("dimension") not in dimensions:
         return f"has the dimension {x.get('dimension')!r}, which the rubric does not name"
-    at = _place(str(x["cell"]))
-    if at is None or len(at) != 1:
-        return f"names {x['cell']!r}, which is not one cell address"
-    if at[0] not in p.read.typed:
-        return f"names {x['cell']}, which is empty or not in the workbook"
-    if not _quoted(p.read, at[0], str(x["quote"])):
-        return f"quotes {str(x['quote'])!r}, which {x['cell']} does not contain"
+    addr = str(x["cell"]).strip()
+    if addr not in p.run_fields:
+        return f"names {x['cell']!r}, which is not a field in the run packet"
+    if not _quoted_text(p.run_fields[addr], str(x["quote"])):
+        return f"quotes {str(x['quote'])!r}, which {addr} does not contain"
     proof = x.get("evidence")
     if not isinstance(proof, list) or not proof:
         return "has no evidence"
     for item in cast(list[Any], proof):
-        cells = _place(str(item))
-        known = str(item).strip() in p.refs or (cells and all(c in p.read.typed for c in cells))
-        if not known:
-            return f"gives the evidence {item!r}, which is no cite of the packet and no filled cell"
+        token = str(item).strip()
+        if token not in p.refs and token not in p.run_fields:
+            return f"gives the evidence {item!r}, which is no cite or field of the packet"
     return None
 
 
@@ -705,21 +556,30 @@ def _model(name: str) -> str:
     return re.sub(r"-\d{8}$", "", re.sub(r"\[[^\]]*\]$", "", bare))
 
 
+def _model_markers(name: str) -> set[str]:
+    """Raw ID plus common display spellings (e.g. 'opus 5.6' for 'claude-opus-5-6')."""
+    base = _model(name)
+    out = {base}
+    if m := re.fullmatch(r"claude-([a-z]+)-(\d+)-(\d+)", base):
+        out.add(f"{m[1]} {m[2]}.{m[3]}")
+    if m := re.fullmatch(r"gemini-(\d+)-([a-z]+)(?:-[a-z]+)?", base):
+        out.add(f"gemini {m[1]} {m[2]}")
+    return out
+
+
+def _same_family(judge_model: str, wrote: Sequence[str]) -> bool:
+    return modeleval.family(judge_model) in {modeleval.family(name) for name in wrote}
+
+
 def _full_id(name: str) -> bool:
     return _FULL_ID.fullmatch(_model(name)) is not None
 
 
 def _builder(ticker: str) -> str:
-    """The code, specification and peer set behind the rows, notes and formulas of a workbook."""
-    held = [_writers_sha(), json.dumps(valuation.peer_set(ticker), sort_keys=True)]
+    """The layout version, peer set and company spec behind a graded DCF."""
+    held = [f"layout:{LAYOUT_VERSION}", json.dumps(valuation.peer_set(ticker), sort_keys=True)]
     spec = Path(__file__).with_name("dcf_specs") / f"{ticker}.json"
     return _sha("\n".join([*held, spec.read_text("utf-8") if spec.is_file() else ""]))
-
-
-@functools.cache  # the code of this process does not change
-def _writers_sha() -> str:
-    here = Path(__file__)
-    return _sha("\n".join(here.with_name(f"{name}.py").read_text("utf-8") for name in _WRITERS))
 
 
 @dataclass(frozen=True)
@@ -739,22 +599,38 @@ class Standing:
         return str(self.detail["result"])
 
 
-def standing(store: KernelStore, ticker: str) -> Standing | None:
-    """The latest stored grade. It holds for its run, and for a run that only took a new price; any
-    other new run, and any change of what the workbook shows, ends it."""
+def standing(store: KernelStore, ticker: str, *, job: str | None = None) -> Standing | None:
+    """The latest stored grade (run-native, or legacy workbook grade when ``job`` is omitted)."""
     ticker = kernel_ticker(ticker)
-    held = [(int(r["id"]), json.loads(r["detail_json"] or "{}")) for r in store.runs(JOB)]
-    mine = [(n, cast(dict[str, Any], d)) for n, d in held if d.get("ticker") == ticker]
+    jobs = (job,) if job is not None else (RUN_JOB, JOB)
+    held: list[tuple[int, dict[str, Any]]] = []
+    for j in jobs:
+        for r in store.runs(j):
+            d = cast(dict[str, Any], json.loads(r["detail_json"] or "{}"))
+            if d.get("ticker") == ticker:
+                held.append((int(r["id"]), d))
+    held.sort(key=lambda item: item[0])
     latest = dcf.latest(store, ticker)
-    if not mine or latest is None:
+    if not held or latest is None:
         return None
-    newest = _stands(store, ticker, latest, *mine[-1])
-    if newest.result != "hold" and newest.detail["as_stored"]:
+    newest = _stands(store, ticker, latest, *held[-1])
+    if newest.result not in {"hold", "review_note"} and newest.detail.get("as_stored", True):
         return newest
-    for number, detail in reversed(mine[:-1]):
-        if detail["result"] != "hold" and detail["as_stored"]:
+    for number, detail in reversed(held[:-1]):
+        if detail["result"] not in {"hold", "review_note"} and detail.get("as_stored", True):
             return replace(newest, earlier=_stands(store, ticker, latest, number, detail))
     return newest
+
+
+def run_standing(store: KernelStore, ticker: str) -> Standing | None:
+    """The latest stored run-native grade."""
+    return standing(store, ticker, job=RUN_JOB)
+
+
+def is_cleared(store: KernelStore, ticker: str) -> bool:
+    """Whether the latest DCF has a valid independent ``cleared`` grade."""
+    held = standing(store, ticker)
+    return held is not None and held.valid and held.result == "cleared"
 
 
 def _stands(
@@ -805,67 +681,53 @@ def _now() -> str:
     return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
 
 
-def _as_stored(store: KernelStore, row: sqlite3.Row, read: Reading) -> bool:
-    """Whether the file is the one the kernel writes for this run on the file's own date."""
-    found = read.find(
-        "Valuation", "9. Tests and open points", "Data freshness", "Date of this check"
-    )
-    made = read.figure(found[0], 2) if len(found) == 1 else None
-    if not isinstance(made, dt.datetime):
-        return False
-    fresh = Reading(dcf_workbook.build(row, store, made.date().isoformat()).content)
-    return {k: _text(v) for k, v in fresh.typed.items()} == {
-        k: _text(v) for k, v in read.typed.items()
-    }
+def _independence(same_fam: bool, wrote: Sequence[str]) -> str:
+    if not wrote:
+        return "unknown_author"
+    return "same_family_override" if same_fam else modeleval.CROSS
 
 
-def grade(
+def grade_run(
     store: KernelStore,
     ticker: str,
     judge_model: str,
     ask: Ask,
     *,
     on: str,
-    path: Path | None = None,
     gate: bool = True,
+    allow_same_family: bool = False,
 ) -> dict[str, Any]:
-    """Judge the workbook at ``path``, or the one of the latest run, and store the result. Without
-    the ``gate`` its results stay out of the packet and the row is a calibration row: a seeded
-    fault that code already names does not test the judge."""
+    """Judge the latest stored DCF run directly (no ``.xlsx`` export required)."""
     if not _full_id(judge_model):
         raise ValueError(
             f"{judge_model!r} is not a full model ID, so code cannot prove that the judge is not the "
             "author; name the version with --judge, for example claude-<family>-<version>"
         )
     ticker = kernel_ticker(ticker)
-    with tempfile.TemporaryDirectory() as folder:
-        if path is None:
-            row = dcf.latest(store, ticker)
-            if row is None:
-                raise dcf.DcfError(f"no DCF stored for {ticker}")
-            file = dcf.export_sheet(row, Path(folder) / "workbook.xlsx", store)
-        else:
-            file = path
-        try:
-            read = Reading(file)
-        except (OSError, zipfile.BadZipFile, InvalidFileException, KeyError) as error:
-            raise dcf.DcfError(f"{file.name} cannot be read as a workbook") from error
-        row = run_of(store, ticker, read)
-        wrote = authors(store, row)
-        if _model(judge_model) in {_model(name) for name in wrote}:
-            raise ValueError(
-                f"{judge_model} wrote assumptions of this run, so it cannot judge the workbook; "
-                "name another model with --judge"
-            )
-        p = packet(store, row, file, on=on, gate=gate)
-    text, dimensions = rubric()
+    row = dcf.latest(store, ticker)
+    if row is None:
+        raise dcf.DcfError(f"no DCF stored for {ticker}")
+    wrote = authors(store, row)
+    same_fam = _same_family(judge_model, wrote)
+    if same_fam and not allow_same_family:
+        raise ValueError(
+            f"{judge_model} shares a model family with the author of this run ({', '.join(wrote)}), "
+            "so it cannot judge the run; name another family with --judge"
+        )
+    p = packet_run(store, row, on=on, gate=gate)
+    text, all_dims = rubric()
+    has_history = isinstance(json.loads(row["detail_json"] or "{}").get("history"), dict)
+    dimensions = tuple(d for d in all_dims if d != "historicals" or has_history)
     detail: dict[str, Any] = {
         "ticker": ticker,
         "run_id": int(row["id"]),
-        "workbook_sha256": hashlib.sha256(read.body).hexdigest(),
-        "as_stored": path is None or _as_stored(store, row, read),
+        "run_native": True,
+        "workbook_sha256": None,
+        "run_sha256": _sha(str(row["detail_json"] or "")),
+        "as_stored": True,
         "builder_sha256": _builder(ticker),
         "judge_model": judge_model,
+        "judge_independence": _independence(same_fam, wrote),
         "author_models": wrote,
         "author_known": bool(wrote),
         "rubric_sha256": _sha(text),
@@ -884,10 +746,17 @@ def grade(
     if reason is not None:
         code, words = reason
         detail |= {"result": "hold", "reason_code": code, "reason": words}
+    elif same_fam:
+        _, words = verdict(detail)
+        detail |= {
+            "result": "review_note",
+            "reason_code": "same_family_override",
+            "reason": f"Reviewed by {judge_model} (not independently graded); {words}",
+        }
     else:
         result, words = verdict(detail)
         detail |= {"result": result, "reason_code": None, "reason": words}
-    return _save(store, JOB if gate else CALIBRATION, started, detail)
+    return _save(store, RUN_JOB, started, detail)
 
 
 def _judged(
@@ -900,7 +769,8 @@ def _judged(
     if len(p.text) > PACKET_CHARS:
         words = f"the packet has {len(p.text):,} characters; the limit is {PACKET_CHARS:,}"
         return {}, ("packet_too_long", words), []
-    if any(_model(name) in p.text.lower() for name in models):
+    lower = p.text.lower()
+    if any(marker in lower for name in models for marker in _model_markers(name)):
         return {}, ("packet_not_blind", "the packet names the judge or the author model"), []
     first = asked = prompt(p)
     earlier: list[str] = []
@@ -918,14 +788,14 @@ def _judged(
 
 
 def accept_p1(
-    store: KernelStore, ticker: str, number: int, reason: str, *, on: str
+    store: KernelStore, ticker: str, number: int, reason: str, *, on: str, job: str | None = None
 ) -> dict[str, Any]:
     """The owner accepts one P1 of the grade in force. A new row keeps the finding and the reason."""
     ticker, reason = kernel_ticker(ticker), " ".join(reason.split())
-    held = standing(store, ticker)
+    held = standing(store, ticker, job=job)
     if held is None:
-        raise dcf.DcfError(f"no DCF workbook grade is stored for {ticker}")
-    if not held.valid or held.detail["result"] == "hold":
+        raise dcf.DcfError(f"no DCF grade is stored for {ticker}")
+    if not held.valid or held.detail["result"] in {"hold", "review_note"}:
         raise dcf.DcfError(f"{ticker}: there is no grade in force to accept a finding of")
     findings = cast(list[dict[str, Any]], held.detail["findings"])
     if not 1 <= number <= len(findings):
@@ -946,4 +816,5 @@ def accept_p1(
         "accepted_from": held.id,
     }
     result, words = verdict(detail)
-    return _save(store, JOB, _now(), detail | {"result": result, "reason": words})
+    save_job = job or (RUN_JOB if held.detail.get("run_native") else JOB)
+    return _save(store, save_job, _now(), detail | {"result": result, "reason": words})

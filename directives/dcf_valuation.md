@@ -53,8 +53,13 @@ repository.
 11. Buybacks are not circular. They use a price path that starts at the market price, not at the
     model's own value. A parity test proves that a buyback creates no value by itself. Buybacks
     stop at half of today's share count. The cash they leave stays in the company.
-12. A country risk premium is added in full to the cost of equity. It is an input cell of its own.
-13. A company with heavy investment shows its return on new capital: the profit added over the
+12. Exit returns use the `paid_out` basis (`src/kernel/dcf_exit.py`): constant diluted shares,
+    post-balance-date unlevered FCF plus after-tax opening net interest paid out each year,
+    opening net cash at exit, and exact valuation-date `XIRR`. Year-5 (`exit_multiple_y5`, when
+    listed in the spec) and Year-10 (`exit_multiple`) multiples are picked deliberately from market
+    comps, current/historical multiples, and business prospects at each exit horizon.
+13. A country risk premium is added in full to the cost of equity. It is an input cell of its own.
+14. A company with heavy investment shows its return on new capital: the profit added over the
     forecast for each unit of operating capital added. Below the return on new capital that the
     terminal value assumes, the test says `REVIEW`. It never feeds value.
 

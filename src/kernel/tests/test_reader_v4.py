@@ -562,7 +562,7 @@ def test_home_says_what_is_not_stored(base: str) -> None:
     assert _values(row)[1:3] == ["", ""]  # no weight and no target: a dash, sorted last
     assert "href='/r/4'>Dec 2026</a>" in row and "href='/r/3'>Sep 2026</a>" in row
     assert "href='/r/1'>Sep 2026</a>" in row and "/r/2" not in row
-    assert "href='/c/ACME#dcf'" in row and "dcf push --ticker ACME" in html.unescape(row)
+    assert "href='/c/ACME#dcf'" in row and "Nov 1" in row
 
 
 def test_home_ranks_the_book_and_reads_the_gap_against_the_price(
@@ -2046,21 +2046,22 @@ def test_library_links_the_latest_of_each_report(base: str) -> None:
     assert "Next." not in page and "Old." not in page and "<details" not in page
     row = page.split("data-href='/c/ACME'", 1)[1].split("</tr>", 1)[0]
     assert re.findall(r"href='(/r/\d+)'", row) == ["/r/4", "/r/3", "/r/1"]
-    assert "Copy kernel dcf push" in row and "dcf push --ticker ACME" in row
+    assert "href='/c/ACME#dcf'" in row and "Nov 1, 2026" in row
+    assert "Copy kernel dcf push" not in row
     beta = page.split("data-href='/c/BETA'", 1)[1].split("</tr>", 1)[0]
     assert beta.count("None yet") == 4 and "WCH" not in page
     assert page.count("aria-sort='none'") == 7 and "data-sort" in page
 
 
-def test_library_links_the_sheet_when_one_is_stored(db: Path, base: str) -> None:
+def test_library_links_browser_dcf_even_if_legacy_sheet_run_exists(db: Path, base: str) -> None:
     kernel = KernelStore.open(db)
     kernel.begin()
     kernel.insert_rows("runs", [_run("dcf_sheet:ACME", "ok", 0, sheet_id="sheet-1", from_run="")])
     kernel.commit()
     kernel.close()
     page = _content(_get(base + "/library"))
-    assert "href='https://docs.google.com/spreadsheets/d/sheet-1/edit'" in page
-    assert "Sheet behind" in page and "Copy kernel dcf push" not in page
+    assert "docs.google.com/spreadsheets" not in page
+    assert "href='/c/ACME#dcf'" in page and "Copy kernel dcf push" not in page
 
 
 # --- Trust -----------------------------------------------------------------------------------
@@ -2096,7 +2097,7 @@ def test_trust_sorts_issues_into_four_plain_buckets(store: KernelStore, tmp_path
     assert found["The same quarter's report is saved under two dates"].bucket == reader_v4.DATA
     assert found["2 tracked companies show no name"].scope == "BETA, WCH"
     assert found["1 readout did not pass the fact check"].bucket == reader_v4.MODEL
-    assert found["1 DCF model is not up to date in Google Sheets"].bucket == reader_v4.MODEL
+    assert "1 DCF model is not up to date in Google Sheets" not in found
     assert found["No DCF model for 1 company"].scope == "BETA"
     assert found["1 trade has no written reason"].bucket == reader_v4.OWNER
     table = page.split("<h2>Open issues", 1)[1].split("<template", 1)[0]

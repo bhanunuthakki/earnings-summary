@@ -18,8 +18,9 @@ from kernel.tests.dcf_synthetic import ACV, ACV_CORE, FCFF
 from kernel.tests.test_dcf_edges import assumption_answer, revenue_cite
 
 ENGINE = "driver:acv"
-DOLLARS = {k: v for k, v in ACV.items() if k not in ("adr_ratio", "fx_to_usd")}
-MODELS = {"NOW": DOLLARS, "VEEV": ACV_CORE}
+_Y5 = {"bear:exit_multiple_y5": 10.0, "base:exit_multiple_y5": 14.0, "bull:exit_multiple_y5": 18.0}
+DOLLARS = {k: v for k, v in ACV.items() if k not in ("adr_ratio", "fx_to_usd")} | _Y5
+MODELS = {"NOW": DOLLARS, "VEEV": ACV_CORE | _Y5}
 
 
 def _store(path: Path, ticker: str, source: dict[str, Any] | None = None) -> KernelStore:
@@ -40,11 +41,11 @@ def _answer(ticker: str, cite: str, **levers: Any) -> dict[str, Any]:
     assert spec is not None
     own: dict[str, dict[str, Any]] = {}
     for v in spec.levers:
-        yearly = v.key != "exit_multiple"
+        yearly = v.key not in ("exit_multiple", "exit_multiple_y5")
         own[v.key] = {
             case: [inputs[f"{case}:{v.key}:y{y}"] for y in dcf_archetypes.ANCHORS]
             if yearly
-            else inputs[f"{case}:{v.key}"]
+            else inputs.get(f"{case}:{v.key}")
             for case in dcf_drivers.CASES
         }
     for name, value in levers.items():
@@ -263,7 +264,7 @@ def test_the_page_shows_a_lever_record_once_below_its_inputs(tmp_path: Path) -> 
     answer = _answer("NOW", _cite(store, "NOW"), base__expansion=[0.21, 0.19, None, 0.11])
     got, _ = _propose(store, "NOW", answer)
     page = reader.assume_page(store, "NOW", got)
-    assert page.count("Buyers could cut seats") == 1 + 15  # the row, and the form's own copy
+    assert page.count("Buyers could cut seats") == 1 + 16  # the row, and the form's own copy
     assert "No evidence, so the current value stays: base:expansion:y5" in page
     assert "Propose assumptions" in reader.dcf_panel(store, "NOW")
 

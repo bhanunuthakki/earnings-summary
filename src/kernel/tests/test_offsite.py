@@ -184,7 +184,7 @@ def test_a_failed_upload_is_recorded_and_the_doctor_reports_it(
     monkeypatch.delenv("DCF_GSHEETS_CREDENTIALS", raising=False)
     monkeypatch.setenv("EARNINGS_SUMMARY_SECRETS_DIR", str(tmp_path / "no-secrets"))
     got = offsite.run(folder, keep=30)
-    assert not got["ok"] and got["problem"].startswith("DcfError: no Google credentials")
+    assert not got["ok"] and got["problem"].startswith("DriveError: no Google credentials")
     protect.drill(folder, tmp_path / "scratch")
     problems = protect.backup_problems(folder, dt.datetime.now(dt.UTC))
     assert problems == [f"off-host backup failed: {got['problem']}"]

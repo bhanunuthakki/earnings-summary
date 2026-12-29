@@ -39,10 +39,23 @@ consensus have business reasons.
 the model.
 3 or lower: The main driver of value is not disclosed.
 
+## Dimension: returns — Exit returns and lifecycle multiples
+5: Year-5 and Year-10 exit multiples are grounded in market comps, current multiples, and the
+business's expected growth, margins, and competitive state at each exit horizon. Exit IRR,
+exit multiples, and intrinsic value tell one consistent story.
+3 or lower: An exit multiple has no link to comps or business prospects at that horizon, or the
+return contradicts the valuation.
+
+## Dimension: historicals — Historical record and definitions
+5: Every figure shows its epistemic tier, period basis, and definition. Tie-outs hold, accounting
+breaks are visible rather than smoothed, and missing figures state why.
+3 or lower: Two definitions share a row, growth crosses a break, or an estimate reads as reported.
+
 ## Severity of a finding
 
 - **P0**: a value, sign, unit, method or source is wrong, or the file cannot calculate. Examples:
-  stock compensation is charged twice; the multiple of a peer feeds value.
+  stock compensation is charged twice; the multiple of a peer feeds value; cash is counted twice
+  in an exit return.
 - **P1**: the value is correct, but a reasonable owner could decide wrongly. Examples: the largest
   driver of value is not disclosed; a relevant peer is missing; a note contradicts the model.
 - **P2**: a quality issue that affects no decision. Example: a fill that the legend does not name.
@@ -51,7 +64,7 @@ the model.
 
 Code decides the result. A judge gives scores and findings only.
 
-- `cleared`: the gate has no block, no P0 and no open P1 is found, each of the seven scores is
+- `cleared`: the gate has no block, no P0 and no open P1 is found, each scored dimension is
   4.0 or more, and every cite resolves.
 - `not_cleared`: one of these is not true.
 - `hold`: the call failed, the reply was not valid after one retry, or the packet was not

@@ -813,8 +813,6 @@ def test_no_page_carries_a_script_of_its_own(base: str, db: Path) -> None:
     pages.append(_sent(base + "/dcf/ACME", b"action=preview&in:exit_multiple=9"))
     assert {status for status, _, _ in pages} == {200}
     pages += [_sent(base + "/c/NOPE"), _sent(base + "/a", b"ticker=ACME&question=")]
-    pages += [(200, page("ACME", "why"), pages[0][2])
-              for page in (reader.sheet_edited_page, reader.sheet_gone_page)]  # fmt: skip
     for _, body, headers in pages:
         seen = _Inline()
         seen.feed(body)

@@ -16,6 +16,8 @@ import gzip
 import hashlib
 import http.client
 import json
+import operator
+import os
 import secrets
 import time
 import urllib.error
@@ -34,9 +36,90 @@ AUTH_URI = "https://accounts.google.com/o/oauth2/v2/auth"
 TOKEN_URI = "https://oauth2.googleapis.com/token"
 DRIVE_API = "https://www.googleapis.com/drive/v3"
 DRIVE_UPLOAD_API = "https://www.googleapis.com/upload/drive/v3"
+SCOPES = ["https://www.googleapis.com/auth/drive.file"]
 CHUNK_SIZE = 4 * 1024 * 1024  # 4 MiB (multiple of 256 KiB per Drive resumable spec)
 _JWT_GRANT = "urn:ietf:params:oauth:grant-type:jwt-bearer"
 _RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+send = operator.methodcaller("execute")
+
+
+def secret(name: str, env: str) -> Path:
+    """A credential file's path (legacy resolution order); the file is never read here."""
+    if os.environ.get(env, "").strip():
+        return Path(os.environ[env].strip()).expanduser()
+    root = os.environ.get("EARNINGS_SUMMARY_SECRETS_DIR", "").strip()
+    appdata = os.environ.get("APPDATA", "").strip()
+    base = (
+        Path(root).expanduser()
+        if root
+        else (Path(appdata) / "earnings-summary" / "secrets")
+        if appdata
+        else Path.home() / ".config/earnings-summary/secrets"
+    )
+    return base / name
+
+
+def drive() -> Client:
+    """A Drive v3 client from the service-account key or saved OAuth token."""
+    path = secret("gsheets_credentials.json", "DCF_GSHEETS_CREDENTIALS")
+    if not path.is_file():
+        raise DriveError(f"no Google credentials at {path} (then run kernel dcf auth)")
+    try:
+        kind = json.loads(path.read_text("utf-8")).get("type")
+    except (OSError, ValueError, AttributeError) as error:
+        raise DriveError(f"unreadable credential file {path}") from error
+    try:
+        creds: TokenSource
+        if kind == "service_account":
+            creds = ServiceAccountCredentials.from_service_account_file(path, SCOPES)
+        else:
+            token = (
+                path
+                if kind == "authorized_user"
+                else secret("gsheets_token.json", "DCF_GSHEETS_TOKEN")
+            )
+            if not token.is_file():
+                raise DriveError(f"no OAuth token at {token}; run kernel dcf auth once")
+            user_creds = UserCredentials.from_authorized_user_file(token, SCOPES)
+            if not user_creds.valid and user_creds.refresh_token:
+                user_creds.refresh()
+            creds = user_creds
+    except DriveError:
+        raise
+    except Exception as error:
+        raise DriveError(f"Google sign-in failed ({type(error).__name__})") from error
+    return Client(creds)
+
+
+def _consent(client_secrets: Path) -> Any:
+    return consent_local_server(client_secrets, SCOPES)
+
+
+def authorize(consent: Callable[[Path], Any] = _consent) -> Path:
+    """First OAuth consent: browser sign-in with OAuth client file, saving the token mode 0600."""
+    path = secret("gsheets_credentials.json", "DCF_GSHEETS_CREDENTIALS")
+    if not path.is_file():
+        raise DriveError(f"no Google OAuth client file at {path}")
+    try:
+        loaded: object = json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError) as error:
+        raise DriveError(f"unreadable credential file {path}") from error
+    kind = cast(dict[str, Any], loaded).get("type") if isinstance(loaded, dict) else None
+    if kind == "service_account":
+        raise DriveError("the credential is a service account: no consent is needed")
+    if kind == "authorized_user":
+        raise DriveError(f"{path} already holds a saved token: no consent is needed")
+    try:
+        creds = consent(path)
+    except Exception as error:
+        raise DriveError(f"Google consent failed ({type(error).__name__})") from error
+    token = secret("gsheets_token.json", "DCF_GSHEETS_TOKEN")
+    token.parent.mkdir(parents=True, exist_ok=True)
+    handle = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(handle, "w", encoding="utf-8") as out:
+        out.write(str(creds.to_json()))
+    token.chmod(0o600)
+    return token
 
 
 class DriveError(RuntimeError):

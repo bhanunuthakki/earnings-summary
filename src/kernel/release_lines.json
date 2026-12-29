@@ -1,171 +1,1078 @@
 {
  "_doc": "Release-exhibit rows that become reported facts. 'label' must match the whole normalized row label; 'section', 'header' and 'context' are searched. The first matching cell per metric and period wins; a later row with another value is kept as a candidate. Issuer entries replace the generic entry for the same metric. 'prose' patterns read the release text for the document's own quarter. An 'ex_items:<metric>' line reads the release's own figure for that metric excluding the one-time items it discloses; thesis.check judges a rule on it as a second basis. 'not_context' (searched in the table's title, the row's section and the header) and 'not_header' (searched in each header of the row) name tables a line is never read from, such as a statement of changes in equity for net income. '*:check' lines are balance-sheet totals that release.implausible compares with; they are never stored.",
  "*": [
-  {"metric": "fin:revenue", "label": "(total )?(net )?(revenues?|net sales|sales)|total net sales|net revenues and financial income", "prefer": "^total (?:revenues?|sales)$", "unit": "currency"},
-  {"metric": "fin:gross_profit", "label": "(total )?gross profit", "unit": "currency"},
-  {"metric": "fin:operating_income", "label": "(total )?(income|profit) from operations|operating (income|profit)( \\(loss\\))?|(income|loss) \\(loss\\) from operations|income \\(loss\\) from operations|operating profit \\(ebit\\)", "unit": "currency"},
-  {"metric": "fin:net_income", "label": "net income( \\(loss\\))?( for the period)?|net (income|profit)( \\(loss\\))? attributable to (?!.*(?:non-?controlling|minority))[a-z0-9 .,']+|net profit|profit attributable to owners of (?:the )?parent|(?:profit(?:\\s*/\\s*\\(?loss\\)?|\\s+\\(loss\\))?|\\(?loss\\)?(?:\\s*/\\s*\\(?profit\\)?)?) for the (?:period|year)", "prefer": "attributable to", "unit": "currency", "not_context": "(?:statements? of|changes in) (?:(?:changes|movements|in|the|total|net|consolidated|condensed|interim|parent|company|stock|share|(?:stock|share)?(?:holders|owners)|members|partners|redeemable|convertible|preferred|temporary|mezzanine|non-?controlling|minority|interests?|and)['’]?s?['’]?,? )*\\(?(?:equity|deficit)\\b(?:(?!statements? of|income statement|profit (?:and|or) loss).){0,300}$", "not_header": "share capital|paid[- ]in capital|retained earnings|accumulated (?:deficit|other)|treasury (?:shares|stock)|total (?:[\\w'’]+ ){0,3}equity"},
-  {"metric": "fin:net_cash_from_operating", "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows? (?:\\(used in\\)\\s*/\\s*)?(?:generated )?from(?:\\s*/\\s*\\(used in\\))?) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities", "unit": "currency"},
-  {"metric": "fin:total_stockholders_equity", "label": "total (?!liabilities)([a-z0-9.,&' -]+ )?(stockholders'|shareholders'|share ?holders') equity( \\(deficit\\))?|total equity( \\(deficit\\))?|total stockholders' deficit", "unit": "currency", "instant": true},
-  {"metric": "fin:capital_expenditure", "label": "(less: )?(purchases|acquisitions?) of property(,)? (plant )?and equipment|additions to property and equipment|capital expenditures?( \\(pp&e\\))?", "unit": "currency", "negate": true},
-  {"metric": "fin:eps_diluted", "label": "diluted(?: net)? (?:eps|(?:earnings|income|profit|loss)(?: \\(loss\\))? per(?: common| ordinary)? share)|(?:net )?(?:earnings|income|profit|loss)(?: \\(loss\\))? per(?: common| ordinary)? (?:diluted share|share(?: (?:—|-|,) diluted|, diluted| \\(diluted\\)| diluted))", "unit": "per_share", "not_context": "basic(?!.*diluted)|shares used|weighted[- ]average"},
-  {"metric": "fin:eps_diluted", "label": "diluted", "section": "per(?: common| ordinary)? share|earnings per share|\\beps\\b", "unit": "per_share", "not_context": "shares used|weighted[- ]average"},
-  {"metric": "fin:weighted_avg_shares_diluted", "label": "diluted(?: weighted[- ]average)?(?: common| ordinary)? shares(?: outstanding| used in computing[^\\n]*)?|(?:weighted[- ]average(?: number of)? )?(?:common |ordinary )?shares(?: used in computing (?:diluted )?(?:earnings|net income|loss) per share| outstanding)?(?: (?:—|-|,) diluted|, diluted| \\(diluted\\)| diluted)", "unit": "shares", "not_context": "basic(?!.*diluted)"},
-  {"metric": "fin:weighted_avg_shares_diluted", "label": "diluted", "section": "shares|weighted[- ]average", "unit": "shares", "not_context": "basic(?!.*diluted)"},
-  {"metric": "fin:cash_and_equivalents", "label": "cash and cash equivalents|cash and equivalents", "unit": "currency", "instant": true, "not_context": "cash flows?|statements? of cash"},
-  {"metric": "fin:total_assets", "label": "total assets", "unit": "currency", "instant": true},
-  {"metric": "fin:stock_based_compensation", "label": "(?:stock|share)[- ]based compensation(?: expense)?", "unit": "currency"}
+  {
+   "metric": "fin:revenue",
+   "label": "(total )?(net )?(revenues?|net sales|sales)|total net sales|net revenues and financial income",
+   "prefer": "^total (?:revenues?|sales)$",
+   "unit": "currency"
+  },
+  {
+   "metric": "fin:gross_profit",
+   "label": "(total )?gross profit",
+   "unit": "currency"
+  },
+  {
+   "metric": "fin:operating_income",
+   "label": "(total )?(income|profit) from operations|operating (income|profit)( \\(loss\\))?|(income|loss) \\(loss\\) from operations|income \\(loss\\) from operations|operating profit \\(ebit\\)",
+   "unit": "currency"
+  },
+  {
+   "metric": "fin:net_income",
+   "label": "net income( \\(loss\\))?( for the period)?|net (income|profit)( \\(loss\\))? attributable to (?!.*(?:non-?controlling|minority))[a-z0-9 .,']+|net profit|profit attributable to owners of (?:the )?parent|(?:profit(?:\\s*/\\s*\\(?loss\\)?|\\s+\\(loss\\))?|\\(?loss\\)?(?:\\s*/\\s*\\(?profit\\)?)?) for the (?:period|year)",
+   "prefer": "attributable to",
+   "unit": "currency",
+   "not_context": "(?:statements? of|changes in) (?:(?:changes|movements|in|the|total|net|consolidated|condensed|interim|parent|company|stock|share|(?:stock|share)?(?:holders|owners)|members|partners|redeemable|convertible|preferred|temporary|mezzanine|non-?controlling|minority|interests?|and)['’]?s?['’]?,? )*\\(?(?:equity|deficit)\\b(?:(?!statements? of|income statement|profit (?:and|or) loss).){0,300}$",
+   "not_header": "share capital|paid[- ]in capital|retained earnings|accumulated (?:deficit|other)|treasury (?:shares|stock)|total (?:[\\w'’]+ ){0,3}equity"
+  },
+  {
+   "metric": "fin:net_cash_from_operating",
+   "label": "(gaap )?net cash (provided by|from|generated (by|from)|provided by \\(used in\\)|flows? (?:\\(used in\\)\\s*/\\s*)?(?:generated )?from(?:\\s*/\\s*\\(used in\\))?) operating activities( \\(\"cfo\"\\))?|cash (flows? )?from operating activities",
+   "unit": "currency"
+  },
+  {
+   "metric": "fin:total_stockholders_equity",
+   "label": "total (?!liabilities)([a-z0-9.,&' -]+ )?(stockholders'|shareholders'|share ?holders') equity( \\(deficit\\))?|total equity( \\(deficit\\))?|total stockholders' deficit",
+   "unit": "currency",
+   "instant": true
+  },
+  {
+   "metric": "fin:capital_expenditure",
+   "label": "(less: )?(purchases|acquisitions?) of property(,)? (plant )?and equipment|additions to property and equipment|capital expenditures?( \\(pp&e\\))?",
+   "unit": "currency",
+   "negate": true
+  },
+  {
+   "metric": "fin:eps_diluted",
+   "label": "diluted(?: net)? (?:eps|(?:earnings|income|profit|loss)(?: \\(loss\\))? per(?: common| ordinary)? share)|(?:net )?(?:earnings|income|profit|loss)(?: \\(loss\\))? per(?: common| ordinary)? (?:diluted share|share(?: (?:—|-|,) diluted|, diluted| \\(diluted\\)| diluted))",
+   "unit": "per_share",
+   "not_context": "basic(?!.*diluted)|shares used|weighted[- ]average"
+  },
+  {
+   "metric": "fin:eps_diluted",
+   "label": "diluted",
+   "section": "per(?: common| ordinary)? share|earnings per share|\\beps\\b",
+   "unit": "per_share",
+   "not_context": "shares used|weighted[- ]average"
+  },
+  {
+   "metric": "fin:weighted_avg_shares_diluted",
+   "label": "diluted(?: weighted[- ]average)?(?: common| ordinary)? shares(?: outstanding| used in computing[^\\n]*)?|(?:weighted[- ]average(?: number of)? )?(?:common |ordinary )?shares(?: used in computing (?:diluted )?(?:earnings|net income|loss) per share| outstanding)?(?: (?:—|-|,) diluted|, diluted| \\(diluted\\)| diluted)",
+   "unit": "shares",
+   "not_context": "basic(?!.*diluted)"
+  },
+  {
+   "metric": "fin:weighted_avg_shares_diluted",
+   "label": "diluted",
+   "section": "shares|weighted[- ]average",
+   "unit": "shares",
+   "not_context": "basic(?!.*diluted)"
+  },
+  {
+   "metric": "fin:cash_and_equivalents",
+   "label": "cash and cash equivalents|cash and equivalents",
+   "unit": "currency",
+   "instant": true,
+   "not_context": "cash flows?|statements? of cash"
+  },
+  {
+   "metric": "fin:total_assets",
+   "label": "total assets",
+   "unit": "currency",
+   "instant": true
+  },
+  {
+   "metric": "fin:stock_based_compensation",
+   "label": "(?:stock|share)[- ]based compensation(?: expense)?",
+   "unit": "currency"
+  }
  ],
  "*:check": [
-  {"metric": "fin:total_equity", "label": "total equity( \\(deficit\\))?", "unit": "currency", "instant": true},
-  {"metric": "fin:total_assets", "label": "total assets", "unit": "currency", "instant": true},
-  {"metric": "fin:total_liabilities", "label": "total liabilities", "unit": "currency", "instant": true}
+  {
+   "metric": "fin:total_equity",
+   "label": "total equity( \\(deficit\\))?",
+   "unit": "currency",
+   "instant": true
+  },
+  {
+   "metric": "fin:total_assets",
+   "label": "total assets",
+   "unit": "currency",
+   "instant": true
+  },
+  {
+   "metric": "fin:total_liabilities",
+   "label": "total liabilities",
+   "unit": "currency",
+   "instant": true
+  }
  ],
  "AMZN": [
-  {"metric": "kpi:AMZN:aws_net_sales", "label": "net sales", "section": "^aws$", "unit": "currency", "name": "AWS net sales"},
-  {"metric": "kpi:AMZN:aws_operating_income", "label": "operating income", "section": "^aws$", "unit": "currency", "name": "AWS operating income"},
-  {"metric": "kpi:AMZN:na_net_sales", "label": "net sales", "section": "^north america( segment)?$", "unit": "currency", "name": "North America segment net sales"},
-  {"metric": "kpi:AMZN:na_operating_income", "label": "operating income", "section": "^north america( segment)?$", "unit": "currency", "name": "North America segment operating income"},
-  {"metric": "kpi:AMZN:advertising_revenue", "label": "advertising services", "section": "^net sales$", "unit": "currency", "name": "Advertising services net sales"}
+  {
+   "metric": "kpi:AMZN:aws_net_sales",
+   "label": "net sales",
+   "section": "^aws$",
+   "unit": "currency",
+   "name": "AWS net sales"
+  },
+  {
+   "metric": "kpi:AMZN:aws_operating_income",
+   "label": "operating income",
+   "section": "^aws$",
+   "unit": "currency",
+   "name": "AWS operating income"
+  },
+  {
+   "metric": "kpi:AMZN:na_net_sales",
+   "label": "net sales",
+   "section": "^north america( segment)?$",
+   "unit": "currency",
+   "name": "North America segment net sales"
+  },
+  {
+   "metric": "kpi:AMZN:na_operating_income",
+   "label": "operating income",
+   "section": "^north america( segment)?$",
+   "unit": "currency",
+   "name": "North America segment operating income"
+  },
+  {
+   "metric": "kpi:AMZN:advertising_revenue",
+   "label": "advertising services",
+   "section": "^net sales$",
+   "unit": "currency",
+   "name": "Advertising services net sales"
+  },
+  {
+   "metric": "kpi:AMZN:international_net_sales",
+   "label": "net sales",
+   "section": "^international( segment)?$",
+   "unit": "currency",
+   "name": "International segment net sales"
+  },
+  {
+   "metric": "kpi:AMZN:international_operating_income",
+   "label": "operating income",
+   "section": "^international( segment)?$",
+   "unit": "currency",
+   "name": "International segment operating income"
+  }
  ],
  "AVGO:prose": [
-  {"metric": "kpi:AVGO:ai_semiconductor_revenue_yoy", "pattern": "(?:AI(?: semiconductor)? revenue|semiconductor revenue from AI)(?: of \\$[\\d.]+ billion)? (?:grew|increased|increasing|growth accelerated to) (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "AI semiconductor revenue YoY growth"}
- ],
- "BN:prose": [
-  {"metric": "kpi:BN:fee_bearing_capital_growth", "pattern": "Fee-bearing capital(?: ?1)? (?:at quarter end was \\$[\\d,.]+ billion, an increase of |increased by \\$[\\d,.]+ billion or )(?P<value>\\d+(?:\\.\\d+)?)% over the (?:prior year quarter|last twelve months)", "unit": "percent", "name": "Fee-bearing capital YoY growth"},
-  {"metric": "kpi:BN:fee_related_earnings", "pattern": "Fee-related earnings (?:increased|decreased)(?: to)? \\$(?P<value>[\\d,]+(?:\\.\\d+)?) million", "unit": "currency", "scale": 1e6, "basis": "non-IFRS", "name": "Fee-related earnings (BAM segment)"}
- ],
- "DLO": [
-  {"metric": "kpi:DLO:tpv", "label": "tpv", "section": "^key performance", "unit": "currency", "name": "Total payment volume (TPV)"}
- ],
- "DLO:prose": [
-  {"metric": "kpi:DLO:nrr", "pattern": "(?:Net revenue retention(?: rate)?(?: \\(NRR\\))?(?: was| of)|\\bNRR(?: was| of)?) (?P<value>\\d{2,3}(?:\\.\\d+)?)%", "unit": "percent", "name": "Net revenue retention (NRR)"},
-  {"metric": "kpi:DLO:take_rate", "pattern": "Gross profit over TPV was (?:at )?(?P<value>\\d+\\.\\d+)%", "unit": "percent", "name": "Gross profit over TPV (take rate)"}
- ],
- "GOOGL": [
-  {"metric": "kpi:GOOGL:cloud_revenue", "label": "google cloud", "section": "^(revenues)?$", "unit": "currency", "name": "Google Cloud revenue"},
-  {"metric": "kpi:GOOGL:cloud_operating_income", "label": "google cloud", "section": "operating income", "unit": "currency", "name": "Google Cloud operating income"},
-  {"metric": "kpi:GOOGL:search_revenue", "label": "google search & other", "section": "^(revenues)?$", "unit": "currency", "name": "Google Search & other revenue"}
- ],
- "LVMUY": [
-  {"metric": "fin:revenue", "label": "revenue|total lvmh", "context": "Financial highlights|Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS"},
-  {"metric": "fin:operating_income", "label": "profit from recurring operations", "context": "Financial highlights", "unit": "currency", "basis": "IFRS recurring"},
-  {"metric": "fin:net_income", "label": "net profit(?:, group share| \\(group share\\))", "context": "Financial highlights", "unit": "currency", "basis": "IFRS"},
-  {"metric": "fin:total_stockholders_equity", "label": "equity", "context": "Financial highlights", "unit": "currency", "at_end": true, "basis": "IFRS"},
-  {"metric": "kpi:LVMUY:operating_free_cash_flow", "label": "operating free cash flow", "context": "Financial highlights", "unit": "currency", "basis": "IFRS APM", "name": "Operating free cash flow"},
-  {"metric": "kpi:LVMUY:net_financial_debt", "label": "net financial debt", "context": "Financial highlights", "unit": "currency", "at_end": true, "basis": "IFRS APM", "name": "Net financial debt"},
-  {"metric": "kpi:LVMUY:organic_revenue_growth", "label": "total lvmh", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Organic revenue growth"},
-  {"metric": "kpi:LVMUY:flg_revenue", "label": "fashion & leather goods", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Fashion & Leather Goods revenue"},
-  {"metric": "kpi:LVMUY:flg_organic_growth", "label": "fashion & leather goods", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Fashion & Leather Goods organic revenue growth"},
-  {"metric": "kpi:LVMUY:flg_operating_income", "label": "fashion & leather goods", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Fashion & Leather Goods profit from recurring operations"},
-  {"metric": "kpi:LVMUY:selective_retailing_revenue", "label": "selective retailing", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Selective Retailing revenue"},
-  {"metric": "kpi:LVMUY:selective_retailing_organic_growth", "label": "selective retailing", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Selective Retailing organic revenue growth"},
-  {"metric": "kpi:LVMUY:selective_retailing_operating_income", "label": "selective retailing", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Selective Retailing profit from recurring operations"},
-  {"metric": "kpi:LVMUY:watches_jewelry_revenue", "label": "watches & jewelry", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Watches & Jewelry revenue"},
-  {"metric": "kpi:LVMUY:watches_jewelry_organic_growth", "label": "watches & jewelry", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Watches & Jewelry organic revenue growth"},
-  {"metric": "kpi:LVMUY:watches_jewelry_operating_income", "label": "watches & jewelry", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Watches & Jewelry profit from recurring operations"},
-  {"metric": "kpi:LVMUY:perfumes_cosmetics_revenue", "label": "perfumes & cosmetics", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Perfumes & Cosmetics revenue"},
-  {"metric": "kpi:LVMUY:perfumes_cosmetics_organic_growth", "label": "perfumes & cosmetics", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Perfumes & Cosmetics organic revenue growth"},
-  {"metric": "kpi:LVMUY:perfumes_cosmetics_operating_income", "label": "perfumes & cosmetics", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Perfumes & Cosmetics profit from recurring operations"},
-  {"metric": "kpi:LVMUY:wines_spirits_revenue", "label": "wines & spirits", "context": "Revenue by business group changed as follows", "unit": "currency", "basis": "IFRS", "name": "Wines & Spirits revenue"},
-  {"metric": "kpi:LVMUY:wines_spirits_organic_growth", "label": "wines & spirits", "context": "Revenue by business group changed as follows", "header": "organic", "change": true, "unit": "percent", "basis": "organic", "name": "Wines & Spirits organic revenue growth"},
-  {"metric": "kpi:LVMUY:wines_spirits_operating_income", "label": "wines & spirits", "context": "Profit from recurring operations by business group changed as follows", "unit": "currency", "basis": "IFRS recurring", "name": "Wines & Spirits profit from recurring operations"}
- ],
- "LVMUY:prose": [
-  {"metric": "kpi:LVMUY:organic_revenue_growth", "pattern": "In the fourth quarter, organic revenue growth came to (?P<value>[+-]?\\d+(?:\\.\\d+)?)%", "unit": "percent", "basis": "organic", "name": "Organic revenue growth"}
- ],
- "META": [
-  {"metric": "kpi:META:foa_revenue", "label": "family of apps", "section": "^revenue$", "unit": "currency", "name": "Family of Apps revenue"},
-  {"metric": "kpi:META:rl_operating_income", "label": "reality labs", "section": "income \\(loss\\) from operations", "unit": "currency", "name": "Reality Labs income (loss) from operations"}
- ],
- "META:prose": [
-  {"metric": "ex_items:fin:operating_income", "pattern": "Excluding (?:this|these|the) [^.:]*?charges?, the \\w+ quarter \\d{4}:\\W*Income from operations of \\$[\\d.]+ billion would have (?:increased|decreased) by \\$[\\d.]+ billion to \\$(?P<value>[\\d.]+) billion", "unit": "currency", "scale": 1e9, "basis": "excluding the disclosed charge", "name": "Income from operations excluding the disclosed one-time charge"},
-  {"metric": "kpi:META:dap_growth", "pattern": "DAP was [\\d.]+ billion on average for \\w+ \\d{4}, an increase of (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "Family daily active people growth"}
- ],
- "NVO": [
-  {"metric": "ex_items:fin:operating_income", "label": "adjusted operating profit( \\(ebit\\))?", "unit": "currency", "basis": "adjusted: excludes major impairments, major legal matters, major restructuring and 340B provision reversals", "name": "Operating profit excluding one-time items (Adjusted operating profit)"},
-  {"metric": "ex_items:fin:gross_profit", "label": "adjusted gross profit", "unit": "currency", "basis": "adjusted: excludes major impairments, major legal matters, major restructuring and 340B provision reversals", "name": "Gross profit excluding one-time items (Adjusted gross profit)"}
- ],
- "NOW:prose": [
-  {"metric": "kpi:NOW:crpo_growth_cc", "pattern": "\\(\\W?cRPO\\W?\\)[^%]*?representing \\d+(?:\\.\\d+)?% year-over-year growth and (?P<value>\\d+(?:\\.\\d+)?)% in constant", "unit": "percent", "name": "cRPO year/year growth, constant currency"},
-  {"metric": "kpi:NOW:customers_5m_acv_growth", "pattern": "c\\s?u\\s?stomers with more than \\$5 million in ACV, representing approximately (?P<value>\\d+(?:\\.\\d+)?)% year-over-year growth", "unit": "percent", "name": "Customers above $5M ACV growth"}
- ],
- "ONON:prose": [
-  {"metric": "kpi:ONON:net_sales_growth_cc", "pattern": "(?:(?:First|Second|Third|Fourth) quarter net sales increased? by [\\d.]+%(?: year-over-year)?(?: to CHF [\\d,.]+ million)?, or (?:by )?|three-month period ended [A-Za-z]+ \\d+, \\d{4}[^•]{0,160}•\\s*net sales increased by [\\d.]+% to CHF [\\d,.]+ million, or by )(?P<value>\\d+(?:\\.\\d+)?)% on a constant currency basis", "unit": "percent", "basis": "constant currency", "name": "Constant-currency net sales YoY growth"}
- ],
- "SOFI": [
-  {"metric": "fin:revenue", "label": "total net revenue", "section": "^(consolidated . gaap|noninterest income)", "unit": "currency"},
-  {"metric": "kpi:SOFI:net_interest_margin", "label": "net interest margin", "unit": "percent", "name": "Net interest margin"},
-  {"metric": "kpi:SOFI:members", "label": "(?:total )?members", "unit": "count", "instant": true, "name": "Total members"},
-  {"metric": "kpi:SOFI:adjusted_ebitda_margin", "label": "adjusted ebitda margin(?: \\(non-gaap\\))?", "unit": "percent", "basis": "non-GAAP", "name": "Adjusted EBITDA margin"}
- ],
- "TMO": [
-  {"metric": "kpi:TMO:organic_revenue_growth", "label": "organic revenue growth(?: \\(non-gaap measure\\))?", "unit": "percent", "basis": "non-GAAP", "name": "Organic revenue growth"}
- ],
- "UBER": [
-  {"metric": "kpi:UBER:trips", "label": "trips", "unit": "count", "name": "Trips"},
-  {"metric": "kpi:UBER:gross_bookings", "label": "gross bookings", "section": "^$", "unit": "currency", "name": "Gross Bookings"},
-  {"metric": "kpi:UBER:gross_bookings_growth_cc", "label": "gross bookings", "header": "constant currency", "change": true, "unit": "percent", "name": "Gross Bookings growth, constant currency"},
-  {"metric": "kpi:UBER:adjusted_ebitda", "label": "adjusted ebitda", "unit": "currency", "basis": "non-GAAP", "name": "Adjusted EBITDA"}
+  {
+   "metric": "kpi:AVGO:ai_semiconductor_revenue_yoy",
+   "pattern": "(?:AI(?: semiconductor)? revenue|semiconductor revenue from AI)(?: of \\$[\\d.]+ billion)? (?:grew|increased|increasing|growth accelerated to) (?P<value>\\d+(?:\\.\\d+)?)% year-over-year",
+   "unit": "percent",
+   "name": "AI semiconductor revenue YoY growth"
+  }
  ],
  "BKNG": [
-  {"metric": "kpi:BKNG:room_nights", "label": "units sold room nights", "unit": "count", "name": "Room nights"},
-  {"metric": "kpi:BKNG:room_nights_growth", "label": "year/year growth", "section": "^units sold room nights$", "unit": "percent", "change": true, "name": "Room nights year/year growth"},
-  {"metric": "kpi:BKNG:gross_bookings", "label": "total gross bookings", "unit": "currency", "scale": 1e9, "name": "Gross bookings"},
-  {"metric": "kpi:BKNG:marketing_expense", "label": "marketing expenses", "section": "^operating expenses$", "unit": "currency", "name": "Marketing expenses"},
-  {"metric": "kpi:BKNG:adjusted_ebitda", "label": "adjusted ebitda", "unit": "currency", "name": "Adjusted EBITDA"}
+  {
+   "metric": "kpi:BKNG:room_nights",
+   "label": "units sold room nights",
+   "unit": "count",
+   "name": "Room nights"
+  },
+  {
+   "metric": "kpi:BKNG:room_nights_growth",
+   "label": "year/year growth",
+   "section": "^units sold room nights$",
+   "unit": "percent",
+   "change": true,
+   "name": "Room nights year/year growth"
+  },
+  {
+   "metric": "kpi:BKNG:gross_bookings",
+   "label": "total gross bookings",
+   "unit": "currency",
+   "scale": 1000000000.0,
+   "name": "Gross bookings"
+  },
+  {
+   "metric": "kpi:BKNG:marketing_expense",
+   "label": "marketing expenses",
+   "section": "^operating expenses$",
+   "unit": "currency",
+   "name": "Marketing expenses"
+  },
+  {
+   "metric": "kpi:BKNG:adjusted_ebitda",
+   "label": "adjusted ebitda",
+   "unit": "currency",
+   "name": "Adjusted EBITDA"
+  },
+  {
+   "metric": "kpi:BKNG:merchant_gross_bookings",
+   "label": "gross bookings(?: \\(\\d+\\))? merchant",
+   "unit": "currency",
+   "name": "Merchant gross bookings"
+  },
+  {
+   "metric": "kpi:BKNG:agency_gross_bookings",
+   "label": "agency",
+   "unit": "currency",
+   "name": "Agency gross bookings"
+  },
+  {
+   "metric": "kpi:BKNG:merchant_revenue",
+   "label": "merchant revenues",
+   "unit": "currency",
+   "name": "Merchant revenues"
+  },
+  {
+   "metric": "kpi:BKNG:agency_revenue",
+   "label": "agency revenues",
+   "unit": "currency",
+   "name": "Agency revenues"
+  }
  ],
  "BKNG:prose": [
-  {"metric": "kpi:BKNG:adjusted_ebitda", "pattern": "Adjusted EBITDA \\$ ?(?P<value>\\d{1,3}(?:,\\d{3})+) \\$ ?\\d", "unit": "currency", "scale": 1e6, "name": "Adjusted EBITDA"},
-  {"metric": "kpi:BKNG:gross_bookings_growth_cc", "pattern": "Gross bookings grew \\d+(?:\\.\\d+)?% compared to the \\w+ quarter of \\d{4}, or approximately (?P<value>\\d+(?:\\.\\d+)?)% on a constant currency basis", "unit": "percent", "name": "Gross bookings growth, constant currency"}
+  {
+   "metric": "kpi:BKNG:adjusted_ebitda",
+   "pattern": "Adjusted EBITDA \\$ ?(?P<value>\\d{1,3}(?:,\\d{3})+) \\$ ?\\d",
+   "unit": "currency",
+   "scale": 1000000.0,
+   "name": "Adjusted EBITDA"
+  },
+  {
+   "metric": "kpi:BKNG:gross_bookings_growth_cc",
+   "pattern": "Gross bookings grew \\d+(?:\\.\\d+)?% compared to the \\w+ quarter of \\d{4}, or approximately (?P<value>\\d+(?:\\.\\d+)?)% on a constant currency basis",
+   "unit": "percent",
+   "name": "Gross bookings growth, constant currency"
+  }
+ ],
+ "BN:prose": [
+  {
+   "metric": "kpi:BN:fee_bearing_capital_growth",
+   "pattern": "Fee-bearing capital(?: ?1)? (?:at quarter end was \\$[\\d,.]+ billion, an increase of |increased by \\$[\\d,.]+ billion or )(?P<value>\\d+(?:\\.\\d+)?)% over the (?:prior year quarter|last twelve months)",
+   "unit": "percent",
+   "name": "Fee-bearing capital YoY growth"
+  },
+  {
+   "metric": "kpi:BN:fee_related_earnings",
+   "pattern": "Fee-related earnings (?:increased|decreased)(?: to)? \\$(?P<value>[\\d,]+(?:\\.\\d+)?) million",
+   "unit": "currency",
+   "scale": 1000000.0,
+   "basis": "non-IFRS",
+   "name": "Fee-related earnings (BAM segment)"
+  }
+ ],
+ "DLO": [
+  {
+   "metric": "kpi:DLO:tpv",
+   "label": "tpv",
+   "section": "^key performance",
+   "unit": "currency",
+   "name": "Total payment volume (TPV)"
+  }
+ ],
+ "DLO:prose": [
+  {
+   "metric": "kpi:DLO:nrr",
+   "pattern": "(?:Net revenue retention(?: rate)?(?: \\(NRR\\))?(?: was| of)|\\bNRR(?: was| of)?) (?P<value>\\d{2,3}(?:\\.\\d+)?)%",
+   "unit": "percent",
+   "name": "Net revenue retention (NRR)"
+  },
+  {
+   "metric": "kpi:DLO:take_rate",
+   "pattern": "Gross profit over TPV was (?:at )?(?P<value>\\d+\\.\\d+)%",
+   "unit": "percent",
+   "name": "Gross profit over TPV (take rate)"
+  }
+ ],
+ "GOOGL": [
+  {
+   "metric": "kpi:GOOGL:cloud_revenue",
+   "label": "google cloud",
+   "section": "^(revenues)?$",
+   "unit": "currency",
+   "name": "Google Cloud revenue"
+  },
+  {
+   "metric": "kpi:GOOGL:cloud_operating_income",
+   "label": "google cloud",
+   "section": "operating income",
+   "unit": "currency",
+   "name": "Google Cloud operating income"
+  },
+  {
+   "metric": "kpi:GOOGL:search_revenue",
+   "label": "google search & other",
+   "section": "^(revenues)?$",
+   "unit": "currency",
+   "name": "Google Search & other revenue"
+  },
+  {
+   "metric": "kpi:GOOGL:youtube_ads_revenue",
+   "label": "youtube ads",
+   "section": "^(revenues)?$",
+   "unit": "currency",
+   "name": "YouTube ads revenue"
+  },
+  {
+   "metric": "kpi:GOOGL:network_revenue",
+   "label": "google network",
+   "section": "^(revenues)?$",
+   "unit": "currency",
+   "name": "Google Network revenue"
+  },
+  {
+   "metric": "kpi:GOOGL:subscriptions_platforms_devices_revenue",
+   "label": "google subscriptions, platforms, and devices",
+   "section": "^(revenues)?$",
+   "unit": "currency",
+   "name": "Google subscriptions, platforms, and devices revenue"
+  },
+  {
+   "metric": "kpi:GOOGL:other_bets_revenue",
+   "label": "other bets",
+   "section": "^(revenues)?$",
+   "unit": "currency",
+   "name": "Other Bets revenue"
+  }
+ ],
+ "LVMUY": [
+  {
+   "metric": "fin:revenue",
+   "label": "revenue|total lvmh",
+   "context": "Financial highlights|Revenue by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS"
+  },
+  {
+   "metric": "fin:operating_income",
+   "label": "profit from recurring operations",
+   "context": "Financial highlights",
+   "unit": "currency",
+   "basis": "IFRS recurring"
+  },
+  {
+   "metric": "fin:net_income",
+   "label": "net profit(?:, group share| \\(group share\\))",
+   "context": "Financial highlights",
+   "unit": "currency",
+   "basis": "IFRS"
+  },
+  {
+   "metric": "fin:total_stockholders_equity",
+   "label": "equity",
+   "context": "Financial highlights",
+   "unit": "currency",
+   "at_end": true,
+   "basis": "IFRS"
+  },
+  {
+   "metric": "kpi:LVMUY:operating_free_cash_flow",
+   "label": "operating free cash flow",
+   "context": "Financial highlights",
+   "unit": "currency",
+   "basis": "IFRS APM",
+   "name": "Operating free cash flow"
+  },
+  {
+   "metric": "kpi:LVMUY:net_financial_debt",
+   "label": "net financial debt",
+   "context": "Financial highlights",
+   "unit": "currency",
+   "at_end": true,
+   "basis": "IFRS APM",
+   "name": "Net financial debt"
+  },
+  {
+   "metric": "kpi:LVMUY:organic_revenue_growth",
+   "label": "total lvmh",
+   "context": "Revenue by business group changed as follows",
+   "header": "organic",
+   "change": true,
+   "unit": "percent",
+   "basis": "organic",
+   "name": "Organic revenue growth"
+  },
+  {
+   "metric": "kpi:LVMUY:flg_revenue",
+   "label": "fashion & leather goods",
+   "context": "Revenue by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS",
+   "name": "Fashion & Leather Goods revenue"
+  },
+  {
+   "metric": "kpi:LVMUY:flg_organic_growth",
+   "label": "fashion & leather goods",
+   "context": "Revenue by business group changed as follows",
+   "header": "organic",
+   "change": true,
+   "unit": "percent",
+   "basis": "organic",
+   "name": "Fashion & Leather Goods organic revenue growth"
+  },
+  {
+   "metric": "kpi:LVMUY:flg_operating_income",
+   "label": "fashion & leather goods",
+   "context": "Profit from recurring operations by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS recurring",
+   "name": "Fashion & Leather Goods profit from recurring operations"
+  },
+  {
+   "metric": "kpi:LVMUY:selective_retailing_revenue",
+   "label": "selective retailing",
+   "context": "Revenue by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS",
+   "name": "Selective Retailing revenue"
+  },
+  {
+   "metric": "kpi:LVMUY:selective_retailing_organic_growth",
+   "label": "selective retailing",
+   "context": "Revenue by business group changed as follows",
+   "header": "organic",
+   "change": true,
+   "unit": "percent",
+   "basis": "organic",
+   "name": "Selective Retailing organic revenue growth"
+  },
+  {
+   "metric": "kpi:LVMUY:selective_retailing_operating_income",
+   "label": "selective retailing",
+   "context": "Profit from recurring operations by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS recurring",
+   "name": "Selective Retailing profit from recurring operations"
+  },
+  {
+   "metric": "kpi:LVMUY:watches_jewelry_revenue",
+   "label": "watches & jewelry",
+   "context": "Revenue by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS",
+   "name": "Watches & Jewelry revenue"
+  },
+  {
+   "metric": "kpi:LVMUY:watches_jewelry_organic_growth",
+   "label": "watches & jewelry",
+   "context": "Revenue by business group changed as follows",
+   "header": "organic",
+   "change": true,
+   "unit": "percent",
+   "basis": "organic",
+   "name": "Watches & Jewelry organic revenue growth"
+  },
+  {
+   "metric": "kpi:LVMUY:watches_jewelry_operating_income",
+   "label": "watches & jewelry",
+   "context": "Profit from recurring operations by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS recurring",
+   "name": "Watches & Jewelry profit from recurring operations"
+  },
+  {
+   "metric": "kpi:LVMUY:perfumes_cosmetics_revenue",
+   "label": "perfumes & cosmetics",
+   "context": "Revenue by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS",
+   "name": "Perfumes & Cosmetics revenue"
+  },
+  {
+   "metric": "kpi:LVMUY:perfumes_cosmetics_organic_growth",
+   "label": "perfumes & cosmetics",
+   "context": "Revenue by business group changed as follows",
+   "header": "organic",
+   "change": true,
+   "unit": "percent",
+   "basis": "organic",
+   "name": "Perfumes & Cosmetics organic revenue growth"
+  },
+  {
+   "metric": "kpi:LVMUY:perfumes_cosmetics_operating_income",
+   "label": "perfumes & cosmetics",
+   "context": "Profit from recurring operations by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS recurring",
+   "name": "Perfumes & Cosmetics profit from recurring operations"
+  },
+  {
+   "metric": "kpi:LVMUY:wines_spirits_revenue",
+   "label": "wines & spirits",
+   "context": "Revenue by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS",
+   "name": "Wines & Spirits revenue"
+  },
+  {
+   "metric": "kpi:LVMUY:wines_spirits_organic_growth",
+   "label": "wines & spirits",
+   "context": "Revenue by business group changed as follows",
+   "header": "organic",
+   "change": true,
+   "unit": "percent",
+   "basis": "organic",
+   "name": "Wines & Spirits organic revenue growth"
+  },
+  {
+   "metric": "kpi:LVMUY:wines_spirits_operating_income",
+   "label": "wines & spirits",
+   "context": "Profit from recurring operations by business group changed as follows",
+   "unit": "currency",
+   "basis": "IFRS recurring",
+   "name": "Wines & Spirits profit from recurring operations"
+  }
+ ],
+ "LVMUY:prose": [
+  {
+   "metric": "kpi:LVMUY:organic_revenue_growth",
+   "pattern": "In the fourth quarter, organic revenue growth came to (?P<value>[+-]?\\d+(?:\\.\\d+)?)%",
+   "unit": "percent",
+   "basis": "organic",
+   "name": "Organic revenue growth"
+  }
  ],
  "MELI": [
-  {"metric": "kpi:MELI:gmv_growth_fxn", "label": "total meli", "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*Gross merchandise volume Q\\S+ Q\\S+ Q\\S+ Q\\S+ Q\\S+$", "unit": "percent", "change": true, "name": "GMV growth, FX-neutral"},
-  {"metric": "kpi:MELI:tpv_growth_fxn", "label": "tpv total", "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*$", "unit": "percent", "change": true, "name": "TPV growth, FX-neutral"},
-  {"metric": "kpi:MELI:nimal", "label": "nimal", "unit": "percent", "name": "NIMAL"}
+  {
+   "metric": "kpi:MELI:gmv_growth_fxn",
+   "label": "total meli",
+   "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*Gross merchandise volume Q\\S+ Q\\S+ Q\\S+ Q\\S+ Q\\S+$",
+   "unit": "percent",
+   "change": true,
+   "name": "GMV growth, FX-neutral"
+  },
+  {
+   "metric": "kpi:MELI:tpv_growth_fxn",
+   "label": "tpv total",
+   "context": "FX-neutral Growth Rates by Quarter(?:(?!USD Growth Rates).)*$",
+   "unit": "percent",
+   "change": true,
+   "name": "TPV growth, FX-neutral"
+  },
+  {
+   "metric": "kpi:MELI:nimal",
+   "label": "nimal",
+   "unit": "percent",
+   "name": "NIMAL"
+  },
+  {
+   "metric": "kpi:MELI:gmv",
+   "label": "(?:total )?gross merchandise volume(?: \\(gmv\\))?|gmv",
+   "not_context": "growth rates|fx[- ]neutral",
+   "unit": "currency",
+   "name": "Gross merchandise volume"
+  },
+  {
+   "metric": "kpi:MELI:tpv",
+   "label": "total payment volume(?: \\(tpv\\))?|tpv",
+   "not_context": "growth rates|fx[- ]neutral",
+   "unit": "currency",
+   "name": "Total payment volume"
+  },
+  {
+   "metric": "kpi:MELI:commerce_revenue",
+   "label": "(?:total )?commerce(?: revenues?)?",
+   "context": "revenues?",
+   "not_context": "growth rates|fx[- ]neutral|brazil|mexico|argentina",
+   "unit": "currency",
+   "name": "Commerce revenue"
+  },
+  {
+   "metric": "kpi:MELI:fintech_revenue",
+   "label": "(?:total )?fintech(?: revenues?)?",
+   "context": "revenues?",
+   "not_context": "growth rates|fx[- ]neutral|brazil|mexico|argentina",
+   "unit": "currency",
+   "name": "Fintech revenue"
+  },
+  {
+   "metric": "kpi:MELI:credit_portfolio",
+   "label": "(?:total |gross )?credit portfolio|gross loans receivable",
+   "not_context": "growth rates",
+   "unit": "currency",
+   "instant": true,
+   "name": "Gross credit portfolio"
+  },
+  {
+   "metric": "kpi:MELI:adjusted_fcf",
+   "label": "adjusted free cash flow(?: \\(non-gaap\\))?",
+   "unit": "currency",
+   "basis": "non-GAAP",
+   "name": "Adjusted free cash flow"
+  }
  ],
  "MELI:prose": [
-  {"metric": "kpi:MELI:npl_15_90", "pattern": "15[\u2013-]90 day NPL of (?P<value>\\d+(?:\\.\\d+)?)%", "unit": "percent", "name": "15-90 day NPL"}
+  {
+   "metric": "kpi:MELI:npl_15_90",
+   "pattern": "15[–-]90 day NPL of (?P<value>\\d+(?:\\.\\d+)?)%",
+   "unit": "percent",
+   "name": "15-90 day NPL"
+  }
+ ],
+ "META": [
+  {
+   "metric": "kpi:META:foa_revenue",
+   "label": "family of apps",
+   "section": "^revenue$",
+   "unit": "currency",
+   "name": "Family of Apps revenue"
+  },
+  {
+   "metric": "kpi:META:rl_operating_income",
+   "label": "reality labs",
+   "section": "income \\(loss\\) from operations",
+   "unit": "currency",
+   "name": "Reality Labs income (loss) from operations"
+  },
+  {
+   "metric": "kpi:META:rl_revenue",
+   "label": "reality labs",
+   "section": "^revenue$",
+   "unit": "currency",
+   "name": "Reality Labs revenue"
+  }
+ ],
+ "META:prose": [
+  {
+   "metric": "ex_items:fin:operating_income",
+   "pattern": "Excluding (?:this|these|the) [^.:]*?charges?, the \\w+ quarter \\d{4}:\\W*Income from operations of \\$[\\d.]+ billion would have (?:increased|decreased) by \\$[\\d.]+ billion to \\$(?P<value>[\\d.]+) billion",
+   "unit": "currency",
+   "scale": 1000000000.0,
+   "basis": "excluding the disclosed charge",
+   "name": "Income from operations excluding the disclosed one-time charge"
+  },
+  {
+   "metric": "kpi:META:dap_growth",
+   "pattern": "DAP was [\\d.]+ billion on average for \\w+ \\d{4}, an increase of (?P<value>\\d+(?:\\.\\d+)?)% year-over-year",
+   "unit": "percent",
+   "name": "Family daily active people growth"
+  }
+ ],
+ "NOW": [
+  {
+   "metric": "kpi:NOW:adjusted_fcf",
+   "label": "free cash flow",
+   "unit": "currency",
+   "name": "Free cash flow (company non-GAAP)"
+  }
+ ],
+ "NOW:prose": [
+  {
+   "metric": "kpi:NOW:crpo_growth_cc",
+   "pattern": "\\(\\W?cRPO\\W?\\)[^%]*?representing \\d+(?:\\.\\d+)?% year-over-year growth and (?P<value>\\d+(?:\\.\\d+)?)% in constant",
+   "unit": "percent",
+   "name": "cRPO year/year growth, constant currency"
+  },
+  {
+   "metric": "kpi:NOW:customers_5m_acv_growth",
+   "pattern": "c\\s?u\\s?stomers with more than \\$5 million in ACV, representing approximately (?P<value>\\d+(?:\\.\\d+)?)% year-over-year growth",
+   "unit": "percent",
+   "name": "Customers above $5M ACV growth"
+  }
  ],
  "NU": [
-  {"metric": "fin:revenue", "label": "total revenue", "context": "Accounting P&L[^&]*$|statements of (?:profit or loss|income)(?:(?!statements? of).)*$", "unit": "currency", "basis": "IFRS"},
-  {"metric": "fin:gross_profit", "label": "gross profit", "context": "Accounting P&L[^&]*$", "unit": "currency", "basis": "IFRS"},
-  {"metric": "fin:net_income", "label": "net income( \\(loss\\))? for the period", "context": "Accounting P&L[^&]*$|statements of (?:profit or loss|income)(?:(?!statements? of).)*$", "unit": "currency", "basis": "IFRS"},
-  {"metric": "kpi:NU:roe", "label": "roe", "unit": "percent", "name": "ROE (annualized)"},
-  {"metric": "kpi:NU:risk_adjusted_nim", "label": "risk adjusted nim", "unit": "percent", "name": "Risk-adjusted NIM"},
-  {"metric": "kpi:NU:npl_15_90", "label": "npl 15-90", "unit": "percent", "name": "NPL 15-90"},
-  {"metric": "kpi:NU:npl_90", "label": "npl 90\\+", "unit": "percent", "name": "NPL 90+"},
-  {"metric": "kpi:NU:activity_rate", "label": "activity rate \\(%\\)", "unit": "percent", "name": "Activity rate"},
-  {"metric": "kpi:NU:arpac", "label": "monthly average revenue per active customer \\(in \\$\\)", "unit": "currency", "scale": 1, "name": "Monthly ARPAC"},
-  {"metric": "kpi:NU:capital_adequacy_ratio", "label": "car", "unit": "percent", "instant": true, "name": "Capital adequacy ratio (CAR), prudential conglomerate"}
+  {
+   "metric": "fin:revenue",
+   "label": "total revenue",
+   "context": "Accounting P&L[^&]*$|statements of (?:profit or loss|income)(?:(?!statements? of).)*$",
+   "unit": "currency",
+   "basis": "IFRS"
+  },
+  {
+   "metric": "fin:gross_profit",
+   "label": "gross profit",
+   "context": "Accounting P&L[^&]*$",
+   "unit": "currency",
+   "basis": "IFRS"
+  },
+  {
+   "metric": "fin:net_income",
+   "label": "net income( \\(loss\\))? for the period",
+   "context": "Accounting P&L[^&]*$|statements of (?:profit or loss|income)(?:(?!statements? of).)*$",
+   "unit": "currency",
+   "basis": "IFRS"
+  },
+  {
+   "metric": "kpi:NU:roe",
+   "label": "roe",
+   "unit": "percent",
+   "name": "ROE (annualized)"
+  },
+  {
+   "metric": "kpi:NU:risk_adjusted_nim",
+   "label": "risk adjusted nim",
+   "unit": "percent",
+   "name": "Risk-adjusted NIM"
+  },
+  {
+   "metric": "kpi:NU:npl_15_90",
+   "label": "npl 15-90",
+   "unit": "percent",
+   "name": "NPL 15-90"
+  },
+  {
+   "metric": "kpi:NU:npl_90",
+   "label": "npl 90\\+",
+   "unit": "percent",
+   "name": "NPL 90+"
+  },
+  {
+   "metric": "kpi:NU:activity_rate",
+   "label": "activity rate \\(%\\)",
+   "unit": "percent",
+   "name": "Activity rate"
+  },
+  {
+   "metric": "kpi:NU:arpac",
+   "label": "monthly average revenue per active customer \\(in \\$\\)",
+   "unit": "currency",
+   "scale": 1,
+   "name": "Monthly ARPAC"
+  },
+  {
+   "metric": "kpi:NU:capital_adequacy_ratio",
+   "label": "car",
+   "unit": "percent",
+   "instant": true,
+   "name": "Capital adequacy ratio (CAR), prudential conglomerate"
+  }
+ ],
+ "NVO": [
+  {
+   "metric": "ex_items:fin:operating_income",
+   "label": "adjusted operating profit( \\(ebit\\))?",
+   "unit": "currency",
+   "basis": "adjusted: excludes major impairments, major legal matters, major restructuring and 340B provision reversals",
+   "name": "Operating profit excluding one-time items (Adjusted operating profit)"
+  },
+  {
+   "metric": "ex_items:fin:gross_profit",
+   "label": "adjusted gross profit",
+   "unit": "currency",
+   "basis": "adjusted: excludes major impairments, major legal matters, major restructuring and 340B provision reversals",
+   "name": "Gross profit excluding one-time items (Adjusted gross profit)"
+  }
+ ],
+ "ONON": [
+  {
+   "metric": "kpi:ONON:wholesale_revenue",
+   "label": "wholesale",
+   "unit": "currency",
+   "name": "Wholesale net sales"
+  },
+  {
+   "metric": "kpi:ONON:dtc_revenue",
+   "label": "direct-to-consumer",
+   "unit": "currency",
+   "name": "Direct-to-consumer net sales"
+  }
+ ],
+ "ONON:prose": [
+  {
+   "metric": "kpi:ONON:net_sales_growth_cc",
+   "pattern": "(?:(?:First|Second|Third|Fourth) quarter net sales increased? by [\\d.]+%(?: year-over-year)?(?: to CHF [\\d,.]+ million)?, or (?:by )?|three-month period ended [A-Za-z]+ \\d+, \\d{4}[^•]{0,160}•\\s*net sales increased by [\\d.]+% to CHF [\\d,.]+ million, or by )(?P<value>\\d+(?:\\.\\d+)?)% on a constant currency basis",
+   "unit": "percent",
+   "basis": "constant currency",
+   "name": "Constant-currency net sales YoY growth"
+  }
+ ],
+ "ORCL": [
+  {
+   "metric": "kpi:ORCL:cloud_revenue",
+   "label": "cloud",
+   "section": "^revenues",
+   "unit": "currency",
+   "name": "Cloud revenue"
+  },
+  {
+   "metric": "kpi:ORCL:software_revenue",
+   "label": "software",
+   "section": "^revenues",
+   "unit": "currency",
+   "name": "Software revenue"
+  },
+  {
+   "metric": "kpi:ORCL:hardware_revenue",
+   "label": "hardware",
+   "section": "^revenues",
+   "unit": "currency",
+   "name": "Hardware revenue"
+  },
+  {
+   "metric": "kpi:ORCL:services_revenue",
+   "label": "services",
+   "section": "^revenues",
+   "unit": "currency",
+   "name": "Services revenue"
+  }
  ],
  "RBRK": [
-  {"metric": "kpi:RBRK:subscription_arr", "label": "subscription arr", "unit": "currency", "at_end": true, "name": "Subscription ARR"}
+  {
+   "metric": "kpi:RBRK:subscription_arr",
+   "label": "subscription arr",
+   "unit": "currency",
+   "at_end": true,
+   "name": "Subscription ARR"
+  },
+  {
+   "metric": "kpi:RBRK:free_cash_flow",
+   "label": "free cash flow",
+   "unit": "currency",
+   "name": "Free cash flow (company non-GAAP)"
+  }
  ],
  "RBRK:prose": [
-  {"metric": "kpi:RBRK:customers_100k_growth", "pattern": "customers with Subscription ARR of \\$100,000 or more, up (?P<value>\\d+(?:\\.\\d+)?)% year-over-year", "unit": "percent", "name": "Customers with $100K+ Subscription ARR, year/year growth"}
+  {
+   "metric": "kpi:RBRK:customers_100k_growth",
+   "pattern": "customers with Subscription ARR of \\$100,000 or more, up (?P<value>\\d+(?:\\.\\d+)?)% year-over-year",
+   "unit": "percent",
+   "name": "Customers with $100K+ Subscription ARR, year/year growth"
+  }
+ ],
+ "SOFI": [
+  {
+   "metric": "fin:revenue",
+   "label": "total net revenue",
+   "section": "^(consolidated . gaap|noninterest income)",
+   "unit": "currency"
+  },
+  {
+   "metric": "kpi:SOFI:net_interest_margin",
+   "label": "net interest margin",
+   "unit": "percent",
+   "name": "Net interest margin"
+  },
+  {
+   "metric": "kpi:SOFI:members",
+   "label": "(?:total )?members",
+   "unit": "count",
+   "instant": true,
+   "name": "Total members"
+  },
+  {
+   "metric": "kpi:SOFI:adjusted_ebitda_margin",
+   "label": "adjusted ebitda margin(?: \\(non-gaap\\))?",
+   "unit": "percent",
+   "basis": "non-GAAP",
+   "name": "Adjusted EBITDA margin"
+  }
  ],
  "SPCX": [
-  {"metric": "kpi:SPCX:starlink_consumer_subscribers", "label": "starlink (consumer )?subscribers \\(#.*", "context": "connectivity segment operating", "unit": "count", "name": "Starlink consumer subscribers", "scale": 1000000.0},
-  {"metric": "kpi:SPCX:starlink_consumer_arpu", "label": "starlink (consumer )?arpu \\(.*", "context": "connectivity segment operating", "unit": "currency", "name": "Starlink consumer ARPU per month", "scale": 1},
-  {"metric": "kpi:SPCX:consumer_revenue", "label": "consumer revenues", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity consumer revenue"},
-  {"metric": "kpi:SPCX:enterprise_government_revenue", "label": "enterprise & government revenues", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity enterprise and government revenue"},
-  {"metric": "kpi:SPCX:connectivity_adjusted_ebitda", "label": "connectivity adjusted ebitda", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity segment adjusted EBITDA"},
-  {"metric": "kpi:SPCX:connectivity_capex", "label": "connectivity capex", "context": "connectivity segment operating", "unit": "currency", "name": "Connectivity segment capital expenditure"},
-  {"metric": "kpi:SPCX:nameplate_compute_gw", "label": "nameplate compute \\(in gw\\)", "context": "(?:si|ai) segment operating", "unit": "count", "name": "Nameplate compute installed, GW", "scale": 1},
-  {"metric": "kpi:SPCX:si_adjusted_ebitda", "label": "(?:si|ai) adjusted ebitda", "context": "(?:si|ai) segment operating", "unit": "currency", "name": "SI (formerly AI) segment adjusted EBITDA"},
-  {"metric": "kpi:SPCX:si_capex", "label": "(?:si|ai) capex", "context": "(?:si|ai) segment operating", "unit": "currency", "name": "SI (formerly AI) segment capital expenditure"},
-  {"metric": "kpi:SPCX:si_solutions_infrastructure_revenue", "label": "(?:si|ai) solutions & infrastructure revenues", "context": "(?:si|ai) segment operating", "unit": "currency", "name": "SI solutions and infrastructure revenue"},
-  {"metric": "kpi:SPCX:space_adjusted_ebitda", "label": "space adjusted ebitda", "context": "space segment operating", "unit": "currency", "name": "Space segment adjusted EBITDA"},
-  {"metric": "kpi:SPCX:space_capex", "label": "space capex", "context": "space segment operating", "unit": "currency", "name": "Space segment capital expenditure"},
-  {"metric": "kpi:SPCX:total_launches", "label": "total launches \\(#\\)", "context": "space segment operating", "unit": "count", "name": "Total launches", "scale": 1},
-  {"metric": "kpi:SPCX:customer_launches", "label": "customer launches \\(#\\)", "context": "space segment operating", "unit": "count", "name": "Customer launches", "scale": 1},
-  {"metric": "kpi:SPCX:mass_to_orbit", "label": "mass to orbit \\(in metric tons\\)", "context": "space segment operating", "unit": "count", "name": "Mass to orbit, metric tons", "scale": 1},
-  {"metric": "kpi:SPCX:adjusted_ebitda", "label": "adjusted ebitda", "context": "reconciliation of net income", "unit": "currency", "name": "Adjusted EBITDA, company total"},
-  {"metric": "fin:stock_based_compensation", "label": "share-based compensation", "context": "statements? of cash flows", "unit": "currency"}
+  {
+   "metric": "kpi:SPCX:starlink_consumer_subscribers",
+   "label": "starlink (consumer )?subscribers \\(#.*",
+   "context": "connectivity segment operating",
+   "unit": "count",
+   "name": "Starlink consumer subscribers",
+   "scale": 1000000.0
+  },
+  {
+   "metric": "kpi:SPCX:starlink_consumer_arpu",
+   "label": "starlink (consumer )?arpu \\(.*",
+   "context": "connectivity segment operating",
+   "unit": "currency",
+   "name": "Starlink consumer ARPU per month",
+   "scale": 1
+  },
+  {
+   "metric": "kpi:SPCX:consumer_revenue",
+   "label": "consumer revenues",
+   "context": "connectivity segment operating",
+   "unit": "currency",
+   "name": "Connectivity consumer revenue"
+  },
+  {
+   "metric": "kpi:SPCX:enterprise_government_revenue",
+   "label": "enterprise & government revenues",
+   "context": "connectivity segment operating",
+   "unit": "currency",
+   "name": "Connectivity enterprise and government revenue"
+  },
+  {
+   "metric": "kpi:SPCX:connectivity_adjusted_ebitda",
+   "label": "connectivity adjusted ebitda",
+   "context": "connectivity segment operating",
+   "unit": "currency",
+   "name": "Connectivity segment adjusted EBITDA"
+  },
+  {
+   "metric": "kpi:SPCX:connectivity_capex",
+   "label": "connectivity capex",
+   "context": "connectivity segment operating",
+   "unit": "currency",
+   "name": "Connectivity segment capital expenditure"
+  },
+  {
+   "metric": "kpi:SPCX:nameplate_compute_gw",
+   "label": "nameplate compute \\(in gw\\)",
+   "context": "(?:si|ai) segment operating",
+   "unit": "count",
+   "name": "Nameplate compute installed, GW",
+   "scale": 1
+  },
+  {
+   "metric": "kpi:SPCX:si_adjusted_ebitda",
+   "label": "(?:si|ai) adjusted ebitda",
+   "context": "(?:si|ai) segment operating",
+   "unit": "currency",
+   "name": "SI (formerly AI) segment adjusted EBITDA"
+  },
+  {
+   "metric": "kpi:SPCX:si_capex",
+   "label": "(?:si|ai) capex",
+   "context": "(?:si|ai) segment operating",
+   "unit": "currency",
+   "name": "SI (formerly AI) segment capital expenditure"
+  },
+  {
+   "metric": "kpi:SPCX:si_solutions_infrastructure_revenue",
+   "label": "(?:si|ai) solutions & infrastructure revenues",
+   "context": "(?:si|ai) segment operating",
+   "unit": "currency",
+   "name": "SI solutions and infrastructure revenue"
+  },
+  {
+   "metric": "kpi:SPCX:space_adjusted_ebitda",
+   "label": "space adjusted ebitda",
+   "context": "space segment operating",
+   "unit": "currency",
+   "name": "Space segment adjusted EBITDA"
+  },
+  {
+   "metric": "kpi:SPCX:space_capex",
+   "label": "space capex",
+   "context": "space segment operating",
+   "unit": "currency",
+   "name": "Space segment capital expenditure"
+  },
+  {
+   "metric": "kpi:SPCX:total_launches",
+   "label": "total launches \\(#\\)",
+   "context": "space segment operating",
+   "unit": "count",
+   "name": "Total launches",
+   "scale": 1
+  },
+  {
+   "metric": "kpi:SPCX:customer_launches",
+   "label": "customer launches \\(#\\)",
+   "context": "space segment operating",
+   "unit": "count",
+   "name": "Customer launches",
+   "scale": 1
+  },
+  {
+   "metric": "kpi:SPCX:mass_to_orbit",
+   "label": "mass to orbit \\(in metric tons\\)",
+   "context": "space segment operating",
+   "unit": "count",
+   "name": "Mass to orbit, metric tons",
+   "scale": 1
+  },
+  {
+   "metric": "kpi:SPCX:adjusted_ebitda",
+   "label": "adjusted ebitda",
+   "context": "reconciliation of net income",
+   "unit": "currency",
+   "name": "Adjusted EBITDA, company total"
+  },
+  {
+   "metric": "fin:stock_based_compensation",
+   "label": "share-based compensation",
+   "context": "statements? of cash flows",
+   "unit": "currency"
+  }
+ ],
+ "TMO": [
+  {
+   "metric": "kpi:TMO:organic_revenue_growth",
+   "label": "organic revenue growth(?: \\(non-gaap measure\\))?",
+   "unit": "percent",
+   "basis": "non-GAAP",
+   "name": "Organic revenue growth"
+  }
+ ],
+ "UBER": [
+  {
+   "metric": "kpi:UBER:trips",
+   "label": "trips",
+   "unit": "count",
+   "name": "Trips"
+  },
+  {
+   "metric": "kpi:UBER:gross_bookings",
+   "label": "gross bookings",
+   "section": "^$",
+   "unit": "currency",
+   "name": "Gross Bookings"
+  },
+  {
+   "metric": "kpi:UBER:gross_bookings_growth_cc",
+   "label": "gross bookings",
+   "header": "constant currency",
+   "change": true,
+   "unit": "percent",
+   "name": "Gross Bookings growth, constant currency"
+  },
+  {
+   "metric": "kpi:UBER:adjusted_ebitda",
+   "label": "adjusted ebitda",
+   "unit": "currency",
+   "basis": "non-GAAP",
+   "name": "Adjusted EBITDA"
+  },
+  {
+   "metric": "kpi:UBER:mobility_gross_bookings",
+   "label": "mobility",
+   "section": "gross bookings",
+   "unit": "currency",
+   "name": "Mobility gross bookings"
+  },
+  {
+   "metric": "kpi:UBER:delivery_gross_bookings",
+   "label": "delivery",
+   "section": "gross bookings",
+   "unit": "currency",
+   "name": "Delivery gross bookings"
+  },
+  {
+   "metric": "kpi:UBER:freight_gross_bookings",
+   "label": "freight",
+   "section": "gross bookings",
+   "unit": "currency",
+   "name": "Freight gross bookings"
+  },
+  {
+   "metric": "kpi:UBER:mobility_revenue",
+   "label": "mobility",
+   "section": "^revenue$",
+   "unit": "currency",
+   "name": "Mobility revenue"
+  },
+  {
+   "metric": "kpi:UBER:delivery_revenue",
+   "label": "delivery",
+   "section": "^revenue$",
+   "unit": "currency",
+   "name": "Delivery revenue"
+  },
+  {
+   "metric": "kpi:UBER:freight_revenue",
+   "label": "freight",
+   "section": "^revenue$",
+   "unit": "currency",
+   "name": "Freight revenue"
+  }
  ],
  "VEEV": [
-  {"metric": "kpi:VEEV:rd_quality_subscription_revenue", "label": "veeva r&d and quality solutions", "section": "includes subscription revenues", "unit": "currency", "name": "Veeva R&D and Quality Solutions subscription revenue"},
-  {"metric": "kpi:VEEV:non_gaap_operating_margin", "label": "operating margin on a non-gaap basis", "unit": "percent", "name": "Operating margin on a non-GAAP basis"}
+  {
+   "metric": "kpi:VEEV:rd_quality_subscription_revenue",
+   "label": "veeva r&d and quality solutions",
+   "section": "includes subscription revenues",
+   "unit": "currency",
+   "name": "Veeva R&D and Quality Solutions subscription revenue"
+  },
+  {
+   "metric": "kpi:VEEV:non_gaap_operating_margin",
+   "label": "operating margin on a non-gaap basis",
+   "unit": "percent",
+   "name": "Operating margin on a non-GAAP basis"
+  }
  ]
 }

@@ -16,7 +16,8 @@ import textwrap
 from collections.abc import Iterable, Mapping
 from typing import Any, cast
 
-from kernel import dcf, dcf_drivers, dcf_tabs_driver, dcf_tabs_other
+from kernel import dcf, dcf_drivers
+from kernel.dcf_archetypes import SLOTS
 
 ENGINE_STEP = "Model or calculation rule"
 _CASE = re.compile(r"^(?:bear|base|bull)[:_]")
@@ -90,9 +91,59 @@ def step_of(engine: str, key: str) -> int:
 
 # --- inputs in words -------------------------------------------------------------------------
 
-_PATHS = {key: (label, fmt) for key, label, fmt, _ in dcf_tabs_driver.PATHS}
+_PATHS: dict[str, tuple[str, str]] = {
+    "acquired_acv_pct": ("Acquired contracts, share of opening contract value", "p"),
+    "acv_to_revenue": ("Subscription revenue per unit of average contract value", "p"),
+    "services_pct": ("Services revenue, share of subscription revenue", "p"),
+    "services_gross_margin": ("Services gross margin", "p"),
+    "other_revenue_pct": ("Other revenue, share of segment revenue", "p"),
+    "credit_funded_share": ("Credit book, share funded by others", "p"),
+    "credit_funding_cost": ("Interest rate on that funding", "p2"),
+    "depreciation_rate": ("Depreciation, share of opening property and equipment", "p"),
+    "depreciation_in_costs_pct": ("Depreciation in the cost ratios, share of revenue", "p"),
+    "one_off_pct": ("One-off costs, share of revenue", "p"),
+    "amortization_m": ("Amortization of acquired intangibles", "n"),
+    "tax_rate": ("Tax rate on operating income", "p"),
+    "deferred_tax_share": ("Share of tax that is deferred", "p"),
+    "receivables_pct": ("Receivables, share of revenue", "p"),
+    "inventory_pct": ("Inventory, share of revenue", "p"),
+    "deferred_revenue_pct": ("Deferred revenue, share of revenue", "p"),
+    "payables_pct": ("Payables, share of revenue", "p"),
+    "acquired_deferred_revenue_m": ("Deferred revenue that came with acquisitions", "n"),
+    "commission_pct": ("Commissions paid ahead, share of contract value added", "p"),
+    "other_operating_pct": ("Other operating cash flow, share of revenue", "p"),
+    "floating_debt_rate": ("Interest rate on floating-rate debt", "p2"),
+    "floating_debt_repaid_m": ("Floating-rate debt repaid", "n"),
+    "cash_yield": ("Yield on cash and investments", "p2"),
+    "buyback_share": ("Buybacks, share of owner free cash flow", "p"),
+    "non_gaap_tax_rate": ("Tax rate on non-GAAP earnings", "p"),
+}
+_OPENING: tuple[tuple[str, str], ...] = (
+    ("open:core_acv_m", "Core contract value"),
+    ("open:overlay_acv_m", "Overlay contract value"),
+    ("open:other_revenue_m", "Other revenue"),
+    ("open:overlay_revenue_m", "Payments and credit revenue"),
+    ("open:payment_volume_m", "Payment volume"),
+    ("open:credit_book_m", "Credit book"),
+    ("open:revenue_m", "Revenue"),
+    ("open:deferred_revenue_m", "Deferred revenue"),
+    ("open:receivables_m", "Receivables"),
+    ("open:inventory_m", "Inventory"),
+    ("open:payables_m", "Payables"),
+    ("open:ppe_m", "Property and equipment"),
+    ("open:floating_debt_m", "Floating-rate debt"),
+    ("fixed_interest_m", "Yearly interest on fixed-rate notes"),
+)
 _NAMED = {
-    **{key: label for key, label, _ in dcf_tabs_driver.REPORTED},
+    "ytd:quarters": "Quarters of the year already reported",
+    "ytd:operating_cash_flow_m": "Operating cash flow, reported part",
+    "ytd:capex_m": "Capital expenditure, reported part",
+    "ytd:sbc_m": "Stock compensation, reported part",
+    dcf_drivers.CREDIT_CASH: "Cash from the credit book's own funding, reported part",
+    "ytd:interest_income_m": "Interest income, reported part",
+    "ytd:interest_expense_m": "Interest expense, reported part",
+    "rest_interest_expense_m": "Interest expense, rest of the year",
+    "first_year_diluted_m": "Diluted shares, average of the first year (millions)",
     "risk_free_rate": "Treasury yield",
     "total_debt_m": "Funded debt",
     "cash_m": "Cash and investments",
@@ -101,6 +152,26 @@ _NAMED = {
     "ronic": "Return on new capital",
     "overlay": "Overlay product",
 }
+
+
+def _lower(words: str) -> str:
+    return words[:1].lower() + words[1:] if words[1:2].islower() else words
+
+
+def _opening_names(ticker: str) -> dict[str, str]:
+    spec = dcf_drivers.load_spec(ticker)
+    held = {v.key: v for v in spec.segments} if spec else {}
+    out = dict(_OPENING)
+    for slot in SLOTS:
+        v = held.get(slot) or dcf_drivers.Segment(
+            slot, f"Segment {slot[-1].upper()}", "Units (millions)", "Price"
+        )
+        out[f"open:{slot}_units_m"] = f"{v.label}: {_lower(v.units or 'Units')}"
+        out[f"open:{slot}_volume_m"] = f"{v.label}: gross volume"
+        out[f"open:{slot}_revenue_m"] = f"{v.label}: revenue"
+    return out
+
+
 _SHARE = re.compile(
     r"rate|cost_of_debt|(?:cap|da|opex)_ratio|premium|pct|margin|growth(?!_fade)|"
     r"(?<!deferred_)tax|(?:^|_)(?:g|ke|wacc)(?:_|$)|weight|ronic|sbc|haircut|_own|roe|(?:nim|fee|cor|eff|pay|gpm|opex|nimal|cbg|custg|arpacg)_"
@@ -120,7 +191,7 @@ def words(ticker: str, engine: str, key: str, inputs: Mapping[str, Any]) -> str:
     else:
         name, _, year = (rest or key if case else key).rpartition(":")
         name, year = (name, year) if year.isdecimal() else (rest if case else key, "")
-        named = _NAMED | dcf_tabs_driver.opening_names(ticker)
+        named = _NAMED | _opening_names(ticker)
         name = _PATHS[name][0] if name in _PATHS else named.get(name) or _plain(name)
     end = inputs.get("fiscal_year_end")
     when = f"FY{dt.date.fromordinal(int(end)).year + int(year) - 1}E" if year and end else ""
@@ -225,7 +296,21 @@ def _step(groups: Iterable[int], effect: float, why: str, keys: Iterable[str]) -
     return {"label": label, "effect": effect, "why": why, "inputs": list(keys)}
 
 
-TITLES = dcf_tabs_driver.TITLES | dcf_tabs_other.TITLES
+TITLES = {
+    "driver:acv": "Contract value drivers to owner free cash flow",
+    "driver:capacity_capex": "Segments on one capital base to owner free cash flow",
+    "driver:take_rate": "Gross volume and take rate to owner free cash flow",
+    "driver:wafer": "Wafers and price to owner free cash flow",
+    "driver:units_dtc": "Sales channels and inventory to owner free cash flow",
+    "fcff": "Free cash flow to the firm after stock compensation",
+    "meli_sotp": "Commerce and payments with a credit book",
+    "platform_fcfe": "Customers and revenue per customer to free cash flow to equity",
+    "holdco_sotp": "Net asset value of a holding company",
+    "bank_excess_return": "Excess return on the equity of a bank",
+    "fintech_sotp": "Sum of the parts of a lender",
+    "onon_economic_fcff": "Five-year economic free cash flow",
+    "legacy_value": "Carried value without a model",
+}
 
 
 def _title(engine: str) -> str:
