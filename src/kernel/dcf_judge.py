@@ -10,7 +10,6 @@ or ``hold``. The result is stored as a ``runs`` row (job ``dcf_run_grade``).
 from __future__ import annotations
 
 import datetime as dt
-import hashlib
 import json
 import re
 import sqlite3
@@ -23,6 +22,7 @@ from kernel import (
     dcf,
     dcf_check,
     dcf_readiness,
+    judge,
     llm,
     loop,
     modeleval,
@@ -35,9 +35,9 @@ from kernel.store import KernelStore
 
 JOB = "dcf_workbook_grade"  # legacy read-only job name kept for historical DB rows
 RUN_JOB = "dcf_run_grade"
-LAYOUT_VERSION = 1  # bump when run packet schema or rubric expectations change meaningfully
+LAYOUT_VERSION = 2  # 2: exclude W3 downstream brief staleness from DCF judge packet
 RUBRIC = Path(__file__).resolve().parent / "evals" / "rubrics" / "dcf_workbook.md"
-PASS_MARK = 4.0
+PASS_MARK = judge.PASS_MARK
 PACKET_CHARS = 600_000  # a longer packet is a hold: it is never cut
 FACT_ROWS = (
     "A stored fact [f:...] is a reported and admitted figure of this company, in the currency of "
@@ -47,10 +47,10 @@ FACT_ROWS = (
 SEC_FACTS = "sec_companyfacts_snapshot"
 MEASURED = ("trend", "method", "as_of", "months", "low", "median", "high", "low_on", "high_on")
 MEASURED += ("first_month", "last_month", "used", "missing")
-SEVERITIES = ("P0", "P1", "P2")
+SEVERITIES = judge.SEVERITIES
 QUESTIONS = ("largest_judgment", "missing_peer", "notes_match")
-_DIMENSION = re.compile(r"^## Dimension: (\w+)", re.MULTILINE)
-_CITE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
+_DIMENSION = judge.DIMENSION_RE
+_CITE = judge.CITE_RE
 _RUN = re.compile(r"\[s:(\d+)\]")
 # A model ID that states its version; an alias ("opus") can mean any model.
 _FULL_ID = re.compile(r"claude-[a-z]+-\d+(-\d+)*|gemini-\d+(\.\d+)*(-[a-z0-9.]+)*")
@@ -60,12 +60,11 @@ Ask = Callable[[str], str]
 
 def rubric() -> tuple[str, tuple[str, ...]]:
     """The rubric's text and the dimensions it scores."""
-    text = RUBRIC.read_text("utf-8")
-    return text, tuple(_DIMENSION.findall(text))
+    return judge.rubric_dimensions(RUBRIC)
 
 
 def _sha(text: str) -> str:
-    return hashlib.sha256(text.encode()).hexdigest()
+    return judge.sha256_text(text)
 
 
 # --- the packet ------------------------------------------------------------------------------
@@ -382,9 +381,15 @@ def packet_run(store: KernelStore, row: sqlite3.Row, *, on: str, gate: bool = Tr
     if gate:
         report = dcf_check.check_run(store, row, on=on)
         blocks = tuple(str(f) for f in report.blocks)
+        # W3 flags older companion briefs citing a superseded DCF; that is a cross-artifact
+        # staleness banner (cohesion C3), never a defect in a newly built DCF.
+        shown_findings = [f for f in report.findings if f.id != "W3"]
         p.head("Results of the gate (facts from code)")
-        for found in report.findings:
-            p.fact(str(found))
+        if shown_findings:
+            for found in shown_findings:
+                p.fact(str(found))
+        else:
+            p.say("Gate ran: no findings.")
     return Packet("\n".join(p.lines), frozenset(p.refs), tuple(missing), blocks, fields)
 
 
@@ -685,7 +690,7 @@ def _save(store: KernelStore, job: str, started: str, detail: dict[str, Any]) ->
 
 
 def _now() -> str:
-    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+    return judge.utc_now()
 
 
 def _independence(same_fam: bool, wrote: Sequence[str]) -> str:
@@ -748,6 +753,13 @@ def grade_run(
         "retried": [],
     }
     started = _now()
+    if p.blocks:
+        detail |= {
+            "result": "not_cleared",
+            "reason_code": "gate_blocked",
+            "reason": f"the gate has {len(p.blocks)} block(s)",
+        }
+        return _save(store, RUN_JOB, started, detail)
     held, reason, detail["retried"] = _judged(p, ask, (judge_model, *wrote), dimensions)
     detail |= held
     if reason is not None:

@@ -38,6 +38,7 @@ from kernel import (
     commitments,
     dcf,
     dcf_archetypes,
+    dcf_check,
     dcf_drivers,
     dcf_readiness,
     facts,
@@ -58,6 +59,18 @@ HISTORY = tuple(
         "depreciation_and_amortization",
         "capital_expenditure",
         "stock_based_compensation",
+    )
+)
+HISTORY_EXTRA = tuple(
+    f"fin:{k}"
+    for k in (
+        "cost_of_revenue",
+        "gross_profit",
+        "research_and_development",
+        "sales_and_marketing",
+        "general_and_administrative",
+        "selling_general_and_administrative",
+        "provision_for_doubtful_accounts",
     )
 )
 HISTORY_YEARS = 6  # fiscal years shown for every metric
@@ -126,6 +139,26 @@ def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict
             f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} {f.cite}"
             for f in shown
         ] or [f"{key}: no reported figure on file"]
+    for key in HISTORY_EXTRA:
+        found = sorted(
+            (f for f in facts.get(store, ticker, [key]).facts if f.dims == "{}"),
+            key=lambda f: (f.period_end, f.period_type or ""),
+        )
+        years = [f for f in found if f.period_type == "FY" and f.value is not None]
+        if not years and not found:
+            continue
+        extra_closed = max([_years_before(on, 2), *(f.period_end for f in years)])
+        first = _years_before(years[-1].period_end, HISTORY_YEARS) if years else ""
+        newer = [
+            f
+            for f in found
+            if f.period_type != "FY" and f.value is not None and f.period_end > extra_closed
+        ]
+        shown = [f for f in years if f.period_end > first] + newer
+        lines += [
+            f"{key} {f.period_type or 'period'} {f.period_end}: {f.value:,.0f} {f.unit or ''} {f.cite}"
+            for f in shown
+        ]
     for (end, kind), got in sorted(periods.items()):
         if {REVENUE, OPERATING, SBC} <= got.keys() and got[REVENUE].value:
             op, sbc, rev = got[OPERATING], got[SBC], got[REVENUE]
@@ -188,10 +221,11 @@ def context(
     driver model's own evidence, the owner's overrides, the current inputs."""
     lines, closed = _reported(store, ticker, on)
     lines += _stated(store, ticker, closed)
-    for end, row in market.current_consensus(store, ticker, "revenue", on).items():
-        lines.append(
-            f"consensus revenue {end}: {row['value']:,.0f} {row['currency'] or ''} [s:{row['id']}]"
-        )
+    for measure, label in (("revenue", "revenue"), ("eps", "EPS"), ("ebit", "EBIT")):
+        for end, row in market.current_consensus(store, ticker, measure, on).items():
+            val = float(row["value"])
+            fmt = f"{val:,.2f}" if measure == "eps" or abs(val) < 1_000 else f"{val:,.0f}"
+            lines.append(f"consensus {label} {end}: {fmt} {row['currency'] or ''} [s:{row['id']}]")
     if spec is not None:
         lines += _driver_evidence(store, ticker, inputs, spec, on)
     if spec is None and inputs.get("margin_basis") == "gaap":
@@ -228,6 +262,24 @@ def _driver_evidence(
             f"{f.unit or ''} {f.cite}"
             for f in newest
         ] or [f"cross-check, {label}: no figure on file"]
+    seen_metrics = set(HISTORY) | set(HISTORY_EXTRA) | {m for _, m in spec.cross_checks}
+    for row_key, metric in sorted(spec.historical_metrics):
+        if metric in seen_metrics:
+            continue
+        seen_metrics.add(metric)
+        found = [
+            f
+            for f in facts.get(store, ticker, [metric]).facts
+            if f.dims == "{}" and f.value is not None and f.period_end <= on
+        ]
+        newest = sorted(found, key=lambda f: f.period_end)[-6:]
+        lines += [
+            f"historical metric, {row_key} ({metric}), {f.period_type or 'period'} {f.period_end}: "
+            f"{(f'{f.value:,.0f}' if abs(f.value) >= 1_000 else f'{f.value:,.4f}'.rstrip('0').rstrip('.'))} "
+            f"{f.unit or ''} {f.cite}"
+            for f in newest
+            if f.value is not None
+        ]
     end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
     for g in dcf_readiness.guidance(store, ticker, end).values():
         unit = "" if g.line.endswith(("_margin", "_eps")) else " million"
@@ -360,6 +412,11 @@ stock compensation.{_build(spec)}"""
 {years}; the model draws a straight line between them. Rates are decimals. Use null for a value \
 that no evidence supports. Give one record in "assumption_records" for each of these fields: \
 {", ".join(f'"{k}"' for k in keys)}. A record covers all three cases.
+
+Citation hygiene for all text fields and assumption_records: place cited historical/peer/consensus \
+figures in sentences with their [f:ID] or [s:ID] tokens, and state your own proposed forecast \
+assumptions or exit multiples in a separate sentence without a cite token (so the citation gate \
+never mistakes a proposed model input for a misquoted source figure).
 
 Return ONLY a JSON object with exactly these keys ("owner_conflicts" is [] without a conflict). \
 The values here show the shape only:
@@ -796,7 +853,27 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
     note = {k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")}
     note |= {"kept_for_owner": kept} if kept else {}
     note |= {"owner_conflicts": conflicts} if conflicts else {}
-    return cast(
-        sqlite3.Row,
-        dcf.edit(store, ticker, changes, on=on, note={"assumption_pass": note}),
-    )
+    own = not store.in_transaction
+    if own:
+        store.begin()
+    sp = "dcf_assume_save"
+    store.savepoint(sp)
+    try:
+        row = cast(
+            sqlite3.Row,
+            dcf.edit(store, ticker, changes, on=on, note={"assumption_pass": note}),
+        )
+        report = dcf_check.check_run(store, row, on=on)
+        if report.blocks:
+            raise dcf.DcfError(
+                f"{ticker}: blocked by DCF gate: {'; '.join(str(b) for b in report.blocks)}"
+            )
+    except Exception:
+        store.rollback_to(sp)
+        if own and store.in_transaction:
+            store.rollback()
+        raise
+    store.release_savepoint(sp)
+    if own and store.in_transaction:
+        store.commit()
+    return row

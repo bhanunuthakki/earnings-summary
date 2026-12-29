@@ -187,10 +187,23 @@ def _section(body: str, title: str) -> str:
     return found.group(1).strip() if found else ""
 
 
+def _release_cutoff(store: KernelStore, issuer_id: int, period_end: str) -> dt.date | None:
+    """Earliest plausible release date for ``period_end`` (so a pre-earnings brief can never
+    retrieve post-release evidence rows even if run or backfilled after the release)."""
+    dates = sorted(
+        date[:10]
+        for doc in store.period_documents(issuer_id, period_end)
+        if doc["kind"] in RELEASE_KINDS and (date := _plausible_release_date(doc, period_end))
+    )
+    return dt.date.fromisoformat(dates[0]) if dates else None
+
+
 def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(plan.ticker)
     assert issuer_id is not None
-    priced_day = min(as_of, dt.date.today())
+    cutoff = _release_cutoff(store, issuer_id, plan.period_end)
+    capped_as_of = min(as_of, cutoff - dt.timedelta(days=1)) if cutoff is not None else as_of
+    priced_day = min(capped_as_of, dt.date.today())
     evidence = ask.bundle(store, plan.ticker, GUIDANCE_TERMS, plan.last_period, as_of=priced_day)
     evidence.pop("passages")  # the full last-quarter text: only its guidance passages stay
     evidence.pop("question_passages")
@@ -263,7 +276,7 @@ def bundle(store: KernelStore, plan: Schedule, as_of: dt.date) -> dict[str, Any]
         if (
             found := store.series(
                 f"consensus:{plan.ticker}:{measure}_q:{plan.period_end}",
-                end=as_of.isoformat(),
+                end=capped_as_of.isoformat(),
                 latest_only=True,
             )
         )

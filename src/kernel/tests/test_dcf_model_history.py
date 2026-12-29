@@ -485,3 +485,21 @@ def test_year_end_break_and_q1_kpi_without_q1_revenue_stay_aligned(tmp_path: Pat
     assert hist1["seg_a_revenue"]["cells"]["ltm"]["end"] == hist1["revenue"]["cells"]["ltm"]["end"]
     assert dcf_check.check_run(store1, row1).ok
     store1.close()
+
+
+def test_m3_flags_partial_segment_mapping_without_blocking(tmp_path: Path) -> None:
+    """When a spec declares segments that lack historical_metrics rows (e.g. AMZN), M3 emits a
+    visible flag instead of a false total-revenue mismatch block."""
+    store, row = _seed_meli_store(tmp_path)
+    # MELI has declared seg_a + overlay_revenue; dropping seg_a_revenue while keeping
+    # overlay_revenue simulates a partially mapped spec.
+    partial = _tamper(
+        row,
+        lambda d: d["history"].__setitem__(
+            "rows", [r for r in d["history"]["rows"] if r["key"] != "seg_a_revenue"]
+        ),
+    )
+    rep = dcf_check.check_run(store, partial)
+    assert "M3" not in {f.id for f in rep.blocks}
+    assert any(f.id == "M3" and "missing history" in f.words for f in rep.flags)
+    store.close()

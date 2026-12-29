@@ -5,6 +5,7 @@ keeps the result. ``directives/model_policy.md`` owns the judge rules.
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
 import os
 import re
@@ -16,6 +17,25 @@ from kernel import llm
 from kernel.store import KernelStore
 
 QUEUED = "queued"
+PASS_MARK = 4.0
+SEVERITIES = ("P0", "P1", "P2")
+DIMENSION_RE = re.compile(r"^## Dimension: (\w+)", re.MULTILINE)
+CITE_RE = re.compile(r"\[(f|p|t|s):([A-Za-z0-9_.@-]+)\]")
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def utc_now() -> str:
+    return dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
+
+
+def rubric_dimensions(path: Path) -> tuple[str, tuple[str, ...]]:
+    text = path.read_text("utf-8")
+    return text, tuple(DIMENSION_RE.findall(text))
+
+
 JUDGES = {"gemini": llm.AGY_MODEL, "claude": "claude-opus-5-6"}  # families the kernel can call
 ORDER = ("gemini", "claude", "codex")  # the fleet's order, when no policy file gives one
 DISABLED = ("codex",)

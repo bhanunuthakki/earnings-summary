@@ -343,3 +343,43 @@ def test_public_boundary_and_rubric_dimensions() -> None:
     skill = loop.skill("dcf-judge")
     for name in (*DIMENSIONS, *dcf_judge.QUESTIONS):
         assert f'"{name}"' in skill
+
+
+def test_grade_run_fails_fast_on_gate_blocks_without_calling_llm(
+    own: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kernel import dcf_check
+
+    blocked = dcf_check.Report((dcf_check.Finding("M3", "block", ("run:history",), "mismatch"),))
+
+    def fake_blocked(*_a: object, **_kw: object) -> dcf_check.Report:
+        return blocked
+
+    monkeypatch.setattr(dcf_check, "check_run", fake_blocked)
+    got = dcf_judge.grade_run(own, "NOW", JUDGE, _never, on=DAY, gate=True)
+    assert got["result"] == "not_cleared"
+    assert got["reason_code"] == "gate_blocked"
+    assert got["blocks"] == ["block M3: mismatch (run:history)"]
+
+
+def test_packet_run_excludes_w3_stale_brief_flag_from_judge(
+    own: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kernel import dcf_check
+
+    row = dcf.latest(own, "NOW")
+    assert row is not None
+    rep = dcf_check.Report(
+        (
+            dcf_check.Finding("W3", "flag", ("artifact:1",), "stale brief"),
+            dcf_check.Finding("W1", "flag", ("run:history",), "implied q4 missing"),
+        )
+    )
+
+    def fake_flags(*_a: object, **_kw: object) -> dcf_check.Report:
+        return rep
+
+    monkeypatch.setattr(dcf_check, "check_run", fake_flags)
+    pkt = dcf_judge.packet_run(own, row, on=DAY, gate=True)
+    assert "stale brief" not in pkt.text
+    assert "implied q4 missing" in pkt.text
