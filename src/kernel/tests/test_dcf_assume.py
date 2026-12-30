@@ -820,9 +820,29 @@ def test_diagnostics_adr_fx_ev_ebitda_implied_exit_pe_fx_consensus_and_terminal_
     y1_ebitda = float(preview["outputs"]["rows"][0]["ebitda"])
     expected_ev = (200.0 / (5.0 / 32.0)) * 100.0 + 4_000.0 - 10_000.0 - 2_000.0
     assert diag["current_ev_ebitda"]["y1"] == pytest.approx(round(expected_ev / y1_ebitda, 2))
-    # 2. implied_exit_pe is populated for both Y5 and Y10 on driver models
-    assert diag["exit_by_case"]["base"]["5"]["implied_exit_pe"] > 0
-    assert diag["exit_by_case"]["base"]["10"]["implied_exit_pe"] > 0
+    # 2. implied_exit_pe uses Option B paid-out GAAP net income (opening cash/debt, not retained cash)
+    for h_key, row_idx in (("5", 4), ("10", 9)):
+        r_h = preview["outputs"]["rows"][row_idx]
+        ex_eq = preview["outputs"]["exit"]["base"][h_key]["exit_equity_m"]
+        tax_keep = 1.0 - float(r_h["tax_rate"])
+        paid_out_ni = (
+            float(r_h["ebit"])
+            + float(twd_inputs["cash_m"]) * float(twd_inputs.get("cash_yield", 0.0))
+            - float(twd_inputs["total_debt_m"]) * float(twd_inputs.get("cost_of_debt", 0.0))
+        ) * tax_keep
+        assert diag["exit_by_case"]["base"][h_key]["implied_exit_pe"] == pytest.approx(
+            round(float(ex_eq) / paid_out_ni, 2)
+        )
+    # Year-10 paid-out implied P/E must be strictly higher than retained-cash P/E when cash accumulates
+    r10 = preview["outputs"]["rows"][9]
+    retained_ni_y10 = float(r10["ebit"]) * (1.0 - float(r10["tax_rate"])) + (
+        float(r10["owner_fcf"]) - float(r10["owner_ufcf"])
+    )
+    assert retained_ni_y10 > 0
+    ex_eq_y10 = float(preview["outputs"]["exit"]["base"]["10"]["exit_equity_m"])
+    assert diag["exit_by_case"]["base"]["10"]["implied_exit_pe"] > round(
+        ex_eq_y10 / retained_ni_y10, 2
+    )
     # 3. consensus_vs_model converts TWD model revenue & ordinary EPS -> USD & USD/ADR
     by_measure = {c["measure"]: c for c in diag["consensus_vs_model"] if c["year"] == 1}
     y1_rev_usd = float(preview["outputs"]["rows"][0]["revenue"]) / 32.0
