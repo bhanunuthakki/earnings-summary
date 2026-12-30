@@ -682,3 +682,55 @@ def test_prebrief_write_uses_same_capped_priced_day_for_valuation_and_drivers(
     assert "Valuation as of 2026-10-25" in body_md
     assert "100.00 USD (price of 2026-10-25)" in body_md
     assert "180.00" not in body_md and "2026-12-15" not in body_md
+
+
+def test_prebrief_force_replacement_does_not_consume_refresh_budget(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kernel import valuation
+
+    def _no_val(*_args: object, **_kwargs: object) -> str:
+        return "## Valuation\n\nNone."
+
+    monkeypatch.setattr(valuation, "section", _no_val)
+    plan = prebrief.schedule(store, "ACME")
+    assert plan is not None
+    early = dt.date.fromisoformat(plan.due)
+    near_print = dt.date.fromisoformat(plan.expected_print) - dt.timedelta(days=1)
+    calls = 0
+
+    def writer(_prompt: str, _ticker: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "## What this quarter must show\n\nRevenue must hold steady."
+
+    # 1. Legacy model writes initial brief
+    first = prebrief.write(store, "ACME", writer, as_of=early, model="claude-opus-5-6")
+    assert first.status == "saved" and calls == 1
+    # 2. Forced replacement under new model writes a replacement and stays idempotent
+    forced = prebrief.write(
+        store, "ACME", writer, as_of=early, model="gemini-4-neon-high", window=False, force=True
+    )
+    assert forced.status == "saved" and forced.artifact_id != first.artifact_id and calls == 2
+    normal = prebrief.write(store, "ACME", writer, as_of=early, model="gemini-4-neon-high")
+    assert normal.status == "reused" and normal.artifact_id == forced.artifact_id and calls == 2
+    # 3. New guidance passage arrives inside REFRESH_DAYS -> normal refresh still runs
+    store.begin()
+    store.insert_rows(
+        "passages",
+        [
+            {
+                "id": 2,
+                "document_id": 2,
+                "kind": "page_text",
+                "locator_json": '{"page": 2}',
+                "text": "Updated outlook: fourth-quarter revenue expected at $1.5 billion.",
+            }
+        ],
+    )
+    store.index_passages(2, after=1)
+    store.commit()
+    refreshed = prebrief.write(store, "ACME", writer, as_of=near_print, model="gemini-4-neon-high")
+    assert (
+        refreshed.status == "saved" and refreshed.artifact_id != forced.artifact_id and calls == 3
+    )

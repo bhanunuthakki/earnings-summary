@@ -1017,3 +1017,32 @@ def test_v8_keeps_one_verdict_where_a_quarter_has_two_dates(tmp_path: Path) -> N
         assert {str(row["line_key"]): str(row["status"]) for row in shown} == want
     store.close()
     fresh.close()
+
+
+def test_force_rewrite_replaces_legacy_model_but_stays_idempotent(
+    store: KernelStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(valuation, "section", _no_section)
+    calls = 0
+
+    def writer(prompt: str, ticker: str) -> str:
+        nonlocal calls
+        calls += 1
+        return "Revenue was steady."
+
+    first = loop.write_readout(store, "ACME", Q3, writer, model="purpose:post_earnings_readout")
+    assert first.status == "saved" and calls == 1
+    # Default force=False reuses even when requested model differs
+    assert (
+        loop.write_readout(store, "ACME", Q3, writer, model="gemini-4-neon-high").status == "reused"
+    )
+    assert calls == 1
+    # force=True regenerates when stored model differs, saving a new artifact idempotently
+    forced = loop.write_readout(store, "ACME", Q3, writer, model="gemini-4-neon-high", force=True)
+    assert forced.status == "saved" and forced.artifact_id != first.artifact_id and calls == 2
+    # Calling force=True again with the same model reuses the forced artifact (no duplicate LLM call)
+    again = loop.write_readout(store, "ACME", Q3, writer, model="gemini-4-neon-high", force=True)
+    assert again.status == "reused" and again.artifact_id == forced.artifact_id and calls == 2
+    # Normal force=False run with the replacement model resolves to the forced artifact, not legacy
+    normal = loop.write_readout(store, "ACME", Q3, writer, model="gemini-4-neon-high")
+    assert normal.status == "reused" and normal.artifact_id == forced.artifact_id and calls == 2

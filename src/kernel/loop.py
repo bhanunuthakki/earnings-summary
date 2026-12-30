@@ -997,10 +997,13 @@ def write_readout(
     *,
     model: str | None,
     read_deck: Callable[[str, str], None] | None = None,
+    force: bool = False,
 ) -> ReadoutResult:
     """One gated readout, or the saved one when its evidence is unchanged. ``read_deck`` runs
     only when a report is about to be written; deck notes stay outside the evidence hash, so
-    they inform a new report and never cause one."""
+    they inform a new report and never cause one. ``force=True`` regenerates when the saved
+    artifact for the same evidence was written by a different/legacy model (idempotent per
+    ``(evidence, model)``, and subsequent ``force=False`` runs resolve to the forced row)."""
     from kernel import deck_notes  # it reads ``protected`` from this module
 
     issuer_id = store.issuer_id(ticker)
@@ -1009,18 +1012,34 @@ def write_readout(
     if not bundle["passages"]:
         return ReadoutResult(ticker, period_end, "no_source")
     key = readout_key(bundle)
+    forced_key = artifacts.input_hash([key, model]) if model else None
+    if forced_key is not None:
+        forced = store.artifact(
+            kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=forced_key
+        )
+        if forced is not None:
+            return ReadoutResult(ticker, period_end, "reused", int(forced["id"]))
+    matched: Any = None
     for known in (key, _exact_key(bundle)):
         existing = store.artifact(
             kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=known
         )
         if existing is not None:
-            return ReadoutResult(ticker, period_end, "reused", int(existing["id"]))
+            matched = existing
+            break
+    replacing = False
+    if matched is not None:
+        if not force or not model or str(matched["model"] or "").strip() == model:
+            return ReadoutResult(ticker, period_end, "reused", int(matched["id"]))
+        assert forced_key is not None
+        key = forced_key
+        replacing = True
     today = [
         row
         for row in store.artifacts_for(issuer_id, KIND)
         if str(row["period_end"])[:10] == period_end and _hours_since(str(row["created_at"])) < 24
     ]
-    if len(today) >= MAX_REWRITES:
+    if not replacing and len(today) >= MAX_REWRITES:
         why = f"{len(today)} readouts of this quarter were saved in 24 hours"
         return ReadoutResult(ticker, period_end, "kept", int(today[0]["id"]), reason=why)
     # A new gate, prompt or model tries again at once; unchanged ones wait, then stop.
