@@ -563,3 +563,22 @@ def test_history_ytd_margins_and_scale_millions_guards_non_currency_units(tmp_pa
             val
         )
     assert not hasattr(dcf_history, "in_units")
+
+
+def test_scale_millions_handles_actual_unit_with_currency() -> None:
+    from types import SimpleNamespace
+
+    from kernel import dcf_history
+
+    fact_actual = SimpleNamespace(value=17_884_000_000.0, unit="actual", currency="USD")
+    assert dcf_history.scale_millions(fact_actual) == pytest.approx(17_884.0)
+    fact_actual_no_ccy = SimpleNamespace(value=100.0, unit="actual", currency=None)
+    assert dcf_history.scale_millions(fact_actual_no_ccy) == pytest.approx(100.0)
+    fact_count = SimpleNamespace(value=13_600_000.0, unit="count", currency="USD")
+    assert dcf_history.scale_millions(fact_count) == pytest.approx(13_600_000.0)
+    fact_eps = SimpleNamespace(value=12.5, unit="usd_per_share", currency="USD")
+    assert dcf_history.scale_millions(fact_eps) == pytest.approx(12.5)
+    fact_pct = SimpleNamespace(value=0.42, unit="percent", currency="USD")
+    assert dcf_history.scale_millions(fact_pct) == pytest.approx(0.42)
+    fact_m = SimpleNamespace(value=1_500.0, unit="usd_m", currency="USD")
+    assert dcf_history.scale_millions(fact_m) == pytest.approx(1_500.0)

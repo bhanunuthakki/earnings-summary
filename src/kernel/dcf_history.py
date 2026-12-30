@@ -254,7 +254,11 @@ def scale_millions(fact: Any, sign: int = 1) -> float:
         return val * 1e3
     if unit in ("thousands",) or unit.endswith("_k"):
         return val * 1e-3
-    if not unit or re.fullmatch(r"[a-z]{3}", unit):
+    if (
+        not unit
+        or re.fullmatch(r"[a-z]{3}", unit)
+        or (unit == "actual" and bool(getattr(fact, "currency", None)))
+    ):
         return val / 1e6
     return val
 

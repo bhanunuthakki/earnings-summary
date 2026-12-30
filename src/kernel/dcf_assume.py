@@ -1261,6 +1261,144 @@ def propose(
         revised_levers=revised_keys,
         issuer_id=issuer_id,
     )
+    # Lean 1-shot text-only gate repair when review=True hits a stray uncited_figure or withheld field
+    withheld_rec_fields = {
+        str(v.get("field") or k): cast(list[dict[str, str]], v["withheld"])
+        for k, v in why.items()
+        if isinstance(v.get("withheld"), list)
+    }
+    rev_failed = any(i.startswith(("review_reasons.", "revision_reason ")) for i in text_issues)
+    if review and audit and (withheld or withheld_rec_fields or rev_failed):
+        failing_prose = set(withheld)
+        failing_rr = {
+            i.split(".", 1)[1].split(" ", 1)[0]
+            for i in text_issues
+            if i.startswith("review_reasons.")
+        }
+        repair_rev = any(i.startswith("revision_reason ") for i in text_issues)
+        failing_recs: list[dict[str, Any]] = []
+        raw_recs_obj = got.get("assumption_records")
+        if isinstance(raw_recs_obj, list):
+            for rec_item in cast(list[object], raw_recs_obj):
+                if isinstance(rec_item, dict):
+                    rec_d = cast(dict[str, Any], rec_item)
+                    if str(rec_d.get("field") or "") in withheld_rec_fields:
+                        failing_recs.append(rec_d)
+        rep_payload: dict[str, Any] = {
+            "failing_prose": {k: got.get(k) for k in sorted(failing_prose)},
+            "failing_review_reasons": {
+                k: cast(dict[str, Any], got.get("review_reasons") or {}).get(k)
+                for k in sorted(failing_rr)
+            },
+            "failing_revision_reason": got.get("revision_reason") if repair_rev else None,
+            "failing_records": failing_recs,
+            "failures": {
+                "withheld_prose": dict(withheld),
+                "withheld_records": withheld_rec_fields,
+                "text_issues": [
+                    i for i in text_issues if i.startswith(("review_reasons.", "revision_reason "))
+                ],
+            },
+        }
+        rep_prompt = (
+            f"Repair ONLY the failing citation-gate text fields below for {ticker}. "
+            "Do NOT alter any numeric levers, anchor_class, or confidence values. "
+            "Every numeric digit in a sentence must match a stored [f:ID] or [s:ID] cite in that "
+            "same sentence; rewrite uncited digits (like Year 1 or model-derived numbers) in words "
+            "(e.g. 'first forecast year', 'mid-horizon') or cite the stored row.\n\n"
+            f"<repair_input>\n{json.dumps(rep_payload, indent=1)}\n</repair_input>\n\n"
+            "Return ONLY one JSON object with optional keys: prose (dict), review_reasons (dict), "
+            "revision_reason (str or null), repaired_records (list of record dicts for failing fields)."
+        )
+        try:
+            rep_out: llm.Completion | llm.LLMError = complete(rep_prompt)
+        except llm.LLMError as error:
+            rep_out = error
+        llm.record(store, rep_out, ticker=ticker, purpose=f"{PURPOSE}_repair", prompt=rep_prompt)
+        if not isinstance(rep_out, llm.LLMError):
+            pass_provenance["repair"] = {
+                "model": rep_out.model,
+                "prompt_sha256": hashlib.sha256(rep_prompt.encode()).hexdigest(),
+            }
+            try:
+                fixed = _parse(rep_out.text)
+                cand = dict(got)
+                if isinstance(fixed.get("prose"), dict):
+                    for k in failing_prose:
+                        nv = cast(dict[str, Any], fixed["prose"]).get(k)
+                        if isinstance(nv, str) and nv.strip():
+                            cand[k] = nv
+                if failing_rr and isinstance(fixed.get("review_reasons"), dict):
+                    rr_new = dict(cast(dict[str, Any], got.get("review_reasons") or {}))
+                    for k in failing_rr:
+                        nv = cast(dict[str, Any], fixed["review_reasons"]).get(k)
+                        if isinstance(nv, str) and nv.strip():
+                            rr_new[k] = nv
+                    cand["review_reasons"] = rr_new
+                if repair_rev and isinstance(fixed.get("revision_reason"), str):
+                    cand["revision_reason"] = fixed["revision_reason"]
+                if withheld_rec_fields and isinstance(fixed.get("repaired_records"), list):
+                    by_f: dict[str, dict[str, Any]] = {}
+                    for r_item in cast(list[object], fixed["repaired_records"]):
+                        if isinstance(r_item, dict):
+                            rd = cast(dict[str, Any], r_item)
+                            fld_s = str(rd.get("field") or "")
+                            if fld_s in withheld_rec_fields:
+                                by_f[fld_s] = rd
+                    updated_recs: list[object] = []
+                    for item in cast(list[object], got.get("assumption_records") or []):
+                        if isinstance(item, dict):
+                            rec_c = dict(cast(dict[str, Any], item))
+                            fld_c = str(rec_c.get("field") or "")
+                            if fld_c in by_f:
+                                for tk in RECORD_TEXT:
+                                    nv_t: Any = by_f[fld_c].get(tk)
+                                    if isinstance(nv_t, str) and nv_t.strip():
+                                        rec_c[tk] = nv_t
+                            updated_recs.append(rec_c)
+                        else:
+                            updated_recs.append(item)
+                    cand["assumption_records"] = updated_recs
+                c_why, c_shown, c_w, c_rr, c_rev, c_pi, c_ti = _gate_text(
+                    store,
+                    ticker,
+                    cand,
+                    inputs,
+                    changes,
+                    preview,
+                    spec,
+                    review_flags if preview and "error" not in valued else (),
+                    on,
+                    is_review=True,
+                    revised_levers=revised_keys,
+                    issuer_id=issuer_id,
+                )
+                c_w_recs = sum(1 for v in c_why.values() if isinstance(v.get("withheld"), list))
+                before_bad = (
+                    len(withheld) + len(withheld_rec_fields) + len(prose_issues) + len(text_issues)
+                )
+                after_bad = len(c_w) + c_w_recs + len(c_pi) + len(c_ti)
+                if after_bad < before_bad:
+                    got = cand
+                    (
+                        why,
+                        shown,
+                        withheld,
+                        review_reasons,
+                        rendered_rev,
+                        prose_issues,
+                        text_issues,
+                    ) = (
+                        c_why,
+                        c_shown,
+                        c_w,
+                        c_rr,
+                        c_rev,
+                        c_pi,
+                        c_ti,
+                    )
+            except dcf.DcfError:
+                pass
     if audit:
         audit["revision_reason"] = rendered_rev
     out: dict[str, Any] = {

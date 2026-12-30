@@ -425,18 +425,45 @@ def compute(
         review_flags.append("cross_check_gap")
     if isinstance(outputs.get("exit"), dict):
         ex = cast(dict[str, Any], outputs["exit"])
-        base_g10: Any = cast(
-            dict[str, Any], cast(dict[str, Any], ex.get("base") or {}).get("10") or {}
-        ).get("implied_g")
-        bear_g10: Any = cast(
-            dict[str, Any], cast(dict[str, Any], ex.get("bear") or {}).get("10") or {}
-        ).get("implied_g")
+        for h in ("5", "10"):
+            base_gh: Any = cast(
+                dict[str, Any], cast(dict[str, Any], ex.get("base") or {}).get(h) or {}
+            ).get("implied_g")
+            bear_gh: Any = cast(
+                dict[str, Any], cast(dict[str, Any], ex.get("bear") or {}).get(h) or {}
+            ).get("implied_g")
+            if (
+                isinstance(base_gh, (int, float))
+                and isinstance(bear_gh, (int, float))
+                and bear_gh > base_gh + 0.002
+            ):
+                if "bear_implied_g_above_base" not in review_flags:
+                    review_flags.append("bear_implied_g_above_base")
+                break
+        # Track Bear cumulative cash floor from paid-out Bear flows [[t, amount], ...] (skipping t=0 -mktcap and final exit_equity_m)
+        bear_10 = cast(dict[str, Any], cast(dict[str, Any], ex.get("bear") or {}).get("10") or {})
+        bear_flows = bear_10.get("flows")
+        bear_exit_eq = bear_10.get("exit_equity_m")
+        open_cash = inputs.get("cash_m")
         if (
-            isinstance(base_g10, (int, float))
-            and isinstance(bear_g10, (int, float))
-            and bear_g10 > base_g10 + 0.002
+            isinstance(bear_flows, list)
+            and len(cast(list[Any], bear_flows)) >= 2
+            and isinstance(bear_exit_eq, (int, float))
+            and isinstance(open_cash, (int, float))
         ):
-            review_flags.append("bear_implied_g_above_base")
+            running = float(open_cash)
+            bear_neg: list[dict[str, Any]] = []
+            annual_pairs = cast(list[Any], bear_flows)[1:]
+            for idx, pair in enumerate(annual_pairs, 1):
+                if isinstance(pair, list) and len(cast(list[Any], pair)) == 2:
+                    amt = cast(list[Any], pair)[1]
+                    if isinstance(amt, (int, float)):
+                        cf = float(amt) - (float(bear_exit_eq) if idx == len(annual_pairs) else 0.0)
+                        running += cf
+                        if running < 0:
+                            bear_neg.append({"year": idx, "cash_m": round(running, 1)})
+            if bear_neg:
+                diag["bear_negative_cash_years"] = bear_neg
 
     cash_vals = [
         (int(r["year"]), float(r["cash"]))
