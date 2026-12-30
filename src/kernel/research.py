@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from typing import Any, cast
@@ -544,6 +545,117 @@ def _owner_dcf(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any
     }
 
 
+def _working_dcf_scenarios(
+    store: KernelStore, ticker: str, today: dt.date
+) -> dict[str, Any] | None:
+    """Read-only operating scenario paths from the latest working (not-yet-cleared) DCF.
+
+    Exposed without ``[s:ID]`` cites or approved fair value so ``research_memo`` can keep
+    bull/base/bear operating trajectories coherent with the model (preventing ``X2`` drift)
+    while preserving ``C1`` (never citing an ungraded/not-cleared DCF as an approved valuation).
+    """
+    row = dcf.latest(store, ticker, today.isoformat())
+    if row is None:
+        return None
+    detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
+    engine = str(detail.get("engine") or "")
+    inputs = cast(dict[str, Any], detail.get("inputs") or {})
+    out: dict[str, Any] = {
+        "status": "unapproved_working_model_do_not_cite_as_approved_fv",
+        "engine": engine,
+        "as_of": str(row["observed_on"] or "")[:10],
+        "note": (
+            "Working (not-yet-cleared) DCF operating paths for scenario direction and consistency "
+            "only. Do NOT quote these uncited numeric lever values directly in prose (mark any "
+            "scenario numbers of your own with [e:scenario@<period>]), and do NOT quote a DCF "
+            "fair value or cite any DCF snapshot. Align bull/base/bear operating trajectories with "
+            "these directions or explicitly state why your memo diverges."
+        ),
+    }
+    if engine.startswith("driver:"):
+        scenarios: dict[str, dict[str, dict[str, Any]]] = {}
+        for case in ("bear", "base", "bull"):
+            prefix = f"{case}:"
+            grouped: dict[str, dict[str, Any]] = {}
+            for k, v in sorted(inputs.items()):
+                if not k.startswith(prefix) or not isinstance(v, (int, float)):
+                    continue
+                parts = k.split(":")
+                if len(parts) == 3 and parts[2] in ("y1", "y3", "y5", "y10"):
+                    grouped.setdefault(parts[1], {})[parts[2]] = round(float(v), 4)
+            if grouped:
+                scenarios[case] = grouped
+        if scenarios:
+            out["lever_paths"] = scenarios
+    else:
+        key_inputs = {
+            k: round(float(v), 4)
+            for k, v in sorted(inputs.items())
+            if isinstance(v, (int, float))
+            and (
+                k.startswith("seg:")
+                or k in ("near_op_margin", "terminal_op_margin", "capex_y1_m", "da_ratio")
+            )
+        }
+        if key_inputs:
+            out["key_inputs"] = key_inputs
+    return out if ("lever_paths" in out or "key_inputs" in out) else None
+
+
+def _latest_readout_notes(
+    store: KernelStore, issuer_id: int, today: dt.date, valid_cites: set[str]
+) -> dict[str, Any] | None:
+    """Compact, C1-safe excerpt of the newest post-earnings readout on or before ``today``.
+
+    Filters whole paragraphs (so hard-wrapped lines cannot leak an uncited figure), dropping any
+    paragraph containing ``[s:...]``, ``[t:...]``, ``[e:...]``, or foreign ``[f:...]``/``[p:...]``
+    cites not in ``valid_cites``, and truncates only at complete paragraph boundaries.
+    """
+    cutoff = today.isoformat()
+    eligible: list[Any] = []
+    for row in store.artifacts_for(issuer_id, "post_earnings_readout"):
+        if (
+            str(row["created_at"] or "")[:10] <= cutoff
+            and (art := store.artifact_by_id(int(row["id"]))) is not None
+            and art["body_md"]
+        ):
+            eligible.append(art)
+    if not eligible:
+        return None
+    art = max(eligible, key=lambda r: (str(r["period_end"] or "")[:10], int(r["id"])))
+    body = str(art["body_md"])
+    cut_match = re.search(r"(?m)^#{1,3}\s+(?:Valuation|Drivers)\b", body)
+    head = body[: cut_match.start()] if cut_match else body
+    banned_cite = re.compile(r"\[[^\]]*\b(?:s|t|e):[^\]]*\]")
+    kept: list[str] = []
+    total = 0
+    for raw_para in re.split(r"\n\s*\n", head):
+        para = raw_para.strip()
+        if not para or banned_cite.search(para):
+            continue
+        cites = [
+            f"[{c}]"
+            for group in re.findall(r"\[[^\]]*\]", para)
+            for c in re.findall(r"\b[fp]:\d+\b", group)
+        ]
+        if any(c not in valid_cites for c in cites):
+            continue
+        if total + len(para) + 2 > 2_200:
+            break
+        kept.append(para)
+        total += len(para) + 2
+    if not any(any(not ln.strip().startswith("#") for ln in p.splitlines()) for p in kept):
+        return None
+    return {
+        "period_end": str(art["period_end"] or "")[:10],
+        "note": (
+            "Context from the latest post-earnings readout (all cites verified in this bundle; "
+            "reconcile any disclosed basis break or milestone explicitly)."
+        ),
+        "excerpt": "\n\n".join(kept),
+    }
+
+
 def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     issuer_id = store.issuer_id(ticker)
     assert issuer_id is not None
@@ -559,6 +671,8 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
     out |= {"segment_economics": economics, "margin_bridge": bridge}
     if owner_dcf := _owner_dcf(store, ticker, today):
         out["owner_dcf_drivers"] = owner_dcf
+    elif working_dcf := _working_dcf_scenarios(store, ticker, today):
+        out["working_dcf_scenarios"] = working_dcf
     v = valuation.compute(store, ticker, today)
     if lender and v.rows.pop("fcf_yield", None) is not None:  # its own test misses the sector
         v.gaps.append("FCF yield: not_meaningful_for_a_lender")
@@ -632,6 +746,9 @@ def evidence(store: KernelStore, ticker: str, today: dt.date) -> dict[str, Any]:
         }
         for f in given_facts
     ]
+    valid_cites = set(re.findall(r"\[[fp]:\d+\]", json.dumps(out, default=str)))
+    if ro_notes := _latest_readout_notes(store, issuer_id, today, valid_cites):
+        out["latest_readout_notes"] = ro_notes
     return out
 
 
@@ -641,6 +758,8 @@ _PROMPT_ORDER = (
     "valuation",
     "valuation_gaps",
     "owner_dcf_drivers",
+    "working_dcf_scenarios",
+    "latest_readout_notes",
     "financials",
     "segments",
     "margin_bridge",

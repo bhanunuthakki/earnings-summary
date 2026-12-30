@@ -537,6 +537,17 @@ def compact_json(
 def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
     raw = {**bundle, "deck_notes": list(notes)} if notes else bundle
     later = "later_announcements" in bundle
+    raw_case = bundle.get("case")
+    has_case_cite = isinstance(raw_case, list) and any(
+        isinstance(r, dict) and cast(dict[str, Any], r).get("cite") == "[t:case]"
+        for r in cast(list[Any], raw_case)
+    )
+    case_rule = (
+        "State the case verdict with its [t:case] cite, and in that sentence say the soft rules "
+        "were not judged when its reason lists soft rules not ported (write it without a count). "
+        if has_case_cite
+        else "Do NOT cite [t:case] or invent any [t:...] token that is not present in the JSON. "
+    )
     return (
         "You write one post-earnings readout. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only "
@@ -545,9 +556,8 @@ def prompt(bundle: dict[str, Any], notes: Sequence[dict[str, Any]] = ()) -> str:
         "[e:estimate@<period>] or [e:scenario@<period>] as the skill says. Each rule carries the "
         "verdict code already judged: report it, do not re-judge it. A rule with "
         "excluding_one_time_items has a second verdict on figures excluding disclosed one-time "
-        "items: state both. State the case verdict with its [t:case] cite, and in that sentence say "
-        "the soft rules were not judged when its reason lists soft rules not ported (write "
-        "it without a count). Put each figure and its cite in one sentence, before the full stop: "
+        f"items: state both. {case_rule}"
+        "Put each figure and its cite in one sentence, before the full stop: "
         "a cite in the next sentence does not count. "
         f"{DECK_RULE + ' ' if notes else ''}{LATER_RULE + ' ' if later else ''}Return only the Markdown body.\n\n"
         f"<skill>\n{skill()}\n</skill>\n\n<evidence>\n{compact_json(raw)}\n</evidence>"

@@ -370,8 +370,9 @@ def prompt(evidence: dict[str, Any]) -> str:
     return (
         "You write one pre-earnings brief. Follow the skill below, but you cannot run "
         "commands: the evidence is already gathered in the JSON that follows it. Cite only the "
-        "cite tokens in that JSON; every number sits in a sentence with a cite whose value "
-        "matches it at the precision you show. Return only the Markdown body.\n\n"
+        "exact cite tokens in that JSON (never invent [t:case] or [t:universal_*] tokens absent "
+        "from the JSON); every number sits in a sentence with a cite whose value matches it at "
+        "the precision you show. Return only the Markdown body.\n\n"
         f"<skill>\n{loop.skill('prebrief')}\n</skill>\n\n<evidence>\n{shown}\n"
         "</evidence>"
     )

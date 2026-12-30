@@ -833,6 +833,18 @@ def test_diagnostics_adr_fx_ev_ebitda_implied_exit_pe_fx_consensus_and_terminal_
         assert diag["exit_by_case"]["base"][h_key]["implied_exit_pe"] == pytest.approx(
             round(float(ex_eq) / paid_out_ni, 2)
         )
+        assert diag["exit_by_case"]["base"][h_key]["implied_exit_pe_basis"] == (
+            "paid_out_gaap_post_sbc"
+        )
+    assert diag["largest_judgments_per_share"][0]["rank"] == 1
+    assert diag["upside_per_share"] == pytest.approx(round(diag["base_value_per_share"] - 200.0, 2))
+    # Mature uses perpetuity (no exit_multiple judgment); growth uses exit_multiple and populates ratio
+    growth_preview = dcf.edit(store, "ADRT", {"company_class": "growth"}, on=kit.ON, preview=True)
+    assert isinstance(growth_preview, dict)
+    growth_diag, _ = dcf_diagnostics.compute(
+        store, "ADRT", ENGINE, row, growth_preview["inputs"], growth_preview, None, kit.ON
+    )
+    assert isinstance(growth_diag.get("upside_to_exit_multiple_ratio"), float)
     # Year-10 paid-out implied P/E must be strictly higher than retained-cash P/E when cash accumulates
     r10 = preview["outputs"]["rows"][9]
     retained_ni_y10 = float(r10["ebit"]) * (1.0 - float(r10["tax_rate"])) + (
