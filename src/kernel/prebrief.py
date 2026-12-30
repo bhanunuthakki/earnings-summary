@@ -506,16 +506,18 @@ def write(
             )
             if not gate_fails and not blocking_prose:
                 fallback = body
-            revised = writer(
-                loop.revision(
+            rev_prompt = (
+                loop.style_revision(body, prose_fails)
+                if not gate_fails and not blocking_prose
+                else loop.revision(
                     body,
                     [*prose_fails, *gate_fails],
                     asked,
                     evidence["guidance_passages"],
                     store=store,
-                ),
-                ticker,
+                )
             )
+            revised = writer(rev_prompt, ticker)
             body = loop.assembled(
                 store, ticker, plan.last_period, revised, priced, as_of=priced_day
             )

@@ -672,6 +672,9 @@ def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_s
     rep_hist_c1 = cohesion.check_cohesion(store, "MBGT", on="2026-12-29")
     assert "C1" not in {f.id for f in rep_hist_c1.blocks}
     assert "C1" in {f.id for f in rep_hist_c1.flags}
+    # Historical pre-brief (<= readout period) is excluded from active Tier-2 packet
+    pkt_hist = cohesion.packet_cohesion(store, "MBGT", on="2026-12-29")
+    assert "pre_earnings_brief" not in pkt_hist.artifact_texts
 
     _save_brief(
         store,
@@ -683,6 +686,8 @@ def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_s
     )
     rep_active_c1 = cohesion.check_cohesion(store, "MBGT", on="2026-12-29")
     assert "C1" in {f.id for f in rep_active_c1.blocks}
+    pkt_active = cohesion.packet_cohesion(store, "MBGT", on="2026-12-29")
+    assert "pre_earnings_brief" in pkt_active.artifact_texts
 
     # Verify research._latest_readout_notes drops wrapped [s:ID]/foreign cites & filters by today
     from kernel import loop as _loop
@@ -728,6 +733,15 @@ def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_s
     assert "Do NOT cite [t:case]" in p_no_case
     p_with_case = _loop.prompt({"ticker": "MBGT", "case": [{"cite": "[t:case]"}], "rules": []})
     assert "State the case verdict with its [t:case] cite" in p_with_case
+
+    # Verify style_revision is body-only (compact) and includes the failure note
+    from kernel import artifacts as _artifacts
+
+    sr = _loop.style_revision(
+        "## Summary\nRevenue was $478M [f:1].",
+        [_artifacts.GateFailure("prose_bloat", "2800 words", "too long")],
+    )
+    assert "Revenue was $478M [f:1]." in sr and "prose_bloat" in sr and "<evidence>" not in sr
     store.close()
 
 

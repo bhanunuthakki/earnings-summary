@@ -940,6 +940,73 @@ def _review_prompt(
     )
 
 
+def _needs_prose_reconcile(
+    got2: Mapping[str, Any],
+    before_valued: Mapping[str, Any],
+    after_valued: Mapping[str, Any],
+    after_flags: Sequence[str],
+) -> bool:
+    """Whether Pass-2 prose quotes a superseded Pass-1 fair value or misses a post-Pass-2 flag."""
+    raw_rr = got2.get("review_reasons")
+    explained: set[str] = (
+        {str(k) for k in cast(dict[str, Any], raw_rr)} if isinstance(raw_rr, dict) else set()
+    )
+    if any(flag not in explained for flag in after_flags):
+        return True
+    prose_blob = " ".join(
+        str(got2.get(k) or "") for k in ("narrative", "reasoning", "consensus_comparison")
+    )
+    for case in ("bear", "base", "bull"):
+        b_v, a_v = before_valued.get(case), after_valued.get(case)
+        if (
+            isinstance(b_v, (int, float))
+            and isinstance(a_v, (int, float))
+            and abs(float(b_v) - float(a_v)) >= 0.05
+        ):
+            for tok in (f"{float(b_v):.2f}", f"{float(b_v):,.2f}"):
+                if tok in prose_blob:
+                    return True
+    return False
+
+
+def _reconcile_prose_prompt(
+    ticker: str,
+    revised_keys: Sequence[str],
+    pass2_got: Mapping[str, Any],
+    final_diagnostics: Mapping[str, Any],
+    final_flags: Sequence[str],
+) -> str:
+    """Compact prose-only reconciliation after Pass 2 edits levers so narrative/reasoning/
+    review_reasons cite the FINAL post-Pass-2 diagnostics rather than superseded Pass-1 outputs."""
+    current_prose = {
+        k: pass2_got.get(k)
+        for k in (
+            "narrative",
+            "reasoning",
+            "consensus_comparison",
+            "revision_reason",
+            "review_reasons",
+        )
+        if pass2_got.get(k) is not None
+    }
+    flags_line = ", ".join(f'"{k}"' for k in final_flags) if final_flags else "none"
+    return (
+        f"You are reconciling ONLY the prose summaries for {ticker} after Pass 2 revised levers "
+        f"{list(revised_keys)}. Do NOT change any numeric levers or assumption_records.\n"
+        "Update ONLY narrative, reasoning, consensus_comparison, revision_reason, and "
+        "review_reasons so every fair value, upside ratio, sensitivity rank, Gordon cross-check, "
+        "implied exit P/E, and open REVIEW flag matches <final_diagnostics> exactly.\n"
+        f"- Required review_reasons keys for open flags: {flags_line}.\n"
+        "- Preserve all valid [f:ID]/[s:ID]/[p:ID] cite tokens; state model outputs/derived "
+        "directions in separate sentences without cite tokens.\n"
+        "- Respect length caps: narrative/reasoning <= 3500, consensus_comparison <= 2500, "
+        "revision_reason/review_reasons <= 600.\n\n"
+        f"<current_prose>\n{json.dumps(current_prose, indent=1)}\n</current_prose>\n\n"
+        f"<final_diagnostics>\n{json.dumps(final_diagnostics, indent=1)}\n</final_diagnostics>\n\n"
+        "Return ONLY a JSON object containing ONLY those updated prose keys."
+    )
+
+
 def _review_issues(
     store: KernelStore,
     got: Mapping[str, Any],
@@ -1245,6 +1312,100 @@ def propose(
                     diagnostics, review_flags = dcf_diagnostics.compute(
                         store, ticker, engine, base, preview_inputs2, preview, spec, on
                     )
+                    if _needs_prose_reconcile(got2, before_valued, valued, review_flags):
+                        rec_prompt = _reconcile_prose_prompt(
+                            ticker, revised_keys, got2, diagnostics, review_flags
+                        )
+                        try:
+                            rec_out: llm.Completion | llm.LLMError = complete(rec_prompt)
+                        except llm.LLMError as error:
+                            rec_out = error
+                        llm.record(
+                            store,
+                            rec_out,
+                            ticker=ticker,
+                            purpose=f"{PURPOSE}_reconcile",
+                            prompt=rec_prompt,
+                        )
+                        rec_status = "error"
+                        if not isinstance(rec_out, llm.LLMError):
+                            try:
+                                rec_got = _parse(rec_out.text)
+                            except dcf.DcfError:
+                                rec_got = {}
+                            if rec_got:
+                                candidate = dict(got2)
+                                for k in (
+                                    "narrative",
+                                    "reasoning",
+                                    "consensus_comparison",
+                                    "revision_reason",
+                                ):
+                                    if isinstance(rec_got.get(k), str) and str(rec_got[k]).strip():
+                                        candidate[k] = rec_got[k]
+                                raw_rec_rr = rec_got.get("review_reasons")
+                                if isinstance(raw_rec_rr, dict):
+                                    old_rr = (
+                                        dict(cast(dict[str, Any], got2["review_reasons"]))
+                                        if isinstance(got2.get("review_reasons"), dict)
+                                        else {}
+                                    )
+                                    merged_rr = {
+                                        **old_rr,
+                                        **{
+                                            str(rk): str(rv)
+                                            for rk, rv in cast(dict[str, Any], raw_rec_rr).items()
+                                            if str(rk) in review_flags
+                                            and isinstance(rv, str)
+                                            and rv.strip()
+                                        },
+                                    }
+                                    candidate["review_reasons"] = merged_rr
+                                # Gate-check candidate before adopting; fall back to Pass-2 prose on regression
+                                _, _, base_wh, _, _, _, base_ti = _gate_text(
+                                    store,
+                                    ticker,
+                                    got2,
+                                    inputs,
+                                    changes,
+                                    preview,
+                                    spec,
+                                    review_flags,
+                                    on,
+                                    is_review=True,
+                                    revised_levers=revised_keys,
+                                    issuer_id=issuer_id,
+                                )
+                                _, _, cand_wh, _, _, _, cand_ti = _gate_text(
+                                    store,
+                                    ticker,
+                                    candidate,
+                                    inputs,
+                                    changes,
+                                    preview,
+                                    spec,
+                                    review_flags,
+                                    on,
+                                    is_review=True,
+                                    revised_levers=revised_keys,
+                                    issuer_id=issuer_id,
+                                )
+                                if len(cand_wh) <= len(base_wh) and len(cand_ti) <= len(base_ti):
+                                    got2 = candidate
+                                    rec_status = "applied"
+                                else:
+                                    rec_status = "rejected"
+                            pass_provenance["pass2_reconcile"] = {
+                                "model": rec_out.model,
+                                "status": rec_status,
+                                "prompt_sha256": hashlib.sha256(rec_prompt.encode()).hexdigest(),
+                            }
+                        else:
+                            pass_provenance["pass2_reconcile"] = {
+                                "model": rec_out.model,
+                                "status": "error",
+                                "prompt_sha256": hashlib.sha256(rec_prompt.encode()).hexdigest(),
+                            }
             else:
                 diagnostics = {}
                 review_flags = []

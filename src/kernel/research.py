@@ -588,17 +588,35 @@ def _working_dcf_scenarios(
         if scenarios:
             out["lever_paths"] = scenarios
     else:
-        key_inputs = {
+        key_inputs: dict[str, Any] = {
             k: round(float(v), 4)
             for k, v in sorted(inputs.items())
             if isinstance(v, (int, float))
+            and not isinstance(v, bool)
             and (
                 k.startswith("seg:")
-                or k in ("near_op_margin", "terminal_op_margin", "capex_y1_m", "da_ratio")
+                or k
+                in (
+                    "near_op_margin",
+                    "terminal_op_margin",
+                    "near_sbc_pct",
+                    "terminal_sbc_pct",
+                    "capex_y1_m",
+                    "da_ratio",
+                )
             )
         }
+        raw_mb = inputs.get("margin_basis")
+        key_inputs["margin_basis"] = (
+            str(raw_mb).strip() if isinstance(raw_mb, str) and raw_mb.strip() else "ex_sbc"
+        )
         if key_inputs:
             out["key_inputs"] = key_inputs
+            out["note"] = (
+                str(out["note"])
+                + " Check key_inputs.margin_basis (ex_sbc vs gaap) and near_sbc_pct/terminal_sbc_pct "
+                "before comparing DCF operating margins to GAAP reported margins."
+            )
     return out if ("lever_paths" in out or "key_inputs" in out) else None
 
 
@@ -911,9 +929,12 @@ def write(
             )
             if not gate_fails and not blocking_prose and fallback is None:
                 fallback = body
-            revised = writer(
-                loop.revision(body, [*prose_fails, *gate_fails], asked, store=store), ticker
+            rev_prompt = (
+                loop.style_revision(body, prose_fails)
+                if not gate_fails and not blocking_prose
+                else loop.revision(body, [*prose_fails, *gate_fails], asked, store=store)
             )
+            revised = writer(rev_prompt, ticker)
             body = loop.assembled(store, ticker, period_end, revised, priced, as_of=today)
             continue
         if blocking_prose:
