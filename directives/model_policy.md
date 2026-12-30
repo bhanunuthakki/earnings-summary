@@ -27,6 +27,9 @@ judge, and `src/kernel/schedule/registry.json` the scheduled times and protected
   transport's own controls. A sentence in the prompt that asks for no tools is not a control.
 - Sandbox the process: an empty working directory, no ambient secrets or provider keys in its
   environment, and no host tools or project servers.
+- `droid_complete` in `src/kernel/llm.py` (`factory_cli`) runs in an empty working directory with
+  `DROP_ENV` stripping provider keys (including `FACTORY_API_KEY`) and disables file, shell, web,
+  automation, and skill tools via `--remove-tools` and `--disable-builtin-skills`.
 - Known gap: `agy_complete` in `src/kernel/llm.py` meets this rule only in part. It passes `--sandbox`
   (terminal restrictions) and `--print-timeout`, and runs in an empty directory with no provider
   keys. But `agy` 1.6.4 has no equivalent of `claude --tools ""`: its other tools, such as file

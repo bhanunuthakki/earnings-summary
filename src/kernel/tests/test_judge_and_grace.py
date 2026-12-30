@@ -57,8 +57,8 @@ def _cli(monkeypatch: pytest.MonkeyPatch, *answers: tuple[int, str, str]) -> lis
         code, out, err = answers[len(calls) - 1]
         return subprocess.CompletedProcess(argv, code, out, err)
 
-    def which(name: str) -> str:
-        return f"/bin/{name}"
+    def which(name: str) -> str | None:
+        return None if name == "droid" else f"/bin/{name}"
 
     monkeypatch.setattr(llm.shutil, "which", which)
     monkeypatch.setattr(llm.subprocess, "run", run)
