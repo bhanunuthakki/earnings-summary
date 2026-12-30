@@ -617,6 +617,120 @@ def test_c5_blocks_post_release_evidence_and_allows_pre_release_or_retrospective
     store.close()
 
 
+def test_historical_already_printed_prebrief_downgraded_to_flag_without_next_q_schedule(
+    tmp_path: Path,
+) -> None:
+    """An already-printed Q3 pre-brief with no Q4 schedule (e.g. MBGL) must flag, not block."""
+    store = kit.store_for(tmp_path, "MBGT")
+    issuer_id = store.ensure_issuer("MBGT")
+    rel_doc = store.insert_one(
+        "documents",
+        {
+            "issuer_id": issuer_id,
+            "kind": "sec_earnings_filing",
+            "period_end": "2026-09-30",
+            "filed_at": "2026-11-12",
+            "source": "sec",
+        },
+    )
+    store.commit()
+    p_post = _add_price(store, "MBGT", "2026-12-26", 25.0)
+    f_q3 = _add_fact(store, "MBGT", "fin:revenue", "2026-09-30", 478.0, document_id=rel_doc)
+    _save_brief(
+        store,
+        "MBGT",
+        "pre_earnings_brief",
+        "2026-09-30",
+        f"## Setup\nOld Q3 pre-brief citing post-release price $25 [s:{p_post}].",
+        sha_salt="hist-q3-pre",
+    )
+    _save_brief(
+        store,
+        "MBGT",
+        "post_earnings_readout",
+        "2026-09-30",
+        f"## Readout\nQ3 revenue was $478M [f:{f_q3}].",
+        sha_salt="q3-ro",
+    )
+    rep = cohesion.check_cohesion(store, "MBGT", on="2026-12-29")
+    assert "C5" not in {f.id for f in rep.blocks}
+    assert "C5" in {f.id for f in rep.flags}
+
+    # Verify C1 also flags historical pre-briefs while still blocking active upcoming pre-briefs
+    import datetime as dt
+
+    dcf_row = kit.saved(store, "MBGT", ENGINE, DOLLARS, on="2026-12-29", source={"kind": "test"})
+    dcf_id = int(dcf_row["id"])
+    _save_brief(
+        store,
+        "MBGT",
+        "pre_earnings_brief",
+        "2026-09-30",
+        f"## Setup\nOld Q3 pre-brief citing ungraded DCF [s:{dcf_id}].",
+        sha_salt="hist-q3-c1",
+    )
+    rep_hist_c1 = cohesion.check_cohesion(store, "MBGT", on="2026-12-29")
+    assert "C1" not in {f.id for f in rep_hist_c1.blocks}
+    assert "C1" in {f.id for f in rep_hist_c1.flags}
+
+    _save_brief(
+        store,
+        "MBGT",
+        "pre_earnings_brief",
+        "2026-12-31",
+        f"## Setup\nActive Q4 pre-brief citing ungraded DCF [s:{dcf_id}].",
+        sha_salt="active-q4-c1",
+    )
+    rep_active_c1 = cohesion.check_cohesion(store, "MBGT", on="2026-12-29")
+    assert "C1" in {f.id for f in rep_active_c1.blocks}
+
+    # Verify research._latest_readout_notes drops wrapped [s:ID]/foreign cites & filters by today
+    from kernel import loop as _loop
+    from kernel import research as _research
+
+    _save_brief(
+        store,
+        "MBGT",
+        "post_earnings_readout",
+        "2026-09-30",
+        f"## What changed\n\nOur unapproved FV is $99 per share,\nwell above spot [s:{dcf_id}].\n\n"
+        f"Foreign cite [f:999999] dropped.\n\n"
+        f"Valid basis break: Q3 revenue $478M [f:{f_q3}].\n\n"
+        f"## Valuation\n\nShould be excluded.",
+        sha_salt="ro-c1-filter",
+        created_at="2026-12-29T00:00:00+00:00",
+    )
+    notes_ok = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
+        store, issuer_id, dt.date(2026, 12, 29), {f"[f:{f_q3}]"}
+    )
+    assert notes_ok is not None
+    assert "$478M" in notes_ok["excerpt"]
+    assert "$99" not in notes_ok["excerpt"] and "[s:" not in notes_ok["excerpt"]
+    assert "999999" not in notes_ok["excerpt"] and "Should be excluded" not in notes_ok["excerpt"]
+    notes_past = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
+        store, issuer_id, dt.date(2026, 12, 20), {f"[f:{f_q3}]"}
+    )
+    assert notes_past is not None and "Valid basis break" not in notes_past["excerpt"]
+    notes_none = _research._latest_readout_notes(  # pyright: ignore[reportPrivateUsage]
+        store, issuer_id, dt.date(2026, 10, 1), {f"[f:{f_q3}]"}
+    )
+    assert notes_none is None
+
+    # Verify working_dcf_scenarios has no [s:ID] or fair_value_per_share
+    working = _research._working_dcf_scenarios(  # pyright: ignore[reportPrivateUsage]
+        store, "MBGT", dt.date(2026, 12, 29)
+    )
+    assert working is not None
+    assert "[s:" not in json.dumps(working) and "fair_value" not in json.dumps(working)
+
+    # Verify loop.prompt guards [t:case] accurately on bundle["case"]
+    p_no_case = _loop.prompt({"ticker": "MBGT", "case": [], "rules": []})
+    assert "Do NOT cite [t:case]" in p_no_case
+    p_with_case = _loop.prompt({"ticker": "MBGT", "case": [{"cite": "[t:case]"}], "rules": []})
+    assert "State the case verdict with its [t:case] cite" in p_with_case
+    store.close()
+
+
 # --- C6: Weekend / non-trading-day price date or >7 day divergence ---------------------------
 
 
