@@ -695,6 +695,28 @@ def currency_corrections(
     )
 
 
+def style_revision(body: str, failures: Sequence[artifacts.GateFailure]) -> str:
+    """Lean body-only style/length revision prompt when all citations already pass the gate.
+
+    Avoids re-sending the 200k-char evidence bundle when only non-blocking word-count or voice
+    fixes are needed; instructs the model to preserve every existing figure and cite verbatim.
+    """
+    notes = "\n".join(
+        f"- {f.reason}: {f.figure}" + (f" ({f.sentence})" if f.sentence else "")
+        for f in failures[:12]
+    )
+    return (
+        "The Markdown draft below already passed every citation gate check, but triggered these "
+        "non-blocking style/length notes:\n\n"
+        f"{notes}\n\n"
+        "Tighten the prose and fix ONLY those style/length notes. Preserve all Markdown headings, "
+        "tables, and section order. Keep EVERY cited figure and exact cite token ([f:...], "
+        "[p:...], [s:...], [t:...], [e:...]) unchanged — do NOT add any new numbers or change "
+        "any cite IDs. Return only the revised Markdown body.\n\n"
+        f"<draft>\n{body}\n</draft>"
+    )
+
+
 def revision(
     first: str,
     failures: Sequence[artifacts.GateFailure],
@@ -1105,10 +1127,12 @@ def write_readout(
             combined = [*prose_fails, *gate_fails]
             if attempt == 0:
                 first = [asdict(f) for f in combined][:20]
-            revised = writer(
-                revision(body, combined, asked, texts, store=store),
-                ticker,
+            rev_prompt = (
+                style_revision(body, prose_fails)
+                if not gate_fails and not blocking_prose
+                else revision(body, combined, asked, texts, store=store)
             )
+            revised = writer(rev_prompt, ticker)
             body = assembled(store, ticker, period_end, revised, priced, as_of=day)
             continue
         if blocking_prose:

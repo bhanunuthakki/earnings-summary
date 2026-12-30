@@ -883,6 +883,25 @@ def test_diagnostics_adr_fx_ev_ebitda_implied_exit_pe_fx_consensus_and_terminal_
 
     saved_w4 = [str(f) for f in dcf_check.check_run(store, row).flags if f.id == "W4"]
     assert diag.get("wc_flags", []) == saved_w4
+    # Verify _needs_prose_reconcile detects stale Pass-1 dollar quote and missing review_flags
+    assert dcf_assume._needs_prose_reconcile(  # pyright: ignore[reportPrivateUsage]
+        {"narrative": "Base value is $302.31.", "review_reasons": {"fade_check": "ok"}},
+        {"base": 302.31},
+        {"base": 285.00},
+        ["fade_check"],
+    )
+    assert dcf_assume._needs_prose_reconcile(  # pyright: ignore[reportPrivateUsage]
+        {"narrative": "Qualitative.", "review_reasons": {}},
+        {"base": 302.31},
+        {"base": 302.31},
+        ["fade_check"],
+    )
+    assert not dcf_assume._needs_prose_reconcile(  # pyright: ignore[reportPrivateUsage]
+        {"narrative": "Qualitative.", "review_reasons": {"fade_check": "ok"}},
+        {"base": 302.31},
+        {"base": 285.00},
+        ["fade_check"],
+    )
     store.close()
 
     # 6. USD-reporting foreign ADR (rep_ccy == USD, cons_ccy == USD, adr_ratio=4.0) still scales EPS by adr_ratio

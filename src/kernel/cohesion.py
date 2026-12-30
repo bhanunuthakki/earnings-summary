@@ -1045,6 +1045,18 @@ class CohesionPacket:
     report: CohesionReport | None
 
 
+def _active_tier2_briefs(briefs: Mapping[str, sqlite3.Row]) -> dict[str, sqlite3.Row]:
+    """Briefs evaluated by Tier-2 blind judging: omits already-printed historical pre-briefs
+    (``pre_period <= readout_period`` when no upcoming pre-brief exists) so dead prior-quarter
+    pre-briefs stay surfaced as Tier-1 flags without triggering false active Tier-2 P0s."""
+    ro = briefs.get("post_earnings_readout")
+    pre = briefs.get("pre_earnings_brief")
+    ro_period = str(ro["period_end"] or "")[:10] if ro is not None else ""
+    pre_period = str(pre["period_end"] or "")[:10] if pre is not None else ""
+    drop_pre = bool(ro_period and pre_period and pre_period <= ro_period)
+    return {k: v for k, v in briefs.items() if not (drop_pre and k == "pre_earnings_brief")}
+
+
 def _artifact_authorship(
     store: KernelStore, ticker: str, *, on: str | None = None
 ) -> tuple[list[str], bool]:
@@ -1058,7 +1070,7 @@ def _artifact_authorship(
             found.extend(dcf_wrote)
         else:
             has_unknown = True
-    for art in _latest_briefs(store, store.issuer_id(ticker)).values():
+    for art in _active_tier2_briefs(_latest_briefs(store, store.issuer_id(ticker))).values():
         model = str(art["model"] or "").strip()
         if model and judge.family(model) in judge.ORDER:
             found.append(model)
@@ -1174,6 +1186,7 @@ def packet_cohesion(
     ]
     latest_dcf = dcf.latest(store, ticker, end=as_of)
     briefs = _latest_briefs(store, store.issuer_id(ticker))
+    tier2_briefs = _active_tier2_briefs(briefs)
     report = check_cohesion(store, ticker, on=as_of) if gate else None
 
     artifact_texts: dict[str, str] = {}
@@ -1182,7 +1195,7 @@ def packet_cohesion(
         artifact_texts["dcf"] = dcf_txt = _dcf_summary_text(store, ticker, latest_dcf, strip_list)
         sections += ["", "## Artifact: dcf", dcf_txt]
     for kind in BRIEF_KINDS:
-        if (art := briefs.get(kind)) is None:
+        if (art := tier2_briefs.get(kind)) is None:
             continue
         artifact_texts[kind] = cleaned = _trim(
             judge.strip_models(str(art["body_md"] or ""), strip_list), ARTIFACT_CHAR_BUDGET
