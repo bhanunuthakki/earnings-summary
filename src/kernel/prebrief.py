@@ -385,9 +385,12 @@ def write(
     as_of: dt.date,
     model: str | None,
     window: bool = True,
+    force: bool = False,
 ) -> BriefResult:
     """Write the brief when it is due. ``window=False`` writes it whatever the date (``--as-of``
-    runs ahead of the season)."""
+    runs ahead of the season). ``force=True`` regenerates when the saved brief for the same
+    evidence was written by a different/legacy model (idempotent per ``(evidence, model)``, and
+    subsequent ``force=False`` runs resolve to the forced row)."""
     ticker = ticker.upper()
     plan = schedule(store, ticker)
     if plan is None:
@@ -416,17 +419,44 @@ def write(
         "consensus": [(c["measure"], c["value"], c["currency"]) for c in evidence["consensus"]],
     }
     key = artifacts.input_hash([json.dumps(stable, sort_keys=True, default=str)])
+    forced_key = artifacts.input_hash([key, model]) if model else None
+    if forced_key is not None:
+        forced = store.artifact(
+            kind=KIND, issuer_id=issuer_id, period_end=plan.period_end, input_sha256=forced_key
+        )
+        if forced is not None:
+            return BriefResult(ticker, "reused", artifact_id=int(forced["id"]), **head)
     same = store.artifact(
         kind=KIND, issuer_id=issuer_id, period_end=plan.period_end, input_sha256=key
     )
+    replacing = False
     if same is not None:
-        return BriefResult(ticker, "reused", artifact_id=int(same["id"]), **head)
+        if not force or not model or str(same["model"] or "").strip() == model:
+            return BriefResult(ticker, "reused", artifact_id=int(same["id"]), **head)
+        assert forced_key is not None
+        key = forced_key
+        replacing = True
     earlier = store.artifact(kind=KIND, issuer_id=issuer_id, period_end=plan.period_end)
+    period_rows = [
+        full
+        for a in store.artifacts_for(issuer_id, KIND)
+        if str(a["period_end"]) == plan.period_end
+        and (full := store.artifact_by_id(int(a["id"]))) is not None
+    ]
+    period_keys = {str(r["input_sha256"]) for r in period_rows}
     written = sum(
-        1 for a in store.artifacts_for(issuer_id, KIND) if str(a["period_end"]) == plan.period_end
+        1
+        for r in period_rows
+        if not (
+            r["model"]
+            and any(
+                str(r["input_sha256"]) == artifacts.input_hash([k, str(r["model"])])
+                for k in period_keys
+            )
+        )
     )
     # One brief, then at most one refresh in the last REFRESH_DAYS (a late print stays at 0).
-    if earlier is not None and window and (days > REFRESH_DAYS or written >= 2):
+    if earlier is not None and window and not replacing and (days > REFRESH_DAYS or written >= 2):
         return BriefResult(ticker, "kept", artifact_id=int(earlier["id"]), **head)
     # A new gate, prompt or model tries again at once; unchanged ones wait, then stop.
     gate = f"{artifacts.GATE_VERSION}/{PROMPT_VERSION}/{model}"

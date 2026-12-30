@@ -722,6 +722,7 @@ def write(
     today: dt.date,
     model: str | None,
     plan_first: bool = False,
+    force: bool = False,
 ) -> Memo:
     ticker = ticker.upper()
     owner = thesis.require_if_checked(store, ticker, thesis.get(ticker))
@@ -732,9 +733,19 @@ def write(
     period_end = max(ends, default=today.isoformat())
     key = artifacts.input_hash([PROMPT_VERSION, json.dumps(bundle, sort_keys=True, default=str)])
     issuer_id = int(store.issuer_id(ticker) or 0)
+    forced_key = artifacts.input_hash([key, model]) if model else None
+    if forced_key is not None:
+        forced = store.artifact(
+            kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=forced_key
+        )
+        if forced is not None:
+            return Memo(ticker, "reused", int(forced["id"]), period_end)
     same = store.artifact(kind=KIND, issuer_id=issuer_id, period_end=period_end, input_sha256=key)
     if same is not None:  # unchanged evidence (it is dated today): no new call
-        return Memo(ticker, "reused", int(same["id"]), period_end)
+        if not force or not model or str(same["model"] or "").strip() == model:
+            return Memo(ticker, "reused", int(same["id"]), period_end)
+        assert forced_key is not None
+        key = forced_key
     asked = prompt(bundle)
     draft_prompt = asked
     if plan_first:
