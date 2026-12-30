@@ -18,7 +18,7 @@ from html import escape
 from typing import Any, cast
 from urllib.parse import quote
 
-from kernel import dcf_check, dcf_drivers, dcf_history, dcf_judge
+from kernel import dcf_check, dcf_drivers, dcf_exit, dcf_history, dcf_judge
 from kernel.store import KernelStore
 
 
@@ -45,13 +45,15 @@ _TOPIC_KEYWORDS: dict[str, tuple[str, ...]] = {
     "revenue": ("revenue", "growth", "demand", "volume"),
     "commerce": ("gmv", "marketplace", "commerce", "take rate", "items"),
     "payments": ("tpv", "payment", "fintech", "acquiring", "take rate"),
+    "customers": ("customers", "active", "arpac", "engagement", "cohort", "retention"),
     "gross_profit": ("gross margin", "gross profit", "shipping", "fulfillment", "cost of"),
     "sales_marketing": ("marketing", "sales", "customer acquisition", "incentive"),
     "research_development": ("product development", "research", "r&d", "engineering", "ai"),
-    "credit": ("credit", "provision", "nimal", "npl", "delinquency", "portfolio"),
+    "credit": ("credit", "provision", "nimal", "npl", "delinquency", "portfolio", "deposits"),
     "ebit": ("operating income", "operating margin", "ebit", "leverage", "profitability"),
+    "net_income": ("net income", "roe", "return on equity", "earnings", "tax"),
     "capex": ("capex", "capital expenditure", "fulfillment center", "capacity", "infrastructure"),
-    "exit": ("long-term", "scale", "cash flow", "margin", "returns"),
+    "exit": ("long-term", "scale", "cash flow", "margin", "returns", "capital"),
 }
 
 
@@ -79,6 +81,11 @@ def _fmt_cell(val: Any, fmt: str, sym: str = "$") -> str:
     num = float(val)
     if fmt == "pct":
         return f"{num * 100:.1f}%"
+    if fmt == "count_m":
+        return f"{num:,.1f}M"
+    if fmt == "per_unit":
+        sign = "-" if num < 0 else ""
+        return f"{sign}{sym}{abs(num):,.2f}"
     sign = "-" if num < 0 else ""
     return f"{sign}{sym}{abs(num):,.0f}"
 
@@ -158,27 +165,23 @@ def _ensure_history(
         return cast(dict[str, Any], raw)
     engine = str(detail.get("engine") or "")
     inputs = cast(dict[str, Any], detail.get("inputs") or {})
-    if engine in dcf_drivers.ENGINES and "fiscal_year_end" in inputs:
-        spec = dcf_drivers.load_spec(ticker)
-        return cast(
-            dict[str, Any],
-            dcf_history.model_history(
-                store,
-                ticker,
-                engine,
-                inputs,
-                on=str(row["observed_on"])[:10],
-                spec=spec,
-                outputs=cast(dict[str, Any], detail.get("outputs") or {}),
-            ),
-        )
-    return {}
+    spec = dcf_drivers.load_spec(ticker) if engine in dcf_drivers.ENGINES else None
+    return cast(
+        dict[str, Any],
+        dcf_history.model_history(
+            store,
+            ticker,
+            engine,
+            inputs,
+            on=str(row["observed_on"])[:10],
+            spec=spec,
+            outputs=cast(dict[str, Any], detail.get("outputs") or {}),
+        ),
+    )
 
 
-def _hist_labels(inputs: Mapping[str, Any], hist: Mapping[str, Any]) -> dict[str, str]:
-    base_fy = dt.date.today().year
-    if isinstance(inputs.get("fiscal_year_end"), (int, float)):
-        base_fy = dt.date.fromordinal(int(inputs["fiscal_year_end"])).year
+def _hist_labels(inputs: Mapping[str, Any], hist: Mapping[str, Any], *, on: str) -> dict[str, str]:
+    base_fy = dcf_history.first_forecast_end(inputs, on).year
     last_fy = base_fy - 1
     out = {
         "fy_4": f"FY{str(last_fy - 4)[-2:]}A",
@@ -193,6 +196,71 @@ def _hist_labels(inputs: Mapping[str, Any], hist: Mapping[str, Any]) -> dict[str
     return {c: out.get(c, c) for c in _HIST_COLS if c in cols}
 
 
+def _first_forecast_year(inputs: Mapping[str, Any], on: str) -> int:
+    if isinstance(inputs.get("fiscal_year_end"), (int, float)):
+        return dt.date.fromordinal(int(inputs["fiscal_year_end"])).year
+    raw_start = inputs.get("forecast_start_year")
+    if isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool):
+        return int(raw_start)
+    return dt.date.fromisoformat(on[:10]).year
+
+
+def _ensure_exit_base(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any]
+) -> dict[Any, Any]:
+    existing = cast(
+        dict[Any, Any], cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {}
+    )
+    if existing:
+        return existing
+    rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
+    if not rows:
+        return {}
+    if engine == "platform_fcfe":
+        return cast(dict[Any, Any], dcf_exit.paid_out_fcfe(inputs, rows))
+    if engine == "fcff":
+        wacc = outputs.get("wacc")
+        if isinstance(wacc, (int, float)) and not isinstance(wacc, bool):
+            return cast(dict[Any, Any], dcf_exit.paid_out_fcff(inputs, rows, float(wacc)))
+    return {}
+
+
+def _exit_sub(entry: Mapping[str, Any], *, default: str) -> str:
+    basis = str(entry.get("basis_label") or "EBITDA")
+    mult = entry.get("exit_multiple")
+    moic = entry.get("moic")
+    parts = ["Paid-out"]
+    if isinstance(mult, (int, float)) and not isinstance(mult, bool):
+        parts.append(f"{float(mult):.1f}x {basis}")
+    elif basis == "Perpetuity":
+        parts.append("Perpetuity")
+    else:
+        return default
+    if isinstance(moic, (int, float)) and not isinstance(moic, bool):
+        parts.append(f"{float(moic):.2f}x MOIC")
+    return " · ".join(parts)
+
+
+def _grade_badge(store: KernelStore, ticker: str) -> str:
+    held = dcf_judge.standing(store, ticker)
+    if held is None or not held.valid:
+        return "Ungraded"
+    if held.result == "cleared":
+        return "Cleared"
+    if held.result == "hold":
+        return "On hold"
+    opened = dcf_judge.open_findings(held.detail)
+    p0 = sum(1 for _, f in opened if f.get("severity") == "P0")
+    p1 = sum(1 for _, f in opened if f.get("severity") == "P1")
+    if p0 and p1:
+        return f"Not cleared ({p0} P0 · {p1} P1)"
+    if p0:
+        return f"Not cleared ({p0} P0)"
+    if p1:
+        return f"Not cleared ({p1} P1)"
+    return "Not cleared"
+
+
 def _key_editable_inputs(engine: str, inputs: Mapping[str, Any]) -> list[tuple[str, str, Any]]:
     """Curated high-leverage yellow inputs shown inline above the full drawer."""
     wanted: list[tuple[str, str]] = [
@@ -205,13 +273,24 @@ def _key_editable_inputs(engine: str, inputs: Mapping[str, Any]) -> list[tuple[s
         ("base:sales_marketing:y10", "Base S&M % Y10"),
         ("base:capex:y10", "Base CapEx % Y10"),
         ("base:sbc:y10", "Base SBC % Y10"),
-        ("beta", "CAPM Beta"),
-        ("country_risk_premium", "Country Risk Premium"),
-        ("risk_free_rate", "Risk-Free Rate"),
+        # platform_fcfe bank/fintech levers
+        ("custg_near", "Customer Growth (Near)"),
+        ("arpacg_near", "ARPAC Growth (Near)"),
+        ("cbg_near", "Credit Book Growth (Near)"),
+        ("gpm_near", "Gross Margin (Near)"),
+        ("gpm_term", "Gross Margin (Terminal)"),
+        ("opex_near", "OpEx % (Near)"),
+        ("exit_pe", "Exit P/E Multiple (x)"),
+        ("terminal_roe", "Terminal ROE"),
+        ("g_term", "Terminal Growth g"),
+        # fcff & shared CAPM levers
         ("exit_multiple", "Exit Multiple (x)"),
         ("near_op_margin", "Near Operating Margin"),
         ("terminal_op_margin", "Terminal Operating Margin"),
         ("terminal_growth_g", "Terminal Growth g"),
+        ("beta", "CAPM Beta"),
+        ("country_risk_premium", "Country Risk Premium"),
+        ("risk_free_rate", "Risk-Free Rate"),
     ]
     del engine
     return [
@@ -257,9 +336,7 @@ def workspace_html(
         and float(price) > 0
         else None
     )
-    exit_base = cast(
-        dict[Any, Any], cast(dict[str, Any], outputs.get("exit") or {}).get("base") or {}
-    )
+    exit_base = _ensure_exit_base(engine, inputs, outputs)
     y5 = cast(dict[str, Any], exit_base.get("5") or exit_base.get(5) or {})
     y10 = cast(dict[str, Any], exit_base.get("10") or exit_base.get(10) or {})
     if preview is not None:
@@ -267,9 +344,24 @@ def workspace_html(
         checks_sub = "Not checked or graded until saved"
     else:
         report = dcf_check.check_run(store, row)
-        cleared = dcf_judge.is_cleared(store, ticker)
-        grade_lbl = "Cleared" if cleared else "Ungraded / not cleared"
+        grade_lbl = _grade_badge(store, ticker)
         checks_sub = f"{len(report.blocks)} blocks · {len(report.flags)} flags"
+
+    wacc_val = outputs.get("wacc")
+    ke_val = outputs.get("cost_of_equity")
+    if ke_val is None:
+        ke_val = outputs.get("ke")
+    if ke_val is None:
+        ke_val = outputs.get("credit_ke")
+    if wacc_val is None and ke_val is not None:
+        rate_lbl, rate_val = "Cost of equity", _fmt_pct(ke_val)
+    elif ke_val is None and wacc_val is not None:
+        rate_lbl, rate_val = "WACC", _fmt_pct(wacc_val)
+    elif wacc_val is not None and ke_val is not None:
+        rate_lbl = "WACC / Cost of equity"
+        rate_val = f"{_fmt_pct(wacc_val)} / {_fmt_pct(ke_val)}"
+    else:
+        rate_lbl, rate_val = "Discount rate", "—"
 
     kpis = [
         (
@@ -284,25 +376,19 @@ def workspace_html(
             f"Expected {_fmt_money(exp_val, quote_sym)}",
         ),
         (
-            "WACC / Cost of equity",
-            f"{_fmt_pct(outputs.get('wacc'))} / {_fmt_pct(outputs.get('cost_of_equity'))}",
+            rate_lbl,
+            rate_val,
             engine,
         ),
         (
             "Year-5 Exit IRR",
             _fmt_pct(y5.get("irr")),
-            f"Paid-out · {y5['exit_multiple']}x EBITDA"
-            if y5.get("exit_multiple")
-            else "Not configured",
+            _exit_sub(y5, default="Not configured"),
         ),
         (
             "Year-10 Exit IRR",
             _fmt_pct(y10.get("irr")),
-            (
-                f"Paid-out · {y10['exit_multiple']}x · {float(y10['moic']):.2f}x MOIC"
-                if y10.get("exit_multiple") and y10.get("moic")
-                else "Paid-out basis"
-            ),
+            _exit_sub(y10, default="Paid-out basis"),
         ),
         (
             "Grade & checks",
@@ -324,14 +410,33 @@ def workspace_html(
     # --- 2. Historical + Forecast Model Grid + Side-Panel Templates ---
     f_rows = cast(list[dict[str, Any]], outputs.get("rows") or [])
     hist_rows = {str(r["key"]): r for r in cast(list[dict[str, Any]], hist.get("rows") or [])}
-    h_labels = _hist_labels(inputs, hist)
+    observed_on = str(row["observed_on"])[:10]
+    h_labels = _hist_labels(inputs, hist, on=observed_on)
     h_cols = list(h_labels)
     fc_years = list(range(1, len(f_rows) + 1))
-    first_fy = (
-        dt.date.fromordinal(int(inputs["fiscal_year_end"])).year
-        if isinstance(inputs.get("fiscal_year_end"), (int, float))
-        else dt.date.today().year
+    first_fy = _first_forecast_year(inputs, observed_on)
+    # Show the two most recent populated FYs plus LTM/Implied Q4 in compact mode
+    populated_fys = [
+        c
+        for c in ("fy_4", "fy_3", "fy_2", "fy_1", "fy_0")
+        if c in h_cols
+        and any(
+            (r.get("cells") or {}).get(c, {}).get("value") is not None for r in hist_rows.values()
+        )
+    ]
+    compact_hist = set(populated_fys[-2:]) | (
+        {"ltm", "implied_q4"}
+        & {
+            c
+            for c in h_cols
+            if any(
+                (r.get("cells") or {}).get(c, {}).get("value") is not None
+                for r in hist_rows.values()
+            )
+        }
     )
+    if not compact_hist:
+        compact_hist = set(_COMPACT_HIST)
     ap = cast(
         dict[str, Any],
         cast(dict[str, Any], detail.get("source") or {}).get("assumption_pass") or {},
@@ -362,7 +467,46 @@ def workspace_html(
     def _ebit(r: dict[str, Any]) -> Any:
         return r.get("ebit")
 
+    has_fc_ebit = any(r.get("ebit") is not None for r in f_rows)
+    has_fc_ni = any(r.get("net_income") is not None for r in f_rows)
+    has_fc_fcf = any(r.get("owner_ufcf") is not None or r.get("fcf") is not None for r in f_rows)
     specs: list[_RowSpec] = [
+        _RowSpec(
+            "customers_m",
+            "Customers (M)",
+            "count_m",
+            None,
+            lambda r: r.get("customers_m"),
+            "customers",
+            "custg_near",
+            False,
+            True,
+            "Total platform customers in millions (platform FCFE driver).",
+        ),
+        _RowSpec(
+            "arpac",
+            "Monthly ARPAC",
+            "per_unit",
+            None,
+            lambda r: r.get("arpac"),
+            "customers",
+            "arpacg_near",
+            False,
+            True,
+            "Monthly average revenue per active customer.",
+        ),
+        _RowSpec(
+            "credit_book",
+            "Credit portfolio",
+            "m",
+            "credit_book",
+            lambda r: r.get("credit_book"),
+            "credit",
+            "cbg_near",
+            False,
+            True,
+            "Gross lending / credit portfolio balance.",
+        ),
         _RowSpec(
             "revenue",
             "Net revenue",
@@ -504,6 +648,18 @@ def workspace_html(
             "Operating income divided by net revenue.",
         ),
         _RowSpec(
+            "da",
+            "Depreciation & amortization",
+            "m",
+            None,
+            lambda r: r.get("da"),
+            "capex",
+            "da_ratio",
+            False,
+            True,
+            "Depreciation and amortization added back in unlevered cash flow.",
+        ),
+        _RowSpec(
             "capex",
             "Capital expenditure",
             "m",
@@ -528,6 +684,46 @@ def workspace_html(
             "Stock-based compensation expensed in owner cash flow.",
         ),
         _RowSpec(
+            "net_income",
+            "Net income",
+            "m",
+            "net_income",
+            lambda r: r.get("net_income"),
+            "net_income",
+            None,
+            True,
+            False,
+            "Net income attributable to equity holders.",
+        ),
+        _RowSpec(
+            "net_margin",
+            "Net margin %",
+            "pct",
+            "net_margin",
+            lambda r: (
+                float(r["net_income"]) / float(r["revenue"])
+                if r.get("net_income") is not None and r.get("revenue")
+                else None
+            ),
+            "net_income",
+            None,
+            False,
+            True,
+            "Net income divided by net revenue.",
+        ),
+        _RowSpec(
+            "fcfe",
+            "Free cash flow to equity (FCFE)",
+            "m",
+            None,
+            lambda r: r.get("fcfe"),
+            "exit",
+            None,
+            True,
+            False,
+            "Net income less incremental capital retained to fund credit portfolio growth.",
+        ),
+        _RowSpec(
             "owner_fcf",
             "Owner free cash flow",
             "m",
@@ -546,7 +742,7 @@ def workspace_html(
     if f_rows or h_cols:
         head_cells = ["<th>Line item</th>"]
         for c in h_cols:
-            extra = "" if c in _COMPACT_HIST else " data-dcf-extra hidden"
+            extra = "" if c in compact_hist else " data-dcf-extra hidden"
             head_cells.append(f"<th class='num'{extra}>{escape(h_labels[c])}</th>")
         for idx, y in enumerate(fc_years):
             extra = "" if y in _COMPACT_FC else " data-dcf-extra hidden"
@@ -570,6 +766,12 @@ def workspace_html(
             )
             h_cells_data = [hval(hkey, c) for c in h_cols]
             f_cells_data = [f_fn(f_rows[y - 1]) for y in fc_years]
+            if rkey in ("ebit", "ebit_margin") and f_rows and not has_fc_ebit:
+                continue
+            if rkey in ("net_income", "net_margin") and f_rows and not has_fc_ni:
+                continue
+            if rkey == "owner_fcf" and f_rows and not has_fc_fcf:
+                continue
             if all(v is None for v, _ in h_cells_data) and all(v is None for v in f_cells_data):
                 continue
             row_cls = " ".join(
@@ -577,7 +779,7 @@ def workspace_html(
             )
             tds = [f"<td title='{escape(label)}'>{escape(label)}</td>"]
             for c, (val, tier) in zip(h_cols, h_cells_data, strict=True):
-                extra = "" if c in _COMPACT_HIST else " data-dcf-extra hidden"
+                extra = "" if c in compact_hist else " data-dcf-extra hidden"
                 dot = (
                     f"<span class='dcf-dot dcf-t-{escape(tier)}' title='{escape(tier)}'></span>"
                     if val is not None

@@ -641,6 +641,23 @@ def _growth_row(
     }
 
 
+def first_forecast_end(inputs: Mapping[str, Any], on: str) -> dt.date:
+    """Resolve the historical anchor's first-forecast year-end for any engine.
+
+    ``driver:*`` and ``fcff`` pass ``fiscal_year_end`` (ordinal); ``platform_fcfe`` and similar
+    engines pass ``forecast_start_year``. When ``forecast_start_year`` lies after the year of
+    ``on`` (e.g. ``2027`` on ``2026-12-30``), anchor historical spans to ``on``'s year so FY
+    columns cover completed historical years plus LTM instead of a future unreported fiscal year.
+    """
+    if isinstance(inputs.get("fiscal_year_end"), (int, float)):
+        return dt.date.fromordinal(int(inputs["fiscal_year_end"]))
+    on_year = dt.date.fromisoformat(on[:10]).year
+    raw_start = inputs.get("forecast_start_year")
+    if isinstance(raw_start, (int, float)) and not isinstance(raw_start, bool):
+        return dt.date(min(int(raw_start), on_year), 12, 31)
+    return dt.date(on_year, 12, 31)
+
+
 def model_history(
     store: KernelStore,
     ticker: str,
@@ -654,7 +671,7 @@ def model_history(
     """Build the structured run-native historicals for a DCF run."""
     del engine
     ticker = kernel_ticker(ticker)
-    first = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
+    first = first_forecast_end(inputs, on)
     periods = spans(first)
     breaks = _load_breaks(store, ticker, on)
     hist_map = dict(spec.historical_metrics) if spec is not None else {}
@@ -668,6 +685,7 @@ def model_history(
         "fin:general_and_administrative",
         "fin:sga",
         "fin:operating_income",
+        "fin:net_income",
         "fin:net_cash_from_operating",
         "fin:capital_expenditure",
         "fin:stock_based_compensation",
@@ -898,6 +916,23 @@ def model_history(
             "ebit_margin", "GAAP operating margin", "gaap_inc_da_ratio", ebit, rev, columns
         )
     )
+
+    ni = add(
+        _reported_row(
+            "net_income",
+            "GAAP net income",
+            "gaap_inc_da",
+            "fin:net_income",
+            found.get("fin:net_income", []),
+            periods,
+            breaks,
+            unit=money_unit,
+            expected_ytd=rev_done,
+            base_fy1=fy1("net_income"),
+            has_implied_q4=has_implied_q4,
+        )
+    )
+    add(_derived_ratio("net_margin", "GAAP net margin", "gaap_inc_da_ratio", ni, rev, columns))
 
     cfo = add(
         _reported_row(

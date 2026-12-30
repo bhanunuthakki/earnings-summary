@@ -190,3 +190,195 @@ def test_workspace_uses_issuer_currency_in_kpi_strip_and_renders_all_rationale_k
     assert "Free shipping subsidies could compress margin." in html
     assert "Quarterly gross profit disclosure in 10-Q." in html
     store.close()
+
+
+def test_workspace_engine_parity_across_platform_fcfe_and_fcff(tmp_path: Path) -> None:
+    """Shift-left parity gate: platform_fcfe (e.g. NU) and fcff (e.g. NVO/LLY/SPCX) must render
+    historical columns, engine-appropriate rows, discount rate, paid-out Exit IRR, accurate grade
+    badge, clean drawer title (no Google Sheets sync), and Tier A standing for specialized models."""
+    import datetime as dt
+    import json
+
+    from kernel import dcf_judge, dcf_tier, reader_v4
+    from kernel.tests.dcf_synthetic import FCFF, PLATFORM
+
+    store = KernelStore.create(tmp_path / "parity.db")
+    try:
+        store.ensure_metrics(
+            [
+                {"key": k, "family": "financial", "label": k}
+                for k in (
+                    "fin:revenue",
+                    "fin:gross_profit",
+                    "fin:net_income",
+                    "fin:operating_income",
+                )
+            ]
+        )
+        # --- 1. Seed NU (Portfolio, platform_fcfe) with FY22-FY24 historicals + graded not_cleared ---
+        nu_id = store.ensure_issuer("NU", list_type="portfolio")
+        doc_id = store.insert_one(
+            "documents",
+            {"issuer_id": nu_id, "kind": "20-F", "period_end": "2024-12-31", "source": "sec"},
+        )
+        for fy, rev, gp, ni in (
+            ("2022-12-31", 4.79e9, 1.68e9, 0.20e9),
+            ("2023-12-31", 8.03e9, 3.49e9, 1.03e9),
+            ("2024-12-31", 11.52e9, 5.25e9, 1.97e9),
+        ):
+            for metric, val in (
+                ("fin:revenue", rev),
+                ("fin:gross_profit", gp),
+                ("fin:net_income", ni),
+            ):
+                store.insert_one(
+                    "facts",
+                    {
+                        "issuer_id": nu_id,
+                        "document_id": doc_id,
+                        "metric_key": metric,
+                        "period_end": fy,
+                        "period_type": "FY",
+                        "value": val,
+                        "unit": "USD",
+                        "currency": "USD",
+                        "kind": "reported",
+                        "status": "admitted",
+                    },
+                )
+        store.commit()
+
+        nu_inputs: dict[str, Any] = {**PLATFORM, "forecast_start_year": 2027}
+        nu_row = dcf.save(
+            store,
+            "NU",
+            "platform_fcfe",
+            nu_inputs,
+            on="2026-12-30",
+            source={"assumption_pass": {"model": "gemini-4-neon-high"}},
+        )
+        # Record a real run-native not_cleared grade with 1 verified P1 finding
+        _, all_dims = dcf_judge.rubric()
+        dims = tuple(d for d in all_dims if d != "historicals")
+        pkt = dcf_judge.packet_run(store, nu_row, on="2026-12-30", gate=False)
+        reply = json.dumps(
+            {
+                "scores": {**dict.fromkeys(dims, 4.5), "honesty": 3.0},
+                "questions": dict.fromkeys(dcf_judge.QUESTIONS, "Answered."),
+                "findings": [
+                    {
+                        "cell": "run:inputs:exit_pe",
+                        "quote": pkt.run_fields["run:inputs:exit_pe"],
+                        "evidence": ["run:outputs:value_per_share"],
+                        "severity": "P1",
+                        "dimension": "honesty",
+                        "defect": "Exit P/E lacks peer basis note.",
+                        "effect": "Owner cannot verify peer multiple basis.",
+                    }
+                ],
+            }
+        )
+        dcf_judge.grade_run(
+            store,
+            "NU",
+            "claude-opus-5-6",
+            lambda _p: reply,
+            on="2026-12-30",
+            gate=False,
+        )
+
+        # Tier A (not Tier A pending) because NU has a specialized platform_fcfe model
+        assert dcf_tier.of(store, "NU").state == "tier_a"
+        nu_summary = reader_v4.dcf_summary(store, nu_id, "NU")
+        assert "Tier A pending" not in nu_summary
+
+        nu_panel = reader.dcf_panel(store, "NU")
+        assert "Google Sheets" not in nu_panel
+        assert "Ungraded / not cleared" not in nu_panel
+        assert "Not cleared (1 P1)" in nu_panel
+        # Historical columns populated (FY23A & FY24A compact) and forecast starts FY27E
+        assert "FY23A" in nu_panel and "FY24A" in nu_panel and "FY27E" in nu_panel
+        # Cost of equity shown cleanly (never — / —)
+        assert "Cost of equity" in nu_panel and "— / —" not in nu_panel
+        # Paid-out Year-5 & Year-10 Exit IRR populated on P/E basis
+        assert "Year-5 Exit IRR" in nu_panel and "Not configured" not in nu_panel
+        assert "x P/E" in nu_panel and "x MOIC" in nu_panel
+        # Bank/fintech driver rows and yellow editable levers rendered
+        for expected in (
+            "Customers (M)",
+            "Monthly ARPAC",
+            "Credit portfolio",
+            "Net revenue",
+            "Gross profit",
+            "Net income",
+            "Net margin %",
+            "Free cash flow to equity (FCFE)",
+            "Customer Growth (Near)",
+            "Exit P/E Multiple (x)",
+        ):
+            assert expected in nu_panel, f"missing {expected!r} in NU platform_fcfe workspace"
+        # Simulate pre-PR saved run lacking outputs["exit"] -> workspace still computes Exit IRR on the fly
+        nu_detail = json.loads(nu_row["detail_json"])
+        nu_detail["outputs"].pop("exit", None)
+        from kernel import dcf_workspace
+
+        nu_legacy_html = dcf_workspace.workspace_html(store, "NU", nu_row, nu_detail)
+        assert "Not configured" not in nu_legacy_html and "x P/E" in nu_legacy_html
+
+        # --- 2. Seed NVO (Evaluation, fcff) with FY24-FY25 historicals ---
+        store.add_to_list("evaluation", "NVO", added_at="2026-11-01T00:00:00+00:00")
+        nvo_id = store.ensure_issuer("NVO")
+        nvo_doc = store.insert_one(
+            "documents",
+            {"issuer_id": nvo_id, "kind": "20-F", "period_end": "2025-12-31", "source": "sec"},
+        )
+        for fy, rev, ebit in (("2024-12-31", 290e9, 128e9), ("2025-12-31", 309e9, 127.7e9)):
+            for metric, val in (("fin:revenue", rev), ("fin:operating_income", ebit)):
+                store.insert_one(
+                    "facts",
+                    {
+                        "issuer_id": nvo_id,
+                        "document_id": nvo_doc,
+                        "metric_key": metric,
+                        "period_end": fy,
+                        "period_type": "FY",
+                        "value": val,
+                        "unit": "DKK",
+                        "currency": "DKK",
+                        "kind": "reported",
+                        "status": "admitted",
+                    },
+                )
+        store.commit()
+        fcff_inputs: dict[str, Any] = {
+            **FCFF,
+            "valuation_date": dt.date(2026, 12, 30).toordinal(),
+            "fiscal_year_end": dt.date(2026, 12, 31).toordinal(),
+        }
+        nvo_row = dcf.save(store, "NVO", "fcff", fcff_inputs, on="2026-12-30", source={})
+        nvo_panel = reader.dcf_panel(store, "NVO")
+        assert "Ungraded / not cleared" not in nvo_panel
+        assert ">Ungraded<" in nvo_panel  # genuinely ungraded
+        assert "FY24A" in nvo_panel and "FY25A" in nvo_panel and "FY26E" in nvo_panel
+        assert "WACC" in nvo_panel and "— / —" not in nvo_panel
+        assert "Not configured" not in nvo_panel and "x MOIC" in nvo_panel
+        for expected in (
+            "Net revenue",
+            "Operating income (EBIT)",
+            "Operating margin %",
+            "Depreciation &amp; amortization",
+            "Capital expenditure",
+            "Owner free cash flow",
+        ):
+            assert expected in nvo_panel, f"missing {expected!r} in NVO fcff workspace"
+        # Legacy fcff run lacking stored outputs["exit"] still computes Exit IRR on the fly
+        nvo_detail = json.loads(nvo_row["detail_json"])
+        nvo_detail["outputs"].pop("exit", None)
+        nvo_legacy_html = dcf_workspace.workspace_html(store, "NVO", nvo_row, nvo_detail)
+        assert "Not configured" not in nvo_legacy_html and "x MOIC" in nvo_legacy_html
+        # Neither WACC nor Ke present -> single clean "—", never "— / —"
+        nvo_detail["outputs"].pop("wacc", None)
+        no_rate_html = dcf_workspace.workspace_html(store, "NVO", nvo_row, nvo_detail)
+        assert "— / —" not in no_rate_html and "Discount rate" in no_rate_html
+    finally:
+        store.close()
