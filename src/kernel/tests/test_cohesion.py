@@ -585,6 +585,35 @@ def test_c5_blocks_post_release_evidence_and_allows_pre_release_or_retrospective
     )
     rep_retro = cohesion.check_cohesion(store, "NOW", on="2026-11-01")
     assert "C5" not in {f.id for f in rep_retro.findings}
+
+    # Superseded prior-quarter leaky pre-brief surfaces as a C5 flag (never blocks active Q4 brief)
+    _save_brief(
+        store,
+        "NOW",
+        "pre_earnings_brief",
+        "2026-09-30",
+        f"## Setup\nOld Q3 pre-brief citing post-release price $920 [s:{p_post}].",
+        sha_salt="leaky-q3-before-q4",
+    )
+    _save_brief(
+        store,
+        "NOW",
+        "post_earnings_readout",
+        "2026-09-30",
+        f"## Readout\nQ3 revenue hit $3.0B [f:{f_post}].",
+        sha_salt="q3-readout",
+    )
+    _save_brief(
+        store,
+        "NOW",
+        "pre_earnings_brief",
+        "2026-12-31",
+        f"## Setup\nClean Q4 pre-brief using Q3 revenue $3.0B [f:{f_post}].",
+        sha_salt="clean-q4-pre",
+    )
+    rep_next_q = cohesion.check_cohesion(store, "NOW", on="2026-12-20")
+    assert "C5" not in {f.id for f in rep_next_q.blocks}
+    assert "C5" in {f.id for f in rep_next_q.flags}
     store.close()
 
 

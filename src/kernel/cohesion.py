@@ -674,23 +674,31 @@ def _check_c5_prebrief_cutoff(
     briefs: Mapping[str, sqlite3.Row],
     series_map: Mapping[int, sqlite3.Row],
 ) -> list[CohesionFinding]:
-    """C5 (block): pre_earnings_brief cites facts/documents/prices dated after earnings release."""
+    """C5 (block on active pre-brief; flag on superseded prior-quarter pre-brief):
+    pre_earnings_brief cites facts/documents/prices dated after earnings release."""
     if issuer_id is None:
         return []
-    candidates: list[sqlite3.Row] = (
-        [briefs["pre_earnings_brief"]] if "pre_earnings_brief" in briefs else []
+    active_pre = briefs.get("pre_earnings_brief")
+    active_pre_id = int(active_pre["id"]) if active_pre is not None else None
+    active_pre_period = str(active_pre["period_end"] or "")[:10] if active_pre is not None else None
+    candidates: list[tuple[sqlite3.Row, str]] = (
+        [(active_pre, "block")] if active_pre is not None else []
     )
-    seen_ids = {int(c["id"]) for c in candidates}
     if "post_earnings_readout" in briefs:
         ro_period = str(briefs["post_earnings_readout"]["period_end"] or "")[:10]
-        for row in store.artifacts_for(issuer_id, "pre_earnings_brief"):
-            if str(row["period_end"] or "")[:10] == ro_period and int(row["id"]) not in seen_ids:
-                if (full := store.artifact_by_id(int(row["id"]))) is not None:
-                    candidates.append(full)
-                break
+        if ro_period and ro_period != active_pre_period:
+            for row in store.artifacts_for(issuer_id, "pre_earnings_brief"):
+                if (
+                    str(row["period_end"] or "")[:10] == ro_period
+                    and int(row["id"]) != active_pre_id
+                ):
+                    if (full := store.artifact_by_id(int(row["id"]))) is not None:
+                        superseded = bool(active_pre_period and active_pre_period > ro_period)
+                        candidates.append((full, "flag" if superseded else "block"))
+                    break
 
     findings: list[CohesionFinding] = []
-    for pre in candidates:
+    for pre, severity in candidates:
         body = str(pre["body_md"] or "")
         if _RETROSPECTIVE_TAG.search("\n".join(body.splitlines()[:3])):
             continue
@@ -702,8 +710,12 @@ def _check_c5_prebrief_cutoff(
             continue
         offenders: list[str] = []
         sids, cite_meta = _series_ids_in_artifact(pre)
+        missing_sids = [sid for sid in sids if sid not in series_map]
+        extra_series = (
+            {int(r["id"]): r for r in store.series_by_id(missing_sids)} if missing_sids else {}
+        )
         for sid in sids:
-            srow = series_map.get(sid)
+            srow = series_map.get(sid) or extra_series.get(sid)
             obs = _iso_date(
                 srow["observed_on"]
                 if srow is not None
@@ -751,7 +763,7 @@ def _check_c5_prebrief_cutoff(
             findings.append(
                 CohesionFinding(
                     "C5",
-                    "block",
+                    severity,
                     (_art_label(pre),),
                     f"pre_earnings_brief ({period}) cites evidence dated after release cutoff "
                     f"{cutoff}: {', '.join(offenders[:5])}",
