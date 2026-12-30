@@ -50,3 +50,33 @@ def test_the_checkout_holds_no_database() -> None:
         "A checkout holds no database; pass an explicit --db (a scratch copy under .tmp/, or "
         "`kernel restore --db .tmp/<name>.db`)"
     )
+
+
+AGENT_SKILLS_DIR = ROOT / ".agents" / "skills"
+AGENT_SKILL_MAX_BYTES = 6_000
+REPO_PATH_REF = re.compile(r"`((?:src|directives|execution|instruction_tests)/[A-Za-z0-9_./-]+)`")
+
+
+def test_agent_skills_are_bounded_disjoint_and_live() -> None:
+    skill_dirs = sorted(p for p in AGENT_SKILLS_DIR.iterdir() if p.is_dir())
+    assert skill_dirs, "Expected repo-development skills under .agents/skills/"
+    runtime_names = {p.name for p in (ROOT / "src" / "kernel" / "skills").iterdir() if p.is_dir()}
+    overlap = {p.name for p in skill_dirs} & runtime_names
+    assert overlap == set(), f"Repo skills must not collide with src/kernel/skills/: {overlap}"
+
+    missing_refs: list[str] = []
+    for skill_dir in skill_dirs:
+        skill_file = skill_dir / "SKILL.md"
+        assert skill_file.is_file(), f"Missing {skill_file.relative_to(ROOT)}"
+        size = skill_file.stat().st_size
+        assert size <= AGENT_SKILL_MAX_BYTES, (
+            f"{skill_file.relative_to(ROOT)} is {size} B (cap {AGENT_SKILL_MAX_BYTES} B)"
+        )
+        text = skill_file.read_text(encoding="utf-8")
+        assert text.startswith("---\n") and "\nname: " in text and "\ndescription: " in text, (
+            f"{skill_file.relative_to(ROOT)} must include YAML frontmatter with name and description"
+        )
+        for ref in REPO_PATH_REF.findall(text):
+            if not (ROOT / ref).exists():
+                missing_refs.append(f"{skill_file.relative_to(ROOT)} -> {ref}")
+    assert missing_refs == [], f"Stale repo paths in .agents/skills/: {missing_refs}"
