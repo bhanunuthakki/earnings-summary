@@ -6,12 +6,13 @@ imports.
 
 A subscription is the only automatic path for kernel work. Callers go through ``llm.call()`` (or
 ``llm.writer()``), which enforces the PT protected windows, routes default prompts on ``MODEL``
-(``gemini-4-neon-high`` through ``agy``), falls back once to ``FALLBACK_MODEL``
-(``claude-opus-5-6``) when ``agy`` cannot run (quota, auth, missing CLI, or model unavailable)
-and ``fallback=True``, and records every attempt in ``runs``. Text Claude calls default to
-``CLAUDE_TRANSPORT`` (``factory_cli`` via ``droid exec`` when installed, falling back to
-``claude -p``); PDF document reads go directly to ``claude -p``. Cross-family judges and
-``modeleval`` contestants pass ``fallback=False``. ``CLAUDE_API_KEY`` (metered billing) is read
+(``gemini-4-neon-high`` through ``agy``, falling back on deferrable/unavailable failures to the
+same Gemini model on Factory ``droid`` when installed), falls back once across families to
+``FALLBACK_MODEL`` (``claude-opus-5-6``) when Gemini cannot run and ``fallback=True``, and
+records every attempt in ``runs``. Text Claude calls default to ``CLAUDE_TRANSPORT``
+(``factory_cli`` via ``droid exec`` when installed, falling back to ``claude -p``); PDF document
+reads go directly to ``claude -p``. Cross-family judges and ``modeleval`` contestants pass
+``fallback=False`` (keeping same-family transport fallback while refusing cross-family switches). ``CLAUDE_API_KEY`` (metered billing) is read
 only when the caller passes ``allow_api_key=True`` for one run and the Claude subscription reports
 quota exhaustion. No provider key is inherited by a child process, so an ambient key cannot switch
 a call to metered billing. When a Claude plan does not include the Claude model asked for, the call
@@ -67,12 +68,16 @@ DROP_ENV: tuple[str, ...] = (
 AGY_TRANSPORT = "antigravity_cli"
 AGY_MODEL = "gemini-4-neon-high"  # agy 1.6.4 names a model with its effort
 _AGY_EFFORTS = ("-low", "-medium", "-high", "-xhigh")
-_DROID_REMOVE_TOOLS = (
-    "Execute,FetchUrl,Glob,Grep,ListAutomations,LS,Read,ReadAutomation,RecommendMission,"
-    "Skill,TodoWrite,ToolSearch,WebSearch,execute-cli,fetch_url,glob-search-cli,grep_tool_cli,"
-    "automation-list-cli,ls-cli,read-cli,automation-read-cli,recommend-mission,skill,todo_write,"
-    "tool-search-cli,web_search"
-)
+_DROID_TOOLS_TTL_S = 300.0
+_DROID_TOOLS_CACHE: dict[tuple[str, str, tuple[int, int] | None], tuple[float, str]] = {}
+_DROID_UNKNOWN_TOOL = re.compile(r"unknown tool identifier", re.I)
+
+
+def clear_droid_tools_cache() -> None:
+    """Clear the per-process Factory ``droid --list-tools`` cache."""
+    _DROID_TOOLS_CACHE.clear()
+
+
 GEMINI_TRANSPORT = "gemini_api"
 GEMINI_KEY_VAR = "GEMINI_API_KEY"  # pragma: allowlist secret
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -358,6 +363,7 @@ def _claude_complete(
     documents: Sequence[bytes] = (),
     _deadline: float | None = None,
     _start: float | None = None,
+    _skip_droid: bool = False,
 ) -> Completion:
     """Run one Claude prompt on the subscription transport. Text calls prefer Factory ``droid``
     when ``CLAUDE_TRANSPORT == FACTORY_TRANSPORT`` and ``droid`` is installed, falling back to
@@ -371,7 +377,12 @@ def _claude_complete(
     active_model = model
     fallback_from: str | None = None
     primary_error: str | None = None
-    if not documents and CLAUDE_TRANSPORT == FACTORY_TRANSPORT and droid_binary() is not None:
+    if (
+        not documents
+        and not _skip_droid
+        and CLAUDE_TRANSPORT == FACTORY_TRANSPORT
+        and droid_binary() is not None
+    ):
         try:
             return droid_complete(
                 prompt,
@@ -381,7 +392,7 @@ def _claude_complete(
                 ),
             )
         except LLMError as error:
-            if not (deferrable(error) or error.reason == "model_unavailable"):
+            if not (deferrable(error) or error.reason in {"model_unavailable", "tools_unverified"}):
                 raise
             primary_error = f"{error.transport}:{error.reason}"
     try:
@@ -464,6 +475,72 @@ def _claude_complete(
         raise
 
 
+def _gemini_complete(
+    prompt: str,
+    *,
+    model: str,
+    timeout_s: int | None = None,
+    _deadline: float | None = None,
+    _start: float | None = None,
+    _for_cross_fallback: bool = False,
+) -> Completion:
+    """Run one Gemini prompt on subscription transports: primary ``agy`` CLI, falling back on
+    deferrable or unavailable-model errors to the same Gemini model on Factory ``droid`` when
+    installed. Normalizes effort once via ``agy_model()`` so both transports use the same effort.
+    Same-family transport fallback keeps ``fallback_from=None`` and records the primary error in
+    ``primary_error``. When ``agy`` failed deferrably and the optional Factory hop fails with a
+    non-deferrable error, preserves deferrability so evals pause instead of failing permanently."""
+    start = time.monotonic() if _start is None else _start
+    budget = 1200 if timeout_s is None else timeout_s
+    deadline = start + budget if _deadline is None else _deadline
+    asked = agy_model(model)
+    try:
+        if timeout_s is None and _deadline is None:
+            return agy_complete(prompt, model=asked)
+        return agy_complete(
+            prompt,
+            model=asked,
+            timeout_s=_remaining(
+                deadline,
+                budget,
+                start=start,
+                model=asked,
+                transport=AGY_TRANSPORT,
+            ),
+        )
+    except LLMError as failed:
+        if not (deferrable(failed) or failed.reason == "model_unavailable"):
+            raise
+        if droid_binary() is None:
+            raise
+        agy_error = failed
+        primary_error = f"{failed.transport}:{failed.reason}"
+    try:
+        left = _remaining(
+            deadline,
+            budget,
+            start=start,
+            model=asked,
+            transport=FACTORY_TRANSPORT,
+            primary_error=primary_error,
+        )
+        done = droid_complete(prompt, model=asked, timeout_s=left)
+        return replace(done, primary_error=_chain(primary_error, done.primary_error))
+    except LLMError as error:
+        if not _for_cross_fallback and deferrable(agy_error) and not deferrable(error):
+            # Preserve agy's deferrable reason & transport (including antigravity_cli:auth for
+            # agy_recent_status) while recording the Factory failure in primary_error.
+            raise LLMError(
+                agy_error.reason,
+                model=agy_error.model,
+                elapsed_ms=int((time.monotonic() - start) * 1000),
+                transport=agy_error.transport,
+                primary_error=_chain(error.primary_error, f"{error.transport}:{error.reason}"),
+            ) from None
+        error.primary_error = _chain(primary_error, error.primary_error)
+        raise
+
+
 def complete(
     prompt: str,
     *,
@@ -474,16 +551,17 @@ def complete(
     fallback: bool = True,
 ) -> Completion:
     """Run one prompt on the active subscription transport. ``documents`` are PDFs the model reads
-    as pages (text and image) before the prompt; since ``agy`` accepts text only, PDF reads run
-    through ``claude -p`` on ``FALLBACK_MODEL``.
+    as pages (text and image) before the prompt; since ``agy`` and ``droid`` accept text only, PDF
+    reads run through ``claude -p`` on ``FALLBACK_MODEL``.
 
-    Gemini models run through ``agy`` (prompt on stdin, ``--output-format json``). When ``agy``
-    fails with a deferrable error (quota, auth, missing CLI) or unavailable model and
-    ``fallback=True``, the call falls back once to ``FALLBACK_MODEL`` on the Claude subscription
-    CLI; the result names the model that answered, the fallback chain in ``fallback_from``, and
-    the primary failure reason in ``primary_error``. All attempts share one cumulative
-    ``timeout_s`` deadline budget. Pass ``fallback=False`` for cross-family judges and model-eval
-    contestants so a Gemini call never silently switches families to Claude.
+    Gemini models run through ``agy`` (prompt on stdin, ``--output-format json``), falling back on
+    deferrable or unavailable-model errors to the same Gemini model on Factory ``droid`` when
+    installed. When Gemini still cannot run and ``fallback=True``, the call falls back once across
+    families to ``FALLBACK_MODEL`` on Claude; the result names the model that answered, the
+    fallback chain in ``fallback_from``, and the primary failure reason in ``primary_error``. All
+    attempts share one cumulative ``timeout_s`` deadline budget. Pass ``fallback=False`` for
+    cross-family judges and model-eval contestants so a Gemini call never silently switches
+    families to Claude.
 
     With ``allow_api_key`` (the owner's per-run permission), a Claude ``quota`` failure retries
     once on ``CLAUDE_API_KEY``. A missing key fails as ``quota_no_api_key``.
@@ -504,21 +582,30 @@ def complete(
                 _start=start,
             )
         try:
-            return agy_complete(
+            return _gemini_complete(
                 prompt,
-                model=agy_model(model),
-                timeout_s=_remaining(
-                    deadline,
-                    timeout_s,
-                    start=start,
-                    model=agy_model(model),
-                    transport=AGY_TRANSPORT,
-                ),
+                model=model,
+                timeout_s=timeout_s,
+                _deadline=deadline,
+                _start=start,
+                _for_cross_fallback=fallback,
             )
         except LLMError as failed:
-            if not fallback or not (deferrable(failed) or failed.reason == "model_unavailable"):
+            # Once agy already failed eligibility and we attempted the optional Factory Gemini hop,
+            # any Factory error (except an exhausted deadline timeout) still falls through to Claude.
+            agy_failed_eligible = (
+                failed.transport == FACTORY_TRANSPORT
+                and failed.reason != "timeout"
+                and bool(failed.primary_error)
+            )
+            if not fallback or not (
+                agy_failed_eligible or deferrable(failed) or failed.reason == "model_unavailable"
+            ):
                 raise
-            primary = f"{failed.transport}:{failed.reason}"
+            primary = _chain(failed.primary_error, f"{failed.transport}:{failed.reason}")
+            skip_droid = (
+                failed.transport == FACTORY_TRANSPORT and failed.reason != "model_unavailable"
+            )
         try:
             left = _remaining(
                 deadline,
@@ -536,6 +623,7 @@ def complete(
                 allow_api_key=allow_api_key,
                 _deadline=deadline,
                 _start=start,
+                _skip_droid=skip_droid,
             )
             return replace(
                 done,
@@ -725,6 +813,8 @@ def _droid_answered(body: Mapping[str, Any], asked: str) -> str:
         if isinstance(by_model, dict) and by_model:
             names = {str(name).partition("[")[0] for name in cast("dict[str, Any]", by_model)}
             if len(names) > 1:
+                if asked in names:
+                    return asked
                 names = {name for name in names if name.startswith(asked)}
             return names.pop() if len(names) == 1 else "unknown"
     return _answered(body, asked)
@@ -741,58 +831,161 @@ def _droid_reason(text: str, default: str) -> str:
     return "quota" if (_AGY_QUOTA.search(low) or _DROID_QUOTA.search(low)) else default
 
 
+def _droid_model_and_effort(model: str) -> tuple[str, str | None]:
+    """Map an effort-suffixed Gemini name (``gemini-4-neon-high``) to Factory ``droid``'s
+    separate ``--model`` and ``--reasoning-effort`` flags."""
+    if is_gemini(model):
+        for suffix in _AGY_EFFORTS:
+            if model.endswith(suffix):
+                return model.removesuffix(suffix), suffix.lstrip("-")
+    return model, None
+
+
+def _droid_binary_stamp(binary: str) -> tuple[int, int] | None:
+    try:
+        st = os.stat(binary)
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size)
+
+
+def _droid_remove_tools(
+    binary: str, model: str, env: Mapping[str, str], timeout_s: int
+) -> tuple[str, bool]:
+    """Discover currently allowed tools for ``(binary, model)`` via ``droid exec --list-tools``
+    (cached per process with a short TTL and binary stat key) so all built-ins and user MCP
+    tools are stripped without hardcoding rot. Fails closed (raises ``tools_unverified``) if
+    discovery fails, times out, changes schema, or yields an empty allowed set."""
+    key = (binary, model, _droid_binary_stamp(binary))
+    now = time.monotonic()
+    cached = _DROID_TOOLS_CACHE.get(key)
+    if cached is not None and (now - cached[0]) < _DROID_TOOLS_TTL_S:
+        return cached[1], True
+    argv = [binary, "exec", "--model", model, "--list-tools", "--output-format", "json"]
+    with tempfile.TemporaryDirectory(prefix="kernel_llm_", ignore_cleanup_errors=True) as cwd:
+        try:
+            run = subprocess.run(
+                argv,
+                input="",
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=min(timeout_s, 30),
+                cwd=cwd,
+                env=env,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT) from None
+    if run.returncode != 0:
+        raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT)
+    try:
+        payload: object = json.loads(run.stdout)
+    except ValueError:
+        raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT) from None
+    if not isinstance(payload, list):
+        raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT)
+    allowed: set[str] = set()
+    for item in cast("list[object]", payload):
+        if not isinstance(item, dict):
+            raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT)
+        entry = cast("dict[str, Any]", item)
+        flag = entry.get("currentlyAllowed")
+        if not isinstance(flag, bool):
+            raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT)
+        if flag:
+            raw_name = entry.get("llmId") or entry.get("id")
+            if not isinstance(raw_name, str) or not raw_name.strip():
+                raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT)
+            allowed.add(raw_name.strip())
+    if not allowed:
+        raise LLMError("tools_unverified", model=model, transport=FACTORY_TRANSPORT)
+    joined = ",".join(sorted(allowed))
+    _DROID_TOOLS_CACHE[key] = (now, joined)
+    return joined, False
+
+
 def droid_complete(
     prompt: str, *, model: str = FALLBACK_MODEL, timeout_s: int = 1200
 ) -> Completion:
     """Run one prompt (delivered on stdin) through Factory ``droid exec --output-format json``.
 
-    Hard-disables file, shell, web, automation, and skill tools via ``--remove-tools`` and
+    Hard-disables all allowed built-in and user MCP tools discovered via ``--list-tools`` (failing
+    closed as ``tools_unverified`` if discovery fails or returns an unverified schema) plus
     ``--disable-builtin-skills``, runs in an empty temporary folder, and strips all ambient
     provider API keys via ``DROP_ENV``."""
     binary = droid_binary()
     if binary is None:
         raise LLMError("no_cli", model=model, transport=FACTORY_TRANSPORT)
-    argv = [
-        binary,
-        "exec",
-        "--output-format",
-        "json",
-        "--model",
-        model,
-        "--disable-builtin-skills",
-        "--remove-tools",
-        _DROID_REMOVE_TOOLS,
-    ]
+    base_model, effort = _droid_model_and_effort(model)
+    env = _env()
     start = time.monotonic()
+    deadline = start + timeout_s
 
     def fail(reason: str) -> LLMError:
         elapsed = int((time.monotonic() - start) * 1000)
         return LLMError(reason, model=model, elapsed_ms=elapsed, transport=FACTORY_TRANSPORT)
 
-    run = _spawn(argv, prompt, _env(), timeout_s, fail)
-    elapsed_ms = int((time.monotonic() - start) * 1000)
-    try:
-        payload: object = json.loads(run.stdout)
-    except ValueError:
-        payload = None
-    body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
-    result = body.get("result")
-    if run.returncode != 0 or body.get("is_error"):
-        seen = (result if isinstance(result, str) else "") + "\n" + run.stdout + "\n" + run.stderr
-        default = f"exit_{run.returncode}" if run.returncode else "bad_output"
-        raise fail(_droid_reason(seen, default))
-    if not isinstance(result, str) or not result.strip():
-        raise fail("bad_output")
-    usage = body.get("usage")
-    tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
-    return Completion(
-        result.strip(),
-        _droid_answered(body, model),
-        transport=FACTORY_TRANSPORT,
-        elapsed_ms=elapsed_ms,
-        input_tokens=_num(tokens.get("input_tokens")),
-        output_tokens=_num(tokens.get("output_tokens")),
-    )
+    def build_argv(removed: str) -> list[str]:
+        cmd = [binary, "exec", "--output-format", "json", "--model", base_model]
+        if effort is not None:
+            cmd += ["--reasoning-effort", effort]
+        cmd += ["--disable-builtin-skills", "--remove-tools", removed]
+        return cmd
+
+    cache_key = (binary, base_model, _droid_binary_stamp(binary))
+    for attempt in range(2):
+        try:
+            removed, was_cached = _droid_remove_tools(
+                binary,
+                base_model,
+                env,
+                _remaining(
+                    deadline, timeout_s, start=start, model=model, transport=FACTORY_TRANSPORT
+                ),
+            )
+        except LLMError as error:
+            if error.reason == "tools_unverified":
+                raise fail("tools_unverified") from None
+            raise
+        argv = build_argv(removed)
+        run = _spawn(
+            argv,
+            prompt,
+            env,
+            _remaining(deadline, timeout_s, start=start, model=model, transport=FACTORY_TRANSPORT),
+            fail,
+        )
+        elapsed_ms = int((time.monotonic() - start) * 1000)
+        try:
+            payload: object = json.loads(run.stdout)
+        except ValueError:
+            payload = None
+        body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
+        result = body.get("result")
+        if run.returncode != 0 or body.get("is_error"):
+            seen = (
+                (result if isinstance(result, str) else "") + "\n" + run.stdout + "\n" + run.stderr
+            )
+            if attempt == 0 and was_cached and _DROID_UNKNOWN_TOOL.search(seen):
+                _DROID_TOOLS_CACHE.pop(cache_key, None)
+                continue
+            default = f"exit_{run.returncode}" if run.returncode else "bad_output"
+            raise fail(_droid_reason(seen, default))
+        if not isinstance(result, str) or not result.strip():
+            raise fail("bad_output")
+        usage = body.get("usage")
+        tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
+        return Completion(
+            result.strip(),
+            _droid_answered(body, base_model),
+            transport=FACTORY_TRANSPORT,
+            elapsed_ms=elapsed_ms,
+            input_tokens=_num(tokens.get("input_tokens")),
+            output_tokens=_num(tokens.get("output_tokens")),
+        )
+    raise fail("bad_output")
 
 
 def agy_model(model: str) -> str:
@@ -1084,7 +1277,7 @@ def call(
         if is_gemini(model) and not fallback:
             if documents:
                 raise LLMError("documents_unsupported", model=model, transport=AGY_TRANSPORT)
-            return agy_complete(prompt, model=agy_model(model))
+            return _gemini_complete(prompt, model=model)
         extra: dict[str, Any] = {}
         if allow_api_key:
             extra["allow_api_key"] = True

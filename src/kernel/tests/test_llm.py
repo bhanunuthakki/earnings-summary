@@ -23,6 +23,13 @@ def _which(name: str) -> str | None:
     return None if name == "droid" else f"/bin/{name}"
 
 
+@pytest.fixture(autouse=True)
+def _clear_droid_tools_cache() -> Any:
+    llm.clear_droid_tools_cache()
+    yield
+    llm.clear_droid_tools_cache()
+
+
 def _fake(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], **kw: Any) -> None:
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         seen.update(argv=argv, **kwargs)
@@ -954,12 +961,24 @@ def _which_all(name: str) -> str:
     return f"/bin/{name}"
 
 
-def test_droid_complete_parses_by_model_strips_tools_and_drops_keys(
+_SAMPLE_DROID_TOOLS = json.dumps(
+    [
+        {"id": "execute-cli", "llmId": "Execute", "currentlyAllowed": True},
+        {"id": "read-cli", "llmId": "Read", "currentlyAllowed": True},
+        {"id": "tool-search-cli", "llmId": "ToolSearch", "currentlyAllowed": True},
+        {"id": "web_search", "llmId": "WebSearch", "currentlyAllowed": True},
+        {"id": "linear_issues", "llmId": "linear__list_issues", "currentlyAllowed": True},
+        {"id": "edit-cli", "llmId": "Edit", "currentlyAllowed": False},
+    ]
+)
+
+
+def test_droid_complete_discovers_tools_caches_strips_mcp_and_drops_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     for name in llm.DROP_ENV:
         monkeypatch.setenv(name, "placeholder")
-    seen: dict[str, Any] = {}
+    calls: list[dict[str, Any]] = []
     body = {
         "type": "result",
         "subtype": "success",
@@ -968,12 +987,17 @@ def test_droid_complete_parses_by_model_strips_tools_and_drops_keys(
         "usage": {
             "input_tokens": 12,
             "output_tokens": 5,
-            "by_model": {"claude-opus-5-6[1m]": {"input_tokens": 12, "output_tokens": 5}},
+            "by_model": {
+                "claude-opus-5-6[1m]": {"input_tokens": 12, "output_tokens": 5},
+                "claude-opus-5-6-fast": {"input_tokens": 1, "output_tokens": 1},
+            },
         },
     }
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        seen.update(argv=argv, **kwargs)
+        calls.append({"argv": argv, **kwargs})
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
         return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
 
     monkeypatch.setattr(llm.shutil, "which", _which_all)
@@ -987,16 +1011,140 @@ def test_droid_complete_parses_by_model_strips_tools_and_drops_keys(
         5,
     )
     assert done.cost_usd is None
+    assert len(calls) == 2 and "--list-tools" in calls[0]["argv"]
+    seen = calls[1]
     argv = seen["argv"]
     assert argv[:4] == ["/bin/droid", "exec", "--output-format", "json"]
     assert argv[argv.index("--model") + 1] == CLAUDE
+    assert "--reasoning-effort" not in argv
     assert "--disable-builtin-skills" in argv
     removed = argv[argv.index("--remove-tools") + 1]
-    assert "Execute" in removed and "Read" in removed and "WebSearch" in removed
+    assert removed == "Execute,Read,ToolSearch,WebSearch,linear__list_issues"
+    assert "Edit" not in removed
     assert seen["input"] == PRIVATE_PROMPT and PRIVATE_PROMPT not in " ".join(argv)
-    assert seen["timeout"] == 45
+    assert 1 <= seen["timeout"] <= 45
     assert not (set(llm.DROP_ENV) & set(seen["env"]))
     assert "FACTORY_API_KEY" in llm.DROP_ENV
+
+    # Second call reuses the cached tool list without invoking --list-tools again.
+    llm.droid_complete(PRIVATE_PROMPT, model=CLAUDE, timeout_s=45)
+    assert len(calls) == 3 and "--list-tools" not in calls[2]["argv"]
+
+
+@pytest.mark.parametrize(
+    ("list_code", "list_out", "raises"),
+    [
+        (1, "", None),
+        (0, "not json", None),
+        (0, json.dumps({"not": "a list"}), None),
+        (0, json.dumps([]), None),
+        (0, json.dumps([{"llmId": "Read", "currentlyAllowed": False}]), None),
+        (0, json.dumps([{"llmId": "Read"}]), None),
+        (0, json.dumps([{"llmId": "Read", "currentlyAllowed": "yes"}]), None),
+        (0, json.dumps([{"llmId": "   ", "currentlyAllowed": True}]), None),
+        (0, "", subprocess.TimeoutExpired(["/bin/droid"], 30)),
+    ],
+)
+def test_droid_tool_discovery_fails_closed_without_caching_and_falls_back_to_claude(
+    monkeypatch: pytest.MonkeyPatch,
+    list_code: int,
+    list_out: str,
+    raises: Exception | None,
+) -> None:
+    calls: list[list[str]] = []
+
+    def run_bad_discovery(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if "--list-tools" in argv:
+            if raises is not None:
+                raise raises
+            return subprocess.CompletedProcess(argv, list_code, list_out, "err")
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run_bad_discovery)
+    with pytest.raises(llm.LLMError) as caught:
+        llm.droid_complete("p", model=CLAUDE)
+    assert (caught.value.reason, caught.value.transport) == (
+        "tools_unverified",
+        llm.FACTORY_TRANSPORT,
+    )
+    assert len(calls) == 1 and "--list-tools" in calls[0]
+
+    # Same model must re-probe (failure was never cached), and direct Claude call falls back to claude -p.
+    calls.clear()
+    done = llm.complete("p", model=CLAUDE)
+    assert (done.text, done.transport, done.primary_error) == (
+        "readout",
+        llm.TRANSPORT,
+        f"{llm.FACTORY_TRANSPORT}:tools_unverified",
+    )
+    assert [c[0] for c in calls] == ["/bin/droid", "/bin/claude"]
+    assert "--list-tools" in calls[0]
+
+
+def test_droid_cache_ttl_stale_retry_and_shared_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr(llm.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+
+    calls: list[tuple[list[str], int]] = []
+    stale_tools = json.dumps([{"llmId": "OldRemovedTool", "currentlyAllowed": True}])
+    list_replies = [stale_tools, _SAMPLE_DROID_TOOLS, _SAMPLE_DROID_TOOLS]
+    reject_stale = False
+
+    def run_retry(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append((argv, int(kwargs["timeout"])))
+        now[0] += 5.0
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, list_replies.pop(0), "")
+        if "OldRemovedTool" in argv and not reject_stale:
+            return subprocess.CompletedProcess(
+                argv, 0, json.dumps({"is_error": False, "result": "first"}), ""
+            )
+        if "OldRemovedTool" in argv:
+            return subprocess.CompletedProcess(
+                argv, 1, "", "Error: Unknown tool identifier(s): OldRemovedTool"
+            )
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps(
+                {
+                    "is_error": False,
+                    "result": "healed",
+                    "usage": {"by_model": {"gemini-4-neon": {}, "gemini-4-neon-mini": {}}},
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(llm.subprocess, "run", run_retry)
+    assert llm.droid_complete("p", model="gemini-4-neon-xhigh", timeout_s=40).text == "first"
+    assert [t for _, t in calls] == [30, 35]
+
+    # Stale cached tool rejected -> invalidates cache, re-discovers, retries once within shared budget.
+    calls.clear()
+    reject_stale = True
+    done = llm.droid_complete("p", model="gemini-4-neon-xhigh", timeout_s=40)
+    assert (done.text, done.model) == ("healed", "gemini-4-neon")
+    assert len(calls) == 3
+    assert "--list-tools" in calls[1][0]
+    assert [t for _, t in calls] == [40, 30, 30]
+    final_argv = calls[2][0]
+    assert final_argv[final_argv.index("--model") + 1] == "gemini-4-neon"
+    assert final_argv[final_argv.index("--reasoning-effort") + 1] == "xhigh"
+    assert final_argv[final_argv.index("--remove-tools") + 1] == (
+        "Execute,Read,ToolSearch,WebSearch,linear__list_issues"
+    )
+
+    # Advancing past TTL forces a fresh --list-tools probe even without an unknown-tool error.
+    calls.clear()
+    now[0] += 305.0
+    assert llm.droid_complete("p", model="gemini-4-neon-xhigh", timeout_s=40).text == "healed"
+    assert len(calls) == 2 and "--list-tools" in calls[0][0]
 
 
 @pytest.mark.parametrize(
@@ -1014,6 +1162,8 @@ def test_droid_complete_classifies_errors(
     monkeypatch: pytest.MonkeyPatch, code: int, stdout: str, stderr: str, expected: str
 ) -> None:
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
         return subprocess.CompletedProcess(argv, code, stdout, stderr)
 
     monkeypatch.setattr(llm.shutil, "which", _which_all)
@@ -1035,6 +1185,8 @@ def test_default_claude_text_uses_factory_droid_while_pdfs_stay_on_claude(
     calls: list[list[str]] = []
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
         calls.append(argv)
         if argv[0] == "/bin/droid":
             return subprocess.CompletedProcess(
@@ -1061,56 +1213,223 @@ def test_default_claude_text_uses_factory_droid_while_pdfs_stay_on_claude(
     assert calls[-1][0] == "/bin/claude"
 
 
-def test_agy_falls_back_to_factory_droid_and_droid_falls_back_to_claude(
+def test_agy_falls_back_to_factory_gemini_before_claude_and_preserves_family_on_no_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    calls: list[str] = []
+    calls: list[tuple[str, str, str | None]] = []
 
-    def run_agy_to_droid(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(argv[0])
+    def run_agy_to_droid_gemini(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
+        model_arg = argv[argv.index("--model") + 1]
+        effort_arg = (
+            argv[argv.index("--reasoning-effort") + 1] if "--reasoning-effort" in argv else None
+        )
+        calls.append((argv[0], model_arg, effort_arg))
         if argv[0] == "/bin/agy":
-            return subprocess.CompletedProcess(argv, 1, "", "Please sign in")
+            return subprocess.CompletedProcess(argv, 1, "", "You have exhausted your quota")
         return subprocess.CompletedProcess(
             argv,
             0,
             json.dumps(
                 {
                     "is_error": False,
-                    "result": "fallback-ok",
-                    "usage": {"by_model": {CLAUDE: {"input_tokens": 1, "output_tokens": 1}}},
+                    "result": "neon-via-factory",
+                    "usage": {
+                        "by_model": {"gemini-4-neon": {"input_tokens": 2, "output_tokens": 1}}
+                    },
                 }
             ),
             "",
         )
 
     monkeypatch.setattr(llm.shutil, "which", _which_all)
-    monkeypatch.setattr(llm.subprocess, "run", run_agy_to_droid)
+    monkeypatch.setattr(llm.subprocess, "run", run_agy_to_droid_gemini)
+    # 1. Default fallback=True stays on Gemini via Factory before ever touching Claude.
     done = llm.complete(PRIVATE_PROMPT)
     assert (done.text, done.model, done.transport, done.fallback_from, done.primary_error) == (
-        "fallback-ok",
-        CLAUDE,
+        "neon-via-factory",
+        "gemini-4-neon",
         llm.FACTORY_TRANSPORT,
-        llm.MODEL,
-        f"{llm.AGY_TRANSPORT}:auth",
+        None,
+        f"{llm.AGY_TRANSPORT}:quota",
     )
-    assert calls == ["/bin/agy", "/bin/droid"]
+    assert calls == [("/bin/agy", llm.MODEL, None), ("/bin/droid", "gemini-4-neon", "high")]
 
+    # 2. Unsuffixed Gemini model normalizes to -high on BOTH agy and Factory (no effort drift).
     calls.clear()
+    no_cross = llm.complete(PRIVATE_PROMPT, model="gemini-4-neon", fallback=False)
+    assert (no_cross.model, no_cross.transport, no_cross.fallback_from, no_cross.primary_error) == (
+        "gemini-4-neon",
+        llm.FACTORY_TRANSPORT,
+        None,
+        f"{llm.AGY_TRANSPORT}:quota",
+    )
+    assert calls == [("/bin/agy", llm.MODEL, None), ("/bin/droid", "gemini-4-neon", "high")]
 
-    def run_droid_to_claude(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
-        calls.append(argv[0])
+    # 3. When both agy and Factory hit quota:
+    #    - fallback=False pauses without switching families to Claude;
+    #    - fallback=True skips retrying Factory for Opus and goes straight to claude -p.
+    def run_both_quota(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
+        model_arg = argv[argv.index("--model") + 1]
+        calls.append((argv[0], model_arg, None))
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", "You have exhausted your quota")
         if argv[0] == "/bin/droid":
             return subprocess.CompletedProcess(argv, 1, "", "Insufficient credits")
         return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
 
-    monkeypatch.setattr(llm.subprocess, "run", run_droid_to_claude)
-    recovered = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
-    assert (recovered.text, recovered.transport, recovered.primary_error) == (
+    monkeypatch.setattr(llm.subprocess, "run", run_both_quota)
+    calls.clear()
+    with pytest.raises(llm.LLMError) as paused:
+        llm.complete(PRIVATE_PROMPT, fallback=False)
+    assert (paused.value.reason, paused.value.transport, paused.value.primary_error) == (
+        "quota",
+        llm.FACTORY_TRANSPORT,
+        f"{llm.AGY_TRANSPORT}:quota",
+    )
+    assert llm.deferrable(paused.value)
+    assert calls == [("/bin/agy", llm.MODEL, None), ("/bin/droid", "gemini-4-neon", None)]
+
+    calls.clear()
+    recovered = llm.complete(PRIVATE_PROMPT, fallback=True)
+    assert (
+        recovered.text,
+        recovered.model,
+        recovered.transport,
+        recovered.fallback_from,
+        recovered.primary_error,
+    ) == (
+        "readout",
+        CLAUDE,
+        llm.TRANSPORT,
+        llm.MODEL,
+        f"{llm.AGY_TRANSPORT}:quota -> {llm.FACTORY_TRANSPORT}:quota",
+    )
+    assert calls == [
+        ("/bin/agy", llm.MODEL, None),
+        ("/bin/droid", "gemini-4-neon", None),
+        ("/bin/claude", CLAUDE, None),
+    ]
+
+    # 4. If Factory rejects Gemini as model_unavailable (not Factory quota/auth), Claude fallback still tries Factory Opus.
+    def run_factory_gemini_unavailable(
+        argv: list[str], **kwargs: Any
+    ) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
+        model_arg = argv[argv.index("--model") + 1]
+        calls.append((argv[0], model_arg, None))
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", "Please sign in")
+        if argv[0] == "/bin/droid" and model_arg == "gemini-4-neon":
+            return subprocess.CompletedProcess(argv, 1, "", "Invalid model: gemini-4-neon")
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps(
+                {
+                    "is_error": False,
+                    "result": "opus-via-factory",
+                    "usage": {"by_model": {CLAUDE: {"input_tokens": 1, "output_tokens": 1}}},
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(llm.subprocess, "run", run_factory_gemini_unavailable)
+    calls.clear()
+    cross = llm.complete(PRIVATE_PROMPT, fallback=True)
+    assert (cross.text, cross.model, cross.transport, cross.fallback_from, cross.primary_error) == (
+        "opus-via-factory",
+        CLAUDE,
+        llm.FACTORY_TRANSPORT,
+        llm.MODEL,
+        f"{llm.AGY_TRANSPORT}:auth -> {llm.FACTORY_TRANSPORT}:model_unavailable",
+    )
+    assert calls == [
+        ("/bin/agy", llm.MODEL, None),
+        ("/bin/droid", "gemini-4-neon", None),
+        ("/bin/droid", CLAUDE, None),
+    ]
+
+    # 5. Direct Claude call on Factory quota still falls back to claude -p.
+    calls.clear()
+    monkeypatch.setattr(llm.subprocess, "run", run_both_quota)
+    claude_rec = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
+    assert (claude_rec.text, claude_rec.transport, claude_rec.primary_error) == (
         "readout",
         llm.TRANSPORT,
         f"{llm.FACTORY_TRANSPORT}:quota",
     )
-    assert calls == ["/bin/droid", "/bin/claude"]
+    assert calls == [("/bin/droid", CLAUDE, None), ("/bin/claude", CLAUDE, None)]
+
+
+@pytest.mark.parametrize(
+    ("droid_code", "droid_out", "droid_err", "expected_droid_reason"),
+    [
+        (1, "", "unexpected crash", "exit_1"),
+        (0, "not json", "", "bad_output"),
+        (1, "", "Invalid model: gemini-4-neon", "model_unavailable"),
+    ],
+)
+def test_broken_factory_hop_never_blocks_claude_or_breaks_eval_deferral(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    droid_code: int,
+    droid_out: str,
+    droid_err: str,
+    expected_droid_reason: str,
+) -> None:
+    calls: list[tuple[str, str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
+        model_arg = argv[argv.index("--model") + 1]
+        calls.append((argv[0], model_arg))
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", "Please sign in")
+        if argv[0] == "/bin/droid":
+            return subprocess.CompletedProcess(argv, droid_code, droid_out, droid_err)
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+
+    # fallback=True: continues to Claude despite a broken optional Factory Gemini hop.
+    done = llm.complete(PRIVATE_PROMPT, fallback=True)
+    assert (done.text, done.model, done.fallback_from) == ("readout", CLAUDE, llm.MODEL)
+    assert f"{llm.AGY_TRANSPORT}:auth" in (done.primary_error or "")
+    assert f"{llm.FACTORY_TRANSPORT}:{expected_droid_reason}" in (done.primary_error or "")
+    if expected_droid_reason != "model_unavailable":
+        # Skipped retrying broken Factory for Opus.
+        assert calls == [
+            ("/bin/agy", llm.MODEL),
+            ("/bin/droid", "gemini-4-neon"),
+            ("/bin/claude", CLAUDE),
+        ]
+
+    # fallback=False: preserves agy's deferrable auth failure so evals pause & agy_recent_status sees auth_failed.
+    calls.clear()
+    with pytest.raises(llm.LLMError) as paused:
+        llm.complete(PRIVATE_PROMPT, fallback=False)
+    assert (paused.value.reason, paused.value.transport, paused.value.primary_error) == (
+        "auth",
+        llm.AGY_TRANSPORT,
+        f"{llm.FACTORY_TRANSPORT}:{expected_droid_reason}",
+    )
+    assert llm.deferrable(paused.value)
+    assert calls == [("/bin/agy", llm.MODEL), ("/bin/droid", "gemini-4-neon")]
+
+    store = KernelStore.create(tmp_path / "k.db")
+    try:
+        llm.record(store, paused.value, ticker="ACME", purpose="judge", prompt=PRIVATE_PROMPT)
+        assert llm.agy_recent_status(store) == "auth_failed"
+    finally:
+        store.close()
 
 
 def test_claude_org_disabled_classifies_as_auth(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1131,6 +1450,8 @@ def test_droid_only_models_route_to_factory_and_reject_documents(
     calls: list[list[str]] = []
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if "--list-tools" in argv:
+            return subprocess.CompletedProcess(argv, 0, _SAMPLE_DROID_TOOLS, "")
         calls.append(argv)
         return subprocess.CompletedProcess(
             argv, 0, json.dumps({"is_error": False, "result": "astra-ok"}), ""

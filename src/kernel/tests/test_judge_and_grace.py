@@ -566,6 +566,7 @@ def test_a_paused_eval_exits_0_and_trust_shows_it_quietly(
         return False
 
     monkeypatch.setattr(llm, "agy_complete", paused)
+    monkeypatch.setattr(llm, "droid_binary", lambda: None)
     monkeypatch.setattr(modeleval, "case_prompt", evidence)
     monkeypatch.setattr(lens_cli, "_blocked", open_window)
     grade = ["eval", "grade", "--db", str(db), "--ticker", "acme", "--purpose", "readout"]
