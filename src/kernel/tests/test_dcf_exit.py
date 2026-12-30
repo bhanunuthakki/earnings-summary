@@ -490,3 +490,116 @@ def test_w4_flags_large_wc_ratio_jump_and_persistent_other_operating_pct(tmp_pat
     assert any("Y5 (-1.0% of rev)" in f.words for f in w4)
     assert any("Y10 (+1.0% of rev)" in f.words for f in w4)
     store.close()
+
+
+def test_paid_out_fcfe_exact_irr_moic_distinct_y5_and_guards() -> None:
+    """Numeric verification of Option B paid-out Exit IRR for platform_fcfe."""
+    # Exact hand-solvable 10% IRR stream: invest $1,000 (price 10 x 100 shares), collect $100/yr
+    # FCFE, exit at 10x net_income=$100 ($1,000 exit equity) -> exact IRR = 10.0%, Y5 MOIC = 1.5x.
+    rows = [{"year": y, "fcfe": 100.0, "net_income": 100.0} for y in range(1, 11)]
+    inputs = {"price": 10.0, "shares": 100.0, "exit_pe": 10.0}
+    out = dcf_exit.paid_out_fcfe(inputs, rows)
+    assert out["5"]["irr"] == pytest.approx(0.10, abs=1e-6)
+    assert out["5"]["moic"] == pytest.approx(1.50, abs=1e-6)
+    assert out["5"]["basis_label"] == "P/E" and out["5"]["exit_multiple"] == 10.0
+    assert out["10"]["irr"] == pytest.approx(0.10, abs=1e-6)
+    assert out["10"]["moic"] == pytest.approx(2.00, abs=1e-6)
+    # Verify NPV at returned IRR is zero
+    for h in ("5", "10"):
+        r = out[h]["irr"]
+        npv = sum(a / (1.0 + r) ** t for t, a in out[h]["flows"])
+        assert npv == pytest.approx(0.0, abs=1e-5)
+
+    # Distinct exit_pe_y5 overrides base exit_pe only at Y5; even works if base exit_pe is absent.
+    distinct = dcf_exit.paid_out_fcfe(
+        {"price": 10.0, "shares": 100.0, "exit_pe_y5": 15.0, "exit_pe": 10.0}, rows
+    )
+    assert distinct["5"]["exit_multiple"] == 15.0 and distinct["10"]["exit_multiple"] == 10.0
+    assert distinct["5"]["moic"] == pytest.approx(2.00, abs=1e-6)
+    assert distinct["5"]["irr"] > distinct["10"]["irr"]
+
+    y5_only = dcf_exit.paid_out_fcfe({"price": 10.0, "shares": 100.0, "exit_pe_y5": 12.0}, rows)
+    assert set(y5_only) == {"5"} and y5_only["5"]["exit_multiple"] == 12.0
+
+    # Non-positive net income yields irr=None, moic=None with explicit reason.
+    neg_rows = [{"year": y, "fcfe": 10.0, "net_income": -5.0} for y in range(1, 11)]
+    guarded = dcf_exit.paid_out_fcfe(inputs, neg_rows)
+    assert guarded["5"]["irr"] is None and guarded["5"]["irr_reason"] == "non_positive_net_income"
+    assert guarded["5"]["moic"] is None
+
+
+def test_paid_out_fcff_exact_irr_fx_stub_sbc_and_perpetuity() -> None:
+    """Numeric verification of Option B paid-out Exit IRR for fcff across FX/ADR, stub timing,
+    YTD FCF subtraction, ex-SBC exit multiple ramp, Perpetuity, and guards."""
+    # 1. Undated exact 10% IRR check with FX/ADR conversion:
+    #    USD price = $20, adr_ratio = 2.0, fx_to_usd = 0.5 -> local_price = 20 / (2 * 0.5) = 20.0.
+    #    100 shares -> purchase = -2,000 local. Cash 200 @ 5%, debt 0, tax 20% -> +8 after-tax int.
+    #    FCF = 192/yr -> payout = 200/yr. EBITDA post-SBC = 180, exit 10x -> EV = 1,800,
+    #    exit equity = 1,800 + 200 = 2,000 -> exact 10.0% IRR at Y5 & Y10!
+    rows = [
+        {"year": y, "revenue": 1000.0, "ebit": 150.0, "da": 50.0, "fcf": 192.0}
+        for y in range(1, 11)
+    ]
+    base_f: dict[str, Any] = {
+        "price": 20.0,
+        "adr_ratio": 2.0,
+        "fx_to_usd": 0.5,
+        "diluted_shares_m": 100.0,
+        "cash_m": 200.0,
+        "total_debt_m": 0.0,
+        "cash_yield": 0.05,
+        "cost_of_debt": 0.0,
+        "tax_rate": 0.20,
+        "terminal_method": "Exit Multiple",
+        "terminal_basis": "EBITDA",
+        "exit_multiple": 10.0,
+        "margin_basis": "ex_sbc",
+        "near_sbc_pct": 0.02,  # 20 on 1000 rev -> ebit_post = 130, EBITDA = 180
+        "terminal_sbc_pct": 0.02,
+        "ytd:fcf_m": 999.0,  # MUST be ignored when undated!
+    }
+    undated = dcf_exit.paid_out_fcff(base_f, rows, wacc=0.10)
+    assert undated["5"]["irr"] == pytest.approx(0.10, abs=1e-6)
+    assert undated["5"]["moic"] == pytest.approx(1.50, abs=1e-6)
+    assert undated["10"]["irr"] == pytest.approx(0.10, abs=1e-6)
+    assert undated["10"]["moic"] == pytest.approx(2.00, abs=1e-6)
+
+    # 2. Dated stub (0.5 yr left) + YTD FCF deduction + ex-SBC ramp (4% near -> 0% term -> 2.222% at Y5):
+    val_day = dt.date(2026, 7, 2).toordinal()
+    fye_day = val_day + 183  # ~0.501 yr
+    dated_f = {
+        **base_f,
+        "valuation_date": val_day,
+        "fiscal_year_end": fye_day,
+        "ytd:fcf_m": 92.0,  # leaves 100 FCF + 0.501 * 8 = 104.01 in stub year
+        "near_sbc_pct": 0.04,
+        "terminal_sbc_pct": 0.00,
+        "exit_multiple_y5": 12.0,
+    }
+    dated = dcf_exit.paid_out_fcff(dated_f, rows, wacc=0.10)
+    # Y5 SBC rate = 0.04 + (0 - 0.04) * 4 / 9 = 0.022222..., ebit_post = 127.778, EBITDA = 177.778
+    expected_y5_ev = 12.0 * (150.0 - (0.04 - 0.04 * 4 / 9) * 1000.0 + 50.0)
+    assert dated["5"]["exit_ev_m"] == pytest.approx(expected_y5_ev, rel=1e-6)
+    assert dated["5"]["flows"][1][1] == pytest.approx(
+        (192.0 - 92.0) + (183 / dcf_exit.DAYS) * 8.0, rel=1e-5
+    )
+    assert dated["5"]["holding_years"] == pytest.approx(183 / dcf_exit.DAYS + 4.0, rel=1e-6)
+    for h in ("5", "10"):
+        r = dated[h]["irr"]
+        assert r is not None
+        assert sum(a / (1.0 + r) ** t for t, a in dated[h]["flows"]) == pytest.approx(0.0, abs=1e-3)
+
+    # 3. Perpetuity branch + wacc <= g guard
+    perp_f = {**base_f, "terminal_method": "Perpetuity", "terminal_growth_g": 0.03}
+    perp = dcf_exit.paid_out_fcff(perp_f, rows, wacc=0.10)
+    assert perp["5"]["basis_label"] == "Perpetuity" and perp["5"]["exit_multiple"] is None
+    assert perp["5"]["exit_ev_m"] == pytest.approx(192.0 * 1.03 / 0.07, rel=1e-6)
+    assert perp["5"]["irr"] is not None
+    assert dcf_exit.paid_out_fcff(perp_f, rows, wacc=0.03) == {}  # wacc <= g skipped
+
+    # 4. Non-positive exit EV guard
+    neg_rows = [
+        {"year": y, "revenue": 100.0, "ebit": -50.0, "da": 5.0, "fcf": -40.0} for y in range(1, 11)
+    ]
+    neg = dcf_exit.paid_out_fcff(base_f, neg_rows, wacc=0.10)
+    assert neg["5"]["irr"] is None and neg["5"]["irr_reason"] == "non_positive_exit_ev"

@@ -35,6 +35,17 @@ class Tier(NamedTuple):
         return "tier_a_pending" if self.tier == "tier_a" and not self.built else self.tier
 
 
+def _has_specialized_model(store: KernelStore, ticker: str) -> bool:
+    """True when the company's latest DCF uses any specialized non-``fcff`` engine registered in
+    ``dcf.ENGINES`` (e.g. ``platform_fcfe``, ``bank_excess_return``, ``meli_sotp``)."""
+    latest = dcf.latest(store, ticker)
+    if latest is None:
+        return False
+    detail = cast(dict[str, Any], json.loads(latest["detail_json"] or "{}"))
+    engine = str(detail.get("engine") or "")
+    return engine in dcf.ENGINES and engine != "fcff"
+
+
 def of(store: KernelStore, ticker: str, group: str | None = None) -> Tier:
     """The tier in force; ``group`` saves the look-up of a caller that knows the list."""
     ticker = issuers.kernel_ticker(ticker)
@@ -43,7 +54,8 @@ def of(store: KernelStore, ticker: str, group: str | None = None) -> Tier:
     chosen = cast(dict[str, Any], json.loads(row["detail_json"])) if row else {}
     override = chosen if chosen.get("tier") in TIERS else None
     tier = str(override["tier"]) if override else OF_LIST.get(group, "none")
-    return Tier(group, tier, dcf_drivers.load_spec(ticker) is not None, override)
+    built = dcf_drivers.load_spec(ticker) is not None or _has_specialized_model(store, ticker)
+    return Tier(group, tier, built, override)
 
 
 def set_tier(

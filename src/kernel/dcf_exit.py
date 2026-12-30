@@ -153,12 +153,219 @@ def paid_out(
             "holding_years": holding_years,
             "cash_basis": "paid_out",
             "shares_basis": "constant",
+            "basis_label": "EBITDA",
             "exit_multiple": multiple,
             "exit_ev_m": ev,
             "exit_equity_m": exit_equity,
             "exit_ev_sales": ev_sales,
             "exit_ev_ufcf": ev_ufcf,
             "implied_g": imp_g,
+            "irr": irr,
+            "irr_reason": reason,
+            "moic": moic,
+            "flows": [[round(t, 6), round(a, 6)] for t, a in flows],
+        }
+    return out
+
+
+def paid_out_fcfe(
+    f: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Compute Option B (``paid_out``) Year-5 and Year-10 Exit IRR for ``platform_fcfe``.
+
+    Uses integer-year payout timing (``1..n``), matching ``dcf.platform_fcfe``'s discounting."""
+    raw_price, raw_shares = f.get("price"), f.get("shares")
+    if not isinstance(raw_price, (int, float)) or isinstance(raw_price, bool):
+        return {}
+    if not isinstance(raw_shares, (int, float)) or isinstance(raw_shares, bool):
+        return {}
+    price, shares = float(raw_price), float(raw_shares)
+    if price <= 0.0 or shares <= 0.0:
+        return {}
+    purchase = -price * shares
+    payouts = [float(r.get("fcfe") or 0.0) for r in rows]
+    raw_base_pe = f.get("exit_pe")
+    base_pe = (
+        float(raw_base_pe)
+        if isinstance(raw_base_pe, (int, float))
+        and not isinstance(raw_base_pe, bool)
+        and float(raw_base_pe) > 0.0
+        else None
+    )
+
+    out: dict[str, dict[str, Any]] = {}
+    for horizon, key in ((5, "exit_pe_y5"), (10, "exit_pe")):
+        if horizon > len(rows):
+            continue
+        raw_mult = f.get(key)
+        if (
+            isinstance(raw_mult, (int, float))
+            and not isinstance(raw_mult, bool)
+            and float(raw_mult) > 0.0
+        ):
+            multiple = float(raw_mult)
+        elif base_pe is not None:
+            multiple = base_pe
+        else:
+            continue
+        row = rows[horizon - 1]
+        ni = float(row.get("net_income") or 0.0)
+        exit_equity = multiple * ni
+        holding_years = float(horizon)
+        flows: list[tuple[float, float]] = [
+            (0.0, purchase),
+            *((float(k + 1), payouts[k]) for k in range(horizon)),
+            (holding_years, exit_equity),
+        ]
+        irr: float | None
+        reason: str | None
+        if ni <= 0.0:
+            irr, reason = None, "non_positive_net_income"
+        elif exit_equity <= 0.0:
+            irr, reason = None, "non_positive_exit_equity"
+        else:
+            irr = xirr(flows)
+            reason = None if irr is not None else "non_unique_or_unbounded_irr"
+        moic = (
+            (sum(payouts[:horizon]) + exit_equity) / abs(purchase)
+            if ni > 0.0 and exit_equity > 0.0
+            else None
+        )
+        out[str(horizon)] = {
+            "horizon": horizon,
+            "holding_years": holding_years,
+            "cash_basis": "paid_out",
+            "shares_basis": "constant",
+            "basis_label": "P/E",
+            "exit_multiple": multiple,
+            "exit_equity_m": exit_equity,
+            "irr": irr,
+            "irr_reason": reason,
+            "moic": moic,
+            "flows": [[round(t, 6), round(a, 6)] for t, a in flows],
+        }
+    return out
+
+
+def paid_out_fcff(
+    f: Mapping[str, Any],
+    rows: Sequence[Mapping[str, Any]],
+    wacc: float,
+) -> dict[str, dict[str, Any]]:
+    """Compute Option B (``paid_out``) Year-5 and Year-10 Exit IRR for ``fcff``."""
+    raw_price, raw_shares = f.get("price"), f.get("diluted_shares_m")
+    if not isinstance(raw_price, (int, float)) or not isinstance(raw_shares, (int, float)):
+        return {}
+    adr = float(f.get("adr_ratio") or 1.0)
+    fx = float(f.get("fx_to_usd") or 1.0)
+    if adr <= 0.0 or fx <= 0.0:
+        return {}
+    local_price = float(raw_price) / (adr * fx)
+    shares = float(raw_shares)
+    if local_price <= 0.0 or shares <= 0.0 or not rows:
+        return {}
+    purchase = -local_price * shares
+    cash = float(f.get("cash_m") or 0.0)
+    debt = float(f.get("total_debt_m") or 0.0)
+    tax = float(f.get("tax_rate") or 0.0)
+    tax_keep = 1.0 - tax
+    cash_yield = float(f.get("cash_yield") or 0.0)
+    cost_of_debt = float(f.get("cost_of_debt") or 0.0)
+    dated = isinstance(f.get("valuation_date"), (int, float)) and isinstance(
+        f.get("fiscal_year_end"), (int, float)
+    )
+    n = len(rows)
+    if dated:
+        left = max((float(f["fiscal_year_end"]) - float(f["valuation_date"])) / DAYS, 0.0)
+        times = [left + k for k in range(n)]
+        first_share = min(1.0, left)
+    else:
+        times = [float(k + 1) for k in range(n)]
+        first_share = 1.0
+    ytd_fcf = float(f.get("ytd:fcf_m") or 0.0) if dated else 0.0
+    payouts: list[float] = []
+    for k, row in enumerate(rows):
+        fcf_k = float(row.get("fcf") or 0.0) - (ytd_fcf if k == 0 else 0.0)
+        s = first_share if k == 0 else 1.0
+        interest = s * (cash * cash_yield - debt * cost_of_debt) * tax_keep
+        payouts.append(fcf_k + interest)
+
+    method = str(f.get("terminal_method") or "Exit Multiple")
+    basis = str(f.get("terminal_basis") or "EBITDA")
+    g = float(f.get("terminal_growth_g") or 0.0)
+    is_gaap = f.get("margin_basis") == "gaap"
+    near_sbc = 0.0 if is_gaap else float(f.get("near_sbc_pct") or 0.0)
+    term_sbc = 0.0 if is_gaap else float(f.get("terminal_sbc_pct") or 0.0)
+
+    out: dict[str, dict[str, Any]] = {}
+    for horizon, key in HORIZONS:
+        if horizon > n:
+            continue
+        row = rows[horizon - 1]
+        holding_years = times[horizon - 1]
+        if holding_years <= 0.0:
+            continue
+        multiple: float | None = None
+        if method == "Perpetuity":
+            if wacc <= g:
+                continue
+            ev = float(row.get("fcf") or 0.0) * (1.0 + g) / (wacc - g)
+            basis_label = "Perpetuity"
+        else:
+            raw_mult = f.get(key)
+            if not isinstance(raw_mult, (int, float)) or isinstance(raw_mult, bool):
+                raw_mult = f.get("exit_multiple")
+            if not isinstance(raw_mult, (int, float)) or isinstance(raw_mult, bool):
+                continue
+            multiple = float(raw_mult)
+            if multiple <= 0.0:
+                continue
+            sbc_rate = (
+                near_sbc + (term_sbc - near_sbc) * (horizon - 1) / max(n - 1, 1)
+                if n > 1
+                else term_sbc
+            )
+            rev = float(row.get("revenue") or 0.0)
+            ebit_post = float(row.get("ebit") or 0.0) - sbc_rate * rev
+            da = float(row.get("da") or 0.0)
+            metrics = {
+                "EBITDA": ebit_post + da,
+                "Revenue": rev,
+                "EBIT": ebit_post,
+                "FCF": float(row.get("fcf") or 0.0),
+            }
+            ev = multiple * metrics.get(basis, ebit_post + da)
+            basis_label = basis
+        exit_equity = ev + cash - debt
+        flows: list[tuple[float, float]] = [
+            (0.0, purchase),
+            *((times[k], payouts[k]) for k in range(horizon)),
+            (holding_years, exit_equity),
+        ]
+        irr: float | None
+        reason: str | None
+        if ev <= 0.0:
+            irr, reason = None, "non_positive_exit_ev"
+        elif exit_equity <= 0.0:
+            irr, reason = None, "non_positive_exit_equity"
+        else:
+            irr = xirr(flows)
+            reason = None if irr is not None else "non_unique_or_unbounded_irr"
+        moic = (
+            (sum(payouts[:horizon]) + exit_equity) / abs(purchase)
+            if ev > 0.0 and exit_equity > 0.0
+            else None
+        )
+        out[str(horizon)] = {
+            "horizon": horizon,
+            "holding_years": holding_years,
+            "cash_basis": "paid_out",
+            "shares_basis": "constant",
+            "basis_label": basis_label,
+            "exit_multiple": multiple,
+            "exit_ev_m": ev,
+            "exit_equity_m": exit_equity,
             "irr": irr,
             "irr_reason": reason,
             "moic": moic,

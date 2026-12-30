@@ -1185,7 +1185,7 @@ def test_the_tools_are_closed_drawers_and_a_problem_is_never_in_one(base: str, d
     tools = page[page.index("<section id='tools'>") :]
     labels = re.findall(r"<details class='qdrawer'><summary><span class='role-tag'>([^<]+)</span>"
                         r"<span>([^<]+)</span>", tools)  # fmt: skip
-    assert ("Supporting data", "DCF workbench, editor &amp; Google Sheets sync") in labels
+    assert ("Supporting data", "DCF workbench &amp; input editor") in labels
     assert ("Technical details", "Upload issuer document &amp; Ask") in labels
     assert "<details class='qdrawer' open>" not in tools and "Edit inputs" in tools
     kernel = KernelStore.open(db)

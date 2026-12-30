@@ -230,7 +230,10 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
     if i.get("margin_basis") != "gaap":
         guidance_out["non_gaap_operating_margin"] = first["ebit"] / first_rev
         guidance_out["adjusted_ebitda_margin"] = (first["ebit"] + first["da"]) / first_rev
-    return {
+    from kernel import dcf_exit
+
+    exit_out = dcf_exit.paid_out_fcff(i, rows, wacc)
+    out: dict[str, Any] = {
         # per traded share: ADR ratio x FX (as bank_excess_return)
         "value_per_share": per_share * f.get("adr_ratio", 1.0) * f.get("fx_to_usd", 1.0),
         "value_per_share_reporting": per_share,
@@ -241,6 +244,9 @@ def fcff(i: Mapping[str, Any]) -> dict[str, Any]:
         "guidance": guidance_out,
         "rows": rows,
     }
+    if exit_out:
+        out["exit"] = {"base": exit_out}
+    return out
 
 
 SBC_MATERIAL = 0.01  # of revenue
@@ -369,7 +375,10 @@ def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
     steady_excess = (last["net_income"] / equity - ke) * equity / (ke - g) * df
     residual = f["eq0"] + pv_ri + steady_excess
     by_pe = (last["net_income"] * f["exit_pe"] * df + pv) / f["shares"]
-    return {
+    from kernel import dcf_exit
+
+    exit_out = dcf_exit.paid_out_fcfe(i, rows)
+    out: dict[str, Any] = {
         "value_per_share": value / f["shares"],
         "ke": ke,
         "equity_value_m": value,
@@ -377,6 +386,9 @@ def platform_fcfe(i: Mapping[str, Any]) -> dict[str, Any]:
         "value_per_share_exit_pe": by_pe,
         "rows": rows,
     }
+    if exit_out:
+        out["exit"] = {"base": exit_out}
+    return out
 
 
 def holdco_sotp(i: Mapping[str, Any]) -> dict[str, Any]:

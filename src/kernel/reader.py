@@ -1082,7 +1082,7 @@ def _company_tools(store: KernelStore, ticker: str, issuer_id: int) -> str:
         + reader_v4.dcf_summary(store, issuer_id, ticker)
         + drawer(
             "Supporting data",
-            "DCF workbench, editor &amp; Google Sheets sync",
+            "DCF workbench &amp; input editor",
             dcf_panel(store, ticker),
         )
         + "</section>"
