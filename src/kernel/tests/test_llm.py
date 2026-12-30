@@ -19,8 +19,8 @@ PRIVATE_PROMPT = "PRIVATE-PROMPT-TEXT"
 CLAUDE = "claude-opus-5-6"
 
 
-def _which(name: str) -> str:
-    return f"/bin/{name}"
+def _which(name: str) -> str | None:
+    return None if name == "droid" else f"/bin/{name}"
 
 
 def _fake(monkeypatch: pytest.MonkeyPatch, seen: dict[str, Any], **kw: Any) -> None:
@@ -212,8 +212,8 @@ def _sequence(monkeypatch: pytest.MonkeyPatch, outs: list[str]) -> list[dict[str
         envs.append(kwargs["env"])
         return subprocess.CompletedProcess(argv, 0, outs[len(envs) - 1], "")
 
-    def which(_name: str) -> str:
-        return "/bin/claude"
+    def which(name: str) -> str | None:
+        return None if name == "droid" else "/bin/claude"
 
     monkeypatch.setattr(llm.shutil, "which", which)
     monkeypatch.setattr(llm.subprocess, "run", run)
@@ -294,7 +294,7 @@ def test_gemini_falls_back_to_claude_opus_on_deferrable_or_unavailable(
     calls: list[dict[str, Any]] = []
 
     def which(name: str) -> str | None:
-        if missing_agy and name == "agy":
+        if name == "droid" or (missing_agy and name == "agy"):
             return None
         return f"/bin/{name}"
 
@@ -348,8 +348,8 @@ def test_gemini_fallback_preserves_allow_api_key_without_leaking_keys(
     calls: list[dict[str, Any]] = []
     claude_replies = [QUOTA_OUT, OK_OUT]
 
-    def which(name: str) -> str:
-        return f"/bin/{name}"
+    def which(name: str) -> str | None:
+        return None if name == "droid" else f"/bin/{name}"
 
     def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
         calls.append({"argv": argv, **kwargs})
@@ -945,3 +945,210 @@ def test_agy_recent_status_tracks_ok_auth_recovery_and_fallback(tmp_path: Path) 
         assert llm.agy_recent_status(store) == "auth_failed"
     finally:
         store.close()
+
+
+# --- Factory droid CLI transport -------------------------------------------------------------
+
+
+def _which_all(name: str) -> str:
+    return f"/bin/{name}"
+
+
+def test_droid_complete_parses_by_model_strips_tools_and_drops_keys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in llm.DROP_ENV:
+        monkeypatch.setenv(name, "placeholder")
+    seen: dict[str, Any] = {}
+    body = {
+        "type": "result",
+        "subtype": "success",
+        "is_error": False,
+        "result": " OK ",
+        "usage": {
+            "input_tokens": 12,
+            "output_tokens": 5,
+            "by_model": {"claude-opus-5-6[1m]": {"input_tokens": 12, "output_tokens": 5}},
+        },
+    }
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen.update(argv=argv, **kwargs)
+        return subprocess.CompletedProcess(argv, 0, json.dumps(body), "")
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    done = llm.droid_complete(PRIVATE_PROMPT, model=CLAUDE, timeout_s=45)
+    assert (done.text, done.model, done.transport, done.input_tokens, done.output_tokens) == (
+        "OK",
+        CLAUDE,
+        llm.FACTORY_TRANSPORT,
+        12,
+        5,
+    )
+    assert done.cost_usd is None
+    argv = seen["argv"]
+    assert argv[:4] == ["/bin/droid", "exec", "--output-format", "json"]
+    assert argv[argv.index("--model") + 1] == CLAUDE
+    assert "--disable-builtin-skills" in argv
+    removed = argv[argv.index("--remove-tools") + 1]
+    assert "Execute" in removed and "Read" in removed and "WebSearch" in removed
+    assert seen["input"] == PRIVATE_PROMPT and PRIVATE_PROMPT not in " ".join(argv)
+    assert seen["timeout"] == 45
+    assert not (set(llm.DROP_ENV) & set(seen["env"]))
+    assert "FACTORY_API_KEY" in llm.DROP_ENV
+
+
+@pytest.mark.parametrize(
+    ("code", "stdout", "stderr", "expected"),
+    [
+        (1, "", "Please sign in to Factory", "auth"),
+        (1, json.dumps({"is_error": True, "result": "Insufficient credits"}), "", "quota"),
+        (1, "", "Invalid model: claude-opus-9-9", "model_unavailable"),
+        (1, "", "Input exceeds context window limit", "prompt_too_long"),
+        (0, "not json", "", "bad_output"),
+        (0, json.dumps({"is_error": False, "result": "   "}), "", "bad_output"),
+    ],
+)
+def test_droid_complete_classifies_errors(
+    monkeypatch: pytest.MonkeyPatch, code: int, stdout: str, stderr: str, expected: str
+) -> None:
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, code, stdout, stderr)
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    with pytest.raises(llm.LLMError) as caught:
+        llm.droid_complete(PRIVATE_PROMPT, model=CLAUDE)
+    assert (caught.value.reason, caught.value.transport) == (expected, llm.FACTORY_TRANSPORT)
+    assert PRIVATE_PROMPT not in str(caught.value)
+
+    monkeypatch.setattr(llm, "droid_binary", lambda: None)
+    with pytest.raises(llm.LLMError) as missing:
+        llm.droid_complete(PRIVATE_PROMPT, model=CLAUDE)
+    assert (missing.value.reason, missing.value.transport) == ("no_cli", llm.FACTORY_TRANSPORT)
+
+
+def test_default_claude_text_uses_factory_droid_while_pdfs_stay_on_claude(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        if argv[0] == "/bin/droid":
+            return subprocess.CompletedProcess(
+                argv,
+                0,
+                json.dumps({"is_error": False, "result": "via-droid", "usage": {}}),
+                "",
+            )
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps({"type": "result", "result": "via-claude"}) + "\n",
+            "",
+        )
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    text_done = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
+    assert (text_done.text, text_done.transport) == ("via-droid", llm.FACTORY_TRANSPORT)
+    assert calls[-1][0] == "/bin/droid"
+
+    pdf_done = llm.complete(PRIVATE_PROMPT, model=CLAUDE, documents=[b"%PDF-1.4 x"])
+    assert (pdf_done.text, pdf_done.transport) == ("via-claude", llm.TRANSPORT)
+    assert calls[-1][0] == "/bin/claude"
+
+
+def test_agy_falls_back_to_factory_droid_and_droid_falls_back_to_claude(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[str] = []
+
+    def run_agy_to_droid(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[0])
+        if argv[0] == "/bin/agy":
+            return subprocess.CompletedProcess(argv, 1, "", "Please sign in")
+        return subprocess.CompletedProcess(
+            argv,
+            0,
+            json.dumps(
+                {
+                    "is_error": False,
+                    "result": "fallback-ok",
+                    "usage": {"by_model": {CLAUDE: {"input_tokens": 1, "output_tokens": 1}}},
+                }
+            ),
+            "",
+        )
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run_agy_to_droid)
+    done = llm.complete(PRIVATE_PROMPT)
+    assert (done.text, done.model, done.transport, done.fallback_from, done.primary_error) == (
+        "fallback-ok",
+        CLAUDE,
+        llm.FACTORY_TRANSPORT,
+        llm.MODEL,
+        f"{llm.AGY_TRANSPORT}:auth",
+    )
+    assert calls == ["/bin/agy", "/bin/droid"]
+
+    calls.clear()
+
+    def run_droid_to_claude(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv[0])
+        if argv[0] == "/bin/droid":
+            return subprocess.CompletedProcess(argv, 1, "", "Insufficient credits")
+        return subprocess.CompletedProcess(argv, 0, OK_OUT, "")
+
+    monkeypatch.setattr(llm.subprocess, "run", run_droid_to_claude)
+    recovered = llm.complete(PRIVATE_PROMPT, model=CLAUDE)
+    assert (recovered.text, recovered.transport, recovered.primary_error) == (
+        "readout",
+        llm.TRANSPORT,
+        f"{llm.FACTORY_TRANSPORT}:quota",
+    )
+    assert calls == ["/bin/droid", "/bin/claude"]
+
+
+def test_claude_org_disabled_classifies_as_auth(monkeypatch: pytest.MonkeyPatch) -> None:
+    _fake(
+        monkeypatch,
+        {},
+        code=1,
+        out="Your organization has disabled Claude subscription access for Claude Code · Use an Anthropic API key instead",
+    )
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete("p", model=CLAUDE)
+    assert caught.value.reason == "auth"
+
+
+def test_droid_only_models_route_to_factory_and_reject_documents(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, json.dumps({"is_error": False, "result": "astra-ok"}), ""
+        )
+
+    monkeypatch.setattr(llm.shutil, "which", _which_all)
+    monkeypatch.setattr(llm.subprocess, "run", run)
+    done = llm.complete(PRIVATE_PROMPT, model="gpt-6-astra")
+    assert (done.text, done.model, done.transport) == (
+        "astra-ok",
+        "gpt-6-astra",
+        llm.FACTORY_TRANSPORT,
+    )
+    assert calls == [calls[0]] and calls[0][0] == "/bin/droid"
+
+    with pytest.raises(llm.LLMError) as caught:
+        llm.complete(PRIVATE_PROMPT, model="gpt-6-astra", documents=[b"%PDF-1.4"])
+    assert (caught.value.reason, caught.value.transport) == (
+        "documents_unsupported",
+        llm.FACTORY_TRANSPORT,
+    )

@@ -1,19 +1,21 @@
 """The kernel's LLM transports and single recorded gateway: Gemini through the Antigravity
-subscription (``agy`` on stdin with ``--output-format json``), the membership ``claude -p`` CLI,
-and (for a model eval run given a spend cap only) Gemini's REST ``generateContent``. No legacy
+subscription (``agy`` on stdin with ``--output-format json``), Factory CLI (``droid exec`` on
+stdin with ``--output-format json`` and tools stripped), the membership ``claude -p`` CLI, and
+(for a model eval run given a spend cap only) Gemini's REST ``generateContent``. No legacy
 imports.
 
 A subscription is the only automatic path for kernel work. Callers go through ``llm.call()`` (or
 ``llm.writer()``), which enforces the PT protected windows, routes default prompts on ``MODEL``
 (``gemini-4-neon-high`` through ``agy``), falls back once to ``FALLBACK_MODEL``
-(``claude-opus-5-6``) on the Claude subscription CLI when ``agy`` cannot run (quota, auth, missing
-CLI, or model unavailable) and ``fallback=True``, and records every attempt in ``runs``. Cross-
-family judges and ``modeleval`` contestants pass ``fallback=False``. PDF document reads go
-directly to ``claude -p``. ``CLAUDE_API_KEY`` (metered billing) is read only when the caller
-passes ``allow_api_key=True`` for one run and the Claude subscription reports quota exhaustion. No
-provider key is inherited by a child process, so an ambient key cannot switch a call to metered
-billing. When a Claude plan does not include the Claude model asked for, the call is made once
-more on ``CLAUDE_FALLBACK_MODEL``, on the same subscription.
+(``claude-opus-5-6``) when ``agy`` cannot run (quota, auth, missing CLI, or model unavailable)
+and ``fallback=True``, and records every attempt in ``runs``. Text Claude calls default to
+``CLAUDE_TRANSPORT`` (``factory_cli`` via ``droid exec`` when installed, falling back to
+``claude -p``); PDF document reads go directly to ``claude -p``. Cross-family judges and
+``modeleval`` contestants pass ``fallback=False``. ``CLAUDE_API_KEY`` (metered billing) is read
+only when the caller passes ``allow_api_key=True`` for one run and the Claude subscription reports
+quota exhaustion. No provider key is inherited by a child process, so an ambient key cannot switch
+a call to metered billing. When a Claude plan does not include the Claude model asked for, the call
+is made once more on ``CLAUDE_FALLBACK_MODEL``, on the same subscription.
 
 ``gemini`` is metered (available for a model eval candidate with a per-run spend cap).
 ``GEMINI_API_KEY`` comes from the app env file or the process and is sent only in
@@ -47,10 +49,13 @@ MODEL = "gemini-4-neon-high"  # owner decision 2026-12-28
 FALLBACK_MODEL = "claude-opus-5-6"  # Claude fallback when Gemini/agy is unavailable
 CLAUDE_FALLBACK_MODEL = "claude-sonnet-5-6"  # for a Claude plan without the model asked for
 TRANSPORT = "subscription_cli"
+FACTORY_TRANSPORT = "factory_cli"
+CLAUDE_TRANSPORT = FACTORY_TRANSPORT  # owner decision 2026-12-29: Factory droid for Claude text
 API_KEY_TRANSPORT = "api_key_cli"  # pragma: allowlist secret
 API_KEY_VAR = "CLAUDE_API_KEY"  # pragma: allowlist secret
 DROP_ENV: tuple[str, ...] = (
     "FMP_API_KEY",
+    "FACTORY_API_KEY",
     "GEMINI_API_KEY",
     "GOOGLE_API_KEY",
     "OPENROUTER_API_KEY",
@@ -62,6 +67,12 @@ DROP_ENV: tuple[str, ...] = (
 AGY_TRANSPORT = "antigravity_cli"
 AGY_MODEL = "gemini-4-neon-high"  # agy 1.6.4 names a model with its effort
 _AGY_EFFORTS = ("-low", "-medium", "-high", "-xhigh")
+_DROID_REMOVE_TOOLS = (
+    "Execute,FetchUrl,Glob,Grep,ListAutomations,LS,Read,ReadAutomation,RecommendMission,"
+    "Skill,TodoWrite,ToolSearch,WebSearch,execute-cli,fetch_url,glob-search-cli,grep_tool_cli,"
+    "automation-list-cli,ls-cli,read-cli,automation-read-cli,recommend-mission,skill,todo_write,"
+    "tool-search-cli,web_search"
+)
 GEMINI_TRANSPORT = "gemini_api"
 GEMINI_KEY_VAR = "GEMINI_API_KEY"  # pragma: allowlist secret
 GEMINI_URL = "https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
@@ -75,7 +86,8 @@ _MODEL_UNAVAILABLE = re.compile(
     r"|upgrade your plan|(does|do|may) not have access to|model (is )?not available"
 )
 _AUTH = ("authentication", "oauth token", "token has expired", "invalid api key", "/login")
-_AUTH += ("not logged in", "credit balance")
+_AUTH += ("not logged in", "credit balance", "disabled claude subscription")
+_AUTH += ("use an anthropic api key",)
 _AGY_SIZE = re.compile(r"(context|token|length|size|input)\w*( window)? limit|too (long|large)")
 _AGY_QUOTA = re.compile(
     r"quota|resource.?exhausted|"
@@ -86,8 +98,9 @@ _AGY_AUTH = re.compile(
     r"sign in|signed out|not logged in|unauthenticated|authentication (required|failed|timed out)"
 )
 _AGY_UNAVAILABLE = re.compile(
-    r"model\b[^.\n]{0,40}\b(not (available|found|supported)|unavailable)|unknown model"
+    r"model\b[^.\n]{0,40}\b(not (available|found|supported)|unavailable)|unknown model|invalid model"
 )
+_DROID_QUOTA = re.compile(r"insufficient credits?|out of credits?")
 
 
 class LLMError(Exception):
@@ -146,7 +159,11 @@ def strip_fences(text: str) -> str:
     return body
 
 
-_PAUSES = {TRANSPORT: {"quota"}, AGY_TRANSPORT: {"quota", "auth", "no_cli"}}
+_PAUSES = {
+    TRANSPORT: {"quota"},
+    AGY_TRANSPORT: {"quota", "auth", "no_cli"},
+    FACTORY_TRANSPORT: {"quota", "auth", "no_cli"},
+}
 
 
 def deferrable(error: LLMError) -> bool:
@@ -342,29 +359,52 @@ def _claude_complete(
     _deadline: float | None = None,
     _start: float | None = None,
 ) -> Completion:
-    """Run one prompt through ``claude -p`` on the subscription. A plan without ``model`` gets
-    one try on ``CLAUDE_FALLBACK_MODEL``; with ``allow_api_key``, a ``quota`` failure retries once
-    on ``CLAUDE_API_KEY`` using the active model (failing closed as ``quota_no_api_key`` when no
-    key is configured). All attempts share one cumulative ``timeout_s`` deadline."""
+    """Run one Claude prompt on the subscription transport. Text calls prefer Factory ``droid``
+    when ``CLAUDE_TRANSPORT == FACTORY_TRANSPORT`` and ``droid`` is installed, falling back to
+    ``claude -p`` on deferrable or unavailable-model failures. PDF ``documents`` go directly to
+    ``claude -p``. A plan without ``model`` gets one try on ``CLAUDE_FALLBACK_MODEL``; with
+    ``allow_api_key``, a ``quota`` failure retries once on ``CLAUDE_API_KEY`` using the active
+    model (failing closed as ``quota_no_api_key`` when no key is configured). All attempts share
+    one cumulative ``timeout_s`` deadline."""
     start = time.monotonic() if _start is None else _start
     deadline = start + timeout_s if _deadline is None else _deadline
     active_model = model
     fallback_from: str | None = None
     primary_error: str | None = None
+    if not documents and CLAUDE_TRANSPORT == FACTORY_TRANSPORT and droid_binary() is not None:
+        try:
+            return droid_complete(
+                prompt,
+                model=model,
+                timeout_s=_remaining(
+                    deadline, timeout_s, start=start, model=model, transport=FACTORY_TRANSPORT
+                ),
+            )
+        except LLMError as error:
+            if not (deferrable(error) or error.reason == "model_unavailable"):
+                raise
+            primary_error = f"{error.transport}:{error.reason}"
     try:
-        return _run(
+        done = _run(
             prompt,
             model=model,
             timeout_s=_remaining(
-                deadline, timeout_s, start=start, model=model, transport=TRANSPORT
+                deadline,
+                timeout_s,
+                start=start,
+                model=model,
+                transport=TRANSPORT,
+                primary_error=primary_error,
             ),
             key=None,
             documents=documents,
         )
+        return replace(done, primary_error=_chain(primary_error, done.primary_error))
     except LLMError as error:
+        error.primary_error = _chain(primary_error, error.primary_error)
         failed = error
     if failed.reason == "model_unavailable" and model != CLAUDE_FALLBACK_MODEL:
-        primary_error = f"{failed.transport}:{failed.reason}"
+        primary_error = _chain(primary_error, f"{failed.transport}:{failed.reason}")
         fallback_from = model
         active_model = CLAUDE_FALLBACK_MODEL
         try:
@@ -506,6 +546,10 @@ def complete(
             error.fallback_from = _chain(model, error.fallback_from)
             error.primary_error = _chain(primary, error.primary_error)
             raise
+    if is_droid_only(model):
+        if documents:
+            raise LLMError("documents_unsupported", model=model, transport=FACTORY_TRANSPORT)
+        return droid_complete(prompt, model=model, timeout_s=timeout_s)
     return _claude_complete(
         prompt,
         model=model,
@@ -631,7 +675,7 @@ def _run(
     body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
     result = body.get("result")
     if run.returncode != 0 or body.get("is_error"):
-        seen = (result if isinstance(result, str) else "") + run.stderr
+        seen = (result if isinstance(result, str) else run.stdout) + "\n" + run.stderr
         raise fail(_reason(seen, f"exit_{run.returncode}" if run.returncode else "bad_output"))
     if not isinstance(result, str) or not result.strip():
         raise fail("bad_output")
@@ -654,6 +698,101 @@ def _run(
 
 def is_gemini(model: str) -> bool:
     return model.startswith("gemini-")
+
+
+def is_droid_only(model: str) -> bool:
+    return model.startswith(("gpt-", "claude-fable-"))
+
+
+def droid_binary() -> str | None:
+    """Path to the Factory ``droid`` CLI on ``PATH`` (or ``%USERPROFILE%\\bin\\droid.exe`` on
+    Windows when a long-lived service has not yet reloaded the user PATH)."""
+    found = shutil.which("droid")
+    if found is not None:
+        return found
+    if os.name == "nt":
+        candidate = Path.home() / "bin" / "droid.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _droid_answered(body: Mapping[str, Any], asked: str) -> str:
+    """Extract the model Factory actually served from ``usage.by_model`` when present."""
+    usage = body.get("usage")
+    if isinstance(usage, dict):
+        by_model = cast("dict[str, Any]", usage).get("by_model")
+        if isinstance(by_model, dict) and by_model:
+            names = {str(name).partition("[")[0] for name in cast("dict[str, Any]", by_model)}
+            if len(names) > 1:
+                names = {name for name in names if name.startswith(asked)}
+            return names.pop() if len(names) == 1 else "unknown"
+    return _answered(body, asked)
+
+
+def _droid_reason(text: str, default: str) -> str:
+    low = text.lower()
+    if _AGY_AUTH.search(low) or any(p in low for p in _AUTH):
+        return "auth"
+    if _AGY_SIZE.search(low):
+        return "prompt_too_long"
+    if _MODEL_UNAVAILABLE.search(low) or _AGY_UNAVAILABLE.search(low):
+        return "model_unavailable"
+    return "quota" if (_AGY_QUOTA.search(low) or _DROID_QUOTA.search(low)) else default
+
+
+def droid_complete(
+    prompt: str, *, model: str = FALLBACK_MODEL, timeout_s: int = 1200
+) -> Completion:
+    """Run one prompt (delivered on stdin) through Factory ``droid exec --output-format json``.
+
+    Hard-disables file, shell, web, automation, and skill tools via ``--remove-tools`` and
+    ``--disable-builtin-skills``, runs in an empty temporary folder, and strips all ambient
+    provider API keys via ``DROP_ENV``."""
+    binary = droid_binary()
+    if binary is None:
+        raise LLMError("no_cli", model=model, transport=FACTORY_TRANSPORT)
+    argv = [
+        binary,
+        "exec",
+        "--output-format",
+        "json",
+        "--model",
+        model,
+        "--disable-builtin-skills",
+        "--remove-tools",
+        _DROID_REMOVE_TOOLS,
+    ]
+    start = time.monotonic()
+
+    def fail(reason: str) -> LLMError:
+        elapsed = int((time.monotonic() - start) * 1000)
+        return LLMError(reason, model=model, elapsed_ms=elapsed, transport=FACTORY_TRANSPORT)
+
+    run = _spawn(argv, prompt, _env(), timeout_s, fail)
+    elapsed_ms = int((time.monotonic() - start) * 1000)
+    try:
+        payload: object = json.loads(run.stdout)
+    except ValueError:
+        payload = None
+    body = cast("dict[str, Any]", payload) if isinstance(payload, dict) else {}
+    result = body.get("result")
+    if run.returncode != 0 or body.get("is_error"):
+        seen = (result if isinstance(result, str) else "") + "\n" + run.stdout + "\n" + run.stderr
+        default = f"exit_{run.returncode}" if run.returncode else "bad_output"
+        raise fail(_droid_reason(seen, default))
+    if not isinstance(result, str) or not result.strip():
+        raise fail("bad_output")
+    usage = body.get("usage")
+    tokens = cast("dict[str, Any]", usage) if isinstance(usage, dict) else {}
+    return Completion(
+        result.strip(),
+        _droid_answered(body, model),
+        transport=FACTORY_TRANSPORT,
+        elapsed_ms=elapsed_ms,
+        input_tokens=_num(tokens.get("input_tokens")),
+        output_tokens=_num(tokens.get("output_tokens")),
+    )
 
 
 def agy_model(model: str) -> str:
@@ -917,7 +1056,13 @@ def call(
             blocked = LLMError(
                 "protected_window",
                 model=model,
-                transport=AGY_TRANSPORT if is_gemini(model) else TRANSPORT,
+                transport=(
+                    AGY_TRANSPORT
+                    if is_gemini(model)
+                    else FACTORY_TRANSPORT
+                    if is_droid_only(model)
+                    else CLAUDE_TRANSPORT
+                ),
             )
             record(store, blocked, ticker=ticker, purpose=purpose, prompt=prompt)
             raise blocked
