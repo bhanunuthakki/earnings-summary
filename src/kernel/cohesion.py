@@ -316,6 +316,11 @@ def _check_c1_ungraded_dcf(
             cleared_cache[sid] = dcf_judge.is_run_cleared(store, ticker, sid)
         return cleared_cache[sid]
 
+    ro_period = (
+        str(briefs["post_earnings_readout"]["period_end"] or "")[:10]
+        if "post_earnings_readout" in briefs
+        else ""
+    )
     findings: list[CohesionFinding] = []
     for art in briefs.values():
         aid = int(art["id"])
@@ -328,10 +333,17 @@ def _check_c1_ungraded_dcf(
         if not ungraded:
             continue
         tokens = ", ".join(f"[s:{i}]" for i in ungraded)
+        pre_period = str(art["period_end"] or "")[:10]
+        historical_pre = (
+            str(art["kind"]) == "pre_earnings_brief"
+            and bool(ro_period)
+            and bool(pre_period)
+            and pre_period <= ro_period
+        )
         findings.append(
             CohesionFinding(
                 "C1",
-                "block",
+                "flag" if historical_pre else "block",
                 (_art_label(art), *(f"dcf:[s:{i}]" for i in ungraded)),
                 f"{art['kind']} ({art['period_end']}) cites ungraded/not-cleared DCF {tokens}",
                 detail={"artifact_id": aid, "cited_dcf_ids": ungraded},
@@ -681,21 +693,25 @@ def _check_c5_prebrief_cutoff(
     active_pre = briefs.get("pre_earnings_brief")
     active_pre_id = int(active_pre["id"]) if active_pre is not None else None
     active_pre_period = str(active_pre["period_end"] or "")[:10] if active_pre is not None else None
-    candidates: list[tuple[sqlite3.Row, str]] = (
-        [(active_pre, "block")] if active_pre is not None else []
+    ro_period = (
+        str(briefs["post_earnings_readout"]["period_end"] or "")[:10]
+        if "post_earnings_readout" in briefs
+        else ""
     )
-    if "post_earnings_readout" in briefs:
-        ro_period = str(briefs["post_earnings_readout"]["period_end"] or "")[:10]
-        if ro_period and ro_period != active_pre_period:
-            for row in store.artifacts_for(issuer_id, "pre_earnings_brief"):
-                if (
-                    str(row["period_end"] or "")[:10] == ro_period
-                    and int(row["id"]) != active_pre_id
-                ):
-                    if (full := store.artifact_by_id(int(row["id"]))) is not None:
-                        superseded = bool(active_pre_period and active_pre_period > ro_period)
-                        candidates.append((full, "flag" if superseded else "block"))
-                    break
+    active_already_printed = bool(
+        ro_period and active_pre_period and active_pre_period <= ro_period
+    )
+    candidates: list[tuple[sqlite3.Row, str]] = (
+        [(active_pre, "flag" if active_already_printed else "block")]
+        if active_pre is not None
+        else []
+    )
+    if ro_period and ro_period != active_pre_period:
+        for row in store.artifacts_for(issuer_id, "pre_earnings_brief"):
+            if str(row["period_end"] or "")[:10] == ro_period and int(row["id"]) != active_pre_id:
+                if (full := store.artifact_by_id(int(row["id"]))) is not None:
+                    candidates.append((full, "flag"))
+                break
 
     findings: list[CohesionFinding] = []
     for pre, severity in candidates:

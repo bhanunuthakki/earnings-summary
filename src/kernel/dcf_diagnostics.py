@@ -406,6 +406,7 @@ def compute(
         },
         "live_price": round(live_price, 2) if live_price else None,
         "live_price_cite": price_cite,
+        "upside_per_share": round(base_val - live_price, 2) if live_price > 0 else None,
         "upside_vs_live_price": round(base_val / live_price - 1.0, 4) if live_price > 0 else None,
         "prior_run_cite": f"[s:{base_row['id']}]",
         "prior_value_per_share": round(prior_val, 2) if prior_val else None,
@@ -578,10 +579,23 @@ def compute(
             if eff in seen_effects:
                 continue
             seen_effects.add(eff)
-            deduped.append({"key": j.key, "label": j.label, "effect_per_share": eff})
+            deduped.append(
+                {
+                    "rank": len(deduped) + 1,
+                    "key": j.key,
+                    "label": j.label,
+                    "effect_per_share": eff,
+                }
+            )
             if len(deduped) >= 5:
                 break
         diag["largest_judgments_per_share"] = deduped
+        if live_price > 0:
+            ex_j = next((j for j in ranked if "exit_multiple" in str(j.key)), None)
+            if ex_j is not None and abs(float(ex_j.effect)) > 1e-6:
+                diag["upside_to_exit_multiple_ratio"] = round(
+                    (base_val - live_price) / abs(float(ex_j.effect)), 2
+                )
     except (KeyError, ValueError, TypeError, dcf.DcfError):
         pass
 
@@ -637,6 +651,9 @@ def compute(
                 if isinstance(ex_eq, (int, float)) and ni is not None and ni > 0:
                     cast(dict[str, Any], base_exit[h_key])["implied_exit_pe"] = round(
                         float(ex_eq) / ni, 2
+                    )
+                    cast(dict[str, Any], base_exit[h_key])["implied_exit_pe_basis"] = (
+                        "paid_out_gaap_post_sbc"
                     )
 
     if rows and "fiscal_year_end" in inputs:

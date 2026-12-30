@@ -913,10 +913,16 @@ def _review_prompt(
         "fix a factual or internal-consistency defect (e.g. non_monotonic_levers, "
         "bear_implied_g_above_base, negative_cash_floor, implied_q4, or terminal economics). "
         'Explain any lever change in "revision_reason"; otherwise set it to null and keep Pass 1 levers.\n'
-        '- Lead "narrative" and "reasoning" with the top driver in largest_judgments_per_share, '
-        "compare exit_multiple sensitivity against upside to live price, note bridge direction vs "
-        "prior run ([s:ID]), and cite current_ev_ebitda / implied_exit_pe vs peer multiples. "
-        "Follow terminal_checks.cross_check_formula when explaining cross_check_value.\n"
+        '- Lead "narrative" and "reasoning" with rank 1 in largest_judgments_per_share (preserve '
+        "exact rank ordering), cite upside_to_exit_multiple_ratio (when present) vs live price, note bridge "
+        "direction vs prior run ([s:ID]), and cite current_ev_ebitda / implied_exit_pe vs peer "
+        "multiples (implied_exit_pe is on paid-out GAAP post-SBC net income per "
+        "implied_exit_pe_basis — NEVER compare it directly to non-GAAP consensus peer forward "
+        "P/Es without stating the SBC gap). Follow terminal_checks.cross_check_formula when "
+        "explaining cross_check_value. If you revise any lever in Pass 2, describe qualitative "
+        "direction rather than quoting superseded Pass 1 dollar outputs.\n"
+        "- Whenever a cited guidance row states a range (e.g. $52.3B-$54.3B), state the full "
+        "range rather than quoting only the low end as a point figure.\n"
         '- In "consensus_comparison", cover BOTH revenue and EPS using consensus [s:ID] cites '
         "(label non_gaap_eps vs gaap_eps accurately).\n"
         '- Explain every open REVIEW flag in "review_reasons" '
