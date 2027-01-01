@@ -2164,6 +2164,16 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
     rows = _proposed_rows(changes, why, inputs)
     conflicts = cast(dict[str, dict[str, object]], proposal.get("conflicts") or {})
     unproposed = cast(list[str], proposal.get("unproposed") or [])
+    summary = cast(
+        dict[str, object],
+        cast(dict[str, object], proposal.get("assumption_pass") or {}).get("facts_summary") or {},
+    )
+    computed = (
+        dcf_workspace.proposal_facts_html(store, ticker, row, detail, summary)
+        if row and summary
+        else ""
+    )
+    advisories = cast(list[object], proposal.get("advisories") or [])
     values = [
         f"<tr><td>{escape(k)}</td><td class='num'>"
         f"{_number(v, 'per_share') if isinstance(v, (int, float)) else escape(str(v))}</td></tr>"
@@ -2234,9 +2244,20 @@ def assume_page(store: KernelStore, ticker: str, proposal: dict[str, Any]) -> st
             else ""
         )
         + (
-            _section("Value with the proposal", _table(["Scenario", "Per share"], values))
-            if values
+            _section(
+                "Worth a look (does not stop a save)",
+                "<ul>" + "".join(f"<li>{_cites(str(a))}</li>" for a in advisories) + "</ul>",
+            )
+            if advisories
             else ""
+        )
+        + (
+            computed
+            or (
+                _section("Value with the proposal", _table(["Scenario", "Per share"], values))
+                if values
+                else ""
+            )
         )
         + save,
     )

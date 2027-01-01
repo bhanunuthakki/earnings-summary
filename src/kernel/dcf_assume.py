@@ -18,9 +18,11 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import re
 import sqlite3
 from collections.abc import Callable, Collection, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import asdict, dataclass, field
 from itertools import pairwise
 from typing import Any, cast
@@ -39,6 +41,7 @@ from kernel import (
     llm,
     loop,
     market,
+    valuation,
 )
 from kernel.store import KernelStore
 
@@ -165,22 +168,39 @@ def _reported(store: KernelStore, ticker: str, on: str) -> tuple[list[str], dict
     return lines, closed
 
 
-def _stated(store: KernelStore, ticker: str, closed: Mapping[str, str]) -> list[str]:
+def _stated(
+    store: KernelStore,
+    ticker: str,
+    closed: Mapping[str, str],
+    on: str,
+    ranges: Sequence[_GuideRange],
+) -> list[str]:
     """Management's stored statements on ``CLAIMED`` about a period after the last reported
     fiscal year, newest first."""
+    remaining = {g.cite: g for g in ranges}
     found = [
         c
         for c in commitments.claims(store, ticker)
-        if c.metric_key in CLAIMED and not c.legacy and c.target > closed[c.metric_key]
+        if c.metric_key in CLAIMED
+        and not c.legacy
+        and c.made <= on
+        and c.target > closed[c.metric_key]
     ]
     found.sort(key=lambda c: (c.made, c.target, c.metric_key), reverse=True)
-    return [
-        f"management statement on {c.metric_key} for the {c.span} ending {c.target}, made in the "
-        f"quarter ended {c.made} by {c.speaker or 'the company (no speaker recorded)'}: "
-        f"{c.comparator} {c.low:,.0f}{'' if c.high is None else f' to {c.high:,.0f}'} "
-        f'{c.unit or ""} [f:{c.fact_id}] "{c.quote}"'
-        for c in found[:MAX_CLAIMS]
-    ]
+    lines: list[str] = []
+    for c in found[:MAX_CLAIMS]:
+        cite = f"[f:{c.fact_id}]"
+        if (guided := remaining.pop(cite, None)) is not None:
+            statement = f"range {guided.bounds()}"
+        else:
+            high = "" if c.high is None else f" to {c.high:,.15g}"
+            statement = f'{c.comparator} {c.low:,.15g}{high} {c.unit or ""} {cite} "{c.quote}"'
+        lines.append(
+            f"management statement on {c.metric_key} for the {c.span} ending {c.target}, made in "
+            f"the quarter ended {c.made} by {c.speaker or 'the company (no speaker recorded)'}: "
+            f"{statement}"
+        )
+    return [*lines, *(g.line() for g in remaining.values())]
 
 
 _MARGINS = {"near_op_margin": "near_sbc_pct", "terminal_op_margin": "terminal_sbc_pct"}
@@ -275,6 +295,311 @@ def _carried_source_lines(source: Mapping[str, Any], *, hide_price: bool = False
     return lines
 
 
+_EPS, _NET_INCOME, _DILUTED = (
+    "fin:eps_diluted",
+    "fin:net_income",
+    "fin:weighted_avg_shares_diluted",
+)
+_CFO = "fin:net_cash_from_operating"
+_CASES = ("bear", "base", "bull")
+
+
+def _number(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and not isinstance(value, bool) else None
+
+
+def _relative(value: float | None, reference: float | None) -> float | None:
+    return (value - reference) / abs(reference) if value is not None and reference else None
+
+
+def _near_end(left: str, right: dt.date) -> bool:
+    return abs((dt.date.fromisoformat(left[:10]) - right).days) <= dcf_readiness.SAME_END_DAYS
+
+
+def _consensus_basis(store: KernelStore, ticker: str, end: dt.date, on: str) -> str:
+    annual = market.current_consensus(store, ticker, "eps", on)
+    quarterly = market.current_consensus(store, ticker, "eps_q", on)
+    fy = next((row for day, row in annual.items() if day > on and _near_end(day, end)), None)
+    q4 = next((row for day, row in quarterly.items() if day > on and _near_end(day, end)), None)
+    if fy is None or q4 is None:
+        return ""
+    q3_end = dcf_history.spans(end)[dcf_history.THIS_YEAR + 2].end
+    found = facts.get(store, ticker, [_EPS, _NET_INCOME, _DILUTED]).facts
+    ytd = {
+        f.metric_key: f
+        for f in sorted(found, key=lambda f: f.period_end)
+        if f.dims == "{}"
+        and f.value is not None
+        and f.period_end <= on
+        and f.period_type in ("9M", "YTD")
+        and f.basis.lower() not in ("adjusted", "non_gaap", "non-gaap")
+        and _near_end(f.period_end, q3_end)
+    }
+    eps_fact, ni, shares = (ytd.get(k) for k in (_EPS, _NET_INCOME, _DILUTED))
+    stated = eps_fact or ni
+    if stated is None:
+        return ""
+    currencies = {str(c) for c in (stated.currency, fy["currency"], q4["currency"]) if c}
+    if len(currencies) > 1:
+        return ""
+    cite = stated.cite
+    eps = _number(stated.value)
+    if eps_fact is None:
+        if shares is None or not shares.value or shares.value < 0:
+            return ""
+        # Share counts are stored in shares; explicitly scaled counts use the normal unit scale.
+        share_count = (
+            shares.value / 1e6
+            if shares.unit in ("shares", "count", None)
+            else (dcf_history.scale_millions(shares))
+        )
+        eps = dcf_history.scale_millions(stated) / share_count
+        cite += f" / diluted shares {shares.cite}"
+    assert eps is not None
+    q4_eps, fy_eps = float(q4["value"]), float(fy["value"])
+    implied = eps + q4_eps
+    gap = _relative(implied, fy_eps)
+    within = abs(implied - fy_eps) <= 0.05 * abs(fy_eps) + 1e-12
+    label = "reconciles_to_GAAP" if within else "non_GAAP_divergent"
+    gap_text = f"{gap:+.6%}" if gap is not None else "undefined (zero FY consensus)"
+    return (
+        f"CONSENSUS EPS BASIS {label} (FY ending {end}): 9M GAAP EPS {eps:.15g} ({cite}) "
+        f"+ Q4 consensus EPS {q4_eps:.15g} [s:{q4['id']}] = implied FY GAAP EPS {implied:.15g}; "
+        f"FY consensus EPS {fy_eps:.15g} [s:{fy['id']}]; gap {gap_text}"
+    )
+
+
+_UNIT_OF = {
+    **dict.fromkeys(("k", "thousand"), "k"),
+    **dict.fromkeys(("m", "mn", "million"), "m"),
+    **dict.fromkeys(("b", "bn", "billion"), "b"),
+    **dict.fromkeys(("t", "tn", "trillion"), "t"),
+    **dict.fromkeys(("%", "percent"), "%"),
+}
+_SCALE = {"": 1.0, "%": 1.0, "k": 1e3, "m": 1e6, "b": 1e9, "t": 1e12}
+
+
+def _range_end(name: str) -> str:
+    return (
+        rf"(?P<{name}_sign>US\$|[$€£¥]|(?-i:[A-Z]{{3}})\s?)?\s?(?P<{name}>\d[\d,]*(?:\.\d+)?)"
+        rf"(?:\s?(?P<{name}_unit>%|(?:thousand|million|billion|trillion|percent|[mbt]n|[kmbt])\b))?"
+    )
+
+
+_RANGE = re.compile(  # "$130-145B", "3% to 4%"; "and" joins two ends only after "between"
+    rf"(?<![\w.,])(?P<between>between\s+)?{_range_end('low')}"
+    rf"\s*(?(between)(?:and|to|[-\u2013\u2014])|(?:to|[-\u2013\u2014]))\s*"
+    rf"{_range_end('high')}(?!\w|[.,]\d)",
+    re.IGNORECASE,
+)
+
+
+def _stated_high(sentence: str, low: float, unit_of_claim: str) -> float | None:
+    """The high end of a range whose low end is ``low``. The ends share a unit or state the same
+    one, so "$2 million to $3 billion" and "$130 to $145 billion of sales and 3%" do not mix."""
+    for found in _RANGE.finditer(sentence):
+        unit = _UNIT_OF.get((found["high_unit"] or "").lower(), "")
+        own = _UNIT_OF.get((found["low_unit"] or "").lower(), "")
+        signs = {s.strip() for s in (found["low_sign"], found["high_sign"]) if s}
+        if (own and own != unit) or len(signs) > 1:
+            continue
+        scale = 0.01 if unit == "%" and unit_of_claim == "ratio" else _SCALE[unit]
+        a, b = (float(found[end].replace(",", "")) * scale for end in ("low", "high"))
+        if b > a and math.isclose(a, low, rel_tol=1e-9):
+            return b
+    return None
+
+
+def _own_sentences(quote: str, passage: str) -> list[str]:
+    """The sentences of a passage that a claim's quote is from; none when it fits several."""
+    said = artifacts.sentences(passage)
+    holding = [s for s in said if quote and quote in s]
+    return holding if len(holding) == 1 else [] if holding else [s for s in said if s in quote]
+
+
+@dataclass(frozen=True)
+class _GuideRange:
+    """A current guidance claim with two ends. ``text`` is the range with its cites, as the code
+    writes it out for a ``{f:ID}`` token."""
+
+    metric: str
+    low: float
+    high: float
+    unit: str
+    fact_id: int
+    target: str
+    quote: str
+    passage: str  # the passage cite, when only the passage states the high end
+    text: str
+
+    @property
+    def cite(self) -> str:
+        return f"[f:{self.fact_id}]"
+
+    def bounds(self) -> str:
+        cites = f"{self.cite} {self.passage}".strip()
+        return f'{self.low:,.15g} to {self.high:,.15g} {self.unit} {cites} "{self.quote}"'
+
+    def line(self) -> str:
+        return f"guidance range, {self.metric} through {self.target}: {self.bounds()}"
+
+
+def _guidance_ranges(store: KernelStore, ticker: str, on: str) -> tuple[_GuideRange, ...]:
+    """The issuer's standing guidance that has a low and a high end. Superseded guidance is left
+    out. A carried claim can hold the low end alone: its high end is read from its own words."""
+    since = _years_before(on, 1)
+    claims = [
+        c
+        for c in commitments.claims(store, ticker)
+        if c.made and c.made <= on and c.target >= since
+    ]
+    ids = [c.passage_id for c in claims if c.high is None and c.passage_id is not None]
+    passages = {int(p["id"]): str(p["text"]) for p in store.passages(ids=ids)} if ids else {}
+    rows = {int(r["id"]): r for r in store.facts_by_id([c.fact_id for c in claims])}
+    out: list[_GuideRange] = []
+    for c in claims:
+        high, quote, passage = c.high, c.quote, ""
+        if high is None and c.passage_id in passages:
+            quote = commitments.stating(c)
+            for sentence in _own_sentences(quote, passages[c.passage_id]):
+                if (high := _stated_high(sentence, c.low, c.unit or "")) is not None:
+                    quote, passage = sentence, f"[p:{c.passage_id}]"
+                    break
+        if high is None or high <= c.low:
+            continue
+        ends = " to ".join(artifacts.amount_text(rows[c.fact_id], v) for v in (c.low, high))
+        out.append(
+            _GuideRange(
+                c.metric_key,
+                c.low,
+                high,
+                c.unit or "",
+                c.fact_id,
+                c.target,
+                quote,
+                passage,
+                f"{ends} [f:{c.fact_id}] {passage}".rstrip(),
+            )
+        )
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class _Peer:
+    evidence: dcf_readiness.Peer
+    period: str
+
+    def multiple(self) -> str:
+        p = self.evidence
+        return "no multiple on file" if p.multiple is None else f"{p.multiple:.15g}x"
+
+    def line(self) -> str:
+        p = self.evidence
+        return f"peer forward P/E, {p.ticker}: {self.multiple()} ({self.period}) {p.cite}" + (
+            f" (outside the median: {p.reason})" if p.reason else ""
+        )
+
+
+def _peers(store: KernelStore, ticker: str, on: str) -> tuple[_Peer, ...]:
+    median, outside = dcf_readiness.peers(store, ticker, on)
+    peers = (*median, *outside)
+    rows = store.series_by_id([int(p.cite[3:-1]) for p in peers if p.multiple is not None])
+    period_by_cite = {
+        f"[s:{row['id']}]": row["period_end"]
+        or json.loads(row["detail_json"] or "{}").get("fiscal_year_end")
+        for row in rows
+    }
+    return tuple(
+        _Peer(
+            p, f"FY ending {end}" if (end := period_by_cite.get(p.cite)) else "FY period not stored"
+        )
+        for p in peers
+    )
+
+
+def _balance_evidence(
+    store: KernelStore,
+    ticker: str,
+    inputs: Mapping[str, Any],
+    end: dt.date,
+    on: str,
+    equity_m: float | None,
+    *,
+    hide_price: bool = False,
+) -> list[str]:
+    """What the balance sheet holds beside the business, and year-to-date cash flow that the
+    reported quarters do not bear out. ``hide_price`` keeps the prior value out of a blind pass:
+    a share of equity value would give it away."""
+    lines: list[str] = []
+    if (strategic := _number(inputs.get("strategic_investments_m"))) is not None:
+        shares = _number(inputs.get("diluted_shares_m"))
+        scale = float(inputs.get("adr_ratio", 1)) * float(inputs.get("fx_to_usd", 1))
+        equity = per_share = ""
+        if equity_m and not hide_price:
+            equity = f"{strategic / equity_m:.8%} of base model equity value"
+        if shares and not hide_price:
+            per_share = f"${strategic / shares * scale:.15g} per traded share"
+        lines.append(
+            "; ".join(
+                filter(None, (f"strategic_investments_m: {strategic:,.15g}m", equity, per_share))
+            )
+        )
+    ytd = inputs.get("ytd")
+    model = (
+        _number(cast(Mapping[str, Any], ytd).get("operating_cash_flow_m"))
+        if isinstance(ytd, Mapping)
+        else None
+    )
+    if model is None:
+        model = _number(inputs.get("ytd:operating_cash_flow_m"))
+    if model is None:
+        return lines
+    cutoff = (
+        dt.date.fromordinal(int(inputs["balance_date"])).isoformat()
+        if inputs.get("balance_date")
+        else on
+    )
+    periods = dcf_history.spans(end)
+    this_year = {q: periods[dcf_history.THIS_YEAR + q] for q in range(3)}
+    expected = [
+        q
+        for q, span in this_year.items()
+        if span.end.isoformat() <= cutoff or _near_end(cutoff, span.end)
+    ]
+    cfo = [
+        f
+        for f in facts.get(store, ticker, [_CFO]).facts
+        if f.dims == "{}" and f.value is not None and f.period_end <= min(cutoff, on)
+    ]
+    held = dcf_history.facts_by_column(cfo, this_year, balance=False)
+    if expected and all(q in held for q in expected):
+        reported = sum(dcf_history.scale_millions(held[q]) for q in expected)
+        gap = _relative(model, reported)
+        if (gap is not None and abs(gap) > 0.15 + 1e-12) or (reported == 0 and model != 0):
+            cites = " ".join(held[q].cite for q in expected)
+            shown = f"{gap:+.6%}" if gap is not None else "undefined (zero reported CFO)"
+            lines.append(
+                f"YTD CFO GAP through {held[expected[-1]].period_end}: model {model:,.15g}m vs "
+                f"summed reported quarterly CFO {reported:,.15g}m {cites}; gap {shown}"
+            )
+    return lines
+
+
+@dataclass(frozen=True)
+class _Evidence:
+    consensus_basis: str
+    guidance: tuple[_GuideRange, ...]
+    peers: tuple[_Peer, ...]
+
+
+def _evidence(store: KernelStore, ticker: str, end: dt.date, on: str) -> _Evidence:
+    return _Evidence(
+        _consensus_basis(store, ticker, end, on),
+        _guidance_ranges(store, ticker, on),
+        _peers(store, ticker, on),
+    )
+
+
 def context(
     store: KernelStore,
     ticker: str,
@@ -285,14 +610,26 @@ def context(
     source: Mapping[str, Any] | None = None,
     engine: str = "fcff",
     hide_price: bool = False,
+    evidence: _Evidence | None = None,
+    equity_m: float | None = None,
 ) -> str:
     """Reported history and management's statements with fact cites, stored consensus,
     structured model historicals, a driver model's own evidence, carried input notes,
     the owner's overrides, and the current inputs."""
     lines, closed = _reported(store, ticker, on)
-    lines += _stated(store, ticker, closed)
+    end = dcf_history.first_forecast_end(inputs, on)
+    evidence = evidence or _evidence(store, ticker, end, on)
+    lines += _stated(store, ticker, closed, on, evidence.guidance)
+    if evidence.consensus_basis:
+        lines.append(evidence.consensus_basis)
+    lines += [p.line() for p in evidence.peers]
+    if equity_m is None and not hide_price and "strategic_investments_m" in inputs:
+        model = engine if spec is None else dcf_drivers.PREFIX + spec.archetype
+        with suppress(KeyError, ValueError, dcf.DcfError):
+            equity_m = _number(dcf.ENGINES[model](inputs).get("equity_value_m"))
+    lines += _balance_evidence(store, ticker, inputs, end, on, equity_m, hide_price=hide_price)
     for measure, label in (("revenue", "revenue"), ("eps", "EPS"), ("ebit", "EBIT")):
-        for end, row in market.current_consensus(store, ticker, measure, on).items():
+        for period, row in market.current_consensus(store, ticker, measure, on).items():
             val = float(row["value"])
             fmt = f"{val:,.2f}" if measure == "eps" or abs(val) < 1_000 else f"{val:,.0f}"
             detail = cast(dict[str, Any], json.loads(row["detail_json"] or "{}"))
@@ -303,14 +640,17 @@ def context(
                 else ""
             )
             lines.append(
-                f"consensus {label} {end}: {fmt} {row['currency'] or ''} [s:{row['id']}]{trend}"
+                f"consensus {label} {period}: {fmt} {row['currency'] or ''} [s:{row['id']}]{trend}"
             )
     if spec is not None:
         lines += _history_lines(store, ticker, engine, inputs, spec, on)
-        lines += _driver_evidence(store, ticker, inputs, spec, on)
+        lines += _driver_evidence(store, ticker, end, spec, on, evidence.guidance)
     if source:
         lines += _carried_source_lines(source, hide_price=hide_price)
     if spec is None and inputs.get("margin_basis") == "gaap":
+        lines.append(
+            "Stored FCFF margin basis: GAAP. Proposal margin levers below are pre-conversion ex-SBC."
+        )
         inputs = {**inputs, **_moved(inputs, 1)}  # the pass works before stock compensation
     stored = cast(list[dict[str, Any]], (source or {}).get("overrides") or [])
     held = {
@@ -329,7 +669,12 @@ def context(
 
 
 def _driver_evidence(
-    store: KernelStore, ticker: str, inputs: Mapping[str, Any], spec: dcf_drivers.Spec, on: str
+    store: KernelStore,
+    ticker: str,
+    end: dt.date,
+    spec: dcf_drivers.Spec,
+    on: str,
+    ranges: Sequence[_GuideRange],
 ) -> list[str]:
     """Cross-check measures, spec historical metrics, company guidance, peers, and own multiples."""
     lines = [
@@ -375,18 +720,15 @@ def _driver_evidence(
             for f in _ordered_facts(metric)[-6:]
             if f.value is not None
         ]
-    end = dt.date.fromordinal(int(inputs["fiscal_year_end"]))
     for g in dcf_readiness.guidance(store, ticker, end).values():
+        if any(r.cite == g.cite for r in ranges):
+            lines.append(
+                f"company guidance for the year to {end}, {g.line}: see {g.cite} range above"
+            )
+            continue
         unit = "" if g.line.endswith(("_margin", "_eps")) else " million"
         lines.append(
             f"company guidance for the year to {end}, {g.line}: {g.low:g} to {g.high:g}{unit} {g.cite}"
-        )
-    median, beside = dcf_readiness.peers(store, ticker, on)
-    for p in (*median, *beside):
-        shown = "no multiple on file" if p.multiple is None else f"{p.multiple:.1f}x {p.cite}"
-        lines.append(
-            f"peer forward P/E, {p.ticker}: {shown}"
-            + (f" (outside the median: {p.reason})" if p.reason else "")
         )
     own = dcf_readiness.own_multiple(store, ticker, on)
     if own.now is not None:
@@ -413,6 +755,16 @@ _CONFLICT = (
 _TEXTS = (
     '"narrative": "The story.", "reasoning": "The key judgments.",\n'
     '"consensus_comparison": "The gap to consensus and its reason.",\n' + _CONFLICT
+)
+_PROSE_TASK = (
+    "Python also stores and renders a factual summary beside your text: the headline values, the "
+    "ranked sensitivities, the cross-check, the cash floors and the change from the prior run. "
+    "Still write every item the skill asks for, each number once and the same as the computed "
+    "one. Explain the business logic, the driver calibration and the peer "
+    "judgment. Compare the peers that have a multiple on file, in prose or in an exit multiple "
+    'record, and give a short rationale in "excluded_peers" for any you set aside. Use the '
+    "precomputed EPS basis when one is shown. When you cite guidance that is a range, state both "
+    "ends: a {f:ID} token of a range writes out both."
 )
 
 
@@ -441,11 +793,13 @@ EBITDA, so a GAAP margin would charge it twice. Converge capex toward maintenanc
 "terminal_growth_g" (perpetuity). You may add records for the other fields. The model has one \
 value for each field: propose the base case.
 
-Return ONLY a JSON object with exactly these keys ("owner_conflicts" is [] without a conflict):
+{_PROSE_TASK}
+
+Return ONLY a JSON object with these keys ("owner_conflicts" is [] without a conflict):
 {{"segments": {{{segs}}}, "near_term_op_margin": 0.20, "terminal_op_margin": 0.25,
 "tax_rate": 0.21, "capex_pct_revenue": 0.05, "terminal_capex_da": 1.05,
 "terminal_method": "Exit multiple", "exit_basis": "EV/EBITDA", "exit_multiple": 15.0,
-"terminal_growth_g": 0.03, {_TEXTS},
+"terminal_growth_g": 0.03, "excluded_peers": {{}}, {_TEXTS},
 "assumption_records": [{record}]}}
 terminal_method is "Exit multiple" or "Perpetuity"; exit_basis is one of {", ".join(BASES)}."""
     title = f"You are a valuation analyst setting a 10-year FCFF DCF for {ticker} in the style of "
@@ -509,10 +863,12 @@ that no evidence supports. Give one record in "assumption_records" for each of t
 Put cited source figures ([f:ID]/[s:ID] or {{f:ID}}) in their own sentences; state proposed \
 forecast inputs in separate sentences without cite tokens.
 
-Return ONLY a JSON object with exactly these keys ("owner_conflicts" is [] without a conflict). \
+{_PROSE_TASK}
+
+Return ONLY a JSON object with these keys ("owner_conflicts" is [] without a conflict). \
 The values here show the shape only:
 {{"levers": {{{levers}}},
-{_TEXTS},
+"excluded_peers": {{}}, {_TEXTS},
 "assumption_records": [{record}]}}"""
     title = f"You are a valuation analyst setting the levers of a 10-year driver DCF for {ticker}."
     return _asked(title, basis, text, shape)
@@ -536,18 +892,70 @@ def _num(value: object, bound: tuple[float, float]) -> float | None:
     return float(value) if bound[0] <= float(value) <= bound[1] else None
 
 
+def _states(figure: artifacts.Figure, bound: float) -> bool:
+    """Whether a figure is this end of a range, on the scales the citation gate reads."""
+    sizes = [abs(bound)]
+    if figure.percent_like:
+        sizes += [abs(bound) * 100.0] if abs(bound) <= 1.5 else []
+    elif figure.scale == 1.0:
+        sizes += [abs(bound) / _SCALE[unit] for unit in ("k", "m", "b")]
+    return any(abs(size - figure.value) <= figure.tolerance + 1e-9 for size in sizes)
+
+
+def _cut_ranges(text: str, guidance: Sequence[_GuideRange]) -> list[dict[str, str]]:
+    """Each cited range whose citing sentences state one of its ends and not the other."""
+    out: list[dict[str, str]] = []
+    for guide in guidance:
+        citing = [s for s in artifacts.sentences(text) if guide.cite in s]
+        figures = [figure for sentence in citing for figure in artifacts.figures(sentence)]
+        low, high = (
+            next((f for f in figures if _states(f, end)), None) for end in (guide.low, guide.high)
+        )
+        if (stated := low or high) and not (low and high):
+            out.append(
+                {
+                    "figure": stated.text,
+                    "reason": "guidance_range_truncated",
+                    "detail": f"state both ends: {guide.text}",
+                }
+            )
+    return out
+
+
 def _settle(
-    store: KernelStore, text: str, *, issuer_id: int | None = None
+    store: KernelStore,
+    text: str,
+    *,
+    issuer_id: int | None = None,
+    guidance: Sequence[_GuideRange] = (),
 ) -> tuple[str, list[dict[str, str]]]:
-    """Render ``{f:id}`` tokens and return ``(rendered_text, failures)`` without sentences."""
+    """Render ``{f:id}`` tokens, a guidance range with both ends, and return ``(rendered_text,
+    failures)`` without sentences. A rendered text settles to itself, so ``save`` reads what
+    ``propose`` passed in the same way."""
+    for guide in guidance:
+        token = rf"\{{f:{guide.fact_id}\}}(?:\s?\[f:{guide.fact_id}\])?"
+        if guide.passage:
+            token += rf"(?:\s?{re.escape(guide.passage)})?"
+        text = re.sub(token, guide.text, text)
     rendered, failures, _ = artifacts.settled(store, text, require_case=False, issuer_id=issuer_id)
-    return rendered, [{k: v for k, v in asdict(f).items() if k != "sentence"} for f in failures]
+    failed = [{k: v for k, v in asdict(f).items() if k != "sentence"} for f in failures]
+    return rendered, failed + _cut_ranges(rendered, guidance)
 
 
-def _gate(store: KernelStore, text: str, *, issuer_id: int | None = None) -> list[dict[str, str]]:
+def _gate(
+    store: KernelStore,
+    text: str,
+    *,
+    issuer_id: int | None = None,
+    guidance: Sequence[_GuideRange] = (),
+) -> list[dict[str, str]]:
     """The gate's failures on rendered text, without the sentence: withheld prose is not stored."""
-    failures, _ = artifacts.check(store, text, require_case=False, issuer_id=issuer_id)
-    return [{k: v for k, v in asdict(f).items() if k != "sentence"} for f in failures]
+    return _settle(store, text, issuer_id=issuer_id, guidance=guidance)[1]
+
+
+def _failed_gate(name: str, failure: Mapping[str, str]) -> str:
+    detail = f" ({failure['detail']})" if failure.get("detail") else ""
+    return f"{name} failed gate: {failure['reason']} on {failure['figure']!r}{detail}"
 
 
 def _key(field: str, names: list[str]) -> str | None:
@@ -568,6 +976,7 @@ def _records(
     *,
     driver: bool = False,
     issuer_id: int | None = None,
+    guidance: Sequence[_GuideRange] = (),
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     """Each valid record keyed by the input or lever it explains (its text settled & gated)."""
     raw = got.get("assumption_records")
@@ -607,7 +1016,9 @@ def _records(
         rendered_texts: dict[str, str] = {}
         rec_failed: list[dict[str, str]] = []
         for part in RECORD_TEXT:
-            rendered, failed = _settle(store, str(rec[part]).strip(), issuer_id=issuer_id)
+            rendered, failed = _settle(
+                store, str(rec[part]).strip(), issuer_id=issuer_id, guidance=guidance
+            )
             rendered_texts[part] = rendered
             rec_failed += failed
         if rec_failed:
@@ -620,18 +1031,23 @@ def _records(
 
 
 def _prose(
-    store: KernelStore, got: Mapping[str, Any], *, issuer_id: int | None = None
+    store: KernelStore,
+    got: Mapping[str, Any],
+    *,
+    issuer_id: int | None = None,
+    guidance: Sequence[_GuideRange] = (),
 ) -> tuple[dict[str, str], dict[str, list[dict[str, str]]], list[str]]:
     """The prose that passed the gate, the failures of what was withheld, and the issues."""
     shown: dict[str, str] = {}
     withheld: dict[str, list[dict[str, str]]] = {}
     issues: list[str] = []
-    for name, cap in PROSE.items():
+    limits = PROSE | ({"peer_comparison": 3_500} if "peer_comparison" in got else {})
+    for name, cap in limits.items():
         text = got.get(name)
         if not isinstance(text, str) or not text.strip() or len(text) > cap:
             issues.append(f"{name} is empty or longer than {cap} characters")
         else:
-            rendered, failed = _settle(store, text.strip(), issuer_id=issuer_id)
+            rendered, failed = _settle(store, text.strip(), issuer_id=issuer_id, guidance=guidance)
             if failed:
                 withheld[name] = failed
                 issues.append(f"{name}: withheld by citation gate ({failed[0]['reason']})")
@@ -828,6 +1244,7 @@ def _conflicts(
     spec: dcf_drivers.Spec | None,
     *,
     issuer_id: int | None = None,
+    guidance: Sequence[_GuideRange] = (),
 ) -> tuple[dict[str, dict[str, Any]], list[str]]:
     held = {k: inputs.get(k, v) for k, v in dcf.owned(source).items()}
     out: dict[str, dict[str, Any]] = {
@@ -849,7 +1266,7 @@ def _conflicts(
             number = _num(value, BOUNDS[key])
             value = None if number is None else _moved({**inputs, key: number}, -1)[key]
         entry = out.setdefault(key, {"owner": held[key], "proposed": value})
-        rendered, failed = _settle(store, text.strip(), issuer_id=issuer_id)
+        rendered, failed = _settle(store, text.strip(), issuer_id=issuer_id, guidance=guidance)
         if failed:
             entry |= {"withheld": failed}
             issues.append(
@@ -894,17 +1311,176 @@ def covers(engine: str) -> bool:
     return engine == "fcff" or engine in dcf_drivers.ENGINES
 
 
+def _case_inputs(detail: Mapping[str, Any], case: str) -> Mapping[str, Any]:
+    """The inputs that make ``case`` the base case of the run's engine."""
+    engine, inputs = str(detail["engine"]), cast(Mapping[str, Any], detail["inputs"])
+    if case == "base":
+        return inputs
+    if engine in dcf.SHIFTED:
+        return dcf.shift(engine, inputs, case, detail["scenarios"][case]["deltas"])
+    return dcf_readiness._base_as(inputs, case)  # pyright: ignore[reportPrivateUsage]
+
+
+def _cross_check(
+    engine: str, inputs: Mapping[str, Any], outputs: Mapping[str, Any], case: str
+) -> tuple[str | None, float | None]:
+    """The terminal method that is not the headline of a case, and its value per share."""
+    if engine == "fcff":
+        on_growth = inputs.get("terminal_method") == "Perpetuity"
+        method, name = (
+            ("exit_multiple", "Exit multiple") if on_growth else ("perpetuity", "Perpetuity")
+        )
+        return method, dcf.value_of(engine, {**inputs, "terminal_method": name})
+    if engine in dcf_drivers.ENGINES:
+        method = "exit_multiple" if inputs.get("company_class") == "mature" else "perpetuity"
+        return method, _number(_mapping(outputs.get("cross_check_value")).get(case))
+    return None, None
+
+
+def _cash_floor(
+    engine: str, inputs: Mapping[str, Any], rows: Sequence[Mapping[str, Any]]
+) -> dict[str, Any] | None:
+    """The lowest year-end cash of a case. A driver model has a levered cash schedule, after
+    interest and buybacks. FCFF has none: its cash is the opening balance plus free cash flow
+    before debt, net of what the year has reported. Another engine has neither."""
+    if engine in dcf_drivers.ENGINES:
+        basis, balances = "levered", [(int(r["year"]), float(r["cash"])) for r in rows]
+    elif engine == "fcff" and (cash := _number(inputs.get("cash_m"))) is not None:
+        basis, balances = "unlevered", list[tuple[int, float]]()
+        cash -= float(inputs.get("ytd:fcf_m", 0))
+        for row in rows:
+            cash += float(row["fcf"])
+            balances.append((int(row["year"]), cash))
+    else:
+        return None
+    if not balances:
+        return None
+    year, floor = min(balances, key=lambda pair: pair[1])
+    return {"year": year, "cash_m": floor, "basis": basis}
+
+
+def _mapping(value: object) -> Mapping[str, Any]:
+    return cast(Mapping[str, Any], value) if isinstance(value, Mapping) else {}
+
+
+def build_factual_summary(
+    detail: Mapping[str, Any], *, prior_run: Mapping[str, Any] | sqlite3.Row | None = None
+) -> dict[str, Any]:
+    """Summarize evaluated scenarios and diagnostics without reusing any writer text.
+
+    A live price, when supplied, is in the traded share currency; None leaves the upsides out.
+    All ``*_pct`` fields are fractional changes (0.10 means 10%). Cash is in reporting-currency
+    millions. A case the engine cannot value has no cross-check and no cash floor.
+    """
+    engine = str(detail["engine"])
+    inputs = cast(Mapping[str, Any], detail["inputs"])
+    outputs = cast(Mapping[str, Any], detail["outputs"])
+    scenarios = cast(Mapping[str, Any], detail["scenarios"])
+    values = {
+        case: _number(_mapping(scenarios.get(case)).get("value_per_share")) for case in _CASES
+    }
+    expected = _number(scenarios.get("expected"))
+    price = _number(detail.get("live_price", inputs.get("price")))
+    cross_checks: dict[str, Any] = {}
+    floors: dict[str, Any] = {}
+    for case in _CASES:
+        cross_checks[case] = floors[case] = None
+        if values[case] is None:
+            continue
+        with suppress(dcf.DcfError, ZeroDivisionError, OverflowError, ValueError):
+            case_inputs = _case_inputs(detail, case)
+            run = outputs if case == "base" else dcf.ENGINES[engine](case_inputs)
+            floors[case] = _cash_floor(engine, case_inputs, run.get("rows") or [])
+            method, other = _cross_check(engine, case_inputs, outputs, case)
+            if method and other is not None:
+                cross_checks[case] = {
+                    "method": method,
+                    "value_per_share": other,
+                    "gap_pct": _relative(other, values[case]),
+                }
+    diagnostics = cast(Mapping[str, Any], detail.get("diagnostics") or {})
+    summary: dict[str, Any] = {
+        "headline": {
+            **values,
+            "expected": expected,
+            "price": price,
+            "base_upside_pct": _relative(values["base"], price) if price and price > 0 else None,
+            "expected_upside_pct": _relative(expected, price) if price and price > 0 else None,
+        },
+        "ranked_sensitivities": [
+            (r["rank"], r["label"], r["effect_per_share"])
+            for r in diagnostics.get("largest_judgments_per_share") or ()
+        ],
+        "cross_check": cross_checks,
+        "cash_floors": floors,
+    }
+    if prior_run is not None:
+        prior, base = _number(prior_run["value"]), values["base"]
+        summary["prior_bridge"] = {
+            "run_id": prior_run["id"],
+            "base_value": prior,
+            "delta_per_share": base - prior if base is not None and prior is not None else None,
+            "delta_pct": _relative(base, prior),
+        }
+    return summary
+
+
+def _share_currency(ticker: str, run: sqlite3.Row, inputs: Mapping[str, Any]) -> str:
+    """The currency of a model's value per share: that of the listing once ``fx_to_usd`` converts
+    it, else the reporting currency. ``adr_ratio`` changes the share, never the currency."""
+    if float(inputs.get("fx_to_usd") or 1.0) != 1.0:
+        return str(run["currency"] or "USD")
+    history = _mapping(dcf.detail_of(run).get("history"))
+    return str(history.get("currency") or issuers.currency(ticker))
+
+
+def _live_quote(
+    store: KernelStore, ticker: str, run: sqlite3.Row, inputs: Mapping[str, Any], on: str
+) -> tuple[sqlite3.Row | None, bool]:
+    """The latest quote, and whether it is in the currency of the model's value per share.
+    ``inputs`` are those of ``run`` or of a proposal made from it."""
+    quote = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
+    if not quote or quote[0]["value"] is None:
+        return None, True
+    q_ccy = str(quote[0]["currency"] or "").strip()
+    return quote[0], not q_ccy or q_ccy == _share_currency(ticker, run, inputs)
+
+
+def _summarize(
+    store: KernelStore,
+    ticker: str,
+    on: str,
+    preview: dict[str, Any],
+    diagnostics: Mapping[str, Any],
+    prior: sqlite3.Row,
+) -> dict[str, Any]:
+    quote, comparable = _live_quote(store, ticker, prior, preview["inputs"], on)
+    live = preview["inputs"].get("price") if quote is None else quote["value"]
+    preview["live_price"] = live if comparable else None
+    preview["diagnostics"] = diagnostics
+    return build_factual_summary(preview, prior_run=prior)
+
+
 def _review_prompt(
     ticker: str,
     first_prompt: str,
     pass1_got: Mapping[str, Any],
     diagnostics: Mapping[str, Any],
     review_flags: Sequence[str],
+    evidence: _Evidence,
 ) -> str:
     """Pass 2 prompt: inspect computed preview diagnostics, optionally apply ONE consistency
     revision (never solving backward to market price), and write final prose, records, and
     keyed ``review_reasons``."""
     flags_line = ", ".join(f'"{k}"' for k in review_flags) if review_flags else "none"
+    notes: list[str] = []
+    if missing := _missing_peers(pass1_got, evidence.peers):
+        notes.append(f"- Advisory: Pass 1 does not discuss these peers: {', '.join(missing)}.\n")
+    if evidence.consensus_basis:
+        notes.append(
+            "- Advisory: when you compare EPS or a P/E with consensus, use this basis: "
+            f"{evidence.consensus_basis}.\n"
+        )
     return (
         f"You are completing Pass 2 (post-preview audit and final narrative) of the DCF assumption "
         f"pass for {ticker}.\n\n"
@@ -913,16 +1489,13 @@ def _review_prompt(
         "fix a factual or internal-consistency defect (e.g. non_monotonic_levers, "
         "bear_implied_g_above_base, negative_cash_floor, implied_q4, or terminal economics). "
         'Explain any lever change in "revision_reason"; otherwise set it to null and keep Pass 1 levers.\n'
-        '- Lead "narrative" and "reasoning" with rank 1 in largest_judgments_per_share (preserve '
-        "exact rank ordering), cite upside_to_exit_multiple_ratio (when present) vs live price, note bridge "
-        "direction vs prior run ([s:ID]), and cite current_ev_ebitda / implied_exit_pe vs peer "
-        "multiples (implied_exit_pe is on paid-out GAAP post-SBC net income per "
-        "implied_exit_pe_basis — NEVER compare it directly to non-GAAP consensus peer forward "
-        "P/Es without stating the SBC gap). Follow terminal_checks.cross_check_formula when "
-        "explaining cross_check_value. If you revise any lever in Pass 2, describe qualitative "
-        "direction rather than quoting superseded Pass 1 dollar outputs.\n"
-        "- Whenever a cited guidance row states a range (e.g. $52.3B-$54.3B), state the full "
-        "range rather than quoting only the low end as a point figure.\n"
+        f"- {_PROSE_TASK}\n"
+        '- Lead "narrative" and "reasoning" with rank 1 in largest_judgments_per_share (keep the '
+        "exact rank order), state the gap to the live price and to cross_check_value (follow "
+        "terminal_checks.cross_check_formula), and note the direction against the prior run "
+        "([s:ID]). implied_exit_pe is on GAAP net income after stock compensation: compare it, or "
+        "any multiple, with a peer only on the same period and earnings basis, or state the gap.\n"
+        "- If you revise a lever, describe the direction; do not quote superseded Pass 1 values.\n"
         '- In "consensus_comparison", cover BOTH revenue and EPS using consensus [s:ID] cites '
         "(label non_gaap_eps vs gaap_eps accurately).\n"
         '- Explain every open REVIEW flag in "review_reasons" '
@@ -930,8 +1503,9 @@ def _review_prompt(
         "- Length caps: narrative/reasoning <= 3500 (max 4000), consensus_comparison <= 2500, "
         "anchor <= 650 (max 800), counter_argument <= 500, observable <= 350, review_reasons <= 600.\n"
         "- Citations: put cited [f:ID]/[s:ID] or {f:ID} figures in their own sentences; state "
-        "proposed inputs and preview/derived directions in separate sentences without cite tokens.\n\n"
-        f"<pass1_proposal>\n{json.dumps(pass1_got, indent=1)}\n</pass1_proposal>\n\n"
+        "proposed inputs and preview/derived directions in separate sentences without cite tokens.\n"
+        + "".join(notes)
+        + f"\n<pass1_proposal>\n{json.dumps(pass1_got, indent=1)}\n</pass1_proposal>\n\n"
         f"<computed_diagnostics>\n{json.dumps(diagnostics, indent=1)}\n</computed_diagnostics>\n\n"
         "Return ONLY one JSON object with the same keys as Pass 1 plus:\n"
         '  "revision_reason": null or "short explanation of any lever consistency fix",\n'
@@ -969,11 +1543,26 @@ def _needs_prose_reconcile(
     return False
 
 
+def _introduces(
+    before: tuple[Mapping[str, Sequence[object]], Sequence[str]],
+    after: tuple[Mapping[str, Sequence[object]], Sequence[str]],
+) -> bool:
+    """Whether reconciled text fails the gate somewhere, or in a way, that the text it would
+    replace does not. Each side is ``(withheld prose, issues)``."""
+    (old_wh, old), (new_wh, new) = before, after
+    return (
+        any(len(failed) > len(old_wh.get(k, ())) for k, failed in new_wh.items())
+        or len(new) > len(old)
+        or not {i.split(":")[0] for i in new} <= {i.split(":")[0] for i in old}
+    )
+
+
 def _reconcile_prose_prompt(
     ticker: str,
     revised_keys: Sequence[str],
     pass2_got: Mapping[str, Any],
     final_diagnostics: Mapping[str, Any],
+    facts_summary: Mapping[str, Any],
     final_flags: Sequence[str],
 ) -> str:
     """Compact prose-only reconciliation after Pass 2 edits levers so narrative/reasoning/
@@ -994,8 +1583,8 @@ def _reconcile_prose_prompt(
         f"You are reconciling ONLY the prose summaries for {ticker} after Pass 2 revised levers "
         f"{list(revised_keys)}. Do NOT change any numeric levers or assumption_records.\n"
         "Update ONLY narrative, reasoning, consensus_comparison, revision_reason, and "
-        "review_reasons so every fair value, upside ratio, sensitivity rank, Gordon cross-check, "
-        "implied exit P/E, and open REVIEW flag matches <final_diagnostics> exactly.\n"
+        "review_reasons so every fair value, upside, sensitivity rank, cross-check, implied exit "
+        "P/E and open REVIEW flag matches <final_diagnostics> and <facts_summary> exactly.\n"
         f"- Required review_reasons keys for open flags: {flags_line}.\n"
         "- Preserve all valid [f:ID]/[s:ID]/[p:ID] cite tokens; state model outputs/derived "
         "directions in separate sentences without cite tokens.\n"
@@ -1003,8 +1592,58 @@ def _reconcile_prose_prompt(
         "revision_reason/review_reasons <= 600.\n\n"
         f"<current_prose>\n{json.dumps(current_prose, indent=1)}\n</current_prose>\n\n"
         f"<final_diagnostics>\n{json.dumps(final_diagnostics, indent=1)}\n</final_diagnostics>\n\n"
+        f"<facts_summary>\n{json.dumps(facts_summary, indent=1)}\n</facts_summary>\n\n"
         "Return ONLY a JSON object containing ONLY those updated prose keys."
     )
+
+
+def _named(text: str, name: str) -> bool:
+    return re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w-]|\.\w)", text) is not None
+
+
+def _missing_peers(got: Mapping[str, Any], peers: Sequence[_Peer]) -> list[str]:
+    """Each peer with a multiple on file that the answer neither names nor sets aside. This is
+    advice for the next pass and the owner, never a reason to refuse a proposal."""
+    parts = [got.get(k) for k in ("narrative", "reasoning", "peer_comparison")]
+    records = got.get("assumption_records")
+    for item in cast(list[object], records) if isinstance(records, list) else []:
+        record = _mapping(item)
+        if str(record.get("field")).startswith("exit_multiple"):
+            parts += [record.get(k) for k in RECORD_TEXT]
+    told = " ".join(part for part in parts if isinstance(part, str))
+    aside = _mapping(got.get("excluded_peers"))
+
+    def covered(ticker: str) -> bool:
+        names = (*issuers.ticker_aliases(ticker), valuation.peer_name(ticker))
+        return ticker in aside or any(name and _named(told, name) for name in names)
+
+    return [
+        f"{p.evidence.ticker} ({p.multiple()}, {p.period})"
+        for p in peers
+        if p.evidence.multiple is not None and not covered(p.evidence.ticker)
+    ]
+
+
+def _exclusions(
+    store: KernelStore,
+    got: Mapping[str, Any],
+    issuer_id: int | None,
+    guidance: Sequence[_GuideRange],
+) -> tuple[dict[str, str], list[str]]:
+    """The rationales that passed the gate, and a note on each one left out. They are optional,
+    so a bad one never blocks a proposal."""
+    kept: dict[str, str] = {}
+    notes: list[str] = []
+    for ticker, text in _mapping(got.get("excluded_peers")).items():
+        if not isinstance(text, str) or not text.strip() or len(text) > RECORD_TEXT["anchor"]:
+            notes.append(f"excluded_peers.{ticker} was left out: it needs a short rationale")
+            continue
+        rendered, failed = _settle(store, text.strip(), issuer_id=issuer_id, guidance=guidance)
+        if failed:
+            notes.append(_failed_gate(f"excluded_peers.{ticker} was left out: it", failed[0]))
+        else:
+            kept[ticker] = rendered
+    return kept, notes
 
 
 def _review_issues(
@@ -1014,6 +1653,7 @@ def _review_issues(
     *,
     revised_levers: Sequence[str] = (),
     issuer_id: int | None = None,
+    guidance: Sequence[_GuideRange] = (),
 ) -> tuple[dict[str, str], str | None, list[str]]:
     open_set = set(review_flags)
     raw = got.get("review_reasons")
@@ -1029,14 +1669,9 @@ def _review_issues(
                     f"review_reasons.{key} is empty or longer than {REVIEW_TEXT} characters"
                 )
                 continue
-            rendered, failed = _settle(store, v.strip(), issuer_id=issuer_id)
+            rendered, failed = _settle(store, v.strip(), issuer_id=issuer_id, guidance=guidance)
             if failed:
-                first_f = failed[0]
-                detail_s = f" ({first_f['detail']})" if first_f.get("detail") else ""
-                issues.append(
-                    f"review_reasons.{key} failed gate: {first_f['reason']} on "
-                    f"{first_f['figure']!r}{detail_s}"
-                )
+                issues.append(_failed_gate(f"review_reasons.{key}", failed[0]))
             else:
                 kept[key] = rendered
     for flag in review_flags:
@@ -1052,12 +1687,11 @@ def _review_issues(
         elif len(rev_reason.strip()) > REVIEW_TEXT:
             issues.append(f"revision_reason is longer than {REVIEW_TEXT} characters")
         else:
-            rev_text, failed_rev = _settle(store, rev_reason.strip(), issuer_id=issuer_id)
+            rev_text, failed_rev = _settle(
+                store, rev_reason.strip(), issuer_id=issuer_id, guidance=guidance
+            )
             if failed_rev:
-                first_f = failed_rev[0]
-                issues.append(
-                    f"revision_reason failed gate: {first_f['reason']} on {first_f['figure']!r}"
-                )
+                issues.append(_failed_gate("revision_reason", failed_rev[0]))
             else:
                 rendered_rev = rev_text
     elif (
@@ -1065,7 +1699,9 @@ def _review_issues(
         and rev_reason.strip()
         and len(rev_reason.strip()) <= REVIEW_TEXT
     ):
-        rev_text, failed_rev = _settle(store, rev_reason.strip(), issuer_id=issuer_id)
+        rev_text, failed_rev = _settle(
+            store, rev_reason.strip(), issuer_id=issuer_id, guidance=guidance
+        )
         if not failed_rev:
             rendered_rev = rev_text
     return kept, rendered_rev, issues
@@ -1085,6 +1721,7 @@ def _gate_text(
     is_review: bool,
     revised_levers: Sequence[str] = (),
     issuer_id: int | None = None,
+    guidance: Sequence[_GuideRange] = (),
 ) -> tuple[
     dict[str, dict[str, Any]],
     dict[str, str],
@@ -1099,7 +1736,12 @@ def _gate_text(
     rendered_rev: str | None = None
     if is_review:
         review_reasons, rendered_rev, rev_issues = _review_issues(
-            store, got, review_flags, revised_levers=revised_levers, issuer_id=issuer_id
+            store,
+            got,
+            review_flags,
+            revised_levers=revised_levers,
+            issuer_id=issuer_id,
+            guidance=guidance,
         )
         issues += rev_issues
     if spec is None:
@@ -1109,7 +1751,12 @@ def _gate_text(
         needed = [f"segments.{s}.near_term_growth" for s in names]
         needed += ["near_term_op_margin", "terminal_op_margin", terminal]
         why, wrong = _records(
-            store, got, lambda name: _key(name, names), needed, issuer_id=issuer_id
+            store,
+            got,
+            lambda name: _key(name, names),
+            needed,
+            issuer_id=issuer_id,
+            guidance=guidance,
         )
         issues += wrong
         issues += _sbc_issues(store, ticker, got, float(inputs.get("near_sbc_pct", 0.0)), on)
@@ -1117,24 +1764,25 @@ def _gate_text(
     else:
         levers = [v.key for v in spec.levers]
         why, wrong = _records(
-            store, got, {k: k for k in levers}.get, levers, driver=True, issuer_id=issuer_id
+            store,
+            got,
+            {k: k for k in levers}.get,
+            levers,
+            driver=True,
+            issuer_id=issuer_id,
+            guidance=guidance,
         )
         issues += wrong + _driver_sbc_issues(store, ticker, preview, on)
-    shown, withheld, prose_issues = _prose(store, got, issuer_id=issuer_id)
+    shown, withheld, prose_issues = _prose(store, got, issuer_id=issuer_id, guidance=guidance)
     return why, shown, withheld, review_reasons, rendered_rev, prose_issues, issues
 
 
 def _quote_for_sync(
-    store: KernelStore, ticker: str, inputs: Mapping[str, Any], on: str
+    store: KernelStore, ticker: str, run: sqlite3.Row, inputs: Mapping[str, Any], on: str
 ) -> tuple[str | None, str | None, str | None]:
-    """Latest quote price, cite, and reason when currency matches the model's trading currency."""
-    quote = store.series(f"price:{issuers.kernel_ticker(ticker)}", end=on, latest_only=True)
-    if not quote or quote[0]["value"] is None:
-        return None, None, None
-    row = quote[0]
-    q_ccy = str(row["currency"] or "").strip()
-    m_ccy = str(inputs.get("currency") or issuers.currency(ticker) or "").strip()
-    if q_ccy and m_ccy and q_ccy != m_ccy:
+    """Latest quote price, cite, and reason when it is in the currency of the value per share."""
+    row, comparable = _live_quote(store, ticker, run, inputs, on)
+    if row is None or not comparable:
         return None, None, None
     latest_price = float(row["value"])
     if inputs.get("price") == latest_price:
@@ -1164,6 +1812,8 @@ def propose(
     source = cast(dict[str, Any], detail.get("source") or {})
     spec = None if engine == "fcff" else _spec(ticker, engine, inputs)
     issuer_id = store.issuer_id(ticker)
+    end = dcf_history.first_forecast_end(inputs, on)
+    evidence = _evidence(store, ticker, end, on)
     text = context(
         store,
         ticker,
@@ -1173,6 +1823,8 @@ def propose(
         source=source,
         engine=engine,
         hide_price=review,
+        evidence=evidence,
+        equity_m=_number(detail["outputs"].get("equity_value_m")),
     )
     asked = (
         prompt(ticker, text, dcf.segments(inputs))
@@ -1201,7 +1853,9 @@ def propose(
     sync_price_cite: str | None = None
     if review:
         if "price" not in held_owner:
-            sync_price, sync_price_cite, price_reason = _quote_for_sync(store, ticker, inputs, on)
+            sync_price, sync_price_cite, price_reason = _quote_for_sync(
+                store, ticker, base, inputs, on
+            )
             if sync_price and price_reason:
                 synced_changes["price"] = sync_price
                 sync_reasons["price"] = price_reason
@@ -1236,7 +1890,16 @@ def propose(
         else:
             rd = _read_drivers(candidate, engine, spec, inputs=inputs, held_owner=held_owner)
         moved = {k: v for k, v in rd.changes.items() if str(inputs.get(k)) != v}
-        confs, iss = _conflicts(store, candidate, moved, inputs, source, spec, issuer_id=issuer_id)
+        confs, iss = _conflicts(
+            store,
+            candidate,
+            moved,
+            inputs,
+            source,
+            spec,
+            issuer_id=issuer_id,
+            guidance=evidence.guidance,
+        )
         chgs = {k: v for k, v in moved.items() if k not in confs}
         preview_chgs = {**synced_changes, **chgs}
         chk: dict[str, Any] = {}
@@ -1257,6 +1920,24 @@ def propose(
         return rd, chgs, confs, iss, prv, val, chk
 
     read, changes, conflicts, issues, preview, valued, checks = _evaluate(got)
+
+    def _diagnose() -> tuple[dict[str, Any], list[str]]:
+        preview_inputs = cast(dict[str, Any], preview["inputs"])
+        diag, flags = dcf_diagnostics.compute(
+            store, ticker, engine, base, preview_inputs, preview, spec, on
+        )
+        balance = _balance_evidence(
+            store,
+            ticker,
+            preview_inputs,
+            end,
+            on,
+            _number(preview["outputs"].get("equity_value_m")),
+        )
+        if balance:
+            diag["balance_evidence"] = balance
+        return diag, flags
+
     audit: dict[str, Any] = {}
     diagnostics: dict[str, Any] = {}
     review_flags: list[str] = []
@@ -1267,11 +1948,8 @@ def propose(
                 f"Pass 1 preview failed; review pass did not run: {valued.get('error', 'unknown')}"
             )
         else:
-            preview_inputs = cast(dict[str, Any], preview["inputs"])
-            diagnostics, review_flags = dcf_diagnostics.compute(
-                store, ticker, engine, base, preview_inputs, preview, spec, on
-            )
-            pass2_prompt = _review_prompt(ticker, asked, got, diagnostics, review_flags)
+            diagnostics, review_flags = _diagnose()
+            pass2_prompt = _review_prompt(ticker, asked, got, diagnostics, review_flags, evidence)
             try:
                 outcome2: llm.Completion | llm.LLMError = complete(pass2_prompt)
             except llm.LLMError as error:
@@ -1308,13 +1986,15 @@ def propose(
             }
             if preview and "error" not in valued:
                 if revised_keys:
-                    preview_inputs2 = cast(dict[str, Any], preview["inputs"])
-                    diagnostics, review_flags = dcf_diagnostics.compute(
-                        store, ticker, engine, base, preview_inputs2, preview, spec, on
-                    )
+                    diagnostics, review_flags = _diagnose()
                     if _needs_prose_reconcile(got2, before_valued, valued, review_flags):
                         rec_prompt = _reconcile_prose_prompt(
-                            ticker, revised_keys, got2, diagnostics, review_flags
+                            ticker,
+                            revised_keys,
+                            got2,
+                            diagnostics,
+                            _summarize(store, ticker, on, preview, diagnostics, base),
+                            review_flags,
                         )
                         try:
                             rec_out: llm.Completion | llm.LLMError = complete(rec_prompt)
@@ -1362,7 +2042,7 @@ def propose(
                                     }
                                     candidate["review_reasons"] = merged_rr
                                 # Gate-check candidate before adopting; fall back to Pass-2 prose on regression
-                                _, _, base_wh, _, _, _, base_ti = _gate_text(
+                                _, _, base_wh, _, _, base_pi, base_ti = _gate_text(
                                     store,
                                     ticker,
                                     got2,
@@ -1375,8 +2055,9 @@ def propose(
                                     is_review=True,
                                     revised_levers=revised_keys,
                                     issuer_id=issuer_id,
+                                    guidance=evidence.guidance,
                                 )
-                                _, _, cand_wh, _, _, _, cand_ti = _gate_text(
+                                _, _, cand_wh, _, _, cand_pi, cand_ti = _gate_text(
                                     store,
                                     ticker,
                                     candidate,
@@ -1389,8 +2070,11 @@ def propose(
                                     is_review=True,
                                     revised_levers=revised_keys,
                                     issuer_id=issuer_id,
+                                    guidance=evidence.guidance,
                                 )
-                                if len(cand_wh) <= len(base_wh) and len(cand_ti) <= len(base_ti):
+                                if not _introduces(
+                                    (base_wh, base_pi + base_ti), (cand_wh, cand_pi + cand_ti)
+                                ):
                                     got2 = candidate
                                     rec_status = "applied"
                                 else:
@@ -1414,6 +2098,11 @@ def propose(
             outcome = outcome2
             final_prompt = pass2_prompt
 
+    facts_summary: dict[str, Any] = {}
+    if preview:
+        if not review:
+            diagnostics, _ = _diagnose()
+        facts_summary = _summarize(store, ticker, on, preview, diagnostics, base)
     why, shown, withheld, review_reasons, rendered_rev, prose_issues, text_issues = _gate_text(
         store,
         ticker,
@@ -1427,6 +2116,7 @@ def propose(
         is_review=bool(review and audit),
         revised_levers=revised_keys,
         issuer_id=issuer_id,
+        guidance=evidence.guidance,
     )
     # Lean 1-shot text-only gate repair when review=True hits a stray uncited_figure or withheld field
     withheld_rec_fields = {
@@ -1472,7 +2162,8 @@ def propose(
             "Do NOT alter any numeric levers, anchor_class, or confidence values. "
             "Every numeric digit in a sentence must match a stored [f:ID] or [s:ID] cite in that "
             "same sentence; rewrite uncited digits (like Year 1 or model-derived numbers) in words "
-            "(e.g. 'first forecast year', 'mid-horizon') or cite the stored row.\n\n"
+            "(e.g. 'first forecast year', 'mid-horizon') or cite the stored row. For "
+            "guidance_range_truncated, state both ends of the cited range as its detail gives them.\n\n"
             f"<repair_input>\n{json.dumps(rep_payload, indent=1)}\n</repair_input>\n\n"
             "Return ONLY one JSON object with optional keys: prose (dict), review_reasons (dict), "
             "revision_reason (str or null), repaired_records (list of record dicts for failing fields)."
@@ -1539,6 +2230,7 @@ def propose(
                     is_review=True,
                     revised_levers=revised_keys,
                     issuer_id=issuer_id,
+                    guidance=evidence.guidance,
                 )
                 c_w_recs = sum(1 for v in c_why.values() if isinstance(v.get("withheld"), list))
                 before_bad = (
@@ -1568,6 +2260,9 @@ def propose(
                 pass
     if audit:
         audit["revision_reason"] = rendered_rev
+    excluded_peers, advisories = _exclusions(store, got, issuer_id, evidence.guidance)
+    if missing := _missing_peers(got, evidence.peers):
+        advisories.append(f"peers with a multiple on file not discussed: {', '.join(missing)}")
     out: dict[str, Any] = {
         "from_run": f"[s:{base['id']}]",
         "changes": changes,
@@ -1592,6 +2287,12 @@ def propose(
         out["sync_price_cite"] = sync_price_cite
     if diagnostics:
         out["diagnostics"] = diagnostics
+    if facts_summary:
+        out["assumption_pass"] = {"facts_summary": facts_summary}
+    if excluded_peers:
+        out["excluded_peers"] = excluded_peers
+    if advisories:
+        out["advisories"] = advisories
     if review_flags:
         out["review_flags"] = review_flags
     if review_reasons:
@@ -1618,6 +2319,7 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
                 f"{ticker}: the proposal cannot be saved: {proposal['record_issues']}"
             )
         base_detail = json.loads(base["detail_json"])
+        engine = str(base_detail.get("engine") or "")
         base_inputs = cast(dict[str, Any], base_detail.get("inputs") or {})
         base_source = cast(dict[str, Any], base_detail.get("source") or {})
         edits = cast(dict[str, Any], proposal.get("changes") or {})
@@ -1642,7 +2344,6 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
                 raise dcf.DcfError(
                     f"{ticker}: proposal is missing required prose: {', '.join(missing_prose)}"
                 )
-            engine = str(base_detail.get("engine") or "")
             if engine == "fcff":
                 names = dcf.segments(base_inputs)
                 method = str(changes.get("terminal_method", base_inputs.get("terminal_method")))
@@ -1695,21 +2396,43 @@ def save(store: KernelStore, ticker: str, proposal: Mapping[str, Any], *, on: st
             not isinstance(rev_reason, str) or not rev_reason.strip()
         ):
             raise dcf.DcfError(f"{ticker}: Pass 2 revised levers without a revision_reason")
-        texts = [str(v) for k, v in prose.items() if k in PROSE] + [
+        texts = [str(v) for k, v in prose.items() if k in (*PROSE, "peer_comparison")] + [
             str(r[n]) for r in why.values() for n in RECORD_TEXT if n in r
         ]
         texts += [str(c["conflict"]) for c in conflicts.values() if "conflict" in c]
         texts += [str(v) for v in review_reasons.values()]
+        excluded = cast(dict[str, str], proposal.get("excluded_peers") or {})
+        texts += list(excluded.values())
         if isinstance(rev_reason, str) and rev_reason.strip():
             texts.append(rev_reason.strip())
         issuer_id = store.issuer_id(ticker)
-        if any(_gate(store, text, issuer_id=issuer_id) for text in texts):
+        guidance = _guidance_ranges(store, ticker, on)
+        if any(_gate(store, text, issuer_id=issuer_id, guidance=guidance) for text in texts):
             raise dcf.DcfError(f"{ticker}: a released text no longer passes the gate")
         note: dict[str, Any] = {
             k: proposal.get(k) for k in ("why", "prose", "withheld", "model", "prompt_sha256")
         }
         if proposal.get("diagnostics"):
             note["diagnostics"] = proposal["diagnostics"]
+        if is_full_proposal and covers(engine):
+            preview = cast(
+                dict[str, Any],
+                dcf.edit(
+                    store,
+                    ticker,
+                    changes,
+                    on=on,
+                    preview=True,
+                    note={"assumption_pass": {}},
+                ),
+            )
+            spec = None if engine == "fcff" else _spec(ticker, engine, base_inputs)
+            diag, _ = dcf_diagnostics.compute(
+                store, ticker, engine, base, preview["inputs"], preview, spec, on
+            )
+            note["facts_summary"] = _summarize(store, ticker, on, preview, diag, base)
+        if excluded:
+            note["excluded_peers"] = excluded
         if review_reasons:
             note["review_reasons"] = review_reasons
         if audit:

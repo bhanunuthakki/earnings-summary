@@ -888,9 +888,10 @@ def _printed(size: float, places: int, digits: int) -> str:
     return f"{whole}.{part}" if part else whole
 
 
-def _written(row: sqlite3.Row) -> str:
-    """A fact's value as the gate reads it: ``-$1.25 billion``, ``TWD 12.35``, ``45.2%``."""
-    unit, value = str(row["unit"] or "").strip(), float(row["value"])
+def amount_text(row: sqlite3.Row, value: float) -> str:
+    """An amount in a fact's own unit as the gate reads it: ``-$1.25 billion``, ``TWD 12.35``,
+    ``45.2%``."""
+    unit = str(row["unit"] or "").strip()
     size, before, after = abs(value), "", ""
     if unit.lower() in _WRITTEN:
         factor, after = _WRITTEN[unit.lower()]
@@ -911,7 +912,7 @@ def _written(row: sqlite3.Row) -> str:
         else:
             number = _printed(size, 0, 3)
     sign = "-" if value < 0 and re.search("[1-9]", number) else ""
-    return f"{sign}{before}{number}{after} [f:{row['id']}]"
+    return f"{sign}{before}{number}{after}"
 
 
 def _foreign(store: KernelStore, row: sqlite3.Row, issuer_id: int | None) -> str | None:
@@ -943,7 +944,7 @@ def render_facts(
             elif row["status"] != "admitted":
                 reason, detail = "unadmitted_fact", f"status={row['status']}"
             else:
-                shown[token] = _written(row)
+                shown[token] = f"{amount_text(row, float(row['value']))} [f:{row['id']}]"
                 continue
             failures.append(GateFailure(f"{{f:{token}}}", sentence, reason, detail))
     return _FACT_TOKEN.sub(lambda found: shown.get(found[1], found[0]), body), failures
