@@ -488,10 +488,17 @@ def admit(
     if not isinstance(measure, str) or not measure.strip():
         return None, "missing_measure"
     printed = _source_words(measure.strip(), passage.text, whole_words=True)
-    if printed is None:
-        return None, "measure_not_in_passage"
-    scope = quote if printed in quote else passage.text
-    if _of_part(printed, scope[: scope.index(printed)], metric, members):
+    if printed is not None:
+        scope = quote if printed in quote else passage.text
+        before = scope[: scope.index(printed)]
+    else:  # "revenue growth", of "Revenue is expected ..., representing growth of 17.7%"
+        printed = measure.strip()
+        words = [re.escape(word) for word in printed.lower().split()]
+        at = [re.search(rf"\b{word}\b", quote.lower()) for word in words]
+        if at[0] is None or None in at:
+            return None, "measure_not_in_passage"
+        before = quote[: at[0].start()]
+    if _of_part(printed, before, metric, members):
         return None, "part_of_company"
     if not all(artifacts.states(v, quote, passage.text) for v in (low, high) if v is not None):
         return None, "number_not_in_quote"

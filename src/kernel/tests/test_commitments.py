@@ -777,6 +777,26 @@ def test_scoped_measures_belong_on_their_own_keys(
     )
 
 
+def test_a_measure_may_be_named_by_words_apart_in_its_own_quote(store: KernelStore) -> None:
+    growth = "representing year-over-year growth of 12%."
+    _passage(store, 2, f"Revenue is expected to be higher, {growth}")
+    _passage(store, 3, f"Cloud revenue is expected to be higher, {growth}")
+    texts = {p.passage_id: p for p in passages.document(store, 1)}
+
+    def said(passage_id: int, measure: str) -> tuple[bool, str | None]:
+        raw = _claim(passage_id=passage_id, quote=texts[passage_id].text, measure=measure,
+                     metric="calc:revenue_yoy", comparator="eq", low=12.0, high=None,
+                     unit="percent")  # fmt: skip
+        claim, reason = commitments.admit(
+            raw, texts, {"calc:revenue_yoy"}, "2026-09-30", members={"cloud"}
+        )
+        return claim is not None, reason
+
+    assert said(2, "revenue growth") == (True, None)
+    assert said(2, "subscription revenue growth") == (False, "measure_not_in_passage")
+    assert said(3, "revenue growth") == (False, "part_of_company")
+
+
 def test_a_retyped_quote_is_matched_and_stored_in_the_source_s_own_characters(
     store: KernelStore,
 ) -> None:
