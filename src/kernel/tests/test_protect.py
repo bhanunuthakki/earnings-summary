@@ -527,7 +527,7 @@ def test_the_doctor_handles_agy_windows_ssh_and_run_history(
                 store,
                 llm.Completion("ok", llm.MODEL, transport=llm.AGY_TRANSPORT),
                 ticker="TSM",
-                purpose="readout",
+                purpose="post_earnings_readout",
                 prompt="p",
             )
         elif run_kind == "auth_direct":
@@ -535,7 +535,7 @@ def test_the_doctor_handles_agy_windows_ssh_and_run_history(
                 store,
                 llm.LLMError("auth", model=llm.MODEL, transport=llm.AGY_TRANSPORT),
                 ticker="TSM",
-                purpose="judge",
+                purpose="owner_bar_grade",
                 prompt="p",
             )
         elif run_kind == "auth_fallback":
@@ -549,7 +549,7 @@ def test_the_doctor_handles_agy_windows_ssh_and_run_history(
                     primary_error=f"{llm.AGY_TRANSPORT}:auth",
                 ),
                 ticker="TSM",
-                purpose="readout",
+                purpose="post_earnings_readout",
                 prompt="p",
             )
         report = protect.doctor(store, since="2026-06-30")

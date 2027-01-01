@@ -106,7 +106,7 @@ def test_a_plan_without_opus_falls_back_once_to_sonnet_on_the_subscription(
     assert done.transport == llm.TRANSPORT
     assert [c["argv"][c["argv"].index("--model") + 1] for c in calls] == [OPUS, SONNET]
     assert not any(set(KEYS) & set(c["env"]) for c in calls)
-    llm.record(store, done, ticker="ACME", purpose="readout", prompt=PROMPT)
+    llm.record(store, done, ticker="ACME", purpose="post_earnings_readout", prompt=PROMPT)
     detail = json.loads(store.runs("llm_call")[-1]["detail_json"])
     assert (detail["model"], detail["fallback_from"]) == (SONNET, OPUS)
 

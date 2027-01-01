@@ -398,6 +398,17 @@ def test_grades_of_two_writers_are_kept_apart_by_judge(tmp_path: Path) -> None:
     store.close()
 
 
+def test_a_call_needs_a_listed_purpose_and_an_old_name_stays_in_the_audit(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    with pytest.raises(ValueError, match="no such purpose: backfill"):
+        llm.call(store, "p", ticker="ACME", purpose="backfill")
+    llm.record(store, _said("x"), ticker="ACME", purpose="backfill", prompt="p")
+    old = harness.status(store)[-1]
+    assert (old["purpose"], old["group"]) == ("backfill", "retired")
+    assert old["evidence"]["answered"]["ollama:qwen3.8:27b"]["ok"] == 1
+    store.close()
+
+
 def test_a_route_change_is_logged_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = _store(tmp_path)
     work = _Work(monkeypatch, harness.TRIAL)

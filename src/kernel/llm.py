@@ -1395,6 +1395,8 @@ def call(
     when code refuses the local answer."""
     from kernel import harness
 
+    if purpose not in harness.ROUTES:
+        raise ValueError(f"no such purpose: {purpose}; name it in harness.ROUTES first")
     set_to = harness.route(store, purpose)
     lane, named = set_to.lane, model
     if model is None or (lane == harness.PRIVATE and not is_ollama(model)):

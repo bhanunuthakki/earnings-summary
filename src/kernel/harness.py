@@ -68,7 +68,7 @@ def _cloud(group: str, why: str, model: str = llm.MODEL) -> Route:
 
 _DEFAULT = "the default model of 2026-12-28"
 _PICKED = "picked for each grade: never the family that wrote the work"
-_UNLISTED = _cloud("unlisted", "not named in ROUTES")
+_UNLISTED = _cloud("retired", "not named in ROUTES: no call can use it")
 ROUTES: dict[str, Route] = {
     "decision_clarity": _private("the owner's decision notes; 8 of 8 agreed"),
     "portfolio": _private("the owner's holdings"),
@@ -364,11 +364,15 @@ def evidence(store: KernelStore, purpose: str, *, days: int = 90) -> dict[str, A
 
 
 def status(store: KernelStore) -> list[dict[str, Any]]:
+    """Every purpose in ``ROUTES``, then each one that made calls under a name no longer there."""
     last = _last_changes(store)
+    logged = {
+        str(json.loads(row["detail_json"] or "{}").get("purpose")) for row in store.runs("llm_call")
+    }
     return [
         {"purpose": purpose, **route(store, purpose, last)._asdict(),
          "evidence": evidence(store, purpose)}
-        for purpose in ROUTES
+        for purpose in [*ROUTES, *sorted(logged - set(ROUTES))]
     ]  # fmt: skip
 
 
