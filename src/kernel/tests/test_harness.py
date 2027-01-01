@@ -3,13 +3,29 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 from typing import Any
 
 import pytest
 import requests
 
-from kernel import ask, call_kpis, harness, judge, lens_cli, llm, modeleval
+from kernel import (
+    ask,
+    call_kpis,
+    cohesion,
+    dcf_assume,
+    dcf_judge,
+    harness,
+    judge,
+    lens_cli,
+    llm,
+    modeleval,
+    ownerbar,
+    prebrief,
+    research,
+)  # fmt: skip
+from kernel.__main__ import main as kernel_main
 from kernel.store import KernelStore
 
 
@@ -224,7 +240,11 @@ class _Work:
         monkeypatch.setattr(harness, "tasks", lambda: {"work": task})
 
     def route(self, lane: str, since: str) -> None:
-        self.patch.setattr(harness, "ROUTES", {"work": harness.Route(lane, since, "test")})
+        self.patch.setattr(
+            harness,
+            "ROUTES",
+            {"work": harness.Route(harness.READING, lane, llm.MODEL, since, "test")},
+        )
 
     @staticmethod
     def read(_: str, answer: str) -> dict[str, float] | None:
@@ -261,6 +281,120 @@ def test_the_cloud_answers_what_code_refuses_from_the_local_model(
         (None, "local"),
         (None, "local"),
     ]
+    store.close()
+
+
+def test_every_purpose_a_model_is_asked_about_is_in_the_table() -> None:
+    """A purpose left out would run on the default model and could not be switched or audited."""
+    src = Path(harness.__file__).parent
+    text = "\n".join(p.read_text("utf-8") for p in src.glob("*.py"))
+    asked = r'(?:llm\.writer|recorded)\(\s*store,\s*"(\w+)"|purpose(?:: str)? ?= ?"(\w+)"'
+    named = {a or b for a, b in re.findall(asked, text)}
+    named |= {cohesion.JOB, dcf_judge.RUN_JOB, ownerbar.JOB, prebrief.KIND, research.KIND}
+    named |= {*modeleval.KINDS.values()}
+    named |= {f"{dcf_assume.PURPOSE}{s}" for s in ("", "_review", "_reconcile", "_repair")}
+    assert len(named) > 15 and not named - set(harness.ROUTES)
+    assert not re.findall(r"llm\.complete\(", text)  # every call goes through the gateway
+
+
+def test_a_switch_names_the_model_of_the_next_call_and_of_the_monthly_comparison(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, asked = _store(tmp_path), list[str]()
+
+    def complete(_: str, *, model: str, **__: Any) -> llm.Completion:
+        asked.append(model)
+        return _said("text", model)
+
+    monkeypatch.setattr(llm, "complete", complete)
+    opus, memo = llm.FALLBACK_MODEL, llm.writer(store, "research_memo")
+    memo("a", "ACME")
+    args = ["harness", "set", "research_memo", "--db", str(tmp_path / "harness.db")]
+    assert kernel_main([*args, "--model", opus]) == 2  # a switch gives its reason
+    assert kernel_main([*args, "--model", opus, "--why", "better memos"]) == 0
+    memo("b", "ACME")
+    llm.writer(store, "ask")("c", "ACME")  # another purpose stays
+    assert asked == [llm.MODEL, opus, llm.MODEL]
+    change = json.loads(store.runs(harness.CHANGE)[-1]["detail_json"])
+    assert (change["by"], change["from_model"], change["model"]) == ("owner", llm.MODEL, opus)
+    assert change["evidence"]["answered"] == {llm.MODEL: {"ok": 1, "failed": 0, "fallback": 0}}
+    assert harness.sync(store) == []  # the daily log leaves the owner's switch alone
+
+    case = {"id": "r", "purpose": "research", "ticker": "ACME", "prompt": "p"}
+    sides = list[tuple[str, str]]()
+
+    def contest(*_: Any, incumbent: str, candidate: str, **__: Any) -> modeleval.Tally:
+        sides.append((incumbent, candidate))
+        return modeleval.Tally()
+
+    monkeypatch.setattr(modeleval, "contest", contest)
+    modeleval.run(store, [case], candidate=opus, complete=_answers(""))
+    assert sides == [(opus, llm.MODEL)]  # the switched purpose stays under test
+    monkeypatch.setitem(
+        harness.ROUTES,
+        "research_memo",
+        harness.ROUTES["research_memo"]._replace(since="2027-02-01"),
+    )
+    assert harness.route(store, "research_memo").model == llm.MODEL  # code has decided since
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("purpose", "model", "to", "reason"),
+    [
+        ("portfolio", "claude-opus-5-6", None, "private"),
+        ("tenet_distill", None, harness.CLOUD, "private"),
+        ("owner_bar_grade", "claude-opus-5-6", None, "judge"),
+        ("research_memo", None, harness.LOCAL, "no code check"),
+        ("call_kpis", None, harness.LOCAL, "has not met the bar"),
+        ("ask", "glm-5.3", None, "not a cloud model"),
+        ("ask", "ollama:qwen3.8:27b", None, "not a cloud model"),
+        ("typo", "claude-opus-5-6", None, "no such purpose"),
+    ],
+)
+def test_a_switch_that_breaks_a_rule_is_refused(
+    tmp_path: Path, purpose: str, model: str | None, to: str | None, reason: str
+) -> None:
+    store = _store(tmp_path)
+    with pytest.raises(ValueError, match=reason):
+        harness.switch(store, purpose, model=model, to=to, why="test")
+    assert not store.runs(harness.CHANGE)
+    store.close()
+
+
+def test_a_log_row_cannot_open_a_private_purpose(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    harness.sync(store)
+    row = json.loads(store.runs(harness.CHANGE)[-1]["detail_json"])
+    private = harness.ROUTES["portfolio"]
+    forged = row | {"purpose": "portfolio", "to": "cloud", "model": "claude-opus-5-6"}
+    forged["entry"] = [private.lane, private.model, private.since]
+    store.begin()
+    store.insert_one(
+        "runs",
+        {"job": harness.CHANGE, "started_at": "2027-01-01", "ended_at": "2027-01-01",
+         "status": "ok", "detail_json": json.dumps(forged)},
+    )  # fmt: skip
+    store.commit()
+    assert harness.route(store, "portfolio") == private
+    store.close()
+
+
+def test_grades_of_two_writers_are_kept_apart_by_judge(tmp_path: Path) -> None:
+    store = _store(tmp_path)
+    store.begin()
+    for judge_name, score in (("j1", 0.8), ("j1", 0.6), ("j2", 0.9)):
+        detail = {"purpose": "ask", "artifact_id": 1, "judge": judge_name, "score": score}
+        store.insert_one(
+            "runs",
+            {"job": "owner_bar_grade", "started_at": harness._now(), "status": "graded",  # pyright: ignore[reportPrivateUsage]
+             "detail_json": json.dumps(detail | {"passed": score > 0.7})},
+        )  # fmt: skip
+    store.commit()
+    graded = harness.evidence(store, "ask")["graded"]
+    assert [(g["judge"], g["n"], g["mean"], g["passed"]) for g in graded] == [
+        ("j1", 2, 0.7, 1), ("j2", 1, 0.9, 1),
+    ]  # fmt: skip
     store.close()
 
 

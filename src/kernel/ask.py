@@ -15,6 +15,7 @@ the portfolio scope only).
 from __future__ import annotations
 
 import datetime as dt
+import html
 import json
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -24,13 +25,14 @@ from typing import Any
 from kernel import artifacts, facts, issuers, loop, passages, portfolio, tenets, thesis
 from kernel.store import FISCAL_WEEK_DAYS, KernelStore
 
-PROMPT_VERSION = "kernel-ask@7"  # 7: a line a metric, matching passages only; 6: follow-up searches, calculation tokens; 5: fact tokens
+PROMPT_VERSION = "kernel-ask@7"  # 7: a line a metric, matching tables only; 6: follow-up searches, calculation tokens; 5: fact tokens
 PORTFOLIO = "PORTFOLIO"
 HISTORY_TURNS = 6  # earlier messages a follow-up shows the writer
 NO_EVIDENCE = "Not in the evidence:"
 QUARTERS = 6  # quarterly history offered to the writer
 SEARCH_LIMIT = 12
-QUARTER_CHARS = 24_000  # passages of the quarter itself; a search finds the rest
+TABLE_CHARS = 12_000  # the quarter's number tables: most of their figures are facts already
+TABLE_DIGITS = 0.15  # prose measured under this share of digits, tables over it
 FOLLOW_UPS, FOLLOW_UP_PASSAGES = 2, 8  # searches the writer may ask for, new passages of each
 _SEARCH = re.compile(r"[\s`*]*SEARCH(?:\s+([A-Za-z0-9.-]+))?\s*:[ \t]*([^\n`]*)")
 _STOP = frozenset(
@@ -131,7 +133,7 @@ def bundle(
             lines.setdefault(head, []).append(cell)
     evidence["history"] = [f"{head}: " + "; ".join(cells) for head, cells in lines.items()]
     terms = _terms(question)
-    evidence["passages"] = _matching(store, evidence["passages"], terms, issuer_id, period_end)
+    evidence["passages"] = _trimmed(store, evidence["passages"], terms, issuer_id, period_end)
     shown = {
         row["cite"]
         for name in ("passages", "later_announcements")
@@ -154,14 +156,20 @@ def bundle(
     return evidence
 
 
-def _matching(
+def _is_table(text: str) -> bool:
+    shown = [c for c in html.unescape(text) if not c.isspace()]
+    return sum(c.isdigit() for c in shown) >= TABLE_DIGITS * max(1, len(shown))
+
+
+def _trimmed(
     store: KernelStore,
     given: list[dict[str, Any]],
     terms: str,
     issuer_id: int,
     period_end: str,
 ) -> list[dict[str, Any]]:
-    """The passages of ``given`` that best match, up to ``QUARTER_CHARS``, in source order."""
+    """All that was said and written in the quarter, and the number tables that best match the
+    question, up to ``TABLE_CHARS``, in source order."""
     match = passages.match_expression(terms, any_term=True)
     day = dt.date.fromisoformat(period_end[:10])
     first, last = (
@@ -169,14 +177,14 @@ def _matching(
         for days in (-FISCAL_WEEK_DAYS, FISCAL_WEEK_DAYS)
     )
     ranked = store.search_issuer_passages(match, issuer_id, first, last, limit=200) if match else []
-    size = {row["cite"]: len(row["text"]) for row in given}
+    size = {row["cite"]: len(row["text"]) for row in given if _is_table(row["text"])}
     kept, used = set[str](), 0
     for row in ranked:
         cite = f"[p:{row['id']}]"
-        if cite in size and used + size[cite] <= QUARTER_CHARS:
+        if cite in size and used + size[cite] <= TABLE_CHARS:
             kept.add(cite)
             used += size[cite]
-    return [row for row in given if row["cite"] in kept]
+    return [row for row in given if row["cite"] not in size or row["cite"] in kept]
 
 
 def _terms(question: str) -> str:

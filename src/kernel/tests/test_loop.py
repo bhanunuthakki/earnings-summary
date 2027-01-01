@@ -515,7 +515,6 @@ def test_daily_duties_run_once_a_day_and_retry_what_did_not_finish(
             now=lambda: at,
             tracker="http://127.0.0.1:8000",
             risk_source=cast(market.Source, object()),
-            grade_writer=None,
             cma_out=tmp_path / "book_cma.json",
             root=tmp_path,
         )

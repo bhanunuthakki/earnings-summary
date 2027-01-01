@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from kernel import acquire, extract, lenses, llm, loop, modeleval
+from kernel import acquire, extract, harness, lenses, llm, loop, modeleval
 from kernel.store import KernelStore
 
 TODAY = dt.date(2026, 11, 29)
@@ -336,14 +336,14 @@ def test_eval_capture_freezes_lens_prompts_and_status_streak(
     assert made == ["exec_pay:ACME:2026-04-20"]
     case = modeleval.load(tmp_path / "cases")[0]
     assert "Kernel executive-pay alignment" in case["prompt"] and case["artifact_id"] is not None
-    monkeypatch.setattr(llm, "MODEL", "big")
+    now = harness.ROUTES["exec_pay"]._replace(model="big")
+    monkeypatch.setitem(harness.ROUTES, "exec_pay", now)
     for _ in range(modeleval.STREAK):
         modeleval.run(
             store,
             [dict(case, id=f"c{n}", prompt_sha256=str(n)) for n in range(4)],
             candidate="small",
             complete=_complete({"big": body, "small": body}),
-            incumbent="big",
             judge="j",
         )
     ready = modeleval.status(store)[0]

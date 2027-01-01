@@ -16,6 +16,7 @@ from kernel import (
     dcf,
     dcf_judge,
     decisions,
+    harness,
     lenses,
     llm,
     loop,
@@ -99,7 +100,7 @@ def register(commands: Any) -> None:
         type=float,
         help="run: permission to call a gemini-* candidate on the metered API, up to this many USD",
     )
-    trial.add_argument("--incumbent", default=llm.MODEL)
+    trial.add_argument("--incumbent")
     trial.add_argument(
         "--judge",
         help="the judge model (default: a model family that wrote none of what is judged)",
@@ -215,7 +216,13 @@ def _dispatch(store: KernelStore, args: argparse.Namespace, today: dt.date) -> t
                 got["acquired"] = lenses.acquire_proxy(store, name, today)
                 store.commit()
             done = lenses.write(
-                store, args.kind, name, writer, today=today, model=llm.MODEL, force=args.force
+                store,
+                args.kind,
+                name,
+                writer,
+                today=today,
+                model=harness.route(store, args.kind).model,
+                force=args.force,
             )
             results.append(asdict(done) | got)
         return results, all(r["status"] not in {"refused", "no_source"} for r in results)

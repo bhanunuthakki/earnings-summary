@@ -16,10 +16,10 @@ have; you cannot run commands or search the web.
   `$64.6 billion [f:12]`, with its exact value, currency, scale and sign, so add no number, unit,
   currency or cite to it.
 - `history` has one line a metric: its name, unit and basis, then each period's value and cite.
-- `passages` holds only the parts of the quarter's call and release that match the question's
-  words, not all of them. When the passages given are not enough, you may answer with one line only, `SEARCH: <query>` or
-  `SEARCH <TICKER>: <query>`. The passages found come back under `follow_up_searches`. You have
-  at most two searches; then answer from what you have.
+- `passages` holds the quarter's call and the text of its release, but only the number tables
+  that match the question's words. When the evidence given is not enough, you may answer with one
+  line only, `SEARCH: <query>` or `SEARCH <TICKER>: <query>`. The passages found come back under
+  `follow_up_searches`. You have at most two searches; then answer from what you have.
 - `later_announcements` are company filings after the quarter: give the newer state with its date.
 - A thesis verdict is the code's: report it with its `[t:rule]` cite in the words `met`,
   `on watch`, `broken` or `cannot be judged`; do not re-judge it. When a rule has

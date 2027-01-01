@@ -1380,7 +1380,7 @@ def call(
     *,
     ticker: str,
     purpose: str,
-    model: str = MODEL,
+    model: str | None = None,
     fallback: bool = True,
     allow_api_key: bool = False,
     documents: Sequence[bytes] = (),
@@ -1390,16 +1390,18 @@ def call(
 ) -> Completion:
     """Single recorded LLM gateway: enforces PT protected windows, routes subscription or capped
     metered-eval calls, controls cross-family fallback, and writes one ``llm_call`` row.
-    ``harness.ROUTES`` decides first: a private purpose is answered by the local model alone,
-    whatever ``model`` says, and a local one falls through to the cloud when code refuses it."""
+    ``harness.route`` names the model when ``model`` is not given. A private purpose is answered
+    by the local model alone, whatever ``model`` says, and a local one falls through to the cloud
+    when code refuses the local answer."""
     from kernel import harness
 
-    lane = harness.lane(store, purpose)
-    if lane == harness.PRIVATE and not is_ollama(model):
-        model = f"{OLLAMA_PREFIX}{OLLAMA_DEFAULT_MODEL}"
-    elif (
+    set_to = harness.route(store, purpose)
+    lane, named = set_to.lane, model
+    if model is None or (lane == harness.PRIVATE and not is_ollama(model)):
+        model = set_to.model
+    if (
         lane == harness.LOCAL
-        and model == MODEL
+        and named is None
         and fallback
         and not documents
         and not harness.sampled(prompt)
@@ -1475,7 +1477,7 @@ def writer(
     store: KernelStore,
     purpose: str,
     *,
-    model: str = MODEL,
+    model: str | None = None,
     fallback: bool = True,
     allow_api_key: bool = False,
     check_protected: bool = True,
