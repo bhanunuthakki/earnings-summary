@@ -1491,6 +1491,15 @@ def test_repair_adds_only_what_is_missing_and_leaves_what_stands(tmp_path: Path)
     assert extract.repair_facts(store, "ACME")["counts"] == {}
 
 
+def test_a_result_misread_as_a_year_ahead_is_not_guidance(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    head = "FY2026 Third Quarter | FY2026 Nine Months"
+    page = _page("Results", head, "Total revenue | 2,530 | 7,580", unit="USD in millions")
+    _keep_release(store, "release", page)
+    extract.repair_facts(store, "ACME", apply=True)
+    assert commitments.claims(store, "ACME") == []
+
+
 def test_a_table_that_looks_ahead_is_stored_as_guidance(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     ahead = "Range for Three Months Ending December 31, 2026"

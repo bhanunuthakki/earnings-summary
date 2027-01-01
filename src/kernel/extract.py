@@ -1519,8 +1519,10 @@ def repair_facts(
         metric, end, *rest = _repair_slot(new)
         key, value = (metric, *rest), float(new["value"])
         held_now = [v for e, v in on_file[key] if facts.same_quarter(end, e)]
-        if any(_agree(v, value) for v in held_now):
-            continue
+        if any(_agree(v, value) for v in held_now) or (
+            held_now and new["kind"] == release.GUIDANCE
+        ):
+            continue  # of one quarter's guidance, what is on file stands
         rivals = [
             v for e, v, source in proposed[key]
             if source != new["document_id"] and facts.same_quarter(end, e)

@@ -90,6 +90,12 @@ _MONEY = frozenset({"currency", "per_share"})
 CLAIM = "claim:"  # the metric a guidance claim is on follows
 GUIDANCE = "management_claim"
 OUTFLOWS = frozenset({"fin:capital_expenditure", "fin:common_stock_repurchased"})  # stored below 0
+# A column that says it looks ahead, or dates its period's end. "FY2027 Third Quarter" does neither:
+# it is a result whose period was read as the year.
+_AHEAD = re.compile(
+    r"(?i)\b(?:ending|range|guidance|outlook|targets?|forecast|expected|projected)\b"
+    r"|\b(?:jan|feb|mar|apr|may|june?|july?|aug|sept?|oct|nov|dec)[a-z]*\.? \d{1,2}, 20\d\d"
+)
 _EARLIER = re.compile(r"(?i)\b(?:prior|previous|former)\b")  # guidance this table replaces
 CHECK_METRICS = (*_YEAR_FLOWS, *_BALANCE)  # the figures ``implausible`` compares with
 
@@ -587,7 +593,7 @@ def with_guidance(rows: Sequence[dict[str, Any]], *, made: str) -> list[dict[str
     for row in rows:
         if row["reason_code"] == "period_after_filing_date" and row["value"] is not None:
             at = json.loads(row["locator_json"])
-            if not _EARLIER.search(at["header"]):
+            if _AHEAD.search(at["header"]) and not _EARLIER.search(at["header"]):
                 key = (row["metric_key"], row["period_end"], row["period_type"], row["currency"])
                 ahead.setdefault((*key, at["table"], at["row"]), []).append(row)
     claims: dict[tuple[object, ...], dict[str, Any]] = {}

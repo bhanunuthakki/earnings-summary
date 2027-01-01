@@ -664,13 +664,18 @@ def extract(
 
 def _standing(found: Sequence[tuple[Claim, int]]) -> list[Claim]:
     """The standing claim per metric, target, span, basis and currency: kernel before legacy,
-    then newest first, and of one quarter's the words (2) before a table's row (1)."""
+    then newest first. A table's row (1) counts only where that quarter's words (2) say nothing."""
 
     def currency(claim: Claim) -> str | None:
         return claim.unit if claim.unit and _CURRENCY.fullmatch(claim.unit) else None
 
+    def told(claim: Claim) -> tuple[str, ...]:
+        return claim.metric_key, claim.target, claim.span, claim.made
+
     kept: dict[tuple[str, str, str, str | None], list[Claim]] = {}
-    ordered = sorted(found, key=lambda f: (f[1] > 0, f[0].made, f[1], f[0].fact_id), reverse=True)
+    spoken = {told(claim) for claim, rank in found if rank == 2}
+    found = [f for f in found if f[1] != 1 or told(f[0]) not in spoken]
+    ordered = sorted(found, key=lambda f: (f[1] > 0, f[0].made, f[0].fact_id), reverse=True)
     for claim, _ in ordered:
         held = kept.setdefault((claim.metric_key, claim.target, claim.span, claim.basis), [])
         mine = currency(claim)
