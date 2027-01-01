@@ -11,7 +11,7 @@ from typing import Any
 import pytest
 
 from kernel import __main__ as cli
-from kernel import acquire, calc, extract, facts, loop, release, segments, tables
+from kernel import acquire, calc, extract, facts, issuers, loop, release, segments, tables
 from kernel.store import KernelStore
 
 STATEMENT = """<html><body><p>Consolidated Statements of Operations (in millions, except per share)</p>
@@ -1342,6 +1342,65 @@ def test_repair_holds_an_addition_another_release_contradicts(tmp_path: Path) ->
     ]
 
 
+def test_a_currency_impact_row_is_not_the_tables_currency() -> None:
+    header = "Three Months Ended September 30, 2026"
+    page = _page("Results", header, "Total revenue | 90,000", "USD impact | 1,000")
+    (table,) = tables.parse(page, fye_month=12)
+    assert table.currency is None
+
+
+def test_repair_does_not_move_a_figure_out_of_the_issuers_currency(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    page = _page("Results", header, "Total revenue | 90", unit="CHF in millions")
+    doc = _keep_release(store, "release", page)
+    _repair_revenue(store, doc, 90e6)  # in USD, the issuer's own
+    store.commit()
+    got = extract.repair_facts(store, "ACME", apply=True)
+    assert [h["action"] for h in got["held"]] == ["withdraw"]
+
+
+def test_repair_keeps_the_table_an_added_figure_comes_from(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    page = _page("Results", "Three Months Ended September 30, 2026", "Total revenue | 90,000")
+    doc = _keep_release(store, "release", page)
+    assert extract.repair_facts(store, "ACME", apply=True)["counts"] == {"add": 1}
+    (fact,) = store.release_facts(1, (release.EXTRACTOR,))
+    (passage,) = store.passages(ids=[fact["passage_id"]])
+    assert passage["document_id"] == doc and "90,000" in passage["text"]
+    assert extract.repair_facts(store, "ACME", apply=True)["counts"] == {}
+    assert len(store.passages(document_id=doc)) == 1
+
+
+def test_repair_holds_two_new_figures_that_contradict_each_other(tmp_path: Path) -> None:
+    store = KernelStore.create(tmp_path / "k.db")
+    for name, value in (("one", "100,000"), ("two", "130,000")):
+        header = "Three Months Ended September 30, 2026"
+        _keep_release(store, name, _page("Results", header, f"Total revenue | {value}"))
+    got = extract.repair_facts(store, "ACME", apply=True)
+    assert got["counts"] == {} and [h["action"] for h in got["held"]] == ["add", "add"]
+
+
+def test_a_quarter_worked_out_here_is_not_a_filed_figure(tmp_path: Path) -> None:
+    """A year less three rounded quarters is 1% off the quarter the release states."""
+    store = KernelStore.create(tmp_path / "k.db")
+    header = "Three Months Ended September 30, 2026"
+    doc = _keep_release(store, "release", _page("Results", header, "Net income | 33,000"))
+    metric = "fin:net_income"
+    _repair_revenue(store, doc, 33e6, metric_key=metric)
+    _repair_revenue(
+        store,
+        doc,
+        32e6,
+        metric_key=metric,
+        kind="derived",
+        extractor=extract.COMPANYFACTS_EXTRACTOR,
+    )
+    store.commit()
+    got = extract.repair_facts(store, "ACME", releases_only=True)
+    assert got["counts"] == {} and got["held"] == []
+
+
 def test_repair_keeps_each_documents_figure_and_supersedes_only_its_double(tmp_path: Path) -> None:
     store = KernelStore.create(tmp_path / "k.db")
     header = "Three Months Ended September 30, 2026"
@@ -1435,12 +1494,17 @@ def test_release_repair_safety_rules(
 
 
 def test_facts_repair_cli_applies_only_safe_changes(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    def swiss_francs(_: str) -> str:
+        return "CHF"
+
+    monkeypatch.setattr(issuers, "currency", swiss_francs)
     db = tmp_path / "k.db"
     store = KernelStore.create(db)
     header = "Three Months Ended September 30, 2026"
-    doc = _keep_release(store, "different", _page("Results", header, "Total revenue | 220,000"))
+    page = _page("Results", header, "Total revenue | 220,000", unit="USD in thousands")
+    doc = _keep_release(store, "different", page)
     _repair_revenue(store, doc, 200e6)
     swiss = _keep_release(
         store, "swiss", _page("Results", header, "Total revenue | 90", unit="CHF in millions")

@@ -1687,6 +1687,9 @@ def done_today(store: KernelStore, today: dt.date) -> set[str]:
     for row in store.runs(DAILY):
         got = json.loads(row["detail_json"] or "{}")
         if got.get("date") == today.isoformat():
+            reread = got.get("results", {}).get(RELEASE_REREAD)
+            if isinstance(reread, dict) and cast(dict[str, Any], reread).get("read"):
+                done -= {"scale", "ratios"}  # the figures they read have changed
             done |= set(got.get("done", []))
     return done
 

@@ -889,6 +889,9 @@ def _printed_whole(table: Table, name: str, raw: str) -> bool:
     return any(re.search(rf"\b{word}\b", name) for word in table.whole - {"share"})
 
 
+_CURRENCY_EFFECT = re.compile(r"\b[A-Z]{3} (?:impact|effect)\b")  # a row, not the unit
+
+
 def _find_currency(text: str) -> str | None:
     apos = _THOUSANDS_APOS.search(text)
     if apos and apos.group(1):
@@ -896,7 +899,7 @@ def _find_currency(text: str) -> str | None:
         return _CURRENCY_NORM.get(code, code)
     if _YEN_SCALE.search(text):
         return "JPY"
-    found = _CURRENCY.search(text)
+    found = _CURRENCY.search(_CURRENCY_EFFECT.sub(" ", text))
     if found:
         code = found.group(0).upper()
         return _CURRENCY_NORM.get(code, code)

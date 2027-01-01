@@ -86,6 +86,7 @@ _NEVER_NEGATIVE = frozenset(
         "fin:cash_and_equivalents",
     }
 )
+_MONEY = frozenset({"currency", "per_share"})
 CHECK_METRICS = (*_YEAR_FLOWS, *_BALANCE)  # the figures ``implausible`` compares with
 
 
@@ -288,7 +289,7 @@ def _off_filing(reading: _Reading, filed: Sequence[Figure]) -> bool | None:
     """Whether the figure differs from every one the issuer filed with the SEC for its period, by
     more than 0.5% and its own rounding. None when none is filed."""
     line, _, _, cell, end, kind, value, scale, currency = reading
-    unit = currency if line.unit in {"currency", "per_share"} else None
+    unit = currency if line.unit in _MONEY else line.unit
     held = [
         f.value
         for f in filed
@@ -477,6 +478,12 @@ def facts_from_tables(
         for lines in (lines_for(ticker)[0], checks)
     )
     off = {id(r.cell): _off_filing(r, filed) for r in readings}
+    home = issuers.currency(ticker)
+    at_home = {
+        (r.line.metric, r.end, r.kind, r.value)
+        for r in readings
+        if r.line.unit in _MONEY and r.currency == home
+    }
     compared: dict[tuple[int, int, str], set[bool]] = {}
     for r in readings:
         if (differs := off[id(r.cell)]) is not None:
@@ -502,6 +509,14 @@ def facts_from_tables(
             _future(end, filed_at)
             or implausible(line.metric, value, end, kind, currency, figures)
             or ("differs_from_filing" if off[id(cell)] else None)
+            # the same number in the issuer's own currency: this table's currency is misread
+            or (
+                "currency_misread"
+                if line.unit in _MONEY
+                and currency != home
+                and (line.metric, end, kind, value) in at_home
+                else None
+            )
         )
         key = (line.metric, end, kind, reason)  # a refused row never holds the metric's place
         section = normalize(cell.section)
