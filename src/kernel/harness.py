@@ -306,7 +306,7 @@ def evidence(store: KernelStore, purpose: str, *, days: int = 90) -> dict[str, A
     """What is on record about how well models do one purpose: who answered and how often each
     failed, the blind comparisons, the grades against the owner's bar, and the local tests.
     Grades of two writers compare only under one judge, so each judge has its own line."""
-    from kernel import modeleval, ownerbar
+    from kernel import dcf_assume, dcf_judge, modeleval, ownerbar
 
     since = (dt.datetime.now(dt.UTC) - dt.timedelta(days=days)).isoformat()
 
@@ -331,12 +331,19 @@ def evidence(store: KernelStore, purpose: str, *, days: int = 90) -> dict[str, A
         for row, one in details(modeleval.JOB)
         if modeleval.KINDS.get(str(one.get("purpose"))) == purpose and row["status"] == "ok"
     ]
-    graded: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    graded: dict[tuple[str, str], list[tuple[float, bool]]] = {}
     for row, one in details(ownerbar.JOB):
-        if row["status"] == "graded" and one.get("purpose") == purpose:
+        if row["status"] == "graded" and modeleval.KINDS.get(str(one.get("purpose"))) == purpose:
             made = store.artifact_by_id(int(one["artifact_id"]))
             key = (str(made["model"]) if made else "unknown", str(one.get("judge")))
-            graded.setdefault(key, []).append(one)
+            graded.setdefault(key, []).append((float(one["score"] or 0), bool(one["passed"])))
+    for row, one in details(dcf_judge.RUN_JOB) if purpose == dcf_assume.PURPOSE else ():
+        scores: dict[str, float] = one.get("scores") or {}
+        marks = [float(mark) for mark in scores.values()]
+        if row["status"] == "ok" and marks:
+            by = " + ".join(sorted(one.get("author_models") or ["unknown"]))
+            mark = (sum(marks) / len(marks), one.get("result") == "cleared")
+            graded.setdefault((by, str(one.get("judge_model"))), []).append(mark)
     tests = [one for _, one in details(CASE, "") if one["purpose"] == purpose]
     local = score(store, purpose, str(tests[-1]["setup"])) if tests else None
     if local:
@@ -347,8 +354,8 @@ def evidence(store: KernelStore, purpose: str, *, days: int = 90) -> dict[str, A
         "graded": [
             {
                 "writer": writer, "judge": by, "n": len(rows),
-                "mean": round(sum(float(r["score"] or 0) for r in rows) / len(rows), 3),
-                "passed": sum(bool(r["passed"]) for r in rows),
+                "mean": round(sum(score for score, _ in rows) / len(rows), 3),
+                "passed": sum(passed for _, passed in rows),
             }
             for (writer, by), rows in sorted(graded.items())
         ],

@@ -384,14 +384,14 @@ def test_grades_of_two_writers_are_kept_apart_by_judge(tmp_path: Path) -> None:
     store = _store(tmp_path)
     store.begin()
     for judge_name, score in (("j1", 0.8), ("j1", 0.6), ("j2", 0.9)):
-        detail = {"purpose": "ask", "artifact_id": 1, "judge": judge_name, "score": score}
+        detail = {"purpose": "research", "artifact_id": 1, "judge": judge_name, "score": score}
         store.insert_one(
             "runs",
             {"job": "owner_bar_grade", "started_at": harness._now(), "status": "graded",  # pyright: ignore[reportPrivateUsage]
              "detail_json": json.dumps(detail | {"passed": score > 0.7})},
         )  # fmt: skip
     store.commit()
-    graded = harness.evidence(store, "ask")["graded"]
+    graded = harness.evidence(store, "research_memo")["graded"]
     assert [(g["judge"], g["n"], g["mean"], g["passed"]) for g in graded] == [
         ("j1", 2, 0.7, 1), ("j2", 1, 0.9, 1),
     ]  # fmt: skip
