@@ -897,7 +897,7 @@ def test_dcf_assume_renders_fact_tokens_in_conflicts_and_revision_reason(tmp_pat
 
 
 def test_version_constants_bumped_for_gate_and_prompts() -> None:
-    assert artifacts.GATE_VERSION == "gate-v21"
+    assert artifacts.GATE_VERSION == "gate-v22"
     assert loop.PROMPT_VERSION == "kernel-loop-readout@18"
     assert loop.DECK_PROMPT_VERSION == "kernel-loop-readout@19"
     assert prebrief.PROMPT_VERSION == "kernel-prebrief@10"

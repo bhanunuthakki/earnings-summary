@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import cast
 
 import pytest
@@ -51,3 +52,42 @@ def test_the_prompt_keeps_all_that_was_said_and_only_the_tables_asked_about(
 
     assert trimmed("operating margin") == ["[p:0]", "[p:2]"]  # the best table that fits
     assert trimmed("") == ["[p:0]"]  # nothing to match: still all that was said
+
+
+def test_the_book_says_what_holdings_share_once_and_keeps_every_figure() -> None:
+    def row(ident: int, value: float | None, **more: object) -> dict[str, object]:
+        shared = {"unit": "x", "observed_on": "2026-11-30", "publisher": "kernel.valuation"}
+        return {"cite": f"[s:{ident}]", "value": value} | shared | more
+
+    formula = "price / consensus EPS"
+    peers = [{"ticker": "PEER", "forward_pe": 12.345678, "cite": "[s:9]"}]
+    given = {
+        "as_of": "2026-11-30",
+        "posture": {"top1_weight": row(7, 0.25)},
+        "holdings": [
+            {"ticker": "AAA", "zone": ("ordinary", "no concern"), "weight": row(1, 0.25),
+             "valuation": {"forward_pe": row(2, 20.5, formula=formula),
+                           "peer_median": row(3, 18.0, peers=peers)},
+             "valuation_gaps": ["DCF: withheld"]},
+            {"ticker": "BBB", "zone": ("ordinary", "no concern"), "weight": row(4, 0.125),
+             "valuation": {"forward_pe": row(5, 30.0, formula=formula, review="stale")}},
+            {"ticker": "CCC", "zone": ("starter", "small"),
+             "weight": row(6, None, observed_on="2026-11-29", unavailable={"reason": "no_price"})},
+        ],
+    }  # fmt: skip
+    short = ask.short_book(given)
+    assert json.dumps(short).count(formula) == 1 and short["as_of"] == "2026-11-30"
+    assert short["zones"] == {"ordinary": "no concern", "starter": "small"}
+    assert [held["rows"] for held in short["holdings"]] == [
+        [
+            "weight 0.25 [s:1]",
+            "forward_pe 20.5 [s:2]",
+            "peer_median 18 [s:3], peers PEER 12.3457 [s:9]",
+        ],
+        ["weight 0.125 [s:4]", "forward_pe 30 [s:5], review stale"],
+        ['weight unavailable [s:6], observed_on 2026-11-29, unavailable {"reason": "no_price"}'],
+    ]
+    assert short["posture"] == [
+        "top1_weight 0.25 [s:7], unit x, observed_on 2026-11-30, publisher kernel.valuation"
+    ]
+    assert short["holdings"][0]["valuation_gaps"] == ["DCF: withheld"]
